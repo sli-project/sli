@@ -1009,6 +1009,29 @@ def test_rollback_waits_for_worker_backend_after_units_stop(reuse_transaction, m
     assert 'native_upgrade_pg_drain' in capsys.readouterr().out
 
 
+def test_new_package_ignores_legacy_receipt_for_already_reconciled_rollback(preparation, tmp_path, monkeypatch):
+    new_version = '3.0-1~deb13'
+    path = upgrade.TRANSACTIONS / TX
+    install.atomic(path / 'journal.json', {
+        'schema_version': 1, 'transaction': TX, 'status': 'rolled_back', 'step': 'after',
+        'target_version': VERSION, 'previous': 'retired', 'services_restored': True,
+        'recovery_in_progress': True, 'checkpoint_restored': True, 'events': [],
+    })
+    journal = upgrade.Journal(path)
+    upgrade.publish(journal, 'rolled_back', accepted_release='retired', package_reconciliation_required=False)
+    monkeypatch.setattr(preinstall, 'recovery_required', lambda: True)
+    monkeypatch.setattr(preinstall, 'trusted', lambda path: None)
+    monkeypatch.setattr(upgrade, 'RUNTIME_HELPER', tmp_path / 'native_runtime.py')
+    monkeypatch.setattr(upgrade.subprocess, 'run', lambda *args, **kwargs: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(upgrade, 'run_package_recovery',
+                        lambda *args: pytest.fail('An already reconciled rollback must not be reopened'))
+    monkeypatch.setattr(upgrade, 'check_checkpoint_space', lambda: preparation.events.append('space-checked'))
+
+    upgrade.check_package_space(new_version, 'candidate.deb')
+
+    assert 'space-checked' in preparation.events
+
+
 @pytest.mark.parametrize('problem', [None, 'not-restored', 'receipt-changed', 'terminal-interrupted', 'reopening-failed'])
 def test_new_package_finishes_verified_previous_recovery_before_install(reuse_transaction, monkeypatch, problem):
     new_version = '3.0-1~deb13'
