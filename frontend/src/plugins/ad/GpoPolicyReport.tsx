@@ -80,7 +80,7 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
   }, [data.isSuccess, focusId, initial]);
 
   const view = mismatch ? unlinked ? "unlinked_version_mismatch" : "version_mismatch" : unlinked ? "unlinked" : "all";
-  const detailHref = (row: PolicyRow, tab: PolicyTab, captureScroll = false) => {
+  const detailHref = (row: PolicyRow, tab: PolicyTab, captureScroll = false, snapshotId?: string) => {
     const back = new URLSearchParams({ view, direction, page: String(currentPage), page_size: String(pageSize), focus: row.guid! });
     if (effectiveDomain) back.set("domain", effectiveDomain);
     if (search.trim()) back.set("q", search);
@@ -90,16 +90,21 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
     }
     return withReturnTo(reportAddress(new URLSearchParams({
       domain: effectiveDomain, policy: row.guid!, detail_tab: tab,
+      ...(snapshotId ? { snapshot: snapshotId } : {}),
     })), reportAddress(back));
   };
   const canOpen = (row: PolicyRow) => Boolean(effectiveDomain && row.guid);
-  const capturedLink = (row: PolicyRow, tab: PolicyTab, element: HTMLAnchorElement) => {
-    element.setAttribute("href", detailHref(row, tab, true));
+  const capturedLink = (row: PolicyRow, tab: PolicyTab, element: HTMLAnchorElement, snapshotId?: string) => {
+    element.setAttribute("href", detailHref(row, tab, true, snapshotId));
   };
-  const jump = (row: PolicyRow, target: PolicyTab, count?: number | null) => count == null ? "—" : count === 0 ? count :
-    !canOpen(row) ? count : <a className="sli-ds-text-button" href={detailHref(row, target)}
+  const jump = (row: PolicyRow, target: PolicyTab, count?: number | null) => {
+    if (count == null) return "—";
+    if (count === 0 || !canOpen(row)) return count;
+    const snapshotId = target === "settings" && typeof snapshot === "string" ? snapshot : undefined;
+    return <a className="sli-ds-text-button" href={detailHref(row, target, false, snapshotId)}
       aria-label={t(target === "settings" ? "reports.gpo.open_settings" : "reports.gpo.open_links", { name: row.display_name, count })}
-      onClick={(event) => capturedLink(row, target, event.currentTarget)}>{count}</a>;
+      onClick={(event) => capturedLink(row, target, event.currentTarget, snapshotId)}>{count}</a>;
+  };
   const columns: TableColumn<PolicyRow>[] = [
     { key: "display_name", label: t("reports.gpo.policy"), render: (row) => <span className="sli-ds-cell-with-icon"><Icon name="report"/>
       {canOpen(row) ? <a ref={row.guid === focusId || row.id === focusId ? restoreLink : undefined} href={detailHref(row, "settings")}

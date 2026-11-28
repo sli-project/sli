@@ -54,24 +54,40 @@ internal sealed class GpoReadStore(IPostgresConnectionFactory connections,IConfi
     }
     internal static void BindDomains(NpgsqlCommand cmd,long[]? domains)=>cmd.Parameters.AddWithValue("domains",NpgsqlDbType.Array|NpgsqlDbType.Bigint,domains is null?DBNull.Value:domains);
 
-    public async Task<GpoPolicySnapshot?> ExactSnapshotAsync(long domain, Guid snapshot, CancellationToken ct)
+    public async Task<GpoPolicySnapshot?> ExactSnapshotAsync(long domain, Guid snapshot, bool includePrevious, CancellationToken ct)
     {
         await using var db = await connections.OpenAsync(ct);
+        // Use the same publication ordering as PairAsync for the pinned snapshot's predecessor.
         await using var cmd = new NpgsqlCommand("""
-            select source_observed_at_utc, payload_json, payload_sha256
-            from gpo_report_v2_source_snapshots
-            where domain_id = @domain and source_run_id = @snapshot and import_status = 'completed'
-              and collection_status <> 'failed'
-              and schema_version = 'sli.ad-gpo.snapshot/1.0'
-              and payload_json->>'collection_status' = collection_status
-              and jsonb_array_length(payload_json->'settings') = setting_count
+            select requested.source_observed_at_utc, requested.payload_json, requested.payload_sha256,
+                previous.payload_json, previous.payload_sha256
+            from gpo_report_v2_source_snapshots requested
+            left join lateral (
+                select candidate.payload_json, candidate.payload_sha256
+                from gpo_report_v2_source_snapshots candidate
+                where @include_previous and candidate.domain_id = requested.domain_id
+                  and candidate.import_status = 'completed' and candidate.schema_version = requested.schema_version
+                  and (candidate.source_completed_at_utc, candidate.source_run_id)
+                    < (requested.source_completed_at_utc, requested.source_run_id)
+                order by candidate.source_completed_at_utc desc, candidate.source_run_id desc
+                limit 1
+            ) previous on true
+            where requested.domain_id = @domain and requested.source_run_id = @snapshot and requested.import_status = 'completed'
+              and requested.collection_status <> 'failed'
+              and requested.schema_version = 'sli.ad-gpo.snapshot/1.0'
+              and requested.payload_json->>'collection_status' = requested.collection_status
+              and jsonb_array_length(requested.payload_json->'settings') = requested.setting_count
             """, db) { CommandTimeout = 0 };
         cmd.Parameters.AddWithValue("domain", domain);
         cmd.Parameters.AddWithValue("snapshot", snapshot);
+        cmd.Parameters.AddWithValue("include_previous", includePrevious);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         if (!await reader.ReadAsync(ct)) return null;
         if (reader.IsDBNull(2)) throw new GpoSourceException();
-        return new(snapshot, reader.GetFieldValue<DateTimeOffset>(0), ValidateSnapshot(reader.GetString(1), reader.GetFieldValue<byte[]>(2)));
+        return new(snapshot, reader.GetFieldValue<DateTimeOffset>(0), ValidateSnapshot(reader.GetString(1), reader.GetFieldValue<byte[]>(2)))
+        {
+            PreviousPayload = reader.IsDBNull(3) ? null : ValidateSnapshot(reader.GetString(3), reader.GetFieldValue<byte[]>(4)),
+        };
     }
 
     public async Task<IReadOnlyList<GpoPolicySnapshot>> PolicySnapshotsAsync(long domain, string policyId,

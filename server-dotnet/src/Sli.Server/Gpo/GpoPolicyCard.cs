@@ -13,10 +13,11 @@ internal static class GpoPolicyCard
         GpoRequest request, CancellationToken ct)
     {
         long domain = request.DomainId!.Value;
-        var selected = await snapshots.ExactSnapshotAsync(domain, request.ExactSnapshot!.Value, ct);
+        var selected = await snapshots.ExactSnapshotAsync(domain, request.ExactSnapshot!.Value, request.Tab != "changes", ct);
         if (selected?.Payload is not { } snapshot) return SnapshotUnavailable();
 
-        return await QueryAsync(store, new JsonObject { ["domain_id"] = domain }, snapshot, request.PolicyId!, request, ct, selected);
+        var pair = new JsonObject { ["domain_id"] = domain, ["previous_domain_id"] = domain, ["previous"] = selected.PreviousPayload };
+        return await QueryAsync(store, pair, snapshot, request.PolicyId!, request, ct, selected);
     }
 
     internal static async Task<JsonObject> QueryAsync(IGpoReadStore store, JsonObject pair, JsonObject snapshot,
@@ -28,7 +29,8 @@ internal static class GpoPolicyCard
         if (policy is null) return exact is null ? GpoReport.Result("empty") : SnapshotUnavailable();
         string policyId = policy.Text("id");
 
-        var settings = Select("settings", "side", "setting_name", "category", "extension", "path", "value_display", "audit_mode");
+        var rawSettings = snapshot.Rows("settings").Where(row => row.Text("gpo_id") == policyId).ToArray();
+        var settings = Array(rawSettings.Select(row => Project(row, "id", "side", "setting_name", "category", "extension", "path", "value_display", "audit_mode")));
         foreach (var setting in settings.OfType<JsonObject>())
             if (setting.TryGetPropertyValue("audit_mode", out var mode)
                 && (mode is not JsonValue value || !value.TryGetValue<string>(out var mask) || mask is not ("0" or "1" or "2" or "3" or "4")))
@@ -45,8 +47,11 @@ internal static class GpoPolicyCard
             versions.Add(Observation(previous, oldPolicy));
 
         bool historyRequested = request.Tab == "changes";
-        var data = historyRequested ? new JsonObject() :
-            new JsonObject { ["settings"] = settings, ["links"] = links, ["permissions"] = permissions, ["versions"] = versions };
+        var data = historyRequested ? new JsonObject() : new JsonObject
+        {
+            ["settings"] = settings, ["setting_rows"] = Array(GpoSettings.RowsFor(rawSettings)),
+            ["links"] = links, ["permissions"] = permissions, ["versions"] = versions,
+        };
         var coverage = new JsonObject { ["observed_at_utc"] = snapshot["observed_at"]?.DeepClone() };
         var items = historyRequested && exact is null ? null : new JsonArray(Project(policy, "id", "display_name", "guid", "gpo_status"));
         coverage["domain_id"] = domain;
