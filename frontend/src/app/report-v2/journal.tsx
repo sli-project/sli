@@ -310,7 +310,7 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   const active = categories.find((category) => category === values.view) ?? "all";
   const valid = valuesReady(definition, values);
   const params = apiParams(definition, { ...values, view: active, collapse: collapse ? "on" : "off" }, { timeZone, limit: size });
-  const loadRowsFirst = (active === "authentication" || active === "failures")
+  const loadRowsFirst = (active === "all" || active === "authentication" || active === "failures")
     && !["source_instance_id", "expand", "before"].some((key) => params.has(key));
   const requestKey = `${params}:${refresh}`;
   const currentRequest = useRef(requestKey);
