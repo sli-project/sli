@@ -82,6 +82,7 @@ it("hides open problem evidence by default and restores its link and counts when
 });
 
 it.each([
+  ["all", "All", exact],
   ["authentication", "Logons", exact],
   ["failures", "Logon failures", group],
 ] as const)("opens %s rows while the exact period counts are pending", async (category, tab, row) => {
@@ -93,8 +94,10 @@ it.each([
     window: windowBounds, items: [row], next_cursor: null, has_more: false,
     metrics: [], series: {}, filter_options: {}, coverage: {}, limitations: [],
   };
-  const result = category === "authentication" ? "success" : "failure";
-  window.history.replaceState(null, "", `/app/report/events.journal?view=${category}&period=7d&domain=7&q=synthetic&result=${result}`);
+  const result = category === "failures" ? "failure" : "success";
+  const params = new URLSearchParams({ period: "7d", domain: "7", q: "synthetic", result });
+  if (category !== "all") params.set("view", category);
+  window.history.replaceState(null, "", `/app/report/events.journal?${params}`);
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input), window.location.origin);
     if (!url.pathname.endsWith("/data")) return Response.json(definition);
