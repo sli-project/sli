@@ -1021,8 +1021,11 @@ def pending_package_recovery(version):
             result = runtime.document(path / 'result.json')
         except FileNotFoundError:
             result = {}
+        # Older reconciliation receipts recorded the package check after readiness
+        # but omitted services_restored.
         if result.get('terminal') is True and (result.get('status') in {'committed', 'aborted_before_checkpoint'}
-                or (result.get('status') == 'rolled_back' and result.get('services_restored') is True)):
+                or (result.get('status') == 'rolled_back' and (result.get('services_restored') is True
+                    or result.get('package_reconciliation_required') is False))):
             continue
         pending.append((path, result))
     if len(pending) != 1:
@@ -1852,7 +1855,8 @@ def reconcile(version):
                                    capture_output=True, text=True, check=True, timeout=10).stdout
             require(value == 'install ok installed\t' + previous, 'native_upgrade_package_mismatch')
         install.wait_health()
-        publish(journal, 'rolled_back', accepted_release=journal.value['previous'], package_reconciliation_required=False)
+        publish(journal, 'rolled_back', accepted_release=journal.value['previous'],
+                package_reconciliation_required=False, services_restored=True)
 
 def launch(candidate, transaction, *, action='prepare', arguments=None):
     # This entry point runs with Debian stdlib before importing any release code.
