@@ -13517,6 +13517,25 @@
         ]
       },
       {
+        "key": "failed_logons",
+        "label": "Failed sign-ins",
+        "kind": "text",
+        "field_categories": [],
+        "max_length": 64,
+        "hidden": true
+      },
+      {
+        "key": "detail_part",
+        "label": "Card section",
+        "kind": "choice",
+        "field_categories": [],
+        "hidden": true,
+        "options": [
+          { "value": "activity", "label": "Activity" },
+          { "value": "events", "label": "Events" }
+        ]
+      },
+      {
         "key": "program",
         "label": "Программа",
         "kind": "text",

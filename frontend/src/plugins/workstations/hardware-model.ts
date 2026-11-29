@@ -21,7 +21,9 @@ export const hardwareSection = (section: HardwareSection) => label(`section_${se
 export const hardwareField = (field: HardwareField, section: HardwareSection) => label(field === "speed" ? `speed_${section}` : field);
 
 export function hardwareValue(value: HardwareValue | undefined, field: HardwareField | null, section: HardwareSection): string {
-  if (value == null || value === "") return "—";
+  if (value == null || value === "" || (typeof value === "string" &&
+    ["manufacturer", "model", "serial"].includes(field ?? "") &&
+    /^(default string|undefined|unknown|not specified|not applicable|none|system (product name|serial number|manufacturer)|to be filled by o[.]?e[.]?m[.]?)$/i.test(value.trim()))) return "—";
   if (typeof value === "boolean" || field === "bitlocker") return label(value === true || value === "on" ? "on" : "off");
   if (typeof value === "number") {
     if (field === "size") {

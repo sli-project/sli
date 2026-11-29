@@ -32,10 +32,10 @@ public static class WorkstationHardwareReader
         $physical = Read-List { Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_PhysicalDisk | Select-Object -First 33 }
         $diskNumbers = Read-List { Get-Disk | Select-Object -First 33 }
         $partitions = Read-List { Get-Partition | Select-Object -First 65 }
-        $tpm = try { Get-CimInstance -Namespace root/cimv2/Security/MicrosoftTpm -ClassName Win32_Tpm | Select-Object -First 1 } catch { $null }
+        $tpm = try { Get-CimInstance -Namespace root\CIMV2\Security\MicrosoftTpm -ClassName Win32_Tpm | Select-Object -First 1 } catch { $null }
         $tpmEnabled = if ($tpm) {
-            try { $result = Invoke-CimMethod -InputObject $tpm -MethodName IsEnabled; if ($result.ReturnValue -eq 0) { $result.IsEnabled } }
-            catch { $tpm.IsEnabled_InitialValue }
+            $enabled = try { $result = Invoke-CimMethod -InputObject $tpm -MethodName IsEnabled; if ($result.ReturnValue -eq 0) { $result.IsEnabled } } catch { $null }
+            if ($enabled -is [bool]) { $enabled } else { $tpm.IsEnabled_InitialValue }
         }
         $secureBoot = try { Confirm-SecureBootUEFI } catch { $null }
         $system = $null
@@ -68,8 +68,12 @@ public static class WorkstationHardwareReader
                 $match = @($physical | Where-Object { $disk.SerialNumber -and $_.SerialNumber -and $_.SerialNumber.Trim() -eq $disk.SerialNumber.Trim() })
                 $kind = if ($match.Count -eq 1) { switch ($match[0].MediaType) { 3 {'HDD'} 4 {'SSD'} } }
                 $number = $diskNumbers | Where-Object { $_.Number -eq $disk.Index } | Select-Object -First 1
-                $bus = switch ($number.BusType) { 3 {'ATA'} 7 {'USB'} 10 {'SAS'} 11 {'SATA'} 12 {'SD'} 17 {'NVMe'} }
-                @{id=(Disk-Identity $disk); model=$disk.Model; size=$disk.Size; type=$kind; interface=if ($bus) {$bus} else {$disk.InterfaceType}; serial=$disk.SerialNumber}
+                $reportedBus = if ($number) { $number.BusType } elseif ($match.Count -eq 1) { $match[0].BusType }
+                $bus = switch -Regex ([string]$reportedBus) {
+                    '^(1|SCSI)$' {'SCSI'} '^(3|ATA)$' {'ATA'} '^(7|USB)$' {'USB'} '^(10|SAS)$' {'SAS'}
+                    '^(11|SATA)$' {'SATA'} '^(12|SD)$' {'SD'} '^(17|NVMe)$' {'NVMe'}
+                }
+                @{id=(Disk-Identity $disk); model=$disk.Model; size=$disk.Size; type=$kind; interface=$bus; serial=$disk.SerialNumber}
             }) };
             volume = Read-List { Get-CimInstance -Namespace root/cimv2/Security/MicrosoftVolumeEncryption -ClassName Win32_EncryptableVolume | Select-Object -First 65 | ForEach-Object {
                 $volume = $_

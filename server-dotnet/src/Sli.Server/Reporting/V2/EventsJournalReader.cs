@@ -266,6 +266,7 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
             ? new(c.Action == "view" && c.Params.Text("collapse") != "off", expand, before, view, result, pivot, Id("domain"))
                 {
                     ServerId = c.WorkstationServerId, SourceInstanceId = source, SourcePlugin = plugin, StationProgram = c.WorkstationProgram,
+                    WorkstationFailures = c.WorkstationFailures,
                     IncludePeriodMetadata = interactive, Part = part,
                     HideOpenEvidenceFor = !finding.HasValue && c.Params.Text("hide_open_problem_evidence") == "on" ? c.Access : null,
                     PageOnly = c.Action == "view" && c.WorkstationServerId is null && source is null && before is null

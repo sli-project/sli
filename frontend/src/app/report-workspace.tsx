@@ -29,7 +29,8 @@ export function ReportWorkspacePage({ reportKey, journalSearch }: { reportKey: s
   const requested = new URLSearchParams(new URL(location.href, "http://localhost").search).get("nav_view");
   const active = requested ? views.find((view) => view.id === requested) : views[0];
   if (!active || !entry) return <StateView state="denied"/>;
-  if (reportKey === "vpn.connections") return <PluginReportPage reportKey={active.report_key}/>;
+  if (reportKey === "vpn.connections" || active.report_key === "workstations.overview")
+    return <PluginReportPage reportKey={active.report_key}/>;
   const select = (id: string, current = new URLSearchParams(location.searchStr)) => {
     const computers = active.report_key === "ad.computers.v6" || active.report_key === "ad.computer-logons";
     if (!computers) {

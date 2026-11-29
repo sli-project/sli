@@ -32,7 +32,7 @@ export type Station = {
   policy_revision: string | null; applied_policy_revision: string | null;
   collection_state: "enabled" | "disabled" | "unbound";
   profile: { event_ids: number[]; channels: string[]; state: "supported" | "unsupported" | "unbound" };
-  journal_available: boolean;
+  journal_available: boolean; high_count: number | null; hardware_changed: boolean | null;
 };
 
 export function stationRows(items: Row[]): Station[] {
@@ -57,6 +57,7 @@ export function stationRows(items: Row[]): Station[] {
         event_ids: Array.isArray(profile.event_ids) ? profile.event_ids.filter((id): id is number => typeof id === "number" && Number.isInteger(id) && id > 0 && id <= 65535) : [],
         channels: Array.isArray(profile.channels) ? profile.channels.filter((item): item is string => typeof item === "string" && item.length > 0) : [] },
       journal_available: row.journal_available === true,
+      high_count: count(row.high_count), hardware_changed: typeof row.hardware_changed === "boolean" ? row.hardware_changed : null,
     };
   });
 }
@@ -117,13 +118,13 @@ export type StationEvents = Pick<ReportResultDto, "state" | "items" | "has_more"
 };
 export type ActivityInterval = { first: string; last: string };
 export type StationFact = ActivityInterval & {
-  fact: "writable_program" | "service_outside_system" | "local_admin_added" | "audit_policy_changed"
+  fact: "appdata_programs" | "writable_program" | "service_outside_system" | "local_admin_added" | "audit_policy_changed"
     | "security_log_cleared" | "new_program" | "new_usb_storage" | "logon_failure_burst" | "remote_logon"
     | "service_installed" | "local_account_created";
-  severity: StationSeverity; object: string | null; count: number;
+  severity: StationSeverity; object: string | null; count: number; programs?: string[] | null;
 };
 export type StationProgram = ActivityInterval & { name: string; path: string; writable: boolean; count: number; users: string[]; severity?: StationSeverity | null };
-export type StationLogon = { account: string | null; type: string | null; last: string; count: number; failures: number };
+export type StationLogon = { account: string | null; type: string | null; last: string; count: number; failures: number; sources?: string[]; failure_key?: string | null };
 export type StationDevice = ActivityInterval & { class: string | null; name: string | null };
 export type StationActivity = { notable: StationFact[]; programs: StationProgram[]; logons: StationLogon[]; devices: StationDevice[] };
 export type StationDetailResult = ReportResultDto & { detail?: {
@@ -146,6 +147,7 @@ export function paging(rows: Row[] | undefined) {
 
 export function initialSearch(input: string, now = new Date()): URLSearchParams {
   const next = new URLSearchParams(input);
+  if (next.has("station") && !next.has("station_tab") && stationTab(next) === "events") next.set("station_tab", "events");
   if (next.get("period") === "custom" || next.get("from") && next.get("to")) { next.set("period", "custom"); return next; }
   const preset = ["24h", "7d", "30d"].includes(next.get("period") ?? "") ? next.get("period")! : "7d";
   const bounds = periodBounds({ preset: preset as PeriodValue["preset"] }, now)!;
@@ -204,11 +206,11 @@ export const eventView = (search: URLSearchParams): EventView => EVENT_VIEWS.fin
 export function stationTab(search: URLSearchParams): StationTab {
   const tab = search.get("station_tab");
   return ACTIVITY_TABS.find(key => key === tab)
-    ?? (tab === "collection" || tab === "hardware" ? tab : tab === "events" || search.has("event") || search.has("event_cursor") || search.has("program") ? "events" : "important");
+    ?? (tab === "collection" || tab === "hardware" ? tab : tab === "events" || search.has("event") || search.has("event_cursor") || search.has("program") || search.has("failed_logons") ? "events" : "important");
 }
 
 /** Browser navigation fields never enter either native API route. The registry supplies the business allowlist. */
-export function requestParams(search: URLSearchParams, timeZone: string, definition: ReportDefinitionDto, detail = false): URLSearchParams | null {
+export function requestParams(search: URLSearchParams, timeZone: string, definition: ReportDefinitionDto, detail: boolean | "activity" | "events" = false): URLSearchParams | null {
   const bounds = exactWindow(search, timeZone);
   if (!bounds) return null;
   const allowed = new Set(definition.params.map(param => param.key));
@@ -220,12 +222,16 @@ export function requestParams(search: URLSearchParams, timeZone: string, definit
     if (allowed.has(key) && value) params.set(key, value);
   }
   params.set("limit", String(pageSize(search.get("limit"), definition.limits.max)));
-  if (detail) {
+  if (typeof detail === "string" && allowed.has("detail_part")) params.set("detail_part", detail);
+  if (detail && detail !== "activity") {
     if (allowed.has("view")) params.set("view", eventView(search));
     if (allowed.has("event_limit")) params.set("event_limit", String(pageSize(search.get("event_limit") ?? search.get("limit"), definition.limits.max)));
     if (allowed.has("event_cursor") && search.get("event_cursor")) params.set("event_cursor", search.get("event_cursor")!);
-    if (allowed.has("program") && search.get("program")) params.set("program", search.get("program")!);
-  } else if (search.get("cursor")) params.set("cursor", search.get("cursor")!);
+    for (const key of ["program", "failed_logons"]) {
+      const value = search.get(key);
+      if (allowed.has(key) && value) params.set(key, value);
+    }
+  } else if (!detail && search.get("cursor")) params.set("cursor", search.get("cursor")!);
   return params;
 }
 
@@ -240,7 +246,7 @@ export function eventPage(search: URLSearchParams): number {
   return Number.isSafeInteger(page) && page >= 0 ? page : 0;
 }
 export const resetEvents = { event_cursor: null, event_history: null, event_page: null, event: null };
-export const closeStation = { station: null, station_tab: null, station_return: null, event_limit: null, view: null, program: null, ...resetEvents };
+export const closeStation = { station: null, station_tab: null, station_return: null, event_limit: null, view: null, program: null, failed_logons: null, ...resetEvents };
 
 export function patchedSearch(search: URLSearchParams, patch: Record<string, string | null>) {
   const next = new URLSearchParams(search);
