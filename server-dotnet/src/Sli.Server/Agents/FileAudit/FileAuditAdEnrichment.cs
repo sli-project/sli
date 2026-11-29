@@ -12,7 +12,10 @@ internal sealed class FileAuditAdEnrichment(FileAuditHookAdmission admission)
     // The caller supplies the SID and observation time in alias a.
     internal const string AccountAtSql = """
         select case when count(distinct concat(d.fqdn,chr(92),v.attributes_json#>>'{attributes,sam_account_name}'))=1
-            then min(concat(d.fqdn,chr(92),v.attributes_json#>>'{attributes,sam_account_name}')) end as account
+            then min(concat(d.fqdn,chr(92),v.attributes_json#>>'{attributes,sam_account_name}')) end as account,
+            case when count(distinct alias.entity_id)=1 and bool_and(v.attributes_json#>>'{identity,kind}'='ad_user')
+                then min(alias.entity_id) end as entity_id,
+            case when count(distinct d.id)=1 then min(d.id) end as domain_id
         from public.domains d
         join public.ad_context_entity_aliases alias on alias.domain_id=d.id and alias.alias_type='object_sid'
             and alias.normalized_value=lower(a.sid)
@@ -22,6 +25,23 @@ internal sealed class FileAuditAdEnrichment(FileAuditHookAdmission admission)
           and nullif(d.fqdn,'') is not null and v.source_section='directory_accounts'
           and v.valid_from_utc<=a.observed_at and (v.valid_to_utc is null or v.valid_to_utc>a.observed_at)
           and nullif(v.attributes_json#>>'{attributes,sam_account_name}','') is not null
+        """;
+
+    internal const string AclSubjectAtSql = """
+        select case when count(distinct concat(d.fqdn,chr(92),candidate.name))=1
+            then min(concat(d.fqdn,chr(92),candidate.name)) end as account
+        from public.domains d
+        join public.ad_context_entity_aliases alias on alias.domain_id=d.id and alias.alias_type='object_sid'
+            and alias.normalized_value=lower(a.sid)
+        join public.ad_context_entity_versions v on v.entity_id=alias.entity_id
+        join public.ad_context_runs run on run.run_id=v.source_run_id and run.status='completed'
+        cross join lateral (select coalesce(nullif(v.attributes_json#>>'{attributes,sam_account_name}',''),
+            case when v.source_section='directory_group_graph' then nullif(v.attributes_json#>>'{attributes,display_name}','') end) as name) candidate
+        where lower(d.domain_sid)=lower(regexp_replace(a.sid,'-[0-9]+$',''))
+            and nullif(d.fqdn,'') is not null and candidate.name is not null
+            and (v.source_section='directory_accounts' or v.source_section='directory_group_graph'
+                and v.attributes_json#>>'{identity,kind}'='ad_group')
+            and v.valid_from_utc<=a.observed_at and (v.valid_to_utc is null or v.valid_to_utc>a.observed_at)
         """;
 
     internal static async Task<System.Text.Json.JsonElement> SearchAccounts(NpgsqlConnection db, NpgsqlTransaction tx,

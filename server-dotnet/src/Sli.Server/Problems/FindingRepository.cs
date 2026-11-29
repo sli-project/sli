@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using Npgsql;
 using Sli.Server.Agents.FileAudit;
+using Sli.Server.Agents.Ingress;
 using Sli.Server.Storage.Direct;
 
 namespace Sli.Server.Problems;
@@ -187,6 +188,7 @@ public sealed partial class ProblemRepository
         string effectiveStatus = query.QueueView is null ? EffectiveStatus : $"case when d.until_at>statement_timestamp() and findings.status in ('new','confirmed','repeated') then 'deferred' else ({EffectiveStatus}) end";
         string queueState = QueueState(effectiveStatus);
         bool sourceMembers = SourceCohort(query);
+        bool joinExternalEvidence = query.Domains is not null && !query.GroupQueue && !sourceMembers;
         var admission = new List<string>();
         if (query.QueueView is not null)
             admission.Add("not (" + BuiltInWindowsTask + ")");
@@ -200,13 +202,24 @@ public sealed partial class ProblemRepository
         if (query.Domains is not null) {
             args["domains"] = query.Domains;
             string coreDomainMatch = query.Domains.Length == 1
-                ? "cardinality(witnesses.domain_ids)=1 and witnesses.domain_ids[1]=(@domains::bigint[])[1]"
+                ? "witnesses.domain_ids=@domains::bigint[]"
                 : "witnesses.domain_ids <@ @domains::bigint[]";
-            admission.Add(useQueueRead ? $"""
-                case when external_evidence.finding_id is not null or findings.rule_code='semantic.qw.file-acl-broad-write'
+            string hasExternalEvidence = joinExternalEvidence ? "external_evidence.finding_id is not null" :
+                "findings.id in (select finding_id from problem_queue_external443)";
+            string domainMatch = useQueueRead ? $"""
+                case when {hasExternalEvidence} or findings.rule_code='semantic.qw.file-acl-broad-write'
                     then semantic_finding_in_domains_v265(findings.id,@domains::bigint[])
                     else coalesce({coreDomainMatch},false) end
-                """ : "semantic_finding_in_domains_v265(findings.id,@domains::bigint[])");
+                """ : "semantic_finding_in_domains_v265(findings.id,@domains::bigint[])";
+            if (query.WorkgroupDomains is { Length: > 0 } workgroup)
+            {
+                args["workgroup_domains"] = workgroup;
+                string workgroupMatch = useQueueRead
+                    ? $"not ({hasExternalEvidence}) and cardinality(witnesses.domain_ids)=1 and witnesses.domain_ids[1]=any(@workgroup_domains)"
+                    : "semantic_finding_in_domains_v265(findings.id,@workgroup_domains::bigint[])";
+                domainMatch = $"(({domainMatch}) or (findings.rule_code<>'semantic.qw.file-acl-broad-write' and ({workgroupMatch})))";
+            }
+            admission.Add(domainMatch);
         }
         if (query.EntityId is not null) { args["entity"] = query.EntityId; clauses.Add("exists(select 1 from finding_entities linked where linked.finding_id=findings.id and linked.entity_id=@entity)"); }
         if (!string.IsNullOrEmpty(query.Status)) {
@@ -261,7 +274,7 @@ public sealed partial class ProblemRepository
         string deferral = query.QueueView is null ? "" : " left join finding_queue_deferrals d on d.finding_id=findings.id";
         string population = useQueueRead
             ? "from problem_queue_visible443 findings" + QueueRisk + deferral +
-                (query.GroupQueue || sourceMembers || query.Domains is not null ? QueueEvidence : "") + (query.Domains is null ? "" : QueueExternal)
+                (query.GroupQueue || sourceMembers || query.Domains is not null ? QueueEvidence : "") + (joinExternalEvidence ? QueueExternal : "")
             : Population + PageRisk + deferral;
         string prefix = "", groupFields = "", summaryPopulation = population, summaryWhere = where;
         if (query.GroupQueue || sourceMembers && useQueueRead) {
@@ -271,7 +284,7 @@ public sealed partial class ProblemRepository
             prefix = ProblemCohorts.Queue(population, where, effectiveStatus, Accepted,
                 query.QueueView is null ? "" : $", ({queueState}), (({effectiveStatus})='false_positive')" +
                     (query.QueueAssigneesVisible ? ", coalesce(findings.assigned_to,'')" : ""),
-                query.QueueAssigneesVisible, usePasswordProjection, useQueueRead, queueState);
+                query.QueueAssigneesVisible, usePasswordProjection, useQueueRead);
             if (!useQueueRead)
                 prefix = "with queue_findings as materialized (select * from findings_active)," + prefix[5..];
             if (sourceMembers)
@@ -284,7 +297,7 @@ public sealed partial class ProblemRepository
             {
                 population += " join queue_groups on queue_groups.id=findings.id";
                 where = " where true"; summaryPopulation = "from queue_groups"; summaryWhere = "";
-                groupFields = ",queue_groups.problem_cohort,queue_groups.occurrence_count,queue_groups.queue_cursor_id,queue_groups.first_seen_utc::text as first_seen_utc,queue_groups.last_seen_utc::text as last_seen_utc,queue_groups.severity as severity,queue_groups.password_facts - 'cohort_key' as presentation_facts";
+                groupFields = ",queue_groups.problem_cohort::jsonb as problem_cohort,queue_groups.occurrence_count,queue_groups.queue_cursor_id,queue_groups.first_seen_utc::text as first_seen_utc,queue_groups.last_seen_utc::text as last_seen_utc,queue_groups.severity as severity,queue_groups.password_facts - 'cohort_key' as presentation_facts";
                 if (usePasswordProjection && query.QueueView is not null && !query.Compact)
                     groupFields += ",queue_groups.password_aliases as queue_attack_aliases";
             }
@@ -391,6 +404,15 @@ public sealed partial class ProblemRepository
         if (query.PageQueue) await Execute(tx, "set transaction read only; set local jit=off", new(), ct);
         // Validate the persisted authorization before reading the population.
         await DirectRuntimeAuthorization.LoadAsync(db, tx, clock.GetUtcNow().UtcDateTime, ct);
+        if (query.IncludeWorkgroup && query.Domains is { Length: > 0 })
+        {
+            var allowed = access.Scope("security.queue").Domains();
+            var namespaces = await Rows(tx, """
+                select id from domains where fqdn=@namespace and is_archived
+                    and (@allowed::bigint[] is null or id=any(@allowed::bigint[]))
+                """, new() { ["namespace"] = WorkstationJournalAdmission.InstallerDomain, ["allowed"] = allowed }, ct);
+            query = query with { WorkgroupDomains = namespaces.Select(row => ProblemJson.Long(row!["id"])).ToArray() };
+        }
         bool showAssignment = query.QueueAssigneesVisible &&
             (await One(tx, "select active_operator_count>=2 as visible from (" + Domains.HomePeriodSql.OperatorContext + ") operators",
                 new() { ["session"] = false, ["user"] = 0L }, ct))?["visible"]?.GetValue<bool>() == true;

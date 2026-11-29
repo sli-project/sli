@@ -79,6 +79,7 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
 
         if (journal is not null)
         {
+            var workstationAccounts = new List<JsonObject>();
             foreach (var row in rows)
             {
                 var workstationEvent = row["_workstation_event"] as JsonObject;
@@ -105,6 +106,8 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
                     || !Integer(origin["domain_id"], out long domain) || !Integer(origin["server_id"], out long server)) continue;
                 var ids = new HashSet<long>();
                 bool exact = CanReadExact(domain, server, identity.Channel);
+                if (exact && journal.SourcePlugin == "sli.workstations" && domain == journal.Domain)
+                    workstationAccounts.Add(row);
                 if (exact && workstationEvent is not null)
                     row["workstation_event"] = PresentWorkstationEvent(row, workstationEvent, identity.EventId, true);
                 if (exact)
@@ -125,8 +128,8 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
                 if (exact && journal.Finding is { } linkedFinding) row["journal_finding_id"] = linkedFinding.Id;
                 else if (ids.Count > 0) evidence.Add(row, ids);
             }
-            if (journal.SourcePlugin == "sli.workstations" && journal.Domain is { } workstationDomain)
-                await ResolveWorkstationAccountsAsync(rows, workstationDomain, c.Access.Capabilities, ct);
+            if (workstationAccounts.Count > 0 && journal.Domain is { } workstationDomain)
+                await ResolveWorkstationAccountsAsync(workstationAccounts.ToArray(), workstationDomain, c.Access.Capabilities, ct);
         }
         else if (identities.Count > 0)
         {
@@ -238,7 +241,7 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
     {
         long? Id(string key) => c.Params[key] is null ? null : long.TryParse(c.Params[key]!.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out long id) && id > 0
             ? id : throw new ReportRequestException("report_parameter_invalid:" + key);
-        long? expand = Id("expand"), before = Id("before"), finding = Id("finding");
+        long? expand = Id("expand"), before = Id("before"), domain = Id("domain"), finding = Id("finding");
         if (c.Action == "export" && (expand.HasValue || before.HasValue)) throw new ReportRequestException("report_parameter_invalid:expand");
         string view = c.Params.Text("view", "all"), result = c.Params.Text("result"), pivot = c.Params.Text("pivot");
         if (expand.HasValue && before.HasValue) throw new ReportRequestException("report_parameter_invalid:before");
@@ -261,9 +264,10 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
         if (finding.HasValue && (c.WorkstationServerId.HasValue || source is not null))
             throw new ReportRequestException("report_parameter_invalid:finding");
         bool interactive = finding.HasValue || c.Params["hide_open_problem_evidence"] is not null || part != JournalPart.Full;
-        return interactive || source is not null || c.WorkstationServerId.HasValue || c.Params["collapse"] is not null || expand.HasValue || before.HasValue || result.Length > 0 ||
-            pivot.Length > 0 || view is "groups" or "audit" or "failures" or "service"
-            ? new(c.Action == "view" && c.Params.Text("collapse") != "off", expand, before, view, result, pivot, Id("domain"))
+        bool useJournal = interactive || source is not null || c.WorkstationServerId.HasValue || c.Params["collapse"] is not null || expand.HasValue || before.HasValue || result.Length > 0 ||
+            pivot.Length > 0 || view is "groups" or "audit" or "failures" or "service";
+        return useJournal || domain.HasValue
+            ? new(useJournal && c.Action == "view" && c.Params.Text("collapse") != "off", expand, before, view, result, pivot, domain)
                 {
                     ServerId = c.WorkstationServerId, SourceInstanceId = source, SourcePlugin = plugin, StationProgram = c.WorkstationProgram,
                     WorkstationFailures = c.WorkstationFailures,

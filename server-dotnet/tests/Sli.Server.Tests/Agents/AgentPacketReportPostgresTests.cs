@@ -822,7 +822,38 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         Assert.True(run.Imported == 1, string.Join(", ", run.PendingReasons));
 
         string period = $"period=custom&from={at.AddMinutes(-1).UtcDateTime:O}&to={at.AddMinutes(1).UtcDateTime:O}";
-        var workspace = await GetReportAsync(analyst, $"/api/v2/reports/workstations.overview/rows/{agent:D}/detail?{period}", ct);
+        const string joinedStation = "ws-domain.example.test";
+        await PostCollectionPostgres.Sql(owner, """
+            insert into storage_v2_entity_type(value) values('ad_computer') on conflict(value) do nothing;
+            with computer as (
+                insert into entities_v2(entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+                select t.id,'ws-domain.example.test','ws-domain.example.test',d.id,sha256('ws-domain.example.test'::bytea)
+                from domains d cross join storage_v2_entity_type t where d.fqdn='example.test' and t.value='ad_computer'
+                returning id,domain_id
+            )
+            insert into sli_plugin_workstations.station_inventory(station_id,ad_computer_id,domain_id,station_type,metadata,ad_snapshot_metadata)
+            select 'ws:ad:'||id,id,domain_id,'workstation','{}',
+                '{"display_name":"ws-domain.example.test","dns_host_name":"ws-domain.example.test"}'
+            from computer
+            """, ct);
+        await using var domain = new NpgsqlCommand("select id from domains where fqdn='example.test'", owner);
+        long domainId = Convert.ToInt64(await domain.ExecuteScalarAsync(ct));
+        string selected = $"{period}&domain={domainId}";
+        var fleet = await GetReportAsync(analyst, $"/api/v2/reports/workstations.overview/data?{selected}", ct);
+        var selector = await GetReportAsync(analyst, "/api/v1/domains", ct);
+        Assert.Contains(fleet["items"]!.AsArray(), row => row?["display_name"]?.ToString() == hostName && row["domain_name"] is null);
+        Assert.Contains(fleet["items"]!.AsArray(), row => row?["display_name"]?.ToString() == joinedStation
+            && row["domain_name"]?.ToString() == "example.test");
+        var reportDomains = fleet["filter_options"]!["domain"]!.AsArray();
+        Assert.Contains(reportDomains, row => row?["label"]?.ToString() == "example.test");
+        Assert.DoesNotContain(reportDomains, row => row?["label"]?.ToString() == WorkstationJournalAdmission.InstallerDomain || row?["label"] is null);
+        var search = await GetReportAsync(analyst, $"/api/v2/reports/workstations.overview/data?{selected}&search=ws-enrolled&collection=enabled", ct);
+        Assert.Equal(hostName, Assert.Single(search["items"]!.AsArray())!["display_name"]!.ToString());
+        var unbound = await GetReportAsync(analyst, $"/api/v2/reports/workstations.overview/data?{selected}&search=ws-enrolled&collection=unbound", ct);
+        Assert.Empty(unbound["items"]!.AsArray());
+        Assert.Contains(selector["items"]!.AsArray(), row => row?["display_name"]?.ToString() == "example.test");
+        Assert.DoesNotContain(selector["items"]!.AsArray(), row => row?["display_name"]?.ToString() == WorkstationJournalAdmission.InstallerDomain);
+        var workspace = await GetReportAsync(analyst, $"/api/v2/reports/workstations.overview/rows/{agent:D}/detail?{selected}", ct);
         var detail = Assert.IsType<JsonObject>(workspace["detail"]);
         Assert.Equal(hostName, detail["station"]!["display_name"]!.GetValue<string>());
         Assert.Equal("enabled", detail["station"]!["collection_state"]!.GetValue<string>());
@@ -830,8 +861,10 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         Assert.Null(detail["station"]!["domain_name"]);
         var expected = new[] { "4624", "4688", "6416" };
         Assert.Equal(expected, detail["events"]!["items"]!.AsArray().Select(row => row!["event_id"]!.ToString()).Order());
-        var journal = await GetReportAsync(analyst, $"/api/v2/reports/events.journal/data?{period}&source_instance_id={host:D}&source_plugin=sli.workstations", ct);
+        var journal = await GetReportAsync(analyst, $"/api/v2/reports/events.journal/data?{selected}&source_instance_id={host:D}&source_plugin=sli.workstations", ct);
         Assert.Equal(expected, journal["items"]!.AsArray().Select(row => row!["event_id"]!.ToString()).Order());
+        var logons = await GetReportAsync(analyst, $"/api/v2/reports/events.journal/data?{selected}&journal_part=rows&view=authentication", ct);
+        Assert.Contains(logons["items"]!.AsArray(), row => row?["event_id"]?.ToString() == "4624");
 
         await using var stored = new NpgsqlCommand("""
             select fields->>'CommandLine' from event_cold_facts

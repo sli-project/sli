@@ -55,7 +55,7 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
             RuleCode = S("rule_code"), CreatedFrom = S("created_from"), CreatedTo = S("created_to"), Cohort = S("cohort"),
             ClosedFrom = S("closed_from"), ClosedTo = S("closed_to"),
             Population = entityOpen ? "open" : queueView is null ? population : null, BeforeId = before, BeforeSeen = beforeSeen,
-            ExcludeDeferred = entityOpen,
+            ExcludeDeferred = entityOpen, IncludeWorkgroup = c.Params["domain"] is not null,
             OldestFirst = !severityFirst && c.Paging.Direction == "asc", PageQueue = true,
             LowestSeverityFirst = c.Paging.Sort == "severity" && c.Paging.Direction == "asc",
             KeepOpenOutsidePeriod = queueView is not null && rowId is null && S("id") is null && S("cohort") is null,

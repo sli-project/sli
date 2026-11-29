@@ -40,7 +40,8 @@ public sealed partial class PasswordCoverageReportTests
             create function semantic_finding_review_v160(bigint) returns jsonb language sql as $$select null::jsonb$$;
             create function finding_decoy_context(bigint) returns jsonb language sql as $$select null::jsonb$$;
             create table semantic_control_audit(id bigint,action text,actor text,occurred_at timestamptz,details jsonb);
-            create table domains(id bigint); insert into domains values(7),(8);
+            create table domains(id bigint primary key,fqdn text not null,is_archived boolean not null default false);
+            insert into domains(id,fqdn) values(7,'example.test'),(8,'branch.example.test');
             create table coverage_fixture(page jsonb);
             create function read_password_detection_coverage(ids bigint[]) returns jsonb language plpgsql as $$
             begin

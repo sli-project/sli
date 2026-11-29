@@ -136,20 +136,28 @@ async function verifyFileServers(page, { url, directory, fixture }) {
     && row.source_instance_id === fixture.source_instance_id && row.collection_scope_id === fixture.collection_scope_id);
   assert.ok(resource, 'The authorized resource must be present in the API response');
   assert.equal(resource.permission_changes, fixture.event_count, 'The resource counter must count saved observations');
-  await expect(rootRow().getByRole('link', { name: '7', exact: true })).toBeVisible();
+  const permissionCount = () => rootRow().getByRole('link', { name: String(fixture.event_count), exact: true })
+    .and(rootRow().locator('a[href^="/app/report/file-audit.permission-changes?"]'));
+  await expect(permissionCount()).toBeVisible();
   const resourceUrl = page.url();
   await screenshot('01-resources.png', overview);
-  const checks = await readResponse(page, 'open permission checks', reportPath('permissions'),
-    () => page.getByRole('tab', { name: 'Права', exact: true }).click());
-  assert.deepEqual(checks.body.items, [], 'The fixture has no permission findings');
+  const objects = await readResponse(page, 'open permission objects', reportPath('permissions'),
+    () => page.getByRole('tab', { name: 'Права', exact: true }).click(), params => params.get('view') === 'objects');
+  assert.ok(objects.body.items.some(row => row.path === fixture.path && row.snapshot_id === fixture.snapshot_id),
+    'The default permissions view must list the root from the current snapshot');
   await expect(page.getByRole('tab', { name: 'Права', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('table', { name: 'Права', exact: true })
+    .getByRole('button', { name: fixture.path, exact: true })).toBeVisible();
+  const checks = await readResponse(page, 'show permission findings only', reportPath('permissions'),
+    () => page.getByRole('checkbox', { name: 'Только замечания к правам' }).check(), params => params.get('view') !== 'objects');
+  assert.deepEqual(checks.body.items, [], 'The fixture has no permission findings');
   await expect(page.getByRole('status').filter({ hasText: /^Для выбранных ресурсов нет замечаний к правам\.$/ })).toBeVisible();
   await expect(page.getByRole('table', { name: 'Права', exact: true })).toHaveCount(0);
   await readResponse(page, 'return to Overview', reportPath('overview'), () => overviewTab.click());
   await expect(rootRow()).toHaveCount(1);
 
   const changes = await readResponse(page, 'open observation count', reportPath('permission-changes'),
-    () => rootRow().getByRole('link', { name: '7', exact: true }).click());
+    () => permissionCount().click());
   assertWindow(changes.params, fixture);
   assert.equal(changes.params.get('limit'), '200');
   assert.equal(changes.params.get('operation'), 'permissions');
@@ -190,11 +198,12 @@ async function verifyFileServers(page, { url, directory, fixture }) {
   await acl.getByRole('radiogroup', { name: 'Строк на странице' }).getByText('200', { exact: true }).click();
   const aceRows = acl.getByRole('table', { name: permissionsTitle, exact: true }).locator('tbody > tr[data-clickable]');
   await expect(aceRows).toHaveCount(126);
-  await expect(acl.getByText('Страница 1 из 1', { exact: true })).toBeVisible();
+  await expect(acl.getByText(`1–${fixture.acl_count} из ${fixture.acl_count} записей ACL`, { exact: true })).toBeVisible();
   await expect(acl.getByRole('button', { name: 'Вперёд', exact: true })).toBeDisabled();
   const lastSid = permissions.body.detail.object.dacl.aces.at(-1).sid;
   const search = acl.getByLabel('Поиск по субъекту, SID или маске', { exact: true });
-  await search.fill(lastSid);
+  await search.pressSequentially(lastSid);
+  await expect(search).toHaveValue(lastSid);
   await expect(aceRows).toHaveCount(1);
   await expect(aceRows).toContainText(lastSid);
   await search.fill('');

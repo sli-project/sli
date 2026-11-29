@@ -1,5 +1,5 @@
 import { DateInput } from "../../design-system/PeriodPicker";
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { api, ApiResponseError } from "../../api/client";
@@ -218,9 +218,13 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
     return Number.isSafeInteger(id) && id > 0 ? id : null;
   });
   const [checked, setChecked] = useState<number[]>([]);
+  const queueTable = useRef<HTMLDivElement>(null);
+  const returnToProblem = useRef<number | null>(null);
   const clearRows = () => { setPage({ key: "", cursors: [] }); setExpanded(null); setSelected(null); setChecked([]); };
   const writeSearch = (params: URLSearchParams, push = false) => {
-    const url = `${router?.history.location.pathname ?? window.location.pathname}?${params}`;
+    const location = router?.history.location ?? window.location;
+    const search = params.size ? `?${params}` : "";
+    const url = `${location.pathname}${search}${location.hash}`;
     if (router) {
       if (push) router.history.push(url);
       else router.history.replace(url);
@@ -337,13 +341,21 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
     else if (selected !== null) writeSearch(listSearch);
   };
   const problemHref = (id: number) => "/app" + queuePath + "?" + detailSearch(id);
+  useEffect(() => {
+    if (selected !== null) {
+      returnToProblem.current = selected;
+    } else if (queueTable.current && returnToProblem.current !== null) {
+      queueTable.current.querySelector<HTMLAnchorElement>(`[data-problem-link="${returnToProblem.current}"]`)?.focus();
+      returnToProblem.current = null;
+    }
+  }, [selected, list.isLoading]);
   const columns: TableColumn<Problem>[] = [
     ...(canManage ? [{ key: "select", label: "", width: "var(--sli-space-10)", render: (row: Problem) => <Checkbox aria-label={t("problems.queue.selectNumber", { id: row.id })} checked={checked.includes(row.id)} disabled={checked.length >= 200 && !checked.includes(row.id)} onClick={(event) => event.stopPropagation()} onChange={(event) => setChecked((old) => event.target.checked ? [...old, row.id] : old.filter((id) => id !== row.id))}/> }] : []),
     { key: "severity", label: t("problems.queue.severity"), sortable: true, width: "calc(var(--sli-space-10) * 2 + var(--sli-space-6))", render: (row) => <SeverityBadge severity={row.severity}/> },
     { key: "title", label: t("problems.queue.title"), wrap: true, render: (row) => <div>
       <div data-problems-queue-title>
       {fold && row.cohort && row.occurrences > 1 ? <Button variant="ghost" aria-expanded={expanded === row.id} aria-label={t(expanded === row.id ? "problems.queue.collapse" : "problems.queue.expand", { id: row.id })} onClick={(event) => { event.stopPropagation(); setExpanded(expanded === row.id ? null : row.id); }}>{expanded === row.id ? "⌄" : "›"}</Button> : null}
-      <a title={row.title} href={problemHref(row.id)} onClick={(event) => {
+      <a data-problem-link={row.id} title={row.title} href={problemHref(row.id)} onClick={(event) => {
         event.stopPropagation();
         if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
         event.preventDefault(); select(row.id);
@@ -425,7 +437,7 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
 
   if (selected !== null) {
     if (!active) return <ReportLayout title={definition.title} showDomain={false}
-      actions={<Button onClick={() => select(null)}>{t("problems.queue.closeDetails")}</Button>}>
+      actions={<Button autoFocus onClick={() => select(null)}>{t("problems.queue.closeDetails")}</Button>}>
       {details.isPending ? <StateView state="loading"/> : details.isError
         ? <StateView state="error" detail={t("problems.queue.detailsFailed")} onRetry={() => void details.refetch()}/>
         : <StateView state="unavailable" detail={t("problems.queue.detailsFailed")}/>}
@@ -450,7 +462,7 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
       state={denied ? "denied" : list.isLoading ? "loading" : error ? "error" : "ok"}
       busy={list.isFetching && !list.isLoading} stateView={denied ? <ReportDenied reportKey={definition.key}/> : error ? <StateView state="error" detail={t("problems.queue.loadFailed")} onRetry={() => void list.refetch()}/> : undefined}
       tabs={controls}>
-      <div data-problems-queue-table><DataTable caption={definition.title} columns={availableColumns.filter(({ key }) => !hidden.includes(key))} rows={visibleRows} rowKey={(row) => String(row.id)}
+      <div ref={queueTable} data-problems-queue-table><DataTable caption={definition.title} columns={availableColumns.filter(({ key }) => !hidden.includes(key))} rows={visibleRows} rowKey={(row) => String(row.id)}
         onRowClick={(row) => select(row.id)} selectedKey={selected === null ? null : String(selected)} density={compact ? "compact" : "standard"} showFooter={false}
         sort={sort} onSort={(field) => {
           setSort((current) => ({ field, direction: current.field === field && current.direction === "desc" ? "asc" : "desc" }));
@@ -615,7 +627,7 @@ function ProblemPanel({ publicRow, detail, detailError, retryDetails, domain, zo
   const first = timeLabel(row.first, zone);
   const last = timeLabel(row.last, zone);
   return <ReportLayout title={row.cardTitle} showDomain={false} actions={<>
-      <Button onClick={onClose}>{t("problems.queue.closeDetails")}</Button>
+      <Button autoFocus onClick={onClose}>{t("problems.queue.closeDetails")}</Button>
       <Button variant="ghost" aria-label={t("problems.queue.previous")} disabled={!previous} onClick={previous}>↑</Button>
       <Button variant="ghost" aria-label={t("problems.queue.next")} disabled={!next} onClick={next}>↓</Button>
       {event ? <a className="sli-ds-button" data-variant="primary" href={`/app/report/events.journal?${options}`}>{t("problems.queue.investigate")}</a> : null}

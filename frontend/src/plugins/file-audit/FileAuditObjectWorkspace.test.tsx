@@ -87,7 +87,7 @@ it("keeps observed-object navigation when the requested root is missing from thi
     return item;
   });
   mount();
-  await screen.findByText(t("file-audit.workspace.snapshot_missing"));
+  await screen.findByText(text => text.includes(path) && text.includes("24.11.2026") && text.includes(t("file-audit.workspace.object_missing", { path: "", time: "" }).trim()));
   await userEvent.click(screen.getByRole("button", { name: "Retained" }));
   await screen.findByRole("table", { name: t("file-audit.acl.ntfs") });
   expect((state.detail.mock.calls.at(-1)![2] as URLSearchParams).get("path")).toBe(`${path}\\Retained`);
@@ -103,4 +103,30 @@ it("shows ACL header flag differences and keeps owner comparison separate from D
   expect(screen.getByText("S-1-5-18")).toBeTruthy();
   expect(screen.getByText("S-1-5-32-544")).toBeTruthy();
   expect(screen.queryByText("retained-source-dacl")).toBeNull();
+});
+
+it("opens comparison on the prior scan when entered directly and excludes continuation pages", async () => {
+  const previous = "00000000-0000-4000-8000-000000000002";
+  const continuation = "00000000-0000-4000-8000-000000000003";
+  window.history.replaceState({}, "", window.location.href + "&object_tab=comparison");
+  state.detail.mockImplementation(async (_key: string, _id: string, params: URLSearchParams) => {
+    const result = response();
+    result.collections!.snapshots = [
+      { id: continuation, scan_id: "fixture-scan", observed_at: "2026-11-24T10:00:10Z", page_number: 1 },
+      { id: snapshot, scan_id: "fixture-scan", observed_at: "2026-11-24T10:00:00Z", page_number: 0 },
+      { id: previous, scan_id: "prior-scan", observed_at: "2026-11-24T09:40:15Z", page_number: 0 },
+    ];
+    if (params.get("compare_snapshot_id") === previous) {
+      const before = observation();
+      before.snapshot = { ...before.snapshot, id: previous, observed_at: "2026-11-24T09:40:15Z" };
+      before.object!.dacl.aces[0].mask = 0x1301bf;
+      before.object!.dacl.aces[0].raw = "changed-ace";
+      result.detail!.comparison = { state: "available", reason: null, identity_basis: "file_id", before, after: observation() };
+    }
+    return result;
+  });
+  mount();
+  await screen.findByRole("region", { name: t("file-audit.compare.title") });
+  expect((state.detail.mock.calls.at(-1)![2] as URLSearchParams).get("compare_snapshot_id")).toBe(previous);
+  expect(screen.getByRole("columnheader", { name: t("file-audit.acl.inheritance") })).toBeTruthy();
 });

@@ -1,11 +1,11 @@
-import { getLocale, t } from "../i18n";
+import { t } from "../i18n";
 import { EMPTY_VALUE, formatNumber } from "../shared/format";
 import type { PasswordAttackFactsDto } from "../api/report-v2-types";
 
 export function passwordAttackSummary(attack: PasswordAttackFactsDto, first?: string | null, last?: string | null) {
   const elapsed = Date.parse(attack.last ?? last ?? "") - Date.parse(attack.first ?? first ?? "");
   const unit = (value: number, name: "hour" | "minute" | "second") =>
-    new Intl.NumberFormat(getLocale(), { style: "unit", unit: name }).format(value);
+    formatNumber(value, { style: "unit", unit: name });
   const minutes = Math.floor(elapsed / 60_000);
   const duration = Number.isFinite(elapsed) && elapsed >= 0
     ? minutes === 0 ? unit(Math.floor(elapsed / 1000), "second")

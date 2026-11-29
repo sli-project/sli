@@ -343,14 +343,14 @@ for (const screen of screens) {
       const first = page.locator('main').locator(rows).first();
       const title = 'Изменены настройки учётной записи';
       await first.getByRole('link', { name: new RegExp(`^${title}`) }).first().click();
-      const panel = page.getByRole('dialog', { name: title });
-      await expect(panel).toBeInViewport({ ratio: 1 });
-      await expect(panel.getByRole('button', { name: 'Неудачный вход', exact: true })).toBeVisible();
-      expect(await panel.locator('.sli-ds-drawer__body').evaluate(box => box.scrollWidth - box.clientWidth)).toBeLessThanOrEqual(1);
-      const panelScreenshot = testInfo.outputPath('problem-panel.png');
-      await page.screenshot({ path: panelScreenshot });
-      await testInfo.attach('problem-panel.png', { path: panelScreenshot, contentType: 'image/png' });
-      const state = panel.getByRole('button', { name: /Состояние$/ });
+      const detail = page.locator('main');
+      await expect(detail.getByRole('heading', { name: title, level: 1 })).toBeInViewport({ ratio: 1 });
+      await expect(detail.getByRole('button', { name: 'Неудачный вход · 4625', exact: true })).toBeVisible();
+      expect(await detail.evaluate(box => box.scrollWidth - box.clientWidth)).toBeLessThanOrEqual(1);
+      const screenshot = testInfo.outputPath('problem-detail.png');
+      await page.screenshot({ path: screenshot });
+      await testInfo.attach('problem-detail.png', { path: screenshot, contentType: 'image/png' });
+      const state = detail.getByRole('button', { name: /Состояние$/ });
       await state.click();
       await page.getByRole('option', { name: 'Решена', exact: true }).click();
       const decision = page.getByRole('dialog', { name: 'Изменить состояние' });
@@ -406,50 +406,36 @@ for (const width of [1920, 2560]) {
     await page.setViewportSize({ width, height: 1080 });
     const { unexpected } = await installStandardFixtures(page, 50, 25);
     await page.goto('/app/report/security.problems?domain=1');
-    const queue = page.locator('main .sli-ds-report__split');
-    const queueRows = queue.getByRole('table').first().locator('tbody > tr');
+    const main = page.locator('main');
+    const queueRows = main.getByRole('table').first().locator('tbody > tr');
     const finding = (index: number) => queueRows.nth(index).getByRole('link', { name: /Изменены настройки учётной записи/ });
     await finding(0).press('Enter');
 
-    const panel = queue.locator('.sli-ds-drawer__panel');
-    await expect(panel).toBeVisible();
-    await expect(panel).toHaveJSProperty('role', width === 1920 ? 'dialog' : null);
-    const eventButtons = panel.getByRole('button', { name: 'Неудачный вход', exact: true });
+    await expect(main.getByRole('heading', { name: 'Изменены настройки учётной записи', level: 1 })).toBeInViewport({ ratio: 1 });
+    const close = main.getByRole('button', { name: 'Закрыть карточку' });
+    const next = main.getByRole('button', { name: 'Следующая проблема' });
+    const state = main.getByRole('button', { name: 'Изменить состояние', exact: true });
+    const defer = main.getByRole('button', { name: 'Отложить…', exact: true });
+    const eventButtons = main.getByRole('button', { name: 'Неудачный вход · 4625', exact: true });
     await expect(eventButtons).toHaveCount(25);
-    const journal = panel.getByRole('link', { name: 'Открыть в журнале' });
+    const journal = main.getByRole('link', { name: 'Открыть в журнале' });
     await expect(journal).toHaveAttribute('href', '/app/report/events.journal?finding=1&domain=1&hide_open_problem_evidence=off');
-    const measurements = await panel.evaluate(detail => {
-      const box = detail.getBoundingClientRect();
-      const list = document.querySelector<HTMLElement>('main .sli-ds-report__split .sli-ds-table__scroll')!;
-      const listBox = list.getBoundingClientRect();
-      const body = detail.querySelector<HTMLElement>('.sli-ds-drawer__body')!;
-      const rows = [...list.querySelectorAll('tbody > tr')].map(row => row.getBoundingClientRect());
-      const actions = [...detail.querySelectorAll('.sli-ds-drawer__footer > :is(a, button)')].map(action => {
-        const bounds = action.getBoundingClientRect();
-        return { top: bounds.top, bottom: bounds.bottom };
-      });
-      return {
-        width: innerWidth, height: innerHeight,
-        panel: { top: box.top, bottom: box.bottom, height: box.height, left: box.left },
-        actions, bodyScroll: body.scrollHeight - body.clientHeight,
-        fullRows: rows.filter(row => row.top >= listBox.top && row.bottom <= listBox.bottom).length,
-        rowHeights: [...new Set(rows.map(row => row.height))], tableRight: listBox.right,
-        tableOverflows: list.scrollWidth - list.clientWidth, pageOverflows: document.documentElement.scrollWidth - innerWidth,
-        pageScroll: scrollY,
-      };
-    });
-    await testInfo.attach('panel-geometry.json', { body: JSON.stringify(measurements, null, 2), contentType: 'application/json' });
-    await page.screenshot({ path: testInfo.outputPath('synthetic-panel.png') });
-    console.log(JSON.stringify(measurements));
-    expect(measurements.actions).toHaveLength(3);
-    expect(measurements.pageScroll).toBe(0);
-    expect(measurements.pageOverflows).toBeLessThanOrEqual(1);
-    expect(measurements.tableOverflows).toBeLessThanOrEqual(1);
-    expect(measurements.bodyScroll).toBeGreaterThan(0);
-    if (width === 2560) expect(measurements.panel.left).toBeGreaterThanOrEqual(measurements.tableRight);
-    for (const bounds of measurements.actions) {
-      expect(bounds.top).toBeGreaterThanOrEqual(0);
-      expect(bounds.bottom).toBeLessThanOrEqual(1080);
+    const actions = [close, next, journal, state, defer];
+    for (const action of actions) await expect(action).toBeInViewport({ ratio: 1 });
+    const measurements = {
+      width, height: 1080,
+      actions: await Promise.all(actions.map(action => action.boundingBox())),
+      pageOverflow: await page.evaluate(() => document.documentElement.scrollWidth - innerWidth),
+      evidenceOverflow: await main.locator('.sli-ds-table__scroll').evaluate(box => box.scrollWidth - box.clientWidth),
+    };
+    expect(measurements.pageOverflow).toBeLessThanOrEqual(1);
+    expect(measurements.evidenceOverflow).toBeLessThanOrEqual(1);
+    await testInfo.attach('detail-geometry.json', { body: JSON.stringify(measurements, null, 2), contentType: 'application/json' });
+    await page.screenshot({ path: testInfo.outputPath('synthetic-detail.png') });
+    await expect(close).toBeFocused();
+    for (const action of actions.slice(1)) {
+      await page.keyboard.press('Tab');
+      await expect(action).toBeFocused();
     }
 
     await eventButtons.first().focus();
@@ -460,14 +446,12 @@ for (const width of [1920, 2560]) {
     await page.keyboard.press('Enter');
     await expect(lastEvent).toHaveAttribute('aria-expanded', 'true');
     await page.keyboard.press('Tab');
-    const original = panel.getByRole('link', { name: /Открыть исходное событие/ });
+    const original = main.getByRole('link', { name: /Открыть исходное событие/ });
     await expect(original).toBeFocused();
     await expect(original).toHaveAttribute('href', '/app/events/25');
     await expect(original).toBeInViewport({ ratio: 1 });
-    await page.keyboard.press('Tab');
-    await expect(journal).toBeFocused();
+    await journal.focus();
     await expect(journal).toBeInViewport({ ratio: 1 });
-    expect(await page.evaluate(() => scrollY)).toBe(0);
     await page.keyboard.press('Enter');
     await expect(page).toHaveURL(/\/app\/report\/events\.journal\?finding=1&domain=1&hide_open_problem_evidence=off$/);
     const eventLinks = page.getByRole('link', { name: '4625', exact: true });
@@ -477,13 +461,15 @@ for (const width of [1920, 2560]) {
     await page.screenshot({ path: testInfo.outputPath('synthetic-journal.png') });
 
     await page.goBack();
+    await expect(close).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(finding(0)).toBeFocused();
     await finding(1).press('Enter');
     await expect(eventButtons).toHaveCount(1);
-    const shortJournal = panel.getByRole('link', { name: 'Открыть в журнале' });
-    await expect(shortJournal).toBeInViewport({ ratio: 1 });
-    await shortJournal.press('Escape');
-    await expect(panel).toHaveCount(0);
-    if (width === 1920) await expect(finding(1)).toBeFocused();
+    await expect(journal).toBeInViewport({ ratio: 1 });
+    await expect(close).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(finding(1)).toBeFocused();
     expect(unexpected).toEqual([]);
   });
 }

@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Npgsql;
+using Sli.Server.Agents.FileAudit;
 using Sli.Agent.Core;
 using Sli.Server.Semantic;
 
@@ -21,11 +22,12 @@ public sealed partial class FileAuditReportReader
         DateTimeOffset.Parse(context.Params["period"]!["to_utc"]!.GetValue<string>(), CultureInfo.InvariantCulture).UtcDateTime;
 
     private static async Task<JsonObject> ObjectRows(ISemanticSession session, ReportQueryContext context,
-        JsonArray roots, JsonObject? after, CancellationToken ct)
+        JsonArray roots, JsonObject? after, bool scanObjects, CancellationToken ct)
     {
         var id = SnapshotId(context.Params["snapshot_id"]);
         var result = await session.QueryAsync(
-            "select public.read_file_audit_objects416($1::jsonb,$2::uuid,$3::timestamptz,$4,$5,$6,$7,$8::jsonb,$9) as data", ct,
+            scanObjects ? "select public.read_file_audit_scan_objects488($1::jsonb,$2::uuid,$3::timestamptz,$4,$5,$6,$7,$8::jsonb,$9) as data"
+                : "select public.read_file_audit_objects416($1::jsonb,$2::uuid,$3::timestamptz,$4,$5,$6,$7,$8::jsonb,$9) as data", ct,
             roots, id, WindowEnd(context), context.Params["path"]?.GetValue<string>(),
             context.Params.Text("include_nested", "true") == "true", context.Params["employee"]?.GetValue<string>(),
             context.Params["operation"]?.GetValue<string>(), after, context.Paging.Limit);
@@ -44,7 +46,12 @@ public sealed partial class FileAuditReportReader
         try
         {
             await using var session = await database.OpenAsync(false, ct);
-            var discovered = Array((await session.QueryAsync("select sli_plugin_file_audit.report_roots() as roots", ct))[0]!["roots"]);
+            var discovery = (await session.QueryAsync("""
+                select sli_plugin_file_audit.report_roots() as roots,
+                    to_regprocedure('public.read_file_audit_scan488(jsonb,uuid,timestamptz,text)') is not null as scan_reader
+                """, ct))[0]!.AsObject();
+            var discovered = Array(discovery["roots"]);
+            bool scanReader = discovery.Flag("scan_reader");
             if (discovered.Count > 1000) throw new ReportRequestException("file_audit_root_limit");
             var root = discovered.OfType<JsonObject>().SingleOrDefault(r => Admitted(context, r)
                 && ShareKey(r) == selected[0]!.GetValue<string>()
@@ -64,10 +71,11 @@ public sealed partial class FileAuditReportReader
             }
             catch (AgentException) { throw new ReportRequestException("file_audit_object_not_found", 404); }
             async Task<JsonObject?> Read(Guid id) => (await session.QueryAsync(
-                "select public.read_file_audit_snapshot416($1::jsonb,$2::uuid,$3::timestamptz,$4) as snapshot", ct,
+                scanReader ? "select public.read_file_audit_scan488($1::jsonb,$2::uuid,$3::timestamptz,$4) as snapshot"
+                    : "select public.read_file_audit_snapshot416($1::jsonb,$2::uuid,$3::timestamptz,$4) as snapshot", ct,
                 root, id, WindowEnd(context), path))[0]!["snapshot"] as JsonObject;
             var current = await Read(snapshot) ?? throw new ReportRequestException("file_audit_snapshot_not_found", 404);
-            if (compared is null && Text(current, "object_state") == "not_observed"
+            if (!scanReader && compared is null && Text(current, "object_state") == "not_observed"
                 && string.Equals(path, Text(root, "path"), StringComparison.OrdinalIgnoreCase)
                 && Text(current["snapshot"], "scan_id") is { Length: > 0 } scan
                 && current["snapshot"]?["page_number"]?.GetValue<int>() > 0)
@@ -83,6 +91,22 @@ public sealed partial class FileAuditReportReader
             var prior = compared is { } before ? await Read(before) : null;
             var detail = SnapshotDetail(current);
             detail["comparison"] = CompareSnapshots(current, prior, compared is not null);
+            await ResolveAclSubjectsAsync(session, detail, ct);
+            var broadWrite = Array(current["broad_write"]).OfType<JsonObject>().ToArray();
+            await RuleSeveritiesAsync(session, broadWrite, ct);
+            // Include the Windows GENERIC_ALL and GENERIC_WRITE bits in the display mask.
+            const uint writeAccess = 0x500d0046u;
+            foreach (var finding in broadWrite)
+            {
+                if (Text(finding, "severity") is not ("critical" or "high" or "medium" or "low") ||
+                    Text(finding, "sid") is not { } sid) continue;
+                var acl = Text(finding, "layer") == "smb" ? detail["share"]?["dacl"] : detail["object"]?["dacl"];
+                foreach (var ace in Array(acl?["aces"]).OfType<JsonObject>().Where(ace =>
+                    Text(ace, "sid") == sid && Text(ace, "type") == "allow" && !ace.Flag("inherit_only")
+                    && ace["mask"] is JsonValue mask && mask.TryGetValue<uint>(out var bits)
+                    && (bits & writeAccess) != 0))
+                    ace["severity"] = finding["severity"]!.DeepClone();
+            }
             var coverage = new JsonObject
             {
                 ["state"] = "unknown", ["completeness"] = "not_proven",
@@ -144,6 +168,10 @@ public sealed partial class FileAuditReportReader
         if (!requested) return new() { ["state"] = "not_requested", ["reason"] = null, ["identity_basis"] = null };
         if (prior is null) return Unavailable("snapshot_unavailable");
         if (Text(current["snapshot"], "id") == Text(prior["snapshot"], "id")) return Unavailable("same_snapshot");
+        if (Text(current["snapshot"], "scan_id") is { Length: > 0 } scan
+            && scan == Text(prior["snapshot"], "scan_id")
+            && Text(current["snapshot"], "policy_revision") == Text(prior["snapshot"], "policy_revision"))
+            return Unavailable("same_snapshot");
         if (current["root"] is not JsonObject currentRoot || prior["root"] is not JsonObject priorRoot
             || ShareKey(currentRoot) != ShareKey(priorRoot))
             return Unavailable("source_generation_mismatch");
@@ -174,6 +202,57 @@ public sealed partial class FileAuditReportReader
             ["before"] = SnapshotDetail(before), ["after"] = SnapshotDetail(after)
         };
     }
+
+    private static async Task ResolveAclSubjectsAsync(ISemanticSession session, JsonObject detail, CancellationToken ct)
+    {
+        var candidates = new JsonArray();
+        var destinations = new List<(JsonObject Node, string Key)>();
+        foreach (var observation in new[] { detail, detail["comparison"]?["before"], detail["comparison"]?["after"] })
+        {
+            if (observation?["snapshot"]?["observed_at"] is not { } time) continue;
+            void Add(JsonObject node, string sidKey, string nameKey)
+            {
+                var sid = Text(node, sidKey);
+                if (sid is null) return;
+                if (WellKnownAclSubjects.TryGetValue(sid, out var name)) node[nameKey] = name;
+                else if (sid.StartsWith("S-1-5-21-", StringComparison.Ordinal))
+                {
+                    candidates.Add(new JsonObject { ["id"] = destinations.Count, ["sid"] = sid, ["observed_at"] = time.DeepClone() });
+                    destinations.Add((node, nameKey));
+                }
+            }
+            if (observation["object"] is JsonObject obj) Add(obj, "owner_sid", "owner_name");
+            foreach (var acl in new[] { observation["share"]?["dacl"], observation["object"]?["dacl"], observation["object"]?["sacl"] })
+                foreach (var ace in Array(acl?["aces"]).OfType<JsonObject>()) Add(ace, "sid", "name");
+        }
+        if (candidates.Count == 0) return;
+        var rows = await session.QueryAsync($"""
+            with candidates as materialized (
+                select * from jsonb_to_recordset($1::jsonb) a(id integer,sid text,observed_at timestamptz)
+            ), names as materialized (
+                select a.sid,a.observed_at,name.account
+                from (select distinct sid,observed_at from candidates) a
+                cross join lateral ({FileAuditAdEnrichment.AclSubjectAtSql}) name
+                where name.account is not null
+            )
+            select c.id,n.account from candidates c join names n using(sid,observed_at)
+            """, ct, candidates);
+        foreach (var row in rows.OfType<JsonObject>())
+            if (row["id"]?.GetValue<int>() is { } id && id >= 0 && id < destinations.Count && Text(row, "account") is { } name)
+            {
+                var (node, key) = destinations[id];
+                node[key] = name[..Math.Min(name.Length, 256)];
+            }
+    }
+
+    private static readonly Dictionary<string, string> WellKnownAclSubjects = new(StringComparer.Ordinal)
+    {
+        ["S-1-1-0"] = "Everyone", ["S-1-5-32-544"] = @"BUILTIN\Administrators",
+        ["S-1-5-32-545"] = @"BUILTIN\Users", ["S-1-5-11"] = @"NT AUTHORITY\Authenticated Users",
+        ["S-1-5-18"] = @"NT AUTHORITY\SYSTEM", ["S-1-5-19"] = @"NT AUTHORITY\LOCAL SERVICE",
+        ["S-1-5-20"] = @"NT AUTHORITY\NETWORK SERVICE", ["S-1-5-7"] = @"NT AUTHORITY\ANONYMOUS LOGON",
+        ["S-1-3-0"] = "CREATOR OWNER", ["S-1-3-1"] = "CREATOR GROUP"
+    };
 
     // Presentation only. Preserve ACE order, flags, raw masks and unsupported
     // records; this parser never makes an effective-access decision.
