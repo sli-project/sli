@@ -139,9 +139,12 @@ async function verifyFileServers(page, { url, directory, fixture }) {
   await expect(rootRow().getByRole('link', { name: '7', exact: true })).toBeVisible();
   const resourceUrl = page.url();
   await screenshot('01-resources.png', overview);
-  await readResponse(page, 'open permission checks', reportPath('permissions'),
+  const checks = await readResponse(page, 'open permission checks', reportPath('permissions'),
     () => page.getByRole('tab', { name: 'Права', exact: true }).click());
-  await expect(page.getByRole('table', { name: 'Права', exact: true })).toBeVisible();
+  assert.deepEqual(checks.body.items, [], 'The fixture has no permission findings');
+  await expect(page.getByRole('tab', { name: 'Права', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('status').filter({ hasText: /^Для выбранных ресурсов нет замечаний к правам\.$/ })).toBeVisible();
+  await expect(page.getByRole('table', { name: 'Права', exact: true })).toHaveCount(0);
   await readResponse(page, 'return to Overview', reportPath('overview'), () => overviewTab.click());
   await expect(rootRow()).toHaveCount(1);
 
