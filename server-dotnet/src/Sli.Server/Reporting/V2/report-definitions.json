@@ -2208,6 +2208,23 @@
         "max_length": 256
       },
       {
+        "key": "source_ip",
+        "label": "Source IP",
+        "kind": "text",
+        "max_length": 64
+      },
+      {
+        "key": "computer",
+        "label": "Recording computer",
+        "kind": "text",
+        "max_length": 256
+      },
+      {
+        "key": "event_code",
+        "label": "Event ID",
+        "kind": "int"
+      },
+      {
         "key": "source_instance_id",
         "label": "Источник",
         "kind": "text",

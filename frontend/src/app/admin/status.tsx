@@ -7,7 +7,7 @@ import { EMPTY_VALUE } from "../../shared/format";
 import { formatDate, formatDateTime } from "../../shared/date-time";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { downloadOperationsExport } from "../operations-actions";
-import { statusAdDcImportIssue, statusAuditChecks, statusPasswordRules, statusServices, statusSourceGaps, statusSources } from "./status-view";
+import { statusAdDcImportIssue, statusAuditChecks, statusGpoSourceFailures, statusPasswordRules, statusServices, statusSourceGaps, statusSources } from "./status-view";
 import { RestoreAgentAction } from "./agent-restore-action";
 import { OldAgentsTable } from "./agent-removal-status";
 import { useAgentSetup } from "./agent-state";
@@ -41,6 +41,7 @@ export function SystemStatusPage() {
     enabled: !!notifications.data?.can_configure && notifications.data.channels.some((channel) => channel.kind === "telegram" && channel.enabled) });
   const health = setup.data?.agent_collection;
   const gaps = statusSourceGaps(health, timeZone);
+  const gpoFailures = statusGpoSourceFailures(health, timeZone);
   const sources = statusSources(health, setup.data?.domains ?? [], timeZone);
   const auditChecks = statusAuditChecks(health, setup.data?.domains ?? []);
   const agentIssues = (health?.items ?? []).flatMap((agent) => [
@@ -131,6 +132,7 @@ export function SystemStatusPage() {
     {setup.isPending ? loading(sourceColumns.length) : sourcesReady ? <DataTable columns={sourceColumns} rows={sources} rowKey={(row) => row.id} labelledBy="status-sources" showFooter={false}/>
       : failed(t("systemStatus.sources"), setup.refetch)}
     {gaps.map(([key, gap]) => <p key={key}>{gap}</p>)}
+    {gpoFailures.map(([key, failure]) => <p key={key}>{failure}</p>)}
     {canViewOperations && securityLogFull.data?.items.map((event) => <p key={`${event.server}:${event.time_created_utc}:${event.record_id}`}>
       {t("systemStatus.securityLogFull", { computer: event.server, time: formatDateTime(event.time_created_utc, timeZone, { seconds: true }), record: event.record_id })}
     </p>)}

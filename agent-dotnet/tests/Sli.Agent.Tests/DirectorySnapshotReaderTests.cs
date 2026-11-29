@@ -184,9 +184,12 @@ public sealed class DirectorySnapshotReaderTests
     }
 
     [Theory]
-    [InlineData("example.test", "observed", 131075)]
-    [InlineData("different.example.test", "parse_error", null)]
-    public async Task EmbeddedGpoCollectorInventoriesPolicyWithoutGpmcAndConfinesLocalGpt(string uncHost, string state, int? version)
+    [InlineData("example.test", "observed", 131075, "unavailable", "partial")]
+    [InlineData("different.example.test", "parse_error", null, "unavailable", "partial")]
+    [InlineData("example.test", "observed", 131075, "both", "complete")]
+    [InlineData("example.test", "observed", 131075, "missing_user", "partial")]
+    public async Task EmbeddedGpoCollectorReadsOwnerAndDaclAndDistinguishesMissingSettings(
+        string uncHost, string state, int? version, string report, string collectionStatus)
     {
         if (!OperatingSystem.IsWindows()) return;
         var sysvol = Helpers.TempDirectory();
@@ -199,8 +202,41 @@ public sealed class DirectorySnapshotReaderTests
             var request = DirectorySnapshotReader.Request(policy);
             request["local_dc"] = LocalDc;
             request["local_sysvol"] = sysvol;
-            ReplaceFunction(request, "Import-GroupPolicyCommands", "function Import-GroupPolicyCommands { return $false }");
-            ReplaceFunction(request, "New-Entry", RootDse);
+            var userElement = report == "missing_user" ? "" : "<User><Enabled>true</Enabled></User>";
+            ReplaceFunction(request, "Import-GroupPolicyCommands", report == "unavailable"
+                ? "function Import-GroupPolicyCommands { return $false }"
+                : $$"""
+                    function Import-GroupPolicyCommands { return $true }
+                    function Get-GPOReport { '<GPO><Computer><Enabled>true</Enabled></Computer>{{userElement}}</GPO>' }
+                    function Get-GPPermission { }
+                    """);
+            ReplaceFunction(request, "New-Entry", RootDse.Replace("function New-Entry {", """
+                function New-Entry([string]$Dn) {
+                    if ($Dn -ne 'RootDSE') {
+                        $raw = [Security.AccessControl.RawSecurityDescriptor]::new(
+                            'O:S-1-5-21-100000001-200000002-300000003-512D:(A;CIIOID;RP;;;S-1-5-21-100000001-200000002-300000003-1001)')
+                        $bytes = New-Object byte[] $raw.BinaryLength
+                        $raw.GetBinaryForm($bytes, 0)
+                        $descriptor = [DirectoryServices.ActiveDirectorySecurity]::new()
+                        $descriptor.SetSecurityDescriptorBinaryForm($bytes)
+                        $entry = [pscustomobject]@{ Options = [pscustomobject]@{ SecurityMasks = 0 }; ObjectSecurity = $descriptor }
+                        $entry | Add-Member ScriptMethod RefreshCache {
+                            if ($this.Options.SecurityMasks -ne ([DirectoryServices.SecurityMasks]::Owner -bor [DirectoryServices.SecurityMasks]::Dacl)) {
+                                throw 'Expected an owner and DACL read'
+                            }
+                        }
+                        $entry | Add-Member ScriptMethod Dispose { }
+                        return $entry
+                    }
+                """));
+            ReplaceFunction(request, "Resolve-SidName", """
+                function Resolve-SidName($Sid) {
+                    switch ($Sid.Value) {
+                        'S-1-5-21-100000001-200000002-300000003-512' { 'Example Owner' }
+                        'S-1-5-21-100000001-200000002-300000003-1001' { 'Example Reader' }
+                    }
+                }
+                """);
             ReplaceFunction(request, "Search", $$"""
                 function Search([string]$Base, [string]$Filter) {
                     if ($script:overflow) { return }
@@ -213,6 +249,7 @@ public sealed class DirectorySnapshotReaderTests
                             distinguishedname='CN={ {{GpoGuid}} },CN=Policies,CN=System,DC=example,DC=test'.Replace(' ', '')
                             gpcfilesyspath='\\{{uncHost}}\SYSVOL\example.test\Policies\{ {{GpoGuid}} }'.Replace(' ', '')
                             displayname='Fixture GPO'
+                            flags=0
                         }
                     }
                 }
@@ -221,9 +258,20 @@ public sealed class DirectorySnapshotReaderTests
             var families = GpoSnapshotModule.Normalize(result, policy);
             Assert.Single(families["ad_gpo_governance"].Data["records"]!.AsArray());
             var snapshot = families["gpo_v2"].Data;
-            Assert.Equal("partial", snapshot["collection_status"]!.GetValue<string>());
+            Assert.Equal(collectionStatus, snapshot["collection_status"]!.GetValue<string>());
+            Assert.Equal(collectionStatus, families["ad_gpo_governance"].Data["sections"]![0]!["status"]!.GetValue<string>());
             var row = Assert.Single(snapshot["gpos"]!.AsArray())!;
-            Assert.Equal("not_collected", row["source_states"]!["report"]!["status"]!.GetValue<string>());
+            Assert.Equal(report switch { "unavailable" => "not_collected", "missing_user" => "partial", _ => "observed" },
+                row["source_states"]!["report"]!["status"]!.GetValue<string>());
+            Assert.Equal("observed", row["source_states"]!["acl"]!["status"]!.GetValue<string>());
+            Assert.Equal("Example Owner", row["owner"]!["name"]!.GetValue<string>());
+            Assert.Equal("S-1-5-21-100000001-200000002-300000003-512", row["owner"]!["sid"]!.GetValue<string>());
+            var ace = Assert.Single(snapshot["acl"]!.AsArray())!;
+            Assert.Equal("Example Reader", ace["trustee_name"]!.GetValue<string>());
+            Assert.Equal("S-1-5-21-100000001-200000002-300000003-1001", ace["trustee_sid"]!.GetValue<string>());
+            Assert.Equal(16, ace["access_mask"]!.GetValue<int>());
+            Assert.True(ace["inherited"]!.GetValue<bool>());
+            Assert.Equal(2, ace["propagation_flags"]!.GetValue<int>());
             Assert.Equal(state, row["gpt"]!["status"]!.GetValue<string>());
             Assert.Equal(version, row["gpt"]!["ini_version"]?.GetValue<int>());
         }

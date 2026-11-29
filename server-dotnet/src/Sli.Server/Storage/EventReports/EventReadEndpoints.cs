@@ -6,6 +6,9 @@ using Sli.Server.Access;
 using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle;
 using Sli.Server.Domains;
+using Sli.Server.Problems;
+using Sli.Server.Reporting.V2;
+using Sli.Server.Semantic;
 
 namespace Sli.Server.Storage.EventReports;
 
@@ -106,7 +109,11 @@ public static class EventReadEndpoints
             if(batch)
                 await DomainHttp.WriteAsync(context,new {api_version="v1",items=ids.Where(rows.ContainsKey).Select(id=>rows[id]).ToArray(),requested_event_db_ids=ids,missing_event_db_ids=ids.Where(id=>!rows.ContainsKey(id)).ToArray(),limit=100},200,ct);
             else if(rows.TryGetValue(ids[0],out var item))
+            {
+                if (context.Request.Query["journal_problem"] == "1")
+                    await LinkJournalProblemAsync(services, access, ids[0], item, ct);
                 await DomainHttp.WriteAsync(context,new {api_version="v1",item},200,ct);
+            }
             else await DomainHttp.WriteAsync(context,new {error="event_not_found",event_db_id=ids[0]},404,ct);
         }
         catch(PostgresException error) when(error.SqlState=="57014") { await Timeout(context,requestCancellation); }
@@ -117,6 +124,16 @@ public static class EventReadEndpoints
         { await DomainHttp.WriteAsync(context,new {error=error.Message,state="unavailable"},503,ct); }
         catch(EventReadConfigurationException error) { await DomainHttp.WriteAsync(context,new {error=error.Message,state="unavailable"},503,ct); }
         catch(Exception error) { if(context.Response.HasStarted) throw; await AuthResponse.UnexpectedAsync(context,error,ct,login:false); }
+    }
+    private static async Task LinkJournalProblemAsync(IServiceProvider services, AccessDecision access, long id, JsonObject item, CancellationToken ct)
+    {
+        long[]? domains;
+        try { domains = new ProblemAccess(access).Scope("security.queue").Domains(); }
+        catch (ProblemException) { return; }
+
+        await using var db = await services.GetRequiredService<ISemanticDatabase>().OpenAsync(false, ct);
+        var links = await db.QueryAsync(EventsJournalReader.ProblemLinksSql, ct, new[] { id }, domains);
+        if (links.FirstOrDefault()?["finding_id"] is { } finding) item["journal_finding_id"] = finding.DeepClone();
     }
     static Task Timeout(HttpContext context,CancellationToken ct) => DomainHttp.WriteAsync(context,new {error="report_read_timeout",state="unavailable"},503,ct);
     internal static long[] BatchIds(IEnumerable<string?> values)

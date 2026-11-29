@@ -40,20 +40,20 @@ internal static partial class WorkstationActivityReader
         """;
 
     private static string FleetSource(bool includeDaily) => $$"""
-        select event.* from scopes s cross join (values (1102),(4719),(4732),(7045)) k(code)
+        select s.station_key,s.identities,event.* from scopes s
         cross join lateral (
-            select * from ({{FleetPartitionSource("h.event_kind=k.code and h.time_created_utc>=@p1 and h.time_created_utc<@p2", includeDaily ? """
-                k.code in (1102,4719) and d.event_kind=k.code and d.first_seen_utc>=@p1 and d.last_seen_utc<@p2
+            select * from ({{FleetPartitionSource("h.event_kind in (1102,4719,4732,7045) and h.time_created_utc>=@p1 and h.time_created_utc<@p2", includeDaily ? """
+                d.event_kind in (1102,4719) and d.first_seen_utc>=@p1 and d.last_seen_utc<@p2
                 and d.day>=(@p1 at time zone 'UTC')::date and d.day<=(@p2 at time zone 'UTC')::date
                 """ : null)}}) recent offset 0
         ) event
         union all
-        select event.* from scopes s join jsonb_to_recordset(@p5) as wanted(station_key text,bucket text) using (station_key)
+        select s.station_key,s.identities,event.* from scopes s join jsonb_to_recordset(@p5) as wanted(station_key text,bucket text) using (station_key)
         cross join lateral (
             select * from ({{FleetPartitionSource(Process + " and " + Bucket + "=wanted.bucket and h.time_created_utc<@p2")}}) history offset 0
         ) event
         union all
-        select first.* from scopes s cross join lateral (
+        select s.station_key,s.identities,first.* from scopes s cross join lateral (
             select * from ({{FleetPartitionSource(Process + " and h.time_created_utc<@p1" +
                 " and nullif(btrim(h.fields->>'NewProcessName'),'-')<>''")}}) history
             order by first_seen_utc,id limit 1
@@ -62,13 +62,19 @@ internal static partial class WorkstationActivityReader
                       where wanted.station_key=s.station_key)
         """;
 
-    // A bounded existence probe keeps a known zero distinct from missing observations.
-    private static readonly string FleetPresence = $$"""
+    // Check for observations without loading the events that cannot affect severity.
+    private static string FleetPresence(bool includeDaily) => $$"""
         union all
         select s.station_key,null,null,0,null,null,@p1,@p1,1::bigint,
                null,null,null,null,null,null,null,null,null,null,null,null,null,null
-        from scopes s where exists (
-            select 1 from ({{FleetPartitionSource("h.event_kind=4688 and h.time_created_utc>=@p1 and h.time_created_utc<@p2")}}) presence
+        from scopes s
+        where not exists (
+            select 1 from observations event where event.station_key=s.station_key and event.first_seen_utc>=@p1
+        ) and exists (
+            select 1 from ({{FleetPartitionSource("h.event_kind in (4624,4625,4688,4720,6416) and h.time_created_utc>=@p1 and h.time_created_utc<@p2", includeDaily ? """
+                d.event_kind in (4624,4625,4720) and d.first_seen_utc>=@p1 and d.last_seen_utc<@p2
+                and d.day>=(@p1 at time zone 'UTC')::date and d.day<=(@p2 at time zone 'UTC')::date
+                """ : null)}}) presence
         )
         """;
 }

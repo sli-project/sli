@@ -181,7 +181,6 @@ export type ReportResultDto = {
   journal_counts?: Record<string, number>;
   journal_event_count?: number;
   journal_summary_pending?: boolean;
-  journal_varying_columns?: string[];
   coverage: { password_detection?: PasswordDetectionCoverage; open_by_severity?: Record<string, number>; state?: string; completeness?: string; evidence_total_lower_bound?: number | null; evidence_missing_sources?: number; [key: string]: unknown };
   filter_options: Record<string, ReportOption[]>;
   limitations: Array<{ code: string; text: string; params?: Record<string, string | number | null> }>;

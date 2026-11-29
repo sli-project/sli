@@ -143,6 +143,20 @@ it("omits the archived workstation installer domain while keeping real archives"
   expect(screen.getByRole("button", { name: /domain-2\.example\.test/ })).toBeTruthy();
 });
 
+it.each([
+  { route: "/report/events.journal", archived: false, visible: false },
+  { route: "/report/events.journal", archived: true, visible: false },
+  { route: "/report/ad.gpo.v2", archived: false, visible: true },
+])("shows the workstation installer domain on $route with archived=$archived only when allowed", async ({ route, archived, visible }) => {
+  await show([domain(1), { ...domain(2), is_archived: true },
+    { ...domain(3), display_name: " Workstations.Invalid ", is_archived: archived }], route);
+  fireEvent.click(await screen.findByLabelText("Домен: Все домены"));
+  const workstation = screen.queryByRole("button", { name: /workstations\.invalid/i });
+  expect(Boolean(workstation)).toBe(visible);
+  expect(screen.getByRole("button", { name: /domain-1\.example\.test/ })).toBeTruthy();
+  expect(screen.getByRole("button", { name: /domain-2\.example\.test/ })).toBeTruthy();
+});
+
 it("carries explicit All through router middleware and new-tab links", () => {
   expect(withDomain("/app/report/ad.computers.v6", "?scope=all")).toBe("/app/report/ad.computers.v6?scope=all");
   expect(domainSearchMiddleware({ search: { scope: "all" }, next: () => ({}) } as never)).toEqual({ scope: "all" });

@@ -1,9 +1,9 @@
 import { EMPTY_VALUE } from "../shared/format";
-import { useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useParams } from "@tanstack/react-router";
 import { api, type EventDetail, type EventEntities, type EventItem, type EventRelations, type SemanticAction } from "../api/client";
-import { DataTable, FactList, PageHeader, StateView, type TableColumn } from "../design-system";
+import { Button, DataTable, FactList, PageHeader, StateView, TabList, TabPanel, Tabs, type TableColumn } from "../design-system";
 import { EventClassificationBadge, WindowsLevelBadge, eventClassificationLabel } from "../components/badges/Badges";
 import { DateTime } from "../components/date-time/DateTime";
 import { formatDateTime } from "../shared/date-time";
@@ -13,9 +13,9 @@ import { investigationContext, investigationDisplayTimeZoneFromSearch, investiga
 import { statusLabel } from "./status-labels";
 import { t } from "../i18n";
 import { eventFacts, eventSemanticText, relationReasonText } from "../i18n/event-metadata";
+import { earlierEventParams, EarlierJournalEvents } from "./report-v2/journal";
 
 type Row = Record<string, unknown>;
-type CardView = "overview" | "raw";
 type RelationItem = EventRelations["items"][number];
 type EntityItem = EventEntities["items"][number];
 
@@ -85,26 +85,6 @@ function Section({ id, title, children }: { id?: string; title: string; children
     <h2>{title}</h2>
     {children}
   </section>;
-}
-
-const getCardViews = (): Array<{ id: CardView; label: string }> => [{ id: "overview", label: t("events.card.tabOverview") }, { id: "raw", label: t("events.card.tabRaw") }];
-
-function CardTabs({ active, onChange }: { active: CardView; onChange: (view: CardView) => void }) {
-  const views = getCardViews();
-  const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
-    let next: number | null = null;
-    if (event.key === "ArrowRight") next = (index + 1) % views.length;
-    else if (event.key === "ArrowLeft") next = (index - 1 + views.length) % views.length;
-    if (next === null) return;
-    event.preventDefault();
-    const list = event.currentTarget.parentElement;
-    onChange(views[next].id);
-    requestAnimationFrame(() => list?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next!]?.focus());
-  };
-  return <div className="sli-ds-header__meta" role="tablist" aria-label={t("events.card.tabsAria")}>
-    {views.map((view, index) => <button key={view.id} type="button" role="tab" id={`event-tab-${view.id}`} aria-controls="event-tabpanel" className="sli-ds-chip"
-      aria-selected={view.id === active} aria-pressed={view.id === active} tabIndex={view.id === active ? 0 : -1} onClick={() => onChange(view.id)} onKeyDown={(event) => onKeyDown(event, index)}>{view.label}</button>)}
-  </div>;
 }
 
 function EventSemanticLookup({ eventDbId }: { eventDbId: number }) {
@@ -212,12 +192,12 @@ export function RawSections({ item, timeZone }: { item: EventDetail; timeZone: s
         ? <DataTable<{ key: string; value: string }> caption={fieldsTitle} rows={eventData} rowKey={(row) => row.key} columns={[{ key: "key", label: t("events.card.rawColField") }, { key: "value", label: t("events.card.rawColValue") }]}/>
         : <p>{EMPTY_VALUE}</p>}
     </Section>
-    <Section title={t("events.card.rawXmlTitle")}><p>{EMPTY_VALUE}</p></Section>
     <Section title={t("events.card.rawTechTitle")}>
       <FactList facts={[
         { label: "Provider", value: item.provider_name ?? EMPTY_VALUE },
         { label: "Channel", value: item.channel ?? EMPTY_VALUE },
-        { label: "Event Record ID", value: item.event_record_id ?? EMPTY_VALUE },
+        { label: t("reports.v2.events.journal.level"), value: item.level ?? EMPTY_VALUE },
+        { label: t("reports.v2.events.journal.record"), value: item.event_record_id ?? EMPTY_VALUE },
         { label: t("events.card.rawExactId"), value: item.event_db_id },
         { label: t("events.card.rawTimeUtc"), value: item.time_created_utc ?? EMPTY_VALUE },
         { label: t("events.card.rawTimeLocal"), value: <DateTime value={item.time_created_utc} timeZone={timeZone} showZone/> },
@@ -236,10 +216,17 @@ export function EventCardPage() {
   const rawReturnTo = returnValues.length === 1 ? returnValues[0] : "";
   const contextualReturnTo = safeInvestigationReturnTo(rawReturnTo, "");
   const returnTo = contextualReturnTo || "/app/events";
-  const event = useQuery({ queryKey: ["event", eventId], queryFn: () => api.event(eventId) });
-  const relations = useQuery({ queryKey: ["event-relations", eventId], queryFn: () => api.eventRelations(Number(eventId)), enabled: Boolean(event.data?.item?.event_db_id) });
-  const entities = useQuery({ queryKey: ["event-entities", eventId], queryFn: () => api.eventEntities(Number(eventId)), enabled: Boolean(event.data?.item?.event_db_id) });
-  const [view, setView] = useState<CardView>("overview");
+  const journalSource = new URL(returnTo, "http://localhost");
+  const fromJournal = journalSource.pathname === "/app/report/events.journal";
+  const event = useQuery({ queryKey: fromJournal ? ["event", eventId, "journal"] : ["event", eventId],
+    queryFn: ({ signal }) => api.event(eventId, signal, fromJournal) });
+  const validId = Number.isSafeInteger(Number(eventId)) && Number(eventId) > 0;
+  const relations = useQuery({ queryKey: ["event-relations", eventId], queryFn: ({ signal }) => api.eventRelations(Number(eventId), signal), enabled: validId });
+  const entities = useQuery({ queryKey: ["event-entities", eventId], queryFn: ({ signal }) => api.eventEntities(Number(eventId), signal), enabled: validId });
+  const context = fromJournal ? earlierEventParams(eventId, event.data?.item?.time_created_utc, journalSource.searchParams, timeZone) : undefined;
+  const earlier = useQuery({ queryKey: ["journal", "before", context?.toString()],
+    queryFn: ({ signal }) => api.reportV2Data("events.journal", context!, signal), enabled: Boolean(context), retry: false });
+  const [view, setView] = useState("overview");
   const format = (value: string | null | undefined) => formatDateTime(value, timeZone, { seconds: true });
   const crumbs = (label: string) => [{ label: t("events.card.crumbsEvents"), href: returnTo }, { label }];
 
@@ -267,7 +254,21 @@ export function EventCardPage() {
     label: t("events.card.watchPriority"),
     value: `${eventClassificationLabel(watchPriority.base_severity)} → ${eventClassificationLabel(watchPriority.effective_severity)}`,
   });
-  const checks = semantic?.checks ?? [t("events.card.checksDefault")];
+  if (typeof item.level === "number") facts.push({ label: t("reports.v2.events.journal.level"), value: String(item.level) });
+  if (item.event_record_id != null) facts.push({ label: t("reports.v2.events.journal.record"), value: String(item.event_record_id) });
+  const problemId = item.journal_finding_id;
+  const count = (relations.data?.items.length ?? 0) + (entities.data?.items.length ?? 0) + (problemId ? 1 : 0);
+  const counted = relations.isSuccess && entities.isSuccess && entities.data.evidence_status !== "timeout";
+  const possiblyMore = relations.data?.truncated || (entities.data?.items.length ?? 0) >= (entities.data?.limit ?? Infinity);
+  const tabs = [{ key: "overview", label: t("events.card.tabOverview") }, { key: "raw", label: t("events.card.tabRaw") }];
+  if (fromJournal) tabs.splice(1, 0, { key: "related", label: t("events.card.tabRelated") + (counted ? ` · ${count}${possiblyMore ? "+" : ""}` : "") });
+  const related = <>
+    <RelationsSection query={relations} search={routeSearch} format={format}/>
+    <EntitiesSection eventDbId={item.event_db_id} query={entities}/>
+    <EventSemanticLookup key={`${eventId}:${routeSearch}`} eventDbId={item.event_db_id}/>
+  </>;
+  const problemLink = problemId ? <a className="sli-ds-button" href={`/app/report/security.problems?id=${problemId}`}>
+    {t("reports.v2.events.journal.problem_number", { id: problemId })}</a> : null;
 
   return <section className="sli-ds-report">
     <PageHeader
@@ -281,23 +282,21 @@ export function EventCardPage() {
       </>}
       actions={<>
         {contextualReturnTo ? <a className="sli-ds-button" href={contextualReturnTo}>{t("investigations.case.return_to_source_report")}</a> : null}
+        {problemLink}
         <Link className="sli-ds-button" data-variant="primary" to="/investigations" search={investigationSearchParams}>{t("events.card.actionOpenContext")}</Link>
       </>}
     />
-    <CardTabs active={view} onChange={setView}/>
-    {sourceFailure ? <p role="status">{t(sourceFailure, { id: item.event_id, time: format(item.time_created_utc) })}</p> : null}
-    <div id="event-tabpanel" role="tabpanel" aria-labelledby={`event-tab-${view}`} className="sli-ds-report__views">
-      {view === "overview" ? <>
+    <Tabs items={tabs} active={view} onChange={setView}>
+      <TabList label={t("events.card.tabsAria")}/>
+      {sourceFailure ? <p role="status">{t(sourceFailure, { id: item.event_id, time: format(item.time_created_utc) })}</p> : null}
+      <TabPanel>{view === "overview" ? <>
         <Section title={t("events.card.overviewTitle")}><FactList facts={facts}/></Section>
-        <Section title={t("events.card.checksTitle")}>
-          <ol>{checks.map((check, index) => <li key={check}><span>{eventSemanticText(semantic?.check_codes?.[index], check)}</span>{" "}{index === 0
-            ? <Link to="/investigations" search={investigationSearchParams}>{t("events.card.checksContext")}</Link>
-            : <a href={`/app/events?q=${encodeURIComponent(investigationQuery)}`}>{t("events.card.checksSearch")}</a>}</li>)}</ol>
-        </Section>
-        <RelationsSection query={relations} search={routeSearch} format={format}/>
-        <EntitiesSection eventDbId={item.event_db_id} query={entities}/>
-        <EventSemanticLookup key={`${eventId}:${routeSearch}`} eventDbId={item.event_db_id}/>
-      </> : <RawSections item={item} timeZone={timeZone}/>}
-    </div>
+        {earlier.data?.items.length ? <EarlierJournalEvents items={earlier.data.items} zone={timeZone}
+          href={(id) => navigationHrefWithReturnTo(`/app/events/${id}`, returnTo)}/> : null}
+        {earlier.isError || earlier.data?.state === "error" ? <div role="alert">{t("reports.v2.events.journal.before_failed")}{" "}
+          <Button onClick={() => void earlier.refetch()}>{t("state.retry")}</Button></div> : null}
+        {!fromJournal ? related : null}
+      </> : view === "related" ? related : <RawSections item={item} timeZone={timeZone}/>}</TabPanel>
+    </Tabs>
   </section>;
 }
