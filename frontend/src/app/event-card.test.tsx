@@ -72,13 +72,13 @@ it("opens contextual journal rows and keeps record details out of the overview",
   expect(document.body.textContent).not.toContain("DB 517548");
 });
 
-it("shows the failed sign-in target, origin and logon type without displaying source codes", async () => {
+it.each(["EXAMPLE\\Аnalyst", "EXAMPLE\\u1234"])("shows the decoded sign-in target %s with origin and logon type", async (account) => {
   const html = await render({ item: {
     event_id: 4625, channel: "Security", provider_name: "Microsoft-Windows-Security-Auditing",
     subject: "S-1-0-0", target: "S-1-5-21-100000001-200000002-300000003-501",
-    card_facts: { account: "EXAMPLE\\analyst", workstation: "WS-EXAMPLE", address: "192.0.2.10", logon_type: 10 },
+    card_facts: { account, workstation: "WS-EXAMPLE", address: "192.0.2.10", logon_type: 10 },
   } });
-  expect(html).toContain("EXAMPLE\\analyst");
+  expect(html).toContain(account);
   expect(html).toContain("WS-EXAMPLE");
   expect(html).toContain("192.0.2.10");
   expect(html).toContain(t("events.card.logon.10"));

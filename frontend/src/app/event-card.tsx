@@ -225,7 +225,7 @@ export function EventCardPage() {
     contextLink.set("hide_open_problem_evidence", "off");
     if (fields?.computer) contextLink.set("computer", fields.computer);
   }
-  const principal = (value?: string | null) => value === "SYSTEM" ? t("reports.v2.events.journal.service_account") : displayFact(value);
+  const principal = (value?: string | null) => value === "SYSTEM" ? t("reports.v2.events.journal.service_account") : value;
   const logonType = fields?.logon_type;
   const knownLogonType = ([2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13] as const).find((type) => type === logonType);
   const typeKey = knownLogonType === undefined ? "" : t(`events.card.logon.${knownLogonType}`);
