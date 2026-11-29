@@ -70,6 +70,8 @@ function resultFor(definition: ReportDefinitionDto, count = 60): ReportResultDto
       id: `gpo-00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
       guid: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
       link_count: index === 0 ? 0 : 1, unlinked: index === 0,
+      computer_directory_version: 12, computer_sysvol_version: 12,
+      user_directory_version: 11, user_sysvol_version: 11,
     } : {}),
     ...(definition.key === 'security.problems' ? { allowed_statuses: ['new', 'active', 'false_positive', 'closed'] } : {}),
     ...(definition.key === 'ad.computers.v6' && index % 2 === 0
@@ -287,8 +289,9 @@ for (const screen of screens) {
     const isGpo = screen.key === 'ad.gpo.v2';
     const isUsers = screen.key === 'ad.users.v2';
     const isAdState = screen.key === 'ad.infrastructure';
+    const policiesPanel = page.getByRole('tabpanel', { name: 'Политики', exact: true });
     const list = isUsers ? page.getByRole('table', { name: 'Требуют проверки', exact: true })
-      : isGpo ? page.getByRole('table', { name: definition.title, exact: true })
+      : isGpo ? policiesPanel.getByRole('table', { name: definition.title, exact: true })
       : isAdState ? page.getByRole('table', { name: 'Параметры', exact: true }) : page.locator('main');
     await expect(list.locator(rows)).toHaveCount(isGpo || isUsers || isAdState ? 50 : 60);
     await page.evaluate(async () => {
@@ -304,27 +307,27 @@ for (const screen of screens) {
     await page.screenshot({ path: screenshot });
     await testInfo.attach('screen.png', { path: screenshot, contentType: 'image/png' });
     if (isGpo) {
-      const footer = page.locator('main .sli-ds-table__footer');
+      const footer = policiesPanel.locator('.sli-ds-table__footer');
       const next = footer.getByRole('button', { name: 'Вперёд', exact: true });
       const previous = footer.getByRole('button', { name: 'Назад', exact: true });
       const policyNames = list.locator('tbody tr > td:first-child');
       const finalOnFirst = policyNames.filter({ hasText: /^Объект 50$/ });
       const firstOnNext = policyNames.filter({ hasText: /^Объект 51$/ });
       await expect(footer.getByRole('radiogroup', { name: 'Строк на странице' }).getByRole('radio', { name: '50', exact: true })).toBeChecked();
-      await expect(footer.getByText('Страница 1 из 2', { exact: true })).toBeVisible();
+      await expect(footer.getByText('1–50 из 60', { exact: true })).toBeVisible();
       await expect(finalOnFirst).toHaveCount(1);
       await expect(firstOnNext).toHaveCount(0);
       await expect(previous).toBeDisabled();
       await next.click();
       await expect(list.locator(rows)).toHaveCount(10);
-      await expect(footer.getByText('Страница 2 из 2', { exact: true })).toBeVisible();
+      await expect(footer.getByText('51–60 из 60', { exact: true })).toBeVisible();
       await expect(finalOnFirst).toHaveCount(0);
       await expect(firstOnNext).toHaveCount(1);
       await expect(policyNames.filter({ hasText: /^Объект 60$/ })).toHaveCount(1);
       await expect(next).toBeDisabled();
       await previous.click();
       await expect(list.locator(rows)).toHaveCount(50);
-      await expect(footer.getByText('Страница 1 из 2', { exact: true })).toBeVisible();
+      await expect(footer.getByText('1–50 из 60', { exact: true })).toBeVisible();
       await expect(finalOnFirst).toHaveCount(1);
       await expect(firstOnNext).toHaveCount(0);
     }
@@ -478,15 +481,18 @@ for (const width of [1920, 2560]) {
   });
 }
 test('GPO short list shows all eleven policies', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1920, height: 1080 });
   const { unexpected } = await installStandardFixtures(page, 11);
   await page.goto('/app/report/ad.gpo.v2?domain=1');
   const { title } = definitions.get('ad.gpo.v2')!;
   await expect(page.locator('main').getByRole('heading', { level: 1 })).toHaveText(title, { timeout: 30_000 });
-  await expect(page.getByRole('table', { name: title, exact: true }).locator('tbody tr')).toHaveCount(11);
+  const panel = page.getByRole('tabpanel', { name: 'Политики', exact: true });
+  const rows = panel.getByRole('table', { name: title, exact: true }).locator('tbody tr');
+  await expect(rows).toHaveCount(11);
   await page.evaluate(async () => { await document.fonts.ready; });
   const measurement = await measureStandard(page);
-  const search = page.getByRole('searchbox', { name: 'Название политики', exact: true });
-  const filter = page.getByRole('button', { name: /^Без связей/ });
+  const search = panel.getByRole('searchbox', { name: 'Название или GUID', exact: true });
+  const filter = panel.getByRole('button', { name: /^Без связей/ });
   await expect(search).toBeVisible();
   await expect(filter).toBeVisible();
   const searchBox = (await search.boundingBox())!;
@@ -495,6 +501,8 @@ test('GPO short list shows all eleven policies', async ({ page }, testInfo) => {
   expect(Math.max(searchBox.y, filterBox.y)).toBeLessThan(Math.min(searchBox.y + searchBox.height, filterBox.y + filterBox.height));
   console.log(JSON.stringify({ screen: 'ad.gpo.v2', shortList: true, ...measurement }));
   expect(standardViolations(measurement, 11)).toEqual([]);
+  for (const row of await rows.all()) await expect(row).toBeInViewport({ ratio: 1 });
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
   expect(new URL(page.url()).searchParams.get('domain')).toBe('1');
   expect(unexpected).toEqual([]);
   await page.screenshot({ path: testInfo.outputPath('gpo-11.png') });

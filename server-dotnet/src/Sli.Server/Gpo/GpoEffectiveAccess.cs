@@ -127,13 +127,14 @@ internal static class GpoEffectiveAccess
         var values=new List<string>{dn};bool escaped=false,quoted=false;
         for(int i=0;i<dn.Length;i++) if(escaped) escaped=false;else if(dn[i]=='\\') escaped=true;else if(dn[i]=='"') quoted=!quoted;else if(dn[i]==','&&!quoted) values.Add(dn[(i+1)..]);return values.ToArray();
     }
-    internal static JsonObject LinkedScopes(JsonObject s,string query="",int maxRows=2000)
+    internal static JsonObject LinkedScopes(JsonObject s,string query="",int maxRows=2000,string? policyId=null)
     {
         var scopes=s.Rows("scopes").ToDictionary(x=>x.Text("id"));var byDn=scopes.Values.GroupBy(x=>x.Text("distinguished_name").ToLowerInvariant()).ToDictionary(g=>g.Key,g=>g.Last());
         var gpos=s.Rows("gpos").ToDictionary(x=>x.Text("id"));var filters=s.Rows("wmi_filters").ToDictionary(x=>x.Text("id"));var rows=new List<JsonObject>();
         bool observed=s["source_states"]?["links"].Text("status")=="observed",partial=!observed,truncated=false;int evaluations=0;
         foreach(var link in s.Rows("links"))
         {
+            if(policyId is not null && link.Text("gpo_id")!=policyId) continue;
             if(!scopes.TryGetValue(link.Text("scope_id"),out var root)||!gpos.TryGetValue(link.Text("gpo_id"),out var gpo)) { partial=true;continue; }
             string rootDn=root.Text("distinguished_name").ToLowerInvariant();
             foreach(var scope in scopes.Values)
@@ -145,7 +146,11 @@ internal static class GpoEffectiveAccess
                 bool blocked=!direct&&chain.Any(c=>c.Text("id")!=root.Text("id")&&c.True("gpo_inheritance_blocked"));
                 bool known=chain.Length==relevant.Length&&link["enabled"] is not null&&link["enforced"] is not null&&chain.All(c=>c["gpo_inheritance_blocked"]?.GetValueKind() is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False);
                 string outcome=!known||!observed?"unknown":!link.True("enabled")?"disabled":blocked&&!link.True("enforced")?"blocked":"linked";
-                var wmi=filters.GetValueOrDefault(gpo.Text("wmi_filter_id"));string wmiState=gpo.Text("wmi_filter_id").Length==0?"not_applicable":wmi?["source_state"].Text("status") is {Length:>0} ws?ws:"not_collected";partial|=!known||wmiState is not ("observed" or "not_applicable");
+                var wmi=filters.GetValueOrDefault(gpo.Text("wmi_filter_id"));
+                string wmiState=wmi?["source_state"].Text("status") is {Length:>0} ws?ws
+                    :gpo["source_states"]?["wmi_filter"].Text("status") is {Length:>0} gs?gs
+                    :gpo.Text("wmi_filter_id").Length==0?"not_applicable":"not_collected";
+                partial|=!known||wmiState is not ("observed" or "not_applicable");
                 var row=new JsonObject { ["id"]=link.Text("id")+":"+scope.Text("id"),["gpo_id"]=gpo["id"]?.DeepClone(),["gpo_guid"]=gpo["guid"]?.DeepClone(),["gpo_name"]=gpo["display_name"]?.DeepClone(),["scope_name"]=scope["name"]?.DeepClone(),["scope_type"]=scope["scope_type"]?.DeepClone(),["scope_dn"]=scope["distinguished_name"]?.DeepClone(),["link_id"]=link["id"]?.DeepClone(),["order"]=link["order"]?.DeepClone(),["enabled"]=link["enabled"]?.DeepClone(),["enforced"]=link["enforced"]?.DeepClone(),["inherited"]=!direct,["inheritance_blocked"]=scope["gpo_inheritance_blocked"]?.DeepClone(),["outcome"]=outcome,["path"]=chain.Length>0?string.Join(" → ",chain.Select(c=>c.Text("name") is {Length:>0} n?n:c.Text("id"))):root.Text("name"),["gpo_status"]=gpo["gpo_status"]?.DeepClone(),["wmi_filter_id"]=gpo["wmi_filter_id"]?.DeepClone(),["wmi_name"]=wmi?["name"]?.DeepClone(),["wmi_queries"]=Array(wmi.Rows("queries").Select(q=>(JsonNode)JsonValue.Create(q.Text("namespace")+": "+q.Text("query"))!)),["wmi_state"]=wmiState };
                 if(Contains(row,query)) rows.Add(row);if(rows.Count>=maxRows) { truncated=true;break; }
             }

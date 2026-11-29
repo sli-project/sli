@@ -3,7 +3,7 @@ import { formatNumber } from "../../shared/format";
 import { auditMode, auditPath, auditSubcategory } from "./gpo-audit-setting";
 
 export type Setting = { id: string; side: "computer" | "user"; setting_name?: string; category?: string;
-  extension?: string; path?: string; value_display?: string; audit_mode?: string };
+  extension?: string; path?: string; value_display?: string; audit_mode?: string; source_xml_path?: string; source_status?: string };
 
 type DisplayFormat = "flag" | "inverted" | "seconds" | "minute" | "day" | "characters" | "attempts" | "passwords";
 type KnownSetting = [MessageKey, DisplayFormat, MessageKey?];
@@ -17,6 +17,10 @@ const registryPolicies: Record<string, KnownSetting> = {
   "software\\policies\\microsoft\\windows\\personalization\\nolockscreencamera": ["reports.gpo.registry.lock_screen_camera", "flag"],
   "software\\policies\\microsoft\\windows\\windowsupdate\\au\\noautorebootwithloggedonusers": ["reports.gpo.registry.suppress_restart", "flag"],
   "software\\policies\\microsoft\\windows\\powershell\\scriptblocklogging\\enablescriptblocklogging": ["reports.gpo.registry.script_block_logging", "flag", "reports.gpo.registry.script_block_logging_description"],
+  "system\\currentcontrolset\\services\\lanmanserver\\parameters\\enablesecuritysignature": ["reports.gpo.registry.server_sign_if_agreed", "flag"],
+  "system\\currentcontrolset\\services\\lanmanserver\\parameters\\requiresecuritysignature": ["reports.gpo.registry.server_sign_always", "flag"],
+  "system\\currentcontrolset\\services\\lanmanworkstation\\parameters\\enablesecuritysignature": ["reports.gpo.registry.client_sign_if_agreed", "flag"],
+  "system\\currentcontrolset\\services\\lanmanworkstation\\parameters\\requiresecuritysignature": ["reports.gpo.registry.client_sign_always", "flag"],
 };
 
 const accountPolicies: Record<string, KnownSetting> = {
@@ -44,6 +48,38 @@ const userRights: Record<string, MessageKey> = {
   SeBackupPrivilege: "reports.gpo.right.backup",
   SeRestorePrivilege: "reports.gpo.right.restore",
   SeDebugPrivilege: "reports.gpo.right.debug",
+  SeAuditPrivilege: "reports.gpo.right.audit",
+  SeAssignPrimaryTokenPrivilege: "reports.gpo.right.primary_token",
+  SeChangeNotifyPrivilege: "reports.gpo.right.bypass_traverse",
+  SeImpersonatePrivilege: "reports.gpo.right.impersonate",
+  SeIncreaseQuotaPrivilege: "reports.gpo.right.adjust_quotas",
+  SeLoadDriverPrivilege: "reports.gpo.right.load_driver",
+  SeMachineAccountPrivilege: "reports.gpo.right.join_domain",
+  SeRemoteShutdownPrivilege: "reports.gpo.right.remote_shutdown",
+  SeSecurityPrivilege: "reports.gpo.right.manage_audit",
+  SeShutdownPrivilege: "reports.gpo.right.shutdown",
+  SeSystemtimePrivilege: "reports.gpo.right.system_time",
+  SeTakeOwnershipPrivilege: "reports.gpo.right.take_ownership",
+  SeIncreaseBasePriorityPrivilege: "reports.gpo.right.increase_priority",
+  SeSystemEnvironmentPrivilege: "reports.gpo.right.firmware",
+  SeProfileSingleProcessPrivilege: "reports.gpo.right.profile_process",
+  SeSystemProfilePrivilege: "reports.gpo.right.profile_system",
+  SeUndockPrivilege: "reports.gpo.right.undock",
+  SeManageVolumePrivilege: "reports.gpo.right.manage_volume",
+  SeCreatePagefilePrivilege: "reports.gpo.right.page_file",
+  SeCreatePermanentPrivilege: "reports.gpo.right.permanent_objects",
+  SeCreateSymbolicLinkPrivilege: "reports.gpo.right.symbolic_links",
+  SeDelegateSessionUserImpersonatePrivilege: "reports.gpo.right.session_impersonation",
+  SeSyncAgentPrivilege: "reports.gpo.right.sync_directory",
+  SeTimeZonePrivilege: "reports.gpo.right.time_zone",
+  SeRelabelPrivilege: "reports.gpo.right.relabel",
+  SeLockMemoryPrivilege: "reports.gpo.right.lock_memory",
+  SeIncreaseWorkingSetPrivilege: "reports.gpo.right.working_set",
+  SeCreateTokenPrivilege: "reports.gpo.right.create_token",
+  SeTrustedCredManAccessPrivilege: "reports.gpo.right.credential_manager",
+  SeTcbPrivilege: "reports.gpo.right.operating_system",
+  SeEnableDelegationPrivilege: "reports.gpo.right.enable_delegation",
+  SeCreateGlobalPrivilege: "reports.gpo.right.global_objects",
   Members: "reports.gpo.right.members",
 };
 
@@ -58,7 +94,6 @@ export const gpoSettingMetadata = (name?: string) => ["blocked", "admsetting", "
 const account = (row: Setting) => row.category === "Account Policy" || row.category === "Account" || /(?:^|\/)Account\//i.test(row.path ?? "");
 
 function formatValue(value?: string, format?: DisplayFormat): string | undefined {
-  if (value === maskedValue) return t("reports.gpo.value_hidden");
   if (!value) return undefined;
   const flag = value.toLowerCase();
   if ((format === "flag" || format === "inverted") && /^(true|false|0|1)$/.test(flag)) {
@@ -86,18 +121,22 @@ export function displaySetting(row: Setting) {
   const masked = row.value_display === maskedValue;
   if (row.category === "AuditSetting") return {
     ...row, category: t("reports.gpo.audit.category"), path: auditPath(row.side),
-    setting_name: auditSubcategory(name), value_display: masked ? formatValue(row.value_display) : auditMode(row.value_display) ?? row.value_display,
+    setting_name: auditSubcategory(name), value_display: masked ? t("reports.gpo.masked_setting") : auditMode(row.value_display) ?? row.value_display,
     masked, description: undefined,
   };
 
   let category = gpoSettingLabel(row.category) || t("reports.gpo.settings");
   let settingName = gpoSettingLabel(name);
   let known: KnownSetting | undefined;
-  if (row.category === "Registry") {
-    const key = path?.toLowerCase().replace(/^(?:hklm|hkey_local_machine|hkcu|hkey_current_user)\\/, "");
+  const securityOption = /^security\s*options$/i.test(row.category ?? "");
+  const keyName = /^(?:key\s*name|key\s*path)$/i.test(name ?? "");
+  const registry = row.category === "Registry" || securityOption && keyName;
+  if (registry) {
+    if (securityOption && keyName && !masked) path = row.value_display;
+    const key = path?.toLowerCase().replace(/^(?:hklm|hkey_local_machine|hkcu|hkey_current_user|machine|user)\\/, "");
     known = key && Object.hasOwn(registryPolicies, key) ? registryPolicies[key] : undefined;
     category = t("reports.gpo.registry");
-    settingName = name || path?.split("\\").at(-1) || t("reports.gpo.registry_setting");
+    settingName = name && !keyName && !name.includes("\\") ? name : path?.split("\\").at(-1) || t("reports.gpo.registry_setting");
   } else if (row.category === "Account Policy") {
     known = name && Object.hasOwn(accountPolicies, name) ? accountPolicies[name] : undefined;
     category = t("reports.gpo.account_policy");
@@ -107,12 +146,17 @@ export function displaySetting(row: Setting) {
     path = t("reports.gpo.right.path", {
       side: t(row.side === "computer" ? "reports.gpo.audit.computer_configuration" : "reports.gpo.audit.user_configuration"),
     });
+  } else if (securityOption) {
+    category = t("reports.gpo.security_options");
+    if (/^setting\s*(?:number|boolean|string)$/i.test(name ?? "")) settingName = t("reports.gpo.value");
   } else if (!name || /^(name|value|boolean|string|number|sid)$/i.test(name)) {
     settingName = path?.split("/").filter(Boolean).map(gpoSettingLabel).join(" / ") || category;
   }
   const format = known?.[1] ?? (name?.toLowerCase() === "boolean" ? "flag" : undefined);
   return { ...row, category, setting_name: known ? t(known[0]) : settingName || category, path,
-    value_display: formatValue(row.value_display, format), masked, description: known?.[2] ? t(known[2]) : undefined };
+    value_display: masked ? t(registry ? "reports.gpo.masked_registry" : "reports.gpo.masked_setting")
+      : formatValue(securityOption && keyName ? undefined : row.value_display, format), masked,
+    description: known?.[2] ? t(known[2]) : undefined };
 }
 
 export function displaySettings(settings: Setting[]) {
