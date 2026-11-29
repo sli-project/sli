@@ -17,19 +17,24 @@ public sealed partial class EntityReader
         string raw = EntityReadInput.First(query, "limit", "30")!;
         int limit = Math.Clamp(EntityReadInput.Limit(raw, 30, $"invalid literal for int() with base 10: '{raw}'", emptyDefault: false), 1, 100);
         bool scoped = caps.Policies.Any(p => p.CapabilityKey == "objects.view") || caps.ResourceCapabilities.Contains("objects.view");
-        int scan = scoped ? 500 : limit + 1;
+        bool computers = type == "computer";
+        int scan = scoped ? 500 : computers ? Math.Min(500, (limit + 1) * 5) : limit + 1;
         var args = new Dictionary<string, object> { ["limit"] = scan }; var conditions = new List<string>();
         if (q.Length > 0) { conditions.Add("(lower(entity.display_name) like lower(@q) or lower(entity.natural_key) like lower(@q))"); args["q"] = "%" + q + "%"; }
         if (type.Length > 0) { conditions.Add("entity_type.value=any(@types)"); args["types"] = Aliases.GetValueOrDefault(type, []).Append(type).Distinct().Order(StringComparer.Ordinal).ToArray(); }
         string where = conditions.Count == 0 ? "" : "where " + string.Join(" and ", conditions);
+        string preferred = computers ? "case when entity_type.value='ad_computer' then 0 else 1 end," : "";
         var rows = await Read($"""
-            select entity.id,entity_type.value as object_type,entity.display_name,entity.natural_key,entity.domain_id,entity.server_id,entity.first_seen_utc,entity.last_seen_utc
-            from entities_v2_active entity join storage_v2_entity_type entity_type on entity_type.id=entity.entity_type_id {where}
-            order by entity.last_seen_utc desc nulls last,entity.id desc limit @limit
+            select entity.id,entity_type.value as object_type,entity.display_name,entity.natural_key,entity.domain_id,entity.server_id,entity.first_seen_utc,entity.last_seen_utc,
+                   domain.fqdn as domain_fqdn
+            from entities_v2_active entity join storage_v2_entity_type entity_type on entity_type.id=entity.entity_type_id
+            left join domains domain on domain.id=entity.domain_id {where}
+            order by {preferred}entity.last_seen_utc desc nulls last,entity.id desc limit @limit
             """, args, ct, 5);
         var allowed = rows.OfType<JsonObject>().Where(r => Allows(caps, "objects.view", r)).ToArray();
+        var distinct = computers ? DistinctComputers(allowed) : allowed;
         var items = new JsonArray();
-        foreach (var row in allowed.Take(limit))
+        foreach (var row in distinct.Take(limit))
         {
             string display = Text(row, "display_name"); if (display.Length == 0) display = Text(row, "natural_key"); if (display.Length == 0) display = Text(row, "id");
             items.Add(new JsonObject { ["object_type"] = Text(row, "object_type"), ["object_id"] = Text(row, "id"), ["display_name"] = display,
@@ -37,8 +42,25 @@ public sealed partial class EntityReader
                 ["first_seen_utc"] = row["first_seen_utc"]?.DeepClone(), ["last_seen_utc"] = row["last_seen_utc"]?.DeepClone(), ["source"] = "Storage V2", ["freshness"] = row["last_seen_utc"] is null ? "unknown" : "observed" });
         }
         return new() { ["api_version"] = "v4", ["query"] = q, ["object_type"] = type.Length == 0 ? null : type, ["state"] = items.Count == 0 ? "empty" : "available", ["items"] = items,
-            ["has_more"] = allowed.Length > limit || scoped && rows.Count == scan, ["scope_filtered"] = allowed.Length != rows.Count,
+            ["has_more"] = distinct.Length > limit || (scoped || computers) && rows.Count == scan, ["scope_filtered"] = allowed.Length != rows.Count,
             ["limits"] = new JsonObject { ["items"] = limit, ["scanned"] = rows.Count, ["scope_scan_max"] = scan, ["scope_truncated"] = scoped && rows.Count == scan, ["total_count"] = "not_calculated" } };
+    }
+    static JsonObject[] DistinctComputers(JsonObject[] rows)
+    {
+        static string Host(JsonObject row)
+        {
+            string name = Text(row, "display_name", Text(row, "natural_key")).Split('\\').Last().Trim().TrimEnd('.', '$');
+            string domain = Text(row, "domain_fqdn").Trim().TrimEnd('.');
+            string suffix = "." + domain;
+            if (domain.Length > 0 && name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                name = name[..^suffix.Length];
+            return name.ToUpperInvariant();
+        }
+        var canonical = rows.Where(row => Text(row, "object_type") == "ad_computer" && row["domain_id"] is not null)
+            .GroupBy(row => (Domain: Text(row, "domain_id"), Host: Host(row)))
+            .Where(group => group.Key.Host.Length > 0 && group.Count() == 1).Select(group => group.Key).ToHashSet();
+        return rows.Where(row => Text(row, "object_type") is not ("computer" or "server" or "domain_controller" or "asset")
+            || row["domain_id"] is null || !canonical.Contains((Text(row, "domain_id"), Host(row)))).ToArray();
     }
     public static void ValidateObjectType(string type)
     {

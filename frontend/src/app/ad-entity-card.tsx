@@ -13,7 +13,7 @@ import { groupMembershipRowsView } from "./entity-ad-relations";
 import { eventEvidenceHref, exactNavigationId } from "./event-presentation";
 import { withReturnTo } from "./report-v2/legacy";
 import { objectTypeLabel } from "./report-labels";
-import { ComputerFacts } from "./report-v2/ComputersPanel";
+import { ComputerFacts, computerLogonsLink } from "./report-v2/ComputersPanel";
 import { EntityChangesLink, useEntityOpenProblems, useEntityReportAccess } from "../plugins/ad/EntityCardReports";
 import { UserLogonActivity, useUserCardDetail, UserPrivileges, UserRawData } from "../plugins/ad/UserCard";
 import { userActivitySource, userDeviations, userDisplayText, userObjects, userText } from "../plugins/ad/UserChecks";
@@ -88,33 +88,6 @@ function EntityEvents({ data, bounds, zone, returnTo }: {
   </>;
 }
 
-function ComputerLogons({ scope, bounds, zone }: {
-  scope: { entity_id: string; domain: string }; bounds: { from: string; to: string }; zone: string;
-}) {
-  const query = useInfiniteQuery({
-    queryKey: ["entity-card-computer-logons", scope, bounds, zone],
-    queryFn: ({ pageParam }) => {
-      const params = new URLSearchParams({ domain: scope.domain, ...bounds, period: "custom", tz: zone });
-      if (pageParam) params.set("cursor", pageParam);
-      return api.reportV2Detail("ad.computer-logons", scope.entity_id, params);
-    },
-    initialPageParam: null as string | null,
-    getNextPageParam: (page) => page.has_more ? page.next_cursor : null,
-    retry: false,
-  });
-  if (query.isLoading) return <StateView state="loading"/>;
-  const pages = query.data?.pages ?? [];
-  if (pages[0]?.state === "denied") return <StateView state="denied"/>;
-  if (query.isError && !pages.length || pages[0]?.state === "error")
-    return <StateView state="error" detail={t("entities.card.activityError")} onRetry={() => void query.refetch()}/>;
-  const rows = pages.flatMap((page) => page.items);
-  if (!rows.length) return <p>{pages[0]?.state === "empty" ? t("entities.card.periodEmpty") : EMPTY_VALUE}</p>;
-  return <DataTable caption={t("entities.card.logons")} rows={rows} rowKey={(row) => String(row.row_id)} columns={[
-    { key: "user_name", label: t("reports.computers.account") },
-    { key: "observed_at_utc", label: t("reports.computers.time"), render: (row) => formatDateTime(userText(row.observed_at_utc), zone) },
-  ]} hasMore={query.hasNextPage} loadingMore={query.isFetchingNextPage} onLoadMore={() => void query.fetchNextPage()}/>;
-}
-
 export function AdEntityCard({ data, object, fields, requestedTab, selectTab, returnTo, location, timeZone }: {
   data: EntityWorkspaceDetail; object?: V4ObjectDetail; fields: Parameters<typeof shortEntityProfile>[1];
   requestedTab: string; selectTab: (tab: string) => void; returnTo: string; location: string; timeZone: string;
@@ -154,13 +127,11 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
   });
   const open = useEntityOpenProblems(scope, allowProblems, 50);
   const facts = allowInventory ? computer.data?.items[0] : undefined;
-  const activityTab = user ? "activity" : "logons";
   const privileges = user && (userObjects(card.data?.privilege_paths).length > 0 || userObjects(card.data?.direct_memberships).length > 0);
   const items = [
     { key: "important", label: t("entities.card.important") },
     { key: "properties", label: t("entities.card.properties") },
-    ...(scope && (user ? allowInventory : allowComputerLogons && facts?.computer_type === "workstation")
-      ? [{ key: activityTab, label: user ? t("reports.ad.users.card.activity") : t("entities.card.logons") }] : []),
+    ...(scope && user && allowInventory ? [{ key: "activity", label: t("reports.ad.users.card.activity") }] : []),
     ...((privileges || object?.tabs.some((tab) => tab.id === "groups" && tab.available))
       ? [{ key: "groups", label: t("entities.card.groups") }] : []),
     { key: "events", label: t("entities.tab.events") },
@@ -172,7 +143,7 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
   const login = userDisplayText(card.data?.sam) ?? userDisplayText(fields.get("sam_account_name")?.value)
     ?? userDisplayText(fields.get("login")?.value) ?? userDisplayText(fields.get("user_principal_name")?.value);
   const name = user ? userDisplayText(entity.display_name) ?? login ?? t("entities.unnamedEntity")
-    : entity.display_name || entity.natural_key || t("entities.unnamedEntity");
+    : (entity.display_name || t("entities.unnamedEntity")).slice(0, 512);
   const problemsHref = withReturnTo(`/app/report/security.problems?${open.params}`, location);
   const problemRows = (allowProblems ? open.query.data?.items ?? [] : []).flatMap((row): AttentionRow[] => {
     const rowId = exactNavigationId(row.id, "entity_id");
@@ -217,11 +188,14 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
     <PageHeader title={name} subtitle={user && login && login !== name ? login : objectTypeLabel(entity.type)}
       actions={<a className="sli-ds-button" href={returnTo}>{t("entities.crumbs.back")}</a>}/>
     {scope ? <div className="sli-ds-list__actions">
-      {allowProblems ? <a href={problemsHref}>{open.count === null ? t("reports.ad.users.card.problems")
+      {allowProblems && (user || open.count !== 0) ? <a href={problemsHref}>{open.count === null ? t("reports.ad.users.card.problems")
         : t("reports.ad.users.card.open_problems", { count: formatNumber(open.count) })} →</a> : null}
       {checksCount !== null && (!user || checksCount > 0) ? <Button aria-pressed={showChecks} onClick={() => selectTab(showChecks ? "important" : "checks")}>
         {t("entities.card.failedChecksCount", { count: formatNumber(checksCount) })}</Button> : null}
       {allowChanges ? <EntityChangesLink scope={scope} bounds={bounds} timeZone={zone} returnTo={location} hideZero={user}/> : null}
+      {!user && allowComputerLogons && facts?.computer_type === "workstation"
+        ? <a href={withReturnTo(computerLogonsLink(facts, new URLSearchParams({ ...bounds, period: "custom" })), location)}>
+          {t("reports.computers.logons_link")} →</a> : null}
     </div> : null}
     <Tabs items={items} active={active} onChange={selectTab}><TabList label={t("entities.tabs.aria")}/><TabPanel>
       {active === "important" ? <>
@@ -238,8 +212,9 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
               && open.query.data?.state !== "error" && checks.data?.state !== "error" ? <p>{EMPTY_VALUE}</p> : null}
       </> : null}
       {active === "properties" ? <>
-        {user && card.isError || !user && computer.isError ? <StateView state="error" detail={t("entities.card.propertiesError")}
+        {user && card.isError || !user && (computer.isError || computer.data?.state === "error") ? <StateView state="error" detail={t("entities.card.propertiesError")}
           onRetry={() => void (user ? card : computer).refetch()}/> : null}
+        {!user && computer.isLoading ? <StateView state="loading"/> : null}
         {!user && facts ? <ComputerFacts row={facts}/> : <FactList facts={[
           ...(user && typeof enabled === "boolean" ? [{ label: t("reports.ad.users.card.ad_state"),
             value: t(enabled ? "reports.ad.users.card.enabled" : "reports.ad.users.card.disabled") }] : []),
@@ -265,7 +240,6 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
       {active === "activity" ? userActivity.isLoading ? <StateView state="loading"/>
         : userActivity.isError ? <StateView state="error" detail={t("entities.card.activityError")} onRetry={() => void userActivity.refetch()}/>
           : <UserLogonActivity row={userActivity.data ?? {}} returnTo={location} showChart={false}/> : null}
-      {active === "logons" && scope ? <ComputerLogons scope={scope} bounds={bounds} zone={zone}/> : null}
       {active === "events" ? <EntityEvents data={data} bounds={bounds} zone={zone} returnTo={location}/> : null}
     </TabPanel></Tabs>
   </section>;

@@ -20,7 +20,7 @@ type Check = {
   why: string | null; action: string | null; observed: string | null; actor: string | null;
   objects: ComputerPreview[];
 };
-const text = (value: unknown) => typeof value === "string" && value.trim() ? value : null;
+const text = (value: unknown) => typeof value === "string" && value.trim() ? value.trim().slice(0, 512) : null;
 const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 
 export function computerRole(value: unknown) {
@@ -110,7 +110,7 @@ export function ComputerChecks({ result, onSelect, params, entityHref }: {
 }) {
   const { formatDateTime } = useDateFormatters();
   const checks = (result?.items ?? []).filter((row) => row.section !== "not_evaluated").map(checkModel)
-    .filter((check) => check.status !== null || check.total !== null || check.newCount !== null);
+    .filter((check) => check.total !== 0 && (check.status !== null || check.total !== null || check.newCount !== null));
   const item = (check: Check): ReviewItem => ({
     key: check.key, title: check.title, severity: check.severity,
     status: check.status ?? formatDateTime(check.observed ?? text(result?.coverage.observed_at_utc)),

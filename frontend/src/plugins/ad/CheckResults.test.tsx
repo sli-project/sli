@@ -16,7 +16,7 @@ const page = (items: Record<string, unknown>[]): ReportResultDto => ({
   filter_options: {}, limitations: [], window: {},
 });
 
-it("omits unassessed computer checks while retaining zero and supplied counts", () => {
+it("omits unassessed checks and checks with no affected computers", () => {
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
   setLocale("ru");
   const base = { severity: "medium", severity_text: "Средняя", status: "not_evaluated", status_text: "Не оценено", total: null, new_count: null };
@@ -32,7 +32,7 @@ it("omits unassessed computer checks while retaining zero and supplied counts", 
   </QueryClientProvider>);
   expect(screen.queryByText("Unassessed check")).toBeNull();
   expect(screen.queryByText("Unassessed hygiene")).toBeNull();
-  expect(screen.getByText("Zero check").closest("summary")?.querySelector(".sli-ds-review-list__total")?.textContent).toBe("0");
+  expect(screen.queryByText("Zero check")).toBeNull();
   const observed = screen.getByText("Observed check").closest("summary")!;
   expect(observed.querySelector(".sli-ds-review-list__total")?.textContent).toBe("4");
   expect(observed.querySelector(".sli-ds-review-list__new")?.textContent).toBe("0");

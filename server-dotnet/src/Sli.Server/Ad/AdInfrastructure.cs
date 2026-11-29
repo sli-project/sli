@@ -127,15 +127,28 @@ internal static class AdInfrastructure
     public static List<JsonObject> Compose(IReadOnlyList<JsonObject> entities, JsonObject parameters)
     {
         var rows = new List<JsonObject>();
+        var controllers = entities.Where(entity => entity.Text("entity_type") == "ad_computer"
+                && entity.Text("source_section") == "domain_health")
+            .Select(entity => (Entity: entity, Attributes: JsonNode.Parse(entity.Text("record")!)?["attributes"]))
+            .Where(controller => controller.Attributes.Text("infrastructure_role") == "domain_controller")
+            .ToLookup(controller => controller.Entity.Int("domain_id"));
         var domainEntities = entities.Where(entity => entity.Text("entity_type") == "domain")
             .DistinctBy(entity => entity.Int("domain_id")).ToDictionary(entity => entity.Int("domain_id"), entity => entity.Int("entity_id"));
         foreach (var entity in entities)
         {
             var record = JsonNode.Parse(entity.Text("record")!)!; var attrs = record["attributes"]!.AsObject(); string kind = entity.Text("entity_type")!;
             if (kind == "ad_computer") {if(entity.Text("source_section")!="domain_health"||attrs.Text("infrastructure_role")!="domain_controller")continue;kind="domain_controller";}
+            const string ntds = "CN=NTDS Settings,CN=";
+            string? dcHost = kind == "domain_controller" && attrs.Text("distinguished_name") is { } dn
+                && dn.StartsWith(ntds, StringComparison.OrdinalIgnoreCase) ? dn[ntds.Length..].Split(',', 2)[0] : null;
+            var candidates = dcHost is null ? [] : controllers[entity.Int("domain_id")].Where(controller =>
+                (controller.Attributes.Text("dns_host_name")?.Split('.')[0] ?? controller.Entity.Text("display_name")?.Split('.')[0])
+                    ?.Equals(dcHost, StringComparison.OrdinalIgnoreCase) == true).ToArray();
+            var canonical = candidates.Length == 1 ? candidates[0].Attributes as JsonObject : null;
             foreach (var (templateKind, field, template) in ControlTemplates())
             {
                 if (templateKind != kind || !attrs.ContainsKey(field)) continue;
+                if (canonical?.ContainsKey(field) == true) continue;
                 var actual = attrs.Text(field) == "not_collected" ? null : attrs[field];
                 string? value = actual?.ToString();
                 string qualification = template.Text("authority") == "not_defined" ? "policy_not_defined" : field switch
@@ -159,6 +172,11 @@ internal static class AdInfrastructure
                 row["row_id"] = entity.Int("entity_id").ToString(CultureInfo.InvariantCulture) + ":" + template.Text("control_id");
                 foreach (string key in new[] { "entity_id", "domain_id", "domain_name", "source_section", "observed_at_utc" }) row[key] = entity[key]?.DeepClone();
                 row["entity_type"] = kind; row["entity_name"] = entity["display_name"]?.DeepClone();
+                if (dcHost is not null)
+                {
+                    row["entity_name"] = dcHost;
+                    row["entity_id"] = candidates.Length == 1 ? candidates[0].Entity["entity_id"]?.DeepClone() : null;
+                }
                 if (kind == "password_policy" && domainEntities.TryGetValue(entity.Int("domain_id"), out var domainEntity)) row["domain_entity_id"] = domainEntity;
                 SetObservedValue(row, actual);
                 row["qualification"] = qualification; row["authority_text"] = template.Text("authority") switch { "collector_diagnostic" => "Проверка контроллера", "report_rule_v1" => "Правило отчёта", _ => "Политика организации не задана" };

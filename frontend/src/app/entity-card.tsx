@@ -122,23 +122,28 @@ export function EntityCardPage() {
   const returnTo = safeInvestigationReturnTo(new URLSearchParams(search).get("return_to"), "/app/objects");
   const back = <a className="sli-ds-button" href={returnTo}>{t("entities.crumbs.back")}</a>;
   const requestedTab = new URLSearchParams(search).get("tab") ?? "";
+  const computerPage = new URLSearchParams(search).get("computer") === "true";
   const entityRequest = useMemo(() => {
     try {
       const parameters = entityWorkspaceApiParameters(search, 50);
+      if (computerPage) parameters.set("summary", "computer");
       return { error: null, parameters, key: parameters.toString() };
     } catch (error) {
       return { error: error instanceof Error ? error.message : "invalid_context", parameters: null, key: "invalid-context" };
     }
-  }, [search]);
+  }, [search, computerPage]);
   const urlVpnParameters = useMemo(() => {
     try { return entityVpnApiParameters(search, 50); } catch { return null; }
   }, [search]);
   const detail = useQuery({ queryKey: ["entity", entityId, entityRequest.key], queryFn: ({ signal }) => {
     const parameters = new URLSearchParams(entityRequest.parameters!);
-    parameters.set("view", "card");
+    if (!computerPage) parameters.set("view", "card");
     return api.entityWorkspace(entityId, parameters, signal);
-  }, enabled: !entityRequest.error, staleTime: 30_000, refetchOnWindowFocus: false });
-  const object = useQuery({ queryKey: ["v4", "object", "entity", entityId], queryFn: () => api.v4Object("entity", entityId), enabled: !entityRequest.error, staleTime: 30_000, refetchOnWindowFocus: false, retry: false });
+  }, enabled: !entityRequest.error, staleTime: 30_000, refetchOnWindowFocus: false, retry: computerPage ? false : undefined });
+  const object = useQuery({ queryKey: ["v4", "object", "entity", entityId], queryFn: () => api.v4Object("entity", entityId),
+    enabled: !entityRequest.error && (!computerPage || Boolean(detail.data) &&
+      (detail.data?.entity.type !== "ad_computer" || ["properties", "overview", "groups"].includes(requestedTab))),
+    staleTime: 30_000, refetchOnWindowFocus: false, retry: false });
   const serverTabs = new Set((object.data?.tabs ?? []).filter((tab) => tab.available).map((tab) => tab.id));
   const entityType = object.data?.object.object_type ?? detail.data?.entity.type ?? null;
   const adCard = detail.data?.entity.type === "ad_user" || detail.data?.entity.type === "ad_computer";
@@ -167,7 +172,8 @@ export function EntityCardPage() {
       <StateView state="unavailable" detail={t("entities.error.invalidContextDetail", { error: String(entityRequest.error) })}/></section>;
   }
   if (detail.isLoading) {
-    return <section className="sli-ds-report"><PageHeader title={t("entities.title")} actions={back}/><StateView state="loading"/></section>;
+    return <section className="sli-ds-report"><PageHeader title={computerPage ? objectTypeLabel("ad_computer") : t("entities.title")}
+      actions={back}/><StateView state="loading"/></section>;
   }
   if (detail.isError || !detail.data) {
     const failure = отказЗапроса(detail.error as { status?: number; code?: string } | null, t("entities.entityGenitive"));

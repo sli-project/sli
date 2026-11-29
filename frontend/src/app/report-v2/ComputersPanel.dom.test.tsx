@@ -23,6 +23,17 @@ afterEach(() => {
 
 const workstation = { entity_id: 7, display_name: "PC-TEST", computer_type: "workstation" };
 
+it("shows one OS build and keeps directory identifiers out of the visible quick view", () => {
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ComputerPanel row={{ ...workstation, operating_system: "Windows 10 Pro", operating_system_version: "10.0 (19045)",
+      operating_system_build: "19045", distinguished_name: "CN=PC-TEST,DC=example,DC=test" }}
+      logons={false} logonParams="" onClose={() => {}} timeZone="UTC"/>
+  </QueryClientProvider>);
+  expect(screen.getByText("Windows 10 Pro (19045)")).toBeTruthy();
+  expect(screen.getByText(/CN=PC-TEST/).closest("details")?.open).toBe(false);
+  expect(screen.queryByRole("tablist")).toBeNull();
+});
+
 it("shows observed computer facts and uses dashes for missing inventory cells", () => {
   const logon = "2026-01-12T10:49:00Z";
   const keys = ["display_name", "computer_type", "operating_system", "last_logon_utc"];
@@ -63,8 +74,9 @@ it("shows the agent version and last contact in the inventory", () => {
   const rows = [
       { entity_id: 1, sli_agent: { state: "installed", version: "1.2.3", last_seen_utc: stamp } },
       { entity_id: 2, sli_agent: { state: "silent", version: "2.3.4", last_seen_utc: stamp } },
-      { entity_id: 3, sli_agent: { state: "absent" } },
+      { entity_id: 3, computer_type: "domain_controller", sli_agent: { state: "absent" } },
       { entity_id: 4, sli_agent: { state: "unknown" } },
+      { entity_id: 5, computer_type: "workstation", sli_agent: { state: "absent" } },
     ];
   render(<DataTable caption="Computers" columns={computerInventoryColumns(columns, "UTC", vi.fn())}
     rows={rows} rowKey={(row) => String(row.entity_id)}/>);
@@ -73,6 +85,7 @@ it("shows the agent version and last contact in the inventory", () => {
     `2.3.4 · ${t("reports.computers.agent_silent", { time })}`,
     t("reports.ad.additions.agent.absent"),
     "—",
+    "",
   ]);
 });
 
@@ -95,11 +108,23 @@ it("uses the available last logon in the computer card when the replicated times
     <ComputerPanel row={{ ...workstation, ad_last_logon_utc: null, last_logon_utc: lastLogon, last_logon_source: "domain_controllers" }}
       logons={false} logonParams="" onClose={() => {}} timeZone="UTC"/>
   </QueryClientProvider>);
-  expect(screen.getByRole("tab", { name: t("reports.computers.important"), selected: true })).toBeTruthy();
-  fireEvent.click(screen.getByRole("tab", { name: t("reports.computers.details") }));
   expect(screen.getByText(t("reports.computers.last_logon"))).toBeTruthy();
   expect(screen.getByText(`${formatDateTime(lastLogon, true, "UTC")} · ${t("reports.computers.last_logon_source.domain_controllers")}`)).toBeTruthy();
   expect(container.textContent).not.toContain("lastLogonTimestamp");
+});
+
+it("uses a newer successful journal logon for the exact domain controller", async () => {
+  access.reports = [{ report_key: "events.journal", allowed: true }];
+  const lastLogon = "2026-01-12T10:49:00Z";
+  const read = vi.spyOn(api, "reportV2Data").mockResolvedValue(page([{ event_id: 4624, time_created_utc: lastLogon }]));
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ComputerPanel row={{ ...workstation, computer_type: "domain_controller", domain_id: 7, dns_host_name: "dc.example.test",
+      last_logon_utc: "2026-01-10T10:49:00Z", last_logon_source: "active_directory" }}
+      logons={false} logonParams="" onClose={() => {}} timeZone="UTC"/>
+  </QueryClientProvider>);
+  expect(await screen.findByText(`${formatDateTime(lastLogon, true, "UTC")} · ${t("reports.computers.last_logon_source.windows_event")}`)).toBeTruthy();
+  expect(read.mock.calls[0][0]).toBe("events.journal");
+  expect(Object.fromEntries(read.mock.calls[0][1])).toMatchObject({ domain: "7", computer: "dc.example.test", event_code: "4624", limit: "1" });
 });
 
 it("links to the exact computer's domain changes and uses the destination report count", async () => {

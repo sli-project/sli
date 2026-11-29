@@ -509,7 +509,7 @@ test('computer checks: a short list fits without data commentary', async ({ page
   await testInfo.attach('computers-after.png', { path: screenshot, contentType: 'image/png' });
 });
 
-test('computer inventory card stays beside its list at 1920 and 2560', async ({ page }, testInfo) => {
+test('computer inventory drawer fits at 1920 and 2560', async ({ page }, testInfo) => {
   const { unexpected } = await installStandardFixtures(page, 16, 1, { locale: 'ru', theme: 'light', computerObjects: true });
   for (const width of [1920, 2560]) {
     await page.setViewportSize({ width, height: 1080 });
@@ -517,14 +517,16 @@ test('computer inventory card stays beside its list at 1920 and 2560', async ({ 
     const table = page.getByRole('table', { name: 'Все компьютеры' });
     const computer = page.getByRole('link', { name: 'Объект 1', exact: true });
     await table.getByRole('row').filter({ has: computer }).press('Enter');
-    const card = page.getByRole('complementary', { name: 'Объект 1' });
+    const card = page.getByRole('dialog', { name: 'Объект 1' });
     await expect(card).toBeVisible();
+    await expect(card).toHaveAttribute('aria-modal', 'true');
     const list = await table.boundingBox();
     const detail = await card.boundingBox();
     expect(list).not.toBeNull();
     expect(detail).not.toBeNull();
-    expect(detail!.x).toBeGreaterThanOrEqual(list!.x + list!.width);
-    expect(detail!.x + detail!.width).toBeLessThanOrEqual(width);
+    expect(detail!.x).toBeGreaterThan(list!.x);
+    expect(detail!.x + detail!.width).toBeCloseTo(width, 0);
+    expect(detail!.y).toBeGreaterThanOrEqual(0);
     expect(detail!.y + detail!.height).toBeLessThanOrEqual(1080);
     expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0);
     const expand = card.getByRole('link', { name: 'Открыть карточку компьютера' });
@@ -540,6 +542,8 @@ test('computer inventory card stays beside its list at 1920 and 2560', async ({ 
     expect(returnTo.searchParams.get('domain')).toBe('1');
     await page.screenshot({ path: testInfo.outputPath(`computer-inventory-${width}.png`) });
     console.log(JSON.stringify({ width, list, detail }));
+    await page.keyboard.press('Escape');
+    await expect(card).toBeHidden();
   }
   expect(unexpected).toEqual([]);
 });
@@ -584,11 +588,16 @@ for (const locale of ['ru', 'en']) {
       const current = {
         row_id: '7:password.lockout_threshold', control_id: 'password.lockout_threshold', entity_id: 7,
         entity_type: 'password_policy', label: title, domain_id: 1, domain_name: 'example.test', domain_entity_id: 17,
-        actual_value: 21, expected_condition: condition, qualification: 'failed', observed_at_utc: observed,
+        actual_value: 21, expected_condition: '5–10 попыток', qualification: 'failed', observed_at_utc: observed,
         authority: 'report_rule_v1', source_section: 'domain_posture',
       };
+      const ldap = {
+        ...current, row_id: '17:domain.ldap_signing', control_id: 'domain.ldap_signing', label: 'Требование подписывания LDAP',
+        entity_type: 'domain', entity_id: 17, entity_name: 'example.test', actual_value: 'not_collected', category: 'policies',
+        expected_condition: 'Подписывание обязательно', qualification: 'not_evaluated',
+      };
       await page.route(url => url.pathname === reportPath + '/data' && url.searchParams.get('tab') === 'controls',
-        route => route.fulfill({ json: { ...resultFor(definition, 0), state: 'ok', items: [current], filtered_count: 1 } }));
+        route => route.fulfill({ json: { ...resultFor(definition, 0), state: 'ok', items: [current, ldap], filtered_count: 2 } }));
       await page.route(url => url.pathname.startsWith(reportPath + '/rows/'), async route => {
         const params = new URL(route.request().url()).searchParams;
         expect(params.get('domain')).toBe('1');
@@ -606,7 +615,7 @@ for (const locale of ['ru', 'en']) {
       const history = details.getByRole('table', {
         name: (russian ? 'История значения' : 'Value history') + ' · ' + title + ' · example.test', exact: true,
       });
-      await expect(details.getByRole('link', { name: 'example.test' })).toHaveAttribute('href', /\/app\/entities\/17\?/);
+      await expect(parameter.locator('xpath=ancestor::tr').getByRole('link', { name: 'example.test' })).toHaveAttribute('href', /\/app\/entities\/17\?/);
       await expect(details.getByText(condition, { exact: true })).toBeVisible();
       await expect(history.getByRole('cell', { name: value })).toBeVisible();
       const more = details.getByRole('button', { name: russian ? 'Показать ещё' : 'Show more' });
@@ -637,10 +646,21 @@ for (const locale of ['ru', 'en']) {
       await expect(parameter).toHaveAttribute('aria-expanded', 'false');
       await expect(history).toHaveCount(0);
 
+      const ldapCheck = page.getByRole('button', { name: russian ? ldap.label : 'LDAP signing requirement', exact: true });
+      await expect(ldapCheck.locator('xpath=ancestor::tr').getByRole('cell', {
+        name: russian ? ldap.expected_condition : 'LDAP signing must be required', exact: true,
+      })).toBeVisible();
+      await ldapCheck.press('Enter');
+      await expect(details.getByText(russian ? ldap.expected_condition : 'LDAP signing must be required', { exact: true })).toBeVisible();
+      await expect(details.getByRole('table')).toHaveCount(0);
+
       if (russian && width === 1920) {
         await page.getByRole('tab', { name: 'Коллизии SPN 2', exact: true }).click();
-        const collision = page.getByRole('table', { name: 'Коллизии SPN', exact: true }).getByRole('row', { name: new RegExp(spn) });
-        const links = collision.getByRole('link');
+        const collisions = page.getByRole('table', { name: 'Коллизии SPN', exact: true }).getByRole('row').filter({
+          has: page.getByRole('cell', { name: spn, exact: true }),
+        });
+        const links = collisions.getByRole('link');
+        await expect(collisions).toHaveCount(2);
         await expect(links).toHaveText(['svc_demo_reports', 'svc_demo_archive']);
         const objects = testInfo.outputPath('ad-state-affected-objects.png');
         await page.screenshot({ path: objects });

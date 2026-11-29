@@ -120,8 +120,8 @@ it.each(["ru", "en"] as const)("renders the AD infrastructure list without data-
   const { container } = renderReport(raw.key);
   const table = await screen.findByRole("table");
   expect(within(table).getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(locale === "ru"
-    ? ["Проверка", "Объект", "Факт", "Ожидается", "Источник"]
-    : ["Check", "Object", "Actual", "Expected", "Source"]);
+    ? ["Проверка", "Объект", "Факт", "Ожидается"]
+    : ["Check", "Object", "Actual", "Expected"]);
   expect(within(table).getByText("Synthetic missing check")).toBeTruthy();
   expect(table.querySelector("details")).toBeNull();
   expect(within(table).getByText("Synthetic value only")).toBeTruthy();
@@ -1938,7 +1938,7 @@ it.each([
   window.history.replaceState(null, "", "/app/report/ad.computers.v6?tab=computers&domain=2");
   renderReport(raw.key);
   await userEvent.click(await screen.findByRole("button", { name: "PC-TEST" }));
-  const card = within(await screen.findByRole("complementary", { name: "PC-TEST" }));
+  const card = within(await screen.findByRole("dialog", { name: "PC-TEST" }));
   expect(screen.getByRole("tab", { name: changesTab })).toBeTruthy();
   expect(card.queryByRole("tab", { name: changesTab })).toBeNull();
   if (allowed) {

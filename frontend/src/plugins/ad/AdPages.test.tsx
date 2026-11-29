@@ -119,8 +119,8 @@ it.each(captions)("renders bundled %s with the same caption, rows, export and qu
       return new Response(JSON.stringify(result));
     }
     if (computerLogons) {
-      result.items = [{ computer_key: "host-1-c3ludGhldGljLWZpcnN0", display_name: "synthetic-first" },
-        { computer_key: computerKey, display_name: "synthetic-host" }];
+      result.items = [{ computer_key: "host-1-c3ludGhldGljLWZpcnN0", display_name: "synthetic-first", login_count: 0 },
+        { computer_key: computerKey, display_name: "synthetic-host", login_count: 1 }];
       result.filtered_count = result.items.length;
     }
     return new Response(JSON.stringify(url.includes("/data?") ? result : reportDefinition(key, title)));
@@ -145,11 +145,14 @@ it.each(captions)("renders bundled %s with the same caption, rows, export and qu
     expect(await screen.findByRole("dialog")).toBeTruthy();
     fireEvent.keyDown(document, { key: "Escape" });
   } else if (computerLogons) {
+    fireEvent.click(within(table).getByRole("row", { name: "synthetic-first" }));
     expect(screen.queryByRole("cell", { name: "synthetic-user" })).toBeNull();
+    expect(requests.some((url) => url.includes("/detail?"))).toBe(false);
     fireEvent.click(within(table).getByRole("row", { name: "synthetic-host" }));
     await screen.findByRole("cell", { name: "synthetic-user" });
     const observations = screen.getByRole("table", { name: "Входы на компьютер" });
     expect(within(observations).getByRole("cell", { name: "synthetic-user" })).toBeTruthy();
+    expect(requests.some((url) => url.startsWith(computerDetailPath))).toBe(true);
   } else {
     const link = within(table).getByRole("link", { name: "synthetic-object" });
     const back = new URL(link.getAttribute("href")!, "http://synthetic.test").searchParams.get("return_to");

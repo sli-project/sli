@@ -91,6 +91,23 @@ public sealed partial class EntityReader(IEntityReadStore store, EntityDirectory
             ["limits"] = new JsonObject { ["items"] = limit, ["full_history"] = false, ["total_count"] = "not_calculated" }
         };
     }
+    internal async Task<JsonObject?> ComputerSummary(JsonObject preflight, EntityReadOptions options, CancellationToken ct)
+    {
+        var row = (await Read("""
+            select id,display_name,first_seen_utc,last_seen_utc
+            from entities_v2_active where id=@id
+            """, new() { ["id"] = (int)Number(preflight, "id") }, ct)).OfType<JsonObject>().FirstOrDefault();
+        if (row is null) return null;
+        var item = EntityItem(row);
+        item["type"] = "ad_computer";
+        item["domain_id"] = preflight["domain_id"]?.DeepClone();
+        return new()
+        {
+            ["api_version"] = "v1", ["entity"] = item, ["current_states"] = new JsonArray(), ["events"] = new JsonArray(),
+            ["has_more"] = false, ["context"] = new JsonObject
+            { ["time_from_utc"] = options.From, ["time_to_utc_exclusive"] = options.To, ["timezone"] = options.Timezone }
+        };
+    }
     public async Task<JsonObject?> Detail(JsonObject preflight, EntityReadOptions options, CapabilityDecisionSet caps, bool objectFacade, CancellationToken ct)
     {
         int id = checked((int)Number(preflight, "id")), limit = Math.Clamp(options.Limit == 0 ? 50 : options.Limit, 1, 100);

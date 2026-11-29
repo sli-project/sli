@@ -15,7 +15,7 @@ it("shows agent versions with their contact state and leaves an unresolved match
     <div><AgentStatus row={{ sli_agent: { state: "unknown" } }}/></div></>);
   expect(screen.getByText(/1\.2\.3 · На связи/)).toBeTruthy();
   expect(screen.getByText(/2\.3\.4 · Нет связи с/)).toBeTruthy();
-  expect(screen.getByText("Нет регистрации")).toBeTruthy();
+  expect(screen.getByText("Нет агента")).toBeTruthy();
   expect(screen.getByText("—")).toBeTruthy();
 });
 

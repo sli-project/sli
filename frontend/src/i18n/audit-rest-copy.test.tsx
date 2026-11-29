@@ -82,7 +82,7 @@ it("translates infrastructure controls, conditions and context labels by codes, 
   expect(html).toContain("Organization requirement is not specified");
   expect(html).toContain(">Passed</td>");
   expect(html).toContain("The value must equal 0");
-  expect(html).toContain("successful replication must be within 24 hours");
+  expect(html).toContain("Successful replication within 24 hours");
   expect(html).not.toMatch(/[А-Яа-яЁё]/);
   expect(rows[0].entity_name).toBe("Синтетический объект");
   expect(rows[2].actual_value).toBe(false);

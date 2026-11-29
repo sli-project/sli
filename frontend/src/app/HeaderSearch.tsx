@@ -112,7 +112,9 @@ export function HeaderSearch({ currentSearch, journalQuery, onHome, canSearchObj
           return items.length ? <div key={group.type} role="group" aria-label={t(group.label)}>
             <div className="sli-ds-shell__menu-title">{t(group.label)}</div>
             {items.map((item) => <Link key={item.object_id} className="sli-ds-suggestions__item"
-              to="/entities/$entityId" params={{ entityId: item.object_id }} onClick={close}>{item.display_name}</Link>)}
+              to="/entities/$entityId" params={{ entityId: item.object_id }}
+              search={item.object_type === "ad_computer" ? { computer: true } : undefined}
+              onClick={close}>{item.display_name.slice(0, 512)}</Link>)}
           </div> : null;
         }) : null}
         {term === debounced ? reportGroups.map(({ key, label, items }) => items.length ? <div key={key} role="group" aria-label={t(label)}>

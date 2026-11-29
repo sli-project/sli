@@ -351,7 +351,7 @@ describe("AppShell", () => {
       const type = params?.get("type") as keyof typeof objects;
       const [id, label] = objects[type];
       return { api_version: "v4", query: params?.get("q") ?? "", items: [{
-        object_id: id, object_type: type, display_name: label, source: "fixture",
+        object_id: id, object_type: type === "computer" ? "ad_computer" : type, display_name: label, source: "fixture",
       }], state: "available", has_more: false, limits: {} };
     });
     await renderShell("/report/events.journal?period=custom&from=2026-11-26&to=2026-11-28&tz=UTC");
@@ -359,7 +359,7 @@ describe("AppShell", () => {
     const input = header.getByRole("searchbox");
     fireEvent.change(input, { target: { value: "Example" } });
     const computers = await header.findByRole("group", { name: "Компьютеры" });
-    expect(within(computers).getByRole("link").getAttribute("href")).toBe("/entities/41");
+    expect(within(computers).getByRole("link").getAttribute("href")).toBe("/entities/41?computer=true");
     expect(within(await header.findByRole("group", { name: "Пользователи" })).getByRole("link").getAttribute("href")).toBe("/entities/42");
     const group = within(await header.findByRole("group", { name: "Группы" })).getByRole("link");
     const journal = new URL(header.getByRole("link", { name: "Искать в журнале событий" }).getAttribute("href")!, "https://example.test");

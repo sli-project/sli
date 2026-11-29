@@ -146,6 +146,32 @@ public sealed class AdInventoryTests
     }
 
     [Fact]
+    public void Infrastructure_prefers_the_observed_controller_check_over_the_ntds_alias()
+    {
+        JsonObject Record(long id, string kind, string name, string attributes) => new()
+        {
+            ["entity_id"] = id, ["domain_id"] = 2, ["entity_type"] = kind, ["display_name"] = name,
+            ["source_section"] = "domain_health", ["observed_at_utc"] = "2026-11-29T06:06:00Z",
+            ["record"] = "{\"attributes\":" + attributes + "}"
+        };
+        var rows = AdInfrastructure.Compose([
+            Record(1, "ad_computer", "DC-01", """
+                {"infrastructure_role":"domain_controller","dns_host_name":"dc-01.example.test","netlogon_state":"passed"}
+                """),
+            Record(2, "domain_controller", "NTDS Settings", """
+                {"distinguished_name":"CN=NTDS Settings,CN=DC-01,CN=Servers,CN=Main Site,CN=Sites,DC=example,DC=test",
+                 "netlogon_state":"not_collected","sysvol_state":"not_collected"}
+                """),
+        ], new());
+        var netlogon = Assert.Single(rows, row => AdJson.Text(row, "control_id") == "dc.netlogon");
+        Assert.Equal("passed", AdJson.Text(netlogon, "qualification"));
+        var sysvol = Assert.Single(rows, row => AdJson.Text(row, "control_id") == "dc.sysvol");
+        Assert.Equal("DC-01", AdJson.Text(sysvol, "entity_name"));
+        Assert.Equal(1, AdJson.Int(sysvol, "entity_id"));
+        Assert.Equal("not_evaluated", AdJson.Text(sysvol, "qualification"));
+    }
+
+    [Fact]
     public void Infrastructure_distinguishes_replication_zero_and_missing_observations_from_unset_quota()
     {
         JsonObject Record(long id, string type, string attributes) => new()

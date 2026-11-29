@@ -7,8 +7,6 @@ import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-t
 import { ReportRenderer } from "../../app/report-v2/ReportRenderer";
 import { ComputerChecks, computerRole } from "./ComputerChecks";
 import { OverlayProvider } from "../../design-system";
-import { formatDateTime } from "../../shared/date-time";
-import { DEFAULT_TIME_ZONE } from "../../shared/time-zone";
 import { localeRuntime, setLocale, t } from "../../i18n";
 
 const effective = vi.hoisted(() => ({ reports: [] as { report_key: string; allowed: boolean }[], capabilities: [] as string[] }));
@@ -69,11 +67,29 @@ beforeEach(() => {
     const url = String(input);
     const params = new URL(url, "http://example.test").searchParams;
     if (url.includes("/data?")) requests.push(params);
-    const response = respondTo(new URL(url, "http://example.test")) ?? (url.includes("/data?") ? respond(params) : definition);
+    const response = await (respondTo(new URL(url, "http://example.test")) ?? (url.includes("/data?") ? respond(params) : definition));
     return new Response(JSON.stringify(response));
   }));
 });
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it("keeps the destination computer URL when a late logons response pins the period", async () => {
+  const key = "ad.computer-logons";
+  const logons = { ...definition, key, default_domain_id: 8, views: [], row_key: "computer_key",
+    params: [{ key: "domain_id", label: "Домен", kind: "domain" },
+      { key: "period", label: "Период", kind: "period", default: "30d", required: true }] };
+  let finish!: (result: ReportResultDto) => void;
+  const pending = new Promise<ReportResultDto>((resolve) => { finish = resolve; });
+  respondTo = (url) => url.pathname.endsWith("/data") ? pending : logons;
+  window.history.replaceState(null, "", "/app/report/ad.computer-logons?domain=8&period=custom");
+  show({ reportKey: key });
+  await waitFor(() => expect(requests[0]?.get("period")).toBe("30d"));
+  window.history.replaceState(null, "", "/app/entities/1?computer=true");
+  finish(page({ report_key: key, state: "empty", items: [], filtered_count: 0,
+    window: { from_utc: "2026-11-01T00:00:00Z", to_utc_exclusive: "2026-12-01T00:00:00Z" } }));
+  await screen.findByText(t("reports.computers.logons_empty"));
+  expect(window.location.pathname + window.location.search).toBe("/app/entities/1?computer=true");
+});
 
 it("opens check deep links, preserves unknown counts and shows no warning for a fresh complete source", async () => {
   const { container } = show();
@@ -129,19 +145,19 @@ it("opens the exact entity from its name and from the preview with the report fi
   await screen.findByText(check.title, { selector: "strong" });
   fireEvent.click(screen.getByText(check.title, { selector: "strong" }).closest("summary")!);
   fireEvent.click(screen.getByRole("button", { name: "synthetic-preview" }));
-  expect(screen.getByRole("complementary", { name: "synthetic-preview" })).toBeTruthy();
+  expect(screen.getByRole("dialog", { name: "synthetic-preview" })).toBeTruthy();
   fireEvent.click(screen.getByRole("tab", { name: "Все компьютеры" }));
   const name = await screen.findByRole("link", { name: "synthetic-host" });
   const entity = new URL(name.getAttribute("href")!, "http://example.test");
   expect(entity.pathname).toBe("/app/entities/1");
+  expect(entity.searchParams.get("computer")).toBe("true");
   const returnUrl = new URL(entity.searchParams.get("return_to")!, "http://example.test");
   expect(returnUrl.pathname).toBe("/app/report/ad.computers.v6");
   expect(returnUrl.searchParams.get("tab")).toBe("computers");
   expect(returnUrl.searchParams.get("domain_id")).toBe("8");
   fireEvent.click(screen.getByRole("row", { name: /synthetic-host/ }));
-  const drawer = screen.getByRole("complementary", { name: "synthetic-host" });
+  const drawer = screen.getByRole("dialog", { name: "synthetic-host" });
   expect(within(drawer).getByRole("link", { name: t("reports.computers.expand") }).getAttribute("href")).toBe(name.getAttribute("href"));
-  fireEvent.click(within(drawer).getByRole("tab", { name: t("reports.computers.details") }));
   expect(within(drawer).getByText("Контроллер домена")).toBeTruthy();
 });
 
@@ -219,10 +235,10 @@ it("opens the server-filtered computer list for the count instead of the full in
   expect(requests.at(-1)?.get("domain") ?? requests.at(-1)?.get("domain_id")).toBe("8");
 });
 
-it("keeps zero counts distinct from missing assessments without commentary and collapses the hygiene tail", () => {
+it("hides zero-count checks and checks without an assessment", () => {
   const client = new QueryClient();
   const { rerender, container } = render(<QueryClientProvider client={client}><ComputerChecks result={page({ coverage: { not_evaluated_count: 0 }, items: [{ ...check, total: 0, is_lower_bound: false }, { ...check, id: "low", key: "low", severity: "low", total: 0, is_lower_bound: false }] })} onSelect={vi.fn()} params="domain=8"/></QueryClientProvider>);
-  expect(container.querySelector(".sli-ds-review-list__total")?.textContent).toBe("0");
+  expect(screen.queryByText(check.title)).toBeNull();
   expect(container.querySelector("[role='status']")).toBeNull();
   expect(container.querySelector("details[open]")).toBeNull();
   rerender(<QueryClientProvider client={client}><ComputerChecks result={page({ items: [{ ...check, total: null }] })} onSelect={vi.fn()} params="domain=8"/></QueryClientProvider>);
@@ -241,7 +257,7 @@ it("shows server filter counts and reloads the inventory with the selected role"
   expect(requests.at(-1)?.get("type")).toBe("domain_controller");
 });
 
-it("uses exact computer scope for problems and logon event links", async () => {
+it("uses exact computer scope for problems and sends workstation logons to the full report", async () => {
   const computer = { ...host, computer_type: "workstation", dns_host_name: "synthetic-host.example.test" };
   effective.reports = ["ad.computer-logons", "security.queue", "events.explorer", "security.events.chains"].map((report_key) => ({ report_key, allowed: true }));
   respond = (params) => params.has("object_guid")
@@ -257,25 +273,18 @@ it("uses exact computer scope for problems and logon event links", async () => {
   window.history.replaceState(null, "", "/app/report/ad.computers.v6?domain_id=8&tab=computers");
   show();
   fireEvent.click(await screen.findByRole("button", { name: "synthetic-host" }));
-  const card = await screen.findByRole("complementary", { name: "synthetic-host" });
+  const card = await screen.findByRole("dialog", { name: "synthetic-host" });
   const problems = (await within(card).findByText("Открытые проблемы")).parentElement!;
   const count = await within(problems).findByRole("link", { name: /Критическая 2/ });
   const target = new URL(count.getAttribute("href")!, "http://example.test");
   expect(target.pathname).toBe("/app/report/security.problems");
-  expect(Object.fromEntries(target.searchParams)).toEqual({ domain: "8", entity_id: "1", population: "open" });
+  expect(Object.fromEntries(target.searchParams)).toMatchObject({ domain: "8", entity_id: "1", population: "open" });
   expect(within(card).getByRole("link", { name: "Открыть журнал событий" }).getAttribute("href")).toContain("synthetic-host.example.test");
   expect(within(card).queryByRole("tab", { name: "Изменения" })).toBeNull();
-  fireEvent.click(within(card).getByRole("tab", { name: "Входы" }));
-  await within(card).findByText("synthetic-user (2 за период)");
-  const table = within(card).getByRole("table", { name: "Наблюдения за период" });
-  const rows = within(table).getAllByRole("row").slice(1);
-  expect(rows).toHaveLength(2);
-  expect(within(rows[0]).getByRole("cell", { name: formatDateTime("2026-11-22T07:13:00Z", DEFAULT_TIME_ZONE) })).toBeTruthy();
-  expect(within(rows[1]).getByRole("cell", { name: formatDateTime("2026-11-22T07:12:00Z", DEFAULT_TIME_ZONE) })).toBeTruthy();
-  expect(within(table).queryByRole("columnheader", { name: "Исходное событие" })).toBeNull();
-  expect(within(card).getByRole("link", { name: "Открыть событие" }).getAttribute("href")).toContain("/app/events/15?");
-  fireEvent.click(rows[1]);
-  expect(within(card).getByRole("link", { name: "Открыть событие" }).getAttribute("href")).toContain("/app/events/14?");
+  expect(within(card).queryByRole("tab", { name: "Входы" })).toBeNull();
+  const logons = new URL(within(card).getByRole("link", { name: t("reports.computers.logons_link") }).getAttribute("href")!, target.origin);
+  expect(logons.pathname).toBe("/app/report/ad.computer-logons");
+  expect(logons.searchParams.get("station")).toBe("1");
 });
 
 it("opens every open state for the computer and keeps the scope in the queue request", async () => {
@@ -299,7 +308,7 @@ it("opens every open state for the computer and keeps the scope in the queue req
   };
   const computer = show();
   fireEvent.click(await screen.findByRole("button", { name: "synthetic-host" }));
-  const card = await screen.findByRole("complementary", { name: "synthetic-host" });
+  const card = await screen.findByRole("dialog", { name: "synthetic-host" });
   const link = await within(card).findByRole("link", { name: /Высокая 3/ });
   const target = new URL(link.getAttribute("href")!, "http://example.test");
   computer.unmount();
@@ -360,15 +369,18 @@ it("pins the first logon window and restores the station after a source event", 
   const station = await screen.findByRole("row", { name: /LAB-WS01/ });
   expect(requests[0].get("period")).toBe("30d");
   expect(window.location.search).toContain("period=custom");
-  const empty = within(screen.getByRole("row", { name: /LAB-WS03/ }));
-  expect(empty.getByRole("cell", { name: "0" })).toBeTruthy();
-  const uncollected = within(screen.getByRole("row", { name: /LAB-WS04/ }));
-  expect(uncollected.queryByRole("cell", { name: "0" })).toBeNull();
+  expect(requests[0].get("with_logons")).toBe("yes");
+  expect(screen.queryByRole("row", { name: /LAB-WS03|LAB-WS04/ })).toBeNull();
   const onlyObserved = screen.getByRole("checkbox", { name: t("reports.v2.ad.computer-logons.params.with_logons.label") });
   expect(screen.queryByRole("checkbox", { name: /Сетевые/ })).toBeNull();
   fireEvent.click(onlyObserved);
+  const uncollected = await screen.findByRole("row", { name: /LAB-WS04/ });
+  expect(within(uncollected).queryByRole("cell", { name: "0" })).toBeNull();
+  fireEvent.click(uncollected);
+  expect(screen.queryByRole("complementary")).toBeNull();
+  expect(details).toHaveLength(0);
+  fireEvent.click(onlyObserved);
   await waitFor(() => expect(screen.queryByRole("row", { name: /LAB-WS03/ })).toBeNull());
-  expect(requests.at(-1)?.get("with_logons")).toBe("yes");
 
   fireEvent.click(await screen.findByRole("row", { name: /LAB-WS01/ }));
   const eventLink = await screen.findByRole("link", { name: "#20" });
@@ -396,7 +408,7 @@ it("pins the first logon window and restores the station after a source event", 
   expect(station.textContent).toContain("LAB-WS01");
 });
 
-it("shows an empty logon table without requesting computer details", async () => {
+it("shows the logons empty state without a placeholder table or detail request", async () => {
   const details = vi.fn();
   respondTo = (url) => {
     if (url.pathname.endsWith(logons.key)) return logons;
@@ -407,8 +419,8 @@ it("shows an empty logon table without requesting computer details", async () =>
   };
   window.history.replaceState(null, "", "/app/report/ad.computers.v6?nav_view=logons&domain_id=8&with_logons=yes");
   show({ reportKey: logons.key });
-  const table = await screen.findByRole("table", { name: "Входы на компьютеры" });
-  expect(within(table).getByText("За выбранный период записей нет.")).toBeTruthy();
+  expect(await screen.findByText(t("reports.computers.logons_empty"))).toBeTruthy();
+  expect(screen.queryByRole("table", { name: "Входы на компьютеры" })).toBeNull();
   expect(screen.getByRole<HTMLInputElement>("checkbox", { name: t("reports.v2.ad.computer-logons.params.with_logons.label") }).checked).toBe(true);
   expect(details).not.toHaveBeenCalled();
 });

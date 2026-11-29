@@ -2,6 +2,7 @@
 import { chooseOption } from "../../../tests/select-option";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import definitions from "../../../../server-dotnet/src/Sli.Server/Ad/report-definitions.json";
 import { api, ApiResponseError } from "../../api/client";
@@ -63,16 +64,14 @@ async function openableMatch() {
   return screen.findByRole("button", { name: "Minimum password length" });
 }
 
-it.each([
-  ["semantic", "Linked findings", "No linked problems found", "partial"],
-] as const)("shows a tab-specific line for an empty %s result", async (key, tab, phrase, state) => {
-  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === key
-    ? { ...result([], { [key]: [] }), state }
+it("hides linked findings when the result is empty", async () => {
+  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "semantic"
+    ? { ...result([], { semantic: [] }), state: "partial" }
     : result(controls));
   renderReport();
-  fireEvent.click(await screen.findByRole("tab", { name: new RegExp(tab) }));
-  expect(await screen.findByText(phrase)).toBeTruthy();
-  expect(screen.queryByRole("table", { name: tab })).toBeNull();
+  await screen.findByRole("button", { name: "Lockout threshold" });
+  expect(screen.queryByRole("tab", { name: /Linked findings/ })).toBeNull();
+  expect(screen.queryByRole("table", { name: "Linked findings" })).toBeNull();
 });
 
 it("accepts the legacy all view on a domain-scoped AD URL", async () => {
@@ -227,14 +226,14 @@ it("opens check details by keyboard without moving history out of its row", asyn
   renderReport();
   const toggle = await screen.findByRole("button", { name: "Lockout threshold" });
   toggle.focus();
-  fireEvent.click(toggle);
+  await userEvent.keyboard("{Enter}");
   const history = await screen.findByRole("table", { name: /Value history · Lockout threshold/ });
   const details = within(history.closest("tr[data-detail]")!);
-  expect(details.getByText("20 attempts")).toBeTruthy();
   expect(details.getByText("5–10")).toBeTruthy();
-  expect(details.getByRole("link", { name: "example.test" }).getAttribute("href")).toContain("/app/entities/42");
+  expect(screen.getByRole("link", { name: "example.test" }).getAttribute("href")).toContain("/app/entities/42");
   expect(screen.queryByRole("complementary")).toBeNull();
-  expect(details.getByText("Report rule")).toBeTruthy();
+  expect(details.queryByText("Report rule")).toBeNull();
+  expect(details.queryByText("password.lockout_threshold")).toBeNull();
   expect(document.activeElement).toBe(toggle);
 });
 
@@ -290,12 +289,12 @@ it("keeps existing history after a final empty page and drops the stale continua
 });
 
 it("shows an unavailable history as a recoverable failure", async () => {
-  vi.mocked(api.reportV2Detail).mockResolvedValueOnce({ ...result(), state: "not_collected" })
+  vi.mocked(api.reportV2Detail).mockRejectedValueOnce(new ApiResponseError(503, "report_read_timeout"))
     .mockResolvedValueOnce({ ...result(), state: "empty" });
   renderReport();
   fireEvent.click(await openableMatch());
   const unavailable = await screen.findByRole("alert");
-  expect(unavailable.textContent).toContain("Could not load Value history");
+  expect(unavailable.textContent).toContain("Could not load value history");
   fireEvent.click(within(unavailable).getByRole("button", { name: "Retry" }));
   await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
   expect(screen.queryByRole("table", { name: /Value history/ })).toBeNull();
@@ -350,12 +349,13 @@ it("keeps unassessed observations in the five-column table and filters replicati
     ["Check", "Object", "Actual", "Expected", "Source"]);
   const unassessed = within(table).getByRole("button", { name: "Required services" });
   expect(unassessed.getAttribute("aria-description")).toBe("Not assessed");
-  expect(within(unassessed.closest("tr")!).getAllByRole("cell")[2].textContent).toBe("—");
+  expect(within(unassessed.closest("tr")!).getAllByRole("cell")[2].textContent).toBe("Not collected");
+  fireEvent.click(unassessed);
+  expect(api.reportV2Detail).not.toHaveBeenCalled();
   fireEvent.click(within(table).getByRole("button", { name: "Replication result" }));
-  expect(within(table).getByText("DC-02 → DC-01", { selector: "dd" })).toBeTruthy();
-  expect(within(table).getByText("2026-11-22 01:45:00 UTC", { selector: "dd" })).toBeTruthy();
-  expect(within(table).getByText("2026-11-22 01:43:00 UTC", { selector: "dd" })).toBeTruthy();
-  expect(within(table).getByText("DC=example,DC=test", { selector: "dd" })).toBeTruthy();
+  expect(within(table).getByText(/8:45 AM/, { selector: "dd" })).toBeTruthy();
+  expect(within(table).getByText(/8:43 AM/, { selector: "dd" })).toBeTruthy();
+  expect(within(table).getByText("DC=example,DC=test", { selector: "dd" }).closest("details")?.open).toBe(false);
   await chooseOption(screen.getByLabelText("Category", { selector: "button" }), "replication");
   expect(within(table).getAllByText("Replication neighbor metadata").length).toBeGreaterThan(0);
   expect(within(table).getByText("Other replication result")).toBeTruthy();
