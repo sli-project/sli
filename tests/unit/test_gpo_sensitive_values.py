@@ -118,6 +118,8 @@ Import-Module $ModulePath -Force
 <SecurityOptions><KeyName>MACHINE\System\CurrentControlSet\Services\LanManServer\Parameters\EnableSecuritySignature</KeyName><SettingNumber>1</SettingNumber></SecurityOptions>
 <SecurityOptions><KeyName>MACHINE\System\CurrentControlSet\Services\LanManServer\Parameters\RequireSecuritySignature</KeyName><SettingNumber>0</SettingNumber></SecurityOptions>
 <SecurityOptions><KeyName>MACHINE\Software\Synthetic\private_key</KeyName><SettingString>synthetic-redaction-marker</SettingString></SecurityOptions>
+<SecurityOptions><SystemAccessPolicyName>ForceLogoffWhenHourExpire</SystemAccessPolicyName><SettingNumber>1</SettingNumber></SecurityOptions>
+<SecurityOptions><SystemAccessPolicyName>LSAAnonymousNameLookup</SystemAccessPolicyName><SettingBoolean>false</SettingBoolean></SecurityOptions>
 </Extension></ExtensionData></Computer></GPO>
 '@
 ConvertTo-SLIGpoV2Settings -Xml $xml -GpoId 'gpo-test' -GpoName 'Synthetic policy' -Side computer -Maximum 100 -ObservedAt '2026-11-29T01:00:00Z' |
@@ -133,6 +135,12 @@ ConvertTo-SLIGpoV2Settings -Xml $xml -GpoId 'gpo-test' -GpoName 'Synthetic polic
     assert observed["EnableSecuritySignature"] == "1"
     assert observed["RequireSecuritySignature"] == "0"
     assert "значение скрыто" in observed.values()
+    system_access = {
+        row["setting_name"]: row["value_display"]
+        for row in result["rows"]
+        if row["category"] == "SecurityOptions"
+    }
+    assert system_access == {"ForceLogoffWhenHourExpire": "1", "LSAAnonymousNameLookup": "false"}
 
 
 @pytest.mark.parametrize("name", SENSITIVE_NAMES)

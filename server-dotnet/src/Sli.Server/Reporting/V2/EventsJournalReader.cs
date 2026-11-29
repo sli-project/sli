@@ -102,7 +102,7 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
 
         if (journal is not null)
         {
-            var workstationAccounts = new List<JsonObject>();
+            var workstationAccounts = new List<(JsonObject Event, string Account)>();
             foreach (var row in rows)
             {
                 var workstationEvent = row["_workstation_event"] as JsonObject;
@@ -129,10 +129,13 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
                     || !Integer(origin["domain_id"], out long domain) || !Integer(origin["server_id"], out long server)) continue;
                 var ids = new HashSet<long>();
                 bool exact = CanReadExact(domain, server, identity.Channel);
-                if (exact && journal.SourcePlugin == "sli.workstations" && domain == journal.Domain)
-                    workstationAccounts.Add(row);
                 if (exact && workstationEvent is not null)
-                    row["workstation_event"] = PresentWorkstationEvent(row, workstationEvent, identity.EventId, true);
+                {
+                    var presented = PresentWorkstationEvent(row, workstationEvent, identity.EventId, true);
+                    row["workstation_event"] = presented;
+                    if (identity.EventId == 4688 && journal.SourcePlugin == "sli.workstations" && domain == journal.Domain)
+                        workstationAccounts.Add((presented, workstationEvent.Text("stored_account")));
+                }
                 if (exact)
                 {
                     ids.Add(id);
@@ -152,7 +155,7 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
                 else if (ids.Count > 0) evidence.Add(row, ids);
             }
             if (workstationAccounts.Count > 0 && journal.Domain is { } workstationDomain)
-                await ResolveWorkstationAccountsAsync(workstationAccounts.ToArray(), workstationDomain, c.Access.Capabilities, ct);
+                await ResolveWorkstationAccountsAsync(workstationAccounts, workstationDomain, c.Access.Capabilities, ct);
         }
         else if (identities.Count > 0)
         {
@@ -222,12 +225,14 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
         return result;
     }
 
-    private async Task ResolveWorkstationAccountsAsync(JsonObject[] rows, long domain, CapabilityDecisionSet access, CancellationToken ct)
+    private async Task ResolveWorkstationAccountsAsync(List<(JsonObject Event, string Account)> rows,
+        long domain, CapabilityDecisionSet access, CancellationToken ct)
     {
-        var accounts = rows.Select(row => row["workstation_event"] as JsonObject)
-            .OfType<JsonObject>().Where(row => row.Text("account") is { Length: > 5 } sid &&
-                sid.StartsWith("S-1-", StringComparison.OrdinalIgnoreCase) && sid.AsSpan(4).IndexOfAnyExcept("0123456789-") < 0)
-            .GroupBy(row => row.Text("account").ToLowerInvariant(), StringComparer.Ordinal).ToDictionary(group => group.Key);
+        var accounts = rows.Where(row => row.Account.Length > 5 &&
+                row.Account.StartsWith("S-1-", StringComparison.OrdinalIgnoreCase) &&
+                row.Account.AsSpan(4).IndexOfAnyExcept("0123456789-") < 0)
+            .GroupBy(row => row.Account.ToLowerInvariant(), row => row.Event, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key);
         if (accounts.Count == 0) return;
 
         await using var db = await database.OpenAsync(false, ct);

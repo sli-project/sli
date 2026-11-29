@@ -1,3 +1,5 @@
+import type { PasswordAttackFactsDto } from "./report-v2-types";
+
 export type HomeSeverity = "critical" | "high" | "medium" | "low" | "unknown";
 
 export type HomeObservation = {
@@ -13,6 +15,7 @@ export type HomeProblem = {
   fact: string | null;
   severity: HomeSeverity;
   first_at?: string | null;
+  attack?: PasswordAttackFactsDto | null;
   at: string | null;
   status: "new" | "confirmed" | "repeated" | "active" | "review";
   assignee: string | null;
@@ -32,9 +35,12 @@ export type HomeWeakSpot = {
   id: string;
   label: string | null;
   label_key?: "reports.v2.ad.gpo.v2.reasons.version_mismatch.title" | null;
-  count: number;
+  name?: string | null;
+  expected?: string | null;
+  actual?: string | null;
+  at?: string | null;
   report: HomeCheckReport;
-  href: string;
+  href: string | null;
 };
 
 export type HomeChange = {
@@ -61,12 +67,14 @@ export type HomePeriod = {
     new_count: number;
     closed_count: number;
     new_href: string;
+    closed_href?: string;
   } | null;
   problems: {
     open_count: number | null;
     unassigned_count: number | null;
     in_work_count: number | null;
     page: number | null;
+    has_more?: boolean | null;
     items: HomeProblem[];
     href: string | null;
   } | null;

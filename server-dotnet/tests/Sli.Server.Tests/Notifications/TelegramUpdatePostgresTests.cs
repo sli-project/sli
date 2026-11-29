@@ -108,7 +108,7 @@ public sealed class TelegramUpdatePostgresTests
         await fixture.Pg.ApplyFileAsync(migration, null, Ct);
     }
 
-    private static async Task<NotificationJob> SeedAlertAsync(SqlPostgresFixture fixture, NotificationJob test, CancellationToken ct)
+    internal static async Task<NotificationJob> SeedAlertAsync(SqlPostgresFixture fixture, NotificationJob test, CancellationToken ct)
     {
         var problem = test with { Kind = "semantic_finding", Severity = "high" };
         await using var db = await fixture.Pg.OpenAsync(ct);

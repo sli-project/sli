@@ -43,8 +43,12 @@ export function AccessUsersContent() {
   };
   const toggle = useMutation({
     mutationFn: (user: User) => api.updateUser(user.id, { is_active: !user.is_active }),
-    onSuccess: refresh,
-    onError: (_error, user) => setEditor({ mode: "details", user }),
+    onSuccess: (_result, user) => {
+      client.setQueryData<AuthUserInventory>(["admin-users"], (data) => data && ({
+        ...data, items: data.items.map((item) => item.id === user.id ? { ...item, is_active: !user.is_active } : item),
+      }));
+      refresh();
+    },
   });
   const title = t("access.people.title");
   if (bootstrap.isLoading) return <section className="sli-ds-report"><PageHeader title={title}/><StateView state="loading" skeleton="table"/></section>;
@@ -72,12 +76,7 @@ export function AccessUsersContent() {
     { key: "username", label: t("access.people.name") },
     { key: "role", label: t("access.admin.users.col.role"), render: user => userRole(user.role) },
     { key: "is_active", label: t("access.people.status"), render: user => t(user.is_active ? "access.admin.status.active" : "access.admin.status.disabled") },
-    { key: "last_login_at", label: t("access.admin.users.col.lastLogin"), render: user => date(user.last_login_at) },
-    { key: "actions", label: t("access.admin.users.col.actions"), render: user => <span onClick={event => event.stopPropagation()}>
-      <button type="button" className="sli-ds-link-button" disabled={toggle.isPending} onClick={() => openEditor({ mode: "role", user })}>{t("access.people.changeRole")}</button>{" · "}
-      <button type="button" className="sli-ds-link-button" disabled={!user.is_active || toggle.isPending} onClick={() => openEditor({ mode: "password", user })}>{t("access.admin.action.resetPassword")}</button>{" · "}
-      <button type="button" className="sli-ds-link-button" disabled={toggle.isPending} onClick={() => toggleUser(user)}>{t(user.is_active ? "access.admin.action.disable" : "access.admin.action.enable")}</button>
-    </span> },
+    { key: "last_login_at", label: t("access.admin.users.col.lastLogin"), render: user => user.last_login_at ? date(user.last_login_at) : t("access.people.neverSignedIn") },
   ];
   const auditColumns: TableColumn<AuditEntry>[] = [
     { key: "created_at", label: t(collapse ? "journal.last" : "access.center.col.time"), render: item => date(item.created_at) },
@@ -90,6 +89,9 @@ export function AccessUsersContent() {
     { key: "first", label: t("journal.first"), render: (item) => date(item.occurrences?.at(-1)?.created_at ?? item.created_at) },
   );
   const selected = original ?? auditItem;
+  const currentEditor = editor?.mode === "details"
+    ? { ...editor, user: users.find((user) => user.id === editor.user.id) ?? editor.user }
+    : editor;
   const add = <button type="button" className="sli-ds-button" data-variant="primary" onClick={() => openEditor({ mode: "create" })}>{t("access.people.add")}</button>;
   return <section className="sli-ds-report">
     <PageHeader title={title} actions={<>
@@ -112,8 +114,10 @@ export function AccessUsersContent() {
               : <div>{t("access.people.audit.empty")}</div>}
       </>}</TabPanel>
     </Tabs>
-    {editor ? <UserDrawer key={editor.mode === "create" ? "create" : `${editor.mode}:${editor.user.id}`} editor={editor} onClose={() => setEditor(null)} onSaved={refresh}
-      statusError={toggle.isError && editor.mode !== "create" && toggle.variables?.id === editor.user.id}/>: null}
+    {currentEditor ? <UserDrawer
+      key={currentEditor.mode === "create" ? "create" : `${currentEditor.mode}:${currentEditor.user.id}`} editor={currentEditor}
+      onClose={() => setEditor(null)} onSaved={refresh} onEdit={openEditor} onToggle={toggleUser} toggling={toggle.isPending}
+      statusError={toggle.isError && currentEditor.mode !== "create" && toggle.variables?.id === currentEditor.user.id}/> : null}
     {auditItem && selected ? <DetailDrawer open title={auditAction(auditItem)} onClose={() => { setAuditItem(null); setOriginal(null); }}>
       <FactList facts={[
         { label: t("access.center.col.time"), value: formatDateTime(selected.created_at, timeZone) },
@@ -137,7 +141,10 @@ export function AccessUsersContent() {
   </section>;
 }
 
-function UserDrawer({ editor, onClose, onSaved, statusError }: { editor: Editor; onClose: () => void; onSaved: () => void; statusError: boolean }) {
+function UserDrawer({ editor, onClose, onSaved, onEdit, onToggle, toggling, statusError }: {
+  editor: Editor; onClose: () => void; onSaved: () => void; onEdit: (editor: Editor) => void;
+  onToggle: (user: User) => void; toggling: boolean; statusError: boolean;
+}) {
   const { timeZone } = useTimeZone();
   const user = editor.mode === "create" ? undefined : editor.user;
   const [username, setUsername] = useState("");
@@ -166,12 +173,19 @@ function UserDrawer({ editor, onClose, onSaved, statusError }: { editor: Editor;
   };
   const roleOptions = [{ value: "viewer", label: userRole("viewer") }, { value: "admin", label: userRole("admin") }];
   return <DetailDrawer open title={title} subtitle={editor.mode !== "details" ? user?.username : undefined} onClose={onClose}
-    footer={editor.mode !== "details" && !createdPassword ? <button type="submit" form="access-user-editor" className="sli-ds-button" data-variant="primary"
-      disabled={pending || (editor.mode === "role" ? role === savedRole : editor.mode === "create" ? !username.trim() || !password : !password)}>{t("access.people.save")}</button> : undefined}>
+    footer={editor.mode === "details" ? <>
+      <Button disabled={toggling} onClick={() => onEdit({ mode: "role", user: editor.user })}>{t("access.people.changeRole")}</Button>
+      <Button disabled={!editor.user.is_active || toggling} onClick={() => onEdit({ mode: "password", user: editor.user })}>{t("access.admin.action.resetPassword")}</Button>
+      <Button disabled={toggling} onClick={() => onToggle(editor.user)}>{t(editor.user.is_active ? "access.admin.action.disable" : "access.admin.action.enable")}</Button>
+    </> : !createdPassword ? <>
+      {user ? <Button onClick={() => onEdit({ mode: "details", user })}>{t("access.people.backToUser")}</Button> : null}
+      <button type="submit" form="access-user-editor" className="sli-ds-button" data-variant="primary"
+        disabled={pending || (editor.mode === "role" ? role === savedRole : password.length < 12 || (editor.mode === "create" && !username.trim()))}>{t("access.people.save")}</button>
+    </> : undefined}>
     {editor.mode === "details" ? <FactList facts={[
       { label: t("access.admin.users.col.role"), value: userRole(user!.role) },
       { label: t("access.people.status"), value: <>{t(user!.is_active ? "access.admin.status.active" : "access.admin.status.disabled")}{statusError ? <p className="sli-ds-field__error" role="alert">{t("access.admin.error.updateUser")}</p> : null}</> },
-      { label: t("access.admin.users.col.lastLogin"), value: formatDateTime(user!.last_login_at, timeZone) },
+      { label: t("access.admin.users.col.lastLogin"), value: user!.last_login_at ? formatDateTime(user!.last_login_at, timeZone) : t("access.people.neverSignedIn") },
     ]}/> : createdPassword ? <div className="sli-ds-report__views">
       <div className="sli-ds-field"><label htmlFor="created-user-password">{t("access.admin.field.password")}</label><input id="created-user-password" readOnly value={createdPassword}/></div>
       <button type="button" className="sli-ds-button" onClick={() => void copy()}>{t("access.people.copy")}</button>
@@ -181,20 +195,24 @@ function UserDrawer({ editor, onClose, onSaved, statusError }: { editor: Editor;
         <input id="access-user-name" autoComplete="username" required minLength={3} maxLength={64} pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{2,63}" value={username} disabled={pending} onChange={event => setUsername(event.target.value)}/>
         {create.isError && !passwordRejected ? <p className="sli-ds-field__error" role="alert">{t("access.people.error.create")}</p> : null}
       </div> : null}
-      {editor.mode === "role" ? <FactList facts={(savedRole === "operator" ? ["viewer", "operator", "admin"] as const : ["viewer", "admin"] as const)
-        .map((id) => ({ label: userRole(id), value: t(`access.admin.roles.${id}.description`) }))}/> : null}
-      {editor.mode === "create" || editor.mode === "role" ? <div className="sli-ds-field"><label htmlFor="access-user-role">{t("access.admin.field.role")}</label>
+      {editor.mode === "create" || editor.mode === "role" ? <div className="sli-ds-field" data-width="compact"><label htmlFor="access-user-role">{t("access.admin.field.role")}</label>
         <Select label={t("access.admin.field.role")} id="access-user-role" value={role} disabled={pending} onChange={(selectedValue) => setRole(selectedValue)}
           options={[...(savedRole === "operator" ? [{ value: "operator", label: userRole("operator"), disabled: true }] : []), ...(roleOptions ?? [])]}/>
         {changeRole.isError ? <p className="sli-ds-field__error" role="alert">{t("access.admin.error.updateUser")}</p> : null}
       </div> : null}
       {editor.mode === "create" || editor.mode === "password" ? <div className="sli-ds-field"><label htmlFor="access-user-password">{t(editor.mode === "password" ? "access.admin.reset.newPassword" : "access.admin.field.password")}</label>
-        <input id="access-user-password" type="password" autoComplete="new-password" required minLength={12} value={password} disabled={pending} onChange={event => setPassword(event.target.value)}/>
-        {passwordRejected ? <p className="sli-ds-field__error" role="alert">{t("access.people.error.password")}</p> : null}
+        <input id="access-user-password" type="password" autoComplete="new-password" required minLength={12} aria-describedby="access-user-password-rule" value={password} disabled={pending} onChange={event => setPassword(event.target.value)}/>
+        {passwordRejected ? <span id="access-user-password-rule" className="sli-ds-field__error" role="alert">{t("access.people.error.password")}</span>
+          : <span id="access-user-password-rule" className="sli-ds-field__help">{t("access.people.passwordRule")}</span>}
         {reset.isError ? <p className="sli-ds-field__error" role="alert">{t("access.admin.error.resetPassword")}</p> : null}
       </div> : null}
+      {editor.mode === "role" ? <DataTable caption={t("access.admin.section.roles")} showFooter={false} wrapCells="all"
+        rows={savedRole === "operator" ? ["viewer", "operator", "admin"] as const : ["viewer", "admin"] as const}
+        rowKey={(id) => id} columns={[
+          { key: "role", label: t("access.admin.field.role"), render: userRole },
+          { key: "description", label: t("access.admin.roles.canDo"), render: (id) => t(`access.admin.roles.${id}.description`) },
+        ]}/> : null}
       {savedAt ? <span role="status">{t("access.people.saved", { time: formatDateTime(savedAt, timeZone) })}</span> : null}
     </form>}
-    {user ? <FactList facts={[{ label: t("access.people.id"), value: user.id }]}/> : null}
   </DetailDrawer>;
 }

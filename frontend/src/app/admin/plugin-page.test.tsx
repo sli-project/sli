@@ -314,6 +314,8 @@ it("renders actual AD schema labels, help, defaults and collapsed advanced setti
   expect(screen.getByText(t("plugins.sli.ad.settings.ad.inactivity_days.help"))).toBeTruthy();
   expect(screen.getByText("Расширенные").closest("details")?.open).toBe(false);
   expect(screen.getAllByRole("button", { name: "Вернуть по умолчанию" }).length).toBeGreaterThan(3);
+  expect(screen.queryByRole("spinbutton", { name: "История изменений, дней" })).toBeNull();
+  expect(screen.getByRole("link", { name: t("operations.history.storageLink") }).getAttribute("href")).toBe("/app/operations#history-retention");
   expect(writes()).toEqual([]);
 });
 

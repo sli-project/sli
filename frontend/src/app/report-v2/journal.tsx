@@ -12,6 +12,7 @@ import { EMPTY_VALUE, formatNumber } from "../../shared/format";
 import { useTimeZone } from "../../shared/time-zone";
 import { preserveNavigationView } from "../navigation";
 import { safeInvestigationReturnTo } from "../investigation-context";
+import { readWorkspacePeriod, useWorkspacePeriod, workspacePeriodPresets } from "../workspace-period";
 import { CopyFactsButton } from "./DetailSection";
 import { withReturnTo } from "./legacy";
 import { ReportDenied } from "./ReportDenied";
@@ -328,7 +329,14 @@ function journalReturnSelection(search: URLSearchParams) {
 
 export function EventJournal({ definition, initialSearch }: { definition: ReportDefinitionDto; initialSearch?: string }) {
   const { timeZone } = useTimeZone();
-  const [values, setValues] = useState(() => journalRouteValues(definition, initialSearch ?? window.location.search));
+  const workspace = useWorkspacePeriod();
+  const routeValues = (search: string) => {
+    const values = journalRouteValues(definition, search);
+    const explicitPeriod = readWorkspacePeriod("/report/events.journal", search, timeZone);
+    values.period = explicitPeriod ?? (values.finding ? undefined : workspace?.period) ?? values.period;
+    return values;
+  };
+  const [values, setValues] = useState(() => routeValues(initialSearch ?? window.location.search));
   const [routeSearch, setRouteSearch] = useState(initialSearch);
   const [entrySearch] = useState(() => new URLSearchParams(initialSearch ?? window.location.search));
   const [restored, setRestored] = useState(() => journalReturnSelection(entrySearch));
@@ -345,7 +353,7 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   if (initialSearch !== routeSearch) {
     setRouteSearch(initialSearch);
     if (initialSearch !== undefined) {
-      const next = journalRouteValues(definition, initialSearch);
+      const next = routeValues(initialSearch);
       // The router also sees the journal's own URL normalization.
       if (searchFromValues(definition, next).toString() !== searchFromValues(definition, values).toString()) {
         setValues(next);
@@ -367,13 +375,15 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   }, []);
   useEffect(() => {
     const search = searchFromValues(definition, values);
+    // Let finding links use the evidence window without changing the workspace period.
+    if (values.finding && !new URLSearchParams(initialSearch ?? window.location.search).has("period")) search.delete("period");
     preserveNavigationView(search, window.location.search);
     if (returnTo) search.set("return_to", returnTo);
     const query = search.toString();
     const next = query ? `?${query}` : "";
     if (next !== window.location.search)
       window.history.replaceState(window.history.state, "", `${window.location.pathname}${next}${window.location.hash}`);
-  }, [definition, values, returnTo]);
+  }, [definition, initialSearch, values, returnTo]);
 
   const collapse = values.collapse !== "off";
   const finding = typeof values.finding === "string" ? values.finding : "";
@@ -456,10 +466,11 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   const pivot = (type: Pivot, value: string) => change(pivotValues(type, value));
   const pickPage = (index: number) => { setPage(index); setExpanded(null); setSelection(null); };
   const eventHref = (row: JournalRow) => {
+    if (!row.id) return "";
     const query = new URLSearchParams(window.location.search);
     query.delete("journal_group");
     query.delete("journal_member_page");
-    if (row.id && windowBounds) {
+    if (windowBounds) {
       query.set("journal_row", row.id);
       query.set("journal_page", String(page));
       query.set("journal_size", String(size));
@@ -470,7 +481,8 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
         query.set("journal_member_page", String(row.memberPage ?? 0));
       }
     }
-    return withReturnTo(`/app/events/${row.id}`, `${window.location.pathname}?${query}`);
+    const exact = new URLSearchParams({ event_db_id: row.id });
+    return withReturnTo(`/app/events/${row.id}?${exact}`, `${window.location.pathname}?${query}`);
   };
   const counts = periodSummary?.journal_counts;
   const tabs = categories.map((key) => ({
@@ -556,12 +568,15 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
       controls={{
         period: finding ? undefined : {
           value: period?.preset === "custom" && windowBounds ? { preset: "custom", ...windowBounds } : period,
-          presets: definition.params.find((param) => param.key === "period")?.presets,
+          presets: workspace ? workspacePeriodPresets : definition.params.find((param) => param.key === "period")?.presets,
           bounds: windowBounds,
           showBounds: true,
           precision: "datetime-local",
           strictRange: true,
-          onChange: (period) => change({ ...values, period }),
+          onChange: (period) => {
+            workspace?.setPeriod(period);
+            change({ ...values, period });
+          },
         },
         updatedAt: first?.window.generated_at_utc ?? (first ? data.dataUpdatedAt : undefined),
         refreshing: data.isFetching,

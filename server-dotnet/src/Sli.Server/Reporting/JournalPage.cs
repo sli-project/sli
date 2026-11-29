@@ -606,7 +606,12 @@ internal static class JournalPage
             }
             if (technical && storedRow.Flag("group_multiple_computers")) item["journal_multiple_computers"] = true;
             if (storedRow["workstation_event"] is JsonObject workstationEvent)
-                item["_workstation_event"] = workstationEvent.DeepClone();
+            {
+                var workstationDetails = workstationEvent.Copy();
+                // Account resolution needs the original value even when display formatting hides the SID.
+                workstationDetails["stored_account"] = storedRow["journal_account"]?.DeepClone();
+                item["_workstation_event"] = workstationDetails;
+            }
             if (identity && security && technical)
             {
                 item["_journal_origin"] = new JsonObject

@@ -4,9 +4,9 @@ import { useQuery } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { api, ApiResponseError } from "../../api/client";
 import type { NotificationChannel, NotificationSubscription, SmtpSetup, SmtpSetupSave } from "../../api/notification-types";
-import { Button, DetailDrawer, FactList, useOverlays } from "../../design-system";
+import { Button, DetailDrawer, useOverlays } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
-import { ChannelTest, useNotificationTime } from "./channel-test";
+import { ChannelTest, resultLabel, useNotificationTime } from "./channel-test";
 
 function saveErrorKey(error: unknown): MessageKey {
   if (error instanceof ApiResponseError) {
@@ -59,7 +59,7 @@ export function SmtpSetupPanel(props: Props) {
   </DetailDrawer>;
 }
 
-function SmtpSetupForm({ initial, canConfigure, subscriptions, onClose, onSave, onFailure, initialFailure, savedAt }: Props & {
+function SmtpSetupForm({ item, initial, canConfigure, subscriptions, onClose, onSave, onFailure, initialFailure, savedAt }: Props & {
   initial: SmtpSetup; initialFailure: MessageKey | null; savedAt?: string; onFailure: (failure: MessageKey) => Promise<void>;
 }) {
   const time = useNotificationTime();
@@ -84,6 +84,14 @@ function SmtpSetupForm({ initial, canConfigure, subscriptions, onClose, onSave, 
   const valid = !!host.trim() && !!username.trim() && (initial.secret_set || !!password)
     && /^\d{1,5}$/.test(port) && Number(port) >= 1 && Number(port) <= 65535 && mailbox(sender)
     && recipients.every((recipient) => mailbox(recipient.mailbox) || (recipient.user_id !== initial.self_user_id && recipient.mailbox === ""));
+  const missing = [
+    !host.trim() && t("notify.smtp.host"),
+    (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) && t("notify.smtp.port"),
+    !username.trim() && t("notify.smtp.username"),
+    !initial.secret_set && !password && t("notify.smtp.password"),
+    !mailbox(sender) && t("notify.smtp.sender"),
+    !mailbox(recipients.find((recipient) => recipient.user_id === initial.self_user_id)?.mailbox ?? "") && t("notify.smtp.selfRecipient"),
+  ].find(Boolean);
   const save = async () => {
     if (disabled || submitting.current || !dirty || !valid) return;
     submitting.current = true;
@@ -110,24 +118,28 @@ function SmtpSetupForm({ initial, canConfigure, subscriptions, onClose, onSave, 
       else void save();
     }}>{t("notify.save")}</Button>
   </>}>
+    {missing ? <span className="sli-ds-muted">{t("notify.smtp.missing", { field: missing })}</span>
+      : !enabled ? <span className="sli-ds-muted">{t("notify.smtp.enable")}</span>
+        : item.state !== "configured" && dirty && valid ? <span className="sli-ds-muted">{t("notify.smtp.connect")}</span>
+          : item.state !== "configured" && !dirty && item.last_result_code ? <span>{resultLabel(item.last_result_code)}</span> : null}
     <div className="sli-ds-field"><label htmlFor="smtp-host">{t("notify.smtp.host")}</label>
-      <input id="smtp-host" value={host} maxLength={253} disabled={disabled} autoComplete="off" onChange={(event) => setHost(event.target.value)}/></div>
-    <div className="sli-ds-field"><label htmlFor="smtp-port">{t("notify.smtp.port")}</label>
+      <input id="smtp-host" value={host} placeholder="smtp.example.test" maxLength={253} disabled={disabled} autoComplete="off" onChange={(event) => setHost(event.target.value)}/></div>
+    <div className="sli-ds-field" data-width="compact"><label htmlFor="smtp-port">{t("notify.smtp.port")}</label>
       <input id="smtp-port" type="number" min="1" max="65535" step="1" value={port} disabled={disabled} onChange={(event) => setPort(event.target.value)}/></div>
-    <div className="sli-ds-field"><label htmlFor="smtp-tls">{t("notify.tls")}</label>
+    <div className="sli-ds-field" data-width="compact"><label htmlFor="smtp-tls">{t("notify.tls")}</label>
       <Select label={t("notify.tls")} id="smtp-tls" value={tls} disabled={disabled} onChange={(selectedValue) => setTls(selectedValue as SmtpSetup["tls_mode"])}
         options={[{ value: "tls", label: "TLS" }, { value: "starttls", label: "STARTTLS" }]}/></div>
     <div className="sli-ds-field"><label htmlFor="smtp-username">{t("notify.smtp.username")}</label>
-      <input id="smtp-username" value={username} maxLength={1024} disabled={disabled} autoComplete="off" onChange={(event) => setUsername(event.target.value)}/></div>
+      <input id="smtp-username" value={username} placeholder="alerts@example.test" maxLength={1024} disabled={disabled} autoComplete="off" onChange={(event) => setUsername(event.target.value)}/></div>
     <div className="sli-ds-field"><label htmlFor="smtp-password">{t("notify.smtp.password")}</label>
       <input id="smtp-password" type="password" value={password} maxLength={65536} disabled={disabled} autoComplete="new-password"
         aria-describedby={initial.secret_set ? "smtp-password-help" : undefined} onChange={(event) => setPassword(event.target.value)}/>
       {initial.secret_set ? <span id="smtp-password-help" className="sli-ds-field__help">{t("notify.smtp.keepPassword")}</span> : null}</div>
     <div className="sli-ds-field"><label htmlFor="smtp-sender">{t("notify.smtp.sender")}</label>
-      <input id="smtp-sender" type="email" value={sender} maxLength={1024} disabled={disabled} autoComplete="off" onChange={(event) => setSender(event.target.value)}/></div>
+      <input id="smtp-sender" type="email" value={sender} placeholder="alerts@example.test" maxLength={1024} disabled={disabled} autoComplete="off" onChange={(event) => setSender(event.target.value)}/></div>
     {recipients.map((recipient, index) => <div className="sli-ds-field" key={recipient.user_id}>
       <label htmlFor={`smtp-recipient-${index}`}>{recipient.user_id === initial.self_user_id ? t("notify.smtp.selfRecipient") : t("notify.smtp.recipient", { number: index + 1 })}</label>
-      <input id={`smtp-recipient-${index}`} type="email" value={recipient.mailbox} maxLength={1024} disabled={disabled} autoComplete="off"
+      <input id={`smtp-recipient-${index}`} type="email" value={recipient.mailbox} placeholder="admin@example.test" maxLength={1024} disabled={disabled} autoComplete="off"
         onChange={(event) => setRecipients((current) => current.map((item, position) => position === index ? { ...item, mailbox: event.target.value } : item))}/>
     </div>)}
     <Checkbox checked={enabled} disabled={disabled} onChange={(event) => setEnabled(event.target.checked)}> {t("notify.enabled")}</Checkbox>
@@ -135,6 +147,5 @@ function SmtpSetupForm({ initial, canConfigure, subscriptions, onClose, onSave, 
     <ChannelTest channel="smtp" subscriptions={subscriptions} enabled={!disabled && !dirty && initial.enabled && initial.secret_set && valid}
       destination={(item) => initial.recipients.find((recipient) => recipient.user_id === item.recipient_user_id)?.mailbox || "—"} onRefresh={() => undefined}/>
     {failure ? <p role="alert">{t(failure)}</p> : null}
-    <FactList facts={initial.recipients.map((recipient) => ({ label: `${recipient.mailbox || t("notify.smtp.selfRecipient")} · ${t("notify.recipientId")}`, value: recipient.user_id }))}/>
   </DetailDrawer>;
 }

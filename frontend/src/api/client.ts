@@ -65,6 +65,7 @@ export type AgentMachineRole = "domain_controller" | "file_server" | "workstatio
 export type AgentEnrollmentRejection = { id: string; reported_hostname: string | null; occurred_at: string; reason: string };
 export type AgentInstallPackage = { server_url: string | null; preferred_server_url?: string; package_url: string | null; sha256?: string; host_limit?: number | null; expires_at?: string | null };
 export type AgentInstallPackageSettings = { server_url: string; host_limit?: number | null; expires_at?: string | null };
+export type AgentPolicyAuditEntry = { id: number; action: "module_assign" | "policy_update" | "policy_ack"; actor: string; occurred_at: string; details: Record<string, unknown> };
 
 export type AgentItem = {
   certificate_rejection_reason?: "untrusted_root" | "unexpected_chain_length" | "wrong_eku" | "expired" | "not_yet_valid" | "revoked" | "invalid_chain";
@@ -91,7 +92,8 @@ export type AgentItem = {
   collection_policy?: AgentCollectionPolicy;
   windows_audit?: AgentWindowsAudit | Record<string, never>;
   applied_collection_state?: "unknown" | "active" | "paused";
-  policy_audit?: Array<{ id: number; action: "module_assign" | "policy_update" | "policy_ack"; actor: string; occurred_at: string; details: Record<string, unknown> }>;
+  policy_audit?: AgentPolicyAuditEntry[];
+  policy_audit_next_cursor?: string | null;
   assigned_modules: Array<string | { module_id: string; enabled: boolean; config: Record<string, unknown> }>;
   certificates: Array<{ serial: string; not_after: string; revoked_at: string | null }>;
   rights_probe: { pending?: { request_id: string; requested_at: string }; last_result?: { status: "allowed" | "denied" | "unavailable"; policy_revision: number; reported_at: string } };
@@ -1272,6 +1274,7 @@ export type StorageGrowth = {
 };
 
 export type StorageOverview = {
+  generated_at_utc?: string;
   storage: {
     agent_inbox_capacity?: "ok" | "full" | "unavailable" | null;
     disk_pressure?: { disk?: { used_bytes?: number; free_bytes?: number; used_human?: string; free_human?: string } };
@@ -2324,6 +2327,8 @@ export const api = {
     requestMutation<{ write_enabled: false }>("/api/v1/ad-operation-credentials/check", "POST", body),
   agents: (agentId?: string, after?: string) => request<{ items: AgentItem[]; rejected_enrollments?: AgentEnrollmentRejection[]; next_cursor?: string | null }>(
     `/api/v1/admin/agents${agentId ? `?agent_id=${encodeURIComponent(agentId)}` : after ? `?after=${encodeURIComponent(after)}` : ""}`),
+  agentPolicyHistory: (agentId: string, before: string) => request<{ policy_audit: AgentPolicyAuditEntry[]; policy_audit_next_cursor: string | null }>(
+    `/api/v1/admin/agents?agent_id=${encodeURIComponent(agentId)}&history_before=${encodeURIComponent(before)}`),
   agentSequenceRecovery: (agentId: string) => request<{ gaps: AgentSequenceGap[]; truncated: boolean; recovery_preview: AgentSequenceRecoveryPreview }>(`/api/v1/admin/agents/sequence-recovery?agent_id=${encodeURIComponent(agentId)}`),
   acceptAgentSequenceGap: (agentId: string, observationIds: string[], previewToken: string) => requestMutation<{ status: "authorized"; agent_id: string; observation_ids: string[]; preview_token: string }>("/api/v1/admin/agents/sequence-recovery", "POST", { agent_id: agentId, observation_ids: observationIds, preview_token: previewToken, confirm_loss: true }),
   refreshFileAuditCatalogs: () => requestMutation("/api/v1/admin/agents/file-audit/catalog", "POST", {}),
@@ -2483,7 +2488,7 @@ export const api = {
   smtpSetupSave: (body: import("./notification-types").SmtpSetupSave) => requestMutation<import("./notification-types").SmtpSetupResult>("/api/v1/notification-channels/smtp/setup/save", "POST", body),
   telegramSetup: (action: "status" | "token" | "chats" | "bind" | "test", body: Record<string, string> = {}) => requestMutation<import("./notification-types").TelegramSetup>(`/api/v1/notification-channels/telegram/setup/${action}`, "POST", body),
   updateNotificationChannel: (kind: string, body: { enabled: boolean; tls_mode: string; secret_ref: string; revision: number }) => requestMutation<{ item: import("./notification-types").NotificationChannel }>(`/api/v1/notification-channels/${encodeURIComponent(kind)}`, "POST", body),
-  saveNotificationSubscription: (id: string | null, body: { recipient_user_id: number; channel: string; enabled: boolean; revision?: number }) => requestMutation<{ item: import("./notification-types").NotificationSubscription }>(`/api/v1/notification-subscriptions${id ? `/${encodeURIComponent(id)}` : ""}`, "POST", body),
+  saveNotificationSubscription: (id: string | null, body: import("./notification-types").NotificationSubscriptionSave) => requestMutation<{ item: import("./notification-types").NotificationSubscription }>(`/api/v1/notification-subscriptions${id ? `/${encodeURIComponent(id)}` : ""}`, "POST", body),
   notificationSchedules: () => request<{ items: import("./notification-types").NotificationSchedule[] }>("/api/v1/notification-subscriptions/schedules"),
   saveNotificationSchedule: (id: string | null, body: import("./notification-types").NotificationScheduleInput & { revision?: number }) => requestMutation<{ item: import("./notification-types").NotificationSchedule }>(`/api/v1/notification-subscriptions/schedules${id ? `/${encodeURIComponent(id)}` : ""}`, "POST", body),
   testNotificationChannel: (id: string, problemId: string) => requestMutation<{ item: import("./notification-types").NotificationDelivery }>(`/api/v1/notification-subscriptions/${encodeURIComponent(id)}/test`, "POST", { problem_id: problemId }),

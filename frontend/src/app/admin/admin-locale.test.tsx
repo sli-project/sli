@@ -29,5 +29,7 @@ it.each(["ru", "en"] as const)("localizes builtin role descriptions, not custom 
   expect(screen.getAllByText("Собственная роль").length).toBeGreaterThan(0);
   expect(screen.getByText("Исходное описание")).toBeTruthy();
   expect(screen.getAllByText("Future role").length).toBeGreaterThan(0);
+  expect(screen.getByRole("table", { name: locale === "en" ? "API keys" : "Ключи API" })).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: locale === "en" ? "API keys" : "Ключи API" })).toBeNull();
   if (locale === "en") expect(screen.queryByText("Расследования, события и отчёты ИБ")).toBeNull();
 });

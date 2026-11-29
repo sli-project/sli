@@ -346,7 +346,10 @@ it("opens authorized pivots, earlier events and the exact event from the same pa
   const detail = await screen.findByRole("dialog");
   const context = within(detail);
   expect(new URL(context.getByRole("link", { name: "Open problem" }).getAttribute("href")!, window.location.href).searchParams.get("id")).toBe("42");
-  expect((await context.findByRole("link", { name: "Source event" })).getAttribute("href")).toContain("/app/events/4?");
+  const sourceLink = await context.findByRole<HTMLAnchorElement>("link", { name: "Source event" });
+  const sourceUrl = new URL(sourceLink.href);
+  expect(sourceUrl.pathname).toBe("/app/events/4");
+  expect(sourceUrl.searchParams.get("event_db_id")).toBe("4");
   expect(context.queryByRole("tab", { name: "Source event" })).toBeNull();
   expect(context.getByRole("heading", { name: "Before this event" })).toBeTruthy();
   fireEvent.click(context.getByRole("button", { name: "Previous logon failure" }));

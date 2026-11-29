@@ -283,7 +283,7 @@ function Protect-SLIGpoXmlValues {
             }
         }
         foreach ($child in @($context.SelectNodes('./*'))) {
-            if ($child.LocalName -in @('Name', 'PolicyName', 'DisplayName', 'Key', 'KeyPath', 'KeyName', 'ValueName', 'Property') -and
+            if ($child.LocalName -in @('Name', 'PolicyName', 'SystemAccessPolicyName', 'DisplayName', 'Key', 'KeyPath', 'KeyName', 'ValueName', 'Property') -and
                 (Test-SLIGpoSensitiveFieldName $child.InnerText)) {
                 $sensitive = $true
                 $null = $RedactedFields.Add(([string]$child.InnerText).ToLowerInvariant())
@@ -807,19 +807,24 @@ function ConvertTo-SLIGpoV2Settings {
 
         $registryGroup = "(local-name()='RegistrySetting' and *[local-name()='KeyPath' or local-name()='Key']) or (local-name()='SecurityOptions' and *[local-name()='KeyName'] and *[local-name()='SettingNumber' or local-name()='SettingBoolean' or local-name()='SettingString'])"
         $accountGroup = "local-name()='Account' and *[local-name()='Name'] and *[local-name()='SettingNumber' or local-name()='SettingBoolean' or local-name()='SettingString']"
+        $systemAccessGroup = "local-name()='SecurityOptions' and *[local-name()='SystemAccessPolicyName'] and not(*[local-name()='KeyName']) and *[local-name()='SettingNumber' or local-name()='SettingBoolean' or local-name()='SettingString']"
         $rightsGroup = "local-name()='UserRightsAssignment' and *[local-name()='Name']"
-        $groups = $extensionNode.SelectNodes(".//*[($registryGroup) or ($accountGroup) or ($rightsGroup)]")
+        $settingGroups = "($registryGroup) or ($accountGroup) or ($systemAccessGroup) or ($rightsGroup)"
+        $groups = $extensionNode.SelectNodes(".//*[$settingGroups]")
         foreach ($group in $groups) {
             $xmlPath = SLIV2-Get-XmlNodePath -Node $group -StopNode $extensionNode
+            $systemAccessName = $group.SelectSingleNode("./*[local-name()='SystemAccessPolicyName' and not(../*[local-name()='KeyName'])]")
             $category = switch ($group.LocalName) {
-                { $_ -in 'RegistrySetting', 'SecurityOptions' } { 'Registry' }
+                'SecurityOptions' { if ($null -ne $systemAccessName) { 'SecurityOptions' } else { 'Registry' } }
+                'RegistrySetting' { 'Registry' }
                 'UserRightsAssignment' { 'User Rights Assignment' }
                 default { 'Account Policy' }
             }
-            $entries = if ($group.LocalName -in 'RegistrySetting', 'SecurityOptions') { @(SLIV2-Get-RegistrySettings $group) }
+            $entries = if ($category -eq 'Registry') { @(SLIV2-Get-RegistrySettings $group) }
             elseif ($group.LocalName -eq 'UserRightsAssignment') { @(SLIV2-Get-UserRightSetting $group) }
             else {
-                $name = $group.SelectSingleNode("./*[local-name()='Name']").InnerText.Trim()
+                $nameNode = if ($category -eq 'SecurityOptions') { $systemAccessName } else { $group.SelectSingleNode("./*[local-name()='Name']") }
+                $name = $nameNode.InnerText.Trim()
                 $content = $group.SelectSingleNode("./*[local-name()='SettingNumber' or local-name()='SettingBoolean' or local-name()='SettingString']")
                 [pscustomobject]@{ path = ''; name = $name; value = $content.InnerText.Trim() }
             }
@@ -842,7 +847,7 @@ function ConvertTo-SLIGpoV2Settings {
         }
         $leafNodes = $extensionNode.SelectNodes(".//*[not(*)]")
         foreach ($leaf in $leafNodes) {
-            if ($null -ne $leaf.SelectSingleNode("ancestor::*[($registryGroup) or ($accountGroup) or ($rightsGroup)]")) { continue }
+            if ($null -ne $leaf.SelectSingleNode("ancestor::*[$settingGroups]")) { continue }
             if ($rows.Count -ge $Maximum) {
                 return [pscustomobject][ordered]@{ rows = @($rows); truncated = $true; source_status = "partial" }
             }

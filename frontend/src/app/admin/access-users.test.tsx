@@ -65,7 +65,7 @@ it.each(["ru", "en"] as const)("shows the user endpoint's people and roles witho
   expect(within(table).getByText(t("access.people.role.viewer"))).toBeTruthy();
   expect(within(table).getByText(t("access.admin.status.disabled"))).toBeTruthy();
   expect(screen.queryByText("synthetic.service")).toBeNull();
-  expect(within(table).getAllByText("—").length).toBeGreaterThan(0);
+  expect(within(table).getAllByText(t("access.people.neverSignedIn")).length).toBeGreaterThan(0);
   for (const key of ["access.center.recent_assignments", "access.user.reports.title"]) {
     expect(screen.queryByText(t(key as Parameters<typeof t>[0]))).toBeNull();
   }
@@ -83,6 +83,7 @@ it.each(["viewer", "admin"])("creates a user with the entered name, password and
   const dialog = screen.getByRole("dialog");
   const save = within(dialog).getByRole("button", { name: "Сохранить" });
   expect((save as HTMLButtonElement).disabled).toBe(true);
+  expect(within(dialog).getByLabelText("Пароль").getAttribute("aria-describedby")).toBe(within(dialog).getByText("Не менее 12 символов.").id);
   expect(within(dialog).queryByRole("option", { name: "Оператор" })).toBeNull();
   await user.type(within(dialog).getByLabelText("Имя"), "synthetic.colleague");
   await chooseOption(within(dialog).getByLabelText("Роль", { selector: "button" }), role);
@@ -105,7 +106,8 @@ it("changes an existing operator to a beta role and can change it back after sav
   const user = userEvent.setup();
   mount();
   const row = (await screen.findByText("synthetic.operator")).closest("tr")!;
-  await user.click(within(row).getByRole("button", { name: "Сменить роль" }));
+  await user.click(row);
+  await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Сменить роль" }));
   const dialog = screen.getByRole("dialog");
   const select = within(dialog).getByLabelText("Роль", { selector: "button" });
   await user.click(select);
@@ -144,15 +146,20 @@ it("confirms disabling by name, respects cancellation and enables a disabled use
   const user = userEvent.setup();
   mount();
   const row = (await screen.findByText("synthetic.admin")).closest("tr")!;
-  await user.click(within(row).getByRole("button", { name: "Отключить" }));
+  await user.click(row);
+  const dialog = screen.getByRole("dialog");
+  await user.click(within(dialog).getByRole("button", { name: "Отключить" }));
   expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining("synthetic.admin"));
   expect(mutations()).toHaveLength(0);
   confirm.mockReturnValue(true);
-  await user.click(within(row).getByRole("button", { name: "Отключить" }));
+  await user.click(within(dialog).getByRole("button", { name: "Отключить" }));
   await waitFor(() => expect(mutations()).toHaveLength(1));
   const disabled = screen.getByText("synthetic.viewer").closest("tr")!;
-  expect((within(disabled).getByRole("button", { name: "Сбросить пароль" }) as HTMLButtonElement).disabled).toBe(true);
-  await user.click(within(disabled).getByRole("button", { name: "Включить" }));
+  await user.click(within(dialog).getByRole("button", { name: t("drawer.close") }));
+  await user.click(disabled);
+  const disabledDialog = screen.getByRole("dialog");
+  expect((within(disabledDialog).getByRole("button", { name: "Сбросить пароль" }) as HTMLButtonElement).disabled).toBe(true);
+  await user.click(within(disabledDialog).getByRole("button", { name: "Включить" }));
   await waitFor(() => expect(mutations()).toHaveLength(2));
   expect(mutations().map(([url, init]) => [url, JSON.parse(init.body)])).toEqual([
     ["/api/auth/users/1", { is_active: false }], ["/api/auth/users/3", { is_active: true }],
@@ -164,7 +171,8 @@ it("resets the selected user's password through the existing endpoint", async ()
   const user = userEvent.setup();
   mount();
   const row = (await screen.findByText("synthetic.admin")).closest("tr")!;
-  await user.click(within(row).getByRole("button", { name: "Сбросить пароль" }));
+  await user.click(row);
+  await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Сбросить пароль" }));
   const dialog = screen.getByRole("dialog");
   await user.type(within(dialog).getByLabelText("Новый пароль"), "Synthetic-reset-only-69");
   await user.click(within(dialog).getByRole("button", { name: "Сохранить" }));
@@ -220,10 +228,13 @@ it("opens the role descriptions from a user row and gives that list a distinct t
   const table = await screen.findByRole("table", { name: t("access.people.title") });
   expect(screen.queryByRole("tab", { name: t("access.people.title") })).toBeNull();
   expect(screen.getByRole("link", { name: "Заявки на доступ" }).getAttribute("href")).toBe("/app/access-requests");
-  fireEvent.click(within(table).getAllByRole("button", { name: t("access.people.changeRole") })[1]);
+  fireEvent.click(within(table).getByText("synthetic.operator").closest("tr")!);
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: t("access.people.changeRole") }));
   const dialog = screen.getByRole("dialog", { name: t("access.people.changeRole") });
-  expect(within(dialog).getByText(t("access.admin.roles.operator.description"))).toBeTruthy();
-  expect(within(dialog).getByText(t("access.admin.roles.admin.description"))).toBeTruthy();
+  const policy = within(dialog).getByRole("table", { name: t("access.admin.section.roles") });
+  expect(within(policy).getByRole("columnheader", { name: "Что может" })).toBeTruthy();
+  expect(within(policy).getByText(t("access.admin.roles.operator.description"))).toBeTruthy();
+  expect(within(policy).getByText(t("access.admin.roles.admin.description"))).toBeTruthy();
 });
 
 it("shows a grouped Telegram change with its raw records and attributes local automation to SLI", async () => {
@@ -255,11 +266,13 @@ it("loads the inventory error independently and retries it", async () => {
   expect(await screen.findByText("synthetic.admin")).toBeTruthy();
 });
 
-it("opens details with the identifier below the user facts using the row keyboard action", async () => {
+it("opens user facts and actions using the row keyboard action", async () => {
   mount();
   const row = (await screen.findByText("synthetic.admin")).closest("tr")!;
   fireEvent.keyDown(row, { key: "Enter" });
   const dialog = screen.getByRole("dialog");
   expect(within(dialog).getByRole("heading", { name: "synthetic.admin" })).toBeTruthy();
-  expect(within(dialog).getByText("Идентификатор пользователя").nextElementSibling?.textContent).toBe("1");
+  expect(within(dialog).getByText("Последний вход").nextElementSibling?.textContent).toBe("13.11.2026, 12:00");
+  expect(within(dialog).getByRole("button", { name: "Сбросить пароль" })).toBeTruthy();
+  expect(within(dialog).queryByText("Идентификатор пользователя")).toBeNull();
 });
