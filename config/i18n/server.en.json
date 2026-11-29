@@ -783,6 +783,8 @@
   "notifications.message.computer": "Computer: {value}",
   "notifications.message.count": "Occurrences: {value}",
   "notifications.message.first": "First seen: {value}",
+  "notifications.message.event": "Event: {value}",
+  "notifications.message.detected": "Detected: {value}",
   "notifications.message.late": "delivered {value} min late",
   "notifications.bot.choose": "Choose the language for alerts.",
   "notifications.bot.help": "/language — Choose the language for alerts\n/start — Show commands\n/help — Show commands",

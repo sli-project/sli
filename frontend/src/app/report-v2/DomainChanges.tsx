@@ -3,14 +3,15 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import {
-  Badge, Button, Checkbox, DataTable, DetailDrawer, FactList, ReportLayout, Select, TabList, TabPanel, Tabs,
-  periodBounds, type FilterValues, type PeriodPreset, type PeriodValue, type TableColumn,
+  Badge, Button, Checkbox, DataTable, DetailDrawer, FactList, ReportLayout, Select, SeverityBadge, TabList, TabPanel, Tabs,
+  periodBounds, type FilterValues, type PeriodValue, type TableColumn,
 } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
 import { browserTimeZone, formatClockWithOffset, formatDateTime, formatTableTime, isValidTimeZone, localDateTimeToUtc } from "../../shared/date-time";
 import { formatNumber } from "../../shared/format";
 import { useTimeZone } from "../../shared/time-zone";
 import { preserveNavigationView } from "../navigation";
+import { readWorkspacePeriod, useWorkspacePeriod, workspacePeriodPresets, workspacePeriodSearch } from "../workspace-period";
 import { CopyFactsButton } from "./DetailSection";
 import { ReportDenied } from "./ReportDenied";
 import { apiParams, paramOptions, searchFromValues, valuesFromSearch } from "./state";
@@ -41,13 +42,14 @@ type Change = {
   result: string;
   record: string;
   channel: string;
+  problemId: string;
+  severity: string;
 };
 
 const text = (value: unknown) => typeof value === "string" && !["", "-", "—"].includes(value.trim())
   ? value.trim() : typeof value === "number" && Number.isFinite(value) ? String(value) : "";
 const object = (value: unknown): Row => value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
-const name = (value: Row) => text(value.name) || text(value.sid);
-const identity = (value: Row) => text(value.sid) || text(value.name);
+const identity = (value: Row) => (text(value.sid) === "S-1-0-0" ? "" : text(value.sid)) || text(value.name);
 const pageSizes = [25, 50, 100, 200];
 const dash = () => t("table.noValue");
 const show = (value: string) => value || dash();
@@ -56,21 +58,55 @@ const lifecycleLabels: Record<string, string> = {
   group_created: "created", group_deleted: "deleted",
 };
 
+function directoryName(value: string) {
+  const parts = value.match(/(?:\\.|[^,\\])+/g);
+  if (!parts || parts.length < 2 || parts.join(",") !== value || !/^(?:CN|OU)=/i.test(parts[0])
+    || !parts.slice(1).every((part) => /^\s*(?:OU|CN|DC)=/i.test(part))) return value;
+  const readable = (part: string) => part.trim().slice(3).replace(/\\([,=+<>#;"\\])/g, "$1");
+  const parent = parts.slice(1).find((part) => /^\s*(?:OU|CN)=/i.test(part));
+  return parent ? `${readable(parts[0])} (${readable(parent)})` : readable(parts[0]);
+}
+
+const name = (value: Row) => directoryName(text(value.name) || identity(value));
+
+function accountFlags(before: unknown, after: unknown, description: unknown) {
+  // Windows OldUacValue/NewUacValue are SAM account flags.
+  const mask = (value: unknown) => /^0x[0-9a-f]{1,8}$/i.test(text(value)) ? Number(text(value)) : undefined;
+  const oldMask = mask(before), newMask = mask(after);
+  if (newMask === undefined) return text(description) ? labels("flags_changed") : "";
+  if (oldMask === newMask) return "";
+  const changed = oldMask === undefined ? newMask : oldMask ^ newMask;
+  const bits = [
+    [0x0001, "disabled", "enabled"],
+    [0x0004, "password_not_required", "password_required"],
+    [0x0200, "password_never_expires", "password_expires"],
+  ] as const;
+  const names = bits.filter(([bit]) => changed & bit).map(([bit, set, cleared]) => labels(newMask & bit ? set : cleared));
+  if (changed & ~0x0205 || !names.length) names.push(labels("flags_changed"));
+  return names.join(" · ");
+}
+
 function toChange(row: Row): Change {
   const event = text(row.event_id);
   const change = object(row.change);
   const actor = object(row.actor), group = object(row.group), member = object(row.member), target = object(row.affected_account);
   const host = text(object(row.source_host).hostname);
+  const controller = host.split(".")[0];
+  const actorName = name(actor);
+  const actorDisplay = controller && actorName.split("\\").at(-1)?.toLowerCase() === `${controller.toLowerCase()}$`
+    ? t(`${prefix}controller_account`, { name: controller }) : actorName;
+  const problem = object(row.change_problem);
   const kind = text(change.kind);
   const added = ["created", "group_created", "member_added"].includes(kind) || event === "5137";
   const removed = ["deleted", "group_deleted", "member_removed"].includes(kind) || event === "5141";
   const attributes = object(change.attributes);
   const previous = object(change.previous_attributes);
   const fields: Change["fields"] = Object.entries(attributes).flatMap(([key, value]) => {
+    if (["user_account_control", "old_user_account_control", "new_user_account_control"].includes(key)) return [];
     const code = `${prefix}attribute.${key}`;
     const label = labels(`attribute.${key}`);
-    const after = text(value);
-    const before = text(object(previous[key]).value);
+    const after = directoryName(text(value));
+    const before = directoryName(text(object(previous[key]).value));
     return label !== code && after ? [{
       label, value: before ? `${before} → ${after}` : after, previousAt: text(object(previous[key]).observed_at_utc),
     }] : [];
@@ -82,11 +118,10 @@ function toChange(row: Row): Change {
   const groupType = compare(change.old_group_type, change.new_group_type);
   if (rename) fields.push({ label: t(`${prefix}name`), value: rename });
   if (groupType) fields.push({ label: t(`${prefix}group_type`), value: groupType });
-  if (text(change.attribute)) fields.push({ label: text(change.attribute), value: text(change.observed_value) });
+  if (text(change.attribute)) fields.push({ label: text(change.attribute), value: directoryName(text(change.observed_value)) });
   else if (text(change.observed_value)) fields.push({ label: t(`${prefix}audit`), value: text(change.observed_value) });
-  const accountFlags = compare(attributes.old_user_account_control, attributes.new_user_account_control);
-  if (accountFlags && !fields.some(({ label }) => label === labels("attribute.user_account_control")))
-    fields.push({ label: labels("attribute.user_account_control"), value: accountFlags });
+  const flags = accountFlags(attributes.old_user_account_control, attributes.new_user_account_control, attributes.user_account_control);
+  if (flags) fields.push({ label: labels("attribute.user_account_control"), value: flags });
   if (name(member) && name(group) && (added || removed)) fields.push({ label: name(group), value: `${added ? "+" : "−"} ${name(member)}` });
   if (!fields.length && Object.hasOwn(lifecycleLabels, kind)) {
     const field = kind.startsWith("group_") ? "group" : ["created", "deleted"].includes(kind) ? "account" : "account_state";
@@ -97,12 +132,13 @@ function toChange(row: Row): Change {
     id: text(row.event_db_id), domain: text(row.domain_id), event,
     time: text(row.time_created_utc), first: text(row.first_seen_utc),
     count: typeof row.repeat_count === "number" ? row.repeat_count : 1,
-    title: row.repeat_mixed_operations === true ? labels("series") : text(row.change_text) || labels("change"),
-    sign: row.repeat_mixed_operations === true ? "↻" : added ? "+" : removed ? "−" : "↻",
+    title: text(row.change_text) || labels("change"),
+    sign: added ? "+" : removed ? "−" : "↻",
     object: name(member) || name(target) || name(group) || (text(row.event_family) === "audit_configuration" ? host : ""),
-    target: name(target), member: name(member), group: name(group), actor: name(actor),
+    target: name(target), member: name(member), group: name(group), actor: actorDisplay,
     actorFilter: identity(actor), targetFilter: identity(member) || identity(target), groupFilter: identity(group),
     fields, host, result: text(row.outcome_code), record: text(row.event_record_id), channel: text(row.channel),
+    problemId: /^[1-9]\d*$/.test(text(problem.id)) ? text(problem.id) : "", severity: text(problem.severity),
   };
 }
 
@@ -201,9 +237,16 @@ function BatchRows({ id, domain, params, report, columns, colSpan, select }: {
 }
 
 export function DomainChanges({ definition, initialSearch }: { definition: ReportDefinitionDto; initialSearch?: string }) {
+  const workspace = useWorkspacePeriod();
   const { timeZone: preferredZone } = useTimeZone();
   const timeZone = preferredZone === "browser" || isValidTimeZone(preferredZone) ? preferredZone : "UTC";
-  const [filters, setFilters] = useState(() => valuesFromSearch(definition, new URLSearchParams(initialSearch ?? window.location.search)));
+  const [filters, setFilters] = useState(() => {
+    const routeSearch = initialSearch ?? window.location.search;
+    const values = valuesFromSearch(definition, new URLSearchParams(routeSearch));
+    values.period = readWorkspacePeriod("/report/security.events.chains", routeSearch, timeZone)
+      ?? workspace?.period ?? { preset: "7d" };
+    return values;
+  });
   const [search, setSearch] = useState(text(filters.q));
   const [anchor, setAnchor] = useState(() => new Date());
   const [limit, setLimit] = useState(50);
@@ -248,9 +291,10 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
     staleTime: 60_000,
   });
   preserveNavigationView(uiQuery, window.location.search);
-  const url = `${window.location.pathname}?${uiQuery}`;
+  const url = `${window.location.pathname}?${uiQuery}${window.location.hash}`;
   useEffect(() => {
-    window.history.replaceState(window.history.state, "", url);
+    if (url !== `${window.location.pathname}${window.location.search}${window.location.hash}`)
+      window.history.replaceState(window.history.state, "", url);
   }, [url]);
   const set = (next: FilterValues) => {
     setSelection(null);
@@ -279,29 +323,51 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
     event.stopPropagation();
     setExpanded(expanded === id ? "" : id);
   };
+  const rangeTime = (row: Change) => {
+    if (row.count <= 1 || !row.first || row.first === row.time) return formatTableTime(row.time, timeZone);
+    const date = (value: string) => formatDateTime(value, timeZone, { withTime: false, withYear: false });
+    const clock = (value: string) => formatDateTime(value, timeZone, { timeOnly: true, seconds: true });
+    const first = date(row.first), last = date(row.time);
+    return `${first} ${clock(row.first)}–${first === last ? "" : `${last} `}${clock(row.time)}`;
+  };
   const columns: TableColumn<Change>[] = [
-    { key: "time", label: labels("time"), minWidth: "calc(5 * var(--sli-space-8))", sortable: true, render: (row) => row.count > 1 && row.first !== row.time
-      ? `${formatTableTime(row.first, timeZone)}–${formatTableTime(row.time, timeZone)}` : formatTableTime(row.time, timeZone) },
-    { key: "change", label: labels("change"), render: (row) => row.count > 1
-      ? <button type="button" className="sli-ds-button" data-variant="ghost" data-size="compact" aria-expanded={expanded === row.id}
-          onClick={(event) => toggleBatch(event, row.id)}>{row.sign} {row.title} ×{formatNumber(row.count)}</button>
-      : `${row.sign} ${row.title}` },
-    { key: "object", label: labels("object"), render: (row) => show(row.count > 1 ? row.group || row.object : row.object) },
-    { key: "field", label: labels("field"), hiddenByDefault: false, render: (row) => row.count > 1 ? dash() : row.fields.map(({ label }) => label).join(" · ") || dash() },
-    { key: "value", label: labels("value"), hiddenByDefault: false, render: (row) => row.count > 1 ? dash() : row.fields.map(({ value }) => show(value)).join(" · ") || dash() },
+    { key: "time", label: labels("time"), minWidth: "calc(5 * var(--sli-space-8))", sortable: true, render: rangeTime },
+    { key: "change", label: labels("change"), minWidth: "calc(4.5 * var(--sli-space-8))", render: (row) => {
+      if (row.count <= 1) return `${row.sign} ${row.title}`;
+      const summary = `${row.title} ×${formatNumber(row.count)}`;
+      return <span className="sli-ds-table__toolbar-choice">
+        <Button variant="ghost" className="sli-ds-table__disclosure" icon="chevron" aria-expanded={expanded === row.id}
+          aria-label={summary} onClick={(event) => toggleBatch(event, row.id)}/>
+        <span>{summary}</span>
+      </span>;
+    } },
+    { key: "object", label: labels("object"), render: (row) => show(row.object) },
+    { key: "field", label: labels("field"), hiddenByDefault: false, render: (row) => row.fields.map(({ label }) => label).join(" · ") || dash() },
+    { key: "value", label: labels("value"), hiddenByDefault: false, render: (row) => row.fields.map(({ value }) => show(value)).join(" · ") || dash() },
     { key: "initiator", label: labels("initiator"), hiddenByDefault: false, render: (row) => show(row.actor) },
     { key: "dc", label: labels("dc"), minWidth: "calc(4.5 * var(--sli-space-8))", hiddenByDefault: true, render: (row) => show(row.host) },
-    { key: "result", label: labels("result"), minWidth: "calc(2.5 * var(--sli-space-8))", hiddenByDefault: false, render: (row) => row.count > 1 ? dash() : <Result value={row.result}/> },
+    { key: "result", label: labels("result"), minWidth: "calc(2.5 * var(--sli-space-8))", hiddenByDefault: false, render: (row) => <Result value={row.result}/> },
+    { key: "problem", label: labels("problem"), minWidth: "calc(4 * var(--sli-space-8))", render: (row) => row.problemId ? <span>
+      {row.severity ? <SeverityBadge severity={row.severity}/> : null}{" "}
+      <span className="sli-ds-table__cell-line">
+        <a href={`/app/report/security.problems?${new URLSearchParams({
+          ...workspacePeriodSearch("/", period, timeZone), id: row.problemId, domain: row.domain,
+        })}`} onClick={(event) => event.stopPropagation()}>
+          {t(`${prefix}problem_number`, { id: row.problemId })}
+        </a>
+      </span>
+    </span> : null },
   ];
   const complete = pageIndex === 0 && page?.has_more === false;
   const populated: Record<string, boolean> = {
-    field: rows.some((row) => row.count === 1 && row.fields.length > 0),
-    value: rows.some((row) => row.count === 1 && row.fields.some(({ value }) => value)),
-    result: rows.some((row) => row.count === 1 && (row.result === "success" || row.result === "failure")),
+    field: rows.some((row) => row.fields.length > 0),
+    value: rows.some((row) => row.fields.some(({ value }) => value)),
+    result: rows.some((row) => row.result === "success" || row.result === "failure"),
   };
   const available: Record<string, boolean> | undefined = page?.change_columns;
-  const visibleColumns = columns.filter(({ key }) =>
-    populated[key] !== false || (available ? available[key] : !complete));
+  const visibleColumns = columns.filter(({ key }) => key === "problem"
+    ? rows.some((row) => row.problemId)
+    : populated[key] !== false || (available ? available[key] : !complete));
   const operations = paramOptions(definition, "event_id", page?.filter_options);
   const count = page?.filtered_count;
   const blocked = page?.state === "denied" || (data.error instanceof ApiResponseError && [401, 403].includes(data.error.status));
@@ -328,7 +394,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
     setExpanded("");
     setPosition({ query, page: to });
   };
-  return <Tabs items={views.map((key) => ({
+  return <Tabs items={views.filter((key) => key === "all" || key === active || counts?.[key] !== 0).map((key) => ({
     key, label: labels(key), count: counts && typeof counts[key] === "number" ? formatNumber(counts[key]) : undefined,
   }))}
     active={active} onChange={(key) => set({ ...values, changes_view: key })}>
@@ -336,7 +402,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
       controls={{
         onRefresh: refresh, refreshing: data.isFetching,
         period: { value: period, precision: "datetime-local", applyPresets: false, showSelection: true, strictRange: true, showPrevious: false,
-          presets: definition.params.find(({ key }) => key === "period")?.presets as PeriodPreset[] | undefined,
+          presets: workspacePeriodPresets,
           onChange: (next) => {
             if (next.preset === "custom" && (!localDateTimeToUtc(next.from!, timeZone) || !localDateTimeToUtc(next.to!, timeZone))) return;
             setAnchor(new Date());
@@ -398,7 +464,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
             onPrevious: pageIndex ? () => void go(pageIndex - 1) : undefined,
             onNext: page?.has_more ? () => void go(pageIndex + 1) : undefined }}
           renderExpanded={(row, colSpan) => expanded === row.id && row.count > 1
-            ? <BatchRows id={row.id} domain={row.domain} params={query} report={definition.key} columns={columns} colSpan={colSpan} select={select}/> : null}/>
+            ? <BatchRows id={row.id} domain={row.domain} params={query} report={definition.key} columns={visibleColumns} colSpan={colSpan} select={select}/> : null}/>
         {page?.state === "ok" && !rows.length ? <p role="status">{t("reports.domain_events.empty")}</p> : null}
       </div>
     </ReportLayout>

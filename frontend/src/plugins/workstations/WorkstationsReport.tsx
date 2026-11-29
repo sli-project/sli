@@ -7,9 +7,11 @@ import { ReportDenied } from "../../app/report-v2/ReportDenied";
 import { DataTable, FilterBar, ReportLayout, StateView, type FilterField, type FilterValues, type ResultState, type TableColumn } from "../../design-system";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
 import { t } from "../../i18n";
+import { formatNumber } from "../../shared/format";
 import { appliedFilters, closeStation, exactWindow, filterValues, fleetReturnHref, initialSearch, localHref, PAGE_SIZES, pageSize, paging,
   patchedSearch, requestParams, resetEvents, stationRows, WORKSTATIONS_KEY, type Station } from "./model";
 import { CollectionIndicator, StationName, WorkstationWorkspace } from "./WorkstationWorkspace";
+import { hardwareValue } from "./hardware-model";
 import "./workstations.css";
 
 export const periodField = (): FilterField => ({ key: "period", label: t("workstations.workspace.event_period"), kind: "period",
@@ -86,8 +88,9 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
   }, [stationId, state]);
 
   const values = useMemo(() => filterValues(activeSearch, timeZone), [activeSearch.toString(), timeZone]);
+  const fleetValues = useMemo(() => ({ ...values, collection: values.collection === "all" ? "" : values.collection }), [values]);
   const windowBounds = exactWindow(activeSearch, timeZone);
-  const apply = (draft: FilterValues) => update({ ...appliedFilters(draft, activeSearch, timeZone), cursor: null, ...closeStation, selected_station: null });
+  const apply = (draft: FilterValues) => update({ ...appliedFilters(draft, activeSearch, timeZone), cursor: null, ...closeStation, selected_station: null }, true);
   const size = pageSize(activeSearch.get("limit"), definition.limits.max);
   const sizes = PAGE_SIZES.filter(value => value <= definition.limits.max);
   const selectSize = (value: number) => {
@@ -98,19 +101,23 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
     scroll.current = list.current?.querySelector<HTMLElement>(".sli-ds-table__scroll")?.scrollTop ?? 0;
     lastStation.current = row.station_id;
     const back = localHref(patchedSearch(activeSearch, { ...closeStation, selected_station: row.station_id }));
-    update({ station: row.station_id, selected_station: row.station_id, station_tab: "important", program: null, station_return: back, ...resetEvents });
+    update({ station: row.station_id, selected_station: row.station_id, station_tab: "important", program: null, failed_logons: null, station_return: back, ...resetEvents });
   };
   const columns: TableColumn<Station>[] = [
     { key: "station", label: t("workstations.overview.station"), width: "32%", minWidth: "20rem", render: row => <span className="sli-workstations__station-cell">{row.agent_key && <CollectionIndicator station={row}/>}<a className="sli-ds-table__link" title={row.host_name ?? row.display_name ?? undefined}
-      href={localHref(patchedSearch(activeSearch, { station: row.station_id, selected_station: row.station_id, station_tab: "important", program: null,
+      href={localHref(patchedSearch(activeSearch, { station: row.station_id, selected_station: row.station_id, station_tab: "important", program: null, failed_logons: null,
         station_return: localHref(patchedSearch(activeSearch, { ...closeStation, selected_station: row.station_id })), ...resetEvents }))}
       onClick={event => { event.stopPropagation(); if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return; event.preventDefault(); open(row); }}><StationName station={row}/></a></span> },
     { key: "os", label: t("workstations.overview.os"), render: row => <span className="sli-workstations__cell"><span>{row.operating_system ?? "—"}</span>
       {row.operating_system_version ? <small>{row.operating_system_version}</small> : null}</span>, hiddenByDefault: false },
-    { key: "model", label: t("workstations.hardware.model"), value: row => row.model ?? "—", hiddenByDefault: true },
+    { key: "model", label: t("workstations.hardware.model"), value: row => hardwareValue(row.model, "model", "computer"), hiddenByDefault: true },
     { key: "last_logon_utc", label: t("reports.v2.ad.computers.v6.columns.last_logon_utc.label"), kind: "datetime",
       render: row => <span>{row.last_logon_utc ? formatDateTime(row.last_logon_utc) : "—"}</span> },
     { key: "agent_version", label: t("workstations.overview.agent"), render: row => <span>{row.agent_version ?? "—"}</span> },
+    { key: "high_count", label: t("workstations.overview.high_count"), kind: "number",
+      render: row => <span>{row.high_count === null ? "—" : formatNumber(row.high_count)}</span> },
+    { key: "hardware_changed", label: t("workstations.overview.hardware_changed"),
+      render: row => <span>{row.hardware_changed === null ? "—" : t(row.hardware_changed ? "workstations.hardware.changed" : "workstations.overview.hardware_unchanged")}</span> },
   ];
   const page = paging(result?.collections?.paging);
   const refresh = () => {
@@ -136,12 +143,12 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
     periodPicker={!denied ? <div ref={setPeriodTarget}/> : undefined}
     meta={windowBounds && !denied ? <span>{t("workstations.workspace.event_period")}: {formatDateTime(windowBounds.from)} — {formatDateTime(windowBounds.to)}</span> : null}
     actions={!denied ? <button type="button" className="sli-ds-button" disabled={query.isFetching} onClick={refresh}>{t("workstations.workspace.refresh")}</button> : null}
-    filters={!denied ? <FilterBar periodTarget={periodTarget} align="start" layout="grid" primaryKeys={["search", "collection", "period"]}
-      fields={[{ key: "search", label: t("workstations.workspace.search"), kind: "text", placeholder: t("workstations.workspace.search_placeholder") },
+    filters={!denied ? <FilterBar periodTarget={periodTarget} align="start" layout="inline" applyInline compact primaryKeys={["search", "collection", "period"]}
+      fields={[{ key: "search", label: t("workstations.workspace.search"), kind: "text", immediate: true, placeholder: t("workstations.workspace.search_placeholder") },
         { key: "collection", label: t("workstations.workspace.collection"), kind: "select", options: [
-          { value: "all", label: t("filters.any") }, { value: "enabled", label: t("workstations.workspace.collection_enabled") },
+          { value: "", label: t("filters.any") }, { value: "enabled", label: t("workstations.workspace.collection_enabled") },
           { value: "disabled", label: t("workstations.workspace.collection_disabled") }, { value: "unbound", label: t("workstations.workspace.collection_unbound") },
-        ] }, periodField()]} values={values} defaults={{ search: "", collection: "all", period: { preset: "7d" } }} onApply={apply}/> : null}
+        ] }, periodField()]} values={fleetValues} defaults={{ search: "", collection: "", period: { preset: "7d" } }} onApply={apply}/> : null}
     stateView={state === "denied" ? <ReportDenied reportKey={WORKSTATIONS_KEY}/>
       : state === "partial" || state === "stale" || state === "processing" ? <></>
       : state === "empty" || state === "not_collected" ? <p className="sli-workstations__local-state" role="status">{t(emptyMessage)}</p>

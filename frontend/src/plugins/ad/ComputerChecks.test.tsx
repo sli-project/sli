@@ -364,7 +364,7 @@ it("pins the first logon window and restores the station after a source event", 
   expect(empty.getByRole("cell", { name: "0" })).toBeTruthy();
   const uncollected = within(screen.getByRole("row", { name: /LAB-WS04/ }));
   expect(uncollected.queryByRole("cell", { name: "0" })).toBeNull();
-  const onlyObserved = screen.getByRole("checkbox", { name: t("reports.computers.only_with_logons") });
+  const onlyObserved = screen.getByRole("checkbox", { name: t("reports.v2.ad.computer-logons.params.with_logons.label") });
   expect(screen.queryByRole("checkbox", { name: /Сетевые/ })).toBeNull();
   fireEvent.click(onlyObserved);
   await waitFor(() => expect(screen.queryByRole("row", { name: /LAB-WS03/ })).toBeNull());
@@ -409,6 +409,6 @@ it("shows an empty logon table without requesting computer details", async () =>
   show({ reportKey: logons.key });
   const table = await screen.findByRole("table", { name: "Входы на компьютеры" });
   expect(within(table).getByText("За выбранный период записей нет.")).toBeTruthy();
-  expect(screen.getByRole<HTMLInputElement>("checkbox", { name: t("reports.computers.only_with_logons") }).checked).toBe(true);
+  expect(screen.getByRole<HTMLInputElement>("checkbox", { name: t("reports.v2.ad.computer-logons.params.with_logons.label") }).checked).toBe(true);
   expect(details).not.toHaveBeenCalled();
 });

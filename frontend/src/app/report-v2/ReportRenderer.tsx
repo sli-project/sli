@@ -1,6 +1,6 @@
 import { EventJournal } from "./journal";
 import { DomainChanges } from "./DomainChanges";
-import { ProblemsQueue, ProblemJournal } from "./ProblemsQueue";
+import { ProblemsQueue } from "./ProblemsQueue";
 import { workstationColumns } from "./workstation-columns";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
 import { formatClockWithOffset, formatDateTime as formatZonedDateTime, isValidTimeZone, localDateTimeToUtc } from "../../shared/date-time";
@@ -141,12 +141,7 @@ export function ReportRenderer({ reportKey, initialSearch, ...tabs }: { reportKe
     ? <StateView state="empty" titleMessage={{ code: "pluginPage.noDomains", params: {} }} detail={
       <a className="sli-ds-button" href="/app/setup#setup-domains">{t("setup.domain.add")}</a>
     }/> : <FirstAdSource/>}/>;
-  if (reportKey === "events.journal") {
-    const query = new URLSearchParams(initialSearch ?? window.location.search);
-    const finding = Number(query.get("finding"));
-    if (Number.isSafeInteger(finding) && finding > 0) return <ProblemJournal definition={definition.data} finding={finding} domain={query.get("domain") ?? ""}/>;
-    return <EventJournal definition={definition.data} initialSearch={initialSearch}/>;
-  }
+  if (reportKey === "events.journal") return <EventJournal definition={definition.data} initialSearch={initialSearch}/>;
   if (reportKey === "workstations.overview") return <WorkstationsReport definition={definition.data} initialSearch={initialSearch}/>;
   if (reportKey === "security.events.chains" && definition.data.params.some(({ key }) => key === "changes_view")) {
     const search = new URLSearchParams(initialSearch ?? window.location.search);
@@ -540,7 +535,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
         options: [{ value: "", label: t("reports.ad.users.list.all") }, ...field.options.filter((option) => option.value !== ""
           && (field.key !== "account_state" || option.value !== "unknown"))] };
       if (computerLogons && field.key === "with_logons") return { key: field.key, kind: "checkbox" as const,
-        label: t("reports.computers.only_with_logons"), onValue: "yes", offValue: "no" };
+        label: t("reports.v2.ad.computer-logons.params.with_logons.label"), onValue: "yes", offValue: "no" };
       if (computerReport && field.kind === "select" && ["os", "ou", "ad_site", "reason_code"].includes(field.key))
         return { ...field, options: field.options.map((option) => option.value === "__missing__"
           ? { ...option, label: t("reports.computers.not_observed") } : option) };
@@ -738,7 +733,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       ? { ...column, hiddenByDefault: undefined, minWidth: "calc(var(--sli-field-min-width) * .6)",
         render: (row: Row) => <LogonComputerName row={row}/> }
       : column.key === "observation_state"
-        ? { ...column, label: t("reports.computers.observation_state"), hiddenByDefault: false, render: logonObservationState }
+        ? { ...column, hiddenByDefault: false, render: logonObservationState }
         : column.key === "last" ? { ...column, hiddenByDefault: false, render: (row: Row) =>
           formatZonedDateTime(typeof row.last_observed_logon_at_utc === "string" ? row.last_observed_logon_at_utc : undefined,
             timeZone, { withYear: false }) }

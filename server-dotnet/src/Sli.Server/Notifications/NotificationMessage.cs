@@ -50,10 +50,20 @@ public static class NotificationMessage
                 ? Math.Max(ProblemJson.Long(finding["evidence_count"]), ProblemJson.Long(parameters["count"]))
                 : 1 + Math.Max(0, ProblemJson.Long(row["repeat_count"]));
         if (count > 0) Fact("count", count.ToString(CultureInfo.InvariantCulture));
-        if (ProblemJson.Stamp(row["first_seen_utc"], out var first))
-            Fact("first", TimeZoneInfo.ConvertTime(first, zone ?? TimeZoneInfo.Local).ToString("dd.MM HH:mm", CultureInfo.InvariantCulture));
-        if (job.Reason == "pipeline_delay" && job.Delay > 0)
-            Fact("late", job.Delay.ToString(CultureInfo.InvariantCulture));
+        string LocalTime(DateTimeOffset at) =>
+            TimeZoneInfo.ConvertTime(at, zone ?? TimeZoneInfo.Local).ToString("dd.MM HH:mm", CultureInfo.InvariantCulture);
+        if (ProblemJson.Stamp(finding["notification_evidence_at"], out var evidence))
+        {
+            Fact("event", LocalTime(evidence));
+            Fact("detected", LocalTime(job.Created));
+        }
+        else
+        {
+            if (ProblemJson.Stamp(row["first_seen_utc"], out var first))
+                Fact("first", LocalTime(first));
+            if (job.Reason == "pipeline_delay" && job.Delay > 0)
+                Fact("late", job.Delay.ToString(CultureInfo.InvariantCulture));
+        }
         if (facts.Count > 0) lines.Add(string.Join(" · ", facts));
         if (ProblemPresentation.HasRuleMessage(rule, "next", language) ||
             ProblemJson.Text(row["presentation_messages"]?["next_text"]?["code"]).StartsWith("security.problems.presentation.", StringComparison.Ordinal)) {

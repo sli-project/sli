@@ -10,10 +10,13 @@ import { AdminRelatedLinks, adminNavigationPath } from "./admin/navigation-pages
 import { THEME_PREFERENCES, setTheme, storedTheme, type ThemePreference } from "./theme";
 import { DomainSwitcher } from "./DomainSwitcher";
 import { selectedDomain } from "./domain-navigation";
+import { agentCounts, useAgentSetup } from "./admin/agent-state";
 import { PageHeaderContext } from "../design-system/PageHeader";
 import { HeaderSearch } from "./HeaderSearch";
+import { defaultWorkspacePeriod, readWorkspacePeriod, WorkspacePeriodContext, workspacePeriodSearch } from "./workspace-period";
 
 import { DEFAULT_TIME_ZONE, TimeZoneContext } from "../shared/time-zone";
+import { isValidTimeZone } from "../shared/date-time";
 export { DEFAULT_TIME_ZONE, useTimeZone } from "../shared/time-zone";
 
 const storedTimeZone = () => {
@@ -66,6 +69,25 @@ function ShellContent() {
     setCommittedSearch(location.searchStr);
   }, [history, location.searchStr]);
   const search = new URLSearchParams(committedSearch);
+  const periodZone = timeZone === "browser" || isValidTimeZone(timeZone) ? timeZone : "UTC";
+  const [rememberedPeriod, rememberPeriod] = useState(() =>
+    readWorkspacePeriod("/", sessionStorage.getItem("sli.workspacePeriod") ?? "", periodZone) ?? defaultWorkspacePeriod);
+  const routePeriod = readWorkspacePeriod(location.pathname, location.searchStr, periodZone);
+  const period = routePeriod ?? rememberedPeriod;
+  const periodSearch = new URLSearchParams(workspacePeriodSearch("/", period, periodZone)).toString();
+  useEffect(() => {
+    sessionStorage.setItem("sli.workspacePeriod", periodSearch);
+    const remembered = readWorkspacePeriod("/", periodSearch, periodZone);
+    if (remembered) rememberPeriod(remembered);
+  }, [periodSearch, periodZone]);
+  const setPeriod = (next: typeof period) => {
+    const fields = workspacePeriodSearch(location.pathname, next, periodZone);
+    if (!fields) return;
+    const params = new URLSearchParams(history.location.search);
+    for (const key of ["period", "from", "to", "time_from", "time_to"]) params.delete(key);
+    for (const [key, value] of Object.entries(fields)) params.set(key, value);
+    history.replace(`${history.location.pathname}?${params}${history.location.hash}`, history.location.state);
+  };
   const journalQuery = isActivePath(journalSearchPath, location.pathname) ? search.get("q") : null;
   const logout = useMutation({
     mutationFn: api.logout,
@@ -95,9 +117,9 @@ function ShellContent() {
   const isHome = location.pathname === "/";
   const isReport = location.pathname.startsWith("/report/");
   const isProblemsQueue = location.pathname === "/report/security.problems";
-  const queueAgents = useQuery({ queryKey: ["shell", "agents"], queryFn: api.agentCollection,
-    enabled: isProblemsQueue && Boolean(access.data), staleTime: 60_000, retry: false });
-  const agents = queueAgents.data?.agent_collection;
+  const canViewAgents = Boolean(access.data && (access.data.platform_owner || capabilities.has("access.manage")));
+  const agentSetup = useAgentSetup(canViewAgents);
+  const counts = agentSetup.isError ? null : agentCounts(agentSetup.data?.agent_collection);
   const workspaceAccess = access.data?.capabilities.includes("workspace.view") ? access.data : undefined;
   const domainControl = workspaceAccess && isReport ? (id?: string) => <DomainSwitcher access={workspaceAccess} domain={id}/> : undefined;
   const scopeKey = isHome ? committedSearch : JSON.stringify([selectedDomain(committedSearch), search.get("scope")]);
@@ -142,13 +164,13 @@ function ShellContent() {
   }, [location.pathname]);
   const username = access.data?.subject.username ?? bootstrap.data?.principal?.username ?? t("shell.user.default");
   const initials = username.split(/[ ._-]+/).filter(Boolean).slice(0, 2).map((part) => part[0]?.toUpperCase()).join("") || "?";
-  return <TimeZoneContext.Provider value={{ timeZone, setTimeZone }}><EffectiveAccessContext.Provider value={access.data}><AccessRequestContext.Provider value={{ error: access.error, isFetching: access.isFetching, retry: () => { void access.refetch(); } }}><AccessStatusContext.Provider value={access.isError ? "отказ" : access.data ? "получены" : "загружается"}>
+  return <WorkspacePeriodContext.Provider value={{ period, setPeriod }}><TimeZoneContext.Provider value={{ timeZone, setTimeZone }}><EffectiveAccessContext.Provider value={access.data}><AccessRequestContext.Provider value={{ error: access.error, isFetching: access.isFetching, retry: () => { void access.refetch(); } }}><AccessStatusContext.Provider value={access.isError ? "отказ" : access.data ? "получены" : "загружается"}>
     <a className="sli-ds-skip-link" href="#main">{t("shell.skip")}</a><IconSprite/>
     <div className="sli-ds-shell" data-sli-shell data-menu-open={mobileMenuOpen}>
       <aside className="sli-ds-shell__sidebar" aria-label={t("shell.sidebar.aria")} ref={sidebarRef}>
-        <Link to="/" className="sli-ds-shell__brand" onClick={() => setMobileMenuOpen(false)}><span className="sli-ds-shell__brand-mark"><Icon name="shield"/></span><span><span className="sli-ds-shell__brand-name">SLI</span><span className="sli-ds-shell__brand-caption">{t("shell.brand.caption")}</span></span></Link>
+        <Link to="/" search={workspacePeriodSearch("/", period, periodZone)} className="sli-ds-shell__brand" onClick={() => setMobileMenuOpen(false)}><span className="sli-ds-shell__brand-mark"><Icon name="shield"/></span><span><span className="sli-ds-shell__brand-name">SLI</span><span className="sli-ds-shell__brand-caption">{t("shell.brand.caption")}</span></span></Link>
         <nav className="sli-ds-shell__nav" aria-label={t("shell.nav.aria")}>
-          {inAdminZone ? <Link to="/" className="sli-ds-shell__item" data-route="back-to-work" onClick={() => setMobileMenuOpen(false)}>
+          {inAdminZone ? <Link to="/" search={workspacePeriodSearch("/", period, periodZone)} className="sli-ds-shell__item" data-route="back-to-work" onClick={() => setMobileMenuOpen(false)}>
             <Icon name="chevron-left"/><span>{t("shell.backToWork")}</span>
           </Link> : null}
           {sidebarSections.map((section) => <section className="sli-ds-shell__section" key={section.id} aria-label={section.title}>
@@ -158,7 +180,7 @@ function ShellContent() {
               {inAdminZone && group.title ? <div className="sli-ds-shell__group-title">{group.title}</div> : null}
               {group.items.map((item) => {
                 const active = isActivePath(item.path, navigationPath);
-                return <Link key={item.id} to={item.path} data-route={item.path.replace(/^\//, "") || "workspace"}
+                return <Link key={item.id} to={item.path} search={workspacePeriodSearch(item.path, period, periodZone)} data-route={item.path.replace(/^\//, "") || "workspace"}
                   className="sli-ds-shell__item" data-active={active || undefined} aria-current={active ? "page" : undefined}
                   onClick={() => setMobileMenuOpen(false)}><Icon name={item.icon}/><span>{item.label}</span></Link>;
               })}
@@ -175,8 +197,9 @@ function ShellContent() {
         {!isProblemsQueue ? <HeaderSearch key={location.pathname} currentSearch={committedSearch} journalQuery={journalQuery}
           onHome={isHome} canSearchObjects={capabilities.has("objects.view") || access.data?.resource_bound_capabilities?.includes("objects.view") === true}
           onNavigate={() => setMobileMenuOpen(false)}/> : null}
-        {isProblemsQueue && agents && agents.state !== "unavailable" && Number.isFinite(agents.active_agents) && Number.isFinite(agents.current_agents)
-          ? <span className="sli-ds-shell__indicator">{t("problems.queue.agentStatus", { current: agents.current_agents, total: agents.active_agents })}</span> : null}
+        {canViewAgents && counts ? <Link to="/agents" className="sli-ds-shell__indicator" data-silent={counts.silent ? "true" : undefined}>
+          {t("shell.agentsStatus", { current: counts.online, total: counts.total })}
+        </Link> : null}
         <div className="sli-ds-shell__profile" ref={profileMenuRef}>
           <button type="button" className="sli-ds-button sli-ds-shell__control" aria-label={username} aria-haspopup="menu" aria-expanded={profileMenuOpen} onClick={() => setProfileMenuOpen((open) => !open)}>
             <span aria-hidden="true" className="sli-ds-shell__avatar">{initials}</span><span className="sli-ds-shell__label-title" title={username}>{username}</span><Icon name="chevron-down"/>
@@ -200,7 +223,7 @@ function ShellContent() {
         </div>
       </main>
     </div>
-  </AccessStatusContext.Provider></AccessRequestContext.Provider></EffectiveAccessContext.Provider></TimeZoneContext.Provider>;
+  </AccessStatusContext.Provider></AccessRequestContext.Provider></EffectiveAccessContext.Provider></TimeZoneContext.Provider></WorkspacePeriodContext.Provider>;
 }
 
 export function AppShell() {

@@ -247,6 +247,8 @@ public static class AdSecurity
                     item["first_seen_utc"] = source["first_seen_utc"]?.DeepClone();
                 }
                 item["channel"] = source["event_channel"]?.DeepClone();
+                if (source.Int("problem_id") is > 0 and var problemId)
+                    item["change_problem"] = Obj(new { id = problemId, severity = source.Text("problem_severity") });
                 if (source.Text("directory_object") is {} objectName)
                     item["affected_account"] = Obj(new { state = "observed", name = objectName });
             }
