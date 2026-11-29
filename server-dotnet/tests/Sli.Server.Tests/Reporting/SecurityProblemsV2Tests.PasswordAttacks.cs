@@ -10,6 +10,31 @@ namespace Sli.Server.Tests.Reporting;
 public sealed partial class SecurityProblemsV2Tests
 {
     [Theory]
+    [InlineData("Администратор", "Администратор")]
+    [InlineData("fixture-🌐", "fixture-🌐")]
+    [InlineData("fixture-\uFFFD", "fixture-\\uFFFD")]
+    [InlineData("???", "\\u003F\\u003F\\u003F")]
+    [InlineData("Ï»¿G°", "\\u00CF\\u00BB\\u00BFG\\u00B0")]
+    [InlineData("§Ñ§Õ", "\\u00A7\\u00D1\\u00A7\\u00D5")]
+    public void PasswordSubjectsShowUnicodeAndEscapeDamagedNames(string name, string display)
+    {
+        var raw = new JsonObject {
+            ["id"] = 1, ["deferred_until"] = null,
+            ["rule_code"] = "semantic.qw.password-brute-force",
+            ["presentation_facts"] = new JsonObject { ["version"] = 1, ["attempts"] = 20, ["account"] = name,
+                ["accounts"] = new JsonArray(JsonValue.Create(name)) }
+        };
+        var queue = ProblemPresentation.Finding(raw, Access, "en", queue: true, includeDescription: true);
+        Assert.Equal(display, (string?)queue["entity_text"]);
+        Assert.Equal(display, (string?)queue["queue_attack"]!["accounts"]![0]);
+        Assert.Contains(display, (string)queue["title_text"]!);
+        Assert.Contains(display, (string)HomePresentation.Finding(raw, "en")["title"]!);
+        var homeObject = HomeDecisionSummary.IdentityObject(name, raw, exact: false, new());
+        Assert.Equal(display, (string?)homeObject["name"]);
+        Assert.Equal(name, (string?)raw["presentation_facts"]!["account"]);
+    }
+
+    [Theory]
     [InlineData("ru", 1, "1 адрес", "1 попытка", "1 учётная запись")]
     [InlineData("ru", 2, "2 адреса", "2 попытки", "2 учётные записи")]
     [InlineData("ru", 5, "5 адресов", "5 попыток", "5 учётных записей")]

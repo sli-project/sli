@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Text;
 using System.Text.Json.Nodes;
 using Sli.Agent.Protocol;
 
@@ -70,7 +71,8 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
         long? previous = afterId;
         foreach (var row in batch.Rows)
         {
-            var parsed = EventXml.Parse(row.Xml, Config.SourceName, Config.ConnectAddress, channel);
+            string xml = PrepareWindowsXml(row.Xml);
+            var parsed = EventXml.Parse(xml, Config.SourceName, Config.ConnectAddress, channel);
             if (!JsonRead.TryInteger(parsed["record_id"], out var recordId) || recordId <= 0 || recordId > long.MaxValue
                 || previous is { } last && recordId <= last
                 || row.Bookmark.Length == 0 || JsonRead.CodePoints(row.Bookmark) > ChannelProgress.MaxBookmarkCodePoints)
@@ -78,7 +80,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
                 throw new AgentException("agent_ad_dc_range_invalid");
             }
             previous = (long)recordId;
-            if (EventXml.NativeChannel(EventXml.ParseBounded(row.Xml)) != channel) throw new AgentException("agent_ad_dc_channel_invalid");
+            if (EventXml.NativeChannel(EventXml.ParseBounded(xml)) != channel) throw new AgentException("agent_ad_dc_channel_invalid");
 
             JsonRead.TryInteger(parsed["event_id"], out var eventId);
             BigInteger? eventIdValue = JsonRead.TryInteger(parsed["event_id"], out _) ? eventId : null;
@@ -143,5 +145,20 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
             FilteredCount: filtered,
             LostCount: gap ? null : 0);
         return new CollectResult(sample, catchUp);
+    }
+
+    private static string PrepareWindowsXml(string xml)
+    {
+        // ToXml returns UTF-16. Consume the document BOM and repair unpaired
+        // surrogates before constructing or signing the collection packet.
+        if (xml.StartsWith('\uFEFF')) xml = xml[1..];
+        for (int i = 0; i < xml.Length; i++)
+        {
+            if (!char.IsSurrogate(xml[i])) continue;
+            if (i + 1 == xml.Length || !char.IsSurrogatePair(xml[i], xml[i + 1]))
+                return Encoding.UTF8.GetString(Encoding.UTF8.GetBytes(xml));
+            i++;
+        }
+        return xml;
     }
 }

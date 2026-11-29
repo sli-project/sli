@@ -105,6 +105,7 @@ afterEach(() => {
   registryState.disabled = [];
   registryState.preview = false;
   localStorage.clear();
+  sessionStorage.clear();
   document.documentElement.removeAttribute("data-theme");
   setLocaleQuiet("ru");
   vi.useRealTimers();
@@ -131,12 +132,35 @@ describe("AppShell", () => {
     const nav = screen.getByRole("navigation", { name: locale === "ru" ? "Разделы" : "Sections" });
     await within(nav).findByRole("link", { name: locale === "ru" ? "Администрирование" : "Administration" });
     const regions = within(nav).getAllByRole("region");
-    expect(regions.flatMap((region) => within(region).getAllByRole("link").map((link) => link.getAttribute("href")))).toEqual([
+    expect(regions.flatMap((region) => within(region).getAllByRole("link").map((link) => new URL((link as HTMLAnchorElement).href).pathname))).toEqual([
       "/", "/report/security.problems", "/report/security.events.chains", "/report/events.journal",
       "/report/ad.infrastructure", "/report/ad.users.v2", "/report/ad.computers.v6", "/report/ad.gpo.v2", "/report/file-audit.overview", "/report/workstations.overview",
     ]);
     expect(within(nav).getByRole("link", { name: locale === "ru" ? "Изменения в домене" : "Domain changes" })).toBeTruthy();
     expect(within(nav).queryByRole("link", { name: locale === "ru" ? "Оповещения" : "Notifications" })).toBeNull();
+  });
+
+  it("carries the custom Domain Changes period across the work sidebar and skips snapshot reports", async () => {
+    state.access = { ...userAccess, reports: [
+      ...userAccess.reports, ...["security.queue", "security.events.chains", "events.explorer"].map((report_key) => ({ report_key, allowed: true })),
+    ] };
+    const from = "2026-11-27T01:04:00Z", to = "2026-11-27T16:08:00Z";
+    await renderShell(`/report/security.events.chains?period=custom&from=${from}&to=${to}`);
+    const nav = within(await screen.findByRole("navigation", { name: "Разделы" }));
+    await nav.findByRole("link", { name: "Изменения в домене" });
+    const links = nav.getAllByRole("link").map((link) => new URL((link as HTMLAnchorElement).href));
+    for (const path of ["/", "/report/security.problems", "/report/events.journal"]) {
+      const params = links.find((url) => url.pathname === path)?.searchParams;
+      expect(params?.get("period")).toBe("custom");
+      expect(Date.parse(params?.get("from") ?? "")).toBe(Date.parse(from));
+      expect(Date.parse(params?.get("to") ?? "")).toBe(Date.parse(to));
+    }
+    const queue = links.find((url) => url.pathname === "/report/security.problems")?.searchParams;
+    expect(queue?.get("time_from")).toBe(queue?.get("from"));
+    expect(queue?.get("time_to")).toBe(queue?.get("to"));
+    expect(links.find((url) => url.pathname === "/report/ad.users.v2")?.searchParams.has("period")).toBe(false);
+    await userEvent.click(nav.getByRole("link", { name: "Журнал событий" }));
+    expect(await screen.findByRole("heading", { name: "Журнал событий" })).toBeTruthy();
   });
 
   it.each([
@@ -295,18 +319,21 @@ describe("AppShell", () => {
     expect(within(main).getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual(["/settings"]);
   });
 
-  it.each(["error", "lagging"] as const)("keeps %s collection diagnostics out of the header", async (agentState) => {
+  it.each([["online", "0", "1"], ["never_seen", "1", "0"]] as const)("links the header count while an agent is %s", async (connection, silent, online) => {
     state.access = adminAccess;
-    const readCollection = vi.mocked(api.agentCollection).mockClear().mockResolvedValue({
-      agent_collection: { state: agentState === "error" ? "error" : "partial", checked_at_utc: "2026-10-13T00:00:00Z",
-        items: [{ ...fixtureAgent, state: agentState }], active_agents: 1, current_agents: 0 },
+    vi.mocked(api.setupStatus).mockResolvedValueOnce({ api_version: "v1", read_only: true,
+      generated_at_utc: "2026-10-13T00:00:00Z", steps: [], sources: [], domains: [], domain_controllers: [],
+      domain_controller_source: null, report_domain: null, collection: null, agent_collection: { state: "error", checked_at_utc: "2026-10-13T00:00:00Z",
+        items: [{ ...fixtureAgent, connection }], active_agents: 1, current_agents: 0 },
     });
     await renderShell();
     const header = within(screen.getByRole("banner"));
+    const link = await header.findByRole("link", { name: `Агенты ${online}/1` });
+    expect(link.getAttribute("href")).toBe("/agents");
+    expect(link.getAttribute("data-silent")).toBe(silent === "1" ? "true" : null);
     expect(header.queryByRole("status")).toBeNull();
     expect(header.queryByRole("button", { name: /fixture-host/ })).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(readCollection).not.toHaveBeenCalled();
   });
 
   it("exposes the search icon as a visible keyboard submit action", async () => {
@@ -480,7 +507,7 @@ describe("AppShell", () => {
     fireEvent.click(entry);
     const titles = locale === "ru" ? ["Система", "Плагины"] : ["System", "Plugins"];
     for (const title of titles) expect(await within(nav).findByRole("group", { name: title })).toBeTruthy();
-    expect(within(nav).getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual([
+    expect(within(nav).getAllByRole("link").map((link) => new URL((link as HTMLAnchorElement).href).pathname)).toEqual([
       "/", "/admin/status", "/agents", "/access", "/notifications", "/operations", "/settings",
       "/admin/plugins/sli.sigma", "/plugins",
     ]);
@@ -553,7 +580,7 @@ describe("AppShell", () => {
       await renderShell(path);
       const nav = screen.getByRole("navigation", { name: "Разделы" });
       await waitFor(() => expect(within(nav).getByRole("link", { name: "Состояние системы" })).toBeTruthy());
-      expect(within(nav).getByRole("link", { name: /К работе/ }).getAttribute("href")).toBe("/");
+      expect(new URL((within(nav).getByRole("link", { name: /К работе/ }) as HTMLAnchorElement).href).pathname).toBe("/");
       expect(within(nav).getByRole("link", { name: "Пользователи и роли" })).toBeTruthy();
       const activeHref = ["/access", "/access/42", "/admin", "/access-requests"].includes(path) ? "/access" : path === "/settings" ? "/settings" : ["/setup", "/platform-settings", "/project-readiness"].includes(path) ? "/admin/status" : path;
       expect(within(nav).getAllByRole("link").filter((link) => link.getAttribute("aria-current") === "page").map((link) => link.getAttribute("href"))).toEqual([activeHref]);

@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Npgsql;
 using Sli.Server.Entities;
+using Sli.Server.Reporting.V2;
 using static Sli.Server.Ad.AdJson;
 
 namespace Sli.Server.Ad;
@@ -46,6 +47,9 @@ internal sealed class AdSecurityQuery
         string actorName = changes ? "coalesce(event.method->'$principals'->>'SubjectUserName',event.subject_user_name)" : "event.subject_user_name";
         string actorSid = changes ? "coalesce(event.method->'$principals'->>'SubjectUserSid',event.subject_user_sid)" : "event.subject_user_sid";
         string targetName = changes ? $"coalesce(event.method->'$principals'->>'TargetUserName',{TargetName})" : TargetName;
+        string targetSid = changes
+            ? $"coalesce({TargetSid},nullif(event.method->'$principals'->>'TargetSid','-'),nullif(event.method->'$principals'->>'TargetUserSid','-'))"
+            : TargetSid;
         if (changes && maintenance)
         {
             if (q.selected.Contains(4719))
@@ -58,20 +62,20 @@ internal sealed class AdSecurityQuery
         {
             // A member is the affected object on a membership change.
             string member = q.Param(account);
-            where += $" and ((not event.event_id=any({q.Param(AdHistory.Ids("SECURITY_EVENTS_GROUP_EVENT_IDS"))}) and (lower({TargetSid})=lower({member}) or lower({targetName})=lower({member}))) or lower(facts.membership_member_sid)=lower({member}) or lower(facts.membership_member_name)=lower({member}))";
+            where += $" and ((not event.event_id=any({q.Param(AdHistory.Ids("SECURITY_EVENTS_GROUP_EVENT_IDS"))}) and (lower({targetSid})=lower({member}) or lower({targetName})=lower({member}))) or lower(facts.membership_member_sid)=lower({member}) or lower(facts.membership_member_name)=lower({member}))";
         }
         else
         {
-            Identity("target_account", TargetSid, targetName);
+            Identity("target_account", targetSid, targetName);
             if (f["target_account"] is not null) where += $" and not event.event_id=any({q.Param(AdHistory.Ids("SECURITY_EVENTS_GROUP_EVENT_IDS"))})";
         }
-        Identity("group", TargetSid, targetName);
+        Identity("group", targetSid, targetName);
         if (f["group"] is not null) where += $" and event.event_id=any({q.Param(AdHistory.Ids("SECURITY_EVENTS_GROUP_EVENT_IDS"))})";
         if (f.Text("source_host") is {} host) where += $" and lower(server.hostname)=lower({q.Param(host)})";
         if (f.Text("q") is {} text)
         {
             string fields = changes ? ",event.fields::text, facts.account_name_before, facts.account_name_after" : "";
-            where += $" and concat_ws(' ',{actorSid},{actorName},{TargetSid},{targetName},facts.membership_member_sid,facts.membership_member_name,server.hostname{fields}) ilike {q.Param("%" + text.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%")}";
+            where += $" and concat_ws(' ',{actorSid},{actorName},{targetSid},{targetName},facts.membership_member_sid,facts.membership_member_name,server.hostname{fields}) ilike {q.Param("%" + text.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%")}";
         }
         if (f["event_db_id"] is not null) where += $" and event.id={q.Param(f.Int("event_db_id"))}";
         if (f["entity_id"] is not null)
@@ -112,7 +116,7 @@ internal sealed class AdSecurityQuery
         q.DailySql = $"select to_char(event.time_created_utc at time zone ${q.Args.Count + 1},'YYYY-MM-DD') as date,event.event_id,sum(event.event_count) as count " + joins + where + " group by 1,event.event_id order by 1,event.event_id";
         if (changes)
         {
-            q.SelectChanges(r, joins, where, actorName, actorSid, targetName);
+            q.SelectChanges(r, joins, where, actorName, actorSid, targetName, targetSid);
             return q;
         }
         string pageWhere = "attempt_row=1", windowWhere = where;
@@ -163,7 +167,7 @@ internal sealed class AdSecurityQuery
         return q;
     }
 
-    private void SelectChanges(AdReportRequest request, string joins, string where, string actorName, string actorSid, string targetName)
+    private void SelectChanges(AdReportRequest request, string joins, string where, string actorName, string actorSid, string targetName, string targetSid)
     {
         ChangeCounts = true;
         string view = Param(request.Filters.Text("changes_view")!);
@@ -172,8 +176,9 @@ internal sealed class AdSecurityQuery
         string category = string.Join(" ", categories.Select(pair => $"when event.event_id=any({pair.Codes}) then '{pair.Name}'"));
         string counts = string.Join(", ", AdSecurity.ChangeViews.Select(name =>
             $"count(*) filter (where tab='{name}') as \"{name}\""));
+        const string requiresField = "4719,4728,4729,4732,4733,4756,4757,5136";
         string groupId = request.Filters.Text("repeat_mode") == "collapsed"
-            ? "case when initiator_key is null or object_key is null then event_db_id else 0 end"
+            ? $"case when initiator_key is null or object_key is null or (event_id in ({requiresField}) and object_field is null) then event_db_id else 0 end"
             : "event_db_id";
         string filter = request.Filters["batch"] is not null
             ? $"group_anchor={Param(request.Filters.Int("batch"))}"
@@ -201,38 +206,61 @@ internal sealed class AdSecurityQuery
         string mixedOutcomes = Param(AdHistory.Ids("SECURITY_EVENTS_MIXED_OUTCOME_EVENT_IDS"));
         string namedMember = $"({NativeValue("membership_member_name")} or {NativeValue("membership_member_sid")})";
         string namedGroup = $"({NativeValue("target_user_name")} or {NativeValue("target_user_sid")})";
-        string singleChange = request.Filters["batch"] is null ? "where repeat_count=1" : "";
+        const string stableOperation = "4720,4722,4725,4726,4727,4730,4731,4734,4740,4754,4755,4767";
+        string problemColumns = "", problemJoin = "";
+        if (request.ChangeProblemDomains is not { Length: 0 })
+        {
+            string domains = request.ChangeProblemDomains is null ? "null" : Param(request.ChangeProblemDomains);
+            string evidence = request.Filters["batch"] is not null || request.Filters.Text("repeat_mode") != "collapsed"
+                ? "select page.event_db_id"
+                : "select event_db_id from grouped where tab=page.tab and group_anchor=page.event_db_id";
+            problemColumns = ",problem_link.problem_id,problem_link.problem_severity";
+            problemJoin = $"""
+                left join lateral (
+                    select findings.id as problem_id,findings.severity as problem_severity
+                    from finding_event_details337 linked
+                    join findings_active findings on findings.id=linked.finding_id
+                    where linked.event_db_id in ({evidence}) and {EventsJournalReader.ProblemLinkVisibility(domains)}
+                    order by case findings.severity when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end, findings.id desc
+                    limit 1
+                ) problem_link on true
+                """;
+        }
         SelectSql = $"""
             with candidates as (
                 select event.id as event_db_id,event.domain_id,event.server_id,event.event_record_id,event.event_id,event.time_created_utc,
                     server.hostname as source_host,channel.value as event_channel,keywords.value as audit_keywords,
                     {actorSid} as subject_user_sid, {actorName} as subject_user_name,
-                    {TargetSid} as target_user_sid,{targetName} as target_user_name,
+                    {targetSid} as target_user_sid,{targetName} as target_user_name,
                     facts.membership_member_sid,facts.membership_member_name,facts.account_name_before,facts.account_name_after,
                     facts.result_code,event.source_core_sha256,facts.source_facts_sha256,event.fields::text as compact_fields,
                     case {category} end as change_view,
                     case when event.event_id in (5136,5137,5141) then nullif(event.fields->>'ObjectDN','') end as directory_object,
                     case when {actorSid} ~* '^S-1-[0-9]+(-[0-9]+)+$' and {actorSid}<>'S-1-0-0' then
                         case when {actorSid} in ('S-1-5-18','S-1-5-19','S-1-5-20') then server.id||':' else '' end || upper({actorSid})
+                         when event.event_id=4740 and lower(split_part({actorName},chr(92),-1))=lower(split_part(server.hostname,'.',1)||'$')
+                         then 'controller:'||server.id
                     end as initiator_key,
                     case when event.event_id in (5136,5137,5141) then 'directory:'||lower(nullif(btrim(event.target,chr(123)||chr(125)),''))
                          when event.event_id=4719 then 'audit:'||server.id
                          when event.event_id=4739 then 'domain:'||event.domain_id
-                         when {TargetSid} ~* '^S-1-[0-9]+(-[0-9]+)+$' and {TargetSid}<>'S-1-0-0' then upper({TargetSid})
+                         when {targetSid} ~* '^S-1-[0-9]+(-[0-9]+)+$' and {targetSid}<>'S-1-0-0' then upper({targetSid})
                     end as object_key,
                     case when event.event_id in (4728,4729,4732,4733,4756,4757)
                             then lower(coalesce(nullif(nullif(btrim(facts.membership_member_sid),'-'),''),
                                                 nullif(nullif(btrim(facts.membership_member_name),'-'),'')))
                          when event.event_id=5136 then lower(nullif(btrim(event.fields->>'AttributeLDAPDisplayName'),''))
                          when event.event_id=4719 then lower(nullif(btrim(event.fields->>'SubcategoryGuid'),''))
-                    end as object_field
+                    end as object_field,
+                    case when event.event_id not in ({stableOperation},4728,4729,4732,4733,4756,4757)
+                         then event.fields end as operation_values
                 {joins} {where} and event.day is null and event.id>0
             ), grouped as materialized (
                 select candidates.*,tabs.tab,first_value(event_db_id) over batch as group_anchor,
                     count(*) over batch as repeat_count,min(time_created_utc) over batch as first_seen_utc
                 from candidates cross join lateral (values ('all'),(change_view)) tabs(tab)
-                window batch as (partition by tab,initiator_key,object_key,event_id,object_field,{groupId},
-                    date_bin(interval '1 minute',time_created_utc,timestamptz '2000-01-01')
+                window batch as (partition by tab,server_id,initiator_key,object_key,event_id,object_field,
+                    audit_keywords,result_code,operation_values,{groupId}
                     order by time_created_utc desc,event_db_id desc rows between unbounded preceding and unbounded following)
             ), selected_rows as materialized (
                 select * from grouped where tab={view} and {filter}
@@ -249,12 +277,11 @@ internal sealed class AdSecurityQuery
                         when 4739 then {NativeValue("fields->>'MinPasswordLength'")} or {NativeValue("fields->>'PasswordHistoryLength'")} or {NativeValue("fields->>'LockoutThreshold'")}
                         when 5136 then lower(fields->>'AttributeLDAPDisplayName') in ('description','displayname','userprincipalname')
                             and {NativeValue("fields->>'AttributeValue'")}
-                        else event_id in (4720,4722,4725,4726,4727,4730,4731,4734,4740,4754,4755,4767)
+                        else event_id in ({stableOperation})
                             or (event_id in (4728,4729,4732,4733,4756,4757) and {namedMember} and {namedGroup})
                     end as has_value, event_id in (4723,4724)
                         or event_id=5136 and {NativeValue("fields->>'AttributeLDAPDisplayName'")} as field_only
                 from selected_rows cross join lateral (select compact_fields::jsonb as fields) native
-                {singleChange}
             ), columns as (
                 select coalesce(bool_or(has_value or field_only),false) as column_field,
                        coalesce(bool_or(has_value),false) as column_value,
@@ -266,7 +293,8 @@ internal sealed class AdSecurityQuery
             ), page as (
                 select * from selected_rows {seek} order by time_created_utc {order},event_db_id {order} limit {limit}
             )
-            select page.*,counts.*,columns.* from counts cross join columns left join page on true
+            select page.*,counts.*,columns.*{problemColumns} from counts cross join columns left join page on true
+            {problemJoin}
                 order by page.time_created_utc {order},page.event_db_id {order}
             """;
     }

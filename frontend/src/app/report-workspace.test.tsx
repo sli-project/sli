@@ -116,3 +116,10 @@ it("leaves file-audit tabs to its own renderer", async () => {
   expect((await screen.findByTestId("report")).textContent).toBe("file-audit.overview");
   expect(screen.queryByRole("tablist")).toBeNull();
 });
+
+it("opens a saved workstation overview link without a redundant workspace tab", async () => {
+  state.grants = ["workstations.overview"];
+  await renderWorkspace("workstations.overview", "?nav_view=overview");
+  expect((await screen.findByTestId("report")).textContent).toBe("workstations.overview");
+  expect(screen.queryByRole("tablist")).toBeNull();
+});

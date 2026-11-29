@@ -126,6 +126,7 @@ internal static class FileAuditCorrelation
             scopes=scopes.Where(x=>scopeIds.Contains(S(x["collection_scope_id"]))).ToList();
             operations.Add("rename");
             evidence.Add(Ref(previous,"handle_context"));
+            if (objectType == "unknown") objectType = ObservedKind(previous, available);
         }
         else if(id==4663) {
             if(S(f["outcome"])!="success") return []; var mask=N(f["access_mask"]);
@@ -160,5 +161,16 @@ internal static class FileAuditCorrelation
             if(previous is not null) result[^1]!["old_path"]=previous["path"]!.DeepClone();
         }
         return result;
+    }
+
+    private static string ObservedKind(JsonObject item, IEnumerable<JsonObject> contexts)
+    {
+        if (S(item["signed_object_kind"]) is { } signedKind && signedKind is "file" or "directory") return signedKind;
+        if (S(item["path"]) is not { } path || !HasHandle(item["facts"]!.AsObject())) return "unknown";
+        var opened = Related(item, contexts).Where(row => I(row["event_id"]) is 4656 or 4658 or 4660)
+            .MaxBy(row => I(row["record_id"]));
+        return opened is not null && I(opened["event_id"]) == 4656 && S(opened["facts"]!["outcome"]) == "success"
+            && S(opened["path"]) is { } openPath && UnicodeCaseFold.Fold(openPath) == UnicodeCaseFold.Fold(path)
+            && S(opened["signed_object_kind"]) is { } kind && kind is "file" or "directory" ? kind : "unknown";
     }
 }
