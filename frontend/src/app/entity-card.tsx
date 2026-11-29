@@ -133,7 +133,11 @@ export function EntityCardPage() {
   const urlVpnParameters = useMemo(() => {
     try { return entityVpnApiParameters(search, 50); } catch { return null; }
   }, [search]);
-  const detail = useQuery({ queryKey: ["entity", entityId, entityRequest.key], queryFn: () => api.entityWorkspace(entityId, entityRequest.parameters!), enabled: !entityRequest.error, staleTime: 30_000, refetchOnWindowFocus: false });
+  const detail = useQuery({ queryKey: ["entity", entityId, entityRequest.key], queryFn: ({ signal }) => {
+    const parameters = new URLSearchParams(entityRequest.parameters!);
+    parameters.set("view", "card");
+    return api.entityWorkspace(entityId, parameters, signal);
+  }, enabled: !entityRequest.error, staleTime: 30_000, refetchOnWindowFocus: false });
   const object = useQuery({ queryKey: ["v4", "object", "entity", entityId], queryFn: () => api.v4Object("entity", entityId), enabled: !entityRequest.error, staleTime: 30_000, refetchOnWindowFocus: false, retry: false });
   const serverTabs = new Set((object.data?.tabs ?? []).filter((tab) => tab.available).map((tab) => tab.id));
   const entityType = object.data?.object.object_type ?? detail.data?.entity.type ?? null;

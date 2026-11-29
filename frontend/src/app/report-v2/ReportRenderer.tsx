@@ -537,7 +537,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
           || ["os", "ou", "ad_site", "reason_code"].includes(field.key)
           && (liveOptions?.[field.key]?.some((option) => option.value !== "__missing__") || values[field.key])))).map((field) => {
       if (independentUsers && field.key === "q" && field.kind === "text") return { ...field,
-        placeholder: t("reports.ad.users.list.search_account") };
+        immediate: true, placeholder: t("reports.ad.users.list.search_account") };
       if (independentUsers && field.kind === "select" && field.key !== "domain") return { ...field,
         options: [...(field.key === "relation" ? [] : [{ value: "", label: t("reports.ad.users.list.all") }]), ...field.options.filter((option) => option.value !== ""
           && (field.key !== "account_state" || option.value !== "unknown"))] };
@@ -941,7 +941,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
           : userTableColumns(definition.columns, selectUser, timeZone, userReview, userReview ? String(values.check ?? "") : undefined,
             view.key === "privileged")}
         rows={rows} rowKey={rowKey} sort={sort} onSort={toggleSort} onRowClick={userHistory || data.isPlaceholderData ? undefined : selectUser}
-        selectedKey={selected ? String(selected[definition.row_key]) : null} columnsControlTarget={userColumnsTarget} wrapCells="all" {...userTablePaging}/>
+        selectedKey={selected ? String(selected[definition.row_key]) : null} columnsControlTarget={userColumnsTarget} wrapCells="words" {...userTablePaging}/>
         : <p>{t(state === "not_collected" ? "reports.state.not_collected" : usersEmpty)}</p>
       : computerReport && view.key === "checks"
       ? <ComputerChecks result={first} onSelect={chooseComputer} params={baseParams}

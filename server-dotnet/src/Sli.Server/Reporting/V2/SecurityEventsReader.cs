@@ -84,8 +84,11 @@ public sealed class SecurityEventsReader(IAdReportStore store, ISemanticDatabase
             bool snapshotValues = filters["changes_view"] is not null && c.Action == "view"
                 && ResourceAccessDecisions.ReportAction(c.Access, "ad.users.v2", "view", [[new("domain", id)]],
                     new HashSet<string> { "identity_basic", "technical" }).Allowed;
+            bool gpoNames = filters["changes_view"] is not null && c.Action == "view"
+                && ResourceAccessDecisions.ReportAction(c.Access, "ad.gpo.v2", "view", [[new("domain", id)]],
+                    new HashSet<string> { "identity_basic" }).Allowed;
             var raw = await store.ReadAsync(new("security", false, c.Action == "export", id, period, c.Paging.Limit, filters, cursor)
-                { AuthenticationCutoff = cutoff, IncludeChangeSnapshotValues = snapshotValues, ChangeProblemDomains = problemDomains }, false, ct);
+                { AuthenticationCutoff = cutoff, IncludeChangeSnapshotValues = snapshotValues, IncludeChangeGpoNames = gpoNames, ChangeProblemDomains = problemDomains }, false, ct);
             if (ReportResult.SourceState(raw.Text("state")) == "denied") return ReportResult.Create(c.Definition.Key, "denied");
             sources.Add(raw);
             rows.AddRange(raw.Objects("items").Select(r => r.Copy())); more |= raw.Flag("has_more"); history |= raw["collection_coverage"]?["history_event_present"]?.GetValue<bool>() == true;

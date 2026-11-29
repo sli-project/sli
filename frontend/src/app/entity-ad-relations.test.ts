@@ -16,7 +16,7 @@ describe("AD relations of an entity", () => {
       attributes: { membership_type: "direct" },
     }];
     expect(groupMembershipRowsView(context, format)[0]).toEqual({
-      relation: "Членство в группе", groupName: "Admins", membershipType: "Прямое",
+      relation: "Членство в группе", groupName: "Admins", entityId: 534478, membershipType: "Прямое",
       source: "Контекст AD · привилегированные группы", status: "Текущая", observedAt: "19.07.2026 · 18:43",
     });
     expect(privilegePathRowsView(context, format)[0]).toEqual({

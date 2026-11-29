@@ -66,7 +66,8 @@ public sealed class FileAclEvidenceV2Tests
                 long after = Assert.IsType<long>(values[1]); int limit = Assert.IsType<int>(values[2]);
                 rows = new JsonArray(Enumerable.Range(1, coreCount).Where(id => id > after).Take(limit).Select(id => (JsonNode)new JsonObject
                 {
-                    ["evidence_id"] = (long)id, ["event_db_id"] = (long)id, ["evidence_role"] = "semantic_scenario", ["time_created_utc"] = "2026-01-01T00:00:00Z"
+                    ["evidence_id"] = (long)id, ["event_db_id"] = (long)id, ["evidence_role"] = "semantic_scenario", ["time_created_utc"] = "2026-01-01T00:00:00Z",
+                    ["priority"] = 1
                 }).ToArray());
             }
             else

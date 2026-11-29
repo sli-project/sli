@@ -62,7 +62,10 @@ public static partial class EntityReadInput
         var (start, end) = Range(from, to, zone);
         if (!vpn && start is not null && end is not null && DateTimeOffset.Parse(end, CultureInfo.InvariantCulture) - DateTimeOffset.Parse(start, CultureInfo.InvariantCulture) > TimeSpan.FromDays(31))
             throw new EntityInputException("entity_time_context_period_too_wide");
-        return new(limit, before, id, start, end, zone, summary);
+        string? view = First(query, "view");
+        if (query["view"].Count > 1 || view is not (null or "card" or "events"))
+            throw new EntityInputException("invalid_entity_view");
+        return new(limit, before, id, start, end, zone, summary, view);
     }
     public static (string? Start, string? End) Range(string? from, string? to, string timezone)
     {

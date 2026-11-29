@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import { api, type EntityWorkspaceDetail } from "../api/client";
@@ -115,12 +115,27 @@ it("loads user-specific unmet checks on Important and keeps privilege paths avai
     ] }],
   }]));
   const view = mount("ad_user");
-  expect(await screen.findByText("Observed lockout")).toBeTruthy();
+  expect(await screen.findByText(t("reports.ad.users.deviation.locked_out"))).toBeTruthy();
   expect(screen.queryByRole("alert")).toBeNull();
   expect(data.mock.calls.some(([key, params]) => key === "ad.users.v2" && params.get("entity_id") === "7")).toBe(true);
   view.open("groups");
   const privilege = screen.getByRole("link", { name: "Server Operators" });
   expect(privilege.getAttribute("href")).toContain("/app/entities/42");
+});
+
+it("loads the user event page independently of the account detail and keeps the selected window", async () => {
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(report([]));
+  vi.spyOn(api, "reportV2Detail").mockImplementation(() => new Promise(() => {}));
+  const events = vi.spyOn(api, "entityWorkspace").mockResolvedValue({
+    ...workspace("ad_user"), events_state: "available", events: [{ event_db_id: 12, event_id: 4624, time_utc: eventTime }],
+  });
+  const view = mount("ad_user");
+  expect(events).not.toHaveBeenCalled();
+  view.open("events");
+  expect(await screen.findByRole("link", { name: t("reports.ad.users.event.success") })).toBeTruthy();
+  await waitFor(() => expect(Object.fromEntries(events.mock.calls[0][1]!)).toMatchObject({
+    view: "events", time_from: from, time_to: to, timezone: zone, limit: "50",
+  }));
 });
 
 it("shows observed computer DNS and LAPS expiry metadata in the full properties view", async () => {

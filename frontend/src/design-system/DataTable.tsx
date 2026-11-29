@@ -74,7 +74,7 @@ export function DataTable<Row>({
   toolbar?: ReactNode;
   toolbarEnd?: ReactNode;
   footerControls?: ReactNode;
-  wrapCells?: boolean | "all";
+  wrapCells?: boolean | "all" | "words";
   compact?: boolean;
   density?: "compact" | "comfortable" | "standard";
   expanded?: (row: Row) => ReactNode;

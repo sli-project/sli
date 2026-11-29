@@ -2562,7 +2562,7 @@ export const api = {
   addInvestigationNote: (id: number, body: { body: string }) => requestMutation<{ status: "ok" }>(`/api/v1/investigations/${id}/notes`, "POST", body),
   updateInvestigationStatus: (id: number, body: { status: string }) => requestMutation<InvestigationCase>(`/api/v1/investigations/${id}/status`, "POST", body),
   entitiesWorkspace: (params = new URLSearchParams()) => request<EntitiesWorkspace>(`/api/v1/entities?${params.toString()}`),
-  entityWorkspace: (entityId: string, params = new URLSearchParams()) => request<EntityWorkspaceDetail>(`/api/v1/entities/${encodeURIComponent(entityId)}?${params.toString()}`),
+  entityWorkspace: (entityId: string, params = new URLSearchParams(), signal?: AbortSignal) => request<EntityWorkspaceDetail>(`/api/v1/entities/${encodeURIComponent(entityId)}?${params.toString()}`, signal),
   entityVpnSessions: (entityId: string, params: URLSearchParams) => request<EntityVpnSessions>(`/api/v1/entities/${encodeURIComponent(entityId)}/vpn-sessions?${params.toString()}`),
   adminUsers: () => request<AuthUserInventory>("/api/auth/users"),
   logout: () => requestMutation<{ status: "ok" }>("/api/auth/logout", "POST"),
