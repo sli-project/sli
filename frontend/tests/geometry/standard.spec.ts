@@ -27,6 +27,7 @@ const gpo: { declaration: ReportDefinitionDto } = readJson('../../../server-dotn
 const navigation = readJson('../../../config/navigation_v3.json');
 const observed = '2026-11-10T12:00:00Z';
 const userReviewReason = { key: 'locked_out', label: 'Учётная запись заблокирована', severity: 'high' };
+const userDeviationLabel = 'Заблокирована';
 const definitions = new Map(screens.map(({ key }) => {
   // Literal AD endpoints take precedence over the generic report route.
   const raw = key === 'ad.gpo.v2' ? gpo.declaration : ad[key]?.declaration ?? catalog.find(item => item.key === key);
@@ -69,12 +70,15 @@ function resultFor(definition: ReportDefinitionDto, count = 60): ReportResultDto
       id: `gpo-00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
       guid: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
       link_count: index === 0 ? 0 : 1, unlinked: index === 0,
+      computer_directory_version: 12, computer_sysvol_version: 12,
+      user_directory_version: 11, user_sysvol_version: 11,
     } : {}),
     ...(definition.key === 'security.problems' ? { allowed_statuses: ['new', 'active', 'false_positive', 'closed'] } : {}),
     ...(definition.key === 'ad.computers.v6' && index % 2 === 0
       ? { status: 'checked', status_text: 'Проверено', total: 2, new_count: 0 } : {}),
     ...(definition.key === 'ad.infrastructure' ? { entity_type: 'domain_controller', entity_name: `dc-${index + 1}.example.test`,
-      label: 'DNS', actual_value: 'passed', expected_condition: 'Пройдено', qualification: 'passed', observed_at_utc: observed } : {}),
+      label: 'DNS', actual_value: index < 50 ? 'failed' : 'passed', expected_condition: 'Пройдено',
+      qualification: index < 50 ? 'failed' : 'passed', observed_at_utc: observed } : {}),
   }));
   return {
     contract_id: 'sli.report-result.v2', report_key: definition.key, state: 'partial',
@@ -136,6 +140,9 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
         })),
       };
     }
+    else if (pathname === '/api/v1/events/1' && firstProblemEvidence > 1 && route.request().method() === 'GET') {
+      body = { item: { event_db_id: 1, event_id: 4625, time_created_utc: observed } };
+    }
     else if (userDetail && route.request().method() === 'GET') {
       const definition = definitions.get('ad.users.v2')!;
       body = { ...resultFor(definition, 0), items: [
@@ -157,6 +164,13 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
       if (definition) {
         if (match![2]) {
           const result = resultFor(definition, count);
+          if (definition.key === 'events.journal' && searchParams.get('finding') === '1' && searchParams.get('domain') === '1') {
+            result.items = Array.from({ length: firstProblemEvidence }, (_, index) => ({
+              id: index + 1, event_id: 4625, time_created_utc: observed,
+              journal_action: 'failed_logon', journal_result: 'failure', journal_finding_id: 1,
+            }));
+            result.filtered_count = result.items.length;
+          }
           if (definition.key === 'ad.users.v2' && searchParams.get('tab') === 'checks' && searchParams.get('account_rows') === 'yes') {
             const start = Number(searchParams.get('cursor') ?? '0');
             const end = start + Number(searchParams.get('limit') ?? '50');
@@ -274,9 +288,12 @@ for (const screen of screens) {
     const rows = screen.key === 'ad.computers.v6' ? '.sli-ds-review-list__item' : 'tbody tr:not([data-group])';
     const isGpo = screen.key === 'ad.gpo.v2';
     const isUsers = screen.key === 'ad.users.v2';
+    const isAdState = screen.key === 'ad.infrastructure';
+    const policiesPanel = page.getByRole('tabpanel', { name: 'Политики', exact: true });
     const list = isUsers ? page.getByRole('table', { name: 'Требуют проверки', exact: true })
-      : isGpo ? page.getByRole('table', { name: definition.title, exact: true }) : page.locator('main');
-    await expect(list.locator(rows)).toHaveCount(isGpo || isUsers ? 50 : 60);
+      : isGpo ? policiesPanel.getByRole('table', { name: definition.title, exact: true })
+      : isAdState ? page.getByRole('table', { name: 'Параметры', exact: true }) : page.locator('main');
+    await expect(list.locator(rows)).toHaveCount(isGpo || isUsers || isAdState ? 50 : 60);
     await page.evaluate(async () => {
       await document.fonts.ready;
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -290,27 +307,27 @@ for (const screen of screens) {
     await page.screenshot({ path: screenshot });
     await testInfo.attach('screen.png', { path: screenshot, contentType: 'image/png' });
     if (isGpo) {
-      const footer = page.locator('main .sli-ds-table__footer');
+      const footer = policiesPanel.locator('.sli-ds-table__footer');
       const next = footer.getByRole('button', { name: 'Вперёд', exact: true });
       const previous = footer.getByRole('button', { name: 'Назад', exact: true });
       const policyNames = list.locator('tbody tr > td:first-child');
       const finalOnFirst = policyNames.filter({ hasText: /^Объект 50$/ });
       const firstOnNext = policyNames.filter({ hasText: /^Объект 51$/ });
       await expect(footer.getByRole('radiogroup', { name: 'Строк на странице' }).getByRole('radio', { name: '50', exact: true })).toBeChecked();
-      await expect(footer.getByText('Страница 1 из 2', { exact: true })).toBeVisible();
+      await expect(footer.getByText('1–50 из 60', { exact: true })).toBeVisible();
       await expect(finalOnFirst).toHaveCount(1);
       await expect(firstOnNext).toHaveCount(0);
       await expect(previous).toBeDisabled();
       await next.click();
       await expect(list.locator(rows)).toHaveCount(10);
-      await expect(footer.getByText('Страница 2 из 2', { exact: true })).toBeVisible();
+      await expect(footer.getByText('51–60 из 60', { exact: true })).toBeVisible();
       await expect(finalOnFirst).toHaveCount(0);
       await expect(firstOnNext).toHaveCount(1);
       await expect(policyNames.filter({ hasText: /^Объект 60$/ })).toHaveCount(1);
       await expect(next).toBeDisabled();
       await previous.click();
       await expect(list.locator(rows)).toHaveCount(50);
-      await expect(footer.getByText('Страница 1 из 2', { exact: true })).toBeVisible();
+      await expect(footer.getByText('1–50 из 60', { exact: true })).toBeVisible();
       await expect(finalOnFirst).toHaveCount(1);
       await expect(firstOnNext).toHaveCount(0);
     }
@@ -341,14 +358,14 @@ for (const screen of screens) {
     }
     if (isUsers) {
       const first = list.locator(rows).first();
-      await expect(first.getByText(userReviewReason.label, { exact: true })).toBeVisible();
+      await expect(first.getByText(userDeviationLabel, { exact: true })).toBeVisible();
       const account = first.getByRole('cell').first().getByRole('button', { name: 'Объект 1', exact: true });
       await Promise.all([
         page.waitForResponse(response => new URL(response.url()).pathname === '/api/v2/reports/ad.users.v2/rows/1/detail' && response.ok()),
         account.click(),
       ]);
       const panel = page.getByRole('dialog', { name: 'Объект 1' });
-      await expect(panel.getByRole('listitem').filter({ hasText: userReviewReason.label })).toBeVisible();
+      await expect(panel.getByRole('listitem').filter({ hasText: userDeviationLabel })).toBeVisible();
       await expect(list).toBeVisible();
       await page.keyboard.press('Escape');
       await expect(panel).toHaveCount(0);
@@ -360,6 +377,14 @@ for (const screen of screens) {
         search.press('Enter'),
       ]);
       await expect(page).toHaveURL(/q=/);
+    }
+    if (isAdState) {
+      await expect(page.getByRole('tab', { name: 'Изменения AD' })).toHaveCount(0);
+      await expect(page.locator('main header').getByLabel(/^Период ·/)).toHaveCount(0);
+      const matches = list.getByRole('button', { name: 'Соответствует', exact: true });
+      await expect(matches).toHaveAttribute('aria-expanded', 'false');
+      await matches.click();
+      await expect(list.locator(rows)).toHaveCount(60);
     }
     expect(unexpected, 'all API traffic must be synthetic and handled').toEqual([]);
     expect(errors, 'screen must render without errors even in monitoring mode').toEqual([]);
@@ -438,8 +463,11 @@ for (const width of [1920, 2560]) {
     expect(await page.evaluate(() => scrollY)).toBe(0);
     await page.keyboard.press('Enter');
     await expect(page).toHaveURL(/\/app\/report\/events\.journal\?finding=1&domain=1&hide_open_problem_evidence=off$/);
-    await expect(page.getByRole('link', { name: '4625', exact: true })).toHaveCount(25);
+    const eventLinks = page.getByRole('link', { name: '4625', exact: true });
+    await expect(eventLinks).toHaveCount(25);
+    await expect(eventLinks.first()).toHaveAttribute('href', /^\/app\/events\/1\?/);
     await expect(page.getByRole('link', { name: 'Проблема №1' })).toHaveAttribute('href', '/app/report/security.problems?id=1&domain=1');
+    await page.screenshot({ path: testInfo.outputPath('synthetic-journal.png') });
 
     await page.goBack();
     await finding(1).press('Enter');
@@ -453,15 +481,18 @@ for (const width of [1920, 2560]) {
   });
 }
 test('GPO short list shows all eleven policies', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1920, height: 1080 });
   const { unexpected } = await installStandardFixtures(page, 11);
   await page.goto('/app/report/ad.gpo.v2?domain=1');
   const { title } = definitions.get('ad.gpo.v2')!;
   await expect(page.locator('main').getByRole('heading', { level: 1 })).toHaveText(title, { timeout: 30_000 });
-  await expect(page.getByRole('table', { name: title, exact: true }).locator('tbody tr')).toHaveCount(11);
+  const panel = page.getByRole('tabpanel', { name: 'Политики', exact: true });
+  const rows = panel.getByRole('table', { name: title, exact: true }).locator('tbody tr');
+  await expect(rows).toHaveCount(11);
   await page.evaluate(async () => { await document.fonts.ready; });
   const measurement = await measureStandard(page);
-  const search = page.getByRole('searchbox', { name: 'Название политики', exact: true });
-  const filter = page.getByRole('button', { name: /^Без связей/ });
+  const search = panel.getByRole('searchbox', { name: 'Название или GUID', exact: true });
+  const filter = panel.getByRole('button', { name: /^Без связей/ });
   await expect(search).toBeVisible();
   await expect(filter).toBeVisible();
   const searchBox = (await search.boundingBox())!;
@@ -470,6 +501,8 @@ test('GPO short list shows all eleven policies', async ({ page }, testInfo) => {
   expect(Math.max(searchBox.y, filterBox.y)).toBeLessThan(Math.min(searchBox.y + searchBox.height, filterBox.y + filterBox.height));
   console.log(JSON.stringify({ screen: 'ad.gpo.v2', shortList: true, ...measurement }));
   expect(standardViolations(measurement, 11)).toEqual([]);
+  for (const row of await rows.all()) await expect(row).toBeInViewport({ ratio: 1 });
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
   expect(new URL(page.url()).searchParams.get('domain')).toBe('1');
   expect(unexpected).toEqual([]);
   await page.screenshot({ path: testInfo.outputPath('gpo-11.png') });
@@ -546,9 +579,8 @@ for (const locale of ['ru', 'en']) {
       const { unexpected } = await installStandardFixtures(page, 0, 1, { locale, theme: 'dark' });
       const russian = locale === 'ru';
       const title = russian ? 'Порог блокировки' : 'Lockout threshold';
-      const value = russian ? '21 поп.' : '21 attempts';
+      const value = russian ? '21 попытка' : '21 attempts';
       const condition = russian ? '5–10 попыток' : '5–10 attempts';
-      const basis = russian ? 'Правило отчёта v1' : 'Report rule v1';
       const definition = definitions.get('ad.infrastructure')!;
       const reportPath = '/api/v2/reports/ad.infrastructure';
       const spn = 'HTTP/service.example.test';
@@ -562,7 +594,7 @@ for (const locale of ['ru', 'en']) {
         row_id: '7:password.lockout_threshold', control_id: 'password.lockout_threshold', entity_id: 7,
         entity_type: 'password_policy', label: title, domain_id: 1, domain_name: 'example.test', domain_entity_id: 17,
         actual_value: 21, expected_condition: condition, qualification: 'failed', observed_at_utc: observed,
-        authority: 'report_rule_v1', authority_text: basis, source_section: 'domain_posture',
+        authority: 'report_rule_v1', source_section: 'domain_posture',
       };
       await page.route(url => url.pathname === reportPath + '/data' && url.searchParams.get('tab') === 'controls',
         route => route.fulfill({ json: { ...resultFor(definition, 0), state: 'ok', items: [current], filtered_count: 1 } }));
@@ -576,13 +608,15 @@ for (const locale of ['ru', 'en']) {
       });
 
       await page.goto('/app/report/ad.infrastructure?domain=1');
-      await page.getByRole('button', { name: title, exact: true }).click();
-      const panel = page.getByRole('complementary', { name: title });
-      const history = page.getByRole('table', { name: new RegExp((russian ? 'История значения' : 'Value history') + ' · ' + title) });
-      await expect(panel.getByText(value, { exact: true })).toBeVisible();
-      await expect(panel.getByText(condition, { exact: true })).toBeVisible();
+      const parameter = page.getByRole('button', { name: title, exact: true });
+      await parameter.press('Enter');
+      await expect(parameter).toHaveAttribute('aria-expanded', 'true');
+      const details = parameter.locator('xpath=ancestor::tr[1]/following-sibling::tr[1]');
+      const history = details.getByRole('table', { name: new RegExp((russian ? 'История значения' : 'Value history') + ' · ' + title) });
+      await expect(details.getByRole('link', { name: 'example.test' })).toHaveAttribute('href', /\/app\/entities\/17\?/);
+      await expect(details.getByText(condition, { exact: true })).toBeVisible();
       await expect(history.getByRole('cell', { name: value })).toBeVisible();
-      const more = page.getByRole('button', { name: russian ? 'Показать ещё' : 'Show more' });
+      const more = details.getByRole('button', { name: russian ? 'Показать ещё' : 'Show more' });
       await more.click();
       await expect(more).toBeHidden();
       await expect(history.getByRole('cell', { name: value })).toBeVisible();
@@ -590,7 +624,9 @@ for (const locale of ['ru', 'en']) {
       const scroll = page.locator('main .sli-ds-table__scroll').first();
       expect(await scroll.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
       const listBounds = (await scroll.boundingBox())!;
-      expect((await panel.boundingBox())!.x).toBeGreaterThan(listBounds.x + listBounds.width);
+      const historyBounds = (await history.boundingBox())!;
+      expect(historyBounds.x).toBeGreaterThanOrEqual(listBounds.x);
+      expect(historyBounds.x + historyBounds.width).toBeLessThanOrEqual(listBounds.x + listBounds.width + 1);
       const areaName = russian ? 'Область' : 'Area';
       const area = page.getByText(areaName, { exact: true });
       const control = (await page.getByRole('button', { name: new RegExp(areaName + '$') }).boundingBox())!;
@@ -604,20 +640,14 @@ for (const locale of ['ru', 'en']) {
       await page.screenshot({ path: screenshot });
       await testInfo.attach('ad-state-observation.png', { path: screenshot, contentType: 'image/png' });
 
-      await panel.getByRole('tab', { name: russian ? 'Объект' : 'Object' }).click();
-      await expect(panel.getByRole('link', { name: 'example.test' })).toHaveAttribute('href', /\/app\/entities\/17\?/);
-      const affected = panel.getByRole('region', { name: russian ? 'Затронутые объекты' : 'Affected objects' });
-      await expect(affected.getByText('—', { exact: true })).toBeVisible();
-      await expect(affected.getByRole('link')).toHaveCount(0);
-      await panel.getByRole('tab', { name: russian ? 'Правило' : 'Rule' }).click();
-      await expect(panel.getByText(basis, { exact: true })).toBeVisible();
+      await parameter.press('Enter');
+      await expect(parameter).toHaveAttribute('aria-expanded', 'false');
+      await expect(history).toHaveCount(0);
 
       if (russian && width === 1920) {
-        await page.getByRole('tab', { name: 'Коллизии SPN 1' }).click();
-        await page.getByRole('button', { name: spn, exact: true }).click();
-        const collision = page.getByRole('complementary', { name: spn });
-        await collision.getByRole('tab', { name: 'Объект' }).click();
-        const links = collision.getByRole('region', { name: 'Затронутые объекты' }).getByRole('link');
+        await page.getByRole('button', { name: 'Коллизии SPN 1' }).click();
+        const collision = page.getByRole('table', { name: 'Коллизии SPN', exact: true }).getByRole('row', { name: new RegExp(spn) });
+        const links = collision.getByRole('link');
         await expect(links).toHaveText(['svc_demo_reports', 'svc_demo_archive']);
         const objects = testInfo.outputPath('ad-state-affected-objects.png');
         await page.screenshot({ path: objects });

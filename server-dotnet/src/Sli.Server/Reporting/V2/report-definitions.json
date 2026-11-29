@@ -2148,6 +2148,12 @@
         ]
       },
       {
+        "key": "finding",
+        "label": "Problem",
+        "kind": "int",
+        "hidden": true
+      },
+      {
         "key": "expand",
         "label": "Repeat group",
         "kind": "int",
@@ -13508,6 +13514,25 @@
             "value": "tasks",
             "label": "Службы"
           }
+        ]
+      },
+      {
+        "key": "failed_logons",
+        "label": "Failed sign-ins",
+        "kind": "text",
+        "field_categories": [],
+        "max_length": 64,
+        "hidden": true
+      },
+      {
+        "key": "detail_part",
+        "label": "Card section",
+        "kind": "choice",
+        "field_categories": [],
+        "hidden": true,
+        "options": [
+          { "value": "activity", "label": "Activity" },
+          { "value": "events", "label": "Events" }
         ]
       },
       {

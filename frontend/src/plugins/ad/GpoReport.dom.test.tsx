@@ -329,17 +329,21 @@ it("opens the exact set counted in the list after a newer collection arrives", a
   expect(screen.queryByText("1200 seconds")).toBeNull();
 });
 
-it("keeps constant links, both versions, owner and component status visible", async () => {
+it("shows the default policy columns and lets users show user versions", async () => {
   inventoryPolicies = policies.map(row => ({ ...row, link_count: 1, unlinked: false, computer_sysvol_version: row.computer_directory_version }));
   renderReport();
   const table = await screen.findByRole("table", { name: "Group Policies" });
   expect(within(table).getByRole("columnheader", { name: "Links" })).toBeTruthy();
   expect(within(table).getByRole("columnheader", { name: "Computer AD / SYSVOL" })).toBeTruthy();
-  expect(within(table).getByRole("columnheader", { name: "User AD / SYSVOL" })).toBeTruthy();
+  expect(within(table).queryByRole("columnheader", { name: "User AD / SYSVOL" })).toBeNull();
   expect(within(table).getByRole("img", { name: "User: Disabled" })).toBeTruthy();
   expect(within(table).getByText("Example Operators")).toBeTruthy();
   expect(screen.getByRole("button", { name: "Unlinked" })).toBeTruthy();
   expect(within(table).getAllByTitle("Modified in the last 7 days").length).toBeGreaterThan(0);
+  const user = userEvent.setup();
+  await user.click(screen.getByText("Columns"));
+  await user.click(screen.getByRole("checkbox", { name: "User AD / SYSVOL" }));
+  expect(within(table).getByRole("columnheader", { name: "User AD / SYSVOL" })).toBeTruthy();
 });
 
 it("presents the list range, density, and optional columns for eleven policies", async () => {

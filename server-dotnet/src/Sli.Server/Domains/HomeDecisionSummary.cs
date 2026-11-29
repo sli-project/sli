@@ -152,6 +152,8 @@ internal sealed class HomeDecisionSummary(HomeSummaryReaders reads)
             context["principal_states"]![value] = state;
         }
         var obj = ProblemPresentation.IdentityObject(value, context, group.Text("domain_name"));
+        if (ProblemPresentation.IsPasswordFinding(group.Text("rule_code") ?? "") && obj.Text("name") is { } account)
+            obj["name"] = ProblemPresentation.EscapePasswordAccount(account, limit: 512);
         if (obj.Text("name_state") == "named") obj["snapshot_name"] = true;
         if (!exact) obj.Remove("source");
         return obj;

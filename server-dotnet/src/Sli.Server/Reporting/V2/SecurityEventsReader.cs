@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Extensions.Primitives;
 using Sli.Server.Access;
 using Sli.Server.Ad;
+using Sli.Server.Problems;
 using Sli.Server.Semantic;
 
 namespace Sli.Server.Reporting.V2;
@@ -70,6 +71,12 @@ public sealed class SecurityEventsReader(IAdReportStore store, ISemanticDatabase
             try { after = JsonNode.Parse(ReportCursor.Decode(c.Paging.Cursor, binding)!)!.AsObject(); if (after.Int("id") < 0 || after.Int("id") == 0 && after.Text("group")?.Length != 64) throw new FormatException(); }
             catch (Exception e) when (e is FormatException or System.Text.Json.JsonException or InvalidOperationException or NullReferenceException) { throw new ReportRequestException("invalid_cursor"); }
         }
+        long[]? problemDomains = [];
+        if (filters["changes_view"] is not null && c.Action == "view")
+        {
+            try { problemDomains = new ProblemAccess(c.Access).Scope("security.queue").Domains(); }
+            catch (ProblemException) { }
+        }
         var rows = new List<JsonObject>(); var categories = new JsonObject(); var sources = new List<JsonObject>(); bool more = false, history = false;
         foreach (long id in ids)
         {
@@ -78,7 +85,7 @@ public sealed class SecurityEventsReader(IAdReportStore store, ISemanticDatabase
                 && ResourceAccessDecisions.ReportAction(c.Access, "ad.users.v2", "view", [[new("domain", id)]],
                     new HashSet<string> { "identity_basic", "technical" }).Allowed;
             var raw = await store.ReadAsync(new("security", false, c.Action == "export", id, period, c.Paging.Limit, filters, cursor)
-                { AuthenticationCutoff = cutoff, IncludeChangeSnapshotValues = snapshotValues }, false, ct);
+                { AuthenticationCutoff = cutoff, IncludeChangeSnapshotValues = snapshotValues, ChangeProblemDomains = problemDomains }, false, ct);
             if (ReportResult.SourceState(raw.Text("state")) == "denied") return ReportResult.Create(c.Definition.Key, "denied");
             sources.Add(raw);
             rows.AddRange(raw.Objects("items").Select(r => r.Copy())); more |= raw.Flag("has_more"); history |= raw["collection_coverage"]?["history_event_present"]?.GetValue<bool>() == true;

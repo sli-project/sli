@@ -173,7 +173,7 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
       render: (row) => row.setting_count != null && row.setting_status && row.setting_status !== "observed"
         ? <>{t("reports.gpo.observed_count")} {jump(row, "settings", row.setting_count)}</> : jump(row, "settings", row.setting_count) },
     ...sides.map((side): TableColumn<PolicyRow> => ({
-      key: side, label: t(`reports.gpo.${side}_version_pair`), width: "12%", hiddenByDefault: false, wrap: true,
+      key: side, label: t(`reports.gpo.${side}_version_pair`), width: "12%", hiddenByDefault: side === "user", wrap: true,
       render: (row) => {
         const ad = row[`${side}_directory_version`], sysvol = row[`${side}_sysvol_version`];
         const mismatch = hasMismatch(row, side);

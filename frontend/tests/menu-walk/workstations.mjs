@@ -12,9 +12,10 @@ const requestKeys = new Set([
   'limit', 'cursor', 'view', 'event_cursor', 'event_limit', 'program',
 ]);
 
-function assertRequest(params) {
+function assertRequest(params, path) {
   for (const key of params.keys())
-    assert.ok(requestKeys.has(key), `Workstation API received an undeclared or UI-only parameter: ${key}`);
+    assert.ok(requestKeys.has(key) || (path.endsWith('/detail') && (key === 'detail_part' || key === 'failed_logons')),
+      `Workstation API received an undeclared or UI-only parameter: ${key}`);
 }
 
 async function failureBody(response) {
@@ -59,7 +60,7 @@ async function readResponse(page, step, path, action, accepts = () => true) {
       throw new Error(`Expected HTTP 200, received ${response.status()}: ${JSON.stringify(errorBody)}`);
     }
     const params = new URL(response.url()).searchParams;
-    if (path.startsWith(reportPath)) assertRequest(params);
+    if (path.startsWith(reportPath)) assertRequest(params, path);
     console.log(`menu-walk: Workstations ${step}; received HTTP 200`);
     return { body: await response.json(), params };
   } catch (cause) {
@@ -185,16 +186,22 @@ async function verifyWorkstations(page, { url, directory, fixture, admittedEvent
     () => fleet.getByRole('link', { name: fixture.host_name, exact: true }).click());
   assertWindow(detail.params, fixture, true, false);
   assert.equal(detail.body.detail?.station?.source_instance_id, fixture.source_instance_id);
+  assert.equal(detail.params.get('detail_part'), 'activity');
+  assert.deepEqual(detail.body.detail.events.items, [], 'The initial card response must not wait for journal rows');
   await verifyStation(page, { detail, detailPath, fixture, fleetUrl, record, screenshot, admittedEventIds });
 }
 
 async function verifyStation(page, { detail, detailPath, fixture, fleetUrl, record, screenshot, admittedEventIds }) {
-  const events = detail.body.detail?.events?.items ?? [];
+  await expect(page.getByRole('tab', { name: 'Важное', exact: true })).toHaveAttribute('aria-selected', 'true');
+  const important = page.getByRole('table', { name: 'Важное', exact: true });
+  await expect(important).toBeVisible();
+  await screenshot('02-important.png', 'The station opens on ranked activity before requesting journal rows.');
+  const eventPart = await readResponse(page, 'open station events', detailPath,
+    () => page.getByRole('tab', { name: 'Все события', exact: true }).click(), params => params.get('detail_part') === 'events');
+  const events = eventPart.body.detail?.events?.items ?? [];
   assert.ok(events.length, 'The workstation must read retained rows from the canonical journal');
   assert.equal(events.reduce((total, row) => total + row.event_count, 0), fixture.event_count,
     'The selected source must include only its retained observations, excluding another source with the same hostname');
-  await expect(page.getByRole('tab', { name: 'Важное', exact: true })).toHaveAttribute('aria-selected', 'true');
-  await page.getByRole('tab', { name: 'Все события', exact: true }).click();
   const table = page.getByRole('table', { name: 'События станции', exact: true });
   await expect(table.locator('tbody > tr')).toHaveCount(events.length);
   const eventsUrl = page.url();

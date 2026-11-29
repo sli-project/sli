@@ -126,10 +126,10 @@ internal static class NativeWorkstationsReportFixture
             select create_event_storage_partitions((@now-interval '1 day')::date,@now::date);
             select create_event_storage_partitions(@first::date,@first::date);
             insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
-                values(@event,@now-interval '5 minutes',7045,@domain,'EXAMPLE\\operator',null,null,@host,@service,'{}',
+                values(@event,@now-interval '5 minutes',7045,@domain,'EXAMPLE\operator',null,null,@host,@service,'{}',
                     '{"ServiceName":"Workspace service","ImagePath":"C:\\Program Files\\Workspace\\service.exe"}'),
-                    (@event+1,@repeat_window+interval '1 minute',4625,@domain,'EXAMPLE\\operator','EXAMPLE\\user','192.0.2.41',@host,@failed_logon,'{"Status":"0xc000006d"}','{"LogonType":"3"}'),
-                    (@event+2,@repeat_window+interval '2 minutes',4625,@domain,'EXAMPLE\\operator','EXAMPLE\\user','192.0.2.41',@host,@failed_logon,'{"Status":"0xc000006d"}','{"LogonType":"3"}'),
+                    (@event+1,@repeat_window+interval '1 minute',4625,@domain,'EXAMPLE\operator','EXAMPLE\user','192.0.2.41',@host,@failed_logon,'{"Status":"0xc000006d"}','{"LogonType":"3"}'),
+                    (@event+2,@repeat_window+interval '2 minutes',4625,@domain,'EXAMPLE\operator','EXAMPLE\user','192.0.2.41',@host,@failed_logon,'{"Status":"0xc000006d"}','{"LogonType":"3"}'),
                     (@event+3,@now-interval '2 minutes',7045,@domain,'OTHER-SOURCE',null,null,@host,@other,'{}','{}'),
                     (@event+4,@repeat_window+interval '4 minutes 1 second',4688,@domain,@sid,null,null,@host,@process,'{}',@process_fields),
                     (@event+5,@repeat_window+interval '4 minutes 12 seconds',4688,@domain,@sid,null,null,@host,@process,'{}',@process_fields),
@@ -141,9 +141,9 @@ internal static class NativeWorkstationsReportFixture
                     (@event+9,@repeat_window+interval '7 minutes',4688,@domain,@sid,@directory_sid,null,@host,@directory_process,'{}',@updated_process_fields);
             insert into event_cold_daily(day,grouping_key,event_kind,domain_id,actor,target,source,computer,method,outcome,event_count,first_seen_utc,last_seen_utc)
                 values(@first::date,sha256(convert_to('workstation-workspace-daily','UTF8')),4624,@domain,
-                    'EXAMPLE\\operator','EXAMPLE\\user','192.0.2.41',@host,@security,'{"LogonType":"10"}',37,@first,@last),
+                    'EXAMPLE\operator','EXAMPLE\user','192.0.2.41',@host,@security,'{"LogonType":"10"}',37,@first,@last),
                     (@first::date,sha256(convert_to('workstation-workspace-service-logon','UTF8')),4624,@domain,
-                    'EXAMPLE\\operator','EXAMPLE\\user',null,@host,@security,'{"LogonType":"5"}',1,@first,@last+interval '5 minutes'),
+                    'EXAMPLE\operator','EXAMPLE\user',null,@host,@security,'{"LogonType":"5"}',1,@first,@last+interval '5 minutes'),
                     (@first::date,sha256(convert_to('workstation-workspace-other-logon','UTF8')),4624,@domain,
                     'OTHER-SOURCE',null,null,@host,@other_security,'{"LogonType":"11"}',1,@first,@last+interval '10 minutes');
             """, ("event", ExactEvent), ("now", now.UtcDateTime), ("first", first.UtcDateTime), ("last", last.UtcDateTime),
