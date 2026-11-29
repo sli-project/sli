@@ -97,6 +97,18 @@ public sealed class DomainChangesColdFactsTests
             insert into storage_v2_keywords values(1,'AuditSuccess');
             """, ct);
         await pg.ApplyFileAsync(Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/335_event_storage_s2.sql"), null, ct);
+        await PostCollectionPostgres.Sql(db, """
+            alter table event_hot add column event_record_id bigint;
+            alter table event_cold_facts add column event_record_id bigint;
+            create table finding_event_details337(event_db_id bigint, finding_id bigint);
+            create table findings_active(id bigint, rule_code text, severity text, domain_id bigint, published boolean);
+            create table semantic_suppressions(finding_id bigint, kind text, state text, expires_at timestamptz, semantic_type text);
+            create function is_semantic_finding_published_v1(bigint) returns boolean language sql as
+            $$select published from findings_active where id=$1$$;
+            create function semantic_finding_in_domains_v265(bigint,bigint[]) returns boolean language sql as
+            $$select domain_id=any($2) from findings_active where id=$1$$;
+            create function semantic_finding_suppressed_v160(bigint,text) returns boolean language sql as $$select false$$;
+            """, ct);
         var rows = new List<ShortEventRow>(); var nativeData = new Dictionary<long,JsonObject>();
         foreach (var (id, code) in new[] { (1L,4722),(2L,4781),(3L,4728),(4L,4719) })
         {
@@ -134,7 +146,11 @@ public sealed class DomainChangesColdFactsTests
         }
         Assert.Equal(0,details.Calls);
         Assert.True(await current.HasSourceAsync("account", 7, ct));
-        await PostCollectionPostgres.Sql(db, "delete from event_hot; drop table events_v2_core,event_facts_v2,storage_v2_channel,storage_v2_provider,storage_v2_keywords", ct);
+        await PostCollectionPostgres.Sql(db, """
+            delete from event_hot;
+            drop table events_v2_core,event_facts_v2,storage_v2_channel,storage_v2_provider,storage_v2_keywords;
+            update event_cold_facts set event_record_id=215000+event_id;
+            """, ct);
         var page = await current.ReadAsync(Request(limit: 2), false, ct);
         Assert.Equal(new long[] { 4,3 }, page["items"]!.AsArray().Select(r => r!["event_db_id"]!.GetValue<long>()));
         Assert.Equal("synthetic-change", page["items"]![0]!["change"]!["observed_value"]!.ToString());
@@ -165,7 +181,71 @@ public sealed class DomainChangesColdFactsTests
         }), false, ct);
         var membership = Assert.Single(groups["items"]!.AsArray());
         Assert.Equal(4728L, AdJson.Int(membership, "event_id"));
+        Assert.Equal(215003L, AdJson.Int(membership, "event_record_id"));
         Assert.Equal("operator", AdJson.Text(membership!["actor"], "name"));
+        Assert.Equal("success", AdJson.Text(membership["outcome"], "value"));
+
+        await PostCollectionPostgres.Sql(db, """
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,event_record_id)
+            select event_id+7000+n,time_created_utc-n*interval '100 milliseconds',4737,domain_id,actor,target,source,computer,method,outcome,
+                case n when 0 then '{}'::jsonb else '{"SamAccountName":"Renamed Group"}'::jsonb end, event_record_id-1+n*2
+            from event_cold_facts cross join generate_series(0,1) n where event_id=3;
+            """, ct);
+        var groupFilter = new JsonObject { ["changes_view"] = "groups", ["repeat_mode"] = "collapsed", ["group"] = Target };
+        var groupOperations = await current.ReadAsync(Request(filters: groupFilter), false, ct);
+        Assert.Equal(2L, AdJson.Int(groupOperations["change_counts"], "groups"));
+        var primaryGroup = Assert.Single(groupOperations["items"]!.AsArray(), item => AdJson.Int(item, "event_id") == 4728);
+        Assert.Equal(7003L, AdJson.Int(Assert.Single(primaryGroup!["side_events"]!.AsArray()), "event_db_id"));
+        Assert.Contains(groupOperations["items"]!.AsArray(), item => AdJson.Int(item, "event_db_id") == 7004);
+        var operationFilter = groupFilter.DeepClone().AsObject();
+        operationFilter["event_id"] = 4728;
+        operationFilter["target_account"] = Member;
+        var onlyMembership = await current.ReadAsync(Request(filters: operationFilter), false, ct);
+        var operation = Assert.Single(onlyMembership["items"]!.AsArray());
+        Assert.Equal(7003L, AdJson.Int(Assert.Single(operation!["side_events"]!.AsArray()), "event_db_id"));
+        var groupSide = await current.ReadAsync(Request(filters: new JsonObject
+        {
+            ["changes_view"] = "groups", ["event_db_id"] = 7003L
+        }), false, ct);
+        Assert.Equal(7003L, AdJson.Int(Assert.Single(groupSide["items"]!.AsArray()), "event_db_id"));
+
+        var largeStart = Period.Start.AddDays(240).AddHours(1);
+        var largeWindow = new AdPeriod(largeStart, largeStart.AddHours(1));
+        await AdJson.ReadAsync(db, """
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+            select 8000+n,$1::timestamptz+n*interval '1 second',4728,domain_id,actor,
+                case when n=502 then $2::text else target end,source,computer,
+                case when n=502 then jsonb_set(method,'{$principals,TargetSid}',to_jsonb($2::text)) else method end,
+                '{}'::jsonb,fields
+            from event_cold_facts cross join generate_series(1,502) n where event_id=3
+            """, ct, largeStart.UtcDateTime, Member);
+        var largeFilters = new JsonObject
+        {
+            ["changes_view"] = "groups", ["repeat_mode"] = "individual", ["group"] = Target, ["outcome"] = "success",
+        };
+        var largeRequest = Request(filters: largeFilters) with { Period = largeWindow };
+        var firstPage = await current.ReadAsync(largeRequest, false, ct);
+        var secondPage = await current.ReadAsync(largeRequest with { Cursor = AdJson.Text(firstPage, "next_cursor") }, false, ct);
+        Assert.Equal(501L, AdJson.Int(firstPage["change_counts"], "groups"));
+        Assert.Equal(501L, AdJson.Int(secondPage, "filtered_count"));
+        Assert.Equal(Enumerable.Range(8102,400).Reverse().Select(id => (long)id),
+            firstPage["items"]!.AsArray().Concat(secondPage["items"]!.AsArray()).Select(row => AdJson.Int(row, "event_db_id")));
+
+        var exportDefinition = new ReportDefinitionRegistry().Get("security.events.chains")!;
+        var exportGrant = new AtomicReportGrant(System.Text.Json.JsonSerializer.SerializeToElement(new { kind = "all" }),
+            new HashSet<string> { "security", "technical", "raw_evidence" }, new HashSet<string> { "export" }, 1, 1);
+        var exportAccess = new AccessDecision("owner", new(true, new HashSet<string>(), new HashSet<string>(), [], new Dictionary<string, System.Text.Json.JsonElement>()),
+            [new("security.events.chains", true, [exportGrant])]);
+        var exportParams = largeFilters.DeepClone().AsObject();
+        exportParams["domain"] = 7L;
+        exportParams["period"] = new JsonObject { ["from_utc"] = AdJson.Iso(largeWindow.Start), ["to_utc"] = AdJson.Iso(largeWindow.End) };
+        var export = await new BuiltinReportExports(null!, null!, current, null!).ExportAsync(
+            new(exportDefinition, exportAccess, new("session", 1, "owner"), exportParams, new(null, 200, "UTC", null, "desc", "events"),
+                ReportScope.All, [7L], "export", _ => true, [exportGrant]), ct);
+        Assert.Equal(500L, export.Rows);
+        Assert.True(export.Truncated);
+        Assert.StartsWith("# has_more=true", export.Body);
+        Assert.Equal(500, export.Body.Split('\n').Count(row => row.StartsWith('8')));
 
         await PostCollectionPostgres.Sql(db, """
             insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
@@ -182,7 +262,7 @@ public sealed class DomainChangesColdFactsTests
         Assert.Equal(5000L, AdJson.Int(batch, "repeat_count"));
         Assert.Equal(5098L, AdJson.Int(batch, "event_db_id"));
         Assert.Equal(1L, AdJson.Int(collapsed, "filtered_count"));
-        Assert.Equal(5000L, AdJson.Int(collapsed["change_counts"], "all"));
+        Assert.Equal(1L, AdJson.Int(collapsed["change_counts"], "all"));
 
         var expansion = Request(limit: 2, filters: new JsonObject
         {
@@ -206,54 +286,69 @@ public sealed class DomainChangesColdFactsTests
         var labWindow = new AdPeriod(lockoutsFrom, lockoutsTo.AddHours(1));
         await PostCollectionPostgres.Sql(db, "update servers set hostname='LAB-DC01' where id=1", ct);
         await AdJson.ReadAsync(db, """
-            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
-            select 6000+n,$1::timestamptz+($2::timestamptz-$1::timestamptz)*n/9,4740,domain_id,'S-1-0-0','Guest',source,computer,
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,event_record_id)
+            select 6000+n,$1::timestamptz+($2::timestamptz-$1::timestamptz)*least(n,10)/10,4740,domain_id,'S-1-0-0','Guest','192.0.2.24',computer,
                 jsonb_set(method,'{$principals}',jsonb_build_object(
-                    'SubjectUserSid','S-1-0-0','SubjectUserName','LAB-DC01$','TargetUserName','Guest','TargetSid',$3::text)),outcome,fields
-            from event_cold_facts cross join generate_series(0,9) n where event_id=1
+                    'SubjectUserSid','S-1-0-0','SubjectUserName','LAB-DC01$','TargetUserName','Guest','TargetSid',$3::text)),
+                outcome,'{"CallerComputerName":"client.example.test"}'::jsonb,216000+n
+            from event_cold_facts cross join generate_series(0,11) n where event_id=1
             """, ct, lockoutsFrom.UtcDateTime, lockoutsTo.UtcDateTime, Target);
         await PostCollectionPostgres.Sql(db, """
             insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
             select 6100+n,time_created_utc,code,domain_id,actor,target,source,computer,method,outcome,'{"CallerComputerName":"n7e0278"}'::jsonb
             from event_cold_facts cross join (values (0,4625),(1,4776)) as auth(n,code) where event_id=6000;
-            create table finding_event_details337(event_db_id bigint, finding_id bigint);
-            create table findings_active(id bigint, rule_code text, severity text, domain_id bigint, published boolean);
-            create table semantic_suppressions(finding_id bigint, kind text, state text, expires_at timestamptz, semantic_type text);
-            create function is_semantic_finding_published_v1(bigint) returns boolean language sql as
-            $$select published from findings_active where id=$1$$;
-            create function semantic_finding_in_domains_v265(bigint,bigint[]) returns boolean language sql as
-            $$select domain_id=any($2) from findings_active where id=$1$$;
-            create function semantic_finding_suppressed_v160(bigint,text) returns boolean language sql as $$select false$$;
             insert into findings_active values
                 (1689,'synthetic.lockout','high',7,true),
-                (1690,'synthetic.lockout','critical',8,true),
-                (1691,'synthetic.lockout','critical',7,false),
-                (1692,'synthetic.lockout','critical',7,true);
-            insert into finding_event_details337 values (6000,1689),(6001,1690),(6002,1691),(6100,1692);
+                (1690,'semantic.qw.password-brute-force','critical',8,true),
+                (1691,'semantic.qw.password-brute-force','critical',7,false),
+                (1692,'semantic.qw.password-brute-force','critical',7,true);
+            insert into finding_event_details337 values (6000,1689),(6001,1690),(6002,1691),(6100,1692),(6011,1692);
             """, ct);
         var labRequest = Request(limit: 25, filters: changes) with { Period = labWindow };
         watch.Restart();
         var lab = await current.ReadAsync(labRequest with { ChangeProblemDomains = [7] }, false, ct);
         watch.Stop();
-        TestContext.Current.TestOutputHelper?.WriteLine($"Domain changes, ten LAB Guest lockouts across 15 h 03 min, with an unrelated 4625/4776 pair: {watch.Elapsed.TotalMilliseconds:F1} ms");
+        TestContext.Current.TestOutputHelper?.WriteLine($"Domain changes, 11 retained lockouts across 15 h 03 min: {watch.Elapsed.TotalMilliseconds:F1} ms");
         var guest = Assert.Single(lab["items"]!.AsArray())!.AsObject();
         Assert.Equal(4740L, AdJson.Int(guest, "event_id"));
-        Assert.Equal(10L, AdJson.Int(guest, "repeat_count"));
+        Assert.Equal(11L, AdJson.Int(guest, "repeat_count"));
         Assert.Equal(lockoutsFrom, guest.Time("first_seen_utc"));
         Assert.Equal(lockoutsTo, guest.Time("time_created_utc"));
-        Assert.Equal(10L, AdJson.Int(lab["change_counts"], "accounts"));
+        Assert.Equal(1L, AdJson.Int(lab["change_counts"], "accounts"));
         Assert.Equal(1L, AdJson.Int(lab, "filtered_count"));
+        Assert.Equal("client.example.test", AdJson.Text(guest["caller_computer"], "hostname"));
+        Assert.Equal("192.0.2.24", AdJson.Text(guest, "source_ip"));
+        Assert.Equal(216010L, AdJson.Int(guest, "event_record_id"));
         Assert.Equal(1689L, AdJson.Int(guest["change_problem"], "id"));
         Assert.Equal("high", AdJson.Text(guest["change_problem"], "severity"));
         Assert.Null(Assert.Single((await current.ReadAsync(labRequest, false, ct))["items"]!.AsArray())!["change_problem"]);
         var labMembers = await current.ReadAsync(labRequest with
         {
             ChangeProblemDomains = [7],
-            Filters = new JsonObject { ["changes_view"] = "all", ["repeat_mode"] = "collapsed", ["batch"] = 6009L },
+            Filters = new JsonObject { ["changes_view"] = "all", ["repeat_mode"] = "collapsed", ["batch"] = 6010L },
         }, false, ct);
         var allLockouts = labMembers["items"]!.AsArray();
-        Assert.Equal(10, allLockouts.Count);
+        Assert.Equal(11, allLockouts.Count);
         Assert.Equal(6000L, AdJson.Int(Assert.Single(allLockouts, item => item!["change_problem"] is not null), "event_db_id"));
+
+        await AdJson.ReadAsync(db, """
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,event_record_id)
+            select 6200+n,$1::timestamptz+n*interval '100 milliseconds',code,domain_id,actor,target,source,computer,method,
+                '{}'::jsonb,changes.fields,217000+n
+            from event_cold_facts cross join (values
+                (0,4725,'{}'::jsonb),(1,4738,'{"OldUacValue":"0x10","NewUacValue":"0x11"}'::jsonb),
+                (2,4724,'{}'::jsonb),(3,4738,'{"SamAccountName":"updated-user"}'::jsonb)
+            ) changes(n,code,fields) where event_id=1
+            """, ct, lockoutsTo.UtcDateTime.AddMinutes(1));
+        var latest = await current.ReadAsync(Request(filters: changes) with
+        {
+            Period = new AdPeriod(lockoutsTo.AddMinutes(1), lockoutsTo.AddMinutes(2))
+        }, false, ct);
+        Assert.Equal(3L, AdJson.Int(latest["change_counts"], "all"));
+        var disable = Assert.Single(latest["items"]!.AsArray(), item => AdJson.Int(item, "event_id") == 4725);
+        Assert.Equal(6201L, AdJson.Int(Assert.Single(disable!["side_events"]!.AsArray()), "event_db_id"));
+        var reset = Assert.Single(latest["items"]!.AsArray(), item => AdJson.Int(item, "event_id") == 4724);
+        Assert.Equal("unknown", AdJson.Text(reset!["outcome"], "state"));
 
         const string before = "previous@example.test", after = "current@example.test";
         const string guid = "55555555-1111-4222-9000-555555555555";

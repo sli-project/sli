@@ -3,16 +3,18 @@ import { DomainChanges } from "./DomainChanges";
 import { ProblemsQueue } from "./ProblemsQueue";
 import { workstationColumns } from "./workstation-columns";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
-import { isValidTimeZone, localDateTimeToUtc } from "../../shared/date-time";
+import { formatClockWithOffset, formatDateTime as formatZonedDateTime, isValidTimeZone, localDateTimeToUtc } from "../../shared/date-time";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import {
-  DataTable, DetailDrawer, FactList, FilterBar, MetricStrip, periodBounds, ReportLayout, Select, StateView, TabList, Tabs,
+  DataTable, DetailDrawer, FactList, FilterBar, FilterChip, MetricStrip, periodBounds, ReportLayout, Select, StateView, TabList, Tabs,
   type FilterValues, type PeriodPreset, type PeriodValue, type ResultState, type SortState,
 } from "../../design-system";
 import type { PageHeaderControls } from "../../design-system/PageHeader";
+import { DateInput, isPeriodBoundary } from "../../design-system/PeriodPicker";
 import { TableDensity } from "../../design-system/TableDensity";
 import { t } from "../../i18n";
+import { formatNumber } from "../../shared/format";
 import { reportMetadataText } from "../../i18n/report-metadata";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
@@ -40,11 +42,11 @@ import { FileAuditReport } from "../../plugins/file-audit/FileAuditReport";
 import { WorkstationsReport } from "../../plugins/workstations/WorkstationsReport";
 import { isFileAuditReport } from "../../plugins/file-audit/report";
 import { ComputerChecks } from "../../plugins/ad/ComputerChecks";
-import { UserCheckFilters, userAccountCount, userTableColumns } from "../../plugins/ad/UserChecks";
+import { UserCheckFilters, userAccountCount, userAccountLink, userTableColumns } from "../../plugins/ad/UserChecks";
 import { UserCard } from "../../plugins/ad/UserCard";
 import { gpoReportDefinition } from "../../plugins/ad/gpo-report";
 import { GpoPolicyReport } from "../../plugins/ad/GpoPolicyReport";
-import { ComputerPanel, computerInventoryColumns, LogonComputerName } from "./ComputersPanel";
+import { ComputerLogonsEmpty, ComputerPanel, computerEntityHref, computerInventoryColumns, LogonComputerName, logonObservationState } from "./ComputersPanel";
 import { AdStateReport } from "./AdStateReport";
 
 type Row = Record<string, unknown>;
@@ -160,12 +162,14 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   const definition = useMemo<ReportDefinitionDto>(() => {
     if (sourceDefinition.key === "ad.gpo.v2") return gpoReportDefinition(sourceDefinition);
     if (sourceDefinition.key === "ad.computers.v6") return { ...sourceDefinition,
-      views: sourceDefinition.views.filter((view) => view.key !== "changes"),
       params: [...sourceDefinition.params.filter((param) => param.key !== "check")
-        .map((param) => param.key === "domain" ? { ...param, hidden: false } : param),
+        .map((param) => param.key === "domain" ? { ...param, hidden: false }
+          : param.key === "reason_code" ? { ...param, hidden: false, kind: "choice" as const, options_from: "reason_code" } : param),
         { key: "period", label: t("period.label"), kind: "period", default: "30d", presets: ["7d", "30d", "90d", "custom"] }] };
     if (sourceDefinition.key === "ad.computer-logons") return { ...sourceDefinition,
-      params: sourceDefinition.params.map((param) => param.key === "domain_id" ? { ...param, key: "domain", hidden: false, options_from: "domain" } : param) };
+      params: sourceDefinition.params.map((param) => param.key === "domain_id" ? { ...param, key: "domain", hidden: false, options_from: "domain" }
+        : param.key === "with_logons" ? { ...param, hidden: false }
+        : param.key === "service_logons" ? { ...param, hidden: true } : param) };
     if (sourceDefinition.key !== "security.problems") return sourceDefinition;
     return {
       ...sourceDefinition,
@@ -194,7 +198,17 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     viewport.addEventListener("change", update);
     return () => viewport.removeEventListener("change", update);
   }, [computersScreen]);
-  const [computerPageSize, setComputerPageSize] = useState(50);
+  const [computerPageSize, setComputerPageSize] = useState(() => {
+    const size = Number(new URLSearchParams(initialSearch ?? window.location.search).get("list_limit"));
+    return computersScreen && [25, 50, 100, 200].includes(size) ? size : 50;
+  });
+  const [restoredList, setRestoredList] = useState(() => {
+    const search = new URLSearchParams(initialSearch ?? window.location.search);
+    const cursor = search.get("list_cursor");
+    const index = Number(search.get("list_page"));
+    return computersScreen && cursor && cursor.length < 2048 && Number.isSafeInteger(index) && index > 0
+      ? { cursor, index } : null;
+  });
   const [columnsTarget, setColumnsTarget] = useState<HTMLDivElement | null>(null);
   const [compact, setCompact] = useState(true);
   const [refreshWindow, setRefreshWindow] = useState(0);
@@ -210,7 +224,6 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     if (independentUsers && ["active", "disabled"].includes(search.get("tab") ?? "")) initial.account_state = search.get("tab") === "disabled" ? "disabled" : "enabled";
     if (independentUsers && initial.domain_id && !initial.domain) { initial.domain = initial.domain_id; delete initial.domain_id; }
     if (independentUsers && initial.account_state === "unknown") delete initial.account_state;
-    if (independentUsers) delete initial.department;
     if (computerReport && initial.view === "changes") initial.view = "all";
     return initial;
   });
@@ -219,7 +232,10 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     const field = search.get("sort");
     return field ? { field, direction: search.get("direction") === "desc" ? "desc" : "asc" } : null;
   });
-  const [selected, setSelected] = useState<Row | null>(null);
+  const [selected, setSelected] = useState<Row | null>(() => {
+    const station = new URLSearchParams(initialSearch ?? window.location.search).get("station");
+    return computerLogons && station ? { [definition.row_key]: station } : null;
+  });
   const [userDetailTab, setUserDetailTab] = useState("important");
   const [userPageSize, setUserPageSize] = useState(50);
   const [userDensity, setUserDensity] = useState<"compact" | "comfortable">("compact");
@@ -227,7 +243,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   const [queuePreset, setQueuePreset] = useState<PeriodPreset>("custom");
   const [originalPeriod, setOriginalPeriod] = useState<string | null>(null);
   const views = useMemo(() => {
-    const declared = domainEvents ? definition.views.filter((item) => item.key === "events") : independentUsers ? definition.views.filter((item) => ["checks", "privileged", "all"].includes(item.key)) : definition.views;
+    const declared = domainEvents ? definition.views.filter((item) => item.key === "events") : independentUsers ? definition.views.filter((item) => ["checks", "privileged", "changes", "all", "disabled_active"].includes(item.key)) : definition.views;
     return declared.length ? declared : [{ kind: "table" as const, key: "table", source: "items" }];
   }, [definition.views, independentUsers, domainEvents]);
   const [activeView, setActiveView] = useState(() => {
@@ -235,11 +251,14 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     let requested = search.get("tab");
     if (independentUsers && requested === "users") requested = "all";
     if (independentUsers && views.some((item) => item.key === "checks")) requested = requested === "active" || requested === "disabled" ? "all" : requested === "risk" || requested === "semantic" ? "checks" : requested;
-    if (computerReport && !requested && search.has("view") && !["all", "changes"].includes(search.get("view")!)) return "computers";
+    if (computerReport && !requested && search.get("view") === "changes" && views.some((item) => item.key === "changes")) return "changes";
+    if (computerReport && !requested && search.has("view") && search.get("view") !== "all") return "computers";
     return views.some((view) => view.key === requested) ? requested! : views[0].key;
   });
   const view = views.find((item) => item.key === activeView) ?? views[0];
   const userReview = independentUsers && view.key === "checks";
+  const userHistory = independentUsers && ["changes", "disabled_active"].includes(view.key);
+  const usersEmpty = userReview ? "reports.ad.users.no_checks" : userHistory ? "reports.ad.users.list.period_empty" : "reports.ad.users.list.empty";
   const canLinkReport = (key: string) => !access || access.reports.some((report) => report.allowed
     && (report.report_key === key || report.target_path === `/app/report/${key}`));
   const selectUser = (row: Row, tab = "important") => {
@@ -303,13 +322,17 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     resetValues.time_to = values.time_to;
   }
   const viewDenied = view.access?.allowed === false;
-  const ready = valuesReady(definition, values, activeView);
+  const requestedDomain = values.domain ?? values.domain_id;
+  const logonDomainMismatch = computerLogons && Boolean(requestedDomain) && definition.default_domain_id != null
+    && String(requestedDomain) !== String(definition.default_domain_id);
+  const ready = !logonDomainMismatch && valuesReady(definition, values, activeView);
 
   useEffect(() => {
+    if (computersScreen) return;
     const search = searchFromValues(definition, values, sort);
-    if (independentUsers || computerReport || activeView !== views[0].key) search.set("tab", activeView);
+    if (independentUsers || activeView !== views[0].key) search.set("tab", activeView);
     replaceUrl(search);
-  }, [definition, values, sort, activeView, views, independentUsers, computerReport]);
+  }, [definition, values, sort, activeView, views, independentUsers, computersScreen]);
 
   const collectionTab = independentUsers || (view.source ?? "items") !== "items" || view.key !== views[0].key ? view.key : null;
   // Keep the VPN preset's exact window across tabs, pagination and exports.
@@ -319,8 +342,8 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   }, [definition.key, values.period]);
   const computerPeriod = useMemo(() => {
     const period = values.period as PeriodValue | undefined;
-    return computersScreen && period && period.preset !== "custom" ? periodBounds(period) : null;
-  }, [computersScreen, values.period, refreshWindow]);
+    return computerReport && period && period.preset !== "custom" ? periodBounds(period) : null;
+  }, [computerReport, values.period, refreshWindow]);
   const baseParams = useMemo(() => {
     const params = apiParams(definition, values, { sort, timeZone, view: activeView, ...(computersScreen || independentUsers || domainEvents ? { limit: computersScreen ? computerPageSize : independentUsers ? userPageSize : 50 } : {}) });
     if (independentUsers) {
@@ -328,41 +351,57 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       else params.delete("account_rows");
       if (activeView !== "checks") params.delete("check");
       if (activeView !== "privileged") params.delete("as_of");
+      if (activeView !== "changes" && activeView !== "disabled_active") {
+        for (const key of ["period", "from", "to"]) params.delete(key);
+      }
+      if ((activeView === "changes" || activeView === "disabled_active") && !params.has("period")) params.set("period", "7d");
     }
     if (vpnPeriod) {
       params.set("period", "custom");
       params.set("from", vpnPeriod.from);
       params.set("to", vpnPeriod.to);
     }
-    if (computerLogons && computerPeriod) {
-      params.set("period", "custom");
-      params.set("from", computerPeriod.from);
-      params.set("to", computerPeriod.to);
-    }
     if (collectionTab) params.set("tab", collectionTab);
     return params.toString();
-  }, [definition, values, sort, timeZone, collectionTab, vpnPeriod, activeView, independentUsers, domainEvents, userPageSize, computerPeriod, computerLogons, computersScreen, computerPageSize]);
+  }, [definition, values, sort, timeZone, collectionTab, vpnPeriod, activeView, independentUsers, domainEvents, userPageSize, computersScreen, computerPageSize]);
+  const originalListScope = useRef(baseParams);
+  const restoredCursor = baseParams === originalListScope.current ? restoredList?.cursor : undefined;
+  useEffect(() => {
+    if (restoredList && baseParams !== originalListScope.current) setRestoredList(null);
+  }, [baseParams, restoredList]);
+  const listOffset = restoredCursor ? restoredList!.index : 0;
+  const logonWindow = useRef<{ period: FilterValues["period"]; refresh: number; from: string; to: string } | null>(null);
+  const logonPreset = computerLogons && (values.period as PeriodValue | undefined)?.preset !== "custom";
   const data = useInfiniteQuery({
-    queryKey: ["report-v2", "data", definition.key, baseParams],
-    queryFn: ({ pageParam }) => {
+    queryKey: ["report-v2", "data", definition.key, baseParams, restoredCursor, logonPreset ? refreshWindow : undefined],
+    queryFn: async ({ pageParam, signal }) => {
       const params = new URLSearchParams(baseParams);
+      const pinned = logonWindow.current;
+      if (logonPreset && pinned && pinned.period === values.period && pinned.refresh === refreshWindow) {
+        params.set("period", "custom");
+        params.set("from", pinned.from);
+        params.set("to", pinned.to);
+      }
       if (pageParam) params.set("cursor", pageParam);
-      return api.reportV2Data(definition.key, params);
+      const result = await api.reportV2Data(definition.key, params, computerLogons ? signal : undefined);
+      if (logonPreset && !signal.aborted && result.window.from_utc && result.window.to_utc_exclusive) {
+        logonWindow.current = { period: values.period, refresh: refreshWindow, from: result.window.from_utc, to: result.window.to_utc_exclusive };
+      }
+      return result;
     },
-    initialPageParam: null as string | null,
+    initialPageParam: restoredCursor ?? null as string | null,
     getNextPageParam: (page: ReportResultDto) => (page.has_more ? page.next_cursor : null),
     enabled: ready && !viewDenied,
     retry: false,
     // On refetch (new filters/sort) keep the previous result visible with a
     // busy indicator instead of blanking to a skeleton.
-    placeholderData: userReview ? (previous, query) => {
+    placeholderData: independentUsers ? (previous, query) => {
       const scope = (params: string) => {
-        const filters = new URLSearchParams(params);
-        filters.delete("check");
-        return filters.toString();
+        const input = new URLSearchParams(params);
+        return ["tab", "domain", "domain_id", "scope"].map((key) => input.get(key)).join("|");
       };
-      return scope(String(query?.queryKey[3] ?? "")) === scope(baseParams) ? previous : undefined;
-    } : independentUsers || computersScreen ? undefined : keepPreviousData,
+      return !userReview && scope(String(query?.queryKey[3] ?? "")) === scope(baseParams) ? previous : undefined;
+    } : computersScreen ? undefined : keepPreviousData,
     // Report queries are heavy and an infinite query refetches every loaded
     // page: do not repeat them on each window focus; a minute is fresh enough
     // (filters, paging and retries still request explicitly).
@@ -388,8 +427,52 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
 
   const [userPaging, setUserPaging] = useState({ params: "", index: 0 });
   const userPage = userPaging.params === baseParams ? userPaging.index : 0;
+  useEffect(() => {
+    if (computersScreen && userPaging.index > 0 && userPaging.params !== baseParams)
+      setUserPaging({ params: baseParams, index: 0 });
+  }, [baseParams, computersScreen, userPaging]);
 
   const first = data.data?.pages[0];
+  const listPage = userPage + listOffset;
+  const listCursor = data.data?.pageParams[userPage] ?? restoredCursor;
+  const computerSearch = searchFromValues(definition, values, sort);
+  if (computerLogons) {
+    const inventoryDomain = new URLSearchParams(initialSearch ?? window.location.search).get("inventory_domain");
+    if (inventoryDomain) computerSearch.set("inventory_domain", inventoryDomain);
+  }
+  if (computerReport) computerSearch.set("tab", activeView);
+  if (computerLogons && first?.window.from_utc && first.window.to_utc_exclusive) {
+    computerSearch.set("period", "custom");
+    computerSearch.set("from", first.window.from_utc);
+    computerSearch.set("to", first.window.to_utc_exclusive);
+  }
+  if (computerPageSize !== 50) computerSearch.set("list_limit", String(computerPageSize));
+  const trailScope = computerSearch.toString();
+  const trailKey = "sli.report.list-pages." + definition.key;
+  useEffect(() => {
+    if (!computersScreen || !listPage || !data.data) return;
+    try {
+      const previous = JSON.parse(sessionStorage.getItem(trailKey) ?? "null");
+      const positions: Record<number, string> = previous?.scope === trailScope ? previous.positions : {};
+      data.data.pageParams.forEach((cursor, index) => {
+        if (typeof cursor === "string") positions[listOffset + index] = cursor;
+      });
+      sessionStorage.setItem(trailKey, JSON.stringify({ scope: trailScope, positions }));
+    } catch {
+      // The current cursor still travels with the return link when browser storage is unavailable.
+    }
+  }, [computersScreen, data.data, listOffset, listPage, trailKey, trailScope]);
+  if (listPage && typeof listCursor === "string") {
+    computerSearch.set("list_cursor", listCursor);
+    computerSearch.set("list_page", String(listPage));
+  }
+  if (computerLogons && selected?.[definition.row_key]) computerSearch.set("station", String(selected[definition.row_key]));
+  preserveNavigationView(computerSearch, window.location.search);
+  const computerSearchText = computerSearch.toString();
+  const computerReturn = window.location.pathname + (computerSearchText ? "?" + computerSearchText : "");
+  useEffect(() => {
+    if (computersScreen) replaceUrl(new URLSearchParams(computerSearchText));
+  }, [computersScreen, computerSearchText]);
   const coverageDomain = new URLSearchParams(baseParams).get("domain");
   const passwordCoverage = useQuery({
     queryKey: ["report-v2", "problem-password-coverage", coverageDomain],
@@ -445,17 +528,24 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     ? { ...definition, params: definition.params.map((param) => param.key === "domain" ? { ...param, hidden: false } : param) }
     : definition, liveOptions, activeView).filter((field) =>
     independentUsers ? (["domain", "q"].includes(field.key)
-      || field.key === "account_state" && userReview
-      || ["account_state", "ou"].includes(field.key) && (view.key === "all" || view.key === "privileged"))
+      || userHistory && field.kind === "period"
+      || !userHistory && ["account_state", "department", "ou"].includes(field.key)
+      || ["all", "privileged"].includes(view.key) && field.key === "group"
+      || view.key === "privileged" && field.key === "relation")
       : !computerReport || (field.key === "domain" || field.key === "domain_id" || field.key === "period" || field.key === "q" && view.key !== "checks"
-        || view.key === "computers" && ["type", "enabled", "activity"].includes(field.key))).map((field) => {
+        || view.key === "computers" && (["type", "enabled", "activity"].includes(field.key)
+          || ["os", "ou", "ad_site", "reason_code"].includes(field.key)
+          && (liveOptions?.[field.key]?.some((option) => option.value !== "__missing__") || values[field.key])))).map((field) => {
       if (independentUsers && field.key === "q" && field.kind === "text") return { ...field,
-        placeholder: t(view.key === "all" || view.key === "privileged" ? "reports.ad.users.list.search" : "reports.ad.users.list.search_account") };
+        placeholder: t("reports.ad.users.list.search_account") };
       if (independentUsers && field.kind === "select" && field.key !== "domain") return { ...field,
-        options: [{ value: "", label: t("reports.ad.users.list.all") }, ...field.options.filter((option) => option.value !== ""
+        options: [...(field.key === "relation" ? [] : [{ value: "", label: t("reports.ad.users.list.all") }]), ...field.options.filter((option) => option.value !== ""
           && (field.key !== "account_state" || option.value !== "unknown"))] };
-      if (computerLogons && field.key === "service_logons") return { key: field.key, kind: "checkbox" as const,
-        label: t("reports.v2.ad.computer-logons.params.service_logons.label"), onValue: "yes", offValue: "no" };
+      if (computerLogons && field.key === "with_logons") return { key: field.key, kind: "checkbox" as const,
+        label: t("reports.v2.ad.computer-logons.params.with_logons.label"), onValue: "yes", offValue: "no" };
+      if (computerReport && field.kind === "select" && ["os", "ou", "ad_site", "reason_code"].includes(field.key))
+        return { ...field, options: field.options.map((option) => option.value === "__missing__"
+          ? { ...option, label: t("reports.computers.not_observed") } : option) };
       if (computersScreen && field.kind === "text" && ["q", "user"].includes(field.key)) {
         const label = field.key === "user" ? t("reports.computers.user") : computerLogons ? t("reports.computers.computer") : t("reports.computers.search");
         return { ...field, label, placeholder: label, immediate: true };
@@ -463,11 +553,11 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       if (computerReport && field.kind === "select" && ["type", "enabled", "activity"].includes(field.key)) {
         const counts = liveOptions?.[field.key];
         return { ...field, options: field.options.map((option) => ({ ...option,
-          label: ["missing", "unknown"].includes(option.value) ? t("table.noValue") : option.label,
+          label: option.value === "no_observed_logon" ? t("reports.computers.no_logon_date") : option.label,
           count: counts ? counts.find((bucket) => bucket.value === option.value)?.count ?? (first?.state === "ok" ? 0 : undefined) : undefined })) };
       }
       return field;
-    }), [definition, liveOptions, activeView, computerReport, computerLogons, computersScreen, independentUsers, userReview, view.key, first?.state]);
+    }), [definition, liveOptions, activeView, computerReport, computerLogons, computersScreen, independentUsers, userHistory, view.key, first?.state, values]);
   const headerPeriodField = fields.find((field) => field.kind === "period");
   const computerDomainField = computersScreen ? fields.find((field) => field.kind === "select" && field.key === "domain") : undefined;
   const bodyFields = fields.filter((field) => field !== computerDomainField && field !== headerPeriodField)
@@ -491,6 +581,12 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   let state: ResultState = "ok";
   let stateDetail: string | undefined;
   if (viewDenied) { state = "denied"; stateDetail = accessReason(view.access); }
+  else if (logonDomainMismatch) {
+    state = "unavailable";
+    stateDetail = t("reports.computers.logons_other_domain", {
+      domain: definition.filter_options?.domain?.find((option) => option.value === String(definition.default_domain_id))?.label ?? "",
+    });
+  }
   else if (!ready) { state = "empty"; stateDetail = t("reports.renderer.required_conditions"); }
   else if (data.isLoading || userReview && data.isPlaceholderData) state = "loading";
   else if (data.error) {
@@ -501,7 +597,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     }
   }
   else if (first) {
-    state = first.state;
+    state = userHistory && first.coverage.state === "unavailable" ? "unavailable" : first.state;
     if (state === "error" || state === "not_collected") stateDetail = first.limitations.map((item) => item.text).join(" ") || undefined;
     if (state === "denied") stateDetail = accessReason(first.access);
     if (state === "empty") stateDetail = definition.key === "workstations.usb" ? t("workstations.usb.empty") : reportEmptyText(view, definition.title);
@@ -538,20 +634,37 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   const exportHref = definition.export && ready && !viewDenied ? `/api/v2/reports/${encodeURIComponent(definition.key)}/export.csv?${exportParams.toString()}` : null;
   const exportsSelectedView = view === mainView || exportsByTab;
   const PageAction = definition.page_actions ? PAGE_ACTIONS[definition.page_actions] : undefined;
-  const defaultSort: SortState | null = computerLogons ? { field: "name", direction: "asc" } : null;
+  const defaultSort: SortState | null = computerLogons ? { field: "name", direction: "asc" }
+    : computerReport && view.key === "computers" ? { field: "display_name", direction: "asc" } : null;
   const activeSort = sort ?? defaultSort;
   const toggleSort = (field: string) => setSort({ field, direction: activeSort?.field === field && activeSort.direction === "asc" ? "desc" : "asc" });
   const pagination = (size: number) => ({
-    start: userPage * size + 1,
-    end: userPage * size + rows.length,
-    busy: data.isFetchingNextPage,
-    onPrevious: userPage > 0 ? () => { setSelected(null); setUserPaging({ params: baseParams, index: userPage - 1 }); } : undefined,
+    start: listPage * size + 1,
+    end: listPage * size + rows.length,
+    busy: data.isFetchingNextPage || independentUsers && data.isPlaceholderData,
+    onPrevious: listPage > 0 ? () => {
+      setSelected(null);
+      if (userPage > 0) {
+        setUserPaging({ params: baseParams, index: userPage - 1 });
+        return;
+      }
+      let previous: string | undefined;
+      try {
+        const trail = JSON.parse(sessionStorage.getItem(trailKey) ?? "null");
+        if (trail?.scope === trailScope) previous = trail.positions[listPage - 1];
+      } catch {
+        // The preceding cursor may be unavailable for links opened in a separate session.
+      }
+      setRestoredList(listPage > 1 && typeof previous === "string" ? { cursor: previous, index: listPage - 1 } : null);
+    } : undefined,
     onNext: data.data?.pages[userPage]?.has_more ? () => { setSelected(null); void (async () => {
       if (!data.data?.pages[userPage + 1]) { const next = await data.fetchNextPage(); if (next.isError) return; }
       setUserPaging({ params: baseParams, index: userPage + 1 });
     })(); } : undefined,
   });
-  const userTablePaging = { pagination: pagination(userPageSize), density: userDensity, total: first?.filtered_count,
+  const userTablePaging = { pagination: { ...pagination(userPageSize),
+      pageLabel: t("table.range", { from: formatNumber(userPage * userPageSize + 1), to: formatNumber(userPage * userPageSize + rows.length),
+        total: typeof first?.filtered_count === "number" ? formatNumber(first.filtered_count) : t("table.noValue") }) }, density: userDensity, total: first?.filtered_count,
     pageSize: { value: userPageSize, options: [25, 50, 100, 200], onChange: (size: number) => {
       setSelected(null); setUserPaging({ params: "", index: 0 }); setUserPageSize(size);
     } } };
@@ -609,22 +722,35 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   const namedViews = displayedViews.map((item) => {
     const itemBranch = viewBranches?.[item.key];
     const label = computersScreen ? t(computerLogons ? "reports.computers.logons" : item.key === "checks" ? "reports.computers.review"
-      : "reports.computers.all") : item.title || item.key;
+      : item.key === "changes" ? "reports.v2.ad.computers.v6.views.changes.title" : "reports.computers.all") : item.title || item.key;
     const count = independentUsers && item.access?.allowed !== false && first && !data.error
       ? item.key === view.key ? item.key === "checks" ? first.coverage.affected_objects : first.filtered_count
         : view.key === "all" && item.key === "privileged" ? first.coverage.privileged_accounts : undefined : undefined;
-    return { key: item.key, label: <>{label}{typeof count === "number" ? <> <span>{userAccountCount(count)}</span></> : null}{itemBranch ? <> <span className="sli-ds-badge" data-tone={itemBranch.state === "ok" ? "success" : itemBranch.state === "not_requested" || itemBranch.state === "empty" ? "neutral" : "warning"}>{t(`reports.renderer.branch_state.${itemBranch.state}`)}</span></> : null}</> };
+    return { key: item.key, label: <>{label}{typeof count === "number" ? <> <span>{userHistory ? formatNumber(count) : userAccountCount(count)}</span></> : null}{itemBranch ? <> <span className="sli-ds-badge" data-tone={itemBranch.state === "ok" ? "success" : itemBranch.state === "not_requested" || itemBranch.state === "empty" ? "neutral" : "warning"}>{t(`reports.renderer.branch_state.${itemBranch.state}`)}</span></> : null}</> };
   });
   const linkedViews = additionalTabs.map((item) => ({ key: item.key, label: <>{item.label}</> }));
   const listPagination = { ...pagination(computerPageSize),
-    label: computersScreen ? typeof first?.filtered_count === "number"
-      ? t("reports.computers.page_of", { page: userPage + 1, total: Math.ceil(first.filtered_count / computerPageSize) })
-      : t("reports.computers.page", { page: userPage + 1 }) : undefined };
-  const computerTable = computerReport ? computerInventoryColumns(definition.columns, timeZone, chooseComputer, String(values.q ?? ""))
+    pageLabel: typeof first?.filtered_count === "number"
+      ? computerLogons ? undefined : t("reports.computers.page_with_count", { page: listPage + 1,
+        pages: Math.ceil(first.filtered_count / computerPageSize), count: formatNumber(first.filtered_count) })
+      : t("reports.computers.item_range", { from: listPage * computerPageSize + 1, to: listPage * computerPageSize + rows.length }) };
+  const canOpenComputer = access?.capabilities.includes("objects.computers");
+  const computerTable = computerReport ? view.key === "changes"
+    ? tableColumns(view.columns ?? [], timeZone)
+    : computerInventoryColumns(definition.columns, timeZone, chooseComputer, String(values.q ?? ""), canOpenComputer, computerReturn)
     : columns.map((column) => column.key === "name"
-      ? { ...column, hiddenByDefault: undefined, render: (row: Row) => <LogonComputerName row={row}/> }
-      : { ...column, hiddenByDefault: false });
-  const computerEmptyView = computersScreen && ready && first?.state === "empty" ?
+      ? { ...column, hiddenByDefault: undefined, minWidth: "calc(var(--sli-field-min-width) * .6)",
+        render: (row: Row) => <LogonComputerName row={row}/> }
+      : column.key === "observation_state"
+        ? { ...column, hiddenByDefault: false, render: logonObservationState }
+        : column.key === "last" ? { ...column, hiddenByDefault: false, render: (row: Row) =>
+          formatZonedDateTime(typeof row.last_observed_logon_at_utc === "string" ? row.last_observed_logon_at_utc : undefined,
+            timeZone, { withYear: false }) }
+        : column.key === "count" ? { ...column, hiddenByDefault: false, value: (row: Row) =>
+          row.observation_state === "not_collected" || row.observation_state === "partial" && row.login_count === 0 ? null : row.login_count }
+        : { ...column, hiddenByDefault: false });
+  const computerEmptyView = computersScreen && ready && (first?.state === "empty" || computerReport && view.key === "changes"
+    && ["not_collected", "partial", "stale"].includes(first?.state ?? "") && !rows.length) ?
     <DataTable caption={definition.title} columns={computerTable} rows={[]} rowKey={rowKey} compact
       emptyContent={t("reports.states.empty.text")} showFooter={false}/> : null;
   const detailParams = new URLSearchParams(baseParams);
@@ -638,22 +764,27 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   const computerPanel = activeComputer && !["denied", "loading", "error", "unavailable", "not_collected", "empty"].includes(state)
     ? <ComputerPanel key={`${rowKey(activeComputer)}:${computerLogons ? logonParams : baseParams}:${refreshWindow}`}
       row={activeComputer} logons={computerLogons} logonParams={computerLogons ? logonParams : cardLogonParams.toString()}
-      period={cardPeriod} onClose={() => setSelected(null)} timeZone={timeZone}/>
+      period={cardPeriod} onClose={() => setSelected(null)} timeZone={timeZone} returnTo={computerReturn}/>
     : undefined;
-  const title = computersScreen ? t("shell.nav.computers-report") : definition.title;
+  const title = computerReport ? t("shell.nav.computers-report") : definition.title;
   return <ResultWindowContext.Provider value={first?.window}><Tabs items={computerLogons ? [...linkedViews, ...namedViews] : [...namedViews, ...linkedViews]} active={infrastructureChange && displayedViews.some((item) => item.key === "changes") ? "changes" : view.key} onChange={(key) => {
-    if (additionalTabs.some((item) => item.key === key)) onAdditionalTab?.(key, searchFromValues(definition, values));
+    if (additionalTabs.some((item) => item.key === key)) onAdditionalTab?.(key,
+      computersScreen ? new URLSearchParams(computerSearchText) : searchFromValues(definition, values));
     else selectView(key);
   }}><ReportLayout
     title={title}
     domain={String(values.domain ?? values.domain_id ?? "") || undefined} showDomain={!independentUsers}
     domainPicker={computerDomainField?.kind === "select" ? <Select label={computerDomainField.label}
       value={String(values.domain ?? values.domain_id ?? "")}
-      options={computerDomainField.options.some((option) => option.value === "") ? computerDomainField.options
-        : [{ value: "", label: t("reports.filters.all_domains") }, ...computerDomainField.options]}
+      options={computerLogons && definition.default_domain_id != null
+        ? computerDomainField.options.filter((option) => option.value !== "")
+        : computerDomainField.options.some((option) => option.value === "") ? computerDomainField.options
+          : [{ value: "", label: t("reports.filters.all_domains") }, ...computerDomainField.options]}
       onChange={(domain) => { setSelected(null); setValues({ ...values, domain: domain || undefined, domain_id: undefined, scope: domain ? undefined : "all" }); }}/> : undefined}
     controls={state === "denied" ? undefined : {
       period: computerReport ? undefined : headerPeriod,
+      scope: computerLogons && bounds && periodMeta ? <span className="sli-ds-header__updated">{periodMeta} ·
+        {" "}{formatClockWithOffset(new Date(bounds.to), timeZone).zone}</span> : undefined,
       dataAsOf: independentUsers && typeof snapshotAt === "string" ? snapshotAt : undefined,
       updatedAt: computerReport && typeof snapshotAt === "string" ? snapshotAt
         : !independentUsers && qualityResult && !computersScreen ? qualityResult.window.generated_at_utc ?? data.dataUpdatedAt : undefined,
@@ -661,7 +792,10 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       showRefreshLabel: computersScreen || independentUsers,
       onRefresh: ready ? () => {
         if (computersScreen) setRefreshWindow((value) => value + 1);
-        if (!computerLogons || !computerPeriod) void data.refetch({ cancelRefetch: false });
+        if (logonPreset) {
+          setUserPaging({ params: baseParams, index: 0 });
+          setRestoredList(null);
+        } else void data.refetch({ cancelRefetch: false });
         if (passwordCoverage.isEnabled) void passwordCoverage.refetch({ cancelRefetch: false });
       } : undefined,
     }}
@@ -684,12 +818,15 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       active: metric.filter ? isPresetActive(definition, values, metric.filter) : undefined,
     }))}/> : null}
     filters={<>
-      {independentUsers && view.key === "privileged" ? <label className="sli-ds-field">{t("reports.ad.users.as_of")}<input type="date" value={String(values.as_of ?? "")} onChange={(event) => { setSelected(null); setValues((current) => ({ ...current, as_of: event.target.value })); }}/></label> : null}
+      {independentUsers && view.key === "privileged" ? <div className="sli-ds-field"><span>{t("reports.ad.users.as_of")}</span><DateInput label={t("reports.ad.users.as_of")} defaultValue={String(values.as_of ?? "")} precision="date" onChange={(value) => {
+        if (value && !isPeriodBoundary(value, "date")) return;
+        setSelected(null); setValues((current) => ({ ...current, as_of: value }));
+      }}/></div> : null}
       {!gpoReport && !infrastructure && !domainEvents && !independentUsers && !computersScreen && presets.length ? <div className="sli-ds-header__meta" role="group" aria-label={t("reports.renderer.quick_scenarios")}>
         {presets.map((preset) => <button key={preset.label} type="button" className="sli-ds-chip" aria-pressed={isPresetActive(definition, values, preset.params)} onClick={() => selectPreset(preset.params)}>{preset.label}</button>)}
       </div> : null}
       {bodyFields.length ? <FilterBar fields={bodyFields} layout={independentUsers || computersScreen ? "inline" : undefined}
-        primaryKeys={computersScreen ? undefined : gpoReport || infrastructure ? ["q", "period"] : independentUsers ? bodyFields.map((field) => field.key) : fields.length > 4 ? primaryFilterKeys(definition) : undefined}
+        primaryKeys={computerReport && view.key === "computers" ? ["q", "type", "enabled", "activity"] : computersScreen ? undefined : gpoReport || infrastructure ? ["q", "period"] : independentUsers ? bodyFields.map((field) => field.key) : fields.length > 4 ? primaryFilterKeys(definition) : undefined}
         applyInline={computersScreen}
         values={values} defaults={resetValues} onApply={(next) => {
           setSelected(null);
@@ -711,6 +848,16 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
           return <button key={preset.params.view} type="button" className="sli-ds-chip" aria-pressed={isPresetActive(definition, values, preset.params)} onClick={() => selectPreset(preset.params)}>{preset.label}{typeof count === "number" && count > 0 ? ` ${count}` : ""}</button>;
         })}
         </div> : undefined}/> : null}
+      {computerReport && view.key === "computers" && bodyFields.some((field) => values[field.key]) ? <div className="sli-ds-filter-chips" role="group" aria-label={t("filters.title")}>
+        {bodyFields.map((field) => {
+          const value = values[field.key];
+          if (typeof value !== "string" || !value) return null;
+          const label = field.kind === "select" ? field.options.find((option) => option.value === value)?.label ?? value : value;
+          return <FilterChip key={field.key} onClick={() => {
+            setSelected(null); setValues((current) => ({ ...current, [field.key]: undefined }));
+          }}>{field.label} · {label} ×</FilterChip>;
+        })}
+      </div> : null}
       {userReview && !data.error && first && first.state !== "denied" ? <UserCheckFilters
         options={first.filter_options?.check ?? []} selected={String(values.check ?? "")}
         total={typeof first.coverage.affected_objects === "number" ? first.coverage.affected_objects : undefined}
@@ -733,7 +880,8 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       <div className="sli-ds-header__actions">
         <TableDensity compact={userDensity === "compact"} onChange={(value) => setUserDensity(value ? "compact" : "comfortable")}/>
         <span ref={setUserColumnsTarget}/>
-        <button type="button" className="sli-ds-button" aria-pressed={!!selected} disabled={!selected && !rows.length} onClick={() => selected ? setSelected(null) : selectUser(rows[0])}>{t("reports.ad.users.list.details")}</button>
+        {!userHistory ? <button type="button" className="sli-ds-button" aria-pressed={!!selected} disabled={!selected && !rows.length}
+          onClick={() => selected ? setSelected(null) : selectUser(rows[0])}>{t("reports.ad.users.list.details")}</button> : null}
       </div>
     </div> : <ViewTabs views={displayedViews}/>}
     tabbed={views.length + (computersScreen ? linkedViews.length : 0) > 1}
@@ -742,11 +890,13 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     stateMessage={first?.state === state ? first.state_message : undefined}
     stateDetail={state === "empty" ? <>{stateDetail}{emptyDetail}</> : stateDetail}
     stateActions={state === "empty" ? emptyActions : vpnTimeoutRetry}
-    stateView={independentUsers && (state === "error" || state === "unavailable") ? <div role="alert">{t("reports.ad.users.list.load_error")} <button type="button" className="sli-ds-button" onClick={() => void data.refetch()}>{t("state.retry")}</button></div>
-      : independentUsers && state === "empty" ? <p>{t(userReview ? "reports.ad.users.no_checks" : "reports.ad.users.list.empty")}</p>
+    stateView={independentUsers && (state === "error" || state === "unavailable") ? <div role="alert">{userHistory ? t("reports.ad.users.list.history_error", { subject: view.title ?? definition.title })
+      : t("reports.ad.users.list.load_error")} <button type="button" className="sli-ds-button" onClick={() => void data.refetch()}>{t("state.retry")}</button></div>
+      : independentUsers && state === "empty" ? <p>{t(usersEmpty)}</p>
       : eventListFailure ? <EventListError reportKey={definition.key} onRetry={() => void data.refetch()}/>
       : domainEvents && state === "empty" ? domainEventsEmpty
       : computersScreen && state === "empty" && computerEmptyView ? computerEmptyView
+      : computerLogons && state === "not_collected" ? <ComputerLogonsEmpty state={state}/>
       : (domainEvents || problemQueue || infrastructure || computersScreen || independentUsers) && ["partial", "stale", "processing", "not_collected"].includes(state) ? <></>
       : gpoReport && state === "empty" ? gpoEmpty : gpoReport && ["partial", "stale", "processing", "not_collected"].includes(state) ? <></> : <>{definition.key === "workstations.usb" && state === "not_collected" ? <p role="status">{t("workstations.usb.not_collected")} <a href="/app/agents">{t("agents.title")}</a></p> : null}{workstationFailure ? <p role="status">{workstationFailure}</p> : <ReportState state={state} message={first?.state === state ? first.state_message : undefined} details={{ ...(first?.state_details ?? { reason: "coverage_unknown", observed_at_utc: typeof first?.coverage.observed_at_utc === "string" ? first.coverage.observed_at_utc : null }), limitations: first?.limitations }}
       subject={view.title || definition.title} canDiagnose={access?.capabilities.includes("operations.view") ?? false}
@@ -758,7 +908,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     sideSize={computerLogons ? "wide" : "standard"}
     side={fullWidthComputerDetail ? undefined : computerPanel}
     split={independentUsers}
-    drawer={computersScreen ? undefined : independentUsers ? selected ? <UserCard key={`${selected.domain_id}:${selected.entity_id ?? selected.id}:${userDetailTab}`} selected={selected} columns={definition.columns} timeZone={timeZone}
+    drawer={computersScreen ? undefined : independentUsers ? selected && !userHistory ? <UserCard key={`${selected.domain_id}:${selected.entity_id ?? selected.id}:${userDetailTab}`} selected={selected} columns={definition.columns} timeZone={timeZone}
       initialTab={userDetailTab} historical={view.key === "privileged" && Boolean(values.as_of)}
       allowJournal={canLinkReport("events.journal")} allowProblems={canLinkReport("security.problems")}
       allowChanges={canLinkReport("security.events.chains")} onClose={() => setSelected(null)}/> : undefined
@@ -785,27 +935,29 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       ? <ReportState state={branch.state} details={{ reason: branch.reason, limitations: branch.limitations }}
         detail={branchDetail} subject={view.title || definition.title} canDiagnose={access?.capabilities.includes("operations.view") ?? false} onRetry={() => void data.refetch()}/>
       : independentUsers
-      ? rows.length ? <DataTable key={view.key} caption={view.title ?? definition.title} columns={userTableColumns(definition.columns, selectUser, timeZone, userReview, userReview ? String(values.check ?? "") : undefined)}
-        rows={rows} rowKey={(row) => String(row[definition.row_key])} sort={sort} onSort={toggleSort} onRowClick={selectUser}
-        selectedKey={selected ? String(selected[definition.row_key]) : null} columnsControlTarget={userColumnsTarget} wrapCells="all" pageScroll {...userTablePaging}/>
-        : <p>{t(state === "not_collected" ? "table.noValue" : userReview ? "reports.ad.users.no_checks" : "reports.ad.users.list.empty")}</p>
+      ? rows.length ? <DataTable key={view.key} caption={view.title ?? definition.title} columns={userHistory ? tableColumns((view.columns ?? []).filter((column) =>
+          !["quality", "note", "evidence", "source_id"].includes(column.key)), timeZone).map((column) => column.key === "name"
+            ? { ...column, render: (row: Row) => userAccountLink(row, String(column.value?.(row) ?? t("table.noValue"))) } : column)
+          : userTableColumns(definition.columns, selectUser, timeZone, userReview, userReview ? String(values.check ?? "") : undefined,
+            view.key === "privileged")}
+        rows={rows} rowKey={rowKey} sort={sort} onSort={toggleSort} onRowClick={userHistory || data.isPlaceholderData ? undefined : selectUser}
+        selectedKey={selected ? String(selected[definition.row_key]) : null} columnsControlTarget={userColumnsTarget} wrapCells="all" {...userTablePaging}/>
+        : <p>{t(state === "not_collected" ? "reports.state.not_collected" : usersEmpty)}</p>
       : computerReport && view.key === "checks"
-      ? <ComputerChecks result={first} onSelect={chooseComputer} params={baseParams}/>
+      ? <ComputerChecks result={first} onSelect={chooseComputer} params={baseParams}
+        entityHref={canOpenComputer ? (row) => computerEntityHref(row.entity_id, computerReturn) : undefined}/>
       : fullWidthComputerDetail && computerPanel ? computerPanel
       : computersScreen
       ? rows.length ? <DataTable key={view.key} caption={view.title ?? definition.title}
         columns={computerTable}
-        rows={rows} rowKey={rowKey} onRowClick={chooseComputer} total={first?.filtered_count} selectedKey={activeComputer ? rowKey(activeComputer) : null}
-        compact={compact} density={compact ? undefined : "comfortable"} wrapCells="all" pagination={listPagination} sort={activeSort}
+        rows={rows} rowKey={view.key === "changes" ? (row) => String(row.row_id) : rowKey}
+        onRowClick={view.key === "changes" ? undefined : chooseComputer} total={first?.filtered_count} selectedKey={activeComputer ? rowKey(activeComputer) : null}
+        compact={compact} density={compact ? undefined : "comfortable"} wrapCells={view.key === "changes" ? "all" : false}
+        pagination={listPagination} sort={activeSort}
         onSort={toggleSort} columnsControlTarget={columnsTarget}
-        pageSize={computerReport ? { value: computerPageSize, options: [25, 50, 100, 200], onChange: (size) => {
-          setSelected(null); setComputerPageSize(size);
-        } } : undefined}
-        footerControls={computerLogons ? <div className="sli-ds-header__meta" role="group" aria-label={t("reports.computers.rows_per_page")}>
-          <span>{t("reports.computers.rows_per_page")}</span>
-          {[25, 50, 100, 200].map((size) => <button key={size} type="button" className="sli-ds-chip" aria-pressed={size === computerPageSize}
-            onClick={() => { setSelected(null); setComputerPageSize(size); }}>{size}</button>)}
-        </div> : undefined}/>
+        pageSize={{ value: computerPageSize, options: [25, 50, 100, 200], onChange: (size) => {
+          setSelected(null); setRestoredList(null); setComputerPageSize(size);
+        } }}/>
         : computerEmptyView
       : gpoReport && view !== mainView
       ? (first?.collections?.[view.source ?? ""]?.length

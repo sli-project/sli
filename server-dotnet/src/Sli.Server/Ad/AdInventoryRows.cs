@@ -17,6 +17,20 @@ internal static class AdInventoryRows
     internal static bool? Bool(JsonNode? node) => node?.GetValueKind() switch { System.Text.Json.JsonValueKind.True => true, System.Text.Json.JsonValueKind.False => false, _ => null };
     internal static DateTimeOffset? Date(JsonNode? node) => node is not null && System.Text.RegularExpressions.Regex.IsMatch(node.ToString(), @"[Tt ].*(?:Z|[+-]\d{2}:\d{2})\z",System.Text.RegularExpressions.RegexOptions.IgnoreCase) && DateTimeOffset.TryParse(node.ToString(), CultureInfo.InvariantCulture, DateTimeStyles.None, out var date) ? date.ToUniversalTime() : null;
     internal static int? Age(JsonNode? value, DateTimeOffset at) => Date(value) is {} time ? (int)Math.Floor((at - time).TotalDays) : null;
+    internal static bool MatchesUserGroup(JsonObject raw, string tab, string? relation, string? group)
+    {
+        bool SameGroup(string? id) => group is null || id is not null
+            && (id.StartsWith("group:", StringComparison.Ordinal) ? id[6..] : id)
+            == (group.StartsWith("group:", StringComparison.Ordinal) ? group[6..] : group);
+        bool direct = relation == "direct";
+        if (tab != "privileged")
+            return (raw["memberships"]?[direct ? "direct" : "effective"] as JsonArray ?? []).Any(g => SameGroup(g.Text("id")));
+        return (raw["memberships"]?["effective"] as JsonArray ?? []).Any(g =>
+            Bool(g?["watchGroup"]) == true && (!direct || g.Text("relation") is "direct" or "primary") && SameGroup(g.Text("id")))
+            || (raw["privilegedMemberships"] as JsonArray ?? []).Any(g => g.Text("relation") == "direct"
+                && g.Int("group_id") > 0 && SameGroup(g.Int("group_id").ToString()));
+    }
+
     internal static bool Privileged(JsonObject raw) => (raw["memberships"]?["effective"] as JsonArray ?? []).Any(g => Bool(g?["watchGroup"]) == true) || (raw["privilegedMemberships"] as JsonArray ?? []).Any(g => g!.Text("relation") == "direct");
     public static void RedactUser(JsonObject raw, Func<IEnumerable<string>, bool> fields)
         => UserRedactor(fields)(raw);
@@ -53,7 +67,8 @@ internal static class AdInventoryRows
     {
         string? state = user["sourceStates"]?["exact_last_logon"]?.Text("status"); DateTimeOffset? exact = Date(user["exactLastLogon"]), stamp = Date(user["lastLogonTimestamp"]);
         if (state == "observed" && exact is not null) return (user["exactLastLogon"], "lastLogon across all discovered DCs");
-        if (state == "partial" && (exact is not null || stamp is not null)) return (exact > stamp || stamp is null ? user["exactLastLogon"] : user["lastLogonTimestamp"], exact is not null && stamp is not null ? "newest of partial lastLogon and lastLogonTimestamp" : exact is not null ? "partial lastLogon across DCs" : "lastLogonTimestamp");
+        if (state == "partial" && exact is not null && (stamp is null || exact > stamp))
+            return (user["exactLastLogon"], "partial lastLogon across DCs");
         return stamp is not null ? (user["lastLogonTimestamp"], "lastLogonTimestamp") : (null, null);
     }
     public static JsonObject User(JsonObject user, string? observed, JsonObject? policy=null, JsonObject? exceptions=null, bool includeDetails = true)
@@ -194,14 +209,15 @@ internal static class AdInventoryRows
         var time = DateTimeOffset.Parse(observed, CultureInfo.InvariantCulture); var row = new JsonObject();
         var map = new Dictionary<string, string> { ["display_name"] = "name", ["natural_key"] = "id", ["object_guid"] = "objectGuid", ["object_sid"] = "sid", ["dns_host_name"] = "dnsHostName", ["distinguished_name"] = "distinguishedName", ["canonical_name"] = "canonicalName", ["location"] = "location", ["managed_by"] = "managedBy", ["description"] = "description", ["enabled"] = "enabled", ["operating_system"] = "osName", ["operating_system_version"] = "osVersion", ["operating_system_family"] = "osFamily", ["operating_system_service_pack"] = "servicePack", ["last_logon_utc"] = "lastLogonTimestamp", ["password_last_set_utc"] = "passwordLastSet", ["created_utc"] = "whenCreated", ["when_changed_utc"] = "whenChanged", ["user_account_control"] = "userAccountControl", ["service_principal_names"] = "spns", ["trusted_for_delegation"] = "trustedForDelegation", ["trusted_to_auth_for_delegation"] = "trustedToAuthForDelegation" };
         foreach (var (field, from) in map) row[field] = raw[from]?.DeepClone();
-        row["entity_id"] = source["entity_ids"]?[raw.Text("objectGuid") ?? ""]?.DeepClone(); row["domain_id"] = source["domain_id"]!.DeepClone(); row["domain_name"] = source["fqdn"]?.DeepClone();
+        row["entity_id"] = source["entity_ids"]?[raw.Text("objectGuid")?.ToLowerInvariant() ?? ""]?.DeepClone(); row["domain_id"] = source["domain_id"]!.DeepClone(); row["domain_name"] = source["fqdn"]?.DeepClone();
         row["identity"] = Obj(new { object_guid = raw.Text("objectGuid"), object_sid = raw.Text("sid") }); row["observed_at_utc"] = observed;
         var directory = source["computer_directory_attributes"]?[raw.Text("objectGuid")?.ToLowerInvariant() ?? ""];
+        row["dns_host_name"] = raw.Text("dnsHostName") ?? raw.Text("dNSHostName") ?? directory.Text("dns_host_name");
         var osSource = ComputerSourceValue(raw, "os");
-        string? os = ComputerOs(raw["osName"]) ?? ComputerOs(osSource is JsonObject osInfo ? osInfo["name"] : osSource)
+        string? os = ComputerOs(raw["osName"]) ?? ComputerOs(raw["operatingSystem"]) ?? ComputerOs(osSource is JsonObject osInfo ? osInfo["name"] : osSource)
             ?? ComputerOs(directory?["operating_system"]);
         row["operating_system"] = os;
-        row["operating_system_version"] = raw.Text("osVersion") ?? (osSource as JsonObject).Text("version") ?? directory.Text("operating_system_version");
+        row["operating_system_version"] = raw.Text("osVersion") ?? raw.Text("operatingSystemVersion") ?? (osSource as JsonObject).Text("version") ?? directory.Text("operating_system_version");
         row["operating_system_service_pack"] = raw.Text("servicePack") ?? (osSource as JsonObject).Text("service_pack") ?? directory.Text("operating_system_service_pack");
         string? collectedRole = new[] { raw["classification"].Text("result"), raw.Text("deviceType"), raw["classification"].Text("value") }
             .FirstOrDefault(role => role is "server" or "domain_controller" or "workstation");
@@ -244,7 +260,12 @@ internal static class AdInventoryRows
             && exactLogon.Text("status") is "missing_in_source" or "no_record"
             && discovered > 0 && controllers.Int("successful_dc_count") == discovered;
         row["last_logon_state"] = lastLogon is not null ? "observed" : never ? "never" : "unknown";
-        row["ou_path"]=raw["ou"]?.DeepClone()??row["ou_path"]?.DeepClone();row["operating_system_build"]=raw["osBuild"]?.DeepClone();row["classification"]=raw["classification"]?.DeepClone()??Obj(new{result=type,state=type=="unknown"?"unknown":"observed",rule_id="base_inventory_os_family",evidence=new[]{"OperatingSystem="+(raw.Text("osName")??"не передано")}});
+        string? ou = raw.Text("ou");
+        row["ou_path"] = raw.Text("distinguishedName") is {} dn ? AdUsersSnapshot.Ou(dn)
+            : ou is not null && (ou.StartsWith("OU=", StringComparison.OrdinalIgnoreCase)
+                || ou.StartsWith("CN=", StringComparison.OrdinalIgnoreCase) || ou.StartsWith("DC=", StringComparison.OrdinalIgnoreCase))
+                ? AdUsersSnapshot.Ou("CN=Computer," + ou) : ou;
+        row["operating_system_build"]=raw["osBuild"]?.DeepClone();row["classification"]=raw["classification"]?.DeepClone()??Obj(new{result=type,state=type=="unknown"?"unknown":"observed",rule_id="base_inventory_os_family",evidence=new[]{"OperatingSystem="+(raw.Text("osName")??"не передано")}});
         row["classification"]!["role_hint"]=raw["roleHint"]?.DeepClone();row["classification"]!["role_evidence"]=raw["roleEvidence"]?.DeepClone()??new JsonArray();
         row["collection"]=new JsonObject{["collected_at"]=raw["collectedAt"]?.DeepClone(),["query_dc"]=raw["queryDc"]?.DeepClone()??source["snapshot"]?["metadata"]?["query_dc"]?.DeepClone(),["collector_version"]=raw["collectorVersion"]?.DeepClone()??source["snapshot"]?["metadata"]?["collector_version"]?.DeepClone()};
         foreach(var(field,from)in new[]{("last_logon_timestamp","last_logon_timestamp"),("exact_last_logon","exact_last_logon"),("dc_event","dc_events")})row["activity"]![field]=raw["sources"]?[from]?.DeepClone()??new JsonObject();
@@ -316,26 +337,36 @@ internal static class AdInventoryRows
     {
         if (string.IsNullOrWhiteSpace(query)) return true;
         string needle = Fold(query);
-        return new[] { raw.Text("name"), raw.Text("dnsHostName") }
+        return new[] { raw.Text("name"), raw.Text("dnsHostName"), raw.Text("dNSHostName") }
             .Concat(((dns ?? AdComputerPosture.Dns(raw))["addresses"] as JsonArray ?? []).Select(address => address?.ToString()))
             .Any(value => value is not null && Fold(value).Contains(needle, StringComparison.Ordinal));
     }
 
+    internal static bool MatchesUserSearch(JsonObject raw, string query, string? qualifiedName = null) =>
+        Fold(string.Join(' ', qualifiedName, raw.Text("samAccountName"), raw.Text("displayName"), raw.Text("name")))
+            .Contains(Fold(query), StringComparison.Ordinal);
+
     public static bool Matches(AdV2Request request, JsonObject raw, JsonObject row, bool users)
     {
         string? q = request.Params.Text("q");
-        if (users && q is not null)
+        if (users && q is not null && !MatchesUserSearch(raw, q, row.Text("display_name")))
         {
             string text = string.Join(' ', new[] { "display_name", "account_display_name", "sam", "upn", "mail", "phones", "department", "company", "title", "manager", "ou", "employee_id", "sid", "guid" }
                     .Select(row.Text).Concat(new[] { "direct_groups", "watch_groups", "privilege_basis" }
                         .SelectMany(key => (row[key] as JsonArray ?? []).Select(group => group?.ToString()))));
-            if(!Fold(text).Contains(Fold(q),StringComparison.Ordinal))return false;
+            if (!Fold(text).Contains(Fold(q), StringComparison.Ordinal)) return false;
         }
-        if (!users && !MatchesComputerSearch(raw, q, row["dns_ip"])) return false;
+        if (!users && !MatchesComputerSearch(raw, q, row["dns_ip"])
+            && (q is null || row.Text("dns_host_name") is not {} dns || !Fold(dns).Contains(Fold(q), StringComparison.Ordinal))) return false;
         foreach (string key in users ? new[] { "department", "company", "ou" } : new[] { "os", "os_version", "os_family", "ou", "ad_site", "type", "enabled" })
         {
             string field = key switch { "os" => "operating_system", "os_version" => "operating_system_version", "os_family" => "operating_system_family", "ou" when !users => "ou_path", "ad_site" => "site_text", "type" => "computer_type", "enabled" => "account_state", "activity" => "activity_state", _ => key };
-            if (request.Params.Text(key) is {} value && !(users?value==row.Text(field):value=="__missing__"?row.Text(field) is null:string.Equals(value,row.Text(field),StringComparison.OrdinalIgnoreCase))) return false;
+            if (request.Params.Text(key) is not {} value) continue;
+            bool matches = users ? value == row.Text(field)
+                : value == "__missing__" ? row.Text(field) is null
+                : string.Equals(value, row.Text(field), StringComparison.OrdinalIgnoreCase)
+                    || key == "ou" && string.Equals(value, raw.Text("ou"), StringComparison.OrdinalIgnoreCase);
+            if (!matches) return false;
         }
         string view = request.Params.Text("view") ?? "all";
         if (users)
@@ -345,8 +376,10 @@ internal static class AdInventoryRows
             if (request.Tab == "risk" && !AdUsersTabs.IsRisk(row)) return false;
             if (view is "enabled" or "disabled" && Bool(raw["enabled"]) != (view == "enabled")) return false;
             if (view == "locked" && Bool(raw["lockedOut"]) != true || view == "expired" && Bool(row["account_expired"]) != true) return false;
-            if (request.Tab=="all"&&request.Params.Text("account_state") is {} accountState&&Bool(raw["enabled"])!=(accountState switch{"enabled"=>true,"disabled"=>false,_=>(bool?)null}))return false;
-            if (request.Params.Text("group") is {} group && !(raw["memberships"]?[request.Tab != "privileged" && request.Params.Text("relation") == "direct" ? "direct" : "effective"] as JsonArray ?? []).Any(g => request.Tab == "privileged" ? Bool(g?["watchGroup"]) == true && g.Text("id")?.Replace("group:", "") == group.Replace("group:", "") : g.Text("id") == group) && !(request.Tab=="privileged"&&(raw["privilegedMemberships"] as JsonArray??[]).Any(g=>g!.Text("relation")=="direct"&&g.Int("group_id").ToString()==group.Replace("group:","")))) return false;
+            if (request.Tab is ("all" or "privileged")&&request.Params.Text("account_state") is {} accountState&&Bool(raw["enabled"])!=(accountState switch{"enabled"=>true,"disabled"=>false,_=>(bool?)null}))return false;
+            if (request.Params.Text("group") is {} group && !MatchesUserGroup(raw, request.Tab, request.Params.Text("relation"), group)) return false;
+            if (request.Tab == "privileged" && request.Params.Text("relation") == "direct"
+                && !MatchesUserGroup(raw, request.Tab, "direct", null)) return false;
         }
         else
         {
@@ -369,6 +402,7 @@ internal static class AdInventoryRows
         return activity switch
         {
             "missing" => days is null,
+            "no_observed_logon" => row.Text("last_logon_state") == "unknown",
             "within_30_days" => lastLogonDays is >= 0 and <= 30,
             "days_31_to_90" => lastLogonDays is >= 31 and <= 90,
             "over_90_days" => lastLogonDays is > 90,

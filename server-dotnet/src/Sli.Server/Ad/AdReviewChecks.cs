@@ -29,7 +29,7 @@ internal static class AdReviewChecks
         var expiration=AdInventoryRows.Date(raw["lapsPasswordExpiration"])??AdInventoryRows.Date(raw["legacyLapsPasswordExpiration"]);
         computer ??= AdComputerPosture.ReviewObject(raw, at);
         bool? delegation = AdComputerPosture.UnconstrainedDelegationRisk(computer);
-        var support=AdComputerPosture.SupportEnd(raw.Text("osName"),raw.Text("osVersion"));
+        var support=AdComputerPosture.SupportEnd(computer.Text("operating_system"),computer.Text("operating_system_version"));
         string? agentState = computer["sli_agent"]?.Text("state") ?? raw["sli_agent"]?.Text("state");
         bool? enabledComputer = AdInventoryRows.Bool(computer["enabled"]);
         return new(){["unconstrained_delegation"]=delegation,["unsupported_os"]=support is null?null:at.Date>support.Value.Date,["new_computer"]=Age(raw["whenCreated"],at) is {} created?created<1:null,["laps"]=expiration is null?null:expiration<at,["rbcd"]=AdInventoryRows.Bool(raw["resourceBasedDelegationPresent"]),["no_sli_agent"]=And(enabledComputer,agentState=="absent"?true:agentState is "installed" or "silent"?false:null),["inactive_enabled"]=And(AdInventoryRows.Bool(raw["enabled"]),Over(Age(raw["lastLogonTimestamp"],at),90)),["old_machine_password"]=Over(Age(raw["passwordLastSet"],at),60)};
@@ -78,12 +78,14 @@ internal static class AdReviewChecks
         foreach (var option in (result["filter_options"]?["check"] as JsonArray ?? []).OfType<JsonObject>())
             option["label"] = CheckTitle(option.Text("value"), english);
     }
-    public static async Task<JsonObject> ReadAsync(NpgsqlConnection db,AdV2Request request,List<JsonObject> sources,CancellationToken ct,IConfiguration? config=null, bool fieldsPrivilege = false)
+    public static async Task<JsonObject> ReadAsync(NpgsqlConnection db,AdV2Request request,List<JsonObject> sources,CancellationToken ct,IConfiguration? config=null, bool fieldsPrivilege = false, bool fieldsHr = false)
     {
         bool users=request.Key=="ad.users.v2";string kind=users?"users":"computers";
         bool accountRows = UsesAccountRows(request);
         var accounts = new List<JsonObject>();
         var accountCounts = new Dictionary<string, int>();
+        var departments = new SortedSet<string>(StringComparer.Ordinal);
+        var ous = new SortedSet<string>(StringComparer.Ordinal);
         long entityFilter = request.Params.Int("entity_id");
         if(request.Params.Text("check") is {} requested&&!Templates[kind]!.AsObject().ContainsKey(requested))throw new AdInputException("report_check_invalid");
         var matched=Templates[kind]!.AsObject().ToDictionary(p=>p.Key,_=>new List<JsonObject>());var unknown=matched.Keys.ToDictionary(k=>k,_=>0);int population=0;
@@ -97,7 +99,7 @@ internal static class AdReviewChecks
             var login=await AdJson.ReadAsync(db,"select previous_login_at from auth_users where id=$1",ct,principal.Id);
             if(login.Count>0)since=AdInventoryRows.Date(login[0]["previous_login_at"]);
         }
-        var eventRead=await EventsAsync(db,request.Domains,users,ct,config,accountRows ? sources : null);var events=eventRead.Rows;
+        var eventRead=await EventsAsync(db,request.Domains,users,ct,config,accountRows ? sources : null,entityFilter);var events=eventRead.Rows;
         var eventIndex=new EventIndex(events);
         var exceptions=new JsonObject();if(users)
         {
@@ -124,8 +126,7 @@ internal static class AdReviewChecks
                 : source["entity_ids"].Int((r.Text("objectGuid") ?? "").ToLowerInvariant());
             bool Matches(JsonObject r) => (entityFilter == 0 || EntityId(r) == entityFilter)
                 && (users
-                    ? request.Params.Text("q") is not {} q || new[] { r.Text("samAccountName"), r.Text("displayName"), r.Text("ou") }
-                        .Any(value => value?.Contains(q, StringComparison.OrdinalIgnoreCase) == true)
+                    ? request.Params.Text("q") is not {} q || AdInventoryRows.MatchesUserSearch(r, q)
                     : AdInventoryRows.MatchesComputerSearch(r, request.Params.Text("q")));
             JsonObject[] Objects(JsonObject? s)=>s?["snapshot"]?[collection] is JsonArray array?array.OfType<JsonObject>().Where(r=>Identity(r).Length>0).GroupBy(Identity).Select(g=>(JsonObject)g.Last().DeepClone()).ToArray():[];
             var currentObjects=Objects(source);var previousObjects=Objects(previous);var baseObjects=Objects(baseline);
@@ -148,6 +149,13 @@ internal static class AdReviewChecks
                     if(value is null)known[key]=false;else if(value==true){counts[key]++;if(ReferenceEquals(counts,baseCounts))baseIdentities[key].Add((source.Int("domain_id"),Identity(raw)));}
             foreach(var raw in currentObjects.Where(Matches))
             {
+                if (accountRows)
+                {
+                    if (fieldsHr && raw.Text("department") is {} department) departments.Add(department);
+                    if (raw.Text("ou") is {} ou) ous.Add(ou);
+                    if (request.Params.Text("department") is {} selectedDepartment && (!fieldsHr || raw.Text("department") != selectedDepartment)
+                        || request.Params.Text("ou") is {} selectedOu && raw.Text("ou") != selectedOu) continue;
+                }
                 if (accountRows && request.Params.Text("account_state") is {} stateFilter &&
                     stateFilter != (AdInventoryRows.Bool(raw["enabled"]) switch { true => "enabled", false => "disabled", _ => "unknown" }))
                     continue;
@@ -161,7 +169,17 @@ internal static class AdReviewChecks
                     var privileged = fieldsPrivilege && AdInventoryRows.Privileged(raw);
                     var reasons = assessments.Where(pair => pair.Value == true &&
                         (pair.Key != "password_never_expires" || assessments["privileged_password_never_expires"] != true)).Select(pair =>
-                        new { key = pair.Key, severity = UserSeverity(pair.Key, privileged), label = Templates[kind]![pair.Key].Text("title") })
+                        new {
+                            key = pair.Key, severity = UserSeverity(pair.Key, privileged), label = Templates[kind]![pair.Key].Text("title"),
+                            policy = pair.Key switch { "old_password" => new { threshold_days = 365 }, "inactive_enabled" or "inactive_privileged" => new { threshold_days = 90 }, _ => null },
+                            attribute = pair.Key switch {
+                                "locked_out" => "lockoutTime",
+                                "reversible_password" or "password_never_expires" or "privileged_password_never_expires"
+                                    or "kerberos_no_preauth" or "password_not_required" => "userAccountControl",
+                                "spn_privileged" => "servicePrincipalName",
+                                _ => null
+                            }
+                        })
                         .OrderBy(reason => SeverityOrder(reason.severity)).ToArray();
                     foreach (var (key, value) in assessments.Where(pair => pair.Value is null))
                     {
@@ -174,6 +192,7 @@ internal static class AdReviewChecks
                     if (request.Params.Text("check") is not {} filter || reasons.Any(reason => reason.key == filter))
                     {
                         var account = ReviewAccount(raw, source, request.QualifyNames, identity, at);
+                        if (fieldsHr) account["department"] = raw.Text("department");
                         account["review_reasons"] = Array(reasons);
                         account["severity"] = reasons[0].severity;
                         account["reason_text"] = string.Join(" · ", reasons.Select(reason => reason.label));
@@ -228,6 +247,8 @@ internal static class AdReviewChecks
             resultAccounts["filter_options"]!["check"] = Array(Templates[kind]!.AsObject()
                 .Where(pair => accountCounts.ContainsKey(pair.Key)).OrderBy(pair => SeverityOrder(pair.Value.Text("severity")))
                 .Select(pair => new { value = pair.Key, label = pair.Value.Text("title"), count = accountCounts[pair.Key] }));
+            resultAccounts["filter_options"]!["department"] = Array(departments.Select(value => new { value, label = value }));
+            resultAccounts["filter_options"]!["ou"] = Array(ous.Select(value => new { value, label = value }));
             AdV2Store.Page(resultAccounts, request, accounts.OrderBy(row => SeverityOrder(row.Text("severity")))
                 .ThenBy(row => row.Text("sam"), StringComparer.OrdinalIgnoreCase).ThenBy(row => row.Text("id"), StringComparer.Ordinal).ToList());
             return resultAccounts;
@@ -283,7 +304,7 @@ internal static class AdReviewChecks
         string? sid=raw.Text(users?"sid":"sid"),guid=raw.Text("objectGuid");
         return events.Related(raw,domain);
     }
-    internal static async Task<(List<JsonObject>? Rows,bool Truncated)> EventsAsync(NpgsqlConnection db,long[] domains,bool users,CancellationToken ct,IConfiguration? config=null,List<JsonObject>? accountSources=null)
+    internal static async Task<(List<JsonObject>? Rows,bool Truncated)> EventsAsync(NpgsqlConnection db,long[] domains,bool users,CancellationToken ct,IConfiguration? config=null,List<JsonObject>? accountSources=null,long entityFilter=0)
     {
         await using(var save=new NpgsqlCommand("savepoint ad_review_events",db))await save.ExecuteNonQueryAsync(ct);
         try
@@ -299,7 +320,8 @@ internal static class AdReviewChecks
                 var lifecycle = events.Where(e => e.Int("event_id") == 4725 && e.Text("target_user_sid") is not null)
                     .Select(e => (e.Int("domain_id"), e.Text("target_user_sid")!.ToLowerInvariant())).ToHashSet();
                 var sids = accountSources.SelectMany(source => (source["snapshot"]?["users"] as JsonArray ?? [])
-                    .Where(user => user.Text("sid") is {} sid && (user.Text("serviceAccountType") is not null
+                    .Where(user => (entityFilter == 0 || user.Int("entityId") == entityFilter)
+                        && user.Text("sid") is {} sid && (user.Text("serviceAccountType") is not null
                         || AdInventoryRows.Bool(user!["enabled"]) == false && lifecycle.Contains((source.Int("domain_id"), sid.ToLowerInvariant()))))
                     .Select(user => user.Text("sid")!)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
                 if (sids.Length > 0)

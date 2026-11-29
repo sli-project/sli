@@ -62,15 +62,18 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
             _=>await Infrastructure(db,request,ct)
         };
         else if (request.Key == "ad.new-logon-pairs") result = await AdLogonPairs.ReadAsync(db, request, configuration, ct);
-        else if (request.Key == "ad.computer-logons" && (request.Row is null || !long.TryParse(request.Row, out _)))
-            result = await AdLogonReports.ReadStoredAsync(db, request, ct);
+        else if (request.Key == "ad.computer-logons")
+        {
+            var computers = await Snapshots(db, "computers_v6", request.Domains, ct, computerDirectoryFacts: true);
+            var users = await Snapshots(db, "users_v2", request.Domains, ct);
+            result = await AdLogonReports.ReadStoredAsync(db, request, computers, users, ct);
+        }
         else
         {
             bool users = request.Key == "ad.users.v2";
             var sources = await Snapshots(db, users ? "users_v2" : "computers_v6", request.Domains, ct,
                 computerDirectoryFacts: request.Key == "ad.computers.v6" && request.Tab != "changes");
             if (users && request.Action == "detail") result = await AdUserCard.ReadAsync(db, request, sources, fields, configuration, ct);
-            else if (request.Key == "ad.computer-logons") result = await AdLogonReports.ReadAsync(db, request, sources, ct);
             else if(users&&request.Tab is "disabled_active" or "temporary_memberships") result=await AdUsersActivity.QueryAsync(db,request,sources,fields,ct,configuration);
             else result = await Inventory(db, request, sources, fields, ct);
         }
@@ -144,6 +147,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         var facts = await AdJson.ReadAsync(db, """
             select distinct on (v.entity_id) v.attributes_json#>>'{identity,object_guid}' as object_guid,
                    jsonb_build_object('operating_system',v.attributes_json#>'{attributes,operating_system}',
+                       'dns_host_name',v.attributes_json#>'{attributes,dns_host_name}',
                        'operating_system_version',v.attributes_json#>'{attributes,operating_system_version}',
                        'operating_system_service_pack',v.attributes_json#>'{attributes,operating_system_service_pack}',
                        'user_account_control',v.attributes_json#>'{attributes,user_account_control}',
@@ -187,7 +191,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
     async Task<JsonObject> Inventory(NpgsqlConnection db, AdV2Request request, List<JsonObject> sources, Func<IEnumerable<string>, bool> fields, CancellationToken ct)
     {
         bool users = request.Key == "ad.users.v2";
-        if (request.Tab == "checks") return await AdReviewChecks.ReadAsync(db, request, sources, ct, configuration, fields(["privilege"]));
+        if (request.Tab == "checks") return await AdReviewChecks.ReadAsync(db, request, sources, ct, configuration, fields(["privilege"]), fields(["hr"]));
         if (request.Tab == "changes") return await AdSnapshotChanges.ReadAsync(db, request, sources, fields, ct,configuration);
         JsonObject? activity=null;
         if(users&&request.Tab is "users" or "all"&&fields(["technical","security","privilege"]))
@@ -325,6 +329,8 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
             return new { value, label = value, count = allRows.Count(row => AdInventoryRows.MatchesComputerActivity(row, value, threshold)) };
         }));
         foreach(var(key,field)in new[]{("os","operating_system"),("os_version","operating_system_version"),("os_family","operating_system_family"),("ou","ou_path"),("ad_site","site_text")})result["filter_options"]![key]=Array(allRows.Select(r=>r.Text(field)??"__missing__").Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).Select(value=>new{value,label=value=="__missing__"?"Нет данных":value}));
+        result["filter_options"]!["reason_code"] = Array(allRows.SelectMany(row => ((JsonArray)row["reasons"]!).OfType<JsonObject>())
+            .GroupBy(reason => reason.Text("code")).Select(group => new { value = group.Key, label = group.First().Text("label"), count = group.Count() }));
         if (request.Params["period"] is {} period) result["window"] = period.DeepClone();
         Page(result, request, rows);
         return result;
@@ -366,21 +372,50 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         if (sort is not null)
         {
             string path = AdV2Endpoints.Definitions[request.Key]!["declaration"]!["columns"]!.AsArray().First(c => c!.Text("key") == sort)!.Text("path") ?? sort;
+            bool userInventory = request.Key == "ad.users.v2" && request.Tab is "all" or "privileged";
             string[] segments = path.Split('.');
-            JsonNode? Value(JsonObject r) => computer&&sort=="enabled"?AdInventoryRows.Bool(r["enabled"]) is {} enabled?JsonValue.Create(enabled?0:1):null:segments.Aggregate((JsonNode?)r, (n, p) => n?[p]);
+            JsonNode? Value(JsonObject row)
+            {
+                if (computer && sort == "enabled")
+                    return AdInventoryRows.Bool(row["enabled"]) is {} enabled ? JsonValue.Create(enabled ? 0 : 1) : null;
+                if (userInventory && sort == "name" && !request.QualifyNames)
+                    return row["sam"] ?? row["display_name"];
+                return segments.Aggregate((JsonNode?)row, (value, segment) => value?[segment]);
+            }
             var present = rows.Where(r => Value(r) is not null).ToArray();
             int Compare(JsonNode? left,JsonNode? right)
             {if(left is JsonValue a&&right is JsonValue b&&a.TryGetValue<decimal>(out var x)&&b.TryGetValue<decimal>(out var y))return x.CompareTo(y);return StringComparer.OrdinalIgnoreCase.Compare(left?.ToString(),right?.ToString());}
             var comparer=Comparer<JsonNode?>.Create(Compare);IOrderedEnumerable<JsonObject> ordered=request.Descending?present.OrderByDescending(Value,comparer):present.OrderBy(Value,comparer);
             if(computer)ordered=request.Descending?ordered.ThenByDescending(r=>r.Text("display_name"),StringComparer.OrdinalIgnoreCase).ThenByDescending(r=>r.Int("entity_id")):ordered.ThenBy(r=>r.Text("display_name"),StringComparer.OrdinalIgnoreCase).ThenBy(r=>r.Int("entity_id"));
-            rows=ordered.Concat(rows.Where(r=>Value(r) is null).OrderBy(r=>computer?r.Text("display_name"):null,StringComparer.OrdinalIgnoreCase).ThenBy(r=>computer?r.Int("entity_id"):0)).ToList();
-            if (computer && request.Sort is null)
-                rows = rows.OrderBy(row => AdInventoryRows.Bool(row["enabled"]) == false).ToList();
+            if (userInventory)
+                ordered = ordered.ThenBy(row => row.Int("entity_id")).ThenBy(row => row.Text("id"), StringComparer.Ordinal);
+            var missing = rows.Where(row => Value(row) is null)
+                .OrderBy(row => computer ? row.Text("display_name") : null, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(row => computer || userInventory ? row.Int("entity_id") : 0)
+                .ThenBy(row => userInventory ? row.Text("id") : null, StringComparer.Ordinal);
+            rows = ordered.Concat(missing).ToList();
         }
-        string? cursorSort = computer && request.Sort is null ? "enabled_first" : sort;
-        int offset=0;if(request.Cursor is {} cursor){if(computer){long entity=AdCursors.ComputerDecode(cursor,cursorSort!,direction);int index=rows.FindIndex(r=>r.Int("entity_id")==entity);if(index<0)throw new AdInputException("invalid_computers_v6_cursor");offset=index+1;}else if(!int.TryParse(cursor,out offset)||offset<0)throw new AdInputException("report_cursor_invalid");}
-        var page = rows.Skip(offset).Take(request.Limit).ToArray(); bool more = offset + page.Length < rows.Count;
-        result["items"] = Array(materialize is null ? page : page.Select(materialize)); result["filtered_count"] = rows.Count; result["has_more"] = more; result["next_cursor"] = more ? computer?AdCursors.ComputerEncode(cursorSort!,direction,page[^1].Int("entity_id")):(offset + page.Length).ToString(CultureInfo.InvariantCulture) : null;
+        string Anchor(JsonObject row) => row.Text("object_guid") is {} guid
+            ? row.Int("domain_id") + ":" + guid.ToLowerInvariant() : "entity:" + row.Int("entity_id");
+        int offset = 0;
+        if (request.Cursor is {} cursor)
+        {
+            if (computer)
+            {
+                string anchor = AdCursors.ComputerDecode(cursor, sort!, direction);
+                int index = rows.FindIndex(row => Anchor(row) == anchor || "entity:" + row.Int("entity_id") == anchor);
+                if (index < 0) throw new AdInputException("invalid_computers_v6_cursor");
+                offset = index + 1;
+            }
+            else if (!int.TryParse(cursor, out offset) || offset < 0) throw new AdInputException("report_cursor_invalid");
+        }
+        var page = rows.Skip(offset).Take(request.Limit).ToArray();
+        bool more = offset + page.Length < rows.Count;
+        result["items"] = Array(materialize is null ? page : page.Select(materialize));
+        result["filtered_count"] = rows.Count;
+        result["has_more"] = more;
+        result["next_cursor"] = !more ? null : computer ? AdCursors.ComputerEncode(sort!, direction, Anchor(page[^1]))
+            : (offset + page.Length).ToString(CultureInfo.InvariantCulture);
     }
     internal const string AdUsersSemanticSql = """
         select linked.entity_id,count(distinct finding.id) as finding_count from findings_active finding

@@ -139,6 +139,22 @@ public sealed partial class ProblemRepository
                 and rule.scope_kind='bucket')
         then semantic_finding_suppressed_v160(findings.id,findings.rule_code) else false end
         """;
+    private const string BuiltInWindowsTask = """
+        case when findings.rule_code='semantic.security.dc_scheduled_task_created' then coalesce((
+            select count(distinct copy.event_id)=findings.evidence_count and bool_and(coalesce(
+                copy.event_kind=4698 and copy.method->>'$channel'='Security'
+                and copy.method->>'$provider'='Microsoft-Windows-Security-Auditing'
+                and starts_with(lower(btrim(coalesce(nullif(copy.fields->>'TaskName',''),copy.fields->>'TaskNamePath'))),
+                    chr(92)||'microsoft'||chr(92)||'windows'||chr(92))
+                and lower(btrim(coalesce(copy.method#>>'{$principals,SubjectUserName}',copy.fields->>'SubjectUserName')))=
+                    lower(split_part(server.hostname,'.',1))||'$'
+                and server.role='domain_controller',false))
+            from finding_event_copies337 copy
+            left join servers server on server.id::text=copy.method->>'$server_id' and server.domain_id=copy.domain_id
+            where copy.finding_id=findings.id
+            having count(*)>0
+        ),false) else false end
+        """;
     internal const string QueueWorkMem = "work_mem='8MB'";
     private const string Population = "from findings_active findings";
     private const string PageRisk = """
@@ -158,7 +174,10 @@ public sealed partial class ProblemRepository
     private const string QueueExternal = " left join problem_queue_external443 external_evidence on external_evidence.finding_id=findings.id";
     private static string QueueState(string status) =>
         $"case ({status}) when 'deferred' then 'deferred' when 'active' then 'active' when 'review' then 'active' when 'closed' then 'resolved' when 'false_positive' then 'resolved' else 'open' end";
-    private static bool IsQueueList(FindingQuery query) => query.QueueList && query.QueueView is not null && query.Cohort is null;
+    private static bool SourceCohort(FindingQuery query) =>
+        query.Cohort is {} value && ProblemCohorts.Parse(value)[0]?.ToString() == "password-source";
+    private static bool IsQueueList(FindingQuery query) =>
+        query.QueueList && query.QueueView is not null && (query.Cohort is null || SourceCohort(query));
     // Keep the Home caller signature without selecting a retired event source.
     internal static (string Page, string Summary, Dictionary<string, object?> Arguments) FindingsQueries(FindingQuery query, bool populationOnly = false, bool shortEvents = true, bool usePasswordProjection = false, bool useQueueRead = false)
     {
@@ -166,7 +185,10 @@ public sealed partial class ProblemRepository
         var args = new Dictionary<string, object?>();
         string effectiveStatus = query.QueueView is null ? EffectiveStatus : $"case when d.until_at>statement_timestamp() and findings.status in ('new','confirmed','repeated') then 'deferred' else ({EffectiveStatus}) end";
         string queueState = QueueState(effectiveStatus);
+        bool sourceMembers = SourceCohort(query);
         var admission = new List<string>();
+        if (query.QueueView is not null)
+            admission.Add("not (" + BuiltInWindowsTask + ")");
         if (!useQueueRead) admission.Add("is_semantic_finding_published_v1(findings.id)");
         if (!useQueueRead || query.Domains is null)
             admission.Add("(findings.rule_code<>'semantic.qw.file-acl-broad-write' or semantic_finding_in_domains_v265(findings.id,null))");
@@ -232,28 +254,38 @@ public sealed partial class ProblemRepository
         string deferral = query.QueueView is null ? "" : " left join finding_queue_deferrals d on d.finding_id=findings.id";
         string population = useQueueRead
             ? "from problem_queue_visible443 findings" + QueueRisk + deferral +
-                (query.GroupQueue || query.Domains is not null ? QueueEvidence : "") + (query.Domains is null ? "" : QueueExternal)
+                (query.GroupQueue || sourceMembers || query.Domains is not null ? QueueEvidence : "") + (query.Domains is null ? "" : QueueExternal)
             : Population + PageRisk + deferral;
         string prefix = "", groupFields = "", summaryPopulation = population, summaryWhere = where;
-        if (query.GroupQueue) {
+        if (query.GroupQueue || sourceMembers && useQueueRead) {
             args["cohort_zone"] = query.Timezone;
             if (!useQueueRead)
                 population = population.Replace("from findings_active findings", "from queue_findings findings", StringComparison.Ordinal);
             prefix = ProblemCohorts.Queue(population, where, effectiveStatus, Accepted,
                 query.QueueView is null ? "" : $", ({queueState}), (({effectiveStatus})='false_positive')" +
                     (query.QueueAssigneesVisible ? ", coalesce(findings.assigned_to,'')" : ""),
-                query.QueueAssigneesVisible, usePasswordProjection, useQueueRead);
+                query.QueueAssigneesVisible, usePasswordProjection, useQueueRead, queueState);
             if (!useQueueRead)
                 prefix = "with queue_findings as materialized (select * from findings_active)," + prefix[5..];
-            population += " join queue_groups on queue_groups.id=findings.id";
-            where = " where true"; summaryPopulation = "from queue_groups"; summaryWhere = "";
-            groupFields = ",queue_groups.problem_cohort,queue_groups.occurrence_count,queue_groups.queue_cursor_id,queue_groups.first_seen_utc::text as first_seen_utc,queue_groups.last_seen_utc::text as last_seen_utc,queue_groups.severity as severity,queue_groups.password_facts - 'cohort_key' as presentation_facts";
-            if (usePasswordProjection && query.QueueView is not null && !query.Compact)
-                groupFields += ",queue_groups.password_aliases as queue_attack_aliases";
+            if (sourceMembers)
+            {
+                args["source_cohort"] = ProblemCohorts.Parse(query.Cohort!).ToJsonString();
+                where = " where findings.id in (select id from queue_source_members where cohort::jsonb=@source_cohort::jsonb)";
+                summaryWhere = where;
+            }
+            else
+            {
+                population += " join queue_groups on queue_groups.id=findings.id";
+                where = " where true"; summaryPopulation = "from queue_groups"; summaryWhere = "";
+                groupFields = ",queue_groups.problem_cohort,queue_groups.occurrence_count,queue_groups.queue_cursor_id,queue_groups.first_seen_utc::text as first_seen_utc,queue_groups.last_seen_utc::text as last_seen_utc,queue_groups.severity as severity,queue_groups.password_facts - 'cohort_key' as presentation_facts";
+                if (usePasswordProjection && query.QueueView is not null && !query.Compact)
+                    groupFields += ",queue_groups.password_aliases as queue_attack_aliases";
+            }
         }
         else if (query.Cohort is {} cohort) {
             var key = ProblemCohorts.Parse(cohort);
-            if (key[0]!.ToString() == "finding") { args["cohort_id"] = key[1]!.GetValue<long>(); where += " and findings.id=@cohort_id"; }
+            if (sourceMembers) where += " and false";
+            else if (key[0]!.ToString() == "finding") { args["cohort_id"] = key[1]!.GetValue<long>(); where += " and findings.id=@cohort_id"; }
             else { args["cohort_zone"] = query.Timezone; args["cohort"] = key.ToJsonString(); population += ProblemCohorts.Sql(key[0]!.ToString() == "queue" ? "legacy-queue-cohort" : key[0]!.ToString() is "rule-object" or "rule-source" or "rule-entity" or "password" ? "queue-cohort" : "cohort"); where += " and cohort.key=@cohort::jsonb"; }
             summaryPopulation = population; summaryWhere = where;
         }
@@ -261,7 +293,7 @@ public sealed partial class ProblemRepository
         string pageWhere = where;
         if (query.QueueView is not (null or "all")) {
             args["queue_view"] = query.QueueView;
-            pageWhere += $" and ({(useQueueRead && query.GroupQueue ? QueueState("queue_groups.status") : queueState)})=@queue_view";
+            pageWhere += $" and ({(query.GroupQueue ? QueueState("queue_groups.status") : queueState)})=@queue_view";
             if (useQueueRead && !query.GroupQueue)
                 pageWhere += query.QueueView switch {
                     "active" => " and findings.status in ('active','review')",
@@ -273,17 +305,26 @@ public sealed partial class ProblemRepository
         string seen = query.GroupQueue ? "queue_groups.last_seen_utc" : "coalesce(findings.last_seen_utc,findings.updated_at::text)::timestamptz";
         string cursorId = query.GroupQueue ? "queue_groups.queue_cursor_id" : "findings.id";
         string candidateSeen = useQueueRead && !query.GroupQueue ? "coalesce(findings.last_seen_utc,findings.updated_at)" : seen;
+        string Rank(string severity) => $"case {severity} when 'critical' then 1 when 'high' then 2 when 'medium' then 3 when 'low' then 4 else 5 end";
+        string sortRank = Rank(query.GroupQueue ? "queue_groups.severity" : "findings.severity");
+        string rankOrder = query.SeverityFirst ? sortRank + "," : "";
         if (query.BeforeId is {} before) {
             args["before"] = before;
             if (query.BeforeSeen is {} stamp) {
                 args["before_seen"] = stamp;
-                pageWhere += $" and ({candidateSeen},{cursorId}) {(query.OldestFirst ? ">" : "<")} (@before_seen,@before)";
+                string timeComparison = $"({candidateSeen},{cursorId}) {(query.OldestFirst ? ">" : "<")} (@before_seen,@before)";
+                if (query.BeforeSeverity is {} rank && query.SeverityFirst)
+                {
+                    args["before_severity"] = rank;
+                    timeComparison = $"({sortRank}>@before_severity or ({sortRank}=@before_severity and {timeComparison}))";
+                }
+                pageWhere += $" and {timeComparison}";
             } else pageWhere += $" and {cursorId}<@before";
         }
         string order = query.GroupQueue ? "queue_groups.queue_cursor_id desc," : query.PageQueue ? "findings.id desc," : $"case ({EffectiveStatus}) when 'new' then 1 when 'repeated' then 2 when 'confirmed' then 3 when 'active' then 4 when 'review' then 5 when 'false_positive' then 6 when 'closed' then 7 else 8 end,";
         if (query.QueueView is not null) {
             string direction = query.OldestFirst ? "asc" : "desc";
-            order = $"{seen} {direction},{cursorId} {direction},";
+            order = $"{rankOrder}{seen} {direction},{cursorId} {direction},";
             if (useQueueRead) {
                 string candidates = query.GroupQueue ? "from queue_groups" : population;
                 string columns = query.GroupQueue ? "queue_groups.*" : "findings.id,findings.superseded_by_finding_id";
@@ -291,10 +332,11 @@ public sealed partial class ProblemRepository
                     "and f.superseded_by_finding_id is not distinct from queue_groups.superseded_by_finding_id limit 1";
                 population = $"""
                     from (select {columns} {candidates}{pageWhere}
-                        order by {candidateSeen} {direction},{cursorId} {direction} limit @limit) queue_groups
+                        order by {rankOrder}{candidateSeen} {direction},{cursorId} {direction} limit @limit) queue_groups
                     join lateral (select * from findings_active f where f.id=queue_groups.id {representative}) findings on true
                     {PageRisk}{deferral}
                     """;
+                if (!query.GroupQueue && query.SeverityFirst) order = $"{Rank("findings.severity")},{seen} {direction},{cursorId} {direction},";
                 pageWhere = "";
             }
         }
@@ -310,6 +352,7 @@ public sealed partial class ProblemRepository
         string page = $"""
             {prefix}
             select findings.*,({effectiveStatus}) as status{groupFields},
+              {(query.SeverityFirst ? sortRank + " as queue_sort_severity," : "")}
               {(query.QueueView is null ? "" : $"case when findings.status in ('new','confirmed','repeated') then d.until_at end as deferred_until,{seen} as queue_sort_at,")}
               case when risk.id is not null then to_jsonb(risk)||jsonb_build_object('state',case when risk.state='active' and risk.expires_at<=statement_timestamp() then 'expired' else risk.state end) else null end as risk_acceptance,
               {riskAudit} as risk_audit,
@@ -324,7 +367,7 @@ public sealed partial class ProblemRepository
         string groupedOwner = query.QueueAssigneesVisible ? ", queue_assignee" : "";
         string rawOwner = query.QueueAssigneesVisible ? ", findings.assigned_to" : "";
         string summary = query.GroupQueue ? $"{prefix} select severity,status,risk_accepted{groupedOwner},count(*) as count,sum(occurrence_count) as occurrences from queue_groups group by severity,status,risk_accepted{groupedOwner}" :
-            $"select findings.severity,({effectiveStatus}) as status,({Accepted}) as risk_accepted{rawOwner},count(*) as count {summaryPopulation}{summaryWhere} group by findings.severity,({effectiveStatus}),({Accepted}){rawOwner}";
+            $"{prefix} select findings.severity,({effectiveStatus}) as status,({Accepted}) as risk_accepted{rawOwner},count(*) as count {summaryPopulation}{summaryWhere} group by findings.severity,({effectiveStatus}),({Accepted}){rawOwner}";
         return (page, summary, args);
     }
     public async Task<JsonObject> FindingsAsync(FindingQuery query, ProblemAccess access, CancellationToken ct)
@@ -335,11 +378,15 @@ public sealed partial class ProblemRepository
         if (query.PageQueue) await Execute(tx, "set transaction read only; set local jit=off", new(), ct);
         // Validate the persisted authorization before reading the population.
         await DirectRuntimeAuthorization.LoadAsync(db, tx, clock.GetUtcNow().UtcDateTime, ct);
-        bool usePasswordProjection = query.GroupQueue && query.QueueList &&
+        bool showAssignment = query.QueueAssigneesVisible &&
+            (await One(tx, "select active_operator_count>=2 as visible from (" + Domains.HomePeriodSql.OperatorContext + ") operators",
+                new() { ["session"] = false, ["user"] = 0L }, ct))?["visible"]?.GetValue<bool>() == true;
+        query = query with { QueueAssigneesVisible = showAssignment };
+        bool usePasswordProjection = (query.GroupQueue || SourceCohort(query)) && query.QueueList &&
             (await One(tx, "select to_regprocedure('public.password_queue_presentation399(bigint,text)') is not null as enabled", null, ct))?["enabled"]?.GetValue<bool>() == true;
         bool useQueueRead = IsQueueList(query) &&
             (await One(tx, "select to_regclass('public.problem_queue_visible443') is not null as enabled", null, ct))?["enabled"]?.GetValue<bool>() == true;
-        if (useQueueRead && query.GroupQueue) await Execute(tx, "set local " + QueueWorkMem, new(), ct);
+        if (useQueueRead && (query.GroupQueue || SourceCohort(query))) await Execute(tx, "set local " + QueueWorkMem, new(), ct);
         var (page, summarySql, args) = FindingsQueries(query, usePasswordProjection: usePasswordProjection, useQueueRead: useQueueRead);
         JsonArray rows, summary;
         if (query.GroupQueue) {
@@ -384,13 +431,31 @@ public sealed partial class ProblemRepository
                     select finding_id,
                         case when target_user_name not in ('','-') and event_id<>4624
                             then left(btrim(target_user_name),256) end as account,
-                        case when ip_address not in ('','-','::','::1','0.0.0.0','127.0.0.1')
+                        case when event_id in (4624,4625,4771) and ip_address not in ('','-','::','::1','0.0.0.0','127.0.0.1')
                             then left(btrim(ip_address),256) end as address
                     from finding_event_details337 where finding_id=any(@ids) and event_id in (4624,4625,4771,4776)
                     offset 0
                 ) aliases group by finding_id
                 """, new() { ["ids"] = aliasIds }, ct);
             foreach (var alias in aliases.OfType<JsonObject>()) passwordRows[ProblemJson.Long(alias["finding_id"])]["queue_attack_aliases"] = alias.DeepClone();
+        }
+        if (query.QueueView is not null && !query.Compact && access.Fields("identity_basic", "technical"))
+        {
+            var sourceIds = passwordRows.Where(pair => ProblemJson.Long(pair.Value["presentation_facts"]?["address_count"]) > 1)
+                .Select(pair => pair.Key).ToArray();
+            if (sourceIds.Length > 0)
+            {
+                var ranked = await Rows(tx, """
+                    select finding_id,(array_agg(address order by attempts desc,address))[1:200] as addresses
+                    from (select finding_id,case when pg_input_is_valid(ip_address,'inet') then host(ip_address::inet) end as address,
+                                 count(distinct event_db_id) as attempts
+                          from finding_event_details337 where finding_id=any(@ids) and event_id in (4625,4771)
+                          group by 1,2) observed
+                    where address is not null group by finding_id
+                    """, new() { ["ids"] = sourceIds }, ct);
+                foreach (var item in ranked.OfType<JsonObject>())
+                    passwordRows[ProblemJson.Long(item["finding_id"])]["queue_attack_addresses"] = item["addresses"]?.DeepClone();
+            }
         }
         foreach (var row in rows.OfType<JsonObject>())
             if (row["review_hint"] is JsonObject hint)
@@ -430,7 +495,7 @@ public sealed partial class ProblemRepository
         await tx.CommitAsync(ct);
         var result = new JsonObject { ["generated_at_utc"] = ProblemJson.Iso(generated), ["status"] = "ok", ["source"] = "semantic_production_findings",
             ["state"] = runtimeState == "stale" ? "stale" : runtimeState is "inactive" or "unknown" ? "partial" : rows.Count > 0 ? "available" : "empty",
-            ["items"] = rows, ["summary"] = summary, ["has_more"] = more, ["limits"] = new JsonObject { ["limit"] = query.Limit, ["details_per_finding"] = 20 },
+            ["items"] = rows, ["summary"] = summary, ["has_more"] = more, ["show_assignment"] = showAssignment, ["limits"] = new JsonObject { ["limit"] = query.Limit, ["details_per_finding"] = 20 },
             ["lifecycle"] = System.Text.Json.JsonSerializer.SerializeToNode(new { valid_statuses = FindingStatusInput.Statuses, allowed_transitions = FindingStatusInput.Transitions }),
             ["semantic_runtime"] = runtime, ["limitations"] = limitations };
         return result;

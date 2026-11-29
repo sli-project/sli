@@ -62,7 +62,8 @@ public sealed partial class SecurityEventReportingTests
         Equal($$"""{"state":"observed","sid":"{{Actor}}","name":"operator"}""", Item(page,10)["actor"]);
         Equal($$"""{"state":"observed","sid":"{{Target}}","name":"affected"}""", Item(page,10)["affected_account"]);
         Equal("""{"state":"unknown"}""", Item(page,10)["member"]); Equal("""{"state":"unknown"}""", Item(page,10)["group"]);
-        Assert.Equal("unknown", Item(page,10)["outcome"]!["state"]!.ToString());
+        Equal("""{"state":"unknown","reason":"event_outcome_not_proven_by_scoped_contract"}""", Item(page,10)["outcome"]);
+        Equal("""{"state":"observed","value":"success","basis":"event_id"}""", Item(page,8)["outcome"]);
         Assert.Equal(101, Item(page,8)["member"]!["entity_id"]!.GetValue<long>()); Assert.Equal(202, Item(page,8)["group"]!["entity_id"]!.GetValue<long>());
         Equal("""{"state":"unknown"}""", Item(page,8)["affected_account"]);
         Assert.True(page["has_more"]!.GetValue<bool>());

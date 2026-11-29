@@ -28,12 +28,20 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
         string? queueView = S("queue_view");
         long? before = null;
         DateTimeOffset? beforeSeen = null;
+        int? beforeSeverity = null;
+        bool severityFirst = queueView is not null && c.Paging.Sort is null;
         if (rowId is null && c.Paging.Cursor is {} cursor) {
             string? value = ReportCursor.Decode(cursor, Binding(c));
             if (queueView is not null) {
                 var parts = value?.Split('|');
-                if (parts is not { Length: 3 } || parts[2] != c.Paging.Direction || !ProblemJson.Stamp(JsonValue.Create(parts[1]), out var stamp))
+                if (parts is null || parts.Length != (severityFirst ? 4 : 3) || parts[2] != c.Paging.Direction || !ProblemJson.Stamp(JsonValue.Create(parts[1]), out var stamp))
                     throw new ReportRequestException("invalid_cursor");
+                if (severityFirst)
+                {
+                    if (!int.TryParse(parts[3], NumberStyles.None, CultureInfo.InvariantCulture, out int rank) || rank is < 1 or > 5)
+                        throw new ReportRequestException("invalid_cursor");
+                    beforeSeverity = rank;
+                }
                 value = parts[0]; beforeSeen = stamp;
             }
             if (!long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out long id) || id <= 0) throw new ReportRequestException("invalid_cursor"); before = id;
@@ -48,6 +56,7 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
             Population = entityOpen ? "open" : queueView is null ? population : null, BeforeId = before, BeforeSeen = beforeSeen,
             ExcludeDeferred = entityOpen,
             OldestFirst = c.Paging.Direction == "asc", PageQueue = true,
+            SeverityFirst = severityFirst, BeforeSeverity = beforeSeverity,
             QueueView = queueView, QueueAssignee = S("queue_assignee") is {} owner ? owner == "-" ? "" : owner : null,
             QueueAssigneesVisible = queueView is not null && c.FieldAccess(["identity_basic"]),
             GroupQueue = rowId is null && S("cohort") is null && S("id") is null && S("fold") != "false", Timezone = c.Paging.Timezone
@@ -138,7 +147,7 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
             AddLimitation(c, limitations, "zero_is_not_safe");
             if (state is "ok" or "empty") state = "partial";
         }
-        long Count(params string[] statuses) => (raw["summary"] as JsonArray ?? []).OfType<JsonObject>().Where(r => statuses.Contains(r.Text("status")) && !r.Flag("risk_accepted")).Sum(r => long.TryParse(r["count"]?.ToString(), out long n) ? n : 0);
+        long Count(params string[] statuses) => CountStatuses(raw, statuses);
         long attention = Count("new", "confirmed", "repeated"), progress = Count("active", "review");
         var metrics = new JsonArray();
         foreach (var (key, count, tone, filter) in new (string, long, string, JsonObject?)[] { ("open", attention + progress, attention + progress > 0 ? "warning" : "neutral", null), ("attention", attention, attention > 0 ? "danger" : "neutral", new() { ["population"] = "attention" }), ("progress", progress, progress > 0 ? "accent" : "neutral", new() { ["status"] = "active" }), ("closed", Count("false_positive", "closed"), "success", new() { ["status"] = "closed" }) }) {
@@ -163,14 +172,18 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
         var last = (raw["items"] as JsonArray)?.LastOrDefault();
         if (result.Flag("has_more") && last is not null) {
             string position = (last["queue_cursor_id"] ?? last["id"])!.ToString();
-            if (c.Params["queue_view"] is not null) position += $"|{last["queue_sort_at"]}|{c.Paging.Direction}";
+            if (c.Params["queue_view"] is not null)
+            {
+                position += $"|{last["queue_sort_at"]}|{c.Paging.Direction}";
+                if (c.Paging.Sort is null) position += $"|{last["queue_sort_severity"] ?? JsonValue.Create(5)}";
+            }
             result["next_cursor"] = ReportCursor.Encode(Binding(c), position);
         } else result["next_cursor"] = null;
         result["filtered_count"] = (raw["summary"] as JsonArray ?? []).Sum(r => long.TryParse(r?["count"]?.ToString(), out long n) ? n : 0);
         if (c.Params["queue_view"] is {} queueView) {
-            var counts = new JsonObject { ["all"] = result["filtered_count"]?.DeepClone(), ["open"] = Count("new", "confirmed", "repeated"),
+            var counts = new JsonObject { ["all"] = result["filtered_count"]?.DeepClone(), ["open"] = OpenCount(raw),
                 ["active"] = Count("active", "review"), ["deferred"] = Count("deferred"), ["resolved"] = Count("closed", "false_positive") };
-            result["series"] = new JsonObject { ["queue_counts"] = counts };
+            result["series"] = new JsonObject { ["queue_counts"] = counts, ["show_assignment"] = raw["show_assignment"]?.DeepClone() };
             var assignees = raw.Objects("summary").Select(row => row.Text("queue_assignee", row.Text("assigned_to")))
                 .Where(name => name.Length > 0).Distinct().Order(StringComparer.OrdinalIgnoreCase);
             result["filter_options"] = new JsonObject { ["queue_assignee"] = new JsonArray(assignees.Select(name => (JsonNode)new JsonObject { ["value"] = name, ["label"] = name }).ToArray()) };
@@ -178,6 +191,12 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
         }
         return result;
     }
+
+    internal static long OpenCount(JsonObject raw) => CountStatuses(raw, "new", "confirmed", "repeated");
+
+    private static long CountStatuses(JsonObject raw, params string[] statuses) =>
+        raw.Objects("summary").Where(row => statuses.Contains(row.Text("status")) && !row.Flag("risk_accepted"))
+            .Sum(row => long.TryParse(row["count"]?.ToString(), out long n) ? n : 0);
 
     // Only registered presentation slots are translated. Source observations,
     // identifiers, filter values and analyst text remain data.

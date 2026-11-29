@@ -45,7 +45,7 @@ function renderReport() {
   return render(<QueryClientProvider client={new QueryClient()}><ReportRenderer reportKey={definition.key}/></QueryClientProvider>);
 }
 
-it("opens with deviations first, hides snapshot period controls and removes duplicate OS versions", async () => {
+it("opens with deviations first, hides snapshot period controls and retains the OS version observation", async () => {
   vi.mocked(api.reportV2Data).mockResolvedValue({ ...result([...controls,
     { row_id: "8:dc.operating_system_version", entity_type: "domain_controller", control_id: "dc.operating_system_version", label: "OS version", actual_value: "10.0", actual_text: "10.0" },
   ]), coverage: { observed_at_utc: observed } });
@@ -53,14 +53,13 @@ it("opens with deviations first, hides snapshot period controls and removes dupl
   await screen.findByRole("button", { name: "Lockout threshold" });
   const table = screen.getByRole("table", { name: "Parameters" });
   expect(within(table).getByRole("button", { name: "Lockout threshold" })).toBeTruthy();
-  expect(within(table).queryByRole("button", { name: "Minimum password length" })).toBeNull();
-  expect(screen.queryByRole("tab", { name: /AD changes/ })).toBeNull();
+  expect(within(table).getByRole("button", { name: "Minimum password length" })).toBeTruthy();
+  expect(screen.getByRole("tab", { name: /AD changes/ })).toBeTruthy();
   expect(screen.getByText(/^Data as of /).closest("header")).toBeTruthy();
-  expect(screen.queryByText("OS version")).toBeNull();
+  expect(screen.getByText("OS version")).toBeTruthy();
 });
 
 async function openableMatch() {
-  fireEvent.click(await screen.findByRole("button", { name: "Matches 2" }));
   return screen.findByRole("button", { name: "Minimum password length" });
 }
 
@@ -120,18 +119,17 @@ it("accepts the legacy all view on a domain-scoped AD URL", async () => {
   await waitFor(() => expect(window.location.href).toBe(current.href));
 });
 
-it("groups observed parameters, puts deviations first, and combines the filters", async () => {
+it("classifies every parameter and combines object and result filters", async () => {
   renderReport();
-  await screen.findByRole("button", { name: "All 3" });
-  expect(screen.queryByText("Required services")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Matches" }));
+  await screen.findByRole("button", { name: "All 4" });
+  expect(screen.getByText("Required services")).toBeTruthy();
   expect(screen.getByText("Lockout threshold").compareDocumentPosition(screen.getByText("Minimum password length")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Deviations 1" }));
   expect(screen.queryByText("Minimum password length")).toBeNull();
   expect(screen.getByText("Lockout threshold")).toBeTruthy();
   expect(new URL(screen.getByRole("link", { name: "Export CSV" }).getAttribute("href")!, window.location.origin).searchParams.get("qualification")).toBe("failed");
-  fireEvent.click(screen.getByRole("button", { name: "Matches 2" }));
-  await chooseOption(screen.getByLabelText("Area", { selector: "button" }), "password_policy");
+  fireEvent.click(screen.getByRole("button", { name: "Passed 2" }));
+  await chooseOption(screen.getByLabelText("Object type", { selector: "button" }), "password_policy");
   expect(screen.queryByText("DNS")).toBeNull();
   fireEvent.change(screen.getByRole("searchbox", { name: "Parameter or object" }), { target: { value: "no match" } });
   expect(screen.queryByText("Minimum password length")).toBeNull();
@@ -206,12 +204,12 @@ it("keeps a failed history distinct from a settled empty result after retry", as
   expect(screen.queryByRole("table", { name: /Value history/ })).toBeNull();
 });
 
-it("keeps linked findings reachable and removes the duplicate AD changes tab", async () => {
+it("keeps linked findings and the snapshot history reachable", async () => {
   renderReport();
   fireEvent.click(await screen.findByRole("tab", { name: "Linked findings 1" }));
   expect(await screen.findByText("Lockout threshold disabled")).toBeTruthy();
   expect(screen.getByRole("link", { name: "Open problem" }).getAttribute("href")).toContain("id=23");
-  expect(screen.queryByRole("tab", { name: /AD changes/ })).toBeNull();
+  expect(screen.getByRole("tab", { name: /AD changes/ })).toBeTruthy();
   expect(vi.mocked(api.reportV2Data).mock.calls.some(([, query]) => query.get("tab") === "parameter_changes")).toBe(false);
 });
 
@@ -228,7 +226,7 @@ it("opens check details by keyboard without moving history out of its row", asyn
   expect(details.getByText("5–10")).toBeTruthy();
   expect(details.getByRole("link", { name: "example.test" }).getAttribute("href")).toContain("/app/entities/42");
   expect(screen.queryByRole("complementary")).toBeNull();
-  expect(screen.queryByText("Report rule")).toBeNull();
+  expect(details.getByText("Report rule")).toBeTruthy();
   expect(document.activeElement).toBe(toggle);
 });
 
@@ -238,7 +236,7 @@ it("links a failed controller check to the controller that was actually checked"
   vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => result(params.get("tab") === "controls" ? [row] : []));
   renderReport();
   fireEvent.click(await screen.findByRole("button", { name: "DNS" }));
-  const events = await screen.findByRole("link", { name: "Object events" });
+  const events = await screen.findByRole("link", { name: "Controller events" });
   const details = within(events.closest("tr[data-detail]")!);
   const controller = details.getByRole("link", { name: "dc01.example.test" });
   const target = new URL(controller.getAttribute("href")!, window.location.origin);
@@ -259,12 +257,13 @@ it("lists distinct confirmed SPN owners in their own domain and snapshot", async
     ] }), state: "partial" }
     : result(params.get("tab") === "controls" ? controls : []));
   renderReport();
-  fireEvent.click(await screen.findByRole("button", { name: "SPN collisions 3" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "SPN collisions 4" }));
   const table = await screen.findByRole("table", { name: "SPN collisions" });
-  const row = within(table).getAllByRole("row")[1];
-  const links = within(row).getAllByRole("link");
-  expect(links.map((link) => link.textContent)).toEqual(["account-a", "account-b"]);
-  expect(links.map((link) => link.getAttribute("href")?.split("?")[0])).toEqual(["/app/entities/42", "/app/entities/43"]);
+  const rows = within(table).getAllByRole("row").slice(1);
+  expect(rows).toHaveLength(4);
+  const links = rows.map((row) => within(row).getByRole("link"));
+  expect(links.map((link) => link.getAttribute("href")?.split("?")[0])).toEqual(
+    ["/app/entities/42", "/app/entities/43", "/app/entities/52", "/app/entities/62"]);
 });
 
 it("keeps existing history after a final empty page and drops the stale continuation", async () => {
@@ -321,4 +320,70 @@ it("preserves confirmed history while retrying an unavailable continuation", asy
   fireEvent.click(within(failure).getByRole("button", { name: "Retry" }));
   expect(await within(history).findByRole("cell", { name: "14 characters" })).toBeTruthy();
   expect(vi.mocked(api.reportV2Detail).mock.calls.map(([, , query]) => query.get("cursor"))).toEqual([null, "1", "1"]);
+});
+
+it("keeps unassessed observations in the five-column table and filters replication by result", async () => {
+  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "controls" ? result([
+    ...controls,
+    { row_id: "9:replication.result_code", label: "Replication result", entity_type: "replication_link",
+      category: "replication", entity_name: "DC-02 → DC-01", source_section: "domain_health",
+      actual_value: 1722, actual_text: "1722", qualification: "failed", observed_at_utc: observed,
+      object_context: { last_replication_attempt_utc: "2026-11-22T01:43:00Z" },
+      context: [
+        { code: "naming_context", label: "Directory partition", value: "DC=example,DC=test" },
+        { code: "last_replication_attempt_utc", label: "Last attempt", value: "2026-11-22T01:43:00Z" },
+      ] },
+    { row_id: "10:replication.result_code", label: "Other replication result", entity_type: "replication_link",
+      category: "replication", actual_value: null, qualification: "not_evaluated" },
+  ]) : result());
+  renderReport();
+  const table = await screen.findByRole("table", { name: "Parameters" });
+  expect(within(table).getAllByRole("columnheader").map((header) => header.textContent)).toEqual(
+    ["Check", "Object", "Actual", "Expected", "Source"]);
+  expect(within(table).getByText("Not collected")).toBeTruthy();
+  fireEvent.click(within(table).getByRole("button", { name: "Replication result" }));
+  expect(within(table).getByText("DC-02 → DC-01", { selector: "dd" })).toBeTruthy();
+  expect(within(table).getByText("2026-11-22 01:45:00 UTC", { selector: "dd" })).toBeTruthy();
+  expect(within(table).getByText("2026-11-22 01:43:00 UTC", { selector: "dd" })).toBeTruthy();
+  expect(within(table).getByText("DC=example,DC=test", { selector: "dd" })).toBeTruthy();
+  await chooseOption(screen.getByLabelText("Category", { selector: "button" }), "replication");
+  expect(within(table).getAllByText("Replication neighbor metadata").length).toBeGreaterThan(0);
+  expect(within(table).getByText("Other replication result")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Passed 0" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Not assessed 1" }));
+  expect(within(table).getByText("Other replication result")).toBeTruthy();
+  expect(within(table).queryByText("Replication result")).toBeNull();
+  expect(new URLSearchParams(window.location.search).get("domain")).toBe("2");
+});
+
+it("keeps the Parameters filter when returning from partial privileged membership history", async () => {
+  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => {
+    if (params.get("tab") === "privileged_changes") return {
+      ...result([], { privileged_changes: [{ row_id: "1:added", entity_id: 42, group_id: 52, kind: "added", observed_at_utc: observed }] }),
+      state: "partial",
+    };
+    return result(params.get("tab") === "controls" ? controls : []);
+  });
+  renderReport();
+  fireEvent.click(await screen.findByRole("button", { name: "Deviations 1" }));
+  fireEvent.click(screen.getByRole("tab", { name: "AD changes" }));
+  await chooseOption(await screen.findByLabelText("AD changes", { selector: "button" }), "privileged_changes");
+  const history = await screen.findByRole("table", { name: "Privileged membership" });
+  expect(within(history).getByRole("link", { name: "42" }).getAttribute("href")).toContain("/app/entities/42");
+  expect(within(history).getByRole("link", { name: "52" })).toBeTruthy();
+  expect(vi.mocked(api.reportV2Data).mock.calls.some(([, params]) => params.get("tab") === "privileged_changes"
+    && params.get("period") === "24h" && params.get("domain") === "2")).toBe(true);
+  fireEvent.click(screen.getByRole("tab", { name: /Parameters/ }));
+  expect(screen.getByRole("button", { name: "Deviations 1", pressed: true })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Minimum password length" })).toBeNull();
+});
+
+it("names the missing portion of an empty privileged membership period", async () => {
+  window.history.replaceState(null, "", "/app/report/ad.infrastructure?domain=2&tab=privileged_changes");
+  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "privileged_changes"
+    ? { ...result([], { privileged_changes: [] }), state: "partial" }
+    : result(params.get("tab") === "controls" ? controls : []));
+  renderReport();
+  expect(await screen.findByText("No changes observed in the available part of the selected period")).toBeTruthy();
+  expect(screen.queryByRole("table", { name: "Privileged membership" })).toBeNull();
 });

@@ -102,8 +102,9 @@ public static class AdV2Endpoints
             ProjectDeclaration(declaration, definition, Fields);
             if (action == "declaration")
             {
+                if (key == "ad.computer-logons") domains = domains.Where(d => AdInventoryRows.Bool(d["is_report_domain"]) == true).ToArray();
                 declaration["filter_options"] = Obj(new { domain = domains.Select(d => new { value = d.Int("id").ToString(CultureInfo.InvariantCulture), label = d.Text("display_name") }) });
-                var chosen=domains.FirstOrDefault(d=>AdInventoryRows.Bool(d["is_archived"])!=true&&AdInventoryRows.Bool(d["is_preferred"])==true)??domains.Where(d=>AdInventoryRows.Bool(d["is_archived"])!=true&&AdInventoryRows.Date(d["observed_at_utc"]) is {} at&&at<=DateTimeOffset.UtcNow).OrderByDescending(d=>AdInventoryRows.Date(d["observed_at_utc"])).ThenBy(d=>d.Int("id")).FirstOrDefault();
+                var chosen=key == "ad.computer-logons" ? domains.SingleOrDefault() : domains.FirstOrDefault(d=>AdInventoryRows.Bool(d["is_archived"])!=true&&AdInventoryRows.Bool(d["is_preferred"])==true)??domains.Where(d=>AdInventoryRows.Bool(d["is_archived"])!=true&&AdInventoryRows.Date(d["observed_at_utc"]) is {} at&&at<=DateTimeOffset.UtcNow).OrderByDescending(d=>AdInventoryRows.Date(d["observed_at_utc"])).ThenBy(d=>d.Int("id")).FirstOrDefault();
                 declaration["default_domain_id"] = chosen?["id"]?.DeepClone(); declaration["default_domain_state"] = chosen is not null ? "available" : "unknown";
                 await DomainHttp.WriteAsync(c, Sli.Server.Reporting.V2.ReportPresentation.Apply(declaration, DomainHttp.SelectEnglish(c.Request.Headers.AcceptLanguage.ToString())), 200, ct); return;
             }

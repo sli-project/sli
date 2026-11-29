@@ -20,6 +20,15 @@ internal static class AdLastWorkplace
             result.TryAdd(key,new JsonObject{["computer"]=name,["computer_id"]=null,["computer_guid"]=null,
                 ["at_utc"]=AdInventoryRows.PythonIso(row.Time("last_seen_utc")),["kind"]=row.Text("logon_type")=="10"?"rdp":"local"});
         }
+        foreach (var row in await NativeAsync(db, domains, sids, facts, access, action, ct))
+        {
+            if (row.Text("sid") is not {} sid || row.Text("computer_name") is not {} name
+                || row.Int("computer_id") <= 0 || AdInventoryRows.Date(row["observed_at_utc"]) is not {} at) continue;
+            var key = (row.Int("domain_id"), sid.ToLowerInvariant());
+            if (result.TryGetValue(key, out var current) && current.Time("at_utc") > at) continue;
+            result[key] = Obj(new { computer = name, computer_id = row.Int("computer_id"), at_utc = Iso(at),
+                kind = row.Text("logon_type") == "10" ? "rdp" : "local" });
+        }
         return result;
     }
 
@@ -47,7 +56,7 @@ internal static class AdLastWorkplace
                     from sli_plugin_workstations.observations o join entities_v2 e on e.id=o.ad_computer_id
                     where o.agent_key in(select agent_key from authorized) and o.family='logons' and o.event_id=4624
                       and e.domain_id=any(@domains) and lower(o.observation->'facts'->>'relation_account_sid')=any(@sids)
-                      and o.observation->'facts'->>'logon_type' in ('2','10','11') and o.observed_at<=now()
+                      and o.observation->'facts'->>'logon_type' in ('2','10','11') and o.observed_at between now()-interval '365 days' and now()
                     order by e.domain_id,lower(o.observation->'facts'->>'relation_account_sid'),o.observed_at desc,o.id desc
                 ) workplace
                 """,db);

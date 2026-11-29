@@ -1,3 +1,4 @@
+import { LastWorkplace } from "../plugins/ad/ReportAdditions";
 import { useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { api, type EntityWorkspaceDetail, type EntityWorkspaceEvent, type V4ObjectDetail } from "../api/client";
@@ -12,12 +13,11 @@ import { groupMembershipRowsView } from "./entity-ad-relations";
 import { eventEvidenceHref, exactNavigationId } from "./event-presentation";
 import { withReturnTo } from "./report-v2/legacy";
 import { objectTypeLabel } from "./report-labels";
-import { computerRole } from "../plugins/ad/ComputerChecks";
+import { ComputerFacts } from "./report-v2/ComputersPanel";
 import { EntityChangesLink, useEntityOpenProblems, useEntityReportAccess } from "../plugins/ad/EntityCardReports";
-import { UserLogonActivity, useUserCardDetail, userActivitySource } from "../plugins/ad/UserCard";
-import { userObjects, userText } from "../plugins/ad/UserChecks";
+import { UserLogonActivity, useUserCardDetail, UserPrivileges } from "../plugins/ad/UserCard";
+import { userActivitySource, userObjects, userText } from "../plugins/ad/UserChecks";
 
-type Row = Record<string, unknown>;
 type AttentionRow = { id: string; title: string; severity: unknown; time: string | null; href?: string };
 const ranks = ["critical", "high", "medium", "low"];
 const rank = (value: unknown) => typeof value === "string" && ranks.includes(value) ? ranks.indexOf(value) : ranks.length;
@@ -142,14 +142,14 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
   });
   const open = useEntityOpenProblems(scope, allowProblems, 50);
   const facts = allowInventory ? computer.data?.items[0] : undefined;
-  const agent = facts?.sli_agent as Row | undefined;
   const activityTab = user ? "activity" : "logons";
+  const privileges = user && (userObjects(card.data?.privilege_paths).length > 0 || userObjects(card.data?.direct_memberships).length > 0);
   const items = [
     { key: "important", label: t("entities.card.important") },
     { key: "properties", label: t("entities.card.properties") },
     ...(scope && (user ? allowInventory : allowComputerLogons && facts?.computer_type === "workstation")
       ? [{ key: activityTab, label: user ? t("reports.ad.users.card.activity") : t("entities.card.logons") }] : []),
-    ...(object?.tabs.some((tab) => tab.id === "groups" && tab.available)
+    ...((privileges || object?.tabs.some((tab) => tab.id === "groups" && tab.available))
       ? [{ key: "groups", label: t("entities.card.groups") }] : []),
     { key: "events", label: t("entities.tab.events") },
   ];
@@ -201,8 +201,8 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
         {(!showChecks && open.query.isLoading) || checks.isLoading ? <StateView state="loading"/> : null}
         {!showChecks && (open.query.isError || open.query.data?.state === "error") ? <StateView state="error" detail={t("entities.card.problemsError")}
           onRetry={() => void open.query.refetch()}/> : null}
-        {checks.isError || checks.data?.state === "error" ? <StateView state="error" detail={t("entities.card.checksError")}
-          onRetry={() => void checks.refetch()}/> : null}
+        {checks.isError || checks.data?.state === "error" ? <div role="alert">{t("entities.card.checksError")}{" "}
+          <Button onClick={() => void checks.refetch()}>{t("state.retry")}</Button></div> : null}
         {attention.length ? <AttentionTable rows={attention} format={format}/>
           : checksCount === 0 && (showChecks || open.count === 0)
             ? <p>{t(showChecks ? "entities.card.checksEmpty" : "entities.card.importantEmpty")}</p>
@@ -212,25 +212,20 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
       {active === "properties" ? <>
         {user && card.isError || !user && computer.isError ? <StateView state="error" detail={t("entities.card.propertiesError")}
           onRetry={() => void (user ? card : computer).refetch()}/> : null}
-        <FactList facts={[
+        {!user && facts ? <ComputerFacts row={facts}/> : <FactList facts={[
           ...profile,
+          ...(user && card.data?.last_workplace ? [{ label: t("reports.ad.users.list.computer"), value: <LastWorkplace row={card.data} allowLogons={allowComputerLogons} returnTo={location}/> }] : []),
           ...(user ? [{ label: t("reports.ad.users.card.last_activity"), value: lastActivity
-            ? [format(lastActivity), userActivitySource(card.data?.activity_source)].filter(Boolean).join(" · ") : null }] : [
-            { label: t("reports.ad.computers.role"), value: computerRole(facts?.computer_type) },
-            ...(facts?.last_logon_utc ? [{ label: t("reports.computers.last_logon"), value: format(userText(facts.last_logon_utc)) }] : []),
-            { label: t("reports.computers.agent"), value: agent?.state === "installed" || agent?.state === "silent"
-              ? [userText(agent.version), agent.last_seen_utc ? t(agent.state === "silent" ? "reports.computers.agent_silent"
-                : "reports.computers.agent_connected", { time: format(userText(agent.last_seen_utc)) }) : null].filter(Boolean).join(" · ") : null },
-          ]),
-        ]}/>
+            ? [format(lastActivity), userActivitySource(card.data?.activity_source)].filter(Boolean).join(" · ") : null }] : []),
+        ]}/>}
         {user ? <AccountWatch key={entity.id} entityId={entity.id}/> : null}
       </> : null}
-      {active === "groups" ? groups.length ? <DataTable caption={t("entities.card.groups")} rows={groups} showFooter={false}
+      {active === "groups" ? <>{privileges && card.data ? <UserPrivileges row={card.data} showMemberships={groups.length === 0}/> : null}{groups.length ? <DataTable caption={t("entities.card.groups")} rows={groups} showFooter={false}
         rowKey={(row) => `${row.groupName}:${row.membershipType}`} columns={[
           { key: "groupName", label: t("entities.section.groups.colGroupObject") },
           { key: "membershipType", label: t("entities.section.groups.colMembershipType") },
           { key: "observedAt", label: t("entities.section.groups.colObserved") },
-        ]}/> : <p>{EMPTY_VALUE}</p> : null}
+        ]}/> : !privileges ? <p>{EMPTY_VALUE}</p> : null}</> : null}
       {active === "activity" ? card.isLoading ? <StateView state="loading"/>
         : card.isError ? <StateView state="error" detail={t("entities.card.activityError")} onRetry={() => void card.refetch()}/>
           : card.data?.timeline ? <UserLogonActivity row={card.data} returnTo={location}/> : <p>{EMPTY_VALUE}</p> : null}

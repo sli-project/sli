@@ -34,6 +34,9 @@ internal static class AdAgentRegistrySql
     internal const string Read = "/* ad_report_agent_registry */ " + Bindings + """
 
             select a.id as agent_id,a.created_at,a.last_seen,a.status,e.id as entity_id,e.domain_id,b.bound_at,
+                   registration.host as registration_host,registration.domain_id as registration_domain_id,
+                   coalesce(by_name.candidate_ids,'{}'::bigint[]) ||
+                       array(select distinct computer_entity_id from bindings where agent_id=a.id) as candidate_entity_ids,
                    removal.state as removal_state,removal.reported_at as removed_at,
                    guid.alias_value as object_guid,
                    coalesce(nullif(a.rights_probe->>'agent_version',''),version.version,issued.version) as version
@@ -58,10 +61,12 @@ internal static class AdAgentRegistrySql
             ) snapshot_domain on true
             cross join lateral (
                 select lower(rtrim(btrim(a.registration_host_name),'.$')) as host,
-                       coalesce(snapshot_domain.id,registered_dc.domain_id,pinned_dc.domain_id) as domain_id
+                       coalesce(case when snapshot_domain.matches=1 then snapshot_domain.id end,registered_dc.domain_id,pinned_dc.domain_id) as domain_id
             ) registration
             left join lateral (
-                select min(computer.id) as entity_id
+                select min(computer.id) filter(where scoped.allowed) as entity_id,
+                       count(distinct computer.id) filter(where scoped.allowed) as eligible,
+                       array_agg(distinct computer.id) as candidate_ids
                 from entities_v2 computer
                 join domains d on d.id=computer.domain_id and not d.is_archived
                 join storage_v2_entity_type t on t.id=computer.entity_type_id and t.value='ad_computer'
@@ -70,19 +75,19 @@ internal static class AdAgentRegistrySql
                 left join ad_context_entity_aliases sam on sam.entity_id=computer.id and sam.domain_id=d.id
                   and sam.alias_type='sam_account_name' and sam.normalized_value=split_part(registration.host,'.',1)||'$'
                 cross join lateral (select lower(rtrim(v.attributes_json->'attributes'->>'dns_host_name','.')) as dns) host
+                cross join lateral (select snapshot_domain.matches <= 1
+                    and (strpos(registration.host,'.') > 0 or registration.domain_id=d.id) as allowed) scoped
                 where b.entity_id is null and not exists(select 1 from bindings known where known.agent_id=a.id)
-                  and snapshot_domain.matches <= 1
                   and registration.host <> '' and a.status <> 'replaced'
                   and (registration.domain_id is null or registration.domain_id=d.id)
                   and (
                     (strpos(registration.host,'.') > 0 and host.dns=registration.host)
                     or ((registration.host=split_part(registration.host,'.',1)||'.'||lower(d.fqdn)
-                         or (registration.domain_id=d.id and strpos(registration.host,'.')=0))
+                         or strpos(registration.host,'.')=0)
                         and (sam.entity_id is not null or split_part(host.dns,'.',1)=registration.host))
                   )
-                having count(distinct computer.id)=1
             ) by_name on true
-            left join entities_v2 e on e.id=coalesce(b.entity_id,by_name.entity_id)
+            left join entities_v2 e on e.id=coalesce(b.entity_id,case when by_name.eligible=1 then by_name.entity_id end)
               and e.entity_type_id=(select id from storage_v2_entity_type where value='ad_computer')
             left join ad_context_entity_aliases guid on guid.entity_id=e.id and guid.domain_id=e.domain_id and guid.alias_type='object_guid'
             left join lateral (

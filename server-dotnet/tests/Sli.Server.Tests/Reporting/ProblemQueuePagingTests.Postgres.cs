@@ -1,16 +1,139 @@
 using System.Text.Json.Nodes;
 using Npgsql;
+using Sli.Server.Ad;
 using Sli.Server.Domains;
 using Sli.Server.Infrastructure;
 using Sli.Server.Problems;
 using Sli.Server.Reporting.V2;
 using Sli.Server.Tests.Agents;
+using Sli.Server.Tests.Problems;
 using Xunit;
 
 namespace Sli.Server.Tests.Reporting;
 
 public sealed partial class ProblemQueuePagingTests
 {
+    [Fact]
+    public async Task LabShapedQueueSharesHomeCountAndKeepsAttackMembershipAcrossSeverityPages()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var admin = await fixture.Pg.OpenAsync(ct);
+        await SeedPopulation(admin, ct);
+        await PostCollectionPostgres.Sql(admin, """
+            update findings set status='closed' where id>19;
+            update findings set last_seen_utc=(now()-interval '1 minute')::text where id in (17,18,19);
+            update findings set rule_code='semantic.qw.password-brute-force',target=case when id<=14 then 'account-'||id
+                when id=15 then 'Administrator' else 'Separate account' end,
+                severity=case when id=15 then 'critical' else 'high' end,
+                first_seen_utc=(now()-interval '1 hour')::text,
+                last_seen_utc=(now()-interval '10 minutes'+id*interval '1 second')::text,
+                password_threshold_facts418=jsonb_build_object('version',1,'account_count',1,
+                    'account',case when id<=14 then 'account-'||id when id=15 then 'Administrator' else 'Separate account' end,
+                    'accounts',case when id=15 then '["ADMINISTRATOR","administrator","Administrator"]'::jsonb
+                        else jsonb_build_array(case when id<=14 then 'account-'||id else 'Separate account' end) end,
+                    'attempts',case when id=15 then 880435 else 1080 end,'address_count',case when id=15 then 38 else 1 end,
+                    'addresses',case when id=15 then (select jsonb_agg('198.51.100.'||n order by n) from generate_series(1,38) n)
+                        else jsonb_build_array('192.0.2.23') end)
+            where id<=16;
+            update findings set first_seen_utc=(now()-interval '3 hours')::text,last_seen_utc=(now()-interval '2 hours')::text where id=16;
+            update findings set rule_code='semantic.security.dc_scheduled_task_created',target=case when id=17
+                then chr(92)||'Microsoft'||chr(92)||'Windows'||chr(92)||'UpdateOrchestrator'||chr(92)||'AC Power Download'
+                else chr(92)||'Example task' end where id in (17,18);
+            update finding_event_copies337 c set event_kind=4698,
+                method=c.method||jsonb_build_object('$principals',jsonb_build_object('SubjectUserName','DC01$','SubjectUserSid','S-1-5-18')),
+                fields=jsonb_build_object('TaskName',f.target)
+            from findings f where f.id=c.finding_id and f.id in (17,18);
+            update finding_event_copies337 c set fields=jsonb_build_object('IpAddress','192.0.2.23','TargetUserName',f.target),
+                method=c.method||jsonb_build_object('$principals',jsonb_build_object('SubjectUserSid','S-1-0-0'))
+            from findings f where f.id=c.finding_id and f.id<=14;
+            insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields,source_sha256,evidence_role)
+            select finding_id,100+finding_id,time_created_utc,4776,c.domain_id,c.actor,c.computer,c.method,c.outcome,
+                jsonb_build_object('Workstation','n7e0278','TargetUserName',f.target),sha256(finding_id::text::bytea),evidence_role
+            from finding_event_copies337 c join findings f on f.id=c.finding_id where finding_id<=14;
+            """, ct);
+        long domain = (await Rows(admin, "select id from domains where fqdn='example.test'")).Single()["id"]!.GetValue<long>();
+        var scope = ProblemLifecycleTests.Access("security.queue", fields: ["security", "identity_basic", "technical"]);
+        var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        var from = HomeWindow.Iso(now.AddDays(-7));
+        var to = HomeWindow.Iso(now);
+        var context = Context(new() { ["queue_view"] = "open", ["time_from"] = from, ["time_to"] = to }) with
+        {
+            Access = scope.Decision, DomainIds = [domain], FieldAccess = fields => scope.Fields(fields.ToArray())
+        };
+        var repository = new ProblemRepository(new ReaderConnections(fixture), TimeProvider.System);
+        var reader = new SecurityProblemsReader(repository, new NoEvidence());
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        var queue = await reader.QueryAsync(context, ct);
+        Console.WriteLine($"LAB-shaped Problems query: {timer.Elapsed.TotalMilliseconds:F0} ms");
+        var rows = queue["items"]!.AsArray().OfType<JsonObject>().ToArray();
+        Assert.Equal(5, queue["filtered_count"]!.GetValue<long>());
+        Assert.False(queue["series"]!["show_assignment"]!.GetValue<bool>());
+        Assert.Equal(15, rows[0]["id"]!.GetValue<long>());
+        Assert.Equal("Administrator", Assert.Single(rows[0]["queue_attack"]!["accounts"]!.AsArray())!.ToString());
+        Assert.Equal(880435, rows[0]["queue_attack"]!["event_count"]!.GetValue<long>());
+        Assert.Equal(38, rows[0]["queue_attack"]!["addresses"]!.AsArray().Count);
+        Assert.DoesNotContain(rows, row => row["id"]!.GetValue<long>() == 17);
+        var spray = Assert.Single(rows, row => row["queue_attack"]?["source_attack"]?.GetValue<bool>() == true);
+        Assert.Equal(14, spray["queue_attack"]!["account_count"]!.GetValue<long>());
+        Assert.Equal(15120, spray["queue_attack"]!["event_count"]!.GetValue<long>());
+        Assert.Equal("192.0.2.23", Assert.Single(spray["queue_attack"]!["addresses"]!.AsArray())!.ToString());
+        var members = context.Params.DeepClone().AsObject();
+        members["cohort"] = spray["problem_cohort"]!.ToString();
+        Assert.Equal(14, (await reader.QueryAsync(context with { Params = members }, ct))["filtered_count"]!.GetValue<long>());
+        var first = await reader.QueryAsync(context with { Paging = context.Paging with { Limit = 2 } }, ct);
+        var next = await reader.QueryAsync(context with { Paging = context.Paging with { Limit = 2, Cursor = first["next_cursor"]!.ToString() } }, ct);
+        Assert.Equal(rows.Take(4).Select(row => row["id"]!.ToString()),
+            first["items"]!.AsArray().Concat(next["items"]!.AsArray()).Select(row => row!["id"]!.ToString()));
+
+        var report = new HomeReport(new("security.problems", "security.queue", "domain", new HashSet<string> { "security" },
+            new HashSet<string>(), null, false), scope.Decision.Reports.Single(), default, default) { Capabilities = scope.Decision.Capabilities };
+        var query = HomeSummaryQuery.Parse(new Microsoft.AspNetCore.Http.QueryCollection(new Dictionary<string, Microsoft.Extensions.Primitives.StringValues>
+        {
+            ["contract"] = "v5", ["period"] = "custom", ["from"] = from, ["to"] = to, ["domain_id"] = domain.ToString()
+        }), now);
+        var changeAccess = ProblemLifecycleTests.Access("security.events.chains", fields: ["security", "technical", "raw_evidence"],
+            caps: ["events.view"]);
+        var changesReport = new HomeReport(new("security.events.chains", "security.events.chains", "domain",
+            new HashSet<string> { "security" }, new HashSet<string>(), null, false),
+            changeAccess.Decision.Reports.Single(), default, default) { Capabilities = changeAccess.Decision.Capabilities };
+        var changes = new RecordingChangeStore(now.AddMinutes(-15));
+        timer.Restart();
+        var home = await new HomePeriodSummary(new HomeSummaryReaders(new HomeSummaryRepository(new ReaderConnections(fixture))),
+            null, null, null, null, repository, changes).Build([report, changesReport],
+                [new(domain, "example.test", false, new(to, to, "complete", to, to, to, to))], new("api_key", 1, "admin"), query, ct);
+        Console.WriteLine($"LAB-shaped Home summary: {timer.Elapsed.TotalMilliseconds:F0} ms");
+        Assert.Equal(queue["filtered_count"]!.GetValue<long>(), home["problems"]!["open_count"]!.GetValue<long>());
+        Assert.Equal(rows.Select(row => row["id"]!.ToString()), home["problems"]!["items"]!.AsArray().Select(row => row!["id"]!.ToString()));
+        Assert.Contains("queue_view=open", home["problems"]!["href"]!.ToString());
+        Assert.Contains("problem=" + spray["id"], home["problems"]!["items"]!.AsArray()
+            .Single(row => row!["id"]!.ToString() == spray["id"]!.ToString())!["href"]!.ToString());
+        Assert.Equal(domain, changes.Request!.Domain);
+        Assert.Equal(new AdPeriod(now.AddDays(-7), now), changes.Request.Period);
+        Assert.Equal("all", changes.Request.Filters["changes_view"]!.ToString());
+        Assert.Equal("collapsed", changes.Request.Filters["repeat_mode"]!.ToString());
+        var latest = Assert.Single(home["changes"]!["items"]!.AsArray())!;
+        Assert.Equal("Example user", latest["name"]!.ToString());
+        Assert.Equal(4720, latest["event_id"]!.GetValue<long>());
+    }
+
+    private sealed class RecordingChangeStore(DateTimeOffset at) : IAdReportStore
+    {
+        internal AdReportRequest? Request { get; private set; }
+        public Task<JsonObject> ReadAsync(AdReportRequest request, bool sensitive, CancellationToken ct)
+        {
+            Request = request;
+            return Task.FromResult(new JsonObject { ["state"] = "available", ["items"] = new JsonArray(new JsonObject {
+                ["event_db_id"] = 450L, ["event_id"] = 4720, ["time_created_utc"] = HomeWindow.Iso(at),
+                ["affected_account"] = new JsonObject { ["name"] = "Example user" },
+                ["actor"] = new JsonObject { ["name"] = "Example operator" }
+            }) });
+        }
+        public Task<IReadOnlyList<long>> DomainsAsync(long after, CancellationToken ct) => throw new NotSupportedException();
+        public Task<bool> HasSourceAsync(string kind, long domain, CancellationToken ct) => throw new NotSupportedException();
+    }
+
     const string MembershipFixture = """
         with findings_active as (
           select null::text as fingerprint,null::text as source,0 as repeat_count,n::bigint as id,'synthetic-rule'::text as rule_code,'new'::text as status,

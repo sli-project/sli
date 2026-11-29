@@ -411,7 +411,12 @@ public sealed class AdReviewChecksTests : IClassFixture<AdReviewChecksTests.Data
         await using var db = await Open(); var computer = Computer(); computer["osName"] = "Windows 8.1"; computer["osVersion"] = "6.3 (9600)";
         computer["trustedForDelegation"] = true; computer["resourceBasedDelegationPresent"] = true; computer["lapsPasswordExpiration"] = At(1);
         computer["whenCreated"] = At(.5); computer["lastLogonTimestamp"] = At(91); computer["passwordLastSet"] = At(61);
-        await Seed(db, false, [computer]); Assert.All((await Read(db, false))["items"]!.AsArray().OfType<JsonObject>(), row => Number(row, "total", 1));
+        await Seed(db, false, [computer]);
+        var result = await Read(db, false);
+        var noAgent = Row(result, "no_sli_agent");
+        Assert.Null(noAgent["total"]);
+        Number(noAgent, "not_evaluated_count", 1);
+        Assert.All(result["items"]!.AsArray().OfType<JsonObject>().Where(row => row != noAgent), row => Number(row, "total", 1));
         computer["whenCreated"] = At(10); computer["lapsPasswordExpiration"] = null;
         var values = AdReviewChecks.Evaluate(false, computer, Now); Assert.False(values["new_computer"]); Assert.Null(values["laps"]);
     }
