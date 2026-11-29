@@ -2,7 +2,9 @@ import { Checkbox } from "../../design-system/Checkbox";
 import { isValidTimeZone } from "../../shared/date-time";
 import { useEffect, useState, type FormEvent } from "react";
 import type { AgentItem } from "../../api/client";
+import { Button, FactList } from "../../design-system";
 import { t } from "../../i18n";
+import { formatNumber } from "../../shared/format";
 
 type ModulePolicy = Exclude<AgentItem["assigned_modules"][number], string>;
 type Change = (kind: "modules" | "policy", body: Record<string, unknown>) => void;
@@ -26,14 +28,30 @@ export function AgentCollectionControls({ agent, busy, change }: { agent: AgentI
   const [rate, setRate] = useState(current.rate_limit_per_minute);
   const [spool, setSpool] = useState(current.spool_max_bytes);
   const disabled = busy || agent.status !== "active";
-  const stateText = (state: string) => t(state === "active" ? "agents.active" : state === "paused" ? "agents.paused" : state === "drain" ? "agents.draining" : "agents.noData");
+  const dc = agent.assigned_modules.find((module) => typeof module !== "string" && module.module_id === "sli.windows.ad-dc" && module.enabled);
+  const channels = typeof dc === "object" ? object(dc.config.channels) : null;
+  const channelNames = channels && CHANNELS.filter((channel) => channels[channel] !== false);
+  const reportedChannels = [...new Set(agent.eventlog_diagnostics?.items
+    .filter((item) => item.policy_revision === agent.applied_policy_revision).map((item) => item.channel) ?? [])];
+  const number = (value: number | undefined) => value == null ? t("agents.notReported") : formatNumber(value);
+  const policy = agent.collection_policy;
   const save = (event: FormEvent) => {
     event.preventDefault();
     change("policy", { agent_id: agent.id, expected_revision: agent.policy_revision, collection_policy: {
       interval_seconds: interval, batch_size: batch, rate_limit_per_minute: rate, spool_max_bytes: spool } });
   };
   return <>
-    <p>{t("agents.collectionStates", { desired: stateText(current.state === "drain" && agent.applied_policy_revision === agent.policy_revision && agent.applied_collection_state === "paused" ? "paused" : current.state), applied: stateText(agent.applied_collection_state ?? "unknown") })}</p>
+    <FactList facts={[
+      { label: t("agents.channels"), value: channelNames ? channelNames.join(", ") || t("agents.noChannels")
+        : reportedChannels.join(", ") || t("agents.notReported") },
+      { label: t("agents.interval"), value: number(policy?.interval_seconds) },
+      { label: t("agents.batch"), value: number(policy?.batch_size) },
+      { label: t("agents.rate"), value: number(policy?.rate_limit_per_minute) },
+      { label: t("agents.spool"), value: number(policy?.spool_max_bytes) },
+    ]}/>
+    {agent.applied_collection_state && agent.applied_collection_state !== "unknown" &&
+      agent.applied_collection_state !== current.state && agent.applied_policy_revision !== agent.policy_revision
+      ? <p>{t("agents.collectionAwaitingSettings")}</p> : null}
     <details><summary>{t("agents.limits")}</summary><form onSubmit={save}><fieldset disabled={disabled}>
       <label>{t("agents.interval")}<input type="number" required min={1} max={86400} value={interval} onChange={(event) => setInterval(Number(event.target.value))}/></label>
       <label>{t("agents.batch")}<input type="number" required min={1} max={128} value={batch} onChange={(event) => setBatch(Number(event.target.value))}/></label>
@@ -96,10 +114,13 @@ function EventRateControls({ module, disabled, save }: { module: ModulePolicy; d
   </fieldset></form>;
 }
 
-function SnapshotScheduleControls({ settings, disabled, save }: { settings: Record<string, unknown>; disabled: boolean; save: (settings: Record<string, unknown>) => void }) {
+function SnapshotScheduleControls({ label, enabled, settings, disabled, save }: { label: string; enabled: boolean; settings: Record<string, unknown>; disabled: boolean; save: (settings: Record<string, unknown>) => void }) {
   const schedule = object(settings.schedule);
-  const [timeZone, setTimeZone] = useState(String(schedule.timezone ?? "Asia/Novosibirsk"));
-  const [hours, setHours] = useState(idsText(schedule.hours ?? [6, 18]));
+  const currentZone = String(schedule.timezone ?? "Asia/Novosibirsk");
+  const currentHours = schedule.hours ?? [6, 18];
+  const [timeZone, setTimeZone] = useState(currentZone);
+  const [hours, setHours] = useState(idsText(currentHours));
+  const [open, setOpen] = useState(false);
   const [error, setError] = useState(false);
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -112,13 +133,21 @@ function SnapshotScheduleControls({ settings, disabled, save }: { settings: Reco
       setError(false);
     } catch { setError(true); }
   };
-  return <details><summary>{t("agents.snapshotSchedule")}</summary><form onSubmit={submit}><fieldset disabled={disabled}>
+  const times = Array.isArray(currentHours) && currentHours.every((hour) => Number.isInteger(hour) && hour >= 0 && hour < 24)
+    ? currentHours.map((hour) => `${String(hour).padStart(2, "0")}:00`).join(", ") : "";
+  const current = times && isValidTimeZone(currentZone) ? `${times} · ${currentZone}` : t("agents.notReported");
+  return <div>
+    <Button variant="ghost" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <span aria-hidden="true">{open ? "▾" : "▸"}</span>{label} · {enabled ? current : t("agents.off")}
+    </Button>
+    {open ? <form onSubmit={submit}><fieldset disabled={disabled}>
     <label>{t("agents.scheduleTimezone")}<input required value={timeZone} onChange={(event) => setTimeZone(event.target.value)}/></label>
     <label>{t("agents.scheduleHours")}<input required value={hours} onChange={(event) => setHours(event.target.value)}/></label>
     <p>{t("agents.scheduleHint")}</p>
     <button className="sli-ds-button" type="submit">{t("agents.saveSchedule")}</button>
     {error ? <p role="alert">{t("agents.invalidSchedule")}</p> : null}
-  </fieldset></form></details>;
+    </fieldset></form> : null}
+  </div>;
 }
 
 function DCInitialReadControls({ settings, disabled, save, backfill }: { settings: Record<string, unknown>; disabled: boolean; save: (settings: Record<string, unknown>) => void; backfill: () => void }) {
@@ -166,7 +195,8 @@ export function AgentModuleControls({ agent, module, busy, change, openPasswordD
   const save = (settings: Record<string, unknown>) => change("modules", { agent_id: agent.id, module_id: module.module_id, enabled: module.enabled,
     config: { ...module.config, ...settings }, expected_revision: agent.policy_revision });
   if (module.module_id === "sli.ad-snapshot" || module.module_id === "sli.gpo-snapshot") {
-    return <SnapshotScheduleControls settings={module.config} disabled={busy || agent.status !== "active"} save={save}/>;
+    return <SnapshotScheduleControls label={t(module.module_id === "sli.ad-snapshot" ? "agents.moduleAdSnapshot" : "agents.moduleGpoSnapshot")}
+      enabled={module.enabled} settings={module.config} disabled={busy || agent.status !== "active"} save={save}/>;
   }
   if (module.module_id === "sli.workstations") {
     const families = object(module.config.families);

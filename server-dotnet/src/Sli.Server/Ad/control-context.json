@@ -11,6 +11,7 @@
     "domain": [
       "forest_name",
       "netbios_name",
+      "ldap_policy_dc",
       "distinguished_name",
       "pdc_emulator",
       "rid_master",
@@ -39,6 +40,7 @@
     "distinguished_name": "DN",
     "forest_name": "Лес",
     "netbios_name": "NetBIOS",
+    "ldap_policy_dc": "Контроллер LDAP",
     "pdc_emulator": "PDC Emulator",
     "rid_master": "RID Master",
     "infrastructure_master": "Infrastructure Master",

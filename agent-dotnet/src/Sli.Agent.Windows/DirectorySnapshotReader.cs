@@ -47,15 +47,19 @@ public sealed class DirectorySnapshotReader : IDirectorySnapshotReader
         var request = Request(policy);
         try
         {
+            var local = IPGlobalProperties.GetIPGlobalProperties();
+            var domain = policy.Config["domain_dns"]!.GetValue<string>();
+            var fqdn = $"{local.HostName}.{local.DomainName}";
+            // The AD collector matches this name against the verified domain's DC inventory.
+            if (policy.ModuleId == SnapshotPolicy.Ad && local.DomainName.Length != 0)
+                request["local_host"] = fqdn;
+
             // Netlogon publishes the SYSVOL share root when this machine is a DC.
             // Honor a policy-selected DC and let the collector verify the domain SID and naming context.
             var sysvol = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters", "SysVol", null) as string;
             if (sysvol is { Length: > 3 } && sysvol[1] == ':' && Path.IsPathFullyQualified(sysvol))
             {
-                var local = IPGlobalProperties.GetIPGlobalProperties();
-                var domain = policy.Config["domain_dns"]!.GetValue<string>();
                 var pinned = policy.Config["dc"]!.AsArray().FirstOrDefault()?.GetValue<string>();
-                var fqdn = $"{local.HostName}.{local.DomainName}";
                 if (string.Equals(pinned, fqdn, StringComparison.OrdinalIgnoreCase)
                     || pinned is null && string.Equals(local.DomainName, domain, StringComparison.OrdinalIgnoreCase))
                 {
@@ -86,6 +90,7 @@ public sealed class DirectorySnapshotReader : IDirectorySnapshotReader
                     Import-Module (New-Module -ScriptBlock ([ScriptBlock]::Create($request.contract))) -Force
                     $parameters.LocalSysvol = $request.local_sysvol
                 }
+                if ($request.PSObject.Properties['local_host']) { $parameters.LocalHost = $request.local_host }
                 # Keep collector variables and its script-scoped helpers in the same scope.
                 . ([ScriptBlock]::Create($request.collector)) @parameters
             } catch {

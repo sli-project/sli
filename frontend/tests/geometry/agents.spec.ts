@@ -12,19 +12,31 @@ test('agents list, computer card and registration panel', async ({ page }, testI
     id: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
     host_id: `00000000-0000-4000-8001-${String(index + 1).padStart(12, '0')}`,
     host_name: `dc${index + 1}.example.test`, status: index === 19 ? 'disabled' : 'active', last_seen: observed,
+    windows_product_type: index === 3 ? 'WinNT' : 'LanmanNT',
+    machine_role: index === 3 ? 'workstation' : 'domain_controller',
     agent_version: index === 1 ? '26.0.185' : '26.0.136',
     update: index === 0 ? { status: 'updating', version: '26.0.185', reason: null }
       : index === 1 ? { status: 'updated', version: '26.0.185', reason: null }
       : index === 2 ? { status: 'failed', version: '26.0.185', reason: 'agent_update_verification_failed' } : null,
-    assigned_modules: [{ module_id: 'sli.windows.ad-dc', enabled: true, config: { channels: { Security: true } } }],
+    assigned_modules: index === 3 ? [{ module_id: 'sli.workstations', enabled: true, config: {} }] : [
+      { module_id: 'sli.windows.ad-dc', enabled: true, config: { channels: { Security: true } } },
+      { module_id: 'sli.ad-snapshot', enabled: true, config: { schedule: { hours: [6, 18], timezone: 'UTC' } } },
+      { module_id: 'sli.gpo-snapshot', enabled: true, config: { schedule: { hours: [8], timezone: 'UTC' } } },
+    ],
     policy_revision: 2, applied_policy_revision: 2, applied_collection_state: 'active',
     collection_policy: { state: 'active', interval_seconds: 60, batch_size: 32, rate_limit_per_minute: 120, spool_max_bytes: 67108864, manage_windows_audit: true },
-    certificates: [{ serial: `fixture-${index}`, not_after: '2030-01-01T00:00:00Z', revoked_at: null }], rights_probe: {},
+    certificates: [{ serial: String(index).repeat(40), not_after: '2030-01-01T00:00:00Z', revoked_at: null }], rights_probe: {},
     windows_audit: { policy_revision: 2, reported_at: observed, command_line_enabled: false, management_state: index === 0 ? 'blocked' : 'applied',
-      families: { domain_controller: { state: index === 0 ? 'managed_by_gpo' : 'ok', required: [{ guid: 'fixture-logon', subcategory: 'logon',
-        state: index === 0 ? 'managed_by_gpo' : 'ok', success: true, failure: true, actual_success: index !== 0, actual_failure: index !== 0,
-        policy_name: index === 0 ? 'Audit Policy' : null }], non_security_channels: [] } } },
-    policy_audit: [{ id: index + 1, action: 'policy_ack', actor: 'fixture-admin', occurred_at: observed, details: {} }],
+      families: { [index === 3 ? 'logons' : 'domain_controller']: { state: index === 0 ? 'managed_by_gpo' : 'missing', required: [
+        { guid: 'fixture-logon', subcategory: 'logon', state: index === 0 ? 'managed_by_gpo' : 'missing',
+          success: true, failure: true, actual_success: true, actual_failure: false, detections: index === 0 ? [1, 2, 5] : [],
+          policy_name: index === 0 ? 'Audit Policy' : null },
+        { guid: 'fixture-logoff', subcategory: 'logoff', state: 'ok', success: true, failure: false, actual_success: true, actual_failure: false },
+      ], non_security_channels: [] } } },
+    policy_audit: Array.from({ length: 5 }, (_, entry) => ({
+      id: 5 - entry, action: 'policy_ack', actor: `agent:00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+      occurred_at: observed, details: { revision: 2 },
+    })),
   }));
   await page.addInitScript(() => { localStorage.setItem('sli.locale', 'ru'); localStorage.setItem('sli.theme', 'light'); });
   const serverUrl = 'https://agents.example.test/';
@@ -85,12 +97,50 @@ test('agents list, computer card and registration panel', async ({ page }, testI
   expect(measurements.firstRowTop).toBeLessThanOrEqual(300);
   expect(measurements.visibleRows).toBeGreaterThanOrEqual(14);
   await page.screenshot({ path: testInfo.outputPath('agents-list.png') });
-  await table.getByText('dc1.example.test', { exact: true }).click();
-  const card = page.getByRole('dialog', { name: 'dc1.example.test' });
-  for (const name of ['Сбор событий', 'Аудит Windows', 'Сертификат', 'История настроек', 'Действия']) await expect(card.getByRole('heading', { name, exact: true })).toBeVisible();
-  await expect(card.getByRole('checkbox', { name: 'Настраивать аудит автоматически' })).toBeChecked();
-  await page.screenshot({ path: testInfo.outputPath('agents-card.png') });
-  await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  for (const [host, fixtureRole, roleName] of [
+    ['dc1.example.test', 'dc', 'Контроллер домена'], ['dc4.example.test', 'workstation', 'Рабочая станция'],
+  ]) {
+    await table.getByText(host, { exact: true }).click();
+    const card = page.getByRole('dialog', { name: host });
+    for (const name of ['Состояние', 'Сбор событий', 'Аудит Windows', 'Действия']) {
+      await expect(card.getByRole('heading', { name, exact: true })).toHaveCount(1);
+    }
+    await expect(card.getByRole('definition').filter({ hasText: roleName })).toBeVisible();
+    if (fixtureRole === 'dc') {
+      await expect(card.getByRole('checkbox', { name: 'Настраивать аудит автоматически' })).toBeChecked();
+      await expect(card.getByText('Задаёт групповая политика Audit Policy', { exact: true })).toHaveCount(1);
+      await expect(card.getByRole('heading', { name: 'Снимки', exact: true })).toHaveCount(1);
+      await expect(card.getByRole('button', { name: /06:00, 18:00 · UTC/ })).toHaveCount(1);
+      await expect(card.getByRole('button', { name: /08:00 · UTC/ })).toHaveCount(1);
+    }
+    const audit = card.getByRole('table', { name: 'Аудит Windows' });
+    await expect(audit.getByRole('columnheader')).toHaveText(['Подкатегория', 'Сейчас', 'Нужно']);
+    const row = audit.getByRole('row').nth(1);
+    await expect(row.getByRole('img', { name: 'Отличается от требования' })).toBeVisible();
+    await expect(audit.getByRole('button', { name: 'Настроено правильно: 1' })).toBeVisible();
+    await expect(card.getByRole('button', { name: 'История', expanded: false })).toBeVisible();
+    await expect(card.getByRole('button', { name: 'Технические сведения', expanded: false })).toBeVisible();
+    await expect(card).not.toContainText(/00000000-|Запрошено:|подтверждено:|agent:|SHA-256/);
+    const width = (await card.boundingBox())!.width;
+    const rowHeight = (await row.boundingBox())!.height;
+    const minColumn = await audit.getByRole('columnheader').evaluateAll((headers) => Math.min(...headers.map(header => header.getBoundingClientRect().width)));
+    const overflows = await row.getByRole('cell').evaluateAll((cells) => cells.some(cell => cell.scrollWidth > cell.clientWidth));
+    console.log('Agent card 1920x1080', fixtureRole, { width, rowHeight, minColumn, columns: 3 });
+    expect(width).toBeGreaterThanOrEqual(960);
+    expect(rowHeight).toBeLessThanOrEqual(40);
+    expect(minColumn).toBeGreaterThanOrEqual(100);
+    expect(overflows).toBe(false);
+    await page.screenshot({ path: testInfo.outputPath(`${fixtureRole}-after.png`) });
+    await row.getByRole('button').click();
+    await expect(audit.getByText(/auditpol \/set/)).toBeVisible();
+    await expect(audit.getByRole('button', { name: 'Скопировать', exact: true })).toBeVisible();
+    await card.getByRole('button', { name: 'История' }).click();
+    await expect(card.getByText(/Агент применил настройки.*×5/)).toBeVisible();
+    await expect(card).not.toContainText('agent:');
+    await page.keyboard.press('Escape');
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
   await page.getByRole('button', { name: 'Отключённые 1', exact: true }).click();
   await expect(table.getByText('dc20.example.test')).toBeVisible();
   await page.getByRole('button', { name: 'Все 19', exact: true }).click();
@@ -105,7 +155,8 @@ test('agents list, computer card and registration panel', async ({ page }, testI
   const [installer] = await Promise.all([page.waitForEvent('download'), download.click()]);
   expect(installer.suggestedFilename()).toBe(fileName);
   await expect(limit).toBeHidden();
-  await panel.getByRole('button', { name: 'Ограничить', exact: true }).click();
+  await panel.getByRole('button', { name: 'Дополнительно', exact: true }).click();
+  await panel.getByRole('button', { name: 'Ограничения регистрации', exact: true }).click();
   await expect(limit).toBeVisible();
   await expect(limit).toHaveValue('');
   await page.screenshot({ path: testInfo.outputPath('agents-add.png') });
