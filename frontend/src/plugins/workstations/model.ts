@@ -16,7 +16,18 @@ export type StationSeverity = typeof STATION_SEVERITIES[number];
 export type EventView = typeof EVENT_VIEWS[number];
 export type Row = Record<string, unknown>;
 export const record = (value: unknown): Row => value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
-export const sourceText = (value: unknown): string | null => typeof value === "string" && value.trim() && !["-", "—"].includes(value.trim()) ? value : null;
+export const sourceText = (value: unknown): string | null => typeof value === "string" && value.trim() && !["-", "—"].includes(value.trim()) ? value.slice(0, 1024) : null;
+export const shortPath = (path: string) => path.split(/[\\/]/).slice(-2).join("\\");
+
+export function stationOS(name: string | null, version: string | null) {
+  const versionSuffix = /\s*(\d+\.\d+)(?:\s*\.\s*(\d+)|\s*\((\d+)\))$/;
+  const embedded = name?.match(versionSuffix);
+  const numeric = version?.match(/^\s*(\d+\.\d+)(?:\s*\.\s*(\d+)|\s*\((\d+)\))$/) ?? embedded;
+  return {
+    name: embedded ? name?.slice(0, embedded.index).trim() || null : name,
+    version: numeric ? `${numeric[1]} (${numeric[2] ?? numeric[3]})` : version,
+  };
+}
 const scalar = (value: unknown) => sourceText(value) ?? (typeof value === "number" && Number.isFinite(value) ? String(value) : null);
 const positiveId = (value: unknown) => typeof value === "number" && !Number.isSafeInteger(value) ? null
   : /^[1-9]\d*$/.test(String(value)) ? String(value) : null;
@@ -127,7 +138,7 @@ export type StationFact = ActivityInterval & {
 };
 export type StationProgram = ActivityInterval & { name: string; path: string; writable: boolean; count: number; users: string[]; severity?: StationSeverity | null };
 export type StationLogon = { account: string | null; type: string | null; first?: string; last: string; count: number; failures: number; sources?: string[]; failure_key?: string | null };
-export type StationDevice = ActivityInterval & { class: string | null; name: string | null; count?: number; severity?: StationSeverity | null };
+export type StationDevice = ActivityInterval & { class: string | null; name: string | null; count?: number; severity?: StationSeverity | null; device_count?: number };
 export type StationActivity = { notable: StationFact[]; programs: StationProgram[]; logons: StationLogon[]; devices: StationDevice[] };
 export type StationDetailResult = ReportResultDto & { detail?: {
   station: Row; events: StationEvents; activity?: StationActivity | null; hardware?: StationHardware | null;

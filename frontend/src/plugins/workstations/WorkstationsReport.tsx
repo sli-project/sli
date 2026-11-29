@@ -9,7 +9,7 @@ import { useDateFormatters } from "../../design-system/useDateFormatters";
 import { plural, t } from "../../i18n";
 import { formatNumber } from "../../shared/format";
 import { appliedFilters, closeStation, exactWindow, filterValues, fleetReturnHref, initialSearch, localHref, PAGE_SIZES, pageSize, paging,
-  patchedSearch, requestParams, resetEvents, stationRows, WORKSTATIONS_KEY, type Station } from "./model";
+  patchedSearch, requestParams, resetEvents, stationOS, stationRows, WORKSTATIONS_KEY, type Station } from "./model";
 import { CollectionIndicator, WorkstationWorkspace } from "./WorkstationWorkspace";
 import { hardwareValue } from "./hardware-model";
 import "./workstations.css";
@@ -20,6 +20,7 @@ export const periodField = (): FilterField => ({ key: "period", label: t("workst
 export function WorkstationsReport({ definition, initialSearch: providedSearch }: { definition: ReportDefinitionDto; initialSearch?: string }) {
   const [periodTarget, setPeriodTarget] = useState<HTMLDivElement | null>(null);
   const access = useEffectiveAccess();
+  const canInstall = Boolean(access?.platform_owner || access?.capabilities.includes("access.manage"));
   const { timeZone } = useTimeZone();
   const { formatDateTime } = useDateFormatters();
   const session = JSON.stringify([access?.subject.type, access?.subject.id, access?.evaluated_at_utc]);
@@ -122,18 +123,20 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
         <a className="sli-ds-table__link" title={row.host_name ?? row.display_name ?? undefined}
           aria-label={name} aria-describedby={row.domain_name ? subtitleId : undefined}
           href={stationHref(row)} onClick={event => openStation(event, row)}>
-          <span className="sli-workstations__cell"><span>{name}</span><small id={subtitleId}>{row.domain_name ?? "—"}</small></span>
+          <span className="sli-workstations__cell"><span>{name}</span>{row.domain_name ? <small id={subtitleId}>{row.domain_name}</small> : null}</span>
         </a></span>;
     } },
-    { key: "os", label: t("workstations.overview.os"), render: row => <span className="sli-workstations__cell"><span>{row.operating_system ?? "—"}</span>
-      {row.operating_system_version ? <small>{row.operating_system_version}</small> : null}</span>, hiddenByDefault: false },
+    { key: "os", label: t("workstations.overview.os"), render: row => {
+      const os = stationOS(row.operating_system, row.operating_system_version);
+      return <span className="sli-workstations__cell">{os.name}<small>{os.version}</small></span>;
+    } },
     { key: "model", label: t("workstations.hardware.model"), value: row => hardwareValue(row.model, "model", "computer"), hiddenByDefault: true },
     { key: "last_logon_utc", label: t("reports.v2.ad.computers.v6.columns.last_logon_utc.label"), kind: "datetime",
       render: row => <span>{row.last_logon_utc ? formatDateTime(row.last_logon_utc) : "—"}</span> },
     { key: "agent_version", label: t("workstations.overview.agent"), width: "25%", minWidth: "16rem", render: row => row.agent_key
       ? row.agent_version ?? "—"
       : <>{t("workstations.overview.agent_missing")}
-        {access?.platform_owner || access?.capabilities.includes("access.manage") ? <> · <a className="sli-ds-table__link"
+        {canInstall ? <> · <a className="sli-ds-table__link"
           href="/app/agents?register=1" onClick={event => event.stopPropagation()}>{t("workstations.overview.install_agent")}</a></> : null}</> },
     { key: "high_count", label: t("workstations.overview.high_count"), kind: "number", width: "9%",
       render: row => row.high_count ? <a className="sli-ds-table__link" href={stationHref(row)} onClick={event => openStation(event, row)}>
@@ -152,7 +155,7 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
   };
   if (stationId && allowed) return <WorkstationWorkspace key={`${session}:${stationId}`} definition={definition} stationId={stationId}
     initialStation={opened?.session === session && opened.station.station_id === stationId ? opened.station : undefined}
-    search={activeSearch} session={session} timeZone={timeZone} update={update} onBack={() => {
+    search={activeSearch} session={session} timeZone={timeZone} canInstall={canInstall} update={update} onBack={() => {
       const href = fleetReturnHref(activeSearch);
       window.history.pushState(window.history.state, "", href);
       setSearch(new URL(href, window.location.origin).searchParams);
@@ -169,7 +172,7 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
     actions={!denied ? <button type="button" className="sli-ds-button" disabled={query.isFetching} onClick={refresh}>{t("workstations.workspace.refresh")}</button> : null}
     filters={!denied ? <FilterBar periodTarget={periodTarget} align="start" layout="inline" applyInline compact primaryKeys={["search", "collection", "period"]}
       fields={[{ key: "search", label: t("workstations.workspace.search"), kind: "text", immediate: true, placeholder: t("workstations.workspace.search_placeholder") },
-        { key: "collection", label: t("workstations.workspace.collection"), kind: "select", options: [
+        { key: "collection", label: t("workstations.overview.collection_status"), kind: "select", options: [
           { value: "", label: t("filters.any") }, { value: "enabled", label: t("workstations.workspace.collection_enabled") },
           { value: "disabled", label: t("workstations.workspace.collection_disabled") }, { value: "unbound", label: t("workstations.workspace.collection_unbound") },
         ] }, periodField()]} values={fleetValues} defaults={{ search: "", collection: "", period: { preset: "7d" } }} onApply={apply}/> : null}

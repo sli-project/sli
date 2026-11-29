@@ -16,6 +16,7 @@ public sealed record ReportQueryContext(ReportDefinition Definition, AccessDecis
     public string Language { get; init; } = "";
     // Set only by the current workstation binding reader, never from a URL.
     internal long? WorkstationServerId { get; init; }
+    internal string[]? WorkstationPageChannels { get; init; }
     internal string? WorkstationProgram { get; init; }
     internal StationFailureRows? WorkstationFailures { get; init; }
     internal WorkstationActivity? StationActivity { get; init; }

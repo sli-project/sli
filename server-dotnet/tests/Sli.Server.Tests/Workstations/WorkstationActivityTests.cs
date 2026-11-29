@@ -16,6 +16,31 @@ public sealed class WorkstationActivityTests
     private static WorkstationActivity Read(params StationObservation[] rows) =>
         WorkstationActivity.Rank(rows, Start, Start.AddHours(1), "WS-EXAMPLE.example.test");
 
+    [Fact]
+    public void Verified_programs_in_installed_locations_have_no_severity_and_keep_the_first_seen_time()
+    {
+        const string path = @"C:\Users\example\AppData\Local\Programs\Example\editor.exe";
+        var program = Assert.Single(Read(Event(4688, -20) with { Path = path, Signed = true },
+            Event(4688, 5, 2) with { Path = path, Signed = true }).Programs);
+        Assert.Null(program.Severity);
+        Assert.Equal(Start.AddMinutes(-20), program.First);
+        Assert.Equal(Start.AddMinutes(5), program.Last);
+        Assert.Equal(1, program.Count);
+    }
+
+    [Fact]
+    public void Usb_interfaces_with_the_same_display_name_keep_device_and_observation_counts()
+    {
+        var result = Read(
+            Event(6416) with { DeviceId = @"HID\Example\1", DeviceClass = "HIDClass", Name = "USB Input Device" },
+            Event(6416, 1, 2) with { DeviceId = @"HID\Example\1", DeviceClass = "HIDClass", Name = "USB Input Device" },
+            Event(6416, 2, 3) with { DeviceId = @"HID\Example\2", DeviceClass = "HIDClass", Name = "USB Input Device" });
+        var group = Assert.Single(result.Devices);
+        Assert.Equal(2, group.DeviceCount);
+        Assert.Equal(3, group.Count);
+        Assert.Equal(Start.AddMinutes(2), group.Last);
+    }
+
     [Theory]
     [InlineData(@"C:\Users\example\Downloads\example.exe", true)]
     [InlineData(@"D:\Users\example\Desktop\example.exe", true)]
@@ -136,7 +161,7 @@ public sealed class WorkstationActivityTests
         Assert.Equal(2143, logon.Count);
         Assert.Equal(35, logon.Failures);
         Assert.Equal(last, logon.Last);
-        Assert.Equal(["192.0.2.41"], logon.Sources);
+        Assert.Equal(["192.0.2.41", "USER-ПК"], logon.Sources);
         var failures = Assert.IsType<StationFailureRows>(report.Failures(logon.FailureKey!));
         Assert.Empty(failures.EventIds);
         Assert.Equal(["retained-group"], failures.SummaryKeys);
@@ -203,6 +228,7 @@ public sealed class WorkstationActivityTests
         Assert.Equal("medium", report.Importance(7, null));
         Assert.Null(report.Importance(8, null));
         Assert.Empty(Read(Event(4688, -6 * 1440, 9) with { Path = known }, Event(4688, 0) with { Path = novel }).Notable);
+        Assert.Empty(Read(Event(4688, -10 * 1440, 9) with { Path = known }, Event(4688, 0) with { Path = known }).Notable);
     }
 
     [Fact]
