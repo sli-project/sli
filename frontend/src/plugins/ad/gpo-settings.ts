@@ -3,7 +3,7 @@ import { formatNumber } from "../../shared/format";
 import { auditMode, auditPath, auditSubcategory } from "./gpo-audit-setting";
 
 export type Setting = { id: string; side: "computer" | "user"; setting_name?: string; category?: string;
-  extension?: string; path?: string; value_display?: string };
+  extension?: string; path?: string; value_display?: string; audit_mode?: string };
 
 type DisplayFormat = "flag" | "inverted" | "seconds" | "minute" | "day" | "characters" | "attempts" | "passwords";
 type KnownSetting = [MessageKey, DisplayFormat, MessageKey?];
@@ -48,8 +48,14 @@ const userRights: Record<string, MessageKey> = {
 };
 
 export const maskedValue = "значение скрыто";
+const leaf = (row: Setting) => row.setting_name?.toLowerCase();
+const audit = (row: Setting) => ["subcategoryguid", "subcategoryname"].includes(leaf(row) ?? "")
+  || row.category === "AuditSetting" && ["auditsetting", "policytarget", "settingvalue", "inclusionsetting"].includes(leaf(row) ?? "");
+const legacyRegistry = (row: Setting) => /(?:^|\/)RegistrySetting(?:\/|$)/i.test(row.path ?? "") || row.category === "RegistrySetting";
 export const gpoSettingLabel = (value?: string) => value?.replace(/([a-z\d])([A-Z])/g, "$1 $2");
 export const gpoSettingMetadata = (name?: string) => ["blocked", "admsetting", "extension"].includes(name?.toLowerCase() ?? "");
+
+const account = (row: Setting) => row.category === "Account Policy" || row.category === "Account" || /(?:^|\/)Account\//i.test(row.path ?? "");
 
 function formatValue(value?: string, format?: DisplayFormat): string | undefined {
   if (value === maskedValue) return t("reports.gpo.value_hidden");
@@ -109,4 +115,47 @@ export function displaySetting(row: Setting) {
     value_display: formatValue(row.value_display, format), masked, description: known?.[2] ? t(known[2]) : undefined };
 }
 
-export const displaySettings = (settings: Setting[]) => settings.map(displaySetting);
+export function displaySettings(settings: Setting[]) {
+  const result: ReturnType<typeof displaySetting>[] = [];
+  for (const side of ["computer", "user"] as const) {
+    const records = settings.filter((row) => row.side === side);
+    const audits = records.filter(audit);
+    const guids = audits.filter((row) => leaf(row) === "subcategoryguid");
+    const names = audits.filter((row) => leaf(row) === "subcategoryname");
+    const modes = audits.filter((row) => ["settingvalue", "inclusionsetting"].includes(leaf(row) ?? ""));
+    const named = new Set(guids.map((row) => auditSubcategory(row.value_display)));
+    const subcategories = [...guids, ...names.filter((row) => !named.has(auditSubcategory(row.value_display)))];
+    for (const row of subcategories) {
+      const value = row.audit_mode ?? (subcategories.length === 1 && modes.length === 1 ? modes[0].value_display : undefined);
+      result.push(displaySetting({ ...row, category: "AuditSetting", setting_name: row.value_display, value_display: value }));
+    }
+
+    const oldRegistry = records.filter(legacyRegistry);
+    const keys = oldRegistry.filter((row) => leaf(row) === "keypath" || leaf(row) === "key");
+    const valueNames = oldRegistry.filter((row) => leaf(row) === "valuename" || leaf(row) === "name" && /\/Value\/Name$/i.test(row.path ?? ""));
+    const values = oldRegistry.filter((row) => ["value", "number", "string", "data"].includes(leaf(row) ?? ""));
+    const policyNames = oldRegistry.filter((row) => leaf(row) === "name" && !/\/Value\/Name$/i.test(row.path ?? ""));
+    for (const row of keys) {
+      const single = keys.length === 1;
+      const path = [row.value_display, single && valueNames.length === 1 ? valueNames[0].value_display : undefined].filter(Boolean).join("\\");
+      const label = single && policyNames.length === 1 ? policyNames[0].value_display : undefined;
+      const masked = path.includes(maskedValue) || label === maskedValue;
+      result.push(displaySetting({ ...row, category: "Registry", path: masked ? undefined : path,
+        setting_name: masked ? undefined : label, value_display: masked ? maskedValue : single && values.length === 1 ? values[0].value_display : undefined }));
+    }
+    const oldAccounts = records.filter((row) => account(row) && row.category !== "Account Policy");
+    const accountNames = oldAccounts.filter((row) => leaf(row) === "name");
+    const accountValues = oldAccounts.filter((row) => ["settingnumber", "settingboolean", "settingstring"].includes(leaf(row) ?? ""));
+    for (const row of accountNames) {
+      result.push(displaySetting({ ...row, category: "Account Policy", path: undefined, setting_name: row.value_display,
+        value_display: row.value_display === maskedValue ? maskedValue
+          : accountNames.length === 1 && accountValues.length === 1 ? accountValues[0].value_display : undefined }));
+    }
+    for (const row of records) {
+      if (audit(row) || legacyRegistry(row) || gpoSettingMetadata(row.setting_name)) continue;
+      if (account(row) && row.category !== "Account Policy") continue;
+      result.push(displaySetting(row));
+    }
+  }
+  return result;
+}

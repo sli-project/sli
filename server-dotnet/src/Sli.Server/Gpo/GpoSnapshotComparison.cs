@@ -5,11 +5,14 @@ using static Sli.Server.Gpo.GpoJson;
 
 namespace Sli.Server.Gpo;
 
-internal sealed record GpoPolicySnapshot(Guid Id, DateTimeOffset ObservedAt, JsonObject? Payload = null);
+internal sealed record GpoPolicySnapshot(Guid Id, DateTimeOffset ObservedAt, JsonObject? Payload = null)
+{
+    internal JsonObject? PreviousPayload { get; init; }
+}
 
 internal interface IGpoSnapshotReadStore
 {
-    Task<GpoPolicySnapshot?> ExactSnapshotAsync(long domain, Guid snapshot, CancellationToken ct);
+    Task<GpoPolicySnapshot?> ExactSnapshotAsync(long domain, Guid snapshot, bool includePrevious, CancellationToken ct);
     IAsyncEnumerable<GpoPolicySnapshot> PolicySnapshotsAsync(long domain, string policyId,
         (Guid Before, Guid After)? comparison, CancellationToken ct);
 }

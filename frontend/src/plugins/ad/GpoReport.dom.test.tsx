@@ -63,6 +63,8 @@ const nextSnapshot = "10000000-0000-0000-0000-000000000002";
 let latestSnapshot: string;
 let expiredSnapshot: string | undefined;
 let inventoryPolicies: PolicyRow[];
+let projectedSettings: typeof details.settings | undefined;
+let inventoryState: "partial" | "error";
 
 beforeEach(() => {
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
@@ -71,6 +73,8 @@ beforeEach(() => {
   latestSnapshot = inventorySnapshot;
   expiredSnapshot = undefined;
   inventoryPolicies = policies;
+  projectedSettings = undefined;
+  inventoryState = "partial";
   window.history.replaceState(null, "", "/app/report/ad.gpo.v2?domain=7");
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input), window.location.origin);
@@ -86,13 +90,13 @@ beforeEach(() => {
     }
     const observedAt = (exact ?? latestSnapshot) === inventorySnapshot ? older : newer;
     const selected = (exact ?? latestSnapshot) === nextSnapshot ? {
-      ...details, settings: [{ ...details.settings[0], value_display: "1200 seconds" }],
+      ...details, setting_rows: undefined, settings: [{ ...details.settings[0], value_display: "1200 seconds" }],
       links: [{ ...details.links[0], scope_name: "New Workstations" }],
       versions: [{ ...snapshot, computer_directory_version: 12, computer_sysvol_version: 11 }],
-    } : { ...details, versions: [{ ...snapshot, observed_at: older }] };
-    const data = { contract_id: "sli.report-result.v2", report_key: "ad.gpo.v2", state: "partial",
+    } : { ...details, setting_rows: projectedSettings, versions: [{ ...snapshot, observed_at: older }] };
+    const data = { contract_id: "sli.report-result.v2", report_key: "ad.gpo.v2", state: id ? "partial" : inventoryState,
       items: (id ? policies.filter((row) => row.id === id || row.guid === id) : inventoryPolicies).map(row => ({
-        ...row, link_count: id ? undefined : row.link_count, setting_count: row.id === "linked" ? selected.settings.length : row.setting_count,
+        ...row, link_count: id ? undefined : row.link_count, setting_count: row.id === "linked" ? (selected.setting_rows ?? selected.settings).length : row.setting_count,
       })),
       collections: !id ? {} : history ? { changes: id === "unobserved" ? [] : changes } :
         snapshotList ? { snapshots: id === "linked" ? snapshots : snapshots.slice(1, 2) } :
@@ -165,6 +169,39 @@ it("links the inventory name by GUID and keeps its filtered list address", async
   const back = new URL(detail.searchParams.get("return_to")!, window.location.origin);
   expect(back.searchParams.get("q")).toBe("Updated");
   expect(requests.filter((request) => request.searchParams.has("policy_id"))).toHaveLength(0);
+});
+
+it("opens a settings count on the counted observation with both components visible", async () => {
+  projectedSettings = [details.settings[0], { ...details.settings[2], setting_name: auditGuid, value_display: "3" }, details.settings.at(-1)!];
+  renderReport();
+  const link = await screen.findByRole("link", { name: "Linked policy: 3 settings" });
+  const address = link.getAttribute("href")!;
+  const detail = new URL(address, window.location.origin);
+  expect(detail.searchParams.get("snapshot")).toBe(inventorySnapshot);
+  latestSnapshot = nextSnapshot;
+
+  openAddress(address);
+  const table = await screen.findByRole("table", { name: "Settings" });
+  expect(within(table).getAllByRole("row")).toHaveLength(4);
+  expect(within(table).getByRole("button", { name: "Theme" })).toBeTruthy();
+  expect(within(table).getByRole("button", { name: "Timeout" })).toBeTruthy();
+  expect(within(table).getByText("600 seconds")).toBeTruthy();
+  expect(within(table).getByRole("button", { name: "Audit Logon" })).toBeTruthy();
+  expect(within(table).getByText("Success and failure")).toBeTruthy();
+  const user = screen.getByRole("button", { name: "User 1" });
+  fireEvent.click(user);
+  expect(within(table).getAllByRole("row")).toHaveLength(2);
+  expect(within(table).getByRole("button", { name: "Theme" })).toBeTruthy();
+  const all = screen.getByRole("button", { name: "All settings 3" });
+  fireEvent.click(all);
+  expect(within(table).getAllByRole("row")).toHaveLength(4);
+});
+
+it("shows the inventory error without a settings link when the collection failed", async () => {
+  inventoryState = "error";
+  renderReport();
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  expect(screen.queryByRole("link", { name: "Linked policy: 3 settings" })).toBeNull();
 });
 
 it("sorts recent changes first and combines search with counted filters", async () => {

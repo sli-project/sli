@@ -38,7 +38,7 @@ public sealed class GpoReportTests
                 yield return row;
             }
         }
-        public Task<GpoPolicySnapshot?> ExactSnapshotAsync(long domain, Guid snapshot, CancellationToken ct)
+        public Task<GpoPolicySnapshot?> ExactSnapshotAsync(long domain, Guid snapshot, bool includePrevious, CancellationToken ct)
         {
             Reads++;
             Domains = [domain];
@@ -110,7 +110,7 @@ public sealed class GpoReportTests
         var ct = TestContext.Current.CancellationToken;
         var inventory = Assert.Single((await GpoReport.QueryAsync(store, [1], request, ct)).Rows("items"));
         var card = await GpoReport.QueryAsync(store, [1], request with { PolicyId = "synthetic-policy" }, ct);
-        var settings = card["collections"].Rows("settings").ToArray();
+        var settings = card["collections"].Rows("setting_rows").ToArray();
         Assert.Equal(2, settings.Length);
         Assert.Equal(settings.Length, inventory.Number("setting_count"));
         Assert.Equal(1, inventory.Number("computer_setting_count"));
@@ -119,6 +119,102 @@ public sealed class GpoReportTests
         Assert.Equal("LOCAL SERVICE\nNETWORK SERVICE", right.Text("value_display"));
         var permission = Assert.Single(card["collections"].Rows("permissions"));
         Assert.Equal("S-1-5-21-100000001-200000002-300000003-1001", permission.Text("trustee_sid"));
+    }
+    [Fact]
+    public async Task Inventory_counts_the_setting_rows_visible_in_the_policy_card()
+    {
+        var snapshot = ReviewSnapshot();
+        var policy = Assert.Single(snapshot.Rows("gpos"));
+        var settings = new JsonArray();
+        (string Suffix, string Name)[] auditSubcategories =
+        [
+            ("9210", "Security State Change"),
+            ("9211", "Security System Extension"),
+            ("9212", "System Integrity"),
+            ("9213", "IPsec Driver"),
+            ("9214", "Other System Events"),
+            ("9215", "Logon"),
+            ("9216", "Logoff"),
+            ("9217", "Account Lockout"),
+            ("9218", "IPsec Main Mode"),
+            ("9219", "IPsec Quick Mode"),
+            ("921a", "IPsec Extended Mode"),
+            ("921b", "Special Logon"),
+            ("921c", "Other Logon/Logoff Events"),
+            ("921d", "File System"),
+            ("921e", "Registry"),
+            ("921f", "Kernel Object"),
+            ("9220", "Security Accounts Manager"),
+            ("9221", "Certification Services"),
+            ("9222", "Application Generated"),
+            ("9223", "Handle Manipulation"),
+            ("9224", "File Share"),
+        ];
+        foreach (var (suffix, name) in auditSubcategories)
+        {
+            settings.Add(Setting($"guid-{suffix}", "AuditSettings", "AuditSetting", "SubcategoryGuid", $"0cce{suffix}-69ae-11d9-bed3-505054503030"));
+            settings.Add(Setting($"name-{suffix}", "AuditSettings", "AuditSetting", "SubcategoryName", $"Audit {name}"));
+        }
+        settings.Add(Setting("success", "AuditSettings", "AuditSetting", "SettingValue", "1"));
+        settings.Add(Setting("target", "AuditSettings", "AuditSetting", "PolicyTarget", "System"));
+        settings.Add(Setting("registry", "RegistrySettings", "Registry", "", "1"));
+        settings[^1]!["path"] = @"SYSTEM\CurrentControlSet\Control\Lsa\SCENoApplyLegacyAuditPolicy";
+        settings.Add(Setting("blocked", "RegistrySettings", "Extension", "Blocked", "false"));
+        policy["setting_ids"] = Array(settings.OfType<JsonObject>().Select(setting => JsonValue.Create(setting.Text("id"))!));
+        policy["computer"]!["settings_count"] = 46;
+        policy["user"] = new JsonObject { ["settings_count"] = 0 };
+        settings.Add(Setting("other", "Security", "Security", "Other", "true", "another-policy"));
+        snapshot["settings"] = settings;
+        var store = new Store { Pair = new JsonObject { ["state"] = "available", ["current"] = snapshot, ["domain_id"] = 1 } };
+        var request = Request(tab: "gpos");
+        var ct = TestContext.Current.CancellationToken;
+
+        var inventory = Assert.Single((await GpoReport.QueryAsync(store, [1], request, ct)).Rows("items"));
+        var card = await GpoReport.QueryAsync(store, [1], request with { PolicyId = "synthetic-policy" }, ct);
+
+        Assert.Equal(22, inventory.Number("setting_count"));
+        Assert.Equal(22, inventory.Number("computer_setting_count"));
+        Assert.Equal(0, inventory["user_setting_count"]!.GetValue<int>());
+        var rows = card["collections"].Rows("setting_rows").ToArray();
+        Assert.Equal(22, rows.Length);
+        Assert.Equal(21, rows.Count(row => row.Text("category") == "AuditSetting"));
+        Assert.All(rows.Where(row => row.Text("category") == "AuditSetting"), row => Assert.Null(row["value_display"]));
+        Assert.Equal("1", Assert.Single(rows, row => row.Text("category") == "Registry").Text("value_display"));
+        Assert.Equal(46, card["collections"].Rows("settings").Count());
+
+        static JsonObject Setting(string id, string extension, string category, string name, string value, string policyId = "synthetic-policy") => new()
+        {
+            ["id"] = id, ["gpo_id"] = policyId, ["side"] = "computer", ["extension"] = extension, ["category"] = category, ["path"] = $"{category}/{name}",
+            ["setting_name"] = name, ["value_display"] = value,
+        };
+    }
+    [Fact]
+    public async Task Mixed_audit_leaves_preserve_unpaired_names_without_counting_known_aliases_twice()
+    {
+        var snapshot = ReviewSnapshot();
+        snapshot["settings"] = JsonNode.Parse("""
+            [
+              {"id":"logon-guid","gpo_id":"synthetic-policy","side":"computer","category":"AuditSetting","setting_name":"SubcategoryGuid","value_display":"{0CCE9215-69AE-11D9-BED3-505054503030}","audit_mode":"3"},
+              {"id":"logon-name","gpo_id":"synthetic-policy","side":"computer","category":"AuditSetting","setting_name":"SubcategoryName","value_display":"Audit Logon"},
+              {"id":"lockout-guid","gpo_id":"synthetic-policy","side":"computer","category":"AuditSetting","setting_name":"SubcategoryGuid","value_display":"0cce9217-69ae-11d9-bed3-505054503030"},
+              {"id":"lockout-name","gpo_id":"synthetic-policy","side":"computer","category":"AuditSetting","setting_name":"SubcategoryName","value_display":"Account Lockout"},
+              {"id":"share","gpo_id":"synthetic-policy","side":"computer","category":"AuditSetting","setting_name":"SubcategoryName","value_display":"File Share","audit_mode":"1"},
+              {"id":"custom","gpo_id":"synthetic-policy","side":"computer","category":"AuditSetting","setting_name":"SubcategoryName","value_display":"Custom audit setting"}
+            ]
+            """);
+        var store = new Store { Pair = new JsonObject { ["state"] = "available", ["current"] = snapshot, ["domain_id"] = 1 } };
+        var request = Request(tab: "gpos");
+        var ct = TestContext.Current.CancellationToken;
+        var inventory = Assert.Single((await GpoReport.QueryAsync(store, [1], request, ct)).Rows("items"));
+        var card = await GpoReport.QueryAsync(store, [1], request with { PolicyId = "synthetic-policy" }, ct);
+
+        Assert.Equal(4, inventory.Number("setting_count"));
+        var rows = card["collections"].Rows("setting_rows").ToArray();
+        Assert.Equal(new[] { "logon-guid", "lockout-guid", "share", "custom" }, rows.Select(row => row.Text("id")));
+        Assert.Equal("3", rows[0].Text("value_display"));
+        Assert.Equal("1", rows[2].Text("value_display"));
+        Assert.Equal("Custom audit setting", rows[3].Text("setting_name"));
+        Assert.Equal(6, card["collections"].Rows("settings").Count());
     }
     [Fact] public void Partial_report_is_unverified_information_and_not_a_confirmed_deviation()
     {

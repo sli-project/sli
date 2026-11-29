@@ -48,7 +48,8 @@ public sealed class GpoEndpointTests
         Assert.Equal(first.Id.ToString("D"), exact["coverage"].Text("snapshot_id"));
         Assert.Equal(first.ObservedAt, Stamp(exact["coverage"].Text("observed_at_utc")));
         Assert.Equal("Synthetic policy", Assert.Single(exact.Rows("items")).Text("display_name"));
-        var settings = exact["collections"].Rows("settings").ToArray();
+        var settings = exact["collections"].Rows("setting_rows").ToArray();
+        Assert.Equal(settings.Length, Assert.Single(inventory.Rows("items")).Number("setting_count"));
         Assert.Equal("600", Assert.Single(settings, setting => setting.Text("id") == "timeout").Text("value_display"));
         Assert.Equal("3", Assert.Single(settings, setting => setting.Text("id") == "logon-audit").Text("value_display"));
         Assert.Null(Assert.Single(settings, setting => setting.Text("id") == "other-audit")["value_display"]);

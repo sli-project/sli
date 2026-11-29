@@ -65,7 +65,7 @@ public sealed class GpoSnapshotPostgresTests
     }
 
     [Fact]
-    public async Task Exact_detail_from_real_inventory_keeps_the_first_version_and_its_scope_after_new_publication()
+    public async Task Exact_detail_matches_the_inventory_settings_and_keeps_the_previous_version()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -81,21 +81,29 @@ public sealed class GpoSnapshotPostgresTests
         using var host = await GpoEndpointTests.Host(store, scope: JsonSerializer.Serialize(new { kind = "domain", ids = new[] { domain } }));
         using var client = host.GetTestClient();
         string inventory = $"/api/v2/reports/ad.gpo.v2/data?tab=gpos&view=all&domain={domain}";
-        Guid first = await PublishVersionAsync(db, domain, 1, "600", ct, version: 7, scopeName: "First scope", size: 1);
+        await PublishVersionAsync(db, domain, 1, "300", ct, version: 5, size: 1);
+        Guid first = await PublishVersionAsync(db, domain, 2, "600", ct, collection: "partial", version: 7, scopeName: "First scope", size: 1);
         var list = JsonNode.Parse(await client.GetStringAsync(inventory, ct))!;
         Assert.Equal(first.ToString("D"), list["coverage"].Text("snapshot_id"));
+        Assert.Equal("partial", list.Text("state"));
+        var policy = Assert.Single(list.Rows("items"));
+        Assert.Equal(1, policy.Number("setting_count"));
+        string detail = inventory + "&policy_id=" + policy.Text("guid") + "&snapshot=";
+        var latest = JsonNode.Parse(await client.GetStringAsync(detail + first, ct))!;
+        Assert.Equal(new long[] { 7, 5 }, latest["collections"].Rows("versions").Select(row => row.Number("computer_directory_version")));
 
-        Guid second = await PublishVersionAsync(db, domain, 2, "900", ct, version: 12, scopeName: "Second scope", size: 1);
+        Guid second = await PublishVersionAsync(db, domain, 3, "900", ct, version: 12, scopeName: "Second scope", size: 2);
         var refreshed = JsonNode.Parse(await client.GetStringAsync(inventory, ct))!;
         Assert.Equal(second.ToString("D"), refreshed["coverage"].Text("snapshot_id"));
+        Assert.Equal(2, Assert.Single(refreshed.Rows("items")).Number("setting_count"));
 
-        string detail = inventory + "&policy_id=synthetic-policy&snapshot=";
         var pinned = JsonNode.Parse(await client.GetStringAsync(detail + first, ct))!;
         Assert.Equal(first.ToString("D"), pinned["coverage"].Text("snapshot_id"));
         Assert.Equal(list["coverage"].Text("observed_at_utc"), pinned["coverage"].Text("observed_at_utc"));
         Assert.Equal("600", Assert.Single(pinned["collections"].Rows("settings")).Text("value_display"));
+        Assert.Equal("600", Assert.Single(pinned["collections"].Rows("setting_rows")).Text("value_display"));
         Assert.Equal("First scope", Assert.Single(pinned["collections"].Rows("links")).Text("scope_name"));
-        Assert.Equal(7, Assert.Single(pinned["collections"].Rows("versions")).Number("computer_directory_version"));
+        Assert.Equal(new long[] { 7, 5 }, pinned["collections"].Rows("versions").Select(row => row.Number("computer_directory_version")));
         using var denied = await client.GetAsync(detail.Replace($"domain={domain}", $"domain={domain + 20}") + first, ct);
         Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
 

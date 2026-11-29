@@ -301,13 +301,6 @@ def test_another_operation_and_disk_admission_leave_runtime_untouched(operation,
     assert not operation.path.exists() and not operation.events
 
 
-def test_other_unfinished_transaction_blocks_prepare(operation):
-    (operation.transactions / ('b' * 32)).mkdir()
-    with pytest.raises(FileNotFoundError):
-        upgrade.prepare('new', TX)
-    assert not operation.path.exists() and not operation.events
-
-
 def test_unhealthy_old_runtime_is_not_stopped(operation, monkeypatch):
     monkeypatch.setattr(install, 'wait_health', lambda: (_ for _ in ()).throw(RuntimeError('unhealthy')))
     with pytest.raises(RuntimeError, match='unhealthy'):
@@ -820,7 +813,9 @@ def test_reconcile_is_explicit_exact_version_apt_outside_maintainer_script(activ
     argv = a.operation.events[0]
     assert argv == ['apt-get', '-y', '--allow-downgrades', 'install', 'sli=1.0-1~deb13',
                     'sli-host=1.0-1~deb13', 'sli-rollback-hold=1.0-1~deb13']
-    assert json.loads((a.operation.path / 'result.json').read_text())['package_reconciliation_required'] is False
+    result = json.loads((a.operation.path / 'result.json').read_text())
+    assert result['package_reconciliation_required'] is False
+    assert result['services_restored'] is True
 
 
 @pytest.mark.parametrize('configure_exit', [0, 1])

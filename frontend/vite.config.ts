@@ -32,6 +32,7 @@ const frontendRoot = dirname(fileURLToPath(import.meta.url));
 // its imports change, and an immutable cached copy breaks the page (08.10).
 const productSourceFingerprint = createHash("sha256")
   .update(fingerprintTree(join(frontendRoot, "src")))
+  .update(readFileSync(join(frontendRoot, "../server-dotnet/src/Sli.Server/Gpo/declaration.json")))
   .update(readFileSync(join(frontendRoot, "vite.config.ts")))
   .update(readFileSync(join(frontendRoot, "package-lock.json")))
   .digest("hex")

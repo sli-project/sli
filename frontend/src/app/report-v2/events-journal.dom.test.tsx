@@ -81,6 +81,50 @@ it("hides open problem evidence by default and restores its link and counts when
   expect(requests.at(-1)?.searchParams.get("hide_open_problem_evidence")).toBe("off");
 });
 
+it.each([
+  ["all", "All", exact],
+  ["authentication", "Logons", exact],
+  ["failures", "Logon failures", group],
+] as const)("opens %s rows while the exact period counts are pending", async (category, tab, row) => {
+  const requests: URLSearchParams[] = [];
+  let resolveSummary: (response: Response) => void = () => {};
+  const pendingSummary = new Promise<Response>((resolve) => { resolveSummary = resolve; });
+  const response = {
+    contract_id: "sli.report-result.v2", report_key: "events.journal", state: "ok",
+    window: windowBounds, items: [row], next_cursor: null, has_more: false,
+    metrics: [], series: {}, filter_options: {}, coverage: {}, limitations: [],
+  };
+  const result = category === "failures" ? "failure" : "success";
+  const params = new URLSearchParams({ period: "7d", domain: "7", q: "synthetic", result });
+  if (category !== "all") params.set("view", category);
+  window.history.replaceState(null, "", `/app/report/events.journal?${params}`);
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), window.location.origin);
+    if (!url.pathname.endsWith("/data")) return Response.json(definition);
+    requests.push(url.searchParams);
+    if (url.searchParams.get("journal_part") === "rows")
+      return Response.json({ ...response, journal_summary_pending: true });
+    return pendingSummary;
+  }));
+  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <ReportRenderer reportKey="events.journal"/>
+  </QueryClientProvider>);
+
+  await screen.findByText(row.title_text);
+  expect(screen.getByRole("tab", { name: tab }).getAttribute("aria-selected")).toBe("true");
+  await waitFor(() => expect(requests).toHaveLength(2));
+  expect(Object.fromEntries(requests[1])).toMatchObject({
+    journal_part: "summary", view: category, domain: "7", period: "custom",
+    from: windowBounds.from_utc, to: windowBounds.to_utc_exclusive,
+    q: "synthetic", result, collapse: "on", hide_open_problem_evidence: "on",
+  });
+  resolveSummary(Response.json({
+    ...response, state: "empty", items: [], filtered_count: 3, journal_event_count: 17, journal_counts: { [category]: 17 },
+  }));
+  expect(await screen.findByRole("tab", { name: `${tab} 17` })).toBeTruthy();
+  expect(screen.getByText(row.title_text)).toBeTruthy();
+});
+
 it("keeps the workstation source and return context when changing journal filters", async () => {
   const source = "41800000-0000-4000-8000-000000000001";
   const returnTo = `/app/report/workstations.overview?station=41700000-0000-4000-8000-000000000001&source_instance_id=${source}&limit=200&period=30d`;

@@ -10,6 +10,8 @@ using static Sli.Server.Reporting.ReportJson;
 
 namespace Sli.Server.Reporting;
 
+internal enum JournalPart { Full, Rows, Summary }
+
 internal sealed record JournalOptions(bool Collapse, long? Expand, long? Before, string View, string Result, string Pivot, long? Domain)
 {
     internal long? ServerId { get; init; }
@@ -17,6 +19,7 @@ internal sealed record JournalOptions(bool Collapse, long? Expand, long? Before,
     internal string? SourcePlugin { get; init; }
     internal string? StationProgram { get; init; }
     internal bool PageOnly { get; init; }
+    internal JournalPart Part { get; init; }
     internal bool IncludePeriodMetadata { get; init; }
     internal AccessDecision? HideOpenEvidenceFor { get; init; }
 }
@@ -106,14 +109,23 @@ internal static class JournalPage
         var start = DateTimeOffset.Parse(query["time_from"], CultureInfo.InvariantCulture).ToUniversalTime();
         var end = DateTimeOffset.Parse(query["time_to"], CultureInfo.InvariantCulture).ToUniversalTime();
         bool pageOnly = options.PageOnly && options.Before is null && start >= boundary;
+        bool summaryOnly = options.Part == JournalPart.Summary;
+        long[]? pageLogonKinds = pageOnly && security && technical && options.Expand is null ? options.View switch
+        {
+            "authentication" => Views["authentication"],
+            "failures" => Views["authentication"].Union([4740L]).ToArray(),
+            _ => null,
+        } : null;
         var hideAccess = identity && security && technical ? options.HideOpenEvidenceFor : null;
         int scanStartIndex = sql.Values.Count;
         string from = sql.Parameter(start);
         string to = sql.Parameter(end);
         string hotBoundary = sql.Parameter(boundary);
+        // Both sides of every logon pairing are in the authentication category.
+        string focus = pageLogonKinds is null ? "" : $"h.event_kind=any({sql.Parameter(pageLogonKinds)}) and ";
         string source = EntityShortSql.Source(hotBoundary, daily: start < boundary)
-            .Replace("from event_hot h where ", $"from event_hot h where h.time_created_utc>={from} and h.time_created_utc<{to} and ", StringComparison.Ordinal)
-            .Replace("from event_cold_facts h where ", $"from event_cold_facts h where h.time_created_utc>={from} and h.time_created_utc<{to} and ", StringComparison.Ordinal)
+            .Replace("from event_hot h where ", $"from event_hot h where h.time_created_utc>={from} and h.time_created_utc<{to} and {focus}", StringComparison.Ordinal)
+            .Replace("from event_cold_facts h where ", $"from event_cold_facts h where h.time_created_utc>={from} and h.time_created_utc<{to} and {focus}", StringComparison.Ordinal)
             .Replace("from event_cold_daily d where ", $"from event_cold_daily d where d.day>=({from} at time zone 'UTC')::date and d.day<=(({to}-interval '1 microsecond') at time zone 'UTC')::date and ", StringComparison.Ordinal);
         string where = scope + (sql.Predicates.Count == 0 ? "" :
             (scope.Length > 0 ? " and " : " where ") + string.Join(" and ", sql.Predicates.Select(p => "(" + p + ")")));
@@ -121,19 +133,7 @@ internal static class JournalPage
         string category = "null::text";
         if (security)
             category = "case " + string.Join(" ", Views.Select(view => $"when event_id=any({sql.Parameter(view.Value)}) then '{view.Key}'")) + " end";
-        string outcome = security && technical ? """
-            case when channel='Security' and provider_name='Microsoft-Windows-Security-Auditing' then
-                case when event_id in (4625,4740,4771,6273) then 'failure'
-                     when event_id in (4624,4672,6272) then 'success'
-                     when event_id=4776 and nullif(btrim(outcome->>'Status'),'') is not null
-                     then case when lower(btrim(outcome->>'Status')) in ('0','0x0','0x00000000','00000000') then 'success' else 'failure' end
-                     when lower(replace(btrim(outcome->>'keywords'),' ','')) in
-                         ('auditfailure','4503599627370496','0x10000000000000','0x8010000000000000','-9218868437227405312') then 'failure'
-                     when lower(replace(btrim(outcome->>'keywords'),' ','')) in
-                         ('auditsuccess','9007199254740992','0x20000000000000','0x8020000000000000','-9214364837600034816') then 'success'
-                end
-            end
-            """ : "null::text";
+        string outcome = security && technical ? JournalOutcome("channel", "provider_name", "event_id", "outcome") : "null::text";
         string service = accounts && technical ? $"""
             coalesce(({NativeSecurity} and event_id=any({sql.Parameter(Views["authentication"])})
                 and (right(journal_account,1)='$' or journal_account_sid in ('S-1-5-18','S-1-5-19','S-1-5-20')
@@ -392,12 +392,15 @@ internal static class JournalPage
         string shape = pageOnly && options.Expand is null ? "null::bigint as filtered_count,null::jsonb as journal_varying_columns"
             : $"count(*) as filtered_count,{(metadata ? VaryingColumns(groupRepeats, pairActions, security, technical, accounts) : "null::jsonb")} as journal_varying_columns from visible";
         int limitIndex = sql.Values.Count;
-        statement += $"""
+        if (!summaryOnly)
+            statement += $"""
             , page as (
                 select event.* from visible event {after}
                 order by {priority}event.time_created_utc desc,coalesce(event.id,0) desc,event.summary_key desc limit {sql.Parameter(limit + 1)}
             )
             {memberLookup}
+            """;
+        statement += $"""
             , shape as (
                 select {shape}
             ),
@@ -407,6 +410,8 @@ internal static class JournalPage
                        {counts} as journal_counts
                 from shape {(includeTotals ? "cross join totals" : "")}
             )
+            """;
+        statement += "\n" + (summaryOnly ? "select meta.* from meta" : $"""
             select meta.*,(
                 select coalesce(jsonb_agg(
                     (to_jsonb(page)-array['repeat_key','repeat_rank','journal_account_sid','journal_account_match','journal_service','action_service','journal_search_match'])
@@ -414,13 +419,13 @@ internal static class JournalPage
                     order by {priority}page.time_created_utc desc,coalesce(page.id,0) desc,page.summary_key desc
                 ),'[]'::jsonb) from page {(includeMembers ? "left join page_members on page_members.anchor_id=page.id" : "")}
             ) as items from meta
-            """;
+            """);
         // LLVM compilation is more expensive than running these report queries.
         await db.QueryAsync("set local jit=off", [], ct);
         JsonObject meta = new();
         JsonObject[] rows;
         if (pageOnly)
-            rows = await ReadWindowsAsync(db, statement, sql.Values, start, end, cursorTime, options.Expand, pairActions,
+            rows = await ReadWindowsAsync(db, statement, sql.Values, start, end, cursorTime, options, pairActions, pageLogonKinds,
                 scanStartIndex, windowIndex, limitIndex, limit + 1, ct);
         else
         {
@@ -486,11 +491,12 @@ internal static class JournalPage
             ["journal_varying_columns"] = meta["journal_varying_columns"]?.DeepClone(),
             ["journal_event_count"] = metadata ? meta["journal_event_count"]?.DeepClone() : null,
             ["journal_counts"] = metadata && security ? meta["journal_counts"]?.DeepClone() : null,
+            ["journal_summary_pending"] = pageOnly && options.Part == JournalPart.Rows ? JsonValue.Create(true) : null,
         };
     }
 
     private static async Task<JsonObject[]> ReadWindowsAsync(IReportSession db, string statement, List<object?> values,
-        DateTimeOffset start, DateTimeOffset end, DateTimeOffset? cursor, long? expand, bool grouped,
+        DateTimeOffset start, DateTimeOffset end, DateTimeOffset? cursor, JournalOptions options, bool grouped, long[]? logonKinds,
         int scanStartIndex, int windowIndex, int limitIndex, int take, CancellationToken ct)
     {
         // Windows align with repeat_key. A pair can span two seconds. Its
@@ -498,19 +504,38 @@ internal static class JournalPage
         var bucket = TimeSpan.FromMinutes(10);
         var pairingMargin = TimeSpan.FromSeconds(grouped ? 4 : 0);
         var rows = new List<JsonObject>(take);
+        var expand = options.Expand;
         var upper = expand is null && cursor is { } at && at < end ? at.AddTicks(10) : end;
-        string idFilter = expand.HasValue ? "and event_id=@p2" : "";
+        var seekValues = new List<object?> { start, upper };
+        string Value(object value)
+        {
+            string parameter = "@p" + seekValues.Count;
+            seekValues.Add(value);
+            return parameter;
+        }
+        var filters = new List<string>();
+        if (expand.HasValue) filters.Add($"h.event_id={Value(expand.Value)}");
+        if (logonKinds is not null)
+        {
+            if (options.Domain is { } domain) filters.Add($"h.domain_id={Value(domain)}");
+            filters.Add($"h.event_kind=any({Value(logonKinds)})");
+            if (options.View == "failures" && options.Result == "success") return [];
+            string wantedResult = options.View == "failures" ? "failure" : options.Result;
+            if (wantedResult.Length > 0)
+                filters.Add(JournalOutcome("h.method->>'$channel'", "h.method->>'$provider'", "h.event_kind", "h.outcome") + "=" + Value(wantedResult));
+        }
+        string eligibility = filters.Count > 0 ? "and " + string.Join(" and ", filters) : "";
         string seek = $"""
             select greatest(
-                (select time_created_utc from event_hot where time_created_utc>=@p0 and time_created_utc<@p1 {idFilter}
+                (select time_created_utc from event_hot h where time_created_utc>=@p0 and time_created_utc<@p1 {eligibility}
                     order by time_created_utc desc limit 1),
-                (select time_created_utc from event_cold_facts where time_created_utc>=@p0 and time_created_utc<@p1 {idFilter}
+                (select time_created_utc from event_cold_facts h where time_created_utc>=@p0 and time_created_utc<@p1 {eligibility}
                     order by time_created_utc desc limit 1)
             ) as window_event
             """;
         while (rows.Count < take && upper > start)
         {
-            object?[] seekValues = expand.HasValue ? [start, upper, expand.Value] : [start, upper];
+            seekValues[1] = upper;
             var newest = (await db.QueryAsync(seek, seekValues, ct)).Single()["window_event"];
             if (newest is null) break;
             var stamp = DateTimeOffset.Parse(newest.ToString(), CultureInfo.InvariantCulture).ToUniversalTime();
@@ -533,6 +558,20 @@ internal static class JournalPage
         }
         return rows.ToArray();
     }
+
+    private static string JournalOutcome(string channel, string provider, string eventKind, string outcome) => $"""
+        case when {channel}='Security' and {provider}='Microsoft-Windows-Security-Auditing' then
+            case when {eventKind} in (4625,4740,4771,6273) then 'failure'
+                 when {eventKind} in (4624,4672,6272) then 'success'
+                 when {eventKind}=4776 and nullif(btrim({outcome}->>'Status'),'') is not null
+                 then case when lower(btrim({outcome}->>'Status')) in ('0','0x0','0x00000000','00000000') then 'success' else 'failure' end
+                 when lower(replace(btrim({outcome}->>'keywords'),' ','')) in
+                     ('auditfailure','4503599627370496','0x10000000000000','0x8010000000000000','-9218868437227405312') then 'failure'
+                 when lower(replace(btrim({outcome}->>'keywords'),' ','')) in
+                     ('auditsuccess','9007199254740992','0x20000000000000','0x8020000000000000','-9214364837600034816') then 'success'
+            end
+        end
+        """;
 
     // Logon IDs are local to the recording computer. NTLM validation does not
     // have that ID, so only pair mutually closest witnesses in a short window.

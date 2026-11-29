@@ -59,13 +59,13 @@ internal static class GpoInventory
         foreach(var version in Versions(policy)) row[version.Key]=version.Value?.DeepClone();
         var counts = GpoSettings.RowsFor(settings).CountBy(setting => setting.Text("side")).ToDictionary();
         int count = counts.Values.Sum();
-        bool hasCount = GpoSettings.HasCount(policy, snapshot, count);
-        row["setting_count"] = hasCount ? JsonValue.Create(count) : null;
+        bool observed = (policy["source_states"]?["report"] ?? snapshot["source_states"]?["report"]).Text("status") == "observed";
+        row["setting_count"] = count > 0 || observed ? JsonValue.Create(count) : null;
         foreach (string side in new[] { "computer", "user" })
         {
             int sideCount = counts.GetValueOrDefault(side);
-            row[side + "_setting_count"] = sideCount > 0 || hasCount && (policy[side]?["source_state"] is null
-                || policy[side]?["source_state"].Text("status") == "observed") ? JsonValue.Create(sideCount) : null;
+            string status = policy[side]?["source_state"].Text("status") ?? "";
+            row[side + "_setting_count"] = sideCount > 0 || observed && status is "" or "observed" ? JsonValue.Create(sideCount) : null;
         }
         row["unlinked"]=policy.Rows("reasons").Any(reason=>reason.Text("code")=="unlinked");
         if(row.Number("link_count")==0&&!row.True("unlinked")) row["link_count"]=null;

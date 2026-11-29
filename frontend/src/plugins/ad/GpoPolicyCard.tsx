@@ -30,7 +30,7 @@ type LinkRow = { id: string; scope_name?: string; order?: number; enabled?: bool
 type Permission = { id: string; trustee_name?: string; trustee_sid?: string; permission?: string; denied?: boolean };
 type Change = { id: string; object_id: string; object_type: string; field: string; kind: string; name?: string;
   observed_at?: string; before_value?: string | null; after_value?: string | null };
-type CardCollections = { settings?: Setting[]; links?: LinkRow[]; permissions?: Permission[]; versions?: Versions[]; changes?: Change[] };
+type CardCollections = { settings?: Setting[]; setting_rows?: Setting[]; links?: LinkRow[]; permissions?: Permission[]; versions?: Versions[]; changes?: Change[] };
 const tabs = ["important", "settings", "links", "rights", "versions", "changes"] as const;
 export type PolicyTab = typeof tabs[number];
 
@@ -131,7 +131,8 @@ export function GpoPolicyCard({ definition, domain, initial, backHref }: {
           </Button>,
         }]}/>;
       }
-      case "settings": return fields?.settings?.length ? <PolicySettings settings={fields.settings} changes={changes} item={item}
+      case "settings": return (fields?.setting_rows ?? fields?.settings)?.length ? <PolicySettings settings={fields?.settings ?? []}
+        settingRows={fields?.setting_rows} changes={changes} item={item}
         selectItem={(id) => changeLocation("settings", id)}/> : item ? t("reports.gpo.setting_unavailable") : "—";
       case "links": return <CardTable caption={t("reports.gpo.links")} rows={fields?.links ?? []} columns={[
         { key: "scope_name", label: t("reports.gpo.scope") },
@@ -183,11 +184,11 @@ function CardTable<Row extends { id: string }>({ caption, rows, columns }: { cap
   return <DataTable caption={caption} rows={rows} columns={columns} rowKey={(row) => row.id} stickyHeader={false} showFooter={false} emptyContent="—"/>;
 }
 
-function PolicySettings({ settings, changes, item, selectItem }: {
-  settings: Setting[]; changes: Change[]; item: string | null; selectItem: (id: string | null) => void;
+function PolicySettings({ settings, settingRows, changes, item, selectItem }: {
+  settings: Setting[]; settingRows?: Setting[]; changes: Change[]; item: string | null; selectItem: (id: string | null) => void;
 }) {
   const { formatDateTime } = useDateFormatters();
-  const display = useMemo(() => displaySettings(settings), [settings]);
+  const display = useMemo(() => settingRows ? settingRows.map(displaySetting) : displaySettings(settings), [settingRows, settings]);
   const [side, setSide] = useState<Side | "">("");
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("");
