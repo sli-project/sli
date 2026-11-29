@@ -33,6 +33,7 @@ type Change = {
   target: string;
   member: string;
   group: string;
+  membership: "added" | "removed" | "";
   actor: string;
   actorFilter: string;
   targetFilter: string;
@@ -44,22 +45,21 @@ type Change = {
   channel: string;
   caller: string;
   ip: string;
-  directoryNames: { label: string; value: string }[];
-  participantSids: { label: string; value: string }[];
-  sideEvents: { id: string; event: string; record: string; time: string }[];
+  sourceFacts: { label: string; value: string }[];
+  sideEvents: { id: string; event: string; time: string }[];
   problemId: string;
   severity: string;
 };
 
 const text = (value: unknown) => typeof value === "string" && !["", "-", "—"].includes(value.trim())
-  ? value.trim() : typeof value === "number" && Number.isFinite(value) ? String(value) : "";
+  ? Array.from(value.trim().slice(0, 2048)).slice(0, 512).join("") : typeof value === "number" && Number.isFinite(value) ? String(value) : "";
 const object = (value: unknown): Row => value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
 const identity = (value: Row) => (text(value.sid) === "S-1-0-0" ? "" : text(value.sid)) || text(value.name);
 const pageSizes = [25, 50, 100, 200];
 const dash = () => t("table.noValue");
 const show = (value: string) => value || dash();
 const lifecycleLabels: Record<string, string> = {
-  created: "created", deleted: "deleted", enabled: "enabled", disabled: "disabled", locked: "locked", unlocked: "unlocked",
+  created: "created", deleted: "deleted", enabled: "enabled", disabled: "disabled", unlocked: "unlocked",
   group_created: "created", group_deleted: "deleted",
 };
 
@@ -71,7 +71,31 @@ function directoryName(value: string) {
   return readable(parts[0]);
 }
 
-const name = (value: Row) => directoryName(text(value.name) || identity(value));
+const sid = /^S-1-(?:\d+-)*\d+$/i;
+const guid = /^\{?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}?$/i;
+const displayValue = (value: unknown, timeZone: string) => {
+  const display = directoryName(text(value));
+  if (!display || sid.test(display) || guid.test(display) || /^(?:CN|OU|DC)=/i.test(display)
+    || /%%\d+|\\(?:u[0-9a-f]{4}|U[0-9a-f]{8})/i.test(display)) return "";
+  return /^\d{4}-\d{2}-\d{2}T/.test(display) ? formatDateTime(display, timeZone, { seconds: true }) : display;
+};
+
+const name = (value: Row, timeZone: string) => value.display_name_unreadable ? labels("unreadable_name")
+  : displayValue(value.display_name ?? value.name, timeZone);
+
+function auditChange(value: string) {
+  const codes = new Set(value.split(/[\s,;]+/).filter(Boolean));
+  if (!codes.size || [...codes].some((code) => !/^%%84(?:48|49|50|51)$/.test(code))) return "";
+  if (codes.size === 2 && codes.has("%%8449") && codes.has("%%8451")) return labels("audit_both");
+  if (codes.size === 2 && codes.has("%%8448") && codes.has("%%8450")) return labels("audit_none");
+  return [
+    ["%%8448", "%%8449", "audit_success_removed", "audit_success"],
+    ["%%8450", "%%8451", "audit_failure_removed", "audit_failure"],
+  ].flatMap(([off, on, removed, added]) => {
+    if (codes.has(off) === codes.has(on)) return [];
+    return [labels(codes.has(on) ? added : removed)];
+  }).join(" · ");
+}
 
 function accountFlags(before: unknown, after: unknown, description: unknown) {
   // Windows OldUacValue/NewUacValue are SAM account flags.
@@ -90,18 +114,21 @@ function accountFlags(before: unknown, after: unknown, description: unknown) {
   return names.join(" · ");
 }
 
-function toChange(row: Row): Change {
+function toChange(row: Row, timeZone: string): Change {
   const event = text(row.event_id);
   const change = object(row.change);
   const actor = object(row.actor), group = object(row.group), member = object(row.member), target = object(row.affected_account);
-  const host = text(object(row.source_host).hostname);
+  const auditBatch = row.audit_problem_batch === true;
+  const host = auditBatch && row.audit_batch_same_host !== true ? "" : displayValue(object(row.source_host).hostname, timeZone);
   const controller = host.split(".")[0];
-  const actorName = name(actor);
-  const actorDisplay = controller && (text(actor.sid) === "S-1-5-18"
-    || actorName.split("\\").at(-1)?.toLowerCase() === `${controller.toLowerCase()}$`)
-    ? t(`${prefix}controller_account`, { name: controller }) : actorName;
+  const actorName = name(actor, timeZone);
+  const system = text(actor.sid) === "S-1-5-18" || controller && actorName.split("\\").at(-1)?.toLowerCase() === `${controller.toLowerCase()}$`;
+  const actorDisplay = auditBatch && row.audit_batch_same_actor !== true ? ""
+    : system ? controller ? t(`${prefix}controller_account`, { name: controller }) : labels("system") : actorName;
   const problem = object(row.change_problem);
   const kind = text(change.kind);
+  const membership = kind === "member_added" ? "added" : kind === "member_removed" ? "removed" : "";
+  const memberName = name(member, timeZone), groupName = name(group, timeZone), targetName = name(target, timeZone);
   const added = ["created", "group_created", "member_added"].includes(kind) || event === "5137";
   const removed = ["deleted", "group_deleted", "member_removed"].includes(kind) || event === "5141";
   const attributes = object(change.attributes);
@@ -110,49 +137,72 @@ function toChange(row: Row): Change {
     if (["user_account_control", "old_user_account_control", "new_user_account_control"].includes(key)) return [];
     const code = `${prefix}attribute.${key}`;
     const label = labels(`attribute.${key}`);
-    const after = directoryName(text(value));
-    const before = directoryName(text(object(previous[key]).value));
+    const after = displayValue(value, timeZone);
+    const before = displayValue(object(previous[key]).value, timeZone);
     return label !== code && after ? [{
       label, value: before ? `${before} → ${after}` : after,
       previousAt: before ? text(object(previous[key]).observed_at_utc) : undefined,
     }] : [];
   });
-  const compare = (before: unknown, after: unknown) => text(after)
-    ? [text(before), text(after)].filter(Boolean).join(" → ") : "";
+  const compare = (before: unknown, after: unknown) => displayValue(after, timeZone)
+    ? [displayValue(before, timeZone), displayValue(after, timeZone)].filter(Boolean).join(" → ") : "";
   const transition = object(object(row.account_change).observed_transition);
   const rename = event === "4781" ? compare(object(transition.before).value, object(transition.after).value) : "";
   const groupType = compare(change.old_group_type, change.new_group_type);
   if (rename) fields.push({ label: t(`${prefix}name`), value: rename });
   if (groupType) fields.push({ label: t(`${prefix}group_type`), value: groupType });
-  if (text(change.attribute)) fields.push({ label: text(change.attribute), value: directoryName(text(change.observed_value)) });
-  else if (text(change.observed_value)) fields.push({ label: t(`${prefix}audit`), value: text(change.observed_value) });
+  const attribute = text(change.attribute);
+  const attributeKey = `attribute.${text(change.attribute_key)}`;
+  const attributeLabel = labels(attributeKey);
+  const observedValue = text(change.observed_value);
+  const auditValue = event === "4719" ? auditChange(observedValue) : "";
+  if (attributeLabel !== `${prefix}${attributeKey}`) fields.push({ label: attributeLabel, value: displayValue(observedValue, timeZone) || labels("not_recorded") });
+  if (auditValue && !auditBatch) fields.push({ label: labels("audit"), value: auditValue });
   const flags = accountFlags(attributes.old_user_account_control, attributes.new_user_account_control, attributes.user_account_control);
   if (flags) fields.push({ label: labels("attribute.user_account_control"), value: flags });
-  if (name(member) && name(group) && (added || removed)) fields.push({ label: name(group), value: `${added ? "+" : "−"} ${name(member)}` });
+  if (memberName && groupName && membership) fields.push({ label: groupName, value: `${added ? "+" : "−"} ${memberName}` });
   if (!fields.length && Object.hasOwn(lifecycleLabels, kind)) {
     const field = kind.startsWith("group_") ? "group" : ["created", "deleted"].includes(kind) ? "account" : "account_state";
     fields.push({ label: labels(field), value: labels(lifecycleLabels[kind]) });
   }
-  if (!fields.length && kind.startsWith("password_")) fields.push({ label: labels("password"), value: "" });
+  if (!fields.length && kind.startsWith("password_")) fields.push({ label: labels("password"), value: labels("password_operation") });
+  if (!fields.length && !attribute && ["attributes_changed", "group_changed"].includes(kind))
+    fields.push({ label: labels("field"), value: labels("not_recorded") });
+  const sourceFacts = ([["initiator", actor], ["member", member], ["object", target], ["group", group]] as const)
+    .flatMap(([role, participant]) => {
+      const raw = text(participant.name);
+      const distinguishedName = text(participant.distinguished_name) || (raw !== directoryName(raw) ? raw : "");
+      const identifier = text(participant.sid) || (sid.test(raw) ? raw : "");
+      const objectGuid = text(participant.object_guid) || (guid.test(raw) ? raw : "");
+      return [
+        { label: labels(`${role}_dn`), value: distinguishedName },
+        { label: labels(`${role}_sid`), value: identifier },
+        { label: labels(`${role}_guid`), value: objectGuid },
+      ].filter(({ value }) => value);
+    });
+  if (attribute) sourceFacts.push({ label: labels("source_attribute"), value: attribute });
+  if (event === "4719") {
+    sourceFacts.push(
+      { label: labels("source_audit_change"), value: observedValue },
+      { label: labels("source_audit_category"), value: text(change.category_id) },
+      { label: labels("source_audit_subcategory"), value: text(change.subcategory_id) },
+      { label: labels("source_audit_guid"), value: text(change.subcategory_guid) },
+    );
+  }
   return {
     id: text(row.event_db_id), domain: text(row.domain_id), event,
     time: text(row.time_created_utc), first: text(row.first_seen_utc),
     count: typeof row.repeat_count === "number" ? row.repeat_count : 1,
     title: text(row.change_text) || labels("change"),
     sign: added ? "+" : removed ? "−" : "↻",
-    object: name(member) || name(target) || name(group) || (text(row.event_family) === "audit_configuration" ? host : ""),
-    target: name(target), member: name(member), group: name(group), actor: actorDisplay,
+    object: memberName || targetName || groupName || (text(row.event_family) === "audit_configuration" ? host : ""),
+    target: targetName, member: memberName, group: groupName, actor: actorDisplay, membership,
     actorFilter: identity(actor), targetFilter: identity(member) || identity(target), groupFilter: identity(group),
-    fields, host, result: text(row.outcome_code), record: text(row.event_record_id), channel: text(row.channel),
-    caller: text(object(row.caller_computer).hostname), ip: text(row.source_ip),
-    directoryNames: ([["member_dn", member], ["object_dn", target], ["group_dn", group]] as const)
-      .map(([label, value]) => ({ label: labels(label), value: text(value.name) }))
-      .filter(({ value }) => value !== directoryName(value)),
-    participantSids: ([["initiator", actor], ["member", member], ["object", target], ["group", group]] as const)
-      .map(([role, participant]) => ({ label: labels(`${role}_sid`), value: text(participant.sid) }))
-      .filter(({ value }) => /^S-1-(?:\d+-)*\d+$/i.test(value) && value !== "S-1-0-0"),
+    fields, host, result: event === "4740" ? "locked" : auditBatch ? "" : text(row.outcome_code),
+    record: text(row.event_record_id), channel: text(row.channel), sourceFacts: sourceFacts.filter(({ value }) => value),
+    caller: displayValue(object(row.caller_computer).hostname, timeZone), ip: displayValue(row.source_ip, timeZone),
     sideEvents: Array.isArray(row.side_events) ? row.side_events.map(object).map((item) => ({
-      id: text(item.event_db_id), event: text(item.event_id), record: text(item.event_record_id), time: text(item.time_created_utc),
+      id: text(item.event_db_id), event: text(item.event_id), time: text(item.time_created_utc),
     })) : [],
     problemId: /^[1-9]\d*$/.test(text(problem.id)) ? text(problem.id) : "", severity: text(problem.severity),
   };
@@ -162,7 +212,7 @@ function ErrorLine({ onRetry }: { onRetry: () => void }) {
   return <div role="alert">{t("reports.domain_events.load_failed")}{" "}<Button onClick={onRetry}>{t("state.retry")}</Button></div>;
 }
 
-const resultLabel = (value: string) => ["success", "failure", "unknown"].includes(value) ? labels(value) : "";
+const resultLabel = (value: string) => ["success", "failure", "unknown", "locked"].includes(value) ? labels(value) : "";
 
 function Result({ value }: { value: string }) {
   const label = resultLabel(value);
@@ -170,42 +220,50 @@ function Result({ value }: { value: string }) {
     : value === "success" ? <span title={label}><span aria-hidden="true">✓</span><span className="sli-ds-sr-only">{label}</span></span> : show(label);
 }
 
-function ChangeDetails({ change, query, timeZone, close, pivot }: {
-  change: Change; query: string; timeZone: string; close: () => void;
+function ChangeDetails({ change, query, timeZone, problemHref, close, pivot }: {
+  change: Change; query: string; timeZone: string; problemHref: string; close: () => void;
   pivot: (key: "target" | "actor" | "group", value: string, domain: string) => void;
 }) {
   const [tab, setTab] = useState("change");
   const [wide, setWide] = useState(false);
-  const tabs = ["change", "participants", "event"];
+  const tabs = ["change", "participants"];
+  const when = formatDateTime(change.time, timeZone, { seconds: true });
+  const title = change.membership ? [
+    t(change.membership === "added" ? `${prefix}member_added_summary` : `${prefix}member_removed_summary`, {
+      member: change.member || labels("unnamed_member"), group: change.group || labels("unnamed_group"),
+    }),
+    change.actor || labels("initiator_not_recorded"), when,
+  ].join(" · ") : change.title;
   const participants = [
     ...(change.member ? [{ label: labels("member"), value: change.member }] : []),
-    ...(change.target || !change.member && !change.group ? [{ label: labels("object"), value: change.target || change.object }] : []),
+    ...(change.target ? [{ label: labels("object"), value: change.target }] : []),
     ...(change.group ? [{ label: labels("group"), value: change.group }] : []),
-    { label: labels("initiator"), value: change.actor },
-    ...change.directoryNames,
+    { label: labels("initiator"), value: change.actor || labels("initiator_not_recorded") },
   ];
-  const eventFacts = [
-    { label: labels("time"), value: formatDateTime(change.time, timeZone, { seconds: true }) },
-    { label: labels("dc"), value: change.host },
-    ...(change.caller ? [{ label: labels("caller"), value: change.caller }] : []),
-    ...(change.ip ? [{ label: labels("ip"), value: change.ip }] : []),
+  const sourceFacts = [
     { label: labels("event_id"), value: change.event },
-    ...(change.record ? [{ label: labels("record"), value: change.record }] : []),
-    ...(change.channel ? [{ label: labels("channel"), value: change.channel }] : []),
-  ];
+    { label: labels("record"), value: change.record },
+    { label: labels("channel"), value: change.channel },
+    ...change.sourceFacts,
+  ].filter(({ value }) => value);
+  const lockout = change.event === "4740";
   const facts = [
-    { label: labels("operation"), value: `${change.sign} ${change.title}` },
-    ...(change.member ? [] : change.fields.map(({ label, value, previousAt }) => ({
-      label, value: previousAt ? `${value} · ${labels("previous_observation")} ${formatDateTime(previousAt, timeZone, { seconds: true })}` : value,
-    }))),
-    ...participants,
-    ...eventFacts,
+    ...(change.membership ? [] : [
+      ...participants,
+      { label: labels("time"), value: when },
+      ...change.fields.map(({ label, value, previousAt }) => ({
+        label, value: previousAt ? `${value} · ${labels("previous_observation")} ${formatDateTime(previousAt, timeZone, { seconds: true })}` : value,
+      })),
+    ]),
+    { label: labels("controller"), value: change.host },
+    { label: labels("caller"), value: change.caller || (lockout ? labels("not_recorded") : "") },
+    { label: labels("ip"), value: change.ip },
     { label: labels("result"), value: resultLabel(change.result) },
-  ];
+  ].filter(({ value }) => value);
   const pivots = [
-    { key: "target", value: change.targetFilter, label: t(`${prefix}by_target`, { name: change.target || change.member }) },
-    { key: "actor", value: change.actorFilter, label: t(`${prefix}by_actor`, { name: change.actor }) },
-    { key: "group", value: change.groupFilter, label: t(`${prefix}by_group`, { name: change.group }) },
+    { key: "target", value: (change.target || change.member) && change.targetFilter, label: t(`${prefix}by_target`, { name: change.target || change.member }) },
+    { key: "actor", value: change.actor && change.actorFilter, label: t(`${prefix}by_actor`, { name: change.actor }) },
+    { key: "group", value: change.group && change.groupFilter, label: t(`${prefix}by_group`, { name: change.group }) },
   ] as const;
   const search = new URLSearchParams(query);
   const eventSearch = new URLSearchParams({ return_to: `${window.location.pathname}?${search}`, timezone: timeZone });
@@ -214,26 +272,42 @@ function ChangeDetails({ change, query, timeZone, close, pivot }: {
     if (value) eventSearch.set(to, value);
   }
   const eventHref = (id: string) => `/app/events/${encodeURIComponent(id)}?${eventSearch}`;
-  return <DetailDrawer open inline={!wide} inlineKeyboard={false} title={change.title} subtitle={change.group || change.object} onClose={close}
+  const timeline = new URLSearchParams({ period: "custom", q: change.target, pivot: "account" });
+  for (const key of ["from", "to"]) {
+    const value = search.get(key);
+    if (value) timeline.set(key, value);
+  }
+  if (change.domain) timeline.set("domain_id", change.domain);
+  return <DetailDrawer open inline={!wide} expanded={wide} inlineKeyboard={false} title={title} onClose={close}
     headerActions={<Button variant="ghost" aria-label={labels(wide ? "dock_details" : "expand_details")} onClick={() => setWide(!wide)}>{wide ? "↙" : "↗"}</Button>}
     footer={<>
       {change.id ? <a className="sli-ds-button" data-variant="primary" href={eventHref(change.id)}>{labels("open_event")}</a> : null}
-      <CopyFactsButton text={facts.filter(({ value }) => value).map(({ label, value }) => `${label}: ${value}`).join("\n")}/>
+      <CopyFactsButton text={[title, ...facts.map(({ label, value }) => `${label}: ${value}`)].join("\n")}/>
     </>}>
     <Tabs items={tabs.map((key) => ({ key, label: labels(key) }))} active={tab} onChange={setTab}>
       <div><TabList label={labels("details")}/></div>
       <TabPanel>
-        <FactList facts={tab === "participants" ? [...participants, ...change.participantSids] : tab === "event" ? eventFacts : facts}/>
-        {tab === "change" && change.sideEvents.length > 0 ? <FactList facts={[{
-          label: labels("side_events"),
-          value: <ul className="sli-ds-list">{change.sideEvents.map((event) => <li key={event.id}>
-            <a href={eventHref(event.id)}>{t(`reports.v2.security.events.chains.actions.${event.event}` as MessageKey)}</a>
-            {" · "}{formatDateTime(event.time, timeZone, { seconds: true })}
-            {event.record ? ` · ${labels("record")} ${event.record}` : null}
-          </li>)}</ul>,
-        }]}/> : null}
+        <FactList columns={wide ? 2 : 1} facts={tab === "participants" ? participants : facts}/>
+        {tab === "change" && change.event === "4722" && change.target
+          ? <p>{t(`${prefix}verify_enabled`, { name: change.target })}</p> : null}
       </TabPanel>
     </Tabs>
+    {problemHref ? <div><a href={problemHref}>{t(`${prefix}problem_number`, { id: change.problemId })}</a></div> : null}
+    {lockout && change.target ? <div><a href={`/app/report/events.journal?${timeline}`}>{labels("account_timeline")}</a></div> : null}
+    {change.sideEvents.length > 0 ? <section className="sli-ds-fact-section">
+      <h3>{labels("side_events")}</h3>
+      <ul className="sli-ds-list">{change.sideEvents.map((event) => {
+        const key = `reports.v2.security.events.chains.actions.${event.event}` as MessageKey;
+        const label = t(key);
+        return <li key={event.id}><a href={eventHref(event.id)}>
+          {label === key ? labels("change") : label}{", "}{formatDateTime(event.time, timeZone, { timeOnly: true, seconds: true })}
+        </a></li>;
+      })}</ul>
+    </section> : null}
+    {sourceFacts.length > 0 ? <details className="sli-ds-fact-section">
+      <summary>{labels("source_data")}</summary>
+      <FactList columns={wide ? 2 : 1} facts={sourceFacts}/>
+    </details> : null}
     <div className="sli-ds-list">
       {pivots.filter(({ value }) => value).map(({ key, value, label }) =>
         <Button key={key} variant="ghost" icon="search" onClick={() => pivot(key, value, change.domain)}>{label} →</Button>)}
@@ -241,8 +315,8 @@ function ChangeDetails({ change, query, timeZone, close, pivot }: {
   </DetailDrawer>;
 }
 
-function BatchRows({ id, domain, params, report, columns, colSpan, select }: {
-  id: string; domain: string; params: string; report: string; columns: TableColumn<Change>[]; colSpan: number; select: (row: Change) => void;
+function BatchRows({ id, domain, params, report, columns, colSpan, select, timeZone }: {
+  id: string; domain: string; params: string; report: string; columns: TableColumn<Change>[]; colSpan: number; select: (row: Change) => void; timeZone: string;
 }) {
   const data = useInfiniteQuery({
     queryKey: ["report-v2", "domain-changes-batch", report, params, domain, id],
@@ -259,12 +333,17 @@ function BatchRows({ id, domain, params, report, columns, colSpan, select }: {
     refetchOnWindowFocus: false,
   });
   const first = data.data?.pages[0];
+  const rows = data.data?.pages.flatMap((page) => page.items.map((row) => toChange({ ...row, repeat_count: 1 }, timeZone))) ?? [];
+  const available: Record<string, boolean> | undefined = first?.change_columns;
+  const batchColumns = columns.filter(({ key }) => key === "problem"
+    ? rows.some((row) => row.problemId)
+    : available?.[key] ?? true);
   return <tr><td colSpan={colSpan}>
     {data.error || first?.state === "denied" || first?.state === "error"
       ? <ErrorLine onRetry={() => void data.refetch()}/>
       : data.isPending ? <span role="status">{t("state.loading")}</span>
-        : <DataTable caption={t(`${prefix}batch`)} columns={columns.map((column) => ({ ...column, hiddenByDefault: undefined }))}
-            rows={data.data?.pages.flatMap((page) => page.items.map((row) => toChange({ ...row, repeat_count: 1 }))) ?? []}
+        : <DataTable caption={t(`${prefix}batch`)} columns={batchColumns.map((column) => ({ ...column, hiddenByDefault: undefined }))}
+            rows={rows}
             rowKey={(row) => row.id} onRowClick={select} stickyHeader={false} wrapCells
             showFooter={data.hasNextPage} hasMore={data.hasNextPage} loadingMore={data.isFetchingNextPage} onLoadMore={() => void data.fetchNextPage()}/>}
   </td></tr>;
@@ -337,7 +416,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
     setFilters(next);
   };
   const page = data.data?.pages[pageIndex];
-  const rows = page?.items.map(toChange) ?? [];
+  const rows = page?.items.map((row) => toChange(row, timeZone)) ?? [];
   const counts = page?.change_counts;
   const visibleView = counts?.[active] === 0 ? "all" : active;
   useEffect(() => {
@@ -374,6 +453,9 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
     if (Math.floor(Date.parse(row.first) / 60_000) === Math.floor(Date.parse(row.time) / 60_000)) return `${last} ${clock(row.time)}`;
     return `${first} ${clock(row.first)}–${first === last ? "" : `${last} `}${clock(row.time)}`;
   };
+  const problemHref = (row: Change) => row.problemId ? `/app/report/security.problems?${new URLSearchParams({
+    ...workspacePeriodSearch("/", period, timeZone), id: row.problemId, domain: row.domain,
+  })}` : "";
   const columns: TableColumn<Change>[] = [
     { key: "time", label: labels("time"), minWidth: "calc(5 * var(--sli-space-8))", sortable: true, render: rangeTime },
     { key: "change", label: labels("change"), minWidth: "calc(4.5 * var(--sli-space-8))", render: (row) => {
@@ -390,13 +472,12 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
     { key: "value", label: labels("value"), hiddenByDefault: false, render: (row) => row.fields.map(({ value }) => show(value)).join(" · ") || dash() },
     { key: "initiator", label: labels("initiator"), hiddenByDefault: false, render: (row) => show(row.actor) },
     { key: "dc", label: labels("dc"), minWidth: "calc(4.5 * var(--sli-space-8))", hiddenByDefault: true, render: (row) => show(row.host) },
-    { key: "result", label: labels("result"), minWidth: "calc(3.5 * var(--sli-space-8))", hiddenByDefault: false, render: (row) => <Result value={row.result}/> },
+    { key: "result", label: labels("result"), minWidth: "calc(3.5 * var(--sli-space-8))", hiddenByDefault: false, render: (row) =>
+      row.result === "locked" && row.caller ? `${labels("locked")} · ${row.caller}` : <Result value={row.result}/> },
     { key: "problem", label: labels("problem"), minWidth: "calc(4 * var(--sli-space-8))", render: (row) => row.problemId ? <span>
       {row.severity ? <SeverityBadge severity={row.severity}/> : null}{" "}
       <span className="sli-ds-table__cell-line">
-        <a href={`/app/report/security.problems?${new URLSearchParams({
-          ...workspacePeriodSearch("/", period, timeZone), id: row.problemId, domain: row.domain,
-        })}`} onClick={(event) => event.stopPropagation()}>
+        <a href={problemHref(row)} onClick={(event) => event.stopPropagation()}>
           {t(`${prefix}problem_number`, { id: row.problemId })}
         </a>
       </span>
@@ -424,7 +505,8 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
   const detailParams = new URLSearchParams(query);
   if (page?.window.from_utc) detailParams.set("from", page.window.from_utc);
   if (page?.window.to_utc_exclusive) detailParams.set("to", page.window.to_utc_exclusive);
-  const chosen = details && selection ? <ChangeDetails key={selection.id} change={selection} query={detailParams.toString()} timeZone={timeZone} close={() => setSelection(null)} pivot={pivot}/> : null;
+  const chosen = details && selection ? <ChangeDetails key={selection.id} change={selection} query={detailParams.toString()}
+    timeZone={timeZone} problemHref={problemHref(selection)} close={() => setSelection(null)} pivot={pivot}/> : null;
   const submitSearch = (event: FormEvent) => {
     event.preventDefault();
     set({ ...values, q: search.trim(), actor: undefined, target: undefined, group: undefined });
@@ -483,7 +565,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
         {counts?.all !== 0 ? <TabList label={labels("views")}/> : null}
         {["actor", "target", "group"].some((key) => values[key]) ? <Button variant="ghost"
           onClick={() => set({ ...values, actor: undefined, target: undefined, group: undefined })}>
-          {labels("clear_pivot")} · {text(values.actor || values.target || values.group)}
+          {labels("clear_pivot")}
         </Button> : null}
         <div className="sli-ds-header__actions">
           <Checkbox checked={collapse} onChange={(event) => set({ ...values, repeat_mode: event.target.checked ? "collapsed" : "individual" })}>{labels("collapse")}</Checkbox>
@@ -508,7 +590,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
             onPrevious: pageIndex ? () => void go(pageIndex - 1) : undefined,
             onNext: page?.has_more ? () => void go(pageIndex + 1) : undefined }}
           renderExpanded={(row, colSpan) => expanded === row.id && row.count > 1
-            ? <BatchRows id={row.id} domain={row.domain} params={query} report={definition.key} columns={visibleColumns} colSpan={colSpan} select={select}/> : null}/>
+            ? <BatchRows id={row.id} domain={row.domain} params={query} report={definition.key} columns={columns} colSpan={colSpan} select={select} timeZone={timeZone}/> : null}/>
         {page?.state === "ok" && !rows.length ? <p role="status">{t("reports.domain_events.empty")}</p> : null}
       </div>
     </ReportLayout>

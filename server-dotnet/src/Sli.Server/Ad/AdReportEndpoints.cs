@@ -14,6 +14,7 @@ public sealed record AdReportRequest(string Kind, bool Sources, bool Export, lon
 {
     public DateTimeOffset? AuthenticationCutoff { get; init; }
     internal bool IncludeChangeSnapshotValues { get; init; }
+    internal bool IncludeChangeGpoNames { get; init; }
     // Empty disables problem links. Null represents an unrestricted problem scope.
     internal long[]? ChangeProblemDomains { get; init; } = [];
 }

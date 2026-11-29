@@ -86,7 +86,7 @@ it("shows the lockout interval, system initiator and an exact problem link", asy
     first_seen_utc: "2026-11-27T01:04:00Z", time_created_utc: "2026-11-27T16:07:00Z",
     repeat_count: 11, change_text: "Account locked out", change: { kind: "locked" },
     affected_account: { name: "Guest" }, actor: { name: "LAB-DC01$", sid: "S-1-0-0" },
-    source_host: { hostname: "LAB-DC01" }, outcome_code: "success",
+    source_host: { hostname: "LAB-DC01" }, caller_computer: { hostname: "client.example.test" }, outcome_code: "unknown",
     change_problem: { id: 1689, severity: "high" },
   };
   const flags = {
@@ -124,7 +124,8 @@ it("shows the lockout interval, system initiator and an exact problem link", asy
   expect(screen.getAllByText("example.user")).toHaveLength(2);
   expect(screen.getByText("Disabled")).toBeTruthy();
   expect(screen.getByText("Password not required")).toBeTruthy();
-  expect(row.getByTitle("Success")).toBeTruthy();
+  expect(row.getByText("Locked · client.example.test")).toBeTruthy();
+  expect(row.queryByText("Not determined")).toBeNull();
   expect(screen.queryByRole("tab", { name: "Audit 0" })).toBeNull();
 });
 
@@ -176,12 +177,15 @@ it("requests batch members only after expansion and opens their source event and
   expect(requests.at(-1)?.searchParams.get("batch")).toBe("30");
   expect(child.closest("table")?.querySelector("caption")?.textContent).toBe("Changes in this group");
   fireEvent.click(child.closest("tr")!);
-  const details = screen.getByRole("complementary", { name: "Group member added" });
+  const details = screen.getByRole("complementary", { name: /other.user added to Administrators · operator/ });
   const link = within(details).getByRole("link", { name: "Open event" });
   const href = new URL(link.getAttribute("href")!, window.location.origin);
   expect(href.pathname).toBe("/app/events/29");
   expect(href.searchParams.get("time_from")).toBe(windowBounds.from_utc);
-  fireEvent.click(within(details).getByRole("tab", { name: "Source event" }));
+  expect(within(details).queryByRole("tab", { name: "Source event" })).toBeNull();
+  const raw = within(details).getByText("Source data", { selector: "summary" });
+  expect(raw.closest("details")?.open).toBe(false);
+  fireEvent.click(raw);
   expect(within(details).getByText("Security")).toBeTruthy();
   expect(within(details).getByText("4728")).toBeTruthy();
   fireEvent.click(within(details).getByRole("button", { name: /History for Administrators/ }));
@@ -205,20 +209,21 @@ it("keeps source, participants and related records distinct in the event card", 
   const row = (await screen.findByText("example.user")).closest("tr")!;
   expect(row.textContent).not.toContain("OU=Users");
   fireEvent.click(row);
-  const details = within(screen.getByRole("complementary", { name: "Group member added" }));
-  const side = details.getByRole("link", { name: "Group changed" });
+  const details = within(screen.getByRole("complementary", { name: /example.user added to Administrators · operator/ }));
+  const side = details.getByRole("link", { name: /Group changed, \d{2}:30:20/ });
   expect(new URL(side.getAttribute("href")!, window.location.origin).pathname).toBe("/app/events/28");
   fireEvent.click(details.getByRole("tab", { name: "Participants" }));
   expect(details.getByText("operator")).toBeTruthy();
-  expect(details.getByText(groupChange.actor.sid)).toBeTruthy();
   expect(details.getByText("example.user")).toBeTruthy();
   expect(details.getByText("Administrators", { selector: "dd" })).toBeTruthy();
-  expect(details.getByText(groupChange.member.name)).toBeTruthy();
-  fireEvent.click(details.getByRole("tab", { name: "Source event" }));
+  expect(details.getByText(groupChange.member.name).closest("details")?.open).toBe(false);
+  expect(details.getByText(groupChange.actor.sid).closest("details")?.open).toBe(false);
+  expect(details.getByText("112").closest("details")?.open).toBe(false);
+  expect(details.queryByText("111")).toBeNull();
+  fireEvent.click(details.getByRole("tab", { name: "Change" }));
   expect(details.getByText("dc01.example.test")).toBeTruthy();
   expect(details.getByText("client.example.test")).toBeTruthy();
   expect(details.getByText("192.0.2.24")).toBeTruthy();
-  expect(details.getByText("112")).toBeTruthy();
 });
 
 it("shows an undetermined password-reset outcome and the CSV limit before download", async () => {
@@ -226,6 +231,7 @@ it("shows an undetermined password-reset outcome and the CSV limit before downlo
   fireEvent.click(await screen.findByRole("tab", { name: "Passwords 1" }));
   const row = (await screen.findByText(/Password reset attempt/)).closest("tr")!;
   expect(within(row).getByText("Not determined")).toBeTruthy();
+  expect(within(row).getByText("Password is not recorded")).toBeTruthy();
   expect(within(row).queryByTitle("Success")).toBeNull();
   expect(within(row).queryByRole("link")).toBeNull();
   fireEvent.click(row);
@@ -233,4 +239,57 @@ it("shows an undetermined password-reset outcome and the CSV limit before downlo
   expect(details.getByText("Not determined")).toBeTruthy();
   const csv = screen.getByRole("link", { name: "Export CSV (first 500 events)" });
   expect(csv.getAttribute("href")).toContain("changes_view=passwords");
+});
+
+it("localizes audit deltas and directory attributes and opens the lockout's account events", async () => {
+  setLocale("ru");
+  const directory = {
+    ...attributeChange, event_db_id: 41, event_id: 5136, change_text: "Изменение атрибута каталога",
+    affected_account: {
+      name: "CN={55555555-1111-4222-9000-555555555555},CN=Policies,DC=example,DC=test",
+      display_name: "Password policy",
+    },
+    change: { kind: "directory_attribute", attribute: "versionNumber", attribute_key: "version_number", observed_value: "3" },
+  };
+  const audit = (id: number, value: string) => ({
+    ...attributeChange, event_db_id: id, event_id: 4719, change_text: "Изменение политики аудита",
+    change: { kind: "audit_policy_changed", observed_value: value },
+  });
+  const lockout = {
+    ...attributeChange, event_db_id: 46, event_id: 4740, change_text: "Блокировка учётной записи",
+    change: { kind: "locked" }, outcome_code: "unknown", caller_computer: { hostname: "client.example.test" },
+    change_problem: { id: 1689, severity: "high" },
+  };
+  const enabled = {
+    ...attributeChange, event_db_id: 47, event_id: 4722, change_text: "Включение учётной записи", change: { kind: "enabled" },
+  };
+  const items = [directory, audit(42, "%%8449"), audit(43, "%%8451"), audit(44, "%%8451, %%8449"), audit(45, "%%8448 %%8450"), lockout, enabled];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => new Response(
+    JSON.stringify(String(input).includes("/data?") ? {
+      contract_id: "sli.report-result.v2", report_key: key, state: "ok", items, has_more: false, window: windowBounds,
+    } : definition), { headers: { "Content-Type": "application/json" } },
+  )));
+  render(<QueryClientProvider client={new QueryClient()}><ReportRenderer reportKey={key}/></QueryClientProvider>);
+  const table = within(await screen.findByRole("table", { name: "Изменения в домене" }));
+  expect(table.getByText("Password policy")).toBeTruthy();
+  expect(table.getByText("Номер версии")).toBeTruthy();
+  expect(table.getByText("Успех и отказ")).toBeTruthy();
+  expect(table.getByText("Нет аудита")).toBeTruthy();
+  expect(table.queryByText(/%%|versionNumber|CN=/)).toBeNull();
+  fireEvent.click(table.getByText("Заблокирована · client.example.test").closest("tr")!);
+  const details = within(screen.getByRole("complementary", { name: "Блокировка учётной записи" }));
+  expect(details.getByText("Заблокирована")).toBeTruthy();
+  expect(details.getByText("client.example.test")).toBeTruthy();
+  expect(details.getByRole("link", { name: /Проблема.*1689/ }).getAttribute("href")).toContain("id=1689");
+  const timeline = new URL(details.getByRole("link", { name: "Открыть события учётной записи" }).getAttribute("href")!, window.location.origin);
+  expect(timeline.pathname).toBe("/app/report/events.journal");
+  expect(timeline.searchParams.get("q")).toBe("example.user");
+  expect(timeline.searchParams.get("domain_id")).toBe("7");
+  fireEvent.click(details.getByRole("button", { name: "Развернуть детали" }));
+  const dialog = within(screen.getByRole("dialog", { name: "Блокировка учётной записи" }));
+  fireEvent.click(dialog.getByRole("button", { name: "Закрыть" }));
+  const currentTable = within(screen.getByRole("table", { name: "Изменения в домене" }));
+  fireEvent.click(currentTable.getByText(/Включение учётной записи/).closest("tr")!);
+  expect(within(await screen.findByRole("complementary", { name: "Включение учётной записи" }))
+    .getByText("Проверьте, что включение учётной записи example.user было согласовано.")).toBeTruthy();
 });

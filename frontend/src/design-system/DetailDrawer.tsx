@@ -3,7 +3,7 @@ import { t } from "../i18n";
 import { Button } from "./Primitives";
 
 /** Side panel for a selected row or entity; traps focus and closes on Escape. */
-export function DetailDrawer({ open, title, subtitle, eyebrow, headerActions, onClose, children, footer, inline: inlineRequested = false, inlineDialog = false, inlineKeyboard = true, responsive = false }: {
+export function DetailDrawer({ open, title, subtitle, eyebrow, headerActions, onClose, children, footer, inline: inlineRequested = false, inlineDialog = false, inlineKeyboard = true, responsive = false, expanded = false }: {
   open: boolean;
   title: string;
   subtitle?: ReactNode;
@@ -17,6 +17,7 @@ export function DetailDrawer({ open, title, subtitle, eyebrow, headerActions, on
   /** A permanently embedded panel can leave keyboard handling to the page. */
   inlineKeyboard?: boolean;
   responsive?: boolean;
+  expanded?: boolean;
 }) {
   const panel = useRef<HTMLElement | null>(null);
   const closeRef = useRef(onClose);
@@ -56,7 +57,7 @@ export function DetailDrawer({ open, title, subtitle, eyebrow, headerActions, on
   }, [open, inline, inlineRequested, inlineDialog, inlineKeyboard]);
 
   if (!open) return null;
-  return <div className="sli-ds-drawer" data-open data-inline={inline || undefined} data-responsive={responsive || undefined}>
+  return <div className="sli-ds-drawer" data-open data-inline={inline || undefined} data-responsive={responsive || undefined} data-expanded={expanded || undefined}>
     {inline ? null : <div className="sli-ds-drawer__scrim" onClick={onClose} aria-hidden="true"/>}
     <aside ref={panel} className="sli-ds-drawer__panel" role={!inline || inlineDialog ? "dialog" : undefined} aria-modal={inline ? undefined : true} aria-labelledby={titleId} tabIndex={inline && !inlineKeyboard ? undefined : -1}
       onKeyDown={inline && !inlineRequested ? (event) => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } } : undefined}>
@@ -76,8 +77,8 @@ export function DetailDrawer({ open, title, subtitle, eyebrow, headerActions, on
 }
 
 /** Definition list for drawer and entity-card facts; missing values are shown explicitly. */
-export function FactList({ facts }: { facts: Array<{ label: string; value: ReactNode }> }) {
-  return <dl className="sli-ds-facts">{facts.map((fact) => <div key={fact.label}>
+export function FactList({ facts, columns = 1 }: { facts: Array<{ label: string; value: ReactNode }>; columns?: 1 | 2 }) {
+  return <dl className="sli-ds-facts" data-columns={columns === 2 ? 2 : undefined}>{facts.map((fact) => <div key={fact.label}>
     <dt>{fact.label}</dt>
     <dd>{fact.value === null || fact.value === undefined || fact.value === "" ? t("table.noValue") : fact.value}</dd>
   </div>)}</dl>;
