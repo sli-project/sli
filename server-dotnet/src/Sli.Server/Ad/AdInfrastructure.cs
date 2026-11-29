@@ -63,6 +63,23 @@ internal static class AdInfrastructure
     }
     static string? ValueCode(JsonNode? value)=>AdInventoryRows.Bool(value) switch{true=>"reports.boolean.yes",false=>"reports.boolean.no",_=>value?.GetValueKind()==System.Text.Json.JsonValueKind.String?"reports.values."+value.ToString():null};
 
+    static string? FactSource(string kind, string field, JsonObject attrs) => (kind, field) switch
+    {
+        ("domain", "ldap_signing_requirement" or "ldap_channel_binding_requirement") when attrs.Text("ldap_policy_dc") is not null => "registry",
+        ("replication_link", _) or ("domain_controller", "replication_state") => "replication_neighbors",
+        ("domain_controller", _) when attrs.Text("dc_diagnostic_source") == "windows_dc" => field switch
+        {
+            "advertising_state" => "netlogon",
+            "connectivity_state" => "ldap_root_dse",
+            "services_state" => "service_manager",
+            "netlogon_state" => "smb_shares",
+            "sysvol_state" => "sysvol",
+            "dns_state" => "dns_srv",
+            _ => null
+        },
+        _ => null
+    };
+
     internal static void SetObservedValue(JsonObject row, JsonNode? value, string prefix = "actual")
     {
         row[prefix + "_value"] = value?.DeepClone();
@@ -118,7 +135,8 @@ internal static class AdInfrastructure
             foreach (var (templateKind, field, template) in ControlTemplates())
             {
                 if (templateKind != kind || !attrs.ContainsKey(field)) continue;
-                var actual = attrs[field]; string? value = actual?.ToString();
+                var actual = attrs.Text(field) == "not_collected" ? null : attrs[field];
+                string? value = actual?.ToString();
                 string qualification = template.Text("authority") == "not_defined" ? "policy_not_defined" : field switch
                 {
                     "ldap_signing_requirement" => value == "require_signing" ? "passed" : value == "not_required" ? "failed" : "not_evaluated",
@@ -126,6 +144,8 @@ internal static class AdInfrastructure
                     "last_replication_result" or "consecutive_failure_count" =>
                         long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var code)
                             ? code == 0 ? "passed" : "failed" : "not_evaluated",
+                    "replication_state" when kind == "domain_controller" =>
+                        value == "single_controller" ? "passed" : "not_evaluated",
                     "last_replication_success_utc" => AdInventoryRows.Date(actual) is {} stamp ? entity.Time("observed_at_utc") - stamp > TimeSpan.FromHours(24) ? "failed" : "passed" : "not_evaluated",
                     "password_min_length" or "password_history_length" or "password_min_age" or "password_max_age" or "password_properties"
                     or "lockout_threshold" or "lockout_duration" or "lockout_observation_window"
@@ -147,6 +167,12 @@ internal static class AdInfrastructure
                 if(row.Text("expected_condition")=="Сборщик должен вернуть passed")row["expected_condition"]="Проверка репликации должна завершиться успешно";
                 bool unset=row.Text("authority")=="not_defined",zero=row.Text("control_id") is "replication.result_code" or "replication.consecutive_failures";
                 var messages= row["presentation_messages"] as JsonObject ?? new();foreach(var(target,code)in new[]{("label","controls."+row.Text("control_id")+".label"),("expected_condition","controls."+(unset?"policy_unset":zero?"zero.expected":row.Text("control_id")+".expected")),("authority_text","authority."+row.Text("authority"))})if(AdPresentation.Message("reports.v2.ad.infrastructure."+code) is {} message)messages[target]=message;
+                if (qualification is "passed" or "failed" && FactSource(kind, field, attrs) is { } source &&
+                    AdPresentation.Message("reports.v2.ad.infrastructure.sources." + source) is { } sourceMessage)
+                {
+                    row["fact_source"] = sourceMessage["text"]?.DeepClone();
+                    messages["fact_source"] = sourceMessage;
+                }
                 if(messages.Count>0 && messages.Parent is null)row["presentation_messages"]=messages;
                 string view = parameters.Text("view") ?? "overview";
                 if (view == "risks" && qualification != "failed" || view is not ("risks" or "overview") && template.Text("category") != view) continue;

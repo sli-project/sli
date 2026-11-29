@@ -67,6 +67,123 @@ public sealed class DirectorySnapshotReaderTests
     }
 
     [Theory]
+    [InlineData("healthy", "passed", "passed", "passed", "passed", "single_controller", "require_signing", "when_supported", 0)]
+    [InlineData("deviation", "failed", "failed", "failed", "failed", null, "not_required", "never", 1)]
+    [InlineData("unavailable", null, null, null, null, null, null, null, 0)]
+    public async Task EmbeddedAdCollectorNormalizesRecordedDcSources(
+        string scenario, string? advertising, string? services, string? shares, string? dns,
+        string? replication, string? signing, string? channelBinding, int neighborCount)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var policy = Policy();
+        var request = DirectorySnapshotReader.Request(policy);
+        request["local_dc"] = LocalDc;
+        request["local_host"] = LocalDc;
+        ReplaceFunction(request, "New-Entry", RootDse);
+        ReplaceFunction(request, "Search-Rows", $$"""
+            function Search-Rows([string]$Dc, [string]$Base, [string]$Filter, [string[]]$Names) {
+                switch -Wildcard ($Filter) {
+                    '(objectClass=domainDNS)' { @{ objectsid=$policy.domain_sid; objectguid='440c6e5e-25aa-4bc0-a94c-5442eef94a10'; objectclass=@('domainDNS') } }
+                    '*userAccountControl*' {
+                        @{ objectguid='440c6e5e-25aa-4bc0-a94c-5442eef94a11'; objectclass=@('computer'); dnshostname='dc.example.test'; name='DC'; distinguishedname='CN=DC,OU=Domain Controllers,DC=example,DC=test' }
+                    }
+                    '(objectClass=nTDSDSA)' {
+                        @{ objectguid='440c6e5e-25aa-4bc0-a94c-5442eef94a12'; objectclass=@('nTDSDSA'); name='NTDS Settings'; distinguishedname='CN=NTDS Settings,CN=DC,CN=Servers,CN=Site,CN=Sites,CN=Configuration,DC=example,DC=test' }
+                    }
+                    '(objectClass=server)' {
+                        @{ serverreference='CN=DC,OU=Domain Controllers,DC=example,DC=test'; dnshostname='dc.example.test' }
+                    }
+                    '(objectClass=*)' {
+                        if ($Filter -eq '(objectClass=*)') {
+                            @{ fsmoroleowner='CN=NTDS Settings,CN=DC,CN=Servers,CN=Site,CN=Sites,CN=Configuration,DC=example,DC=test' }
+                        }
+                    }
+                }
+            }
+            function Get-ItemProperty {
+                param($LiteralPath)
+                if ('{{scenario}}' -eq 'unavailable') { throw [UnauthorizedAccessException]::new() }
+                if ($LiteralPath -like '*\NTDS\*') {
+                    if ('{{scenario}}' -eq 'healthy') { return [pscustomobject]@{ LDAPServerIntegrity=2; LdapEnforceChannelBinding=1 } }
+                    return [pscustomobject]@{ LDAPServerIntegrity=1; LdapEnforceChannelBinding=0 }
+                }
+                [pscustomobject]@{ SysVolReady=1 }
+            }
+            function Get-SmbShare {
+                if ('{{scenario}}' -eq 'unavailable') { throw [UnauthorizedAccessException]::new() }
+                [pscustomobject]@{ Name='SYSVOL' }
+                if ('{{scenario}}' -eq 'healthy') { [pscustomobject]@{ Name='NETLOGON' } }
+            }
+            function Get-Service {
+                if ('{{scenario}}' -eq 'unavailable') { throw [UnauthorizedAccessException]::new() }
+                'NTDS','DNS','Netlogon','KDC','W32Time','DFSR' | ForEach-Object {
+                    [pscustomobject]@{ Name=$_; Status=if ($_ -eq 'KDC' -and '{{scenario}}' -eq 'deviation') { 'Stopped' } else { 'Running' } }
+                }
+            }
+            function Get-CimInstance {
+                [pscustomobject]@{ State=if ('{{scenario}}' -eq 'healthy') { 4 } else { 5 } }
+            }
+            function Resolve-DnsName {
+                if ('{{scenario}}' -eq 'unavailable') { throw [TimeoutException]::new() }
+                $target = if ('{{scenario}}' -eq 'healthy') { 'dc.example.test.' } else { 'dc2.example.test.' }
+                [pscustomobject]@{ NameTarget=$target; Type='SRV'; Port=389 }
+            }
+            """);
+        ReplaceFunction(request, "Invoke-DcLocator", $$"""
+            function Invoke-DcLocator {
+                switch ('{{scenario}}') {
+                    'healthy' { @{ code=0; output="           DC: \\dc.example.test" } }
+                    'deviation' { @{ code=1; output='Status = 1355 0x54b' } }
+                }
+            }
+            """);
+        ReplaceFunction(request, "Read-DcRootDse", $$"""
+            function Read-DcRootDse {
+                Add-Type -AssemblyName System.DirectoryServices.Protocols
+                switch ('{{scenario}}') {
+                    'healthy' { 'dc.example.test' }
+                    'deviation' { throw [DirectoryServices.Protocols.LdapException]::new(81) }
+                    'unavailable' { throw [DirectoryServices.Protocols.LdapException]::new(85) }
+                }
+            }
+            """);
+        ReplaceFunction(request, "Read-ReplicationNeighbors", $$"""
+            function Read-ReplicationNeighbors {
+                switch ('{{scenario}}') {
+                    'unavailable' { throw [UnauthorizedAccessException]::new() }
+                    'deviation' {
+                        [pscustomobject]@{ SourceServer='dc2.example.test'; PartitionName='DC=example,DC=test';
+                            LastReplicationAttempt=[datetime]'2026-11-28T17:00:00Z'; LastReplicationSuccess=[datetime]::MinValue;
+                            ConsecutiveFailureCount=2; LastReplicationResult=1722 }
+                    }
+                }
+            }
+            """);
+        var raw = await DirectorySnapshotReader.RunCollectorAsync(policy.ModuleId, request, CancellationToken.None);
+        var families = AdSnapshotModule.Normalize(raw, policy, Helpers.Now);
+        var health = families["ad_domain_health"].Data["records"]!.AsArray();
+        var controller = Assert.Single(health, item => item?["attributes"]?["dns_host_name"]?.ToString() == LocalDc)!["attributes"]!;
+        foreach (var (field, value) in new (string, string?)[]
+        {
+            ("advertising_state", advertising), ("connectivity_state", advertising), ("services_state", services),
+            ("netlogon_state", shares), ("sysvol_state", shares), ("dns_state", dns)
+        }) Assert.Equal(value, controller[field]?.ToString());
+        Assert.Equal(replication, controller["replication_state"]?.ToString());
+        Assert.DoesNotContain(health, row => row?["identity"]?["kind"]?.ToString() == "domain_controller" && row["attributes"]!.AsObject().ContainsKey("netlogon_state"));
+        var neighbors = health.Where(row => row?["attributes"]?["last_replication_result"] is not null).ToArray();
+        Assert.Equal(neighborCount, neighbors.Length);
+        if (neighborCount > 0)
+        {
+            Assert.Equal(1722, neighbors[0]!["attributes"]!["last_replication_result"]!.GetValue<int>());
+            Assert.Null(neighbors[0]!["attributes"]!["last_replication_success_utc"]);
+        }
+        var posture = families["ad_domain_posture"].Data["records"]!.AsArray();
+        var domain = Assert.Single(posture, item => item?["identity"]?["kind"]?.ToString() == "domain")!["attributes"]!;
+        Assert.Equal(signing, domain["ldap_signing_requirement"]?.ToString());
+        Assert.Equal(channelBinding, domain["ldap_channel_binding_requirement"]?.ToString());
+    }
+
+    [Theory]
     [InlineData("example.test", "observed", 131075)]
     [InlineData("different.example.test", "parse_error", null)]
     public async Task EmbeddedGpoCollectorInventoriesPolicyWithoutGpmcAndConfinesLocalGpt(string uncHost, string state, int? version)
