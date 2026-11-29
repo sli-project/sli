@@ -166,7 +166,7 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
           : boundedGpoText(row.display_name) ?? "—"}
       </span>{label && <div className="sli-ds-text-muted">{label}</div>}</>;
     } },
-    { key: "parts", label: t("reports.gpo.parts"), width: "17%", wrap: true, hiddenByDefault: false, render: (row) => <PolicyParts policy={row}/> },
+    { key: "parts", label: t("reports.gpo.parts"), width: "17%", hiddenByDefault: false, render: (row) => <PolicyParts policy={row}/> },
     { key: "link_count", label: t("reports.gpo.links"), width: "8%", sortable: true, hiddenByDefault: false,
       render: (row) => jump(row, "links", row.link_count) },
     { key: "setting_count", label: t("reports.gpo.setting_count"), width: "8%", kind: "number", hiddenByDefault: false,

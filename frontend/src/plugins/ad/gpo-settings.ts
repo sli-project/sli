@@ -8,6 +8,8 @@ export type Setting = { id: string; side: "computer" | "user"; setting_name?: st
 type DisplayFormat = "flag" | "inverted" | "seconds" | "minute" | "hour" | "day" | "characters" | "attempts" | "passwords";
 type KnownSetting = [MessageKey, DisplayFormat, MessageKey?];
 
+const efsRecoveryPurposeOid = [1, 3, 6, 1, 4, 1, 311, 10, 3, 4, 1].join(".");
+
 const registryPolicies: Record<string, KnownSetting> = {
   "system\\currentcontrolset\\control\\lsa\\nolmhash": ["reports.gpo.registry.no_lm_hash", "flag"],
   "system\\currentcontrolset\\control\\lsa\\scenoapplylegacyauditpolicy": ["reports.gpo.registry.use_audit_subcategories", "flag"],
@@ -189,7 +191,7 @@ export function displaySetting(row: Setting) {
   const format = known?.[1] ?? (name?.toLowerCase() === "boolean" ? "flag" : undefined);
   const principals = row.category === "User Rights Assignment" && rawValue && !masked
     ? [...new Set(rawValue.split(/\r?\n/).map((principal) => principal.trim()).filter(Boolean))] : [];
-  const displayValue = key === "purpose" && value === "1.3.6.1.4.1.311.10.3.4.1"
+  const displayValue = key === "purpose" && value === efsRecoveryPurposeOid
     ? t("reports.gpo.security.efs") : key === "purpose" && /^\d+(?:\.\d+)+$/.test(value ?? "") ? undefined : value;
   return { ...row, category, setting_name: known ? t(known[0]) : certificate ? t(certificate) : settingName || category, path, principals,
     value_display: masked ? t(registry ? "reports.gpo.masked_registry" : "reports.gpo.masked_setting")

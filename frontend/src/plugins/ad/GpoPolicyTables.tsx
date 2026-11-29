@@ -1,10 +1,17 @@
 import type { ReactNode } from "react";
 import { DataTable, Select, useDateFormatters, type TableColumn } from "../../design-system";
+import { Icon } from "../../design-system/Icon";
 import { periodLabel } from "../../design-system/PeriodPicker";
 import { t } from "../../i18n";
 import { boundedGpoText, isDn, isSid } from "./gpo-settings";
 
 export const sides = ["computer", "user"] as const;
+const partStateIcons = {
+  configured_disabled: "close",
+  configured_empty: "report",
+  configured_enabled: "check",
+  not_observed: "info",
+} as const;
 export type Side = typeof sides[number];
 export const periods = ["24h", "7d", "30d", "90d"] as const;
 export type GpoPeriod = typeof periods[number];
@@ -19,7 +26,7 @@ export function PolicyParts({ policy }: {
   policy: { gpo_status?: string; computer_setting_count?: number | null; user_setting_count?: number | null };
 }) {
   const status = policy.gpo_status;
-  return <>{sides.map((side) => {
+  return <span className="sli-ds-cell-with-icon">{sides.map((side) => {
     const disabledStatus = side === "computer" ? "ComputerSettingsDisabled" : "UserSettingsDisabled";
     const otherDisabled = side === "computer" ? "UserSettingsDisabled" : "ComputerSettingsDisabled";
     const state = status === disabledStatus || status === "AllSettingsDisabled" ? "configured_disabled"
@@ -27,8 +34,11 @@ export function PolicyParts({ policy }: {
         ? policy[`${side}_setting_count`] === 0 ? "configured_empty" : "configured_enabled"
         : "not_observed";
     const label = t("reports.gpo.part_state", { part: t(`reports.gpo.${side}`), state: t(`reports.gpo.${state}`) });
-    return <div key={side} className={state === "configured_enabled" ? undefined : "sli-ds-text-muted"}>{label}</div>;
-  })}</>;
+    return <span key={side} role="img" aria-label={label} title={label}
+      className={`sli-ds-cell-with-icon${state === "configured_enabled" ? " sli-ds-text-success" : ""}`}>
+      <Icon name={side}/><Icon name={partStateIcons[state]}/>
+    </span>;
+  })}</span>;
 }
 
 export function GpoChangePeriod({ value, onChange, window }: {

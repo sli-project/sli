@@ -136,7 +136,7 @@ function renderReport() {
   </QueryClientProvider>);
 }
 
-it("keeps source failures off policy rows and mutes only the known empty part", async () => {
+it("keeps source failures off policy rows and labels each part's status icon", async () => {
   inventoryPolicies = [{ ...policies[0], gpo_status: "AllSettingsEnabled", computer_setting_count: 3, user_setting_count: 0,
     reasons: [{ code: "source_failed", category: "unverified", title: "Required source could not be read" },
       { code: "gpt_unavailable", category: "unverified", title: "GPT unavailable" },
@@ -145,10 +145,10 @@ it("keeps source failures off policy rows and mutes only the known empty part", 
   renderReport();
   const row = await screen.findByRole("row", { name: /Linked policy/ });
   expect(row.textContent).not.toMatch(/Required source could not be read|GPT unavailable|Enabled side without settings/);
-  expect(within(row).getByText("User: Enabled, no settings").classList.contains("sli-ds-text-muted")).toBe(true);
-  expect(within(row).getByText("Computer: Enabled").classList.contains("sli-ds-text-muted")).toBe(false);
+  expect(within(row).getByRole("img", { name: "User: Enabled, no settings" }).title).toBe("User: Enabled, no settings");
+  expect(within(row).getByRole("img", { name: "Computer: Enabled" })).toBeTruthy();
   const updated = await screen.findByRole("row", { name: /Updated policy/ });
-  expect(within(updated).getByText("User: Enabled")).toBeTruthy();
+  expect(within(updated).getByRole("img", { name: "User: Enabled" })).toBeTruthy();
 });
 
 function openAddress(address: string) {
@@ -359,7 +359,7 @@ it("shows the default policy columns and lets users show user versions", async (
   expect(within(table).getByRole("columnheader", { name: "Links" })).toBeTruthy();
   expect(within(table).getByRole("columnheader", { name: "Computer AD / SYSVOL" })).toBeTruthy();
   expect(within(table).queryByRole("columnheader", { name: "User AD / SYSVOL" })).toBeNull();
-  expect(within(table).getByText("User: Disabled")).toBeTruthy();
+  expect(within(table).getByRole("img", { name: "User: Disabled" })).toBeTruthy();
   expect(within(table).queryByRole("columnheader", { name: "Owner" })).toBeNull();
   expect(screen.getByRole("button", { name: "Unlinked" })).toBeTruthy();
   expect(within(table).getAllByTitle("Modified in the last 7 days").length).toBeGreaterThan(0);
