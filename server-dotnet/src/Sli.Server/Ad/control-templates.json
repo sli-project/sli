@@ -80,8 +80,8 @@
     "control_id": "domain.machine_account_quota",
     "category": "policies",
     "label": "MachineAccountQuota",
-    "expected_condition": "0",
-    "authority": "report_rule_v1"
+    "expected_condition": "Требование не задано",
+    "authority": "not_defined"
   },
   "domain:ldap_signing_requirement": {
     "control_id": "domain.ldap_signing",

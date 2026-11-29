@@ -61,6 +61,9 @@ internal static class AdUserCard
                 new[] { 4624, 4625 }, start, end, domain, sid.ToUpperInvariant(), names, zone);
             foreach (string key in new[] { "timeline", "computers", "logon_days", "logon_totals" })
                 card[key] = JsonNode.Parse(rows[0].Text(key) ?? "null");
+            var workplaces = await AdLastWorkplace.ReadAsync(db, [domain], [sid.ToLowerInvariant()], ct,
+                configuration, request.Facts, request.Access, request.Action);
+            card["last_workplace"] = workplaces.GetValueOrDefault((domain, sid.ToLowerInvariant()))?.DeepClone();
             activity = LatestActivity(safe, rows[0]["last_logon_utc"]);
             card["activity_at"] = activity.Value?.DeepClone();
             card["activity_source"] = activity.Source;

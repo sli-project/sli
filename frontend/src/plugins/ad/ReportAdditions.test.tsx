@@ -46,7 +46,7 @@ it("shows the workplace and URL-encodes the exact account and domain filter", ()
 
 it("shows a dash and keeps logon navigation available when the workplace is absent", () => {
   setLocale("en");
-  render(<LastWorkplace compact row={{ sam: "synthetic-account" }}/>);
+  render(<LastWorkplace compact row={{ sam: "synthetic-account", domain_id: 2 }}/>);
   expect(screen.getByText("—")).toBeTruthy();
   expect(screen.getByRole("link", { name: "All user logons" })).toBeTruthy();
 });
