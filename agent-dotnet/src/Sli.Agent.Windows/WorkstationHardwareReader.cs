@@ -21,6 +21,10 @@ public static class WorkstationHardwareReader
         function Read-Text($bytes) {
             if ($null -ne $bytes) { return (-join ($bytes | Where-Object { $_ -ne 0 } | ForEach-Object { [char]$_ })).Trim() }
         }
+        function Read-FirmwareText($value) {
+            $text = ([string]$value).Trim()
+            if ($text -and $text -notmatch '^(Default string|Undefined|Unknown|Not specified|Not applicable|None|System (product name|serial number|manufacturer)|To be filled by O\.?E\.?M\.?)$') { return $text }
+        }
         function Disk-Identity($disk) {
             if ($disk.SerialNumber -and $disk.SerialNumber.Trim() -notmatch '^(0+|Unknown|None|Default string)$') { return $disk.SerialNumber.Trim() }
             return $disk.PNPDeviceID
@@ -37,7 +41,10 @@ public static class WorkstationHardwareReader
             $enabled = try { $result = Invoke-CimMethod -InputObject $tpm -MethodName IsEnabled; if ($result.ReturnValue -eq 0) { $result.IsEnabled } } catch { $null }
             if ($enabled -is [bool]) { $enabled } else { $tpm.IsEnabled_InitialValue }
         }
-        $secureBoot = try { Confirm-SecureBootUEFI } catch { $null }
+        $secureBoot = try { Confirm-SecureBootUEFI } catch {
+            $flag = try { Get-ItemPropertyValue -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -Name UEFISecureBootEnabled } catch { $null }
+            if ($flag -is [int] -and $flag -in 0,1) { $flag -eq 1 }
+        }
         $system = $null
         $firmware = $null
         $serial = $null
@@ -46,8 +53,15 @@ public static class WorkstationHardwareReader
             $date = if ($bios[0].ReleaseDate) { $bios[0].ReleaseDate.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
             $firmware = @(@{version=$bios[0].SMBIOSBIOSVersion; date=$date})
         }
-        if ($computer.Count -eq 1) {
-            $system = @(@{manufacturer=$computer[0].Manufacturer; model=$computer[0].Model; serial=$serial})
+        $model = if ($computer.Count -eq 1) { Read-FirmwareText $computer[0].Model }
+        $manufacturer = if ($computer.Count -eq 1) { Read-FirmwareText $computer[0].Manufacturer }
+        if (-not $model -or -not $manufacturer) {
+            $registry = try { Get-ItemProperty -LiteralPath 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS' } catch { $null }
+            if (-not $model) { $model = Read-FirmwareText $registry.SystemProductName }
+            if (-not $manufacturer) { $manufacturer = Read-FirmwareText $registry.SystemManufacturer }
+        }
+        if ($model -or $manufacturer -or (Read-FirmwareText $serial)) {
+            $system = @(@{manufacturer=$manufacturer; model=$model; serial=$serial})
         }
         $snapshot = [ordered]@{
             computer = $system;
