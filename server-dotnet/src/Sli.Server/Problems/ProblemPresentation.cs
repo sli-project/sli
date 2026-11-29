@@ -90,6 +90,27 @@ public static class ProblemPresentation
         "semantic.qw.file-acl-broad-write" => "file_acl_broad_write", "" => null, var rule => rule };
 
     internal static bool CatalogDetection(string rule) => rule is "semantic.qw.privileged-group-addition" or "semantic.qw.security-log-cleared" or "semantic.qw.audit-disabled";
+    private static JsonArray AttackAddresses(JsonObject finding, JsonNode? facts, JsonNode? aliases)
+    {
+        var present = ProblemJson.Array(facts?["address_members"] ?? facts?["addresses"] ?? aliases?["addresses"])
+            .Select(ProblemJson.Text).Append(ProblemJson.Text(facts?["source"]));
+        var observed = ProblemJson.Array(finding["queue_attack_addresses"]).Select(ProblemJson.Text);
+        var addresses = observed.Concat(present)
+            .Select(value => System.Net.IPAddress.TryParse(value, out var ip)
+                && !System.Net.IPAddress.IsLoopback(ip) && !ip.Equals(System.Net.IPAddress.Any) && !ip.Equals(System.Net.IPAddress.IPv6Any)
+                    ? ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4().ToString() : ip.ToString() : null)
+            .OfType<string>().Distinct(StringComparer.Ordinal).Take(200);
+        return new JsonArray(addresses.Select(value => (JsonNode?)JsonValue.Create(value)).ToArray());
+    }
+
+    private static JsonArray AttackAccounts(JsonNode? facts, JsonNode? aliases)
+    {
+        var names = ProblemJson.Array(facts?["accounts"] ?? aliases?["accounts"])
+            .Select(ProblemJson.Text).Prepend(ProblemJson.Text(facts?["account"]))
+            .Where(name => !string.IsNullOrWhiteSpace(name)).Distinct(StringComparer.OrdinalIgnoreCase);
+        return new JsonArray(names.Select(name => (JsonNode?)JsonValue.Create(EscapePasswordAccount(name))).ToArray());
+    }
+
     internal static bool IsDcCatalogFinding(string rule) => rule is "semantic.security.dc_scheduled_task_created" or "semantic.security.dc_service_installed";
     internal static bool IsPasswordFinding(string rule) => rule is "semantic.qw.password-brute-force" or "semantic.qw.password-spray";
 
@@ -483,7 +504,8 @@ public static class ProblemPresentation
         if (queue) {
             var parameters = RuleParameters(finding, access, language);
             if (IsPasswordFinding(rule)) {
-                var source = access.Fields("identity_basic", "technical") ? parameters["source"] : null;
+                var source = access.Fields("identity_basic", "technical") &&
+                    System.Net.IPAddress.TryParse(ProblemJson.Text(parameters["source"]), out _) ? parameters["source"] : null;
                 row["actor_text"] = source?.DeepClone();
                 messages.Remove("actor_text");
                 JsonNode? entity = parameters["account"];
@@ -550,13 +572,14 @@ public static class ProblemPresentation
                 bool identityAllowed = access.Fields("identity_basic");
                 bool sourceAllowed = access.Fields("identity_basic", "technical");
                 queueRow["queue_attack"] = new JsonObject {
-                    ["accounts"] = identityAllowed && (witnesses?["accounts"] ?? aliases?["accounts"]) is JsonArray accounts
-                        ? new JsonArray(accounts.Select(account => (JsonNode?)JsonValue.Create(EscapePasswordAccount((string?)account))).ToArray()) : null,
-                    ["addresses"] = sourceAllowed ? (witnesses?["addresses"] ?? aliases?["addresses"])?.DeepClone() : null,
+                    ["accounts"] = identityAllowed ? AttackAccounts(witnesses, aliases) : null,
+                    ["addresses"] = sourceAllowed ? AttackAddresses(finding, witnesses, aliases) : null,
                     ["account_count"] = identityAllowed ? witnesses?["account_count"]?.DeepClone() : null,
                     ["address_count"] = sourceAllowed ? witnesses?["address_count"]?.DeepClone() : null,
                     // Only a published threshold total counts attempts beyond the retained evidence.
-                    ["event_count"] = witnesses?["version"] is not null ? witnesses["attempts"]?.DeepClone() : null
+                    ["event_count"] = witnesses?["version"] is not null ? witnesses["attempts"]?.DeepClone() : null,
+                    ["source_attack"] = ProblemJson.Bool(witnesses?["source_attack"]),
+                    ["successful_sign_in"] = ProblemJson.Bool(witnesses?["password_success"])
                 };
             }
         }

@@ -17,6 +17,8 @@ import { AgentStatus, formatAgentStatus } from "../../plugins/ad/ReportAdditions
 type Row = Record<string, unknown>;
 type ObservationRow = Row & { observationKey: string };
 type StoredLogonRow = {
+  user_display_name: string | undefined;
+  event_ids: string[];
   row_id: string;
   observed_at_utc: string | undefined;
   user_name: string | undefined;
@@ -42,6 +44,16 @@ export function LogonComputerName({ row }: { row: Row }) {
   </span>;
 }
 
+export function logonObservationState(row: Row) {
+  switch (row.observation_state) {
+    case "observed": return t("reports.computers.logons_observed");
+    case "empty_unverified": return t("reports.computers.logons_no_observations");
+    case "partial": return t("reports.computers.logons_partial");
+    case "not_collected": return t("reports.computers.logons_not_collected");
+    default: return dash();
+  }
+}
+
 export function ComputerLogonsEmpty({ state }: { state: unknown }) {
   switch (state) {
     case "not_collected": return <p role="status">{t("reports.computers.logons_not_collected")}</p>;
@@ -54,7 +66,9 @@ export function ComputerLogonsEmpty({ state }: { state: unknown }) {
 
 export function computerLogonsLink(row: Row, period?: URLSearchParams) {
   const domain = id(row.domain_id);
-  return path("ad.computer-logons", { ...Object.fromEntries(period ?? []), ...(domain ? { domain } : {}), q: text(row.dns_host_name) ?? text(row.display_name) ?? "" });
+  const station = id(row.entity_id);
+  return path("ad.computer-logons", { ...Object.fromEntries(period ?? []), ...(domain ? { domain } : {}),
+    ...(station ? { station } : {}), q: text(row.dns_host_name) ?? text(row.display_name) ?? "" });
 }
 
 function eventHref(value: unknown) {
@@ -68,31 +82,48 @@ function matchText(value: string, query: string) {
   return <>{value.slice(0, match)}<mark>{value.slice(match, match + query.length)}</mark>{value.slice(match + query.length)}</>;
 }
 
-export function computerInventoryColumns(columns: ReportColumnDto[], timeZone: string, select: (row: Row) => void, query = ""): TableColumn<Row>[] {
-  const displayed = ["display_name", "computer_type", "operating_system", "enabled", "ou_path", "last_logon_utc", "ip_addresses", "laps_state", "sli_agent"];
+export function computerEntityHref(value: unknown, returnTo = currentReportUrl()) {
+  const entity = id(value);
+  return entity ? withReturnTo("/app/entities/" + entity, returnTo) : null;
+}
+
+function currentReportUrl() {
+  return window.location.pathname + window.location.search;
+}
+
+export function computerInventoryColumns(columns: ReportColumnDto[], timeZone: string, select: (row: Row) => void, query = "", canOpenEntity = false, returnTo?: string): TableColumn<Row>[] {
+  const displayed = ["display_name", "computer_type", "operating_system", "enabled", "ou_path", "last_logon_utc", "ip_addresses", "laps_state", "sli_agent", "reason"];
   const q = query.trim();
   return tableColumns(columns, timeZone)
     .filter(({ key }) => displayed.includes(key))
     .sort((a, b) => displayed.indexOf(a.key) - displayed.indexOf(b.key))
     .map((column) => {
       const overrides: Record<string, Partial<TableColumn<Row>>> = {
-        display_name: { render: (row) => {
+        display_name: { minWidth: "calc(var(--sli-field-min-width) * .6)", render: (row) => {
           const name = text(row.display_name) ?? dash();
           const dns = text(row.dns_host_name);
           const matchesDns = dns && q && dns.toLocaleLowerCase().includes(q.toLocaleLowerCase()) && !name.toLocaleLowerCase().includes(q.toLocaleLowerCase());
-          return <><button type="button" className="sli-ds-table__link" onClick={(event) => {
-            event.stopPropagation(); select(row);
-          }}>{typeof row.enabled === "boolean" ? <span role="img"
-            aria-label={t(row.enabled ? "reports.computers.enabled" : "reports.computers.disabled")}>{row.enabled ? "✓" : "−"} </span> : null}{matchText(name, q)}</button>
+          const href = canOpenEntity ? computerEntityHref(row.entity_id, returnTo) : null;
+          const label = <>{typeof row.enabled === "boolean" ? <span role="img"
+            aria-label={t(row.enabled ? "reports.computers.enabled" : "reports.computers.disabled")}>{row.enabled ? "✓" : "−"} </span> : null}{matchText(name, q)}</>;
+          return <>{href ? <a href={href} onClick={(event) => event.stopPropagation()}>{label}</a>
+            : <button type="button" className="sli-ds-table__link" onClick={(event) => {
+              event.stopPropagation(); select(row);
+            }}>{label}</button>}
             {matchesDns && dns ? <small className="sli-ds-muted">{matchText(dns, q)}</small> : null}</>;
         } },
         computer_type: { label: t("reports.ad.computers.role"), render: (row) => computerRole(row.computer_type) },
         operating_system: { render: (row) => computerOs(row) ?? dash() },
         last_logon_utc: { label: t("reports.computers.last_logon"),
-          render: (row) => computerLastLogon(row, (stamp) => formatZonedDateTime(stamp, timeZone)), sortable: false },
-        ip_addresses: { label: t("reports.computers.dns"), render: (row) => matchText(addressText(row) ?? dash(), q) },
-        laps_state: { label: t("reports.computers.laps"), kind: "datetime", value: (row) => record(row.laps).expiration_utc, render: undefined },
-        sli_agent: { label: t("reports.computers.agent"), render: (row) => formatAgentStatus(row, timeZone) },
+          render: (row) => computerLastLogon(row, (stamp) => formatZonedDateTime(stamp, timeZone)) },
+        ip_addresses: { label: t("reports.computers.dns"), render: (row) => {
+          const observed = text(record(row.dns_ip).observed_at_utc);
+          const addresses = addressText(row);
+          return addresses && observed ? <>{matchText(addresses, q)} <small className="sli-ds-muted">
+            {formatZonedDateTime(observed, timeZone, { withYear: false })}</small></> : dnsStatus(row);
+        } },
+        laps_state: { label: t("reports.computers.laps"), render: (row) => lapsExpiration(row, (stamp) => formatZonedDateTime(stamp, timeZone)) },
+        sli_agent: { label: t("reports.computers.agent"), render: (row) => formatAgentStatus(row, timeZone, true) },
       };
       return { ...column, ...overrides[column.key], hiddenByDefault: column.key === "display_name" ? undefined : false };
     });
@@ -146,7 +177,25 @@ function ComputerImportant({ row }: { row: Row }) {
   </>;
 }
 
-function ComputerFacts({ row }: { row: Row }) {
+function dnsStatus(row: Row) {
+  switch (record(row.dns_ip).state) {
+    case "failed": case "error": return t("reports.computers.dns_error");
+    case "denied": case "forbidden": return t("reports.computers.access_denied");
+    default: return dash();
+  }
+}
+
+function lapsExpiration(row: Row, formatDateTime: (stamp: string) => string) {
+  const laps = record(row.laps);
+  const expiration = text(laps.expiration_utc);
+  if (expiration) return [formatDateTime(expiration), laps.state === "expired"
+    ? t("reports.v2.ad.computers.v6.columns.laps_state.labels.expired") : null].filter(Boolean).join(" · ");
+  const states = [row.laps_password_expiration_status, row.legacy_laps_password_expiration_status];
+  if (states.some((state) => state === "denied" || state === "forbidden")) return t("reports.computers.access_denied");
+  return states.some((state) => state === "error" || state === "failed") ? t("reports.computers.laps_error") : dash();
+}
+
+export function ComputerFacts({ row }: { row: Row }) {
   const { formatDateTime } = useDateFormatters();
   const dns = record(row.dns_ip);
   const laps = record(row.laps);
@@ -158,22 +207,24 @@ function ComputerFacts({ row }: { row: Row }) {
       <FactList facts={[
         { label: t("reports.computers.account"), value: typeof row.enabled === "boolean" ? t(row.enabled ? "reports.computers.enabled" : "reports.computers.disabled") : null },
         { label: t("reports.computers.ou"), value: text(row.ou_path) },
+        { label: t("reports.computers.distinguished_name"), value: text(row.distinguished_name) },
+        { label: t("reports.computers.dns_host"), value: text(row.dns_host_name) },
         { label: t("reports.ad.computers.role"), value: computerRole(row.computer_type) },
-        { label: t("reports.computers.os"), value: computerOs(row) },
+        { label: t("reports.computers.os"), value: [computerOs(row), text(row.operating_system_version), text(row.operating_system_build)].filter(Boolean).join(" · ") || null },
         { label: t("reports.computers.last_logon"), value: computerLastLogon(row, formatDateTime, true) },
       ]}/>
     </section>
-    {address ? <section>
+    <section>
       <h3 className="sli-ds-section-title">{t("reports.computers.addresses")}</h3>
-      <FactList facts={[{ label: t("reports.computers.dns"), value: address },
-        { label: t("reports.computers.observed"), value: formatDateTime(text(dns.observed_at_utc)) }]}/>
-    </section> : null}
-    {text(laps.expiration_utc) ? <section>
+      <FactList facts={[{ label: t("reports.computers.dns"), value: address ?? dnsStatus(row) },
+        { label: t("reports.computers.observed"), value: text(dns.observed_at_utc) ? formatDateTime(text(dns.observed_at_utc)) : null }]}/>
+    </section>
+    <section>
       <h3 className="sli-ds-section-title">{t("reports.computers.laps")}</h3>
-      <FactList facts={[{ label: t("reports.computers.expiration"), value: <>{formatDateTime(text(laps.expiration_utc))}
-          {laps.state === "expired" ? ` · ${t("reports.v2.ad.computers.v6.columns.laps_state.labels.expired")}` : null}</> }]}/>
-    </section> : null}
-    {["installed", "silent", "absent"].includes(String(agent.state)) ? <section>
+      <FactList facts={[{ label: t("reports.computers.expiration"), value: lapsExpiration(row, formatDateTime) },
+        ...(text(laps.source_attribute) ? [{ label: t("reports.computers.attribute"), value: text(laps.source_attribute) }] : [])]}/>
+    </section>
+    {Object.keys(agent).length ? <section>
       <h3 className="sli-ds-section-title">{t("reports.computers.agent")}</h3>
       <FactList facts={[
         { label: t("reports.computers.registration"), value: <AgentStatus row={row}/> },
@@ -266,9 +317,11 @@ function Observations({ row, params, strip }: { row: Row; params: string; strip:
   </>;
 }
 
-function StoredLogons({ computer, destination, params, timeZone }: { computer: string; destination: string; params: string; timeZone: string }) {
+function StoredLogons({ computer, params, timeZone }: { computer: string; params: string; timeZone: string }) {
   const [pageSize, setPageSize] = useState(50);
   const [index, setIndex] = useState(0);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [group, setGroup] = useState<string | null>(null);
   const query = useInfiniteQuery({
     queryKey: ["report-v2", "computer-stored-logons", computer, params, pageSize],
     queryFn: ({ pageParam }) => {
@@ -288,61 +341,79 @@ function StoredLogons({ computer, destination, params, timeZone }: { computer: s
   if (query.isLoading) return <ReportState state="loading"/>;
   if (page?.state === "denied" || query.error instanceof ApiResponseError && query.error.status === 403) return <ReportState state="denied"/>;
   if (query.isError || page?.state === "error") return <ReportState state="error" subject={subject} onRetry={() => void query.refetch()}/>;
-  const host = (value: string) => value.trim().replace(/\.$/, "").toLowerCase();
-  const sourceOf = (row: Row) => {
-    const source = text(row.source);
-    const name = text(row.workstation_name) ?? source?.split(" / ")[0];
-    if (name && host(name) === host(destination)) return text(row.ip_address) ?? source?.split(" / ")[1];
-    return source;
-  };
-  const rows: StoredLogonRow[] = (page?.items ?? []).map((row) => ({
+  if (!page?.items.length) return <ComputerLogonsEmpty state={page?.coverage.observation_state ?? page?.state}/>;
+
+  const rows: StoredLogonRow[] = page.items.map((row) => ({
     row_id: String(row.row_id), observed_at_utc: text(row.observed_at_utc), user_name: text(row.user_name),
-    logon_type: text(row.logon_type), source: sourceOf(row),
-    repeat_count: Number(row.repeat_count), source_event_id: id(row.source_event_id),
+    user_display_name: text(row.user_display_name), logon_type: text(row.logon_type), source: text(row.source),
+    repeat_count: Number(row.repeat_count ?? 1), source_event_id: id(row.source_event_id),
+    event_ids: Array.isArray(row.source_event_ids) ? [...new Set(row.source_event_ids.map(id).filter((value): value is string => Boolean(value)))] : [],
   }));
+  const opened = rows.find((row) => row.row_id === selected) ?? rows[0];
+  const href = opened.repeat_count === 1 ? eventHref(opened.source_event_id) : null;
+  const formatTime = (at: string | undefined) => formatZonedDateTime(at, timeZone, { seconds: true });
+  const eventCell = (row: StoredLogonRow) => {
+    if (row.repeat_count > 1) return row.event_ids.length === row.repeat_count
+      ? <Button variant="ghost" aria-expanded={group === row.row_id} onClick={(event) => {
+        event.stopPropagation();
+        setSelected(row.row_id); setGroup(group === row.row_id ? null : row.row_id);
+      }}>{t("reports.computers.open_events", { count: formatNumber(row.repeat_count) })}</Button> : dash();
+    const link = eventHref(row.source_event_id);
+    return link ? <a href={link} onClick={(event) => event.stopPropagation()}>#{row.source_event_id}</a> : dash();
+  };
   const columns: TableColumn<StoredLogonRow>[] = [
-    { key: "observed_at_utc", label: t("reports.v2.ad.computer-logons.detail.columns.time.label"), render: (row) => {
-      const time = formatZonedDateTime(row.observed_at_utc, timeZone, { seconds: true });
-      const href = eventHref(row.source_event_id);
-      return href ? <a href={href} aria-label={`${t("reports.computers.open_event")} · ${time}`}>{time}</a> : time;
-    } },
-    { key: "user_name", label: t("reports.v2.ad.computer-logons.detail.columns.user.label"), render: (row) => {
-      return <>{row.user_name ?? dash()}{row.repeat_count > 1 ? ` ×${formatNumber(row.repeat_count)}` : null}</>;
-    } },
-    { key: "logon_type", label: t("reports.v2.ad.computer-logons.detail.columns.type.label"), render: (row) => {
-      if (!row.logon_type) return dash();
-      const key = `reports.v2.ad.computer-logons.detail.types.${row.logon_type}` as MessageKey;
-      const label = t(key);
-      return label === key ? row.logon_type : label;
-    } },
-    ...(rows.some((row) => row.source) ? [{ key: "source", label: t("reports.v2.ad.computer-logons.detail.columns.source.label") }] : []),
+    { key: "observed_at_utc", label: t("reports.v2.ad.computer-logons.detail.columns.time.label"), render: (row) => formatTime(row.observed_at_utc) },
+    { key: "user_display_name", label: t("reports.v2.ad.computer-logons.detail.columns.user.label") },
+    { key: "user_name", label: t("reports.computers.account"), render: (row) => <>
+      {row.user_name ?? dash()}{row.repeat_count > 1 ? " ×" + formatNumber(row.repeat_count) : null}</> },
+    { key: "source_event_id", label: t("reports.computers.source_event"), render: eventCell },
   ];
-  return <DataTable caption={subject} columns={columns} rows={rows} rowKey={(row) => row.row_id} compact wrapCells="all"
-    emptyContent={t("reports.states.empty.text")} showFooter={rows.length > 0}
-    pageSize={{ value: pageSize, options: [25, 50, 100, 200], onChange: (size) => { setIndex(0); setPageSize(size); } }}
-    total={page?.filtered_count}
-    pagination={{ start: index * pageSize + 1, busy: query.isFetchingNextPage,
-      onPrevious: index > 0 ? () => setIndex(index - 1) : undefined,
-      onNext: page?.has_more ? async () => {
-        if (!query.data?.pages[index + 1] && (await query.fetchNextPage()).isError) return;
-        setIndex(index + 1);
-      } : undefined }}/>
+  if (new Set(rows.map((row) => row.logon_type)).size > 1) columns.push({
+    key: "logon_type", label: t("reports.v2.ad.computer-logons.detail.columns.type.label"), render: (row) => {
+      if (!row.logon_type) return dash();
+      const key = ("reports.v2.ad.computer-logons.detail.types." + row.logon_type) as MessageKey;
+      const label = t(key);
+      return label === key ? dash() : label;
+    },
+  });
+  if (new Set(rows.map((row) => row.source)).size > 1)
+    columns.push({ key: "source", label: t("reports.v2.ad.computer-logons.detail.columns.source.label") });
+  const move = (position: number) => { setIndex(position); setSelected(null); setGroup(null); };
+  return <>
+    <DataTable caption={subject} columns={columns} rows={rows} rowKey={(row) => row.row_id} compact
+      onRowClick={(row) => { setSelected(row.row_id); setGroup(null); }} selectedKey={opened.row_id}
+      afterRow={(row) => group === row.row_id ? <ul>{row.event_ids.map((eventId) =>
+        <li key={eventId}><a href={eventHref(eventId)!}>#{eventId}</a></li>)}</ul> : null}
+      pageSize={{ value: pageSize, options: [25, 50, 100, 200], onChange: (size) => { move(0); setPageSize(size); } }}
+      total={page.filtered_count}
+      pagination={{ start: index * pageSize + 1, busy: query.isFetchingNextPage,
+        onPrevious: index > 0 ? () => move(index - 1) : undefined,
+        onNext: page.has_more ? async () => {
+          if (!query.data?.pages[index + 1] && (await query.fetchNextPage()).isError) return;
+          move(index + 1);
+        } : undefined }}/>
+    <div className="sli-ds-header__row">
+      <span>{formatTime(opened.observed_at_utc)} · {opened.user_name ?? dash()}{href ? " · #" + opened.source_event_id : null}</span>
+      {href ? <a className="sli-ds-button" data-variant="primary" href={href}>{t("reports.computers.open_event")}</a> : null}
+    </div>
+  </>;
 }
 
-export function ComputerPanel({ row, logons, logonParams, period, onClose, timeZone }: {
-  row: Row; logons: boolean; logonParams: string; period?: URLSearchParams; onClose: () => void; timeZone: string;
+export function ComputerPanel({ row, logons, logonParams, period, onClose, timeZone, returnTo }: {
+  row: Row; logons: boolean; logonParams: string; period?: URLSearchParams; onClose: () => void; timeZone: string; returnTo?: string;
 }) {
   const [tab, setTab] = useState("important");
-  const [expanded, setExpanded] = useState(false);
   const access = useEffectiveAccess();
   const canSee = (key: string) => access?.reports.some((report) => report.allowed && report.report_key === key);
   const logonsAllowed = row.computer_type === "workstation" && Boolean(id(row.entity_id)) && canSee("ad.computer-logons");
   const entity = id(row.entity_id);
+  const entityHref = access?.capabilities.includes("objects.computers") ? computerEntityHref(entity, returnTo) : null;
   const domain = id(row.domain_id);
   const name = text(row.display_name) ?? text(row.name) ?? dash();
   const computer = logons ? text(row.computer_key) : undefined;
-  if (computer) return <DetailDrawer open inline inlineKeyboard={false} title={name} onClose={onClose}>
-    <StoredLogons key={JSON.stringify([computer, logonParams])} computer={computer} destination={name} params={logonParams} timeZone={timeZone}/>
+  if (computer) return <DetailDrawer open inline inlineKeyboard={false} title={name} onClose={onClose}
+    headerActions={entityHref ? <a className="sli-ds-button" data-variant="ghost" aria-label={t("reports.computers.expand")} href={entityHref}>↗</a> : undefined}>
+    <StoredLogons key={JSON.stringify([computer, logonParams])} computer={computer} params={logonParams} timeZone={timeZone}/>
   </DetailDrawer>;
   const observations = <Observations key={JSON.stringify([entity, logonParams])} row={row} params={logonParams} strip={!logons}/>;
   const tabs = [
@@ -354,14 +425,14 @@ export function ComputerPanel({ row, logons, logonParams, period, onClose, timeZ
   changesPeriod.delete("tz");
   const footer = !logons ? <>
     {logonsAllowed ? <a href={computerLogonsLink(row, period)} className="sli-ds-button">{t("reports.computers.logons_link")}</a> : null}
-    {entity && access?.capabilities.includes("objects.computers") ? <a href={`/app/entities/${entity}`} className="sli-ds-button">{t("reports.computers.open_ad")}</a> : null}
+    {entityHref ? <a href={entityHref} className="sli-ds-button">{t("reports.computers.open_ad")}</a> : null}
     {entity && canSee("events.explorer") ? <a href={path("events.journal", { q: text(row.dns_host_name) ?? name })} className="sli-ds-button">{t("reports.computers.journal")}</a> : null}
     {entity && domain && canSee("security.events.chains") ?
       <ComputerChangesLink entity={entity} domain={domain} period={changesPeriod} timeZone={timeZone}/> : null}
   </> : undefined;
-  return <DetailDrawer open inline={!expanded} title={name} subtitle={logons ? t("reports.computers.observations") : text(row.dns_host_name)}
-    onClose={expanded ? () => setExpanded(false) : onClose} footer={footer}
-    inlineKeyboard={false} headerActions={!expanded ? <Button variant="ghost" aria-label={t("reports.computers.expand")} onClick={() => setExpanded(true)}>↗</Button> : undefined}>
+  return <DetailDrawer open inline title={name} subtitle={logons ? t("reports.computers.observations") : text(row.dns_host_name)}
+    onClose={onClose} footer={footer}
+    inlineKeyboard={false} headerActions={entityHref ? <a className="sli-ds-button" data-variant="ghost" aria-label={t("reports.computers.expand")} href={entityHref}>↗</a> : undefined}>
     {logons ? observations : <Tabs items={tabs.map((item) => ({ ...item, label: t(item.label as MessageKey) }))} active={tab} onChange={setTab}>
       <TabList label={t("reports.computers.details")}/>
       <TabPanel>{tab === "important" ? <ComputerImportant row={row}/>

@@ -73,6 +73,7 @@ public sealed class AdComputersViewsTests(AdComputersViewsTests.Data data) : ICl
             Assert.Equal("2.3.4", rows[2]!["sli_agent"]?["version"]?.ToString());
             Assert.Equal("silent", rows[2]!["sli_agent"]!["state"]!.ToString());
             Assert.NotNull(rows[2]!["sli_agent"]!["last_seen_utc"]);
+            Assert.True(rows[2]!["sli_agent"]!["age_seconds"]!.GetValue<long>() >= 86400);
             Assert.Equal("3.4.5", rows[3]!["sli_agent"]?["version"]?.ToString());
             Assert.Null(rows[4]!["sli_agent"]!["version"]);
 
@@ -84,6 +85,7 @@ public sealed class AdComputersViewsTests(AdComputersViewsTests.Data data) : ICl
             Assert.Equal(4, rows.Count);
             Assert.Equal("installed", rows[1]!["sli_agent"]!["state"]!.ToString());
             Assert.Equal("unknown", rows[2]!["sli_agent"]!["state"]!.ToString());
+            Assert.Equal("ambiguous_binding", rows[2]!["sli_agent"]!["reason"]!.ToString());
             Assert.Null(rows[2]!["sli_agent"]!["version"]);
             Assert.Equal("3.4.5", rows[3]!["sli_agent"]?["version"]?.ToString());
             var checks = await data.Read(Request("checks"));
@@ -251,7 +253,7 @@ public sealed class AdComputersViewsTests(AdComputersViewsTests.Data data) : ICl
         var check = result["items"]!.AsArray().Single(r => r!["key"]!.ToString() == "unconstrained_delegation")!;
         var preview = Assert.Single(check["objects"]!.AsArray())!;
         Assert.Equal("Windows Server 2022", preview["operating_system"]!.ToString());
-        Assert.Equal("OU=synthetic", preview["ou_path"]!.ToString());
+        Assert.Equal("synthetic", preview["ou_path"]!.ToString());
         Assert.Equal(2, preview["domain_id"]!.GetValue<long>());
         var inventory = await data.Read(Request("computers", domains: [2, 3]));
         var controllerRow = inventory["items"]!.AsArray().Single(row => row?["computer_type"]?.ToString() == "domain_controller")!;
@@ -260,7 +262,7 @@ public sealed class AdComputersViewsTests(AdComputersViewsTests.Data data) : ICl
     }
 
     [Fact]
-    public async Task Inventory_puts_disabled_accounts_after_enabled_accounts_before_paging_and_searches_name_dns_or_ip()
+    public async Task Inventory_orders_by_name_before_paging_and_searches_name_dns_or_ip()
     {
         var disabled = Computer();
         disabled["name"] = "LAB-SIM-001";
@@ -269,7 +271,12 @@ public sealed class AdComputersViewsTests(AdComputersViewsTests.Data data) : ICl
         await data.Seed(2, disabled);
         var enabled = Computer();
         enabled["name"] = "synthetic-workstation";
-        enabled["dnsHostName"] = "operator-workstation.example.test";
+        enabled["dNSHostName"] = "operator-workstation.example.test";
+        enabled.Remove("dnsHostName");
+        enabled["operatingSystem"] = "Windows 11 Pro";
+        enabled.Remove("osName");
+        enabled.Remove("deviceType");
+        enabled["lastLogonTimestamp"] = AdInventoryRows.PythonIso(data.Stamp.AddDays(-2));
         enabled["ipv4s"] = new JsonArray("192.0.2.10");
         enabled["sources"] = new JsonObject
         {
@@ -279,11 +286,17 @@ public sealed class AdComputersViewsTests(AdComputersViewsTests.Data data) : ICl
 
         var request = Request("computers", domains: [2, 3], limit: 1);
         var first = await data.Read(request);
-        Assert.Equal("synthetic-workstation", first["items"]![0]!["display_name"]!.ToString());
+        Assert.Equal("LAB-SIM-001", first["items"]![0]!["display_name"]!.ToString());
         var second = await data.Read(request with { Limit = 1, Domains = [2, 3], Cursor = first["next_cursor"]!.ToString() });
-        Assert.Equal("LAB-SIM-001", second["items"]![0]!["display_name"]!.ToString());
+        Assert.Equal("synthetic-workstation", second["items"]![0]!["display_name"]!.ToString());
         var matched = await data.Read(request with { Params = new() { ["q"] = "OPERATOR-WORKSTATION" } });
         Assert.Equal("synthetic-workstation", Assert.Single(matched["items"]!.AsArray())!["display_name"]!.ToString());
+        Assert.Equal("Windows 11 Pro", matched["items"]![0].Text("operating_system"));
+        Assert.Equal("workstation", matched["items"]![0].Text("computer_type"));
+        var byLogon = await data.Read(request with { Sort = "last_logon_utc", Descending = true });
+        Assert.Equal("synthetic-workstation", byLogon["items"]![0].Text("display_name"));
+        var noDate = await data.Read(request with { Params = new() { ["activity"] = "no_observed_logon" } });
+        Assert.Equal("LAB-SIM-001", Assert.Single(noDate["items"]!.AsArray()).Text("display_name"));
         var byAddress = await data.Read(request with { Params = new() { ["q"] = "192.0.2.10" } });
         Assert.Equal("synthetic-workstation", Assert.Single(byAddress["items"]!.AsArray())!["display_name"]!.ToString());
         var unmatched = await data.Read(request with { Params = new() { ["q"] = "synthetic-user" } });

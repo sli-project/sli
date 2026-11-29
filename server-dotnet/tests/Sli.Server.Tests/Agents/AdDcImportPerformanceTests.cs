@@ -277,7 +277,7 @@ public sealed partial class AdDcImportPerformanceTests(ITestOutputHelper output)
     }
 
     private sealed record Packet(JsonObject Envelope, JsonObject Payload, JsonArray Rows);
-    private static Packet Sample(int record, int count = 1,int eventKind=4624)
+    private static Packet Sample(int record, int count = 1,int eventKind=4624, Func<int, string>? eventXml = null)
     {
         var scenario = JsonNode.Parse(File.ReadAllText(Path.Combine(PostCollectionPostgres.Repository(), "agent-dotnet/tests/vectors/ad-dc-scenarios.json")))!
             .AsArray().Single(x => (string?)x!["name"] == "security-initial-window-all")!;
@@ -288,7 +288,7 @@ public sealed partial class AdDcImportPerformanceTests(ITestOutputHelper output)
         for (int id = record; id < record + count; id++) {
             string xml = $"<Event xmlns='{EventXml.Namespace}'><System><Provider Name='Microsoft-Windows-Security-Auditing'/><EventID>4624</EventID><EventRecordID>{id}</EventRecordID><TimeCreated SystemTime='2026-10-07T00:00:00Z'/><Channel>Security</Channel><Computer>{Source}</Computer></System><EventData><Data Name='LogonType'>3</Data></EventData></Event>";
             if(eventKind==4720)xml=xml.Replace("<EventID>4624</EventID>","<EventID>4720</EventID>").Replace("</EventData>","<Data Name='TargetUserSid'>S-1-5-21-100000001-200000002-300000003-1101</Data><Data Name='TargetUserName'>synthetic-user</Data><Data Name='TargetDomainName'>EXAMPLE</Data></EventData>");
-            payload["records"]!.AsArray().Add(new JsonObject { ["format"] = "event_xml", ["record_id"] = id, ["payload"] = EventXml.Parse(xml, Source, "fixture-endpoint", "Security") });
+            payload["records"]!.AsArray().Add(new JsonObject { ["format"] = "event_xml", ["record_id"] = id, ["payload"] = EventXml.Parse(eventXml?.Invoke(id) ?? xml, Source, "fixture-endpoint", "Security") });
         }
         int last = record + count - 1;
         payload["header"]!["cursor"]!["last_record_id"] = last;

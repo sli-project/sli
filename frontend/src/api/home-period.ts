@@ -1,8 +1,5 @@
 export type HomeSeverity = "critical" | "high" | "medium" | "low" | "unknown";
 
-export type HomeQueueFilter = "all" | "unassigned" | "in_work";
-export type HomeQueuePage = { filter: HomeQueueFilter; page: number; limit: number };
-
 export type HomeObservation = {
   at: string;
   event_id: number;

@@ -1,8 +1,6 @@
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Http;
-using Microsoft.Extensions.Configuration;
 using Sli.Server.Ad;
-using Sli.Server.Infrastructure;
 using Sli.Server.Tests.Agents;
 using Xunit;
 using static Sli.Server.Ad.AdJson;
@@ -26,7 +24,7 @@ public sealed class AdComputerLogonActivityTests
     }
 
     [Fact]
-    public async Task Stored_logons_count_at_the_destination_and_page_groups_within_the_granted_domain()
+    public async Task Workstation_logons_filter_before_paging_and_keep_every_source_event()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var pg = new PostCollectionPostgres(canonicalSchema: true);
@@ -35,165 +33,120 @@ public sealed class AdComputerLogonActivityTests
         await PostCollectionPostgres.Sql(db, """
             create table servers (id bigint primary key, domain_id bigint, hostname text, fqdn text, role text);
             insert into servers values
-                (9, 1, 'DC-TEST', 'dc-test.example.test', 'domain_controller'),
-                (10, 2, 'DC-TEST', 'dc-test.example.test', 'domain_controller'),
-                (11, 1, 'APP-TEST', 'app-test.example.test', 'member_server');
+                (9, 1, 'LAB-DC01', 'lab-dc01.example.test', 'domain_controller'),
+                (10, 2, 'LAB-DC01', 'lab-dc01.example.test', 'domain_controller'),
+                (11, 1, 'LAB-WS01', 'lab-ws01.example.test', 'workstation'),
+                (12, 1, 'LAB-WS02', 'lab-ws02.example.test', 'workstation');
             create table event_hot (
                 event_id bigint, time_created_utc timestamptz, event_kind int, domain_id bigint,
-                computer text, method jsonb, fields jsonb, source_sha256 bytea
+                computer text, method jsonb, fields jsonb, outcome jsonb, source_sha256 bytea
             ) partition by range(time_created_utc);
             create table event_hot_fixture partition of event_hot default;
             insert into event_hot
             select id, stamp::timestamptz, kind, domain, computer,
                    jsonb_build_object('$server_id', server, '$channel', 'Security', '$provider', 'Microsoft-Windows-Security-Auditing',
                        '$principals', jsonb_build_object('TargetUserName', account, 'TargetDomainName', 'EXAMPLE',
-                           'WorkstationName', workstation, 'IpAddress', address)),
-                   jsonb_build_object('LogonType', logon_type), decode(repeat('ab', 32), 'hex')
+                           'TargetUserSid', 'S-1-5-21-100000001-200000002-300000003-' || sid,
+                           'WorkstationName', 'LAB-WS01', 'IpAddress', '192.0.2.22')),
+                   null, jsonb_build_object('LogonType', logon_type), decode(repeat('ab', 32), 'hex')
             from (values
-                (101, '2026-11-01T10:00:00Z', 4624, 1, 9, 'DC-TEST', 'alice', 'CLIENT-TEST', '192.0.2.22', '10'),
-                (102, '2026-11-01T11:00:00.123456Z', 4624, 1, 9, 'dc-test', 'Alice', 'client-test', '192.0.2.22', '10'),
-                (103, '2026-11-01T11:00:00.123456Z', 4624, 1, 9, 'dc-test', 'Alice', 'client-test', '192.0.2.22', '10'),
-                (104, '2026-11-01T11:00:00.123456Z', 4624, 1, 9, 'DC-TEST', 'alice', 'CLIENT-TEST', '192.0.2.23', '10'),
-                (105, '2026-11-01T12:00:00Z', 4624, 1, 9, 'DC-TEST', 'client$', 'CLIENT-TEST', '192.0.2.22', '3'),
-                (106, '2026-11-01T13:00:00Z', 4624, 1, 9, 'DC-TEST', 'ANONYMOUS LOGON', '-', '-', '3'),
-                (107, '2026-11-01T14:00:00Z', 4624, 1, 9, 'DC-TEST', 'local', '-', '::1', '3'),
-                (108, '2026-11-01T15:00:00Z', 4625, 1, 9, 'DC-TEST', 'alice', 'CLIENT-TEST', '192.0.2.22', '3'),
-                (109, '2026-11-01T16:00:00Z', 4624, 2, 10, 'DC-TEST', 'other-domain', '-', '-', '2'),
-                (110, '2026-11-04T00:00:00Z', 4624, 1, 9, 'DC-TEST', 'outside-window', '-', '-', '2'),
-                (111, '2026-11-01T15:00:00Z', 4624, 1, 9, 'DC-TEST', 'alice', '-', '-', '4'),
-                (112, '2026-11-01T15:00:00Z', 4624, 1, 9, 'DC-TEST', 'alice', '-', '-', '5'),
-                (113, '2026-11-01T15:00:00Z', 4624, 1, 9, 'DC-TEST', 'alice', '-', '-', '9'),
-                (114, '2026-11-01T15:00:00Z', 4624, 1, 9, 'DC-TEST', 'NT AUTHORITY\SYSTEM', '-', '-', '2'),
-                (115, '2026-11-01T15:00:00Z', 4624, 1, 9, 'DC-TEST', 'Local Service', '-', '-', '7'),
-                (116, '2026-11-01T15:00:00Z', 4624, 1, 9, 'DC-TEST', 'Network Service', '-', '-', '11'),
-                (117, '2026-11-01T15:00:00Z', 4624, 1, 9, 'DC-TEST', 'VIRTUAL USERS\sshd_test', '-', '-', '2'),
-                (118, '2026-11-01T15:00:00Z', 4624, 1, 9, 'DC-TEST', 'Window Manager\DWM-1', '-', '-', '2'),
-                (119, '2026-11-01T15:00:00Z', 4624, 1, 9, 'DC-TEST', 'Font Driver Host\UMFD-1', '-', '-', '2'),
-                (120, '2026-11-01T15:00:00Z', 4624, 1, 9, 'DC-TEST', 'client$', '-', '-', '2'),
-                (121, '2026-11-01T10:00:00Z', 4624, 1, 9, 'app-test.example.test', 'alice', '-', '::1', '2'),
-                (122, '2026-11-01T10:00:00Z', 4624, 1, 9, 'app-test.example.test', 'alice', '-', '-', '7'),
-                (123, '2026-11-01T10:00:00Z', 4624, 1, 9, 'app-test.example.test', 'alice', '-', '-', '11'),
-                (124, '2026-11-01T14:00:00Z', 4624, 1, 9, 'DC-TEST', 'alice', '-', '192.0.2.22', '3'),
-                (125, '2026-11-01T14:00:00Z', 4624, 1, 9, 'DC-TEST', 'alice', '-', '-', null)
-            ) as fixture(id, stamp, kind, domain, server, computer, account, workstation, address, logon_type);
-            update event_hot
-            set method=jsonb_set(jsonb_set(method, '{$principals,TargetDomainName}', '"vIrTuAl UsErS"'),
-                                 '{$principals,TargetUserName}', '"sshd_test"')
-            where event_id=117;
+                (101, '2026-11-01T10:00:00Z', 4624, 1, 11, 'LAB-WS01', 'alice', 1101, '2'),
+                (102, '2026-11-01T11:00:00.123456Z', 4624, 1, 11, 'lab-ws01.example.test.', 'Alice', 1101, '10'),
+                (103, '2026-11-01T11:30:00Z', 4624, 1, 11, 'LAB-WS01', 'bob', 1102, '2'),
+                (104, '2026-11-01T12:00:00Z', 4624, 1, 9, 'LAB-DC01', 'alice', 1101, '10'),
+                (105, '2026-11-01T12:00:00Z', 4624, 1, 9, 'LAB-SRV01', 'alice', 1101, '10'),
+                (106, '2026-11-01T12:00:00Z', 4624, 1, 12, 'LAB-WS02', 'alice', 1101, '5'),
+                (107, '2026-11-01T12:00:00Z', 4624, 2, 10, 'LAB-WS01', 'alice', 1101, '10'),
+                (108, '2026-11-04T00:00:00Z', 4624, 1, 11, 'LAB-WS01', 'alice', 1101, '10'),
+                (109, '2026-11-01T12:00:00Z', 4624, 1, 11, 'LAB-WS03', 'alice', 1101, '10'),
+                (110, '2026-11-01T12:00:00Z', 4625, 1, 11, 'LAB-WS01', 'alice', 1101, '10')
+            ) as fixture(id, stamp, kind, domain, server, computer, account, sid, logon_type);
             """, ct);
-        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        var inventory = Obj(new
         {
-            ["ConnectionStrings:Sli"] = pg.ConnectionString
-        }).Build();
-        var store = new AdV2Store(new PostgresConnectionFactory(config), config);
+            domain_id = 1, fqdn = "example.test", source_state = "complete", observed_at_utc = Iso(DateTimeOffset.UtcNow),
+            entity_ids = new Dictionary<string, long>
+            {
+                ["00000000-0000-4000-8000-000000000001"] = 1, ["00000000-0000-4000-8000-000000000002"] = 2,
+                ["00000000-0000-4000-8000-000000000003"] = 3, ["00000000-0000-4000-8000-000000000004"] = 4,
+                ["00000000-0000-4000-8000-000000000005"] = 5
+            },
+            snapshot = new
+            {
+                metadata = new { collection_status = "complete" },
+                objects = new[]
+                {
+                    Computer(1, "LAB-WS01", "Windows 11 Pro"),
+                    Computer(2, "LAB-WS02", "Windows 11 Pro"),
+                    Computer(3, "LAB-WS03", "Windows 10 Pro"),
+                    Computer(4, "LAB-SRV01", "Windows Server 2022"),
+                    Computer(5, "LAB-DC01", "Windows Server 2022"),
+                    Computer(6, "LAB-WS04", "Windows 11 Pro")
+                }
+            }
+        });
+        static object Computer(int number, string name, string os) => new
+        {
+            objectGuid = $"00000000-0000-4000-8000-{number:D12}", name, operatingSystem = os,
+            dNSHostName = name.ToLowerInvariant() + ".example.test", userAccountControl = number == 5 ? 8192 : 4096,
+        };
+        var users = JsonNode.Parse("""
+            {"domain_id":1,"snapshot":{"users":[
+              {"sid":"S-1-5-21-100000001-200000002-300000003-1101","displayName":"Alice Morgan"}
+            ]}}
+            """)!.AsObject();
         var request = new AdV2Request("ad.computer-logons", "view", null, [1],
             Obj(new { period = new { from_utc = "2026-11-01T00:00:00Z", to_utc = "2026-11-04T00:00:00Z" } }),
-            "table", null, false, 25, null, "UTC");
-        Task<JsonObject> Read(AdV2Request input) => store.ReadAsync(input, _ => true, ct);
-        var result = await Read(request);
-        var computers = result["items"]!.AsArray();
-        Assert.Equal(2, computers.Count);
-        var computer = computers[1];
-        Assert.Equal("DC-TEST", computer.Text("display_name"), ignoreCase: true);
-        Assert.Equal("domain_controller", computer.Text("computer_type"));
-        Assert.Equal("server", computers[0].Text("computer_type"));
-        Assert.Equal(3, computers[0].Int("login_count"));
-        Assert.Equal(4, computer.Int("login_count"));
-        Assert.Equal("2026-11-01T11:00:00.123456Z", computer.Text("last_observed_logon_at_utc"));
+            "table", null, false, 1, null, "UTC");
+        Task<JsonObject> Read(AdV2Request input) => AdLogonReports.ReadStoredAsync(db, input, [inventory], [users], ct);
+        var first = await Read(request);
+        Assert.Equal(3, first.Int("filtered_count"));
+        var station = Assert.Single(first["items"]!.AsArray());
+        Assert.Equal("LAB-WS01", station.Text("display_name"));
+        Assert.Equal(3L, station.Int("login_count"));
+        Assert.Equal("2026-11-04T00:00:00Z", first["window"].Text("to_utc_exclusive"));
+        var second = await Read(request with { Cursor = first.Text("next_cursor") });
+        var empty = Assert.Single(second["items"]!.AsArray());
+        Assert.Equal("LAB-WS02", empty.Text("display_name"));
+        Assert.Equal("empty_unverified", empty.Text("observation_state"));
+        Assert.Equal(0, empty.Int("login_count"));
+        Assert.Null(empty!["last_observed_logon_at_utc"]);
+        var third = await Read(request with { Cursor = second.Text("next_cursor") });
+        var missing = Assert.Single(third["items"]!.AsArray());
+        Assert.Equal("LAB-WS03", missing.Text("display_name"));
+        Assert.Equal("not_collected", missing.Text("observation_state"));
+        Assert.Null(missing!["login_count"]);
+        Assert.Null(third.Text("next_cursor"));
 
-        var detail = request with { Action = "detail", Row = computer.Text("computer_key"), Limit = 1 };
-        var first = await Read(detail);
-        var differentSource = Assert.Single(first["items"]!.AsArray());
-        Assert.Equal("192.0.2.23", differentSource.Text("ip_address"));
-        var second = await Read(detail with { Cursor = first.Text("next_cursor") });
-        var repeated = Assert.Single(second["items"]!.AsArray());
-        Assert.Equal("EXAMPLE\\Alice", repeated.Text("user_name"));
-        Assert.Equal("10", repeated.Text("logon_type"));
-        Assert.Equal("CLIENT-TEST", repeated.Text("workstation_name"), ignoreCase: true);
-        Assert.Equal("2026-11-01T11:00:00.123456Z", repeated.Text("observed_at_utc"));
-        Assert.Equal(103, repeated.Int("source_event_id"));
-        Assert.Equal(3, repeated.Int("repeat_count"));
-        Assert.Null(second.Text("next_cursor"));
+        JsonObject filter = request.Params.DeepClone().AsObject();
+        filter["user"] = "Morgan";
+        var matchingStation = Assert.Single((await Read(request with { Params = filter }))["items"]!.AsArray());
+        Assert.Equal(2L, matchingStation.Int("login_count"));
+        var detail = request with { Action = "detail", Row = station.Text("computer_key"), Params = filter };
+        var newer = await Read(detail);
+        var observation = Assert.Single(newer["items"]!.AsArray());
+        Assert.Equal("EXAMPLE\\Alice", observation.Text("user_name"));
+        Assert.Equal("Alice Morgan", observation.Text("user_display_name"));
+        Assert.Equal("2026-11-01T11:00:00.123456Z", observation.Text("observed_at_utc"));
+        Assert.Equal(102L, observation.Int("source_event_id"));
+        var older = await Read(detail with { Cursor = newer.Text("next_cursor") });
+        Assert.Equal(101L, Assert.Single(older["items"]!.AsArray()).Int("source_event_id"));
+        Assert.Null(older.Text("next_cursor"));
+        Assert.Equal("not_collected", (await Read(detail with { Row = "3" })).Text("state"));
+        await Assert.ThrowsAsync<KeyNotFoundException>(() => Read(detail with { Row = "4" }));
+        await Assert.ThrowsAsync<AdInputException>(() => Read(detail with { Params = request.Params, Cursor = newer.Text("next_cursor") }));
+        var observedOnly = request.Params.DeepClone().AsObject();
+        observedOnly["with_logons"] = "yes";
+        Assert.Equal(1, (await Read(request with { Params = observedOnly })).Int("filtered_count"));
 
-        var service = (JsonObject)request.Params.DeepClone();
-        service["service_logons"] = "yes";
-        var included = await Read(request with { Params = service });
-        var includedCount = included["items"]!.AsArray()[1].Int("login_count");
-        Assert.Equal(19, includedCount);
-        var includedDetail = await Read(detail with { Params = service, Limit = 25 });
-        Assert.Equal(includedCount, includedDetail["items"]!.AsArray().Sum(item => item.Int("repeat_count")));
-        var missing = (JsonObject)request.Params.DeepClone();
-        missing["user"] = "missing-fixture-user";
-        var empty = await Read(request with { Params = missing });
-        Assert.Equal("empty", empty.Text("state"));
-        Assert.Empty(empty["items"]!.AsArray());
-        await Assert.ThrowsAsync<KeyNotFoundException>(() => Read(detail with { Domains = [2] }));
-        await Assert.ThrowsAsync<AdInputException>(() => Read(detail with { Cursor = first.Text("next_cursor"), Params = service }));
-    }
-
-    [Fact]
-    public async Task Activity_totals_use_all_matching_observations_across_detail_pages_and_local_days()
-    {
-        var ct = TestContext.Current.CancellationToken;
-        await using var pg = new PostCollectionPostgres(canonicalSchema: true);
-        await pg.StartAsync(ct);
-        await using var db = await pg.OpenAsync(ct);
-        await PostCollectionPostgres.Sql(db, """
-            create table domains(id bigint, fqdn text);
-            insert into domains values (1, 'example.test');
-            create table ad_snapshot_manifests(manifest_id uuid, domain_id bigint, coverage_state text, slot_start_utc timestamptz);
-            create table ad_snapshot_manifest_sources(manifest_id uuid, source_state text, observed_at_utc timestamptz, family text, source_id text, payload_sha256 bytea);
-            create table users_report_v2_snapshots(snapshot_id uuid, domain_id bigint, payload_sha256 bytea, payload_json jsonb, scope_json jsonb);
-            create table what_where_when_projection_state(singleton boolean, backfill_completed boolean, last_cycle_at_utc timestamptz);
-            insert into what_where_when_projection_state values (true, true, now());
-            create table what_where_when_observations(projection_id bigint, source_event_id bigint, computer_object_guid uuid, user_name text, observed_at_utc timestamptz);
-            insert into what_where_when_observations values
-                (1, 101, '00000000-0000-0000-0000-000000000001', 'synthetic-user', '2026-11-01T16:59:00Z'),
-                (2, 102, '00000000-0000-0000-0000-000000000001', 'Synthetic-User', '2026-11-01T17:00:00Z'),
-                (3, 104, '00000000-0000-0000-0000-000000000001', 'synthetic-user', '2026-11-01T18:00:00Z'),
-                (4, 104, '00000000-0000-0000-0000-000000000001', 'other-user', '2026-11-01T19:00:00Z'),
-                (5, 105, '00000000-0000-0000-0000-000000000002', 'synthetic-user', '2026-11-01T20:00:00Z'),
-                (6, 106, '00000000-0000-0000-0000-000000000001', 'synthetic-user', '2026-11-04T00:00:00Z');
-            """, ct);
-        var source = JsonNode.Parse("""
-            {
-              "domain_id": 1, "fqdn": "example.test", "source_state": "complete", "observed_at_utc": "2026-11-03T00:00:00Z",
-              "entity_ids": { "00000000-0000-0000-0000-000000000001": 7, "00000000-0000-0000-0000-000000000002": 8 },
-              "snapshot": {
-                "metadata": {},
-                "objects": [
-                  { "objectGuid": "00000000-0000-0000-0000-000000000001", "name": "PC-01", "osName": "Windows 11" },
-                  { "objectGuid": "00000000-0000-0000-0000-000000000002", "name": "PC-02", "osName": "Windows 11" }
-                ]
-              }
-            }
-            """)!.AsObject();
-        var input = new AdV2Request("ad.computer-logons", "detail", "7", [1],
-            Obj(new { period = new { from_utc = "2026-11-01T00:00:00Z", to_utc = "2026-11-04T00:00:00Z" } }),
-            "table", null, false, 1, null, "Asia/Bangkok");
-        var first = await AdLogonReports.ReadAsync(db, input, [source], ct);
-        var summary = first["computer_logon_activity"]!;
-        var firstObservation = Assert.Single(first["items"]!.AsArray())!.AsObject();
-        Assert.Equal("4", firstObservation.Text("row_id"));
-        Assert.Equal(104, firstObservation.Int("source_event_id"));
-        Assert.False(firstObservation.ContainsKey("projection_id"));
-        Assert.Equal(4, summary.Int("total"));
-        Assert.Equal(2m, summary["typical"]!.GetValue<decimal>());
-        Assert.Equal(3, summary["top"].Int("count"));
-        Assert.Equal("synthetic-user", summary["top"].Text("account"), ignoreCase: true);
-        Assert.Collection(summary["days"]!.AsArray(),
-            day => { Assert.Equal("2026-11-01", day.Text("day")); Assert.Equal(1, day.Int("count")); },
-            day => { Assert.Equal("2026-11-02", day.Text("day")); Assert.Equal(3, day.Int("count")); });
-
-        var second = await AdLogonReports.ReadAsync(db, input with { Cursor = first.Text("next_cursor") }, [source], ct);
-        var secondObservation = Assert.Single(second["items"]!.AsArray())!.AsObject();
-        Assert.Equal("3", secondObservation.Text("row_id"));
-        Assert.Equal(firstObservation.Int("source_event_id"), secondObservation.Int("source_event_id"));
-        Assert.False(secondObservation.ContainsKey("projection_id"));
-        var filtered = (JsonObject)input.Params.DeepClone();
-        filtered["user"] = "other-user";
-        var onlyOther = await AdLogonReports.ReadAsync(db, input with { Params = filtered }, [source], ct);
-        Assert.Equal(1, onlyOther["computer_logon_activity"].Int("total"));
-        Assert.Equal("other-user", onlyOther["computer_logon_activity"]?["top"].Text("account"));
+        await PostCollectionPostgres.Sql(db, "insert into event_hot select 201,time_created_utc,event_kind,domain_id,computer,method,fields,outcome,source_sha256 from event_hot where event_id=102", ct);
+        var grouped = Assert.Single((await Read(detail))["items"]!.AsArray());
+        Assert.Equal(2L, grouped.Int("repeat_count"));
+        Assert.Equal([201L, 102L], grouped!["source_event_ids"]!.AsArray().Select(value => value!.GetValue<long>()));
+        var noEvidence = Assert.Single((await Read(detail with { Principal = new("", 0, "operator") }))["items"]!.AsArray());
+        Assert.Equal(2L, noEvidence.Int("repeat_count"));
+        Assert.Null(noEvidence!["source_event_id"]);
+        Assert.Null(noEvidence["source_event_ids"]);
+        Assert.Equal(grouped.Text("row_id"), noEvidence.Text("row_id"));
     }
 }
