@@ -37,7 +37,10 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
   const requested = entrySearch.get("tab") ?? initial.key.slice("file-audit.".length);
   const [view, setView] = useState<FileServerView>(() => viewOf(requested));
   const [filter, setFilter] = useState(() => filterOf(requested, entrySearch));
-  const tab = view === "actions" ? actionSource(filter) : view;
+  const [objectList, setObjectList] = useState(entrySearch.get("view") !== "rows");
+  const [compareMode, setCompareMode] = useState(entrySearch.get("mode") === "comparison");
+  const comparingList = view === "permission-changes" && compareMode;
+  const tab = comparingList ? "permissions" : view === "actions" ? actionSource(filter) : view;
   const activity = isFileActivityView(tab);
   const [values, setValues] = useState<FilterValues>(() => ({
     period: { preset: "24h" }, include_nested: "true", ...defaultValues(initial), ...valuesFromSearch(initial, entrySearch),
@@ -71,19 +74,21 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
     queryFn: () => api.reportV2Definition(reportKey), initialData: reportKey === initial.key ? initial : undefined, staleTime: 5 * 60_000, retry: false });
   const definition = definitionQuery.data;
   const pageSize = fileAuditPageSize(requestedSize, definition?.limits.max ?? initial.limits.max);
-  const requestValues: FilterValues = { ...values, view: undefined,
+  const requestValues: FilterValues = { ...values,
+    view: tab === "permissions" && (objectList || comparingList) ? "objects" : undefined,
     path_search: activity || view === "overview" ? values.path_search : undefined,
     deviations_only: view === "overview" ? values.deviations_only : undefined,
     show_all_resources: view === "overview" ? values.show_all_resources : undefined,
     account_search: activity ? values.account_search : undefined,
-    operation: filter === "delete" && view === "actions" ? "delete" : values.operation,
+    operation: comparingList ? undefined : filter === "delete" && view === "actions" ? "delete" : values.operation,
     activity: filter === "changes" && view === "actions" ? "changes" : undefined };
   const baseParams = definition ? fileAuditParams(definition, requestValues, timeZone, null, anchor, pageSize) : null;
   const params = definition ? fileAuditParams(definition, requestValues, timeZone, pages.at(-1), anchor, pageSize) : null;
   const data = useQuery({ queryKey: ["report-v2", "file-audit", session, "data", reportKey, params?.toString()],
     queryFn: () => api.reportV2Data(reportKey, params!), enabled: Boolean(params && definition?.access?.allowed !== false && !definitionQuery.error),
     retry: false, refetchOnWindowFocus: false,
-    refetchInterval: view === "audit-state" ? 5_000 : false });
+    refetchInterval: query => view === "audit-state" && query.state.data?.items.some(row =>
+      row.audit_state === "applying" || row.audit_state === "restoring" || row.check_pending === true) ? 5_000 : false });
   const result = data.data;
   const optionKey = JSON.stringify([session, reportKey, values.file_server_domain, values.source_instance_id]);
   const [lastOptions, setLastOptions] = useState<{ key: string; options: NonNullable<typeof result>["filter_options"] }>();
@@ -103,12 +108,13 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
   const currentKeys = new Set(access?.reports?.filter(report => report.allowed).map(report => report.report_key));
   const canPermissions = currentKeys.has("file-audit.permissions");
   const canRefreshCatalog = access?.platform_owner || access?.capabilities.includes("access.manage");
+  const auditLoaded = view === "audit-state" && Boolean(result) && !failed && !denied;
   useEffect(() => {
-    if (view === "audit-state" && canRefreshCatalog && !denied)
+    if (auditLoaded && canRefreshCatalog)
       void api.refreshFileAuditCatalogs().catch(() => { /* Agents also refresh the catalog on check-in. */ });
-  }, [view, session, canRefreshCatalog, denied]);
+  }, [auditLoaded, session, canRefreshCatalog]);
   const switchView = (next: string) => {
-    reset(); setView(next as FileServerView); setFilter("all");
+    reset(); setView(next as FileServerView); setFilter("all"); setCompareMode(false);
     setValues(current => ({ ...current, operation: undefined, activity: undefined, record_unit: undefined }));
   };
   const selectFilter = (next: ActionFilter) => {
@@ -120,6 +126,8 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
     search.delete("file_server_domain");
     search.set("tab", view);
     if (view === "actions") search.set("action_filter", filter);
+    if (comparingList) search.set("mode", "comparison");
+    if (view === "permissions" && !objectList) search.set("view", "rows");
     search.set("limit", String(pageSize)); search.set("fa_anchor", anchor.toISOString());
     for (const key of ["source_instance_id", "device_id", "snapshot_id", "path_search", "account_search", "record_unit"])
       if (typeof requestValues[key] === "string" && requestValues[key])
@@ -149,6 +157,7 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
   }, [workspace]);
   const hrefFor = (next: FileAuditTab, row: Row, extra: Record<string, string | null> = {}) =>
     withDomain(fileAuditHref(next, baseParams ?? new URLSearchParams(), row, { return_to: listHref,
+      ...(view === "overview" && next === "actions" ? { include_nested: "true", path_search: null, record_unit: null } : {}),
       ...(view === "overview" && next === "permission-changes" ? { record_unit: "saved_event_group",
         ...(baseParams?.get("path") ? { path: baseParams.get("path")! } : {}) } : {}), ...extra }), window.location.search);
   const open = (row: Row) => {
@@ -158,7 +167,8 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
       setSelectedId(current => current === id ? null : id);
     } else if (canPermissions && typeof row.snapshot_id === "string" && typeof row.path === "string" && fileAuditShare(row)) {
       listScroll.current = list.current?.querySelector<HTMLElement>(".sli-ds-table__scroll")?.scrollTop ?? 0;
-      const href = hrefFor("permissions", row, { object_path: row.path });
+      const href = hrefFor("permissions", row, { object_path: row.path,
+        ...(comparingList ? { object_tab: "comparison", operation: null } : {}) });
       setWorkspace({ snapshot: row.snapshot_id, path: row.path, params: new URL(href, window.location.origin).searchParams.toString(), back: listHref });
       window.history.replaceState(window.history.state, "", href);
     }
@@ -208,6 +218,7 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
   const title = viewTitle(view);
   const reason = result?.coverage.reason;
   const emptyMessage = result?.state === "not_collected" ? "file-audit.screen.empty_setup"
+    : tab === "permissions" && (objectList || comparingList) ? "file-audit.workspace.audit_missing"
     : view === "permissions" ? "file-audit.screen.empty_permissions"
     : view === "overview" && values.show_all_resources !== "true" && values.deviations_only !== "true" ? "file-audit.overview.empty_audited"
     : view === "overview" || view === "audit-state" ? "file-audit.screen.empty_resources"
@@ -249,9 +260,23 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
         tabs={<>
           <TabList label={t("file-audit.title")} variant="underline"/>
           {view === "actions" && !denied ? <div className="sli-file-audit__segments" role="group" aria-label={title}>
-            {ACTION_FILTERS.filter(key => !access || currentKeys.has('file-audit.' + actionSource(key))).map(key =>
+            {(["all", "delete", "changes"] as const).map(key =>
               <Button key={key} aria-pressed={filter === key} onClick={() => selectFilter(key)}>{t(`file-audit.filters.${key}`)}</Button>)}
           </div> : null}
+          {view === "permission-changes" && canPermissions && !denied ? <div className="sli-file-audit__segments" role="group" aria-label={title}>
+            <Button aria-pressed={!comparingList} onClick={() => { reset(); setCompareMode(false); }}>{t("file-audit.compare.events")}</Button>
+            <Button aria-pressed={comparingList} onClick={() => { reset(); setCompareMode(true); }}>{t("file-audit.compare.title")}</Button>
+          </div> : null}
+          {tab === "permissions" && !denied ? <FilterBar layout="inline" compact fields={[]} values={{}} onApply={() => {}}
+            leadingControls={<Select label={t("file-audit.overview.resource")} options={shares}
+              value={selectedShare ?? ""}
+              onChange={share => {
+                reset();
+                setValues(current => ({ ...current, share: share ? [share] : undefined, path: undefined, snapshot_id: undefined }));
+              }}/>}
+            quickFilters={view === "permissions" ? <Checkbox checked={!objectList} onChange={event => {
+              reset(); setObjectList(!event.target.checked);
+            }}>{t("file-audit.workspace.findings_only")}</Checkbox> : undefined}/> : null}
           {activity && !denied ? <div className="sli-ds-table__toolbar" data-align="start">
             <FilterBar layout="inline" applyInline compact primaryKeys={activityFields.map(field => field.key)}
               fields={activityFields} values={filterValues}
@@ -311,7 +336,8 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
           </> : <DataTable caption={title} compact density="compact" columns={[
             ...(view === "audit-state" && resources.column ? [resources.column] : []),
             ...(activity ? fileActivityColumns(tab, definition.columns, selectedId, definition.row_key, open)
-              : fileServerColumns(tab, definition.columns, baseParams, canPermissions, open, hrefFor, () => void data.refetch(), currentKeys)),
+              : fileServerColumns(tab, definition.columns, baseParams, canPermissions, open, hrefFor, () => void data.refetch(), currentKeys,
+                  tab === "permissions" && (objectList || comparingList))),
           ]}
             rows={view === "audit-state" ? resources.displayRows : rows} rowKey={row => String(row[definition.row_key])} selectedKey={selectedId}
             emptyContent={<p role="status">{t(emptyMessage)}</p>}
@@ -327,7 +353,8 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
             pagination={{ start: pageIndex * pageSize + 1, busy: data.isFetching,
               pageLabel: activity ? rows.length ? t("file-audit.activity.range", {
                 from: formatNumber(pageIndex * pageSize + 1), to: formatNumber(pageIndex * pageSize + rows.length),
-              }) : t("file-audit.activity.no_records") : undefined,
+              }) + " · " + t(result.has_more ? "file-audit.activity.more_records" : "file-audit.activity.end_of_list")
+                : t("file-audit.activity.no_records") : undefined,
               onPrevious: pages.length > 1 ? () => { setSelectedId(null); setPages(current => current.slice(0, -1)); } : undefined,
               onNext: result.has_more && result.next_cursor ? () => { setSelectedId(null); setPages(current => [...current, result.next_cursor]); } : undefined }}/>}
         </div> : null}

@@ -61,7 +61,7 @@ public sealed partial class FileAuditReportReader
                 -- The admitted source contract confines every group to one UTC minute.
                 and f.time_created_utc >= $3-interval '1 minute'
                 and f.fields->>'operation' in ('permissions','access_denied','read','write','delete','rename')
-                and ($2='actions' or $2 in ('overview','permission-changes') and f.event_kind=4670
+                and ($2 in ('actions','overview') or $2='permission-changes' and f.event_kind=4670
                     and f.fields->>'operation'='permissions' and f.outcome->>'outcome'='success'
                     or $2='access-denials' and f.outcome->>'outcome'='failure')
                 and f.method#>>'{$origin,plugin_id}'='sli.file-audit'
@@ -155,6 +155,12 @@ public sealed partial class FileAuditReportReader
         )
         """ + ActionMerge;
 
+    private const string FileActionSeriesSql = NativePermissionCandidates + """
+        , legacy as materialized (
+            select public.file_action_series488($1::jsonb,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) as data
+        )
+        """ + ActionMerge;
+
     private const string PermissionOverviewSql = NativePermissionCandidates + """
         , legacy as materialized (
             -- Root rows have no actor or operation. Apply those filters only
@@ -165,16 +171,23 @@ public sealed partial class FileAuditReportReader
                 count(*) filter(where not inside_window) as boundary_groups,
                 sum(weight) as weight,sum(count_min) as count_min,sum(count_max) as count_max,
                 min(first_seen) as first_seen,max(last_seen) as last_seen
-            from native group by agent_id,source_instance_id,collection_scope_id
+            from native where event_kind=4670 and operation='permissions' and outcome='success'
+            group by agent_id,source_instance_id,collection_scope_id
         ), last_in_window as (
             select distinct on (agent_id,source_instance_id,collection_scope_id)
                 agent_id,source_instance_id,collection_scope_id,id,path,
                 case when last_seen < $4 then last_seen else first_seen end as observed
-            from native where last_seen < $4 or first_seen >= $3
+            from native where event_kind=4670 and operation='permissions' and outcome='success'
+                and (last_seen < $4 or first_seen >= $3)
             order by agent_id,source_instance_id,collection_scope_id,observed desc,id desc
+        )
+        , observations as (
+            select agent_id,source_instance_id,collection_scope_id,case when bool_and(inside_window) then sum(weight) end as weight
+            from native group by agent_id,source_instance_id,collection_scope_id
         )
         select data||jsonb_build_object('items',coalesce((
             select jsonb_agg(row||jsonb_build_object(
+                'native_action_observations',case when nobs.agent_id is null then 0 else nobs.weight end,
                 'permission_changes',case when coalesce(t.boundary_groups,0)=0 then coalesce(t.weight,0) end,
                 'permission_change_groups',coalesce(t.groups,0),
                 'permission_change_count_min',coalesce(t.count_min,0),
@@ -186,6 +199,8 @@ public sealed partial class FileAuditReportReader
             from jsonb_array_elements(data->'items') with ordinality l(row,n)
             left join totals t on t.agent_id::text=row->>'agent_id'
                 and t.source_instance_id=row->>'source_instance_id' and t.collection_scope_id=row->>'collection_scope_id'
+            left join observations nobs on nobs.agent_id::text=row->>'agent_id'
+                and nobs.source_instance_id=row->>'source_instance_id' and nobs.collection_scope_id=row->>'collection_scope_id'
             left join last_in_window last on last.agent_id::text=row->>'agent_id'
                 and last.source_instance_id=row->>'source_instance_id' and last.collection_scope_id=row->>'collection_scope_id'
         ),'[]'::jsonb)) as data from legacy

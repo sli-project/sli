@@ -542,6 +542,7 @@ it.each((["ru", "en"] as const).flatMap((locale) => [149, 161].map((repeats) => 
 });
 
 it.each(["ru", "en"] as const)("links a file action to Problems and opens its retained evidence in place (%s)", async (locale) => {
+  await import("../../plugins/file-audit/FileAuditReport");
   setLocale(locale);
   const raw = reportDefinitions.find(item => item.key === "file-audit.actions")!;
   const path = "C:\\Synthetic\\Report.txt";
@@ -561,7 +562,7 @@ it.each(["ru", "en"] as const)("links a file action to Problems and opens its re
   expect(table.getByRole("link", { name: t("file-audit.screen.problem_number", { id: "7" }) }).getAttribute("href"))
     .toBe("/app/report/security.problems?id=7");
   expect(table.getByText(t("file-audit.workspace.interval"), { selector: "dt" }).closest("td")?.colSpan).toBeGreaterThan(1);
-  expect(table.getByText(/4663.*40123/)).toBeTruthy();
+  expect(screen.queryByText(/4663.*40123/)).toBeNull();
 });
 
 it.each([
@@ -713,6 +714,7 @@ it.each(["ru", "en"] as const)("requests all accessible security domains and cat
 });
 
 it.each(["ru", "en"] as const)("routes File Servers views to their declared data sources (%s)", async (locale) => {
+  await import("../../plugins/file-audit/FileAuditReport");
   setLocale(locale);
   const auditResource = {
     id: "synthetic-resource", share_name: "Documents", source_name: "fs.example.test",
@@ -726,7 +728,7 @@ it.each(["ru", "en"] as const)("routes File Servers views to their declared data
     ["permission-changes", "file-audit.tabs.permission-changes", "file-audit.screen.empty_permission_changes"],
     ["access-denials", "file-audit.tabs.access-denials", "file-audit.activity.no_denials"],
     ["out-of-hours", "file-audit.tabs.out-of-hours", "file-audit.activity.no_out_of_hours"],
-    ["permissions", "file-audit.screen.permissions", "file-audit.screen.empty_permissions"],
+    ["permissions", "file-audit.screen.permissions", "file-audit.workspace.audit_missing"],
     ["audit-state", "file-audit.tabs.audit-state"],
   ] as const;
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {

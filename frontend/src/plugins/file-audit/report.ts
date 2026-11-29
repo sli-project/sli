@@ -41,6 +41,7 @@ export function fileAuditFields(view: FileServerView, servers: SelectOptions = [
       ...(["read", "write", "delete", "rename"] as const).map(value => ({
         value, label: t(`reports.v2.file-audit.actions.columns.operation.labels.${value}`),
       })),
+      { value: "access_check", label: t("reports.v2.file-audit.actions.columns.operation.labels.access_check") },
       { value: "permissions", label: t("file-audit.screen.permission_change") },
       { value: "access_denied", label: t("file-audit.screen.access_denied") },
     ] }] : []),

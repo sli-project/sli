@@ -39,17 +39,6 @@ export const problemNumber = (row: FileAuditRow) => {
     ? String(value) : null;
 };
 
-export function evidenceRecordNumbers(row: FileAuditRow) {
-  if (!Array.isArray(row.evidence)) return [];
-  const records = row.evidence.flatMap((item: unknown) => {
-    if (!item || typeof item !== "object" || !("event_id" in item) || !Number.isSafeInteger(item.event_id)) return [];
-    const record = "record_id" in item && (typeof item.record_id === "number" || typeof item.record_id === "string")
-      ? String(item.record_id) : "";
-    return [/^[1-9]\d{0,19}$/.test(record) ? String(item.event_id) + " · " + record : String(item.event_id)];
-  });
-  return records.length ? [{ label: t("file-audit.screen.security_event"), value: [...new Set(records)].join(", ") }] : [];
-}
-
 export function fileAuditOperation(row: FileAuditRow, column?: ReportColumnDto) {
   if (row.operation === "permissions") return t("file-audit.screen.permission_change");
   if (row.operation === "access_denied" || row.outcome === "failure" && (!column || row.operation === "access_check"))
@@ -63,28 +52,26 @@ export function fileAuditOperation(row: FileAuditRow, column?: ReportColumnDto) 
 export function fileServerColumns(view: Extract<FileServerView, "overview" | "permissions" | "audit-state">, declared: ReportColumnDto[],
   params: URLSearchParams | null, canPermissions: boolean, open: (row: FileAuditRow) => void,
   hrefFor: (tab: FileAuditTab, row: FileAuditRow, extra?: Record<string, string | null>) => string,
-  refresh: () => void, allowed: ReadonlySet<string>): TableColumn<FileAuditRow>[] {
+  refresh: () => void, allowed: ReadonlySet<string>, objectList = false): TableColumn<FileAuditRow>[] {
   if (view === "permissions") return [
     { key: "source_name", label: t("file-audit.workspace.server"), value: row => hostText(row.source_name, 256) },
     { key: "path", label: t("file-audit.screen.path"), wrap: true, width: "32%", render: row =>
       canPermissions && row.snapshot_id && fileAuditShare(row) ? <button type="button" className="sli-ds-table__link"
         onClick={event => { event.stopPropagation(); open(row); }}>{hostText(row.path) ?? "—"}</button> : hostText(row.path) ?? "—" },
-    ...declared.filter(column => ["rule_code", "employee", "share_mask", "smb_mask", "ntfs_mask"].includes(column.key)).map(column => ({
+    ...(objectList ? [{ key: "share_name", label: t("file-audit.overview.resource"), value: (row: FileAuditRow) => hostText(row.share_name, 256) }]
+      : declared.filter(column => ["rule_code", "employee", "share_mask", "smb_mask", "ntfs_mask"].includes(column.key)).map(column => ({
       key: column.key, label: column.label, value: (row: FileAuditRow) =>
         ["share_mask", "smb_mask", "ntfs_mask"].includes(column.key)
           ? fileMaskLabel(readPath(row, column.path), fileMaskLabels()) ?? columnValue(column, row)
           : columnValue(column, row),
-    })),
+    }))),
     { ...when("observed_at"), label: t("file-audit.workspace.snapshot") },
   ];
   if (view === "audit-state") return [
     { key: "source_name", label: t("file-audit.workspace.server"), value: row => hostText(row.source_name, 256) },
     { key: "resource", label: t("file-audit.workspace.resource_path"), width: "18%", wrap: true, render: resourceName },
-    { key: "audit_state", label: t("file-audit.screen.audit"), width: "22%", wrap: true, render: row =>
-      <div className="sli-file-audit__resource">
-        <span>{auditStatus(row)}</span>
-        <FileAuditReceipt row={row}/>
-      </div> },
+    { key: "audit_state", label: t("file-audit.screen.audit"), wrap: true, render: auditStatus },
+    { key: "audit_reason", label: t("file-audit.audit.observed"), wrap: true, render: row => <FileAuditReceipt row={row}/> },
     { ...when("audit_received_at"), label: t("file-audit.audit.last_batch") },
     { ...when("audit_checked_at"), label: t("file-audit.audit.checked"),
       value: row => readPath(row, "check_receipt.observed_at") ?? row.audit_checked_at ?? readPath(row, "audit_receipt.observed_at") },
@@ -106,6 +93,11 @@ export function fileServerColumns(view: Extract<FileServerView, "overview" | "pe
       resourceName(row, canPermissions && row.snapshot_id && fileAuditShare(row) ? () => open(row) : undefined) },
     { key: "top_fact", label: t("file-audit.overview.fact"), width: "27%", wrap: true, render: row =>
       <OverviewFact row={row} hrefFor={hrefFor} allowed={allowed}/> },
+    { key: "action_observations", label: t("file-audit.screen.actions"), kind: "number", render: row => {
+      const n = row.action_observations;
+      return typeof n === "number" && n > 0 && allowed.has("file-audit.actions") && fileAuditShare(row)
+        ? <a href={hrefFor("actions", row)}>{n}</a> : typeof n === "number" ? n : "—";
+    } },
     { key: "permission_changes", label: t("file-audit.workspace.permission_changes"), kind: "number", render: row =>
       allowed.has("file-audit.permission-changes") && fileAuditShare(row) && Number(row.permission_change_groups) > 0
         ? <a href={hrefFor("permission-changes", row)} onClick={event => event.stopPropagation()}>{count(row)}</a> : <span>{count(row)}</span> },
@@ -153,8 +145,13 @@ function OverviewFact({ row, hrefFor, allowed }: {
   allowed: ReadonlySet<string>;
 }) {
   const fact = row.top_fact as { kind?: string; severity?: string; rule?: string; id?: string; paths?: number;
-    subject?: string; layer?: string; path?: string; snapshot?: string } | undefined;
-  if (!fact) return <>—</>;
+    subject?: string; layer?: string; path?: string; snapshot?: string; mask?: number } | undefined;
+  if (!fact) {
+    if (row.audit_state !== "disabled") return <>—</>;
+    const label = auditStatus(row);
+    return allowed.has("file-audit.audit-state") && fileAuditShare(row)
+      ? <a href={hrefFor("audit-state", row)}>{label}</a> : <>{label}</>;
+  }
   let text: string;
   let tab: FileAuditTab;
   let extra: Record<string, string | null> = {};
@@ -171,6 +168,8 @@ function OverviewFact({ row, hrefFor, allowed }: {
       subject: fact.subject === "S-1-1-0" ? t("file-audit.overview.everyone") : hostText(fact.subject, 256) ?? "—",
       layer: fact.layer === "smb" ? "SMB" : "NTFS",
     });
+    const rights = fact.rule === "file-audit.broad-write" ? fileMaskLabel(fact.mask, fileMaskLabels()) : null;
+    if (rights) text += " · " + rights;
     if (fact.snapshot && fact.path) extra = { snapshot_id: fact.snapshot, object_path: fact.path, path: fact.path };
   } else return <>—</>;
   const label = fact.severity ? <SeverityBadge severity={fact.severity}
@@ -182,7 +181,8 @@ function OverviewFact({ row, hrefFor, allowed }: {
 function auditStatus(row: FileAuditRow) {
   const state = row.audit_state;
   if (state === "applying" || state === "restoring" || state === "enabled" || state === "disabled") return t(`file-audit.resources.${state}`);
-  if (state === "error") return t("file-audit.screen.audit_failed");
+  if (state === "verified") return t("file-audit.resources.enabled");
+  if (state === "error" || state === "failed" || state === "blocked") return t("file-audit.screen.audit_failed");
   return "—";
 }
 
@@ -199,6 +199,11 @@ function ResourceDate({ value, href, open }: { value: unknown; href?: string; op
 const resourceAuditReasons: Record<string, MessageKey> = {
   sacl_missing: "file-audit.screen.sacl_missing",
   policy_missing: "file-audit.screen.audit_policy_missing",
+  policy_not_assigned: "file-audit.audit.policy_not_assigned",
+  agent_unavailable: "file-audit.audit.agent_unavailable",
+  rights_missing: "file-audit.audit.rights_missing",
+  security_privilege_missing: "file-audit.audit.rights_missing",
+  security_privilege_unavailable: "file-audit.audit.rights_missing",
   policy_blocked: "file-audit.resources.policyBlocked",
   managed_by_gpo: "file-audit.resources.policyBlocked",
   management_disabled: "file-audit.resources.managementOff",
@@ -222,8 +227,8 @@ const resourceAuditReasons: Record<string, MessageKey> = {
 function FileAuditReceipt({ row }: { row: FileAuditRow }) {
   const receipt = (row.check_receipt ?? row.audit_receipt) as { action?: string; state?: string; reason_code?: string; observed_at?: string;
     check_agent_requirement?: { agent_version: string; minimum_version: string } } | undefined;
-  if (row.audit_state === "enabled") return null;
   if (row.check_pending === true) return <small>{t("file-audit.screen.check_pending")}</small>;
+  if (row.audit_reason === "agent_unavailable") return <>{t("file-audit.audit.agent_unavailable")}</>;
   if (row.audit_state === "error") {
     const code = typeof row.audit_reason === "string" ? row.audit_reason.split(":")[0] : "";
     return Object.hasOwn(resourceAuditReasons, code) ? <small>{t(resourceAuditReasons[code])}</small> : null;
@@ -232,17 +237,20 @@ function FileAuditReceipt({ row }: { row: FileAuditRow }) {
   const failure = receipt?.state === "failed" || receipt?.state === "blocked" || receipt?.state === "partial";
   if (receipt?.observed_at && (checkResult || failure &&
       Date.parse(receipt.observed_at) >= (Date.parse(String(row.audit_received_at)) || 0))) {
-    const reason = receipt.reason_code === "native_unavailable" ? "file-audit.screen.audit_unreadable"
-      : receipt.reason_code === "sacl_missing" ? "file-audit.screen.sacl_missing"
-      : receipt.reason_code === "policy_missing" ? "file-audit.screen.audit_policy_missing"
-      : receipt.reason_code === "coverage_incomplete" ? "file-audit.screen.inventory_incomplete"
-      : receipt.state === "verified" ? "file-audit.screen.check_verified"
+    const code = receipt.reason_code?.split(":")[0] ?? "";
+    if (receipt.state === "verified" && row.audit_state === "disabled" && row.audit_reason === "policy_not_assigned")
+      return <>{t("file-audit.audit.policy_not_assigned")}</>;
+    const reason = Object.hasOwn(resourceAuditReasons, code) ? resourceAuditReasons[code]
+      : receipt.state === "verified" ? "file-audit.audit.check_confirmed"
       : receipt.state === "partial" ? "file-audit.screen.check_partial" : "file-audit.screen.audit_failed";
     const requirement = receipt.check_agent_requirement;
     return <small>{requirement ? t("file-audit.screen.update_agent", { version: requirement.agent_version, minimum: requirement.minimum_version })
       : t(reason)}</small>;
   }
-  return null;
+  const reason = typeof row.audit_reason === "string" ? row.audit_reason.split(":")[0] : "";
+  if (Object.hasOwn(resourceAuditReasons, reason)) return <>{t(resourceAuditReasons[reason])}</>;
+  if (row.audit_state === "enabled" && row.audit_checked_at) return <>{t("file-audit.audit.check_confirmed")}</>;
+  return row.audit_state === "disabled" ? <>{t("file-audit.audit.not_checked")}</> : null;
 }
 
 function FileAuditCheck({ row, refresh }: { row: FileAuditRow; refresh: () => void }) {

@@ -70,6 +70,27 @@ public sealed partial class FileAuditReportReader
             || path.Contains(term, StringComparison.OrdinalIgnoreCase);
     }
 
+    private static async Task OverviewActionCountsAsync(ISemanticSession session, ReportQueryContext context,
+        JsonArray rows, DateTime from, DateTime to, JsonObject options, CancellationToken ct)
+    {
+        var configured = new JsonArray(rows.OfType<JsonObject>()
+            .Where(row => row["source_instance_id"] is not null).Select(row => (JsonNode)new JsonObject
+            {
+                ["agent_id"] = row["agent_id"]?.DeepClone(), ["source_instance_id"] = row["source_instance_id"]?.DeepClone(),
+                ["collection_scope_id"] = row["collection_scope_id"]?.DeepClone()
+            }).ToArray());
+        if (configured.Count == 0) return;
+        var result = (await session.QueryAsync("""
+            select public.file_action_series488($1::jsonb,'overview',$2,$3,$4,$5,$6,$7,$8::jsonb,1) as data
+            """, ct, configured, from, to, Text(context.Params, "path"),
+            context.Params.Text("include_nested", "true") == "true", Text(context.Params, "employee"),
+            Text(context.Params, "operation"), options))[0];
+        var counts = Array(result?["data"]?["action_totals"]).OfType<JsonObject>().ToDictionary(ShareKey);
+        foreach (var row in rows.OfType<JsonObject>())
+            if (row["native_action_observations"] is JsonValue native && native.TryGetValue<long>(out var count))
+                row["action_observations"] = count + (counts.GetValueOrDefault(ShareKey(row))?["count"]?.GetValue<long>() ?? 0);
+    }
+
     private static async Task<Dictionary<string, JsonObject>> OverviewFactsAsync(ISemanticSession session,
         JsonArray roots, DateTime from, DateTime to, CancellationToken ct)
     {
@@ -143,6 +164,7 @@ public sealed partial class FileAuditReportReader
             ["id"] = row["id"]?.DeepClone(),
             ["paths"] = details?["distinct_files"]?.DeepClone(),
             ["layer"] = details?["layer"]?.DeepClone(),
+            ["mask"] = (details?["share_mask"] ?? details?["ntfs_mask"])?.DeepClone(),
             ["subject"] = row["subject_sid"]?.DeepClone(),
             ["path"] = row["path"]?.DeepClone(),
             ["snapshot"] = row["snapshot_id"]?.DeepClone(),

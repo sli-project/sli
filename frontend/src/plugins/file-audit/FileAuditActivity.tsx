@@ -1,13 +1,16 @@
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { api } from "../../api/client";
+import { api, ApiResponseError } from "../../api/client";
 import type { ReportColumnDto } from "../../api/report-v2-types";
 import { withDomain } from "../../app/domain-navigation";
 import { columnValue, readPath } from "../../app/report-v2/state";
-import { Button, FactList, type TableColumn } from "../../design-system";
+import { Button, DataTable, FactList, StateView, type TableColumn } from "../../design-system";
+import { useEffectiveAccess } from "../../app/App";
+import { ReportDenied } from "../../app/report-v2/ReportDenied";
 import { t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { formatNumber } from "../../shared/format";
-import { FileAuditInterval, evidenceRecordNumbers, fileAuditOperation, hostText, problemNumber } from "./FileAuditCells";
+import { FileAuditInterval, fileAuditOperation, fileServerColumns, hostText, problemNumber } from "./FileAuditCells";
 import { fileAuditHref, fileAuditShare, type FileActivityView, type FileAuditRow as Row } from "./report";
 
 type Evidence = { path?: string; role?: string; reference?: string };
@@ -18,6 +21,7 @@ const account = (row: Row) => hostText(row.subject_name, 256) || hostText(row.su
 const resource = (row: Row) => [hostText(row.source_name, 256), hostText(row.share_name, 256)].filter(Boolean).join(" · ");
 const observedSource = (row: Row) => [hostText(row.journal, 64), typeof row.event_code === "number" ? String(row.event_code) : null]
   .filter(Boolean).join(" · ");
+const seriesPaths = (row: Row) => Array.isArray(row.series_paths) ? row.series_paths.flatMap(path => hostText(path) || []) : [];
 const object = (row: Row) => [row.operation === "rename" ? hostText(row.old_path) : undefined, hostText(row.path)].filter(Boolean).join(" → ");
 const unobserved = () => t("file-audit.activity.unobserved");
 
@@ -56,11 +60,21 @@ export function fileActivityColumns(view: FileActivityView, declared: ReportColu
       <FileAuditInterval row={intervalRow(view, row)}/>
     </span>;
   } };
-  const actor: TableColumn<Row> = { key: "employee", label: t("file-audit.activity.account"), value: account, wrap: true };
+  const actor: TableColumn<Row> = { key: "employee", label: t("file-audit.activity.account"), wrap: true, render: row => {
+    const name = account(row);
+    const id = row.subject_entity_id;
+    return Number.isSafeInteger(id) && Number(id) > 0 && name
+      ? <a href={withDomain("/app/entities/" + id, window.location.search)} onClick={event => event.stopPropagation()}>{name}</a> : name;
+  } };
   const operation: TableColumn<Row> = { key: "operation", label: t("file-audit.activity.operation"), wrap: true,
     value: row => fileAuditOperation(row, declared.find(column => column.key === "operation")) };
   const path: TableColumn<Row> = { key: "path", label: t("file-audit.activity.object"), width: "34%", wrap: true,
-    render: row => object(row) || unobserved() };
+    render: row => {
+      const path = object(row) || unobserved();
+      const count = seriesPaths(row).length;
+      return count > 1 ? <span className="sli-file-audit__resource">{path}
+        <small>{t("file-audit.activity.path_count", { count: formatNumber(count) })}</small></span> : path;
+    } };
   const source: TableColumn<Row> = { key: "event_code", label: t("file-audit.activity.source"), render: row => observedSource(row) || unobserved() };
   const scope: TableColumn<Row> = { key: "resource", label: t("file-audit.activity.server_resource"), value: resource, wrap: true };
   if (view === "mass-operations") return [
@@ -129,12 +143,7 @@ function FileAuditActionLinks({ row, params, session, canPermissions, back }: {
       const detail = await api.reportV2Detail("file-audit.permissions", snapshot, scope).catch(() => undefined);
       if (!detail || detail.state === "denied" || detail.state === "error") return null;
       const prior = detail.collections?.snapshots?.find(item => item.id !== snapshot)?.id;
-      if (typeof prior !== "string") return { snapshot };
-      const compare = new URLSearchParams(scope);
-      compare.set("compare_snapshot_id", prior);
-      const compared = await api.reportV2Detail("file-audit.permissions", snapshot, compare).catch(() => undefined);
-      const comparison = (compared as (typeof compared & { detail?: { comparison?: { state?: string } } }))?.detail?.comparison;
-      return comparison?.state === "available" ? { snapshot, prior } : { snapshot };
+      return { snapshot, prior: typeof prior === "string" ? prior : undefined };
     },
     enabled: Boolean(canPermissions && share && path), retry: false,
   });
@@ -166,7 +175,7 @@ export function FileAuditActivityDetails({ view, row, declared, params, session,
     </div>;
   }
   const name = account(row), sid = hostText(row.subject_sid, 256);
-  const [records] = evidenceRecordNumbers(row);
+  const paths = seriesPaths(row);
   const server = [hostText(row.source_name, 256), observedSource(row)].filter(Boolean).join(" · ");
   return <div className="sli-file-audit__ace-details" data-layout="columns">
     <FactList facts={[
@@ -174,13 +183,50 @@ export function FileAuditActivityDetails({ view, row, declared, params, session,
       { label: t("file-audit.activity.subject"), value: name && sid && name !== sid ? `${name} · ${sid}` : name ?? unobserved() },
       { label: t("file-audit.workspace.interval"), value: <><FileAuditInterval row={row}/>
         {typeof (row.count ?? readPath(row, "aggregate.count")) === "number" ? <> · {t("file-audit.activity.observation_value", { count: observations(row) })}</> : null}</> },
-      { label: t("file-audit.workspace.server"), value: <>
-        {server || unobserved()}
-        {records ? <div title={records.label}>{records.value}</div> : null}
-      </> },
+      { label: t("file-audit.workspace.server"), value: server || unobserved() },
+      ...(paths.length > 1 ? [{ label: t("file-audit.activity.paths"), value: <ul>{paths.map(path => <li key={path}>{path}</li>)}</ul> }] : []),
       ...declared.filter(column => view === "access-denials" && column.key === "denial_layer")
         .map(column => ({ label: column.label, value: String(columnValue(column, row) ?? unobserved()) })),
     ]}/>
     {params ? <FileAuditActionLinks row={row} params={params} session={session} canPermissions={canPermissions} back={back}/> : <ProblemLink row={row}/>}
   </div>;
+}
+
+export function FileAuditObjectActivity({ tab, params, session, pageSize }: {
+  tab: "permission-changes" | "actions" | "audit-state"; params: string; session: string; pageSize: number;
+}) {
+  const access = useEffectiveAccess();
+  const key = "file-audit." + tab;
+  const allowed = access?.reports?.some(report => report.report_key === key && report.allowed) ?? false;
+  const [selected, setSelected] = useState<string | null>(null);
+  const [cursors, setCursors] = useState<string[]>([]);
+  const scope = new URLSearchParams(params);
+  scope.delete("employee"); scope.delete("operation");
+  if (tab === "audit-state") scope.delete("path");
+  const request = new URLSearchParams(scope);
+  if (cursors.length) request.set("cursor", cursors.at(-1)!);
+  const query = useQuery({ queryKey: ["report-v2", "file-audit", session, tab, request.toString()],
+    queryFn: () => api.reportV2Data(key, request), enabled: allowed, retry: false, refetchOnWindowFocus: false });
+  const title = t(tab === "audit-state" ? "file-audit.screen.audit" : tab === "actions" ? "file-audit.screen.actions" : "file-audit.compare.events");
+  if (!allowed || query.data?.access?.allowed === false || query.data?.state === "denied"
+      || query.error instanceof ApiResponseError && [401, 403].includes(query.error.status)) return <ReportDenied reportKey={key}/>;
+  if (query.isError || query.data?.state === "error") return <StateView state="error"
+    message={t("file-audit.screen.load_error", { subject: title })} onRetry={() => void query.refetch()}/>;
+  if (query.isPending) return <StateView state="loading"/>;
+  const result = query.data;
+  const rowId = (row: Row) => String(row.id);
+  const open = (row: Row) => setSelected(current => current === rowId(row) ? null : rowId(row));
+  const empty = t(tab === "audit-state" ? "file-audit.audit.empty_resource"
+    : tab === "permission-changes" ? "file-audit.screen.empty_permission_changes" : "file-audit.screen.empty_actions");
+  const page = (next: string[]) => { setSelected(null); setCursors(next); };
+  const columns = tab === "audit-state" ? fileServerColumns(tab, [], scope, false, () => {},
+    () => "", () => void query.refetch(), new Set()) : fileActivityColumns(tab, [], selected, "id", open);
+  return <DataTable caption={title} columns={columns} rows={result.items} rowKey={rowId} compact density="compact"
+    emptyContent={<p role="status">{empty}</p>} total={result.filtered_count} selectedKey={selected}
+    onRowClick={tab === "audit-state" ? undefined : open}
+    renderExpandedRow={tab === "audit-state" ? undefined : row => <FileAuditActivityDetails view={tab} row={row}
+      declared={[]} params={scope} session={session} canPermissions back={window.location.pathname + window.location.search}/>}
+    pagination={{ start: cursors.length * pageSize + 1,
+      onPrevious: cursors.length ? () => page(cursors.slice(0, -1)) : undefined,
+      onNext: result.has_more && result.next_cursor ? () => page([...cursors, result.next_cursor!]) : undefined }}/>;
 }

@@ -59,7 +59,10 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                     and attname='cached_at' and not attisdropped) as catalog_available,
                     to_regprocedure('public.file_audit_scan_prefix458(uuid,text,uuid,integer,timestamptz)') is not null as file_activity,
                     to_regprocedure('public.file_action_problems462(jsonb)') is not null as action_episodes,
-                    to_regprocedure('public.file_action_group_page466(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as action_groups
+                    to_regprocedure('public.file_action_group_page466(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as action_groups,
+                    to_regprocedure('public.file_action_series488(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as action_series,
+                    (select coalesce(jsonb_agg(id),'[]'::jsonb) from public.sli_agents
+                        where machine_role='workstation' or rights_probe->>'windows_product_type'='WinNT') as workstation_agents
                 """, ct))[0]!.AsObject();
             fileActivity = discovery.Flag("file_activity");
             var discovered = Array(discovery["roots"]);
@@ -68,6 +71,12 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
             if (catalog) discovered = await CatalogRootsAsync(session, discovered, ct);
             if (discovered.Count > 1000) return ReportResult.Create(context.Definition.Key, "partial", coverage: new() { ["state"] = "unknown", ["reason"] = "result_truncated" }, limitations: [new JsonObject { ["code"] = "root_limit", ["text"] = "Область превышает 1000 шар. Уточните назначенную область доступа." }]);
             roots = new JsonArray(discovered.Where(r => Admitted(context, r!) && (context.Params["source_kind"] is null || (Text(r, "source_kind") ?? "server") == context.Params.Text("source_kind"))).Select(r => r!.DeepClone()).ToArray());
+            if (context.Params.Text("source_kind") == "server")
+            {
+                var workstations = Array(discovery["workstation_agents"]).Select(id => id?.ToString()).ToHashSet(StringComparer.Ordinal);
+                roots = new JsonArray(roots.Where(root => !workstations.Contains(Text(root, "agent_id")))
+                    .Select(root => root!.DeepClone()).ToArray());
+            }
             var selected = Array(context.Params["share"]);
             if (context.Params["file_server_domain"] is { } domain && roots.Count > 0)
             {
@@ -121,7 +130,10 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                 bool actionEpisodes = tab == "actions" && discovery.Flag("action_episodes");
                 var calendar = tab == "out-of-hours" && discovery.Flag("action_groups") ? await ReadCalendarAsync(session, ct) : null;
                 bool scheduled = calendar is not null;
-                var sql = tab == "overview" ? PermissionOverviewSql : actionGroups ? FileActionGroupsSql
+                bool actionSeries = discovery.Flag("action_series") && actionGroups && tab == "actions"
+                    && context.Params["record_unit"] is null;
+                if (actionSeries && context.Params["path_search"] is { } pathSearch) options["path_search"] = pathSearch.DeepClone();
+                var sql = tab == "overview" ? PermissionOverviewSql : actionSeries ? FileActionSeriesSql : actionGroups ? FileActionGroupsSql
                     : actionEpisodes || scheduled ? FileActionsSql
                     : tab is "actions" or "permission-changes" or "access-denials" ? PermissionChangesSql
                     : "select sli_plugin_file_audit.report_rows($1::jsonb,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) as data";
@@ -130,14 +142,25 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                 Task<JsonArray> ReadRows(JsonArray scopedRoots, JsonObject paging, int size) => session.QueryAsync(sql, ct, scopedRoots, scheduled ? "actions" : tab, from, to,
                     Text(context.Params, "path"), context.Params.Text("include_nested", "true") == "true",
                     Text(context.Params, "employee"), operation, paging, size);
-                data = objectView ? await ObjectRows(session, context, readRoots, after, ct)
-                    : screenRows ? await ReadScreenActions(session, context, tab, options, (paging, size) => ReadRows(readRoots, paging, size), calendar, ct)
+                data = objectView ? await ObjectRows(session, context, readRoots, after, discovery.Flag("action_series"), ct)
+                    : screenRows ? await ReadScreenActions(session, context, tab, options, (paging, size) => ReadRows(readRoots, paging, size), calendar, ct, actionSeries)
                     : tab == "overview" && overviewFacts.Count > 0
                     ? await PrioritizedOverviewAsync(readRoots, overviewFacts, options, context.Paging.Limit,
                         async (scopedRoots, paging, size) => (await ReadRows(scopedRoots, paging, size))[0]!["data"]!.AsObject())
                     : (await ReadRows(readRoots, options, context.Paging.Limit))[0]!["data"]!.AsObject();
                 if (data["service_filter_version"]?.GetValue<int>() != 1) return Unreadable(context);
-                if (tab is "overview" or "audit-state") await ResourceAuditAsync(session, context, Array(data["items"]), ct);
+                if (tab == "overview" && discovery.Flag("action_series"))
+                    await OverviewActionCountsAsync(session, context, Array(data["items"]), from, to, options, ct);
+                if (tab is "overview" or "audit-state")
+                {
+                    var items = Array(data["items"]);
+                    var rootsByKey = readRoots.OfType<JsonObject>().ToDictionary(ShareKey);
+                    foreach (var item in items.OfType<JsonObject>())
+                        if (rootsByKey.GetValueOrDefault(ShareKey(item))?["catalog_configured"] is { } configured)
+                            item["catalog_configured"] = configured.DeepClone();
+                    await ResourceAuditAsync(session, context, items, ct);
+                    foreach (var item in items.OfType<JsonObject>()) item.Remove("catalog_configured");
+                }
                 if (tab == "out-of-hours" && discovery.Flag("action_groups") && !scheduled)
                     data["schedule_not_configured"] = true;
                 if (screenRows) await LinkActionProblemsAsync(session, context, Array(data["items"]), tab,
@@ -160,7 +183,8 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                     var root = readRoots.FirstOrDefault(root => ShareKey(root!) == ShareKey(row));
                     if (root?["catalog_configured"] is null) continue;
                     foreach (string field in new[] { "audit_state", "audit_checked_at", "audit_reason", "audit_policy_revision", "audit_can_restore" })
-                        row[field] = root[field]?.DeepClone();
+                        if (root[field] is { } value && (field != "audit_reason" || row[field] is null))
+                            row[field] = value.DeepClone();
                     if (!root["catalog_configured"]!.GetValue<bool>() && row["permission_change_groups"]?.ToString() == "0")
                         foreach (string field in new[] { "permission_changes", "permission_change_count_min", "permission_change_count_max" })
                             row[field] = null;
