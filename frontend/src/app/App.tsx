@@ -12,8 +12,10 @@ import { DomainSwitcher } from "./DomainSwitcher";
 import { selectedDomain } from "./domain-navigation";
 import { PageHeaderContext } from "../design-system/PageHeader";
 import { HeaderSearch } from "./HeaderSearch";
+import { defaultWorkspacePeriod, readWorkspacePeriod, WorkspacePeriodContext, workspacePeriodSearch } from "./workspace-period";
 
 import { DEFAULT_TIME_ZONE, TimeZoneContext } from "../shared/time-zone";
+import { isValidTimeZone } from "../shared/date-time";
 export { DEFAULT_TIME_ZONE, useTimeZone } from "../shared/time-zone";
 
 const storedTimeZone = () => {
@@ -66,6 +68,25 @@ function ShellContent() {
     setCommittedSearch(location.searchStr);
   }, [history, location.searchStr]);
   const search = new URLSearchParams(committedSearch);
+  const periodZone = timeZone === "browser" || isValidTimeZone(timeZone) ? timeZone : "UTC";
+  const [rememberedPeriod, rememberPeriod] = useState(() =>
+    readWorkspacePeriod("/", sessionStorage.getItem("sli.workspacePeriod") ?? "", periodZone) ?? defaultWorkspacePeriod);
+  const routePeriod = readWorkspacePeriod(location.pathname, location.searchStr, periodZone);
+  const period = routePeriod ?? rememberedPeriod;
+  const periodSearch = new URLSearchParams(workspacePeriodSearch("/", period, periodZone)).toString();
+  useEffect(() => {
+    sessionStorage.setItem("sli.workspacePeriod", periodSearch);
+    const remembered = readWorkspacePeriod("/", periodSearch, periodZone);
+    if (remembered) rememberPeriod(remembered);
+  }, [periodSearch, periodZone]);
+  const setPeriod = (next: typeof period) => {
+    const fields = workspacePeriodSearch(location.pathname, next, periodZone);
+    if (!fields) return;
+    const params = new URLSearchParams(history.location.search);
+    for (const key of ["period", "from", "to", "time_from", "time_to"]) params.delete(key);
+    for (const [key, value] of Object.entries(fields)) params.set(key, value);
+    history.replace(`${history.location.pathname}?${params}${history.location.hash}`, history.location.state);
+  };
   const journalQuery = isActivePath(journalSearchPath, location.pathname) ? search.get("q") : null;
   const logout = useMutation({
     mutationFn: api.logout,
@@ -142,13 +163,13 @@ function ShellContent() {
   }, [location.pathname]);
   const username = access.data?.subject.username ?? bootstrap.data?.principal?.username ?? t("shell.user.default");
   const initials = username.split(/[ ._-]+/).filter(Boolean).slice(0, 2).map((part) => part[0]?.toUpperCase()).join("") || "?";
-  return <TimeZoneContext.Provider value={{ timeZone, setTimeZone }}><EffectiveAccessContext.Provider value={access.data}><AccessRequestContext.Provider value={{ error: access.error, isFetching: access.isFetching, retry: () => { void access.refetch(); } }}><AccessStatusContext.Provider value={access.isError ? "отказ" : access.data ? "получены" : "загружается"}>
+  return <WorkspacePeriodContext.Provider value={{ period, setPeriod }}><TimeZoneContext.Provider value={{ timeZone, setTimeZone }}><EffectiveAccessContext.Provider value={access.data}><AccessRequestContext.Provider value={{ error: access.error, isFetching: access.isFetching, retry: () => { void access.refetch(); } }}><AccessStatusContext.Provider value={access.isError ? "отказ" : access.data ? "получены" : "загружается"}>
     <a className="sli-ds-skip-link" href="#main">{t("shell.skip")}</a><IconSprite/>
     <div className="sli-ds-shell" data-sli-shell data-menu-open={mobileMenuOpen}>
       <aside className="sli-ds-shell__sidebar" aria-label={t("shell.sidebar.aria")} ref={sidebarRef}>
-        <Link to="/" className="sli-ds-shell__brand" onClick={() => setMobileMenuOpen(false)}><span className="sli-ds-shell__brand-mark"><Icon name="shield"/></span><span><span className="sli-ds-shell__brand-name">SLI</span><span className="sli-ds-shell__brand-caption">{t("shell.brand.caption")}</span></span></Link>
+        <Link to="/" search={workspacePeriodSearch("/", period, periodZone)} className="sli-ds-shell__brand" onClick={() => setMobileMenuOpen(false)}><span className="sli-ds-shell__brand-mark"><Icon name="shield"/></span><span><span className="sli-ds-shell__brand-name">SLI</span><span className="sli-ds-shell__brand-caption">{t("shell.brand.caption")}</span></span></Link>
         <nav className="sli-ds-shell__nav" aria-label={t("shell.nav.aria")}>
-          {inAdminZone ? <Link to="/" className="sli-ds-shell__item" data-route="back-to-work" onClick={() => setMobileMenuOpen(false)}>
+          {inAdminZone ? <Link to="/" search={workspacePeriodSearch("/", period, periodZone)} className="sli-ds-shell__item" data-route="back-to-work" onClick={() => setMobileMenuOpen(false)}>
             <Icon name="chevron-left"/><span>{t("shell.backToWork")}</span>
           </Link> : null}
           {sidebarSections.map((section) => <section className="sli-ds-shell__section" key={section.id} aria-label={section.title}>
@@ -158,7 +179,7 @@ function ShellContent() {
               {inAdminZone && group.title ? <div className="sli-ds-shell__group-title">{group.title}</div> : null}
               {group.items.map((item) => {
                 const active = isActivePath(item.path, navigationPath);
-                return <Link key={item.id} to={item.path} data-route={item.path.replace(/^\//, "") || "workspace"}
+                return <Link key={item.id} to={item.path} search={workspacePeriodSearch(item.path, period, periodZone)} data-route={item.path.replace(/^\//, "") || "workspace"}
                   className="sli-ds-shell__item" data-active={active || undefined} aria-current={active ? "page" : undefined}
                   onClick={() => setMobileMenuOpen(false)}><Icon name={item.icon}/><span>{item.label}</span></Link>;
               })}
@@ -200,7 +221,7 @@ function ShellContent() {
         </div>
       </main>
     </div>
-  </AccessStatusContext.Provider></AccessRequestContext.Provider></EffectiveAccessContext.Provider></TimeZoneContext.Provider>;
+  </AccessStatusContext.Provider></AccessRequestContext.Provider></EffectiveAccessContext.Provider></TimeZoneContext.Provider></WorkspacePeriodContext.Provider>;
 }
 
 export function AppShell() {

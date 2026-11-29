@@ -41,18 +41,19 @@ public sealed class DomainEventRowsTests(ITestOutputHelper output)
         var filters = new JsonObject { ["changes_view"] = "all", ["repeat_mode"] = "collapsed" };
         var request = Request(limit: 1, filters: filters) with { Domain = 1 };
         var first = await AdSecurity.ReadAsync(db, request, Ct, null!);
-        Assert.Equal(5, first["filtered_count"]!.GetValue<long>());
+        Assert.Equal(4, first["filtered_count"]!.GetValue<long>());
+        Assert.Equal(5, Assert.Single(first["items"]!.AsArray())!["event_db_id"]!.GetValue<long>());
         Assert.Equal(6, first["change_counts"]!["all"]!.GetValue<long>());
         Assert.True(first["change_columns"]!["field"]!.GetValue<bool>());
         Assert.False(first["change_columns"]!["result"]!.GetValue<bool>());
         var all = await AdSecurity.ReadAsync(db, request with { Limit = 50 }, Ct, null!);
-        Assert.Equal(new long[] { 5, 4, 3, 6, 1 }, all["items"]!.AsArray().Select(row => row!["event_db_id"]!.GetValue<long>()));
-        var series = all["items"]![3]!;
-        Assert.Equal(2, series["repeat_count"]!.GetValue<long>());
+        Assert.Equal(new long[] { 5, 4, 3, 1 }, all["items"]!.AsArray().Select(row => row!["event_db_id"]!.GetValue<long>()));
+        var series = all["items"]![0]!;
+        Assert.Equal(3, series["repeat_count"]!.GetValue<long>());
         var expanded = (JsonObject)filters.DeepClone();
         expanded["batch"] = series["event_db_id"]!.DeepClone();
         var members = await AdSecurity.ReadAsync(db, request with { Limit = 50, Filters = expanded }, Ct, null!);
-        Assert.Equal(new long[] { 6, 2 }, members["items"]!.AsArray().Select(row => row!["event_db_id"]!.GetValue<long>()));
+        Assert.Equal(new long[] { 5, 6, 2 }, members["items"]!.AsArray().Select(row => row!["event_db_id"]!.GetValue<long>()));
     }
 
     [Fact]
