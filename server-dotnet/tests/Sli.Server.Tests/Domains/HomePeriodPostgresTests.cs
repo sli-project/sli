@@ -82,7 +82,7 @@ public sealed partial class HomeSummaryEndpointTests
             create table entities_v2_active(id bigint,entity_type_id bigint,domain_id bigint,display_name text);
             create table ad_context_entity_versions(entity_id bigint,source_section text,valid_from_utc timestamptz,
                 valid_to_utc timestamptz,attributes_json jsonb,source_run_id uuid);
-            create table ad_context_runs(run_id uuid,domain_id bigint,status text);
+            create table ad_context_runs(run_id uuid,domain_id bigint,status text,observed_at_utc timestamptz);
             create table ad_context_evidence(source_run_id uuid,observed_at_utc timestamptz,evidence_type text,locator_json jsonb);
             create table ad_context_sections(run_id uuid,section_name text,status text);
             create table ad_snapshot_manifest_sources(manifest_id uuid,family text,source_id text);
@@ -185,8 +185,10 @@ public sealed partial class HomeSummaryEndpointTests
                 (2,10,'DC01.example.test','target_entity'),
                 (4,null,'test-computer','target_entity');
             insert into ad_context_runs values
-                ('10000000-0000-4000-8000-000000000001',7,'completed'),
-                ('10000000-0000-4000-8000-000000000002',7,'completed');
+                ('10000000-0000-4000-8000-000000000001',7,'completed',@end-interval '20 minutes'),
+                ('10000000-0000-4000-8000-000000000002',7,'completed',@end-interval '10 minutes'),
+                ('10000000-0000-4000-8000-000000000021',7,'completed',@end-interval '2 days'),
+                ('10000000-0000-4000-8000-000000000022',7,'completed',@end-interval '30 minutes');
             insert into ad_context_evidence values
                 ('10000000-0000-4000-8000-000000000001',@end-interval '20 minutes','entity_observation','{"section":"domain_health","record_key":"dc1"}'),
                 ('10000000-0000-4000-8000-000000000001',@end-interval '20 minutes','entity_observation','{"section":"domain_health","record_key":"dc2"}'),
@@ -339,6 +341,8 @@ public sealed partial class HomeSummaryEndpointTests
         Assert.Equal("Disabled", changes[0].Text("after"));
         Assert.Equal("14", changes[1].Text("before"));
         Assert.Equal("16", changes[1].Text("after"));
+        Assert.Equal(end.AddDays(-2), changes[1].Stamp("before_at"));
+        Assert.Equal(end.AddMinutes(-30), changes[1].Stamp("at"));
         Assert.Equal(4720, changes[2].Number("event_id"));
         var weekChanges = week["changes"]!["items"]!.AsArray().Where(row => row.Stamp("at") == end.AddDays(-2)).ToArray();
         Assert.Equal(new long[] { 4720, 4725, 4726, 4728, 4729, 4732, 4733, 4738, 4756, 4757 },

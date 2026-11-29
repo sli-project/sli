@@ -156,7 +156,7 @@ public sealed partial class AgentManagementService
             var retired = (await RowsAsync(db, tx, "select details->>'reason' as reason from sli_agent_audit where target=@id and action='disable' order by id desc limit 1", ct, new NpgsqlParameter("id", id.ToString()))).FirstOrDefault();
             agent["inventory_hidden_reason"] = removal is not null ? "administrator_removed" : agent["status"]?.GetValue<string>() is "active" or "replaced" ? null : retired?["reason"]?.GetValue<string>() == "registration_replaced" ? "registration_replaced"
                 : agent["last_seen"] is null && DateTimeOffset.Parse(agent["created_at"]!.GetValue<string>(), CultureInfo.InvariantCulture) <= AgentControlJson.Now().AddHours(-24) ? "never_seen_expired" : null;
-            agent["certificates"] = JsonSerializer.SerializeToNode(await RowsAsync(db, tx, "select serial,fingerprint,not_after,revoked_at from sli_agent_certificates where agent_id=@id order by id desc limit 100", ct, new NpgsqlParameter("id", id)));
+            agent["certificates"] = JsonSerializer.SerializeToNode(await RowsAsync(db, tx, "select serial,not_after,revoked_at from sli_agent_certificates where agent_id=@id order by id desc limit 100", ct, new NpgsqlParameter("id", id)));
             var (history, cursor) = await ReadPolicyHistoryAsync(db, tx, id, ct);
             agent["policy_audit"] = JsonSerializer.SerializeToNode(history);
             agent["policy_audit_next_cursor"] = cursor;

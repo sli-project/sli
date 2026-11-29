@@ -95,7 +95,7 @@ export type AgentItem = {
   policy_audit?: AgentPolicyAuditEntry[];
   policy_audit_next_cursor?: string | null;
   assigned_modules: Array<string | { module_id: string; enabled: boolean; config: Record<string, unknown> }>;
-  certificates: Array<{ serial: string; fingerprint?: string | null; not_after: string; revoked_at: string | null }>;
+  certificates: Array<{ serial: string; not_after: string; revoked_at: string | null }>;
   rights_probe: { pending?: { request_id: string; requested_at: string }; last_result?: { status: "allowed" | "denied" | "unavailable"; policy_revision: number; reported_at: string } };
 };
 

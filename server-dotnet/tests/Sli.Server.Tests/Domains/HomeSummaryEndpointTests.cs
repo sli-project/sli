@@ -37,13 +37,18 @@ public sealed partial class HomeSummaryEndpointTests
         var items = total["items"]!.AsArray();
         Assert.Equal(10, items.Count);
         Assert.Empty(total["failed"]!.AsArray());
-        var controls = Assert.Single(items, item => item.Text("report") == "ad.infrastructure");
-        Assert.Equal(2, controls.Number("count"));
-        Assert.Contains("qualification=failed", controls.Text("href"));
-        Assert.Contains(items, item => item.Text("report") == "ad.users.v2" && item.Text("href")!.Contains("account_rows=yes"));
-        Assert.Contains(items, item => item.Text("id") == "ad.computers.v6:laps" && item.Text("href")!.Contains("tab=checks"));
-        Assert.Contains(items, item => item.Text("report") == "ad.gpo.v2" && item.Text("href")!.Contains("view=attention"));
-        Assert.DoesNotContain(items, item => item.Text("id") == "ad.computers.v6:new_computer");
+        var controls = items.Where(item => item.Text("report") == "ad.infrastructure").ToArray();
+        Assert.Equal(["DC01.example.test", "DC02.example.test"], controls.Select(item => item.Text("name")));
+        Assert.All(controls, row => {
+            Assert.Equal("Passed", row.Text("expected"));
+            Assert.Equal("Failed", row.Text("actual"));
+            Assert.Contains("qualification=failed", row.Text("href"));
+            Assert.Contains("row_id=", row.Text("href"));
+        });
+        Assert.Contains(items, item => item.Text("report") == "ad.users.v2" && item.Text("href")!.Contains("check="));
+        Assert.Contains(items, item => item.Text("report") == "ad.computers.v6" && item.Text("href")!.Contains("check=laps"));
+        Assert.Contains(items, item => item.Text("name") == "Domain Controller Baseline" && item.Text("href")!.Contains("view=version_mismatch"));
+        Assert.DoesNotContain(items, item => item.Text("label") == "New computers");
         Assert.All(items, item => Assert.Contains("domain=7", item.Text("href")));
 
         ad.Requests.Clear();
@@ -62,15 +67,19 @@ public sealed partial class HomeSummaryEndpointTests
             Assert.Equal(new long[] { 7 }, request.Domains);
             if (request.Key == "ad.users.v2")
             {
-                Assert.Equal("yes", (string?)request.Params["account_rows"]);
-                var checks = Enumerable.Range(1, 12).Select(number => new { value = "user_" + number, count = number });
-                return Task.FromResult(HomeJson.Object(new { state = "ok", filter_options = new { check = checks } }));
+                var checks = Enumerable.Range(1, 12).Select(number => new {
+                    key = "password_never_expires", title = "Password never expires",
+                    objects = new[] { new { entity_id = number, name = "user_" + number, observed_at_utc = Now } }
+                });
+                return Task.FromResult(HomeJson.Object(new { state = "ok", items = checks }));
             }
             object items = request.Key switch
             {
-                "ad.infrastructure" => new[] { 1, 1, 2 }.Select(id => new { control_id = "dc.dns", qualification = "failed", entity_id = id, label = "DNS" }),
-                _ => new[] { new { key = "laps", title = "Expired LAPS", total = 4 },
-                    new { key = "new_computer", title = "New computers", total = 25 }, new { key = "rbcd", title = "Delegation", total = 0 } }
+                "ad.infrastructure" => new[] { 1, 1, 2 }.Select(id => new { row_id = $"{id}:dc.dns", control_id = "dc.dns", qualification = "failed",
+                    entity_id = id, entity_name = $"DC0{id}.example.test", label = "DNS",
+                    expected_condition = "Passed", actual_text = "Failed", observed_at_utc = Now }),
+                _ => new[] { new { key = "laps", title = "Expired LAPS", objects = new[] { new { entity_id = 30, name = "WS30" } } },
+                    new { key = "new_computer", title = "New computers", objects = new[] { new { entity_id = 31, name = "WS31" } } } }
             };
             return Task.FromResult(HomeJson.Object(new { state = "ok", items }));
         }
@@ -82,7 +91,7 @@ public sealed partial class HomeSummaryEndpointTests
         {
             Assert.Equal(new long[] { 7 }, domains);
             return Task.FromResult(JsonNode.Parse("""
-                {"current":{"gpos":[{"computer":{"directory_version":12,"sysvol_version":11},
+                {"observed_at_utc":"2026-11-22T08:45:00Z","current":{"gpos":[{"id":"policy-one","display_name":"Domain Controller Baseline","computer":{"directory_version":12,"sysvol_version":11},
                   "source_states":{"report":{"status":"observed"},"sysvol_gpt":{"status":"observed"}}}]}}
                 """)!.AsObject());
         }

@@ -25,7 +25,7 @@ test('agents list, computer card and registration panel', async ({ page }, testI
     ],
     policy_revision: 2, applied_policy_revision: 2, applied_collection_state: 'active',
     collection_policy: { state: 'active', interval_seconds: 60, batch_size: 32, rate_limit_per_minute: 120, spool_max_bytes: 67108864, manage_windows_audit: true },
-    certificates: [{ serial: String(index).repeat(40), fingerprint: 'a'.repeat(64), not_after: '2030-01-01T00:00:00Z', revoked_at: null }], rights_probe: {},
+    certificates: [{ serial: String(index).repeat(40), not_after: '2030-01-01T00:00:00Z', revoked_at: null }], rights_probe: {},
     windows_audit: { policy_revision: 2, reported_at: observed, command_line_enabled: false, management_state: index === 0 ? 'blocked' : 'applied',
       families: { [index === 3 ? 'logons' : 'domain_controller']: { state: index === 0 ? 'managed_by_gpo' : 'missing', required: [
         { guid: 'fixture-logon', subcategory: 'logon', state: index === 0 ? 'managed_by_gpo' : 'missing',

@@ -91,7 +91,6 @@ export function AgentTechnicalDetails({ agent, timeZone }: { agent: AgentItem; t
             {cert.revoked_at ? ` · ${t("agents.revoked")}` : ""}</p>
           <FactList facts={[
             { label: t("agents.certificateSerial"), value: copyable("agents.certificateSerial", cert.serial) },
-            ...(cert.fingerprint ? [{ label: t("agents.certificateFingerprint"), value: copyable("agents.certificateFingerprint", cert.fingerprint) }] : []),
           ]}/>
         </div>;
       })}

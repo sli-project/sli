@@ -84,8 +84,8 @@ public sealed class AgentControlTests
         var read = await f.Send(client, "GET", Agents + "?agent_id=" + f.Agent, cookie: f.AdminCookie); var item = Assert.Single(read.Body.GetProperty("items").EnumerateArray());
         Assert.Equal(2, item.GetProperty("policy_revision").GetInt64()); Assert.Equal("paused", item.GetProperty("collection_policy").GetProperty("state").GetString());
         var latest = Assert.Single(item.GetProperty("policy_audit").EnumerateArray());
-        Assert.Equal(64, item.GetProperty("certificates").EnumerateArray().Single(cert => cert.GetProperty("serial").GetString() == f.Serial)
-            .GetProperty("fingerprint").GetString()!.Length);
+        var certificate = Assert.Single(item.GetProperty("certificates").EnumerateArray(), cert => cert.GetProperty("serial").GetString() == f.Serial);
+        Assert.False(certificate.TryGetProperty("fingerprint", out _));
         var historyPath = Agents + "?agent_id=" + f.Agent + "&history_before=";
         long auditId = latest.GetProperty("id").GetInt64();
         Assert.Equal(HttpStatusCode.Forbidden, (await f.Send(client, "GET", historyPath + auditId, cookie: f.ViewerCookie)).Status);
