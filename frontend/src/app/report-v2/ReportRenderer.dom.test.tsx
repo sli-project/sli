@@ -561,7 +561,9 @@ it.each(["ru", "en"] as const)("links a file action to Problems and opens its re
   expect(table.getByRole("link", { name: t("file-audit.screen.problem_number", { id: "7" }) }).getAttribute("href"))
     .toBe("/app/report/security.problems?id=7");
   expect(table.getByText(t("file-audit.workspace.interval"), { selector: "dt" }).closest("td")?.colSpan).toBeGreaterThan(1);
-  expect(table.getByText(/4663.*40123/)).toBeTruthy();
+  expect(table.queryByText("4663 · 40123")).toBeNull();
+  await userEvent.click(table.getByRole("button", { name: t("agents.technicalDetails") }));
+  expect(table.getByText("4663 · 40123")).toBeTruthy();
 });
 
 it.each([
