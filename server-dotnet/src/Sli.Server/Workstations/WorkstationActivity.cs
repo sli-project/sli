@@ -80,8 +80,15 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
             importance[source] = Math.Max(importance.GetValueOrDefault(source), priority);
         }
 
+        var executableInfo = new Dictionary<(string Path, string? DriveType), (string Key, ProgramLocation Location)>();
         var processRows = ordered.Where(row => IsSecurity(row, 4688) && !string.IsNullOrWhiteSpace(row.Path))
-            .Select(row => (Row: row, Key: ProgramKey(row.Path!), Location: Location(row.Path!, row.DriveType))).ToArray();
+            .Select(row =>
+            {
+                var executable = (Path: row.Path!, row.DriveType);
+                if (!executableInfo.TryGetValue(executable, out var info))
+                    executableInfo.Add(executable, info = (ProgramKey(executable.Path), Location(executable.Path, executable.DriveType)));
+                return (Row: row, info.Key, info.Location);
+            }).ToArray();
         var firstProgramStart = processRows.GroupBy(process => process.Key, Names)
             .ToDictionary(group => group.Key, group => group.First().Row.First, Names);
         var writablePrograms = new Dictionary<string, (int Priority, StationFact Fact)>(Names);

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using Sli.Server.Access;
 using Sli.Server.Agents.FileAudit;
 using Sli.Server.Problems;
 using Sli.Server.Semantic;
@@ -83,7 +84,7 @@ public sealed partial class FileAuditReportReader
                     auditState = "enabled";
                 root["audit_state"] = auditState;
                 root["audit_checked_at"] = (receipt?["observed_at_utc"] ?? retained?["observed_at_utc"])?.DeepClone();
-                root["audit_reason"] = reason;
+                root["audit_reason"] = reason ?? (!assigned && auditState == "disabled" ? "policy_not_assigned" : null);
                 root["audit_can_restore"] = assigned || restoring;
                 root["audit_policy_revision"] = server["audit_policy_revision"]?.DeepClone();
                 root["catalog_checkable"] = server["assigned"] is null && audit?["retired_apply"] is null
@@ -127,13 +128,18 @@ public sealed partial class FileAuditReportReader
         if (rows.Count == 0) return;
         var receipts = await session.QueryAsync("""
             select root->>'id' as id, accepted.received_at, agent.current_version, agent.check_version,
-                   agent.check_revision, agent.check_state, agent.check_receipt
+                   agent.check_revision, agent.check_state, agent.check_receipt,
+                   case when registered.id is null then 'agent_unavailable' end as audit_issue
             from jsonb_array_elements($1::jsonb) as r(root)
+            left join public.sli_agents registered on registered.id=(root->>'agent_id')::uuid
+                and registered.status='active'
+                and coalesce(registered.source_host_id,registered.host_id)::text=root->>'source_instance_id'
             left join lateral (
                 select receipt.received_at
                 from public.sli_agent_receipts receipt
                 join public.sli_agent_packet_inbox inbox using(packet_id)
-                where receipt.agent_id=(root->>'agent_id')::uuid and receipt.module_id='sli.file-audit'
+                where root->>'catalog_configured' is distinct from 'false'
+                  and receipt.agent_id=registered.id and receipt.module_id='sli.file-audit'
                   and receipt.envelope->>'source_instance_id'=root->>'source_instance_id'
                   and inbox.imported_at is not null
                   and (exists(select 1 from jsonb_array_elements(inbox.event_rows) as e(observation)
@@ -181,6 +187,8 @@ public sealed partial class FileAuditReportReader
         {
             if (!byId.TryGetValue(Text(row, "id")!, out var detail)) continue;
             if (detail["received_at"] is { } stamp) row["audit_received_at"] = stamp.DeepClone();
+            if (detail["audit_issue"] is { } issue && Text(row, "audit_state") != "enabled")
+                row["audit_reason"] = issue.DeepClone();
             if (manageAudit && detail["check_revision"] is { } revision
                 && FileAuditAccess.Allowed(capabilities, context.Principal.Role, context.Principal.Type, context.Principal.Id,
                     Text(row, "agent_id")!, Text(row, "source_instance_id")!, Text(row, "collection_scope_id")!))
@@ -251,7 +259,8 @@ public sealed partial class FileAuditReportReader
             foreach (var row in Array(page["items"]).OfType<JsonObject>())
             {
                 if (changes && Text(row, "operation") is not ("write" or "rename")) continue;
-                if (path is not null && !MatchesPath(Text(row, "path"), path, nested) && !MatchesPath(Text(row, "old_path"), path, nested)) continue;
+                if (path is not null
+                    && !MatchesPath(Text(row, "path"), path, nested) && !MatchesPath(Text(row, "old_path"), path, nested)) continue;
                 if (account is not null && !Contains(row, "subject_name", account) && !Contains(row, "subject_sid", account)) continue;
                 if (calendar is not null)
                 {
@@ -315,14 +324,23 @@ public sealed partial class FileAuditReportReader
                 ["observed_at"] = row["observed_at"]?.DeepClone() }).ToArray());
         if (candidates.Count == 0) return;
         var names = await session.QueryAsync($"""
-            select a.id,name.account
+            select a.id,name.account,name.entity_id,name.domain_id
             from jsonb_to_recordset($1::jsonb) a(id text,sid text,observed_at timestamptz)
             cross join lateral ({FileAuditAdEnrichment.AccountAtSql}) name
             where name.account is not null
             """, ct, candidates);
-        var byId = names.OfType<JsonObject>().ToDictionary(row => Text(row, "id")!, row => Text(row, "account")!);
+        var byId = names.OfType<JsonObject>().ToDictionary(row => Text(row, "id")!);
         foreach (var row in rows.OfType<JsonObject>())
-            if (byId.TryGetValue(Text(row, "id")!, out var name)) row["subject_name"] = name[..Math.Min(name.Length, 256)];
+        {
+            if (!byId.TryGetValue(Text(row, "id")!, out var subject) || Text(subject, "account") is not { } name)
+                continue;
+            row["subject_name"] = name[..Math.Min(name.Length, 256)];
+            if (subject["entity_id"]?.GetValue<long>() is not { } entity || subject["domain_id"]?.GetValue<long>() is not { } domain)
+                continue;
+            IReadOnlyList<IReadOnlyList<AccessResource>> group = [[new("entity", entity) { DomainId = domain }]];
+            if (context.Access.Capabilities.DecideForResourceGroups("field.identity_basic", group).Allowed)
+                row["subject_entity_id"] = entity;
+        }
     }
 
     private static async Task LinkActionProblemsAsync(ISemanticSession session, ReportQueryContext context, JsonArray rows,
