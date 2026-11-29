@@ -1,8 +1,12 @@
+import { useState } from "react";
 import type { ReportColumnDto, ReportOption } from "../../api/report-v2-types";
 import { SeverityBadge, formatCell, type TableColumn } from "../../design-system";
 import { isSeverity } from "../../design-system/SeverityBadge";
 import { plural, t, type MessageKey } from "../../i18n";
 import { formatNumber } from "../../shared/format";
+import { exactNavigationId } from "../../app/event-presentation";
+import { withReturnTo } from "../../app/report-v2/legacy";
+import { LastWorkplace } from "./ReportAdditions";
 import { tableColumns } from "../../app/report-v2/DetailSection";
 
 type Row = Record<string, unknown>;
@@ -45,10 +49,11 @@ export function userDeviations(row: Row, firstKey?: string) {
   const confirmed = reasons.flatMap((reason) => {
     const key = String(reason.key);
     const days = count(object(reason.policy).threshold_days);
-    const label = days !== null && key === "password_age" ? t("reports.ad.users.deviation.password_age", { days })
-      : days !== null && key === "inactive_threshold" ? t("reports.ad.users.deviation.inactive", { days })
+    const label = days !== null && (key === "password_age" || key === "old_password") ? t("reports.ad.users.deviation.password_age", { days })
+      : days !== null && (key === "inactive_threshold" || key === "inactive_enabled") ? t("reports.ad.users.deviation.inactive", { days })
       : Object.hasOwn(deviations, key) ? t(deviations[key]) : text(reason.label);
-    return label ? [{ key, label, severity: reason.severity }] : [];
+    const attribute = text(reason.attribute);
+    return label ? [{ key, label: attribute ? label + " · " + attribute : label, severity: reason.severity }] : [];
   });
   const rank = (severity: unknown) => isSeverity(severity) ? severityOrder[severity] : Number.POSITIVE_INFINITY;
   if (confirmed.length) return confirmed.sort((a, b) => Number(b.key === firstKey) - Number(a.key === firstKey)
@@ -62,10 +67,40 @@ export function UserStateMark({ enabled }: { enabled: boolean }) {
   return <span aria-hidden="true" style={{ color: enabled ? "var(--sli-success)" : "var(--sli-text-muted)" }}>{enabled ? "●" : "⊘"}</span>;
 }
 
-export function userTableColumns(columns: ReportColumnDto[], onSelect: (row: Row, tab?: string) => void, timeZone?: string, review = false, check?: string): TableColumn<Row>[] {
-  const order = review ? ["name", "privilege_basis", "activity", "reason"] : ["name", "privilege_basis", "department", "ou", "activity", "last_workplace", "password_last_set", "groups", "reason"];
+export function userActivitySource(value: unknown): string | null {
+  if (value === "windows_event") return t("reports.ad.users.card.source_event");
+  if (value === "domain_controllers" || text(value)?.includes("lastLogon across")) return t("reports.ad.users.card.source_dc");
+  return value === "active_directory" || text(value)?.includes("lastLogonTimestamp") ? t("reports.ad.users.card.source_ad") : null;
+}
+
+function UserReasons({ row, check }: { row: Row; check?: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const [reason, ...otherReasons] = userDeviations(row, check);
+  if (!reason) return missing();
+  const severity = isSeverity(reason.severity) ? reason.severity : row.severity;
+  return <>{isSeverity(severity) ? <><SeverityBadge severity={severity}/> </> : null}
+    <span>{reason.label}</span>{otherReasons.length ? <> <button type="button" className="sli-ds-link-button"
+      aria-expanded={expanded} aria-label={t("reports.ad.users.list.more_deviations", { count: otherReasons.length })}
+      onClick={(event) => { event.stopPropagation(); setExpanded(!expanded); }}>+{formatNumber(otherReasons.length)}</button>
+      {expanded ? <ul>{otherReasons.map((item) => <li key={item.key}>{item.label}</li>)}</ul> : null}</> : null}</>;
+}
+
+function groups(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+}
+
+export function userAccountLink(row: Row, account: string, status?: string) {
+  const id = exactNavigationId(row.entity_id, "entity_id");
+  return id ? <a href={withReturnTo("/app/entities/" + id, window.location.pathname + window.location.search)}
+    aria-description={status} onClick={(event) => event.stopPropagation()}>{account}</a> : account;
+}
+
+export function userTableColumns(columns: ReportColumnDto[], onSelect: (row: Row, tab?: string) => void, timeZone?: string, review = false, check?: string, privileged = false): TableColumn<Row>[] {
+  const order = review ? ["name", "state", "privilege_basis", "department", "ou", "activity", "reason"]
+    : ["name", "state", "privilege_basis", ...(privileged ? ["nested_privilege_groups"] : []), "department", "ou", "activity", "last_workplace", "password_last_set", "groups", "reason"];
   const labels: Record<string, string> = {
-    name: t("reports.ad.users.list.name"), privilege_basis: t("reports.ad.users.list.privileges"),
+    name: t("reports.ad.users.list.name"), state: t("reports.v2.ad.users.v2.params.account_state.label"), privilege_basis: t(privileged ? "reports.ad.users.list.basis" : "reports.ad.users.list.privileges"),
+    nested_privilege_groups: t("reports.ad.users.list.nested_groups"),
     last_workplace: t("reports.ad.users.list.computer"), groups: t("reports.ad.users.list.direct_groups"),
     reason: t("reports.ad.users.list.deviation"),
   };
@@ -73,32 +108,45 @@ export function userTableColumns(columns: ReportColumnDto[], onSelect: (row: Row
   return order.flatMap((key) => {
     const column = mapped.find((item) => item.key === key);
     if (!column) return [];
-    return [{ ...column, label: labels[key] ?? column.label, hiddenByDefault: key === "name" ? undefined : false,
+    const label = labels[key] ?? column.label;
+    return [{ ...column, label, hiddenByDefault: key === "name" ? undefined : false,
+    renderHeader: key === "state" || key === "department" ? () => <span style={{ whiteSpace: "nowrap" }}>{label}</span> : column.renderHeader,
     render: (row: Row) => {
-      if (key === "last_workplace") return text(object(row.last_workplace).computer) ?? missing();
-      if (key === "reason") {
-        const [reason, ...otherReasons] = userDeviations(row, check);
-        if (!reason) return missing();
-        const severity = isSeverity(reason.severity) ? reason.severity : row.severity;
-        return <>{isSeverity(severity) ? <><SeverityBadge severity={severity}/> </> : null}
-          <span>{reason.label}</span>{otherReasons.length ? <> <button type="button" className="sli-ds-link-button"
-            aria-label={t("reports.ad.users.list.more_deviations", { count: otherReasons.length })}
-            onClick={(event) => { event.stopPropagation(); onSelect(row, "important"); }}>+{formatNumber(otherReasons.length)}</button></> : null}</>;
+      if (key === "last_workplace") {
+        const workplace = object(row.last_workplace);
+        return text(workplace.computer) && text(workplace.at_utc)
+          ? <LastWorkplace row={row} compact allowLogons={false} returnTo={window.location.pathname + window.location.search}/> : missing();
       }
-      if (key === "privilege_basis") {
-        const groups = [row.privilege_basis, row.nested_privilege_groups].flatMap((group) => Array.isArray(group) ? group.filter((value) => typeof value === "string") : []);
-        return groups.length ? <button type="button" className="sli-ds-link-button" onClick={(event) => {
+      if (key === "reason") return <UserReasons key={String(row.entity_id ?? row.id)} row={row} check={check}/>;
+      if (key === "state") return typeof row.enabled === "boolean"
+        ? <span style={{ whiteSpace: "nowrap" }}>{t(row.enabled ? "reports.ad.users.card.enabled" : "reports.ad.users.card.disabled")}</span>
+        : missing();
+      if (key === "ou") {
+        const value = text(column.value?.(row));
+        return value && value.length <= 24 ? <span style={{ whiteSpace: "nowrap" }}>{value}</span> : value ?? missing();
+      }
+      if (key === "activity" && row.activity_at) return [formatCell(row.activity_at, "datetime", timeZone), userActivitySource(row.activity_source)].filter(Boolean).join(" · ");
+      if (key === "privilege_basis" || key === "nested_privilege_groups") {
+        const direct = groups(row.privilege_basis);
+        const nested = groups(row.nested_privilege_groups).map((name) => {
+          const path = objects(row.privilege_paths).find((item) => item.relation === "nested" && objects(item.nodes).at(-1)?.name === name);
+          const via = text(objects(path?.nodes)[1]?.name);
+          return via ? t("reports.ad.users.list.via", { group: name, via }) : name;
+        });
+        const values = key === "nested_privilege_groups" ? nested : privileged ? direct : [...direct, ...nested];
+        return values.length ? <button type="button" className="sli-ds-link-button" style={{ textAlign: "start" }} onClick={(event) => {
           event.stopPropagation(); onSelect(row, "rights");
-        }}>{[...new Set(groups)].join(", ")}</button> : missing();
+        }}>{[...new Set(values)].join(", ")}</button> : missing();
       }
       if (key !== "name") return formatCell(column.value?.(row), key === "password_last_set" ? "date" : column.kind, timeZone);
       const name = text(row.account_display_name) ?? text(row.display_name);
       const account = text(row.sam) ?? name ?? missing();
+      const qualified = text(row.display_name)?.includes("\\") && text(row.domain_name) && !account.includes("\\")
+        ? row.domain_name + "\\" + account : account;
       const displayName = name === account ? null : name;
       const status = typeof row.enabled === "boolean" ? t(row.enabled ? "reports.ad.users.card.enabled" : "reports.ad.users.card.disabled") : undefined;
       return <>{typeof row.enabled === "boolean" ? <><UserStateMark enabled={row.enabled}/> </> : null}
-        <button type="button" className="sli-ds-link-button" aria-description={status} title={status}
-          onClick={(event) => { event.stopPropagation(); onSelect(row); }}>{account}</button>
+        {userAccountLink(row, qualified, status)}
         {displayName ? <> / {displayName}</> : null}</>;
     }}];
   });
@@ -109,7 +157,7 @@ export function UserCheckFilters({ options, selected, total, onChange }: {
   options: ReportOption[]; selected: string; total?: number; onChange: (check: string) => void;
 }) {
   const checks = options.filter(({ count }) => typeof count === "number" && count > 0);
-  if (!checks.length && !selected) return null;
+  if (!selected && (!checks.length || checks.length === 1 && checks[0].count === total)) return null;
   return <div className="sli-ds-header__actions" role="group" aria-label={t("reports.v2.ad.users.v2.params.check.label")}>
     <button type="button" className="sli-ds-chip" aria-pressed={!selected} onClick={() => onChange("")}>
       {t("reports.ad.users.list.all")}{typeof total === "number" ? " " + formatNumber(total) : ""}

@@ -99,7 +99,6 @@ internal static class AdInfrastructure
             "lockout_threshold" => number is {} threshold ? threshold is >= 5 and <= 10 : null,
             "lockout_duration" => duration is {} lockout ? lockout == TimeSpan.Zero || lockout.TotalMinutes >= 15 : null,
             "lockout_observation_window" => duration is {} window ? window.TotalMinutes >= 15 : null,
-            "machine_account_quota" => number is {} quota ? quota == 0 : null,
             "domain_mode" or "forest_mode" => number is {} level && level is <= 7 or 10 ? level >= 6 : null,
             "operating_system" => AdComputerPosture.SupportEnd(value.ToString(), attrs.Text("operating_system_version")) is {} end
                 && observed != default ? observed.Date <= end.Date : null,
@@ -119,16 +118,17 @@ internal static class AdInfrastructure
             foreach (var (templateKind, field, template) in ControlTemplates())
             {
                 if (templateKind != kind || !attrs.ContainsKey(field)) continue;
-                if (kind == "domain_controller" && field == "operating_system_version") continue;
                 var actual = attrs[field]; string? value = actual?.ToString();
                 string qualification = template.Text("authority") == "not_defined" ? "policy_not_defined" : field switch
                 {
                     "ldap_signing_requirement" => value == "require_signing" ? "passed" : value == "not_required" ? "failed" : "not_evaluated",
                     "ldap_channel_binding_requirement" => value is "always" or "when_supported" ? "passed" : value == "never" ? "failed" : "not_evaluated",
-                    "last_replication_result" or "consecutive_failure_count" => attrs.Int(field) == 0 ? "passed" : "failed",
+                    "last_replication_result" or "consecutive_failure_count" =>
+                        long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var code)
+                            ? code == 0 ? "passed" : "failed" : "not_evaluated",
                     "last_replication_success_utc" => AdInventoryRows.Date(actual) is {} stamp ? entity.Time("observed_at_utc") - stamp > TimeSpan.FromHours(24) ? "failed" : "passed" : "not_evaluated",
                     "password_min_length" or "password_history_length" or "password_min_age" or "password_max_age" or "password_properties"
-                    or "lockout_threshold" or "lockout_duration" or "lockout_observation_window" or "machine_account_quota"
+                    or "lockout_threshold" or "lockout_duration" or "lockout_observation_window"
                     or "domain_mode" or "forest_mode" or "operating_system" => MatchesCondition(field, actual, attrs, AdInventoryRows.Date(entity["observed_at_utc"]) ?? default)
                         switch { true => "passed", false => "failed", _ => "not_evaluated" },
                     _ => string.IsNullOrEmpty(value) || new[] { "unknown", "unavailable", "timeout", "not_collected", "not_evaluated", "partial" }.Contains(value.ToLowerInvariant()) ? "not_evaluated" : value.Equals("passed", StringComparison.OrdinalIgnoreCase) ? "passed" : "failed"

@@ -155,7 +155,7 @@ internal static class SemanticNormalization
                 4720 => "directory.account.created", 4722 => "directory.account.enabled", 4725 => "directory.account.disabled", 4726 => "directory.account.deleted", 4738 => "directory.account.changed", 4781 => "directory.account.renamed",
                 4740 => "authentication.account.locked", 4767 => "authentication.account.unlocked", 4672 => "authentication.privileged_session.created", 4648 => "authentication.explicit_credentials.used",
                 4768 => "authentication.kerberos.tgt.requested", 4769 => "authentication.kerberos.service_ticket.requested", 4770 => "authentication.kerberos.service_ticket.renewed", 4771 => "authentication.kerberos.preauthentication.failed", 4773 => "authentication.kerberos.service_ticket.failed", 4776 => "authentication.credentials.validated",
-                4719 => "audit.policy.changed", 4728 or 4732 or 4756 => "group.member.added", 4729 or 4733 or 4757 => "group.member.removed", 4727 or 4731 or 4754 => "directory.group.created", 4730 or 4734 or 4755 => "directory.group.deleted", 4737 or 4735 or 4758 => "directory.group.changed", 4764 => "directory.group.type_changed",
+                4719 => "audit.policy.changed", 4728 or 4732 or 4756 => "group.member.added", 4729 or 4733 or 4757 => "group.member.removed", 4727 or 4731 or 4754 => "directory.group.created", 4730 or 4734 or 4758 => "directory.group.deleted", 4737 or 4735 or 4755 => "directory.group.changed", 4764 => "directory.group.type_changed",
                 5136 => "directory.attribute.changed.fragment", 4697 or 7045 => "service.installed.fragment", 4698 or 106 => "scheduled_task.created.fragment", 4699 => "scheduled_task.deleted.fragment", 4700 => "scheduled_task.enabled.fragment", 4701 => "scheduled_task.disabled.fragment", 4702 => "scheduled_task.updated.fragment",
                 4103 => "powershell.module.fragment", 4104 => "powershell.script_block.fragment", 1102 or 104 => "eventlog.cleared.fragment", _ => "event.unknown"
             };
@@ -268,7 +268,7 @@ internal static class SemanticNormalization
     }
     private static JsonObject? ObservedChange(int id, JsonObject data)
     {
-        string? kind = id switch { 4738 => "attributes_changed", 4728 or 4732 or 4756 => "member_added", 4729 or 4733 or 4757 => "member_removed", 4727 or 4731 or 4754 => "group_created", 4730 or 4734 or 4755 => "group_deleted", 4737 or 4735 or 4758 => "group_changed", 4764 => "group_type_changed", 4719 => "audit_policy_changed", 1102 => "security_log_cleared", _ => null };
+        string? kind = id switch { 4738 => "attributes_changed", 4728 or 4732 or 4756 => "member_added", 4729 or 4733 or 4757 => "member_removed", 4727 or 4731 or 4754 => "group_created", 4730 or 4734 or 4758 => "group_deleted", 4737 or 4735 or 4755 => "group_changed", 4764 => "group_type_changed", 4719 => "audit_policy_changed", 1102 => "security_log_cleared", _ => null };
         if (kind is not ("attributes_changed" or "group_changed" or "group_type_changed" or "audit_policy_changed" or "security_log_cleared")) return null;
         string? Text(params string[] names) => names.Select(k => data[k]?.ToString().Trim()).Where(x => !string.IsNullOrEmpty(x) && x != "-").Select(x => string.Concat(x!.EnumerateRunes().Take(512).Select(r => r.ToString()))).FirstOrDefault();
         var result = new JsonObject { ["state"] = "observed", ["kind"] = kind }; var values = new JsonObject(); string? missing = null;
