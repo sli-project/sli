@@ -23,12 +23,13 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
     public string OwnerId => "sli.workstations";
     public bool Handles(string reportKey) => reportKey == Key;
 
-    internal const string Population = AdAgentRegistrySql.Bindings + """
+    internal const string Population = AdAgentRegistrySql.Bindings + $$"""
         , registered as materialized (
             select coalesce(a.source_agent_id,a.id)::text as agent_key,a.id::text as transport_agent_id,
                    coalesce(a.source_host_id,a.host_id)::text as source_instance_id,
                    a.status as agent_status,a.last_seen,a.policy_revision,a.applied_policy_revision,
-                   a.registration_host_name,assignment.module,b.entity_id,a.rights_probe->'windows_product' as windows_product,
+                   a.registration_host_name,assignment.module,b.entity_id,entity.domain_id as directory_domain_id,
+                   a.rights_probe->'windows_product' as windows_product,
                    (a.rights_probe->>'windows_product_type'='WinNT') is true as reported_workstation,
                    coalesce(nullif(a.rights_probe->>'agent_version',''),version.version,
                             (select v.details->>'agent_version' from sli_agent_audit v
@@ -44,6 +45,7 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
                 select v.version from sli_agent_update_results v where v.agent_id=a.id and v.status='updated'
                 order by v.observed_at desc,v.package_sha256 limit 1
             ) version on true
+            left join entities_v2 entity on entity.id=b.entity_id
             where a.status<>'replaced' and coalesce(a.rights_probe->>'windows_product_type','WinNT')='WinNT'
                 and not exists(
                 select 1 from sli_agents other where other.status<>'replaced' and other.id<>a.id
@@ -52,7 +54,10 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         ), agents as materialized (
             select a.*,binding.server_id,binding.domain_id,binding.computer,
                    server.hostname as host_name,server.updated_at as metadata_observed_at,
-                   nullif(domain.fqdn,'workstations.invalid') as domain_name,
+                   (nullif(domain.fqdn,'{{WorkstationJournalAdmission.InstallerDomain}}') is null
+                     and a.directory_domain_id is null) as outside_ad,
+                   coalesce(case when domain.fqdn<>'{{WorkstationJournalAdmission.InstallerDomain}}' then domain.id end,directory_domain.id) as ad_domain_id,
+                   coalesce(nullif(domain.fqdn,'{{WorkstationJournalAdmission.InstallerDomain}}'),directory_domain.fqdn) as domain_name,
                    coalesce(binding.computer,a.registration_host_name) as display_name,
                    case when a.module is null then 'unbound'
                         when a.module->'enabled' is distinct from 'true'::jsonb then 'disabled'
@@ -61,6 +66,7 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
             left join lateral public.workstation_journal_scope412(a.transport_agent_id::uuid,null,null) binding on true
             left join servers server on server.id=binding.server_id and server.domain_id=binding.domain_id
             left join domains domain on domain.id=binding.domain_id
+            left join domains directory_domain on directory_domain.id=a.directory_domain_id
         ), directory as materialized (
             select 'ws:ad:'||i.ad_computer_id as station_id,i.ad_computer_id as entity_id,i.domain_id,i.ad_snapshot_metadata as metadata
             from sli_plugin_workstations.station_inventory i where i.ad_snapshot_metadata is not null
@@ -70,7 +76,7 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
             where a.domain_id is null or a.domain_id=i.domain_id
             group by i.station_id having count(*)=1
         ), bound as materialized (
-            select i.station_id,i.entity_id,i.domain_id,d.fqdn as domain_name,
+            select i.station_id,i.entity_id,i.domain_id,d.fqdn as domain_name,i.domain_id as ad_domain_id,false as outside_ad,
                    a.agent_key,a.transport_agent_id,a.source_instance_id,
                    case when lower(a.computer)=lower(i.metadata->>'dns_host_name') then a.server_id end as server_id,
                    a.module,a.agent_version,
@@ -89,7 +95,7 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
             from directory i join domains d on d.id=i.domain_id
             left join matched m using(station_id) left join agents a using(agent_key)
             union all
-            select a.agent_key,null,a.domain_id,a.domain_name,
+            select a.agent_key,null,a.domain_id,a.domain_name,a.ad_domain_id,a.outside_ad,
                    a.agent_key,a.transport_agent_id,a.source_instance_id,a.server_id,a.module,a.agent_version,
                    a.agent_status,a.last_seen,a.policy_revision,a.applied_policy_revision,a.collection_state,
                    a.display_name,a.host_name,a.windows_product->>'name',a.windows_product->>'version',a.metadata_observed_at,null
@@ -185,7 +191,7 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
             result["window"]!["generated_at_utc"] = c.RequestTime.ToString("O", CultureInfo.InvariantCulture);
             if (rowId is null)
             {
-                var domains = await Query(db, Population + "select distinct a.domain_id as value,a.domain_name as label from bound a where " + scope.Sql + " and a.domain_id is not null order by a.domain_name,a.domain_id limit 101", scope, ct);
+                var domains = await Query(db, Population + "select distinct a.ad_domain_id as value,a.domain_name as label from bound a where " + scope.Sql + " and a.ad_domain_id is not null and not a.outside_ad order by a.domain_name,a.ad_domain_id limit 101", scope, ct);
                 result["filter_options"]!["domain"] = Ws.Array(domains.Take(100));
             }
             else
@@ -247,7 +253,7 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         var parameters = scope.Parameters.ToList();
         string Add(object value) { string name = "selection" + parameters.Count; parameters.Add(new(name, value)); return "@" + name; }
         if ((c.Params["domain"] ?? c.Params["domain_id"]) is { } selectedDomain)
-            predicate += " and a.domain_id=" + Add(long.Parse(selectedDomain.ToString(), CultureInfo.InvariantCulture));
+            predicate += " and (a.ad_domain_id=" + Add(long.Parse(selectedDomain.ToString(), CultureInfo.InvariantCulture)) + " or a.outside_ad)";
         if (Ws.Text(c.Params, "search") is { Length: > 0 } search)
         {
             string text = Add(search.ToLowerInvariant());
@@ -273,7 +279,7 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
 
     internal static JsonObject Present(JsonObject row, AccessDecision access)
     {
-        var result = Ws.Pick(row, "station_id", "agent_key", "transport_agent_id", "source_instance_id", "display_name", "host_name", "domain_id", "domain_name", "server_id",
+        var result = Ws.Pick(row, "station_id", "agent_key", "transport_agent_id", "source_instance_id", "display_name", "host_name", "domain_id", "ad_domain_id", "domain_name", "server_id",
             "operating_system", "operating_system_version", "model", "last_logon_utc", "agent_version", "metadata_observed_at",
             "agent_status", "last_seen", "policy_revision", "applied_policy_revision", "collection_state");
         result["profile"] = Profile(row["module"]?["config"] as JsonObject);
@@ -336,6 +342,7 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         };
         if (url)
         {
+            parameters["domain"] = (station["ad_domain_id"] ?? c.Params["domain"] ?? c.Params["domain_id"])?.DeepClone();
             parameters["period"] = "custom"; parameters["from"] = c.Params["period"]!["from_utc"]!.DeepClone();
             parameters["to"] = c.Params["period"]!["to_utc"]!.DeepClone(); parameters["tz"] = c.Paging.Timezone;
         }

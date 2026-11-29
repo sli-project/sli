@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
 using Sli.Server.Access;
+using Sli.Server.Agents.Ingress;
 using Sli.Server.Entities;
 using Sli.Server.Problems;
 using Sli.Server.Reporting.V2;
@@ -62,7 +63,15 @@ internal static class JournalPage
             !(security && technical) && options.Result != "" ||
             (!canGroup && options.Expand.HasValue) || (!(identity && security && technical) && options.Before.HasValue))
             sql.Predicates.Add("false");
-        if (options.Domain is { } domain) sql.Add("event.domain_id=", domain);
+        if (options.Domain is { } domain)
+        {
+            if (options.ServerId is not null) sql.Add("event.domain_id=", domain);
+            else sql.Predicates.Add($$"""
+                event.domain_id={{sql.Parameter(domain)}}
+                or (server.role='workstation' and event.method#>>'{$origin,plugin_id}'='sli.workstations'
+                    and event.domain_id in (select id from domains where is_archived and fqdn={{sql.Parameter(WorkstationJournalAdmission.InstallerDomain)}}))
+                """);
+        }
         if (options.ServerId is { } station) sql.Add("event.server_id=", station);
         if (options.SourceInstanceId is { } sourceInstance)
         {
@@ -517,7 +526,14 @@ internal static class JournalPage
         if (expand.HasValue) filters.Add($"h.event_id={Value(expand.Value)}");
         if (logonKinds is not null)
         {
-            if (options.Domain is { } domain) filters.Add($"h.domain_id={Value(domain)}");
+            if (options.Domain is { } domain)
+            {
+                string selected = Value(domain);
+                filters.Add(options.ServerId is not null ? $"h.domain_id={selected}" : $$"""
+                    (h.domain_id={{selected}} or (h.method#>>'{$origin,plugin_id}'='sli.workstations'
+                        and h.domain_id in (select id from domains where is_archived and fqdn={{Value(WorkstationJournalAdmission.InstallerDomain)}})))
+                    """);
+            }
             filters.Add($"h.event_kind=any({Value(logonKinds)})");
             if (options.View == "failures" && options.Result == "success") return [];
             string wantedResult = options.View == "failures" ? "failure" : options.Result;

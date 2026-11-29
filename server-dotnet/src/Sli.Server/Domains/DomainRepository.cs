@@ -2,6 +2,7 @@ using System.Globalization;
 using Npgsql;
 using NpgsqlTypes;
 using Sli.Server.Access;
+using Sli.Server.Agents.Ingress;
 using Sli.Server.Infrastructure;
 
 namespace Sli.Server.Domains;
@@ -46,7 +47,8 @@ public sealed class DomainRepository(IPostgresConnectionFactory connections) : I
               ))
             where s.domain_id=d.id
         ) events on true
-        where (cast(@ids as bigint[]) is null or d.id=any(cast(@ids as bigint[])))
+        where d.fqdn<>@installer_domain
+          and (cast(@ids as bigint[]) is null or d.id=any(cast(@ids as bigint[])))
         order by d.fqdn, d.id
         """;
 
@@ -72,6 +74,7 @@ public sealed class DomainRepository(IPostgresConnectionFactory connections) : I
         await using NpgsqlConnection connection = await connections.OpenAsync(cancellationToken);
         await using NpgsqlTransaction transaction = await connection.BeginTransactionAsync(cancellationToken);
         await using var command = new NpgsqlCommand(DomainSql, connection, transaction) { CommandTimeout = 0 };
+        command.Parameters.AddWithValue("installer_domain", WorkstationJournalAdmission.InstallerDomain);
         command.Parameters.Add(new NpgsqlParameter("ids", NpgsqlDbType.Array | NpgsqlDbType.Bigint)
         {
             Value = grant.Kind == DomainGrantKind.All ? DBNull.Value : grant.DomainIds.Order().ToArray()

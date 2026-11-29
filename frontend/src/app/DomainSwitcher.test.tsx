@@ -80,16 +80,17 @@ it("searches seven or more domains and keeps all domains available", async () =>
   fireEvent.change(screen.getByRole("searchbox"), { target: { value: "DOMAIN-3" } });
   const menu = screen.getByLabelText("Домен");
   expect(within(menu).getAllByRole("button")).toHaveLength(2);
-  expect(within(menu).getByRole("button", { name: /domain-3.*—/ })).toBeTruthy();
+  expect(within(menu).getByRole("button", { name: "domain-3.example.test" })).toBeTruthy();
   fireEvent.change(screen.getByRole("searchbox"), { target: { value: "missing" } });
   expect(within(menu).getByText("Домены не найдены")).toBeTruthy();
 });
 
 it("preserves selection through home, both AD reports and history, then clears it", async () => {
-  const { router } = await show();
+  const { router } = await show(undefined, "/?cursor=previous&event_cursor=previous");
   fireEvent.click(await screen.findByLabelText("Домен: Все домены"));
   fireEvent.click(screen.getByRole("button", { name: /domain-2/ }));
   await waitFor(() => expect(selectedDomain(router.state.location.searchStr)).toBe("2"));
+  expect(router.state.location.searchStr).not.toContain("cursor");
   for (const label of ["Users", "Computers", "Home"]) {
     fireEvent.click(screen.getByRole("link", { name: label }));
     await waitFor(() => expect(router.state.location.pathname).toBe(label === "Home" ? "/" : `/report/${label === "Users" ? "ad.users.v2" : "ad.computers.v6"}`));
@@ -116,8 +117,8 @@ it("restores a domain_id deep link and never labels unavailable counts zero", as
   vi.mocked(api.homeSummaryV2).mockRejectedValue(new Error("synthetic-unavailable"));
   await act(async () => { await client.invalidateQueries({ queryKey: ["domains", "summary"] }); });
   const menu = screen.getByLabelText("Домен");
-  await waitFor(() => expect(within(menu).getAllByText("—")).toHaveLength(3));
-  expect(menu.textContent).not.toContain("12");
+  await waitFor(() => expect(menu.textContent).not.toContain("12"));
+  expect(within(menu).queryByText("—")).toBeNull();
   fireEvent.keyDown(menu, { key: "Escape" });
   expect(menu.closest("details")?.open).toBe(false);
   expect(document.activeElement).toBe(trigger);

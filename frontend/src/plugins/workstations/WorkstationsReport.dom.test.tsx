@@ -19,6 +19,7 @@ const requests: URL[] = [], invalidRequests: string[] = [];
 let revision = "initial", denied = false, detailMode: "normal" | "denied" | "events_denied" | "malformed" = "normal";
 let client: QueryClient;
 let directoryOnly = false;
+let withWorkgroup = false;
 let fleetEmpty = false;
 let emptyActivity = false;
 let developerPrograms = false;
@@ -80,6 +81,7 @@ const detailResult = (program: string | null): StationDetailResult => ({ ...resu
 beforeEach(() => {
   denied = false; detailMode = "normal"; revision = "initial"; requests.length = 0; invalidRequests.length = 0;
   directoryOnly = false;
+  withWorkgroup = false;
   fleetEmpty = false;
   emptyActivity = false;
   developerPrograms = false;
@@ -104,11 +106,14 @@ beforeEach(() => {
     if (directoryOnly) {
       const items = Array.from({ length: 3 }, (_, index) => ({
         station_id: `ws:ad:${index + 1}`, display_name: `WS-AD-${index + 1}`, operating_system: "Windows 11",
-        last_logon_utc: null, agent_key: null, agent_version: null,
+        last_logon_utc: null, agent_key: null, agent_version: null, domain_name: "example.test",
         collection_state: "unbound", profile: { state: "unbound" },
       }));
       return new Response(JSON.stringify(result({ items, filtered_count: 3 })));
     }
+    if (withWorkgroup) return new Response(JSON.stringify(result({
+      items: [station(), { ...station(1), domain_id: 3, domain_name: null }], filtered_count: 2,
+    })));
     const total = url.searchParams.get("source_instance_id") === source ? 1 : 205;
     const limit = Number(url.searchParams.get("limit")), offset = url.searchParams.has("cursor") ? 200 : 0;
     const items = Array.from({ length: Math.max(0, Math.min(limit, total - offset)) }, (_, index) => station(index + offset));
@@ -224,12 +229,22 @@ it("shows all three AD workstations before an agent is installed", async () => {
   expect(rows).toHaveLength(4);
   rows.slice(1).forEach((row, index) => {
     const cells = within(row).getAllByRole("cell");
-    expect(cells[0].textContent).toBe(`WS-AD-${index + 1}`);
+    expect(within(cells[0]).getByRole("link", { name: `WS-AD-${index + 1}`, description: "example.test" })).toBeTruthy();
     expect(cells[1].textContent).toBe("Windows 11");
     expect(cells[2].textContent).toBe("—");
     expect(cells[3].textContent).toBe("—");
   });
   expect(screen.queryByText(t("state.partial.title"))).toBeNull();
+});
+
+it("shows the workgroup station with an empty domain subtitle under a selected AD domain", async () => {
+  withWorkgroup = true;
+  window.history.replaceState(null, "", "/app/report/workstations.overview?domain=11");
+  mount();
+  const station = await screen.findByRole("link", { name: "WS-WORKSPACE-002" });
+  expect(within(station).getByText("—")).toBeTruthy();
+  expect(screen.getByRole("link", { name: "WS-WORKSPACE-001", description: "synthetic.invalid" })).toBeTruthy();
+  expect(requests.find(url => url.pathname.endsWith("/data"))?.searchParams.get("domain")).toBe("11");
 });
 
 it.each(["ru", "en"] as const)("uses the real registry for fleet → full station → grouped fact → permitted evidence → collection → exact return (%s)", async locale => {

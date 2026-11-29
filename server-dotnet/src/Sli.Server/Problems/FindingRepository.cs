@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using Npgsql;
 using Sli.Server.Agents.FileAudit;
+using Sli.Server.Agents.Ingress;
 using Sli.Server.Storage.Direct;
 
 namespace Sli.Server.Problems;
@@ -179,11 +180,20 @@ public sealed partial class ProblemRepository
             string coreDomainMatch = query.Domains.Length == 1
                 ? "cardinality(witnesses.domain_ids)=1 and witnesses.domain_ids[1]=(@domains::bigint[])[1]"
                 : "witnesses.domain_ids <@ @domains::bigint[]";
-            admission.Add(useQueueRead ? $"""
+            string domainMatch = useQueueRead ? $"""
                 case when external_evidence.finding_id is not null or findings.rule_code='semantic.qw.file-acl-broad-write'
                     then semantic_finding_in_domains_v265(findings.id,@domains::bigint[])
                     else coalesce({coreDomainMatch},false) end
-                """ : "semantic_finding_in_domains_v265(findings.id,@domains::bigint[])");
+                """ : "semantic_finding_in_domains_v265(findings.id,@domains::bigint[])";
+            if (query.WorkgroupDomains is { Length: > 0 } workgroup)
+            {
+                args["workgroup_domains"] = workgroup;
+                string workgroupMatch = useQueueRead
+                    ? "external_evidence.finding_id is null and cardinality(witnesses.domain_ids)=1 and witnesses.domain_ids[1]=any(@workgroup_domains)"
+                    : "semantic_finding_in_domains_v265(findings.id,@workgroup_domains::bigint[])";
+                domainMatch = $"(({domainMatch}) or (findings.rule_code<>'semantic.qw.file-acl-broad-write' and ({workgroupMatch})))";
+            }
+            admission.Add(domainMatch);
         }
         if (query.EntityId is not null) { args["entity"] = query.EntityId; clauses.Add("exists(select 1 from finding_entities linked where linked.finding_id=findings.id and linked.entity_id=@entity)"); }
         if (!string.IsNullOrEmpty(query.Status)) {
@@ -335,6 +345,15 @@ public sealed partial class ProblemRepository
         if (query.PageQueue) await Execute(tx, "set transaction read only; set local jit=off", new(), ct);
         // Validate the persisted authorization before reading the population.
         await DirectRuntimeAuthorization.LoadAsync(db, tx, clock.GetUtcNow().UtcDateTime, ct);
+        if (query.IncludeWorkgroup && query.Domains is { Length: > 0 })
+        {
+            var allowed = access.Scope("security.queue").Domains();
+            var namespaces = await Rows(tx, """
+                select id from domains where fqdn=@namespace and is_archived
+                    and (@allowed::bigint[] is null or id=any(@allowed::bigint[]))
+                """, new() { ["namespace"] = WorkstationJournalAdmission.InstallerDomain, ["allowed"] = allowed }, ct);
+            query = query with { WorkgroupDomains = namespaces.Select(row => ProblemJson.Long(row!["id"])).ToArray() };
+        }
         bool usePasswordProjection = query.GroupQueue && query.QueueList &&
             (await One(tx, "select to_regprocedure('public.password_queue_presentation399(bigint,text)') is not null as enabled", null, ct))?["enabled"]?.GetValue<bool>() == true;
         bool useQueueRead = IsQueueList(query) &&

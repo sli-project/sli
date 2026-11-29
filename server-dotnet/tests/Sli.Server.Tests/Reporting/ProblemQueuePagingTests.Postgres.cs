@@ -302,6 +302,40 @@ public sealed partial class ProblemQueuePagingTests
         await fixture.AssertNoSqlErrorsAsync(ct);
     }
 
+    [Fact]
+    public async Task Selected_domain_keeps_workgroup_problems_only_when_the_grant_allows_them()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture(); await fixture.StartAsync(ct);
+        await using var admin = await fixture.Pg.OpenAsync(ct);
+        await SeedPopulation(admin, ct);
+        await PostCollectionPostgres.Sql(admin, """
+            insert into domains(forest_id,fqdn,is_archived)
+                select forest_id,'workstations.invalid',true from domains where fqdn='example.test';
+            update finding_event_copies337
+                set domain_id=(select id from domains where fqdn='workstations.invalid') where finding_id=207;
+            """, ct);
+        await using var domain = new NpgsqlCommand("select id from domains where fqdn='example.test'", admin);
+        long domainId = Convert.ToInt64(await domain.ExecuteScalarAsync(ct));
+        var context = Context(new() { ["domain"] = domainId, ["queue_view"] = "open", ["fold"] = "false" }) with { DomainIds = [domainId] };
+        var repository = new ProblemRepository(new ReaderConnections(fixture), TimeProvider.System);
+        var query = SecurityProblemsReader.Input(context) with { QueueList = true, Compact = true };
+        var all = new ProblemAccess(context.Access);
+        var scoped = Problems.ProblemLifecycleTests.Access("security.queue", $$"""{"kind":"domain","ids":[{{domainId}}]}""");
+        async Task<long[]> Findings(FindingQuery request, ProblemAccess access)
+        {
+            var result = await repository.FindingsAsync(request, access, ct);
+            return result["items"]!.AsArray().Select(row => row!["id"]!.GetValue<long>()).ToArray();
+        }
+        Assert.Contains(207L, await Findings(query, all));
+        Assert.Contains(206L, await Findings(query, scoped));
+        Assert.DoesNotContain(207L, await Findings(query, scoped));
+        Assert.DoesNotContain(210L, await Findings(query, all));
+        var detail = SecurityProblemsReader.Input(context, "207") with { Compact = true };
+        Assert.Equal(207L, Assert.Single(await Findings(detail, all)));
+        Assert.Empty(await Findings(detail, scoped));
+    }
+
     internal static async Task SeedPopulation(NpgsqlConnection db, CancellationToken ct, int? pendingFinding = null)
     {
         await PostCollectionPostgres.Sql(db, $$"""
