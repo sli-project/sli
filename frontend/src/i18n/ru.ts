@@ -5996,7 +5996,6 @@ export const ru = {
   "reports.v2.events.journal.event.4772": "Ошибка запроса билета Kerberos TGT",
   "reports.v2.events.journal.event.4773": "Ошибка запроса служебного билета Kerberos",
   "reports.v2.events.journal.result": "Результат",
-  "reports.v2.events.journal.code": "Код",
   "reports.v2.events.journal.result.any": "Любой результат",
   "reports.v2.events.journal.result.success": "Успех",
   "reports.v2.events.journal.result.failure": "Отказ",

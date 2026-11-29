@@ -154,7 +154,7 @@ function RepeatRows({ params, row, columns, onSelect }: {
     const member = decode(item);
     return { ...member, account: member.reportedAccount || member.account };
   }) ?? [];
-  const visibleColumns = columns.filter(({ key }) => key === "account" || key === "time" || key === "code" || distinguishes(rows, key));
+  const visibleColumns = columns.filter(({ key }) => key === "account" || key === "time" || distinguishes(rows, key));
   if (repeats.isLoading) return <span role="status">{t("state.loading")}</span>;
   return <>
     {rows.length ? <DataTable compact caption={journalText("expand")} rows={rows} rowKey={(item) => item.key} columns={visibleColumns}
@@ -388,6 +388,10 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
           aria-label={journalText(expanded === row.key ? "fold" : "expand")} aria-expanded={expanded === row.key}
           onClick={(event) => { event.stopPropagation(); setExpanded(expanded === row.key ? null : row.key); }}/> : null}
         <span title={row.title || undefined}>{row.title || EMPTY_VALUE}</span>
+        {row.code ? row.id && row.count === 1 && !row.expandable
+          ? <a href={withReturnTo(`/app/events/${row.id}`, window.location.pathname + window.location.search)}
+            onClick={(event) => event.stopPropagation()}>{row.code}</a>
+          : <span className="sli-ds-muted">{row.code}</span> : null}
         {active !== "failures" && row.count > 1 ? `×${formatNumber(row.count)}` : null}
         {row.id && row.changeDomain && windowBounds ? <a className="sli-ds-button" data-variant="ghost" href={`/app/report/security.events.chains?${new URLSearchParams({
           domain: row.changeDomain, period: "custom", from: windowBounds.from, to: windowBounds.to,
@@ -403,7 +407,6 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
     { key: "computer", label: journalText("computer"), render: (row) => pivotLink(row.computer, "computer", link, pivot) },
     { key: "result", label: journalText("result"), render: (row) => <Result value={row.result}/> },
     { key: "count", label: journalText("occurrences"), kind: "number", render: (row) => formatNumber(row.count) },
-    { key: "code", label: journalText("code"), kind: "code", mobile: false },
     { key: "problem", label: journalText("problem"), render: (row) => row.findingId ? <a
       href={`/app/report/security.problems?id=${row.findingId}`} onClick={(event) => event.stopPropagation()}>
       {journalText("problem_number", { id: row.findingId })}</a> : null },

@@ -6000,7 +6000,6 @@ export const en: Record<MessageKey, string> = {
   "reports.v2.events.journal.event.4772": "Kerberos TGT request failed",
   "reports.v2.events.journal.event.4773": "Kerberos service ticket request failed",
   "reports.v2.events.journal.result": "Result",
-  "reports.v2.events.journal.code": "Code",
   "reports.v2.events.journal.result.any": "Any result",
   "reports.v2.events.journal.result.success": "Success",
   "reports.v2.events.journal.result.failure": "Failure",

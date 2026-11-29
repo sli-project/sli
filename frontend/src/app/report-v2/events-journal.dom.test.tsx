@@ -51,8 +51,8 @@ function journal({
       : !isData ? definition
       : params.has("before") ? { ...data, items: params.get("before") === "4" ? [preceding] : [] }
       : params.has("expand") ? { ...data, items: [
-        event(6, "First source failure", { journal_reported_account: "REPORTED\\synthetic.user" }),
-        event(5, "Second source failure", { journal_reported_account: "synthetic.user" }),
+        event(6, "First source failure", { event_id: 4625, journal_result: "failure", journal_reported_account: "REPORTED\\synthetic.user" }),
+        event(5, "Second source failure", { event_id: 4625, journal_result: "failure", journal_reported_account: "synthetic.user" }),
       ], next_cursor: null }
       : params.has("cursor") ? { ...data, items: [event(1, "Next page event")], next_cursor: null }
       : params.get("view") === "service" && !serviceRows ? { ...data, items: [], state: "empty" }
@@ -307,6 +307,7 @@ it("renders paired actions, a plain workstation, and only distinguishing columns
 it("only loads source rows on expansion and keeps the original query window", async () => {
   const requests = journal();
   await screen.findByText("×18");
+  expect(screen.queryByRole("link", { name: "4625" })).toBeNull();
   expect(requests.some((url) => url.searchParams.has("expand"))).toBe(false);
   fireEvent.click(screen.getByRole("button", { name: "Expand repeats" }));
   const nested = await screen.findByRole("table", { name: "Expand repeats" });
@@ -317,6 +318,8 @@ it("only loads source rows on expansion and keeps the original query window", as
   expect(request.searchParams.get("limit")).toBe("25");
   expect(within(nested).getByText("First source failure")).toBeTruthy();
   expect(within(nested).getByText("Second source failure")).toBeTruthy();
+  const sourceLinks = within(nested).getAllByRole<HTMLAnchorElement>("link", { name: "4625" });
+  expect(sourceLinks.map((link) => new URL(link.href).pathname)).toEqual(["/app/events/6", "/app/events/5"]);
   expect(within(nested).getByRole("link", { name: "REPORTED\\synthetic.user" })).toBeTruthy();
   expect(within(nested).getByRole("link", { name: "synthetic.user" })).toBeTruthy();
   expect(within(nested).queryByRole("button", { name: "Expand repeats" })).toBeNull();
