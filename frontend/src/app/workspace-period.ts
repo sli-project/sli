@@ -26,7 +26,7 @@ export function readWorkspacePeriod(path: string, search: string, zone: DisplayT
   if (start && end && start < end) return { preset: "custom", from: start, to: end };
 }
 
-export function workspacePeriodSearch(path: string, period: PeriodValue, zone: DisplayTimeZone) {
+export function workspacePeriodSearch(path: string, period: PeriodValue, zone: DisplayTimeZone, now?: Date) {
   if (!routes.has(path)) return undefined;
   const search: Record<string, string> = { period: period.preset };
   if (period.preset === "custom" && period.from && period.to) {
@@ -46,7 +46,7 @@ export function workspacePeriodSearch(path: string, period: PeriodValue, zone: D
       const end = localDateTimeToUtc(to, zone);
       if (start && end && start < end) Object.assign(search, { time_from: start, time_to: end });
     } else {
-      const bounds = periodBounds(period);
+      const bounds = periodBounds(period, now);
       if (bounds) Object.assign(search, { time_from: bounds.from, time_to: bounds.to });
     }
   }

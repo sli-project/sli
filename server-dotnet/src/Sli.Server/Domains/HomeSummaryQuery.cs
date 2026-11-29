@@ -92,6 +92,7 @@ public sealed record HomeSummaryQuery(string Contract, long? Domain, string Time
         {
             if (query.ContainsKey("from") || query.ContainsKey("to")) throw new HomeQueryException("home_period_invalid");
         }
+        else if (contract == "v5" && preset == "2h") period = new(now.AddHours(-2), now);
         else if (days > 0) period = new(now.AddDays(-days), now);
         else if (preset == "custom")
         {
@@ -115,7 +116,8 @@ public sealed record HomeSummaryQuery(string Contract, long? Domain, string Time
         }
         else throw new HomeQueryException("report_period_invalid");
         if (period is not null) period = new(DateTimeOffset.FromUnixTimeSeconds(period.From.ToUnixTimeSeconds()), DateTimeOffset.FromUnixTimeSeconds(period.To.ToUnixTimeSeconds()));
-        if (periodSummary && (period is null || period.From >= period.To || period.To > now || period.To - period.From > TimeSpan.FromDays(7)))
+        if (periodSummary && (period is null || period.From >= period.To || period.To > now
+            || period.To - period.From > TimeSpan.FromDays(contract == "v5" ? 90 : 7)))
             throw new HomeQueryException("report_period_invalid");
         HomeWindow current, previous;
         if (days > 0)

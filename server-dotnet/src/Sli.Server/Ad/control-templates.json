@@ -3,42 +3,49 @@
     "control_id": "dc.advertising",
     "category": "domain_controllers",
     "label": "Advertising контроллера домена",
-    "expected_condition": "DCDiag Advertising должен завершиться успешно",
+    "expected_condition": "Объявлен",
     "authority": "collector_diagnostic"
   },
   "domain_controller:connectivity_state": {
     "control_id": "dc.connectivity",
     "category": "domain_controllers",
     "label": "Связность контроллера домена",
-    "expected_condition": "DCDiag Connectivity должен завершиться успешно",
+    "expected_condition": "Отвечает",
     "authority": "collector_diagnostic"
   },
   "domain_controller:services_state": {
     "control_id": "dc.services",
     "category": "domain_controllers",
     "label": "Обязательные службы контроллера домена",
-    "expected_condition": "DCDiag Services должен завершиться успешно",
+    "expected_condition": "Работают",
     "authority": "collector_diagnostic"
   },
   "domain_controller:sysvol_state": {
     "control_id": "dc.sysvol",
     "category": "domain_controllers",
     "label": "Доступность SYSVOL",
-    "expected_condition": "DCDiag SysVolCheck должен завершиться успешно",
+    "expected_condition": "Доступен",
     "authority": "collector_diagnostic"
   },
   "domain_controller:netlogon_state": {
     "control_id": "dc.netlogon",
     "category": "domain_controllers",
     "label": "Доступность NETLOGON",
-    "expected_condition": "DCDiag NetLogons должен завершиться успешно",
+    "expected_condition": "Доступен",
     "authority": "collector_diagnostic"
   },
   "domain_controller:dns_state": {
     "control_id": "dc.dns",
     "category": "dns",
     "label": "DNS контроллера домена",
-    "expected_condition": "DCDiag DNS должен завершиться успешно",
+    "expected_condition": "Пройдено",
+    "authority": "collector_diagnostic"
+  },
+  "domain_controller:replication_state": {
+    "control_id": "dc.replication",
+    "category": "replication",
+    "label": "Состояние репликации",
+    "expected_condition": "Метаданные соседей репликации доступны",
     "authority": "collector_diagnostic"
   },
   "domain_controller:operating_system": {

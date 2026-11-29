@@ -135,6 +135,14 @@ it("classifies every parameter and combines object and result filters", async ()
   expect(screen.queryByText("Minimum password length")).toBeNull();
 });
 
+it("shows the reported source for an observed check", async () => {
+  vi.mocked(api.reportV2Data).mockResolvedValue(result(controls.map((row) => row.row_id === "8:dc.dns"
+    ? { ...row, fact_source: "DNS (SRV records)" }
+    : row)));
+  renderReport();
+  expect(await screen.findByText("DNS (SRV records)")).toBeTruthy();
+});
+
 it("opens only the parameter named by a domain-scoped deep link", async () => {
   window.history.replaceState(null, "", "/app/report/ad.infrastructure?domain=2&row_id=7%3Apassword.minimum_length");
   renderReport();
@@ -340,7 +348,9 @@ it("keeps unassessed observations in the five-column table and filters replicati
   const table = await screen.findByRole("table", { name: "Parameters" });
   expect(within(table).getAllByRole("columnheader").map((header) => header.textContent)).toEqual(
     ["Check", "Object", "Actual", "Expected", "Source"]);
-  expect(within(table).getByText("Not collected")).toBeTruthy();
+  const unassessed = within(table).getByRole("button", { name: "Required services" });
+  expect(unassessed.getAttribute("aria-description")).toBe("Not assessed");
+  expect(within(unassessed.closest("tr")!).getAllByRole("cell")[2].textContent).toBe("—");
   fireEvent.click(within(table).getByRole("button", { name: "Replication result" }));
   expect(within(table).getByText("DC-02 → DC-01", { selector: "dd" })).toBeTruthy();
   expect(within(table).getByText("2026-11-22 01:45:00 UTC", { selector: "dd" })).toBeTruthy();

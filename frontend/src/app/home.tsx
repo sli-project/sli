@@ -1,15 +1,18 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { api } from "../api/client";
 import type { HomeChange, HomePeriod, HomeProblem, HomeWeakSpot } from "../api/home-period";
-import { Button, DataTable, PageHeader, Panel, Select, SeverityBadge, StateView, type TableColumn } from "../design-system";
+import { Button, DataTable, FilterChips, PageHeader, Pager, Panel, Select, SeverityBadge, StateView, type PeriodValue, type TableColumn } from "../design-system";
 import { en } from "../i18n/en";
 import { getLocale, t, type MessageKey } from "../i18n";
-import { browserTimeZone, formatDateTime, formatTableTime } from "../shared/date-time";
+import { browserTimeZone, formatDateTime } from "../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../shared/format";
 import { useAccessStatus, useEffectiveAccess, useTimeZone } from "./App";
 import { firstAdAgentHref } from "./first-ad-source";
+import { homeOccurrences } from "./home-view";
+import { passwordAttackSummary } from "./password-attack-facts";
+import { defaultWorkspacePeriod, useWorkspacePeriod, workspacePeriodPresets } from "./workspace-period";
 import "./home.css";
 
 
@@ -39,10 +42,19 @@ function eventFact(id: number) {
   }
 }
 
-function Problems({ data, zone, showAssignment }: {
+const queueViews = ["all", "unassigned", "in_work"] as const;
+type QueueView = typeof queueViews[number];
+const sizes = [25, 50, 100, 200];
+
+function Problems({ data, zone, showAssignment, queue, limit, page, fetching, changeQueue }: {
   data: NonNullable<HomePeriod["problems"]>;
   zone: string;
   showAssignment: boolean;
+  queue: QueueView;
+  limit: number;
+  page: number;
+  fetching: boolean;
+  changeQueue: (queue: QueueView, limit: number, page: number) => void;
 }) {
   const [expanded, setExpanded] = useState<string | null>(null);
   const title = t("home.problems");
@@ -51,12 +63,15 @@ function Problems({ data, zone, showAssignment }: {
       <SeverityBadge severity={severity} label={t(`home.severity.${severity}`)}/> },
     { key: "name", label: t("home.object"), width: "16%", wrap: true,
       render: (row) => row.name ? link(row.object_href ?? row.href, row.name) : EMPTY_VALUE },
-    { key: "fact", label: t("home.fact"), wrap: true, render: (row) => row.fact ? link(row.href, row.fact) : EMPTY_VALUE },
+    { key: "fact", label: t("home.fact"), wrap: true, render: (row) => <>
+      {row.fact ? link(row.href, row.fact) : EMPTY_VALUE}
+      {row.attack && <> · {row.attack.addresses?.slice(0, 2).join(", ") || EMPTY_VALUE} · {passwordAttackSummary(row.attack, row.first_at, row.at)}</>}
+      {row.repeats_href && <> · {link(row.repeats_href, homeOccurrences(row.occurrence_count))}</>}
+    </> },
     { key: "at", label: t("home.lastSeen"), width: "10rem",
-      render: ({ first_at: first, at }) => at ? <>
-        {first && Date.parse(first) < Date.parse(at) ? <><time dateTime={first}>{formatTableTime(first, zone)}</time>–</> : null}
-        <time dateTime={at} title={`${formatDateTime(at, zone, { seconds: true })} (${zone})`}>{formatTableTime(at, zone)}</time>
-      </> : EMPTY_VALUE },
+      render: ({ at }) => at ? <time dateTime={at}>{formatDateTime(at, zone, { withYear: false, seconds: true })}</time> : EMPTY_VALUE },
+    { key: "status", label: t("problems.queue.status"), width: "calc(var(--sli-space-10) * 3)", render: ({ status }) =>
+      t(status === "active" || status === "review" ? "problems.queue.state.active" : "problems.queue.state.new") },
   ];
   if (showAssignment && data.unassigned_count !== null) columns.push({
     key: "assignee", label: t("home.assignee"), width: "9rem", wrap: true,
@@ -65,13 +80,20 @@ function Problems({ data, zone, showAssignment }: {
   if (!data.href) return <div data-home-block="problems"><Panel title={title}>
     <p className="sli-ds-home-load-error" role="status">{t("state.denied.title")}</p>
   </Panel></div>;
+  const counts = { all: data.open_count, unassigned: data.unassigned_count, in_work: data.in_work_count };
+  const selectedCount = counts[queue];
   return <div data-home-block="problems">
     <Panel title={title} action={<>
-      {data.open_count !== null && <span>{t("home.filter.all", { count: formatNumber(data.open_count) })}</span>}
+      <FilterChips label={title} value={queue}
+        items={queueViews.filter((key) => key !== "unassigned" || (showAssignment && counts.unassigned !== null)).map((key) => ({
+          key, label: t(`home.queueView.${key}`), count: counts[key] == null ? undefined : formatNumber(counts[key]),
+        }))}
+        onChange={(key) => changeQueue(queueViews.find((view) => view === key) ?? "all", limit, 1)}/>
+      <span>{t("problems.queue.groupUnit")}</span>
       <span data-home-panel-action>{link(data.href, t("home.openQueue"))}</span>
     </>}>
-      <DataTable caption={title} columns={columns} rows={data.items.slice(0, 10)} rowKey={(row) => String(row.id)}
-        density="compact" stickyHeader={false} showFooter={false} selectedKey={expanded}
+      <DataTable caption={title} columns={columns} rows={data.items} rowKey={(row) => String(row.id)}
+        density="compact" showFooter={false} selectedKey={expanded}
         emptyContent={t("home.queue.empty")}
         onRowClick={(row) => setExpanded((current) => current === String(row.id) ? null : String(row.id))}
         renderExpandedRow={(row) => <div className="sli-ds-home-observations">
@@ -87,24 +109,32 @@ function Problems({ data, zone, showAssignment }: {
             {link(row.href, t("home.openProblem"))}
           </div>
         </div>}/>
+      <Pager pageSize={{ value: limit, options: sizes, onChange: (size) => changeQueue(queue, size, 1) }}
+        label={t("table.page", { page, total: selectedCount == null ? EMPTY_VALUE : Math.max(1, Math.ceil(selectedCount / limit)) })}
+        busy={fetching}
+        onPrevious={page > 1 ? () => changeQueue(queue, limit, page - 1) : undefined}
+        onNext={data.has_more ?? (selectedCount != null && page * limit < selectedCount) ? () => changeQueue(queue, limit, page + 1) : undefined}/>
     </Panel>
   </div>;
 }
 
-function WeakSpots({ data, fetching, retry }: {
-  data: NonNullable<HomePeriod["weak_spots"]>; fetching: boolean; retry: () => void;
+function WeakSpots({ data, zone, fetching, retry }: {
+  data: NonNullable<HomePeriod["weak_spots"]>; zone: string; fetching: boolean; retry: () => void;
 }) {
+  const [expanded, setExpanded] = useState(true);
   if (!data.items.length && !data.failed.length) return null;
   const title = t("home.weakSpots");
   const columns: TableColumn<HomeWeakSpot>[] = [
-    { key: "label", label: t("home.check"), wrap: true,
-      render: ({ label, label_key }) => label_key ? t(label_key) : label },
-    { key: "count", label: t("home.affectedObjects"), render: ({ count }) => formatNumber(count) },
-    { key: "report", label: t("home.checkScreen"), wrap: true,
-      render: ({ href, report }) => link(href, t(`home.checkScreen.${report}`)) },
+    { key: "name", label: t("home.object"), wrap: true, render: ({ name, href }) => name ? link(href, name) : EMPTY_VALUE },
+    { key: "label", label: t("home.fact"), wrap: true, render: ({ label, label_key }) => label_key ? t(label_key) : label },
+    { key: "expected", label: t("home.expected"), wrap: true },
+    { key: "actual", label: t("home.observed"), wrap: true },
+    { key: "at", label: t("home.snapshotTime"), render: ({ at }) => formatDateTime(at, zone, { withYear: false }) },
   ];
-  return <div data-home-block="weakSpots"><Panel title={title}>
-    {data.items.length > 0 && <DataTable caption={title} columns={columns} rows={data.items} rowKey={({ id }) => id}
+  return <div data-home-block="weakSpots"><Panel title={title} action={<Button variant="ghost" aria-expanded={expanded}
+    aria-label={t(expanded ? "home.collapsePanel" : "home.expandPanel", { title })}
+    onClick={() => setExpanded(!expanded)}>{expanded ? "−" : "+"}</Button>}>
+    {expanded && data.items.length > 0 && <DataTable caption={title} columns={columns} rows={data.items} rowKey={({ id }) => id}
       density="compact" stickyHeader={false} showFooter={false}/>}
     {data.failed.length > 0 && <LoadError message={t("home.loadFailed.checkScreens", {
       screens: data.failed.map((report) => t(`home.checkScreen.${report}`)).join(", "),
@@ -133,11 +163,16 @@ function changeFact(row: HomeChange) {
 }
 
 function Changes({ data, zone }: { data: NonNullable<HomePeriod["changes"]>; zone: string }) {
+  const [expanded, setExpanded] = useState(true);
   if (!data.href && !data.items.length) return null;
   const title = t("home.changes");
   return <div data-home-block="changes"><Panel title={title}
-    action={data.href ? <span data-home-panel-action>{link(data.href, t("home.domainChanges"))}</span> : null}>
-    <DataTable caption={title} rows={data.items} rowKey={(row) => String(data.items.indexOf(row))}
+    action={<>
+      {data.href && <span data-home-panel-action>{link(data.href, t("home.domainChanges"))}</span>}
+      <Button variant="ghost" aria-expanded={expanded} aria-label={t(expanded ? "home.collapsePanel" : "home.expandPanel", { title })}
+        onClick={() => setExpanded(!expanded)}>{expanded ? "−" : "+"}</Button>
+    </>}>
+    {expanded && <DataTable caption={title} rows={data.items} rowKey={(row) => String(data.items.indexOf(row))}
       density="compact" stickyHeader={false} showFooter={false} emptyContent={t("home.changes.empty")} columns={[
         { key: "at", label: t("home.time"), width: "9rem", render: (row) => formatDateTime(row.at, zone, { withYear: false }) },
         { key: "change", label: t("home.change"), wrap: true, render: (row) => {
@@ -148,12 +183,13 @@ function Changes({ data, zone }: { data: NonNullable<HomePeriod["changes"]>; zon
           ? row.initiator ?? EMPTY_VALUE
           : row.before_at ? `${formatDateTime(row.before_at, zone, { withYear: false })} → ${formatDateTime(row.at, zone, { withYear: false })}`
           : t("home.snapshotComparison") },
-      ]}/>
+      ]}/>}
   </Panel></div>;
 }
 
-function HomeComposition({ data, zone, fetching, retry }: {
+function HomeComposition({ data, zone, fetching, retry, queue, limit, page, changeQueue }: {
   data: HomePeriod; zone: string; fetching: boolean; retry: () => void;
+  queue: QueueView; limit: number; page: number; changeQueue: (queue: QueueView, limit: number, page: number) => void;
 }) {
   const failure = (block: "problems" | "weakSpots" | "changes") => <div data-home-block={block}>
     <Panel title={t(`home.${block}`)}>
@@ -161,9 +197,9 @@ function HomeComposition({ data, zone, fetching, retry }: {
     </Panel>
   </div>;
   return <div className="sli-ds-report__views sli-ds-home-main" aria-busy={fetching}>
-    {data.problems ? <Problems data={data.problems} zone={zone}
+    {data.problems ? <Problems data={data.problems} zone={zone} queue={queue} limit={limit} page={page} fetching={fetching} changeQueue={changeQueue}
       showAssignment={(data.active_operator_count ?? 0) >= 2}/> : failure("problems")}
-    {data.weak_spots ? <WeakSpots data={data.weak_spots} fetching={fetching} retry={retry}/> : failure("weakSpots")}
+    {data.weak_spots ? <WeakSpots data={data.weak_spots} zone={zone} fetching={fetching} retry={retry}/> : failure("weakSpots")}
     {data.changes ? <Changes data={data.changes} zone={zone}/> : failure("changes")}
   </div>;
 }
@@ -174,17 +210,30 @@ export function HomePage() {
   const accessStatus = useAccessStatus();
   const { searchStr } = useLocation();
   const navigate = useNavigate();
-  const [period, setPeriod] = useState("24h");
-  const [previous, setPrevious] = useState<{ from: string; to: string } | null>(null);
+  const workspace = useWorkspacePeriod();
+  const [localPeriod, setLocalPeriod] = useState<PeriodValue>(defaultWorkspacePeriod);
+  const period = workspace?.period ?? localPeriod;
+  const setPeriod = workspace?.setPeriod ?? setLocalPeriod;
+  const [priorSelection, setPriorSelection] = useState<PeriodValue | null>(null);
   const params = new URLSearchParams();
   const search = new URLSearchParams(searchStr);
   const domain = search.get("domain_id") ?? search.get("domain");
+  const queue = queueViews.find((view) => view === search.get("queue")) ?? "all";
+  const limit = sizes.find((size) => String(size) === search.get("limit")) ?? 50;
+  const rawPage = Number(search.get("page"));
+  const page = Number.isSafeInteger(rawPage) && rawPage > 0 ? rawPage : 1;
+  const changeQueue = (queue: QueueView, limit: number, page: number) => {
+    void navigate({ search: ((old: Record<string, unknown>) => ({ ...old, queue, limit, page })) as never });
+  };
   if (domain) params.set("domain_id", domain);
   const actualZone = timeZone === "browser" ? browserTimeZone() : timeZone;
   params.set("tz", actualZone);
-  params.set("period", previous ? "custom" : period);
-  if (previous) { params.set("from", previous.from); params.set("to", previous.to); }
-  const scope = ["home", "v5", domain, previous?.from ?? period, getLocale(), actualZone, access];
+  params.set("period", period.preset);
+  if (period.from && period.to) { params.set("from", period.from); params.set("to", period.to); }
+  if (queue !== "all") params.set("queue", queue);
+  params.set("limit", String(limit));
+  if (page > 1) params.set("page", String(page));
+  const scope = ["home", "v5", domain, period.preset, period.from, period.to, getLocale(), actualZone, access];
   const summary = useQuery({
     queryKey: [...scope, params.toString()],
     queryFn: () => api.homePeriod(params),
@@ -193,6 +242,10 @@ export function HomePage() {
     staleTime: 30_000, retry: false, enabled: accessStatus === "получены",
   });
   const data = summary.data;
+  useEffect(() => {
+    if (workspace && !domain && !search.has("scope") && data?.domain_id)
+      void navigate({ replace: true, search: ((old: Record<string, unknown>) => ({ ...old, domain: data.domain_id })) as never });
+  }, [workspace, domain, search, data?.domain_id, navigate]);
   const canRegister = accessStatus === "получены" && !access?.preview
     && (access?.platform_owner || access?.capabilities.includes("access.manage"));
   const setup = useQuery({ queryKey: ["setup-status"], queryFn: api.setupStatus, retry: false, enabled: Boolean(canRegister),
@@ -201,22 +254,22 @@ export function HomePage() {
   const onboarding = needsController && <p>{t("systemStatus.step.agent")} → <a href={firstAdAgentHref}>{t("agents.addComputer")}</a></p>;
   const retry = () => { void summary.refetch(); if (canRegister) void setup.refetch(); };
   const togglePrevious = () => {
-    if (previous) setPrevious(null);
-    else if (data) {
+    if (priorSelection) {
+      setPeriod(priorSelection);
+      setPriorSelection(null);
+    } else if (data) {
       const start = Date.parse(data.from);
-      setPrevious({ from: new Date(start - (Date.parse(data.to) - start)).toISOString(), to: new Date(start).toISOString() });
+      setPriorSelection(period);
+      setPeriod({ preset: "custom", from: new Date(start - (Date.parse(data.to) - start)).toISOString(), to: new Date(start).toISOString() });
     }
   };
   const actions = <>
     {data?.domains.length ? <Select label={t("home.domain")} value={data.domain_id ?? undefined}
       options={data.domains.map(({ id, name }) => ({ value: id, label: name }))} onChange={(value) => {
         if (!value) return;
-        void navigate({ search: ((old: Record<string, unknown>) => ({ ...old, domain: Number(value), domain_id: undefined, scope: undefined })) as never });
+        void navigate({ search: ((old: Record<string, unknown>) => ({ ...old, domain: Number(value), domain_id: undefined, scope: undefined, page: undefined })) as never });
       }}/> : null}
-    <Select label={t("home.period")} value={period} showLabelWhenOpen
-      options={[{ value: "24h", label: t("home.period.24h") }, { value: "7d", label: t("home.period.7d") }]}
-      onChange={(value) => { if (value) { setPeriod(value); setPrevious(null); } }}/>
-    <Button aria-pressed={previous !== null} disabled={!data && !previous} onClick={togglePrevious}>{t("home.period.previous")}</Button>
+    <Button aria-pressed={priorSelection !== null} disabled={!data && !priorSelection} onClick={togglePrevious}>{t("home.period.previous")}</Button>
     {data ? <span>{formatDateTime(data.from, actualZone, { withYear: false })} → {formatDateTime(data.to, actualZone, { withYear: false })}</span> : null}
     {data ? <span data-home-updated>{t("home.updated", { time: clock(data.updated_at, actualZone) })}</span> : null}
     <Button disabled={accessStatus !== "получены" || summary.isFetching} onClick={retry}>{t("home.refresh")}</Button>
@@ -227,16 +280,23 @@ export function HomePage() {
   </section>;
   const delta = data?.since_previous_login;
   return <section className="sli-ds-report sli-ds-home">
-    <PageHeader title={t("home.title")} actions={actions} meta={delta && <>
+    <PageHeader title={t("home.title")} actions={actions} controls={{ period: {
+      value: period, presets: workspacePeriodPresets, precision: "datetime-local", showPrevious: false,
+      onChange: (next) => {
+        if (next.preset === "custom" && (!next.from || !next.to)) return;
+        setPeriod(next); setPriorSelection(null);
+      },
+    } }} meta={delta && <>
       {t("home.sincePreviousLogin")} {link(delta.new_href, t("home.sincePreviousLogin.new", { count: formatNumber(delta.new_count) }))}
-      {" · "}{t("home.sincePreviousLogin.closed", { count: formatNumber(delta.closed_count) })}
+      {" · "}{link(delta.closed_href, t("home.sincePreviousLogin.closed", { count: formatNumber(delta.closed_count) }))}
     </>}/>
     {onboarding}
     {accessStatus === "загружается" || summary.isLoading ? <StateView state="loading" compact skeleton="table"/> : null}
     {accessStatus === "отказ" ? <p role="alert">{t("home.loadFailed")}</p> : null}
     {accessStatus === "получены" && <>
       {summary.isError ? <LoadError message={t("home.loadFailed")} fetching={summary.isFetching} retry={retry}/> : null}
-      {data ? <HomeComposition data={data} zone={actualZone} fetching={summary.isFetching} retry={retry}/> : null}
+      {data ? <HomeComposition data={data} zone={actualZone} fetching={summary.isFetching} retry={retry}
+        queue={queue} limit={limit} page={page} changeQueue={changeQueue}/> : null}
     </>}
   </section>;
 }
