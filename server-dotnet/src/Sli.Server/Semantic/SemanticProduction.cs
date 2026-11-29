@@ -200,18 +200,24 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
             { await new SemanticSession(db, tx).QueryAsync("select expire_semantic_suppressions_v160()", ct); await tx.CommitAsync(ct); }
             // Native password thresholds read the short event store directly.
             // Give them a turn before the account detector drains pending work.
-            step = "password_producer"; result["password_producer"] = await work.Run("password_producer", async () => {
-                if (Stopping) return EmptyStage();
+            step = "password_producer";
+            var passwordBatch = await work.Run("password_producer", async () => {
+                if (Stopping) return null;
                 await using var detectorDb = await runtime.OpenAsync(ct);
-                var batch = await new Detections.DetectionProducer(new(), new()) { Work = work, Runtime = runtime }
+                return await new Detections.DetectionProducer(new(), new()) { Work = work, Runtime = runtime }
                     .RunOnceAsync(detectorDb, ct, refreshImport: false);
-                return new JsonObject { ["sources"] = batch.Sources, ["completed"] = batch.Completed, ["failed"] = batch.Failed,
-                    ["jobs"] = batch.Jobs, ["skipped"] = 0, ["failure_reasons"] = batch.FailureReasons, ["import_summary"] = batch.ImportSummary };
-            }, ct) ?? EmptyStage();
+            }, ct);
+            result["password_producer"] = passwordBatch is null ? EmptyStage() : new JsonObject {
+                ["sources"] = passwordBatch.Sources, ["completed"] = passwordBatch.Completed, ["failed"] = passwordBatch.Failed,
+                ["jobs"] = passwordBatch.Jobs, ["skipped"] = 0, ["failure_reasons"] = passwordBatch.FailureReasons,
+                ["import_summary"] = passwordBatch.ImportSummary
+            };
             step = "fresh_password_risk";
             var freshPasswordRisk = await Stage(step, db, connection => ProcessRisk(connection, ct, freshPasswordsOnly: true), ct);
+            // Continuous stages can finish on a later poll and discover sources independently.
+            var discovered = independent ? null : passwordBatch?.DefaultSources;
             step = "default_detections"; result["detections"] = await Stage(step, db, async connection =>
-                (await ProcessDefaultDetections(connection, ct, drainAccounts: false)).Result, ct);
+                (await ProcessDefaultDetections(connection, ct, drainAccounts: false, discovered: discovered)).Result, ct);
             step = "file_ransom_risk";
             var fileRisk = await Stage(step, db, connection => ProcessRisk(connection, ct, fileEpisodesOnly: true), ct);
             step = "password_risk"; var passwordRisk = await work.Run("password_risk", async () => {

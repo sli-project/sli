@@ -58,11 +58,18 @@ internal sealed partial class SemanticProduction
     private static int EncodingSize(JsonNode node) => System.Text.Encoding.UTF8.GetByteCount(CanonicalJson.Serialize(node));
     // Integration tests can decorate source queries while retaining the owned PostgreSQL transaction and COMMIT.
     internal async Task<(JsonObject Result, JsonArray Sources)> ProcessDefaultDetections(NpgsqlConnection db, CancellationToken ct,
-        Func<ISemanticSession, ISemanticSession>? sourceSession = null, bool drainAccounts = true)
+        Func<ISemanticSession, ISemanticSession>? sourceSession = null, bool drainAccounts = true, JsonArray? discovered = null)
     {
-        int jobs = 0, failed = 0, waiting = 0, resources = 0, completed = 0; JsonArray sources = []; JsonNode? importProgress = null; var diagnostics = new DetectionDiagnostics();
+        int jobs = 0, failed = 0, waiting = 0, resources = 0, completed = 0; JsonArray sources = discovered ?? []; JsonNode? importProgress = null; var diagnostics = new DetectionDiagnostics();
         bool accountWorkRemaining = false;
-        try { await using var tx = await db.BeginTransactionAsync(ct); sources = await new SemanticSession(db,tx,diagnostics:diagnostics).QueryAsync("select source from public.default_detection_sources()",ct); importProgress = await Detections.DetectionProducer.ReadImportProgress(new Detections.DetectionSql(db,tx),ct); await tx.CommitAsync(ct); }
+        try
+        {
+            await using var tx = await db.BeginTransactionAsync(ct);
+            if (discovered is null)
+                sources = await new SemanticSession(db, tx, diagnostics: diagnostics).QueryAsync("select source from public.default_detection_sources()", ct);
+            importProgress = await Detections.DetectionProducer.ReadImportProgress(new Detections.DetectionSql(db, tx), ct);
+            await tx.CommitAsync(ct);
+        }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception error) { diagnostics.Add(error); failed++; }
         foreach (var row in sources)
