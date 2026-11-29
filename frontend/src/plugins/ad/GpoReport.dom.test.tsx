@@ -2,6 +2,7 @@
 import { chooseOption } from "../../../tests/select-option";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { localeRuntime, setLocale } from "../../i18n";
 import { ReportRenderer } from "../../app/report-v2/ReportRenderer";
@@ -12,10 +13,11 @@ const older = "2026-11-21T12:00:00Z";
 const newer = "2026-11-22T02:00:00Z";
 const policies = [
   { id: "linked", display_name: "Linked policy", guid: "b0be2c76-bdae-4110-a727-6158b8f606d3", modification_time: older, link_count: 2, setting_count: 3,
-    computer_directory_version: 7, computer_sysvol_version: 7 },
+    computer_directory_version: 7, computer_sysvol_version: 7, user_directory_version: 3, user_sysvol_version: 3,
+    gpo_status: "UserSettingsDisabled", owner: "Example Operators" },
   { id: "updated", display_name: "Updated policy", modification_time: newer, link_count: 0, setting_count: 1,
     guid: "b0be2c76-bdae-4110-a727-6158b8f606d4",
-    computer_directory_version: 12, computer_sysvol_version: 11, unlinked: true },
+    computer_directory_version: 12, computer_sysvol_version: 11, user_directory_version: 1, user_sysvol_version: 1, unlinked: true },
   { id: "unobserved", display_name: "Unobserved links", modification_time: older, link_count: null,
     guid: "b0be2c76-bdae-4110-a727-6158b8f606d5",
     computer_directory_version: 7, computer_sysvol_version: null },
@@ -39,7 +41,9 @@ const details = {
     { id: "masked", side: "computer", setting_name: "Protected setting", category: "Security", value_display: "значение скрыто" },
     { id: "theme", side: "user", setting_name: "Theme", category: "Desktop", value_display: "Enabled" },
   ],
-  links: [{ id: "link", scope_name: "Workstations", order: 1, enabled: true, enforced: false }],
+  links: [{ id: "link", scope_name: "Workstations", scope_type: "ou", path: "example.test → Workstations",
+    scope_dn: "OU=Workstations,DC=example,DC=test", inherited: true, order: 1, enabled: true, enforced: false,
+    wmi_name: "Windows servers", wmi_state: "observed", wmi_queries: ["root\\cimv2: SELECT * FROM Win32_OperatingSystem"] }],
   permissions: [{ id: "permission", trustee_name: "Domain Admins", trustee_sid: "S-1-5-21-100000001-200000002-300000003-512", permission: "GpoEditDeleteModifySecurity" },
     { id: "delegated", trustee_sid: "S-1-5-21-100000001-200000002-300000003-1001", permission: "GpoEdit" },
     { id: "denied", trustee_name: "Example Team", permission: "GpoEdit", denied: true }],
@@ -65,6 +69,7 @@ let expiredSnapshot: string | undefined;
 let inventoryPolicies: PolicyRow[];
 let projectedSettings: typeof details.settings | undefined;
 let inventoryState: "partial" | "error";
+let aces: Array<Record<string, unknown>> | undefined;
 
 beforeEach(() => {
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
@@ -75,12 +80,14 @@ beforeEach(() => {
   inventoryPolicies = policies;
   projectedSettings = undefined;
   inventoryState = "partial";
+  aces = undefined;
   window.history.replaceState(null, "", "/app/report/ad.gpo.v2?domain=7");
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input), window.location.origin);
     requests.push(url);
     const id = url.searchParams.get("policy_id");
     const history = id && url.searchParams.get("tab") === "changes";
+    const linked = url.searchParams.get("tab") === "linked_scopes";
     const snapshotList = url.searchParams.has("snapshots");
     const before = url.searchParams.get("before_snapshot");
     const exact = url.searchParams.get("snapshot");
@@ -93,15 +100,21 @@ beforeEach(() => {
       ...details, setting_rows: undefined, settings: [{ ...details.settings[0], value_display: "1200 seconds" }],
       links: [{ ...details.links[0], scope_name: "New Workstations" }],
       versions: [{ ...snapshot, computer_directory_version: 12, computer_sysvol_version: 11 }],
-    } : { ...details, setting_rows: projectedSettings, versions: [{ ...snapshot, observed_at: older }] };
+    } : { ...details, aces, setting_rows: projectedSettings, versions: [
+      id === "updated" || id === policies[1].guid ? { ...policies[1], observed_at: older } : { ...snapshot, observed_at: older },
+    ] };
     const data = { contract_id: "sli.report-result.v2", report_key: "ad.gpo.v2", state: id ? "partial" : inventoryState,
       items: (id ? policies.filter((row) => row.id === id || row.guid === id) : inventoryPolicies).map(row => ({
-        ...row, link_count: id ? undefined : row.link_count, setting_count: row.id === "linked" ? (selected.setting_rows ?? selected.settings).length : row.setting_count,
+        ...row, link_count: id ? (row.id === "linked" ? 1 : row.link_count) : row.link_count,
+        setting_count: row.id === "linked" ? (selected.setting_rows ?? selected.settings).length : row.setting_count,
       })),
-      collections: !id ? {} : history ? { changes: id === "unobserved" ? [] : changes } :
+      collections: linked ? { linked_scopes: details.links.map((row) => ({ ...row, gpo_guid: policies[0].guid, gpo_name: policies[0].display_name })) }
+        : !id ? url.searchParams.get("tab") === "changes" ? { changes } : {} : history ? { changes: id === "unobserved" ? [] : changes } :
         snapshotList ? { snapshots: id === "linked" ? snapshots : snapshots.slice(1, 2) } :
           before ? { snapshot_comparison: before === "snapshot-2" ? [] : comparison } : selected,
-      has_more: false, next_cursor: null, series: {}, window: {}, metrics: [], filter_options: {},
+      has_more: false, next_cursor: null, series: {},
+      window: url.searchParams.get("tab") === "changes" ? { from_utc: older, to_utc_exclusive: newer } : {},
+      metrics: [], filter_options: {},
       coverage: { snapshot_id: exact ?? latestSnapshot, domain_id: 7, observed_at_utc: observedAt,
         policy_history_state: history ? id === "unobserved" ? "empty" : "ok" : undefined },
       limitations: [{ code: "fixture", text: "Removed collection explanation" }],
@@ -150,24 +163,25 @@ it.each([
   expect(screen.queryByText(/^(PolicyTarget|SettingValue|SubcategoryGuid|AuditSetting)$/i)).toBeNull();
   expect(screen.queryByText(/SubcategoryName|Extension|RegistrySetting|KeyPath|Blocked|Audit mode|Режим аудита/)).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Example" }));
-  expect(screen.getByText("Software\\Example")).toBeTruthy();
+  expect(screen.getByText("Software\\Example", { selector: "dd" })).toBeTruthy();
   expect(screen.getByText("42", { selector: "dd" })).toBeTruthy();
-  expect(container.textContent).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+  expect(container.querySelector('[role="tabpanel"]')!.textContent).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
 });
 
 it("links the inventory name by GUID and keeps its filtered list address", async () => {
   renderReport();
-  const search = await screen.findByRole("searchbox", { name: "Policy name" });
-  fireEvent.change(search, { target: { value: "Updated" } });
+  const search = await screen.findByRole("searchbox", { name: "Policy name or GUID" });
+  const guidQuery = `{${policies[1].guid.toUpperCase()}}`;
+  fireEvent.change(search, { target: { value: guidQuery } });
   const policy = await screen.findByRole("link", { name: "Updated policy" }, { timeout: 1000 });
   const detail = new URL(policy.getAttribute("href")!, window.location.origin);
   expect(detail.searchParams.get("domain")).toBe("7");
   expect(detail.searchParams.get("policy")).toBe(policies[1].guid);
   expect(detail.searchParams.has("policy_id")).toBe(false);
   expect(detail.searchParams.has("snapshot")).toBe(false);
-  expect(detail.searchParams.get("detail_tab")).toBe("important");
+  expect(detail.searchParams.get("detail_tab")).toBe("settings");
   const back = new URL(detail.searchParams.get("return_to")!, window.location.origin);
-  expect(back.searchParams.get("q")).toBe("Updated");
+  expect(back.searchParams.get("q")).toBe(guidQuery);
   expect(requests.filter((request) => request.searchParams.has("policy_id"))).toHaveLength(0);
 });
 
@@ -204,22 +218,23 @@ it("shows the inventory error without a settings link when the collection failed
   expect(screen.queryByRole("link", { name: "Linked policy: 3 settings" })).toBeNull();
 });
 
-it("sorts recent changes first and combines search with counted filters", async () => {
+it("sorts recent changes first and exports the active filter and sort", async () => {
   renderReport();
   const table = await screen.findByRole("table", { name: "Group Policies" });
   expect(within(table).getAllByRole("row")[1].textContent).toContain("Updated policy");
   expect(requests.find((url) => url.pathname.endsWith("/data"))?.searchParams.get("domain")).toBe("7");
   expect(screen.queryByText("Removed collection explanation")).toBeNull();
-  expect(within(table).getByRole("link", { name: "12 / 11" }).getAttribute("href")).toBe("/app/report/ad.infrastructure?domain=7");
-  fireEvent.click(screen.getByRole("button", { name: "Version mismatch 1" }));
+  fireEvent.click(screen.getByRole("button", { name: "With deviations 1" }));
+  expect(within(table).getAllByRole("row")).toHaveLength(2);
   fireEvent.click(screen.getByRole("button", { name: "Unlinked 1" }));
   expect(within(table).getAllByRole("row")).toHaveLength(2);
   const exportUrl = new URL(screen.getByRole("link", { name: "Export CSV" }).getAttribute("href")!, window.location.origin);
-  expect(exportUrl.searchParams.get("view")).toBe("unlinked_version_mismatch");
-  fireEvent.change(screen.getByRole("searchbox", { name: "Policy name" }), { target: { value: "Unobserved" } });
-  expect(screen.getByRole("button", { name: "Version mismatch" }).getAttribute("aria-pressed")).toBe("true");
+  expect(exportUrl.searchParams.get("view")).toBe("unlinked");
+  fireEvent.change(screen.getByRole("searchbox", { name: "Policy name or GUID" }), { target: { value: "Unobserved" } });
   expect(screen.getByRole("button", { name: "Unlinked" }).getAttribute("aria-pressed")).toBe("true");
   expect(within(table).queryByText("Unobserved links")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "All 1" }));
+  expect(within(table).getByText("Unobserved links")).toBeTruthy();
 });
 
 it("opens the latest policy by GUID and pins its history request to the returned revision", async () => {
@@ -229,7 +244,7 @@ it("opens the latest policy by GUID and pins its history request to the returned
   latestSnapshot = nextSnapshot;
   openAddress(address);
   await screen.findByRole("heading", { name: "Linked policy" });
-  expect(screen.getByRole("tab", { name: "Important" }).getAttribute("aria-selected")).toBe("true");
+  expect(screen.getByRole("tab", { name: "Settings 1" }).getAttribute("aria-selected")).toBe("true");
   fireEvent.click(screen.getByRole("tab", { name: "Links 1" }));
   expect(await screen.findByText("New Workstations")).toBeTruthy();
   expect(screen.queryByText("Workstations")).toBeNull();
@@ -257,17 +272,17 @@ it("opens the latest policy by GUID and pins its history request to the returned
 it("finds settings by path and value, expands history inline, and renders host values as text", async () => {
   openDetails("linked", "settings", "timeout");
   const card = await screen.findByRole("tabpanel");
-  const search = await within(card).findByRole("searchbox", { name: "Search settings and categories" });
+  const search = await within(card).findByRole("searchbox", { name: "Search by name, path or value" });
   fireEvent.change(search, { target: { value: "Screen lock" } });
   const timeout = within(card).getByRole("button", { name: "Timeout" });
   expect(timeout.getAttribute("aria-expanded")).toBe("true");
-  expect(within(card).getByText("Security/Screen lock")).toBeTruthy();
+  expect(within(card).getByText("Security/Screen lock", { selector: "dd" })).toBeTruthy();
   expect(await within(card).findByText(/was 900 seconds/)).toBeTruthy();
   fireEvent.change(search, { target: { value: "<img" } });
   expect(within(card).getByText("<img src=x>")).toBeTruthy();
   expect(card.querySelector("img")).toBeNull();
   fireEvent.change(search, { target: { value: "" } });
-  fireEvent.click(within(card).getByRole("button", { name: "Logging" }));
+  await chooseOption(within(card).getByLabelText("Section", { selector: "button" }), "Logging");
   expect(within(card).queryByText("Timeout")).toBeNull();
   fireEvent.click(within(card).getByRole("button", { name: "User 1" }));
   expect(within(card).getByRole("button", { name: "Theme" })).toBeTruthy();
@@ -314,14 +329,35 @@ it("opens the exact set counted in the list after a newer collection arrives", a
   expect(screen.queryByText("1200 seconds")).toBeNull();
 });
 
-it("hides inactive zero filters and constant links while retaining modification dates", async () => {
+it("keeps constant links, both versions, owner and component status visible", async () => {
   inventoryPolicies = policies.map(row => ({ ...row, link_count: 1, unlinked: false, computer_sysvol_version: row.computer_directory_version }));
   renderReport();
   const table = await screen.findByRole("table", { name: "Group Policies" });
-  expect(within(table).queryByRole("columnheader", { name: "Links" })).toBeNull();
-  expect(within(table).queryByRole("columnheader", { name: "Computer / User" })).toBeNull();
-  expect(screen.queryByRole("button", { name: /Unlinked|Version mismatch/ })).toBeNull();
+  expect(within(table).getByRole("columnheader", { name: "Links" })).toBeTruthy();
+  expect(within(table).getByRole("columnheader", { name: "Computer AD / SYSVOL" })).toBeTruthy();
+  expect(within(table).getByRole("columnheader", { name: "User AD / SYSVOL" })).toBeTruthy();
+  expect(within(table).getByRole("img", { name: "User: Disabled" })).toBeTruthy();
+  expect(within(table).getByText("Example Operators")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Unlinked" })).toBeTruthy();
   expect(within(table).getAllByTitle("Modified in the last 7 days").length).toBeGreaterThan(0);
+});
+
+it("presents the list range, density, and optional columns for eleven policies", async () => {
+  inventoryPolicies = [
+    ...policies,
+    ...Array.from({ length: 8 }, (_, index) => ({ ...policies[0], id: `list-${index}`, display_name: `Example policy ${index}`,
+      guid: `b0be2c76-bdae-4110-a727-${String(615800001000 + index)}` })),
+  ];
+  const user = userEvent.setup();
+  renderReport();
+  const table = await screen.findByRole("table", { name: "Group Policies" });
+  expect(screen.getByText("1–11 of 11")).toBeTruthy();
+  const compact = screen.getByRole("button", { name: "Compact" });
+  await user.click(compact);
+  expect(compact.getAttribute("aria-pressed")).toBe("true");
+  await user.click(screen.getByText("Columns"));
+  await user.click(screen.getByRole("checkbox", { name: "Owner" }));
+  expect(within(table).queryByRole("columnheader", { name: "Owner" })).toBeNull();
 });
 
 it("shows localized values, searchable categories, and protects masked values", async () => {
@@ -332,14 +368,33 @@ it("shows localized values, searchable categories, and protects masked values", 
   expect(inactivity.closest("tr")!.textContent).toMatch(/14\s+мин\s+51\s+с/);
   fireEvent.click(inactivity);
   expect(card.getByText(/Блокирует сеанс/)).toBeTruthy();
-  expect(card.getByTitle(/содержать пароли/)).toBeTruthy();
   fireEvent.click(card.getByRole("button", { name: "Protected setting" }));
-  expect(card.getAllByText("Значение скрыто")).toHaveLength(2);
-  expect(card.queryByRole("button", { name: /Копировать значение/ })).toBeNull();
+  expect(card.getAllByText("Значение параметра скрыто")).toHaveLength(2);
+  expect(card.getByText(/содержать пароли/)).toBeTruthy();
   fireEvent.change(card.getByRole("searchbox"), { target: { value: "Назначение прав" } });
   const service = card.getByRole("button", { name: "Вход в систему как служба" }).closest("tr")!;
   expect(service.textContent).toMatch(/LOCAL SERVICE\s+NETWORK SERVICE/);
   expect(card.queryByRole("button", { name: /бездейств/i })).toBeNull();
+});
+
+it("labels Windows rights and mapped registry settings and formats account policy units in Russian", async () => {
+  setLocale("ru");
+  projectedSettings = [
+    { id: "audit-right", side: "computer", category: "User Rights Assignment", setting_name: "SeAuditPrivilege",
+      value_display: "LOCAL SERVICE\nNETWORK SERVICE" },
+    { id: "signature", side: "computer", category: "Registry", setting_name: "EnableSecuritySignature",
+      path: "MACHINE\\System\\CurrentControlSet\\Services\\LanManServer\\Parameters\\EnableSecuritySignature", value_display: "1" },
+    { id: "duration", side: "computer", category: "Account Policy", setting_name: "LockoutDuration", value_display: "15" },
+    { id: "threshold", side: "computer", category: "Account Policy", setting_name: "LockoutBadCount", value_display: "10" },
+    { id: "age", side: "computer", category: "Account Policy", setting_name: "MaximumPasswordAge", value_display: "42" },
+  ];
+  openDetails();
+  const table = within(await screen.findByRole("table", { name: "Настройки" }));
+  expect(table.getByRole("row", { name: /Создание аудитов безопасности.*LOCAL SERVICE\s+NETWORK SERVICE/ })).toBeTruthy();
+  expect(table.getByRole("row", { name: /Сетевой сервер Microsoft: цифровая подпись связи.*Включено/ })).toBeTruthy();
+  expect(table.getByRole("row", { name: /15\s+мин/ })).toBeTruthy();
+  expect(table.getByRole("row", { name: /10 попыток/ })).toBeTruthy();
+  expect(table.getByRole("row", { name: /42\s+дн\.?/ })).toBeTruthy();
 });
 
 it("shows who can edit and marks delegated grants without flagging administrators or denied permissions", async () => {
@@ -374,5 +429,116 @@ it("names the unavailable setting in the selected policy version", async () => {
   openDetails("linked", "settings", "missing-setting");
   expect(await screen.findByText("The selected setting is missing from the policy data for that time.")).toBeTruthy();
   expect(await screen.findByRole("button", { name: "Timeout" })).toBeTruthy();
+});
+
+it("searches 120 observed computer settings and expands the complete value and source", async () => {
+  const value = "EXAMPLE\\Helpdesk\nEXAMPLE\\Operations\nEXAMPLE\\Audit\nEXAMPLE\\Service Desk";
+  const path = "HKLM\\Software\\Policies\\Example\\AuthorizedPrincipals";
+  projectedSettings = [
+    ...Array.from({ length: 119 }, (_, index) => ({
+      id: `setting-${index}`, side: "computer", category: "Registry", setting_name: `Value${index}`, value_display: String(index),
+    })),
+    { id: "principals", side: "computer", category: "Registry", setting_name: path, path, value_display: value,
+      source_xml_path: "/GPO/Computer/ExtensionData/Extension/RegistrySetting", source_status: "observed" },
+  ] as typeof details.settings;
+  openDetails();
+  const computer = await screen.findByRole("button", { name: "Computer 120" });
+  fireEvent.click(computer);
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "AuthorizedPrincipals" } });
+  fireEvent.click(screen.getByRole("button", { name: "AuthorizedPrincipals" }));
+  expect(screen.getByText(value, { selector: "dd", normalizer: (text) => text })).toBeTruthy();
+  expect(screen.getByText(path, { selector: "dd" })).toBeTruthy();
+  expect(screen.getByText("/GPO/Computer/ExtensionData/Extension/RegistrySetting")).toBeTruthy();
+});
+
+it("distinguishes unavailable links and SYSVOL from an observed zero and opens version details", async () => {
+  renderReport();
+  const table = within(await screen.findByRole("table", { name: "Group Policies" }));
+  expect(table.getByRole("row", { name: /Unobserved links.*Links not collected.*7.*SYSVOL not read/ })).toBeTruthy();
+  const mismatch = table.getByRole("link", { name: /12 \/ 11.*Versions differ/ });
+  const address = mismatch.getAttribute("href")!;
+  expect(new URL(address, window.location.origin).searchParams.get("detail_tab")).toBe("versions");
+  fireEvent.click(screen.getByRole("button", { name: "Unlinked 1" }));
+  expect(table.getByRole("row", { name: /Updated policy/ })).toBeTruthy();
+  expect(table.queryByRole("row", { name: /Unobserved links/ })).toBeNull();
+  openAddress(address);
+  expect(await screen.findByText("Computer: AD and SYSVOL versions differ")).toBeTruthy();
+});
+
+it("opens the selected policy in the lower preview and preserves its tab when opening the page", async () => {
+  renderReport();
+  const table = within(await screen.findByRole("table", { name: "Group Policies" }));
+  fireEvent.click(table.getByRole("row", { name: /Linked policy/ }));
+  const preview = within(await screen.findByRole("heading", { name: "Linked policy" }).then((heading) => heading.closest("section")!));
+  fireEvent.click(preview.getByRole("tab", { name: "Links 1" }));
+  const open = new URL(preview.getByRole("link", { name: "Open full page" }).getAttribute("href")!, window.location.origin);
+  expect(Object.fromEntries(open.searchParams)).toMatchObject({ detail_tab: "links", snapshot: inventorySnapshot });
+  expect(screen.getByRole("table", { name: "Group Policies" })).toBeTruthy();
+});
+
+it("showcases observed inheritance and WMI in both links views", async () => {
+  renderReport();
+  fireEvent.click(await screen.findByRole("tab", { name: "Links and inheritance" }));
+  const inventory = within(await screen.findByRole("table", { name: "Links and inheritance" }));
+  const row = inventory.getByRole("row", { name: /Linked policy.*Workstations.*OU.*example.test.*Inherited.*Yes.*No.*1.*Windows servers.*Observed/ });
+  fireEvent.click(within(row).getByText("Windows servers · Observed"));
+  expect(within(row).getByText(/SELECT \* FROM Win32_OperatingSystem/)).toBeTruthy();
+  expect(within(row).queryByText(/client.*applied/i)).toBeNull();
+  openDetails("linked", "links");
+  const card = within(await screen.findByRole("table", { name: "Links" }));
+  expect(card.getByRole("row", { name: /Workstations.*Inherited.*1.*Windows servers/ })).toBeTruthy();
+});
+
+it("copies the masked value and skips the description when there is no template match", async () => {
+  const user = userEvent.setup();
+  const clipboard = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+  openDetails("linked", "settings", "masked");
+  const card = within(await screen.findByRole("tabpanel"));
+  expect(card.queryByText("Purpose")).toBeNull();
+  await user.click(card.getByRole("button", { name: "Copy value" }));
+  expect(await card.findByRole("button", { name: "Copied" })).toBeTruthy();
+  expect(clipboard).toHaveBeenCalledWith("Setting value hidden");
+});
+
+it("restores the chosen page, sort, table scroll and focus after opening a policy", async () => {
+  vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
+  inventoryPolicies = [
+    ...Array.from({ length: 25 }, (_, index) => ({ ...policies[0], id: `policy-${index}`, display_name: `Example policy ${index}`,
+      guid: `b0be2c76-bdae-4110-a727-${String(615800000000 + index)}` })),
+    ...policies,
+  ];
+  openAddress("/app/report/ad.gpo.v2?tab=gpos&domain=7&sort=display_name&direction=asc&page=2&page_size=25");
+  const policy = await screen.findByRole("link", { name: "Updated policy" });
+  const scroll = policy.closest<HTMLElement>(".sli-ds-table__scroll")!;
+  scroll.scrollTop = 135;
+  policy.addEventListener("click", (event) => event.preventDefault());
+  fireEvent.click(policy);
+  openAddress(policy.getAttribute("href")!);
+  const back = await screen.findByRole("link", { name: "Back to policies" });
+  openAddress(back.getAttribute("href")!);
+  const restored = await screen.findByRole("link", { name: "Updated policy" });
+  expect(restored).toBe(document.activeElement);
+  expect(restored.closest<HTMLElement>(".sli-ds-table__scroll")?.scrollTop).toBe(135);
+  expect(screen.getByText("26–28 of 28")).toBeTruthy();
+  expect(screen.getByRole("columnheader", { name: /Policy.*ascending/ })).toBeTruthy();
+});
+
+it("passes the selected period and exact policy observation to the history query", async () => {
+  openDetails("linked", "changes");
+  const card = within(await screen.findByRole("tabpanel"));
+  expect(await card.findByText("600 seconds")).toBeTruthy();
+  await chooseOption(card.getByLabelText("Period", { selector: "button" }), "7d");
+  expect(await card.findByText("600 seconds")).toBeTruthy();
+  expect(requests.some((url) => url.searchParams.get("period") === "7d" &&
+    url.searchParams.get("policy_id") === "linked" && url.searchParams.get("snapshot") === inventorySnapshot)).toBe(true);
+});
+
+it("shows permission entries from ACEs with the trustee name, SID, and inheritance", async () => {
+  aces = [{ id: "ace", ace_index: 0, trustee_name: "Example Operators", trustee_sid: "S-1-5-21-100000001-200000002-300000003-1001",
+    rights: ["modify_permissions"], denied: true, inherited: true }];
+  openDetails("linked", "rights");
+  const table = within(await screen.findByRole("table", { name: "Permissions" }));
+  expect(table.getByRole("row", { name: /Example Operators.*1001.*Denied: Modify permissions.*Yes/ })).toBeTruthy();
+  expect(table.queryByText("Domain Admins")).toBeNull();
 });
 

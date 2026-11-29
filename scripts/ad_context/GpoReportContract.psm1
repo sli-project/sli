@@ -283,7 +283,7 @@ function Protect-SLIGpoXmlValues {
             }
         }
         foreach ($child in @($context.SelectNodes('./*'))) {
-            if ($child.LocalName -in @('Name', 'PolicyName', 'DisplayName', 'Key', 'KeyPath', 'ValueName', 'Property') -and
+            if ($child.LocalName -in @('Name', 'PolicyName', 'DisplayName', 'Key', 'KeyPath', 'KeyName', 'ValueName', 'Property') -and
                 (Test-SLIGpoSensitiveFieldName $child.InnerText)) {
                 $sensitive = $true
                 $null = $RedactedFields.Add(([string]$child.InnerText).ToLowerInvariant())
@@ -707,7 +707,7 @@ function SLIV2-Get-XmlNodePath {
 }
 
 function SLIV2-Get-RegistrySettings($Node) {
-    $key = $Node.SelectSingleNode("./*[local-name()='KeyPath' or local-name()='Key']")
+    $key = $Node.SelectSingleNode("./*[local-name()='KeyPath' or local-name()='Key' or local-name()='KeyName']")
     if ($null -eq $key -or [string]::IsNullOrWhiteSpace($key.InnerText)) { return }
     $policyName = $Node.SelectSingleNode("./*[local-name()='PolicyName' or local-name()='DisplayName' or local-name()='Name']")
     $valueNodes = @($Node.SelectNodes("./*[local-name()='Value']"))
@@ -715,7 +715,7 @@ function SLIV2-Get-RegistrySettings($Node) {
     foreach ($valueNode in $valueNodes) {
         $valueName = if ($valueNode -eq $Node) { $Node.SelectSingleNode("./*[local-name()='ValueName']") }
             else { $valueNode.SelectSingleNode("./*[local-name()='Name' or local-name()='ValueName']") }
-        $data = @($valueNode.SelectNodes(".//*[not(*) and (local-name()='Number' or local-name()='String' or local-name()='Data' or local-name()='ValueData')]/text()"))
+        $data = @($valueNode.SelectNodes(".//*[not(*) and (local-name()='Number' or local-name()='String' or local-name()='Data' or local-name()='ValueData' or local-name()='SettingNumber' or local-name()='SettingBoolean' or local-name()='SettingString')]/text()"))
         if ($data.Count -eq 0 -and $valueNode -ne $Node) { $data = @($valueNode.SelectNodes('./text()')) }
         $path = $key.InnerText.Trim().TrimEnd('\')
         if ($null -ne $valueName -and -not [string]::IsNullOrWhiteSpace($valueName.InnerText)) { $path += '\' + $valueName.InnerText.Trim() }
@@ -805,18 +805,18 @@ function ConvertTo-SLIGpoV2Settings {
         }
         if ([string]::IsNullOrWhiteSpace($extensionName)) { $extensionName = "Extension" }
 
-        $registryGroup = "local-name()='RegistrySetting' and *[local-name()='KeyPath' or local-name()='Key']"
+        $registryGroup = "(local-name()='RegistrySetting' and *[local-name()='KeyPath' or local-name()='Key']) or (local-name()='SecurityOptions' and *[local-name()='KeyName'] and *[local-name()='SettingNumber' or local-name()='SettingBoolean' or local-name()='SettingString'])"
         $accountGroup = "local-name()='Account' and *[local-name()='Name'] and *[local-name()='SettingNumber' or local-name()='SettingBoolean' or local-name()='SettingString']"
         $rightsGroup = "local-name()='UserRightsAssignment' and *[local-name()='Name']"
         $groups = $extensionNode.SelectNodes(".//*[($registryGroup) or ($accountGroup) or ($rightsGroup)]")
         foreach ($group in $groups) {
             $xmlPath = SLIV2-Get-XmlNodePath -Node $group -StopNode $extensionNode
             $category = switch ($group.LocalName) {
-                'RegistrySetting' { 'Registry' }
+                { $_ -in 'RegistrySetting', 'SecurityOptions' } { 'Registry' }
                 'UserRightsAssignment' { 'User Rights Assignment' }
                 default { 'Account Policy' }
             }
-            $entries = if ($group.LocalName -eq 'RegistrySetting') { @(SLIV2-Get-RegistrySettings $group) }
+            $entries = if ($group.LocalName -in 'RegistrySetting', 'SecurityOptions') { @(SLIV2-Get-RegistrySettings $group) }
             elseif ($group.LocalName -eq 'UserRightsAssignment') { @(SLIV2-Get-UserRightSetting $group) }
             else {
                 $name = $group.SelectSingleNode("./*[local-name()='Name']").InnerText.Trim()

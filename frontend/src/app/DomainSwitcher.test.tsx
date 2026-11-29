@@ -134,6 +134,14 @@ it("keeps archive selectable and labels its observation date without treating ag
   expect(screen.getByRole("button", { name: /domain-2.*Архив.*17\.10\.2026/ })).toBeTruthy();
 });
 
+it("omits the archived workstation installer domain while keeping real archives", async () => {
+  await show([domain(1), { ...domain(2), is_archived: true },
+    { ...domain(3), display_name: "workstations.invalid", is_archived: true }], "/report/ad.gpo.v2");
+  fireEvent.click(await screen.findByLabelText("Домен: Все домены"));
+  expect(screen.queryByRole("button", { name: /workstations\.invalid/ })).toBeNull();
+  expect(screen.getByRole("button", { name: /domain-2\.example\.test/ })).toBeTruthy();
+});
+
 it("carries explicit All through router middleware and new-tab links", () => {
   expect(withDomain("/app/report/ad.computers.v6", "?scope=all")).toBe("/app/report/ad.computers.v6?scope=all");
   expect(domainSearchMiddleware({ search: { scope: "all" }, next: () => ({}) } as never)).toEqual({ scope: "all" });
