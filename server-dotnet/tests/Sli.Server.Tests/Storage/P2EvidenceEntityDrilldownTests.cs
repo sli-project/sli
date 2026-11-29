@@ -119,7 +119,7 @@ public sealed class P2EvidenceEntityDrilldownTests
     public async Task Short_rows_read_active_entities_and_correlate_only_same_server_logon()
     {
         var ct=TestContext.Current.CancellationToken;
-        await using var fixture=new SqlPostgresFixture(); await fixture.StartAsync(ct);
+        await using var fixture=new SqlPostgresFixture(); await fixture.StartAsync(ct, throughVersion: 506);
         await using var db=new Npgsql.NpgsqlConnection(fixture.Pg.ConnectionString); await db.OpenAsync(ct);
         long domain=await EventShortReadPostgresTests.SeedRecorderAsync(db,ct);
         await using(var retired=new Npgsql.NpgsqlCommand(
@@ -130,14 +130,12 @@ public sealed class P2EvidenceEntityDrilldownTests
             insert into storage_v2_entity_type(value) values('ad_user') on conflict do nothing;
             insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
                 select n,t.id,k,'Synthetic',(select domain_id from servers where id=1),sha256(n::text::bytea) from (values
-                    (70001,'sid:S-1-5-21-100000001-200000002-300000003-1002'),(70002,'synthetic:merged')) e(n,k)
+                    (70001,'synthetic:canonical'),(70002,'sid:S-1-5-21-100000001-200000002-300000003-1002')) e(n,k)
                 join storage_v2_entity_type t on t.value='ad_user';
-            insert into entity_details_v2(entity_id,attributes_json,source_details_sha256)
-                values(70002,'{"identity_aliases":["sid:S-1-5-21-100000001-200000002-300000003-1002"]}',sha256('synthetic'::bytea));
             insert into entity_identity_merges_v2(merge_id,source_entity_id,target_entity_id,source_natural_key,target_natural_key,
                 plan_sha256,source_core_sha256_before,target_core_sha256_before,source_links_before,target_links_before,target_links_after,
                 source_links_sha256,target_links_before_sha256,target_links_after_sha256,affected_events,affected_events_sha256,semantic_replay_events,evidence_json)
-                select md5('synthetic-merge')::uuid,70002,70001,'synthetic:merged','sid:S-1-5-21-100000001-200000002-300000003-1002',
+                select md5('synthetic-merge')::uuid,70002,70001,'sid:S-1-5-21-100000001-200000002-300000003-1002','synthetic:canonical',
                     h,h,h,0,0,0,h,h,h,0,h,0,'{}'::jsonb from (select sha256('synthetic'::bytea) h) s;
             """,ct);
         var stamp=DateTimeOffset.UtcNow.AddMinutes(-2);
@@ -164,6 +162,13 @@ public sealed class P2EvidenceEntityDrilldownTests
         Assert.Equal("same_logon_id_same_server",related["relation_rule"]!.ToString());
         Assert.Equal("Совпали LogonId и сервер; разница во времени 1 с.",related["reason"]!.ToString());
         Assert.Empty((await reads.RelationsAsync(91,(id,_)=>Task.FromResult(id==91),ct))["items"]!.AsArray());
+
+        string migration = MigrationDirectory.Read(506).Single(item => item.Version == 506).Path;
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        await using (var version = new Npgsql.NpgsqlCommand("select max(version) from schema_migrations", db))
+            Assert.Equal(502, await version.ExecuteScalarAsync(ct));
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        Assert.True(JsonNode.DeepEquals(result, await reads.EntitiesAsync(91, ct)));
         await fixture.AssertNoSqlErrorsAsync(ct);
     }
     [Fact]

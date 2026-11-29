@@ -36,16 +36,16 @@ public sealed partial class StorageV2ConsumerRoutingTests
         Task<List<JsonObject>> Query(string sql,IReadOnlyDictionary<string,object> parameters,CancellationToken ct)
         {
             V2Only(sql); calls.Add((Sql(sql),parameters));
-            return Task.FromResult<List<JsonObject>>(calls.Count==1 ? [new() { ["time_created_utc"]="2026-07-17T00:30:00Z" }] : []);
+            return Task.FromResult<List<JsonObject>>([new() { ["id"]=null }]);
         }
         using var host=new HostBuilder().Build();
         await using var reader=new EventReadService(new NeverConnect(),new ConfigurationBuilder().Build(),host.Services.GetService(typeof(IHostEnvironment)) as IHostEnvironment ?? throw new InvalidOperationException());
         var result=await reader.EntitiesAsync(id,Query,Ct);
         Assert.True(result["event_found"]!.GetValue<bool>()); Assert.Equal(id,result["event_db_id"]!.GetValue<long>());
         Assert.Equal("zero_extracted",result["evidence_status"]!.ToString()); Assert.Empty(result["items"]!.AsArray());
-        Assert.Equal(2,calls.Count);
-        Assert.All(calls,c=>Assert.Equal(id,c.Parameters["id"]));
-        Assert.All(calls,c=>Assert.IsType<DateTimeOffset>(c.Parameters["boundary"]));
+        var call=Assert.Single(calls);
+        Assert.Equal(id,call.Parameters["id"]);
+        Assert.IsType<DateTimeOffset>(call.Parameters["boundary"]);
 
     }
 

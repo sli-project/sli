@@ -24,6 +24,50 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
 
     private sealed record Measurement(string Statement, long Blocks, double Milliseconds, string[] Indexes);
 
+    private sealed class PlannedConnections(SqlPostgresFixture fixture, bool nested = false) : IPostgresConnectionFactory
+    {
+        internal List<JsonObject> Statements { get; } = [];
+
+        public async Task<NpgsqlConnection> OpenAsync(CancellationToken ct)
+        {
+            var db = await fixture.Pg.OpenAsync(ct);
+            try
+            {
+                await PostCollectionPostgres.Sql(db, $"""
+                    load 'auto_explain';
+                    set auto_explain.log_analyze=on;
+                    set auto_explain.log_buffers=on;
+                    set auto_explain.log_timing=off;
+                    set auto_explain.log_format='json';
+                    set auto_explain.log_level='notice';
+                    set auto_explain.log_nested_statements={(nested ? "on" : "off")};
+                    set auto_explain.log_min_duration=0;
+                    set session authorization adlog_user;
+                    """, ct);
+                db.Notice += (_, args) =>
+                {
+                    string message = args.Notice.MessageText;
+                    const string marker = "plan:\n";
+                    int json = message.IndexOf(marker, StringComparison.Ordinal);
+                    if (message.StartsWith("duration:", StringComparison.Ordinal) && json >= 0)
+                    {
+                        var parsed = JsonNode.Parse(message[(json + marker.Length)..])!;
+                        var statement = parsed is JsonArray array ? array.Single()!.AsObject() : parsed.AsObject();
+                        statement["Execution Time"] = double.Parse(message[10..message.IndexOf(" ms", StringComparison.Ordinal)],
+                            CultureInfo.InvariantCulture);
+                        Statements.Add(statement);
+                    }
+                };
+                return db;
+            }
+            catch
+            {
+                await db.DisposeAsync();
+                throw;
+            }
+        }
+    }
+
     private sealed class MeasuredSession(IReportSession inner, List<Measurement> measurements) : IReportSession
     {
         public async Task<IReadOnlyList<JsonObject>> QueryAsync(string sql, IReadOnlyList<object?> values, CancellationToken ct)
@@ -483,16 +527,29 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
             from storage_v2_entity_type t
             cross join (select 'test-user-'||n as account from generate_series(1,4000) n union all select 'operator') users
             where t.value='ad_user';
+            insert into storage_v2_entity_type(value) values('asset'),('ip_address') on conflict(value) do nothing;
+            insert into entities_v2(entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+            select t.id,k,k,d,sha256(k::bytea)
+            from (values ('asset','server:dc01.example.test',1),('ip_address','ip:192.0.2.10',null)) v(kind,k,d)
+            join storage_v2_entity_type t on t.value=v.kind;
+            insert into entity_details_v2(entity_id,attributes_json,source_details_sha256)
+            select id,jsonb_build_object('identity_aliases',jsonb_build_array(
+                case when natural_key='sam:example:test-user-1' then 'IP:192.0.2.10' else 'alias:'||natural_key end)),
+                sha256(natural_key::bytea)
+            from entities_v2 where natural_key like 'sam:example:%';
+            update event_hot set source='192.0.2.10' where event_id=708995;
             analyze event_hot;
+            analyze entities_v2;
             """, db))
         {
             seed.Parameters.AddWithValue("end", end);
             await seed.ExecuteNonQueryAsync(ct);
+            await PostCollectionPostgres.Sql(db, "vacuum (analyze) entity_details_v2", ct);
         }
-        var connections = new Connections(fixture);
+        var pagePlans = new PlannedConnections(fixture);
         var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
-        var reader = new EventsJournalReader(new ReportRunner(new ReportDatabase(connections)), new ReportFixture.FactsRepo(facts),
-            new SemanticDatabase(connections), null!);
+        var reader = new EventsJournalReader(new ReportRunner(new ReportDatabase(pagePlans)), new ReportFixture.FactsRepo(facts),
+            new SemanticDatabase(pagePlans), null!);
         await using var host = await ReportFixture.Start(facts, new ReportDefinitionRegistry().Get("events.journal")!, nativeReader: reader);
         await fixture.Pg.RestartExistingAsync(ct);
         using var definitionResponse = await host.Client.GetAsync("/api/v2/reports/events.journal", ct);
@@ -504,8 +561,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
             + "&view=service&hide_open_problem_evidence=on&collapse=on&limit=50", ct);
         var body = await ReportFixture.Body(response);
         clock.Stop();
-        var firstPageElapsed = clock.Elapsed;
-        output.WriteLine(FormattableString.Invariant($"9,123 events, 2 h, cold first page with counts: {firstPageElapsed.TotalMilliseconds:F1} ms"));
+        output.WriteLine(FormattableString.Invariant($"9,123 events, 2 h, cold first page with counts: {clock.Elapsed.TotalMilliseconds:F1} ms"));
         Assert.True(response.IsSuccessStatusCode, body.ToJsonString());
         Assert.Equal(9117, body["journal_counts"]!["service"]!.GetValue<int>());
         Assert.Equal(5, body["journal_counts"]!["all"]!.GetValue<int>());
@@ -514,6 +570,8 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
         Assert.Contains(rows, row => row!["event_id"]!.GetValue<int>() == 4688 && row["event_count"]!.GetValue<long>() > 1
             && row["journal_account"]!.GetValue<string>() == @"EXAMPLE\operator");
         Assert.Contains(rows, row => row!["event_id"]!.GetValue<int>() == 4624 && row["event_count"]!.GetValue<long>() > 1);
+        AssertJournalBudget("First page with counts", pagePlans.Statements, 9123);
+        pagePlans.Statements.Clear();
         var earlierFrom = Uri.EscapeDataString(end.AddMinutes(-18).ToString("O", CultureInfo.InvariantCulture));
         clock.Restart();
         using var earlierResponse = await host.Client.GetAsync($"/api/v2/reports/events.journal/data?period=custom&from={earlierFrom}&to={to}&before=709117&limit=5", ct);
@@ -521,15 +579,20 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
         output.WriteLine(FormattableString.Invariant($"Earlier events: {clock.Elapsed.TotalMilliseconds:F1} ms"));
         Assert.True(earlierResponse.IsSuccessStatusCode, earlier.ToJsonString());
         Assert.Contains(earlier["items"]!.AsArray(), row => row!["event_count"]!.GetValue<long>() > 1);
-        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), $"Earlier events took {clock.Elapsed.TotalMilliseconds:F1} ms");
+        AssertJournalBudget("Earlier events", pagePlans.Statements, 1500);
 
-        await using var events = new EventReadService(connections, new ConfigurationBuilder().Build(), null!);
+        await using var events = new EventReadService(new Connections(fixture), new ConfigurationBuilder().Build(), null!);
         clock.Restart();
         var entities = await events.EntitiesAsync(708995, ct);
-        output.WriteLine(FormattableString.Invariant($"Related objects from 4,001 domain entities: {clock.Elapsed.TotalMilliseconds:F1} ms"));
-        Assert.Contains(entities["items"]!.AsArray(), row => row!["natural_key"]!.GetValue<string>() == "sam:example:operator");
-        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), $"Related objects took {clock.Elapsed.TotalMilliseconds:F1} ms");
-        Assert.True(firstPageElapsed < TimeSpan.FromSeconds(1.5), $"First page with counts took {firstPageElapsed.TotalMilliseconds:F1} ms");
+        output.WriteLine(FormattableString.Invariant($"Related objects from 4,003 entities: {clock.Elapsed.TotalMilliseconds:F1} ms"));
+        Assert.Equal(new[] { "ip:192.0.2.10:source", "sam:example:operator:actor",
+                "sam:example:test-user-1:source", "server:dc01.example.test:recorder" },
+            entities["items"]!.AsArray().Select(row => $"{row!["natural_key"]}:{row["link_role"]}").Order(StringComparer.Ordinal));
+
+        var captured = new PlannedConnections(fixture, nested: true);
+        await using var explainedEvents = new EventReadService(captured, new ConfigurationBuilder().Build(), null!);
+        Assert.True(JsonNode.DeepEquals(entities, await explainedEvents.EntitiesAsync(708995, ct)));
+        AssertRelatedObjectBudget(captured.Statements);
     }
 
     [Fact]
@@ -624,6 +687,69 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
             Assert.Equal(600004L, Assert.Single(next["items"]!.AsArray())!["id"]!.GetValue<long>());
             Assert.Null(next["next_cursor"]);
         }
+    }
+
+    private void AssertJournalBudget(string label, List<JsonObject> statements, int windowRows)
+    {
+        var plans = statements.Select(statement => statement["Plan"]!).ToArray();
+        var eventScans = plans.SelectMany(PlanNodes).Where(node =>
+            node["Relation Name"]?.ToString().StartsWith("event_hot_d", StringComparison.Ordinal) == true).ToArray();
+        double rows = eventScans.Sum(RowsExamined);
+        double blocks = plans.Sum(BlocksAccessed);
+        output.WriteLine($"{label} plans: {blocks} blocks, {rows} hot scan rows");
+        // The page and its exact counts can revisit a window to group and count events.
+        Assert.InRange(rows, 1, 4 * windowRows);
+        Assert.InRange(blocks, 1, 2 * windowRows);
+    }
+
+    private void AssertRelatedObjectBudget(List<JsonObject> statements)
+    {
+        var requests = statements.Where(statement => statement["Query Text"]!.ToString()
+            .StartsWith("with short_events as", StringComparison.Ordinal)).ToArray();
+        Assert.NotEmpty(requests);
+        var plans = requests.Select(statement => statement["Plan"]!).ToArray();
+        var scans = statements.SelectMany(statement => PlanNodes(statement["Plan"]!))
+            .Where(node => Number(node, "Actual Loops") > 0 && (node["Relation Name"] is not null || node["Index Name"] is not null))
+            .ToArray();
+        double blocks = plans.Sum(BlocksAccessed);
+        double rows = scans.Sum(RowsExamined);
+        double milliseconds = requests.Sum(statement => Number(statement, "Execution Time"));
+        output.WriteLine(FormattableString.Invariant($"Related object plans: {blocks} blocks, {rows} scan rows, {milliseconds:F1} ms SQL execution"));
+        foreach (var scan in scans.Where(node => RowsExamined(node) > 0)
+            .DistinctBy(node => (node["Relation Name"]?.ToString(), node["Index Name"]?.ToString())))
+            output.WriteLine($"  {scan["Node Type"]} {scan["Relation Name"]} {scan["Index Name"]} {scan["Index Cond"]}");
+
+        Assert.Contains(scans, node => node["Index Name"]?.ToString() == "idx_entities_v2_natural_casefold");
+        Assert.Contains(scans, node => node["Index Name"]?.ToString() == "event_entity_detail_alias506");
+        Assert.All(plans, plan => Assert.Contains(PlanNodes(plan), node =>
+            node["Relation Name"]?.ToString().StartsWith("event_hot_d", StringComparison.Ordinal) == true
+            && node["Index Cond"]?.ToString().Contains("event_id =", StringComparison.Ordinal) == true
+            && Number(node, "Actual Rows") == 1));
+        Assert.DoesNotContain(scans, node => node["Node Type"]?.ToString() == "Seq Scan"
+            && (node["Relation Name"]?.ToString() is "entities_v2" or "entity_details_v2"
+                || node["Relation Name"]?.ToString().StartsWith("event_", StringComparison.Ordinal) == true
+                && RowsExamined(node) > 0));
+        // The anchor emits at most 11 keys and the fixture matches four entities.
+        // Include catalog buffers for planning the nested SQL for each key.
+        Assert.InRange(rows, 1, 128);
+        Assert.InRange(blocks, 1, 1536);
+    }
+
+    private static double Number(JsonNode node, string key) => node[key]?.GetValue<double>() ?? 0;
+
+    private static double RowsExamined(JsonNode node) =>
+        (Number(node, "Actual Rows") + Number(node, "Rows Removed by Filter")
+            + Number(node, "Rows Removed by Index Recheck")) * Number(node, "Actual Loops");
+
+    private static double BlocksAccessed(JsonNode plan) =>
+        Number(plan, "Shared Hit Blocks") + Number(plan, "Shared Read Blocks")
+            + Number(plan, "Temp Read Blocks") + Number(plan, "Temp Written Blocks");
+
+    private static IEnumerable<JsonNode> PlanNodes(JsonNode plan)
+    {
+        yield return plan;
+        foreach (var child in plan["Plans"]?.AsArray() ?? [])
+            foreach (var node in PlanNodes(child!)) yield return node;
     }
 
     private static Measurement Measure(string statement, JsonNode explanation)
