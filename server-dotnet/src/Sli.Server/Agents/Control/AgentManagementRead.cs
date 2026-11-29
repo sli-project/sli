@@ -17,8 +17,17 @@ public sealed partial class AgentManagementService
     }
 
     public async Task<JsonElement> ListAgentsAsync(NpgsqlConnection db, NpgsqlTransaction tx, string? rawId, string actor,
-        CancellationToken ct, string? after = null)
+        CancellationToken ct, string? after = null, string? historyBefore = null)
     {
+        if (historyBefore is not null)
+        {
+            if (rawId is null || !long.TryParse(historyBefore, NumberStyles.None, CultureInfo.InvariantCulture, out long before) || before <= 0)
+                throw new AgentControlException("invalid_agent_history_cursor", 400);
+            var (history, cursor) = await ReadPolicyHistoryAsync(db, tx, AgentControlJson.Id(rawId), ct, before);
+            await audit.AppendAsync(db, tx, "agent_list", actor, "agents", new { }, ct);
+            return JsonSerializer.SerializeToElement(new { policy_audit = history, policy_audit_next_cursor = cursor });
+        }
+
         string filter = rawId is not null ? "where id=@id" : """
             where (status='replaced' or not (last_seen is null and created_at <= clock_timestamp()-interval '24 hours'))
             and not exists(select 1 from sli_agent_removals r where r.agent_id=sli_agents.id)
@@ -148,7 +157,9 @@ public sealed partial class AgentManagementService
             agent["inventory_hidden_reason"] = removal is not null ? "administrator_removed" : agent["status"]?.GetValue<string>() is "active" or "replaced" ? null : retired?["reason"]?.GetValue<string>() == "registration_replaced" ? "registration_replaced"
                 : agent["last_seen"] is null && DateTimeOffset.Parse(agent["created_at"]!.GetValue<string>(), CultureInfo.InvariantCulture) <= AgentControlJson.Now().AddHours(-24) ? "never_seen_expired" : null;
             agent["certificates"] = JsonSerializer.SerializeToNode(await RowsAsync(db, tx, "select serial,not_after,revoked_at from sli_agent_certificates where agent_id=@id order by id desc limit 100", ct, new NpgsqlParameter("id", id)));
-            agent["policy_audit"] = JsonSerializer.SerializeToNode(await RowsAsync(db, tx, "select id,action,actor,occurred_at,details from sli_agent_audit where target=@id and action in ('module_assign','policy_update','policy_ack') order by id desc limit 20", ct, new NpgsqlParameter("id", id.ToString())));
+            var (history, cursor) = await ReadPolicyHistoryAsync(db, tx, id, ct);
+            agent["policy_audit"] = JsonSerializer.SerializeToNode(history);
+            agent["policy_audit_next_cursor"] = cursor;
         }
         foreach(var agent in agents.Where(a=>a["status"]?.GetValue<string>()=="replaced" && a["server_id"] is not null))
         {
@@ -171,6 +182,20 @@ public sealed partial class AgentManagementService
             """, ct) : [];
         await audit.AppendAsync(db, tx, "agent_list", actor, "agents", new { }, ct);
         return JsonSerializer.SerializeToElement(new { items = agents, rejected_enrollments = failed, next_cursor = nextCursor });
+    }
+
+    private static async Task<(JsonObject[] History, string? Cursor)> ReadPolicyHistoryAsync(NpgsqlConnection db, NpgsqlTransaction tx,
+        Guid id, CancellationToken ct, long before = long.MaxValue)
+    {
+        const int size = 20;
+        var rows = await RowsAsync(db, tx, """
+            select id,action,actor,occurred_at,details from sli_agent_audit
+            where target=@id and action in ('module_assign','policy_update','policy_ack') and id<@before
+            order by id desc limit @limit
+            """, ct, new NpgsqlParameter("id", id.ToString("D")), new NpgsqlParameter("before", before), new NpgsqlParameter("limit", size + 1));
+        return rows.Length > size
+            ? (rows[..size], rows[size - 1]["id"]!.GetValue<long>().ToString(CultureInfo.InvariantCulture))
+            : (rows, null);
     }
 
     public async Task<JsonElement> SetMachineRoleAsync(NpgsqlConnection db, NpgsqlTransaction tx, JsonElement input, string actor, CancellationToken ct)

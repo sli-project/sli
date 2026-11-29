@@ -116,6 +116,20 @@ public sealed class NotificationAdministrationEndpointTests
         await using var h = new NotificationHarness { Deliveries = false };
         using var response = await h.Request("GET", C + "/workspace"); Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode); Assert.Empty(h.Repository.Operations);
     }
+    [Theory]
+    [InlineData("high", "low", HttpStatusCode.OK)]
+    [InlineData("administrative", "low", HttpStatusCode.BadRequest)]
+    [InlineData("high", null, HttpStatusCode.BadRequest)]
+    public async Task Per_channel_threshold_requires_a_known_severity_and_previous_value(string severity, string? previous, HttpStatusCode status)
+    {
+        await using var h = new NotificationHarness();
+        var body = new JsonObject { ["recipient_user_id"] = 7, ["channel"] = "telegram", ["enabled"] = true,
+            ["revision"] = 1, ["minimum_severity"] = severity };
+        if (previous is not null) body["previous_minimum_severity"] = previous;
+        using var response = await h.Request("POST", S + "/" + NotificationRepositoryStub.SubscriptionId, body.ToJsonString());
+        Assert.Equal(status, response.StatusCode);
+        if (status == HttpStatusCode.BadRequest) Assert.Empty(h.Repository.Operations);
+    }
     [Fact] public async Task ReadOnlyChannelGrantCannotConfigure()
     {
         await using var h = new NotificationHarness { Configure = false };

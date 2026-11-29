@@ -101,8 +101,7 @@ internal static class HomePresentation
         long accounts = attack.Number("account_count");
         name = accounts > 1 ? Quantity("accounts", accounts)
             : DisplayName((attack["accounts"] as JsonArray)?.FirstOrDefault()?.ToString()) ?? name;
-        long attempts = attack.Number("event_count");
-        return (name, attempts > 0 ? string.Join(" · ", new[] { title, Quantity("attempts", attempts) }.OfType<string>()) : title);
+        return (name, title);
     }
 
     internal static JsonObject Finding(JsonObject finding, string language = "", bool identity = true, bool technical = true)

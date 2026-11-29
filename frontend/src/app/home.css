@@ -13,6 +13,9 @@
 .sli-ds-home-main [data-home-panel-action] { margin-inline-start: auto; }
 .sli-ds-home-main .sli-ds-panel__body { padding: 0; gap: 0; }
 .sli-ds-home-main .sli-ds-table__scroll { border: 0; border-radius: 0; }
+.sli-ds-home-main [data-home-block="problems"] .sli-ds-table__scroll[data-sticky] {
+  max-height: min(65dvh, calc(100dvh - var(--sli-list-viewport-inset)));
+}
 .sli-ds-home-main .sli-ds-table td[data-wrap] { overflow-wrap: anywhere; }
 .sli-ds-home-main .sli-ds-table [data-clickable] { cursor: pointer; }
 .sli-ds-home-main .sli-ds-table [data-clickable]:hover { background: var(--sli-surface-2); }

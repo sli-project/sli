@@ -24,8 +24,8 @@ type ParameterFilters = { result: (typeof results)[number]; query: string; categ
 const copy = (key: string, params?: Record<string, string | number>) => t(`reports.ad.state.${key}` as MessageKey, params);
 const id = (row: Row) => String(row.row_id ?? row.id ?? "");
 
-const observed = (row: Row) => row.qualification === "failed" || row.qualification === "passed"
-  || (row.actual_value != null && !["", "—", "unknown", "unavailable", "timeout", "not_collected", "not_evaluated", "partial"].includes(String(row.actual_value).toLowerCase()));
+const observed = (row: Row) => row.actual_value != null
+  && !["", "—", "unknown", "unavailable", "timeout", "not_collected", "not_evaluated", "partial"].includes(String(row.actual_value).toLowerCase());
 const group = (row: Row) => row.qualification === "failed" || row.qualification === "passed" || row.qualification === "policy_not_defined"
   ? row.qualification : "not_evaluated";
 const outcome = (row: Row) => row.qualification === "failed" ? copy("deviation") : row.qualification === "passed" ? copy("passed") : copy("filter.not_evaluated");
@@ -33,7 +33,8 @@ const label = (row: Row) => String(row.label ?? EMPTY_VALUE);
 const objectName = (row: Row) => String((row.entity_type === "password_policy" ? row.domain_name : row.entity_name) ?? EMPTY_VALUE).slice(0, 512);
 const expected = (row: Row) => row.authority === "not_defined" || group(row) === "policy_not_defined" ? copy("no_requirement") : String(row.expected_condition ?? EMPTY_VALUE);
 const entityId = (entity: unknown) => /^[1-9]\d*$/.test(String(entity)) ? String(entity) : null;
-const source = (row: Row) => row.actual_value === "not_collected" ? EMPTY_VALUE : row.authority === "collector_diagnostic" && row.entity_type === "domain_controller" ? copy("diagnostics")
+const source = (row: Row) => !observed(row) ? EMPTY_VALUE : typeof row.fact_source === "string" ? row.fact_source
+  : row.authority === "collector_diagnostic" && row.entity_type === "domain_controller" ? copy("diagnostics")
   : row.source_section === "domain_health" && row.entity_type === "replication_link" ? copy("replication")
   : row.source_section === "domain_posture" || row.source_section === "domain_health" ? copy("directory_source") : EMPTY_VALUE;
 const inApp = (path: string) => withReturnTo(path, `${window.location.pathname}${window.location.search}`);
@@ -101,8 +102,7 @@ function quantity(unit: "characters" | "passwords" | "attempts" | "days" | "minu
 
 function valueText(item: Row, parameter = item): string {
   const value = item.actual_value;
-  if (value === "not_collected") return copy("not_collected");
-  if (value === "unavailable" || value === "timeout") return t("reports.renderer.branch_state.unavailable");
+  if (!observed(item)) return EMPTY_VALUE;
   const number = typeof value === "number" ? value : typeof value === "string" && /^\d+$/.test(value) ? Number(value) : null;
   switch (parameter.control_id) {
     case "dc.advertising": if (value === "passed") return copy("advertised"); break;
@@ -127,7 +127,7 @@ function valueText(item: Row, parameter = item): string {
     }
   }
   if (value === "passed" || value === "failed") return copy(value === "passed" ? "check_passed" : "check_failed");
-  return observed(item) || parameter !== item ? String(item.actual_text ?? EMPTY_VALUE).slice(0, 512) : EMPTY_VALUE;
+  return String(item.actual_text ?? EMPTY_VALUE).slice(0, 512);
 }
 
 function CheckFacts({ row, rows, onOpen, reportKey, params }: { row: Row; rows: Row[]; onOpen: (row: Row) => void; reportKey: string; params: string }) {

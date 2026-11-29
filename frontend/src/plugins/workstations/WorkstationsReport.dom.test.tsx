@@ -455,6 +455,8 @@ it("paints Important without a journal request and keeps the same activity while
   setLocale("ru"); mount();
   fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
   await screen.findByRole("table", { name: "Важное" });
+  const importantTab = screen.getByRole("tab", { name: /^Важное\s.+/ });
+  expect(importantTab.getAttribute("aria-selected")).toBe("true");
   const activityRequests = () => requests.filter(url => url.pathname.endsWith("/detail") && url.searchParams.get("detail_part") === "activity");
   expect(activityRequests()).toHaveLength(1);
   expect(requests.filter(url => url.searchParams.get("detail_part") === "events")).toHaveLength(0);
@@ -462,7 +464,7 @@ it("paints Important without a journal request and keeps the same activity while
   expect(await screen.findByRole("cell", { name: "alex" })).toBeTruthy();
   fireEvent.click(screen.getByRole("tab", { name: t("workstations.workspace.events") }));
   await screen.findByRole("table", { name: t("workstations.workspace.station_events") });
-  fireEvent.click(screen.getByRole("tab", { name: /^Важное/ }));
+  fireEvent.click(importantTab);
   expect(screen.getByRole("table", { name: "Важное" })).toBeTruthy();
   expect(activityRequests()).toHaveLength(1);
 });

@@ -211,6 +211,12 @@ public sealed record FindingQuery(string? Status, string? Severity, string? Sear
 {
     internal long[]? WorkgroupDomains { get; init; }
     internal bool IncludeWorkgroup { get; init; }
+    public bool KeepOpenOutsidePeriod { get; init; }
+    public bool LowestSeverityFirst { get; init; }
+    public long QueueOffset { get; init; }
+    public bool QueueUnassignedOnly { get; init; }
+    public string? ClosedFrom { get; init; }
+    public string? ClosedTo { get; init; }
     public long? FindingId { get; init; }
     public long? BeforeId { get; init; }
     public DateTimeOffset? BeforeSeen { get; init; }

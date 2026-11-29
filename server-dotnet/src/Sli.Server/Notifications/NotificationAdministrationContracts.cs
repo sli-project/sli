@@ -67,7 +67,15 @@ public static class NotificationInput
     }
     public static void Subscription(string? id, JsonObject body)
     {
-        Keys(body, id is null ? ["recipient_user_id", "channel", "enabled"] : ["recipient_user_id", "channel", "enabled", "revision"]);
+        string[] keys = id is null ? ["recipient_user_id", "channel", "enabled"] : ["recipient_user_id", "channel", "enabled", "revision"];
+        if (body.ContainsKey("minimum_severity"))
+        {
+            keys = [.. keys, "minimum_severity", "previous_minimum_severity"];
+            foreach (var key in new[] { "minimum_severity", "previous_minimum_severity" })
+                if (Text(body, key) is not ("low" or "medium" or "high" or "critical"))
+                    throw new NotificationException("invalid_notification_request");
+        }
+        Keys(body, keys);
         Positive(body, "recipient_user_id"); Boolean(body, "enabled");
         if (!SecretRefs.ContainsKey(Text(body, "channel"))) throw new NotificationException("invalid_notification_request");
         if (id is not null) { Id(id); Positive(body, "revision"); }

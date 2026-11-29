@@ -11,7 +11,7 @@ export function AgentEventlogDiagnostics({ agent, timeZone = "UTC" }: { agent: A
       <p>{t("agents.eventlog.received", { date: formatDateTime(report.reported_at, timeZone) })}</p>
       <ul>{report.items.map((item) => <li key={item.channel}>
         <strong>{item.channel}</strong> · {t(item.error ? "agents.eventlog.failed" : "agents.eventlog.ok")}
-        <p>{formatDateTime(item.observed_at_utc, timeZone)} · {t("agents.auditRevision", { revision: item.policy_revision })}</p>
+        <p>{formatDateTime(item.observed_at_utc, timeZone)}</p>
         {item.policy_revision !== agent.applied_policy_revision || Date.now() - Date.parse(item.observed_at_utc) > budget
           ? <p role="status">{t("agents.eventlog.stale")}</p> : null}
         {item.error ? <p>{item.error.exception_class} · Win32: {item.error.winerror ?? EMPTY_VALUE} · HRESULT: {item.error.hresult === null ? EMPTY_VALUE : `0x${(item.error.hresult >>> 0).toString(16).padStart(8, "0")}`} · {t("agents.eventlog.position", {

@@ -178,7 +178,8 @@ public sealed partial class ProblemRepository
     private static bool SourceCohort(FindingQuery query) =>
         query.Cohort is {} value && ProblemCohorts.Parse(value)[0]?.ToString() == "password-source";
     private static bool IsQueueList(FindingQuery query) =>
-        query.QueueList && query.QueueView is not null && (query.Cohort is null || SourceCohort(query));
+        query.QueueList && query.QueueView is not null && query.ClosedFrom is null && query.ClosedTo is null
+            && (query.Cohort is null || SourceCohort(query));
     // Keep the Home caller signature without selecting a retired event source.
     internal static (string Page, string Summary, Dictionary<string, object?> Arguments) FindingsQueries(FindingQuery query, bool populationOnly = false, bool shortEvents = true, bool usePasswordProjection = false, bool useQueueRead = false)
     {
@@ -187,6 +188,7 @@ public sealed partial class ProblemRepository
         string effectiveStatus = query.QueueView is null ? EffectiveStatus : $"case when d.until_at>statement_timestamp() and findings.status in ('new','confirmed','repeated') then 'deferred' else ({EffectiveStatus}) end";
         string queueState = QueueState(effectiveStatus);
         bool sourceMembers = SourceCohort(query);
+        bool joinExternalEvidence = query.Domains is not null && !query.GroupQueue && !sourceMembers;
         var admission = new List<string>();
         if (query.QueueView is not null)
             admission.Add("not (" + BuiltInWindowsTask + ")");
@@ -200,10 +202,12 @@ public sealed partial class ProblemRepository
         if (query.Domains is not null) {
             args["domains"] = query.Domains;
             string coreDomainMatch = query.Domains.Length == 1
-                ? "cardinality(witnesses.domain_ids)=1 and witnesses.domain_ids[1]=(@domains::bigint[])[1]"
+                ? "witnesses.domain_ids=@domains::bigint[]"
                 : "witnesses.domain_ids <@ @domains::bigint[]";
+            string hasExternalEvidence = joinExternalEvidence ? "external_evidence.finding_id is not null" :
+                "findings.id in (select finding_id from problem_queue_external443)";
             string domainMatch = useQueueRead ? $"""
-                case when external_evidence.finding_id is not null or findings.rule_code='semantic.qw.file-acl-broad-write'
+                case when {hasExternalEvidence} or findings.rule_code='semantic.qw.file-acl-broad-write'
                     then semantic_finding_in_domains_v265(findings.id,@domains::bigint[])
                     else coalesce({coreDomainMatch},false) end
                 """ : "semantic_finding_in_domains_v265(findings.id,@domains::bigint[])";
@@ -211,7 +215,7 @@ public sealed partial class ProblemRepository
             {
                 args["workgroup_domains"] = workgroup;
                 string workgroupMatch = useQueueRead
-                    ? "external_evidence.finding_id is null and cardinality(witnesses.domain_ids)=1 and witnesses.domain_ids[1]=any(@workgroup_domains)"
+                    ? $"not ({hasExternalEvidence}) and cardinality(witnesses.domain_ids)=1 and witnesses.domain_ids[1]=any(@workgroup_domains)"
                     : "semantic_finding_in_domains_v265(findings.id,@workgroup_domains::bigint[])";
                 domainMatch = $"(({domainMatch}) or (findings.rule_code<>'semantic.qw.file-acl-broad-write' and ({workgroupMatch})))";
             }
@@ -237,8 +241,12 @@ public sealed partial class ProblemRepository
             args["assignee_filter"] = assignee;
             clauses.Add("coalesce(findings.assigned_to,'')=@assignee_filter");
         }
-        if (!string.IsNullOrEmpty(query.From)) { args["from"] = query.From; clauses.Add("findings.last_seen_utc::timestamptz>=@from::timestamptz"); }
-        if (!string.IsNullOrEmpty(query.To)) { args["to"] = query.To; clauses.Add("findings.last_seen_utc::timestamptz<@to::timestamptz"); }
+        var period = new List<string>();
+        if (!string.IsNullOrEmpty(query.From)) { args["from"] = query.From; period.Add("findings.last_seen_utc::timestamptz>=@from::timestamptz"); }
+        if (!string.IsNullOrEmpty(query.To)) { args["to"] = query.To; period.Add("findings.last_seen_utc::timestamptz<@to::timestamptz"); }
+        if (query.KeepOpenOutsidePeriod && period.Count > 0)
+            clauses.Add($"(({queueState}) in ('open','active') or ({string.Join(" and ", period)}))");
+        else clauses.AddRange(period);
         if (!string.IsNullOrEmpty(query.Search)) {
             args["q"] = "%" + query.Search + "%";
             const string search = "(findings.title ilike @q or findings.actor ilike @q or findings.target ilike @q or findings.summary ilike @q or findings.rule_code ilike @q)";
@@ -249,6 +257,8 @@ public sealed partial class ProblemRepository
         if (query.RuleCode is {} rule) { args["rule"] = rule; clauses.Add("findings.rule_code=@rule"); }
         if (query.CreatedFrom is {} createdFrom) { args["created_from"] = createdFrom; clauses.Add("findings.created_at>=@created_from::timestamptz"); }
         if (query.CreatedTo is {} createdTo) { args["created_to"] = createdTo; clauses.Add("findings.created_at<@created_to::timestamptz"); }
+        if (query.ClosedFrom is {} closedFrom) { args["closed_from"] = closedFrom; clauses.Add("findings.closed_at::timestamptz>=@closed_from::timestamptz"); }
+        if (query.ClosedTo is {} closedTo) { args["closed_to"] = closedTo; clauses.Add("findings.closed_at::timestamptz<@closed_to::timestamptz"); }
         if (query.Population == "attention") clauses.Add($"({EffectiveStatus}) in ('new','confirmed','repeated')");
         if (query.Population == "open" && (query.QueueView is not null && query.EntityId is not null
             || string.IsNullOrEmpty(query.Status) && string.IsNullOrEmpty(query.Risk)))
@@ -264,7 +274,7 @@ public sealed partial class ProblemRepository
         string deferral = query.QueueView is null ? "" : " left join finding_queue_deferrals d on d.finding_id=findings.id";
         string population = useQueueRead
             ? "from problem_queue_visible443 findings" + QueueRisk + deferral +
-                (query.GroupQueue || sourceMembers || query.Domains is not null ? QueueEvidence : "") + (query.Domains is null ? "" : QueueExternal)
+                (query.GroupQueue || sourceMembers || query.Domains is not null ? QueueEvidence : "") + (joinExternalEvidence ? QueueExternal : "")
             : Population + PageRisk + deferral;
         string prefix = "", groupFields = "", summaryPopulation = population, summaryWhere = where;
         if (query.GroupQueue || sourceMembers && useQueueRead) {
@@ -274,7 +284,7 @@ public sealed partial class ProblemRepository
             prefix = ProblemCohorts.Queue(population, where, effectiveStatus, Accepted,
                 query.QueueView is null ? "" : $", ({queueState}), (({effectiveStatus})='false_positive')" +
                     (query.QueueAssigneesVisible ? ", coalesce(findings.assigned_to,'')" : ""),
-                query.QueueAssigneesVisible, usePasswordProjection, useQueueRead, queueState);
+                query.QueueAssigneesVisible, usePasswordProjection, useQueueRead);
             if (!useQueueRead)
                 prefix = "with queue_findings as materialized (select * from findings_active)," + prefix[5..];
             if (sourceMembers)
@@ -287,7 +297,7 @@ public sealed partial class ProblemRepository
             {
                 population += " join queue_groups on queue_groups.id=findings.id";
                 where = " where true"; summaryPopulation = "from queue_groups"; summaryWhere = "";
-                groupFields = ",queue_groups.problem_cohort,queue_groups.occurrence_count,queue_groups.queue_cursor_id,queue_groups.first_seen_utc::text as first_seen_utc,queue_groups.last_seen_utc::text as last_seen_utc,queue_groups.severity as severity,queue_groups.password_facts - 'cohort_key' as presentation_facts";
+                groupFields = ",queue_groups.problem_cohort::jsonb as problem_cohort,queue_groups.occurrence_count,queue_groups.queue_cursor_id,queue_groups.first_seen_utc::text as first_seen_utc,queue_groups.last_seen_utc::text as last_seen_utc,queue_groups.severity as severity,queue_groups.password_facts - 'cohort_key' as presentation_facts";
                 if (usePasswordProjection && query.QueueView is not null && !query.Compact)
                     groupFields += ",queue_groups.password_aliases as queue_attack_aliases";
             }
@@ -312,12 +322,17 @@ public sealed partial class ProblemRepository
                     _ => ""
                 };
         }
+        if (query.GroupQueue && query.QueueUnassignedOnly && query.QueueAssigneesVisible)
+            pageWhere += " and coalesce(queue_groups.queue_assignee,'')=''";
         string seen = query.GroupQueue ? "queue_groups.last_seen_utc" : "coalesce(findings.last_seen_utc,findings.updated_at::text)::timestamptz";
         string cursorId = query.GroupQueue ? "queue_groups.queue_cursor_id" : "findings.id";
         string candidateSeen = useQueueRead && !query.GroupQueue ? "coalesce(findings.last_seen_utc,findings.updated_at)" : seen;
         string Rank(string severity) => $"case {severity} when 'critical' then 1 when 'high' then 2 when 'medium' then 3 when 'low' then 4 else 5 end";
         string sortRank = Rank(query.GroupQueue ? "queue_groups.severity" : "findings.severity");
-        string rankOrder = query.SeverityFirst ? sortRank + "," : "";
+        string rankDirection = query.LowestSeverityFirst ? "desc" : "asc";
+        string rankOrder = query.SeverityFirst ? $"{sortRank} {rankDirection}," : "";
+        string offset = query.QueueOffset > 0 ? " offset @queue_offset" : "";
+        if (query.QueueOffset > 0) args["queue_offset"] = query.QueueOffset;
         if (query.BeforeId is {} before) {
             args["before"] = before;
             if (query.BeforeSeen is {} stamp) {
@@ -326,7 +341,7 @@ public sealed partial class ProblemRepository
                 if (query.BeforeSeverity is {} rank && query.SeverityFirst)
                 {
                     args["before_severity"] = rank;
-                    timeComparison = $"({sortRank}>@before_severity or ({sortRank}=@before_severity and {timeComparison}))";
+                    timeComparison = $"({sortRank}{(query.LowestSeverityFirst ? "<" : ">")}@before_severity or ({sortRank}=@before_severity and {timeComparison}))";
                 }
                 pageWhere += $" and {timeComparison}";
             } else pageWhere += $" and {cursorId}<@before";
@@ -342,12 +357,13 @@ public sealed partial class ProblemRepository
                     "and f.superseded_by_finding_id is not distinct from queue_groups.superseded_by_finding_id limit 1";
                 population = $"""
                     from (select {columns} {candidates}{pageWhere}
-                        order by {rankOrder}{candidateSeen} {direction},{cursorId} {direction} limit @limit) queue_groups
+                        order by {rankOrder}{candidateSeen} {direction},{cursorId} {direction} limit @limit{offset}) queue_groups
                     join lateral (select * from findings_active f where f.id=queue_groups.id {representative}) findings on true
                     {PageRisk}{deferral}
                     """;
-                if (!query.GroupQueue && query.SeverityFirst) order = $"{Rank("findings.severity")},{seen} {direction},{cursorId} {direction},";
+                if (!query.GroupQueue && query.SeverityFirst) order = $"{Rank("findings.severity")} {rankDirection},{seen} {direction},{cursorId} {direction},";
                 pageWhere = "";
+                offset = "";
             }
         }
         string riskAudit = query.QueueList ? "null::jsonb" : """
@@ -372,7 +388,7 @@ public sealed partial class ProblemRepository
             {population}{pageWhere}
             order by {order}
               case findings.severity when 'critical' then 1 when 'high' then 2 when 'medium' then 3 when 'low' then 4 else 5 end,
-              coalesce(findings.last_seen_utc,findings.updated_at::text)::timestamptz desc,findings.id desc limit @limit
+              coalesce(findings.last_seen_utc,findings.updated_at::text)::timestamptz desc,findings.id desc limit @limit{offset}
             """;
         string groupedOwner = query.QueueAssigneesVisible ? ", queue_assignee" : "";
         string rawOwner = query.QueueAssigneesVisible ? ", findings.assigned_to" : "";

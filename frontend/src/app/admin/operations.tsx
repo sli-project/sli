@@ -12,7 +12,9 @@ import { bootstrapEffectiveRole } from "../access-control";
 
 const retentionKey = "ad.snapshot_history_days";
 const settingsKey = ["platform-settings"] as const;
-const validRetention = (value: string) => /^[0-9]+$/.test(value) && Number(value) >= 7 && Number(value) <= 3650;
+const minRetention = 7;
+const maxRetention = 3650;
+const validRetention = (value: string) => /^[0-9]+$/.test(value) && Number(value) >= minRetention && Number(value) <= maxRetention;
 
 function daysLabel(days: number) {
   const count = formatNumber(days, { maximumFractionDigits: 1 });
@@ -29,18 +31,22 @@ function DiskTable({ data }: { data: StorageOverview }) {
   const used = formatByteSize(volume?.used_bytes ?? legacyDisk?.used_bytes) ?? localizeByteSize(legacyDisk?.used_human);
   const free = formatByteSize(volume?.free_bytes ?? legacyDisk?.free_bytes) ?? localizeByteSize(legacyDisk?.free_human);
   const days = volume ? data.storage.postgres_volume_forecast_days : undefined;
-  if (volume === undefined && used == null && free == null) return null;
-  const columns: TableColumn<{ used: string | null; free: string | null }>[] = [
-    ...(used != null ? [{ key: "used", label: t("operations.disk.used"), align: "end" as const }] : []),
-    ...(free != null ? [{ key: "free", label: t("operations.disk.free"), align: "end" as const }] : []),
+  const database = data.storage.footprint?.components?.find((component) => component.key === "postgres_database");
+  const size = formatByteSize(database?.bytes);
+  const forecast = typeof days === "number" && Number.isFinite(days) && days >= 0 ? daysLabel(Number(days.toFixed(1))) : null;
+  const columns: TableColumn<{ used: string; free: string; forecast: string; size?: string }>[] = [
+    { key: "used", label: t("operations.disk.used"), align: "end" },
+    { key: "free", label: t("operations.disk.free"), align: "end" },
+    { key: "forecast", label: t("operations.disk.forecastColumn"), align: "end" },
+    ...(size !== undefined ? [{ key: "size", label: t("operations.disk.database"), align: "end" as const }] : []),
   ];
   return <section id="storage-diagnostics" className="sli-ds-home-section">
     <h2 id="storage-disk-title" className="sli-ds-section-title">{t("operations.disk.title")}</h2>
-    {columns.length ? <DataTable columns={columns} rows={[{ used: used ?? null, free: free ?? null }]}
+    {used != null || free != null || size !== undefined ? <DataTable columns={columns}
+      rows={[{ used: used ?? t("operations.disk.notMeasured"), free: free ?? t("operations.disk.notMeasured"),
+        forecast: forecast ?? t("operations.disk.noForecast"), size }]}
       rowKey={() => "disk"} labelledBy="storage-disk-title" showFooter={false} stickyHeader={false}/>
       : <p>{t("operations.disk.unmeasured")}</p>}
-    {typeof days === "number" && Number.isFinite(days) && days >= 0
-      ? <p>{t("operations.disk.forecast", { days: daysLabel(Number(days.toFixed(1))) })}</p> : null}
   </section>;
 }
 
@@ -65,10 +71,10 @@ function HistoryRetention({ canEdit }: { canEdit: boolean }) {
   if (settings.isError) return <p role="alert">{t("operations.history.loadError")} <Button onClick={() => void settings.refetch()}>{t("state.retry")}</Button></p>;
   if (value === undefined) return null;
   const invalid = draft !== null && !validRetention(draft);
-  return <section className="sli-ds-home-section" aria-labelledby="storage-history">
+  return <section id="history-retention" className="sli-ds-home-section" aria-labelledby="storage-history">
     <h2 id="storage-history" className="sli-ds-section-title">{t("operations.history.title")}</h2>
-    {validRetention(value) ? <p>{t("operations.history.retained", { days: daysLabel(Number(value)) })}</p>
-      : <p>{t("operations.history.loadError")}</p>}
+    {draft === null ? <p>{validRetention(value) ? t("operations.history.retained", { days: daysLabel(Number(value)) })
+      : t("operations.history.loadError")}</p> : null}
     {canEdit && draft === null ? <div className="sli-ds-state__actions">
       <Button onClick={() => { setDraft(value); setSaved(undefined); }}>{t("operations.history.edit")}</Button>
     </div> : null}
@@ -79,15 +85,16 @@ function HistoryRetention({ canEdit }: { canEdit: boolean }) {
       if (validRetention(value) && days < Number(value)) setConfirming(days);
       else change.mutate(String(days));
     }} noValidate>
-      <div className="sli-ds-field" data-layout="row">
+      <div className="sli-ds-field" data-width="compact">
         <label htmlFor="storage-history-days">{t("operations.history.days")}</label>
-        <input id="storage-history-days" type="number" value={draft} min={7} max={3650} step={1}
-          aria-invalid={invalid || change.isError} aria-describedby={invalid || change.isError ? "storage-history-error" : undefined}
+        <input id="storage-history-days" type="number" value={draft} min={minRetention} max={maxRetention} step={1}
+          aria-invalid={invalid || change.isError} aria-describedby={change.isError ? "storage-history-range storage-history-error" : "storage-history-range"}
           disabled={change.isPending} onChange={(event) => { change.reset(); setDraft(event.target.value); }}/>
+        <small id="storage-history-range" className="sli-ds-field__help" role={invalid ? "alert" : undefined}>
+          {t("operations.history.range", { min: minRetention, max: maxRetention })}
+        </small>
+        {change.isError ? <span id="storage-history-error" className="sli-ds-field__error" role="alert">{t("operations.history.saveError")}</span> : null}
       </div>
-      {invalid || change.isError ? <p id="storage-history-error" className="sli-ds-field__error" role="alert">
-        {t(invalid ? "operations.history.range" : "operations.history.saveError")}
-      </p> : null}
       <div className="sli-ds-state__actions">
         <Button type="submit" variant="primary" disabled={invalid || change.isPending || Number(draft) === Number(value)}>{t("operations.settings.save")}</Button>
         <Button disabled={change.isPending} onClick={() => { change.reset(); setDraft(null); }}>{t("platformSettings.cancel")}</Button>
@@ -105,7 +112,7 @@ function HistoryRetention({ canEdit }: { canEdit: boolean }) {
         }}>{t("operations.history.shorten")}</Button>
       </Dialog></Modal>
     </ModalOverlay>
-    {saved ? <p role="status">{t("operations.settings.saved", { time: formatDateTime(saved, timeZone) })}</p> : null}
+    {saved ? <p role="status">{t("operations.settings.saved", { time: formatDateTime(saved, timeZone, { timeOnly: true }) })}</p> : null}
   </section>;
 }
 
@@ -115,12 +122,12 @@ function OperationsContent({ role }: { role: string }) {
   const canReadSettings = !!access?.platform_owner || !!access?.capabilities?.includes("access.manage");
   const canEdit = canReadSettings && role === "admin";
   const storage = useQuery({ queryKey: ["operations-storage"], queryFn: api.storageOverview });
-  const backup = storage.data?.storage.footprint?.backups?.last_backup_at_utc;
+  const backup = storage.isSuccess ? storage.data.storage.footprint?.backups?.last_backup_at_utc : null;
 
   return <section className="sli-ds-report">
     <PageHeader title={t("operations.page.title")}/>
     {storage.isLoading ? <StateView state="loading" skeleton="table"/> : storage.isError ? <p role="alert">
-      {t("operations.page.unavailable")} <button className="sli-ds-button" onClick={() => void storage.refetch()}>{t("state.retry")}</button>
+      {t("operations.page.unavailable")} <Button onClick={() => void storage.refetch()}>{t("state.retry")}</Button>
     </p> : storage.data ? <DiskTable data={storage.data}/> : null}
     {canReadSettings ? <HistoryRetention canEdit={canEdit}/> : null}
     {backup && Number.isFinite(Date.parse(backup)) ? <section className="sli-ds-home-section">

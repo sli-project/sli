@@ -10,6 +10,28 @@ namespace Sli.Server.Tests.Reporting;
 public sealed partial class SecurityProblemsV2Tests
 {
     [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, null)]
+    [InlineData(null, null)]
+    public void PasswordSignInTotalUsesThePublishedWitness(bool? matched, int? count)
+    {
+        var raw = new JsonObject {
+            ["id"] = 1, ["deferred_until"] = null, ["severity"] = "medium",
+            ["rule_code"] = "semantic.qw.password-brute-force",
+            ["presentation_facts"] = new JsonObject {
+                ["version"] = 1, ["attempts"] = 38, ["address_count"] = 2,
+                ["first"] = "2026-11-22T08:00:00Z", ["last"] = "2026-11-22T08:45:00Z",
+                ["password_success"] = matched is bool known ? JsonValue.Create(known) : null
+            }
+        };
+        var attack = ProblemPresentation.Finding(raw, Access, "en", queue: true)["queue_attack"]!;
+        Assert.Equal(count, (int?)attack["successful_sign_in_count"]);
+        Assert.Equal(38, (int?)attack["event_count"]);
+        Assert.Equal(2, (int?)attack["address_count"]);
+        Assert.Equal("2026-11-22T08:45:00Z", (string?)attack["last"]);
+    }
+
+    [Theory]
     [InlineData("Администратор", "Администратор")]
     [InlineData("fixture-🌐", "fixture-🌐")]
     [InlineData("fixture-\uFFFD", "fixture-\\uFFFD")]

@@ -100,6 +100,52 @@ public sealed class AdInventoryTests
         Assert.Equal("policy_not_defined", AdJson.Text(version, "qualification"));
     }
     [Fact]
+    public void Infrastructure_qualifies_dc_diagnostics_and_names_the_observed_sources()
+    {
+        JsonObject Entity(long id, string type, string section, string attributes) => new()
+        {
+            ["entity_id"] = id, ["entity_type"] = type, ["source_section"] = section,
+            ["domain_name"] = "example.test", ["display_name"] = "dc.example.test",
+            ["observed_at_utc"] = "2026-11-29T06:06:00Z", ["record"] = "{\"attributes\":" + attributes + "}"
+        };
+        var entities = new[]
+        {
+            Entity(1, "domain", "domain_posture", """
+                {"ldap_policy_dc":"dc.example.test","ldap_signing_requirement":"require_signing","ldap_channel_binding_requirement":"never"}
+                """),
+            Entity(2, "ad_computer", "domain_health", """
+                {"infrastructure_role":"domain_controller","dc_diagnostic_source":"windows_dc","advertising_state":"passed",
+                 "connectivity_state":"passed","services_state":"failed","sysvol_state":"passed","netlogon_state":"failed",
+                 "dns_state":null,"replication_state":"single_controller"}
+                """),
+            Entity(3, "replication_link", "domain_health", """
+                {"source_dc":"dc2.example.test","destination_dc":"dc.example.test","naming_context":"DC=example,DC=test",
+                 "replication_state":"failed","last_replication_result":1722,"consecutive_failure_count":1}
+                """),
+        };
+        var report = new JsonObject { ["report_key"] = "ad.infrastructure", ["items"] = new JsonArray(AdInfrastructure.Compose(entities, new()).ToArray()) };
+        var rows = Sli.Server.Reporting.V2.ReportPresentation.Apply(report, false)["items"]!.AsArray();
+        JsonNode Check(string id, string outcome, string? source)
+        {
+            var row = Assert.Single(rows, row => row?["control_id"]?.ToString() == id)!;
+            Assert.Equal(outcome, row["qualification"]?.ToString());
+            Assert.Equal(source, row["fact_source"]?.ToString());
+            Assert.False(string.IsNullOrWhiteSpace(row["expected_condition"]?.ToString()));
+            return row;
+        }
+        Check("domain.ldap_signing", "passed", "Реестр Windows");
+        Check("domain.ldap_channel_binding", "failed", "Реестр Windows");
+        Check("dc.advertising", "passed", "Netlogon");
+        Check("dc.connectivity", "passed", "LDAP RootDSE");
+        Check("dc.services", "failed", "Службы Windows");
+        Check("dc.sysvol", "passed", "Общие ресурсы SMB и состояние SYSVOL");
+        Check("dc.netlogon", "failed", "Общие ресурсы SMB");
+        Assert.Null(Check("dc.dns", "not_evaluated", null)["actual_value"]);
+        Assert.Equal("Один контроллер — репликации нет", Check("dc.replication", "passed", "Метаданные соседей репликации")["actual_text"]?.ToString());
+        Assert.Equal(1722, Check("replication.result_code", "failed", "Метаданные соседей репликации")["actual_value"]!.GetValue<int>());
+    }
+
+    [Fact]
     public void Infrastructure_distinguishes_replication_zero_and_missing_observations_from_unset_quota()
     {
         JsonObject Record(long id, string type, string attributes) => new()
