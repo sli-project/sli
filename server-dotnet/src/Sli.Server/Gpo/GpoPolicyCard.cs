@@ -71,6 +71,7 @@ internal static class GpoPolicyCard
         if (exact is not null) coverage["observed_at_utc"] = Iso(exact.ObservedAt);
         if (!historyRequested)
         {
+            coverage["domain_sid"] = Bounded(snapshot["domain"]?["sid"]);
             var sources = new JsonObject();
             foreach (string source in new[] { "report", "links", "permissions", "acl" })
                 sources[source] = Bounded(policy["source_states"]?[source]?["status"] ?? snapshot["source_states"]?[source]?["status"]);
@@ -115,6 +116,7 @@ internal static class GpoPolicyCard
         var direct = rawLinks.Where(row => !directIds.Contains(row.Text("id"))).Select(link =>
         {
             var row = Project(link, "id", "scope_name", "scope_type", "scope_dn", "order", "enabled", "enforced");
+            row["link_id"] = Bounded(link["id"]);
             row["inherited"] = false;
             row["wmi_filter_id"] = Bounded(policy["wmi_filter_id"]);
             row["wmi_state"] = Bounded(policy["source_states"]?["wmi_filter"]?["status"]);
@@ -122,7 +124,7 @@ internal static class GpoPolicyCard
         });
         return Array(rows.Select(row =>
         {
-            var projected = Project(row, "id", "scope_name", "scope_type", "scope_dn", "path", "order", "enabled", "enforced",
+            var projected = Project(row, "id", "link_id", "scope_name", "scope_type", "scope_dn", "path", "order", "enabled", "enforced",
                 "inherited", "inheritance_blocked", "outcome", "wmi_filter_id", "wmi_name", "wmi_state");
             projected["wmi_queries"] = Array((row["wmi_queries"] as JsonArray ?? []).Select(Bounded).OfType<JsonNode>());
             return projected;
@@ -136,7 +138,7 @@ internal static class GpoPolicyCard
         return Array(snapshot.Rows("acl").Where(row => row.Text("gpo_id") == policyId)
             .OrderBy(row => row.Number("ace_index")).Select(ace =>
             {
-                var row = Project(ace, "id", "ace_index", "trustee_sid", "inherited", "access_mask");
+                var row = Project(ace, "id", "ace_index", "trustee_sid", "inherited", "access_mask", "object_type", "propagation_flags");
                 row["trustee_name"] = Bounded(ace.Text("trustee_name").Length > 0
                     ? ace["trustee_name"] : JsonValue.Create(names[ace.Text("trustee_sid")].FirstOrDefault()));
                 row["denied"] = ace.Text("access_control_type") switch { "Allow" => false, "Deny" => true, _ => (bool?)null };
