@@ -34,11 +34,13 @@ public sealed partial class SecurityProblemsV2Tests
     [Theory]
     [InlineData("Администратор", "Администратор")]
     [InlineData("fixture-🌐", "fixture-🌐")]
-    [InlineData("fixture-\uFFFD", "fixture-\\uFFFD")]
-    [InlineData("???", "\\u003F\\u003F\\u003F")]
-    [InlineData("Ï»¿G°", "\\u00CF\\u00BB\\u00BFG\\u00B0")]
-    [InlineData("§Ñ§Õ", "\\u00A7\\u00D1\\u00A7\\u00D5")]
-    public void PasswordSubjectsShowUnicodeAndEscapeDamagedNames(string name, string display)
+    [InlineData("\\u0410\\u0434\\u043c\\u0438\\u043d", "Админ")]
+    [InlineData("fixture-\uFFFD", "(unreadable account name)")]
+    [InlineData("???", "(unreadable account name)")]
+    [InlineData("\\u003F\\u003F\\u003F", "(unreadable account name)")]
+    [InlineData("Ï»¿G°", "(unreadable account name)")]
+    [InlineData("§Ñ§Õ", "(unreadable account name)")]
+    public void PasswordSubjectsDecodeUnicodeAndLabelDamagedNames(string name, string display)
     {
         var raw = new JsonObject {
             ["id"] = 1, ["deferred_until"] = null,
@@ -51,7 +53,7 @@ public sealed partial class SecurityProblemsV2Tests
         Assert.Equal(display, (string?)queue["queue_attack"]!["accounts"]![0]);
         Assert.Contains(display, (string)queue["title_text"]!);
         Assert.Contains(display, (string)HomePresentation.Finding(raw, "en")["title"]!);
-        var homeObject = HomeDecisionSummary.IdentityObject(name, raw, exact: false, new());
+        var homeObject = HomeDecisionSummary.IdentityObject(name, raw, exact: false, new(), "en");
         Assert.Equal(display, (string?)homeObject["name"]);
         Assert.Equal(name, (string?)raw["presentation_facts"]!["account"]);
     }

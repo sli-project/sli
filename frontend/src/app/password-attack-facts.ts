@@ -2,7 +2,7 @@ import { t } from "../i18n";
 import { EMPTY_VALUE, formatNumber } from "../shared/format";
 import type { PasswordAttackFactsDto } from "../api/report-v2-types";
 
-export function passwordAttackSummary(attack: PasswordAttackFactsDto, first?: string | null, last?: string | null) {
+export function passwordAttackSummary(attack: PasswordAttackFactsDto, first?: string | null, last?: string | null, showAddressCount = true) {
   const elapsed = Date.parse(attack.last ?? last ?? "") - Date.parse(attack.first ?? first ?? "");
   const unit = (value: number, name: "hour" | "minute" | "second") =>
     formatNumber(value, { style: "unit", unit: name });
@@ -15,9 +15,9 @@ export function passwordAttackSummary(attack: PasswordAttackFactsDto, first?: st
   const successes = successCount != null ? formatNumber(successCount)
     : attack.successful_sign_in === true ? t("problems.queue.successObserved") : EMPTY_VALUE;
   return [
-    t("problems.queue.addressTotal", { count: attack.address_count == null ? EMPTY_VALUE : formatNumber(attack.address_count) }),
+    showAddressCount ? t("problems.queue.addressTotal", { count: attack.address_count == null ? EMPTY_VALUE : formatNumber(attack.address_count) }) : "",
     t("problems.queue.attemptTotal", { count: attack.event_count == null ? EMPTY_VALUE : formatNumber(attack.event_count) }),
     duration,
     t("problems.queue.successTotal", { count: successes }),
-  ].join(" · ");
+  ].filter(Boolean).join(" · ");
 }

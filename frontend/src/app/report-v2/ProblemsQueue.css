@@ -48,3 +48,8 @@
   -webkit-line-clamp: 2;
   white-space: normal;
 }
+[data-problem-card] .sli-ds-header__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

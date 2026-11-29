@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
@@ -138,9 +138,10 @@ export function earlierEventParams(id: string, time: string | null | undefined, 
 export function EarlierJournalEvents({ items, zone, onSelect, href }: {
   items: Record<string, unknown>[]; zone: string; onSelect?: (row: JournalRow) => void; href?: (id: string) => string;
 }) {
+  const headingId = useId();
   return <section className="sli-ds-report__views">
-    <h3>{journalText("before")}</h3>
-    <DataTable compact caption={journalText("before")} rows={items.map(decode)} rowKey={(item) => item.key} onRowClick={onSelect}
+    <h3 id={headingId}>{journalText("before")}</h3>
+    <DataTable compact labelledBy={headingId} rows={items.map(decode)} rowKey={(item) => item.key} onRowClick={onSelect}
       stickyHeader={false} showFooter={false} columns={[
         { key: "time", label: journalText("columns.time.label"), kind: "datetime", render: (item) => eventTime(item, zone) },
         { key: "title", label: journalText("columns.event.label"), render: (item) => onSelect

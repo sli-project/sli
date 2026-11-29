@@ -253,7 +253,10 @@ public sealed partial class ProblemRepository
             clauses.Add(useQueueRead
                 ? $"findings.id in (select findings.id from findings_active findings where {search})" : search);
         }
-        if (query.FindingId is {} finding) { args["finding"] = finding; clauses.Add("findings.id=@finding"); }
+        if (query.FindingId is {} finding) {
+            args["finding"] = finding;
+            if (!query.GroupQueue) clauses.Add("findings.id=@finding");
+        }
         if (query.RuleCode is {} rule) { args["rule"] = rule; clauses.Add("findings.rule_code=@rule"); }
         if (query.CreatedFrom is {} createdFrom) { args["created_from"] = createdFrom; clauses.Add("findings.created_at>=@created_from::timestamptz"); }
         if (query.CreatedTo is {} createdTo) { args["created_to"] = createdTo; clauses.Add("findings.created_at<@created_to::timestamptz"); }
@@ -296,7 +299,9 @@ public sealed partial class ProblemRepository
             else
             {
                 population += " join queue_groups on queue_groups.id=findings.id";
-                where = " where true"; summaryPopulation = "from queue_groups"; summaryWhere = "";
+                where = query.FindingId is null ? " where true" : " where queue_groups.id=@finding";
+                summaryPopulation = "from queue_groups";
+                summaryWhere = query.FindingId is null ? "" : where;
                 groupFields = ",queue_groups.problem_cohort::jsonb as problem_cohort,queue_groups.occurrence_count,queue_groups.queue_cursor_id,queue_groups.first_seen_utc::text as first_seen_utc,queue_groups.last_seen_utc::text as last_seen_utc,queue_groups.severity as severity,queue_groups.password_facts - 'cohort_key' as presentation_facts";
                 if (usePasswordProjection && query.QueueView is not null && !query.Compact)
                     groupFields += ",queue_groups.password_aliases as queue_attack_aliases";
@@ -474,14 +479,15 @@ public sealed partial class ProblemRepository
                 """, new() { ["ids"] = aliasIds }, ct);
             foreach (var alias in aliases.OfType<JsonObject>()) passwordRows[ProblemJson.Long(alias["finding_id"])]["queue_attack_aliases"] = alias.DeepClone();
         }
-        if (query.QueueView is not null && !query.Compact && access.Fields("identity_basic", "technical"))
+        if (query.QueueView is not null && query.FindingId is not null && !query.Compact && access.Fields("identity_basic", "technical"))
         {
-            var sourceIds = passwordRows.Where(pair => ProblemJson.Long(pair.Value["presentation_facts"]?["address_count"]) > 1)
-                .Select(pair => pair.Key).ToArray();
+            var sourceIds = passwordRows.Keys.ToArray();
             if (sourceIds.Length > 0)
             {
                 var ranked = await Rows(tx, """
-                    select finding_id,(array_agg(address order by attempts desc,address))[1:200] as addresses
+                    select finding_id,to_jsonb((array_agg(address order by attempts desc,address))[1:200]) as addresses,
+                        to_jsonb((array_agg(jsonb_build_object('address',address,'count',attempts)
+                            order by attempts desc,address))[1:200]) as address_counts
                     from (select finding_id,case when pg_input_is_valid(ip_address,'inet') then host(ip_address::inet) end as address,
                                  count(distinct event_db_id) as attempts
                           from finding_event_details337 where finding_id=any(@ids) and event_id in (4625,4771)
@@ -489,7 +495,11 @@ public sealed partial class ProblemRepository
                     where address is not null group by finding_id
                     """, new() { ["ids"] = sourceIds }, ct);
                 foreach (var item in ranked.OfType<JsonObject>())
-                    passwordRows[ProblemJson.Long(item["finding_id"])]["queue_attack_addresses"] = item["addresses"]?.DeepClone();
+                {
+                    var row = passwordRows[ProblemJson.Long(item["finding_id"])];
+                    row["queue_attack_addresses"] = item["addresses"]?.DeepClone();
+                    row["queue_attack_address_counts"] = item["address_counts"]?.DeepClone();
+                }
             }
         }
         foreach (var row in rows.OfType<JsonObject>())
@@ -517,7 +527,7 @@ public sealed partial class ProblemRepository
             row.Remove("decoy_label");
         }
         if (!query.Compact) {
-            await AttachDetails(tx, rows, ct, query.QueueList);
+            await AttachDetails(tx, rows, ct, query.QueueList && query.FindingId is null);
             if (query.PageQueue) await AttachQueueNames(rows, (family, domains, token) => Sli.Server.Ad.AdV2Store.Snapshots(db, family, domains, token), ct);
             var detectionIds = rows.OfType<JsonObject>().Where(r => ProblemPresentation.CatalogDetection(ProblemJson.Text(r["rule_code"]))).Select(r => ProblemJson.Long(r["id"])).ToArray();
             if (detectionIds.Length > 0) AttachDetectionPresentation(rows.OfType<JsonObject>(), (await Rows(tx,

@@ -21,6 +21,31 @@ const managedAgent: AgentItem = { ...agent, collection_policy: { state: "active"
   rate_limit_per_minute: 120, spool_max_bytes: 67108864, manage_windows_audit: true } };
 beforeEach(() => { vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined); setLocale("ru"); });
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); });
+it.each([
+  ["none", false, false, [true, false, false, false]],
+  ["success", true, false, [true, true, false, false]],
+  ["failure", false, true, [true, false, true, false]],
+  ["both", true, true, [true, true, true, true]],
+] as const)("groups current audit flags (%s) by whether they cover the required flags", (_mask, actual_success, actual_failure, matches) => {
+  const requirements = [
+    ["logon", false, false], ["logoff", true, false],
+    ["process_creation", false, true], ["kerberos_service_ticket_operations", true, true],
+  ] as const;
+  const required = requirements.map(([subcategory, success, failure]) => ({
+    ...observation.families.domain_controller!.required[0]!,
+    guid: subcategory, subcategory, success, failure, actual_success, actual_failure,
+  }));
+  render(<AgentWindowsAuditStatus agent={{ ...agent, windows_audit: { ...observation, families: {
+    domain_controller: { ...observation.families.domain_controller!, required },
+  } } }}/>);
+  expect(screen.queryAllByRole("img", { name: t("agents.auditMismatch") })).toHaveLength(matches.filter((match) => !match).length);
+  fireEvent.click(screen.getByRole("button", { name: t("agents.auditMatches", { count: matches.filter(Boolean).length }) }));
+  requirements.forEach(([subcategory], index) => {
+    const row = screen.getByRole("button", { name: t(`agents.auditSubcategory.${subcategory}`) }).closest("tr")!;
+    expect(within(row).getByRole("img", { name: t(matches[index] ? "agents.auditMatch" : "agents.auditMismatch") }).textContent)
+      .toBe(matches[index] ? "✓" : "✕");
+  });
+});
 it.each(["ru", "en"] as const)("names rare-event audit requirements and their journal screen in %s", (locale) => {
   setLocale(locale);
   const names = ["directory_service_access", "other_account_management", "authentication_policy_change", "authorization_policy_change"];
