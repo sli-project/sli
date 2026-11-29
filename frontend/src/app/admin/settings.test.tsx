@@ -2,13 +2,12 @@
 import { chooseOption } from "../../../tests/select-option";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState } from "react";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DataTable } from "../../design-system";
 import { TimeZoneContext } from "../../shared/time-zone";
 import { localeRuntime, setLocale, t } from "../../i18n";
-import { roleLabel } from "../report-labels";
 
 const state = vi.hoisted(() => ({ bootstrap: vi.fn(), settings: vi.fn(), saveSetting: vi.fn() }));
 vi.mock("../../api/client", async (importOriginal) => {
@@ -46,7 +45,8 @@ function renderProfile(withTable = false) {
 it.each(["ru", "en"] as const)("shows a compact profile and saves the language only on Save (%s)", async (locale) => {
   setLocale(locale);
   const { container } = renderProfile();
-  await screen.findByText(`fixture-user · ${roleLabel("operator")}`);
+  await screen.findByRole("combobox", { name: t("operations.settings.tz_title") });
+  expect(container.textContent).not.toContain("fixture-user");
   expect(screen.getByRole("heading", { level: 1, name: locale === "ru" ? "Язык и время" : "Language & time" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: t("shell.profile.logout") })).toBeNull();
   expect(container.textContent).not.toMatch(/не реализована|not implemented|Текущая сессия|Current session|Запомнить меня|Remember me/);
@@ -63,8 +63,8 @@ it.each(["ru", "en"] as const)("shows a compact profile and saves the language o
   expect(localeRuntime.reload).toHaveBeenCalled();
   cleanup();
   renderProfile();
-  await screen.findByText(`fixture-user · ${roleLabel("operator")}`);
-  expect(screen.getByRole("status").textContent).toMatch(next === "ru" ? /^Сохранено в \d{2}\.\d{2}\.\d{4}, \d{2}:\d{2}$/ : /^Saved at [A-Z][a-z]{2} \d{1,2}, \d{4}, \d{1,2}:\d{2} [AP]M$/);
+  const status = await screen.findByText(next === "ru" ? /^Сохранено в \d{2}:\d{2}$/ : /^Saved at \d{2}:\d{2}$/);
+  expect(status.getAttribute("role")).toBe("status");
 });
 
 it("offers the browser first and searches the complete Intl list without applying free text", async () => {
@@ -108,17 +108,17 @@ it.each([
   expect(save.disabled).toBe(false);
   await user.click(save);
   expect(within(table).getByText(expected)).toBeTruthy();
-  expect(screen.getByRole("status").textContent).toMatch(/^Сохранено в \d{2}\.\d{2}\.\d{4}, \d{2}:\d{2}$/);
+  expect(screen.getByRole("status").textContent).toMatch(/^Сохранено в \d{2}:\d{2}$/);
   expect(save.disabled).toBe(true);
 });
 
-it("names a profile load failure and retries without exposing server error text", async () => {
+it("names a settings load failure and retries without exposing server error text", async () => {
   state.bootstrap.mockRejectedValueOnce(new Error("fixture_internal_failure"));
   renderProfile();
-  expect((await screen.findByRole("alert")).textContent).toContain("Не удалось загрузить профиль");
+  expect((await screen.findByRole("alert")).textContent).toContain(t("operations.settings.load_error"));
   expect(screen.queryByText("fixture_internal_failure")).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: t("state.retry") }));
-  expect(await screen.findByText(`fixture-user · ${roleLabel("operator")}`)).toBeTruthy();
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
 });
 
 it("saves the server schedule time zone through platform settings", async () => {
@@ -130,7 +130,14 @@ it("saves the server schedule time zone through platform settings", async () => 
   expect(input.textContent).toBe(t("operations.settings.server_tz_host"));
   await chooseOption(input, "Europe/Berlin");
   expect(state.saveSetting).not.toHaveBeenCalled();
-  await userEvent.click(screen.getByRole("button", { name: t("operations.settings.save") }));
+  const save = screen.getByRole("button", { name: t("operations.settings.save") });
+  state.saveSetting.mockRejectedValueOnce(new Error("fixture_error"));
+  await userEvent.click(save);
+  const failure = await screen.findByRole("alert");
+  expect(failure.textContent).toBe(t("operations.settings.save_error"));
+  expect(input.getAttribute("aria-describedby")).toBe(failure.id);
+  await userEvent.click(save);
+  expect(state.saveSetting).toHaveBeenCalledTimes(2);
   expect(state.saveSetting).toHaveBeenCalledWith("server.timezone", "Europe/Berlin");
   await screen.findByRole("status");
   expect(input.textContent).toMatch(/^UTC\+[12], Берлин$/);
