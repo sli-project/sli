@@ -27,6 +27,15 @@ with requested as materialized (
         filter(where import_failure is not null))[1] as failure
     from pending where module_id in ('sli.windows.ad-dc','sli.windows.ad-dc-history')
     group by agent_id
+), snapshot_streams as (
+    select wanted.agent_id,wanted.module_id,wanted.revision,
+           max(coalesce(c.completed_at,c.created_at)) as last_packet_at,max(c.published_at) as last_import_at,
+           min(c.created_at) filter(where c.publication_state='pending') as pending_since
+    from requested wanted left join sli_agent_snapshot_cycles c
+      on c.agent_id=wanted.agent_id and c.module_id=wanted.module_id
+     and c.policy->>'policy_revision'=wanted.revision
+    where wanted.snapshot
+    group by wanted.agent_id,wanted.module_id,wanted.revision
 )
 select wanted.agent_id::text,wanted.module_id,wanted.revision,wanted.channel,
        latest.received_at as last_packet_at,imported.last_import_at,
@@ -40,7 +49,8 @@ select wanted.agent_id::text,wanted.module_id,wanted.revision,wanted.channel,
        ) else latest.collection_read_error end as read_error,
        coalesce(pending.historical_unimported_packets,0) as historical_unimported_packets,pending.historical_error_at,
        coalesce(failure.failure,pending.import_failure)->>'reason' as import_failure_reason,
-       coalesce(failure.failure,pending.import_failure)->>'at' as import_failure_at
+       coalesce(failure.failure,pending.import_failure)->>'at' as import_failure_at,
+       null::jsonb as gpo_failed_sources,null::timestamptz as gpo_observed_at
 from requested wanted
 left join import_failures failure on failure.agent_id=wanted.agent_id and wanted.module_id='sli.windows.ad-dc'
 left join lateral (
@@ -63,11 +73,40 @@ left join pending
  and pending.collection_channel is not distinct from wanted.channel
 where not wanted.snapshot
 union all
-select wanted.agent_id::text,wanted.module_id,wanted.revision,null,
-       max(coalesce(c.completed_at,c.created_at)),max(c.published_at),
-       min(c.created_at) filter(where c.publication_state='pending'),false,0,null::timestamptz,null::text,null::text
-from requested wanted left join sli_agent_snapshot_cycles c
-  on c.agent_id=wanted.agent_id and c.module_id=wanted.module_id
- and c.policy->>'policy_revision'=wanted.revision
-where wanted.snapshot
-group by wanted.agent_id,wanted.module_id,wanted.revision
+select stream.agent_id::text,stream.module_id,stream.revision,null,
+       stream.last_packet_at,stream.last_import_at,stream.pending_since,false,0,null::timestamptz,null::text,null::text,
+       failures.sources,snapshot.source_observed_at_utc
+from snapshot_streams stream
+left join lateral (
+    select s.payload_json,s.source_observed_at_utc
+    from sli_agent_snapshot_cycles c
+    join ad_context_runs r on r.run_id=c.gpo_source_run_id
+    join gpo_report_v2_source_snapshots s on s.domain_id=r.domain_id and s.source_run_id=r.run_id
+    where stream.module_id='sli.gpo-snapshot'
+      and c.agent_id=stream.agent_id and c.module_id=stream.module_id
+      and c.policy->>'policy_revision'=stream.revision
+      and c.published_at=stream.last_import_at and s.import_status='completed'
+    order by c.cycle_id desc
+    limit 1
+) snapshot on true
+left join lateral (
+    select jsonb_agg(distinct source order by source) as sources
+    from (
+        select case
+            when key in ('gpo_list','gpc','gpc_directory','directory') then 'gpc_directory'
+            when key in ('report','gpo_reports') then 'gpo_reports'
+            when key in ('gpt','sysvol_gpt') then 'sysvol_gpt'
+            when key in ('wmi_filter','wmi_filters') then 'wmi_filters'
+            else key
+        end as source
+        from (
+            select key,value from jsonb_each(snapshot.payload_json->'source_states')
+            union all
+            select state.key,state.value from jsonb_array_elements(snapshot.payload_json->'gpos') as policy
+            cross join lateral jsonb_each(policy->'source_states') as state
+        ) states
+        where value->>'status' in ('failed','access_denied','parse_error','missing_in_source','partial')
+           or (value->>'status'='no_record' and key in ('gpt','sysvol_gpt'))
+    ) missing
+    where source in ('gpc_directory','gpo_reports','sysvol_gpt','wmi_filters','acl','links','permissions')
+) failures on true

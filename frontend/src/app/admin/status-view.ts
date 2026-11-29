@@ -34,6 +34,27 @@ export function statusSourceGaps(health: AgentCollectionHealth | null | undefine
   }))).entries()];
 }
 
+const gpoSources: Record<string, MessageKey> = {
+  acl: "systemStatus.gpoSource.acl",
+  gpc_directory: "systemStatus.gpoSource.directory",
+  gpo_reports: "systemStatus.gpoSource.settings",
+  links: "systemStatus.gpoSource.links",
+  permissions: "systemStatus.gpoSource.permissions",
+  sysvol_gpt: "systemStatus.gpoSource.sysvol",
+  wmi_filters: "systemStatus.gpoSource.wmi",
+};
+
+export function statusGpoSourceFailures(health: AgentCollectionHealth | null | undefined, timeZone: string) {
+  return (health?.items ?? []).flatMap((agent) => {
+    const gpo = agent.modules.find((module) => module.module_id === "sli.gpo-snapshot")?.channels[0];
+    if (!gpo?.gpo_observed_at) return [];
+    const time = formatDateTime(gpo.gpo_observed_at, timeZone);
+    const name = agent.name.trim().slice(0, 200) || t("agents.enrollmentReason.unknownComputer");
+    return (gpo.gpo_failed_sources ?? []).filter((source) => Object.hasOwn(gpoSources, source))
+      .map((source) => [`${agent.id}:${source}`, t("systemStatus.gpoSourceFailure", { name, source: t(gpoSources[source]), time })] as const);
+  });
+}
+
 const services: Record<string, MessageKey> = {
   ad_snapshot_manifest_coordinator: "systemStatus.service.ad",
   storage_lifecycle: "systemStatus.service.storage",

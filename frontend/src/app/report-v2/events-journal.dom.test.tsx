@@ -47,6 +47,9 @@ function journal({
     const params = url.searchParams;
     const isData = url.pathname.endsWith("/data");
     const failed = failure === (isData ? "data" : "definition");
+    if (url.pathname.endsWith("/export.csv")) return new Response("Event ID\r\n4625\r\n", {
+      headers: { "Content-Type": "text/csv", "X-Sli-Export-Truncated": "true" },
+    });
     const payload = url.pathname === "/api/v1/events/4" ? { item: { event_db_id: 4, event_record_id: 30, event_data: { AuthenticationPackageName: "Kerberos" } } }
       : !isData ? definition
       : params.has("before") ? { ...data, items: params.get("before") === "4" ? [preceding] : [] }
@@ -69,19 +72,15 @@ function journal({
   return requests;
 }
 
-it("hides open problem evidence by default and restores its link and counts when unchecked", async () => {
+it("keeps the default problem split without offering the old checkbox", async () => {
   const requests = journal({ filterEvidence: true });
-  const filter = await screen.findByRole("checkbox", { name: "Hide evidence of open problems" });
-  expect(filter).toHaveProperty("checked", true);
   await screen.findByRole("tab", { name: "All 18" });
+  expect(screen.queryByRole("checkbox", { name: "Hide evidence of open problems" })).toBeNull();
   expect(screen.queryByRole("link", { name: "Problem #42" })).toBeNull();
-  fireEvent.click(filter);
-  await screen.findByRole("tab", { name: "All 19" });
-  expect(await screen.findByRole("link", { name: "Problem #42" })).toBeTruthy();
-  expect(requests.at(-1)?.searchParams.get("hide_open_problem_evidence")).toBe("off");
+  expect(requests.at(-1)?.searchParams.get("hide_open_problem_evidence")).toBe("on");
 });
 
-it("opens a problem in the grouped journal with separate address and workstation columns", async () => {
+it("opens problem evidence with the same fact columns and exact source count", async () => {
   window.history.replaceState(null, "", "/app/report/events.journal?finding=1689&domain=7");
   const requests = journal({ items: [event(8, "Logon failed", {
     event_id: 4625, journal_result: "failure", event_count: 106, journal_source_count: 107,
@@ -90,10 +89,11 @@ it("opens a problem in the grouped journal with separate address and workstation
   expect((await screen.findAllByRole("link", { name: "Problem #1689" }))[0]?.getAttribute("href"))
     .toContain("id=1689");
   expect((await screen.findByRole("tab", { name: /Logon failures/ })).getAttribute("aria-selected")).toBe("true");
-  expect(await screen.findByRole("cell", { name: "n7e0278" })).toBeTruthy();
+  expect(await screen.findByText("×107")).toBeTruthy();
   expect(screen.getByRole("columnheader", { name: "Account" })).toBeTruthy();
-  expect(screen.getByRole("columnheader", { name: "Workstation" })).toBeTruthy();
-  expect(screen.getByRole("cell", { name: "106" })).toBeTruthy();
+  expect(screen.getByRole("columnheader", { name: "Computer" })).toBeTruthy();
+  fireEvent.click(screen.getByText("Logon failed"));
+  expect(within(await screen.findByRole("dialog")).getByText("n7e0278")).toBeTruthy();
   const request = requests.find((url) => url.pathname.endsWith("/events.journal/data"))!;
   expect(Object.fromEntries(request.searchParams)).toMatchObject({
     finding: "1689", domain: "7", view: "failures", collapse: "on",
@@ -108,9 +108,10 @@ it("starts Service with the rows-only request and labels Windows principals", as
     event(19, "Logon succeeded", { journal_account: "NT VIRTUAL MACHINE\\D7EBF889-1E24-533D-8B80-F121059EA691" }),
   ], serviceRows: true });
   await screen.findByText("×6");
-  expect(screen.getAllByText("System", { exact: true })).toHaveLength(2);
+  expect(screen.getAllByText("System", { exact: true })).toHaveLength(1);
   expect(screen.getByText("Service", { exact: true })).toBeTruthy();
   expect(screen.queryByText("S-1-0-0")).toBeNull();
+  expect(screen.getAllByRole("columnheader")).toHaveLength(7);
   expect(requests.find((url) => url.searchParams.get("view") === "service")?.searchParams.get("journal_part")).toBe("rows");
 });
 
@@ -243,7 +244,7 @@ it.each(["ok", "partial", "stale", "processing"] as const)("shows journal facts 
   const requests = journal({ state });
   await screen.findByText("Logon succeeded");
   expect(screen.queryByRole("columnheader", { name: "Severity" })).toBeNull();
-  expect(screen.getByRole("columnheader", { name: t("reports.v2.events.journal.problem") })).toBeTruthy();
+  expect(screen.getAllByRole("columnheader")).toHaveLength(7);
   expect(screen.getByRole("tab", { name: /^All/ }).getAttribute("aria-selected")).toBe("true");
   expect(screen.getByRole("tab", { name: /Logon failures/ })).toBeTruthy();
   expect(screen.queryByRole("tab", { name: /Accounts|Groups and rights|Audit/ })).toBeNull();
@@ -253,8 +254,7 @@ it.each(["ok", "partial", "stale", "processing"] as const)("shows journal facts 
   expect(request.searchParams.get("domain")).toBe("7");
   expect(request.searchParams.get("period")).toBe("2h");
   expect(request.searchParams.get("collapse")).toBe("on");
-  const exportLink = screen.getByRole("link", { name: t("reports.renderer.export_csv") });
-  expect(new URL(exportLink.getAttribute("href")!, window.location.href).searchParams.get("domain")).toBe("7");
+  expect(screen.getByRole("button", { name: t("reports.v2.events.journal.export_csv") })).toBeTruthy();
 
   fireEvent.click(screen.getByRole("tab", { name: /Service events/ }));
   await screen.findByText(t("reports.v2.events.journal.empty"));
@@ -272,7 +272,6 @@ it("shows distinct subjects and links findings and changes by exact ID", async (
   expect(row.getByRole("link", { name: "EXAMPLE\\operator" })).toBeTruthy();
   expect(row.getByRole("link", { name: "192.0.2.10" })).toBeTruthy();
   expect(row.getByRole("link", { name: "dc01.example.test" })).toBeTruthy();
-  expect(row.getByRole("cell", { name: "Network" })).toBeTruthy();
   expect(row.queryByRole("link", { name: /#\d/ })).toBeNull();
   const finding = screen.getByRole("link", { name: /#42/ });
   expect(finding.getAttribute("href")).toBe("/app/report/security.problems?id=42");
@@ -283,7 +282,7 @@ it("shows distinct subjects and links findings and changes by exact ID", async (
     from: windowBounds.from_utc, to: windowBounds.to_utc_exclusive });
 });
 
-it("renders paired actions, a plain workstation, and only distinguishing columns", async () => {
+it("renders paired actions and keeps values in their own columns", async () => {
   journal({ items: [
     event(8, "Credential validation", { event_id: 4625, journal_action: "failed_logon", journal_expandable: true,
       event_count: 1, journal_source_count: 2, journal_finding_id: 43 }),
@@ -297,11 +296,10 @@ it("renders paired actions, a plain workstation, and only distinguishing columns
   expect(failed.getByRole("link", { name: "Problem #43" }).getAttribute("href")).toBe("/app/report/security.problems?id=43");
   expect(screen.getByText(t("reports.v2.events.journal.action.privileged_logon"))).toBeTruthy();
   expect(screen.getByText(t("reports.v2.events.journal.event.4769"))).toBeTruthy();
-  expect(screen.getByRole("cell", { name: "<reported workstation>" })).toBeTruthy();
-  expect(screen.queryByRole("link", { name: "<reported workstation>" })).toBeNull();
-  expect(screen.getByRole("cell", { name: "RDP" })).toBeTruthy();
+  fireEvent.click(screen.getByText(t("reports.v2.events.journal.event.4769")).closest("tr")!);
+  expect(await screen.findByRole("dialog")).toBeTruthy();
   for (const name of ["Computer", "Initiator / on behalf of", "Account", "Time", "Result"])
-    expect(screen.queryByRole("columnheader", { name })).toBeNull();
+    expect(screen.getByRole("columnheader", { name })).toBeTruthy();
 });
 
 it("only loads source rows on expansion and keeps the original query window", async () => {
@@ -348,7 +346,7 @@ it("opens authorized pivots, earlier events and the exact event from the same pa
 it("applies search and result filters in the current domain", async () => {
   const requests = journal();
   await screen.findByText("Logon succeeded");
-  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "synthetic.user" } });
+  fireEvent.change(screen.getByPlaceholderText("Account, computer, address, event"), { target: { value: "synthetic.user" } });
   await waitFor(() => expect(requests.some((url) => url.searchParams.get("q") === "synthetic.user")).toBe(true));
   await chooseOption(screen.getByLabelText("Result", { selector: "button" }), "failure");
   await waitFor(() => expect(requests.some((url) => url.searchParams.get("q") === "synthetic.user" &&
@@ -365,6 +363,49 @@ it("pages with the server cursor and offers the approved row sizes", async () =>
   await screen.findByText("Logon succeeded");
   fireEvent.click(screen.getByRole("button", { name: "100" }));
   await waitFor(() => expect(requests.some((url) => url.searchParams.get("limit") === "100")).toBe(true));
+});
+
+it("restores the selected row and page in the original bounded slice after returning", async () => {
+  window.history.replaceState(null, "", "/app/report/events.journal?domain=7&source_ip=192.0.2.10");
+  journal({ pages: true });
+  await screen.findByText("Page 1 of 2");
+  fireEvent.click(screen.getByRole("button", { name: t("table.next") }));
+  const row = (await screen.findByText("Next page event")).closest("tr")!;
+  const details = new URL(within(row).getByRole<HTMLAnchorElement>("link", { name: "4624" }).href);
+  const back = details.searchParams.get("return_to")!;
+  expect(back).toContain("source_ip=192.0.2.10");
+  cleanup();
+  window.history.replaceState(null, "", back);
+  const requests = journal({ pages: true });
+  await waitFor(() => expect(screen.getByText("Next page event").closest("tr")?.getAttribute("data-selected")).toBe("true"));
+  expect(screen.getByText("Page 2 of 2")).toBeTruthy();
+  const first = requests.find((request) => request.pathname.endsWith("/data"))!;
+  expect(Object.fromEntries(first.searchParams)).toMatchObject({ domain: "7", source_ip: "192.0.2.10",
+    from: windowBounds.from_utc, to: windowBounds.to_utc_exclusive });
+});
+
+it("exports the fixed filtered slice and reports the server's truncation", async () => {
+  const RealURL = URL;
+  vi.stubGlobal("URL", class extends RealURL {
+    static createObjectURL = () => "blob:journal-fixture";
+    static revokeObjectURL = () => undefined;
+  });
+  vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+  window.history.replaceState(null, "", "/app/report/events.journal?domain=7&source_ip=192.0.2.10&computer=dc01.example.test&event_code=4625");
+  const requests = journal();
+  fireEvent.click(await screen.findByRole("button", { name: t("reports.v2.events.journal.export_csv") }));
+  await screen.findByText(t("reports.v2.events.journal.export_truncated"));
+  const csv = requests.find((request) => request.pathname.endsWith("/export.csv"))!;
+  expect(Object.fromEntries(csv.searchParams)).toMatchObject({ domain: "7", source_ip: "192.0.2.10", computer: "dc01.example.test",
+    event_code: "4625", from: windowBounds.from_utc, to: windowBounds.to_utc_exclusive });
+  expect(csv.searchParams.has("cursor")).toBe(false);
+});
+
+it("labels a retained summary without linking to an invented exact event", async () => {
+  const { id: _id, ...record } = event(1, "Logon succeeded", { day: "2026-11-22", summary_key: "a".repeat(64), event_count: 33 });
+  journal({ items: [record] });
+  const summary = await screen.findByText("Summary · Logon succeeded");
+  expect(within(summary.closest("tr")!).queryByRole("link", { name: "4624" })).toBeNull();
 });
 
 it.each([["empty", "No records in the selected period"], ["not_collected", "Journal not loaded"]] as const)("keeps an explicit period and represents %s as one line", async (state, message) => {

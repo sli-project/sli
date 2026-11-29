@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { DataTable, Select, useDateFormatters, type TableColumn } from "../../design-system";
 import { Icon } from "../../design-system/Icon";
 import { periodLabel } from "../../design-system/PeriodPicker";
-import { t, type MessageKey } from "../../i18n";
+import { t } from "../../i18n";
 
 export const sides = ["computer", "user"] as const;
 export type Side = typeof sides[number];
@@ -12,17 +12,22 @@ export type LinkRow = {
   id: string; gpo_guid?: string; gpo_name?: string; scope_name?: string; scope_type?: string;
   scope_dn?: string; path?: string; inherited?: boolean; inheritance_blocked?: boolean;
   order?: number; enabled?: boolean; enforced?: boolean; wmi_filter_id?: string; wmi_name?: string;
-  wmi_state?: string; wmi_queries?: string[];
+  wmi_queries?: string[];
 };
 
-export function PolicyParts({ status }: { status?: string }) {
+export function PolicyParts({ policy }: {
+  policy: { gpo_status?: string; computer_setting_count?: number | null; user_setting_count?: number | null };
+}) {
+  const status = policy.gpo_status;
   return <span className="sli-ds-cell-with-icon">{sides.map((side) => {
     const disabledStatus = side === "computer" ? "ComputerSettingsDisabled" : "UserSettingsDisabled";
     const otherDisabled = side === "computer" ? "UserSettingsDisabled" : "ComputerSettingsDisabled";
     const state = status === disabledStatus || status === "AllSettingsDisabled" ? "configured_disabled"
-      : status === otherDisabled || status === "AllSettingsEnabled" ? "configured_enabled" : "not_observed";
+      : status === otherDisabled || status === "AllSettingsEnabled"
+        ? policy[`${side}_setting_count`] === 0 ? "configured_empty" : "configured_enabled"
+        : "not_observed";
     const label = t("reports.gpo.part_state", { part: t(`reports.gpo.${side}`), state: t(`reports.gpo.${state}`) });
-    return <span key={side} className={state === "configured_enabled" ? undefined : "sli-ds-text-muted"}
+    return <span key={side} className={state === "configured_enabled" ? "sli-ds-text-success" : "sli-ds-text-muted"}
       role="img" aria-label={label} title={label}><Icon name={side}/>
       {state === "configured_disabled" ? <Icon name="close"/> : state === "not_observed" ? <Icon name="info"/> : null}</span>;
   })}</span>;
@@ -41,21 +46,6 @@ export function GpoChangePeriod({ value, onChange, window }: {
       {formatDateTime(window.from_utc)} – {formatDateTime(window.to_utc_exclusive)}
     </span> : null}
   </div>;
-}
-
-export function sourceStatus(status?: string | null) {
-  const values: Record<string, MessageKey> = {
-    observed: "reports.v2.ad.gpo.v2.views.linked_scopes.columns.wmi_state.labels.observed",
-    partial: "reports.v2.ad.gpo.v2.views.linked_scopes.columns.wmi_state.labels.partial",
-    failed: "reports.v2.ad.gpo.v2.views.linked_scopes.columns.wmi_state.labels.failed",
-    access_denied: "reports.v2.ad.gpo.v2.views.linked_scopes.columns.wmi_state.labels.access_denied",
-    parse_error: "reports.v2.ad.gpo.v2.views.linked_scopes.columns.wmi_state.labels.parse_error",
-    no_record: "reports.v2.ad.gpo.v2.views.linked_scopes.columns.wmi_state.labels.no_record",
-    missing_in_source: "reports.gpo.not_observed",
-    not_evaluated: "reports.gpo.not_observed",
-    not_applicable: "reports.v2.ad.gpo.v2.views.linked_scopes.columns.wmi_state.labels.not_applicable",
-  };
-  return t(status && Object.hasOwn(values, status) ? values[status] : "reports.gpo.not_observed");
 }
 
 export function PolicyLinks({ rows, policy, unavailable, truncated }: {
@@ -79,8 +69,8 @@ export function PolicyLinks({ rows, policy, unavailable, truncated }: {
     { key: "enforced", label: t("reports.gpo.enforced"), kind: "boolean" },
     { key: "order", label: t("reports.gpo.order"), kind: "number" },
     { key: "wmi_name", label: t(`${prefix}.wmi.label`), wrap: true, render: (row) => {
-      if (!row.wmi_filter_id && !row.wmi_name && !row.wmi_state) return "—";
-      const summary = [row.wmi_name || row.wmi_filter_id, sourceStatus(row.wmi_state)].filter(Boolean).join(" · ");
+      if (!row.wmi_filter_id && !row.wmi_name) return "—";
+      const summary = row.wmi_name || t("reports.gpo.not_observed");
       return row.wmi_queries?.length ? <details><summary>{summary}</summary>
         <ul>{row.wmi_queries.map((query, index) => <li key={index}>{query}</li>)}</ul>
       </details> : summary;

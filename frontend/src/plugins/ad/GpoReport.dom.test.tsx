@@ -131,6 +131,21 @@ function renderReport() {
   </QueryClientProvider>);
 }
 
+it("keeps source failures off policy rows and mutes only the known empty part", async () => {
+  inventoryPolicies = [{ ...policies[0], gpo_status: "AllSettingsEnabled", computer_setting_count: 3, user_setting_count: 0,
+    reasons: [{ code: "source_failed", category: "unverified", title: "Required source could not be read" },
+      { code: "gpt_unavailable", category: "unverified", title: "GPT unavailable" },
+      { code: "empty_enabled_side", category: "assignment", title: "Enabled side without settings" }] },
+  { ...policies[1], gpo_status: "AllSettingsEnabled", user_setting_count: null }];
+  renderReport();
+  const row = await screen.findByRole("row", { name: /Linked policy/ });
+  expect(row.textContent).not.toMatch(/Required source could not be read|GPT unavailable|Enabled side without settings/);
+  expect(within(row).getByRole("img", { name: "User: Enabled, no settings" }).classList.contains("sli-ds-text-muted")).toBe(true);
+  expect(within(row).getByRole("img", { name: "Computer: Enabled" }).classList.contains("sli-ds-text-muted")).toBe(false);
+  const updated = await screen.findByRole("row", { name: /Updated policy/ });
+  expect(within(updated).getByRole("img", { name: "User: Enabled" })).toBeTruthy();
+});
+
 function openAddress(address: string) {
   cleanup();
   window.history.replaceState(null, "", address);
@@ -484,8 +499,8 @@ it("showcases observed inheritance and WMI in both links views", async () => {
   renderReport();
   fireEvent.click(await screen.findByRole("tab", { name: "Links and inheritance" }));
   const inventory = within(await screen.findByRole("table", { name: "Links and inheritance" }));
-  const row = inventory.getByRole("row", { name: /Linked policy.*Workstations.*OU.*example.test.*Inherited.*Yes.*No.*1.*Windows servers.*Observed/ });
-  fireEvent.click(within(row).getByText("Windows servers · Observed"));
+  const row = inventory.getByRole("row", { name: /Linked policy.*Workstations.*OU.*example.test.*Inherited.*Yes.*No.*1.*Windows servers/ });
+  fireEvent.click(within(row).getByText("Windows servers", { exact: true }));
   expect(within(row).getByText(/SELECT \* FROM Win32_OperatingSystem/)).toBeTruthy();
   expect(within(row).queryByText(/client.*applied/i)).toBeNull();
   openDetails("linked", "links");

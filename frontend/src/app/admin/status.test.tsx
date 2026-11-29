@@ -87,6 +87,25 @@ it.each(["ru", "en"] as const)("names the failed disk measurement and action (%s
   expect(await screen.findByText(t("systemStatus.inboxDiskUnavailable"))).toBeTruthy();
 });
 
+it.each(["en", "ru"] as const)("shows the failed GPO source and observation time once and clears it on recovery (%s)", async (locale) => {
+  setLocale(locale);
+  const observed = "2026-11-14T01:05:00Z";
+  const failedModule = { module_id: "sli.gpo-snapshot", channels: [{ ...agent.modules[0].channels[0], channel: null,
+    gpo_failed_sources: ["acl"], gpo_observed_at: observed }] };
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent, modules: [...agent.modules, failedModule] }]));
+  renderPage();
+  const message = t("systemStatus.gpoSourceFailure", {
+    name: agent.name, source: t("systemStatus.gpoSource.acl"), time: formatDateTime(observed, "UTC"),
+  });
+  expect((await screen.findByText(message)).tagName).toBe("P");
+  expect(screen.getAllByText(message)).toHaveLength(1);
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent, modules: [...agent.modules, {
+    ...failedModule, channels: [{ ...failedModule.channels[0], gpo_failed_sources: [] }],
+  }] }]));
+  await clients[clients.length - 1].invalidateQueries({ queryKey: ["setup-status"] });
+  await waitFor(() => expect(screen.queryByText(message)).toBeNull());
+});
+
 it.each(["en", "ru"] as const)("names the missing authorization in one line and clears it after recovery (%s)", async (locale) => {
   setLocale(locale);
   const worker = { worker_name: "post_collection", label: "Post-collection", state: "warning", status: "failed",

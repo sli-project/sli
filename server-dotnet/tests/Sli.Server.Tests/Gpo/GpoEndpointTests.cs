@@ -161,7 +161,7 @@ public sealed class GpoEndpointTests
     {
         var store=new GpoReportTests.Store();using var host=await Host(store,export:false);using var client=host.GetTestClient();using var response=await client.GetAsync(Prefix+"/export.csv",TestContext.Current.CancellationToken);Assert.Equal(HttpStatusCode.Forbidden,response.StatusCode);Assert.Equal(0,store.Reads);
     }
-    [Fact] public async Task Csv_separates_unverified_information_and_assignment_questions_for_one_policy()
+    [Fact] public async Task Csv_exports_policy_facts_without_source_errors_or_empty_side_reasons()
     {
         var snapshot=GpoReportTests.ReviewSnapshot();snapshot["gpos"]![0]!["source_states"]!["sysvol_gpt"]!["status"]="failed";
         var store=new GpoReportTests.Store { Pair=new JsonObject { ["state"]="available",["current"]=snapshot } };
@@ -170,7 +170,7 @@ public sealed class GpoEndpointTests
         Assert.Equal(HttpStatusCode.OK,response.StatusCode);Assert.Equal("1",Assert.Single(response.Headers.GetValues("X-Sli-Export-Rows")));
         string csv=await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
         Assert.Contains("Непроверенные сведения",csv);Assert.Contains("Вопросы назначения",csv);
-        Assert.Contains("Ошибка обязательного источника",csv);Assert.Contains("Связи не наблюдались",csv);Assert.Contains("Включённая часть без настроек",csv);
+        Assert.DoesNotContain("Ошибка обязательного источника",csv);Assert.Contains("Связи не наблюдались",csv);Assert.DoesNotContain("Включённая часть без настроек",csv);
         Assert.Equal(2,csv.TrimStart('\uFEFF').Split("\r\n",StringSplitOptions.RemoveEmptyEntries).Length);
     }
     [Fact] public async Task Unsupported_scope_never_becomes_all_domains()

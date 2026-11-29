@@ -9,6 +9,7 @@ import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-t
 import definitions from "../../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
 import { OverlayProvider } from "../../design-system";
 import { localeRuntime, setLocale, t } from "../../i18n";
+import { WorkspacePeriodContext } from "../workspace-period";
 import { ReportRenderer } from "./ReportRenderer";
 
 const access = vi.hoisted(() => ({ canManage: true }));
@@ -160,7 +161,7 @@ it("omits the evidence column if a password finding has only a retained sample c
   expect(screen.queryByRole("columnheader", { name: "Evidence" })).toBeNull();
 });
 
-it("opens the finding journal directly and links back to the same problem", async () => {
+it("opens the finding's evidence period and links back to the same problem", async () => {
   const journalKey = "events.journal";
   const journalDefinition = { ...definitions.find((item) => item.key === journalKey), filter_options: {} } as ReportDefinitionDto;
   vi.spyOn(api, "reportV2Definition").mockResolvedValue(journalDefinition);
@@ -169,7 +170,13 @@ it("opens the finding journal directly and links back to the same problem", asyn
     report_key: journalKey,
   });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-  render(<QueryClientProvider client={client}><ReportRenderer reportKey={journalKey} initialSearch="finding=41&domain=7"/></QueryClientProvider>);
+  render(<QueryClientProvider client={client}>
+    <WorkspacePeriodContext.Provider value={{
+      period: { preset: "custom", from: "2026-11-23T00:00:00Z", to: "2026-11-23T01:00:00Z" }, setPeriod: vi.fn(),
+    }}>
+      <ReportRenderer reportKey={journalKey} initialSearch="finding=41&domain=7"/>
+    </WorkspacePeriodContext.Provider>
+  </QueryClientProvider>);
 
   const eventLink = await screen.findByRole<HTMLAnchorElement>("link", { name: "4625" });
   expect(new URL(eventLink.href).pathname).toBe("/app/events/712");
@@ -177,6 +184,8 @@ it("opens the finding journal directly and links back to the same problem", asyn
   expect(screen.getByRole("link", { name: "Problem #41" }).getAttribute("href")).toBe("/app/report/security.problems?id=41&domain=7");
   expect(readJournal).toHaveBeenCalledWith(journalKey, expect.any(URLSearchParams), expect.any(AbortSignal));
   expect(Object.fromEntries(readJournal.mock.calls[0][1])).toMatchObject({ finding: "41", domain: "7" });
+  expect(readJournal.mock.calls[0][1].get("period")).not.toBe("custom");
+  expect(new URLSearchParams(window.location.search).has("period")).toBe(false);
 });
 
 it("submits a classified decision and shows who changed state", async () => {

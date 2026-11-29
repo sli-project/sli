@@ -60,18 +60,20 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
                 from generate_series(1,23000) n;
                 insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
                 select id,((current_date-1)::timestamp at time zone 'UTC')+interval '11 hours'+seconds*interval '1 second',
-                    code,1,actor,'dc01.example.test',address,case when id=24002 then 'dc02.example.test' else 'dc01.example.test' end,
-                    jsonb_build_object('$server_id',case when id=24002 then 900002 else 900001 end,'$channel','Security',
+                    code,1,actor,'dc01.example.test',address,case when id in (24000,24002) then 'dc02.example.test' else 'dc01.example.test' end,
+                    jsonb_build_object('$server_id',case when id in (24000,24002) then 900002 else 900001 end,'$channel','Security',
                         '$provider',case when code=1102 then 'Microsoft-Windows-Eventlog' else 'Microsoft-Windows-Security-Auditing' end,
                         '$principals',jsonb_build_object('TargetUserName',account,'TargetDomainName',
-                            case id when 24001 then 'dc01.example.test' when 24002 then 'REPORTED' when 24020 then null else 'EXAMPLE' end,
+                            case when id=24001 then 'dc01.example.test' when id in (24000,24002) then 'REPORTED' when id=24020 then null else 'EXAMPLE' end,
                             'SubjectUserName',initiator,'SubjectDomainName','EXAMPLE',
+                            'Workstation',case when id between 24014 and 24016 then 'WS-01' end,
                             'IpAddress',case when id between 24014 and 24016 or id=24026 then address end)),
                     jsonb_strip_nulls(jsonb_build_object('Status',status)),
                     jsonb_strip_nulls(jsonb_build_object('LogonType',logon_type,
                         'TargetLogonId',case id when 24021 then '0x42' when 24027 then '0x43' end,
                         'SubjectLogonId',case when id in (24022,24023) then '0x42' when id=24028 then '0x43' end))
                 from (values
+                    (24000,180,4625,'dc01.example.test','пример','operator','192.0.2.10','3','0xc000006d'),
                     (24001,181,4625,'dc01.example.test','пример','operator','192.0.2.10','3','0xc000006a'),
                     (24002,182,4625,'dc01.example.test','ПРИМЕР','operator','192.0.2.10','3','0xc000006d'),
                     (24003,183,4625,'dc01.example.test','other-user','operator','192.0.2.10','3','0xc000006d'),
@@ -143,11 +145,11 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
         Assert.Equal(@"EXAMPLE\ПРИМЕР", group["journal_account"]!.GetValue<string>());
         Assert.Equal(@"EXAMPLE\operator", group["journal_initiator"]!.GetValue<string>());
         Assert.Equal("192.0.2.10", group["journal_address"]!.GetValue<string>());
-        Assert.Null(group["journal_computer"]);
+        Assert.Equal("dc02.example.test", group["journal_computer"]!.GetValue<string>());
         Assert.Equal("3", group["logon_type"]!.GetValue<string>());
         Assert.Equal("failed_logon", group["journal_action"]!.GetValue<string>());
         Assert.Equal(2, group["event_count"]!.GetValue<long>());
-        Assert.Equal(3, group["journal_source_count"]!.GetValue<long>());
+        Assert.Equal(2, group["journal_source_count"]!.GetValue<long>());
         Assert.DoesNotContain(rows, row => row["id"]!.GetValue<long>() is 24020 or 24022);
         Assert.Equal("192.0.2.99", Row(24026)["journal_address"]!.GetValue<string>());
         Assert.Equal("privileged_logon", Row(24021)["journal_action"]!.GetValue<string>());
@@ -167,13 +169,16 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
 
         var paired = await Read(options with { Expand = 24002 }, budgetMs: 2000);
         var evidence = paired["items"]!.AsArray().OfType<JsonObject>().ToArray();
-        Assert.Equal(new long[] { 24002, 24001, 24020 }, evidence.Select(row => row["id"]!.GetValue<long>()));
-        Assert.Equal(new[] { @"REPORTED\ПРИМЕР", @"dc01.example.test\пример", "пример" },
+        Assert.Equal(new long[] { 24002, 24000 }, evidence.Select(row => row["id"]!.GetValue<long>()));
+        Assert.Equal(new[] { @"REPORTED\ПРИМЕР", @"REPORTED\пример" },
             evidence.Select(row => row["journal_reported_account"]!.GetValue<string>()));
-        Assert.Equal(new[] { "dc02.example.test", "dc01.example.test", "dc01.example.test" },
+        Assert.Equal(new[] { "dc02.example.test", "dc02.example.test" },
             evidence.Select(row => row["journal_computer"]!.GetValue<string>()));
-        Assert.Equal(new long[] { 24001, 24002, 24020 },
+        Assert.Equal(new long[] { 24000, 24002 },
             group["_journal_members"]!.AsArray().Select(member => member![0]!.GetValue<long>()).Order());
+        var filtered = await Read(options with { SourceIp = "192.0.2.10", Computer = "DC02.EXAMPLE.TEST", EventCode = 4625 }, limit: 1);
+        Assert.Equal(24002, Assert.Single(filtered["items"]!.AsArray())!["id"]!.GetValue<long>());
+        Assert.False(filtered["has_more"]!.GetValue<bool>());
         var privilegedEvidence = await Read(options with { Expand = 24021 }, budgetMs: 2000);
         Assert.Equal(new long[] { 24022, 24021 }, privilegedEvidence["items"]!.AsArray().Select(row => row!["id"]!.GetValue<long>()));
 
@@ -230,6 +235,39 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
         Assert.Null(before["journal_counts"]);
         Assert.Contains(before["items"]!.AsArray(), row => row!["id"]!.GetValue<long>() == 24010);
         Assert.Empty((await Read(options with { Before = 24011 }, domain: 2))["items"]!.AsArray());
+
+        await using (var seed = await fixture.Pg.OpenAsync(ct))
+            await PostCollectionPostgres.Sql(seed, """
+                insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+                select copy.id,date_trunc('hour',event.time_created_utc)+copy.seconds*interval '1 second',
+                    event_kind,domain_id,actor,target,source,computer,method,outcome,fields
+                from event_hot event cross join (values (24034,179),(24035,599),(24036,600),(24037,1019),(24038,1020)) copy(id,seconds)
+                where event.event_id=24002;
+                """, ct);
+        var slice = options with { SourceIp = "192.0.2.10", Computer = "dc02.example.test", EventCode = 4625 };
+        var start = from.AddHours(1).AddMinutes(3);
+        var end = start.AddMinutes(14);
+        var firstBucket = await Read(slice, start: start, end: end, limit: 1);
+        var secondBucket = await Read(slice, start: start, end: end, limit: 1, cursor: firstBucket["next_cursor"]!.GetValue<string>());
+        var later = Assert.Single(firstBucket["items"]!.AsArray())!;
+        var earlier = Assert.Single(secondBucket["items"]!.AsArray())!;
+        Assert.False(secondBucket["has_more"]!.GetValue<bool>());
+        Assert.Equal(24037, later["id"]!.GetValue<long>());
+        Assert.Equal(24035, earlier["id"]!.GetValue<long>());
+        Assert.Equal(2, later["journal_source_count"]!.GetValue<long>());
+        Assert.Equal(3, earlier["journal_source_count"]!.GetValue<long>());
+        Assert.Equal(start.AddMinutes(7), DateTimeOffset.Parse(later["first_seen_utc"]!.GetValue<string>(), CultureInfo.InvariantCulture));
+        Assert.Equal(end.AddSeconds(-1), DateTimeOffset.Parse(later["last_seen_utc"]!.GetValue<string>(), CultureInfo.InvariantCulture));
+        Assert.Equal(start, DateTimeOffset.Parse(earlier["first_seen_utc"]!.GetValue<string>(), CultureInfo.InvariantCulture));
+        Assert.Equal(start.AddMinutes(7).AddSeconds(-1), DateTimeOffset.Parse(earlier["last_seen_utc"]!.GetValue<string>(), CultureInfo.InvariantCulture));
+
+        long[] ids = [24037, 24036, 24035, 24002, 24000];
+        var lastSources = await Read(slice with { Expand = 24037 }, start: start, end: end, limit: 100);
+        var firstSources = await Read(slice with { Expand = 24035 }, start: start, end: end, limit: 100);
+        var export = await Read(slice with { Collapse = false, IncludePeriodMetadata = true, SourceExport = true },
+            start: start, end: end, limit: 200, includePeriodMetadata: true);
+        Assert.Equal(ids, lastSources["items"]!.AsArray().Concat(firstSources["items"]!.AsArray()).Select(row => row!["id"]!.GetValue<long>()));
+        Assert.Equal(ids, export["items"]!.AsArray().Select(row => row!["id"]!.GetValue<long>()));
 
         async Task<JsonObject> CheckView(string view)
         {

@@ -279,6 +279,34 @@ public sealed class SetupAgentCollectionTests
         ["last_import_at"] = state == "unknown" ? null : DateTimeOffset.UtcNow.ToString("o"),
         ["read_error"] = state == "error", ["pending_since"] = state == "lagging" ? DateTimeOffset.UtcNow.ToString("o") : null });
 
+    [Fact]
+    public async Task System_status_receives_gpo_source_failures_with_the_snapshot_observation_time()
+    {
+        var agents = Agents();
+        agents[0]!["assigned_modules"]!.AsArray().Add(O("""
+            {"module_id":"sli.gpo-snapshot","enabled":true,"config":{"domain_dns":"example.test"}}
+            """));
+        var observed = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var streams = Streams();
+        streams.Add(new JsonObject
+        {
+            ["agent_id"] = "agent-1", ["module_id"] = "sli.gpo-snapshot", ["revision"] = "1",
+            ["last_packet_at"] = observed.AddMinutes(1).ToString("o"),
+            ["last_import_at"] = observed.AddMinutes(2).ToString("o"),
+            ["gpo_failed_sources"] = new JsonArray("acl"), ["gpo_observed_at"] = observed.ToString("o"),
+        });
+        await using var fixture = new InstallationFixture();
+        Configure(fixture, agents, streams, Controllers());
+        await fixture.StartAsync();
+        var (status, body) = await fixture.SendAsync("GET", "/api/v1/setup/status");
+        Assert.Equal(200, status);
+        var agent = Assert.Single(body["agent_collection"]!["items"]!.AsArray())!;
+        var module = Assert.Single(agent["modules"]!.AsArray(), row => T(row?["module_id"]) == "sli.gpo-snapshot")!;
+        var channel = Assert.Single(module["channels"]!.AsArray())!;
+        Assert.Equal("acl", T(Assert.Single(channel["gpo_failed_sources"]!.AsArray())));
+        Assert.Equal(observed.ToUnixTimeMilliseconds(), DateTimeOffset.Parse(T(channel["gpo_observed_at"])).ToUnixTimeMilliseconds());
+    }
+
     [Theory]
     [InlineData(true, "error", false)]
     [InlineData(false, "current", true)]

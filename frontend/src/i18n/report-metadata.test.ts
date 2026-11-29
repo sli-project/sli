@@ -147,12 +147,12 @@ it("localizes user information independently of confirmed reasons and keeps unkn
 
 it("localizes GPO categories, priorities and next steps without adding a deviation", () => {
   setLocale("en");
-  const reason = { code: "empty_enabled_side", title: "Включённая часть без настроек", category: "assignment", priority: "low", next: "Открыть исходный XML Get-GPOReport и проверить расширения", fact: "synthetic-fact" };
+  const reason = { code: "unlinked", title: "Нет связей", category: "assignment", priority: "low", next: "Проверить назначение политики", fact: "synthetic-fact" };
   const raw = { reasons: [reason], reason_titles: null, assignment_titles: reason.title, next_step: reason.next };
   const localized = localizeReportRow("ad.gpo.v2", raw);
   expect(localized.reason_titles).toBeNull();
-  expect(localized.assignment_titles).toBe("Enabled side without settings");
-  expect(localized.next_step).toBe("Open the source Get-GPOReport XML and inspect extensions");
+  expect(localized.assignment_titles).toBe("No links observed");
+  expect(localized.next_step).toBe("Confirm the GPO purpose and whether it should be retained");
   expect((localized.reasons as Array<typeof reason>)[0].fact).toBe("synthetic-fact");
   expect((localized.reasons as Array<typeof reason>)[0].priority).toBe("low");
   const definition = localizeReportDefinition(({ ...gpoDeclaration.declaration, filter_options: {} } as unknown as ReportDefinitionDto));
