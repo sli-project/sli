@@ -9,9 +9,9 @@ import { useEffectiveAccess, useTimeZone } from "../../app/App";
 import { defaultValues, searchFromValues, valuesFromSearch } from "../../app/report-v2/state";
 import { ReportDenied } from "../../app/report-v2/ReportDenied";
 import { selectedDomain, withDomain } from "../../app/domain-navigation";
-import { ACTION_FILTERS, FILE_AUDIT_TABS, appliedFileAuditValues, fileAuditFields, fileAuditFilterValues, fileAuditHref,
+import { FILE_AUDIT_TABS, appliedFileAuditValues, fileAuditFields, fileAuditFilterValues, fileAuditHref,
   fileAuditPageSize, fileAuditPageSizes, fileAuditParams, fileAuditReturnHref, fileAuditShare, isFileActivityView, tabTitle,
-  type ActionFilter, type FileServerView, type FileAuditTab, type FileAuditRow as Row } from "./report";
+  type FileServerView, type FileAuditTab, type FileAuditRow as Row } from "./report";
 import { fileServerColumns } from "./FileAuditCells";
 import { FileAuditActivityDetails, fileActivityColumns } from "./FileAuditActivity";
 import { FileAuditObjectWorkspace } from "./FileAuditObjectWorkspace";
@@ -23,32 +23,28 @@ const minute = () => new Date(Math.floor(Date.now() / 60_000) * 60_000);
 const viewOf = (key: string): FileServerView => FILE_AUDIT_TABS.find(tab => tab === key) ?? "overview";
 const viewTitle = (key: FileServerView) => key === "actions" || key === "overview" || key === "permissions"
   ? t(`file-audit.screen.${key}`) : tabTitle(key);
-const filterOf = (key: string, search: URLSearchParams): ActionFilter =>
-  ACTION_FILTERS.find(filter => filter === search.get("action_filter"))
-  ?? ACTION_FILTERS.find(filter => filter === key)
-  ?? (search.get("operation") === "delete" ? "delete" : search.get("operation") === "write" ? "changes" : "all");
-const actionSource = (filter: ActionFilter): FileAuditTab =>
-  filter === "permission-changes" || filter === "access-denials" || filter === "out-of-hours" ? filter : "actions";
 
 export function FileAuditReport({ definition: initial }: { definition: ReportDefinitionDto }) {
   const access = useEffectiveAccess();
   const { timeZone } = useTimeZone();
   const [entrySearch] = useState(() => new URLSearchParams(window.location.search));
   const requested = entrySearch.get("tab") ?? initial.key.slice("file-audit.".length);
-  const [view, setView] = useState<FileServerView>(() => viewOf(requested));
-  const [filter, setFilter] = useState(() => filterOf(requested, entrySearch));
-  const tab = view === "actions" ? actionSource(filter) : view;
+  const legacyFilter = requested === "actions" ? entrySearch.get("action_filter") : null;
+  const [view, setView] = useState<FileServerView>(() => viewOf(
+    legacyFilter === "permission-changes" || legacyFilter === "access-denials" || legacyFilter === "out-of-hours" ? legacyFilter : requested));
+  const tab = view;
   const activity = isFileActivityView(tab);
   const [values, setValues] = useState<FilterValues>(() => ({
     period: { preset: "24h" }, include_nested: "true", ...defaultValues(initial), ...valuesFromSearch(initial, entrySearch),
     source_kind: "server", file_server_domain: selectedDomain(window.location.search) ?? undefined,
     ...Object.fromEntries(["source_instance_id", "device_id", "snapshot_id", "path_search", "account_search", "record_unit", "operation"].flatMap(key =>
       entrySearch.get(key) ? [[key, entrySearch.get(key)!]] : [])),
+    ...(legacyFilter === "delete" ? { operation: "delete" } : legacyFilter === "changes" ? { activity: "changes" } : {}),
   }));
   const selectedShares = Array.isArray(values.share) ? values.share : [];
   const selectedShare = selectedShares.length > 1 ? "selected-resources" : selectedShares[0];
   const filterValues = useMemo(() => ({ ...values, share: selectedShare, path_search: values.path_search ?? values.path,
-    operation: filter === "delete" && view === "actions" ? "delete" : values.operation }), [values, selectedShare, filter, view]);
+    operation: values.activity === "changes" ? "changes" : values.operation }), [values, selectedShare]);
   const [pages, setPages] = useState<Array<string | null>>([entrySearch.get("cursor")]);
   const [firstPage, setFirstPage] = useState(Math.max(0, Number(entrySearch.get("page_index")) || 0));
   const [selectedId, setSelectedId] = useState<string | null>(entrySearch.get("detail_row"));
@@ -76,8 +72,7 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
     deviations_only: view === "overview" ? values.deviations_only : undefined,
     show_all_resources: view === "overview" ? values.show_all_resources : undefined,
     account_search: activity ? values.account_search : undefined,
-    operation: filter === "delete" && view === "actions" ? "delete" : values.operation,
-    activity: filter === "changes" && view === "actions" ? "changes" : undefined };
+    activity: view === "actions" ? values.activity : undefined };
   const baseParams = definition ? fileAuditParams(definition, requestValues, timeZone, null, anchor, pageSize) : null;
   const params = definition ? fileAuditParams(definition, requestValues, timeZone, pages.at(-1), anchor, pageSize) : null;
   const data = useQuery({ queryKey: ["report-v2", "file-audit", session, "data", reportKey, params?.toString()],
@@ -108,18 +103,13 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
       void api.refreshFileAuditCatalogs().catch(() => { /* Agents also refresh the catalog on check-in. */ });
   }, [view, session, canRefreshCatalog, denied]);
   const switchView = (next: string) => {
-    reset(); setView(next as FileServerView); setFilter("all");
+    reset(); setView(next as FileServerView);
     setValues(current => ({ ...current, operation: undefined, activity: undefined, record_unit: undefined }));
-  };
-  const selectFilter = (next: ActionFilter) => {
-    reset(); setFilter(next);
-    setValues(current => ({ ...current, operation: undefined, record_unit: undefined }));
   };
   const makeListSearch = () => {
     const search = searchFromValues(definition ?? initial, requestValues);
     search.delete("file_server_domain");
     search.set("tab", view);
-    if (view === "actions") search.set("action_filter", filter);
     search.set("limit", String(pageSize)); search.set("fa_anchor", anchor.toISOString());
     for (const key of ["source_instance_id", "device_id", "snapshot_id", "path_search", "account_search", "record_unit"])
       if (typeof requestValues[key] === "string" && requestValues[key])
@@ -248,10 +238,6 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
         </>}
         tabs={<>
           <TabList label={t("file-audit.title")} variant="underline"/>
-          {view === "actions" && !denied ? <div className="sli-file-audit__segments" role="group" aria-label={title}>
-            {ACTION_FILTERS.filter(key => !access || currentKeys.has('file-audit.' + actionSource(key))).map(key =>
-              <Button key={key} aria-pressed={filter === key} onClick={() => selectFilter(key)}>{t(`file-audit.filters.${key}`)}</Button>)}
-          </div> : null}
           {activity && !denied ? <div className="sli-ds-table__toolbar" data-align="start">
             <FilterBar layout="inline" applyInline compact primaryKeys={activityFields.map(field => field.key)}
               fields={activityFields} values={filterValues}
@@ -262,10 +248,10 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
                 }
                 reset();
                 const samePath = next.path_search === filterValues.path_search;
-                if (next.operation !== filterValues.operation) setFilter("all");
                 setValues({ ...next, share: next.share === selectedShare ? values.share : next.share ? [String(next.share)] : undefined,
                   path: samePath ? values.path : undefined, path_search: samePath ? values.path_search : next.path_search,
-                  operation: next.operation === filterValues.operation ? values.operation : next.operation });
+                  operation: next.operation === "changes" ? undefined : next.operation,
+                  activity: next.operation === "changes" ? "changes" : undefined });
               }}/>
           </div> : null}
         </>}

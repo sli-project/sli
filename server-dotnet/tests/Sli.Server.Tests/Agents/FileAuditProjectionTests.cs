@@ -157,6 +157,65 @@ public class FileAuditProjectionTests
         var outside=FileAuditActivityRules.Evaluate(actions,config,"a","h",[],calendar).Results;
         Assert.Equal(2,outside.OfType<JsonObject>().Count(x=>x["rule_code"]!.GetValue<string>()=="file-audit.out-of-hours"));
     }    [Fact]
+    public void Stand_shaped_bursts_distinguish_signed_file_kind_from_missing_kind_after_rename()
+    {
+        const string root = @"C:\SLI-Lab-Files\Обмен";
+        var config = new JsonObject
+        {
+            ["roots"] = new JsonArray(new JsonObject { ["collection_scope_id"] = "scope", ["path"] = root, ["important"] = false }),
+            ["service_account_exclusions"] = new JsonArray(),
+            ["mass_operation_files"] = 100, ["mass_operation_seconds"] = 300,
+        };
+        JsonArray Burst(string name, string start, string end, bool signed)
+        {
+            var actions = new JsonArray();
+            for (int index = 1; index <= 110; index++)
+            {
+                string path = $@"{root}\{name}\doc-{index:000}.txt";
+                int record = 27774020 - (110 - index) * 4;
+                var open = Item(record, 4656, path, 0x2);
+                open["observed_at"] = start;
+                if (signed) open["signed_object_kind"] = "file";
+                var first = Item(record + 1, 4663, path, 0x2);
+                first["observed_at"] = start;
+                var last = Item(record + 2, 4663, path, 0x2);
+                last["observed_at"] = end;
+                var right = Item(record + 3, 4663, path, 0x10000);
+                right["observed_at"] = end;
+                var prior = new JsonArray(open, first, last, right);
+                foreach (var item in new[] { first, last, right })
+                    foreach (var action in FileAuditCorrelation.ProjectActions(item, prior))
+                        actions.Add(action!.DeepClone());
+            }
+            return actions;
+        }
+
+        var earlier = Burst("burst-20261128-065249", "2026-11-28T10:52:49+04:00", "2026-11-28T10:52:49+04:00", signed: true);
+        var later = Burst("burst-20261128-101623", "2026-11-28T14:16:23+04:00", "2026-11-28T14:16:44+04:00", signed: false);
+        Assert.Equal(330, later.Count);
+        Assert.All(later, action => Assert.Equal("unknown", action!["object_type"]!.ToString()));
+        var unknown = FileAuditActivityRules.Evaluate(later, config, "a", "h", [], null);
+        Assert.True(unknown.MissingKinds);
+        Assert.Empty(unknown.Results);
+        var retained = Assert.Single(FileAuditActivityRules.Evaluate(earlier, config, "a", "h", [], null).Results)!;
+        Assert.Equal(110, retained["details"]!["distinct_files"]!.GetValue<int>());
+
+        const string oldPath = root + @"\burst-20261128-101623\doc-110.txt";
+        var sourceOpen = Item(27774020, 4656, oldPath);
+        sourceOpen["observed_at"] = "2026-11-28T14:16:43+04:00";
+        sourceOpen["signed_object_kind"] = "file";
+        var sourceRight = Item(27774021, 4663, oldPath);
+        sourceRight["observed_at"] = "2026-11-28T14:16:44+04:00";
+        var destination = Item(27774022, 4656, oldPath + ".locked", 0x80);
+        destination["observed_at"] = "2026-11-28T14:16:44.003+04:00";
+        destination["facts"]!["handle_id"] = 69;
+        var renamed = Assert.Single(FileAuditCorrelation.ProjectActions(destination, new JsonArray(sourceOpen, sourceRight)))!;
+        Assert.Equal("rename", renamed["operation"]!.ToString());
+        Assert.Equal("file", renamed["object_type"]!.ToString());
+        Assert.Equal(oldPath, renamed["old_path"]!.ToString());
+    }
+
+    [Fact]
     public void CalendarAcceptsPythonIsoWeekAndTruncatesFractionalMicroseconds()
     {
         var type=typeof(Sli.Server.Agents.Ingress.AgentFileAuditValidator).Assembly.GetType("Sli.Server.Agents.FileAudit.WorkingTime")!;
