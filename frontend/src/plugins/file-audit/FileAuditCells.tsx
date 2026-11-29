@@ -199,7 +199,6 @@ function ResourceDate({ value, href, open }: { value: unknown; href?: string; op
 const resourceAuditReasons: Record<string, MessageKey> = {
   sacl_missing: "file-audit.screen.sacl_missing",
   policy_missing: "file-audit.screen.audit_policy_missing",
-  policy_not_assigned: "file-audit.audit.policy_not_assigned",
   agent_unavailable: "file-audit.audit.agent_unavailable",
   rights_missing: "file-audit.audit.rights_missing",
   security_privilege_missing: "file-audit.audit.rights_missing",
@@ -239,7 +238,7 @@ function FileAuditReceipt({ row }: { row: FileAuditRow }) {
       Date.parse(receipt.observed_at) >= (Date.parse(String(row.audit_received_at)) || 0))) {
     const code = receipt.reason_code?.split(":")[0] ?? "";
     if (receipt.state === "verified" && row.audit_state === "disabled" && row.audit_reason === "policy_not_assigned")
-      return <>{t("file-audit.audit.policy_not_assigned")}</>;
+      return null;
     const reason = Object.hasOwn(resourceAuditReasons, code) ? resourceAuditReasons[code]
       : receipt.state === "verified" ? "file-audit.audit.check_confirmed"
       : receipt.state === "partial" ? "file-audit.screen.check_partial" : "file-audit.screen.audit_failed";
@@ -248,6 +247,7 @@ function FileAuditReceipt({ row }: { row: FileAuditRow }) {
       : t(reason)}</small>;
   }
   const reason = typeof row.audit_reason === "string" ? row.audit_reason.split(":")[0] : "";
+  if (reason === "policy_not_assigned") return null;
   if (Object.hasOwn(resourceAuditReasons, reason)) return <>{t(resourceAuditReasons[reason])}</>;
   if (row.audit_state === "enabled" && row.audit_checked_at) return <>{t("file-audit.audit.check_confirmed")}</>;
   return row.audit_state === "disabled" ? <>{t("file-audit.audit.not_checked")}</> : null;

@@ -13,10 +13,12 @@ import { FILE_AUDIT_TABS, appliedFileAuditValues, fileAuditFields, fileAuditFilt
   fileAuditPageSize, fileAuditPageSizes, fileAuditParams, fileAuditReturnHref, fileAuditShare, isFileActivityView, tabTitle,
   type FileServerView, type FileAuditTab, type FileAuditRow as Row } from "./report";
 import { fileServerColumns } from "./FileAuditCells";
-import { FileAuditActivityDetails, fileActivityColumns } from "./FileAuditActivity";
+import { actionTotal, FileAuditActivityDetails, fileActivityColumns } from "./FileAuditActivity";
 import { FileAuditObjectWorkspace } from "./FileAuditObjectWorkspace";
 import { useResourceAuditControls } from "./ResourceAuditControls";
 import { formatNumber } from "../../shared/format";
+import { formatDateTime } from "../../shared/date-time";
+import { WorkingScheduleSettings } from "../../app/admin/platform-settings";
 import "./file-audit.css";
 
 const minute = () => new Date(Math.floor(Date.now() / 60_000) * 60_000);
@@ -32,7 +34,7 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
   const legacyFilter = requested === "actions" ? entrySearch.get("action_filter") : null;
   const [view, setView] = useState<FileServerView>(() => viewOf(
     legacyFilter === "permission-changes" || legacyFilter === "access-denials" || legacyFilter === "out-of-hours" ? legacyFilter : requested));
-  const [objectList, setObjectList] = useState(entrySearch.get("view") !== "rows");
+  const [objectList, setObjectList] = useState(entrySearch.get("view") === "objects");
   const [compareMode, setCompareMode] = useState(entrySearch.get("mode") === "comparison");
   const comparingList = view === "permission-changes" && compareMode;
   const tab = comparingList ? "permissions" : view;
@@ -72,7 +74,7 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
   const pageSize = fileAuditPageSize(requestedSize, definition?.limits.max ?? initial.limits.max);
   const requestValues: FilterValues = { ...values,
     view: tab === "permissions" && (objectList || comparingList) ? "objects" : undefined,
-    source_kind: view === "audit-state" ? undefined : values.source_kind,
+    source_kind: values.source_kind,
     path_search: activity || view === "overview" ? values.path_search : undefined,
     deviations_only: view === "overview" ? values.deviations_only : undefined,
     show_all_resources: view === "overview" ? values.show_all_resources : undefined,
@@ -81,9 +83,11 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
     activity: view === "actions" ? values.activity : undefined };
   const baseParams = definition ? fileAuditParams(definition, requestValues, timeZone, null, anchor, pageSize) : null;
   const params = definition ? fileAuditParams(definition, requestValues, timeZone, pages.at(-1), anchor, pageSize) : null;
+  const opensObject = view === "permissions" && entrySearch.has("object_path") && entrySearch.has("snapshot_id")
+    && baseParams?.getAll("share").length === 1;
   const data = useQuery({ queryKey: ["report-v2", "file-audit", session, "data", reportKey, params?.toString()],
-    queryFn: () => api.reportV2Data(reportKey, params!), enabled: Boolean(params && definition?.access?.allowed !== false && !definitionQuery.error),
-    retry: false, refetchOnWindowFocus: false,
+    queryFn: () => api.reportV2Data(reportKey, params!), enabled: Boolean(params && !workspace && !opensObject && definition?.access?.allowed !== false && !definitionQuery.error),
+    retry: false, refetchOnWindowFocus: false, staleTime: 30_000,
     refetchInterval: query => view === "audit-state" && query.state.data?.items.some(row =>
       row.audit_state === "applying" || row.audit_state === "restoring" || row.check_pending === true) ? 5_000 : false });
   const result = data.data;
@@ -165,7 +169,7 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
       window.history.replaceState(window.history.state, "", href);
     }
   };
-  const directObject = view === "permissions" && entrySearch.get("object_path") && entrySearch.get("snapshot_id") && baseParams?.getAll("share").length === 1
+  const directObject = opensObject && baseParams
     ? { snapshot: entrySearch.get("snapshot_id")!, path: entrySearch.get("object_path")!, params: baseParams.toString(),
       back: fileAuditReturnHref(entrySearch.get("return_to")) ?? fileAuditHref("permissions", baseParams, undefined, { object_path: null }) } : null;
   const object = workspace ?? directObject;
@@ -183,7 +187,7 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
   const filterOptions = result?.filter_options ?? (lastOptions?.key === optionKey ? lastOptions.options : undefined);
   const serverOptions = filterOptions?.source_instance_id ?? [];
   const previousOptions = definition?.filter_options?.source_instance_id ?? [];
-  const servers = [{ value: "", label: t(view === "audit-state" ? "reports.metadata.all_computers" : "file-audit.screen.all_servers") }, ...(result ? serverOptions : previousOptions)];
+  const servers = [{ value: "", label: t("file-audit.screen.all_servers") }, ...(result ? serverOptions : previousOptions)];
   const shareOptions = (filterOptions?.share ?? definition?.filter_options?.share ?? []).filter(option => {
     if (!values.source_instance_id) return true;
     try { return JSON.parse(option.value)[1] === values.source_instance_id; } catch { return false; }
@@ -192,7 +196,7 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
     reset();
     setValues(current => ({ ...current, source_instance_id: source || undefined, share: undefined, path: undefined, device_id: undefined, snapshot_id: undefined }));
   };
-  const serverSelect = <Select label={t(view === "audit-state" ? "systemStatus.computer" : "file-audit.workspace.server")} options={servers}
+  const serverSelect = <Select label={t("file-audit.workspace.server")} options={servers}
     value={String(values.source_instance_id ?? "")} onChange={selectServer}/>;
   const shares = [
     { value: "", label: t("file-audit.activity.all_resources") },
@@ -209,12 +213,18 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
   };
   const title = viewTitle(view);
   const reason = result?.coverage.reason;
-  const emptyMessage = result?.state === "not_collected" ? "file-audit.screen.empty_setup"
+  const scheduleMissing = reason === "schedule_not_configured";
+  const canSetSchedule = access?.platform_owner || access?.capabilities.includes("access.manage");
+  const filtered = Boolean(values.path_search || values.path || values.account_search || values.source_instance_id
+    || values.operation || values.activity || selectedShares.length);
+  const latest = typeof result?.coverage.latest_activity_at === "string"
+    ? formatDateTime(result.coverage.latest_activity_at, timeZone, { seconds: true }) : null;
+  const emptyMessage = scheduleMissing ? "file-audit.activity.no_schedule"
+    : result?.state === "not_collected" ? "file-audit.screen.empty_setup"
     : tab === "permissions" && (objectList || comparingList) ? "file-audit.workspace.audit_missing"
     : view === "permissions" ? "file-audit.screen.empty_permissions"
     : view === "overview" && values.show_all_resources !== "true" && values.deviations_only !== "true" ? "file-audit.overview.empty_audited"
     : view === "overview" || view === "audit-state" ? "file-audit.screen.empty_resources"
-    : reason === "schedule_not_configured" ? "file-audit.activity.no_schedule"
     : reason === "full_activity_not_collected" ? "file-audit.screen.empty_activity_not_collected"
     : pageIndex > 0 ? "file-audit.screen.empty_page"
     : view === "mass-operations" ? "file-audit.activity.no_mass_operations"
@@ -222,24 +232,40 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
     : tab === "access-denials" ? "file-audit.activity.no_denials"
     : tab === "out-of-hours" ? "file-audit.activity.no_out_of_hours"
     : "file-audit.screen.empty_actions";
-  const tabItems = FILE_AUDIT_TABS.map(key => ({ key, label: viewTitle(key) }));
+  const tabItems = FILE_AUDIT_TABS.filter(key => key !== "out-of-hours" || view === key || canSetSchedule
+    || result?.coverage.schedule_configured !== false).map(key => ({ key, label: viewTitle(key) }));
   const count = result?.filtered_count;
   const activityFields = activity ? fileAuditFields(tab, servers, shares) : [];
   const resourceTotals = result?.coverage.audit_resources as { shares?: number; audited?: number } | undefined;
   const showAll = values.show_all_resources === "true";
-  const canSetSchedule = access?.platform_owner || access?.capabilities.includes("access.manage");
   const exportControl = exportHref && reason !== "schedule_not_configured" && reason !== "full_activity_not_collected"
     ? <a className="sli-ds-button" href={exportHref} download>
     {(result?.filtered_count ?? 0) > 10_000 && activity
       ? t("file-audit.activity.export_limit", { count: formatNumber(10_000) }) : t("reports.renderer.export_csv")}
   </a> : null;
+  const columns = activity ? fileActivityColumns(tab, definition?.columns ?? [], selectedId, definition?.row_key ?? "id", open)
+    : fileServerColumns(tab, definition?.columns ?? [], baseParams, canPermissions, open, hrefFor, () => void data.refetch(), currentKeys,
+      tab === "permissions" && (objectList || comparingList));
+  const optionalColumns: Record<string, ((row: Row) => unknown) | undefined> = view === "audit-state" ? {
+    audit_received_at: row => row.audit_received_at,
+    audit_checked_at: columns.find(column => column.key === "audit_checked_at")?.value,
+  } : view === "overview" ? {
+    top_fact: row => row.top_fact, action_observations: row => row.action_observations || undefined,
+    permission_changes: row => row.permission_changes || row.permission_change_count_max || undefined,
+    latest_change_at: row => row.latest_change_at,
+  } : view === "mass-operations" ? { problem: row => row.problem_id } : {};
+  const tableRows = view === "audit-state" ? resources.displayRows : rows;
+  const visibleColumns = result?.has_more || pageIndex > 0 ? columns : columns.filter(column => {
+    const value = optionalColumns[column.key];
+    return !value || tableRows.some(row => value(row) != null);
+  });
   return <div className="sli-file-audit">
     <Tabs items={tabItems} active={view} onChange={switchView}>
       <ReportLayout title={t("file-audit.title")}
         tabbed state={state} busy={data.isFetching && !data.isLoading}
         controls={{
           scope: activity || view === "overview" ? undefined : serverSelect,
-          period: view === "permissions" || view === "audit-state" ? undefined : { value: period,
+          period: view === "permissions" || view === "audit-state" || scheduleMissing ? undefined : { value: period,
             presets: ["24h", "7d", "30d", "custom"], precision: "datetime-local", showPrevious: false, strictRange: true,
             bounds: baseParams ? { from: baseParams.get("from")!, to: baseParams.get("to")! } : undefined,
             onChange: next => { reset(); setAnchor(minute()); setValues(appliedFileAuditValues({ ...values, period: next }, values, timeZone)); } },
@@ -265,7 +291,7 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
             quickFilters={view === "permissions" ? <Checkbox checked={!objectList} onChange={event => {
               reset(); setObjectList(!event.target.checked);
             }}>{t("file-audit.workspace.findings_only")}</Checkbox> : undefined}/> : null}
-          {activity && !denied ? <div className="sli-ds-table__toolbar" data-align="start">
+          {activity && !denied && !scheduleMissing && (rows.length > 0 || filtered) ? <div className="sli-ds-table__toolbar" data-align="start">
             <FilterBar layout="inline" applyInline compact primaryKeys={activityFields.map(field => field.key)}
               fields={activityFields} values={filterValues}
               onApply={next => {
@@ -318,22 +344,20 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
           {view === "audit-state" ? resources.errors.map(error => <p key={error} role="alert">{error}</p>) : null}
           {rows.length === 0 && pageIndex === 0 ? <>
             <p role="status">{t(emptyMessage)}</p>
-            {reason === "schedule_not_configured" && canSetSchedule ? <a className="sli-ds-button" href="/app/platform-settings#settings-time">
-              {t("file-audit.activity.set_schedule")}
-            </a> : null}
-          </> : <DataTable caption={title} compact density="compact" columns={[
+            {latest ? <p>{t("file-audit.activity.latest", { time: latest })}</p> : null}
+            {scheduleMissing && canSetSchedule ? <WorkingScheduleSettings onSaved={retry}/> : null}
+          </> : !tableRows.length && !result.has_more && pageIndex === 0 ? resources.toolbar
+            : <DataTable caption={title} compact density="compact" columns={[
             ...(view === "audit-state" && resources.column ? [resources.column] : []),
-            ...(activity ? fileActivityColumns(tab, definition.columns, selectedId, definition.row_key, open)
-              : fileServerColumns(tab, definition.columns, baseParams, canPermissions, open, hrefFor, () => void data.refetch(), currentKeys,
-                  tab === "permissions" && (objectList || comparingList))),
+            ...visibleColumns,
           ]}
-            rows={view === "audit-state" ? resources.displayRows : rows} rowKey={row => String(row[definition.row_key])} selectedKey={selectedId}
+            rows={tableRows} rowKey={row => String(row[definition.row_key])} selectedKey={selectedId}
             emptyContent={<p role="status">{t(emptyMessage)}</p>}
             onRowClick={activity ? open : undefined}
             renderExpandedRow={activity ? row => <FileAuditActivityDetails view={tab} row={row} declared={definition.columns}
               params={baseParams} session={session} canPermissions={canPermissions}
               back={listHref + "&detail_row=" + encodeURIComponent(String(row[definition.row_key]))}/> : undefined}
-            toolbar={view === "audit-state" ? resources.toolbar : undefined}
+            toolbar={view === "audit-state" ? resources.toolbar : view === "actions" ? actionTotal(result.coverage.action_observation_count) : undefined}
             total={result.filtered_count}
             pageSize={{ value: pageSize, options: fileAuditPageSizes(definition.limits.max), onChange: size => {
               reset(); setRequestedSize(size); try { localStorage.setItem(preference, String(size)); } catch { /* optional preference */ }

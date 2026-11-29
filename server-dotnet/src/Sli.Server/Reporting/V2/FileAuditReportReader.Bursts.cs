@@ -8,11 +8,15 @@ namespace Sli.Server.Reporting.V2;
 public sealed partial class FileAuditReportReader
 {
     private const string FileBurstUnit = "file_burst";
-    private const string MassRowsSql =
+    internal const string MassRowsSql =
         "select sli_plugin_file_audit.report_rows($1::jsonb,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) as data";
+    internal const string LegacyActionGroupsSql =
+        "select public.file_action_group_page466($1::jsonb,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) as data";
+    internal const string ActionSeriesSql =
+        "select public.file_action_series488($1::jsonb,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) as data";
 
     private static async Task<JsonObject> ReadBurstScreenAsync(ISemanticSession session, ReportQueryContext context,
-        string tab, JsonArray roots, DateTime from, DateTime to, JsonObject options, bool accessChecks, CancellationToken ct)
+        string tab, JsonArray roots, DateTime from, DateTime to, JsonObject options, bool accessChecks, bool actionBatches, CancellationToken ct)
     {
         var scan = options.Copy();
         scan.Remove("at");
@@ -24,17 +28,36 @@ public sealed partial class FileAuditReportReader
         var pathSearch = Text(context.Params, "path_search");
         var exactPath = Text(context.Params, "path");
         bool nested = context.Params.Text("include_nested", "true") == "true";
-        async Task<List<JsonObject>> Read(string sql, string sourceTab, bool checks = false)
+        var employee = Text(context.Params, "employee");
+        var search = Text(context.Params, "account_search");
+        var rootPaths = roots.OfType<JsonObject>().ToDictionary(ShareKey, root => Text(root, "path"));
+        bool pagedActions = actionBatches && tab == "actions" && search is null && pathSearch is null
+            && (exactPath is null || nested && rootPaths.Count == 1 && EqualPath(exactPath, rootPaths.Values.Single()));
+        async Task<JsonObject> Query(string sql, string sourceTab, string? path, bool descendants, string? selectedOperation,
+            JsonObject paging, int size)
+        {
+            var data = (await session.QueryAsync(sql, ct, roots, sourceTab, from, to, path, descendants,
+                employee, selectedOperation, paging, size))[0]!["data"]!.AsObject();
+            if (data["service_filter_version"]?.GetValue<int>() != 1)
+                throw new InvalidDataException("file_audit_report_version_invalid");
+            return data;
+        }
+
+        long? projectedTotal = null;
+        async Task<List<JsonObject>> Read(string sql, string sourceTab, bool checks = false, bool bulk = false, bool candidates = false)
         {
             var rows = new List<JsonObject>();
             var cursor = scan.Copy();
+            if (actionBatches && bulk) cursor["internal_batch"] = true;
+            if (candidates) cursor["burst_partition"] = "candidates";
             if (checks && pathSearch is not null) cursor["path_search"] = pathSearch;
+            if (checks && pagedActions) cursor["checks_and_totals"] = true;
             while (true)
             {
-                var response = (await session.QueryAsync(sql, ct, roots, sourceTab, from, to, checks ? exactPath : null, !checks || nested,
-                    Text(context.Params, "employee"), checks ? "access_check" : null, cursor, 200))[0]!["data"]!.AsObject();
-                if (response["service_filter_version"]?.GetValue<int>() != 1)
-                    throw new InvalidDataException("file_audit_report_version_invalid");
+                var response = await Query(sql, sourceTab, checks ? exactPath : null, !checks || nested,
+                    checks ? pagedActions ? operation : "access_check" : null, cursor, actionBatches && bulk ? 4096 : 200);
+                if (checks && pagedActions)
+                    projectedTotal ??= Array(response["action_totals"]).Sum(row => row!["count"]!.GetValue<long>());
                 rows.AddRange(Array(response["items"]).OfType<JsonObject>().Select(row => row.Copy()));
                 if (!response.Flag("has_more") || response["after"] is not JsonObject next) return rows;
                 cursor["at"] = next["at"]?.DeepClone();
@@ -42,8 +65,8 @@ public sealed partial class FileAuditReportReader
             }
         }
 
-        var actions = await Read(FileActionGroupsSql, "actions");
-        var rootPaths = roots.OfType<JsonObject>().ToDictionary(ShareKey, root => Text(root, "path"));
+        var actions = await Read(tab == "actions" && !pagedActions ? FileActionGroupsSql : LegacyActionGroupsSql, "actions",
+            bulk: true, candidates: pagedActions || actionBatches && tab == "mass-operations");
         var rows = BuildBurstRows(actions, rootPaths);
         if (tab == "mass-operations")
             rows = MassRows(rows, await Read(MassRowsSql, tab), actions);
@@ -51,25 +74,49 @@ public sealed partial class FileAuditReportReader
         List<JsonObject> checks = [];
         if (tab == "actions" && accessChecks && !changes && operation is null or "access_check")
         {
-            const string sql = "select public.file_action_series488($1::jsonb,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) as data";
-            checks = (await Read(sql, tab, checks: true)).Where(row => Text(row, "outcome") == "success").ToList();
+            checks = (await Read(ActionSeriesSql, tab, checks: true, bulk: true)).Where(row => Text(row, "outcome") == "success").ToList();
         }
 
-        var search = Text(context.Params, "account_search");
         if (search is not null)
             foreach (var batch in rows.Concat(checks).Chunk(200))
                 await ResolveSubjectsAsync(session, context, new JsonArray(batch), ct);
         // Migration 466 omits successful access checks. Migration 488 supplies them
         // separately, already filtered by path, without changing mass-operation grouping.
         var filtered = rows.Where(row => MatchesActivity(row, operation, changes, pathSearch ?? exactPath, nested))
-            .Concat(checks).Where(row => search is null || Contains(row, "subject_name", search) || Contains(row, "subject_sid", search));
-        var page = BurstPage(filtered, options, context.Paging.Limit);
+            .Concat(checks).Where(row => search is null || Contains(row, "subject_name", search) || Contains(row, "subject_sid", search)).ToArray();
+        var limit = context.Paging.Limit;
+        var regularOptions = options.Copy();
+        regularOptions["burst_partition"] = "regular";
+        var regular = pagedActions ? await Query(FileActionGroupsSql, "actions", exactPath, nested, operation, regularOptions, limit) : null;
+        var page = BurstPage(filtered.Concat(Array(regular?["items"]).OfType<JsonObject>()), options, limit);
+        if (regular is not null)
+        {
+            page["filtered_count"] = filtered.LongLength + regular["filtered_count"]!.GetValue<long>();
+            page["has_more"] = page.Flag("has_more") || regular.Flag("has_more");
+        }
         if (tab == "actions")
         {
             var savedGroups = filtered.Where(row => Text(row, "record_unit") == "saved_event_group").ToArray();
             page["native_group_count"] = savedGroups.Length;
             page["native_event_count"] = savedGroups.Any(row => Text(row["aggregate"], "boundary") == "overlap")
                 ? null : savedGroups.Sum(Observations);
+            if (regular is not null)
+            {
+                page["native_group_count"] = regular["native_group_count"]?.DeepClone();
+                page["native_event_count"] = regular["native_event_count"]?.DeepClone();
+            }
+            if (page["native_event_count"] is JsonValue native && accessChecks && search is null)
+            {
+                if (projectedTotal is null)
+                {
+                    var countOptions = scan.Copy();
+                    if (pathSearch is not null) countOptions["path_search"] = pathSearch;
+                    if (changes) countOptions["activity"] = "changes";
+                    var projected = await ProjectedActionCountsAsync(session, roots, from, to, exactPath, nested, employee, operation, countOptions, ct);
+                    projectedTotal = projected.Values.Sum(row => row["count"]!.GetValue<long>());
+                }
+                page["action_observation_count"] = native.GetValue<long>() + projectedTotal.Value;
+            }
         }
         if (search is null) await ResolveSubjectsAsync(session, context, Array(page["items"]), ct);
         return page;
@@ -223,20 +270,63 @@ public sealed partial class FileAuditReportReader
             row["operation"] = Text(row, "rule_code")?["file-audit.mass-".Length..];
             var files = Array(row["evidence"]).OfType<JsonObject>().Where(item => Text(item, "path") is not null)
                 .Select(item => Text(item, "action_id") is { } id && byAction.TryGetValue(id, out var action) ? action : item)
+                .Select(item =>
+                {
+                    if (Text(item, "operation") is not null) return item;
+                    var copy = item.Copy();
+                    copy["operation"] = row["operation"]?.DeepClone();
+                    return copy;
+                })
                 .GroupBy(item => Fold(OriginalPath(item)!)).Select(group => CollapseFile(group.ToArray()))
                 .OrderBy(OriginalPath, StringComparer.OrdinalIgnoreCase).ToList();
             row["burst"] = BurstComposition(files);
         }
-        var result = new List<JsonObject>(published);
-        var mutations = published.Where(row => Text(row, "operation") is "write" or "delete")
-            .ToLookup(row => (ShareKey(row), Text(row, "subject_sid")));
+        var groups = new List<List<JsonObject>>();
+        foreach (var row in published.OrderBy(row => ParseTime(Text(row["details"], "window_start")!)))
+        {
+            var group = groups.LastOrDefault(group => SameBurst(group[0], row));
+            if (group is null) groups.Add([row]); else group.Add(row);
+        }
+        var result = new List<JsonObject>();
+        foreach (var group in groups)
+        {
+            var representative = group.FirstOrDefault(row => Text(row, "operation") is "write" or "delete") ?? group[0];
+            if (group.Count == 1) { result.Add(representative); continue; }
+            var row = representative.Copy();
+            var files = group.SelectMany(MassFiles).ToArray();
+            var distinct = files.GroupBy(file => Fold(OriginalPath(file)!)).Select(path => CollapseFile(path.ToArray()))
+                .OrderBy(OriginalPath, StringComparer.OrdinalIgnoreCase).ToList();
+            row["burst"] = BurstComposition(distinct);
+            row["burst"]!["operation_counts"] = new JsonObject(files.Where(file => Text(file, "operation") is not null)
+                .GroupBy(file => Text(file, "operation")!).Select(key => new KeyValuePair<string, JsonNode?>(key.Key,
+                    JsonValue.Create(key.Select(file => Fold(OriginalPath(file)!)).Distinct().Count()))));
+            row["details"]!["window_start"] = group.Min(item => ParseTime(Text(item["details"], "window_start")!)).ToString("O", CultureInfo.InvariantCulture);
+            row["details"]!["window_end"] = group.Max(item => ParseTime(Text(item["details"], "window_end")!)).ToString("O", CultureInfo.InvariantCulture);
+            row["first_seen_utc"] = row["details"]!["window_start"]!.DeepClone();
+            row["last_seen_utc"] = row["details"]!["window_end"]!.DeepClone();
+            row["details"]!["distinct_files"] = Math.Max(distinct.Count, group.Max(item => item["details"]!["distinct_files"]!.GetValue<int>()));
+            row["evidence"] = new JsonArray(group.SelectMany(item => Array(item["evidence"]))
+                .DistinctBy(item => item?.ToJsonString()).Select(item => item?.DeepClone()).ToArray());
+            row["burst"]!["conditions"] = new JsonArray(group.Select(item => item["details"]!)
+                .Where(details => details["threshold"] is not null && details["window_seconds"] is not null)
+                .DistinctBy(details => (details["threshold"]!.ToJsonString(), details["window_seconds"]!.ToJsonString()))
+                .Select(details => (JsonNode)new JsonObject
+                {
+                    ["threshold"] = details["threshold"]!.DeepClone(), ["window_seconds"] = details["window_seconds"]!.DeepClone(),
+                }).ToArray());
+            row["mass_result_ids"] = new JsonArray(group.Select(item => item["id"]?.DeepClone()).ToArray());
+            result.Add(row);
+        }
+        var mutations = groups.Where(group => group.Any(row => Text(row, "operation") is "write" or "delete"))
+            .SelectMany(group => group).ToLookup(row => (ShareKey(row), Text(row, "subject_sid")));
         foreach (var burst in actions.Where(row => Text(row, "record_unit") == FileBurstUnit))
         {
-            var paths = Array(burst["burst"]?["files"]).OfType<JsonObject>().Select(file => Fold(OriginalPath(file)!)).ToHashSet();
+            var paths = MassFiles(burst).Select(file => Fold(OriginalPath(file)!)).ToHashSet();
             if (mutations[(ShareKey(burst), Text(burst, "subject_sid"))].Any(saved =>
                 Text(saved["details"], "window_start") is { } start && Text(saved["details"], "window_end") is { } end
                 && ParseTime(start) <= LastSeen(burst) && ParseTime(end) >= FirstSeen(burst)
-                && paths.SetEquals(Array(saved["burst"]?["files"]).OfType<JsonObject>().Select(file => Fold(OriginalPath(file)!)))))
+                && EqualPath(Text(burst["burst"], "folder") ?? "", Text(saved["burst"], "folder"))
+                && SimilarPaths(paths, saved)))
                 continue;
 
             var observed = burst.Copy();
@@ -250,6 +340,20 @@ public sealed partial class FileAuditReportReader
         }
         return result;
     }
+
+    private static IEnumerable<JsonObject> MassFiles(JsonObject row) => Array(row["burst"]?["files"]).OfType<JsonObject>();
+    private static bool SimilarPaths(HashSet<string> paths, JsonObject row)
+    {
+        var other = MassFiles(row).Select(file => Fold(OriginalPath(file)!)).ToHashSet();
+        return other.Count > 0 && paths.Count > 0 && other.Count(paths.Contains) * 2 >= Math.Max(paths.Count, other.Count);
+    }
+
+    private static bool SameBurst(JsonObject first, JsonObject next) =>
+        ShareKey(first) == ShareKey(next) && Text(first, "subject_sid") is { } subject && subject == Text(next, "subject_sid")
+        && Generation(first) == Generation(next)
+        && Text(first["burst"], "folder") is { } folder && EqualPath(folder, Text(next["burst"], "folder"))
+        && ParseTime(Text(first["details"], "window_end")!) >= ParseTime(Text(next["details"], "window_start")!)
+        && SimilarPaths(MassFiles(first).Select(file => Fold(OriginalPath(file)!)).ToHashSet(), next);
 
     private static JsonObject BurstComposition(List<JsonObject> files)
     {

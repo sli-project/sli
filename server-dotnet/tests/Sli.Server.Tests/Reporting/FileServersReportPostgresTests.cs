@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Text.Json.Nodes;
 using Npgsql;
+using NpgsqlTypes;
 using Sli.Server.Infrastructure;
 using Sli.Server.Agents.FileAudit;
 using Sli.Server.Reporting.V2;
@@ -15,6 +17,120 @@ public sealed class FileServersReportPostgresTests
     private sealed class Connections(SqlPostgresFixture fixture) : IPostgresConnectionFactory
     {
         public Task<NpgsqlConnection> OpenAsync(CancellationToken ct) => fixture.Pg.OpenAsync(ct, "adlog_user");
+    }
+
+    [Fact]
+    public async Task File_server_tabs_read_scoped_buffers_and_share_the_observation_count()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 506);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var sample = await FileServersReportFixture.SeedAsync(owner, ct);
+        var to = DateTimeOffset.Parse(sample["to_utc"]!.ToString(), CultureInfo.InvariantCulture).UtcDateTime;
+        var from = to.AddDays(-30);
+        long domain = sample["domain_id"]!.GetValue<long>();
+        await using (var seed = new NpgsqlCommand("""
+            select public.create_event_storage_partitions((@from-interval '1 day')::date,@to::date);
+            insert into public.event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields)
+            select n+10000000,@from+(n-1)*interval '9.6 seconds',4688,@domain,@subject,'dc.example.test',
+                '{"$origin":{"plugin_id":"sli.windows-eventlog"}}','{}',jsonb_build_object('NewProcessName','C:'||chr(92)||'example.exe')
+            from generate_series(1,270000) n;
+            insert into sli_plugin_file_audit.actions
+                (action_id,contract_version,agent_id,source_instance_id,collection_scope_id,observed_at,subject_sid,
+                 path,share_name,object_type,operation,outcome,projection_version,correlation_state,logon_id,server_process_id)
+            select encode(sha256(convert_to('fixture-nested:'||n,'UTF8')),'hex'),1,@agent,@source,@scope,
+                @from+n*interval '16 minutes',@subject,@path||chr(92)||'Budgets'||chr(92)||n||'.txt',
+                'Finance','file',case when n=2662 then 'write' else 'read' end,'success',1,'complete',
+                case when n=2662 then 'fixture-logon' end,case when n=2662 then 42 end
+            from generate_series(1,2662) n;
+            analyze public.event_cold_facts;
+            analyze sli_plugin_file_audit.actions;
+            """, owner) { CommandTimeout = 0 })
+        {
+            seed.Parameters.AddWithValue("from", from); seed.Parameters.AddWithValue("to", to);
+            seed.Parameters.AddWithValue("domain", domain);
+            seed.Parameters.AddWithValue("agent", FileServersReportFixture.Agent);
+            seed.Parameters.AddWithValue("source", FileServersReportFixture.Source.ToString("D"));
+            seed.Parameters.AddWithValue("scope", FileServersReportFixture.Scope);
+            seed.Parameters.AddWithValue("path", FileServersReportFixture.RootPath);
+            seed.Parameters.AddWithValue("subject", FileServersReportFixture.Subject);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+        string forward = MigrationDirectory.Read(507).Single(migration => migration.Version == 507).Path;
+        await fixture.Pg.ApplyFileAsync(forward, null, ct);
+        var roots = new JsonArray(new JsonObject
+        {
+            ["agent_id"] = sample["agent_id"]!.DeepClone(), ["source_instance_id"] = sample["source_instance_id"]!.DeepClone(),
+            ["collection_scope_id"] = sample["collection_scope_id"]!.DeepClone(), ["path"] = sample["path"]!.DeepClone(),
+            ["source_kind"] = "server", ["share_name"] = "Finance"
+        });
+        await using var app = await fixture.Pg.OpenAsync(ct, "adlog_user");
+        async Task AssertReadBudget(string sql, string tab, int limit, string options, int blocks)
+        {
+            await using var explain = new NpgsqlCommand("explain (analyze,buffers,format json) " + sql, app);
+            foreach (var value in new (NpgsqlDbType Type, object Value)[]
+            {
+                (NpgsqlDbType.Jsonb, roots.ToJsonString()), (NpgsqlDbType.Text, tab), (NpgsqlDbType.TimestampTz, from),
+                (NpgsqlDbType.TimestampTz, to), (NpgsqlDbType.Text, DBNull.Value), (NpgsqlDbType.Boolean, true),
+                (NpgsqlDbType.Text, DBNull.Value), (NpgsqlDbType.Text, DBNull.Value), (NpgsqlDbType.Jsonb, options), (NpgsqlDbType.Integer, limit)
+            }) explain.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = value.Type, Value = value.Value });
+            var plan = JsonNode.Parse((string)(await explain.ExecuteScalarAsync(ct))!)![0]!["Plan"]!;
+            double read = new[] { "Shared Hit Blocks", "Shared Read Blocks", "Temp Read Blocks", "Temp Written Blocks" }
+                .Sum(key => plan[key]?.GetValue<double>() ?? 0);
+            Console.WriteLine($"File-server plan {tab}: {read} blocks (limit {blocks})");
+            Assert.True(read <= blocks, $"{tab}: {read} blocks, budget {blocks}. {plan}");
+            void CheckEventScan(JsonNode node)
+            {
+                if (node["Relation Name"]?.GetValue<string>().StartsWith("event_cold_facts", StringComparison.Ordinal) == true)
+                {
+                    double rows = (node["Actual Rows"]?.GetValue<double>() ?? 0) + (node["Rows Removed by Filter"]?.GetValue<double>() ?? 0);
+                    Assert.True(rows <= 20, $"{tab} examined {rows} unrelated rows: {node}");
+                }
+                if (node["Plans"] is JsonArray children) foreach (var child in children) CheckEventScan(child!);
+            }
+            CheckEventScan(plan);
+        }
+        await AssertReadBudget(FileAuditReportReader.FileActionGroupsSql, "actions", 50, """{"burst_partition":"regular"}""", 40_000);
+        await AssertReadBudget(FileAuditReportReader.ActionSeriesSql, "actions", 4096, """{"internal_batch":true,"checks_and_totals":true}""", 40_000);
+        await AssertReadBudget(FileAuditReportReader.LegacyActionGroupsSql, "actions", 4096, """{"internal_batch":true,"burst_partition":"candidates"}""", 40_000);
+        // Include system catalog reads on the first invocation of the stored function.
+        await AssertReadBudget(FileAuditReportReader.MassRowsSql, "mass-operations", 200, "{}", 2000);
+        await AssertReadBudget(FileAuditReportReader.PermissionOverviewSql, "overview", 50, "{}", 6000);
+
+        var reader = new FileAuditReportReader(new SemanticDatabase(new Connections(fixture)));
+        async Task<JsonObject> Read(string tab, string extra = "", Guid? snapshot = null)
+        {
+            string key = "file-audit." + tab;
+            await using var host = await ReportFixture.Start(FileAuditReportTests.Facts(tab),
+                new ReportDefinitionRegistry().Get(key), nativeReader: reader);
+            long started = Stopwatch.GetTimestamp();
+            string endpoint = snapshot is null ? "data" : $"rows/{snapshot:D}/detail";
+            using var response = await host.Client.GetAsync($"/api/v2/reports/{key}/{endpoint}?source_kind=server&period=custom"
+                + $"&from={Uri.EscapeDataString(from.ToString("O"))}&to={Uri.EscapeDataString(to.ToString("O"))}"
+                + $"&share={Uri.EscapeDataString(sample["share_key"]!.ToString())}{extra}", ct);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var result = await ReportFixture.Body(response);
+            Console.WriteLine($"File-server request {tab} ({endpoint}): {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms");
+            Assert.NotEqual("error", result["state"]?.ToString());
+            return result;
+        }
+        var overview = await Read("overview");
+        var actions = await Read("actions", "&include_nested=true");
+        var resource = await Read("actions", "&include_nested=true&path=" + Uri.EscapeDataString(FileServersReportFixture.RootPath));
+        Assert.Equal(2669, Assert.Single(overview["items"]!.AsArray())!["action_observations"]!.GetValue<int>());
+        Assert.Equal(2669, actions["coverage"]!["action_observation_count"]!.GetValue<int>());
+        Assert.Equal(2669, resource["coverage"]!["action_observation_count"]!.GetValue<int>());
+        Assert.Equal(2663, actions["filtered_count"]!.GetValue<int>());
+        Assert.Single(actions["items"]!.AsArray(), row => row?["operation"]?.ToString() == "write");
+        Assert.Equal(actions["items"]!.ToJsonString(), resource["items"]!.ToJsonString());
+        Assert.Empty((await Read("mass-operations"))["items"]!.AsArray());
+        foreach (string tab in new[] { "permission-changes", "access-denials", "out-of-hours", "permissions", "audit-state" })
+            await Read(tab);
+        var detail = await Read("permissions", $"&compare_snapshot_id={FileServersReportFixture.Before:D}", FileServersReportFixture.Current);
+        Assert.Equal("available", detail["detail"]?["comparison"]?["state"]?.ToString());
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(forward, ".rollback.sql"), null, ct);
+        await fixture.Pg.ApplyFileAsync(forward, null, ct);
     }
 
     [Fact]

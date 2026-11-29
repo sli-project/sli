@@ -22,6 +22,32 @@ namespace Sli.Server.Tests.Reporting;
 public sealed class FileAuditReportTests
 {
     [Fact]
+    public void Mass_rows_merge_overlapping_rules_for_the_same_paths_and_keep_distinct_windows()
+    {
+        JsonObject Rule(string operation, string stamp) => new()
+        {
+            ["id"] = operation + stamp, ["agent_id"] = "fixture-agent", ["source_instance_id"] = "fixture-source",
+            ["collection_scope_id"] = "fixture-share", ["subject_sid"] = FileServersReportFixture.Subject,
+            ["observed_at"] = stamp, ["rule_code"] = "file-audit.mass-" + operation,
+            ["details"] = new JsonObject { ["window_start"] = stamp, ["window_end"] = stamp, ["distinct_files"] = 110 },
+            ["evidence"] = new JsonArray(Enumerable.Range(1, 110).Select(n => (JsonNode)new JsonObject
+            {
+                ["action_id"] = operation + n + stamp, ["path"] = $@"C:\Finance\nested\example-{n}.txt",
+                ["observed_at"] = stamp, ["operation"] = operation, ["generation"] = "fixture-generation",
+            }).ToArray()),
+        };
+        const string time = "2026-11-28T07:29:30Z";
+        var rows = FileAuditReportReader.MassRows([], [Rule("read", time), Rule("write", time),
+            Rule("write", "2026-11-28T10:52:49Z")], []);
+        Assert.Equal(2, rows.Count);
+        var burst = Assert.Single(rows, row => row["mass_result_ids"] is not null);
+        Assert.Equal(110, burst["details"]!["distinct_files"]!.GetValue<int>());
+        Assert.Equal(110, burst["burst"]!["operation_counts"]!["read"]!.GetValue<int>());
+        Assert.Equal(110, burst["burst"]!["operation_counts"]!["write"]!.GetValue<int>());
+        Assert.Equal(110, burst["burst"]!["files"]!.AsArray().Count);
+    }
+
+    [Fact]
     public async Task Audit_lists_cached_unaudited_shares_and_a_second_apply_keeps_the_first()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -670,8 +696,18 @@ public sealed class FileAuditReportTests
         await using var h = await ReportFixture.Start(Facts("actions"),new ReportDefinitionRegistry().Get("file-audit.actions"),nativeReader:new FileAuditReportReader(db));
         string path = "/api/v2/reports/file-audit.actions/data?period=custom&from=2026-01-01T00:00:00Z&to=2026-01-02T00:00:00Z";
         using var r = await h.Client.GetAsync(path,TestContext.Current.CancellationToken); string cursor = (await ReportFixture.Body(r))["next_cursor"]!.GetValue<string>(); Assert.DoesNotContain("row-1",cursor);
-        using var next = await h.Client.GetAsync(path + "&cursor=" + Uri.EscapeDataString(cursor),TestContext.Current.CancellationToken); Assert.Equal(HttpStatusCode.OK,next.StatusCode); Assert.Equal("row-1",((JsonObject)db.Last![8]!)["id"]!.GetValue<string>());
-        using var altered = await h.Client.GetAsync(path + "&operation=write&cursor=" + Uri.EscapeDataString(cursor),TestContext.Current.CancellationToken); Assert.Equal(HttpStatusCode.BadRequest,altered.StatusCode); Assert.Equal(2,db.Pages);
+        int pagesBeforeNext = db.Pages;
+        using var next = await h.Client.GetAsync(path + "&cursor=" + Uri.EscapeDataString(cursor), TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, next.StatusCode);
+        Assert.Equal(pagesBeforeNext + 1, db.Pages);
+        Assert.Equal("row-1", ((JsonObject)db.Last![8]!)["id"]!.GetValue<string>());
+
+        int opensBeforeAltered = db.Opens;
+        using var altered = await h.Client.GetAsync(path + "&operation=write&cursor=" + Uri.EscapeDataString(cursor), TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.BadRequest, altered.StatusCode);
+        Assert.Equal("invalid_cursor", (await ReportFixture.Body(altered))["error"]!.GetValue<string>());
+        Assert.Equal(opensBeforeAltered, db.Opens);
+        Assert.Equal(pagesBeforeNext + 1, db.Pages);
     }
     [Fact] public void Permission_group_inventory_preserves_unknown_masks_and_employee_filter()
     {

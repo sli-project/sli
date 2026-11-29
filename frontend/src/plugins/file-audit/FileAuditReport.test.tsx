@@ -11,7 +11,7 @@ import { OverlayProvider } from "../../design-system";
 import { TimeZoneContext } from "../../shared/time-zone";
 import reportDefinitions from "../../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
 
-const mocks = vi.hoisted(() => ({ definition: vi.fn(), data: vi.fn(), detail: vi.fn(), eventAvailable: vi.fn(), agents: vi.fn(), agentAction: vi.fn(), access: {
+const mocks = vi.hoisted(() => ({ definition: vi.fn(), data: vi.fn(), detail: vi.fn(), eventAvailable: vi.fn(), agents: vi.fn(), agentAction: vi.fn(), settings: vi.fn(), access: {
   platform_owner: false, preview: false,
   subject: { type: "user", id: 1, coarse_role: "viewer" }, evaluated_at_utc: "synthetic-evaluation", capabilities: ["file-audit.view", "file-audit.export"],
   reports: ["overview", "actions", "mass-operations", "permission-changes", "access-denials", "out-of-hours", "permissions", "audit-state"].map((key) => ({
@@ -20,7 +20,7 @@ const mocks = vi.hoisted(() => ({ definition: vi.fn(), data: vi.fn(), detail: vi
 } }));
 vi.mock("../../api/client", async (importOriginal) => ({ ...await importOriginal<typeof import("../../api/client")>(),
   api: { reportV2Definition: mocks.definition, reportV2Data: mocks.data, reportV2Detail: mocks.detail, agents: mocks.agents,
-    agentAction: mocks.agentAction, eventAvailable: mocks.eventAvailable } }));
+    agentAction: mocks.agentAction, eventAvailable: mocks.eventAvailable, platformSettings: mocks.settings } }));
 vi.mock("../../app/App", () => ({ useEffectiveAccess: () => mocks.access, useTimeZone: () => ({ timeZone: "UTC" }) }));
 vi.mock("../../app/report-v2/ReportDenied", () => ({ ReportDenied: () => <div role="alert">Denied</div> }));
 
@@ -48,6 +48,7 @@ beforeEach(() => {
   mocks.data.mockReset().mockImplementation(async (key: string, params: URLSearchParams) => result(key, params));
   mocks.detail.mockReset();
   mocks.eventAvailable.mockReset();
+  mocks.settings.mockReset();
   mocks.access.capabilities = ["file-audit.view", "file-audit.export"];
   mocks.access.platform_owner = false;
   mocks.access.preview = false;
@@ -75,7 +76,8 @@ it("keeps the donor tab order and the same period on direct Actions links and ta
   await userEvent.click(screen.getByRole("tab", { name: t("file-audit.screen.permissions") }));
   await screen.findByRole("table", { name: t("file-audit.screen.permissions") });
   expect(mocks.data.mock.calls.at(-1)?.[1].get("from")).toBe(from);
-  expect(mocks.data.mock.calls.at(-1)?.[1].get("view")).toBe("objects");
+  expect(mocks.data.mock.calls.at(-1)?.[1].get("view")).toBeNull();
+  expect((screen.getByRole("checkbox", { name: t("file-audit.workspace.findings_only") }) as HTMLInputElement).checked).toBe(true);
   expect(screen.queryByText(t("period.24h"), { selector: "summary span" })).toBeNull();
 });
 
@@ -100,7 +102,7 @@ it("defaults to audited resources and requests all nine authorized server resour
   const table = within(await screen.findByRole("table", { name: t("file-audit.screen.overview") }));
   expect(table.getAllByRole("columnheader").map(cell => cell.textContent)).toEqual([
     t("file-audit.workspace.server"), t("file-audit.workspace.resource_path"), t("file-audit.overview.fact"),
-    t("file-audit.workspace.permission_changes"), t("file-audit.overview.latest_change"), t("file-audit.overview.snapshot"),
+    t("file-audit.overview.snapshot"),
   ]);
   expect(table.getAllByRole("row").slice(1)).toHaveLength(1);
   expect(table.getByText(new RegExp(t("file-audit.overview.mass_write", { count: 110 })))).toBeTruthy();
@@ -121,7 +123,7 @@ it("gives the next action for empty Actions and Permissions tabs", async () => {
   mount();
   expect(await screen.findByText(t("file-audit.screen.empty_actions"))).toBeTruthy();
   await userEvent.click(screen.getByRole("tab", { name: t("file-audit.screen.permissions") }));
-  expect(await screen.findByText(t("file-audit.workspace.audit_missing"))).toBeTruthy();
+  expect(await screen.findByText(t("file-audit.screen.empty_permissions"))).toBeTruthy();
   expect(screen.queryByText(t("file-audit.screen.empty_actions"))).toBeNull();
   expect(screen.queryByRole("columnheader")).toBeNull();
   await userEvent.click(screen.getByRole("tab", { name: t("file-audit.tabs.permission-changes") }));
@@ -129,14 +131,21 @@ it("gives the next action for empty Actions and Permissions tabs", async () => {
   expect(screen.queryByRole("columnheader")).toBeNull();
 });
 
-it("shows workstation shares in Audit alongside server shares", async () => {
+it("scopes Audit to servers and expands the grouped resources on demand", async () => {
   mocks.data.mockImplementation(async (key, params: URLSearchParams) => ({ ...result(key, params), items: [
     { id: "server", source_name: "fs.example.test", share_name: "Server share", source_kind: "server" },
+    { id: "disabled-1", source_name: "fs.example.test", share_name: "Disabled share A", audit_state: "disabled", audit_reason: "policy_not_assigned" },
+    { id: "disabled-2", source_name: "fs.example.test", share_name: "Disabled share B", audit_state: "disabled", audit_reason: "policy_not_assigned" },
     ...(params.has("source_kind") ? [] : [{ id: "workstation", source_name: "pc.example.test", share_name: "Workstation share", source_kind: "workstation" }]),
-  ] }));
+  ], has_more: false, next_cursor: null, filtered_count: 3 }));
   mount(declaration("file-audit.audit-state"));
   expect(await screen.findByRole("row", { name: /Server share/ })).toBeTruthy();
-  expect(screen.getByRole("row", { name: /Workstation share/ })).toBeTruthy();
+  expect(screen.queryByRole("row", { name: /Workstation share/ })).toBeNull();
+  expect(screen.queryByRole("columnheader", { name: t("file-audit.audit.last_batch") })).toBeNull();
+  expect(screen.queryByRole("columnheader", { name: t("file-audit.audit.checked") })).toBeNull();
+  expect(screen.queryByRole("row", { name: /Disabled share/ })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: t("file-audit.audit.show_disabled") }));
+  expect(screen.getAllByRole("row", { name: /Disabled share/ })).toHaveLength(2);
   expect(screen.getByRole("columnheader", { name: t("systemStatus.computer") })).toBeTruthy();
 });
 
@@ -311,14 +320,15 @@ it("opens a stored mass-operation window with its own condition, counts and publ
   const table = within(await screen.findByRole("table", { name: t("file-audit.tabs.mass-operations") }));
   expect(table.getByText("110")).toBeTruthy();
   expect(table.getByText("125")).toBeTruthy();
-  expect(table.getByText(t("file-audit.activity.condition_value", { count: "100", seconds: "300" }))).toBeTruthy();
   expect(table.getByRole("link", { name: t("file-audit.screen.problem_number", { id: "12" }) }).getAttribute("href"))
     .toBe("/app/report/security.problems?id=12");
   await userEvent.click(table.getByRole("button", { name: t("file-audit.activity.expand") }));
-  expect(table.getByText("C:\\Finance\\report.csv")).toBeTruthy();
+  expect(table.getByText(t("file-audit.activity.condition_value", { count: "100", seconds: "300" }))).toBeTruthy();
+  await userEvent.click(table.getByRole("button", { name: t("file-audit.activity.show_all_paths", { count: 1 }) }));
+  expect(screen.getByRole("dialog").textContent).toContain("C:\\Finance\\report.csv");
 });
 
-it("collapses the 14:16 burst to one Actions row and previews five paths in Mass operations", async () => {
+it("collapses the 14:16 burst and puts the mass-operation paths in a drawer", async () => {
   const folder = "C:\\SLI-Lab-Files\\Обмен\\burst-20261128-101623";
   const start = "2026-11-28T14:16:23Z", end = "2026-11-28T14:16:44Z";
   const files = Array.from({ length: 110 }, (_, index) => {
@@ -356,10 +366,9 @@ it("collapses the 14:16 burst to one Actions row and previews five paths in Mass
   await userEvent.click(mass.getByRole("button", { name: t("file-audit.activity.expand") }));
   expect(mass.getByText(folder)).toBeTruthy();
   expect(mass.getByText(/109.*1/)).toBeTruthy();
-  const paths = within(mass.getByRole("list", { name: t("file-audit.activity.paths") }));
-  expect(paths.getAllByRole("listitem")).toHaveLength(5);
-  expect(paths.getByText(files[0].path)).toBeTruthy();
+  expect(mass.queryByText(files[0].path)).toBeNull();
   await userEvent.click(mass.getByRole("button", { name: t("file-audit.activity.show_all_paths", { count: 110 }) }));
+  expect(screen.getByRole("dialog")).toBeTruthy();
   expect(filesTable().getAllByRole("row")).toHaveLength(26);
 });
 
@@ -370,6 +379,16 @@ it("shows the missing schedule without a measured count or download", async () =
   expect(await screen.findByText(t("file-audit.activity.no_schedule"))).toBeTruthy();
   expect(screen.queryByText(t("file-audit.activity.no_records"))).toBeNull();
   expect(screen.queryByRole("link", { name: t("reports.renderer.export_csv") })).toBeNull();
+});
+
+it("offers the working schedule editor in the tab for authorized administrators", async () => {
+  mocks.access.platform_owner = true;
+  mocks.settings.mockResolvedValue({ items: [{ key: "security.working_time", value: "" }] });
+  mocks.data.mockImplementation(async (key, params) => ({ ...result(key, params), state: "partial",
+    items: [], filtered_count: 0, coverage: { reason: "schedule_not_configured" } }));
+  mount(declaration("file-audit.out-of-hours"));
+  expect(await screen.findByLabelText(t("platformSettings.time.start"))).toBeTruthy();
+  expect(screen.queryByLabelText(t("file-audit.screen.path_search"))).toBeNull();
 });
 
 it("sends typed searches to the server and resets the cursor when using 200 rows", async () => {

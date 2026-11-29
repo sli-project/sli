@@ -92,7 +92,15 @@ export function PlatformSettingsPage() {
   </section>;
 }
 
-function SettingsForm({ items }: { items: PlatformSetting[] }) {
+export function WorkingScheduleSettings({ onSaved }: { onSaved: () => void }) {
+  const settings = useQuery({ queryKey: ["platform-settings"], queryFn: () => api.platformSettings() });
+  if (settings.isError) return <StateView state="error" detail={t("platformSettings.loadFailed")} onRetry={() => void settings.refetch()}/>;
+  if (settings.isPending) return <StateView state="loading"/>;
+  const items = settings.data.items.filter(item => item.key === "security.working_time");
+  return items.length ? <SettingsForm items={items} onSaved={onSaved}/> : null;
+}
+
+function SettingsForm({ items, onSaved }: { items: PlatformSetting[]; onSaved?: () => void }) {
   const client = useQueryClient();
   const { timeZone } = useTimeZone();
   const visible = fields.filter((field) => items.some((item) => item.key === field.key));
@@ -143,7 +151,7 @@ function SettingsForm({ items }: { items: PlatformSetting[] }) {
           setErrors((current) => ({ ...current, [field.key]: t("platformSettings.saveFailed", { name: message(field, "title") }) }));
         }
       }
-      if (!failed) { const now = zonedParts(new Date(), timeZone); setSavedAt(`${now.hour}:${now.minute}`); }
+      if (!failed) { const now = zonedParts(new Date(), timeZone); setSavedAt(`${now.hour}:${now.minute}`); onSaved?.(); }
     } finally { setBusy(false); }
   }}>
     <fieldset className="sli-ds-form__fields" disabled={busy}>
