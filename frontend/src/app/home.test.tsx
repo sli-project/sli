@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { userEvent } from "@testing-library/user-event";
 import type { HomePeriod } from "../api/home-period";
 import { localeRuntime, setLocale, t } from "../i18n";
-import { formatTableTime } from "../shared/date-time";
+import { formatDateTime } from "../shared/date-time";
 import { HomePage } from "./home";
 
 vi.mock("./App", () => ({
@@ -20,7 +20,8 @@ const example = {
   domain_id: 7, from: "2026-11-21T02:00:00Z", to: "2026-11-22T02:00:00Z", updated_at: "2026-11-22T02:00:05Z",
   active_operator_count: 2,
   since_previous_login: { from: "2026-11-19T02:00:00Z", to: "2026-11-22T02:00:05Z",
-    new_count: 3, closed_count: 2, new_href: "/app/report/security.problems?domain=7&created_from=2026-11-19T02:00:00Z&created_to=2026-11-22T02:00:05Z" },
+    new_count: 3, closed_count: 2, new_href: "/app/report/security.problems?domain=7&created_from=2026-11-19T02:00:00Z&created_to=2026-11-22T02:00:05Z",
+    closed_href: "/app/report/security.problems?domain=7&queue_view=resolved&closed_from=2026-11-19T02:00:00Z&closed_to=2026-11-22T02:00:05Z" },
   problems: {
     open_count: 131, unassigned_count: 85, in_work_count: 46, page: null, href: "/app/report/security.problems?domain=7",
     items: [{
@@ -33,15 +34,16 @@ const example = {
   weak_spots: {
     failed: [],
     items: [
-      { id: "ad:dns", label: "DNS", count: 2, report: "ad.infrastructure", href: "/app/report/ad.infrastructure?domain=7&qualification=failed&q=dns" },
-      { id: "user:inactive", label: "Inactive accounts", count: 4, report: "ad.users.v2", href: "/app/report/ad.users.v2?domain=7&tab=checks&check=inactive_enabled" },
-      { id: "computer:laps", label: "Expired LAPS passwords", count: 1, report: "ad.computers.v6", href: "/app/report/ad.computers.v6?domain=7&tab=checks" },
-      { id: "gpo:version", label: "AD and SYSVOL versions differ", count: 1, report: "ad.gpo.v2", href: "/app/report/ad.gpo.v2?domain=7&tab=gpos&view=attention" },
+      { id: "ad:dns:1", name: "DC01.example.test", label: "DNS", expected: "Passed", actual: "Failed", at: "2026-11-22T02:00:00Z",
+        report: "ad.infrastructure", href: "/app/report/ad.infrastructure?domain=7&qualification=failed&row_id=1%3Adns" },
+      { id: "ad:dns:2", name: "DC02.example.test", label: "DNS", expected: "Passed", actual: "Failed", at: "2026-11-22T02:00:00Z",
+        report: "ad.infrastructure", href: "/app/report/ad.infrastructure?domain=7&qualification=failed&row_id=2%3Adns" },
     ],
   },
   changes: {
     href: "/app/report/security.events.chains?domain=7",
-    items: [{ at: "2026-11-22T01:25:00Z", name: "service-example", event_id: 4720, initiator: "admin-example", value: null, href: "/app/events/38" }],
+    items: [{ at: "2026-11-22T01:25:00Z", name: "service-example", event_id: 4720, initiator: "admin-example", value: null, href: "/app/events/38" },
+      { at: "2026-11-22T08:45:00Z", before_at: "2026-11-22T08:00:00Z", kind: "password", field: "password_min_length", name: "Password Policy", before: "14", after: "16" }],
   },
 } satisfies HomePeriod;
 
@@ -67,23 +69,27 @@ function show(respond: (url: string) => HomePeriod | Response = () => example) {
 it("shows the open queue, observation links and only failed checks", async () => {
   const request = show();
   const problems = await screen.findByRole("table", { name: t("home.problems") });
-  expect(screen.getByText(t("home.filter.all", { count: "131" }))).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Open 131" })).toBeTruthy();
   expect(within(problems).getByText("High").textContent).toContain("◆");
   expect(within(problems).getByText("analyst-example")).toBeTruthy();
-  expect(within(problems).getByText(formatTableTime(example.problems.items[0].at, "UTC"))).toBeTruthy();
+  expect(within(problems).getByText(formatDateTime(example.problems.items[0].at, "UTC", { withYear: false, seconds: true }))).toBeTruthy();
   expect(within(problems).getByRole("link", { name: example.problems.items[0].fact }).getAttribute("href")).toContain("id=12");
   fireEvent.keyDown(within(problems).getByText(example.problems.items[0].fact).closest("tr")!, { key: "Enter" });
   const observations = within(problems).getByRole("table", { name: t("home.observations") });
   expect(within(observations).getByRole("link").getAttribute("href")).toBe("/app/events/37");
   const weaknesses = screen.getByRole("table", { name: t("home.weakSpots") });
   for (const check of example.weak_spots.items) {
-    const row = within(weaknesses).getByText(check.label).closest("tr")!;
-    expect(within(row).getByText(String(check.count))).toBeTruthy();
-    expect(within(row).getByRole("link").getAttribute("href")).toBe(check.href);
+    const object = within(weaknesses).getByRole("link", { name: check.name });
+    const row = object.closest("tr")!;
+    expect(within(row).getByText(check.label)).toBeTruthy();
+    expect(within(row).getByText(check.actual)).toBeTruthy();
+    expect(object.getAttribute("href")).toBe(check.href);
   }
   const changes = screen.getByRole("table", { name: t("home.changes") });
   expect(within(changes).getByText(/Account created/)).toBeTruthy();
   expect(within(changes).getByText("admin-example")).toBeTruthy();
+  expect(within(changes).getByText(/14 → 16/)).toBeTruthy();
+  expect(within(changes).getByText(/8:00 AM.*8:45 AM/)).toBeTruthy();
   expect(screen.getByRole("link", { name: t("home.domainChanges") }).getAttribute("href"))
     .toContain("security.events.chains");
   expect(screen.queryByRole("figure")).toBeNull();
@@ -92,17 +98,19 @@ it("shows the open queue, observation links and only failed checks", async () =>
 
 it("shows the password problem totals alongside the event sample size", async () => {
   const finding = {
-    ...example.problems.items[0], name: "Accounts: 18", fact: "Password guessing · Failed attempts: 2,002",
+    ...example.problems.items[0], name: "Accounts: 18", fact: "Password guessing",
     first_at: "2026-11-21T23:20:00Z",
+    attack: { addresses: ["192.0.2.28", "198.51.100.30"], address_count: 2, event_count: 2002, successful_sign_in_count: 0 },
     observations_are_sample: true,
   };
   show(() => ({ ...example, problems: { ...example.problems, items: [finding] } }));
 
   const accounts = await screen.findByRole("link", { name: "Accounts: 18" });
   const row = accounts.closest("tr")!;
-  expect(within(row).getAllByRole("cell")[2].textContent).toBe(finding.fact);
+  expect(within(row).getAllByRole("cell")[2].textContent).toContain("192.0.2.28, 198.51.100.30 · Addresses: 2 · Attempts: 2,002");
+  expect(within(row).getAllByRole("cell")[2].textContent).toContain("Successful sign-ins from these addresses: 0");
   expect(within(row).getAllByRole("cell")[3].textContent).toBe(
-    formatTableTime(finding.first_at, "UTC") + "–" + formatTableTime(finding.at, "UTC"),
+    formatDateTime(finding.at, "UTC", { withYear: false, seconds: true }),
   );
   fireEvent.keyDown(row, { key: "Enter" });
   expect(screen.getByRole("table", { name: "Event sample (1)" })).toBeTruthy();
@@ -111,20 +119,21 @@ it("shows the password problem totals alongside the event sample size", async ()
 it("shows the selected period only once while choosing another period", async () => {
   const request = show();
   await screen.findByRole("table", { name: t("home.problems") });
-  await userEvent.click(screen.getByRole("button", { name: /Period.*Last 24 hours|Last 24 hours.*Period/ }));
-  expect(await screen.findByRole("option", { name: "Last 24 hours" })).toBeTruthy();
-  expect(screen.getAllByText("Last 24 hours").filter((node) => node.tagName !== "OPTION")).toHaveLength(1);
-  await userEvent.click(screen.getByRole("option", { name: "Last 7 days" }));
+  await userEvent.click(screen.getByLabelText("Period · 24 hours"));
+  await userEvent.click(screen.getByRole("radio", { name: "7 days" }));
   await waitFor(() => expect(request.mock.calls.some(([url]) => url.includes("period=7d"))).toBe(true));
 });
 
-it("shows ten open problems with one link to the queue and no paging", async () => {
-  show(() => ({ ...example, problems: { ...example.problems, items: Array.from({ length: 12 }, (_, index) => ({
-    ...example.problems.items[0], id: index + 1, fact: `Finding ${index + 1}`,
+it("renders the full requested page of 100 problems with the oldest critical one still first", async () => {
+  route.searchStr = "?domain=7&limit=100";
+  const request = show(() => ({ ...example, problems: { ...example.problems, items: Array.from({ length: 100 }, (_, index) => ({
+    ...example.problems.items[0], id: index + 1, fact: `Finding ${index + 1}`, severity: index === 0 ? "critical" : "high",
+    at: index === 0 ? "2026-11-01T00:00:00Z" : "2026-11-22T01:15:00Z",
   })) } }));
   const problems = await screen.findByRole("table", { name: t("home.problems") });
-  expect(within(problems).getAllByRole("row")).toHaveLength(11);
-  expect(screen.queryByRole("button", { name: t("table.next") })).toBeNull();
+  expect(within(problems).getAllByRole("row")).toHaveLength(101);
+  expect(within(problems).getAllByRole("row")[1].textContent).toContain("Critical");
+  expect(request.mock.calls[0][0]).toContain("limit=100");
   expect(screen.getByRole("link", { name: t("home.openQueue") }).getAttribute("href")).toBe(example.problems.href);
 });
 
@@ -151,7 +160,7 @@ it("hides assignment controls for a single operator with a saved unassigned filt
   sessionStorage.setItem("sli.home.queue:7", JSON.stringify({ filter: "unassigned", limit: 25, page: 2 }));
   show(() => ({ ...example, active_operator_count: 1 }));
   const problems = await screen.findByRole("table", { name: t("home.problems") });
-  expect(screen.getByText(t("home.filter.all", { count: "131" }))).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Open 131" })).toBeTruthy();
   expect(within(problems).queryByRole("columnheader", { name: t("home.assignee") })).toBeNull();
   expect(within(problems).queryByText("analyst-example")).toBeNull();
 });
@@ -160,6 +169,7 @@ it("shows the sign-in delta and links new problems to the server's time bounds",
   show();
   const link = await screen.findByRole("link", { name: "+3 new problems" });
   expect(link.getAttribute("href")).toBe(example.since_previous_login.new_href);
+  expect(screen.getByRole("link", { name: "−2 closed" }).getAttribute("href")).toBe(example.since_previous_login.closed_href);
   expect(link.closest("header")?.textContent).toContain("Since previous sign-in: +3 new problems · −2 closed");
 });
 

@@ -38,6 +38,7 @@ public sealed class AdSnapshotModule(IDirectorySnapshotReader reader, TimeProvid
         if (Text(domain["sid"]) != sid || !string.Equals(Text(domain["dns_name"]), dns, StringComparison.OrdinalIgnoreCase)) throw new AgentException("agent_ad_domain_mismatch");
         var observed = Stamp(observedAt); var bases = cfg["search_bases"]!.AsArray(); var searchBase = bases.Count == 0 ? Text(domain["default_nc"]) : Text(bases[0]);
         var flags = cfg["expensive_flags"]!;
+        var windowsDiagnostics = raw.ContainsKey("ldap_posture");
         var states = Sections.Values.SelectMany(s => s).ToDictionary(s => s, s => Text(raw["states"]?[s], "complete"));
         var records = states.Keys.ToDictionary(s => s, _ => new List<JsonObject>());
         var objects = new Dictionary<string, (JsonObject Record, JsonObject Props)>();
@@ -61,7 +62,9 @@ public sealed class AdSnapshotModule(IDirectorySnapshotReader reader, TimeProvid
                 attrs["display_name"] = dns;
                 foreach (var name in "pdc_emulator rid_master infrastructure_master schema_master domain_naming_master".Split(' ')) attrs[name] = Copy(raw["fsmo"]?[name]);
                 attrs["forest_name"] = string.Join('.', Text(domain["forest_nc"]).Split(',').Where(s => s.StartsWith("DC=", StringComparison.OrdinalIgnoreCase)).Select(s => s[3..]));
-                attrs["ldap_signing_requirement"] = "not_collected"; attrs["ldap_channel_binding_requirement"] = "not_collected";
+                foreach (var field in new[] { "ldap_signing_requirement", "ldap_channel_binding_requirement" })
+                    attrs[field] = windowsDiagnostics ? Copy(raw["ldap_posture"]?[field]) : JsonValue.Create("not_collected");
+                if (raw["ldap_posture"]?["dc"] is { } policyDc) attrs["ldap_policy_dc"] = Copy(policyDc);
             }
             else if (kind == "security_principal") attrs["infrastructure_role"] = classes.Contains("organizationalUnit") ? "organizational_unit" : classes.Contains("site") ? "site" : "security_principal";
             else if (kind == "domain_controller")
@@ -69,10 +72,15 @@ public sealed class AdSnapshotModule(IDirectorySnapshotReader reader, TimeProvid
                 attrs["infrastructure_role"] = "domain_controller"; attrs["is_global_catalog"] = (Int(props["options"]) & 1) != 0;
                 attrs["is_read_only"] = Copy(props["msds-isrodc"]); attrs["operation_master_roles"] = new JsonArray();
                 attrs["site_name"] = Text(props["distinguishedname"]).Split(",CN=Sites,", 2)[0].Split(",CN=").Last();
-                foreach (var check in Checks) attrs[check] = "not_collected";
+                if (!windowsDiagnostics)
+                    foreach (var check in Checks) attrs[check] = "not_collected";
             }
             else if (kind == "replication_link")
-            { attrs["source_dc"] = Copy(props["fromserver"]); attrs["destination_dc"] = Text(props["distinguishedname"]).Split(',', 2).Last(); attrs["replication_state"] = "not_collected"; }
+            {
+                attrs["source_dc"] = Copy(props["fromserver"]);
+                attrs["destination_dc"] = Text(props["distinguishedname"]).Split(',', 2).Last();
+                if (!windowsDiagnostics) attrs["replication_state"] = "not_collected";
+            }
             else if (kind == "domain_trust") attrs["display_name"] = Copy(attrs["trust_partner"] ?? attrs["display_name"]);
             var record = Entity(key, section, kind, guid, props["objectsid"], attrs);
             if (!objects.TryAdd(key, (record, props))) throw new AgentException("agent_ad_duplicate_object");
@@ -93,7 +101,11 @@ public sealed class AdSnapshotModule(IDirectorySnapshotReader reader, TimeProvid
             var props = item["properties"]!.AsObject(); var attrs = AdSnapshotAttributes.Attributes(props, "ad_computer");
             attrs.Remove("attribute_states"); attrs.Remove("computer_reference_attribute_states"); attrs["infrastructure_role"] = "domain_controller";
             foreach (var key in new[] { "site_name", "is_global_catalog", "is_read_only", "operation_master_roles" }) attrs[key] = Copy(item["metadata"]?[key]);
-            foreach (var key in Checks) attrs[key] = Text(item["checks"]?[key], "not_collected");
+            foreach (var key in Checks)
+                attrs[key] = windowsDiagnostics ? Copy(item["checks"]?[key]) : JsonValue.Create(Text(item["checks"]?[key], "not_collected"));
+            if (windowsDiagnostics) attrs["dc_diagnostic_source"] = "windows_dc";
+            if (item["checks"] is JsonObject checks && checks.ContainsKey("replication_state"))
+                attrs["replication_state"] = Copy(checks["replication_state"]);
             attrs["health_error_codes"] = Array((item["checks"]?.AsObject() ?? []).Where(p => Checks.Contains(p.Key) && Text(p.Value) is "failed" or "timeout" or "unavailable" or "not_collected").Select(p => p.Key + "_" + Text(p.Value)));
             var hostname = Text(props["dnshostname"], Text(props["name"]));
             records["domain_health"].Add(Entity("ad-infrastructure:ad_computer:" + hostname.ToLowerInvariant(), "domain_health", "ad_computer", Guid.Parse(Text(props["objectguid"])).ToString(), props["objectsid"], attrs));
@@ -104,7 +116,9 @@ public sealed class AdSnapshotModule(IDirectorySnapshotReader reader, TimeProvid
             foreach (var key in "source_dc destination_dc naming_context last_replication_attempt_utc last_replication_success_utc consecutive_failure_count last_replication_result".Split(' ')) attrs[key] = Copy(item[key]);
             var stable = string.Join('|', new[] { "source_dc", "destination_dc", "naming_context" }.Select(k => attrs[k]?.ToString() ?? "None"));
             attrs["display_name"] = $"{Text(attrs["source_dc"], "None")} -> {Text(attrs["destination_dc"], "None")}";
-            attrs["replication_state"] = attrs["consecutive_failure_count"] is not null && attrs["last_replication_result"] is not null && Int(attrs["consecutive_failure_count"]) == 0 && Int(attrs["last_replication_result"]) == 0 ? "passed" : "failed";
+            attrs["replication_state"] = JsonRead.TryInteger(attrs["consecutive_failure_count"], out var failures) &&
+                JsonRead.TryInteger(attrs["last_replication_result"], out var result)
+                ? JsonValue.Create(failures == 0 && result == 0 ? "passed" : "failed") : null;
             records["domain_health"].Add(Entity("ad-infrastructure:replication_link:" + stable.ToLowerInvariant(), "domain_health", "replication_link", StableGuid(stable), null, attrs));
         }
         var edges = new HashSet<(string Source, string Target, string Membership)>(); var unresolved = false;

@@ -32,6 +32,7 @@ internal sealed class AdSecurityQuery
             : (changes ? AdSecurity.ChangeEventIds() : AdReportStore.EventIds("security"))
                 .Where(id => f.Text("category") is null || AdSecurity.Family(id) == f.Text("category")).ToArray();
         if (changes) q.selected = q.selected.Where(id => AdSecurity.ChangeView(id) is not null).ToArray();
+        if (r.ExcludeAccountLockouts) q.selected = q.selected.Where(id => id != 4740).ToArray();
         string groupKey = "event.summary_key";
         string idKey = "coalesce(event.id,0)";
         string domain = q.Param(r.Domain), codes = q.Param(q.selected);
