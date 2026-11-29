@@ -11,15 +11,15 @@ export function auditLeaf(name?: string, path?: string, category?: string, exten
   return undefined;
 }
 
-export function auditSubcategory(value?: string, keepUnknownName = false): string {
+export function auditSubcategory(value?: string): string {
   const guid = value?.trim().replace(/^\{|\}$/g, "").toLowerCase();
   const id = guid?.match(/^0cce([0-9a-f]{4})-69ae-11d9-bed3-505054503030$/)?.[1];
   const name = id && Object.hasOwn(subcategories, id) ? subcategories[id as keyof typeof subcategories].key
     : namedSubcategories.get(guid?.replace(/^audit /, "") ?? "");
   if (name === "logon") return t("reports.gpo.audit.logon");
   if (name) return t(`agents.auditSubcategory.${name}` as MessageKey);
-  if (keepUnknownName && guid && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(guid)) return value!.trim();
-  return t("reports.gpo.audit.unknown_subcategory");
+  if (guid && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(guid)) return value!.trim();
+  return t("reports.gpo.audit.subcategory");
 }
 
 export function auditMode(value?: string): string | undefined {
