@@ -219,11 +219,11 @@ describe("AppShell", () => {
   it.each([
     ["sli.ad", "Active Directory", "Обзор"],
     ["sli.gpo", "Групповые политики", "Обзор"],
-    ["sli.file-audit", "Файловый аудит", "Ресурсы"],
-    ["sli.remote-access", "VPN / NPS", "Обзор"],
-    ["sli.remote-access", "VPN / NPS не подключён", null],
-    ["sli.workstations", "Рабочие станции", "Настройки", "Правила"],
-  ] as const)("routes %s (%s) to its plugin screen and retains the administration gate", async (id, title, firstTab, selectedTab?: string) => {
+    ["sli.file-audit", "Файловые серверы", "Ресурсы"],
+    ["sli.remote-access", "VPN / NPS", "Подключение"],
+    ["sli.remote-access", "VPN / NPS", null],
+    ["sli.workstations", "Рабочие станции", "Настройки"],
+  ] as const)("routes %s (%s, first tab %s) and retains the administration gate", async (id, title, firstTab) => {
     registryState.preview = id === "sli.remote-access";
     const path = `/admin/plugins/${id}`;
     await renderShell(path);
@@ -231,13 +231,13 @@ describe("AppShell", () => {
     expect(screen.queryByRole("tab")).toBeNull();
     cleanup();
     state.access = adminAccess;
-    const enabled = firstTab !== null;
+    const configured = firstTab !== null;
     vi.mocked(api.plugins).mockResolvedValueOnce({ items: [{
-      plugin_id: id, package_version: "1.0.0", installed: true, configured: true, enabled,
-      receiving_data: false, component_runtime: enabled ? "running" : "stopped", queue_state: "idle",
+      plugin_id: id, package_version: "1.0.0", installed: true, configured, enabled: configured,
+      receiving_data: false, component_runtime: configured ? "running" : "stopped", queue_state: "idle",
       revision: 1, last_data_at_utc: null,
     }], can_manage: false });
-    if (enabled) {
+    if (configured) {
       vi.mocked(api.pluginSettings).mockResolvedValueOnce({
         plugin_id: id,
         schema: id === "sli.workstations" ? workstationSettings.settings as unknown as SettingsSchema : { type: "object" },
@@ -250,9 +250,9 @@ describe("AppShell", () => {
     expect(await main.findByRole("heading", { name: title })).toBeTruthy();
     if (firstTab === null) {
       expect(main.queryByRole("tablist")).toBeNull();
-      expect(main.getByText(/Откройте раздел Accounting в NPS/)).toBeTruthy();
+      expect(await main.findByText("VPN / NPS недоступен в этой бета-версии.")).toBeTruthy();
     } else {
-      expect(await main.findByRole("tab", { name: selectedTab ?? firstTab, selected: true })).toBeTruthy();
+      expect(await main.findByRole("tab", { name: firstTab, selected: true })).toBeTruthy();
       expect(main.getAllByRole("tab")[0]).toBe(main.getByRole("tab", { name: firstTab }));
     }
     if (id === "sli.workstations") {
@@ -273,34 +273,30 @@ describe("AppShell", () => {
     const nav = screen.getByRole("navigation", { name: "Разделы" });
     await userEvent.click(await within(nav).findByRole("link", { name: "Все плагины" }));
     expect(await screen.findByRole("heading", { name: "Плагины" })).toBeTruthy();
-    for (const name of ["Файловый аудит", "VPN / NPS"]) {
+    for (const name of ["Файловые серверы", "VPN / NPS"]) {
       await userEvent.click(within(nav).getByRole("link", { name }));
       expect(await screen.findByRole("heading", { name })).toBeTruthy();
       expect(within(nav).getByRole("link", { name }).getAttribute("aria-current")).toBe("page");
     }
   });
 
-  it("keeps the old setup, readiness and platform settings reachable from Status", async () => {
+  it("keeps the administration menu on Status without the related sections expander", async () => {
     state.access = { ...adminAccess, reports: [{ report_key: "operations.readiness", allowed: true }] };
     await renderShell("/admin/status");
-    const main = screen.getByRole("main");
-    fireEvent.click(await within(main).findByText("Связанные разделы"));
-    expect(within(main).getByRole("link", { name: "Первичная настройка" }).getAttribute("href")).toBe("/setup");
-    expect(within(main).getByRole("link", { name: "Готовность платформы" }).getAttribute("href")).toBe("/project-readiness");
-    expect(within(main).getByRole("link", { name: "Настройки платформы" }).getAttribute("href")).toBe("/platform-settings");
-    fireEvent.click(within(main).getByRole("link", { name: "Первичная настройка" }));
-    await screen.findByRole("heading", { name: "Главная страница" });
+    const main = within(screen.getByRole("main"));
+    await main.findByRole("heading", { name: "Состояние системы" });
+    expect(main.queryByText("Связанные разделы")).toBeNull();
     const nav = screen.getByRole("navigation", { name: "Разделы" });
     expect(within(nav).getByRole("link", { name: "Состояние системы" }).getAttribute("aria-current")).toBe("page");
+    expect(within(nav).getByRole("link", { name: "Хранение" }).getAttribute("href")).toBe("/operations");
   });
 
-  it("preserves scoped platform settings access without exposing other admin destinations", async () => {
+  it("keeps Status available with a scoped grant and omits the related sections expander", async () => {
     state.access = { ...userAccess, capabilities: [], reports: [{ report_key: "decoys.registry", allowed: true }] };
     await renderShell("/admin/status");
     const main = screen.getByRole("main");
     expect(await within(main).findByRole("heading", { name: "Состояние системы" })).toBeTruthy();
-    fireEvent.click(within(main).getByText("Связанные разделы"));
-    expect(within(main).getByRole("link", { name: "Настройки платформы" }).getAttribute("href")).toBe("/platform-settings");
+    expect(within(main).queryByText("Связанные разделы")).toBeNull();
   });
 
   it("removes duplicate administration links from Users and roles", async () => {

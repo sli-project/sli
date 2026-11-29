@@ -9,7 +9,7 @@ import { SearchMultiSelect } from "../../design-system/SearchMultiSelect";
 import { t, type MessageKey } from "../../i18n";
 import { EMPTY_VALUE } from "../../shared/format";
 import { formatDateTime } from "../../shared/date-time";
-import { useTimeZone } from "../App";
+import { useEffectiveAccess, useTimeZone } from "../App";
 import { ServiceAccountsField } from "./platform-settings";
 import { initialSetting, schemaTypes, validSetting, workstationLogonPolicy, workstationLogonPolicyKey } from "./plugin-settings-model";
 
@@ -172,7 +172,12 @@ export function PluginSettingsForm({ data, canEdit, only, omit }: {
   const client = useQueryClient();
   const prefix = useId();
   const { timeZone } = useTimeZone();
-  const properties = Object.entries(data.schema.properties ?? {}).filter(([key]) => (!only || key === only) && key !== omit);
+  const access = useEffectiveAccess();
+  const retentionKey = "ad.snapshot_history_days";
+  const storageOwnsRetention = data.plugin_id === "sli.ad" && Object.hasOwn(data.schema.properties ?? {}, retentionKey);
+  const canOpenStorage = access?.platform_owner || access?.capabilities.includes("operations.view");
+  const properties = Object.entries(data.schema.properties ?? {}).filter(([key]) =>
+    (!only || key === only) && key !== omit && (!storageOwnsRetention || key !== retentionKey));
   // Never copy current secret values or defaults into form state or the DOM.
   const [values, setValues] = useState<Record<string, unknown>>(() => Object.fromEntries(properties.map(([key, node]) => [key, node["x-secret"] ? "" : data.values[key] ?? node.default ?? null])));
   const [baseline, setBaseline] = useState(values);
@@ -256,6 +261,7 @@ export function PluginSettingsForm({ data, canEdit, only, omit }: {
       </details> : null}
       <div><Button type="submit" disabled={!changed.length}>{t(busy ? "plugins.saving" : "platformSettings.save")}</Button></div>
     </fieldset> : null}
+    {storageOwnsRetention && canOpenStorage ? <a href="/app/operations#history-retention">{t("operations.history.storageLink")}</a> : null}
     {error ? <p role="alert">{error}</p> : null}{message ? <p role="status">{message}</p> : null}
   </form>;
 }

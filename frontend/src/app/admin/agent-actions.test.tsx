@@ -7,6 +7,7 @@ import { localeRuntime, setLocale, t, type Locale } from "../../i18n";
 import { en } from "../../i18n/en";
 import { ru } from "../../i18n/ru";
 import { AgentActions, agentHostName, agentModuleName } from "./agent-actions";
+import { formatDateTime } from "../../shared/date-time";
 
 const agent: AgentItem = {
   id: "00000000-0000-4000-8000-000000000001", host_id: "00000000-0000-4000-8000-000000000002",
@@ -18,6 +19,8 @@ const agent: AgentItem = {
   ],
 };
 const change = vi.fn();
+const certificate = () => t("agents.certificateNumber", { number: 1, date: formatDateTime(agent.certificates[0].not_after, "browser") });
+const revokeCertificate = () => `${t("agents.revoke")} · ${certificate()}`;
 beforeEach(() => {
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
   setLocale("ru");
@@ -56,24 +59,25 @@ it.each(["ru", "en"] as const)("groups destructive actions separately in %s and 
   const group = within(menu).getByRole("group", { name: t("agents.destructiveActions") });
   expect(within(group).getAllByRole("menuitem")).toHaveLength(2);
   expect(within(group).getByRole("menuitem", { name: t("agents.disable") }).className).toContain("agent-actions-danger");
-  expect(within(group).getByRole("menuitem", { name: t("agents.revokeSerial", { serial: "a1" }) }).className).toContain("agent-actions-danger");
+  expect(within(group).getByRole("menuitem", { name: revokeCertificate() }).className).toContain("agent-actions-danger");
   expect(within(group).queryByRole("menuitem", { name: t("agents.pause") })).toBeNull();
   expect(within(menu).getByRole("separator")).toBeTruthy();
   expect(within(menu).queryByText(/b2/)).toBeNull();
   expect(change).not.toHaveBeenCalled();
 });
 
-it.each(["ru", "en"] as const)("identifies host, agent and certificate and describes revocation in %s", async (locale) => {
+it.each(["ru", "en"] as const)("identifies the host and certificate without internal IDs before revocation in %s", async (locale) => {
   setLocale(locale);
   const { container } = render(<AgentActions agent={agent} busy={false} change={change}/>);
   const menu = await openMenu();
-  await userEvent.click(within(menu).getByRole("menuitem", { name: t("agents.revokeSerial", { serial: "a1" }) }));
+  await userEvent.click(within(menu).getByRole("menuitem", { name: revokeCertificate() }));
   const dialog = await screen.findByRole("dialog", { name: t("agents.confirmTitle", { action: t("agents.revoke"), host: "fixture-host" }) });
   // React Aria hides the background instead of using aria-modal (a Safari workaround).
   await waitFor(() => expect(container.getAttribute("aria-hidden")).toBe("true"));
   expect(screen.queryByRole("button", { name: t("agents.actionsFor", { host: "fixture-host" }) })).toBeNull();
-  expect(within(dialog).getByText(t("agents.confirmTarget", { agent: `fixture-collector (${agent.id})`, host: agent.host_id }))).toBeTruthy();
-  expect(within(dialog).getByText(t("agents.certificateSerial", { serial: "a1" }))).toBeTruthy();
+  expect(dialog.textContent).not.toContain(agent.id);
+  expect(dialog.textContent).not.toContain(agent.host_id);
+  expect(within(dialog).getByText(certificate())).toBeTruthy();
   expect(document.getElementById(dialog.getAttribute("aria-describedby")!)?.textContent).toBe(t("agents.confirmRevoke"));
   expect(change).not.toHaveBeenCalled();
   await userEvent.click(within(dialog).getByRole("button", { name: t("agents.revoke") }));
@@ -137,7 +141,7 @@ it("blocks a pending action and a disabled agent without losing certificate revo
     await userEvent.click(item);
   }
   expect(change).not.toHaveBeenCalled();
-  await userEvent.click(within(menu).getByRole("menuitem", { name: t("agents.revokeSerial", { serial: "a1" }) }));
+  await userEvent.click(within(menu).getByRole("menuitem", { name: revokeCertificate() }));
   const dialog = await screen.findByRole("dialog");
   rerender(<AgentActions agent={agent} busy change={change}/>);
   const confirm = within(dialog).getByRole("button", { name: t("agents.revoke") });

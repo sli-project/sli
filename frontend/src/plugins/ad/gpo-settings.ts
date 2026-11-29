@@ -5,8 +5,10 @@ import { auditMode, auditPath, auditSubcategory } from "./gpo-audit-setting";
 export type Setting = { id: string; side: "computer" | "user"; setting_name?: string; category?: string;
   extension?: string; path?: string; value_display?: string; audit_mode?: string; source_xml_path?: string; source_status?: string };
 
-type DisplayFormat = "flag" | "inverted" | "seconds" | "minute" | "day" | "characters" | "attempts" | "passwords";
+type DisplayFormat = "flag" | "inverted" | "seconds" | "minute" | "hour" | "day" | "characters" | "attempts" | "passwords";
 type KnownSetting = [MessageKey, DisplayFormat, MessageKey?];
+
+const efsRecoveryPurposeOid = [1, 3, 6, 1, 4, 1, 311, 10, 3, 4, 1].join(".");
 
 const registryPolicies: Record<string, KnownSetting> = {
   "system\\currentcontrolset\\control\\lsa\\nolmhash": ["reports.gpo.registry.no_lm_hash", "flag"],
@@ -32,6 +34,23 @@ const accountPolicies: Record<string, KnownSetting> = {
   LockoutBadCount: ["reports.gpo.account.account_lockout_threshold", "attempts"],
   LockoutDuration: ["reports.gpo.account.account_lockout_duration", "minute"],
   ResetLockoutCount: ["reports.gpo.account.reset_lockout_counter", "minute"],
+};
+
+const securitySettings: Record<string, KnownSetting> = {
+  forcelogoffwhenhourexpire: ["reports.gpo.security.logoff", "flag"],
+  lsaanonymousnamelookup: ["reports.gpo.security.anonymous_lookup", "flag"],
+  maxclockskew: ["reports.gpo.security.clock_skew", "minute"],
+  maxrenewage: ["reports.gpo.security.renew_age", "day"],
+  maxserviceage: ["reports.gpo.security.service_age", "minute"],
+  maxticketage: ["reports.gpo.security.ticket_age", "hour"],
+  ticketvalidateclient: ["reports.gpo.security.validate_client", "flag"],
+  allowefs: ["reports.gpo.security.allow_efs", "flag"],
+};
+const certificateSettings: Record<string, MessageKey> = {
+  purpose: "reports.gpo.security.certificate_purpose",
+  issuedby: "reports.gpo.security.certificate_issuer",
+  keylen: "reports.gpo.security.key_length",
+  cachetimeout: "reports.gpo.security.cache_timeout",
 };
 
 const userRights: Record<string, MessageKey> = {
@@ -84,6 +103,13 @@ const userRights: Record<string, MessageKey> = {
 };
 
 export const maskedValue = "значение скрыто";
+export const boundedGpoText = (value?: string | null) => typeof value === "string" ? value.slice(0, 2048) : undefined;
+export const isSid = (value: string) => /^S-\d+(?:-\d+)+$/i.test(value);
+export const isDn = (value: string) => /^(?:CN|OU|DC)=/i.test(value.trim());
+export const isBinarySetting = (name?: string, value?: string | null, category?: string) =>
+  !!value && (/^(?:0x)?(?:[a-f\d]{2}[\s:-]*){16,}$/i.test(value.trim())
+    || /^(?:data|rawdata|binary)$/i.test(name ?? "") && (/efs|certificate/i.test(category ?? "") || /^[a-z\d+/=\s]{32,}$/i.test(value)));
+const settingKey = (name?: string) => (name ?? "").replace(/[\s_-]/g, "").toLowerCase();
 const leaf = (row: Setting) => row.setting_name?.toLowerCase();
 const audit = (row: Setting) => ["subcategoryguid", "subcategoryname"].includes(leaf(row) ?? "")
   || row.category === "AuditSetting" && ["auditsetting", "policytarget", "settingvalue", "inclusionsetting"].includes(leaf(row) ?? "");
@@ -103,49 +129,59 @@ function formatValue(value?: string, format?: DisplayFormat): string | undefined
   if (!format || format === "flag" || format === "inverted" || !/^\d+$/.test(value)) return value;
   const quantity = Number(value);
   if (!Number.isSafeInteger(quantity)) return value;
-  const units = (value: number, unit: "day" | "minute" | "second") =>
+  const units = (value: number, unit: "day" | "hour" | "minute" | "second") =>
     formatNumber(value, { style: "unit", unit, unitDisplay: "short" });
   if (format === "seconds") {
     const minutes = Math.floor(quantity / 60);
     const seconds = quantity % 60;
     return minutes ? [units(minutes, "minute"), ...(seconds ? [units(seconds, "second")] : [])].join(" ") : units(seconds, "second");
   }
-  if (format === "day" || format === "minute") return units(quantity, format);
+  if (format === "day" || format === "hour" || format === "minute") return units(quantity, format);
   const form = new Intl.PluralRules(getLocale()).select(quantity);
   return t(`reports.gpo.unit.${format}.${form === "one" || form === "few" ? form : "other"}`, { value });
 }
 
 export function displaySetting(row: Setting) {
-  const name = row.setting_name === maskedValue ? undefined : row.setting_name;
-  let path = row.path === maskedValue ? undefined : row.path;
-  const masked = row.value_display === maskedValue;
+  const name = row.setting_name === maskedValue ? undefined : boundedGpoText(row.setting_name);
+  let path = row.path === maskedValue ? undefined : boundedGpoText(row.path);
+  const rawValue = boundedGpoText(row.value_display);
+  const masked = rawValue === maskedValue;
+  const value = isBinarySetting(name, rawValue, row.category) || rawValue && (isSid(rawValue) || isDn(rawValue)) ? undefined : rawValue;
   if (row.category === "AuditSetting") return {
     ...row, category: t("reports.gpo.audit.category"), path: auditPath(row.side),
-    setting_name: auditSubcategory(name), value_display: masked ? t("reports.gpo.masked_setting") : auditMode(row.value_display) ?? row.value_display,
-    masked, description: undefined,
+    setting_name: auditSubcategory(name), value_display: masked ? t("reports.gpo.masked_setting") : auditMode(value) ?? value,
+    masked, description: undefined, principals: [],
   };
 
-  let category = gpoSettingLabel(row.category) || t("reports.gpo.settings");
+  let category = gpoSettingLabel(boundedGpoText(row.category)) || t("reports.gpo.settings");
   let settingName = gpoSettingLabel(name);
-  let known: KnownSetting | undefined;
+  const key = settingKey(name);
+  let known = Object.hasOwn(securitySettings, key) ? securitySettings[key] : undefined;
+  const certificate = Object.hasOwn(certificateSettings, key) ? certificateSettings[key] : undefined;
+  const encryption = /efs|encryptingfilesystem/i.test(settingKey(row.category) + settingKey(row.path));
+  const kerberos = /kerberos/i.test(row.category ?? "") || /^(max(clockskew|renewage|serviceage|ticketage)|ticketvalidateclient)$/.test(key);
   const securityOption = /^security\s*options$/i.test(row.category ?? "");
   const keyName = /^(?:key\s*name|key\s*path)$/i.test(name ?? "");
   const registry = row.category === "Registry" || securityOption && keyName;
   if (registry) {
-    if (securityOption && keyName && !masked) path = row.value_display;
+    if (securityOption && keyName && !masked) path = value;
     const key = path?.toLowerCase().replace(/^(?:hklm|hkey_local_machine|hkcu|hkey_current_user|machine|user)\\/, "");
     known = key && Object.hasOwn(registryPolicies, key) ? registryPolicies[key] : undefined;
     category = t("reports.gpo.registry");
     settingName = name && !keyName && !name.includes("\\") ? name : path?.split("\\").at(-1) || t("reports.gpo.registry_setting");
   } else if (row.category === "Account Policy") {
-    known = name && Object.hasOwn(accountPolicies, name) ? accountPolicies[name] : undefined;
-    category = t("reports.gpo.account_policy");
+    known = name && Object.hasOwn(accountPolicies, name) ? accountPolicies[name] : known;
+    category = t(kerberos ? "reports.gpo.security.kerberos" : "reports.gpo.account_policy");
   } else if (row.category === "User Rights Assignment") {
     category = t("reports.gpo.user_rights");
     settingName = name && Object.hasOwn(userRights, name) ? t(userRights[name]) : settingName;
     path = t("reports.gpo.right.path", {
       side: t(row.side === "computer" ? "reports.gpo.audit.computer_configuration" : "reports.gpo.audit.user_configuration"),
     });
+  } else if (encryption) {
+    category = t("reports.gpo.security.efs");
+  } else if (kerberos) {
+    category = t("reports.gpo.security.kerberos");
   } else if (securityOption) {
     category = t("reports.gpo.security_options");
     if (/^setting\s*(?:number|boolean|string)$/i.test(name ?? "")) settingName = t("reports.gpo.value");
@@ -153,14 +189,18 @@ export function displaySetting(row: Setting) {
     settingName = path?.split("/").filter(Boolean).map(gpoSettingLabel).join(" / ") || category;
   }
   const format = known?.[1] ?? (name?.toLowerCase() === "boolean" ? "flag" : undefined);
-  return { ...row, category, setting_name: known ? t(known[0]) : settingName || category, path,
+  const principals = row.category === "User Rights Assignment" && rawValue && !masked
+    ? [...new Set(rawValue.split(/\r?\n/).map((principal) => principal.trim()).filter(Boolean))] : [];
+  const displayValue = key === "purpose" && value === efsRecoveryPurposeOid
+    ? t("reports.gpo.security.efs") : key === "purpose" && /^\d+(?:\.\d+)+$/.test(value ?? "") ? undefined : value;
+  return { ...row, category, setting_name: known ? t(known[0]) : certificate ? t(certificate) : settingName || category, path, principals,
     value_display: masked ? t(registry ? "reports.gpo.masked_registry" : "reports.gpo.masked_setting")
-      : formatValue(securityOption && keyName ? undefined : row.value_display, format), masked,
+      : formatValue(securityOption && keyName ? undefined : displayValue, format), masked,
     description: known?.[2] ? t(known[2]) : undefined };
 }
 
 export function displaySettings(settings: Setting[]) {
-  const result: ReturnType<typeof displaySetting>[] = [];
+  const result: Setting[] = [];
   for (const side of ["computer", "user"] as const) {
     const records = settings.filter((row) => row.side === side);
     const audits = records.filter(audit);
@@ -171,7 +211,7 @@ export function displaySettings(settings: Setting[]) {
     const subcategories = [...guids, ...names.filter((row) => !named.has(auditSubcategory(row.value_display)))];
     for (const row of subcategories) {
       const value = row.audit_mode ?? (subcategories.length === 1 && modes.length === 1 ? modes[0].value_display : undefined);
-      result.push(displaySetting({ ...row, category: "AuditSetting", setting_name: row.value_display, value_display: value }));
+      result.push({ ...row, category: "AuditSetting", setting_name: row.value_display, value_display: value });
     }
 
     const oldRegistry = records.filter(legacyRegistry);
@@ -184,22 +224,58 @@ export function displaySettings(settings: Setting[]) {
       const path = [row.value_display, single && valueNames.length === 1 ? valueNames[0].value_display : undefined].filter(Boolean).join("\\");
       const label = single && policyNames.length === 1 ? policyNames[0].value_display : undefined;
       const masked = path.includes(maskedValue) || label === maskedValue;
-      result.push(displaySetting({ ...row, category: "Registry", path: masked ? undefined : path,
-        setting_name: masked ? undefined : label, value_display: masked ? maskedValue : single && values.length === 1 ? values[0].value_display : undefined }));
+      result.push({ ...row, category: "Registry", path: masked ? undefined : path,
+        setting_name: masked ? undefined : label, value_display: masked ? maskedValue : single && values.length === 1 ? values[0].value_display : undefined });
     }
     const oldAccounts = records.filter((row) => account(row) && row.category !== "Account Policy");
     const accountNames = oldAccounts.filter((row) => leaf(row) === "name");
     const accountValues = oldAccounts.filter((row) => ["settingnumber", "settingboolean", "settingstring"].includes(leaf(row) ?? ""));
     for (const row of accountNames) {
-      result.push(displaySetting({ ...row, category: "Account Policy", path: undefined, setting_name: row.value_display,
+      result.push({ ...row, category: "Account Policy", path: undefined, setting_name: row.value_display,
         value_display: row.value_display === maskedValue ? maskedValue
-          : accountNames.length === 1 && accountValues.length === 1 ? accountValues[0].value_display : undefined }));
+          : accountNames.length === 1 && accountValues.length === 1 ? accountValues[0].value_display : undefined });
     }
     for (const row of records) {
       if (audit(row) || legacyRegistry(row) || gpoSettingMetadata(row.setting_name)) continue;
       if (account(row) && row.category !== "Account Policy") continue;
-      result.push(displaySetting(row));
+      result.push(row);
     }
   }
-  return result;
+  return projectedSettings(result);
+}
+
+export function projectedSettings(settings: Setting[]) {
+  const securityOptions = new Map<string, Setting[]>();
+  for (const row of settings) {
+    if (!/^security\s*options$/i.test(row.category ?? "")) continue;
+    const parent = (row.source_xml_path ?? row.path ?? "").replace(/\/[^/]+$/, "");
+    const key = JSON.stringify([row.side, row.extension, parent]);
+    const group = securityOptions.get(key) ?? [];
+    group.push(row);
+    securityOptions.set(key, group);
+  }
+  const replacements = new Map<Setting, Setting>();
+  const fragments = new Set<Setting>();
+  for (const rows of securityOptions.values()) {
+    const names = rows.filter((row) => settingKey(row.setting_name) === "systemaccesspolicyname");
+    const values = rows.filter((row) => /^setting(?:number|boolean|string)$/.test(settingKey(row.setting_name)));
+    if (rows.some((row) => /^(?:keyname|keypath)$/.test(settingKey(row.setting_name)))) continue;
+    for (const name of names) replacements.set(name, { ...name, setting_name: name.value_display,
+      value_display: name.value_display === maskedValue ? maskedValue
+        : names.length === 1 && values.length === 1 ? values[0].value_display : undefined });
+    for (const value of values) fragments.add(value);
+  }
+  return visibleSettings(settings.filter((row) => !fragments.has(row) && !isBinarySetting(row.setting_name, row.value_display, row.category))
+    .map((row) => displaySetting(replacements.get(row) ?? row)));
+}
+
+function visibleSettings(rows: ReturnType<typeof displaySetting>[]) {
+  const seen = new Set<string>();
+  return rows.filter((row) => {
+    if (row.masked) return false;
+    const key = JSON.stringify([row.side, row.category, row.setting_name, row.path, row.value_display, row.principals]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }

@@ -1,5 +1,6 @@
 /** Value-free N01–N08 registry and N10 presentation API. */
 export type NotificationKind = "smtp" | "telegram";
+export type NotificationSeverity = "low" | "medium" | "high" | "critical";
 export type TelegramSetupErrorCode = "telegram_setup_invalid_proxy" | "telegram_setup_invalid_token" | "telegram_setup_network" | "telegram_setup_tls"
   | "telegram_setup_timeout" | "telegram_setup_unavailable" | "telegram_setup_provider_unavailable"
   | "telegram_setup_rate_limited" | "telegram_setup_conflict" | "telegram_setup_protocol" | "telegram_setup_failed";
@@ -10,9 +11,14 @@ export type TelegramSetup = {
 };
 export type NotificationChannel = {
   kind: NotificationKind; enabled: boolean; tls_mode: "starttls" | "tls";
+  minimum_severity?: NotificationSeverity;
   secret_ref: string; state: string; revision: number; updated_at: string;
   last_accepted_at: string | null; last_attempt_at: string | null; last_result_code: string | null; secret_status: string | null;
 };
+export type NotificationSubscriptionSave = {
+  recipient_user_id: number; channel: NotificationKind; enabled: boolean; revision?: number;
+} & ({ minimum_severity: NotificationSeverity; previous_minimum_severity: NotificationSeverity }
+  | { minimum_severity?: never; previous_minimum_severity?: never });
 export type NotificationSubscription = {
   id: string; owner_user_id: number; recipient_user_id: number; channel: NotificationKind;
   enabled: boolean; revision: number; updated_at: string;

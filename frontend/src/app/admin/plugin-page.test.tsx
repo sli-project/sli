@@ -334,6 +334,8 @@ it("renders actual AD schema labels, help, defaults and collapsed advanced setti
   expect(screen.getByText("По умолчанию: 180")).toBeTruthy();
   expect(screen.getByText("По умолчанию: —")).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Вернуть по умолчанию" })).toBeNull();
+  expect(screen.queryByRole("spinbutton", { name: "История изменений, дней" })).toBeNull();
+  expect(screen.getByRole("link", { name: t("operations.history.storageLink") }).getAttribute("href")).toBe("/app/operations#history-retention");
   expect(writes()).toEqual([]);
 });
 
@@ -462,6 +464,7 @@ it("keeps an observer with read capability from saving or toggling", async () =>
   mount(); const input = await openSettings();
   expect(input.closest("fieldset")?.disabled).toBe(true);
   expect(screen.queryByRole("switch")).toBeNull();
+  expect(screen.queryByRole("link", { name: t("operations.history.storageLink") })).toBeNull();
   fireEvent.submit(input.closest("form")!);
   expect(writes()).toEqual([]);
 });

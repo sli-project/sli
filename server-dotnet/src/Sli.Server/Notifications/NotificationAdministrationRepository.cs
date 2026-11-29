@@ -63,6 +63,7 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
     // The schema's legacy state column only permits 'not_configured'.
     internal const string ChannelStatus = """
         select c.kind,c.enabled,c.tls_mode,c.secret_ref,c.revision,c.updated_at,
+            coalesce(to_jsonb(c)->>'minimum_severity','low') as minimum_severity,
             case when not c.enabled
                       or (failed.finished_at >= c.updated_at
                           and (accepted.finished_at is null or failed.finished_at > accepted.finished_at))
@@ -160,24 +161,51 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
     public async Task<JsonObject> SaveSubscriptionAsync(Principal actor, string? id, JsonObject body, CancellationToken ct, bool channelAudit = false)
     {
         bool enabled = NotificationInput.Boolean(body, "enabled"); long recipient = NotificationInput.Positive(body, "recipient_user_id");
+        string channel = NotificationInput.Text(body, "channel");
         if (enabled) { await recipients.RequireAsync(recipient, ct); if (id is null) await recipients.RequireAsync(actor.Id, ct); }
         var key = id is null ? Guid.NewGuid() : NotificationInput.Id(id);
+        long revision = id is null ? 0L : NotificationInput.Positive(body, "revision");
         await using var db = await database.OpenAsync(ct); await using var tx = await db.BeginTransactionAsync(ct);
-        var row = await Mutate(db, tx, id is null ? """
+        JsonObject? row = null;
+        if (id is not null && body.ContainsKey("minimum_severity"))
+        {
+            // A channel-only edit leaves the subscription and its queued jobs intact.
+            var same = await Rows(db, tx, "select " + SubscriptionFields + """
+                 from notification_subscriptions where id=@id and revision=@revision
+                 and channel=@channel and recipient_user_id=@recipient and enabled=@enabled for update
+                """, ct, ("id", key), ("revision", revision), ("channel", channel), ("recipient", recipient), ("enabled", enabled));
+            row = same.FirstOrDefault()?.AsObject();
+        }
+        bool subscriptionChanged = row is null;
+        row ??= await Mutate(db, tx, id is null ? """
             insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
             values(@id,@owner,@recipient,@channel,@enabled) returning *
             """ : """
             update notification_subscriptions set recipient_user_id=@recipient,channel=@channel,enabled=@enabled,
               revision=revision+1,updated_at=clock_timestamp() where id=@id and revision=@revision returning *
-            """, ct, ("id", key), ("owner", actor.Id), ("recipient", recipient), ("channel", NotificationInput.Text(body, "channel")),
-            ("enabled", enabled), ("revision", id is null ? 0L : NotificationInput.Positive(body, "revision")))
+            """, ct, ("id", key), ("owner", actor.Id), ("recipient", recipient), ("channel", channel),
+            ("enabled", enabled), ("revision", revision))
             ?? throw new NotificationException("notification_subscription_conflict", 409);
         if (enabled && id is not null) await recipients.RequireAsync(row["owner_user_id"]!.GetValue<long>(), ct);
-        if (id is not null) await Execute(db, tx, """
+        if (id is not null && subscriptionChanged) await Execute(db, tx, """
             update notification_outbox set state='cancelled',result_code='subscription_changed',lease_token=null,lease_until=null,
               updated_at=clock_timestamp() where subscription_id=@id and state in ('pending','sending','retry')
             """, ct, ("id", key));
-        await Audit(db, tx, actor, channelAudit ? "notification_channel_update" : "notification_subscription_update", channelAudit ? "notification_channel" : "notification", channelAudit ? "telegram" : key.ToString(), new { id = key, revision = row["revision"]!.GetValue<long>() }, ct);
+        if (subscriptionChanged)
+            await Audit(db, tx, actor, channelAudit ? "notification_channel_update" : "notification_subscription_update", channelAudit ? "notification_channel" : "notification", channelAudit ? "telegram" : key.ToString(), new { id = key, revision = row["revision"]!.GetValue<long>() }, ct);
+        if (body.ContainsKey("minimum_severity"))
+        {
+            string severity = NotificationInput.Text(body, "minimum_severity");
+            string previous = NotificationInput.Text(body, "previous_minimum_severity");
+            _ = await Mutate(db, tx, """
+                update notification_channels set minimum_severity=@severity
+                where kind=@channel and minimum_severity=@previous returning kind
+                """, ct, ("channel", channel), ("severity", severity), ("previous", previous))
+                ?? throw new NotificationException("notification_channel_revision_conflict", 409);
+            if (severity != previous)
+                await Audit(db, tx, actor, "notification_channel_update", "notification_channel", channel,
+                    new { kind = channel, previous_minimum_severity = previous, minimum_severity = severity }, ct);
+        }
         await tx.CommitAsync(ct); return Project(row, SubscriptionFields);
     }
 
@@ -300,8 +328,7 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
             parameters.Add(("domains", problems?.Scope("security.queue").Domains()));
             string grouped = "with filtered as (select j.*, " + finding + " as finding_id from notification_outbox j where " + where + """
                 ), identities as materialized (
-                  select f.id,f.rule_code,nullif(btrim(f.source),'') as source,
-                    (select facts->>'cohort_key' from public.password_queue_presentation399(f.id,f.rule_code)) as password_cohort
+                  select f.id,f.rule_code
                   from (select distinct finding_id from filtered where finding_id is not null) j
                   join public.findings_active f on @match_findings and j.finding_id=f.id
                   where public.is_semantic_finding_published_v1(f.id)
@@ -313,12 +340,9 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
                   from filtered j
                   left join identities f on j.finding_id=f.id
                   left join public.semantic_security_scenarios s on f.id is not null and s.scenario_id=j.object_id
-                  window journal as (partition by j.channel,j.recipient_user_id,j.object_kind,j.state,j.result_code,
-                    j.object_severity,j.delivery_reason,
-                    case when f.password_cohort is not null then jsonb_build_array(f.rule_code,f.password_cohort)
-                      when f.source is not null
-                        and nullif(btrim(s.strict_keys_json->>'entity'),'') is not null
-                      then jsonb_build_array(f.rule_code,s.partition_key,s.strict_keys_json->>'entity',f.source)
+                  window journal as (partition by j.channel,j.object_kind,
+                    case when nullif(btrim(s.strict_keys_json->>'entity'),'') is not null
+                      then jsonb_build_array(f.rule_code,s.partition_key,s.strict_keys_json->>'entity')
                       else jsonb_build_array(j.object_id) end
                     order by j.created_at desc,j.id desc rows between unbounded preceding and unbounded following)
                 )
