@@ -6,7 +6,7 @@ import { useEffectiveAccess, useTimeZone } from "../../app/App";
 import { ReportDenied } from "../../app/report-v2/ReportDenied";
 import { DataTable, FilterBar, ReportLayout, StateView, type FilterField, type FilterValues, type ResultState, type TableColumn } from "../../design-system";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
-import { t } from "../../i18n";
+import { plural, t } from "../../i18n";
 import { formatNumber } from "../../shared/format";
 import { appliedFilters, closeStation, exactWindow, filterValues, fleetReturnHref, initialSearch, localHref, PAGE_SIZES, pageSize, paging,
   patchedSearch, requestParams, resetEvents, stationRows, WORKSTATIONS_KEY, type Station } from "./model";
@@ -32,6 +32,7 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
     return value;
   });
   const [routeSearch, setRouteSearch] = useState(providedSearch);
+  const [opened, setOpened] = useState<{ station: Station; session: string }>();
   const previousScope = useRef({ session, timeZone });
   const changedSession = previousScope.current.session !== session;
   const changedScope = changedSession || previousScope.current.timeZone !== timeZone;
@@ -98,24 +99,38 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
     update({ limit: String(value), cursor: null, ...closeStation, selected_station: null });
   };
   const open = (row: Station) => {
+    setOpened({ station: row, session });
     scroll.current = list.current?.querySelector<HTMLElement>(".sli-ds-table__scroll")?.scrollTop ?? 0;
     lastStation.current = row.station_id;
     const back = localHref(patchedSearch(activeSearch, { ...closeStation, selected_station: row.station_id }));
     update({ station: row.station_id, selected_station: row.station_id, station_tab: "important", program: null, failed_logons: null, station_return: back, ...resetEvents });
   };
+  const stationHref = (row: Station) => localHref(patchedSearch(activeSearch, { station: row.station_id, selected_station: row.station_id,
+    station_tab: "important", program: null, failed_logons: null,
+    station_return: localHref(patchedSearch(activeSearch, { ...closeStation, selected_station: row.station_id })), ...resetEvents }));
+  const openStation = (event: React.MouseEvent<HTMLAnchorElement>, row: Station) => {
+    event.stopPropagation();
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    open(row);
+  };
   const columns: TableColumn<Station>[] = [
-    { key: "station", label: t("workstations.overview.station"), width: "32%", minWidth: "20rem", render: row => <span className="sli-workstations__station-cell">{row.agent_key && <CollectionIndicator station={row}/>}<a className="sli-ds-table__link" title={row.host_name ?? row.display_name ?? undefined}
-      href={localHref(patchedSearch(activeSearch, { station: row.station_id, selected_station: row.station_id, station_tab: "important", program: null, failed_logons: null,
-        station_return: localHref(patchedSearch(activeSearch, { ...closeStation, selected_station: row.station_id })), ...resetEvents }))}
-      onClick={event => { event.stopPropagation(); if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return; event.preventDefault(); open(row); }}><StationName station={row}/></a></span> },
+    { key: "station", label: t("workstations.overview.station"), width: "24%", minWidth: "15rem", render: row => <span className="sli-workstations__station-cell">{row.agent_key && <CollectionIndicator station={row}/>}<a className="sli-ds-table__link" title={row.host_name ?? row.display_name ?? undefined}
+      href={stationHref(row)} onClick={event => openStation(event, row)}><StationName station={row}/></a></span> },
     { key: "os", label: t("workstations.overview.os"), render: row => <span className="sli-workstations__cell"><span>{row.operating_system ?? "—"}</span>
       {row.operating_system_version ? <small>{row.operating_system_version}</small> : null}</span>, hiddenByDefault: false },
     { key: "model", label: t("workstations.hardware.model"), value: row => hardwareValue(row.model, "model", "computer"), hiddenByDefault: true },
     { key: "last_logon_utc", label: t("reports.v2.ad.computers.v6.columns.last_logon_utc.label"), kind: "datetime",
       render: row => <span>{row.last_logon_utc ? formatDateTime(row.last_logon_utc) : "—"}</span> },
-    { key: "agent_version", label: t("workstations.overview.agent"), render: row => <span>{row.agent_version ?? "—"}</span> },
-    { key: "high_count", label: t("workstations.overview.high_count"), kind: "number",
-      render: row => <span>{row.high_count === null ? "—" : formatNumber(row.high_count)}</span> },
+    { key: "agent_version", label: t("workstations.overview.agent"), width: "25%", minWidth: "16rem", render: row => row.agent_key
+      ? row.agent_version ?? "—"
+      : <>{t("workstations.overview.agent_missing")}
+        {access?.platform_owner || access?.capabilities.includes("access.manage") ? <> · <a className="sli-ds-table__link"
+          href="/app/agents?register=1" onClick={event => event.stopPropagation()}>{t("workstations.overview.install_agent")}</a></> : null}</> },
+    { key: "high_count", label: t("workstations.overview.high_count"), kind: "number", width: "9%",
+      render: row => row.high_count ? <a className="sli-ds-table__link" href={stationHref(row)} onClick={event => openStation(event, row)}>
+        {t(`workstations.activity.count_high_${plural(row.high_count, { one: "one", other: "other" }) as "one" | "other"}`,
+          { count: formatNumber(row.high_count) })}</a> : row.high_count === 0 ? formatNumber(0) : "—" },
     { key: "hardware_changed", label: t("workstations.overview.hardware_changed"),
       render: row => <span>{row.hardware_changed === null ? "—" : t(row.hardware_changed ? "workstations.hardware.changed" : "workstations.overview.hardware_unchanged")}</span> },
   ];
@@ -128,6 +143,7 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
     else update({ ...patch, cursor: null });
   };
   if (stationId && allowed) return <WorkstationWorkspace key={`${session}:${stationId}`} definition={definition} stationId={stationId}
+    initialStation={opened?.session === session && opened.station.station_id === stationId ? opened.station : undefined}
     search={activeSearch} session={session} timeZone={timeZone} update={update} onBack={() => {
       const href = fleetReturnHref(activeSearch);
       window.history.pushState(window.history.state, "", href);
@@ -154,7 +170,8 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
       : state === "empty" || state === "not_collected" ? <p className="sli-workstations__local-state" role="status">{t(emptyMessage)}</p>
       : <StateView state={state} onRetry={() => activeSearch.get("cursor") ? update({ cursor: null }) : void query.refetch()}/> }>
     {result && !invalid ? <div ref={list} className="sli-workstations__fleet"><DataTable caption={t("workstations.overview.stations")} columns={columns} rows={rows}
-      rowKey={row => row.station_id} compact density="compact" onRowClick={open} selectedKey={activeSearch.get("selected_station")}
+      rowKey={row => row.station_id} compact density="compact" sort={{ field: "high_count", direction: "desc" }}
+      onRowClick={open} selectedKey={activeSearch.get("selected_station")}
       total={result.filtered_count} pageSize={{ value: size, options: sizes, onChange: selectSize }}
       emptyContent={<p>{t(emptyMessage)}</p>}
       pagination={{ start: page.start, busy: query.isFetching,

@@ -27,9 +27,9 @@ internal sealed record StationFact(string Fact, string Severity, string? Object,
     public string[]? Programs { get; init; }
 }
 internal sealed record StationProgram(string Name, string Path, bool Writable, DateTimeOffset First, DateTimeOffset Last, long Count, string[] Users, string? Severity);
-internal sealed record StationLogon(string? Account, string? Type, DateTimeOffset Last, long Count, long Failures, string[] Sources, string? FailureKey);
+internal sealed record StationLogon(string? Account, string? Type, DateTimeOffset First, DateTimeOffset Last, long Count, long Failures, string[] Sources, string? FailureKey);
 internal sealed record StationFailureRows(long[] EventIds, string[] SummaryKeys);
-internal sealed record StationDevice(string? Class, string? Name, DateTimeOffset First, DateTimeOffset Last);
+internal sealed record StationDevice(string? Class, string? Name, DateTimeOffset First, DateTimeOffset Last, long Count, string? Severity);
 
 internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[] programs, StationLogon[] logons, StationDevice[] devices,
     Dictionary<(long?, string?), int> importance, Dictionary<string, StationFailureRows> failureRows)
@@ -121,11 +121,20 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
                 }
                 else if (row.First - firstProcess.Value >= ProgramHistory &&
                     (!lastProgramStart.TryGetValue(key, out var previous) || row.First - previous > ProgramHistory))
-                    Flag(row, "new_program", Medium, row.Path, key);
+                    Flag(row with { Last = row.First, Count = 1 }, "new_program", Medium, row.Path, key);
             }
-            lastProgramStart[key] = row.Last;
+            if (!lastProgramStart.TryGetValue(key, out var last) || row.Last > last)
+                lastProgramStart[key] = row.Last;
         }
-        foreach (var (key, (priority, fact)) in writablePrograms) facts.Add((fact.Fact, priority, key), fact);
+        var mediumLaunches = writablePrograms.Values.Where(item => item.Priority == Medium).Select(item => item.Fact).ToArray();
+        foreach (var (key, (priority, fact)) in writablePrograms)
+            if (priority != Medium || mediumLaunches.Length == 1) facts.Add((fact.Fact, priority, key), fact);
+        if (mediumLaunches.Length > 1)
+            facts.Add(("writable_program", Medium, null), new("writable_program", "medium", null,
+                mediumLaunches.Min(fact => fact.First), mediumLaunches.Max(fact => fact.Last), mediumLaunches.Sum(fact => fact.Count))
+            {
+                Programs = mediumLaunches.Select(fact => fact.Object!).Order(Names).ToArray()
+            });
         var appDataFact = ("appdata_programs", Medium, (string?)null);
         if (facts.TryGetValue(appDataFact, out var appData))
             facts[appDataFact] = appData with { Programs = appDataPrograms.Values.Order(Names).ToArray() };
@@ -174,14 +183,15 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
         var programs = processRows.Where(process => process.Row.First >= from).GroupBy(process => process.Key, Names).Select(group =>
             {
                 var first = group.First().Row;
-                return new StationProgram(group.Key.Split('/')[^1], group.Last().Row.Path!,
+                return new StationProgram(group.Key.Split('/')[^1], group.MaxBy(process => process.Row.Last).Row.Path!,
                     group.Any(process => process.Location != ProgramLocation.Other), first.First,
                     group.Max(process => process.Row.Last), group.Sum(process => process.Row.Count),
                     group.Select(process => process.Row.ProcessUser ?? process.Row.Account).OfType<string>()
-                        .Where(user => !user.StartsWith("S-1-", StringComparison.OrdinalIgnoreCase)).Distinct(Names).Order(Names).ToArray(),
+                        .Distinct(Names).Order(Names).ToArray(),
                     Severity(group.Max(process => importance.GetValueOrDefault((process.Row.Id, process.Row.SummaryKey)))));
             })
-            .OrderByDescending(row => row.Writable).ThenByDescending(row => row.First).ThenBy(row => row.Path, Names).ToArray();
+            .OrderBy(row => row.Severity switch { "high" => 0, "medium" => 1, "low" => 2, _ => 3 })
+            .ThenByDescending(row => row.First).ThenBy(row => row.Path, Names).ToArray();
         var failuresByKey = new Dictionary<string, StationFailureRows>(StringComparer.Ordinal);
         var logons = current.Where(row => IsSecurity(row, 4625)
                 || IsSecurity(row, 4624) && row.LogonType is "2" or "10" or "11" or "12")
@@ -193,7 +203,7 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
                 if (failureKey is not null) failuresByKey.Add(failureKey, new(
                     failures.Select(row => row.Id).OfType<long>().ToArray(),
                     failures.Select(row => row.SummaryKey).OfType<string>().ToArray()));
-                return new StationLogon(group.First().Account, group.Key.LogonType, group.Max(row => row.Last),
+                return new StationLogon(group.First().Account, group.Key.LogonType, group.Min(row => row.First), group.Max(row => row.Last),
                     group.Sum(row => row.Count), failures.Sum(row => row.Count),
                     failures.Select(row => row.Source).OfType<string>().Distinct(Names).Order(Names).ToArray(), failureKey);
             })
@@ -204,7 +214,8 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
             .OrderByDescending(group => group.Any(row => row.DeviceId is not null && UsbStorage(row)))
             .ThenByDescending(group => group.Max(row => row.Last)).ThenBy(group => group.Last().Name, Names)
             .Select(group => new StationDevice(group.Last().DeviceClass, group.Last().Name ?? group.Last().DeviceId,
-                group.First().First, group.Max(row => row.Last))).ToArray();
+                group.First().First, group.Max(row => row.Last), group.Sum(row => row.Count),
+                Severity(group.Max(row => importance.GetValueOrDefault((row.Id, row.SummaryKey)))))).ToArray();
         var ranked = facts.OrderByDescending(entry => entry.Key.Priority).ThenByDescending(entry => entry.Value.Last)
             .ThenBy(entry => entry.Key.Fact, StringComparer.Ordinal).ThenBy(entry => entry.Key.Key, StringComparer.Ordinal)
             .Select(entry => entry.Value).ToArray();

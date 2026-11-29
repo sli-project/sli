@@ -129,8 +129,8 @@ function EventFacts({ row, station, detail, search, timeZone }: { row: StationEv
   </section>;
 }
 
-export function WorkstationWorkspace({ definition, stationId, search, session, timeZone, update, onBack }: {
-  definition: ReportDefinitionDto; stationId: string; search: URLSearchParams; session: string; timeZone: string;
+export function WorkstationWorkspace({ definition, stationId, initialStation, search, session, timeZone, update, onBack }: {
+  definition: ReportDefinitionDto; stationId: string; initialStation?: Station; search: URLSearchParams; session: string; timeZone: string;
   update: (patch: Record<string, string | null>, replace?: boolean) => void; onBack: () => void;
 }) {
   const { formatDateTime: format } = useDateFormatters();
@@ -138,14 +138,14 @@ export function WorkstationWorkspace({ definition, stationId, search, session, t
   const params = requestParams(search, timeZone, definition, "activity");
   const eventParams = requestParams(search, timeZone, definition, "events");
   const query = useQuery({ queryKey: [WORKSTATIONS_KEY, session, "station", stationId, params?.toString()],
-    queryFn: () => api.reportV2Detail(WORKSTATIONS_KEY, stationId, params!) as Promise<StationDetailResult>,
+    queryFn: ({ signal }) => api.reportV2Detail(WORKSTATIONS_KEY, stationId, params!, signal) as Promise<StationDetailResult>,
     enabled: Boolean(params), retry: false, refetchOnWindowFocus: false, staleTime: 30_000 });
   const eventsQuery = useQuery({ queryKey: [WORKSTATIONS_KEY, session, "events", stationId, eventParams?.toString()],
-    queryFn: () => api.reportV2Detail(WORKSTATIONS_KEY, stationId, eventParams!) as Promise<StationDetailResult>,
+    queryFn: ({ signal }) => api.reportV2Detail(WORKSTATIONS_KEY, stationId, eventParams!, signal) as Promise<StationDetailResult>,
     enabled: tab === "events" && Boolean(eventParams), retry: false, refetchOnWindowFocus: false, staleTime: 30_000 });
   const denied = query.data?.access?.allowed === false || query.data?.state === "denied"
     || query.error instanceof ApiResponseError && [401, 403].includes(query.error.status);
-  const failed = Boolean(query.error) || query.data?.state === "error";
+  const failed = !query.isFetching && (Boolean(query.error) || query.data?.state === "error");
   const detail = !denied && !failed ? query.data?.detail : undefined;
   let station: Station | undefined, rows: StationEvent[] = [], invalid = false;
   const eventResult = eventsQuery.data;
@@ -165,8 +165,8 @@ export function WorkstationWorkspace({ definition, stationId, search, session, t
     if (eventDetail && !["denied", "error", "not_collected"].includes(eventsState ?? ""))
       rows = eventRows(eventDetail.events.items);
   } catch { rows = []; eventDetail = undefined; eventsState = "error"; }
-  const state: ResultState = denied ? "denied" : failed || invalid ? "error" : !params ? "empty"
-    : station ? "ok" : query.isPending ? "loading" : "not_collected";
+  const state: ResultState = denied ? "denied" : !params ? "empty"
+    : !station && query.isFetching ? "loading" : failed || invalid ? "error" : station ? "ok" : "not_collected";
   const activity = detail && ["ok", "empty"].includes(detail.events?.state) ? detail.activity : null;
   const hardware = detail?.hardware;
   const hardwareFacts = useMemo(() => notableHardware(hardware?.changes ?? []), [hardware]);
@@ -225,7 +225,9 @@ export function WorkstationWorkspace({ definition, stationId, search, session, t
     { key: "channel", label: t("workstations.workspace.channel"), value: event => event.channel ?? "—", hiddenByDefault: true },
   ];
   const journal = station && !program && !failures ? journalHref(detail, back) : null;
-  const title = station?.display_name ?? station?.host_name ?? t("workstations.overview.station");
+  const header = station ?? (denied ? undefined : initialStation);
+  const name = header?.display_name ?? header?.host_name;
+  const title = name ?? t("workstations.overview.station");
   const retryEvents = () => search.get("event_cursor") ? update(resetEvents) : void eventsQuery.refetch();
   const refresh = () => {
     void query.refetch();
@@ -243,12 +245,12 @@ export function WorkstationWorkspace({ definition, stationId, search, session, t
       metrics={(activity || hardwareFacts.length > 0) && tab !== "collection" ? <ActivityCounts activity={activity} hardware={hardwareFacts} search={search} update={update}/> : <></>}
       controls={showFilters ? { period: { value: values.period as PeriodValue, presets: ["24h", "7d", "30d", "custom"], precision: "datetime-local",
         showPrevious: false, strictRange: true, onChange: period => apply({ period }) } } : {}}
-      meta={station ? <>
-        {station.domain_name ? <span>{station.domain_name}</span> : null}
-        {station.operating_system ? <span>{station.operating_system}</span> : null}
-        {station.last_seen ? <span>{t("workstations.workspace.last_contact")}: {format(station.last_seen)}</span> : null}
-        {["active", "revoked", "pending", "disabled"].includes(station.agent_status ?? "")
-          ? <span>{t("workstations.workspace.registration")}: {t(`workstations.workspace.agent_${station.agent_status}` as MessageKey)}</span> : null}
+      meta={header ? <>
+        {header.domain_name ? <span>{header.domain_name}</span> : null}
+        {header.operating_system ? <span>{[header.operating_system, header.operating_system_version].filter(Boolean).join(" ")}</span> : null}
+        {header.last_seen ? <span>{t("workstations.workspace.last_contact")}: {format(header.last_seen)}</span> : null}
+        {["active", "revoked", "pending", "disabled"].includes(header.agent_status ?? "")
+          ? <span>{t("workstations.workspace.registration")}: {t(`workstations.workspace.agent_${header.agent_status}` as MessageKey)}</span> : null}
       </> : null}
       actions={<><a className="sli-ds-button" href={backHref} onClick={event => {
         if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return; event.preventDefault(); onBack();
@@ -265,7 +267,10 @@ export function WorkstationWorkspace({ definition, stationId, search, session, t
         values={eventFilters} defaults={{ view: "all" }} onApply={apply}/> : null}
       stateView={denied ? <ReportDenied reportKey={WORKSTATIONS_KEY}/>
         : !params ? <p role="status" className="sli-workstations__local-state">{t("workstations.workspace.invalid_period")}</p>
-        : <StateView state={state} onRetry={() => void query.refetch()}/> }>
+        : state === "error" ? <div role="alert">
+          {name ? t("workstations.workspace.card_error_named", { name }) : t("workstations.workspace.card_error")}{" "}
+          <Button onClick={() => void query.refetch()}>{t("state.retry")}</Button>
+        </div> : <StateView state={state} skeleton="table"/> }>
       {station && detail ? tab === "collection" ? <CollectionDetails station={station}/>
         : tab === "hardware" ? <StationHardware hardware={hardware} timeZone={timeZone}/>
         : <>

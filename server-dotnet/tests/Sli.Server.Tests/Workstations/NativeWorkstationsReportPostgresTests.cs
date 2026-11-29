@@ -24,6 +24,92 @@ public sealed class NativeWorkstationsReportPostgresTests
     }
 
     [Fact]
+    public async Task Workstation_detail_at_daily_process_volume_and_fleet_rank_across_pages()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var sample = await NativeWorkstationsReportFixture.SeedAsync(owner, ct);
+        await using var seed = new NpgsqlCommand("""
+            select create_event_storage_partitions((@at-interval '7 days')::date,@at::date);
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields)
+            select 9200000+n,@at-n*interval '9.5 seconds',4688,domain_id,
+                'WS-WORKSPACE-001\alex',hostname,
+                jsonb_build_object('$server_id',id,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
+                    '$origin',jsonb_build_object('plugin_id','sli.workstations','source_instance_id',@source)),
+                '{}'::jsonb,
+                jsonb_build_object('NewProcessName',
+                    (case when n%7=0 then 'C:/Users/example/AppData/Local/Temp/' else 'C:/Program Files/Example/' end)||'app-'||(n % 271)||'.exe',
+                    'SubjectUserName','alex','SubjectDomainName','WS-WORKSPACE-001','ProcessSignatureStatus','signed')
+            from servers cross join generate_series(1,63000) n where hostname=@host;
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select 9270000+n,@at-n*interval '30 seconds',case when n<=42 then 4625 else 4624 end,domain_id,hostname,
+                jsonb_build_object('$server_id',id,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
+                    '$origin',jsonb_build_object('plugin_id','sli.workstations','source_instance_id',@source),
+                    '$principals',jsonb_build_object('TargetUserName','-')),
+                '{}'::jsonb,jsonb_build_object('TargetUserName',case when n%3=0 then 'sam' else 'alex' end,
+                    'TargetDomainName','WS-WORKSPACE-001','LogonType','2')
+            from servers cross join generate_series(1,2406) n where hostname=@host;
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select 9290001,@at-interval '3 minutes',7045,domain_id,hostname,
+                jsonb_build_object('$server_id',id,'$channel','System','$provider','Service Control Manager',
+                    '$origin',jsonb_build_object('plugin_id','sli.workstations',
+                    'source_instance_id','41800000-0000-4000-8000-000000000205')),
+                '{}'::jsonb,'{"ServiceName":"Example Custom Service","ImagePath":"C:/Users/example/Downloads/custom.exe"}'::jsonb
+            from servers where hostname='WS-WORKSPACE-205.example.test';
+            analyze event_cold_facts;
+            alter role postgres set log_min_duration_statement=50;
+            """, owner) { CommandTimeout = 0 };
+        seed.Parameters.AddWithValue("at", DateTimeOffset.Parse(sample.Text("to_utc")!).UtcDateTime);
+        seed.Parameters.AddWithValue("source", sample.Text("source_instance_id")!);
+        seed.Parameters.AddWithValue("host", NativeWorkstationsReportFixture.Host);
+        await seed.ExecuteNonQueryAsync(ct);
+        var connections = new Connections(fixture);
+        var definitions = new ReportDefinitionRegistry();
+        var facts = new ReportFixture.FactsRepo(WorkstationWorkspaceTests.AuthorizedFacts());
+        var runner = new ReportRunner(new ReportDatabase(connections));
+        var database = new SemanticDatabase(connections);
+        var journal = new EventsJournalReader(runner, facts, database, new BuiltinReportExports(runner, facts, null!, database));
+        var reader = new WorkstationWorkspaceReader(connections, facts, journal, definitions);
+        await using var host = await ReportFixture.Start(facts.Value, definitions.Get("workstations.overview"),
+            nativeReader: reader, workstationRoutes: true);
+        var from = DateTimeOffset.Parse(sample.Text("to_utc")!).AddDays(-7);
+        string filter = "period=custom&from=" + Uri.EscapeDataString(from.ToString("O"))
+            + "&to=" + Uri.EscapeDataString(sample.Text("to_utc")!) + "&domain=" + sample["domain_id"]
+            + "&search=" + sample.Text("search");
+        const string route = "/api/v2/reports/workstations.overview";
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        using var list = await host.Client.GetAsync(route + "/data?" + filter + "&limit=25", ct);
+        var fleet = await ReportFixture.Body(list);
+        TestContext.Current.TestOutputHelper!.WriteLine($"Ranked fleet, 205 stations: {watch.Elapsed.TotalMilliseconds:F0} ms");
+        watch.Restart();
+        using var response = await host.Client.GetAsync(route + "/rows/" + sample.Text("station_id") + "/detail?"
+            + filter + "&detail_part=activity", ct);
+        var card = await ReportFixture.Body(response);
+        watch.Stop();
+        TestContext.Current.TestOutputHelper!.WriteLine($"Workstation activity detail, 63,000 process events: {watch.Elapsed.TotalMilliseconds:F0} ms");
+        string log = await fixture.Pg.DiagnosticsAsync(ct);
+        var reads = System.Text.RegularExpressions.Regex.Matches(log,
+            @"duration: (\d+(?:\.\d+)?) ms\s+execute [^:]+: with source as");
+        if (reads.Count >= 2)
+            TestContext.Current.TestOutputHelper.WriteLine($"PostgreSQL workstation activity query: {reads[^1].Groups[1].Value} ms");
+        Assert.True(response.StatusCode == HttpStatusCode.OK, card.ToJsonString());
+        Assert.Equal("ok", card.Text("state"));
+        Assert.Equal(63000L, card["detail"]!["activity"]!["programs"]!.AsArray()
+            .Where(row => row.Text("name")!.StartsWith("app-", StringComparison.Ordinal))
+            .Sum(row => row!["count"]!.GetValue<long>()));
+        var logons = card["detail"]!["activity"]!["logons"]!.AsArray().Where(row => row.Text("type") == "2").ToArray();
+        Assert.Equal(new[] { @"WS-WORKSPACE-001\alex", @"WS-WORKSPACE-001\sam" }, logons.Select(row => row.Text("account")).Order());
+        Assert.Equal(2406L, logons.Sum(row => row!["count"]!.GetValue<long>()));
+        Assert.Equal(42L, logons.Sum(row => row!["failures"]!.GetValue<long>()));
+        Assert.True(fleet.Text("state") == "ok", fleet.ToJsonString());
+        Assert.Equal("WS-WORKSPACE-205.example.test", fleet["items"]![0].Text("display_name"));
+        Assert.Equal(1, fleet["items"]![0]!["high_count"]!.GetValue<int>());
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(1), $"Activity detail took {watch.Elapsed.TotalMilliseconds:F0} ms.");
+    }
+
+    [Fact]
     public async Task Published_ad_inventory_advances_once_and_enriches_the_same_row_after_registration()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -314,6 +400,7 @@ public sealed class NativeWorkstationsReportPostgresTests
         string sourceScope = "{\"mode\":\"restricted\",\"clauses\":[{\"source_instance_ids\":[\"" + sample["source_instance_id"] + "\"]}]}";
         Authorize(WorkstationWorkspaceTests.AuthorizedFacts(stationScope: sourceScope));
         var one = await Get("/api/v2/reports/workstations.overview/data?" + filter);
+        Assert.True(one.Text("state") == "ok", one.ToJsonString());
         Assert.Equal(sample["station_id"]!.ToString(), Assert.Single(one["items"]!.AsArray())!["station_id"]!.ToString());
         Assert.Equal(1, one["filtered_count"]!.GetValue<int>());
         await Get(detailPath.Replace(sample["station_id"]!.ToString(), "41700000-0000-4000-8000-000000000002"), HttpStatusCode.NotFound);

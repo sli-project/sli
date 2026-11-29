@@ -31,6 +31,7 @@ const station = (index = 0) => ({ station_id: index ? `00000000-0000-4000-8000-$
   model: withHardware ? "Atlas 240" : null,
   metadata_observed_at: "2026-11-25T08:00:00Z", agent_status: "active", last_seen: "2026-11-25T09:05:00Z",
   last_logon_utc: index === 0 ? "2026-11-25T09:03:00Z" : null,
+  high_count: index === 0 ? 12 : 0,
   policy_revision: 4, applied_policy_revision: 4, collection_state: "enabled", journal_available: true,
   profile: { state: "supported", event_ids: [4624, 4625, 1102, 4698, 4732, 4733, 5001, 5010, 5012, 7036, 7040, 7045], channels: ["Security", "System", "Microsoft-Windows-Windows Defender/Operational"] },
 });
@@ -107,7 +108,7 @@ beforeEach(() => {
   localStorage.clear();
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
   vi.spyOn(app, "useEffectiveAccess").mockImplementation(() => ({ subject: { type: "session", id: 7 }, evaluated_at_utc: revision,
-    capabilities: ["workstations.read"], reports: [{ report_key: WORKSTATIONS_KEY, allowed: !denied }] }) as unknown as ReturnType<typeof app.useEffectiveAccess>);
+    capabilities: ["workstations.read", "access.manage"], reports: [{ report_key: WORKSTATIONS_KEY, allowed: !denied }] }) as unknown as ReturnType<typeof app.useEffectiveAccess>);
   vi.spyOn(app, "useTimeZone").mockReturnValue({ timeZone: "UTC", setTimeZone: vi.fn() } as ReturnType<typeof app.useTimeZone>);
   const query = new URLSearchParams({ nav_view: "overview", domain_id: "11", domain: "22", search: "WS-", collection: "enabled",
     period: "custom", from, to, limit: "50" });
@@ -240,7 +241,7 @@ it("shows all three AD workstations before an agent is installed", async () => {
   expect(within(rows[0]).getAllByRole("columnheader").map(cell => cell.textContent)).toEqual([
     t("workstations.overview.station"), t("workstations.overview.os"),
     t("reports.v2.ad.computers.v6.columns.last_logon_utc.label"), t("workstations.overview.agent"),
-    t("workstations.overview.high_count"), t("workstations.overview.hardware_changed"),
+    t("workstations.overview.hardware_changed"),
   ]);
   expect(rows).toHaveLength(4);
   rows.slice(1).forEach((row, index) => {
@@ -248,7 +249,9 @@ it("shows all three AD workstations before an agent is installed", async () => {
     expect(cells[0].textContent).toBe(`WS-AD-${index + 1}`);
     expect(cells[1].textContent).toBe("Windows 11");
     expect(cells[2].textContent).toBe("—");
-    expect(cells[3].textContent).toBe("—");
+    expect(cells[3].textContent).toContain(t("workstations.overview.agent_missing"));
+    expect(within(cells[3]).getByRole("link", { name: t("workstations.overview.install_agent") }).getAttribute("href"))
+      .toBe("/app/agents?register=1");
   });
   expect(screen.queryByText(t("state.partial.title"))).toBeNull();
 });
@@ -409,8 +412,9 @@ it("shows the grouped AppData launches, named interactive logons, and a scoped f
   setLocale("ru"); standShaped = true; mount();
   fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
   const important = await screen.findByRole("table", { name: "Важное" });
-  fireEvent.click(within(important).getByRole("button", { name: "Программ: 2" }));
-  expect(within(important).getByText(/chrome-headless-shell\.exe/)).toBeTruthy();
+  fireEvent.click(within(important).getByRole("button", { name: "Telegram.exe, chrome-headless-shell.exe" }));
+  expect(within(important).getByText(/ms-playwright/)).toBeTruthy();
+  expect(within(important).getByText("Проверьте издателя и источник.")).toBeTruthy();
   expect(within(important).queryByText("Высокая")).toBeNull();
   fireEvent.click(screen.getByRole("tab", { name: "Программы" }));
   expect(await screen.findByText("USER-ПК\\user")).toBeTruthy();
@@ -435,7 +439,8 @@ it("shows the grouped AppData launches, named interactive logons, and a scoped f
 it("filters the fleet as the station name is typed and shows the new columns", async () => {
   setLocale("en"); mount();
   const fleet = await screen.findByRole("table", { name: t("workstations.overview.stations") });
-  expect(within(fleet).getByRole("columnheader", { name: "High importance" })).toBeTruthy();
+  expect(within(fleet).getByRole("columnheader", { name: "Important" })).toBeTruthy();
+  expect(within(fleet).getByRole("link", { name: "12 high" }).getAttribute("href")).toContain("station_tab=important");
   expect(within(fleet).getByRole("columnheader", { name: "Hardware change" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: t("filters.apply") })).toBeNull();
   fireEvent.change(screen.getByRole("searchbox", { name: t("workstations.workspace.search") }), { target: { value: "USER-ПК" } });
@@ -449,6 +454,23 @@ it("uses Russian agreement for twelve high items and a header without a leading 
   const header = screen.getByRole("heading", { name: "WS-WORKSPACE-001" }).closest("header")!;
   expect(within(header).queryByText("—")).toBeNull();
   expect(within(header).queryByText(t("workstations.workspace.collection_enabled"))).toBeNull();
+});
+
+it("keeps the station name while the card is pending and names a failed card", async () => {
+  setLocale("en"); mount();
+  const link = await screen.findByRole("link", { name: "WS-WORKSPACE-001" });
+  const fetchFixture = vi.mocked(fetch).getMockImplementation()!;
+  let complete!: (response: Response) => void;
+  vi.mocked(fetch).mockImplementation((input, options) => String(input).includes("/detail?")
+    ? new Promise(resolve => { complete = resolve; }) : fetchFixture(input, options));
+  fireEvent.click(link);
+  expect(screen.getByRole("heading", { name: "WS-WORKSPACE-001" })).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+  await waitFor(() => expect(complete).toBeTypeOf("function"));
+  complete(new Response("{}", { status: 503 }));
+  const error = await screen.findByRole("alert");
+  expect(error.textContent).toContain("Could not load the card for workstation WS-WORKSPACE-001");
+  expect(within(error).getByRole("button", { name: t("state.retry") })).toBeTruthy();
 });
 
 it("renders firmware placeholders as dashes and dates the hardware inventory when the change list is empty", async () => {

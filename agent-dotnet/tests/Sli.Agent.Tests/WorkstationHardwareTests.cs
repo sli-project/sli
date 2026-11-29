@@ -9,6 +9,23 @@ namespace Sli.Agent.Tests;
 public sealed class WorkstationHardwareTests
 {
     [Fact]
+    public void FirmwarePlaceholdersAreAbsentAndMeasuredSecurityFlagsRemain()
+    {
+        var observed = JsonNode.Parse("""
+            {"computer":[{"model":"To be filled by O.E.M.","serial":"Default string","manufacturer":"Example"}],
+             "memory_module":[{"id":"A1","manufacturer":"Undefined","size":17179869184}],
+             "security":[{"secure_boot":false,"tpm_enabled":true,"tpm_version":"2.0"}]}
+            """)!.AsObject();
+        var snapshot = WorkstationHardware.Build(observed)!;
+        Assert.True(WorkstationHardware.IsValid(snapshot));
+        Assert.Null(snapshot["computer"]![0]!["model"]);
+        Assert.Null(snapshot["computer"]![0]!["serial"]);
+        Assert.Null(snapshot["memory_module"]![0]!["manufacturer"]);
+        Assert.False(snapshot["security"]![0]!["secure_boot"]!.GetValue<bool>());
+        Assert.True(snapshot["security"]![0]!["tpm_enabled"]!.GetValue<bool>());
+    }
+
+    [Fact]
     public void BuildsBoundedInventoryFromHardwareObservationsWithStableIdentity()
     {
         var data = JsonNode.Parse("""

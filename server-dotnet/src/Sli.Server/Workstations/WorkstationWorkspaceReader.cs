@@ -171,16 +171,41 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
             string? previous = null;
             if (rowId is null)
             {
-                var page = (await Query(db, pageSql + StationLogons + ", station_rows as (" + StationProjection(hardwareAvailable) + ") " + $$"""
+                var candidates = await Query(db, basis + """
+                    select station_id,host_name,display_name,domain_id,server_id,source_instance_id from selected
+                    where server_id is not null and source_instance_id is not null
+                    """, selected, ct);
+                var counts = new JsonObject();
+                var reporting = candidates.Where(candidate => CanReadEvents(access, candidate)).ToList();
+                if (reporting.Count > 0)
+                {
+                    var activityByStation = await WorkstationActivityReader.ReadPageAsync(db, c, reporting, journal.ShortRetentionBoundary, ct, highOnly: true);
+                    foreach (var (id, ranked) in activityByStation)
+                        counts[id] = ranked.Notable.Count(fact => fact.Severity == "high");
+                }
+
+                const string rankedPage = """
+                    , ranked as materialized (
+                        select selected.*,(@p2::jsonb->>station_id)::int as high_count,
+                            row_number() over (order by (@p2::jsonb->>station_id)::int desc nulls last,station_id) as position
+                        from selected
+                    ), anchor as (select coalesce((select position from ranked where station_id=@p0::text),0) as position),
+                    page as materialized (
+                        select r.* from ranked r cross join anchor
+                        where r.position>anchor.position order by r.position limit @p1
+                    )
+                    """;
+                var page = (await Query(db, basis + rankedPage + StationLogons + ", station_rows as (" + StationProjection(hardwareAvailable) + ") " + $$"""
                     select (select count(*) from selected) as total,
-                           (select count(*) from selected where station_id<=@p0::text) as preceding,
-                           (select station_id from selected where station_id<=@p0::text order by station_id desc offset (@p1-1) limit 1) as previous,
-                           coalesce((select jsonb_agg(r order by r.station_id) from station_rows r),'[]') as rows,
+                           anchor.position as preceding,
+                           (select station_id from ranked where position=anchor.position-(@p1-1)) as previous,
+                           coalesce((select jsonb_agg(r order by r.position) from station_rows r),'[]') as rows,
                            coalesce((select jsonb_agg(d order by d.label,d.value) from (
                                select distinct a.domain_id as value,a.domain_name as label from bound a
                                where {{scope.Sql}} and a.domain_id is not null order by label,value limit 100
                            ) d),'[]') as domains
-                    """, selected, ct, cursor, c.Paging.Limit + 1)).Single();
+                    from anchor
+                    """, selected, ct, cursor, c.Paging.Limit + 1, counts)).Single();
                 total = page;
                 rows = page["rows"]!.AsArray().OfType<JsonObject>().ToList();
                 domains = page["domains"]!.AsArray();
@@ -195,18 +220,8 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
             }
             bool more = rowId is null && rows.Count > c.Paging.Limit;
             rows = rows.Take(c.Paging.Limit).Select(row => Present(row, access)).ToList();
-            if (rowId is null)
-            {
-                var reporting = rows.Where(row => row["journal_available"]!.GetValue<bool>()).ToList();
-                if (reporting.Count > 0)
-                {
-                    var ranking = await WorkstationActivityReader.ReadPageAsync(db, c, reporting, journal.ShortRetentionBoundary, ct, highOnly: true);
-                    foreach (var row in reporting)
-                        if (ranking.TryGetValue(row.Text("station_id")!, out var ranked) && ranked.HasObservations)
-                            row["high_count"] = ranked.Notable.Count(fact => fact.Severity == "high");
-                }
-                if (hardwareAvailable) await WorkstationHardwareInventory.AddChangeFlagsAsync(db, tx, c, rows, ct);
-            }
+            if (rowId is null && hardwareAvailable)
+                await WorkstationHardwareInventory.AddChangeFlagsAsync(db, tx, c, rows, ct);
             result = ReportResult.Create(Key, rows.Count > 0 ? "ok" : "empty", Ws.Array(rows),
                 coverage: new() { ["source"] = "ad_workstation_inventory", ["scope_unresolved"] = scope.UnresolvedScope },
                 collections: new() { ["paging"] = new JsonArray(new JsonObject
@@ -226,7 +241,8 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
                 station = rows.Single();
                 if (hardwareAvailable && part != "events") hardware = await WorkstationHardwareInventory.ReadAsync(db, tx, c, station, ct);
                 if (station["journal_available"]!.GetValue<bool>())
-                    activity = await WorkstationActivityReader.ReadAsync(db, c, station, journal.ShortRetentionBoundary, ct);
+                    activity = await WorkstationActivityReader.ReadAsync(db, c, station, journal.ShortRetentionBoundary, ct,
+                        aggregateLaunches: part == "activity");
             }
             await tx.CommitAsync(ct);
         }
@@ -314,7 +330,7 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
     {
         var result = Ws.Pick(row, "station_id", "agent_key", "transport_agent_id", "source_instance_id", "display_name", "host_name", "domain_id", "domain_name", "server_id",
             "operating_system", "operating_system_version", "model", "last_logon_utc", "agent_version", "metadata_observed_at",
-            "agent_status", "last_seen", "policy_revision", "applied_policy_revision", "collection_state");
+            "agent_status", "last_seen", "policy_revision", "applied_policy_revision", "collection_state", "high_count");
         result["profile"] = Profile(row["module"]?["config"] as JsonObject);
         result["journal_available"] = CanReadEvents(access, result);
         return result;
