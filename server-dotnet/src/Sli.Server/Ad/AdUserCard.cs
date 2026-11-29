@@ -20,7 +20,7 @@ internal static class AdUserCard
         long domain = source.Int("domain_id");
         var safe = raw.DeepClone().AsObject();
         AdInventoryRows.RedactUser(safe, fields);
-        var activity = LatestActivity(safe, null);
+        var activity = AdInventoryRows.Activity(safe);
         var card = new JsonObject
         {
             ["entity_id"] = entityId,
@@ -44,7 +44,8 @@ internal static class AdUserCard
             card["direct_memberships"] = AdUsersTabs.DirectMemberships(safe);
         }
 
-        if (fields(["security", "technical"]) && raw.Int("domainId") == domain && safe.Text("sid") is {} sid
+        if (request.Params.Text("include_activity") != "no" && fields(["security", "technical"])
+            && raw.Int("domainId") == domain && safe.Text("sid") is {} sid
             && accounts.Count(u => string.Equals(u.Text("sid"), sid, StringComparison.OrdinalIgnoreCase)) == 1)
         {
             var now = DateTimeOffset.UtcNow;
@@ -64,9 +65,6 @@ internal static class AdUserCard
             var workplaces = await AdLastWorkplace.ReadAsync(db, [domain], [sid.ToLowerInvariant()], ct,
                 configuration, request.Facts, request.Access, request.Action);
             card["last_workplace"] = workplaces.GetValueOrDefault((domain, sid.ToLowerInvariant()))?.DeepClone();
-            activity = LatestActivity(safe, rows[0]["last_logon_utc"]);
-            card["activity_at"] = activity.Value?.DeepClone();
-            card["activity_source"] = activity.Source;
             var principals = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var principal in accounts)
                 if (principal.Text("sid") is {} principalSid && (principal.Text("samAccountName") ?? principal.Text("name")) is {} name)
@@ -76,19 +74,6 @@ internal static class AdUserCard
                     if (item.Text(field) is {} value && principals.TryGetValue(value, out var name)) item![field] = name;
         }
         return AdV2Store.Result(request.Key, "ok", [card]);
-    }
-
-    internal static (JsonNode? Value, string? Source) LatestActivity(JsonObject account, JsonNode? journal)
-    {
-        var candidates = new[]
-        {
-            (Value: journal, Source: "windows_event"),
-            (Value: account["exactLastLogon"], Source: "domain_controllers"),
-            (Value: account["lastLogonTimestamp"], Source: "active_directory")
-        };
-        var newest = candidates.Select(candidate => (candidate, Stamp: AdInventoryRows.Date(candidate.Value)))
-            .Where(entry => entry.Stamp.HasValue).OrderByDescending(entry => entry.Stamp).FirstOrDefault();
-        return newest.candidate;
     }
 
     // A retained group that spans local midnight cannot be divided into exact local counts.
@@ -143,7 +128,6 @@ internal static class AdUserCard
         select (select jsonb_agg(to_jsonb(r) order by r.at_utc desc, r.id desc nulls last, r.summary_key) from recent r)::text as timeline,
                (select jsonb_agg(to_jsonb(c) order by c.at_utc desc, c.computer) from computers c)::text as computers,
                (select jsonb_agg(to_jsonb(d) order by d.day) from daily d where exists(select 1 from totals))::text as logon_days,
-               (select to_jsonb(t) from totals t)::text as logon_totals,
-               (select max(last_seen_utc) from activity where event_id=4624) as last_logon_utc
+               (select to_jsonb(t) from totals t)::text as logon_totals
         """;
 }

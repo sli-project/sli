@@ -116,67 +116,74 @@ public sealed partial class EntityReader(IEntityReadStore store, EntityDirectory
         var item = EntityItem(entity);
         if (Text(item, "type") is "ad_user" or "ad_computer" && preflight["domain_id"] is { } domain)
             item["domain_id"] = domain.DeepClone();
+        var view = !objectFacade && Text(item, "type") == "ad_user" ? options.View : null;
         bool security = Allows(caps, "field.security", preflight), technical = Allows(caps, "field.technical", preflight);
         var current = new JsonArray(); string currentState = "available", contextState = "available";
-        try
+        JsonObject context = new() { ["entity_id"] = id, ["resolution"] = "not_observed", ["items"] = new JsonArray(), ["returned_count"] = 0, ["bounded"] = true };
+        if (view is null)
         {
-            current = await Read("""
-                select current.state_type,current.status,current.projection_status,current.observed_at as observed_at_utc,
-                  current.source_event_db_id as evidence_event_db_id,current.rule_id,current.rule_version,history.summary
-                from entity_state_current current left join entity_states history on history.entity_id=current.entity_id
-                  and history.state_type=current.state_type and history.evidence_event_id=current.source_event_db_id
-                where current.entity_id=@id order by current.observed_at desc,current.state_type asc limit 64
-                """, new() { ["id"] = id }, ct);
+            try
+            {
+                current = await Read("""
+                    select current.state_type,current.status,current.projection_status,current.observed_at as observed_at_utc,
+                      current.source_event_db_id as evidence_event_db_id,current.rule_id,current.rule_version,history.summary
+                    from entity_state_current current left join entity_states history on history.entity_id=current.entity_id
+                      and history.state_type=current.state_type and history.evidence_event_id=current.source_event_db_id
+                    where current.entity_id=@id order by current.observed_at desc,current.state_type asc limit 64
+                    """, new() { ["id"] = id }, ct);
+            }
+            catch (Exception ex) when (TimedOut(ex) && !ct.IsCancellationRequested) { currentState = "temporarily_unavailable"; }
+            try { context = await directory.ReadAsync(id, ct); }
+            catch (Exception ex) when ((TimedOut(ex) && !ct.IsCancellationRequested) || ex is InvalidOperationException { Message: "plugin_update_draining" or "plugin_not_installed" })
+            { context = new() { ["entity_id"] = id, ["resolution"] = "temporarily_unavailable", ["items"] = new JsonArray(), ["returned_count"] = 0, ["bounded"] = true }; contextState = "temporarily_unavailable"; }
+            context = EntityDirectoryReader.Project(context, caps, preflight, objectFacade);
         }
-        catch (Exception ex) when (TimedOut(ex) && !ct.IsCancellationRequested) { currentState = "temporarily_unavailable"; }
-        JsonObject context;
-        try { context = await directory.ReadAsync(id, ct); }
-        catch (Exception ex) when ((TimedOut(ex) && !ct.IsCancellationRequested) || ex is InvalidOperationException { Message: "plugin_update_draining" or "plugin_not_installed" })
-        { context = new() { ["entity_id"] = id, ["resolution"] = "temporarily_unavailable", ["items"] = new JsonArray(), ["returned_count"] = 0, ["bounded"] = true }; contextState = "temporarily_unavailable"; }
-        context = EntityDirectoryReader.Project(context, caps, preflight, objectFacade);
         var events = new JsonArray(); string eventsState = "available"; bool filtered = false, truncated = false;
-        try
+        if (view != "card")
         {
-            var candidates = await EvidenceCandidates(id, options, limit + 1, ct);
-            truncated = candidates.Count > limit;
-            var permitted = new List<(long Id, string Group, bool Technical, bool Security)>();
-            foreach (var candidate in candidates.OfType<JsonObject>())
+            try
             {
-                if (!Allows(caps, "evidence.exact", candidate) || objectFacade && !Allows(caps, "evidence.exact", preflight)) { filtered = true; continue; }
-                long eventId = candidate["event_db_id"] is null ? 0 : Number(candidate, "event_db_id");
-                string group = Text(candidate,"summary_key");
-                if (eventId <= 0 && !(eventId==0 && group.Length==64)) throw new InvalidDataException("entity_evidence_identity_invalid");
-                permitted.Add((eventId, group, Allows(caps, "field.technical", candidate), Allows(caps, "field.security", candidate)));
-            }
-            var byId = new Dictionary<(long,string), JsonObject>();
-            foreach (var projection in permitted.GroupBy(p => (p.Technical, p.Security)))
-            {
-                var hydrated = await ShortEvidence(id,projection.Where(p=>p.Id>0).Select(p=>p.Id).ToArray(),projection.Where(p=>p.Group.Length>0).Select(p=>p.Group).ToArray(),projection.Key.Technical,projection.Key.Security,limit+1,objectFacade,ct);
-                foreach (var ev in hydrated.OfType<JsonObject>()) {
-                    var key = (ev["event_db_id"] is null ? 0 : Number(ev,"event_db_id"),Text(ev,"summary_key"));
-                    if(!projection.Any(p=>p.Id==key.Item1 && p.Group==key.Item2)) throw new InvalidDataException("entity_evidence_identity_mismatch");
-                    ev.Remove("sort_time_utc");
-                    if(projection.Key.Security && ev["event_id"] is not null)
-                    {
-                        ev["label"] = EntityEventLabels.Label(checked((int)Number(ev, "event_id")));
-                        if (!objectFacade && projection.Key.Technical && Text(item, "type") is ("ad_user" or "ad_computer")
-                            && Sli.Server.Investigations.InvestigationTimeline.Entry(ev) is { } entry)
-                        {
-                            ev["label"] = entry["title"]?.DeepClone() ?? ev["label"];
-                            ev["severity"] = entry["severity"]?.DeepClone();
-                            ev["title_code"] = $"{Text(entry, "channel")}:{Text(entry, "provider_name")}:{Text(entry, "event_id")}.title";
-                        }
-                    }
-                    if(!objectFacade) foreach(string field in new[] { "server","channel","event_id","label","time_utc","provider_name","link_role","confidence","actor","target" })
-                        if(!ev.ContainsKey(field)) ev[field]=null;
-                    byId[key] = ev;
+                var candidates = await EvidenceCandidates(id, options, limit + 1, ct);
+                truncated = candidates.Count > limit;
+                var permitted = new List<(long Id, string Group, bool Technical, bool Security)>();
+                foreach (var candidate in candidates.OfType<JsonObject>())
+                {
+                    if (!Allows(caps, "evidence.exact", candidate) || objectFacade && !Allows(caps, "evidence.exact", preflight)) { filtered = true; continue; }
+                    long eventId = candidate["event_db_id"] is null ? 0 : Number(candidate, "event_db_id");
+                    string group = Text(candidate,"summary_key");
+                    if (eventId <= 0 && !(eventId==0 && group.Length==64)) throw new InvalidDataException("entity_evidence_identity_invalid");
+                    permitted.Add((eventId, group, Allows(caps, "field.technical", candidate), Allows(caps, "field.security", candidate)));
                 }
+                var byId = new Dictionary<(long,string), JsonObject>();
+                foreach (var projection in permitted.GroupBy(p => (p.Technical, p.Security)))
+                {
+                    var hydrated = await ShortEvidence(id,projection.Where(p=>p.Id>0).Select(p=>p.Id).ToArray(),projection.Where(p=>p.Group.Length>0).Select(p=>p.Group).ToArray(),projection.Key.Technical,projection.Key.Security,limit+1,objectFacade,ct);
+                    foreach (var ev in hydrated.OfType<JsonObject>()) {
+                        var key = (ev["event_db_id"] is null ? 0 : Number(ev,"event_db_id"),Text(ev,"summary_key"));
+                        if(!projection.Any(p=>p.Id==key.Item1 && p.Group==key.Item2)) throw new InvalidDataException("entity_evidence_identity_mismatch");
+                        ev.Remove("sort_time_utc");
+                        if(projection.Key.Security && ev["event_id"] is not null)
+                        {
+                            ev["label"] = EntityEventLabels.Label(checked((int)Number(ev, "event_id")));
+                            if (!objectFacade && projection.Key.Technical && Text(item, "type") is ("ad_user" or "ad_computer")
+                                && Sli.Server.Investigations.InvestigationTimeline.Entry(ev) is { } entry)
+                            {
+                                ev["label"] = entry["title"]?.DeepClone() ?? ev["label"];
+                                ev["severity"] = entry["severity"]?.DeepClone();
+                                ev["title_code"] = $"{Text(entry, "channel")}:{Text(entry, "provider_name")}:{Text(entry, "event_id")}.title";
+                            }
+                        }
+                        if(!objectFacade) foreach(string field in new[] { "server","channel","event_id","label","time_utc","provider_name","link_role","confidence","actor","target" })
+                            if(!ev.ContainsKey(field)) ev[field]=null;
+                        byId[key] = ev;
+                    }
+                }
+                foreach (var candidate in candidates.OfType<JsonObject>())
+                    if (byId.TryGetValue((candidate["event_db_id"] is null ? 0 : Number(candidate,"event_db_id"),Text(candidate,"summary_key")), out var ev)) events.Add(ev.DeepClone());
+                if (candidates.Count > 0 && events.Count == 0 && filtered) eventsState = "forbidden";
             }
-            foreach (var candidate in candidates.OfType<JsonObject>())
-                if (byId.TryGetValue((candidate["event_db_id"] is null ? 0 : Number(candidate,"event_db_id"),Text(candidate,"summary_key")), out var ev)) events.Add(ev.DeepClone());
-            if (candidates.Count > 0 && events.Count == 0 && filtered) eventsState = "forbidden";
+            catch (Exception ex) when (TimedOut(ex) && !ct.IsCancellationRequested) { events.Clear(); eventsState = "temporarily_unavailable"; }
         }
-        catch (Exception ex) when (TimedOut(ex) && !ct.IsCancellationRequested) { events.Clear(); eventsState = "temporarily_unavailable"; }
         bool more = events.Count > limit || truncated;
         while (events.Count > limit) events.RemoveAt(events.Count - 1);
         JsonObject? cursor = more && events.LastOrDefault() is JsonObject tail ? new() { ["time_utc"] = tail["time_utc"]?.DeepClone(), ["event_db_id"] = tail["event_db_id"]?.DeepClone() } : null;

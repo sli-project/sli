@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using Sli.Server.InstallationSetup;
 using static Sli.Server.Ad.AdJson;
 
 namespace Sli.Server.Ad;
@@ -88,7 +89,11 @@ internal static class AdInventoryRows
         return row;
     }
     static readonly JsonObject ReasonTemplates=AdV2Store.Resource("user-reasons");
-    static readonly JsonObject DefaultHygienePolicy = new() { ["password_age"] = 365, ["inactivity"] = 90 };
+    internal static readonly JsonObject DefaultHygienePolicy = new()
+    {
+        ["password_age"] = InstallationSettings.AdPasswordMaxAgeDays,
+        ["inactivity"] = int.Parse(InstallationSettings.Specs["ad.inactivity_days"]["default"]!.GetValue<string>(), CultureInfo.InvariantCulture),
+    };
     internal static string PythonIso(DateTimeOffset stamp)=>stamp.UtcDateTime.ToString(stamp.Ticks%TimeSpan.TicksPerSecond==0?"yyyy-MM-dd'T'HH:mm:ss'+00:00'":"yyyy-MM-dd'T'HH:mm:ss.ffffff'+00:00'",CultureInfo.InvariantCulture);
     internal static JsonObject Hygiene(JsonObject user, string? observed, JsonObject policy, bool includeDetails = true)
     {

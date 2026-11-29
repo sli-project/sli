@@ -112,11 +112,10 @@ function ShellContent() {
   const navigationPath = adminItems.some((item) => item.path === location.pathname) ? location.pathname
     : relatedPath === "/admin/status" ? adminItems.find((item) => item.id === "admin-status")?.path ?? relatedPath
     : ["/admin/language-time", "/admin/update", "/admin/activity"].includes(relatedPath) ? "/settings" : relatedPath;
-  const inAdminZone = adminItems.some((item) => isActivePath(item.path, navigationPath));
+  const inAdminZone = location.pathname.startsWith("/admin/") || adminItems.some((item) => isActivePath(item.path, navigationPath));
   const sidebarSections = inAdminZone ? adminSections : workSections;
   const isHome = location.pathname === "/";
   const isReport = location.pathname.startsWith("/report/");
-  const isProblemsQueue = location.pathname === "/report/security.problems";
   const canViewAgents = Boolean(access.data && (access.data.platform_owner || capabilities.has("access.manage")));
   const agentSetup = useAgentSetup(canViewAgents);
   const counts = agentSetup.isError ? null : agentCounts(agentSetup.data?.agent_collection);
@@ -194,9 +193,9 @@ function ShellContent() {
       <div className="sli-ds-shell__scrim" aria-hidden="true" onClick={() => { setMobileMenuOpen(false); requestAnimationFrame(() => mobileMenuButtonRef.current?.focus()); }}/>
       <header className="sli-ds-shell__topbar">
         <button className="sli-ds-button sli-ds-shell__menu-button" data-variant="ghost" ref={mobileMenuButtonRef} type="button" aria-label={t("shell.menu.open")} aria-expanded={mobileMenuOpen} onClick={() => setMobileMenuOpen(true)}><Icon name="menu"/></button>
-        {!isProblemsQueue ? <HeaderSearch key={location.pathname} currentSearch={committedSearch} journalQuery={journalQuery}
-          onHome={isHome} canSearchObjects={capabilities.has("objects.view") || access.data?.resource_bound_capabilities?.includes("objects.view") === true}
-          onNavigate={() => setMobileMenuOpen(false)}/> : null}
+        <HeaderSearch key={location.pathname} currentSearch={committedSearch} journalQuery={journalQuery}
+          onHome={isHome} reports={new Set(reports.map((report) => report.report_key))} canSearchObjects={capabilities.has("objects.view") || access.data?.resource_bound_capabilities?.includes("objects.view") === true}
+          onNavigate={() => setMobileMenuOpen(false)}/>
         {canViewAgents && counts ? <Link to="/agents" className="sli-ds-shell__indicator" data-silent={counts.silent ? "true" : undefined}>
           {t("shell.agentsStatus", { current: counts.online, total: counts.total })}
         </Link> : null}
@@ -216,7 +215,7 @@ function ShellContent() {
       <main className="sli-ds-shell__main" id="main" tabIndex={-1}>
         <div className="sli-ds-shell__content" key={scopeKey}>
           <PageHeaderContext.Provider value={{ domain: domainControl }}>
-            {previewModulePath(location.pathname) && (catalog.isError || catalog.data?.navigation?.modules_preview !== true)
+            {location.pathname !== "/admin/plugins/sli.remote-access" && previewModulePath(location.pathname) && (catalog.isError || catalog.data?.navigation?.modules_preview !== true)
               ? <StateView state={catalog.isPending ? "loading" : "unavailable"} message={t("plugins.status.moduleUnavailable")}/> : <Outlet/>}
           </PageHeaderContext.Provider>
           {inAdminZone ? <AdminRelatedLinks pathname={location.pathname} access={{ capabilities, reports: new Set(reports.map((report) => report.report_key)) }}/> : null}

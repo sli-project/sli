@@ -122,8 +122,9 @@ internal static class AdAccountEvents
         """;
 
     internal static Task<List<JsonObject>> ReadAsync(NpgsqlConnection db,long[]? domains,int[] codes,
-        AdPeriod period,CancellationToken ct,IConfiguration? config=null,long[]? servers=null,bool daily=true)
-        => ReadRowsAsync(db, domains, codes, period, ct, config, servers, daily, columns: null);
+        AdPeriod period,CancellationToken ct,IConfiguration? config=null,long[]? servers=null,bool daily=true,
+        string[]? lifecycleSids = null)
+        => ReadRowsAsync(db, domains, codes, period, ct, config, servers, daily, columns: null, lifecycleSids: lifecycleSids);
 
     internal static Task<List<JsonObject>> ReadLogonsAsync(NpgsqlConnection db, long domain, long[] servers,
         AdPeriod period, CancellationToken ct, IConfiguration? config, bool forComparison)
@@ -142,7 +143,7 @@ internal static class AdAccountEvents
 
     private static async Task<List<JsonObject>> ReadRowsAsync(NpgsqlConnection db, long[]? domains, int[] codes,
         AdPeriod period, CancellationToken ct, IConfiguration? config, long[]? servers, bool daily, string? columns,
-        string[]? workplaceSids = null, string[]? userSids = null, bool ignoreCase = true)
+        string[]? workplaceSids = null, string[]? userSids = null, bool ignoreCase = true, string[]? lifecycleSids = null)
     {
         var args = new List<object?> { codes,period.Start,period.End };
         string scope = "", filter = "", sidFilter = "", recorder = "";
@@ -151,6 +152,11 @@ internal static class AdAccountEvents
         if (workplaceSids is not null)
             filter = $" and {LogonFilter} and h.source is not null and {LogonType} in ('2','10','11')";
         else if (userSids is not null) filter = " and " + LogonFilter;
+        if (lifecycleSids is not null)
+        {
+            args.Add(lifecycleSids);
+            filter += $" and lower(h.target)=any(${args.Count})";
+        }
         if ((workplaceSids ?? userSids) is {} sids)
         {
             // The C collation handles ASCII case. Leave Unicode SID matching to .NET.

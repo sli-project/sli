@@ -542,6 +542,31 @@ public sealed class EntityReadEndpointTests
         Assert.Equal(4740, body["events"]![0]!["event_id"]!.GetValue<int>()); Assert.Equal("Учетная запись заблокирована", body["events"]![0]!["label"]!.ToString());
     }
     [Fact]
+    public async Task UserCardViewsLoadEventsOnlyWhenRequested()
+    {
+        var store = new Store {
+            EntityRows = Rows("""[{"id":1,"entity_type":"ad_user","domain_id":1,"display_name":"Example User"}]""")
+        };
+        using var host = await Host(store);
+        using var client = host.GetTestClient();
+        var ct = TestContext.Current.CancellationToken;
+
+        using var card = await client.GetAsync("https://localhost/api/v1/entities/1?view=card", ct);
+        Assert.Equal(HttpStatusCode.OK, card.StatusCode);
+        var cardBody = JsonNode.Parse(await card.Content.ReadAsStringAsync(ct))!;
+        Assert.Equal("Example User", cardBody["entity"]!["display_name"]!.ToString());
+        Assert.Empty(cardBody["events"]!.AsArray());
+        Assert.Equal(0, store.EvidenceReads);
+
+        store.Reads.Clear();
+        store.Candidates = Rows("""[{"event_db_id":10,"server_id":2,"domain_id":1,"channel":"Security"}]""");
+        using var events = await client.GetAsync("https://localhost/api/v1/entities/1?view=events", ct);
+        Assert.Equal(HttpStatusCode.OK, events.StatusCode);
+        var eventsBody = JsonNode.Parse(await events.Content.ReadAsStringAsync(ct))!;
+        Assert.Equal(10, Assert.Single(eventsBody["events"]!.AsArray())!["event_db_id"]!.GetValue<int>());
+        Assert.DoesNotContain(store.Reads, read => read.Sql.Contains("from entity_state_current", StringComparison.Ordinal));
+    }
+    [Fact]
     public async Task EntityHistoryCursorPreservesExactBeforeParameters()
     {
         var store = new Store(); using var host = await Host(store); using var client = host.GetTestClient();

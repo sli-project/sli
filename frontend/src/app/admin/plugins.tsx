@@ -9,7 +9,7 @@ import { formatDateTime } from "../../shared/date-time";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { AccessRequestStateView, useAccessRequest } from "../access-request-state";
 import { useAgentSetup } from "./agent-state";
-import { moduleLastData, moduleName, moduleRows, moduleSources, moduleStatusText, pluginSilentAgents, useFileAuditResourceCounts } from "./plugin-status";
+import { moduleLastData, moduleName, moduleRows, moduleSources, moduleStatusText, pluginSilentAgents, radiusUnavailable, useFileAuditResourceCounts } from "./plugin-status";
 
 export function PluginsRoute() {
   const access = useEffectiveAccess();
@@ -24,6 +24,8 @@ export function PluginsRoute() {
 export function PluginsPage() {
   const titleId = useId();
   const plugins = useQuery({ queryKey: ["plugins"], queryFn: api.plugins, refetchInterval: 5_000 });
+  const preview = useQuery({ queryKey: ["report-v2", "catalog"], queryFn: api.reportsV2Catalog, enabled: false })
+    .data?.navigation?.modules_preview;
   const { timeZone } = useTimeZone();
   const access = useEffectiveAccess();
   const setup = useAgentSetup(Boolean(access?.platform_owner || access?.capabilities.includes("access.manage")));
@@ -38,13 +40,15 @@ export function PluginsPage() {
       labelledBy={titleId} rows={moduleRows(plugins.data.items)} rowKey={(item) => item.plugin_id}
       showFooter={false} density="compact" columns={[
         { key: "name", label: t("plugins.module"), width: "19%", wrap: true, render: moduleName },
-        { key: "status", label: t("systemStatus.state"), width: "22%", wrap: true, render: (item) => moduleStatusText(item, timeZone, counts?.servers, pluginSilentAgents(item, health)) },
+        { key: "status", label: t("systemStatus.state"), width: "22%", wrap: true, render: (item) =>
+          radiusUnavailable(item, preview) ? t("pluginPage.radius.betaUnavailable") : moduleStatusText(item, timeZone, counts?.servers, pluginSilentAgents(item, health)) },
         { key: "sources", label: t("systemStatus.sources"), width: "16%", wrap: true, render: (item) => <span>{moduleSources(item)}</span> },
         { key: "lastData", label: t("plugins.lastData"), width: "17%", kind: "datetime", render: (item) => {
           const time = moduleLastData(item);
           return time ? <time dateTime={time}>{formatDateTime(time, timeZone)}</time> : <span>{formatDateTime(null, timeZone)}</span>;
         } },
-        { key: "action", label: t("plugins.action"), width: "26%", render: (item) => <PluginActions item={item} canManage={canManage}/> },
+        { key: "action", label: t("plugins.action"), width: "26%", render: (item) => <PluginActions item={item}
+          canManage={canManage && !radiusUnavailable(item, preview)}/> },
       ]}/> : null}
   </section>;
 }

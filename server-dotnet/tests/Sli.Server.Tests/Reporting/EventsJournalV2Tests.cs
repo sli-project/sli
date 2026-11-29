@@ -15,7 +15,8 @@ namespace Sli.Server.Tests.Reporting;
 
 public sealed class EventsJournalV2Tests
 {
-    private const string From = "2026-09-29T09:00:00Z", To = "2026-09-29T11:00:00Z", At = "2026-09-29T10:00:00Z";
+    private static readonly string Day = DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+    private static readonly string From = Day + "T09:00:00Z", To = Day + "T11:00:00Z", At = Day + "T10:00:00Z";
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
     private static readonly string[] Fields = ["id", "event_id", "subject_user_name", "target_user_name", "channel", "time_created_utc"];
     private static readonly object[] FieldDefinitions = Fields.Select(key => (object)new { key, label = key, category = key is "event_id" or "subject_user_name" or "target_user_name" ? "security" : "technical" }).ToArray();
@@ -41,7 +42,18 @@ public sealed class EventsJournalV2Tests
                     ["definition_json"] = JsonSerializer.SerializeToNode(new { columns = Fields, actions = new[] { "view", "export" }, export_policy = "controlled" })
                 }]);
             }
-            if (sql == "set local jit=off") return Task.FromResult<IReadOnlyList<JsonObject>>([]);
+            if (sql is "set local jit=off" or "set transaction isolation level repeatable read")
+                return Task.FromResult<IReadOnlyList<JsonObject>>([]);
+            if (sql.Contains("array_agg(s.id::text)"))
+                return Task.FromResult<IReadOnlyList<JsonObject>>([new JsonObject { ["ids"] = new JsonArray() }]);
+            if (sql.Contains("as window_event"))
+            {
+                var at = DateTimeOffset.Parse(At);
+                return Task.FromResult<IReadOnlyList<JsonObject>>([new JsonObject
+                {
+                    ["window_event"] = at >= (DateTimeOffset)values[0]! && at < (DateTimeOffset)values[1]! ? At : null,
+                }]);
+            }
             Assert.Contains("from event_hot h", sql);
             Assert.Contains("limit @", sql);
             if (sql.Contains("as items from meta")) return Task.FromResult<IReadOnlyList<JsonObject>>([new JsonObject
@@ -53,7 +65,7 @@ public sealed class EventsJournalV2Tests
         }
         public Task CommitAsync(CancellationToken ct) => throw new InvalidOperationException("read_only");
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-        internal (string Sql, object?[] Values) Page => Commands.Last();
+        internal (string Sql, object?[] Values) Page => Commands.Last(command => command.Sql.StartsWith("with short_events as (", StringComparison.Ordinal));
     }
 
     private sealed class Sources : ISemanticDatabase, ISemanticSession
@@ -100,14 +112,18 @@ public sealed class EventsJournalV2Tests
     public async Task Query_passes_window_view_search_server_and_cursor_to_published_report()
     {
         var f = new Fixture(); f.Db.Rows = [Row(5), Row(4)];
-        var c = f.Context(new() { ["period"] = "custom", ["from"] = From, ["to"] = To, ["view"] = "accounts", ["q"] = "4728", ["server"] = "DC1" }, Cursor(9), 1);
+        var c = f.Context(new() { ["period"] = "custom", ["from"] = From, ["to"] = To, ["view"] = "groups", ["q"] = "4728", ["server"] = "DC1" }, Cursor(9), 1);
         var body = await f.Reader.QueryAsync(c, Ct);
         var (sql, values) = f.Db.Page;
-        Assert.Contains("event.event_id=any(", sql); Assert.Contains(values, v => v is long[] ids && ids.Contains(4728));
+        Assert.Contains("where journal_category=@", sql); Assert.Contains("groups", values);
+        var seek = Assert.Single(f.Db.Commands, command => command.Sql.Contains("as window_event"));
+        Assert.Contains(DateTimeOffset.Parse(From), seek.Values);
+        Assert.Contains(DateTimeOffset.Parse(At).AddTicks(10), seek.Values);
+        Assert.Contains(seek.Values, value => value is long[] codes && codes.SequenceEqual([4728L]));
         Assert.Contains("event.event_id=", sql); Assert.Contains(4728L, values);
         Assert.Contains("lower(server.hostname)=lower(", sql); Assert.Contains("DC1", values);
-        Assert.Contains("event.time_created_utc>=", sql); Assert.Contains(DateTimeOffset.Parse(From), values);
-        Assert.Contains("event.time_created_utc<", sql); Assert.Contains(DateTimeOffset.Parse(To), values);
+        Assert.Contains("event.time_created_utc>=", sql);
+        Assert.Contains("event.time_created_utc<", sql);
         Assert.Contains("coalesce(event.id,0)", sql); Assert.Contains(9L, values);
         Assert.Equal(2, values[^1]); // published reader fetches one lookahead row
         var row = Assert.Single(body["items"]!.AsArray())!;
@@ -115,7 +131,7 @@ public sealed class EventsJournalV2Tests
         Assert.Equal("ivanov", row["participant"]!.ToString()); Assert.Equal("admin", row["on_behalf"]!.ToString());
         Assert.True(body["has_more"]!.GetValue<bool>()); Assert.Equal(Cursor(5), body["next_cursor"]!.ToString());
         Assert.Equal(From, body["window"]!["from_utc"]!.ToString()); Assert.Equal(To, body["window"]!["to_utc_exclusive"]!.ToString());
-        Assert.Equal(1, f.Source.Reads);
+        Assert.Equal(0, f.Source.Reads);
     }
 
     [Theory]
@@ -157,9 +173,13 @@ public sealed class EventsJournalV2Tests
         var f = new Fixture(); var c = f.Context(new() { ["view"] = "all", ["q"] = "all", ["server"] = "all" }, action: export ? "export" : "view");
         if (export) await f.Reader.ExportAsync(c, Ct); else await f.Reader.QueryAsync(c, Ct);
         var (sql, values) = f.Db.Page;
-        Assert.Contains("lower(server.hostname)=lower(", sql); Assert.Contains("event.target_user_name", sql);
-        Assert.Equal(8, values.Count(v => Equals(v, "all")));
-        Assert.DoesNotContain("event.event_id=any(", sql);
+        Assert.Contains("lower(server.hostname)=lower(", sql);
+        Assert.Contains("strpos(casefold((event.target)", sql);
+        // The exact recorder and the literal text search each bind their own value.
+        Assert.Equal(2, values.Count(v => Equals(v, "all")));
+        Assert.DoesNotContain("where journal_category=@", sql);
+        if (!export)
+            Assert.Contains(f.Db.Commands, command => command.Sql.Contains("as window_event") && command.Values.Contains("all"));
     }
 
     [Theory]

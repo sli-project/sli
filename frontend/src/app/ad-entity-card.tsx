@@ -1,7 +1,7 @@
 import { LastWorkplace } from "../plugins/ad/ReportAdditions";
 import { useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { api, type EntityWorkspaceDetail, type EntityWorkspaceEvent, type V4ObjectDetail } from "../api/client";
+import { api, ApiResponseError, type EntityWorkspaceDetail, type EntityWorkspaceEvent, type V4ObjectDetail } from "../api/client";
 import { Button, DataTable, FactList, PageHeader, SeverityBadge, StateView, Tabs, TabList, TabPanel, periodBounds, type TableColumn } from "../design-system";
 import { t } from "../i18n";
 import { eventSemanticText } from "../i18n/event-metadata";
@@ -15,8 +15,8 @@ import { withReturnTo } from "./report-v2/legacy";
 import { objectTypeLabel } from "./report-labels";
 import { ComputerFacts, computerLogonsLink } from "./report-v2/ComputersPanel";
 import { EntityChangesLink, useEntityOpenProblems, useEntityReportAccess } from "../plugins/ad/EntityCardReports";
-import { UserLogonActivity, useUserCardDetail, UserPrivileges } from "../plugins/ad/UserCard";
-import { userActivitySource, userObjects, userText } from "../plugins/ad/UserChecks";
+import { UserLogonActivity, useUserCardDetail, UserPrivileges, UserRawData } from "../plugins/ad/UserCard";
+import { userActivitySource, userDeviations, userDisplayText, userObjects, userText } from "../plugins/ad/UserChecks";
 
 type AttentionRow = { id: string; title: string; severity: unknown; time: string | null; href?: string };
 const ranks = ["critical", "high", "medium", "low"];
@@ -39,25 +39,30 @@ function EntityEvents({ data, bounds, zone, returnTo }: {
   data: EntityWorkspaceDetail; bounds: { from: string; to: string }; zone: string; returnTo: string;
 }) {
   const id = String(data.entity.id);
+  const user = data.entity.type === "ad_user";
   const query = useInfiniteQuery({
     queryKey: ["entity-card-events", id, bounds, zone],
-    queryFn: ({ pageParam }) => {
+    queryFn: ({ pageParam, signal }) => {
       const params = new URLSearchParams({ time_from: bounds.from, time_to: bounds.to, timezone: zone, limit: "50" });
+      if (user) params.set("view", "events");
       if (pageParam?.time_utc) {
         params.set("before_time_utc", pageParam.time_utc);
         params.set("before_event_db_id", String(pageParam.event_db_id));
         if (pageParam.summary_key) params.set("before_summary_key", pageParam.summary_key);
       }
-      return api.entityWorkspace(id, params);
+      return api.entityWorkspace(id, params, signal);
     },
     initialPageParam: null as EntityWorkspaceDetail["next_cursor"],
-    getNextPageParam: (page) => page.next_cursor?.time_utc ? page.next_cursor : undefined,
+    getNextPageParam: (page) => page.events_state === "available" && page.next_cursor?.time_utc ? page.next_cursor : undefined,
     retry: false,
+    staleTime: 60_000,
   });
   const pages = query.data?.pages ?? [];
+  const lastPage = pages.at(-1);
   const renderTime = (value: string | null | undefined) => formatDateTime(value, zone, { seconds: true });
   if (query.isLoading) return <StateView state="loading"/>;
-  if (pages[0]?.events_state === "forbidden") return <StateView state="denied"/>;
+  if (pages[0]?.events_state === "forbidden" || query.error instanceof ApiResponseError && query.error.status === 403)
+    return <StateView state="denied"/>;
   if (query.isError && !pages.length || pages[0]?.events_state === "temporarily_unavailable")
     return <StateView state="error" detail={t("entities.card.eventsError")} onRetry={() => void query.refetch()}/>;
   const events = pages.flatMap((page) => page.events);
@@ -72,10 +77,15 @@ function EntityEvents({ data, bounds, zone, returnTo }: {
     { key: "time_utc", label: t("entities.section.events.colTime"), render: (event) => renderTime(event.time_utc) },
   ];
   if (events.some((row) => row.server !== events[0].server))
-    columns.push({ key: "server", label: t("entities.section.events.colSource") });
-  return <DataTable caption={t("entities.tab.events")} columns={columns} rows={events}
+    columns.push({ key: "server", label: t("entities.section.events.colSource"), render: (event) => userDisplayText(event.server) ?? EMPTY_VALUE });
+  return <><DataTable caption={t("entities.tab.events")} columns={columns} rows={events}
     rowKey={(event) => String(event.event_db_id || event.summary_key)} hasMore={query.hasNextPage}
-    loadingMore={query.isFetchingNextPage} onLoadMore={() => void query.fetchNextPage()}/>;
+    loadingMore={query.isFetchingNextPage} onLoadMore={() => void query.fetchNextPage()}/>
+    {query.isFetchNextPageError || lastPage?.events_state === "temporarily_unavailable" ? <div role="alert">
+      {t("entities.card.eventsError")} <Button onClick={() => void (query.isFetchNextPageError ? query.fetchNextPage() : query.refetch())}>{t("state.retry")}</Button>
+    </div> : null}
+    {lastPage?.events_state === "forbidden" ? <StateView state="denied"/> : null}
+  </>;
 }
 
 export function AdEntityCard({ data, object, fields, requestedTab, selectTab, returnTo, location, timeZone }: {
@@ -98,7 +108,9 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
   const allowProblems = useEntityReportAccess("security.problems");
   const allowChanges = useEntityReportAccess("security.events.chains");
   const allowComputerLogons = useEntityReportAccess("ad.computer-logons");
-  const card = useUserCardDetail(id, domain, zone, user && allowInventory && Boolean(scope), bounds);
+  const card = useUserCardDetail(id, domain, zone, user && allowInventory && Boolean(scope), bounds, false);
+  const userActivity = useUserCardDetail(id, domain, zone,
+    user && allowInventory && Boolean(scope) && ["activity", "properties", "overview"].includes(requestedTab), bounds, true);
   const computer = useQuery({
     queryKey: ["report-v2", "computer-entity-properties", scope],
     enabled: !user && allowInventory && scope !== null,
@@ -111,7 +123,7 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
     queryFn: ({ signal }) => api.reportV2Data(report, new URLSearchParams({
       ...scope, tab: "checks", limit: "25", ...(user ? { account_rows: "yes" } : {}),
     }), signal),
-    retry: false,
+    retry: false, staleTime: 60_000,
   });
   const open = useEntityOpenProblems(scope, allowProblems, 50);
   const facts = allowInventory ? computer.data?.items[0] : undefined;
@@ -128,7 +140,10 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
   const wanted = requestedTab === "overview" ? "properties"
     : requestedTab === "findings" || showChecks ? "important" : requestedTab;
   const active = items.some((item) => item.key === wanted) ? wanted : "important";
-  const name = (entity.display_name || (user ? entity.natural_key : "") || t("entities.unnamedEntity")).slice(0, 512);
+  const login = userDisplayText(card.data?.sam) ?? userDisplayText(fields.get("sam_account_name")?.value)
+    ?? userDisplayText(fields.get("login")?.value) ?? userDisplayText(fields.get("user_principal_name")?.value);
+  const name = user ? userDisplayText(entity.display_name) ?? login ?? t("entities.unnamedEntity")
+    : (entity.display_name || t("entities.unnamedEntity")).slice(0, 512);
   const problemsHref = withReturnTo(`/app/report/security.problems?${open.params}`, location);
   const problemRows = (allowProblems ? open.query.data?.items ?? [] : []).flatMap((row): AttentionRow[] => {
     const rowId = exactNavigationId(row.id, "entity_id");
@@ -140,32 +155,44 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
       href: withReturnTo(`/app/report/security.problems?${params}`, location) }];
   });
   const checkRows = (allowInventory ? checks.data?.items ?? [] : []).flatMap((row) => {
-    const rows = user ? userObjects(row.review_reasons) : [row];
+    if (user) return userDeviations(row).map((check) => ({
+      id: `check:${check.key}`, title: check.label, severity: check.severity, time: userText(row.observed_at_utc),
+    }));
+    const rows = [row];
     return rows.flatMap((check): AttentionRow[] => {
-      const title = userText(user ? check.label : check.title);
+      const title = userText(check.title);
       return title ? [{ id: `check:${check.key}`, title, severity: check.severity,
-        time: userText(user ? row.observed_at_utc : check.last_seen_utc) }] : [];
+        time: userText(check.last_seen_utc) }] : [];
     });
   });
   const checksAvailable = allowInventory && !!checks.data && ["ok", "empty", "partial", "stale"].includes(checks.data.state);
   const hasCheckResult = checkRows.length > 0 || Number(checks.data?.coverage.population) > 0;
   const checksCount = checksAvailable && hasCheckResult && !checks.isError ? checkRows.length : null;
   const attention = showChecks ? checkRows : [...problemRows, ...checkRows];
+  const groups = groupMembershipRowsView((object?.directory_context.items ?? []).filter((row) => row.current !== false), format);
+  const groupCount = groups.length || (Array.isArray(card.data?.direct_memberships) ? card.data.direct_memberships.length : null);
   const profile = shortEntityProfile(entity.type, fields, name).selected
     .filter((field) => !((user || facts?.last_logon_utc) && field.key === "last_logon"))
-    .map((field) => ({ label: field.label, value: entityProfileValue(field.key, field.value, format) }));
+    .filter((field) => !user || !["display_name", "sam_account_name", "enabled", "locked", "groups_count"].includes(field.key))
+    .map((field) => ({ label: field.label, value: user && ["department", "title"].includes(field.key)
+      ? userDisplayText(field.value) : entityProfileValue(field.key, field.value, format) }))
+    .filter((fact) => !user || fact.value && fact.value !== EMPTY_VALUE);
+  const enabled = card.data?.enabled ?? fields.get("enabled")?.value;
   const lastActivity = userText(card.data?.activity_at);
-  const groups = groupMembershipRowsView((object?.directory_context.items ?? []).filter((row) => row.current !== false), format);
+  const workplace = userActivity.data?.last_workplace;
+  const accountRaw = { ...checks.data?.items[0], ...card.data,
+    sid: card.data?.sid ?? (/^S-/i.test(entity.natural_key) ? entity.natural_key : undefined),
+    dn: card.data?.dn ?? fields.get("distinguished_name")?.value };
 
   return <section className="sli-ds-report">
-    <PageHeader title={name} subtitle={objectTypeLabel(entity.type)}
+    <PageHeader title={name} subtitle={user && login && login !== name ? login : objectTypeLabel(entity.type)}
       actions={<a className="sli-ds-button" href={returnTo}>{t("entities.crumbs.back")}</a>}/>
     {scope ? <div className="sli-ds-list__actions">
       {allowProblems && (user || open.count !== 0) ? <a href={problemsHref}>{open.count === null ? t("reports.ad.users.card.problems")
         : t("reports.ad.users.card.open_problems", { count: formatNumber(open.count) })} →</a> : null}
-      {checksCount !== null ? <Button aria-pressed={showChecks} onClick={() => selectTab(showChecks ? "important" : "checks")}>
+      {checksCount !== null && (!user || checksCount > 0) ? <Button aria-pressed={showChecks} onClick={() => selectTab(showChecks ? "important" : "checks")}>
         {t("entities.card.failedChecksCount", { count: formatNumber(checksCount) })}</Button> : null}
-      {allowChanges ? <EntityChangesLink scope={scope} bounds={bounds} timeZone={zone} returnTo={location}/> : null}
+      {allowChanges ? <EntityChangesLink scope={scope} bounds={bounds} timeZone={zone} returnTo={location} hideZero={user}/> : null}
       {!user && allowComputerLogons && facts?.computer_type === "workstation"
         ? <a href={withReturnTo(computerLogonsLink(facts, new URLSearchParams({ ...bounds, period: "custom" })), location)}>
           {t("reports.computers.logons_link")} →</a> : null}
@@ -175,10 +202,11 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
         {(!showChecks && open.query.isLoading) || checks.isLoading ? <StateView state="loading"/> : null}
         {!showChecks && (open.query.isError || open.query.data?.state === "error") ? <StateView state="error" detail={t("entities.card.problemsError")}
           onRetry={() => void open.query.refetch()}/> : null}
-        {checks.isError || checks.data?.state === "error" ? <div role="alert">{t("entities.card.checksError")}{" "}
+        {checks.data?.state === "denied" || checks.error instanceof ApiResponseError && checks.error.status === 403 ? <StateView state="denied"/>
+          : checks.isError || checks.data?.state === "error" ? <div role="alert">{t("entities.card.checksError")}{" "}
           <Button onClick={() => void checks.refetch()}>{t("state.retry")}</Button></div> : null}
         {attention.length ? <AttentionTable rows={attention} format={format}/>
-          : checksCount === 0 && (showChecks || open.count === 0)
+          : user ? null : checksCount === 0 && (showChecks || open.count === 0)
             ? <p>{t(showChecks ? "entities.card.checksEmpty" : "entities.card.importantEmpty")}</p>
             : !open.query.isFetching && !checks.isFetching && !open.query.isError && !checks.isError
               && open.query.data?.state !== "error" && checks.data?.state !== "error" ? <p>{EMPTY_VALUE}</p> : null}
@@ -188,22 +216,30 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
           onRetry={() => void (user ? card : computer).refetch()}/> : null}
         {!user && computer.isLoading ? <StateView state="loading"/> : null}
         {!user && facts ? <ComputerFacts row={facts}/> : <FactList facts={[
+          ...(user && typeof enabled === "boolean" ? [{ label: t("reports.ad.users.card.ad_state"),
+            value: t(enabled ? "reports.ad.users.card.enabled" : "reports.ad.users.card.disabled") }] : []),
           ...profile,
-          ...(user && card.data?.last_workplace ? [{ label: t("reports.ad.users.list.computer"), value: <LastWorkplace row={card.data} allowLogons={allowComputerLogons} returnTo={location}/> }] : []),
-          ...(user ? [{ label: t("reports.ad.users.card.last_activity"), value: lastActivity
-            ? [format(lastActivity), userActivitySource(card.data?.activity_source)].filter(Boolean).join(" · ") : null }] : []),
+          ...(user && groupCount !== null ? [{ label: t("entities.profile.groups_count"), value: formatNumber(groupCount) }] : []),
+          ...(user && workplace && userActivity.data ? [{ label: t("reports.ad.users.list.computer"), value: <LastWorkplace row={userActivity.data} allowLogons={allowComputerLogons} returnTo={location}/> }] : []),
+          ...(user && lastActivity ? [{ label: t("reports.ad.users.card.last_activity"),
+            value: [format(lastActivity), userActivitySource(card.data?.activity_source)].filter(Boolean).join(" · ") }] : []),
         ]}/>}
-        {user ? <AccountWatch key={entity.id} entityId={entity.id}/> : null}
+        {user ? <><UserRawData row={accountRaw}/><AccountWatch key={entity.id} entityId={entity.id} accountName={login ?? name}/></> : null}
       </> : null}
       {active === "groups" ? <>{privileges && card.data ? <UserPrivileges row={card.data} showMemberships={groups.length === 0}/> : null}{groups.length ? <DataTable caption={t("entities.card.groups")} rows={groups} showFooter={false}
-        rowKey={(row) => `${row.groupName}:${row.membershipType}`} columns={[
-          { key: "groupName", label: t("entities.section.groups.colGroupObject") },
+        rowKey={(row) => `${row.entityId ?? row.groupName}:${row.membershipType}`} columns={[
+          { key: "groupName", label: t("entities.section.groups.colGroupObject"), render: (row) => {
+            if (!user) return row.groupName;
+            const group = userDisplayText(row.groupName);
+            const groupId = exactNavigationId(row.entityId, "entity_id");
+            return group && groupId ? <a href={withReturnTo(`/app/entities/${groupId}`, location)}>{group}</a> : group;
+          } },
           { key: "membershipType", label: t("entities.section.groups.colMembershipType") },
-          { key: "observedAt", label: t("entities.section.groups.colObserved") },
+          ...(!user ? [{ key: "observedAt", label: t("entities.section.groups.colObserved") }] : []),
         ]}/> : !privileges ? <p>{EMPTY_VALUE}</p> : null}</> : null}
-      {active === "activity" ? card.isLoading ? <StateView state="loading"/>
-        : card.isError ? <StateView state="error" detail={t("entities.card.activityError")} onRetry={() => void card.refetch()}/>
-          : card.data?.timeline ? <UserLogonActivity row={card.data} returnTo={location}/> : <p>{EMPTY_VALUE}</p> : null}
+      {active === "activity" ? userActivity.isLoading ? <StateView state="loading"/>
+        : userActivity.isError ? <StateView state="error" detail={t("entities.card.activityError")} onRetry={() => void userActivity.refetch()}/>
+          : <UserLogonActivity row={userActivity.data ?? {}} returnTo={location} showChart={false}/> : null}
       {active === "events" ? <EntityEvents data={data} bounds={bounds} zone={zone} returnTo={location}/> : null}
     </TabPanel></Tabs>
   </section>;

@@ -200,7 +200,7 @@ it.each([
   ["sli.file-audit", "working", null, 2, "Включён · 1 сервер подключён"],
   ["sli.file-audit", "error", null, 1, "Включён · FS01 подключён, агент устарел · Агент 26.0.136 не может проверить файловый аудит. Обновите его до версии 26.0.154 или новее."],
   ["sli.workstations", "no_sources", "install_workstation_agent", 0, "Включён · Нет подключённых источников · Установите агент SLI на рабочую станцию"],
-  ["sli.remote-access", "disabled", null, 0, "Выключен"],
+  ["sli.remote-access", "disabled", null, 0, "VPN / NPS недоступен в этой бета-версии."],
   ["sli.sigma", "no_sources", "connect_sigma_events", 0, "Включён · Нет подключённых источников · Подключите контроллер домена для сбора событий Windows"],
   ["sli.sigma", "error", "check_collection", 0, "Включён"],
 ] as const)("shows the server state for %s on the administration screens", async (pluginId, state, action, sourceCount, expected) => {
@@ -220,7 +220,7 @@ it.each([
     status.error_at = "2026-11-27T16:46:00Z";
   }
   mocks.list.mockResolvedValue({ can_manage: false, items: [{ ...item, plugin_id: pluginId, enabled: state !== "disabled",
-    source_count: sourceCount, source_names: sourceCount ? ["FS01"] : [], status,
+    configured: pluginId !== "sli.remote-access", source_count: sourceCount, source_names: sourceCount ? ["FS01"] : [], status,
   }] });
   const list = mount();
   const table = await screen.findByRole("table", { name: t("plugins.title") });
@@ -230,13 +230,13 @@ it.each([
   mount(<PluginPage pluginId={pluginId} title={pluginId}/>);
   if (pluginId === "sli.file-audit") {
     const summary = t("file-audit.resources.summary", {
-      status: t("plugins.enabled"), servers: 1, audited: state === "working" ? 2 : 0, shares: 3,
+      audited: state === "working" ? 2 : 0, shares: 3,
     });
-    expect(await screen.findByText(summary, { exact: false, selector: "header p" })).toBeTruthy();
+    expect(await within(await screen.findByRole("tabpanel")).findByText(summary)).toBeTruthy();
     expect(screen.getByRole("link", { name: t("pluginPage.auditResources") }).getAttribute("href"))
       .toBe("/app/report/file-audit.overview?tab=audit-state");
   } else if (pluginId === "sli.remote-access") {
-    expect(await screen.findByRole("heading", { name: t("pluginPage.radius.disconnected") })).toBeTruthy();
+    expect(await screen.findByText(t("pluginPage.radius.betaUnavailable"), { selector: "header p" })).toBeTruthy();
   } else if (pluginId === "sli.workstations") {
     expect(await screen.findByRole("link", { name: expected })).toBeTruthy();
   } else {

@@ -78,4 +78,4 @@ public sealed class EntityInputException(string code, JsonArray? unknownTypes = 
 }
 
 public sealed record EntityReadOptions(int Limit = 50, string? BeforeTime = null, long? BeforeId = null,
-    string? From = null, string? To = null, string Timezone = "UTC", string? BeforeSummaryKey = null);
+    string? From = null, string? To = null, string Timezone = "UTC", string? BeforeSummaryKey = null, string? View = null);

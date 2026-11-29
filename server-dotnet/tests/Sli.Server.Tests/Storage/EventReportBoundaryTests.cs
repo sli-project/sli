@@ -25,6 +25,24 @@ public sealed class EventReportBoundaryTests
         Assert.All(boundaries,b=>Assert.Equal(new DateTimeOffset(DateTime.UtcNow.Date,TimeSpan.Zero).AddDays(-days),b));
     }
     [Fact]
+    public void Card_facts_use_the_retained_target_and_connection_fields_without_exposing_sid_labels()
+    {
+        var row = JsonNode.Parse("""
+            {"event_id":4625,"channel":"Security","provider_name":"Microsoft-Windows-Security-Auditing",
+             "subject_user_sid":"S-1-0-0","target_user_sid":"S-1-5-21-100000001-200000002-300000003-501",
+             "method":{"$principals":{"TargetUserName":"\\u0410nalyst","TargetDomainName":"EXAMPLE",
+                "WorkstationName":"WS-EXAMPLE","IpAddress":"192.0.2.10"}},
+             "event_data_json":{"LogonType":"10"},"server":"dc01.example.test"}
+            """)!.AsObject();
+        var facts = EventDetailProjection.Normalize(row, [])["card_facts"]!;
+        Assert.Equal("EXAMPLE\\Аnalyst", facts["account"]!.GetValue<string>());
+        Assert.Equal("WS-EXAMPLE", facts["workstation"]!.GetValue<string>());
+        Assert.Equal("192.0.2.10", facts["address"]!.GetValue<string>());
+        Assert.Equal(10, facts["logon_type"]!.GetValue<int>());
+        Assert.Null(facts["initiator"]);
+    }
+
+    [Fact]
     public void UiEventFiltersDefaultMalformedPagingAndForwardSemanticFields()
     {
         var context = new Microsoft.AspNetCore.Http.DefaultHttpContext();

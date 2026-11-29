@@ -6,6 +6,7 @@ import { plural, t, type MessageKey } from "../../i18n";
 import { formatNumber } from "../../shared/format";
 import { exactNavigationId } from "../../app/event-presentation";
 import { withReturnTo } from "../../app/report-v2/legacy";
+import { entityProfileValue } from "../../app/entity-profile";
 import { LastWorkplace } from "./ReportAdditions";
 import { tableColumns } from "../../app/report-v2/DetailSection";
 
@@ -14,6 +15,10 @@ export const userText = (value: unknown) => typeof value === "string" && value.t
 export const userObject = (value: unknown): Row => value && typeof value === "object" ? value as Row : {};
 export const userObjects = (value: unknown): Row[] => Array.isArray(value) ? value.filter((item): item is Row => Boolean(item) && typeof item === "object") : [];
 const text = userText;
+export function userDisplayText(value: unknown) {
+  const label = text(value)?.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, "").trim();
+  return label && label !== "-" && !/^S-\d+(?:-\d+)+$|^(?:CN|OU|DC)=/i.test(label) ? label.slice(0, 256) : null;
+}
 const object = userObject;
 const objects = userObjects;
 const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
@@ -52,8 +57,7 @@ export function userDeviations(row: Row, firstKey?: string) {
     const label = days !== null && (key === "password_age" || key === "old_password") ? t("reports.ad.users.deviation.password_age", { days })
       : days !== null && (key === "inactive_threshold" || key === "inactive_enabled") ? t("reports.ad.users.deviation.inactive", { days })
       : Object.hasOwn(deviations, key) ? t(deviations[key]) : text(reason.label);
-    const attribute = text(reason.attribute);
-    return label ? [{ key, label: attribute ? label + " · " + attribute : label, severity: reason.severity }] : [];
+    return label ? [{ key, label, severity: reason.severity }] : [];
   });
   const rank = (severity: unknown) => isSeverity(severity) ? severityOrder[severity] : Number.POSITIVE_INFINITY;
   if (confirmed.length) return confirmed.sort((a, b) => Number(b.key === firstKey) - Number(a.key === firstKey)
@@ -69,6 +73,7 @@ export function UserStateMark({ enabled }: { enabled: boolean }) {
 
 export function userActivitySource(value: unknown): string | null {
   if (value === "windows_event") return t("reports.ad.users.card.source_event");
+  if (text(value)?.startsWith("partial lastLogon")) return t("reports.ad.users.card.source_dc_partial");
   if (value === "domain_controllers" || text(value)?.includes("lastLogon across")) return t("reports.ad.users.card.source_dc");
   return value === "active_directory" || text(value)?.includes("lastLogonTimestamp") ? t("reports.ad.users.card.source_ad") : null;
 }
@@ -86,7 +91,7 @@ function UserReasons({ row, check }: { row: Row; check?: string }) {
 }
 
 function groups(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+  return Array.isArray(value) ? value.map(userDisplayText).filter((item): item is string => item !== null) : [];
 }
 
 export function userAccountLink(row: Row, account: string, status?: string) {
@@ -97,10 +102,9 @@ export function userAccountLink(row: Row, account: string, status?: string) {
 
 export function userTableColumns(columns: ReportColumnDto[], onSelect: (row: Row, tab?: string) => void, timeZone?: string, review = false, check?: string, privileged = false): TableColumn<Row>[] {
   const order = review ? ["name", "state", "privilege_basis", "department", "ou", "activity", "reason"]
-    : ["name", "state", "privilege_basis", ...(privileged ? ["nested_privilege_groups"] : []), "department", "ou", "activity", "last_workplace", "password_last_set", "groups", "reason"];
+    : ["name", "state", "privilege_basis", "department", "ou", "activity", "last_workplace", "password_last_set", "groups", "reason"];
   const labels: Record<string, string> = {
-    name: t("reports.ad.users.list.name"), state: t("reports.v2.ad.users.v2.params.account_state.label"), privilege_basis: t(privileged ? "reports.ad.users.list.basis" : "reports.ad.users.list.privileges"),
-    nested_privilege_groups: t("reports.ad.users.list.nested_groups"),
+    name: t("reports.ad.users.list.name"), state: t("reports.v2.ad.users.v2.params.account_state.label"), privilege_basis: t("reports.ad.users.list.privileges"),
     last_workplace: t("reports.ad.users.list.computer"), groups: t("reports.ad.users.list.direct_groups"),
     reason: t("reports.ad.users.list.deviation"),
   };
@@ -122,27 +126,34 @@ export function userTableColumns(columns: ReportColumnDto[], onSelect: (row: Row
         ? <span style={{ whiteSpace: "nowrap" }}>{t(row.enabled ? "reports.ad.users.card.enabled" : "reports.ad.users.card.disabled")}</span>
         : missing();
       if (key === "ou") {
-        const value = text(column.value?.(row));
+        const raw = text(column.value?.(row));
+        const value = raw ? userDisplayText(entityProfileValue("ou", raw, String)) : null;
         return value && value.length <= 24 ? <span style={{ whiteSpace: "nowrap" }}>{value}</span> : value ?? missing();
       }
-      if (key === "activity" && row.activity_at) return [formatCell(row.activity_at, "datetime", timeZone), userActivitySource(row.activity_source)].filter(Boolean).join(" · ");
-      if (key === "privilege_basis" || key === "nested_privilege_groups") {
+      if (key === "activity" && row.activity_at) {
+        const source = userActivitySource(row.activity_source);
+        return <><span style={{ whiteSpace: "nowrap" }}>{formatCell(row.activity_at, "datetime", timeZone)}</span>{source ? ` · ${source}` : null}</>;
+      }
+      if (key === "privilege_basis") {
         const direct = groups(row.privilege_basis);
+        const represented = new Set<string>();
         const nested = groups(row.nested_privilege_groups).map((name) => {
           const path = objects(row.privilege_paths).find((item) => item.relation === "nested" && objects(item.nodes).at(-1)?.name === name);
-          const via = text(objects(path?.nodes)[1]?.name);
+          const via = userDisplayText(objects(path?.nodes)[1]?.name);
+          if (via) represented.add(via);
           return via ? t("reports.ad.users.list.via", { group: name, via }) : name;
         });
-        const values = key === "nested_privilege_groups" ? nested : privileged ? direct : [...direct, ...nested];
+        const values = [...direct.filter((name) => !privileged || !represented.has(name)), ...nested];
         return values.length ? <button type="button" className="sli-ds-link-button" style={{ textAlign: "start" }} onClick={(event) => {
           event.stopPropagation(); onSelect(row, "rights");
         }}>{[...new Set(values)].join(", ")}</button> : missing();
       }
       if (key !== "name") return formatCell(column.value?.(row), key === "password_last_set" ? "date" : column.kind, timeZone);
-      const name = text(row.account_display_name) ?? text(row.display_name);
-      const account = text(row.sam) ?? name ?? missing();
-      const qualified = text(row.display_name)?.includes("\\") && text(row.domain_name) && !account.includes("\\")
-        ? row.domain_name + "\\" + account : account;
+      const name = userDisplayText(row.account_display_name) ?? userDisplayText(row.display_name);
+      const account = userDisplayText(row.sam) ?? name ?? missing();
+      const domain = userDisplayText(row.domain_name);
+      const qualified = userDisplayText(row.display_name)?.includes("\\") && domain && !account.includes("\\")
+        ? domain + "\\" + account : account;
       const displayName = name === account ? null : name;
       const status = typeof row.enabled === "boolean" ? t(row.enabled ? "reports.ad.users.card.enabled" : "reports.ad.users.card.disabled") : undefined;
       return <>{typeof row.enabled === "boolean" ? <><UserStateMark enabled={row.enabled}/> </> : null}

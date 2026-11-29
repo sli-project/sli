@@ -2,6 +2,8 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Sli.Server.Problems;
 using Sli.Server.Storage.History;
 
 namespace Sli.Server.Storage.EventReports;
@@ -16,6 +18,7 @@ internal static class EventDetailProjection
         row["subject"]=Principal(input,"subject"); row["target"]=Principal(input,"target");
         string[] source=[Value(input["ip_address"]).Trim(),Value(input["workstation_name"]).Trim(),Value(input["computer"]).Trim()];
         row["source"]=source.Any(x=>x.Length>0) ? string.Join(" / ",source.Where(x=>x.Length>0)) : "—";
+        row["card_facts"]=CardFacts(input, data);
         row["event_data"]=data.DeepClone(); row["event_data_summary"]=Summary(data);
         row["time_created_utc_display"]=Display(input["time_created_utc"],true);
         row["time_created_local_display"]=string.IsNullOrEmpty(Value(input["time_created_local"])) ? "—" : Display(input["time_created_local"],false);
@@ -23,6 +26,64 @@ internal static class EventDetailProjection
         row["message_text"]=message; row["investigation_links"]=Links(input,data,scheduledTaskFamily,null);
         return row;
     }
+    internal static string? DisplayName(string? value)
+    {
+        if (value is null) return null;
+        value = Regex.Replace(value.Trim(), @"\\(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8}))", match =>
+        {
+            string hex = match.Groups[1].Success ? match.Groups[1].Value : match.Groups[2].Value;
+            if (!int.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int code)
+                || code is < 0 or > 0x10ffff) return "\uFFFD";
+            return code <= 0xffff ? ((char)code).ToString() : char.ConvertFromUtf32(code);
+        }).Trim();
+        if (value is "" or "-" or "—" || Regex.IsMatch(value,
+            @"^(?:CN|OU|DC)=|^S-1-|%%\d{4}|^\{?[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}\}?$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
+            || ProblemPresentation.EscapePasswordAccount(value) != value) return null;
+        return string.Concat(value.EnumerateRunes().Where(rune =>
+            Rune.GetUnicodeCategory(rune) is not (UnicodeCategory.Control or UnicodeCategory.Format))
+            .Take(256).Select(rune => rune.ToString())) is { Length: > 0 } name ? name : null;
+    }
+
+    private static JsonObject CardFacts(JsonObject row, JsonObject data)
+    {
+        string? Get(params JsonNode?[] values) => values.Select(value => DisplayName(Value(value))).FirstOrDefault(value => value is not null);
+        JsonObject retained = row["retained_facts"] as JsonObject ?? [];
+        JsonObject principals = (row["method"] as JsonObject)?["$principals"] as JsonObject ?? [];
+        string? Account(string role, string prefix)
+        {
+            string? name = Get(data[prefix + "UserName"], principals[prefix + "UserName"], row[role + "_user_name"], retained[role + "_user_name"]);
+            if (Value(data[prefix + "UserSid"]) == "S-1-5-18" || Value(row[role + "_user_sid"]) == "S-1-5-18"
+                || Value(principals[prefix + "UserSid"]) == "S-1-5-18"
+                || name?.Equals("NT AUTHORITY\\SYSTEM", StringComparison.OrdinalIgnoreCase) == true) return "SYSTEM";
+            string? domain = Get(data[prefix + "DomainName"], principals[prefix + "DomainName"], row[role + "_domain_name"]);
+            return name is null || domain is null || name.Contains('\\') || name.Contains('@')
+                ? name : string.Concat((domain + "\\" + name).EnumerateRunes().Take(256).Select(rune => rune.ToString()));
+        }
+        bool security = Value(row["channel"]) == "Security"
+            && Value(row["provider_name"]) == "Microsoft-Windows-Security-Auditing";
+        string code = Value(row["event_id"]);
+        string? target = Account("target", "Target");
+        string? actor = Account("subject", "Subject");
+        string? account = security && code is ("4624" or "4625" or "4740" or "4776") ? target : target ?? actor;
+        string? ip = Get(data["IpAddress"], principals["IpAddress"], principals["ClientAddress"],
+            principals["SourceNetworkAddress"], row["ip_address"], retained["ip_address"]);
+        return new JsonObject
+        {
+            ["account"] = account,
+            ["initiator"] = actor == account ? null : actor,
+            ["workstation"] = Get(data["CallerComputerName"], data["WorkstationName"], data["Workstation"],
+                principals["CallerComputerName"], principals["WorkstationName"], principals["Workstation"],
+                row["workstation_name"], retained["workstation_name"]),
+            ["address"] = System.Net.IPAddress.TryParse(ip, out var address) ? address.ToString() : null,
+            ["computer"] = Get(row["computer"], row["server"]),
+            ["logon_type"] = security && code is ("4624" or "4625")
+                && int.TryParse(Get(data["LogonType"], row["logon_type"], retained["logon_type"]), out int type) ? type : null,
+            ["service"] = Value(row["channel"]) == "System" && Value(row["provider_name"]) == "Service Control Manager"
+                ? Get(data["ServiceName"], data["param1"], row["service_name"]) : null,
+        };
+    }
+
     static JsonObject ParseObject(JsonNode? value)
     {
         if(value is JsonObject obj) return (JsonObject)obj.DeepClone();

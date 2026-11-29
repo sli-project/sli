@@ -135,7 +135,11 @@ export function EntityCardPage() {
   const urlVpnParameters = useMemo(() => {
     try { return entityVpnApiParameters(search, 50); } catch { return null; }
   }, [search]);
-  const detail = useQuery({ queryKey: ["entity", entityId, entityRequest.key], queryFn: () => api.entityWorkspace(entityId, entityRequest.parameters!), enabled: !entityRequest.error, staleTime: 30_000, refetchOnWindowFocus: false, retry: false });
+  const detail = useQuery({ queryKey: ["entity", entityId, entityRequest.key], queryFn: ({ signal }) => {
+    const parameters = new URLSearchParams(entityRequest.parameters!);
+    if (!computerPage) parameters.set("view", "card");
+    return api.entityWorkspace(entityId, parameters, signal);
+  }, enabled: !entityRequest.error, staleTime: 30_000, refetchOnWindowFocus: false, retry: computerPage ? false : undefined });
   const object = useQuery({ queryKey: ["v4", "object", "entity", entityId], queryFn: () => api.v4Object("entity", entityId),
     enabled: !entityRequest.error && (!computerPage || Boolean(detail.data) &&
       (detail.data?.entity.type !== "ad_computer" || ["properties", "overview", "groups"].includes(requestedTab))),

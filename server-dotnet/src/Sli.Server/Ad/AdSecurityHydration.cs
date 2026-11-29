@@ -57,7 +57,11 @@ internal static class AdSecurityHydration
             if(Clean(["NewGroupType","new_group_type"]) is {} current)fields["new_group_type"]=current;
         }
         else if(kind=="audit_policy_changed")foreach(var (source,alias,target) in new[]{("CategoryId","audit_category_id","category_id"),("SubcategoryId","audit_subcategory_id","subcategory_id"),("SubcategoryGuid","audit_subcategory_guid","subcategory_guid"),("AuditPolicyChanges","audit_policy_changes","observed_value")})
-        {if(Clean([source,alias]) is {} value)fields[target]=value;}
+        {
+            // Insertion codes are retained for audit changes and translated by the report.
+            string? value = new[] { data.Text(source), data.Text(alias) }.FirstOrDefault(text => text is not (null or "-" or "—"));
+            if (value is not null) fields[target] = string.Concat(value.EnumerateRunes().Take(512).Select(r => r.ToString()));
+        }
         else if(Clean(["Channel","LogName","cleared_log"]) is {} value)fields["observed_value"]=value;
         if(kind is not ("attributes_changed" or "group_changed"))foreach(var (key,value) in fields)result[key]=value?.DeepClone();
         if(fields.Count==0&&kind!="security_log_cleared")

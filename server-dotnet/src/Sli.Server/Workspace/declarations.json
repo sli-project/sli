@@ -929,7 +929,7 @@
               },
               {
                 "id": "admin-plugin-gpo",
-                "label": "shell.adminNav.gpo",
+                "label": "plugins.gpo",
                 "path": "/admin/plugins/sli.gpo",
                 "icon": "shield",
                 "capabilities": [
@@ -947,7 +947,7 @@
               },
               {
                 "id": "admin-plugin-file-audit",
-                "label": "shell.adminNav.fileAudit",
+                "label": "plugins.fileAudit",
                 "path": "/admin/plugins/sli.file-audit",
                 "icon": "events",
                 "capabilities": [
@@ -956,7 +956,7 @@
               },
               {
                 "id": "admin-plugin-remote-access",
-                "label": "shell.adminNav.vpn",
+                "label": "plugins.remoteAccess",
                 "path": "/admin/plugins/sli.remote-access",
                 "icon": "layers",
                 "capabilities": [
@@ -965,7 +965,7 @@
               },
               {
                 "id": "admin-plugin-sigma",
-                "label": "shell.adminNav.sigma",
+                "label": "plugins.sigma",
                 "path": "/admin/plugins/sli.sigma",
                 "icon": "shield",
                 "capabilities": [

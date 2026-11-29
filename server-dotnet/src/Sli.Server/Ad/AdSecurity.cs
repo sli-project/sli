@@ -219,9 +219,10 @@ public static class AdSecurity
             if (query.ChangeCounts && row.Int("event_id") == 5136 && fields.WindowsText("AttributeLDAPDisplayName") is {} attribute)
             {
                 var directoryChange = new JsonObject { ["state"] = "observed", ["kind"] = "directory_attribute", ["attribute"] = attribute };
-                if (attribute.Equals("description", StringComparison.OrdinalIgnoreCase) || attribute.Equals("displayName", StringComparison.OrdinalIgnoreCase)
-                    || attribute.Equals("userPrincipalName", StringComparison.OrdinalIgnoreCase))
-                    directoryChange["observed_value"] = fields.WindowsText("AttributeValue");
+                string? key = DomainChangeNames.AttributeKey(attribute);
+                directoryChange["attribute_key"] = key;
+                if (key is "description" or "display_name" or "user_principal_name" or "version_number")
+                    directoryChange["observed_value"] = DomainChangeNames.DisplayText(fields.WindowsText("AttributeValue"));
                 row["source_native_change"] = directoryChange;
             }
             else if (query.ChangeCounts && row.Int("event_id") == 4739)
@@ -248,24 +249,32 @@ public static class AdSecurity
                 result = counts["column_result"]!.GetValue<bool>(),
             });
             var sourceById = rows.ToDictionary(row => row.Int("event_db_id"));
-            foreach (var item in result["items"]!.AsArray().OfType<JsonObject>())
+            var items = result["items"]!.AsArray().OfType<JsonObject>().ToArray();
+            foreach (var item in items)
             {
                 var source = sourceById[item.Int("event_db_id")];
                 if (source.Int("repeat_count") > 1 && request.Filters["batch"] is null)
                 {
                     item["repeat_count"] = source.Int("repeat_count");
                     item["first_seen_utc"] = source["first_seen_utc"]?.DeepClone();
+                    if (source.Int("audit_problem_id") > 0)
+                    {
+                        item["audit_problem_batch"] = true;
+                        item["audit_batch_same_host"] = source["audit_batch_same_host"]?.DeepClone();
+                        item["audit_batch_same_actor"] = source["audit_batch_same_actor"]?.DeepClone();
+                    }
                 }
                 item["channel"] = source["event_channel"]?.DeepClone();
                 if (source.Text("side_events") is {} sideEvents)
                     item["side_events"] = JsonNode.Parse(sideEvents);
                 if (source.Int("problem_id") is > 0 and var problemId)
                     item["change_problem"] = Obj(new { id = problemId, severity = source.Text("problem_severity") });
-                if (source.Text("directory_object") is {} objectName)
+                if ((source.Text("directory_object") ?? source.Text("directory_target")) is {} objectName)
                     item["affected_account"] = Obj(new { state = "observed", name = objectName });
             }
+            await DomainChangeNames.AddAsync(db, request.Domain, items, request.IncludeChangeSnapshotValues, request.IncludeChangeGpoNames, ct);
             if (request.IncludeChangeSnapshotValues)
-                await DomainChangeSnapshotValues.AddAsync(db, request.Domain, result["items"]!.AsArray().OfType<JsonObject>().ToArray(), ct);
+                await DomainChangeSnapshotValues.AddAsync(db, request.Domain, items, ct);
         }
         result["daily_summaries"] = Array(rows.Where(r=>r["day"] is not null).Select(r => new {
             day=r.Time("time_created_utc").ToString("yyyy-MM-dd",CultureInfo.InvariantCulture),
