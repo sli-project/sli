@@ -55,6 +55,7 @@ export type HomeChange = {
 );
 
 export type HomePeriod = {
+  section?: "queue" | "context";
   domains: { id: number; name: string }[];
   domain_id: number | null;
   from: string;

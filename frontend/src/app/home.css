@@ -1,13 +1,10 @@
 .sli-ds-home .sli-ds-home-main {
-  grid-template-areas: "problems" "weakSpots" "changes";
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--sli-space-3);
   align-items: start;
 }
 
 .sli-ds-home-load-error { overflow-wrap: anywhere; }
-.sli-ds-home [data-home-block="problems"] { grid-area: problems; }
-.sli-ds-home [data-home-block="weakSpots"] { grid-area: weakSpots; }
-.sli-ds-home [data-home-block="changes"] { grid-area: changes; }
 .sli-ds-home [data-home-block] { min-width: 0; }
 .sli-ds-home-main .sli-ds-panel__head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sli-space-2) var(--sli-space-3); }
 .sli-ds-home-main [data-home-panel-action] { margin-inline-start: auto; }
@@ -31,8 +28,11 @@
 .sli-ds-home-observations { padding: var(--sli-space-2) var(--sli-space-3); background: var(--sli-surface-2); }
 
 @media (min-width: 1400px) {
-  .sli-ds-home .sli-ds-home-main:has([data-home-block="weakSpots"]) {
+  .sli-ds-home .sli-ds-home-main:has([data-home-block="weakSpots"]):has([data-home-block="changes"]) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     grid-template-areas: "problems problems" "weakSpots changes";
+    > [data-home-block="problems"] { grid-area: problems; }
+    > [data-home-block="weakSpots"] { grid-area: weakSpots; }
+    > [data-home-block="changes"] { grid-area: changes; }
   }
 }

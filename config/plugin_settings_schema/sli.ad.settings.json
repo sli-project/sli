@@ -34,7 +34,7 @@
         "type": "integer",
         "minimum": 1,
         "maximum": 3650,
-        "default": 365,
+        "default": 180,
         "x-label": "plugins.sli.ad.settings.ad.password_max_age_days.label",
         "x-help": "plugins.sli.ad.settings.ad.password_max_age_days.help",
         "x-group": "basic",

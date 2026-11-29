@@ -4,14 +4,74 @@ import { useEffect, useId, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { PluginSettings, SettingsSchema } from "../../api/plugin-settings-types";
-import { Button } from "../../design-system";
+import { Button, StateView } from "../../design-system";
 import { SearchMultiSelect } from "../../design-system/SearchMultiSelect";
 import { t, type MessageKey } from "../../i18n";
-import { useEffectiveAccess } from "../App";
+import { EMPTY_VALUE } from "../../shared/format";
+import { formatDateTime } from "../../shared/date-time";
+import { useEffectiveAccess, useTimeZone } from "../App";
+import { ServiceAccountsField } from "./platform-settings";
 import { initialSetting, schemaTypes, validSetting, workstationLogonPolicy, workstationLogonPolicyKey } from "./plugin-settings-model";
 
 const text = (key: string | undefined, fallback: string) => key ? t(key as MessageKey) : fallback;
 const serialized = (value: unknown) => JSON.stringify(value);
+const weekdays = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
+
+function WorkstationScopeField({ id, field, value, onChange }: {
+  id: string; field: "station_id" | "domain_id"; value: unknown; onChange: (value: unknown) => void;
+}) {
+  const station = field === "station_id";
+  const [search, setSearch] = useState("");
+  const needle = search.trim();
+  const stations = useQuery({ queryKey: ["report-v2", "workstation-names", needle], enabled: station, retry: false,
+    queryFn: ({ signal }) => api.reportV2Data("workstations.overview",
+      new URLSearchParams({ limit: "200", period: "24h", ...(needle ? { search: needle } : {}) }), signal) });
+  const domains = useQuery({ queryKey: ["workspace-domains"], queryFn: api.domains, enabled: !station, retry: false });
+  const domainOptions = domains.data?.items.filter(item => !item.is_archived)
+    .map(item => ({ value: item.id, label: item.display_name })) ?? [];
+  const stationOptions = stations.data?.items.flatMap(item => {
+    const name = item.display_name || item.host_name;
+    return typeof item.station_id === "string" && typeof name === "string" && name.trim()
+      ? [{ value: item.station_id, label: name }] : [];
+  }) ?? [];
+  const options = station ? stationOptions : domainOptions;
+  const selected = value ? String(value) : "";
+  const label = t(`pluginPage.field.${field}`);
+  const query = station ? stations : domains;
+  return <>
+    {station && (stations.data?.has_more || search) ? <>
+      <label htmlFor={`${id}-search`}>{t("pluginPage.searchStations")}</label>
+      <input id={`${id}-search`} type="search" value={search} maxLength={128} onChange={event => setSearch(event.target.value)}/>
+    </> : null}
+    <label htmlFor={id}>{label}</label>
+    <Select label={label} id={id} value={selected} onChange={next => onChange(station ? next : Number(next))}
+      options={[
+        { value: "", label: EMPTY_VALUE },
+        ...(selected && !options.some(option => String(option.value) === selected)
+          ? [{ value: selected, label: t("pluginPage.savedScope"), disabled: true }] : []),
+        ...options,
+      ]}/>
+    {query.isError ? <p role="alert">
+      {t(station ? "pluginPage.stationsFailed" : "pluginPage.domainsFailed")} <Button onClick={() => void query.refetch()}>{t("state.retry")}</Button>
+    </p> : null}
+  </>;
+}
+
+function ReportDomainField({ id, label, value, onChange }: {
+  id: string; label: string; value: unknown; onChange: (value: string | null) => void;
+}) {
+  const domains = useQuery({ queryKey: ["setup-domains"], queryFn: api.setupDomains, retry: false });
+  const options = domains.data?.items.filter(domain => !domain.is_archived).map(domain => ({ value: domain.fqdn, label: domain.fqdn })) ?? [];
+  const selected = typeof value === "string" ? value : "";
+  return <>
+    <label htmlFor={id}>{label}</label>
+    <Select label={label} id={id} value={selected} onChange={next => onChange(next || null)} options={[
+      { value: "", label: EMPTY_VALUE }, ...(selected && !options.some(option => option.value === selected)
+        ? [{ value: selected, label: selected, disabled: true }] : []), ...options,
+    ]}/>
+    {domains.isError ? <p role="alert">{t("pluginPage.domainsFailed")} <Button onClick={() => void domains.refetch()}>{t("state.retry")}</Button></p> : null}
+  </>;
+}
 
 function FileAuditAccounts({ values, onChange, disabled }: {
   values: string[]; onChange: (value: string[]) => void; disabled: boolean;
@@ -37,22 +97,35 @@ function FileAuditAccounts({ values, onChange, disabled }: {
         setLabels(Object.fromEntries(next.flatMap(sid => options.has(sid) ? [[sid, options.get(sid)!]] : [])));
         onChange(next);
       }}/>
-    <p className="sli-ds-muted">{t("plugins.sli.file-audit.settings.excluded_accounts.help")}</p>
+    <small className="sli-ds-muted">{t("plugins.sli.file-audit.settings.excluded_accounts.help")}</small>
     {accounts.isError ? <p role="alert">{t("file-audit.settings.accountsFailed")} <Button onClick={() => void accounts.refetch()}>{t("state.retry")}</Button></p> : null}
   </>;
 }
 
 /** Forms for nested schema values, without making users edit JSON. */
-function ValueEditor({ node, value, onChange, label, id, describedBy }: {
-  node: SettingsSchema; value: unknown; onChange: (value: unknown) => void; label: string; id: string; describedBy?: string;
+function ValueEditor({ node, value, onChange, label, id, describedBy, field }: {
+  node: SettingsSchema; value: unknown; onChange: (value: unknown) => void; label: string; id: string; describedBy?: string; field?: string;
 }) {
+  if (field === "station_id" || field === "domain_id") return <WorkstationScopeField id={id} field={field} value={value} onChange={onChange}/>;
+  if (field === "weekdays") {
+    const selected = Array.isArray(value) ? value as number[] : [];
+    return <fieldset><legend>{label}</legend><div className="sli-ds-form__weekdays">
+      {weekdays.map((day, index) => <Checkbox key={day} checked={selected.includes(index)}
+        onChange={event => onChange(event.target.checked ? [...selected, index].sort() : selected.filter(value => value !== index))}>
+        {t(`platformSettings.day.${day}`)}
+      </Checkbox>)}
+    </div></fieldset>;
+  }
   const types = schemaTypes(node);
   if (node.oneOf) {
     const record = (value ?? {}) as Record<string, unknown>;
     const branch = node.oneOf.find((item) => Object.entries(item.properties ?? {}).every(([key, child]) => !child.enum || child.enum.includes(record[key]))) ?? node.oneOf[0];
     return <>
       <label htmlFor={`${id}-kind`}>{t("pluginPage.scope")}</label>
-      <Select label={t("pluginPage.scope")} id={`${id}-kind`} value={node.oneOf.indexOf(branch)} onChange={(selectedValue) => onChange(initialSetting(node.oneOf![Number(selectedValue)]))}
+      <Select label={t("pluginPage.scope")} id={`${id}-kind`} value={node.oneOf.indexOf(branch)} onChange={selectedValue => {
+        const next = initialSetting(node.oneOf![Number(selectedValue)]) as Record<string, unknown>;
+        onChange(Object.hasOwn(next, "domain_id") ? { ...next, domain_id: 0 } : next);
+      }}
         options={node.oneOf.map((item, index) => ({ value: index, label: text(`pluginPage.field.${String(item.properties?.kind?.enum?.[0])}`, String(index + 1)) }))}/>
       <ValueEditor node={{ ...branch, properties: Object.fromEntries(Object.entries(branch.properties ?? {}).filter(([key]) => key !== "kind")) }} value={value}
         onChange={onChange} label={label} id={id}/>
@@ -63,7 +136,7 @@ function ValueEditor({ node, value, onChange, label, id, describedBy }: {
     return <fieldset><legend>{label}</legend>
       {value === null ? <Button onClick={() => onChange(initialSetting({ ...node, default: undefined }))}>{t("pluginPage.configure")}</Button> : <>
         {Object.entries(node.properties ?? {}).map(([key, child]) => <div className="sli-ds-field" key={key}>
-          <ValueEditor node={child} value={record[key] ?? initialSetting(child)} id={`${id}-${key}`} label={text(child["x-label"], text(`pluginPage.field.${key}`, key))}
+          <ValueEditor node={child} value={record[key] ?? initialSetting(child)} id={`${id}-${key}`} field={key} label={text(child["x-label"], text(`pluginPage.field.${key}`, key))}
             onChange={(next) => onChange({ ...record, [key]: next })}/>
         </div>)}
         {types.includes("null") ? <Button onClick={() => onChange(null)}>{t("pluginPage.clear")}</Button> : null}
@@ -93,14 +166,18 @@ function ValueEditor({ node, value, onChange, label, id, describedBy }: {
     onChange={(event) => onChange(numeric ? event.target.value === "" ? "" : Number(event.target.value) : event.target.value === "" && types.includes("null") && !node["x-secret"] ? null : event.target.value)}/></>;
 }
 
-export function PluginSettingsForm({ data, canEdit }: { data: PluginSettings; canEdit: boolean }) {
+export function PluginSettingsForm({ data, canEdit, only, omit }: {
+  data: PluginSettings; canEdit: boolean; only?: string; omit?: string;
+}) {
   const client = useQueryClient();
   const prefix = useId();
+  const { timeZone } = useTimeZone();
   const access = useEffectiveAccess();
   const retentionKey = "ad.snapshot_history_days";
   const storageOwnsRetention = data.plugin_id === "sli.ad" && Object.hasOwn(data.schema.properties ?? {}, retentionKey);
   const canOpenStorage = access?.platform_owner || access?.capabilities.includes("operations.view");
-  const properties = Object.entries(data.schema.properties ?? {}).filter(([key]) => !storageOwnsRetention || key !== retentionKey);
+  const properties = Object.entries(data.schema.properties ?? {}).filter(([key]) =>
+    (!only || key === only) && key !== omit && (!storageOwnsRetention || key !== retentionKey));
   // Never copy current secret values or defaults into form state or the DOM.
   const [values, setValues] = useState<Record<string, unknown>>(() => Object.fromEntries(properties.map(([key, node]) => [key, node["x-secret"] ? "" : data.values[key] ?? node.default ?? null])));
   const [baseline, setBaseline] = useState(values);
@@ -112,21 +189,32 @@ export function PluginSettingsForm({ data, canEdit }: { data: PluginSettings; ca
   const fields = (advanced: boolean) => properties.filter(([, node]) => (node["x-group"] === "advanced") === advanced).map(([key, node], index) => {
     const label = text(node["x-label"], key);
     const id = `${prefix}-${advanced}-${index}`;
-    if (key === "file_audit.excluded_accounts") return <FileAuditAccounts key={key} values={Array.isArray(values[key]) ? values[key] as string[] : []}
-      disabled={!canEdit || busy} onChange={value => edit(key, value)}/>;
+    if (key === "file_audit.excluded_accounts") return <div className="sli-ds-field" key={key}><FileAuditAccounts
+      values={Array.isArray(values[key]) ? values[key] as string[] : []} disabled={!canEdit || busy} onChange={value => edit(key, value)}/></div>;
     const editor = key === workstationLogonPolicyKey ? {
       ...node, required: ["policies"], properties: { policies: node.properties!.policies },
     } : node;
+    const exceptions = key === "ad.service_account_exceptions" ? values[key] as Array<string | { sid: string }> : undefined;
+    const accounts = new Map(exceptions?.map(entry => [typeof entry === "string" ? entry : entry.sid, entry]));
     return <div className="sli-ds-field" key={key}>
-      <ValueEditor node={editor} id={id} label={label} describedBy={`${id}-help`} value={values[key]} onChange={(value) => edit(key, value)}/>
-      <p id={`${id}-help`} className="sli-ds-muted">{text(node["x-help"], "")}</p>
+      {key === "reports.domain_fqdn" ? <ReportDomainField id={id} label={label} value={values[key]} onChange={value => edit(key, value)}/>
+        : exceptions ? <>
+          <label htmlFor={id}>{label}</label>
+          <ServiceAccountsField id={id} value={[...accounts.keys()].join("\n")}
+            onChange={next => edit(key, next ? next.split("\n").map(sid => accounts.get(sid) ?? sid) : [])}/>
+        </> : <ValueEditor node={editor} id={id} label={label} describedBy={node["x-help"] && !only ? `${id}-help` : undefined}
+          value={values[key]} onChange={value => edit(key, value)}/>}
+      {node["x-help"] && !only ? <small id={`${id}-help`} className="sli-ds-muted">{text(node["x-help"], "")}</small> : null}
       {node["x-secret"] ? <p>{t("pluginPage.secretReplacement")}</p> : <>
-        <p>{t("pluginPage.default", { value: node.default == null ? t("pluginPage.notSet") : typeof node.default === "object" ? Array.isArray(node.default) && !node.default.length ? t("pluginPage.emptyList") : t("pluginPage.structuredDefault") : String(node.default) })}</p>
-        {Object.hasOwn(node, "default") ? <Button onClick={() => edit(key, node.default)}>{t("pluginPage.reset")}</Button> : null}
+        {Object.hasOwn(node, "default") ? <div className="sli-ds-form__actions">
+          <small className="sli-ds-muted">{t("pluginPage.default", { value: node.default == null ? EMPTY_VALUE : Array.isArray(node.default) && !node.default.length ? t("pluginPage.emptyList") : String(node.default) })}</small>
+          {serialized(values[key]) !== serialized(node.default) ? <Button variant="ghost" onClick={() => edit(key, node.default)}>{t("pluginPage.reset")}</Button> : null}
+        </div> : null}
       </>}
     </div>;
   });
-  return <form noValidate onSubmit={async (event) => {
+  const columns = data.plugin_id === "sli.ad" ? "2" : undefined;
+  return <form className="sli-ds-form" noValidate onSubmit={async (event) => {
     event.preventDefault();
     if (!canEdit || busy || !changed.length) return;
     const pending = { ...values };
@@ -158,7 +246,7 @@ export function PluginSettingsForm({ data, canEdit }: { data: PluginSettings; ca
         client.setQueryData<PluginSettings>(["plugin-settings", data.plugin_id], (current) => current ? { ...current, values: { ...current.values, [key]: node["x-secret"] ? null : confirmed } } : current);
         saved++;
       }
-      setMessage(t("pluginPage.saved"));
+      setMessage(t("pluginPage.savedAt", { time: formatDateTime(new Date().toISOString(), timeZone, { timeOnly: true }) }));
     } catch (failure) {
       const reason = failure instanceof ApiResponseError && failure.status === 403 ? t("pluginPage.readOnly")
         : failure instanceof ApiResponseError && failure.code === "invalid_plugin_setting_value" ? t("pluginPage.invalid", { label: currentKey }) : t("pluginPage.saveFailed", { label: currentKey });
@@ -166,15 +254,32 @@ export function PluginSettingsForm({ data, canEdit }: { data: PluginSettings; ca
       if (saved) setMessage(t("pluginPage.partialSave", { count: saved }));
     } finally { setBusy(false); }
   }}>
-    {properties.length > 0 ? <fieldset disabled={!canEdit || busy}>
-      <legend>{t(data.plugin_id === "sli.ad" ? "pluginPage.sharedDomains" : "pluginPage.basic")}</legend>
-      {fields(false)}
-      {properties.some(([, node]) => node["x-group"] === "advanced") ? <details className="sli-ds-filters__additional"><summary>{t("pluginPage.advanced")}</summary>{fields(true)}</details> : null}
-      <Button type="submit" disabled={!changed.length}>{t(busy ? "plugins.saving" : "platformSettings.save")}</Button>
+    {properties.length > 0 ? <fieldset className="sli-ds-form sli-ds-form__fields" disabled={!canEdit || busy}>
+      <div className="sli-ds-form__grid" data-columns={columns}>{fields(false)}</div>
+      {properties.some(([, node]) => node["x-group"] === "advanced") ? <details className="sli-ds-filters__additional">
+        <summary>{t("pluginPage.advanced")}</summary><div className="sli-ds-form__grid" data-columns={columns}>{fields(true)}</div>
+      </details> : null}
+      <div><Button type="submit" disabled={!changed.length}>{t(busy ? "plugins.saving" : "platformSettings.save")}</Button></div>
     </fieldset> : null}
     {storageOwnsRetention && canOpenStorage ? <a href="/app/operations#history-retention">{t("operations.history.storageLink")}</a> : null}
-    {data.plugin_id === "sli.ad" ? <p>{t("pluginPage.noOverrides")}</p> : null}
-    {data.schema["x-core-settings"]?.length ? <a href="/app/platform-settings">{t("pluginPage.coreSettings")}</a> : null}
     {error ? <p role="alert">{error}</p> : null}{message ? <p role="status">{message}</p> : null}
   </form>;
+}
+
+export function FileAuditWorkingHours() {
+  const settings = useQuery({ queryKey: ["platform-settings"], queryFn: api.platformSettings, retry: false });
+  if (settings.isLoading) return <StateView state="loading" compact/>;
+  if (settings.isError) return <p role="alert">{t("pluginPage.hoursFailed")} <Button onClick={() => void settings.refetch()}>{t("state.retry")}</Button></p>;
+  const raw = settings.data?.items.find(item => item.key === "security.working_time")?.value;
+  let schedule: { start: string; end: string; timezone: string; weekdays: number[] } | undefined;
+  if (raw) {
+    try { schedule = JSON.parse(raw); }
+    catch { return <p role="alert">{t("pluginPage.hoursFailed")}</p>; }
+  }
+  return <div className="sli-ds-field">
+    <a href="/app/platform-settings#platform-setting-security.working_time-calendar">{t("platformSettings.working_time.title")}</a>
+    <span>{schedule
+      ? `${schedule.weekdays.map(day => t(`platformSettings.day.${weekdays[day]}`)).join(", ")} · ${schedule.start}–${schedule.end} · ${schedule.timezone}`
+      : t("pluginPage.hoursNotSet")}</span>
+  </div>;
 }

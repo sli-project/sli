@@ -19,7 +19,7 @@ const modules: Record<string, string[]> = {
 export function PluginReadState({ loading, error, retry, message = t("plugins.unavailable") }: {
   loading: boolean; error: Error | null; retry: () => void; message?: string;
 }) {
-  if (loading) return <StateView state="loading" compact/>;
+  if (loading) return <StateView state="loading" skeleton="table" compact/>;
   if (error instanceof ApiResponseError && [401, 403].includes(error.status)) return <p role="status">{t("state.denied.title")}</p>;
   if (error) return <p role="alert">{message} <Button onClick={retry}>{t("state.retry")}</Button></p>;
   return null;
@@ -34,35 +34,76 @@ export function PluginSources({ pluginId, connection, sourceCount }: {
   pluginId: string; connection: boolean; sourceCount?: number;
 }) {
   const showSources = Object.hasOwn(packs, pluginId) || (sourceCount ?? 0) > 0;
-  const status = useQuery({ queryKey: ["setup-status"], queryFn: api.setupStatus, enabled: showSources });
+  const manageAd = connection && pluginId === "sli.ad";
+  const status = useQuery({ queryKey: ["setup-status"], queryFn: api.setupStatus, enabled: showSources && !manageAd });
   return <>
     {connection && (pluginId === "sli.ad" || pluginId === "sli.gpo") ? <p><a href="/app/setup#setup-domains">{t("pluginPage.manageDomains")}</a></p> : null}
-    {showSources ? <>
+    {showSources && !manageAd ? <>
       <PluginReadState loading={status.isLoading} error={status.error} message={t("pluginPage.sourcesFailed")} retry={() => void status.refetch()}/>
       {status.data && !status.isError ? pluginId === "sli.sigma"
-        ? <SigmaSources data={status.data}/>
+        ? <SourceTable data={status.data} pluginId="sli.sigma"/>
+        : pluginId === "sli.ad" ? <SourceTable data={status.data} pluginId="sli.ad"/>
         : <SourceObjects pluginId={pluginId} data={status.data}/> : null}
     </> : null}
   </>;
 }
 
-function SigmaSources({ data }: { data: SetupStatus }) {
+function SourceTable({ data, pluginId }: { data: SetupStatus; pluginId: "sli.ad" | "sli.sigma" }) {
   const { timeZone } = useTimeZone();
-  const rows = data.sources.filter(source => packs["sli.sigma"].includes(source.pack_id))
+  const [domain, setDomain] = useState("");
+  const rows: { name: string; packId: string; time: string | null; state: string | null; domain: string | null }[]
+    = data.sources.filter(source => packs[pluginId].includes(source.pack_id))
     .flatMap(source => (source.instances ?? []).filter(instance => isDomainSource(instance.source_instance_id))
-      .map(instance => ({ ...instance, packId: source.pack_id })));
+      .map(instance => ({
+        name: instance.source_instance_id, packId: source.pack_id, time: instance.last_data_utc, state: !source.enabled ? "disabled" : instance.data_state,
+        domain: data.domain_controllers.find(controller => controller.hostname.toLowerCase() === instance.source_instance_id.toLowerCase())?.domain
+          || data.domains.find(item => item.fqdn.toLowerCase() === instance.source_instance_id.toLowerCase())?.fqdn || null,
+      })));
+  const controllers = data.domain_controllers;
+  const agents = data.agent_collection?.items ?? [];
+  const domains = data.domains.filter(item => !item.is_archived && isDomainSource(item.fqdn));
+  if (pluginId === "sli.ad") {
+    for (const item of domains) {
+      const packId = "sli.windows.ad-context";
+      if (!rows.some(row => row.packId === packId && row.name.toLowerCase() === item.fqdn.toLowerCase())) {
+        rows.push({ name: item.fqdn, packId, time: item.observed_at_utc ?? null, state: null, domain: item.fqdn });
+      }
+    }
+    for (const controller of controllers) {
+      const packId = "sli.windows.ad-dc";
+      if (rows.some(row => row.packId === packId && row.name.toLowerCase() === controller.hostname.toLowerCase())) continue;
+      const agent = agents.find(item => item.name.toLowerCase() === controller.hostname.toLowerCase());
+      rows.push({ name: controller.hostname, packId, domain: controller.domain,
+        time: agent ? lastImport(agent, pluginId) ?? null : null, state: controller.enabled ? null : "disabled" });
+    }
+    for (const agent of agents.filter(item => item.modules.some(module => modules[pluginId].includes(module.module_id)))) {
+      const packId = "sli.windows.ad-dc";
+      if (rows.some(row => row.packId === packId && row.name.toLowerCase() === agent.name.toLowerCase())) continue;
+      rows.push({ name: agent.name, packId, domain: agent.domains.length === 1 ? agent.domains[0] : null,
+        time: lastImport(agent, pluginId) ?? null, state: agent.state === "disabled" ? "disabled" : null });
+    }
+  }
   const columns: TableColumn<(typeof rows)[number]>[] = [
-    { key: "source", label: t("pluginPage.source"), render: row => row.source_instance_id },
+    { key: "source", label: t("pluginPage.source"), render: row => row.name },
     { key: "data", label: t("pluginPage.sourceData"), render: row => t(row.packId === "sli.windows.ad-dc"
-      ? "pluginPage.sourceEvents" : "setup.source.name.adContext") },
-    { key: "latest", label: t("pluginPage.sourceLatest"), render: row => row.last_data_utc
-      ? formatDateTime(row.last_data_utc, timeZone)
-      : t(row.data_state === "unavailable" ? "pluginPage.sourceDataUnavailable" : "pluginPage.sourceNotCollected") },
+      ? "pluginPage.sourceEvents" : "pluginPage.directoryData") },
+    { key: "latest", label: t("pluginPage.sourceLatest"), render: row => row.time
+      ? formatDateTime(row.time, timeZone)
+      : t(row.state === "disabled" ? "plugins.status.disabled"
+        : row.state === "unavailable" ? "pluginPage.sourceDataUnavailable" : "pluginPage.sourceNotCollected") },
   ];
   if (!rows.length) return <p role="status">{t(data.agent_collection?.state === "unavailable" || data.agent_collection?.diagnostics
-    ? "pluginPage.sourcesFailed" : "pluginPage.noSigmaSources")}</p>;
-  return <DataTable columns={columns} rows={rows} rowKey={row => JSON.stringify([row.packId, row.source_instance_id])}
-    caption={t("pluginPage.tab.connection")}/>;
+    ? "pluginPage.sourcesFailed" : pluginId === "sli.ad" ? "pluginPage.noDomains" : "pluginPage.noSigmaSources")}</p>;
+  const options = [...new Set(rows.flatMap(row => row.domain ? [row.domain.toLowerCase()] : []))];
+  return <>
+    {pluginId === "sli.ad" && options.length > 1 ? <div className="sli-ds-field">
+      <Select label={t("pluginPage.object")} value={domain} onChange={setDomain}
+        options={[{ value: "", label: t("pluginPage.allDomains") }, ...options.map(value => ({ value, label: value }))]}/>
+    </div> : null}
+    <DataTable columns={columns} rows={rows.filter(row => !domain || row.domain?.toLowerCase() === domain)}
+      rowKey={row => JSON.stringify([row.packId, row.name])} showFooter={false}
+      caption={t(pluginId === "sli.ad" ? "pluginPage.tab.overview" : "pluginPage.tab.connection")}/>
+  </>;
 }
 
 const isDomainSource = (name: string) => name.trim().toLowerCase() !== "workstations.invalid";

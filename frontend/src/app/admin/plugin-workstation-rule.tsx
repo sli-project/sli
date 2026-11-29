@@ -4,6 +4,7 @@ import type { PluginSettings } from "../../api/plugin-settings-types";
 import { Button, DataTable } from "../../design-system";
 import { Checkbox } from "../../design-system/Checkbox";
 import { t } from "../../i18n";
+import { EMPTY_VALUE } from "../../shared/format";
 import { workstationLogonPolicy, workstationLogonPolicyKey } from "./plugin-settings-model";
 
 export function WorkstationRule({ data, canEdit, openSettings }: {
@@ -27,16 +28,16 @@ export function WorkstationRule({ data, canEdit, openSettings }: {
   return <>
     <DataTable rows={[name]} rowKey={() => "C07"} caption={t("pluginPage.tab.rules")} columns={[
       { key: "rule", label: t("pluginPage.rule"), render: rule => rule },
-      { key: "state", label: t("pluginPage.ruleState"), render: () =>
+      { key: "state", label: t("pluginPage.ruleState"), render: () => !configured ? EMPTY_VALUE :
         <Checkbox role="switch" aria-label={name} checked={enabled} disabled={!canEdit || !configured || change.isPending}
           onChange={event => {
             const enabled = event.target.checked;
             if (policy && (enabled || window.confirm(t("pluginPage.confirmDisable", { name })))) change.mutate({ policy, enabled });
           }}>
-          {t(!configured ? "pluginPage.conditionNotSet" : enabled ? "plugins.enabled" : "plugins.status.disabled")}
+          {t(enabled ? "plugins.enabled" : "plugins.status.disabled")}
         </Checkbox> },
       { key: "settings", label: t("pluginPage.tab.settings"), render: () =>
-        <Button onClick={openSettings}>{t("pluginPage.ruleSettings")}</Button> },
+        <Button variant="ghost" onClick={openSettings}>{t(configured ? "pluginPage.ruleSettings" : "pluginPage.setHours")}</Button> },
     ]}/>
     {change.isError ? <p role="alert">{t("pluginPage.saveFailed", { label: name })}</p> : null}
   </>;

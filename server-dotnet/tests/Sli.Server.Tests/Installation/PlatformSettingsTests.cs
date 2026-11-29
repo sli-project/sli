@@ -78,7 +78,7 @@ public sealed class PlatformSettingsTests
     }
 
     [Theory]
-    [InlineData("ad.password_max_age_days", "365")]
+    [InlineData("ad.password_max_age_days", "180")]
     [InlineData("ad.inactivity_days", "90")]
     public async Task AdPolicyOverrideIsNormalizedAndAuditedWithPreviousDefault(string key, string defaultValue)
     {

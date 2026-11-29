@@ -11,16 +11,18 @@ import { useEffectiveAccess } from "../App";
 import { AccountWatch } from "../account-watch";
 import { BackupSettingsSection } from "./backup-settings";
 import { DecoyRegistry } from "./decoys";
+import ad from "../../../../config/plugin_settings_schema/sli.ad.settings.json";
 
+const adDefaults = ad.settings.properties;
 const fields = [
   { key: "reports.domain_fqdn", group: "domain", text: "report_domain" },
-  { key: "ad.password_max_age_days", group: "accounts", text: "ad.password", defaultValue: "365", min: 1, max: 3650, unit: "days" },
-  { key: "ad.inactivity_days", group: "accounts", text: "ad.inactivity", defaultValue: "90", min: 1, max: 3650, unit: "days" },
-  { key: "ad.service_account_exceptions", group: "accounts", text: "service_exceptions", defaultValue: "0" },
-  { key: "windows_auth.distributed_window_hours", group: "spray", text: "spray.distributed_window_hours", defaultValue: "24", min: 1, max: 744, unit: "hours" },
-  { key: "windows_auth.distributed_min_accounts", group: "spray", text: "spray.distributed_min_accounts", defaultValue: "10", min: 1, max: 744 },
-  { key: "windows_auth.distributed_min_sources", group: "spray", text: "spray.distributed_min_sources", defaultValue: "5", min: 1, max: 744 },
-  { key: "windows_auth.distributed_max_failures_per_account", group: "spray", text: "spray.distributed_max_failures_per_account", defaultValue: "3", min: 1, max: 744 },
+  { key: "ad.password_max_age_days", group: "accounts", text: "ad.password", defaultValue: String(adDefaults["ad.password_max_age_days"].default), min: 1, max: 3650, unit: "days" },
+  { key: "ad.inactivity_days", group: "accounts", text: "ad.inactivity", defaultValue: String(adDefaults["ad.inactivity_days"].default), min: 1, max: 3650, unit: "days" },
+  { key: "ad.service_account_exceptions", group: "accounts", text: "service_exceptions", defaultValue: String(adDefaults["ad.service_account_exceptions"].default.length) },
+  { key: "windows_auth.distributed_window_hours", group: "spray", text: "spray.distributed_window_hours", defaultValue: String(adDefaults["windows_auth.distributed_window_hours"].default), min: 1, max: 744, unit: "hours" },
+  { key: "windows_auth.distributed_min_accounts", group: "spray", text: "spray.distributed_min_accounts", defaultValue: String(adDefaults["windows_auth.distributed_min_accounts"].default), min: 1, max: 744 },
+  { key: "windows_auth.distributed_min_sources", group: "spray", text: "spray.distributed_min_sources", defaultValue: String(adDefaults["windows_auth.distributed_min_sources"].default), min: 1, max: 744 },
+  { key: "windows_auth.distributed_max_failures_per_account", group: "spray", text: "spray.distributed_max_failures_per_account", defaultValue: String(adDefaults["windows_auth.distributed_max_failures_per_account"].default), min: 1, max: 744 },
   { key: "security.working_time", group: "time", text: "working_time" },
 ] as const;
 type Field = typeof fields[number];
@@ -40,7 +42,7 @@ function storedValue(field: Field, value: string): string {
   return value.trim();
 }
 
-function ServiceAccountsField({ id, value, onChange }: { id: string; value: string; onChange: (value: string) => void }) {
+export function ServiceAccountsField({ id, value, onChange }: { id: string; value: string; onChange: (value: string) => void }) {
   const client = useQueryClient();
   const [search, setSearch] = useState("");
   const selected = value.split(/\r?\n/).filter(Boolean);
@@ -169,7 +171,7 @@ function SettingsForm({ items, onSaved }: { items: PlatformSetting[]; onSaved?: 
                 <p id={`${id}-help`}>{message(field, "description")}</p>
               </div>
               <div className="sli-ds-form__value sli-ds-field">
-                {c ? <div className="sli-ds-form__calendar" role="group" aria-labelledby={`${id}-label`} aria-describedby={`${id}-help`}>
+                {c ? <div id={`${id}-calendar`} className="sli-ds-form__calendar" role="group" aria-labelledby={`${id}-label`} aria-describedby={`${id}-help`}>
                   <div className="sli-ds-form__weekdays">{weekdays.map((day, index) => <Checkbox key={day} checked={c.weekdays.includes(index)} onChange={(event) => edit(field.key, JSON.stringify({ ...c, weekdays: event.target.checked ? [...c.weekdays, index].sort() : c.weekdays.filter((n) => n !== index) }))}>{t(`platformSettings.day.${day}`)}</Checkbox>)}</div>
                   <div className="sli-ds-form__hours">
                     <label>{t("platformSettings.time.start")}<input type="time" value={c.start} aria-invalid={Boolean(error)} onChange={(event) => edit(field.key, JSON.stringify({ ...c, start: event.target.value }))}/></label>
