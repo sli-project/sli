@@ -58,11 +58,12 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
             ExcludeDeferred = entityOpen, IncludeWorkgroup = c.Params["domain"] is not null,
             OldestFirst = !severityFirst && c.Paging.Direction == "asc", PageQueue = true,
             LowestSeverityFirst = c.Paging.Sort == "severity" && c.Paging.Direction == "asc",
-            KeepOpenOutsidePeriod = queueView is not null && rowId is null && S("id") is null && S("cohort") is null,
+            KeepOpenOutsidePeriod = queueView is not null && rowId is null && (S("id") is null || S("fold") == "true") && S("cohort") is null,
             SeverityFirst = severityFirst, BeforeSeverity = beforeSeverity,
             QueueView = queueView, QueueAssignee = S("queue_assignee") is {} owner ? owner == "-" ? "" : owner : null,
             QueueAssigneesVisible = queueView is not null && c.FieldAccess(["identity_basic"]),
-            GroupQueue = rowId is null && S("cohort") is null && S("id") is null && S("fold") != "false", Timezone = c.Paging.Timezone
+            GroupQueue = rowId is null && S("cohort") is null &&
+                (S("id") is null ? S("fold") != "false" : queueView is not null && S("fold") == "true"), Timezone = c.Paging.Timezone
         };
     }
     private static long[]? CoverageDomains(ReportQueryContext c)
@@ -74,7 +75,7 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
     {
         try {
             var input = Input(c);
-            var raw = await repository.FindingsAsync(input with { QueueList = input.FindingId is null }, new(c.Access), ct);
+            var raw = await repository.FindingsAsync(input with { QueueList = input.FindingId is null || input.GroupQueue }, new(c.Access), ct);
             return Render(c, raw);
         }
         catch (ProblemException e) { throw new ReportRequestException(e.Code, e.Status); }

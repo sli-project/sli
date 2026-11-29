@@ -79,7 +79,8 @@ with queue_candidates as materialized (
     from queue_projected_candidates findings left join queue_source_members source_group on source_group.id=findings.id
 ), queue_ranked_members as (
     select *,case severity_label when 'critical' then 1 when 'high' then 2
-        when 'medium' then 3 when 'low' then 4 else 5 end as severity_rank
+        when 'medium' then 3 when 'low' then 4 else 5 end as severity_rank,
+        coalesce(rule_code='semantic.qw.password-brute-force' and facts->>'password_success'='true',false) as successful_brute
     from queue_group_members
 ), queue_group_stats as (
     -- The full-partition window and representative selection use the same order.
@@ -92,20 +93,23 @@ with queue_candidates as materialized (
         -- A matching password cohort key is present on every member of that cohort.
         (facts->>'cohort_key' is not null) as password_cohort,
         source_facts,
+        case when successful_brute then facts end as successful_facts,
         -- Password facts have their own priority. Compare only password rows, with null dates first as in DESC order.
         max(array[row(-severity_rank,last_seen_utc,id,row(severity_label,facts)::public.problem_queue_password443)])
             filter (where rule_code in ('semantic.qw.password-brute-force','semantic.qw.password-spray')) over cohort as preferred_password
     from queue_ranked_members
-    window cohort as (partition by problem_cohort,view_key,owner order by status_rank,severity_rank,last_seen_utc desc,id desc
+    window cohort as (partition by problem_cohort,view_key,owner order by
+        successful_brute desc,status_rank,severity_rank,last_seen_utc desc,id desc
         rows between unbounded preceding and unbounded following)
-    order by problem_cohort,view_key,owner,status_rank,severity_rank,queue_ranked_members.last_seen_utc desc,id desc
+    order by problem_cohort,view_key,owner,successful_brute desc,
+        status_rank,severity_rank,queue_ranked_members.last_seen_utc desc,id desc
 ), queue_groups as (
     select id,problem_cohort,status,risk_accepted,assignee as queue_assignee,
         case when password_cohort or source_facts is not null then
             (select (preferred).severity from unnest(preferred_password)
                 choice(rank int,seen timestamptz,finding_id bigint,preferred public.problem_queue_password443))
             else severity_label end as severity,
-        coalesce(source_facts,case when preferred_password is not null then
+        coalesce(source_facts,successful_facts,case when preferred_password is not null then
             (select (preferred).facts from unnest(preferred_password)
                 choice(rank int,seen timestamptz,finding_id bigint,preferred public.problem_queue_password443)) end) as password_facts,
         password_aliases,
