@@ -206,6 +206,24 @@ public sealed class WorkstationActivityTests
     }
 
     [Fact]
+    public void Groups_medium_writable_programs_and_keeps_their_individual_paths()
+    {
+        const string first = @"C:\Users\example\Downloads\editor.exe";
+        const string second = @"C:\Users\example\Downloads\viewer.exe";
+        var report = Read(Event(4688, 1, 2) with { Path = first },
+            Event(4688, 2, 3) with { Path = first, Count = 3, Last = Start.AddMinutes(3) },
+            Event(4688, 4, 4) with { Path = second });
+        var fact = Assert.Single(report.Notable);
+        Assert.Equal("writable_program", fact.Fact);
+        Assert.Equal("medium", fact.Severity);
+        Assert.NotNull(fact.Programs);
+        Assert.Equal([first, second], fact.Programs);
+        Assert.Equal(5, fact.Count);
+        Assert.Equal(Start.AddMinutes(1), fact.First);
+        Assert.Equal(Start.AddMinutes(4), fact.Last);
+    }
+
+    [Fact]
     public void Programs_group_case_insensitively_and_keep_users_and_launch_times()
     {
         var report = Read(Event(4688, 1, 2) with { Path = @"C:\Tools\editor.exe", Account = "alex" },

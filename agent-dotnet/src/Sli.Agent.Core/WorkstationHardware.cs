@@ -41,7 +41,10 @@ public static class WorkstationHardware
                 if (id is null) continue;
                 var row = new JsonObject { ["id"] = id };
                 foreach (var field in section.Text)
-                    row[field] = field == "disk_id" ? Identity(item[field]) : FieldText(field, item[field]);
+                {
+                    var text = field == "disk_id" ? Identity(item[field]) : FieldText(field, item[field]);
+                    row[field] = field is "manufacturer" or "model" or "serial" && IsFirmwarePlaceholder(text) ? null : text;
+                }
                 foreach (var field in section.Numbers)
                     row[field] = JsonRead.TryInteger(item[field], out var n) && n > 0 && n <= 9_007_199_254_740_991L ? (long?)n : null;
                 foreach (var field in section.Flags)
@@ -99,6 +102,11 @@ public static class WorkstationHardware
     }
 
     private static bool IsDigest(string text) => text.Length == 64 && text.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+
+    private static bool IsFirmwarePlaceholder(string? text) => text?.ToUpperInvariant() is
+        "DEFAULT STRING" or "UNDEFINED" or "UNKNOWN" or "NOT SPECIFIED" or "NOT APPLICABLE" or "NONE"
+        or "SYSTEM PRODUCT NAME" or "SYSTEM SERIAL NUMBER" or "SYSTEM MANUFACTURER"
+        or "TO BE FILLED BY O.E.M." or "TO BE FILLED BY OEM";
 
     private static string? Identity(JsonNode? value) => Clean(value, 512) is { } key
         ? Packets.Digest(JsonValue.Create(key.ToUpperInvariant())!) : null;

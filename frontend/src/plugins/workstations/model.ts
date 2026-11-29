@@ -126,8 +126,8 @@ export type StationFact = ActivityInterval & {
   severity: StationSeverity; object: string | null; count: number; programs?: string[] | null;
 };
 export type StationProgram = ActivityInterval & { name: string; path: string; writable: boolean; count: number; users: string[]; severity?: StationSeverity | null };
-export type StationLogon = { account: string | null; type: string | null; last: string; count: number; failures: number; sources?: string[]; failure_key?: string | null };
-export type StationDevice = ActivityInterval & { class: string | null; name: string | null };
+export type StationLogon = { account: string | null; type: string | null; first?: string; last: string; count: number; failures: number; sources?: string[]; failure_key?: string | null };
+export type StationDevice = ActivityInterval & { class: string | null; name: string | null; count?: number; severity?: StationSeverity | null };
 export type StationActivity = { notable: StationFact[]; programs: StationProgram[]; logons: StationLogon[]; devices: StationDevice[] };
 export type StationDetailResult = ReportResultDto & { detail?: {
   station: Row; events: StationEvents; activity?: StationActivity | null; hardware?: StationHardware | null;

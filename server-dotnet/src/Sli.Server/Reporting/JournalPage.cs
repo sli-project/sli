@@ -925,19 +925,24 @@ internal static class JournalPage
         if (!accounts) return "cross join lateral (select null::text as account,null::text as initiator,null::text as account_sid) subjects";
 
         static string Clean(string value) => $"nullif(nullif(nullif(btrim({value}),''),'-'),'—')";
-        static string Principal(string kind)
+        string Field(string field)
         {
-            string name = Clean($"event.method#>>'{{$principals,{kind}UserName}}'");
-            string domain = Clean($"event.method#>>'{{$principals,{kind}DomainName}}'");
+            string canonical = Clean($"event.method#>>'{{$principals,{field}}}'");
+            return workstation ? $"coalesce({canonical},{Clean($"event.fields->>'{field}'")})" : canonical;
+        }
+        string Principal(string kind)
+        {
+            string name = Field(kind + "UserName");
+            string domain = Field(kind + "DomainName");
             return $"case when {domain} is not null and strpos({name},chr(92))=0 and strpos({name},'@')=0 then left({domain}||chr(92)||{name},256) else left({name},256) end";
         }
         string actor = $"nullif({Clean("event.actor")},'S-1-0-0')";
         string target = $"nullif({Clean("event.target")},'S-1-0-0')";
-        string subjectSid = Clean("event.method#>>'{$principals,SubjectUserSid}'");
-        string targetSid = $"coalesce({Clean("event.method#>>'{$principals,TargetUserSid}'")},{Clean("event.method#>>'{$principals,TargetSid}'")})";
+        string subjectSid = Field("SubjectUserSid");
+        string targetSid = $"coalesce({Field("TargetUserSid")},{Field("TargetSid")})";
         string processAccount = workstation ? """
             when 4688 then coalesce(principals.target_name,principals.target_sid,principals.subject_name,principals.subject_sid,
-                case when principals.actor ~* '^S-1-[0-9]+(-[0-9]+)+$' then principals.actor end)
+                principals.actor)
             """ : """
             when 4688 then coalesce(principals.target_name,principals.target_sid,principals.subject_name,principals.actor,principals.subject_sid)
             """;
