@@ -12,7 +12,7 @@ import { ReportDenied } from "../../app/report-v2/ReportDenied";
 import { FirstAdSource, isEmptyFirstAdReportResult, useFirstAdSource } from "../../app/first-ad-source";
 import { GpoPolicyCard, PolicyChanges, type Change, type PolicyRow, type PolicyTab } from "./GpoPolicyCard";
 import { hasMismatch } from "./GpoSnapshotComparison";
-import { GpoChangePeriod, PolicyLinks, PolicyParts, periods, sides, sourceStatus, type GpoPeriod, type LinkRow } from "./GpoPolicyTables";
+import { GpoChangePeriod, PolicyLinks, PolicyParts, periods, sides, type GpoPeriod, type LinkRow } from "./GpoPolicyTables";
 
 const caption = () => t("reports.gpo.title");
 const reportPath = "/app/report/ad.gpo.v2";
@@ -159,14 +159,14 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
   const observedTime = typeof observed === "string" ? Date.parse(observed) : Number.NaN;
   const columns: TableColumn<PolicyRow>[] = [
     { key: "display_name", label: t("reports.gpo.policy"), width: "24%", wrap: true, sortable: true, render: (row) => {
-      const reasons = (row.reasons ?? []).filter((reason) => reason.code !== "version_mismatch");
+      const reasons = (row.reasons ?? []).filter((reason) => reason.category !== "unverified");
       const label = reasons.map((reason) => reasonTitle(reason.code)).filter(Boolean).join(" · ");
       return <><span className="sli-ds-cell-with-icon"><Icon name="report"/>
         {canOpen(row) ? <a ref={row.guid === focusId || row.id === focusId ? restoreLink : undefined} href={detailHref(row, "settings")}
           onClick={(event) => { event.stopPropagation(); event.currentTarget.href = detailHref(row, "settings", true); }}>{row.display_name ?? "—"}</a> : row.display_name ?? "—"}
       </span>{label && <div className="sli-ds-text-muted">{label}</div>}</>;
     } },
-    { key: "parts", label: t("reports.gpo.parts"), width: "7%", hiddenByDefault: false, render: (row) => <PolicyParts status={row.gpo_status}/> },
+    { key: "parts", label: t("reports.gpo.parts"), width: "7%", hiddenByDefault: false, render: (row) => <PolicyParts policy={row}/> },
     { key: "link_count", label: t("reports.gpo.links"), width: "8%", sortable: true, hiddenByDefault: false,
       render: (row) => jump(row, "links", row.link_count) },
     { key: "setting_count", label: t("reports.gpo.setting_count"), width: "8%", kind: "number", hiddenByDefault: false,
@@ -177,8 +177,7 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
       render: (row) => {
         const ad = row[`${side}_directory_version`], sysvol = row[`${side}_sysvol_version`];
         const mismatch = hasMismatch(row, side);
-        const value = sysvol == null ? <>{ad ?? "—"} / {t("reports.gpo.sysvol_unavailable")}
-          {row.sysvol_status && row.sysvol_status !== "observed" ? <> · {sourceStatus(row.sysvol_status)}</> : null}</>
+        const value = sysvol == null ? <>{ad ?? "—"} / {t("reports.gpo.sysvol_unavailable")}</>
           : `${ad ?? "—"} / ${sysvol}`;
         const label = <>{value}{mismatch ? <> · {t("reports.gpo.versions_differ")}</> : null}</>;
         const link = canOpen(row) && (ad != null || sysvol != null) ? <a className="sli-ds-text-button"
@@ -281,8 +280,7 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
 }
 
 function reasonTitle(code: string) {
-  const reasons = ["source_failed", "source_unverified", "gpt_unavailable", "unresolved_link", "unresolved_wmi", "all_settings_disabled",
-    "unlinked", "empty_enabled_side"] as const;
+  const reasons = ["unresolved_link", "all_settings_disabled", "unlinked"] as const;
   const reason = reasons.find((value) => value === code);
   return reason ? t(`reports.v2.ad.gpo.v2.reasons.${reason}.title`) : undefined;
 }

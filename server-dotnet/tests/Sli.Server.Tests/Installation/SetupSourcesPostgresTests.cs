@@ -19,6 +19,69 @@ public sealed class SetupSourcesPostgresTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Latest_published_gpo_cycle_reports_each_failed_source_once_and_clears_it_after_recovery()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(db, """
+            insert into sli_agents(id,host_id,key_fingerprint,registration_host_name,assigned_modules,
+                policy_revision,applied_policy_revision,applied_collection_state,last_seen)
+            values('00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000011',repeat('a',64),
+                'dc01.example.test','[{"module_id":"sli.gpo-snapshot","enabled":true,"config":{"policy_revision":2}}]',
+                2,2,'active',now());
+            insert into sli_agent_snapshot_bindings(agent_id,module_id,config,enabled)
+            values('00000000-0000-4000-8000-000000000001','sli.gpo-snapshot',
+                '{"domain_sid":"S-1-5-21-100000001-200000002-300000003"}',true);
+            """, ct);
+        var database = new InstallationDatabase(new Connections(fixture.Dsn("adlog_user")));
+        var observed = DateTimeOffset.UtcNow.AddMinutes(-10);
+
+        async Task<JsonNode> PublishAndReadAsync(DateTimeOffset time, string aclStatus, string collectionStatus)
+        {
+            await using var seed = new NpgsqlCommand("""
+                insert into ad_context_runs(run_id,source_pack_id,source_pack_version,domain_id,mode,observed_at_utc,bundle_sha256,status)
+                select @run,'synthetic-gpo','1',id,'full',@observed,decode(repeat('00',32),'hex'),'completed'
+                from domains where fqdn='example.test';
+                insert into gpo_report_v2_source_snapshots(domain_id,source_run_id,schema_version,collector_version,
+                    collection_status,source_started_at_utc,source_completed_at_utc,source_observed_at_utc,
+                    gpo_count,scope_count,link_count,setting_count,permission_count,wmi_filter_count,payload_json,payload_sha256)
+                select domain_id,run_id,'sli.ad-gpo.snapshot/1.0','fixture',@collection,@observed,@observed,@observed,
+                    2,0,0,0,0,0,jsonb_build_object('schema_version','sli.ad-gpo.snapshot/1.0','source_states','{}'::jsonb,
+                    'gpos',jsonb_build_array(policy,policy),'scopes','[]'::jsonb,'links','[]'::jsonb,
+                    'settings','[]'::jsonb,'permissions','[]'::jsonb,'wmi_filters','[]'::jsonb),bundle_sha256
+                from ad_context_runs
+                cross join lateral (select jsonb_build_object('source_states',
+                    jsonb_build_object('acl',jsonb_build_object('status',@acl::text))) as policy) fixture
+                where run_id=@run;
+                insert into sli_agent_snapshot_cycles(cycle_id,agent_id,module_id,slot_start_utc,domain_sid,policy,
+                    transport_state,created_at,completed_at,publication_state,published_at,gpo_source_run_id)
+                values(@run,'00000000-0000-4000-8000-000000000001','sli.gpo-snapshot',@slot,
+                    'S-1-5-21-100000001-200000002-300000003',
+                    '{"domain_sid":"S-1-5-21-100000001-200000002-300000003","policy_revision":2}',
+                    'complete',@observed,@observed,'published',@observed+interval '1 minute',@run);
+                """, db);
+            seed.Parameters.AddWithValue("run", Guid.NewGuid());
+            seed.Parameters.AddWithValue("observed", time);
+            seed.Parameters.AddWithValue("slot", time.ToString("o"));
+            seed.Parameters.AddWithValue("acl", aclStatus);
+            seed.Parameters.AddWithValue("collection", collectionStatus);
+            await seed.ExecuteNonQueryAsync(ct);
+            var health = await SetupCollectionHealth.ReadAsync(database, ct);
+            Assert.Null(health["diagnostics"]);
+            var agent = Assert.Single(health["items"]!.AsArray())!;
+            return Assert.Single(agent["modules"]![0]!["channels"]!.AsArray())!;
+        }
+
+        var failed = await PublishAndReadAsync(observed, "failed", "partial");
+        Assert.Equal("acl", Assert.Single(failed["gpo_failed_sources"]!.AsArray())!.ToString());
+        Assert.Equal(observed.ToUnixTimeMilliseconds(), DateTimeOffset.Parse(failed["gpo_observed_at"]!.ToString()).ToUnixTimeMilliseconds());
+        var recovered = await PublishAndReadAsync(observed.AddMinutes(5), "observed", "complete");
+        Assert.Null(recovered["gpo_failed_sources"]);
+    }
+
+    [Fact]
     public async Task Sources_load_latest_current_revision_without_scanning_retained_packet_payloads()
     {
         var ct = TestContext.Current.CancellationToken;

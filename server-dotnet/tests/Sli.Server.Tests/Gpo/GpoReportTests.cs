@@ -69,24 +69,23 @@ public sealed class GpoReportTests
         Assert.NotEmpty(row.Text("reason_titles"));
         Assert.Contains(row.Rows("reasons"),r=>r.Text("code")=="version_mismatch"&&r.Text("category")=="deviation");
     }
-    [Fact] public void Empty_unlinked_policy_is_only_an_assignment_question_and_does_not_mutate_snapshot()
+    [Fact] public void Empty_enabled_side_adds_no_assignment_reason_and_does_not_mutate_snapshot()
     {
         var snapshot=ReviewSnapshot();var original=snapshot.DeepClone();
         Assert.Empty(GpoInventory.Filter(snapshot,"attention").Items);
         Assert.Empty(GpoInventory.Filter(snapshot,"unverified").Items);
         var policy=Assert.Single(GpoInventory.Filter(snapshot,"assignment").Items.OfType<JsonObject>());
-        var reasons=policy.Rows("reasons").ToArray();
-        Assert.Equal(new[]{"unlinked","empty_enabled_side"},reasons.Select(r=>r.Text("code")));
-        Assert.All(reasons,r=>
-        {
-            Assert.Equal("assignment",r.Text("category"));Assert.Equal("low",r.Text("priority"));Assert.NotEmpty(r.Text("next"));
-        });
+        var reason=Assert.Single(policy.Rows("reasons"));
+        Assert.Equal("unlinked",reason.Text("code"));
+        Assert.Equal("assignment",reason.Text("category"));
         Assert.True(JsonNode.DeepEquals(original,snapshot));
     }
-    [Fact] public void Missing_setting_count_does_not_prove_that_an_enabled_policy_is_empty()
+    [Fact] public void Missing_settings_source_does_not_prove_that_an_enabled_policy_is_empty()
     {
-        var snapshot=ReviewSnapshot();var policy=Assert.Single(snapshot.Rows("gpos"));policy["computer"]!.AsObject().Remove("settings_count");
-        Assert.DoesNotContain(GpoInventory.Reasons(policy,snapshot).OfType<JsonObject>(),r=>r.Text("code")=="empty_enabled_side");
+        var snapshot=ReviewSnapshot();var policy=Assert.Single(snapshot.Rows("gpos"));
+        policy["computer"]!["source_state"]=new JsonObject { ["status"]="missing_in_source" };
+        var row=GpoInventory.ListRow(policy,snapshot,[]);
+        Assert.Null(row["computer_setting_count"]);
     }
     [Fact]
     public async Task Inventory_and_card_count_the_same_settings_and_keep_permission_principals()
@@ -275,19 +274,47 @@ public sealed class GpoReportTests
         Assert.Equal(priority,row.Rows("reasons").First().Text("priority"));
         if(status!="observed") Assert.Empty(GpoInventory.Filter(snapshot,"attention").Items);
     }
-    [Fact] public async Task Snapshot_contract_separates_review_categories_in_metrics_and_row_details()
+    [Fact] public async Task Missing_source_keeps_snapshot_partial_without_exposing_source_reasons_on_policy_rows()
     {
-        var snapshot=ReviewSnapshot();snapshot["gpos"]![0]!["source_states"]!["sysvol_gpt"]!["status"]="failed";
+        var snapshot=ReviewSnapshot();
+        snapshot["collection_status"]="partial";
+        snapshot["gpos"]![0]!["source_states"]!["acl"]=new JsonObject { ["status"]="failed" };
         var store=new Store { Pair=new JsonObject { ["state"]="available",["current"]=snapshot } };
         var payload=await GpoReport.QueryAsync(store,[1],Request(tab:"gpos"),TestContext.Current.CancellationToken);
         Assert.Empty(payload["window"]!.AsObject());Assert.Equal("2026-10-07T00:00:00Z",payload["coverage"].Text("observed_at_utc"));
-        var expected=new Dictionary<string,long> { ["attention"]=0,["unverified"]=1,["assignment"]=1,["all"]=1,["linked"]=0,["unlinked"]=1 };
-        var metrics=payload.Rows("metrics").ToArray();Assert.Equal(expected.Count,metrics.Length);
-        foreach(var metric in metrics) Assert.Equal(expected[metric.Text("key")],metric.Number("value"));
+        Assert.Equal("partial",payload.Text("state"));
         var row=Assert.Single(payload.Rows("items"));Assert.Null(row["reason_titles"]);Assert.Equal(0,row.Number("reason_count"));
-        Assert.Equal("medium",row.Text("priority"));Assert.NotEmpty(row.Text("next_step"));
-        Assert.NotEmpty(row.Text("unverified_titles"));Assert.NotEmpty(row.Text("assignment_titles"));
-        string fact=row.Rows("reasons").First().Text("fact");Assert.DoesNotContain("sysvol_gpt",fact);Assert.Contains("SYSVOL / GPT.INI",fact);
+        Assert.Null(row["unverified_titles"]);
+        Assert.Equal("unlinked",Assert.Single(row.Rows("reasons")).Text("code"));
+    }
+
+    [Fact]
+    public async Task Complete_snapshot_projects_owner_and_acl_trustees_with_rights_and_inheritance()
+    {
+        var snapshot = ReviewSnapshot();
+        var policy = Assert.Single(snapshot.Rows("gpos"));
+        policy["owner"] = new JsonObject { ["name"] = "Example Owner", ["sid"] = "S-1-5-21-100000001-200000002-300000003-512" };
+        policy["source_states"]!["acl"] = new JsonObject { ["status"] = "observed" };
+        snapshot["acl"] = JsonNode.Parse("""
+            [{"id":"ace-read","gpo_id":"synthetic-policy","ace_index":0,"trustee_name":"Example Reader",
+              "trustee_sid":"S-1-5-21-100000001-200000002-300000003-1001","access_mask":16,
+              "access_control_type":"Allow","object_type":"00000000-0000-0000-0000-000000000000",
+              "inherited":true,"propagation_flags":0}]
+            """);
+        var store = new Store { Pair = new JsonObject { ["state"] = "available", ["current"] = snapshot } };
+        var request = Request(tab: "gpos");
+        var ct = TestContext.Current.CancellationToken;
+        var inventory = await GpoReport.QueryAsync(store, [1], request, ct);
+        Assert.Equal("complete", inventory["coverage"].Text("state"));
+        Assert.Equal("ok", inventory.Text("state"));
+        Assert.Equal("Example Owner", Assert.Single(inventory.Rows("items")).Text("owner"));
+        var card = await GpoReport.QueryAsync(store, [1], request with { PolicyId = "synthetic-policy" }, ct);
+        Assert.Equal("S-1-5-21-100000001-200000002-300000003-512", Assert.Single(card.Rows("items")).Text("owner_sid"));
+        var ace = Assert.Single(card["collections"].Rows("aces"));
+        Assert.Equal("Example Reader", ace.Text("trustee_name"));
+        Assert.Equal("S-1-5-21-100000001-200000002-300000003-1001", ace.Text("trustee_sid"));
+        Assert.Contains("read_property", ace["rights"]!.AsArray().Select(right => right!.GetValue<string>()));
+        Assert.True(ace.True("inherited"));
     }
     [Fact] public async Task Inventory_filters_deviations_and_preserves_policy_values()
     {

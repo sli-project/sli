@@ -34,8 +34,6 @@ internal static class GpoInventory
         if(g.Text("wmi_filter_id").Length>0&&wmi.Text("status") is "no_record" or "failed" or "partial") Add("unresolved_wmi",wmi.Text("detail") is {Length:>0} detail?detail:g.Text("wmi_filter_id"));
         if(g.Text("gpo_status")=="AllSettingsDisabled") Add("all_settings_disabled","GpoStatus = AllSettingsDisabled");
         if((g["link_ids"] as JsonArray)?.Count is not >0&&snapshot["source_states"]?["links"].Text("status")=="observed"&&State("links")=="observed") Add("unlinked","0 наблюдаемых ссылок при source links = observed");
-        var empty=new List<string>();if(State("report")=="observed") foreach(string side in new[]{"computer","user"}) if(g[side].True("enabled")&&Numeric(g[side]?["settings_count"],out double count)&&count==0) empty.Add(side=="computer"?"Computer":"User");
-        if(empty.Count>0) Add("empty_enabled_side",string.Join(" и ",empty)+": 0 нормализованных настроек");
         foreach(var r in output.Where(r=>r.Text("code")=="version_mismatch")) if(State("report")!="observed"||State("sysvol_gpt")!="observed") { r["category"]="unverified";r["priority"]="medium"; }
         return Array(output.OrderBy(Score));
     }
@@ -77,17 +75,20 @@ internal static class GpoInventory
         {
             int sideCount = counts.GetValueOrDefault(side);
             string status = policy[side]?["source_state"].Text("status") ?? "";
-            row[side + "_setting_count"] = sideCount > 0 || observed && status is "" or "observed" ? JsonValue.Create(sideCount) : null;
+            row[side + "_setting_count"] = sideCount > 0 || status == "observed" || observed && status.Length == 0 ? JsonValue.Create(sideCount) : null;
         }
     }
     internal static JsonObject Row(JsonObject g)
     {
-        var reasons=g.Rows("reasons").ToArray();var row=new JsonObject();
-        foreach(string key in new[]{"id","guid","display_name","gpo_status","modification_time","creation_time","wmi_filter_id","reasons"}) row[key]=g[key]?.DeepClone();
+        var reasons=g.Rows("reasons").Where(r=>r.Text("category")!="unverified").ToArray();var row=new JsonObject();
+        foreach(string key in new[]{"id","guid","display_name","gpo_status","modification_time","creation_time","wmi_filter_id"}) row[key]=g[key]?.DeepClone();
+        row["reasons"]=Array(reasons);
         foreach(var (key,source) in new[]{("link_count","link_ids"),("setting_count","setting_ids"),("permission_count","permission_ids")}) row[key]=(g[source] as JsonArray)?.Count??0;
         row["reason_count"]=reasons.Count(r=>r.Text("category")=="deviation");
-        foreach(var (key,cat) in new[]{("reason_titles","deviation"),("unverified_titles","unverified"),("assignment_titles","assignment")}) { string titles=string.Join(", ",reasons.Where(r=>r.Text("category")==cat).Select(r=>r.Text("title")));row[key]=titles.Length==0?null:JsonValue.Create(titles); }
-        row["priority"]=reasons.FirstOrDefault()?.Text("priority")??"none";row["next_step"]=reasons.FirstOrDefault()?["next"]?.DeepClone();row["owner"]=g["owner"]?["name"]?.DeepClone();return row;
+        row["unverified_titles"]=null;
+        foreach(var (key,cat) in new[]{("reason_titles","deviation"),("assignment_titles","assignment")}) { string titles=string.Join(", ",reasons.Where(r=>r.Text("category")==cat).Select(r=>r.Text("title")));row[key]=titles.Length==0?null:JsonValue.Create(titles); }
+        row["priority"]=reasons.FirstOrDefault()?.Text("priority")??"none";row["next_step"]=reasons.FirstOrDefault()?["next"]?.DeepClone();
+        row["owner"]=GpoPolicyCard.Bounded(g["owner"].Text("name").Length>0?g["owner"]?["name"]:g["owner"]?["sid"]);return row;
     }
     internal static (JsonArray Items,int Total,bool NotEvaluated) Filter(JsonObject snapshot,string view,string query="",bool nameOnly=false)
     {

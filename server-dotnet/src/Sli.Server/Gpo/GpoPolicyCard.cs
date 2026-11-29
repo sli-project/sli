@@ -137,7 +137,8 @@ internal static class GpoPolicyCard
             .OrderBy(row => row.Number("ace_index")).Select(ace =>
             {
                 var row = Project(ace, "id", "ace_index", "trustee_sid", "inherited", "access_mask");
-                row["trustee_name"] = Bounded(JsonValue.Create(names[ace.Text("trustee_sid")].FirstOrDefault()));
+                row["trustee_name"] = Bounded(ace.Text("trustee_name").Length > 0
+                    ? ace["trustee_name"] : JsonValue.Create(names[ace.Text("trustee_sid")].FirstOrDefault()));
                 row["denied"] = ace.Text("access_control_type") switch { "Allow" => false, "Deny" => true, _ => (bool?)null };
                 row["rights"] = Array(GpoEffectiveAccess.Rights(ace).Select(right => (JsonNode)JsonValue.Create(right)!));
                 return row;

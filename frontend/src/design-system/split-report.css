@@ -110,6 +110,7 @@
 .sli-ds-table__disclosure { display: inline-flex; align-items: center; gap: var(--sli-space-2); }
 .sli-ds-cell-with-icon .sli-ds-icon,
 .sli-ds-table__disclosure .sli-ds-icon { flex: none; color: var(--sli-text-muted); }
+.sli-ds-text-success .sli-ds-icon { color: var(--sli-success); }
 .sli-ds-table__row-details {
   padding: var(--sli-space-3) var(--sli-space-4);
   background: var(--sli-surface-2);
