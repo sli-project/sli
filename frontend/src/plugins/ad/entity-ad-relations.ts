@@ -1,7 +1,7 @@
 import { EMPTY_VALUE } from "../../shared/format";
 import { t } from "../../i18n";
 
-export type GroupMembershipRowView = { relation: string; groupName: string; membershipType: string; source: string; status: string; observedAt: string };
+export type GroupMembershipRowView = { relation: string; groupName: string; entityId?: number | string; membershipType: string; source: string; status: string; observedAt: string };
 export type PrivilegePathRowView = { classification: string; groupName: string; path: string; targetObjectId: string; evidenceId: string; observedAt: string };
 
 const text = (value: unknown, fallback = EMPTY_VALUE) => value === null || value === undefined || value === "" ? fallback : String(value);
@@ -74,6 +74,7 @@ export function groupMembershipRowsView(items: Array<Record<string, unknown>>, f
   const relationRows = items.filter(isMembershipRelation).map((item) => ({
     relation: t("entities.adRelations.relationGroupMembership"),
     groupName: groupNameOf(item),
+    entityId: typeof item.related_entity_id === "number" || typeof item.related_entity_id === "string" ? item.related_entity_id : undefined,
     membershipType: membershipTypeLabel(membershipTypeOf(item)),
     source: relationSourceLabel(item),
     status: item.current === false ? t("entities.adRelations.stateHistorical") : t("entities.adRelations.stateCurrent"),

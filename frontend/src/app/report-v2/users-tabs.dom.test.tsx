@@ -91,8 +91,9 @@ function mock(response: (params: URLSearchParams) => Response | Promise<Response
       }, { groupId: "group:3", relation: "nested",
         nodes: [{ id: "user:1", name: "synthetic-1" }, { id: "group:2", name: "Synthetic team" }, { id: "group:3", name: "Synthetic admins" }] }],
       timeline: [
-        { id: 1, event_id: 4625, at_utc: "2026-11-20T11:57:00Z", first_seen_utc: "2026-11-20T11:57:00Z", event_count: 1, actor: "synthetic-1" },
-        { id: 2, event_id: 4625, at_utc: "2026-11-20T11:51:00Z", first_seen_utc: "2026-11-20T11:51:00Z", event_count: 1, actor: "synthetic-1" },
+        { id: 1, event_id: 4625, at_utc: "2026-11-20T11:57:00Z", first_seen_utc: "2026-11-20T11:57:00Z", event_count: 1, actor: "synthetic-1", source: "fe80::1" },
+        { id: 4, event_id: 4624, at_utc: "2026-11-20T11:53:00Z", event_count: 1, actor: "synthetic-1", source: "::ffff:192.0.2.1" },
+        { id: 2, event_id: 4625, at_utc: "2026-11-20T11:51:00Z", first_seen_utc: "2026-11-20T11:51:00Z", event_count: 1, actor: "synthetic-1", source: "fe80::1" },
         { id: 3, event_id: 4728, at_utc: "2026-11-19T11:00:00Z", actor: "synthetic-admin", member: "synthetic-1", target: "Synthetic team" },
       ],
       changes: [{ id: 3, event_id: 4728, at_utc: "2026-11-19T11:00:00Z", actor: "synthetic-admin", member: "synthetic-1", target: "Synthetic team" }],
@@ -197,10 +198,13 @@ it("shows nested privilege paths and links to account-scoped reports", async () 
   fireEvent.click(card.getByRole("tab", { name: t("reports.ad.users.card.account") }));
   expect(await card.findByRole("heading", { name: "Компьютеры за 30 дней" })).toBeTruthy();
   fireEvent.click(card.getByRole("tab", { name: "Права" }));
+  expect((await card.findByRole("link", { name: "Synthetic admins" })).getAttribute("href")).toContain("/app/entities/3");
   expect(card.getAllByRole("list").at(-1)?.querySelectorAll("li")).toHaveLength(3);
-  expect(card.getByRole("link", { name: "Synthetic admins" }).getAttribute("href")).toContain("/app/entities/3");
+  expect(card.getAllByRole("link", { name: "Synthetic team" })).toHaveLength(1);
   fireEvent.click(card.getByRole("tab", { name: "Активность" }));
-  expect(card.getByText(/Отказ во входе · synthetic-1 ×2/)).toBeTruthy();
+  expect(await card.findByText(/Отказ во входе · synthetic-1 ×2/)).toBeTruthy();
+  expect(card.getByText(/Успешный вход · synthetic-1 · 192\.0\.2\.1/)).toBeTruthy();
+  expect(card.queryByText(/fe80:|::ffff:/)).toBeNull();
   expect(card.queryByText(/Добавление в группу/)).toBeNull();
   fireEvent.click(card.getByRole("checkbox", { name: "Свернуть повторы" }));
   expect(card.queryByText(/×2/)).toBeNull();
@@ -286,16 +290,18 @@ it.each(["ru", "en"] as const)("shows partial results without source warnings or
   expect(screen.queryByText("Полнота не подтверждена")).toBeNull();
 });
 
-it("submits search once, preserves its URL and clears it without an apply button", async () => {
-  show(); await screen.findByRole("table", { name: titles.checks });
+it("filters all accounts on input and preserves and clears the search in the URL", async () => {
+  window.history.replaceState(null, "", "/app/report/ad.users.v2?tab=all");
+  mock((params) => Response.json(page("all", { items: params.has("q") ? [account(2)] : [account(1), account(2)] })));
+  show(); await screen.findByRole("table", { name: titles.all });
   const search = screen.getByRole("searchbox", { name: "Поиск" });
-  fireEvent.change(search, { target: { value: "synthetic" } });
-  expect(calls.some((params) => params.has("q"))).toBe(false);
-  fireEvent.submit(search.closest("form")!);
-  await waitFor(() => expect(calls.some((params) => params.get("q") === "synthetic")).toBe(true));
-  expect(new URLSearchParams(window.location.search).get("q")).toBe("synthetic");
+  fireEvent.change(search, { target: { value: "synthetic-2" } });
+  await waitFor(() => expect(screen.queryByRole("link", { name: "synthetic-1" })).toBeNull());
+  expect(calls.filter((params) => params.get("q") === "synthetic-2")).toHaveLength(1);
+  expect(new URLSearchParams(window.location.search).get("q")).toBe("synthetic-2");
   fireEvent.change(search, { target: { value: "" } });
-  await waitFor(() => expect(new URLSearchParams(window.location.search).has("q")).toBe(false));
+  expect(await screen.findByRole("link", { name: "synthetic-1" })).toBeTruthy();
+  expect(new URLSearchParams(window.location.search).has("q")).toBe(false);
 });
 
 it.each(["users", "temporary_memberships"])("reduces the server tabs and normalizes the removed %s link", async (tab) => {
@@ -342,7 +348,8 @@ it("shows observed activity and nested privileges independently of direct groups
   show();
   const row = (await screen.findByRole("link", { name: "synthetic-1" })).closest("tr")!;
   expect(within(row).getByText("Отключена")).toBeTruthy();
-  expect(within(row).getByText(/lastLogonTimestamp/)).toBeTruthy();
+  expect(within(row).getByText(new RegExp(t("reports.ad.users.card.source_ad")))).toBeTruthy();
+  expect(within(row).queryByText(/lastLogonTimestamp/)).toBeNull();
   expect(within(row).getByText("Server Operators через Tier1-Admins")).toBeTruthy();
   expect(within(row).getByText("Tier1-Admins")).toBeTruthy();
   expect(within(row).getByRole("link", { name: "IT-WS-007" }).getAttribute("href")).toContain("/app/entities/72");

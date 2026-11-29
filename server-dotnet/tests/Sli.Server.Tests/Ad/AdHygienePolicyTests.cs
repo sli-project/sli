@@ -32,12 +32,12 @@ public sealed class AdHygienePolicyTests
     [InlineData(true, 0, false, false)]
     [InlineData(true, 1, true, true)]
     [InlineData(false, 1, true, false)]
-    public void Defaults_use_365_and_90_with_strict_age_and_enabled_inactivity(bool enabled, int seconds, bool password, bool inactive)
+    public void Defaults_use_180_and_90_with_strict_age_and_enabled_inactivity(bool enabled, int seconds, bool password, bool inactive)
     {
-        var row = AdInventoryRows.User(User(Ago(365, seconds), Ago(90, seconds), enabled), At);
+        var row = AdInventoryRows.User(User(Ago(180, seconds), Ago(90, seconds), enabled), At);
         Assert.Equal(password, Keys(row, "reason_keys").Contains("password_age"));
         Assert.Equal(inactive, Keys(row, "reason_keys").Contains("inactive_threshold"));
-        Assert.Equal(365, row["hygiene"]!["password_age"]!["threshold_days"]!.GetValue<int>());
+        Assert.Equal(180, row["hygiene"]!["password_age"]!["threshold_days"]!.GetValue<int>());
         Assert.Equal(90, row["hygiene"]!["inactivity"]!["threshold_days"]!.GetValue<int>());
     }
 
@@ -176,7 +176,7 @@ public sealed class AdHygienePolicyTests
         var defaults = await Read();
         Assert.Equal("within_policy", defaults["password_age_policy"]!.ToString());
         Assert.Equal("exceeded", defaults["inactivity_policy"]!.ToString());
-        Assert.Equal(365, defaults["hygiene"]!["password_age"]!["threshold_days"]!.GetValue<int>());
+        Assert.Equal(180, defaults["hygiene"]!["password_age"]!["threshold_days"]!.GetValue<int>());
         await PostCollectionPostgres.Sql(db, "insert into platform_settings values('ad.password_max_age_days','120'),('ad.inactivity_days','100')", Ct);
         var relaxed = await Read(); Statuses(relaxed, "within_policy");
         Assert.DoesNotContain("password_age", Keys(relaxed, "reason_keys")); Assert.DoesNotContain("inactive_threshold", Keys(relaxed, "reason_keys"));

@@ -306,6 +306,12 @@ internal static class AdReviewChecks
     }
     internal static async Task<(List<JsonObject>? Rows,bool Truncated)> EventsAsync(NpgsqlConnection db,long[] domains,bool users,CancellationToken ct,IConfiguration? config=null,List<JsonObject>? accountSources=null,long entityFilter=0)
     {
+        var lifecycleSids = accountSources is not null && entityFilter > 0
+            ? accountSources.SelectMany(source => (source["snapshot"]?["users"] as JsonArray ?? []))
+                .Where(account => account.Int("entityId") == entityFilter)
+                .Select(account => account.Text("sid")?.ToLowerInvariant()).OfType<string>().Distinct().ToArray()
+            : null;
+        if (lifecycleSids is { Length: 0 }) return ([], false);
         await using(var save=new NpgsqlCommand("savepoint ad_review_events",db))await save.ExecuteNonQueryAsync(ct);
         try
         {
@@ -314,7 +320,7 @@ internal static class AdReviewChecks
                 : [4720,4722,4723,4724,4725,4728,4732,4738,4741,4742,4756,5136];
             var now = DateTimeOffset.UtcNow;
             var period = new AdPeriod(now.AddDays(-365), now);
-            var events = await AdAccountEvents.ReadAsync(db, domains, codes, period, ct, config);
+            var events = await AdAccountEvents.ReadAsync(db, domains, codes, period, ct, config, lifecycleSids: lifecycleSids);
             if (accountSources is not null)
             {
                 var lifecycle = events.Where(e => e.Int("event_id") == 4725 && e.Text("target_user_sid") is not null)

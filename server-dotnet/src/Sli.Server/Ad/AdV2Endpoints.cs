@@ -164,8 +164,14 @@ public static class AdV2Endpoints
         var d = Definitions[key]!["declaration"]!; var q = request.Query; string? First(string k) => q[k].FirstOrDefault();
         long? selected = SelectDomain(q);
         var declarations = d["params"]!.AsArray(); var names = declarations.Select(p => p!.Text("key")!).ToHashSet();
+        string tab = First("tab") ?? (key == "ad.computers.v6" ? "computers" : d["views"]![0]!.Text("key")!);
+        bool entityScoped = action == "view" && (tab == "checks" && (key is "ad.users.v2" or "ad.computers.v6")
+            || tab == "computers" && key == "ad.computers.v6");
+        bool userDetail = key == "ad.users.v2" && action == "detail";
         string[] reserved = ["cursor", "limit", "sort", "direction", "tz", "tab", ..(names.Contains("period")?new[]{"from","to"}:System.Array.Empty<string>())];
         if (key == "ad.computer-logons") names.Add("domain"); // The shared Computers workspace uses the existing validated domain alias.
+        if (entityScoped) names.Add("entity_id");
+        if (userDetail) names.Add("include_activity");
         string? unknown = q.Keys.Except(names.Concat(reserved)).Order(StringComparer.Ordinal).FirstOrDefault();
         if (unknown is not null) throw new AdInputException("report_parameter_unknown:" + unknown);
         string zone = First("tz") ?? "UTC"; try { _ = TimeZoneInfo.FindSystemTimeZoneById(zone); } catch (TimeZoneNotFoundException) { throw new AdInputException("report_timezone_invalid"); }
@@ -201,14 +207,19 @@ public static class AdV2Endpoints
         if(key=="ad.users.v2")_ = AdUsersActivity.Window(p);
         if (selected is not null && !domains.Contains(selected.Value)) throw new AdAccessException("domain_scope_denied");
         int limit = (int)d["limits"]!.Int("default"); if (First("limit") is {} raw && !int.TryParse(raw, out limit) || limit < 1 || limit > d["limits"]!.Int("max")) throw new AdInputException("report_limit_invalid");
-        string tab = First("tab") ?? (key == "ad.computers.v6" ? "computers" : d["views"]![0]!.Text("key")!), direction = First("direction") ?? "asc";
+        string direction = First("direction") ?? "asc";
         if (!d["views"]!.AsArray().Any(v => v!.Text("key") == tab)) throw new AdInputException("report_tab_invalid");
-        if (action == "view" && (tab == "checks" && (key is "ad.users.v2" or "ad.computers.v6")
-            || tab == "computers" && key == "ad.computers.v6") && First("entity_id") is {} entityId)
+        if (entityScoped && First("entity_id") is {} entityId)
         {
-            if (!long.TryParse(entityId, NumberStyles.None, CultureInfo.InvariantCulture, out long entity) || entity <= 0)
+            if (q["entity_id"].Count != 1 || !long.TryParse(entityId, NumberStyles.None, CultureInfo.InvariantCulture, out long entity) || entity <= 0)
                 throw new AdInputException("report_parameter_invalid:entity_id");
             p["entity_id"] = entity;
+        }
+        if (userDetail && First("include_activity") is {} includeActivity)
+        {
+            if (q["include_activity"].Count != 1 || includeActivity is not ("yes" or "no"))
+                throw new AdInputException("report_parameter_invalid:include_activity");
+            p["include_activity"] = includeActivity;
         }
         if (key == "ad.infrastructure" && action == "detail")
         {

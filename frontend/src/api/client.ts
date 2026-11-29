@@ -1093,6 +1093,15 @@ export type EventDetail = EventItem & {
   message_text?: string;
   event_data?: Record<string, unknown>;
   journal_finding_id?: number;
+  card_facts?: {
+    account?: string | null;
+    initiator?: string | null;
+    workstation?: string | null;
+    address?: string | null;
+    computer?: string | null;
+    logon_type?: number | null;
+    service?: string | null;
+  };
   semantics?: {
     watch_priority?: { base_severity: string; effective_severity: string; reason: "watch" };
     title: string;
@@ -2562,7 +2571,7 @@ export const api = {
   addInvestigationNote: (id: number, body: { body: string }) => requestMutation<{ status: "ok" }>(`/api/v1/investigations/${id}/notes`, "POST", body),
   updateInvestigationStatus: (id: number, body: { status: string }) => requestMutation<InvestigationCase>(`/api/v1/investigations/${id}/status`, "POST", body),
   entitiesWorkspace: (params = new URLSearchParams()) => request<EntitiesWorkspace>(`/api/v1/entities?${params.toString()}`),
-  entityWorkspace: (entityId: string, params = new URLSearchParams()) => request<EntityWorkspaceDetail>(`/api/v1/entities/${encodeURIComponent(entityId)}?${params.toString()}`),
+  entityWorkspace: (entityId: string, params = new URLSearchParams(), signal?: AbortSignal) => request<EntityWorkspaceDetail>(`/api/v1/entities/${encodeURIComponent(entityId)}?${params.toString()}`, signal),
   entityVpnSessions: (entityId: string, params: URLSearchParams) => request<EntityVpnSessions>(`/api/v1/entities/${encodeURIComponent(entityId)}/vpn-sessions?${params.toString()}`),
   adminUsers: () => request<AuthUserInventory>("/api/auth/users"),
   logout: () => requestMutation<{ status: "ok" }>("/api/auth/logout", "POST"),

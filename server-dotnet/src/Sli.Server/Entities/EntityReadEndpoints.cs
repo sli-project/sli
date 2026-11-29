@@ -83,7 +83,8 @@ public static class EntityReadEndpoints
                 : vpn ? await reader.Vpn(entity, options!, caps, access, ct)
                 : await reader.Detail(entity, options!, caps, false, ct);
             if (payload is null) { await Missing(context, id, objects, ct); return; }
-            if (!objects && !vpn) await reader.Interpretation(payload, entity, options!, caps, access, ct);
+            if (!objects && !vpn && (options!.View is null || payload["entity"]?["type"]?.ToString() != "ad_user"))
+                await reader.Interpretation(payload, entity, options!, caps, access, ct);
             await DomainHttp.WriteAsync(context, payload, 200, ct);
         }
         catch (Sli.Server.Storage.Lifecycle.LifecycleBlocked)
