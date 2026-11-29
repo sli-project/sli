@@ -117,6 +117,7 @@ internal static class PasswordAttacks
             var accounts = new Dictionary<string, int>(StringComparer.Ordinal);
             var firstRefs = new List<Event>(10);
             var recentRefs = new Queue<Event>(40);
+            Event? successfulLogon = null;
             Event? last = null;
             int fresh = 0, primary = 0;
             bool changed = false;
@@ -141,6 +142,11 @@ internal static class PasswordAttacks
                     members.TryAdd(spray ? UnicodeCaseFold.Fold(e.Name) : e.Address!, spray ? e.Name : e.Address!);
                 if (reportedDomains.Count < 20 && e.ReportedDomain is not ("" or "-") && !reportedDomains.Contains(e.ReportedDomain))
                     reportedDomains.Add(e.ReportedDomain);
+                if (!spray && e.Success)
+                {
+                    successfulLogon = e;
+                    return;
+                }
                 if (firstRefs.Count < 10) firstRefs.Add(e);
                 else
                 {
@@ -168,8 +174,10 @@ internal static class PasswordAttacks
                 facts[memberKey] = D.Array(members.Values, value => JsonValue.Create(value));
                 var context = new JsonObject { ["policy"] = policy.Document, ["facts"] = facts };
                 string severity = !spray && current.Successful ? "critical" : "high";
+                var retained = firstRefs.Concat(recentRefs.TakeLast(successfulLogon is null ? 40 : 39));
+                if (successfulLogon is not null) retained = retained.Append(successfulLogon);
                 return DetectionSignal.Create(rule, "threshold", D.Text(Execution(scope, rule, policy)["rule_sha256"]), entity,
-                    current.Key, firstRefs.Concat(recentRefs).Select(e => e.Row.Ref), current.Last, now, severity,
+                    current.Key, retained.Select(e => e.Row.Ref), current.Last, now, severity,
                     "password_threshold_context", context);
             }
 
@@ -185,7 +193,8 @@ internal static class PasswordAttacks
                         yield return signal;
                     }
                     if (!spray) previousBurst = episode;
-                    firstRefs.Clear(); recentRefs.Clear(); reportedDomains.Clear(); members.Clear(); episode = null; changed = false;
+                    firstRefs.Clear(); recentRefs.Clear(); reportedDomains.Clear(); members.Clear();
+                    successfulLogon = null; episode = null; changed = false;
                 }
                 while (window.TryPeek(out var expired) && e.Row.At - expired.Row.At > span)
                 {

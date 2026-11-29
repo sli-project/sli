@@ -164,7 +164,7 @@ function changeFact(row: HomeChange) {
 
 function Changes({ data, zone }: { data: NonNullable<HomePeriod["changes"]>; zone: string }) {
   const [expanded, setExpanded] = useState(true);
-  if (!data.href && !data.items.length) return null;
+  if (!data.items.length) return null;
   const title = t("home.changes");
   return <div data-home-block="changes"><Panel title={title}
     action={<>
@@ -173,7 +173,7 @@ function Changes({ data, zone }: { data: NonNullable<HomePeriod["changes"]>; zon
         onClick={() => setExpanded(!expanded)}>{expanded ? "−" : "+"}</Button>
     </>}>
     {expanded && <DataTable caption={title} rows={data.items} rowKey={(row) => String(data.items.indexOf(row))}
-      density="compact" stickyHeader={false} showFooter={false} emptyContent={t("home.changes.empty")} columns={[
+      density="compact" stickyHeader={false} showFooter={false} columns={[
         { key: "at", label: t("home.time"), width: "9rem", render: (row) => formatDateTime(row.at, zone, { withYear: false }) },
         { key: "change", label: t("home.change"), wrap: true, render: (row) => {
           const name = row.name ?? ("kind" in row && row.kind === "password" ? t("home.password") : null);
@@ -187,20 +187,21 @@ function Changes({ data, zone }: { data: NonNullable<HomePeriod["changes"]>; zon
   </Panel></div>;
 }
 
-function HomeComposition({ data, zone, fetching, retry, queue, limit, page, changeQueue }: {
+function HomeComposition({ data, context, zone, fetching, retry, contextRetry, queue, limit, page, changeQueue }: {
   data: HomePeriod; zone: string; fetching: boolean; retry: () => void;
+  context: Pick<HomePeriod, "weak_spots" | "changes"> | null; contextRetry: () => void;
   queue: QueueView; limit: number; page: number; changeQueue: (queue: QueueView, limit: number, page: number) => void;
 }) {
   const failure = (block: "problems" | "weakSpots" | "changes") => <div data-home-block={block}>
     <Panel title={t(`home.${block}`)}>
-      <LoadError message={t(`home.loadFailed.${block}`)} fetching={fetching} retry={retry}/>
+      <LoadError message={t(`home.loadFailed.${block}`)} fetching={fetching} retry={block === "problems" ? retry : contextRetry}/>
     </Panel>
   </div>;
   return <div className="sli-ds-report__views sli-ds-home-main" aria-busy={fetching}>
     {data.problems ? <Problems data={data.problems} zone={zone} queue={queue} limit={limit} page={page} fetching={fetching} changeQueue={changeQueue}
       showAssignment={(data.active_operator_count ?? 0) >= 2}/> : failure("problems")}
-    {data.weak_spots ? <WeakSpots data={data.weak_spots} zone={zone} fetching={fetching} retry={retry}/> : failure("weakSpots")}
-    {data.changes ? <Changes data={data.changes} zone={zone}/> : failure("changes")}
+    {context && (context.weak_spots ? <WeakSpots data={context.weak_spots} zone={zone} fetching={fetching} retry={contextRetry}/> : failure("weakSpots"))}
+    {context && (context.changes ? <Changes data={context.changes} zone={zone}/> : failure("changes"))}
   </div>;
 }
 
@@ -233,6 +234,7 @@ export function HomePage() {
   if (queue !== "all") params.set("queue", queue);
   params.set("limit", String(limit));
   if (page > 1) params.set("page", String(page));
+  params.set("section", "queue");
   const scope = ["home", "v5", domain, period.preset, period.from, period.to, getLocale(), actualZone, access];
   const summary = useQuery({
     queryKey: [...scope, params.toString()],
@@ -242,6 +244,20 @@ export function HomePage() {
     staleTime: 30_000, retry: false, enabled: accessStatus === "получены",
   });
   const data = summary.data;
+  const contextParams = new URLSearchParams({ section: "context", tz: actualZone, period: "custom" });
+  if (data) {
+    contextParams.set("from", data.from);
+    contextParams.set("to", data.to);
+    if (data.domain_id != null) contextParams.set("domain_id", String(data.domain_id));
+  }
+  const contextual = useQuery({
+    queryKey: ["home", "context", getLocale(), access, contextParams.toString()],
+    queryFn: () => api.homePeriod(contextParams),
+    staleTime: 30_000, retry: false,
+    enabled: accessStatus === "получены" && data?.section === "queue" && !summary.isPlaceholderData,
+  });
+  const context = data?.section === "queue" ? contextual.data ?? (contextual.isError ? { weak_spots: null, changes: null } : null) : data ?? null;
+  const contextRetry = data?.section === "queue" ? () => { void contextual.refetch(); } : () => { void summary.refetch(); };
   useEffect(() => {
     if (workspace && !domain && !search.has("scope") && data?.domain_id)
       void navigate({ replace: true, search: ((old: Record<string, unknown>) => ({ ...old, domain: data.domain_id })) as never });
@@ -252,7 +268,11 @@ export function HomePage() {
     refetchInterval: (query) => query.state.data?.agent_collection?.has_domain_controller_agent === true ? false : 30_000 });
   const needsController = canRegister && setup.isSuccess && setup.data.agent_collection?.has_domain_controller_agent === false;
   const onboarding = needsController && <p>{t("systemStatus.step.agent")} → <a href={firstAdAgentHref}>{t("agents.addComputer")}</a></p>;
-  const retry = () => { void summary.refetch(); if (canRegister) void setup.refetch(); };
+  const retry = () => {
+    void summary.refetch();
+    if (data?.section === "queue" && period.preset === "custom") contextRetry();
+    if (canRegister) void setup.refetch();
+  };
   const togglePrevious = () => {
     if (priorSelection) {
       setPeriod(priorSelection);
@@ -278,7 +298,7 @@ export function HomePage() {
     <PageHeader title={t("home.title")}/>
     {onboarding}
   </section>;
-  const delta = data?.since_previous_login;
+  const delta = data?.section === "queue" ? contextual.data?.since_previous_login : data?.since_previous_login;
   return <section className="sli-ds-report sli-ds-home">
     <PageHeader title={t("home.title")} actions={actions} controls={{ period: {
       value: period, presets: workspacePeriodPresets, precision: "datetime-local", showPrevious: false,
@@ -295,7 +315,7 @@ export function HomePage() {
     {accessStatus === "отказ" ? <p role="alert">{t("home.loadFailed")}</p> : null}
     {accessStatus === "получены" && <>
       {summary.isError ? <LoadError message={t("home.loadFailed")} fetching={summary.isFetching} retry={retry}/> : null}
-      {data ? <HomeComposition data={data} zone={actualZone} fetching={summary.isFetching} retry={retry}
+      {data ? <HomeComposition data={data} context={context} zone={actualZone} fetching={summary.isFetching} retry={retry} contextRetry={contextRetry}
         queue={queue} limit={limit} page={page} changeQueue={changeQueue}/> : null}
     </>}
   </section>;

@@ -48,7 +48,7 @@ internal static class HomePresentation
             var addresses = totals?["addresses"] is null ? password.Number("addresses") : totals.Number("addresses");
             var name = accounts > 1
                 ? NumberMessage(query.OpenQueue && totals?["accounts"] is null ? "sample_accounts" : "accounts", accounts)
-                : ProblemPresentation.EscapePasswordAccount(DisplayName(totals.Text("account") ?? password.Text("account")), limit: 512);
+                : ProblemPresentation.DisplayAccount(DisplayName(totals.Text("account") ?? password.Text("account")), query.Language);
             string? title = Title();
 
             var attempts = totals?["attempts"] is null ? password.Number("attempts") : totals.Number("attempts");
@@ -91,16 +91,17 @@ internal static class HomePresentation
         var title = DisplayName(row.Text("title_text"));
         var attack = row["queue_attack"];
         if (attack is null) return (name, title);
-        const string presentation = "security.problems.presentation.";
         string type = row.Text("rule_code") == "semantic.qw.password-spray" || attack.Boolean("source_attack") == true
-            ? "spray_title" : attack.Boolean("successful_sign_in") == true ? "qw.password-success.title" : "brute_title";
-        title = ProblemPresentation.Message(presentation + type, language).Text("text");
+            ? "problems.queue.sprayTitle" : attack.Boolean("successful_sign_in") == true
+                ? "problems.queue.bruteSuccessTitle" : "security.problems.presentation.brute_title";
+        title = ProblemPresentation.Message(type, language).Text("text");
         var culture = CultureInfo.GetCultureInfo(DomainHttp.SelectEnglish(language) ? "en" : "ru");
-        string Quantity(string key, long count) => ProblemPresentation.Message("home.period.problem." + key, language,
-            new() { ["count"] = count.ToString("N0", culture) }).Text("text")!;
-        long accounts = attack.Number("account_count");
-        name = accounts > 1 ? Quantity("accounts", accounts)
-            : DisplayName((attack["accounts"] as JsonArray)?.FirstOrDefault()?.ToString()) ?? name;
+        var names = ProblemJson.Array(attack["accounts"]).Select(value => DisplayName(ProblemJson.Text(value))).OfType<string>().ToArray();
+        if (names.Length > 0)
+        {
+            long remaining = Math.Max(attack.Number("account_count"), names.Length) - Math.Min(2, names.Length);
+            name = string.Join(", ", names.Take(2)) + (remaining > 0 ? " +" + remaining.ToString("N0", culture) : "");
+        }
         return (name, title);
     }
 

@@ -236,6 +236,7 @@ export const ru = {
   "problems.queue.latest": "Последнее",
   "problems.queue.evidence": "Основания",
   "problems.queue.proof": "Доказательства",
+  "problems.queue.grounds": "Основания",
   "problems.queue.status": "Состояние",
   "problems.queue.owner": "Ответственный",
   "problems.queue.search": "Проблема, объект, правило",
@@ -263,6 +264,11 @@ export const ru = {
   "problems.queue.moreValues": "+{count}",
   "problems.queue.sprayTitle": "Перебор учётных записей",
   "problems.queue.bruteSuccessTitle": "Вход после подбора пароля",
+  "problems.queue.credentialsChecked": "Проверка учётных данных",
+  "problems.queue.sourceCount": "{address} · зарегистрировано отказов: {count}",
+  "problems.queue.moreSources": "ещё {count}",
+  "problems.queue.ruleReplaced": "Закрыто автоматически: правило заменено",
+  "problems.queue.problemMerged": "Закрыто автоматически: проблема объединена с другой",
   "problems.queue.attackAccounts.one": "{count} учётная запись",
   "problems.queue.attackAccounts.few": "{count} учётные записи",
   "problems.queue.attackAccounts.many": "{count} учётных записей",
@@ -7317,7 +7323,6 @@ export const ru = {
   "home.lastSeen": "Последнее",
   "home.assignee": "Ответственный",
   "home.assignee.mixed": "Несколько",
-  "home.changes.empty": "За выбранный период записей нет",
 
   // pages:setup — keys of this area go right below this line
   "setup.domain.fqdnPlaceholder": "Полное DNS-имя вашего домена",

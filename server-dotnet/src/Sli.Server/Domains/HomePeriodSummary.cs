@@ -24,6 +24,8 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
     {
         var window = query.Period!;
         bool openQueue = query.OpenQueue;
+        bool includeQueue = query.Section != "context";
+        bool includeContext = query.Section != "queue";
         var candidates = domains.Where(d => d.Id == query.Domain || !d.IsArchived).ToArray();
         var chosen = query.Domain is { } domain ? candidates.First(d => d.Id == domain) : candidates.FirstOrDefault();
         DomainItem[] selection = chosen is null ? [] : [chosen];
@@ -73,18 +75,19 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
             ("ad.infrastructure", ReadAdWeakSpots(infrastructure, "controls")),
             ("ad.users.v2", ReadAdWeakSpots(Report("ad.users.v2"), "checks")),
             ("ad.computers.v6", ReadAdWeakSpots(Report("ad.computers.v6"), "checks")),
-            ("ad.gpo.v2", ReadBlock("ad.gpo.v2", openQueue && policyIds.Length > 0 && gpo is not null
+            ("ad.gpo.v2", ReadBlock("ad.gpo.v2", includeContext && openQueue && policyIds.Length > 0 && gpo is not null
                 ? ReadGpoWeakSpots() : Task.FromResult<WeakSpot[]>([])))
         };
-        var problemsTask = ReadBlock("problems", queueIds.Length == 0 ? Task.FromResult<IReadOnlyList<JsonObject>>([]) : ReadProblems());
-        var deltaTask = ReadSignInDelta();
+        var problemsTask = ReadBlock("problems", !includeQueue || queueIds.Length == 0 ? Task.FromResult<IReadOnlyList<JsonObject>>([]) : ReadProblems());
+        var deltaTask = includeContext ? ReadSignInDelta() : Task.FromResult<JsonObject?>(null);
         var controllerTask = ReadBlock("controllers", openQueue || dcIds.Length == 0 ? Task.FromResult<IReadOnlyList<JsonObject>>([])
             : reads.Read(HomePeriodSql.Controllers, ct, ("ids", dcIds), ("to", window.To)));
-        var passwordTask = ReadBlock("changes", dcIds.Length == 0 || !infrastructure!.Fields(dcIds, "technical") ? Task.FromResult<IReadOnlyList<JsonObject>>([])
+        var passwordTask = ReadBlock("changes", !includeContext || dcIds.Length == 0 || !infrastructure!.Fields(dcIds, "technical") ? Task.FromResult<IReadOnlyList<JsonObject>>([])
             : reads.Read(HomePeriodSql.PasswordPolicyChanges, ct, [.. windowArgs, ("ids", dcIds)]));
-        var gpoTask = ReadBlock("changes", policyIds.Length == 0 || gpo is null || !policies!.Fields(policyIds, "technical", "identity_basic") ? Task.FromResult<IEnumerable<JsonObject>>([]) : ReadGpo());
+        var gpoTask = ReadBlock("changes", !includeContext || policyIds.Length == 0 || gpo is null || !policies!.Fields(policyIds, "technical", "identity_basic") ? Task.FromResult<IEnumerable<JsonObject>>([]) : ReadGpo());
         var activityTask = ReadBlock("activity", !openQueue && eventScope is { } activityScope ? ReadActivity(activityScope) : Task.FromResult<IReadOnlyList<JsonObject>>([]));
-        var eventsTask = ReadBlock("changes", sharedChanges ? ReadDomainChanges() : eventScope is { } changeScope ? ReadEventChanges(changeScope) : Task.FromResult<IReadOnlyList<JsonObject>>([]));
+        var eventsTask = ReadBlock("changes", !includeContext ? Task.FromResult<IReadOnlyList<JsonObject>>([])
+            : sharedChanges ? ReadDomainChanges() : eventScope is { } changeScope ? ReadEventChanges(changeScope) : Task.FromResult<IReadOnlyList<JsonObject>>([]));
         await Task.WhenAll([problemsTask, deltaTask, controllerTask, passwordTask, gpoTask, activityTask, eventsTask,
             .. checkReaders.Select(reader => (Task)reader.Read)]);
 
@@ -133,7 +136,7 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
                     observations.Count(observation => observation.event_id is 4625 or 4771 or 4776),
                 href = HomeSummaryQuery.Href("security.problems", sharedQueue
                     ? new Dictionary<string, object?>(openLink) {
-                        ["problem"] = id, ["queue_view"] = query.QueueFilter == "in_work" ? "active" : "open"
+                        ["problem"] = id, ["group"] = 1, ["queue_view"] = query.QueueFilter == "in_work" ? "active" : "open"
                     }
                     : new Dictionary<string, object?>(links) { ["id"] = id }),
                 attack = view?["queue_attack"].Copy(),
@@ -210,6 +213,7 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
                 failed = checkResults.Where(source => source.Items is null).Select(source => source.Key)
             });
         }
+        if (query.Section is { } section) result["section"] = section;
         return result;
 
         async Task<IReadOnlyList<JsonObject>> ReadProblems()
@@ -270,7 +274,7 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
         async Task<WeakSpot[]?> ReadAdWeakSpots(HomeReport? report, string tab)
         {
             var ids = Ids(report);
-            if (!openQueue || ad is null || report is null || ids.Length == 0) return [];
+            if (!includeContext || !openQueue || ad is null || report is null || ids.Length == 0) return [];
             var definition = AdV2Endpoints.Definitions[report.Key];
             bool Fields(IEnumerable<string> required) => report.Fields(ids, required.ToArray());
             if (!Fields(AdV2Endpoints.Strings(definition?["view_fields"]?[tab])

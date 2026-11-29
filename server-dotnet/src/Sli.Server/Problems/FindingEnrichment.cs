@@ -179,7 +179,7 @@ public sealed partial class ProblemRepository
     }
     internal const string IdentityLabelsSql = """
             select request.request_index,candidate.*
-            from jsonb_to_recordset(@requests::jsonb) as request(request_index integer,domain_id bigint,sid text,at_utc timestamptz)
+            from jsonb_to_recordset(@requests::jsonb) as request(request_index integer,domain_id bigint,sid text,sam text,at_utc timestamptz)
             join lateral (
               select distinct on(version.entity_id,coalesce(nullif(btrim(version.attributes_json->'attributes'->>'display_name'),''),nullif(btrim(version.attributes_json->'attributes'->>'sam_account_name'),'')))
                 version.entity_id,version.source_run_id,run.observed_at_utc,
@@ -187,8 +187,12 @@ public sealed partial class ProblemRepository
               from ad_context_entity_aliases alias join ad_context_entity_versions version on version.entity_id=alias.entity_id
               join ad_context_runs run on run.run_id=version.source_run_id and run.status='completed'
               join ad_context_sections section on section.run_id=run.run_id and section.section_name=version.source_section and section.status='complete'
-              where alias.domain_id=request.domain_id and run.domain_id=request.domain_id and alias.alias_type='object_sid' and alias.normalized_value=request.sid
-                and lower(version.attributes_json->'identity'->>'object_sid')=request.sid and version.attributes_json->'identity'->>'kind' in ('ad_user','ad_group')
+              where alias.domain_id=request.domain_id and run.domain_id=request.domain_id and (
+                    (alias.alias_type='object_sid' and alias.normalized_value=request.sid
+                        and lower(version.attributes_json->'identity'->>'object_sid')=request.sid)
+                    or (alias.alias_type='sam_account_name' and alias.normalized_value=lower(request.sam)
+                        and lower(version.attributes_json->'attributes'->>'sam_account_name')=lower(request.sam)))
+                and version.attributes_json->'identity'->>'kind' in ('ad_user','ad_group')
                 and version.source_section in ('directory_accounts','directory_group_graph','privileged_membership') and version.valid_from_utc<=request.at_utc
                 and (version.valid_to_utc is null or version.valid_to_utc>request.at_utc) and run.observed_at_utc<=request.at_utc
               order by version.entity_id,label,run.observed_at_utc desc limit 2

@@ -240,6 +240,7 @@ export const en: Record<MessageKey, string> = {
   "problems.queue.latest": "Last seen",
   "problems.queue.evidence": "Evidence",
   "problems.queue.proof": "Evidence",
+  "problems.queue.grounds": "Grounds",
   "problems.queue.status": "State",
   "problems.queue.owner": "Assignee",
   "problems.queue.search": "Problem, object, rule",
@@ -267,6 +268,11 @@ export const en: Record<MessageKey, string> = {
   "problems.queue.moreValues": "+{count}",
   "problems.queue.sprayTitle": "Password spray",
   "problems.queue.bruteSuccessTitle": "Sign-in after repeated password attempts",
+  "problems.queue.credentialsChecked": "Credential check",
+  "problems.queue.sourceCount": "{address} · {count} recorded failures",
+  "problems.queue.moreSources": "{count} more",
+  "problems.queue.ruleReplaced": "Closed automatically because the rule was replaced",
+  "problems.queue.problemMerged": "Closed automatically because this problem was merged",
   "problems.queue.attackAccounts.one": "{count} account",
   "problems.queue.attackAccounts.few": "{count} accounts",
   "problems.queue.attackAccounts.many": "{count} accounts",
@@ -7321,7 +7327,6 @@ export const en: Record<MessageKey, string> = {
   "home.lastSeen": "Last seen",
   "home.assignee": "Assignee",
   "home.assignee.mixed": "Multiple",
-  "home.changes.empty": "No records in the selected period",
 
   // pages:setup — keys of this area go right below this line
   "setup.domain.fqdnPlaceholder": "Your domain's full DNS name",

@@ -75,9 +75,10 @@ it("expands repeat rows in place and opens exact evidence", async () => {
   await user.click(attack);
   const panel = await problemPage("Password spray · 192.0.2.28 · 12 accounts · 64 attempts");
   expect(await within(panel).findByText("Failed logon · 4625")).toBeTruthy();
+  expect(within(panel).queryByText("120519")).toBeNull();
+  await user.click(within(panel).getByRole("button", { name: "Failed logon · 4625" }));
   expect(within(panel).getByText("Security")).toBeTruthy();
   expect(within(panel).getByText("120519")).toBeTruthy();
-  await user.click(within(panel).getByRole("button", { name: "Failed logon · 4625" }));
   expect(within(panel).getByRole("link", { name: t("problems.queue.original") }).getAttribute("href")).toBe("/app/events/712");
   expect(within(panel).getByRole("link", { name: "Open in event journal" }).getAttribute("href"))
     .toBe("/app/report/events.journal?finding=41&domain=7&hide_open_problem_evidence=off");
@@ -144,10 +145,13 @@ it("shows a 14-account spray and a distinct brute-force problem with 38 sources"
   await user.click(bruteLink);
   const panel = await problemPage();
   expect(within(panel).queryByText(/Block .* at the firewall/)).toBeNull();
-  expect(within(panel).getByText((value) => value.includes(addresses.at(-1)!))).toBeTruthy();
+  const more = within(panel).getByText(t("problems.queue.moreSources", { count: 35 }));
+  expect(more.closest("details")?.hasAttribute("open")).toBe(false);
+  await user.click(more);
+  expect(more.closest("details")?.hasAttribute("open")).toBe(true);
   expect(within(panel).queryByRole("button", { name: "Assign" })).toBeNull();
   await within(panel).findByRole("table", { name: "Events" });
-  expect(within(panel).queryByText("n7e0278")).toBeNull();
+  expect(within(panel).getByText("n7e0278")).toBeTruthy();
   await user.click(screen.getByRole("button", { name: "Close problem" }));
   const sprayLink = screen.getByRole("link", { name: "Password spray" });
   expect(sprayLink.getAttribute("href")).toContain("problem=1694");
@@ -159,6 +163,33 @@ it("omits the evidence column if a password finding has only a retained sample c
   renderQueue(() => page([{ ...problem, evidence_total: 50, queue_attack: { ...problem.queue_attack, event_count: null } }]));
   await screen.findByRole("link", { name: "Password spray" });
   expect(screen.queryByRole("columnheader", { name: "Evidence" })).toBeNull();
+});
+
+it("opens the exact grouped problem from Home even when it is absent from the queue page", async () => {
+  const grouped = { ...problem, id: 89, severity: "critical", queue_attack: {
+    accounts: ["Example Administrator"], addresses: ["192.0.2.28"], event_count: 64, successful_sign_in: true,
+  }, rule_code: "semantic.qw.password-brute-force" };
+  const detail = vi.spyOn(api, "reportV2Data").mockImplementation(async (_, params) =>
+    page(params.get("id") === "89" && params.get("fold") === "true" ? [second, grouped] : [second]));
+  vi.spyOn(api, "reportV2Definition").mockResolvedValue(definition);
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([{ ...evidence, event_id: 4624, account: "Example Administrator" }]));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><OverlayProvider>
+    <ReportRenderer reportKey={key} initialSearch="domain=7&problem=89&group=1&queue_view=open"/>
+  </OverlayProvider></QueryClientProvider>);
+  const panel = await problemPage("Sign-in after repeated password attempts · Example Administrator");
+  expect(await within(panel).findByText(/4624/)).toBeTruthy();
+  expect(detail.mock.calls.some(([, params]) => params.get("id") === "89" && params.get("fold") === "true")).toBe(true);
+  expect(vi.mocked(api.reportV2Detail).mock.calls[0][1]).toBe("89");
+});
+
+it("focuses Events when the count opens a card and hides an entirely missing source column", async () => {
+  const user = userEvent.setup();
+  renderQueue();
+  await user.click(await screen.findByRole("button", { name: "Attempts: 64" }));
+  await screen.findByRole("table", { name: "Events" });
+  expect(document.activeElement?.textContent).toBe("Events");
+  expect(screen.queryByRole("columnheader", { name: t("problems.queue.from") })).toBeNull();
 });
 
 it("opens the finding's evidence period and links back to the same problem", async () => {
@@ -246,7 +277,7 @@ it("renders the retained ACL evidence alongside exact events", async () => {
   }]));
   await user.click(await screen.findByRole("link", { name: "Password spray" }));
   const panel = await problemPage();
-  expect(await within(panel).findByText("120519")).toBeTruthy();
+  expect(await within(panel).findByRole("button", { name: "Failed logon · 4625" })).toBeTruthy();
   expect(within(panel).getByText("Shared/Finance")).toBeTruthy();
   expect(within(panel).getByText(t("evidence.acl.unavailable"))).toBeTruthy();
 });
@@ -257,7 +288,7 @@ it("shows available evidence to a reader without offering workflow actions", asy
   renderQueue();
   await user.click(await screen.findByRole("link", { name: "Password spray" }));
   const panel = await problemPage();
-  expect(await within(panel).findByText("120519")).toBeTruthy();
+  expect(await within(panel).findByRole("button", { name: "Failed logon · 4625" })).toBeTruthy();
   expect(within(panel).queryByRole("button", { name: "Change state" })).toBeNull();
   expect(within(panel).queryByRole("button", { name: "Defer" })).toBeNull();
   expect(screen.queryByText("Export CSV")).toBeNull();

@@ -55,9 +55,9 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
-function show(respond: (url: string) => HomePeriod | Response = () => example) {
+function show(respond: (url: string) => HomePeriod | Response | Promise<HomePeriod> = () => example) {
   const request = vi.fn(async (url: string) => {
-    const result = respond(url);
+    const result = await respond(url);
     return result instanceof Response ? result : Response.json(result);
   });
   vi.stubGlobal("fetch", request);
@@ -143,8 +143,8 @@ it("updates the previous window without losing the current open queue", async ()
   } : example);
   await screen.findByText("admin-example");
   fireEvent.click(screen.getByRole("button", { name: t("home.period.previous") }));
-  await screen.findByText(t("home.changes.empty"));
-  expect(screen.getByRole("table", { name: t("home.problems") })).toBeTruthy();
+  expect(await screen.findByRole("table", { name: t("home.problems") })).toBeTruthy();
+  expect(screen.queryByRole("table", { name: t("home.changes") })).toBeNull();
   const query = new URL(request.mock.calls[1][0], "http://localhost").searchParams;
   expect(query.get("from")).toBe("2026-11-20T02:00:00.000Z");
   expect(query.get("to")).toBe("2026-11-21T02:00:00.000Z");
@@ -154,6 +154,28 @@ it("omits Weak spots when every check passed", async () => {
   show(() => ({ ...example, weak_spots: { ...example.weak_spots, items: [] } }));
   await screen.findByRole("table", { name: t("home.problems") });
   expect(screen.queryByRole("heading", { name: t("home.weakSpots") })).toBeNull();
+});
+
+it("omits the changes panel when the selected period has no changes", async () => {
+  show(() => ({ ...example, changes: { ...example.changes, items: [] } }));
+  await screen.findByRole("table", { name: t("home.problems") });
+  expect(screen.queryByRole("heading", { name: t("home.changes") })).toBeNull();
+  expect(screen.queryByRole("link", { name: t("home.domainChanges") })).toBeNull();
+});
+
+it("paints the queue while checks and changes are still being read", async () => {
+  let finishContext!: (value: HomePeriod) => void;
+  const pendingContext = new Promise<HomePeriod>((resolve) => { finishContext = resolve; });
+  const request = show((url) => url.includes("section=context") ? pendingContext
+    : { ...example, section: "queue", changes: null, weak_spots: null });
+  await screen.findByRole("link", { name: example.problems.items[0].fact });
+  expect(screen.queryByRole("table", { name: t("home.changes") })).toBeNull();
+  await waitFor(() => expect(request.mock.lastCall?.[0]).toContain("section=context"));
+  const bounds = new URL(request.mock.lastCall![0], "http://localhost").searchParams;
+  expect(bounds.get("from")).toBe(example.from);
+  expect(bounds.get("to")).toBe(example.to);
+  finishContext({ ...example, section: "context" });
+  await screen.findByRole("table", { name: t("home.changes") });
 });
 
 it("hides assignment controls for a single operator with a saved unassigned filter", async () => {
