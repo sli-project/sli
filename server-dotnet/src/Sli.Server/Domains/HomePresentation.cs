@@ -85,6 +85,26 @@ internal static class HomePresentation
             ? DisplayName(ProblemPresentation.RuleMessage(finding, "title", query.Language).Text("text")) : null);
     }
 
+    internal static (string? Name, string? Fact) QueueProblem(JsonObject row, string language)
+    {
+        var name = DisplayName(row.Text("entity_text"));
+        var title = DisplayName(row.Text("title_text"));
+        var attack = row["queue_attack"];
+        if (attack is null) return (name, title);
+        const string presentation = "security.problems.presentation.";
+        string type = row.Text("rule_code") == "semantic.qw.password-spray" || attack.Boolean("source_attack") == true
+            ? "spray_title" : attack.Boolean("successful_sign_in") == true ? "qw.password-success.title" : "brute_title";
+        title = ProblemPresentation.Message(presentation + type, language).Text("text");
+        var culture = CultureInfo.GetCultureInfo(DomainHttp.SelectEnglish(language) ? "en" : "ru");
+        string Quantity(string key, long count) => ProblemPresentation.Message("home.period.problem." + key, language,
+            new() { ["count"] = count.ToString("N0", culture) }).Text("text")!;
+        long accounts = attack.Number("account_count");
+        name = accounts > 1 ? Quantity("accounts", accounts)
+            : DisplayName((attack["accounts"] as JsonArray)?.FirstOrDefault()?.ToString()) ?? name;
+        long attempts = attack.Number("event_count");
+        return (name, attempts > 0 ? string.Join(" · ", new[] { title, Quantity("attempts", attempts) }.OfType<string>()) : title);
+    }
+
     internal static JsonObject Finding(JsonObject finding, string language = "", bool identity = true, bool technical = true)
     {
         finding = finding.DeepClone().AsObject();

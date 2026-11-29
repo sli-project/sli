@@ -75,7 +75,11 @@ internal sealed partial class SemanticProduction
                 {
                     dcEvidence = (await session.QueryAsync("select public.read_dc_catalog_action401($1,$2,$3) as evidence", ct,
                         policy.Id, policy.Version, Guid.Parse(sourceId))).Single()?["evidence"] as JsonObject;
-                    if (dcEvidence is null)
+                    if (dcEvidence is null ||
+                        dcEvidence.Flag("host_eligible") && policy.Id == "l1-dc-scheduled-task-created" &&
+                        (dcEvidence.Text("name") ?? "").Trim().StartsWith(@"\Microsoft\Windows\", StringComparison.OrdinalIgnoreCase) &&
+                        (dcEvidence.Text("actor") ?? "").Trim().Equals((dcEvidence.Text("host") ?? "").Split('.')[0] + "$", StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(dcEvidence.Text("host")))
                     {
                         await Complete(session, "semantic_risk_evaluation_jobs", "evaluation_status", job, ct);
                         await tx.CommitAsync(ct);
