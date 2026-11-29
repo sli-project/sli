@@ -32,13 +32,14 @@ public sealed class AdReportAdditionsTests
     static JsonObject Agent() => Obj(new { entity_id = 1, domain_id = 2, object_guid = Guid1,
         created_at = Iso(Now.AddDays(-10)), bound_at = Iso(Now.AddDays(-10)), last_seen = Iso(Now.AddMinutes(-3)), version = "1.2.3", status = "active" });
     static JsonObject Status(List<JsonObject>? agents, JsonObject? host = null, long domain = 2, DateTimeOffset? at = null) =>
-        AdComputerPosture.Agent(host ?? HostObject(), domain, new(agents), at ?? Now);
+        AdComputerPosture.Agent(host ?? HostObject(), domain, new(agents), at);
 
     [Fact] public void Registry_matches_only_domain_and_explicit_identity_and_rejects_ambiguity()
     {
-        Assert.Equal("installed", Status([Agent()]).Text("state"));
+        Assert.Equal("installed", Status([Agent()], at: Now).Text("state"));
         Assert.Equal("absent", Status([Agent()], domain: 3).Text("state"));
-        Assert.Equal("absent", Status([Agent()], Obj(new { object_guid = "different", display_name = "same" })).Text("state"));
+        Assert.Equal("absent", Status([Agent()], Obj(new { entity_id = 2, object_guid = "different", display_name = "same" })).Text("state"));
+        Assert.Equal("computer_identity_unresolved", Status([Agent()], Obj(new { object_guid = "different", display_name = "same" })).Text("reason"));
         var conflicting = Agent(); conflicting["entity_id"] = 3;
         Assert.Equal("unknown", Status([Agent(), conflicting]).Text("state"));
     }
@@ -49,16 +50,17 @@ public sealed class AdReportAdditionsTests
         foreach (var registry in new List<JsonObject>?[] { null, [unbound], Enumerable.Range(0, 10001).Select(_ => Agent()).ToList() })
             Assert.Equal("unknown", Status(registry).Text("state"));
         Assert.Equal("absent", Status([]).Text("state"));
+        Assert.Equal("historical_registry_unknown", Status([], at: Now).Text("reason"));
     }
 
     [Fact] public void Silent_and_future_signals_preserve_unknown_age_and_historical_registration()
     {
         var row = Agent(); row["last_seen"] = Iso(Now.AddDays(-3));
-        var status = Status([row]); Assert.Equal("silent", status.Text("state")); Assert.Equal(3 * 86400, status.Int("age_seconds"));
-        row["last_seen"] = Iso(Now.AddSeconds(1)); Assert.Null(Status([row])["age_seconds"]);
+        var status = Status([row], at: Now); Assert.Equal("silent", status.Text("state")); Assert.Equal(3 * 86400, status.Int("age_seconds"));
+        row["last_seen"] = Iso(Now.AddSeconds(1)); Assert.Null(Status([row], at: Now)["age_seconds"]);
         foreach (string field in new[] { "created_at", "bound_at" })
-        { row = Agent(); row[field] = Iso(Now.AddDays(1)); Assert.Equal("unknown", Status([row]).Text("state")); }
-        Assert.Null(Status([Agent()])["version"]);
+        { row = Agent(); row[field] = Iso(Now.AddDays(1)); Assert.Equal("unknown", Status([row], at: Now).Text("state")); }
+        Assert.Null(Status([Agent()], at: Now)["version"]);
     }
 
     [Fact] public void Latest_present_instance_wins_and_only_confirmed_removal_proves_absence()
@@ -67,9 +69,9 @@ public sealed class AdReportAdditionsTests
         Assert.Equal("absent", Status([removed]).Text("state"));
         Assert.Equal("installed", Status([removed], at: Now.AddDays(-1)).Text("state"));
         var live = Agent(); live["last_seen"] = Iso(Now.AddMinutes(-1));
-        Assert.Equal(60, Status([removed, live]).Int("age_seconds"));
+        Assert.Equal(60, Status([removed, live], at: Now).Int("age_seconds"));
         var silent = Agent(); silent["last_seen"] = Iso(Now.AddDays(-3));
-        Assert.Equal("installed", Status([silent, live]).Text("state"));
+        Assert.Equal("installed", Status([silent, live], at: Now).Text("state"));
     }
 
     [Fact] public void Dns_requires_observed_source_and_valid_date_in_inventory_and_preview()
@@ -171,11 +173,18 @@ public sealed class AdReportAdditionsTests
         await Snapshot(db, false, 3, Now, [Computer(1), Computer(2), Computer(3), disabled]);
         var result = await Store(pg).ReadAsync(Request("ad.computers.v6", "checks") with { Principal = new("session", 1, "operator") }, _ => true, Ct);
         var check = result["items"]!.AsArray().Single(r => r!.Text("key") == "no_sli_agent")!;
-        Assert.Equal(2, check.Int("total")); Assert.Equal(1, check.Int("new_count")); Assert.Equal("medium", check.Text("severity")); Assert.Null(check["change"]);
-        Assert.All(check["objects"]!.AsArray(), o => Assert.Equal("absent", o!["sli_agent"]!.Text("state")));
-        Assert.NotNull(check["objects"]![0]!["dns_ip"]);
-        Assert.Equal("192.0.2.1", check["objects"]![0]!["dns_ip"]!["addresses"]![0]!.ToString());
+        Assert.Equal(1, check.Int("total"));
+        Assert.Equal(1, check.Int("not_evaluated_count"));
+        Assert.Null(check["previous_total"]); Assert.Null(check["new_count"]);
+        Assert.Equal("medium", check.Text("severity")); Assert.Null(check["change"]);
+        var absent = Assert.Single(check["objects"]!.AsArray())!;
+        Assert.Equal("synthetic-host-1", absent.Text("name"));
+        Assert.Equal("absent", absent["sli_agent"]!.Text("state"));
+        Assert.Equal("192.0.2.1", absent["dns_ip"]!["addresses"]![0]!.ToString());
         var inventory = await Store(pg).ReadAsync(Request("ad.computers.v6", "computers"), _ => true, Ct);
+        var unresolved = inventory["items"]!.AsArray().Single(item => item!.Text("display_name") == "synthetic-host-2")!;
+        Assert.Equal("unknown", unresolved["sli_agent"]!.Text("state"));
+        Assert.Equal("computer_identity_unresolved", unresolved["sli_agent"]!.Text("reason"));
         string?[] enabledWithoutAgent = inventory["items"]!.AsArray()
             .Where(item => AdInventoryRows.Bool(item?["enabled"]) == true && item?["sli_agent"]?.Text("state") == "absent")
             .Select(item => item!.Text("display_name")).Order().ToArray();

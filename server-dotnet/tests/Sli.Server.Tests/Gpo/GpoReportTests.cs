@@ -121,6 +121,45 @@ public sealed class GpoReportTests
         Assert.Equal("S-1-5-21-100000001-200000002-300000003-1001", permission.Text("trustee_sid"));
     }
     [Fact]
+    public async Task Policy_card_exposes_inherited_scope_wmi_and_ace_subjects()
+    {
+        var snapshot = ReviewSnapshot();
+        var policy = Assert.Single(snapshot.Rows("gpos"));
+        policy["wmi_filter_id"] = "filter";
+        snapshot["scopes"] = JsonNode.Parse("""
+            [{"id":"domain","name":"example.test","scope_type":"domain","distinguished_name":"DC=example,DC=test","gpo_inheritance_blocked":false},
+             {"id":"ou","name":"Workstations","scope_type":"ou","distinguished_name":"OU=Workstations,DC=example,DC=test","gpo_inheritance_blocked":false}]
+            """);
+        snapshot["links"] = JsonNode.Parse("""
+            [{"id":"link","gpo_id":"synthetic-policy","scope_id":"domain","scope_name":"example.test","order":1,"enabled":true,"enforced":false}]
+            """);
+        snapshot["wmi_filters"] = JsonNode.Parse("""
+            [{"id":"filter","name":"Windows servers","source_state":{"status":"observed"},"queries":[{"namespace":"root\\cimv2","query":"SELECT * FROM Win32_OperatingSystem"}]}]
+            """);
+        snapshot["permissions"] = JsonNode.Parse("""
+            [{"id":"edit","gpo_id":"synthetic-policy","trustee_name":"Example Operators","trustee_sid":"S-1-5-21-100000001-200000002-300000003-1001","permission":"GpoEdit"}]
+            """);
+        snapshot["acl"] = JsonNode.Parse("""
+            [{"id":"ace","gpo_id":"synthetic-policy","ace_index":0,"trustee_sid":"S-1-5-21-100000001-200000002-300000003-1001",
+              "access_mask":262144,"access_control_type":"Deny","inherited":true}]
+            """);
+        var store = new Store { Pair = new JsonObject { ["state"] = "available", ["current"] = snapshot, ["domain_id"] = 1 } };
+        var result = await GpoReport.QueryAsync(store, [1], Request(tab: "gpos") with { PolicyId = "synthetic-policy" }, TestContext.Current.CancellationToken);
+        var card = result["collections"];
+        var inherited = Assert.Single(card.Rows("links"), row => row.True("inherited"));
+        Assert.Equal("ou", inherited.Text("scope_type"));
+        Assert.Equal("example.test → Workstations", inherited.Text("path"));
+        Assert.Equal(1, inherited.Number("order"));
+        Assert.Equal("Windows servers", inherited.Text("wmi_name"));
+        Assert.Equal("observed", inherited.Text("wmi_state"));
+        var ace = Assert.Single(card.Rows("aces"));
+        Assert.True(ace.True("inherited"));
+        Assert.True(ace.True("denied"));
+        Assert.Equal("Example Operators", ace.Text("trustee_name"));
+        Assert.Contains(ace["rights"]!.AsArray(), right => right!.ToString() == "modify_permissions");
+    }
+
+    [Fact]
     public async Task Inventory_counts_the_setting_rows_visible_in_the_policy_card()
     {
         var snapshot = ReviewSnapshot();

@@ -52,6 +52,12 @@ internal static class GpoReport
             var data=request.Tab=="linked_scopes"?GpoEffectiveAccess.LinkedScopes(effectiveSnapshot,request.Query):GpoEffectiveAccess.Analyze(effectiveSnapshot,await store.GraphAsync(effectiveSnapshot,domains,ct),request.Tab,request.Query);
             var rows=Array(data.Rows("items").Where(r=>Contains(r,request.Query)));string state=data.Text("state");if(state=="ok"&&rows.Count==0) state="empty";if(snapshot.Text("collection_status") is not ("complete" or "completed")) state="partial";
             var coverage=data["coverage"]!.AsObject().Copy();coverage["observed_at_utc"]=snapshot["observed_at"]?.DeepClone();coverage["freshness_threshold_seconds"]=129600;coverage["passport"]="docs/GPO_REPORT_PASSPORT.md";
+            if(request.Tab=="linked_scopes")
+            {
+                coverage["domain_id"]=pair["domain_id"]?.DeepClone();
+                coverage["snapshot_id"]=pair["snapshot_id"]?.DeepClone();
+                coverage["domain_fqdn"]=GpoPolicyCard.Bounded(snapshot["scope"]?["domain"]);
+            }
             var times=new[]{snapshot.Text("observed_at"),coverage["graph"].Text("observed_at_utc")}.Where(t=>t.Length>0).Select(Stamp).ToArray();
             DateTimeOffset? stale=times.Length>0?times.Min().AddHours(36):null;
             if(state is "ok" or "empty"&&stale<DateTimeOffset.UtcNow) state="stale";coverage["stale_since_utc"]=state=="stale"&&stale.HasValue?JsonValue.Create(Iso(stale.Value)):null;
@@ -90,6 +96,7 @@ internal static class GpoReport
         return Result(resultState,Array(items),new JsonObject { ["state"]=status.Length>0?status:"unknown",
             ["observed_at_utc"]=(pair["observed_at_utc"] ?? snapshot["observed_at"])?.DeepClone(),
             ["snapshot_id"]=pair["snapshot_id"]?.DeepClone(),["domain_id"]=pair["domain_id"]?.DeepClone(),
+            ["domain_fqdn"]=GpoPolicyCard.Bounded(snapshot["scope"]?["domain"]),
             ["snapshots"]=pair["state"]?.DeepClone(),["missing_sources"]=Array(missing) },collections,limits,listed.Total,metrics);
     }
 }

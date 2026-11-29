@@ -50,7 +50,9 @@ function computerPreview(row: Row): ComputerPreview {
   return { ...row, name: text(row.name), domain_name: text(row.domain_name), computer_type: text(row.computer_type) };
 }
 
-function CheckObjects({ check, onSelect, params }: { check: Check; onSelect: (row: Row) => void; params: string }) {
+function CheckObjects({ check, onSelect, params, entityHref }: {
+  check: Check; onSelect: (row: Row) => void; params: string; entityHref?: (row: Row) => string | null;
+}) {
   const [full, setFull] = useState(false);
   const { timeZone } = useTimeZone();
   const matches = useInfiniteQuery({
@@ -73,12 +75,16 @@ function CheckObjects({ check, onSelect, params }: { check: Check; onSelect: (ro
   const page = matches.data?.pages[0];
   const rows = full && page ? matches.data!.pages.flatMap((item) => item.items.map(computerPreview)) : check.objects;
   const columns: TableColumn<ComputerPreview>[] = [
-      { key: "name", label: t("reports.v2.ad.computers.v6.columns.display_name.label"), render: (obj) => <>
-        <button type="button" className="sli-ds-button" data-variant="ghost" onClick={() => onSelect({ ...obj, display_name: obj.name,
-          account_state: obj.enabled === true ? "enabled" : obj.enabled === false ? "disabled" : "unknown",
-          reasons: [{ label: check.title }] })}>{obj.name ?? t("table.noValue")}</button>
-        <div className="sli-ds-muted">{obj.domain_name ?? t("table.noValue")}</div>
-      </> },
+      { key: "name", label: t("reports.v2.ad.computers.v6.columns.display_name.label"), render: (obj) => {
+        const href = entityHref?.(obj);
+        return <>
+          {href ? <a href={href}>{obj.name ?? t("table.noValue")}</a>
+            : <button type="button" className="sli-ds-button" data-variant="ghost" onClick={() => onSelect({ ...obj, display_name: obj.name,
+              account_state: obj.enabled === true ? "enabled" : obj.enabled === false ? "disabled" : "unknown",
+              reasons: [{ label: check.title }] })}>{obj.name ?? t("table.noValue")}</button>}
+          <div className="sli-ds-muted">{obj.domain_name ?? t("table.noValue")}</div>
+        </>;
+      } },
       { key: "computer_type", label: t("reports.ad.computers.role"), render: (obj) => computerRole(obj.computer_type) },
       { key: "dns_ip", label: dnsColumnLabel(rows, timeZone), render: (obj) =>
         (obj.dns_ip as { addresses?: unknown[] } | undefined)?.addresses?.length ? <DnsIp row={obj}/> : t("table.noValue"), mobile: false },
@@ -99,8 +105,8 @@ function CheckObjects({ check, onSelect, params }: { check: Check; onSelect: (ro
   </>;
 }
 
-export function ComputerChecks({ result, onSelect, params }: {
-  result?: ReportResultDto; onSelect: (row: Row) => void; params: string;
+export function ComputerChecks({ result, onSelect, params, entityHref }: {
+  result?: ReportResultDto; onSelect: (row: Row) => void; params: string; entityHref?: (row: Row) => string | null;
 }) {
   const { formatDateTime } = useDateFormatters();
   const checks = (result?.items ?? []).filter((row) => row.section !== "not_evaluated").map(checkModel)
@@ -114,7 +120,7 @@ export function ComputerChecks({ result, onSelect, params }: {
       {check.action ? <p>{check.action}</p> : null}
       {check.key === "no_sli_agent" ? <ComputerGpoPlan rows={check.objects}/> : null}
       {check.actor ? <p className="sli-ds-muted">{t("reports.ad.computers.actor")}: {check.actor}</p> : null}
-      <CheckObjects check={check} onSelect={onSelect} params={params}/>
+      <CheckObjects check={check} onSelect={onSelect} params={params} entityHref={entityHref}/>
     </>,
   });
   const hygiene = checks.filter((check) => check.severity === "low");

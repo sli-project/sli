@@ -177,6 +177,23 @@ public sealed class GpoEndpointTests
     {
         var store=new GpoReportTests.Store();using var host=await Host(store,scope:"{\"kind\":\"server\",\"ids\":[1]}");using var client=host.GetTestClient();using var response=await client.GetAsync(Prefix+"/data",TestContext.Current.CancellationToken);Assert.Equal(HttpStatusCode.Forbidden,response.StatusCode);Assert.Contains("report_scope_not_executable",await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));Assert.Equal(0,store.Reads);
     }
+
+    [Theory]
+    [InlineData("linked_scopes")]
+    [InlineData("changes")]
+    public async Task Alternate_inventory_tabs_are_narrowed_to_the_requested_authorized_domain(string tab)
+    {
+        var store = new GpoReportTests.Store();
+        using var host = await Host(store, scope: """{"kind":"domain","ids":[1,2]}""");
+        using var client = host.GetTestClient();
+        var ct = TestContext.Current.CancellationToken;
+        using var denied = await client.GetAsync(Prefix + $"/data?tab={tab}&domain=3", ct);
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        Assert.Equal(0, store.Reads);
+        using var allowed = await client.GetAsync(Prefix + $"/data?tab={tab}&domain=2", ct);
+        Assert.Equal(HttpStatusCode.OK, allowed.StatusCode);
+        Assert.Equal(2L, Assert.Single(store.Domains ?? []));
+    }
     [Fact]
     public async Task Policy_card_and_history_use_the_selected_granted_domain()
     {

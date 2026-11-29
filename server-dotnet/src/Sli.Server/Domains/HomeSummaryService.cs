@@ -3,13 +3,14 @@ using Sli.Server.Access;
 using Sli.Server.Ad;
 using Sli.Server.Auth;
 using Sli.Server.Gpo;
+using Sli.Server.Problems;
 using static Sli.Server.Domains.HomeJson;
 
 namespace Sli.Server.Domains;
 
 public sealed class HomeSummaryService(IHomeSummaryAccess access, IDomainRepository domains, HomeSummaryReaders reads,
     IGpoReadStore? gpo = null, IConfiguration? configuration = null, ILogger<HomeSummaryService>? logger = null,
-    IAdV2Store? ad = null)
+    IAdV2Store? ad = null, IProblemRepository? problems = null, IAdReportStore? changes = null)
 {
     public async Task<JsonObject> BuildAsync(Principal principal, HomeSummaryQuery query, CancellationToken ct)
     {
@@ -30,7 +31,7 @@ public sealed class HomeSummaryService(IHomeSummaryAccess access, IDomainReposit
         var selected = await domains.ReadAsync(permitted, ct);
         if (query.Domain is { } selectedId && !selected.Any(d => d.Id == selectedId)) throw new HomeQueryException("domain_scope_denied", 403);
         if (query.Contract == "v3") return await new HomeDecisionSummary(reads).Build(queue, selected, principal, query, ct);
-        if (query.PeriodSummary) return await new HomePeriodSummary(reads, gpo, configuration, logger, ad)
+        if (query.PeriodSummary) return await new HomePeriodSummary(reads, gpo, configuration, logger, ad, problems, changes)
             .Build(reports, selected, principal, query, ct);
         var payload = await Build(reports, selected, query, ct);
         payload["domain_scope"] = Object(new { mode = query.Domain.HasValue ? "domain" : "accessible", domain_id = query.Domain,

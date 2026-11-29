@@ -101,6 +101,40 @@ $changedRows = Convert-GpoReportSettings -Xml $changedXml -GpoId 'gpo-test' -Gpo
     assert {"cpassword", "private_key", "secret", "apikey", "shared_key"} <= set(task["redacted_fields"])
 
 
+def test_security_options_keep_each_registry_value_with_its_key_and_preserve_masking(tmp_path):
+    powershell = shutil.which("powershell") or shutil.which("pwsh")
+    if powershell is None:
+        pytest.skip("PowerShell is unavailable")
+    module = tmp_path / MODULE.name
+    module.write_text(MODULE.read_text(encoding="utf-8-sig"), encoding="utf-8-sig")
+    runner = tmp_path / "security-options.ps1"
+    runner.write_text(r'''
+param($ModulePath)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+Import-Module $ModulePath -Force
+[xml]$xml = @'
+<GPO><Computer><ExtensionData><Extension><Name>Security</Name>
+<SecurityOptions><KeyName>MACHINE\System\CurrentControlSet\Services\LanManServer\Parameters\EnableSecuritySignature</KeyName><SettingNumber>1</SettingNumber></SecurityOptions>
+<SecurityOptions><KeyName>MACHINE\System\CurrentControlSet\Services\LanManServer\Parameters\RequireSecuritySignature</KeyName><SettingNumber>0</SettingNumber></SecurityOptions>
+<SecurityOptions><KeyName>MACHINE\Software\Synthetic\private_key</KeyName><SettingString>synthetic-redaction-marker</SettingString></SecurityOptions>
+</Extension></ExtensionData></Computer></GPO>
+'@
+ConvertTo-SLIGpoV2Settings -Xml $xml -GpoId 'gpo-test' -GpoName 'Synthetic policy' -Side computer -Maximum 100 -ObservedAt '2026-11-29T01:00:00Z' |
+    ConvertTo-Json -Depth 15 -Compress
+''', encoding="utf-8-sig")
+    completed = subprocess.run(
+        [powershell, "-NoProfile", "-NonInteractive", "-File", str(runner), str(module)],
+        capture_output=True, timeout=30, check=True,
+    )
+    result = json.loads(completed.stdout.decode("utf-8-sig"))
+    assert "synthetic-redaction-marker" not in completed.stdout.decode("utf-8-sig")
+    observed = {row["path"].rsplit("\\", 1)[-1]: row["value_display"] for row in result["rows"]}
+    assert observed["EnableSecuritySignature"] == "1"
+    assert observed["RequireSecuritySignature"] == "0"
+    assert "значение скрыто" in observed.values()
+
+
 @pytest.mark.parametrize("name", SENSITIVE_NAMES)
 def test_powershell_sensitive_name_rule_covers_server_cases(name):
     # Keep the cross-language rule aligned without requiring AD access.

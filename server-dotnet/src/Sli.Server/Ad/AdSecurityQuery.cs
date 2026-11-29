@@ -87,16 +87,20 @@ internal sealed class AdSecurityQuery
         if (f.Text("outcome") is {} outcome)
         {
             string mixed = q.Param(AdHistory.Ids("SECURITY_EVENTS_MIXED_OUTCOME_EVENT_IDS"));
+            string changesWithImplicitSuccess = q.Param(AdHistory.Ids("SECURITY_CHANGE_AUDIT_SUCCESS_EVENT_IDS"));
             string Match(string value)
             {
                 var values = AdHistory.Taxonomy["SECURITY_AUDIT_" + value.ToUpperInvariant() + "_KEYWORDS"]!.AsArray().Select(n => n!.GetValue<string>()).ToArray();
                 return $"(lower(coalesce(keywords.value,''))=any({q.Param(values)}) or replace(lower(coalesce(keywords.value,'')),' ','') like '%audit{value}%')";
             }
+            string auditFailure = Match("failure");
             string WithOutcome(string value)
             {
                 var ids = AdHistory.Map("_SECURITY_EVENT_STATIC_OUTCOME_BY_EVENT_ID")
                     .Where(pair => pair.Value?.ToString() == value).Select(pair => int.Parse(pair.Key)).ToArray();
-                return $"(event.event_id=any({q.Param(ids)}) or (event.event_id=any({mixed}) and {Match(value)}))";
+                string mixedOutcome = value == "failure" ? auditFailure : Match(value);
+                string changeOutcome = value == "failure" ? auditFailure : $"not {auditFailure}";
+                return $"(event.event_id=any({q.Param(ids)}) or (event.event_id=any({mixed}) and {mixedOutcome}) or (event.event_id=any({changesWithImplicitSuccess}) and {changeOutcome}))";
             }
             selection += outcome switch
             {

@@ -8,7 +8,7 @@ import { api } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import definitions from "../../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
 import { OverlayProvider } from "../../design-system";
-import { localeRuntime, setLocale } from "../../i18n";
+import { localeRuntime, setLocale, t } from "../../i18n";
 import { ReportRenderer } from "./ReportRenderer";
 
 vi.mock("../App", () => ({
@@ -26,15 +26,15 @@ const definition: ReportDefinitionDto = {
 };
 const page = (items: ReportResultDto["items"], total = items.length): ReportResultDto => ({
   contract_id: "sli.report-result.v2", report_key: key, state: "ok", items, filtered_count: total, has_more: false, next_cursor: null,
-  filter_options: {}, metrics: [], window: {}, coverage: {}, limitations: [], series: { queue_counts: { all: 3, open: 2, active: 1, deferred: 0, resolved: 0 } },
+  filter_options: {}, metrics: [], window: {}, coverage: {}, limitations: [], series: { show_assignment: true, queue_counts: { all: 3, open: 2, active: 1, deferred: 0, resolved: 0 } },
 });
 
 const problem = {
-  id: 41, title_text: "Password spray", severity: "high", status: "new", entity_text: "operator.one", actor_text: "192.0.2.28",
+  id: 41, rule_code: "semantic.qw.password-spray", title_text: "Password spray", severity: "high", status: "new", entity_text: "operator.one", actor_text: "192.0.2.28",
   problem_cohort: '["finding",41]', occurrence_count: 2, evidence_total: 64, last_seen_utc: "2026-11-22T11:52:43Z",
   queue_attack: { accounts: ["operator.one", "operator.two"], addresses: ["192.0.2.28"], account_count: 12, event_count: 64 },
 };
-const second = { ...problem, id: 42, problem_cohort: "", title_text: "Repeated sign-in failures", occurrence_count: 1, queue_attack: null };
+const second = { ...problem, id: 42, rule_code: "synthetic", problem_cohort: "", title_text: "Repeated sign-in failures", occurrence_count: 1, queue_attack: null };
 const third = { ...second, id: 43, status: "active", title_text: "Audit policy changed" };
 const evidence = { event_id: 4625, event_db_id: 712, evidence_id: 712, hostname: "example-dc", time_created_utc: "2026-11-22T11:52:43Z" };
 
@@ -42,7 +42,7 @@ beforeEach(() => { vi.spyOn(localeRuntime, "reload").mockImplementation(() => un
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); });
 
 function renderQueue(data = (params: URLSearchParams) => {
-  if (params.has("id")) return page([{ ...(params.get("id") === "43" ? third : problem), rule_code: "AUTH-04", queue_participant: "operator.one" }]);
+  if (params.has("id")) return page([{ ...(params.get("id") === "43" ? third : problem), queue_participant: "operator.one" }]);
   if (params.has("cohort") || params.get("fold") === "false") return page([problem, second]);
   return page(params.get("queue_view") === "active" ? [third] : [problem, third]);
 }) {
@@ -59,14 +59,16 @@ it("expands repeat rows in place and opens exact evidence", async () => {
   const user = userEvent.setup();
   renderQueue();
   const attack = await screen.findByRole("link", { name: "Password spray" });
+  await user.click(screen.getByText("Table settings"));
   expect(screen.getByRole("checkbox", { name: "Collapse repeats" })).toHaveProperty("checked", true);
+  await user.click(screen.getByText("Table settings"));
   await user.click(screen.getByRole("button", { name: "Expand repeats for #41" }));
   await screen.findByRole("link", { name: /Repeated sign-in failures/ });
   await user.click(screen.getByRole("button", { name: "Collapse repeats for #41" }));
   expect(screen.queryByRole("link", { name: /Repeated sign-in failures/ })).toBeNull();
   await user.click(attack);
-  const panel = await screen.findByRole("dialog", { name: "Password spray · operator.one, operator.two and 10 more" });
-  expect(await within(panel).findByText("4625")).toBeTruthy();
+  const panel = await screen.findByRole("dialog", { name: "Password spray · 192.0.2.28 · 12 accounts · 64 attempts" });
+  expect(await within(panel).findByText("Failed logon")).toBeTruthy();
   expect(within(panel).getByRole("link", { name: "Open in event journal" }).getAttribute("href"))
     .toBe("/app/report/events.journal?finding=41&domain=7&hide_open_problem_evidence=off");
   await user.click(within(panel).getByRole("button", { name: "Next problem" }));
@@ -102,42 +104,42 @@ it("shows filter counts and requests the selected severity and domain", async ()
   });
 });
 
-it("shows short attack titles, two values per cell and the full attempt totals", async () => {
-  setLocale("ru");
+it("shows a 14-account spray and a distinct brute-force problem with 38 sources", async () => {
   const user = userEvent.setup();
-  const accounts = Array.from({ length: 18 }, (_, index) => `test-user${String(index + 1).padStart(2, "0")}`);
-  const addresses = Array.from({ length: 21 }, (_, index) => `198.51.100.${index + 10}`);
-  const sprayTitle = "Попытки входа с адреса 192.0.2.28 · 18 учётных записей · 2\u00a0002 попытки";
-  const bruteTitle = "Подбор пароля к учётной записи Администратор · 21 адрес · 111\u00a0890 попыток";
-  const spray = { ...problem, id: 1694, title_text: sprayTitle, rule_code: "semantic.qw.password-spray", evidence_total: 50,
-    occurrence_count: 2002, queue_attack: { accounts, addresses: ["192.0.2.28"], account_count: 18, event_count: 2002 } };
-  const brute = { ...problem, id: 1689, title_text: bruteTitle, rule_code: "semantic.qw.password-brute-force", evidence_total: 50,
-    occurrence_count: 111890, queue_attack: { accounts: ["Администратор", "АДМИНИСТРАТОР", "администратор", "test-alias"], addresses, address_count: 21, event_count: 111890 } };
-  renderQueue((params) => page(params.has("id") ? [params.get("id") === "1694" ? spray : brute] : [spray, brute]));
+  const accounts = Array.from({ length: 14 }, (_, index) => `test-user${String(index + 1).padStart(2, "0")}`);
+  const addresses = Array.from({ length: 38 }, (_, index) => `198.51.100.${index + 10}`);
+  const spray = { ...problem, id: 1694, rule_code: "semantic.qw.password-brute-force", occurrence_count: 15120,
+    queue_attack: { source_attack: true, accounts, addresses: ["192.0.2.23"], address_count: 1, account_count: 14, event_count: 15120 } };
+  const brute = { ...problem, id: 1689, rule_code: "semantic.qw.password-brute-force", occurrence_count: 880435,
+    queue_attack: { accounts: ["Administrator", "ADMINISTRATOR", "administrator"], addresses, address_count: 38, event_count: 880435 } };
+  renderQueue((params) => {
+    const result = page(params.has("id") ? [params.get("id") === "1694" ? spray : brute] : [brute, spray]);
+    return { ...result, series: { ...result.series, show_assignment: false } };
+  });
 
-  const sprayLink = await screen.findByRole("link", { name: sprayTitle });
-  const bruteLink = screen.getByRole("link", { name: bruteTitle });
-  const sprayRow = within(sprayLink.closest("tr")!);
+  vi.mocked(api.reportV2Detail).mockResolvedValue(page([
+    evidence,
+    { ...evidence, event_id: 4776, evidence_id: 713, event_db_id: 713, source: "n7e0278", subject: "S-1-0-0" },
+  ]));
+  const bruteLink = await screen.findByRole("link", { name: t("security.problems.presentation.brute_title") });
   const bruteRow = within(bruteLink.closest("tr")!);
-  expect(sprayLink.closest("td")?.textContent).toBe(`›${sprayTitle}`);
-  expect(bruteLink.closest("td")?.textContent).toBe(`›${bruteTitle}`);
-  expect(sprayLink.getAttribute("href")).toBe("/app/report/security.problems?id=1694&domain=7");
-  expect(bruteLink.getAttribute("href")).toBe("/app/report/security.problems?id=1689&domain=7");
-  const object = sprayRow.getByText("+16").closest("td");
-  const initiator = bruteRow.getByText("+19").closest("td");
-  expect(object?.textContent).toBe("test-user01, test-user02+16");
-  expect(object?.title).toBe(accounts.join(", "));
-  expect(initiator?.textContent).toBe("198.51.100.10, 198.51.100.11+19");
-  expect(initiator?.title).toBe(addresses.join(", "));
-  expect(sprayRow.getByRole("button", { name: "2\u00a0002 события" })).toBeTruthy();
-  expect(bruteRow.getByRole("button", { name: "111\u00a0890 событий" })).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "50 событий" })).toBeNull();
-  expect(screen.queryByRole("columnheader", { name: "№" })).toBeNull();
-
+  expect(bruteRow.getByText("+37").closest("td")?.textContent).toBe("198.51.100.10+37");
+  expect(bruteRow.getAllByText("Administrator")).toHaveLength(1);
+  expect(bruteRow.getByRole("button", { name: "880,435 events" })).toBeTruthy();
+  expect(screen.queryByRole("columnheader", { name: "Assignee" })).toBeNull();
   await user.click(bruteLink);
   const panel = await screen.findByRole("dialog");
-  expect(within(panel).queryByText("#1689")).toBeNull();
-  expect(within(panel).getByText((content) => content.includes(addresses.join(", ")))).toBeTruthy();
+  expect(within(panel).getByText("Block 198.51.100.10 and 37 other sources at the firewall and check account Administrator.")).toBeTruthy();
+  await user.click(within(panel).getByText("Show all (38)"));
+  expect(within(panel).getByText(addresses.at(-1)!)).toBeTruthy();
+  expect(within(panel).queryByRole("button", { name: "Assign" })).toBeNull();
+  await within(panel).findByRole("table", { name: "Events" });
+  expect(within(panel).queryByText("n7e0278")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Close" }));
+  const sprayLink = screen.getByRole("link", { name: "Password spray" });
+  expect(sprayLink.getAttribute("href")).toContain("problem=1694");
+  await user.click(sprayLink);
+  expect(await screen.findByRole("dialog", { name: "Password spray · 192.0.2.23 · 14 accounts · 15,120 attempts" })).toBeTruthy();
 });
 
 it("omits the evidence column if a password finding has only a retained sample count", async () => {
@@ -176,7 +178,7 @@ it("submits a classified decision and shows who changed state", async () => {
     changed_at: "2026-11-22T11:55:00Z", changed_by: "reviewer", old_status: "new", new_status: "closed",
     note: 'sli.queue:{"classification":"fixed","comment":"Reset password"}' }] : [] }]) : page([{ ...problem, status }, third]));
   await user.click(await screen.findByRole("link", { name: /Password spray/ }));
-  const panel = screen.getByRole("dialog", { name: "Password spray · operator.one, operator.two and 10 more" });
+  const panel = screen.getByRole("dialog", { name: "Password spray · 192.0.2.28 · 12 accounts · 64 attempts" });
   await chooseOption(within(panel).getByLabelText("State", { selector: "button" }), "closed");
   const dialog = screen.getByRole("dialog", { name: "Change state" });
   await chooseOption(within(dialog).getByLabelText("Resolution reason", { selector: "button" }), "fixed");
