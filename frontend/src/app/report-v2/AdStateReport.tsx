@@ -201,7 +201,7 @@ function Parameters({ rows, initialOpen, filters, setFilters, reportKey, params 
         {row.qualification === "failed" ? "✕" : row.qualification === "passed" ? "✓" : row.qualification === "policy_not_defined" ? "–" : "?"}</span>{label(row)}</button> },
     { key: "object", label: copy("object"), render: (row) => <span>{objectLink(row)}</span> },
     { key: "actual", label: copy("actual"), render: (row) => <span>{valueText(row)}</span> },
-    { key: "expected", label: copy("expected"), render: (row) => <span>{expected(row) ?? EMPTY_VALUE}</span> },
+    { key: "expected", label: copy("expected"), render: (row) => <span>{expected(row) ?? copy("no_requirement")}</span> },
     { key: "source", label: copy("source"), render: source },
   ];
   const page = Math.min(requestedPage, Math.max(0, Math.ceil(visible.length / pageSize) - 1));

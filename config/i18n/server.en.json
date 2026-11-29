@@ -1264,7 +1264,7 @@
   "reports.v2.ad.infrastructure.controls.trust.type.label": "Trust type",
   "reports.v2.ad.infrastructure.controls.trust.attributes.label": "Trust attributes",
   "reports.v2.ad.infrastructure.controls.policy_unset": "Organization requirement is not specified",
-  "reports.v2.ad.infrastructure.controls.domain.ldap_signing.expected": "Signing required",
+  "reports.v2.ad.infrastructure.controls.domain.ldap_signing.expected": "LDAP signing must be required",
   "reports.v2.ad.infrastructure.controls.domain.ldap_channel_binding.expected": "Enabled for compatible clients or required for all",
   "reports.v2.ad.infrastructure.controls.replication.last_success_freshness.expected": "Successful replication within 24 hours",
   "reports.v2.ad.infrastructure.controls.replication.state.expected": "The replication check must succeed",

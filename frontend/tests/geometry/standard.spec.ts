@@ -647,6 +647,9 @@ for (const locale of ['ru', 'en']) {
       await expect(history).toHaveCount(0);
 
       const ldapCheck = page.getByRole('button', { name: russian ? ldap.label : 'LDAP signing requirement', exact: true });
+      await expect(ldapCheck.locator('xpath=ancestor::tr').getByRole('cell', {
+        name: russian ? ldap.expected_condition : 'LDAP signing must be required', exact: true,
+      })).toBeVisible();
       await ldapCheck.press('Enter');
       await expect(details.getByText(russian ? ldap.expected_condition : 'LDAP signing must be required', { exact: true })).toBeVisible();
       await expect(details.getByRole('table')).toHaveCount(0);
