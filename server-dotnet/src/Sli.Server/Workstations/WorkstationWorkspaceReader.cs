@@ -180,12 +180,13 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         JsonObject? station = null;
         JsonObject? hardware = null;
         WorkstationActivity? activity = null;
+        string? eventCursor = null;
         try
         {
             await using var db = await connections.OpenAsync(ct);
             await using var tx = await db.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
             await Ws.Exec(db, "set transaction read only; set local statement_timeout='5000ms'; set local jit=off", ct);
-            bool hardwareAvailable = await WorkstationHardwareInventory.AvailableAsync(db, tx, ct);
+            bool hardwareAvailable = part != "events" && await WorkstationHardwareInventory.AvailableAsync(db, tx, ct);
             string basis = Population + ", selected as materialized (select a.* from bound a where " + selected.Sql + ") ";
             string pageSql = basis + ", page as materialized (select * from selected where @p0::text is null or station_id>@p0 order by station_id limit @p1) ";
             List<JsonObject> rows;
@@ -202,9 +203,8 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
                 var reporting = candidates.Where(candidate => CanReadEvents(access, candidate)).ToList();
                 if (reporting.Count > 0)
                 {
-                    var activityByStation = await WorkstationActivityReader.ReadPageAsync(db, c, reporting, journal.ShortRetentionBoundary, ct, highOnly: true);
-                    foreach (var (id, ranked) in activityByStation)
-                        counts[id] = ranked.Notable.Count(fact => fact.Severity == "high");
+                    foreach (var (id, count) in await HighCountsAsync(db, c, reporting, ct))
+                        counts[id] = count;
                 }
 
                 const string rankedPage = """
@@ -262,10 +262,19 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
             else
             {
                 station = rows.Single();
-                if (hardwareAvailable && part != "events") hardware = await WorkstationHardwareInventory.ReadAsync(db, tx, c, station, ct);
-                if (station["journal_available"]!.GetValue<bool>())
+                if (part != "activity" && station["journal_available"]!.GetValue<bool>()
+                    && Ws.Text(c.Params, "event_cursor") is { Length: > 0 } token)
+                    eventCursor = ReportCursor.Decode(token, Binding(c, "events", station));
+                if (hardwareAvailable) hardware = await WorkstationHardwareInventory.ReadAsync(db, tx, c, station, ct);
+                if (station["journal_available"]!.GetValue<bool>() && (part != "events" || c.Params["failed_logons"] is not null))
                     activity = await WorkstationActivityReader.ReadAsync(db, c, station, journal.ShortRetentionBoundary, ct,
-                        aggregateLaunches: part == "activity");
+                        aggregateLaunches: part == "activity", logonsOnly: part == "events");
+                if (part == "activity" && station["journal_available"]!.GetValue<bool>()
+                    && (await HighCountsAsync(db, c, [station], ct)).TryGetValue(station.Text("station_id")!, out int highCount))
+                {
+                    station["high_count"] = highCount;
+                    result["items"]![0]!["high_count"] = highCount;
+                }
             }
             await tx.CommitAsync(ct);
         }
@@ -278,7 +287,7 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         if (station is null) return result;
         var events = part == "activity" && station["journal_available"]!.GetValue<bool>()
             ? ReportResult.Create("events.journal", activity is null ? "not_collected" : "empty")
-            : await EventsAsync(c, station, activity, ct);
+            : await EventsAsync(c, station, activity, eventCursor, ct);
         result["detail"] = new JsonObject
         {
             ["station"] = station.DeepClone(), ["events"] = events, ["hardware"] = hardware,
@@ -295,6 +304,13 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
             }
         };
         return result;
+    }
+
+    private async Task<Dictionary<string, int>> HighCountsAsync(NpgsqlConnection db, ReportQueryContext context,
+        List<JsonObject> stations, CancellationToken ct)
+    {
+        var ranked = await WorkstationActivityReader.ReadPageAsync(db, context, stations, journal.ShortRetentionBoundary, ct, highOnly: true);
+        return ranked.ToDictionary(pair => pair.Key, pair => pair.Value.Notable.Count(fact => fact.Severity == "high"));
     }
 
     private static bool Id(string? value) => Guid.TryParseExact(value, "D", out var id) && id != Guid.Empty;
@@ -422,7 +438,7 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         return parameters;
     }
 
-    private async Task<JsonObject> EventsAsync(ReportQueryContext c, JsonObject station, WorkstationActivity? activity, CancellationToken ct)
+    private async Task<JsonObject> EventsAsync(ReportQueryContext c, JsonObject station, WorkstationActivity? activity, string? cursor, CancellationToken ct)
     {
         if (!station["journal_available"]!.GetValue<bool>())
             return ReportResult.Create("events.journal", station["server_id"] is null ? "not_collected" : "denied",
@@ -431,14 +447,17 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         var projection = new ReportAccess(definition, c.Access);
         int limit = c.Params["event_limit"] is null ? 50 : int.Parse(c.Params["event_limit"]!.ToString(), CultureInfo.InvariantCulture);
         var binding = Binding(c, "events", station);
-        string? cursor = Ws.Text(c.Params, "event_cursor") is { Length: > 0 } token ? ReportCursor.Decode(token, binding) : null;
         var parameters = JournalParameters(c, station);
+        bool pageOnly = Ws.Text(c.Params, "detail_part") == "events";
+        if (pageOnly) parameters.Remove("server"); // The native binding already selects the exact server ID.
         var query = new ReportQueryContext(definition, c.Access, c.Principal, parameters,
             new(cursor, limit, c.Paging.Timezone, null, "desc", null), ReportScope.None, [Ws.Number(station, "domain_id")], "view",
             projection.FieldsAllowed, c.Access.Reports.Single(r => r.ReportKey == "events.explorer").Grants)
         {
             RequestTime = c.RequestTime, Language = c.Language, WorkstationServerId = Ws.Number(station, "server_id"),
             StationActivity = activity, WorkstationProgram = Ws.Text(c.Params, "program"),
+            WorkstationPageChannels = pageOnly ? new[] { "Security", "System", "Microsoft-Windows-Windows Defender/Operational" }
+                .Where(channel => CanReadChannel(c.Access, station, channel)).ToArray() : null,
             WorkstationFailures = Ws.Text(c.Params, "failed_logons") is { } failureKey
                 ? activity?.Failures(failureKey) ?? new([], []) : null,
         };

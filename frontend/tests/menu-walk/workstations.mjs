@@ -192,7 +192,7 @@ async function verifyWorkstations(page, { url, directory, fixture, admittedEvent
 }
 
 async function verifyStation(page, { detail, detailPath, fixture, fleetUrl, record, screenshot, admittedEventIds }) {
-  await expect(page.getByRole('tab', { name: 'Важное', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('tab', { name: /^Важное(?:\s|$)/ })).toHaveAttribute('aria-selected', 'true');
   const important = page.getByRole('table', { name: 'Важное', exact: true });
   await expect(important).toBeVisible();
   await screenshot('02-important.png', 'The station opens on ranked activity before requesting journal rows.');

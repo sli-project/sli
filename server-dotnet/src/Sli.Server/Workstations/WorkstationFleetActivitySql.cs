@@ -48,7 +48,7 @@ internal static partial class WorkstationActivityReader
                 """ : null)}}) recent offset 0
         ) event
         union all
-        select s.station_key,s.identities,event.* from scopes s join jsonb_to_recordset(@p5) as wanted(station_key text,bucket text) using (station_key)
+        select s.station_key,s.identities,event.* from scopes s join jsonb_to_recordset(@p4) as wanted(station_key text,bucket text) using (station_key)
         cross join lateral (
             select * from ({{FleetPartitionSource(Process + " and " + Bucket + "=wanted.bucket and h.time_created_utc<@p2")}}) history offset 0
         ) event
@@ -58,7 +58,7 @@ internal static partial class WorkstationActivityReader
                 " and nullif(btrim(h.fields->>'NewProcessName'),'-')<>''")}}) history
             order by first_seen_utc,id limit 1
         ) first
-        where exists (select 1 from jsonb_to_recordset(@p5) as wanted(station_key text,bucket text)
+        where exists (select 1 from jsonb_to_recordset(@p4) as wanted(station_key text,bucket text)
                       where wanted.station_key=s.station_key)
         """;
 

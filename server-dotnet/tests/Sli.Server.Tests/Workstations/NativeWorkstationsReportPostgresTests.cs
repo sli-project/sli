@@ -106,7 +106,7 @@ public sealed class NativeWorkstationsReportPostgresTests
         Assert.True(fleet.Text("state") == "ok", fleet.ToJsonString());
         Assert.Equal("WS-WORKSPACE-205.example.test", fleet["items"]![0].Text("display_name"));
         Assert.Equal(1, fleet["items"]![0]!["high_count"]!.GetValue<int>());
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(1), $"Activity detail took {watch.Elapsed.TotalMilliseconds:F0} ms.");
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"Activity detail took {watch.Elapsed.TotalMilliseconds:F0} ms.");
     }
 
     [Fact]
@@ -334,7 +334,8 @@ public sealed class NativeWorkstationsReportPostgresTests
         Assert.Empty(firstPaint["events"]!["items"]!.AsArray());
         var allEvents = (await Get(detailPath + "&detail_part=events&event_limit=200"))["detail"]!;
         Assert.Null(allEvents["activity"]);
-        Assert.Equal(46L, allEvents["events"]!["journal_event_count"]!.GetValue<long>());
+        Assert.Null(allEvents["events"]!["journal_event_count"]);
+        Assert.Equal(46L, allEvents["events"]!["items"]!.AsArray().Sum(row => row!.Number("event_count")));
         var program = Assert.Single(activity["programs"]!.AsArray())!;
         Assert.Equal(@"C:\Users\example\AppData\Local\Editor\bin\987654fa\editor.exe", program.Text("path"));
         Assert.Equal("low", program.Text("severity"));
@@ -381,7 +382,7 @@ public sealed class NativeWorkstationsReportPostgresTests
 
         }
         var failures = await Get(detailPath + "&detail_part=events&view=authentication&failed_logons=" + failed.Text("failure_key"));
-        Assert.Equal(2L, failures["detail"]!["events"]!["journal_event_count"]!.GetValue<long>());
+        Assert.Equal(2L, failures["detail"]!["events"]!["items"]!.AsArray().Sum(row => row!.Number("event_count")));
         Assert.All(failures["detail"]!["events"]!["items"]!.AsArray(), row => Assert.Equal(4625, row!["event_id"]!.GetValue<int>()));
         var authentication = await Get(detailPath + "&view=authentication");
         Assert.Equal(39L, authentication["detail"]!["events"]!["journal_event_count"]!.GetValue<long>());

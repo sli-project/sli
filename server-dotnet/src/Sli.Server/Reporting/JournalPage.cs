@@ -20,6 +20,7 @@ internal sealed record JournalOptions(bool Collapse, long? Expand, long? Before,
     internal string? SourceInstanceId { get; init; }
     internal string? SourcePlugin { get; init; }
     internal string? StationProgram { get; init; }
+    internal string[]? StationPageChannels { get; init; }
     internal StationFailureRows? WorkstationFailures { get; init; }
     internal bool PageOnly { get; init; }
     internal JournalPart Part { get; init; }
@@ -145,13 +146,16 @@ internal static class JournalPage
 
         var start = DateTimeOffset.Parse(query["time_from"], CultureInfo.InvariantCulture).ToUniversalTime();
         var end = DateTimeOffset.Parse(query["time_to"], CultureInfo.InvariantCulture).ToUniversalTime();
-        bool pageOnly = options.PageOnly && options.Before is null && (options.Finding is not null || start >= boundary);
+        bool stationPage = stationActivity && options.StationPageChannels is not null;
+        bool pageOnly = options.PageOnly && options.Before is null && (stationPage || options.Finding is not null || start >= boundary);
         bool servicePage = pageOnly && options.View == "service";
         bool summaryOnly = options.Part == JournalPart.Summary;
         long[]? pageLogonKinds = pageOnly && security && technical && options.Expand is null ? options.View switch
         {
             "authentication" => Views["authentication"],
             "failures" => Views["authentication"].Union([4740L]).ToArray(),
+            "tasks" when stationPage => ReportQuery.EventViews["tasks"],
+            _ when stationPage && Views.TryGetValue(options.View, out var kinds) => kinds,
             _ => null,
         } : null;
         var hideAccess = identity && security && technical ? options.HideOpenEvidenceFor : null;
@@ -170,6 +174,9 @@ internal static class JournalPage
         string pageResult = options.View == "failures" ? "failure" : options.Result;
         if (pageLogonKinds is not null && pageResult.Length > 0)
             focus += StoredOutcome + "=" + sql.Parameter(pageResult) + " and ";
+        string dateRange = $"d.day>=({from} at time zone 'UTC')::date and d.day<=(({to}-interval '1 microsecond') at time zone 'UTC')::date and ";
+        string dailyFocus = stationPage ? StationSourceFilter(options, "d", sql.Parameter, daily: true, pageLogonKinds) + " and " : "";
+        if (stationPage) focus += StationSourceFilter(options, "h", sql.Parameter, daily: false) + " and ";
         string source = findingSource is not null ? $"""
             select distinct on (h.time_created_utc,h.event_id)
                    h.event_id as id,h.time_created_utc,h.event_kind as event_id,h.domain_id,
@@ -183,7 +190,7 @@ internal static class JournalPage
             """ : EntityShortSql.Source(sql.Parameter(boundary), daily: start < boundary)
             .Replace("from event_hot h where ", $"from event_hot h where h.time_created_utc>={from} and h.time_created_utc<{to} and {focus}", StringComparison.Ordinal)
             .Replace("from event_cold_facts h where ", $"from event_cold_facts h where h.time_created_utc>={from} and h.time_created_utc<{to} and {focus}", StringComparison.Ordinal)
-            .Replace("from event_cold_daily d where ", $"from event_cold_daily d where d.day>=({from} at time zone 'UTC')::date and d.day<=(({to}-interval '1 microsecond') at time zone 'UTC')::date and ", StringComparison.Ordinal);
+            .Replace("from event_cold_daily d where ", "from event_cold_daily d where " + dateRange + dailyFocus, StringComparison.Ordinal);
         string where = scope + (sql.Predicates.Count == 0 ? "" :
             (scope.Length > 0 ? " and " : " where ") + string.Join(" and ", sql.Predicates.Select(p => "(" + p + ")")));
         const string ScopedSource = """
@@ -568,9 +575,11 @@ internal static class JournalPage
             """);
         JsonObject meta = new();
         JsonObject[] rows;
+        // Workstation subjects can fall back to raw fields outside the text seek.
         if (pageOnly)
-            rows = await ReadWindowsAsync(db, statement, sql.Values, start, end, cursorTime, options, pairActions, pageLogonKinds,
-                scanStartIndex, windowIndex, limitIndex, limit + 1, searchKinds, options.Pivot.Length == 0 ? search : "", ct);
+            rows = await ReadWindowsAsync(db, statement, sql.Values, start, end, boundary, cursorTime, options, stationPage, pairActions,
+                pageLogonKinds, scanStartIndex, windowIndex, limitIndex, limit + 1, searchKinds,
+                !workstation && options.Pivot.Length == 0 ? search : "", ct);
         else
         {
             meta = (await db.QueryAsync(statement, sql.Values, ct)).Single();
@@ -659,8 +668,9 @@ internal static class JournalPage
     }
 
     private static async Task<JsonObject[]> ReadWindowsAsync(IReportSession db, string statement, List<object?> values,
-        DateTimeOffset start, DateTimeOffset end, DateTimeOffset? cursor, JournalOptions options, bool grouped, long[]? logonKinds,
-        int scanStartIndex, int windowIndex, int limitIndex, int take, long[]? searchKinds, string search, CancellationToken ct)
+        DateTimeOffset start, DateTimeOffset end, DateTimeOffset boundary, DateTimeOffset? cursor, JournalOptions options,
+        bool stationPage, bool grouped, long[]? logonKinds, int scanStartIndex, int windowIndex, int limitIndex, int take,
+        long[]? searchKinds, string search, CancellationToken ct)
     {
         // Windows align with repeat_key. A pair can span two seconds. Its
         // mutual ranking can depend on a competing event two seconds farther.
@@ -670,14 +680,16 @@ internal static class JournalPage
         var expand = options.Expand;
         var upper = expand is null && cursor is { } at && at < end ? at.AddTicks(10) : end;
         var seekValues = new List<object?> { start, upper };
-        string Value(object value)
+        string Value(object? value)
         {
             string parameter = "@p" + seekValues.Count;
             seekValues.Add(value);
             return parameter;
         }
         var filters = new List<string>();
-        if (options.Domain is { } domain)
+        if (stationPage)
+            filters.Add(StationSourceFilter(options, "h", Value, daily: false));
+        else if (options.Domain is { } domain)
         {
             string selected = Value(domain);
             filters.Add(options.ServerId is not null || options.Finding is not null ? $"h.domain_id={selected}" : $$"""
@@ -722,6 +734,14 @@ internal static class JournalPage
                 """);
         }
         string eligibility = filters.Count > 0 ? "and " + string.Join(" and ", filters) : "";
+        string dailySeek = stationPage && start < boundary ? $"""
+            ,(select d.day::timestamp at time zone 'UTC' from event_cold_daily d
+                where d.day>=(@p0 at time zone 'UTC')::date and d.day<=(@p1 at time zone 'UTC')::date
+                    and d.day::timestamp at time zone 'UTC'>=@p0 and d.day::timestamp at time zone 'UTC'<@p1
+                    and d.day<({Value(boundary)} at time zone 'UTC')::date
+                    and {StationSourceFilter(options, "d", Value, daily: true, logonKinds)}
+                order by d.day desc limit 1)
+            """ : "";
         string Newest(string table, bool scanPeriod) => scanPeriod
             // A sparse text query can exhaust the rest of the period. Let
             // PostgreSQL scan the partition without walking the time index
@@ -729,7 +749,7 @@ internal static class JournalPage
             ? $"(select max(time_created_utc) from (select time_created_utc from {table} where time_created_utc>=@p0 and time_created_utc<@p1 {eligibility} offset 0) witness)"
             : $"(select time_created_utc from {table} where time_created_utc>=@p0 and time_created_utc<@p1 {eligibility} order by time_created_utc desc limit 1)";
         string? findingTable = options.Finding is { } finding ? FindingSource(Value(finding.Id), Value(finding.Origins)) : null;
-        string Seek(bool scanPeriod) => $"select greatest({Newest("event_hot h", scanPeriod)},{Newest("event_cold_facts h", scanPeriod)}) as window_event";
+        string Seek(bool scanPeriod) => $"select greatest({Newest("event_hot h", scanPeriod)},{Newest("event_cold_facts h", scanPeriod)}{dailySeek}) as window_event";
         string seek = findingTable is null ? Seek(false) : $"""
             select (select time_created_utc from {findingTable}
                     and time_created_utc>=@p0 and time_created_utc<@p1 {eligibility}
@@ -739,7 +759,17 @@ internal static class JournalPage
         while (rows.Count < take && upper > start)
         {
             seekValues[1] = upper;
-            var newest = (await db.QueryAsync(rows.Count > 0 ? sparseSeek : seek, seekValues, ct)).Single()["window_event"];
+            // Station feeds normally have recent rows. Size the initial seek
+            // for a single day and retry the full range only for a sparse feed.
+            seekValues[0] = stationPage && options.StationProgram is null && upper - start > TimeSpan.FromDays(1)
+                ? upper.AddDays(-1) : start;
+            string seekStatement = rows.Count > 0 ? sparseSeek : seek;
+            var newest = (await db.QueryAsync(seekStatement, seekValues, ct)).Single()["window_event"];
+            if (newest is null && (DateTimeOffset)seekValues[0]! > start)
+            {
+                seekValues[0] = start;
+                newest = (await db.QueryAsync(seekStatement, seekValues, ct)).Single()["window_event"];
+            }
             if (newest is null) break;
             var stamp = DateTimeOffset.Parse(newest.ToString(), CultureInfo.InvariantCulture).ToUniversalTime();
             var newestBucket = new DateTimeOffset(stamp.Ticks - stamp.Ticks % bucket.Ticks, TimeSpan.Zero);
@@ -747,7 +777,7 @@ internal static class JournalPage
             // service windows together, while expansion stays on the anchor's window.
             var bucketStart = expand.HasValue ? newestBucket
                 : search.Length > 0 && !seekText && searchKinds is null ? newestBucket.AddMinutes(-50)
-                : options.View == "service" ? newestBucket.AddMinutes(-20)
+                : stationPage || options.View == "service" ? newestBucket.AddMinutes(-20)
                 : recorderMatch ? newestBucket.AddMinutes(-10) : newestBucket;
             var bucketEnd = newestBucket.Add(bucket);
             if (seekText && stamp.Add(pairingMargin) >= bucketEnd && upper > bucketEnd)
@@ -768,6 +798,31 @@ internal static class JournalPage
             upper = bucketStart;
         }
         return rows.ToArray();
+    }
+
+    private static string StationSourceFilter(JournalOptions options, string alias, Func<object?, string> value, bool daily, long[]? kinds = null)
+    {
+        if (daily && (options.StationProgram is { Length: > 0 } || options.WorkstationFailures is { SummaryKeys.Length: 0 }))
+            return "false";
+        string filter = $$"""
+            {{alias}}.domain_id={{value(options.Domain)}}
+            and {{alias}}.method->>'$server_id'={{value(options.ServerId!.Value.ToString(CultureInfo.InvariantCulture))}}
+            and {{alias}}.method#>>'{$origin,source_instance_id}'={{value(options.SourceInstanceId)}}
+            and {{alias}}.method#>>'{$origin,plugin_id}'='sli.workstations'
+            and {{alias}}.method->>'$channel'=any({{value(options.StationPageChannels)}})
+            """;
+        if (options.StationProgram is { Length: > 0 } program)
+            return filter + $$"""
+                 and h.event_kind=4688 and h.method->>'$channel'='Security'
+                 and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
+                 and public.workstation_program_bucket492(h.fields->>'NewProcessName')=public.workstation_program_bucket492({{value(program)}}::text)
+                 and {{Fold(WorkstationActivity.ProgramKeySql("btrim(h.fields->>'NewProcessName')"))}}
+                      ={{Fold(WorkstationActivity.ProgramKeySql(value(program) + "::text"))}}
+                """;
+        if (options.WorkstationFailures is { } failures)
+            return daily ? filter + $" and {alias}.event_kind=4625"
+                : filter + $" and h.event_kind=4625 and h.event_id=any({value(failures.EventIds)})";
+        return kinds is null ? filter : filter + $" and {alias}.event_kind=any({value(kinds)})";
     }
 
     internal static string FindingOrigin(string origins) => $"""
