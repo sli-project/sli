@@ -150,7 +150,6 @@
     "control_id": "password.maximum_age",
     "category": "policies",
     "label": "Максимальный возраст пароля",
-    "expected_condition": "≤ 180 дней",
     "authority": "report_rule_v1"
   },
   "password_policy:password_properties": {

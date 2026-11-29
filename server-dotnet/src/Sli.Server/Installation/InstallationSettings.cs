@@ -12,10 +12,18 @@ namespace Sli.Server.InstallationSetup;
 public static class InstallationSettings
 {
     public static readonly IReadOnlyDictionary<string, JsonObject> Specs = Load();
+    internal const string AdPasswordMaxAgeKey = "ad.password_max_age_days";
+    internal static int AdPasswordMaxAgeDays => int.Parse(Specs[AdPasswordMaxAgeKey]["default"]!.GetValue<string>(), CultureInfo.InvariantCulture);
+
     private static IReadOnlyDictionary<string, JsonObject> Load()
     {
         using var stream = typeof(InstallationSettings).Assembly.GetManifestResourceStream("Sli.Installation.settings-catalog.json")!;
-        return JsonNode.Parse(stream)!.AsArray().OfType<JsonObject>().ToDictionary(o => o["key"]!.GetValue<string>());
+        var specs = JsonNode.Parse(stream)!.AsArray().OfType<JsonObject>().ToDictionary(o => o["key"]!.GetValue<string>());
+        var ad = InstallationPackages.Contract("plugin_settings_schema/sli.ad.settings.json")["settings"]!["properties"]!.AsObject();
+        foreach (var property in ad)
+            if (property.Value?["default"] is { } value)
+                specs[property.Key]["default"] = value is JsonValue scalar && scalar.TryGetValue<string>(out var text) ? text : value.ToJsonString();
+        return specs;
     }
     public static string Dns(string value)
     {

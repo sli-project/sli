@@ -36,7 +36,7 @@ let pluginStates: Record<string, Partial<PluginState>>;
 let agentCollection: AgentCollectionHealth | undefined;
 let setupSources: Array<{ pack_id: string; enabled: boolean; data_state: string;
   instances?: Array<{ source_instance_id: string; last_data_utc: string | null; data_state: string }> }>;
-const plugin = (plugin_id: string) => ({ plugin_id, installed: true, configured: true, enabled: plugin_id !== "sli.remote-access",
+const plugin = (plugin_id: string) => ({ plugin_id, installed: true, configured: plugin_id !== "sli.remote-access", enabled: plugin_id !== "sli.remote-access",
   component_runtime: "running", revision: 7, last_data_at_utc: null,
   status: { state: plugin_id === "sli.remote-access" ? "disabled" : plugin_id === "sli.sigma" ? "no_sources" : "waiting",
     reason: plugin_id === "sli.sigma" ? "no_sources" : undefined,
@@ -74,6 +74,14 @@ beforeEach(() => {
       { fqdn: "one.example.invalid", observed_at_utc: "2026-10-29T01:00:00Z" }, { fqdn: "two.example.invalid", observed_at_utc: null },
     ], domain_controllers: [{ hostname: "DC-01", domain: "one.example.invalid", enabled: true }, { hostname: "DC-02", domain: "two.example.invalid", enabled: true }] });
     if (path === "/api/v1/admin/agents") return json({ items: [] });
+    if (path === "/api/v1/setup/domains") return json({ items: [{ fqdn: "example.test" }] });
+    if (path === "/api/v1/domains") return json({ items: [{ id: 1, display_name: "example.test" }] });
+    if (path.startsWith("/api/v2/reports/ad.users.v2/data?")) return json({ items: [] });
+    if (path.startsWith("/api/v2/reports/workstations.overview/data?")) return json({
+      items: [{ station_id: "fixture-station", display_name: "Desk 01" }],
+    });
+    if (path === "/api/v1/platform-settings") return json({ items: [{ key: "security.working_time",
+      value: JSON.stringify({ weekdays: [0, 1, 2, 3, 4], start: "09:00", end: "18:00", timezone: "UTC" }) }] });
     if (path.startsWith("/api/v2/reports/file-audit.overview/data?")) return json({
       coverage: { audit_resources: { servers: 1, audited: 1, shares: 6 } }, items: [], metrics: [], limitations: [], series: {}, filter_options: {},
     });
@@ -108,8 +116,10 @@ async function openSettings() {
 }
 const writes = () => requests.filter((request) => request.method === "PUT");
 
-it("opens Sigma on the rules table and applies the authoritative switch response", async () => {
+it("opens Sigma on Connection and shows what each rule detects", async () => {
   mount("sli.sigma");
+  expect(await screen.findByRole("tab", { name: "Подключение", selected: true })).toBeTruthy();
+  fireEvent.click(screen.getByRole("tab", { name: "Правила" }));
   const row = await screen.findByRole("row", { name: /Создание скрытого локального пользователя/ });
   expect(screen.queryByRole("tab", { name: "Обзор" })).toBeNull();
   expect(within(row).getByText("4")).toBeTruthy();
@@ -123,6 +133,7 @@ it("opens Sigma on the rules table and applies the authoritative switch response
   }]);
   fireEvent.click(within(row).getByRole("button", { name: "Создание скрытого локального пользователя" }));
   const card = screen.getByRole("dialog");
+  expect(within(card).getByText(t("security.sigma.live.detection.hiddenUser"))).toBeTruthy();
   expect(within(card).getByText("Hidden Local User Creation")).toBeTruthy();
   expect(within(card).getByText("SigmaHQ")).toBeTruthy();
   expect(within(card).getByText("DRL-1.1")).toBeTruthy();
@@ -131,6 +142,7 @@ it("opens Sigma on the rules table and applies the authoritative switch response
 it("hides the Sigma matches column while all counts are zero", async () => {
   sigmaMatches = 0;
   mount("sli.sigma");
+  fireEvent.click(await screen.findByRole("tab", { name: "Правила" }));
   expect(await screen.findByRole("row", { name: /Создание скрытого локального пользователя/ })).toBeTruthy();
   expect(screen.queryByRole("columnheader", { name: t("security.sigma.live.matches") })).toBeNull();
 });
@@ -151,6 +163,7 @@ it("uses one Sigma source table and omits the workstation installation namespace
   expect(within(table).getAllByRole("columnheader").map(cell => cell.textContent)).toEqual(["Источник", "Что поступает", "Последние данные"]);
   expect(within(table).getByRole("row", { name: /DC-01.+09:30/ })).toBeTruthy();
   expect(within(table).getByRole("row", { name: /example.test.+Не собрано/ })).toBeTruthy();
+  expect(within(table).getByText(t("pluginPage.directoryData"))).toBeTruthy();
   expect(screen.queryByText("workstations.invalid")).toBeNull();
 });
 
@@ -164,10 +177,12 @@ it.each(["sli.ad", "sli.gpo"])("retains domain setup in Connection for %s", asyn
     expect(screen.queryByRole("tab", { name: "Настройки" })).toBeNull();
     expect(screen.queryByRole("tab", { name: "Правила" })).toBeNull();
     expect(await screen.findByRole("tab", { name: "Отчёты" })).toBeTruthy();
+  } else {
+    expect(within(screen.getByRole("tabpanel")).queryByRole("table")).toBeNull();
   }
 });
 
-it("shows resource and silent agent counts together on the file audit Resources tab", async () => {
+it("names the silent file-server agent and links straight to the shared-folder audit", async () => {
   agentCollection = {
     state: "error", checked_at_utc: "2026-11-28T10:00:00Z", active_agents: 1, current_agents: 0,
     items: [{
@@ -181,11 +196,11 @@ it("shows resource and silent agent counts together on the file audit Resources 
     }],
   };
   mount("sli.file-audit");
-  const resources = t("file-audit.resources.summary", { status: t("plugins.enabled"), servers: 1, audited: 1, shares: 6 });
-  const silent = t("plugins.silentAgents", { count: 1 });
-  expect(await screen.findByText(`${resources} · ${silent}`, { selector: "header p" })).toBeTruthy();
+  const resources = t("file-audit.resources.summary", { audited: 1, shares: 6 });
+  expect(await screen.findByText(t("plugins.status.checkAgent", { name: "fixture-server" }), { selector: "header p" })).toBeTruthy();
   expect(screen.getByRole("tab", { name: "Ресурсы", selected: true })).toBeTruthy();
-  expect(within(screen.getByRole("tabpanel")).getByRole("link", { name: "Файловые серверы → Аудит" }).getAttribute("href"))
+  expect(await within(screen.getByRole("tabpanel")).findByText(resources)).toBeTruthy();
+  expect(within(screen.getByRole("tabpanel")).getByRole("link", { name: "Открыть аудит общих папок" }).getAttribute("href"))
     .toBe("/app/report/file-audit.overview?tab=audit-state");
   expect(screen.queryByRole("tab", { name: t("pluginPage.tab.connection") })).toBeNull();
   expect(requests.some((request) => request.path === "/api/v1/admin/agents")).toBe(false);
@@ -235,12 +250,11 @@ it("counts a workstation with an agent before it has collection", async () => {
   expect(screen.queryByRole("tab", { name: "Подключение" })).toBeNull();
 });
 
-it("shows one VPN connection guide and a visibly labeled switch while disabled", async () => {
+it("shows one VPN availability line and hides controls for an unconfigured installation", async () => {
   mount("sli.remote-access");
-  expect(await screen.findByRole("switch", { name: "Включить VPN / NPS", checked: false })).toBeTruthy();
-  expect(screen.getByText("Включить VPN / NPS")).toBeTruthy();
-  expect(screen.getByRole("heading", { name: "VPN / NPS не подключён" })).toBeTruthy();
-  expect(within(screen.getByRole("list")).getAllByRole("listitem")).toHaveLength(3);
+  expect(await screen.findByText(t("pluginPage.radius.betaUnavailable"))).toBeTruthy();
+  expect(screen.queryByRole("switch")).toBeNull();
+  expect(screen.queryByRole("list")).toBeNull();
   expect(screen.queryByRole("tablist")).toBeNull();
   expect(requests.some(request => request.path === "/api/v1/operations/plugins/sli.remote-access")).toBe(false);
 });
@@ -266,17 +280,20 @@ it.each(["ru", "en"] as const)("lists the workstation reports without methodolog
   }
 });
 
-it("keeps the file audit working-hours link without an empty-settings message", async () => {
+it("shows the current file audit working hours and links to their setting", async () => {
   mount("sli.file-audit");
   fireEvent.click(await screen.findByRole("tab", { name: t("pluginPage.tab.settings") }));
   const panel = screen.getByRole("tabpanel");
-  expect(within(panel).getByRole("link", { name: t("pluginPage.coreSettings") }).getAttribute("href")).toBe("/app/platform-settings");
+  expect(await within(panel).findByText(/09:00–18:00 · UTC/)).toBeTruthy();
+  expect(within(panel).getByRole("link", { name: t("platformSettings.working_time.title") }).getAttribute("href"))
+    .toBe("/app/platform-settings#platform-setting-security.working_time-calendar");
   expect(panel.textContent).not.toMatch(/На этой вкладке нет настроек|Откройте «Подключение»/);
 });
 
 it("shows the connection action once when Sigma rules and sources are absent", async () => {
   sigmaRulesAvailable = false;
   mount("sli.sigma");
+  fireEvent.click(await screen.findByRole("tab", { name: "Правила" }));
   const panel = await screen.findByRole("tabpanel");
   expect(await within(panel).findByText(t("security.sigma.live.catalog_empty"))).toBeTruthy();
   expect(screen.getAllByText(t("plugins.next.connect_sigma_events"), { exact: false })).toHaveLength(1);
@@ -286,6 +303,7 @@ it("shows the connection action once when Sigma rules and sources are absent", a
 it("names a Sigma rules load failure and can retry", async () => {
   sigmaReadFailed = true;
   mount("sli.sigma");
+  fireEvent.click(await screen.findByRole("tab", { name: "Правила" }));
   expect((await screen.findByRole("alert")).textContent).toContain(t("security.sigma.live.read_failed"));
   sigmaReadFailed = false;
   fireEvent.click(screen.getByRole("button", { name: t("state.retry") }));
@@ -313,14 +331,16 @@ it("renders actual AD schema labels, help, defaults and collapsed advanced setti
   expect(screen.getByText("По умолчанию: 90")).toBeTruthy();
   expect(screen.getByText(t("plugins.sli.ad.settings.ad.inactivity_days.help"))).toBeTruthy();
   expect(screen.getByText("Расширенные").closest("details")?.open).toBe(false);
-  expect(screen.getAllByRole("button", { name: "Вернуть по умолчанию" }).length).toBeGreaterThan(3);
+  expect(screen.getByText("По умолчанию: 180")).toBeTruthy();
+  expect(screen.getByText("По умолчанию: —")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Вернуть по умолчанию" })).toBeNull();
   expect(writes()).toEqual([]);
 });
 
 it("writes only the changed key with a typed value through the existing PUT API", async () => {
   mount(); fireEvent.change(await openSettings(), { target: { value: "120" } });
   fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
-  await screen.findByText("Настройки сохранены.");
+  await screen.findByText(/Сохранено в \d\d:\d\d/);
   expect(writes()).toEqual([{ method: "PUT", path: "/api/plugins/sli.ad/settings", body: { key: "ad.inactivity_days", value: 120 } }]);
 });
 
@@ -337,7 +357,7 @@ it("resets a value to the declared default", async () => {
   fireEvent.click(within(input.closest(".sli-ds-field") as HTMLElement).getByRole("button", { name: "Вернуть по умолчанию" }));
   expect((input as HTMLInputElement).value).toBe("90");
   fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
-  await screen.findByText("Настройки сохранены.");
+  await screen.findByText(/Сохранено в \d\d:\d\d/);
   expect(writes()[0].body?.value).toBe(90);
 });
 
@@ -352,16 +372,21 @@ it("retains a settings draft while reading another tab", async () => {
 it("renders nested workstation policy controls without a JSON editor", async () => {
   settings = { plugin_id: "sli.workstations", schema: workstations.settings as unknown as SettingsSchema,
     rules: workstations.rules, sources: {}, values: { "workstations.evidence_retention_days": 90, "workstations.logon_policy": null } };
-  mount("sli.workstations"); fireEvent.click(await screen.findByRole("tab", { name: "Настройки" }));
+  mount("sli.workstations");
+  expect(await screen.findByRole("tab", { name: "Настройки", selected: true })).toBeTruthy();
   const retention = await screen.findByRole("spinbutton", { name: "Хранение процессов и USB, дней" });
   expect((retention as HTMLInputElement).value).toBe("90");
   expect(screen.queryByText(/Хранить доказательства/)).toBeNull();
-  fireEvent.click(await screen.findByRole("button", { name: "Настроить" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Задать часы" }));
+  expect(screen.getByRole("dialog", { name: "Вход вне разрешённого времени" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Настроить" }));
   fireEvent.click(screen.getByRole("button", { name: "Добавить запись" }));
-  expect(screen.getByRole("textbox", { name: "Идентификатор станции" })).toBeTruthy();
+  const station = screen.getByRole("button", { name: /Рабочая станция/ });
+  await chooseOption(station, "fixture-station");
+  expect(station.textContent).toContain("Desk 01");
   await chooseOption(screen.getByLabelText("Область действия", { selector: "button" }), "1");
   expect(screen.getByRole("textbox", { name: "Путь подразделения" })).toBeTruthy();
-  expect(screen.queryByRole("textbox", { name: "Идентификатор станции" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Рабочая станция/ })).toBeNull();
 });
 
 it("disables and re-enables the workstation rule without removing its configured hours", async () => {
@@ -370,6 +395,7 @@ it("disables and re-enables the workstation rule without removing its configured
   settings = { plugin_id: "sli.workstations", schema: workstations.settings as unknown as SettingsSchema,
     rules: workstations.rules, sources: {}, values: { "workstations.logon_policy": { version: 4, policies: [schedule] } } };
   mount("sli.workstations");
+  fireEvent.click(await screen.findByRole("tab", { name: "Правила" }));
   const row = await screen.findByRole("row", { name: /Вход вне разрешённого времени/ });
   vi.mocked(window.confirm).mockReturnValueOnce(false);
   fireEvent.click(within(row).getByRole("switch", { checked: true }));
@@ -383,10 +409,11 @@ it("disables and re-enables the workstation rule without removing its configured
     { key: "workstations.logon_policy", value: { version: 5, enabled: false, policies: [schedule] } },
     { key: "workstations.logon_policy", value: { version: 6, enabled: true, policies: [schedule] } },
   ]);
-  fireEvent.click(screen.getByRole("tab", { name: "Настройки" }));
+  fireEvent.click(within(row).getByRole("button", { name: "Настройки правила" }));
+  expect(screen.getByRole("tab", { name: "Правила", selected: true })).toBeTruthy();
   fireEvent.change(await screen.findByRole("textbox", { name: t("pluginPage.field.end") }), { target: { value: "19:00" } });
   fireEvent.click(screen.getByRole("button", { name: t("platformSettings.save") }));
-  await screen.findByText(t("pluginPage.saved"));
+  await screen.findByText(/Сохранено в \d\d:\d\d/);
   expect(writes().at(-1)?.body).toEqual({ key: "workstations.logon_policy",
     value: { version: 7, enabled: true, policies: [{ ...schedule, end: "19:00" }] } });
 });
@@ -403,12 +430,12 @@ it("shows a safe validation refusal and preserves the unsaved edit", async () =>
 it("retains confirmed writes on partial failure and retries only the remaining key", async () => {
   rejectKey = "ad.inactivity_days";
   mount(); fireEvent.change(await openSettings(), { target: { value: "123" } });
-  fireEvent.change(screen.getByRole("spinbutton", { name: "Максимальный возраст пароля, дней" }), { target: { value: "180" } });
+  fireEvent.change(screen.getByRole("spinbutton", { name: "Максимальный возраст пароля, дней" }), { target: { value: "150" } });
   fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
   await screen.findByText(/Уже сохранено параметров: 1/);
   rejectKey = "";
   fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
-  await screen.findByText("Настройки сохранены.");
+  await screen.findByText(/Сохранено в \d\d:\d\d/);
   expect(writes().map((request) => request.body?.key)).toEqual(["ad.password_max_age_days", "ad.inactivity_days", "ad.inactivity_days"]);
 });
 
@@ -424,7 +451,7 @@ it("never renders current secret/default, sends only replacements, then clears t
   expect(writes()).toEqual([]);
   fireEvent.change(secret, { target: { value: "fixture-replacement" } });
   fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
-  await screen.findByText("Настройки сохранены.");
+  await screen.findByText(/Сохранено в \d\d:\d\d/);
   expect(writes()[0].body).toEqual({ key: "credential", value: "fixture-replacement" });
   expect(secret.value).toBe("");
   expect(client.getQueryData<PluginSettings>(["plugin-settings", "sli.ad"])?.values.credential).toBeNull();
@@ -454,9 +481,12 @@ it("lists and filters multiple domains without discarding their controllers", as
 
 it("reads rule declarations and uses registry ownership for reports in the same section", async () => {
   mount(); fireEvent.click(await screen.findByRole("tab", { name: "Правила" }));
-  expect(await screen.findByText("Возраст пароля")).toBeTruthy();
+  const password = await screen.findByRole("row", { name: /Возраст пароля/ });
+  expect(within(password).getByText("180 дн.")).toBeTruthy();
+  expect(within(password).getByText("Включён")).toBeTruthy();
   fireEvent.click(screen.getByRole("tab", { name: "Отчёты" }));
   expect((await screen.findByRole("link", { name: "Состояние домена" })).getAttribute("href")).toBe("/app/report/ad.infrastructure");
+  expect(screen.getByText(t("pluginPage.adReport.state"))).toBeTruthy();
   expect(screen.queryByRole("link", { name: "Политики" })).toBeNull();
 });
 

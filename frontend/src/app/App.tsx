@@ -112,7 +112,7 @@ function ShellContent() {
   const navigationPath = adminItems.some((item) => item.path === location.pathname) ? location.pathname
     : relatedPath === "/admin/status" ? adminItems.find((item) => item.id === "admin-status")?.path ?? relatedPath
     : ["/admin/language-time", "/admin/update", "/admin/activity"].includes(relatedPath) ? "/settings" : relatedPath;
-  const inAdminZone = adminItems.some((item) => isActivePath(item.path, navigationPath));
+  const inAdminZone = location.pathname.startsWith("/admin/") || adminItems.some((item) => isActivePath(item.path, navigationPath));
   const sidebarSections = inAdminZone ? adminSections : workSections;
   const isHome = location.pathname === "/";
   const isReport = location.pathname.startsWith("/report/");
@@ -216,7 +216,7 @@ function ShellContent() {
       <main className="sli-ds-shell__main" id="main" tabIndex={-1}>
         <div className="sli-ds-shell__content" key={scopeKey}>
           <PageHeaderContext.Provider value={{ domain: domainControl }}>
-            {previewModulePath(location.pathname) && (catalog.isError || catalog.data?.navigation?.modules_preview !== true)
+            {location.pathname !== "/admin/plugins/sli.remote-access" && previewModulePath(location.pathname) && (catalog.isError || catalog.data?.navigation?.modules_preview !== true)
               ? <StateView state={catalog.isPending ? "loading" : "unavailable"} message={t("plugins.status.moduleUnavailable")}/> : <Outlet/>}
           </PageHeaderContext.Provider>
           {inAdminZone ? <AdminRelatedLinks pathname={location.pathname} access={{ capabilities, reports: new Set(reports.map((report) => report.report_key)) }}/> : null}
