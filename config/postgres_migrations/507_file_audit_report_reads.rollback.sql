@@ -1,11 +1,11 @@
 begin;
-select pg_advisory_xact_lock(hashtext('sli_file_audit_report_reads500'));
+select pg_advisory_xact_lock(hashtext('sli_file_audit_report_reads507'));
 select pg_advisory_xact_lock(hashtext('sli_event_storage_partitions_v335'));
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
-       or not exists(select 1 from public.schema_migrations where version=500 and name='file_audit_report_reads')
-       or exists(select 1 from public.schema_migrations where version>500) then
-        raise exception 'file_audit_report_reads500_rollback_preflight' using errcode='55000';
+       or not exists(select 1 from public.schema_migrations where version=507 and name='file_audit_report_reads')
+       or exists(select 1 from public.schema_migrations where version>507) then
+        raise exception 'file_audit_report_reads507_rollback_preflight' using errcode='55070';
     end if;
 end $$;
 set local role adlog_storage_owner;
@@ -35,6 +35,6 @@ begin
         execute definition;
     end loop;
 end $$;
-drop index public.file_audit_cold_scope500;
-delete from public.schema_migrations where version=500 and name='file_audit_report_reads';
+drop index public.file_audit_cold_scope507;
+delete from public.schema_migrations where version=507 and name='file_audit_report_reads';
 commit;

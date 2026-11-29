@@ -24,7 +24,7 @@ public sealed class FileServersReportPostgresTests
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 492);
+        await fixture.StartAsync(ct, throughVersion: 506);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var sample = await FileServersReportFixture.SeedAsync(owner, ct);
         var to = DateTimeOffset.Parse(sample["to_utc"]!.ToString(), CultureInfo.InvariantCulture).UtcDateTime;
@@ -57,7 +57,7 @@ public sealed class FileServersReportPostgresTests
             seed.Parameters.AddWithValue("subject", FileServersReportFixture.Subject);
             await seed.ExecuteNonQueryAsync(ct);
         }
-        string forward = MigrationDirectory.Read(500).Single(migration => migration.Version == 500).Path;
+        string forward = MigrationDirectory.Read(507).Single(migration => migration.Version == 507).Path;
         await fixture.Pg.ApplyFileAsync(forward, null, ct);
         var roots = new JsonArray(new JsonObject
         {

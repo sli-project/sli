@@ -61,7 +61,7 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                     to_regprocedure('public.file_action_problems462(jsonb)') is not null as action_episodes,
                     to_regprocedure('public.file_action_group_page466(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as action_groups,
                     to_regprocedure('public.file_action_series488(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as action_series,
-                    exists (select 1 from public.schema_migrations where version=500 and name='file_audit_report_reads') as action_batches,
+                    exists (select 1 from public.schema_migrations where version=507 and name='file_audit_report_reads') as action_batches,
                     exists (select 1 from public.platform_settings where key='security.working_time' and value<>'' and value<>'null') as schedule_configured,
                     exists (select 1 from pg_attribute where attrelid='public.sli_agents'::regclass
                         and attname='machine_role' and not attisdropped) as agent_machine_role
