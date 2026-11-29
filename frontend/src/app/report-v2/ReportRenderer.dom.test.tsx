@@ -1886,7 +1886,7 @@ it.each((["ru", "en"] as const).flatMap(locale => ["ok", "empty", "partial", "no
 });
 
 
-it("shows only the four non-overlapping Computers activity choices and sends the selected bucket", async () => {
+it("filters Computers with no observed logon date and shows the selected filter", async () => {
   setLocale("ru");
   const declaration = adDefinitions["ad.computers.v6"].declaration;
   const raw = { ...declaration, filter_options: {} } as unknown as ReportDefinitionDto;
@@ -1899,11 +1899,12 @@ it("shows only the four non-overlapping Computers activity choices and sends the
   window.history.replaceState(null, "", "/app/report/ad.computers.v6?tab=computers");
   renderReport(raw.key);
   await userEvent.click(await screen.findByRole("button", { name: /Активность/ }));
-  const choices = await screen.findAllByRole("option");
-  expect(choices.filter((option) => option.dataset.key).map((option) => option.textContent))
-    .toEqual(["До 30 дней", "31–90 дней", "Более 90 дней", "Никогда"]);
-  await userEvent.click(screen.getByRole("option", { name: "Более 90 дней" }));
-  await waitFor(() => expect(requested.some((url) => url.includes("activity=over_90_days"))).toBe(true));
+  const noLogon = t("reports.computers.no_logon_date");
+  await userEvent.click(await screen.findByRole("option", { name: noLogon }));
+  await waitFor(() => expect(requested.some((url) => url.includes("activity=no_observed_logon"))).toBe(true));
+  const chip = screen.getByRole("button", { name: new RegExp(noLogon + " ×") });
+  await userEvent.click(chip);
+  expect(new URLSearchParams(window.location.search).has("activity")).toBe(false);
 });
 
 function mockDomainChangesAccess(allowed: boolean) {
@@ -1923,7 +1924,7 @@ it.each([
   ["en", true, "Changes", "Domain changes"],
   ["ru", true, "Изменения", "Изменения в домене"],
   ["en", false, "Changes", "Domain changes"],
-] as const)("replaces the computer Changes tab with a scoped card link (%s, allowed=%s)", async (locale, allowed, changesTab, link) => {
+] as const)("keeps snapshot Changes in the report and scopes the separate domain-changes card link (%s, allowed=%s)", async (locale, allowed, changesTab, link) => {
   setLocale(locale);
   mockDomainChangesAccess(allowed);
   const raw = { ...adDefinitions["ad.computers.v6"].declaration, filter_options: {} };
@@ -1937,7 +1938,8 @@ it.each([
   renderReport(raw.key);
   await userEvent.click(await screen.findByRole("button", { name: "PC-TEST" }));
   const card = within(await screen.findByRole("complementary", { name: "PC-TEST" }));
-  expect(screen.queryByRole("tab", { name: changesTab })).toBeNull();
+  expect(screen.getByRole("tab", { name: changesTab })).toBeTruthy();
+  expect(card.queryByRole("tab", { name: changesTab })).toBeNull();
   if (allowed) {
     const href = new URL(card.getByRole("link", { name: new RegExp(link) }).getAttribute("href")!, window.location.origin);
     expect(href.pathname).toBe("/app/report/security.events.chains");

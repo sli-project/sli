@@ -97,7 +97,9 @@ function resultFor(definition: ReportDefinitionDto, count = 60): ReportResultDto
   };
 }
 
-async function installStandardFixtures(page: Page, count = 60, firstProblemEvidence = 1, preferences = { locale: 'ru', theme: 'light' }) {
+async function installStandardFixtures(page: Page, count = 60, firstProblemEvidence = 1, preferences: {
+  locale: string; theme: string; computerObjects?: boolean;
+} = { locale: 'ru', theme: 'light' }) {
   const unexpected: string[] = [];
   const servedData: string[] = [];
   const decisions: unknown[] = [];
@@ -115,7 +117,8 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
     if (pathname === '/api/v1/ui/bootstrap') body = { api_version: 'v1', effective_role: 'admin',
       principal: { username: 'synthetic.operator', role: 'admin' }, capabilities: ['operations.view', 'investigations.manage'], navigation: [] };
     else if (pathname === '/api/v1/access/effective') body = { subject: { type: 'user', id: 1, username: 'synthetic.operator' },
-      platform_owner: false, capabilities: ['operations.view', 'problem.view', 'investigations.manage'],
+      platform_owner: false, capabilities: ['operations.view', 'problem.view', 'investigations.manage',
+        ...(preferences.computerObjects ? ['objects.computers'] : [])],
       reports: [...screens.map(({ key }) => ({ report_key: key, allowed: true })), { report_key: 'ad.computer-logons', allowed: true }] };
     else if (pathname === '/api/v2/reports') body = { contract_id: 'sli.report-catalog.v2', navigation, items: [] };
     else if (pathname === '/api/v1/overview') body = { collection_freshness: { state: 'partial' } };
@@ -526,12 +529,13 @@ test('computer checks: a short list fits without data commentary', async ({ page
 });
 
 test('computer inventory card stays beside its list at 1920 and 2560', async ({ page }, testInfo) => {
-  const { unexpected } = await installStandardFixtures(page, 16);
+  const { unexpected } = await installStandardFixtures(page, 16, 1, { locale: 'ru', theme: 'light', computerObjects: true });
   for (const width of [1920, 2560]) {
     await page.setViewportSize({ width, height: 1080 });
     await page.goto('/app/report/ad.computers.v6?tab=computers&domain=1');
     const table = page.getByRole('table', { name: 'Все компьютеры' });
-    await table.getByRole('button', { name: 'Объект 1', exact: true }).click();
+    const computer = page.getByRole('link', { name: 'Объект 1', exact: true });
+    await table.getByRole('row').filter({ has: computer }).press('Enter');
     const card = page.getByRole('complementary', { name: 'Объект 1' });
     await expect(card).toBeVisible();
     const list = await table.boundingBox();
@@ -542,11 +546,17 @@ test('computer inventory card stays beside its list at 1920 and 2560', async ({ 
     expect(detail!.x + detail!.width).toBeLessThanOrEqual(width);
     expect(detail!.y + detail!.height).toBeLessThanOrEqual(1080);
     expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0);
-    await card.getByRole('button', { name: 'Развернуть сведения' }).press('Enter');
-    const dialog = page.getByRole('dialog', { name: 'Объект 1' });
-    await expect(dialog).toBeInViewport({ ratio: 1 });
-    await dialog.press('Escape');
-    await expect(card).toBeVisible();
+    const expand = card.getByRole('link', { name: 'Открыть карточку компьютера' });
+    await expect(expand).toBeInViewport({ ratio: 1 });
+    const href = await expand.getAttribute('href');
+    expect(href).not.toBeNull();
+    await expect(computer).toHaveAttribute('href', href!);
+    const entity = new URL(href!, page.url());
+    expect(entity.pathname).toBe('/app/entities/1');
+    const returnTo = new URL(entity.searchParams.get('return_to')!, page.url());
+    expect(returnTo.pathname).toBe('/app/report/ad.computers.v6');
+    expect(returnTo.searchParams.get('tab')).toBe('computers');
+    expect(returnTo.searchParams.get('domain')).toBe('1');
     await page.screenshot({ path: testInfo.outputPath(`computer-inventory-${width}.png`) });
     console.log(JSON.stringify({ width, list, detail }));
   }
