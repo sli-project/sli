@@ -1093,6 +1093,15 @@ export type EventDetail = EventItem & {
   message_text?: string;
   event_data?: Record<string, unknown>;
   journal_finding_id?: number;
+  card_facts?: {
+    account?: string | null;
+    initiator?: string | null;
+    workstation?: string | null;
+    address?: string | null;
+    computer?: string | null;
+    logon_type?: number | null;
+    service?: string | null;
+  };
   semantics?: {
     watch_priority?: { base_severity: string; effective_severity: string; reason: "watch" };
     title: string;

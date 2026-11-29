@@ -391,7 +391,10 @@ public sealed class NativeWorkstationsReportPostgresTests
         Authorize(WorkstationWorkspaceTests.AuthorizedFacts(exact: false));
         var noEvidence = await Get(detailPath);
         Assert.Equal(46L, noEvidence["detail"]!["events"]!["journal_event_count"]!.GetValue<long>());
-        Assert.All(noEvidence["detail"]!["events"]!["items"]!.AsArray(), row => Assert.False(row!["journal_evidence_available"]!.GetValue<bool>()));
+        var noEvidenceRows = noEvidence["detail"]!["events"]!["items"]!.AsArray();
+        Assert.All(noEvidenceRows, row => Assert.False(row!["journal_evidence_available"]!.GetValue<bool>()));
+        Assert.DoesNotContain("directory-user", noEvidenceRows.ToJsonString());
+        Assert.DoesNotContain("stored_account", noEvidenceRows.ToJsonString());
         Assert.All(noEvidence["detail"]!["events"]!["items"]!.AsArray().Where(row => row!["event_id"]!.GetValue<int>() == 4688),
             row =>
             {

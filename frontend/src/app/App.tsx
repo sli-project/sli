@@ -116,7 +116,6 @@ function ShellContent() {
   const sidebarSections = inAdminZone ? adminSections : workSections;
   const isHome = location.pathname === "/";
   const isReport = location.pathname.startsWith("/report/");
-  const isProblemsQueue = location.pathname === "/report/security.problems";
   const canViewAgents = Boolean(access.data && (access.data.platform_owner || capabilities.has("access.manage")));
   const agentSetup = useAgentSetup(canViewAgents);
   const counts = agentSetup.isError ? null : agentCounts(agentSetup.data?.agent_collection);
@@ -194,9 +193,9 @@ function ShellContent() {
       <div className="sli-ds-shell__scrim" aria-hidden="true" onClick={() => { setMobileMenuOpen(false); requestAnimationFrame(() => mobileMenuButtonRef.current?.focus()); }}/>
       <header className="sli-ds-shell__topbar">
         <button className="sli-ds-button sli-ds-shell__menu-button" data-variant="ghost" ref={mobileMenuButtonRef} type="button" aria-label={t("shell.menu.open")} aria-expanded={mobileMenuOpen} onClick={() => setMobileMenuOpen(true)}><Icon name="menu"/></button>
-        {!isProblemsQueue ? <HeaderSearch key={location.pathname} currentSearch={committedSearch} journalQuery={journalQuery}
-          onHome={isHome} canSearchObjects={capabilities.has("objects.view") || access.data?.resource_bound_capabilities?.includes("objects.view") === true}
-          onNavigate={() => setMobileMenuOpen(false)}/> : null}
+        <HeaderSearch key={location.pathname} currentSearch={committedSearch} journalQuery={journalQuery}
+          onHome={isHome} reports={new Set(reports.map((report) => report.report_key))} canSearchObjects={capabilities.has("objects.view") || access.data?.resource_bound_capabilities?.includes("objects.view") === true}
+          onNavigate={() => setMobileMenuOpen(false)}/>
         {canViewAgents && counts ? <Link to="/agents" className="sli-ds-shell__indicator" data-silent={counts.silent ? "true" : undefined}>
           {t("shell.agentsStatus", { current: counts.online, total: counts.total })}
         </Link> : null}

@@ -111,6 +111,14 @@ internal static class JournalPage
                 ? "event.event_id=4625 and event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing'"
                   + $" and (event.id=any({sql.Parameter(failures.EventIds)}) or event.summary_key=any({sql.Parameter(failures.SummaryKeys)}))"
                 : "false");
+        long? searchCode = options.Pivot.Length == 0 && long.TryParse(search, NumberStyles.None,
+            CultureInfo.InvariantCulture, out long code) ? code : null;
+        long[]? searchKinds = security && searchCode is { } eventId ? eventId switch
+        {
+            4624 or 4672 => [4624, 4672],
+            4625 or 4776 => [4625, 4776],
+            _ => [eventId],
+        } : null;
         string searchMatch = "true";
         if (search.Length > 0)
         {
@@ -124,12 +132,12 @@ internal static class JournalPage
                 matches.Add("address.value=" + term);
             else if (options.Pivot == "")
             {
-                if (accounts) foreach (string column in new[] { "subjects.account", "subjects.initiator", "local_account.display_name", "event.actor", "event.target", "address.value", "source_fields.workstation" })
+                if (searchCode.HasValue)
+                    matches.Add(security ? "event.event_id=" + sql.Parameter(searchCode.Value) : "false");
+                if (!searchCode.HasValue && technical) foreach (string column in new[] { "server.hostname", "event.computer" })
                     matches.Add($"strpos({Fold(column)},{term})>0");
-                if (technical) foreach (string column in new[] { "event.computer", "server.hostname" })
+                if (!searchCode.HasValue && accounts) foreach (string column in new[] { "event.actor", "event.target", "subjects.account", "subjects.initiator", "local_account.display_name", "address.value", "source_fields.workstation" })
                     matches.Add($"strpos({Fold(column)},{term})>0");
-                if (security && long.TryParse(search, NumberStyles.None, CultureInfo.InvariantCulture, out long code))
-                    matches.Add("event.event_id=" + sql.Parameter(code));
             }
             searchMatch = matches.Count > 0 ? string.Join(" or ", matches) : "false";
             if (!pairActions) sql.Predicates.Add(searchMatch);
@@ -156,6 +164,8 @@ internal static class JournalPage
         // Both sides of every logon pairing are in the authentication category.
         string focus = servicePage ? ServiceFocus(sql.Parameter(Views["authentication"])) + " and "
             : pageLogonKinds is null ? "" : $"h.event_kind=any({sql.Parameter(pageLogonKinds)}) and ";
+        if (searchKinds is not null && start >= boundary)
+            focus += "h.event_kind=any(" + sql.Parameter(searchKinds) + ") and ";
         if (security && options.EventCode is { } exactCode) focus += "h.event_kind=" + sql.Parameter(exactCode) + " and ";
         string pageResult = options.View == "failures" ? "failure" : options.Result;
         if (pageLogonKinds is not null && pageResult.Length > 0)
@@ -248,6 +258,18 @@ internal static class JournalPage
                        event.actor,event.target,nullif(nullif(nullif(btrim(event.source),''),'-'),'—') as source,event.channel,event.provider_name,
                        event.day,event.event_count,event.first_seen_utc,event.last_seen_utc,event.summary_key,
                        origin.computer as journal_computer,server.role as journal_server_role,
+                       case when event.channel='System' and event.provider_name='Service Control Manager'
+                           and event.event_id in (7035,7036,7040,7045)
+                           then left(nullif(btrim(coalesce(event.fields->>'ServiceName',event.fields->>'param1')),'-'),256)
+                       end as journal_service_name,
+                       case when event.channel='System' and event.provider_name='Service Control Manager'
+                           and event.event_id in (7035,7036,7040,7045) then
+                           jsonb_strip_nulls(jsonb_build_object(
+                               'state',coalesce(event.fields->>'State',event.fields->>'OldStartType',event.fields->>'param2'),
+                               'start_type',coalesce(event.fields->>'NewStartType',event.fields->>'StartType',event.fields->>'param3'),
+                               'image',event.fields->>'ImagePath',
+                               'account',event.fields->>'AccountName'))::text
+                       end as journal_service_change,
                        coalesce(local_account.display_name,subjects.account) as journal_account,
                        subjects.account as journal_reported_account,subjects.initiator as journal_initiator,
                        {Fold("local_account.name")} as local_account_key,subjects.account_sid as journal_account_sid,
@@ -277,7 +299,7 @@ internal static class JournalPage
             )
             """;
         const string Failure = "(journal_category='authentication' or event_id=4740) and journal_result='failure'";
-        if (pairActions) statement += PairMatches(servicePage);
+        if (pairActions) statement += searchKinds?.Length == 1 ? NoPairs : PairMatches(servicePage);
         string population = "candidates";
         bool haveProblemCandidates = false;
         if (hideAccess is not null)
@@ -346,7 +368,7 @@ internal static class JournalPage
         string serviceColumn = pairActions ? "action_service" : "journal_service";
         string categoryWhere = options.View switch
         {
-            "all" when options.Before is null && options.Finding is null => $"where not {serviceColumn}",
+            "all" when options.Before is null && options.Finding is null && search.Length == 0 => $"where not {serviceColumn}",
             "authentication" => $"where journal_category='authentication' and not {serviceColumn}",
             "failures" => "where " + Failure,
             "service" => $"where {serviceColumn}",
@@ -386,8 +408,8 @@ internal static class JournalPage
         else if (pairActions)
         {
             string pairedSearch = search.Length > 0 ? """
-                left join pairs primary_pair on primary_pair.primary_id=candidate.id
-                where candidate.journal_search_match or pairs.search_match or primary_pair.search_match
+                where candidate.journal_search_match or pairs.search_match
+                   or exists(select 1 from pairs primary_pair where primary_pair.primary_id=candidate.id and primary_pair.search_match)
                 """ : "";
             statement += $"""
                 , classified as not materialized (
@@ -477,7 +499,7 @@ internal static class JournalPage
         if (includeTotals)
         {
             // Counts cover the admitted candidates before grouping or applying the page cursor.
-            string all = options.Finding is null ? $"not {serviceColumn}" : "true";
+            string all = options.Finding is null && search.Length == 0 ? $"not {serviceColumn}" : "true";
             var predicates = Views.Keys.ToDictionary(key => key, key => $"journal_category='{key}'");
             predicates["all"] = all;
             predicates["authentication"] += $" and not {serviceColumn}";
@@ -538,7 +560,7 @@ internal static class JournalPage
         statement += "\n" + (summaryOnly ? "select meta.* from meta" : $"""
             select meta.*,(
                 select coalesce(jsonb_agg(
-                    (to_jsonb(page)-array['repeat_key','group_anchor','journal_account_sid','journal_account_match','journal_service','action_service','journal_search_match','journal_process','journal_parent_process','journal_status','journal_substatus','companion_time','previous_rank','action_key','bucket','service_boundary'])
+                    (to_jsonb(page)-array['repeat_key','group_anchor','journal_account_sid','journal_account_match','journal_service','action_service','journal_search_match','journal_process','journal_parent_process','journal_service_change','journal_status','journal_substatus','companion_time','previous_rank','action_key','bucket','service_boundary'])
                     {(includeMembers ? "||jsonb_build_object('_journal_members',page_members.members)" : "")}
                     order by {priority}page.time_created_utc desc,coalesce(page.id,0) desc,page.summary_key desc
                 ),'[]'::jsonb) from page {(includeMembers ? "left join page_members on page_members.anchor_id=page.id" : "")}
@@ -548,7 +570,7 @@ internal static class JournalPage
         JsonObject[] rows;
         if (pageOnly)
             rows = await ReadWindowsAsync(db, statement, sql.Values, start, end, cursorTime, options, pairActions, pageLogonKinds,
-                scanStartIndex, windowIndex, limitIndex, limit + 1, ct);
+                scanStartIndex, windowIndex, limitIndex, limit + 1, searchKinds, options.Pivot.Length == 0 ? search : "", ct);
         else
         {
             meta = (await db.QueryAsync(statement, sql.Values, ct)).Single();
@@ -577,10 +599,19 @@ internal static class JournalPage
             if (security)
                 foreach (string field in new[] { "day", "summary_key", "event_count", "first_seen_utc", "last_seen_utc", "journal_result" })
                     item[field] = row[field]?.DeepClone();
-            if (technical) item["journal_computer"] = row["journal_computer"]?.DeepClone();
+            if (technical)
+            {
+                item["journal_computer"] = JsonValue.Create(EventDetailProjection.DisplayName(row.Text("journal_computer")));
+                item["journal_service_name"] = JsonValue.Create(EventDetailProjection.DisplayName(row.Text("journal_service_name")));
+            }
             if (technical && storedRow.Flag("group_multiple_computers")) item["journal_multiple_computers"] = true;
             if (storedRow["workstation_event"] is JsonObject workstationEvent)
-                item["_workstation_event"] = workstationEvent.DeepClone();
+            {
+                var workstationDetails = workstationEvent.Copy();
+                // Account resolution needs the original value even when display formatting hides the SID.
+                workstationDetails["stored_account"] = storedRow["journal_account"]?.DeepClone();
+                item["_workstation_event"] = workstationDetails;
+            }
             if (identity && security && technical)
             {
                 item["_journal_origin"] = new JsonObject
@@ -597,11 +628,17 @@ internal static class JournalPage
             }
             if (accounts)
             {
-                item["journal_account"] = storedRow["journal_account"]?.DeepClone();
-                if (!grouped) item["journal_reported_account"] = storedRow["journal_reported_account"]?.DeepClone();
-                item["journal_initiator"] = row["journal_initiator"]?.DeepClone();
+                bool serviceChange = storedRow.Text("channel") == "System"
+                    && storedRow.Text("provider_name") == "Service Control Manager"
+                    && storedRow.Number("event_id") is 7035 or 7036 or 7040 or 7045;
+                if (!serviceChange)
+                {
+                    item["journal_account"] = JsonValue.Create(EventDetailProjection.DisplayName(storedRow.Text("journal_account")));
+                    if (!grouped) item["journal_reported_account"] = JsonValue.Create(EventDetailProjection.DisplayName(storedRow.Text("journal_reported_account")));
+                }
+                item["journal_initiator"] = JsonValue.Create(EventDetailProjection.DisplayName(row.Text("journal_initiator")));
                 item["journal_address"] = row[pairedRows ? "action_address" : "journal_address"]?.DeepClone();
-                item["journal_workstation"] = row[pairedRows ? "action_workstation" : "journal_workstation"]?.DeepClone();
+                item["journal_workstation"] = JsonValue.Create(EventDetailProjection.DisplayName(row.Text(pairedRows ? "action_workstation" : "journal_workstation")));
                 item["logon_type"] = storedRow["journal_logon_type"]?.DeepClone();
                 foreach (string field in new[] { "actor", "target", "ip_address" })
                     item[field] = row[field]?.DeepClone();
@@ -623,7 +660,7 @@ internal static class JournalPage
 
     private static async Task<JsonObject[]> ReadWindowsAsync(IReportSession db, string statement, List<object?> values,
         DateTimeOffset start, DateTimeOffset end, DateTimeOffset? cursor, JournalOptions options, bool grouped, long[]? logonKinds,
-        int scanStartIndex, int windowIndex, int limitIndex, int take, CancellationToken ct)
+        int scanStartIndex, int windowIndex, int limitIndex, int take, long[]? searchKinds, string search, CancellationToken ct)
     {
         // Windows align with repeat_key. A pair can span two seconds. Its
         // mutual ranking can depend on a competing event two seconds farther.
@@ -649,6 +686,7 @@ internal static class JournalPage
                 """);
         }
         if (options.EventCode is { } eventCode) filters.Add($"h.event_kind={Value(eventCode)}");
+        if (searchKinds is not null) filters.Add($"h.event_kind=any({Value(searchKinds)})");
         if (expand.HasValue) filters.Add($"h.event_id={Value(expand.Value)}");
         if (options.View == "service") filters.Add(ServiceFocus(Value(Views["authentication"])));
         if (logonKinds is not null)
@@ -659,30 +697,61 @@ internal static class JournalPage
             if (wantedResult.Length > 0)
                 filters.Add(StoredOutcome + "=" + Value(wantedResult));
         }
+        // A simple text token can only match a stored name, a qualified
+        // account component or a recorder name. Skip windows without those
+        // witnesses; the page query still applies the full scoped predicate.
+        bool seekText = expand is null && searchKinds is null && search.Length >= 3
+            && search.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_')
+            && search.Any(c => char.IsAsciiLetter(c) && !char.IsAsciiHexDigit(c));
+        bool recorderMatch = false;
+        if (seekText)
+        {
+            string term = Fold(Value(search));
+            var recorders = await db.QueryAsync($"""
+                select coalesce(array_agg(s.id::text),array[]::text[]) as ids
+                from servers s left join domains d on d.id=s.domain_id
+                where strpos({Fold("concat_ws(' ',s.hostname,d.fqdn,d.netbios_name)")},{term})>0
+                """, seekValues, ct);
+            string[] matchingRecorders = recorders.Single().Array("ids").Select(id => id!.ToString()).ToArray();
+            recorderMatch = matchingRecorders.Length > 0;
+            string recorderIds = Value(matchingRecorders);
+            filters.Add($"""
+                (h.method->>'$server_id'=any({recorderIds}) or strpos(
+                  {Fold("concat_ws(' ',h.actor,h.target,h.computer,h.source,h.method->>'$principals',h.fields->>'Workstation')")},
+                  {term})>0)
+                """);
+        }
         string eligibility = filters.Count > 0 ? "and " + string.Join(" and ", filters) : "";
-        string seek = options.Finding is { } finding ? $"""
-            select (select time_created_utc from {FindingSource(Value(finding.Id), Value(finding.Origins))}
+        string Newest(string table, bool scanPeriod) => scanPeriod
+            // A sparse text query can exhaust the rest of the period. Let
+            // PostgreSQL scan the partition without walking the time index
+            // and fetching every row in index order.
+            ? $"(select max(time_created_utc) from (select time_created_utc from {table} where time_created_utc>=@p0 and time_created_utc<@p1 {eligibility} offset 0) witness)"
+            : $"(select time_created_utc from {table} where time_created_utc>=@p0 and time_created_utc<@p1 {eligibility} order by time_created_utc desc limit 1)";
+        string? findingTable = options.Finding is { } finding ? FindingSource(Value(finding.Id), Value(finding.Origins)) : null;
+        string Seek(bool scanPeriod) => $"select greatest({Newest("event_hot h", scanPeriod)},{Newest("event_cold_facts h", scanPeriod)}) as window_event";
+        string seek = findingTable is null ? Seek(false) : $"""
+            select (select time_created_utc from {findingTable}
                     and time_created_utc>=@p0 and time_created_utc<@p1 {eligibility}
                     order by time_created_utc desc limit 1) as window_event
-            """ : $"""
-            select greatest(
-                (select time_created_utc from event_hot h where time_created_utc>=@p0 and time_created_utc<@p1 {eligibility}
-                    order by time_created_utc desc limit 1),
-                (select time_created_utc from event_cold_facts h where time_created_utc>=@p0 and time_created_utc<@p1 {eligibility}
-                    order by time_created_utc desc limit 1)
-            ) as window_event
             """;
+        string sparseSeek = seekText && !recorderMatch && findingTable is null ? Seek(true) : seek;
         while (rows.Count < take && upper > start)
         {
             seekValues[1] = upper;
-            var newest = (await db.QueryAsync(seek, seekValues, ct)).Single()["window_event"];
+            var newest = (await db.QueryAsync(rows.Count > 0 ? sparseSeek : seek, seekValues, ct)).Single()["window_event"];
             if (newest is null) break;
             var stamp = DateTimeOffset.Parse(newest.ToString(), CultureInfo.InvariantCulture).ToUniversalTime();
             var newestBucket = new DateTimeOffset(stamp.Ticks - stamp.Ticks % bucket.Ticks, TimeSpan.Zero);
             // Process repeats can leave only a few rows per window. Read adjacent
             // service windows together, while expansion stays on the anchor's window.
-            var bucketStart = expand is null && options.View == "service" ? newestBucket.AddMinutes(-20) : newestBucket;
+            var bucketStart = expand.HasValue ? newestBucket
+                : search.Length > 0 && !seekText && searchKinds is null ? newestBucket.AddMinutes(-50)
+                : options.View == "service" ? newestBucket.AddMinutes(-20)
+                : recorderMatch ? newestBucket.AddMinutes(-10) : newestBucket;
             var bucketEnd = newestBucket.Add(bucket);
+            if (seekText && stamp.Add(pairingMargin) >= bucketEnd && upper > bucketEnd)
+                bucketEnd = bucketEnd.Add(bucket);
             var scanStart = bucketStart.Subtract(pairingMargin);
             var scanEnd = bucketEnd.Add(pairingMargin);
             values[scanStartIndex] = scanStart > start ? scanStart : start;
@@ -746,6 +815,15 @@ internal static class JournalPage
                      ('auditsuccess','9007199254740992','0x20000000000000','0x8020000000000000','-9214364837600034816') then 'success'
             end
         end
+        """;
+
+    // Numeric searches outside the logon-pair families have no pair witnesses.
+    private const string NoPairs = """
+        , pairs as (
+            select null::bigint as primary_id,null::bigint as companion_id,null::timestamptz as companion_time,
+                   false as privileged,false as primary_service,null::text as companion_address,
+                   null::text as companion_workstation,false as search_match where false
+        )
         """;
 
     // Logon IDs are local to the recording computer. NTLM validation does not
@@ -861,7 +939,11 @@ internal static class JournalPage
                              case when pairs.privileged then 'privileged' else event_id::text end,
                              {Fold("coalesce(journal_account_sid,journal_account)")},
                              coalesce(journal_address,pairs.companion_address),journal_logon_type,journal_result,journal_status,journal_substatus]
-                        {processRepeat}
+                       when id is not null and nullif(journal_service_name,'') is not null
+                        and journal_service_change<>jsonb_build_object()::text
+                   then array[(floor(extract(epoch from time_created_utc)/600))::text,domain_id::text,
+                       server_id::text,event_id::text,journal_service_name,journal_service_change]
+                    {processRepeat}
                    end
                    """ : "null::text[]")} as action_key
             from selected left join pairs on pairs.primary_id=selected.id

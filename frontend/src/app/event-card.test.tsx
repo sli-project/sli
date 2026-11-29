@@ -11,7 +11,7 @@ import { EventCardPage, RawSections } from "./event-card";
 
 const EVENT_PATH = "/app/events/517548?time_from=2026-09-10T00%3A00%3A00Z&time_to=2026-09-11T00%3A00%3A00Z&timezone=UTC";
 
-async function render(options: { role?: string; relations?: unknown; entities?: unknown; semantics?: Record<string, unknown>; sourceState?: EventDetail["source_payload_state"]; returnTo?: string } = {}) {
+async function render(options: { role?: string; relations?: unknown; entities?: unknown; semantics?: Record<string, unknown>; sourceState?: EventDetail["source_payload_state"]; returnTo?: string; item?: Partial<EventDetail> } = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   client.setQueryData(["bootstrap"], { effective_role: options.role ?? "viewer" });
   const fromJournal = options.returnTo?.startsWith("/app/report/events.journal?");
@@ -21,6 +21,7 @@ async function render(options: { role?: string; relations?: unknown; entities?: 
     semantics: options.semantics ?? { title: "Изменение учётной записи", final_risk: "low", risk: "Низкий", assessment_confidence: "unknown", summary: "Наблюдение.", facts: [["Что изменилось", "Пароль"]], checks: [], known: true, classification_origin: "catalog_base", card_completeness: "not_applicable" },
     source_payload_state: options.sourceState,
     ...(fromJournal ? { level: 0, event_record_id: 21354, journal_finding_id: 42 } : {}),
+    ...options.item,
   } });
   if (options.relations !== null) client.setQueryData(["event-relations", "517548"], options.relations ?? { items: [] });
   client.setQueryData(["event-entities", "517548"], options.entities ?? { items: [] });
@@ -56,16 +57,33 @@ it("renders the exact event facts from the api response", async () => {
   expect(html).toContain("12:00:00");
 });
 
-it("shows the authorized problem, Windows level, record number and related count from the journal", async () => {
+it("opens contextual journal rows and keeps record details out of the overview", async () => {
   const document = new DOMParser().parseFromString(await render({
     returnTo: "/app/report/events.journal?view=all&domain=1",
-    entities: { items: [{ id: 7 }], evidence_status: "present", limit: 30 },
-    relations: { items: [{ related_event_db_id: 21355 }] },
   }), "text/html");
   expect(document.querySelector('a[href="/app/report/security.problems?id=42"]')).toBeTruthy();
-  expect(document.querySelector("dl")?.textContent).toContain("21354");
-  expect(document.querySelector("dl")?.textContent).toContain(t("reports.v2.events.journal.level") + "0");
-  expect([...document.querySelectorAll('[role="tab"]')].some(tab => tab.textContent === `${t("events.card.tabRelated")} · 3`)).toBe(true);
+  const link = [...document.querySelectorAll("a")].find((item) => item.textContent === t("events.card.actionOpenContext"))!;
+  const url = new URL(link.href, "http://localhost");
+  expect(url.pathname).toBe("/app/report/events.journal");
+  expect(Object.fromEntries(url.searchParams)).toMatchObject({
+    period: "custom", domain: "1", from: "2026-09-10T11:50:00.000Z", to: "2026-09-10T12:10:00.000Z",
+  });
+  expect(document.querySelector("dl")?.textContent).not.toContain("21354");
+  expect(document.body.textContent).not.toContain("DB 517548");
+});
+
+it("shows the failed sign-in target, origin and logon type without displaying source codes", async () => {
+  const html = await render({ item: {
+    event_id: 4625, channel: "Security", provider_name: "Microsoft-Windows-Security-Auditing",
+    subject: "S-1-0-0", target: "S-1-5-21-100000001-200000002-300000003-501",
+    card_facts: { account: "EXAMPLE\\analyst", workstation: "WS-EXAMPLE", address: "192.0.2.10", logon_type: 10 },
+  } });
+  expect(html).toContain("EXAMPLE\\analyst");
+  expect(html).toContain("WS-EXAMPLE");
+  expect(html).toContain("192.0.2.10");
+  expect(html).toContain(t("events.card.logon.10"));
+  expect(html).toContain(t("events.card.check4625"));
+  expect(html).not.toMatch(/S-1-0-0|TargetUser|SubStatus|DB 517548/);
 });
 
 it.each(["ru", "en"] as const)("provides a visible return action with the exact workstation context in %s", async locale => {
@@ -110,12 +128,12 @@ it.each(["expired", "archive_unavailable"] as const)("shows one dated source-rec
   });
   expect(html.split(message)).toHaveLength(2);
   expect(html).toContain("Пароль");
-  expect(html).toMatch(/href="\/app\/events\/2\?[^"]*">Event 4624 · DB 2/);
+  expect(html).not.toContain("DB 2");
   expect(html).not.toContain("sli-ds-state--banner");
   expect(html).not.toContain("DB 517548; источник");
 });
 
-it.each(["ru", "en"] as const)("uses dashes for absent source fields and shows retained facts in %s", (locale) => {
+it.each(["ru", "en"] as const)("omits absent source fields and shows retained facts in %s", (locale) => {
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
   setLocale(locale);
   try {
@@ -126,29 +144,12 @@ it.each(["ru", "en"] as const)("uses dashes for absent source fields and shows r
     } as EventDetail}/>);
     expect(html).toContain(locale === "ru" ? "Сохранённые факты" : "Retained facts");
     expect(html).toContain("logon_type");
-    expect(html).toContain(">—<");
+    expect(html).not.toContain(">—<");
     expect(html).not.toContain("sli-ds-state");
     expect(html).not.toContain(locale === "ru" ? "Показана сохранённая сессия входа" : "A retained sign-in session is shown");
   } finally {
     setLocale("ru"); vi.restoreAllMocks();
   }
-});
-
-it("does not present relations that were not received as an empty result", async () => {
-  const empty = t("events.card.relationsEmpty");
-  expect(await render({ relations: null })).not.toContain(empty);
-  expect(await render({ relations: { items: [] } })).toContain(empty);
-});
-
-it("keeps actual relations and an explicit related-facts action without service limits or truncation notices", async () => {
-  const html = await render({ relations: { truncated: true, items: [{
-    relation_type: "computed_correlation", related_event_db_id: 2, related_event_id: 4624, confidence: 0.8,
-    relation_rule: "synthetic_rule", evidence_fields: ["synthetic_field"],
-  }] } });
-  expect(html).toContain("Event 4624 · DB 2");
-  expect(html).toContain(t("events.card.semanticLoad"));
-  expect(html).not.toContain("<details");
-  expect(html).not.toMatch(/связей усечена|Показано до|Наблюдение\.|synthetic_rule|synthetic_field|synthetic_limit|synthetic-action/);
 });
 
 it("requests optional semantic context only after an explicit action and resets it for another event", async () => {
@@ -170,6 +171,7 @@ it("requests optional semantic context only after an explicit action and resets 
   try {
     await router.load();
     renderDom(<QueryClientProvider client={client}><RouterProvider router={router}/></QueryClientProvider>);
+    fireEvent.click(await screen.findByRole("tab", { name: t("events.card.tabRelated") }));
     const load = await screen.findByRole("button", { name: t("events.card.semanticLoad") });
     expect(actions).not.toHaveBeenCalled(); expect(scenarios).not.toHaveBeenCalled();
     fireEvent.click(load);
@@ -178,6 +180,7 @@ it("requests optional semantic context only after an explicit action and resets 
     expect(actions.mock.calls[0][0]?.get("event_db_id")).toBe("517548");
     expect(actions.mock.calls[0][0]?.get("time_from")).toBe("2026-09-10T00:00:00Z");
     await router.navigate({ to: "/events/$eventId", params: { eventId: "517549" } });
+    fireEvent.click(await screen.findByRole("tab", { name: t("events.card.tabRelated") }));
     await waitFor(() => expect(screen.getByRole("button", { name: t("events.card.semanticLoad") })).toBeTruthy());
     expect(actions).toHaveBeenCalledTimes(1); expect(scenarios).toHaveBeenCalledTimes(1);
   } finally {
@@ -185,13 +188,12 @@ it("requests optional semantic context only after an explicit action and resets 
   }
 });
 
-it("shows an entity query timeout without an empty-result message or a status banner", async () => {
-  const html = await render({ entities: { api_version: "v1", event_db_id: 517548, event_found: null, evidence_status: "timeout", items: [], limit: 100 } });
-  const section = html.match(/<section id="evidence"[\s\S]*?<\/section>/)?.[0];
-  expect(section).toBeDefined();
-  expect(section).toContain(t("events.card.entitiesTimeout"));
-  expect(section).not.toContain(t("events.card.entitiesEmpty"));
-  expect(section).not.toContain("sli-ds-state");
+it("keeps provider and channel entities out of the overview", async () => {
+  const html = await render({ entities: { evidence_status: "timeout", items: [
+    { type: "event_provider", display_name: "Microsoft-Windows-Security-Auditing" },
+  ] } });
+  expect(html).not.toContain("event_provider");
+  expect(html).not.toContain("id=\"evidence\"");
 });
 
 it.each(["guest", "admin"])("keeps case actions out of the event card for a %s", async (role) => {
@@ -205,7 +207,7 @@ it.each(["guest", "admin"])("keeps case actions out of the event card for a %s",
   }
 });
 
-it("renders English semantic descriptions and relation reasons without changing object facts", async () => {
+it("renders a localized title and preserves object facts", async () => {
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
   try {
     setLocale("en");
@@ -221,7 +223,7 @@ it("renders English semantic descriptions and relation reasons without changing 
     }] } });
     expect(html).toContain("Account enabled");
     expect(html).not.toContain("Enabling an account may restore access");
-    expect(html).toContain("Matching LogonId and server; time difference 3 s.");
+    expect(html).not.toContain("Matching LogonId and server");
     expect(html).not.toContain("neither a probability nor proof of causation");
     expect(html).not.toContain("The relations result is truncated.");
     expect(html).toContain("Описание объекта из источника");
@@ -243,7 +245,7 @@ it("renders audit event facts in English without a generic checks section", asyn
       checks: ["Проверить, кто и зачем изменил аудит, и сверить результат с согласованной политикой."], check_codes: ["Security:Microsoft-Windows-Security-Auditing:4719.checks.0"], known: true,
     } });
     expect(html).toContain("Audit policy changed");
-    expect(html).toContain("Server");
+    expect(html).toContain("dc01.example.test");
     expect(html).not.toContain("Check who changed the audit policy and why");
     expect(html).not.toContain("Изменена политика аудита");
     expect(html).not.toContain("Проверить, кто");
