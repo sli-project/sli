@@ -187,6 +187,100 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
         Assert.Equal(2, (await Read("on"))["items"]!.AsArray().Count);
     }
 
+    [Fact]
+    public async Task Cold_logon_pages_fit_the_seven_day_read_budget()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await SeedAsync(fixture, end, ct);
+        var connections = new Connections(fixture);
+        var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
+        var reader = new EventsJournalReader(new ReportRunner(new ReportDatabase(connections)), new ReportFixture.FactsRepo(facts),
+            new SemanticDatabase(connections), null!);
+        await using var host = await ReportFixture.Start(facts, new ReportDefinitionRegistry().Get("events.journal")!, nativeReader: reader);
+        string from = Uri.EscapeDataString(end.AddDays(-7).ToString("O", CultureInfo.InvariantCulture));
+        string to = Uri.EscapeDataString(end.ToString("O", CultureInfo.InvariantCulture));
+
+        foreach (string view in new[] { "authentication", "failures" })
+        {
+            await fixture.Pg.RestartExistingAsync(ct);
+            var clock = Stopwatch.StartNew();
+            using var response = await host.Client.GetAsync($"/api/v2/reports/events.journal/data?period=custom&from={from}&to={to}"
+                + $"&view={view}&journal_part=rows&hide_open_problem_evidence=on&collapse=on&limit=50", ct);
+            var body = await ReportFixture.Body(response);
+            clock.Stop();
+            Assert.True(response.IsSuccessStatusCode, body.ToJsonString());
+            Assert.True(body["journal_summary_pending"]?.GetValue<bool>() == true);
+            Assert.Equal(50, body["items"]!.AsArray().Count);
+            Assert.NotNull(body["next_cursor"]);
+            output.WriteLine(FormattableString.Invariant($"7 d {view} cold rows HTTP response: {clock.Elapsed.TotalMilliseconds:F1} ms"));
+            Assert.True(clock.Elapsed <= TimeSpan.FromSeconds(2), $"7 d {view} HTTP response took {clock.Elapsed.TotalMilliseconds:F1} ms");
+        }
+    }
+
+    [Fact]
+    public async Task Logon_pages_and_period_summary_match_the_complete_report()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await SeedAsync(fixture, end, ct, bulkEvents: 0, pairedEvidence: true);
+        await using (var db = await fixture.Pg.OpenAsync(ct))
+        await using (var seed = new NpgsqlCommand("""
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+            select 600004,@end-interval '30 minutes',event_kind,domain_id,actor,target,source,computer,method,outcome,fields
+            from event_hot where event_id=600003;
+            """, db))
+        {
+            seed.Parameters.AddWithValue("end", end);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+        var connections = new Connections(fixture);
+        var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
+        var reader = new EventsJournalReader(new ReportRunner(new ReportDatabase(connections)), new ReportFixture.FactsRepo(facts),
+            new SemanticDatabase(connections), null!);
+        await using var host = await ReportFixture.Start(facts, new ReportDefinitionRegistry().Get("events.journal")!, nativeReader: reader);
+        string from = Uri.EscapeDataString(end.AddDays(-7).ToString("O", CultureInfo.InvariantCulture));
+        string to = Uri.EscapeDataString(end.ToString("O", CultureInfo.InvariantCulture));
+
+        foreach (string view in new[] { "authentication", "failures" })
+        foreach (string hide in new[] { "on", "off" })
+        {
+            string path = $"/api/v2/reports/events.journal/data?period=custom&from={from}&to={to}&view={view}&result=failure"
+                + $"&collapse=on&hide_open_problem_evidence={hide}&q=boundary-test&limit=1";
+            async Task<JsonObject> Read(string suffix)
+            {
+                using var response = await host.Client.GetAsync(path + suffix, ct);
+                var result = await ReportFixture.Body(response);
+                Assert.True(response.IsSuccessStatusCode, result.ToJsonString());
+                return result;
+            }
+
+            var complete = await Read("");
+            var page = await Read("&journal_part=rows");
+            Assert.True(page["journal_summary_pending"]?.GetValue<bool>() == true);
+            Assert.Null(page["filtered_count"]);
+            foreach (string key in new[] { "items", "has_more", "next_cursor" })
+                Assert.True(JsonNode.DeepEquals(complete[key], page[key]), $"{view}, hide={hide}: {key}");
+
+            var summary = await Read("&journal_part=summary");
+            Assert.Empty(summary["items"]!.AsArray());
+            Assert.Null(summary["next_cursor"]);
+            foreach (string key in new[] { "filtered_count", "journal_event_count", "journal_counts", "journal_varying_columns" })
+                Assert.True(JsonNode.DeepEquals(complete[key], summary[key]), $"{view}, hide={hide}: {key}");
+            Assert.Equal(2, summary["filtered_count"]!.GetValue<int>());
+            Assert.Equal(hide == "on" ? 2 : 4, summary["journal_event_count"]!.GetValue<int>());
+
+            string cursor = page["next_cursor"]!.GetValue<string>();
+            var next = await Read("&cursor=" + Uri.EscapeDataString(cursor));
+            Assert.Equal(600004L, Assert.Single(next["items"]!.AsArray())!["id"]!.GetValue<long>());
+            Assert.Null(next["next_cursor"]);
+        }
+    }
+
     private static Measurement Measure(string statement, JsonNode explanation)
     {
         static long ReadBlocks(JsonNode? node) => new[] { "Shared Read Blocks", "Local Read Blocks", "Temp Read Blocks" }

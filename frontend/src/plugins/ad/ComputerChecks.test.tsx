@@ -210,13 +210,13 @@ it("keeps checks selected after URL persistence and restores tabs through browse
   await waitFor(() => expect(screen.getByRole("tab", { name: "Требуют проверки" }).getAttribute("aria-selected")).toBe("true"));
 });
 
-it("shows an empty comparison without source warnings or a note", async () => {
+it("shows one actionable message for a partial comparison", async () => {
   window.history.replaceState(null, "", "/app/report/ad.computers.v6?tab=changes&domain_id=8");
   respond = () => page({ items: [], filtered_count: 0, collections: { changes: [] }, coverage: { comparison_missing_domains: ["example.test"],
     domains: [{ domain_name: "example.test", state: "complete", observed_at_utc: new Date().toISOString() }] } });
   const { container } = show();
   const comparison = within(await screen.findByRole("tabpanel", { name: "Изменения" }));
-  await waitFor(() => expect(comparison.getByRole("status").textContent).toBe("За выбранный период изменений компьютеров нет."));
+  await waitFor(() => expect(comparison.getByRole("status").textContent).toBe("Сравнение охватывает только часть данных Active Directory. Обновите отчёт, когда появятся новые данные."));
   expect(container.querySelectorAll('.sli-ds-callout[data-tone="warning"]')).toHaveLength(0);
   expect(container.textContent).not.toContain("Synthetic computer changes note");
   expect(comparison.getAllByRole("status")).toHaveLength(1);

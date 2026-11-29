@@ -36,6 +36,7 @@ import { FirstAdSource, useFirstAdSource } from "../first-ad-source";
 import { ReportDenied } from "./ReportDenied";
 import { PairsWindowState } from "./PairsWindowState";
 import { preserveNavigationView } from "../navigation";
+import { withDomain } from "../domain-navigation";
 import { FileAuditReport } from "../../plugins/file-audit/FileAuditReport";
 import { WorkstationsReport } from "../../plugins/workstations/WorkstationsReport";
 import { isFileAuditReport } from "../../plugins/file-audit/report";
@@ -619,12 +620,32 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     : columns.map((column) => column.key === "name"
       ? { ...column, hiddenByDefault: undefined, render: (row: Row) => <LogonComputerName row={row}/> }
       : { ...column, hiddenByDefault: false });
+  const computerChanges = computerReport && view.key === "changes";
+  let computerChangesEmpty = null;
+  if (computerChanges && ready && first && !data.isPlaceholderData && !rows.length) {
+    if (state === "empty" || state === "ok") {
+      const searching = first.domains?.length !== 0 && typeof values.q === "string" && values.q !== "";
+      const code = first.domains?.length === 0 ? "reports.computers.changes_no_domains"
+        : searching ? "reports.computers.changes_no_matches" : "reports.computers.changes_empty";
+      computerChangesEmpty = <StateView state="empty" titleMessage={{ code, params: {} }}
+        detail={<></>}
+        actions={searching ? <button type="button" className="sli-ds-button" onClick={() => {
+          setSelected(null);
+          setValues((current) => ({ ...current, q: undefined }));
+        }}>{t("reports.catalog.search.clear")}</button> : undefined}/>;
+    } else if (state === "not_collected" || state === "partial" || state === "stale") {
+      const scope = access?.platform_owner ? searchFromValues(definition, { ...values, scope: "all" }).toString() : "scope=all";
+      computerChangesEmpty = <p role="status">
+        <span>{t(`reports.computers.changes_${state}`)}</span>{" "}
+        {access && canLinkReport("security.events.chains") ? <a href={withDomain("/app/report/security.events.chains", scope)}>
+          {t("shell.nav.security-events")}
+        </a> : t("reports.computers.changes_refresh")}
+      </p>;
+    }
+  }
   const computerEmptyView = computerLogons && ready && first?.state === "empty" ?
     <DataTable caption={definition.title} columns={computerTable} rows={[]} rowKey={rowKey} compact
-      emptyContent={t("reports.states.empty.text")} showFooter={false}/> : computerReport && view.key === "changes" && ready
-    ? first && !data.isPlaceholderData && (state === "empty" || state === "ok" || state === "partial" || state === "stale")
-      ? <StateView state="empty" titleMessage={{ code: "reports.computers.changes_empty", params: {} }} detail={<></>}/>
-      : state === "not_collected" ? <p role="status">{t("reports.states.not_collected.title")}</p> : null
+      emptyContent={t("reports.states.empty.text")} showFooter={false}/> : computerChanges ? computerChangesEmpty
     : computerReport ? computerEmpty() : null;
   const detailParams = new URLSearchParams(baseParams);
   for (const key of ["limit", "sort", "direction"]) detailParams.delete(key);

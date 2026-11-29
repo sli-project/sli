@@ -240,16 +240,25 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
         string? plugin = c.Params["source_plugin"]?.GetValue<string>();
         if (plugin is not null && (plugin != "sli.workstations" || source is null))
             throw new ReportRequestException("report_parameter_invalid:source_plugin");
-        bool interactive = c.Params["hide_open_problem_evidence"] is not null;
+        var part = c.Params.Text("journal_part") switch
+        {
+            "rows" => JournalPart.Rows,
+            "summary" => JournalPart.Summary,
+            _ => JournalPart.Full,
+        };
+        if (part != JournalPart.Full && (c.Action != "view" || expand.HasValue || before.HasValue ||
+            c.WorkstationServerId.HasValue || source is not null || c.Paging.Cursor is not null))
+            throw new ReportRequestException("report_parameter_invalid:journal_part");
+        bool interactive = c.Params["hide_open_problem_evidence"] is not null || part != JournalPart.Full;
         return interactive || source is not null || c.WorkstationServerId.HasValue || c.Params["collapse"] is not null || expand.HasValue || before.HasValue || result.Length > 0 ||
             pivot.Length > 0 || view is "groups" or "audit" or "failures" or "service"
             ? new(c.Action == "view" && c.Params.Text("collapse") != "off", expand, before, view, result, pivot, Id("domain"))
                 {
                     ServerId = c.WorkstationServerId, SourceInstanceId = source, SourcePlugin = plugin, StationProgram = c.WorkstationProgram,
-                    IncludePeriodMetadata = interactive,
+                    IncludePeriodMetadata = interactive, Part = part,
                     HideOpenEvidenceFor = c.Params.Text("hide_open_problem_evidence") == "on" ? c.Access : null,
                     PageOnly = c.Action == "view" && c.WorkstationServerId is null && source is null && before is null
-                        && (!interactive || expand.HasValue || c.Paging.Cursor is not null),
+                        && (!interactive || expand.HasValue || c.Paging.Cursor is not null || part == JournalPart.Rows),
                 } : null;
     }
 
@@ -301,7 +310,7 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
         var result = ReportResult.Create(c.Definition.Key, state, new JsonArray(rows.Select(r => (JsonNode?)r.DeepClone()).ToArray()), raw["coverage"] as JsonObject,
             limitations: new JsonArray(new JsonObject { ["code"] = "no_risk_in_slice", ["text"] = "Оценка риска не входит в этот срез. Название показывается только при точном совпадении источника и разрешённом доступе к доказательству; неизвестный участник не восстанавливается." }));
         result["has_more"] = raw["has_more"]?.DeepClone() ?? JsonValue.Create(false); result["next_cursor"] = raw["next_cursor"]?.DeepClone();
-        foreach (string field in new[] { "filtered_count", "journal_event_count", "journal_counts", "journal_varying_columns" })
+        foreach (string field in new[] { "filtered_count", "journal_event_count", "journal_counts", "journal_varying_columns", "journal_summary_pending" })
             if (raw[field] is { } value) result[field] = value.DeepClone();
         result["window"] = new JsonObject { ["from_utc"] = c.Params["period"]!["from_utc"]!.DeepClone(), ["to_utc_exclusive"] = c.Params["period"]!["to_utc"]!.DeepClone() };
         return result;
