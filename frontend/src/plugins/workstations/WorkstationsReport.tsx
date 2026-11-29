@@ -72,13 +72,13 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
   const query = useQuery({ queryKey: [WORKSTATIONS_KEY, session, "fleet", params?.toString()],
     queryFn: () => api.reportV2Data(WORKSTATIONS_KEY, params!), enabled: allowed && !stationId && Boolean(params),
     retry: false, refetchOnWindowFocus: false, staleTime: 30_000 });
-  const denied = !allowed || query.data?.access?.allowed === false || query.data?.state === "denied"
-    || query.error instanceof ApiResponseError && [401, 403].includes(query.error.status);
+  const denied = !allowed || !query.isFetching && (query.data?.access?.allowed === false || query.data?.state === "denied"
+    || query.error instanceof ApiResponseError && [401, 403].includes(query.error.status));
   const result = !denied && !query.error && !query.isFetching ? query.data : undefined;
   let rows: Station[] = [], invalid = false;
   try { rows = result ? stationRows(result.items) : []; } catch { invalid = true; }
-  const state: ResultState = denied ? "denied" : query.error || invalid || result?.state === "error" ? "error"
-    : !params ? "empty" : query.isPending || query.isFetching ? "loading" : result?.state ?? "loading";
+  const state: ResultState = denied ? "denied" : !params ? "empty" : query.isPending || query.isFetching ? "loading"
+    : query.error || invalid || result?.state === "error" ? "error" : result?.state ?? "loading";
   useEffect(() => {
     if (lastStation.current && !stationId && list.current) {
       const viewport = list.current.querySelector<HTMLElement>(".sli-ds-table__scroll");

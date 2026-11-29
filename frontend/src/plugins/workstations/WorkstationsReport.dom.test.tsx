@@ -157,6 +157,31 @@ async function openAllEvents() {
   return screen.findByRole("table", { name: t("workstations.workspace.station_events") });
 }
 
+it("clears the prior fleet failure while a retry is awaiting the server", async () => {
+  setLocale("en"); mount();
+  const title = t("workstations.overview.stations");
+  await screen.findByRole("table", { name: title });
+  const fetchMock = vi.mocked(fetch);
+  const respond = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation((input, options) => String(input).includes("/data?")
+    ? Promise.resolve(new Response(JSON.stringify({ error: "report_read_timeout" }), { status: 503 }))
+    : respond(input, options));
+  void client.refetchQueries({ queryKey: [WORKSTATIONS_KEY] });
+  const retry = await screen.findByRole("button", { name: t("state.retry") });
+
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  fetchMock.mockImplementation(async (input, options) => {
+    if (String(input).includes("/data?")) await pending;
+    return respond(input, options);
+  });
+  fireEvent.click(retry);
+  await waitFor(() => expect(screen.queryByText(t("reports.states.error.text"))).toBeNull());
+  expect(screen.queryByRole("table", { name: title })).toBeNull();
+  release();
+  expect(await screen.findByRole("table", { name: title })).toBeTruthy();
+});
+
 it("opens ranked activity by default, with high importance first and latest facts first within a severity", async () => {
   setLocale("en"); mount();
   fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
