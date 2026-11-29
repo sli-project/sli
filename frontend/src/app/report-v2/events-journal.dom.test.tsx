@@ -352,6 +352,8 @@ it("opens authorized pivots, earlier events and the exact event from the same pa
   expect(sourceUrl.searchParams.get("event_db_id")).toBe("4");
   expect(context.queryByRole("tab", { name: "Source event" })).toBeNull();
   expect(context.getByRole("heading", { name: "Before this event" })).toBeTruthy();
+  expect(context.getAllByText("Before this event")).toHaveLength(1);
+  expect(context.getByRole("table", { name: "Before this event" })).toBeTruthy();
   fireEvent.click(context.getByRole("button", { name: "Previous logon failure" }));
   expect(await context.findByRole("heading", { name: "Previous logon failure" })).toBeTruthy();
   fireEvent.click(context.getByRole("link", { name: "By address" }));
