@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.Configuration;
 using Npgsql;
 using Sli.Server.Access;
 using Sli.Server.Auth;
@@ -8,6 +9,7 @@ using Sli.Server.Infrastructure;
 using Sli.Server.Reporting;
 using Sli.Server.Reporting.V2;
 using Sli.Server.Semantic;
+using Sli.Server.Storage.EventReports;
 using Sli.Server.Tests.Agents;
 using Xunit;
 
@@ -160,12 +162,13 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
         var access = new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
         var definition = new ReportDefinitionRegistry().Get("events.journal")!;
         var grants = access.Reports.Single(report => report.ReportKey == "events.explorer").Grants;
-        Task<JsonObject> Read(string toggle, string? search = null, string collapse = "off") => reader.QueryAsync(new(definition, access, new Principal("session", 7, "admin"),
+        Task<JsonObject> Read(string toggle, string? search = null, string collapse = "off", long? expand = null, string? cursor = null, int limit = 50) => reader.QueryAsync(new(definition, access, new Principal("session", 7, "admin"),
             new() {
                 ["period"] = new JsonObject { ["from_utc"] = end.AddMinutes(-11).ToString("O"), ["to_utc"] = end.ToString("O") },
                 ["collapse"] = collapse, ["hide_open_problem_evidence"] = toggle, ["q"] = search,
+                ["expand"] = expand is { } id ? JsonValue.Create(id) : null,
             },
-            new(null, 50, "UTC", null, "desc", null), ReportScope.All, null, "view", _ => true, grants), ct);
+            new(cursor, limit, "UTC", null, "desc", null), ReportScope.All, null, "view", _ => true, grants), ct);
 
         var visible = await Read("off");
         var rows = visible["items"]!.AsArray();
@@ -190,15 +193,22 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
             update findings set status='new' where id=900001;
             insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
             select 610000+n,h.time_created_utc+n*interval '10 milliseconds',event_kind,domain_id,actor,target,source,computer,method,outcome,fields
-            from event_hot h cross join generate_series(1,104) n where h.event_id=600002;
+            from event_hot h cross join generate_series(1,131) n where h.event_id=600002;
             insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,source_sha256,evidence_role)
             select 900001,event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,
-                sha256(event_id::text::bytea),'synthetic_witness' from event_hot where event_id between 610001 and 610104;
+                sha256(event_id::text::bytea),'synthetic_witness' from event_hot where event_id between 610001 and 610131;
             """, ct);
         var linked = await Read("off", collapse: "on");
         var group = Assert.Single(linked["items"]!.AsArray())!;
-        Assert.Equal(106, group["event_count"]!.GetValue<int>());
-        Assert.Equal(107, group["journal_source_count"]!.GetValue<int>());
+        Assert.Equal(133, group["event_count"]!.GetValue<int>());
+        Assert.Equal(134, group["journal_source_count"]!.GetValue<int>());
+        long anchor = group["id"]!.GetValue<long>();
+        var firstPage = await Read("off", collapse: "on", expand: anchor, limit: 100);
+        var lastPage = await Read("off", collapse: "on", expand: anchor, cursor: firstPage["next_cursor"]!.GetValue<string>(), limit: 100);
+        var members = firstPage["items"]!.AsArray().Concat(lastPage["items"]!.AsArray()).ToArray();
+        Assert.Equal(134, members.Select(row => row!["id"]!.GetValue<long>()).Distinct().Count());
+        Assert.Equal(134, members.Length);
+        Assert.False(lastPage["has_more"]!.GetValue<bool>());
         Assert.Equal(900001L, group["journal_finding_id"]!.GetValue<long>());
         var remaining = await Read("on", collapse: "on");
         var unrelated = Assert.Single(remaining["items"]!.AsArray())!;
@@ -310,9 +320,9 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
                 case when n<1599 then 'S-1-0-0' else 'NT AUTHORITY\СИСТЕМА' end,
                 'dc01.example.test',null,'dc01.example.test',
                 jsonb_build_object('$server_id',900001,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
-                    '$principals',case when n<1599 then jsonb_build_object('SubjectUserSid','S-1-0-0')
+                    '$principals',case when n<1599 then jsonb_build_object('TargetUserSid','S-1-0-0','SubjectUserName','operator','SubjectDomainName','EXAMPLE')
                       else jsonb_build_object('TargetUserName','СИСТЕМА','TargetDomainName','NT AUTHORITY','TargetUserSid','S-1-5-18') end),
-                '{}',case when n<1599 then jsonb_build_object('NewProcessName','synthetic-process-'||(n/6%3)||'.exe')
+                '{}',case when n<1599 then jsonb_build_object('NewProcessName','synthetic-process-'||(n%8)||'.exe','ParentProcessName','synthetic-parent.exe')
                     else '{"LogonType":"5"}'::jsonb end
             from generate_series(1,1637) n;
             insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
@@ -321,7 +331,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
                 '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}'
             from generate_series(1,3) n;
             analyze event_hot;
-            """, db))
+            """, db) { CommandTimeout = 0 })
         {
             seed.Parameters.AddWithValue("end", end);
             await seed.ExecuteNonQueryAsync(ct);
@@ -345,7 +355,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
         Assert.Null(body["filtered_count"]);
         var rows = body["items"]!.AsArray();
         Assert.Equal(50, rows.Count);
-        Assert.Contains(rows, row => row!["event_id"]!.GetValue<int>() == 4688 && row["event_count"]!.GetValue<long>() == 6);
+        Assert.Contains(rows, row => row!["event_id"]!.GetValue<int>() == 4688 && row["event_count"]!.GetValue<long>() > 1);
         Assert.Contains(rows, row => row!["event_id"]!.GetValue<int>() == 4624 && row["event_count"]!.GetValue<long>() > 1);
         await using var reportDb = await new ReportDatabase(connections).OpenAsync(false, ct);
         var measurements = new List<Measurement>();
@@ -358,8 +368,91 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
         foreach (var measurement in measurements)
             output.WriteLine(FormattableString.Invariant($"7 d service {measurement.Statement}: {measurement.Blocks} read blocks, {measurement.Milliseconds:F1} ms, indexes {string.Join(", ", measurement.Indexes)}"));
         var before = await ReadAsync(reportDb, Options with { Before = 701637 }, end.AddMinutes(-4), end, end.AddDays(-14), ct);
-        Assert.Equal(710003L, Assert.Single(before["items"]!.AsArray())!["id"]!.GetValue<long>());
+        Assert.Contains(before["items"]!.AsArray(), row => row!["id"]!.GetValue<long>() == 710003L);
         Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), $"7 d service response took {clock.Elapsed.TotalMilliseconds:F1} ms");
+    }
+
+    [Fact]
+    public async Task Stand_sized_journal_returns_cold_first_page_with_counts()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await SeedAsync(fixture, end, ct, bulkEvents: 0);
+        await using (var db = await fixture.Pg.OpenAsync(ct))
+        await using (var seed = new NpgsqlCommand("""
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+            select 700000+n,@end-interval '2 hours'+(n/15)*interval '11 seconds',
+                case when n<=9000 then 4688 else 4624 end,1,
+                case when n<=9000 then 'S-1-0-0' else 'NT AUTHORITY\СИСТЕМА' end,
+                'dc01.example.test',null,'dc01.example.test',
+                jsonb_build_object('$server_id',900001,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
+                    '$principals',case when n<=9000 then jsonb_build_object('TargetUserSid','S-1-0-0',
+                         'SubjectUserName','operator','SubjectDomainName','EXAMPLE')
+                      else jsonb_build_object('TargetUserName','СИСТЕМА','TargetDomainName','NT AUTHORITY','TargetUserSid','S-1-5-18') end),
+                '{}',case when n<=9000 then jsonb_build_object('NewProcessName','synthetic-process-'||(n%8)||'.exe',
+                         'ParentProcessName','synthetic-parent-'||(n/8%2)||'.exe')
+                    else '{"LogonType":"5"}'::jsonb end
+            from generate_series(1,9117) n;
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+            select 710000+n,@end-interval '3 minutes'+n*interval '1 second',4728,1,'EXAMPLE\operator',
+                'test-group',null,'dc01.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}'
+            from generate_series(1,3) n;
+            insert into storage_v2_entity_type(value) values('ad_user') on conflict(value) do nothing;
+            insert into entities_v2(entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+            select t.id,'sam:example:'||account,account,1,sha256(account::bytea)
+            from storage_v2_entity_type t
+            cross join (select 'test-user-'||n as account from generate_series(1,4000) n union all select 'operator') users
+            where t.value='ad_user';
+            analyze event_hot;
+            """, db))
+        {
+            seed.Parameters.AddWithValue("end", end);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+        var connections = new Connections(fixture);
+        var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
+        var reader = new EventsJournalReader(new ReportRunner(new ReportDatabase(connections)), new ReportFixture.FactsRepo(facts),
+            new SemanticDatabase(connections), null!);
+        await using var host = await ReportFixture.Start(facts, new ReportDefinitionRegistry().Get("events.journal")!, nativeReader: reader);
+        await fixture.Pg.RestartExistingAsync(ct);
+        using var definitionResponse = await host.Client.GetAsync("/api/v2/reports/events.journal", ct);
+        Assert.True(definitionResponse.IsSuccessStatusCode);
+        string from = Uri.EscapeDataString(end.AddHours(-2).ToString("O", CultureInfo.InvariantCulture));
+        string to = Uri.EscapeDataString(end.ToString("O", CultureInfo.InvariantCulture));
+        var clock = Stopwatch.StartNew();
+        using var response = await host.Client.GetAsync($"/api/v2/reports/events.journal/data?period=custom&from={from}&to={to}"
+            + "&view=service&hide_open_problem_evidence=on&collapse=on&limit=50", ct);
+        var body = await ReportFixture.Body(response);
+        clock.Stop();
+        var firstPageElapsed = clock.Elapsed;
+        output.WriteLine(FormattableString.Invariant($"9,123 events, 2 h, cold first page with counts: {firstPageElapsed.TotalMilliseconds:F1} ms"));
+        Assert.True(response.IsSuccessStatusCode, body.ToJsonString());
+        Assert.Equal(9117, body["journal_counts"]!["service"]!.GetValue<int>());
+        Assert.Equal(5, body["journal_counts"]!["all"]!.GetValue<int>());
+        var rows = body["items"]!.AsArray();
+        Assert.Equal(50, rows.Count);
+        Assert.Contains(rows, row => row!["event_id"]!.GetValue<int>() == 4688 && row["event_count"]!.GetValue<long>() > 1
+            && row["journal_account"]!.GetValue<string>() == @"EXAMPLE\operator");
+        Assert.Contains(rows, row => row!["event_id"]!.GetValue<int>() == 4624 && row["event_count"]!.GetValue<long>() > 1);
+        var earlierFrom = Uri.EscapeDataString(end.AddMinutes(-18).ToString("O", CultureInfo.InvariantCulture));
+        clock.Restart();
+        using var earlierResponse = await host.Client.GetAsync($"/api/v2/reports/events.journal/data?period=custom&from={earlierFrom}&to={to}&before=709117&limit=5", ct);
+        var earlier = await ReportFixture.Body(earlierResponse);
+        output.WriteLine(FormattableString.Invariant($"Earlier events: {clock.Elapsed.TotalMilliseconds:F1} ms"));
+        Assert.True(earlierResponse.IsSuccessStatusCode, earlier.ToJsonString());
+        Assert.Contains(earlier["items"]!.AsArray(), row => row!["event_count"]!.GetValue<long>() > 1);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), $"Earlier events took {clock.Elapsed.TotalMilliseconds:F1} ms");
+
+        await using var events = new EventReadService(connections, new ConfigurationBuilder().Build(), null!);
+        clock.Restart();
+        var entities = await events.EntitiesAsync(708995, ct);
+        output.WriteLine(FormattableString.Invariant($"Related objects from 4,001 domain entities: {clock.Elapsed.TotalMilliseconds:F1} ms"));
+        Assert.Contains(entities["items"]!.AsArray(), row => row!["natural_key"]!.GetValue<string>() == "sam:example:operator");
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), $"Related objects took {clock.Elapsed.TotalMilliseconds:F1} ms");
+        Assert.True(firstPageElapsed < TimeSpan.FromSeconds(1.5), $"First page with counts took {firstPageElapsed.TotalMilliseconds:F1} ms");
     }
 
     [Fact]

@@ -44,7 +44,8 @@ export function DataTable<Row>({
   columns, rows: resultRows, rowKey, sort, onSort, onRowClick, canActivateRow, selectedKey, caption, labelledBy,
   hasMore = false, loadingMore = false, onLoadMore, total: serverTotal, stickyHeader = true, pageScroll = false, pagination: serverPaging, showFooter = true,
   compact, density, expanded, afterRow, renderExpanded, toolbar, toolbarEnd, footerControls, wrapCells = false,
-  pageSize: serverPageSize, localPagination, columnSample = resultRows, columnsControlTarget, rowGroup, rowDetail, expandedContent, emptyContent, renderExpandedRow,
+  pageSize: serverPageSize, localPagination, columnSample = resultRows, showEmptyColumns = false,
+  columnsControlTarget, rowGroup, rowDetail, expandedContent, emptyContent, renderExpandedRow,
 }: {
   columns: TableColumn<Row>[];
   rows: Row[];
@@ -83,6 +84,8 @@ export function DataTable<Row>({
   localPagination?: boolean;
   /** Complete result when the caller handles paging locally. */
   columnSample?: Row[];
+  /** Keep declared columns when the current result has no values for them. */
+  showEmptyColumns?: boolean;
   columnsControlTarget?: HTMLElement | null;
 } & ({ caption: string; labelledBy?: never } | { caption?: never; labelledBy: string })) {
   const { formatCell } = useDateFormatters();
@@ -120,16 +123,16 @@ export function DataTable<Row>({
       }
       content.set(row, cells);
     }
-    if (columnSample !== rows) {
+    if (!showEmptyColumns && columnSample !== rows) {
       for (const column of columns) {
         if (emptyColumns.has(column.key) && columnSample.some((row) => !isEmpty(content.get(row)?.get(column.key) ?? renderCell(column, row)))) {
           emptyColumns.delete(column.key);
         }
       }
     }
-    const populated = columnSample.length ? columns.filter((column) => !emptyColumns.has(column.key)) : columns;
+    const populated = !showEmptyColumns && columnSample.length ? columns.filter((column) => !emptyColumns.has(column.key)) : columns;
     return { content, displayed: populated.length ? populated : columns.slice(0, 1) };
-  }, [columns, rows, columnSample, formatCell, dash]);
+  }, [columns, rows, columnSample, formatCell, dash, showEmptyColumns]);
   const columnVisibility = Object.fromEntries(displayed.map((column) => [column.key, visibility[column.key] ?? !column.hiddenByDefault]));
   const defs = useMemo<ColumnDef<Row>[]>(() => displayed.map((column) => ({
     id: column.key,

@@ -16,8 +16,10 @@ export function DomainSwitcher({ access, domain }: { access: Awaited<ReturnType<
   const [query, setQuery] = useState("");
   const [opened, setOpened] = useState(false);
   const domains = useQuery({ queryKey: ["domains", access], queryFn: api.domains, retry: false, staleTime: 30_000 });
+  const items = (domains.data?.items ?? []).filter((item) => location.pathname !== "/report/events.journal" ||
+    item.display_name.trim().toLowerCase() !== "workstations.invalid");
   const summary = useQuery({ queryKey: ["domains", "summary", { ...access, evaluated_at_utc: undefined }], queryFn: () => api.homeSummaryV2(),
-    enabled: opened && (domains.data?.items.length ?? 0) >= 2, retry: false, staleTime: Infinity, gcTime: Infinity });
+    enabled: opened && items.length >= 2, retry: false, staleTime: Infinity, gcTime: Infinity });
   const selected = domain || selectedDomain(location.searchStr);
   useEffect(() => {
     const close = (event: MouseEvent) => {
@@ -26,7 +28,6 @@ export function DomainSwitcher({ access, domain }: { access: Awaited<ReturnType<
     document.addEventListener("mousedown", close);
     return () => document.removeEventListener("mousedown", close);
   }, []);
-  const items = domains.data?.items ?? [];
   if (items.length === 0) return null;
   const measured = summary.isError ? [] : summary.data?.domains ?? [];
   const rows = items.map((domain) => {
