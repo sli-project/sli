@@ -122,7 +122,7 @@ function ShellContent() {
   const counts = agentSetup.isError ? null : agentCounts(agentSetup.data?.agent_collection);
   const workspaceAccess = access.data?.capabilities.includes("workspace.view") ? access.data : undefined;
   const domainControl = workspaceAccess && isReport ? (id?: string) => <DomainSwitcher access={workspaceAccess} domain={id}/> : undefined;
-  const scopeKey = isHome ? committedSearch : JSON.stringify([selectedDomain(committedSearch), search.get("scope")]);
+  const scopeKey = JSON.stringify([selectedDomain(committedSearch), search.get("scope")]);
   useEffect(() => {
     if (mobileMenuOpen) requestAnimationFrame(() => sidebarRef.current?.querySelector<HTMLElement>('a,button,[tabindex]:not([tabindex="-1"])')?.focus());
   }, [mobileMenuOpen]);

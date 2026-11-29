@@ -16,7 +16,8 @@ namespace Sli.Server.Domains;
 internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore? gpo, IConfiguration? configuration,
     ILogger<HomeSummaryService>? logger, IAdV2Store? ad, IProblemRepository? problemStore, IAdReportStore? changeStore)
 {
-    private sealed record WeakSpot(string Key, string? Label, long Count, string Href, string? LabelKey = null);
+    private sealed record WeakSpot(string Key, string? Label, string? Name, string? Expected, string? Actual,
+        DateTimeOffset? At, string? Href, string? LabelKey = null);
 
     internal async Task<JsonObject> Build(IReadOnlyList<HomeReport> reports, IReadOnlyList<DomainItem> domains,
         Principal principal, HomeSummaryQuery query, CancellationToken ct)
@@ -47,7 +48,10 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
         bool sharedQueue = openQueue && problemStore is not null;
         bool sharedChanges = openQueue && changeStore is not null;
         var openLink = sharedQueue ? new Dictionary<string, object?>(links) {
-            ["queue_view"] = "open", ["time_from"] = HomeWindow.Iso(window.From), ["time_to"] = HomeWindow.Iso(window.To)
+            ["queue_view"] = "open", ["period"] = query.Preset,
+            ["from"] = query.Preset == "custom" ? HomeWindow.Iso(window.From) : null,
+            ["to"] = query.Preset == "custom" ? HomeWindow.Iso(window.To) : null,
+            ["limit"] = query.QueueLimit
         } : new Dictionary<string, object?>(links) { ["population"] = "open" };
         var dcIds = Ids(infrastructure);
         var policyIds = Ids(policies);
@@ -76,9 +80,9 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
         var deltaTask = ReadSignInDelta();
         var controllerTask = ReadBlock("controllers", openQueue || dcIds.Length == 0 ? Task.FromResult<IReadOnlyList<JsonObject>>([])
             : reads.Read(HomePeriodSql.Controllers, ct, ("ids", dcIds), ("to", window.To)));
-        var passwordTask = ReadBlock("changes", sharedChanges || dcIds.Length == 0 ? Task.FromResult<IReadOnlyList<JsonObject>>([])
+        var passwordTask = ReadBlock("changes", dcIds.Length == 0 || !infrastructure!.Fields(dcIds, "technical") ? Task.FromResult<IReadOnlyList<JsonObject>>([])
             : reads.Read(HomePeriodSql.PasswordPolicyChanges, ct, [.. windowArgs, ("ids", dcIds)]));
-        var gpoTask = ReadBlock("changes", sharedChanges || policyIds.Length == 0 || gpo is null ? Task.FromResult<IEnumerable<JsonObject>>([]) : ReadGpo());
+        var gpoTask = ReadBlock("changes", policyIds.Length == 0 || gpo is null || !policies!.Fields(policyIds, "technical", "identity_basic") ? Task.FromResult<IEnumerable<JsonObject>>([]) : ReadGpo());
         var activityTask = ReadBlock("activity", !openQueue && eventScope is { } activityScope ? ReadActivity(activityScope) : Task.FromResult<IReadOnlyList<JsonObject>>([]));
         var eventsTask = ReadBlock("changes", sharedChanges ? ReadDomainChanges() : eventScope is { } changeScope ? ReadEventChanges(changeScope) : Task.FromResult<IReadOnlyList<JsonObject>>([]));
         await Task.WhenAll([problemsTask, deltaTask, controllerTask, passwordTask, gpoTask, activityTask, eventsTask,
@@ -121,14 +125,18 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
                 assignee_state = view is null ? row.Text("assignee_state") : view.Text("assigned_to") is null ? "unassigned" : "assigned",
                 occurrence_count = row.Number("occurrence_count"),
                 repeats_href = openQueue && queueIdentity && queueTechnical && row.Number("occurrence_count") > 1
-                    && row["key"] is JsonArray key ? HomeSummaryQuery.Href("security.problems",
-                        new Dictionary<string, object?>(links) { ["population"] = "open", ["cohort"] = key.ToJsonString() }) : null,
+                    && (row["problem_cohort"] ?? row["key"]) is JsonArray key ? HomeSummaryQuery.Href("security.problems",
+                        new Dictionary<string, object?>(links) { ["queue_view"] = query.QueueFilter == "in_work" ? "active" : "open",
+                            ["fold"] = "false", ["cohort"] = key.ToJsonString() }) : null,
                 observations,
                 observations_are_sample = row["password_totals"].Number("attempts") >
                     observations.Count(observation => observation.event_id is 4625 or 4771 or 4776),
-                href = HomeSummaryQuery.Href("security.problems", password.Boolean("source_attack") == true
-                    ? new Dictionary<string, object?>(openLink) { ["problem"] = id }
+                href = HomeSummaryQuery.Href("security.problems", sharedQueue
+                    ? new Dictionary<string, object?>(openLink) {
+                        ["problem"] = id, ["queue_view"] = query.QueueFilter == "in_work" ? "active" : "open"
+                    }
                     : new Dictionary<string, object?>(links) { ["id"] = id }),
+                attack = view?["queue_attack"].Copy(),
                 object_href = objectLinks && lookup is not null && entity.Number("id") > 0
                     && string.Equals(lookup, DisplayName(entity.Text("name")), StringComparison.OrdinalIgnoreCase)
                     ? "/app/entities/" + entity.Number("id") : null,
@@ -138,7 +146,7 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
         }).ToArray();
         var problemsById = problemRows.ToDictionary(row => row.id);
 
-        var eventChanges = events?.Select(row => Object(new {
+        var eventChanges = events?.Where(row => !openQueue || row.Number("event_id") != 4740).Select(row => Object(new {
             at = row.Stamp("at"), name = DisplayName(row.Text("name")), event_id = row.Number("event_id"),
             initiator = DisplayName(row.Text("initiator")), value = DisplayName(row.Text("value")),
             before = DisplayName(row.Text("before")), after = DisplayName(row.Text("after")),
@@ -154,7 +162,7 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
             problems = problems is null ? null : new {
                 new_count = counts?["new_count"], closed_count = counts?["closed_count"], open_count = counts?["open_count"],
                 unassigned_count = counts?["unassigned_count"], in_work_count = counts?["in_work_count"],
-                page = counts?["page"], items = problemRows, href = counts is not null ? HomeSummaryQuery.Href("security.problems",
+                page = counts?["page"], has_more = counts?["has_more"], items = problemRows, href = counts is not null ? HomeSummaryQuery.Href("security.problems",
                     openLink) : null
             },
             controllers = controllers is null ? null : new {
@@ -193,12 +201,12 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
             var checkResults = await Task.WhenAll(checkReaders.Select(async reader => (reader.Key, Items: await reader.Read)));
             result["weak_spots"] = Object(new {
                 items = checkResults.SelectMany(source => (source.Items ?? [])
-                    .OrderByDescending(item => item.Count).ThenBy(item => item.Key, StringComparer.Ordinal)
                     .Select((item, index) => new { item, index, report = source.Key }))
-                    .OrderBy(row => row.index).ThenByDescending(row => row.item.Count)
+                    .OrderBy(row => row.index)
                     .ThenBy(row => row.report, StringComparer.Ordinal).Take(10)
                     .Select(row => new { id = row.report + ":" + row.item.Key, label = row.item.Label, label_key = row.item.LabelKey,
-                        count = row.item.Count, href = row.item.Href, row.report }),
+                        name = row.item.Name, expected = row.item.Expected, actual = row.item.Actual, at = row.item.At,
+                        href = row.item.Href, row.report }),
                 failed = checkResults.Where(source => source.Items is null).Select(source => source.Key)
             });
         }
@@ -215,13 +223,21 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
                 var scope = access.Scope("security.queue").Domains();
                 var ids = scope is null ? queueIds : scope.Intersect(queueIds).ToArray();
                 if (ids.Length == 0) return [];
-                var raw = await problemStore!.FindingsAsync(new(null, null, null, HomeWindow.Iso(window.From),
-                    HomeWindow.Iso(window.To), null, null, ids, 10, false) {
-                    QueueView = "open", PageQueue = true, QueueList = true, GroupQueue = true,
-                    QueueAssigneesVisible = queueIdentity, SeverityFirst = true, Timezone = query.TimeZone
+                var raw = await problemStore!.FindingsAsync(new(null, null, null, null,
+                    null, null, null, ids, query.QueueLimit, false) {
+                    QueueView = query.QueueFilter == "in_work" ? "active" : "open",
+                    PageQueue = true, QueueList = true, GroupQueue = true,
+                    QueueAssigneesVisible = queueIdentity, SeverityFirst = true, Timezone = query.TimeZone,
+                    QueueUnassignedOnly = query.QueueFilter == "unassigned", QueueOffset = (query.QueuePage - 1L) * query.QueueLimit
                 }, access, ct);
-                return [new JsonObject { ["open_count"] = raw["items"] is JsonArray { Count: 0 } && raw.Text("state") is "partial" or "stale"
-                    ? null : JsonValue.Create(SecurityProblemsReader.OpenCount(raw)), ["items"] = raw["items"].Copy() }];
+                bool unknown = raw["items"] is JsonArray { Count: 0 } && raw.Text("state") is "partial" or "stale";
+                return [new JsonObject {
+                    ["open_count"] = unknown ? null : JsonValue.Create(SecurityProblemsReader.OpenCount(raw)),
+                    ["in_work_count"] = unknown ? null : JsonValue.Create(SecurityProblemsReader.InWorkCount(raw)),
+                    ["unassigned_count"] = unknown || raw.Boolean("show_assignment") != true ? null
+                        : JsonValue.Create(SecurityProblemsReader.UnassignedOpenCount(raw)),
+                    ["page"] = query.QueuePage, ["has_more"] = raw["has_more"].Copy(), ["items"] = raw["items"].Copy()
+                }];
             }
             var operators = (await operatorTask)?.SingleOrDefault();
             bool showAssignment = queueIdentity && operators.Number("active_operator_count") >= 2;
@@ -243,6 +259,10 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
                 new_href = HomeSummaryQuery.Href("security.problems", new Dictionary<string, object?>(links) {
                     ["queue_view"] = "all", ["fold"] = "false",
                     ["created_from"] = HomeSummaryQuery.Iso(since.Value), ["created_to"] = HomeSummaryQuery.Iso(query.Now)
+                }),
+                closed_href = HomeSummaryQuery.Href("security.problems", new Dictionary<string, object?>(links) {
+                    ["queue_view"] = "resolved", ["fold"] = "false",
+                    ["closed_from"] = HomeSummaryQuery.Iso(since.Value), ["closed_to"] = HomeSummaryQuery.Iso(query.Now)
                 })
             });
         }
@@ -251,14 +271,12 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
         {
             var ids = Ids(report);
             if (!openQueue || ad is null || report is null || ids.Length == 0) return [];
-            bool accounts = report.Key == "ad.users.v2";
             var definition = AdV2Endpoints.Definitions[report.Key];
             bool Fields(IEnumerable<string> required) => report.Fields(ids, required.ToArray());
             if (!Fields(AdV2Endpoints.Strings(definition?["view_fields"]?[tab])
-                .Concat(AdV2Endpoints.Strings(definition?["param_fields"]?[tab == "controls" ? "q" : "check"]))
-                .Concat(accounts ? AdV2Endpoints.Strings(definition?["param_fields"]?["account_rows"]) : []))) return [];
+                .Concat(AdV2Endpoints.Strings(definition?["param_fields"]?[tab == "controls" ? "row_id" : "check"]))
+                .Concat(report.Key == "ad.users.v2" ? AdV2Endpoints.Strings(definition?["param_fields"]?["account_rows"]) : []))) return [];
             var parameters = tab == "controls" ? new JsonObject { ["qualification"] = "failed" } : new JsonObject();
-            if (accounts) parameters["account_rows"] = "yes";
             var request = new AdV2Request(report.Key, "view", null, ids, parameters, tab, null, false, 200, null, query.TimeZone);
             var data = await ReadBlock(report.Key, ad.ReadAsync(request, Fields, ct));
             if (!report.Available() || data.Text("state") == "denied") return [];
@@ -267,31 +285,27 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
             if (tab == "controls")
             {
                 var localized = ReportPresentation.Apply(data, english);
-                return Rows(localized["items"]).Where(row => row.Text("qualification") == "failed" && row.Text("control_id") is not null)
-                    .GroupBy(row => row.Text("control_id")!).Select(group =>
-                    {
-                        var label = group.First().Text("label");
-                        return new WeakSpot(group.Key, label, group.Select(row => row.Number("entity_id")).Distinct().LongCount(),
-                            HomeSummaryQuery.Href(report.Key, new Dictionary<string, object?>(links) {
-                                ["tab"] = tab, ["qualification"] = "failed", ["q"] = label
-                            }));
-                    }).ToArray();
+                return Rows(localized["items"]).Where(row => row.Text("qualification") == "failed" && row.Text("row_id") is not null)
+                    .DistinctBy(row => row.Text("row_id"))
+                    .Select(row => new WeakSpot(row.Text("row_id")!, row.Text("label"), row.Text("entity_name") ?? row.Text("domain_name"),
+                        row.Text("expected_condition"), row.Text("actual_text"), row.Stamp("observed_at_utc"),
+                        HomeSummaryQuery.Href(report.Key, new Dictionary<string, object?>(links) {
+                            ["tab"] = tab, ["qualification"] = "failed", ["row_id"] = row.Text("row_id")
+                        }))).Take(10).ToArray();
             }
             AdReviewChecks.Localize(data, english);
-            var checks = accounts ? Rows(data["filter_options"]?["check"]) : Rows(data["items"]);
-            string keyField = accounts ? "value" : "key", countField = accounts ? "count" : "total";
-            return checks.Where(row => row.Number(countField) > 0 && row.Text(keyField) is not (null or "new_computer"))
-                .Select(row =>
+            bool canOpenObjects = report.Capabilities?.Decide("entity.view").Allowed == true;
+            return Rows(data["items"]).Where(row => row.Text("key") is not (null or "new_computer" or "locked_out"))
+                .SelectMany(row => Rows(row["objects"]).Select(item =>
                 {
-                    var check = row.Text(keyField)!;
-                    var checkFilters = new Dictionary<string, object?>(links) { ["tab"] = tab };
-                    if (accounts)
-                    {
-                        checkFilters["check"] = check;
-                        checkFilters["account_rows"] = "yes";
-                    }
-                    return new WeakSpot(check, row.Text(accounts ? "label" : "title"), row.Number(countField), HomeSummaryQuery.Href(report.Key, checkFilters));
-                }).ToArray();
+                    long id = item.Number("entity_id");
+                    string? name = item.Text("name");
+                    var checkFilters = new Dictionary<string, object?>(links) { ["tab"] = tab, ["check"] = row.Text("key") };
+                    if (id > 0) checkFilters["entity_id"] = id;
+                    return new WeakSpot($"{row.Text("key")}:{id}:{name}", row.Text("title"), name,
+                        row.Text("expected_condition"), item.Text("actual_text"), item.Stamp("observed_at_utc"),
+                        id > 0 && canOpenObjects ? "/app/entities/" + id : HomeSummaryQuery.Href(report.Key, checkFilters));
+                })).Take(10).ToArray();
         }
 
         async Task<WeakSpot[]> ReadGpoWeakSpots()
@@ -303,11 +317,14 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
                 return [];
             }
             if (policies?.Available() != true) return [];
-            var count = GpoInventory.Filter(snapshot, "attention").Total;
-            if (count == 0) return [];
-            return [new WeakSpot("version_mismatch", null, count, HomeSummaryQuery.Href("ad.gpo.v2",
-                new Dictionary<string, object?>(links) { ["tab"] = "gpos", ["view"] = "attention" }),
-                "reports.v2.ad.gpo.v2.reasons.version_mismatch.title")];
+            if (!policies.Fields(policyIds, "technical", "identity_basic")) return [];
+            return Rows(GpoInventory.Filter(snapshot, "version_mismatch").Items).SelectMany(policy =>
+                Rows(policy["reasons"]).Where(reason => reason.Text("code") == "version_mismatch" && reason.Text("category") == "deviation")
+                    .Select(reason => new WeakSpot(policy.Text("id") ?? policy.Text("name") ?? "", null,
+                        policy.Text("display_name") ?? policy.Text("name"), null, reason.Text("fact"),
+                        pair.Stamp("observed_at_utc"), HomeSummaryQuery.Href("ad.gpo.v2", new Dictionary<string, object?>(links) {
+                            ["tab"] = "gpos", ["view"] = "version_mismatch", ["q"] = policy.Text("display_name") ?? policy.Text("name")
+                        }), "reports.v2.ad.gpo.v2.reasons.version_mismatch.title"))).Take(10).ToArray();
         }
 
         async Task<T?> ReadBlock<T>(string block, Task<T> read) where T : class
@@ -335,7 +352,7 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
                 var before = VerifiedValue(detail.Text("before_value"), row.Text("before_sha256"));
                 var after = VerifiedValue(detail.Text("after_value"), row.Text("after_sha256"));
                 return Object(new {
-                    at = row.Stamp("observed_at"), kind = "gpo", operation = row.Text("kind"),
+                    at = detail.Stamp("at") ?? row.Stamp("observed_at"), before_at = detail.Stamp("before_at"), kind = "gpo", operation = row.Text("kind"),
                     name = detail.Text("name") ?? (row.Text("field") == "display_name" ? after ?? before : null),
                     label = detail.Text("label"), before, after, href
                 });
@@ -354,6 +371,7 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
                 new JsonObject { ["changes_view"] = "all", ["repeat_mode"] = "collapsed", ["changes_order"] = "desc" }, null)
             {
                 AuthenticationCutoff = EventReadService.ShortBoundary(configuration),
+                ExcludeAccountLockouts = true,
                 IncludeChangeSnapshotValues = ResourceAccessDecisions.ReportAction(changesAccess!, "ad.users.v2", "view",
                     [[new("domain", id)]], new HashSet<string> { "identity_basic", "technical" }).Allowed
             }, false, ct);
@@ -375,7 +393,7 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
             return openQueue
                 ? reads.Read(HomePeriodSql.OpenQueueChanges(source, scope.Sql), ct,
                     [.. args, ("queue_access", queueIds.Length > 0), ("assignment", false), ("event_identity", eventIdentity),
-                     ("kinds", AdSecurity.ChangeEventIds().Where(id => id is not (4723 or 4724)).Distinct().ToArray())])
+                     ("kinds", AdSecurity.ChangeEventIds().Where(id => id is not (4723 or 4724 or 4740)).Distinct().ToArray())])
                 : reads.Read(HomePeriodSql.EventChanges(source, scope.Sql), ct, args);
         }
 

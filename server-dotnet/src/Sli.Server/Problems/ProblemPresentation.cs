@@ -579,7 +579,12 @@ public static class ProblemPresentation
                     // Only a published threshold total counts attempts beyond the retained evidence.
                     ["event_count"] = witnesses?["version"] is not null ? witnesses["attempts"]?.DeepClone() : null,
                     ["source_attack"] = ProblemJson.Bool(witnesses?["source_attack"]),
-                    ["successful_sign_in"] = ProblemJson.Bool(witnesses?["password_success"])
+                    ["first"] = witnesses?["first"]?.DeepClone(),
+                    ["last"] = witnesses?["last"]?.DeepClone(),
+                    ["successful_sign_in"] = sourceAllowed ? witnesses?["password_success"]?.DeepClone() : null,
+                    ["successful_sign_in_count"] = sourceAllowed && witnesses?["version"] is not null
+                        && witnesses["password_success"] is JsonValue success && success.TryGetValue<bool>(out bool matched) && !matched
+                        ? JsonValue.Create(0) : null
                 };
             }
         }

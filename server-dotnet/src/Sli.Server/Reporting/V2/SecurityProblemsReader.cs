@@ -11,7 +11,7 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
     public bool Handles(string key) => key == "security.problems";
     internal static JsonObject Binding(ReportQueryContext c) => new() {
         ["report"] = c.Definition.Key, ["params"] = c.Params.DeepClone(), ["domains"] = JsonSerializer.SerializeToNode(c.DomainIds),
-        ["timezone"] = c.Paging.Timezone, ["action"] = c.Action, ["scope"] = c.Scope.Fingerprint,
+        ["timezone"] = c.Paging.Timezone, ["sort"] = c.Paging.Sort, ["action"] = c.Action, ["scope"] = c.Scope.Fingerprint,
         ["access"] = JsonSerializer.SerializeToNode(c.Access), ["principal"] = JsonSerializer.SerializeToNode(c.Principal)
     };
     internal static FindingQuery Input(ReportQueryContext c, string? rowId = null)
@@ -19,7 +19,7 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
         var domains = CoverageDomains(c);
         string? S(string key) => c.Params[key]?.ToString();
         long? Id(string key) => S(key) is {} s && long.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out long id) && id > 0 ? id : S(key) is null ? null : throw new ReportRequestException("report_parameter_invalid:" + key);
-        foreach (string key in new[] { "created_from", "created_to" })
+        foreach (string key in new[] { "created_from", "created_to", "closed_from", "closed_to" })
             if (S(key) is {} raw && !ProblemJson.Stamp(JsonValue.Create(raw), out _)) throw new ReportRequestException("report_period_invalid");
         if (S("time_from") is not null || S("time_to") is not null) {
             _ = ReportParameters.Period("custom", S("time_from"), S("time_to"), TimeZoneInfo.FindSystemTimeZoneById(c.Paging.Timezone), 90, DateTimeOffset.UtcNow);
@@ -29,7 +29,7 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
         long? before = null;
         DateTimeOffset? beforeSeen = null;
         int? beforeSeverity = null;
-        bool severityFirst = queueView is not null && c.Paging.Sort is null;
+        bool severityFirst = queueView is not null && c.Paging.Sort is null or "severity";
         if (rowId is null && c.Paging.Cursor is {} cursor) {
             string? value = ReportCursor.Decode(cursor, Binding(c));
             if (queueView is not null) {
@@ -53,9 +53,12 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
         return new(S("status"), S("severity"), S("q"), S("time_from"), S("time_to"), S("risk"), Id("entity_id"), domains, c.Paging.Limit, S("show_suppressed") == "true") {
             FindingId = rowId is null ? Id("id") : long.TryParse(rowId, out long finding) && finding > 0 ? finding : throw new ReportRequestException("report_row_not_found", 404),
             RuleCode = S("rule_code"), CreatedFrom = S("created_from"), CreatedTo = S("created_to"), Cohort = S("cohort"),
+            ClosedFrom = S("closed_from"), ClosedTo = S("closed_to"),
             Population = entityOpen ? "open" : queueView is null ? population : null, BeforeId = before, BeforeSeen = beforeSeen,
             ExcludeDeferred = entityOpen, IncludeWorkgroup = c.Params["domain"] is not null,
-            OldestFirst = c.Paging.Direction == "asc", PageQueue = true,
+            OldestFirst = !severityFirst && c.Paging.Direction == "asc", PageQueue = true,
+            LowestSeverityFirst = c.Paging.Sort == "severity" && c.Paging.Direction == "asc",
+            KeepOpenOutsidePeriod = queueView is not null && rowId is null && S("id") is null && S("cohort") is null,
             SeverityFirst = severityFirst, BeforeSeverity = beforeSeverity,
             QueueView = queueView, QueueAssignee = S("queue_assignee") is {} owner ? owner == "-" ? "" : owner : null,
             QueueAssigneesVisible = queueView is not null && c.FieldAccess(["identity_basic"]),
@@ -175,7 +178,7 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
             if (c.Params["queue_view"] is not null)
             {
                 position += $"|{last["queue_sort_at"]}|{c.Paging.Direction}";
-                if (c.Paging.Sort is null) position += $"|{last["queue_sort_severity"] ?? JsonValue.Create(5)}";
+                if (c.Paging.Sort is null or "severity") position += $"|{last["queue_sort_severity"] ?? JsonValue.Create(5)}";
             }
             result["next_cursor"] = ReportCursor.Encode(Binding(c), position);
         } else result["next_cursor"] = null;
@@ -193,9 +196,15 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
     }
 
     internal static long OpenCount(JsonObject raw) => CountStatuses(raw, "new", "confirmed", "repeated");
+    internal static long InWorkCount(JsonObject raw) => CountStatuses(raw, "active", "review");
+    internal static long UnassignedOpenCount(JsonObject raw) => CountStatuses(raw, true, "new", "confirmed", "repeated");
 
     private static long CountStatuses(JsonObject raw, params string[] statuses) =>
+        CountStatuses(raw, false, statuses);
+
+    private static long CountStatuses(JsonObject raw, bool unassigned, params string[] statuses) =>
         raw.Objects("summary").Where(row => statuses.Contains(row.Text("status")) && !row.Flag("risk_accepted"))
+            .Where(row => !unassigned || row.Text("queue_assignee").Length == 0)
             .Sum(row => long.TryParse(row["count"]?.ToString(), out long n) ? n : 0);
 
     // Only registered presentation slots are translated. Source observations,
