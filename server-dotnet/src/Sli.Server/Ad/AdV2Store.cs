@@ -191,7 +191,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
     async Task<JsonObject> Inventory(NpgsqlConnection db, AdV2Request request, List<JsonObject> sources, Func<IEnumerable<string>, bool> fields, CancellationToken ct)
     {
         bool users = request.Key == "ad.users.v2";
-        if (request.Tab == "checks") return await AdReviewChecks.ReadAsync(db, request, sources, ct, configuration, fields(["privilege"]));
+        if (request.Tab == "checks") return await AdReviewChecks.ReadAsync(db, request, sources, ct, configuration, fields(["privilege"]), fields(["hr"]));
         if (request.Tab == "changes") return await AdSnapshotChanges.ReadAsync(db, request, sources, fields, ct,configuration);
         JsonObject? activity=null;
         if(users&&request.Tab is "users" or "all"&&fields(["technical","security","privilege"]))
@@ -372,14 +372,28 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         if (sort is not null)
         {
             string path = AdV2Endpoints.Definitions[request.Key]!["declaration"]!["columns"]!.AsArray().First(c => c!.Text("key") == sort)!.Text("path") ?? sort;
+            bool userInventory = request.Key == "ad.users.v2" && request.Tab is "all" or "privileged";
             string[] segments = path.Split('.');
-            JsonNode? Value(JsonObject r) => computer&&sort=="enabled"?AdInventoryRows.Bool(r["enabled"]) is {} enabled?JsonValue.Create(enabled?0:1):null:segments.Aggregate((JsonNode?)r, (n, p) => n?[p]);
+            JsonNode? Value(JsonObject row)
+            {
+                if (computer && sort == "enabled")
+                    return AdInventoryRows.Bool(row["enabled"]) is {} enabled ? JsonValue.Create(enabled ? 0 : 1) : null;
+                if (userInventory && sort == "name" && !request.QualifyNames)
+                    return row["sam"] ?? row["display_name"];
+                return segments.Aggregate((JsonNode?)row, (value, segment) => value?[segment]);
+            }
             var present = rows.Where(r => Value(r) is not null).ToArray();
             int Compare(JsonNode? left,JsonNode? right)
             {if(left is JsonValue a&&right is JsonValue b&&a.TryGetValue<decimal>(out var x)&&b.TryGetValue<decimal>(out var y))return x.CompareTo(y);return StringComparer.OrdinalIgnoreCase.Compare(left?.ToString(),right?.ToString());}
             var comparer=Comparer<JsonNode?>.Create(Compare);IOrderedEnumerable<JsonObject> ordered=request.Descending?present.OrderByDescending(Value,comparer):present.OrderBy(Value,comparer);
             if(computer)ordered=request.Descending?ordered.ThenByDescending(r=>r.Text("display_name"),StringComparer.OrdinalIgnoreCase).ThenByDescending(r=>r.Int("entity_id")):ordered.ThenBy(r=>r.Text("display_name"),StringComparer.OrdinalIgnoreCase).ThenBy(r=>r.Int("entity_id"));
-            rows=ordered.Concat(rows.Where(r=>Value(r) is null).OrderBy(r=>computer?r.Text("display_name"):null,StringComparer.OrdinalIgnoreCase).ThenBy(r=>computer?r.Int("entity_id"):0)).ToList();
+            if (userInventory)
+                ordered = ordered.ThenBy(row => row.Int("entity_id")).ThenBy(row => row.Text("id"), StringComparer.Ordinal);
+            var missing = rows.Where(row => Value(row) is null)
+                .OrderBy(row => computer ? row.Text("display_name") : null, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(row => computer || userInventory ? row.Int("entity_id") : 0)
+                .ThenBy(row => userInventory ? row.Text("id") : null, StringComparer.Ordinal);
+            rows = ordered.Concat(missing).ToList();
         }
         string Anchor(JsonObject row) => row.Text("object_guid") is {} guid
             ? row.Int("domain_id") + ":" + guid.ToLowerInvariant() : "entity:" + row.Int("entity_id");

@@ -18,6 +18,8 @@ public sealed class SecurityEventOutcomePresentationTests
     [InlineData("""{"audit_keywords":"AuditFailure","result_code":"0x0"}""", 4724, "failure", """{"state":"observed","value":"failure","basis":"audit_keywords","result_code":"0x0"}""")]
     [InlineData("""{"result_code":"0x0"}""", 4724, "unknown", """{"state":"unknown","reason":"event_outcome_not_proven_by_scoped_contract","result_code":"0x0"}""")]
     [InlineData("{}", 4740, "unknown", """{"state":"unknown","reason":"event_outcome_not_proven_by_scoped_contract"}""")]
+    [InlineData("{}", 4728, "success", """{"state":"observed","value":"success","basis":"event_id"}""")]
+    [InlineData("""{"audit_keywords":"AuditFailure","result_code":"0xC000006D"}""", 4728, "failure", """{"state":"observed","value":"failure","basis":"audit_keywords","result_code":"0xC000006D"}""")]
     public async Task ActualEngineOutcomesKeepSourceEvidence(string eventJson, int eventId, string expected, string evidenceJson)
     {
         var source = JsonNode.Parse(eventJson)!.AsObject();

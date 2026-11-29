@@ -103,17 +103,22 @@ public static class AdSecurity
         }
         catch (Exception e) when (e is FormatException or JsonException or InvalidOperationException or ArgumentException or NullReferenceException) { throw new AdInputException("invalid_cursor"); }
     }
-    internal static string OutcomeValue(JsonObject row)
+    private static (string Value, string? Basis) Outcome(JsonObject row)
     {
         long id = row.Int("event_id");
-        if (AdHistory.Map("_SECURITY_EVENT_STATIC_OUTCOME_BY_EVENT_ID")[id.ToString()] is {} value) return value.GetValue<string>();
-        if (!AdHistory.Ids("SECURITY_EVENTS_MIXED_OUTCOME_EVENT_IDS").Contains((int)id)) return "unknown";
+        if (AdHistory.Map("_SECURITY_EVENT_STATIC_OUTCOME_BY_EVENT_ID")[id.ToString()] is {} value)
+            return (value.GetValue<string>(), "event_id");
         string keywords = (row.Text("audit_keywords") ?? "").ToLowerInvariant();
+        bool Matches(string outcome) => AdHistory.Taxonomy["SECURITY_AUDIT_" + outcome.ToUpperInvariant() + "_KEYWORDS"]!
+            .AsArray().Any(k => k!.GetValue<string>() == keywords) || keywords.Replace(" ", "").Contains("audit" + outcome);
+        if (AdHistory.Ids("SECURITY_CHANGE_AUDIT_SUCCESS_EVENT_IDS").Contains((int)id))
+            return Matches("failure") ? ("failure", "audit_keywords") : ("success", "event_id");
+        if (!AdHistory.Ids("SECURITY_EVENTS_MIXED_OUTCOME_EVENT_IDS").Contains((int)id)) return ("unknown", null);
         foreach (string outcome in new[] { "success", "failure" })
-            if (AdHistory.Taxonomy["SECURITY_AUDIT_" + outcome.ToUpperInvariant() + "_KEYWORDS"]!.AsArray().Any(k => k!.GetValue<string>() == keywords) || keywords.Replace(" ", "").Contains("audit" + outcome)) return outcome;
+            if (Matches(outcome)) return (outcome, "audit_keywords");
         if (ulong.TryParse(keywords.StartsWith("0x") ? keywords[2..] : keywords, keywords.StartsWith("0x") ? NumberStyles.HexNumber : NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong bits))
-        { bool success = (bits & 0x0020000000000000) != 0, failure = (bits & 0x0010000000000000) != 0; if (success != failure) return success ? "success" : "failure"; }
-        return "unknown";
+        { bool success = (bits & 0x0020000000000000) != 0, failure = (bits & 0x0010000000000000) != 0; if (success != failure) return (success ? "success" : "failure", "audit_keywords"); }
+        return ("unknown", null);
     }
     public static JsonObject Compose(AdReportRequest request, IReadOnlyList<JsonObject> events, bool history, bool more, JsonObject categories)
     {
@@ -143,10 +148,16 @@ public static class AdSecurity
             foreach (var (part, entity) in new[] { ("actor", "actor_entity_id"), ("member", "member_entity_id"), (group ? "group" : "affected_account", "target_entity_id") })
                 if (e.Int(entity) > 0 && row[part]!.Text("state") == "observed") row[part]!["entity_id"] = e.Int(entity);
             row["source_host"] = e.WindowsText("source_host") is {} host ? Obj(new { state = "observed", hostname = host }) : Unknown();
-            if (id == 4740) row["caller_computer"] = e.WindowsText("caller_computer") is {} caller ? Obj(new { state = "observed", hostname = caller }) : Unknown();
-            string outcome = OutcomeValue(e);
-            row["outcome"] = outcome == "unknown" ? Unknown("event_outcome_not_proven_by_scoped_contract") : Obj(new { state = "observed", value = outcome, basis = AdHistory.Map("_SECURITY_EVENT_STATIC_OUTCOME_BY_EVENT_ID").ContainsKey(id.ToString()) ? "event_id" : "audit_keywords" });
-            if (e.WindowsText("result_code") is {} result && !AdHistory.Map("_SECURITY_EVENT_STATIC_OUTCOME_BY_EVENT_ID").ContainsKey(id.ToString())) row["outcome"]!["result_code"] = result;
+            if (e.WindowsText("caller_computer") is {} caller)
+                row["caller_computer"] = Obj(new { state = "observed", hostname = caller });
+            else if (id == 4740)
+                row["caller_computer"] = Unknown();
+            if (request.Filters["changes_view"] is not null && e.WindowsText("source_ip") is {} source
+                && (source.Contains('.') || source.Contains(':')) && System.Net.IPAddress.TryParse(source, out _))
+                row["source_ip"] = source;
+            var (outcome, basis) = Outcome(e);
+            row["outcome"] = outcome == "unknown" ? Unknown("event_outcome_not_proven_by_scoped_contract") : Obj(new { state = "observed", value = outcome, basis });
+            if (basis != "event_id" && e.WindowsText("result_code") is {} result) row["outcome"]!["result_code"] = result;
             row["evidence"] = Evidence(e, true);
             if (e["related_event_db_ids"] is {} related) row["evidence"]!["related_event_db_ids"] = related.DeepClone();
             foreach(string key in new[]{"read_representation","source_event_state","authentication_session"})if(e[key] is {} value)row[key]=value.DeepClone();
@@ -234,8 +245,7 @@ public static class AdSecurity
             {
                 field = counts["column_field"]!.GetValue<bool>(),
                 value = counts["column_value"]!.GetValue<bool>(),
-                result = counts["column_outcomes"] is JsonArray outcomes
-                    && outcomes.OfType<JsonObject>().Any(row => OutcomeValue(row) is "success" or "failure"),
+                result = counts["column_result"]!.GetValue<bool>(),
             });
             var sourceById = rows.ToDictionary(row => row.Int("event_db_id"));
             foreach (var item in result["items"]!.AsArray().OfType<JsonObject>())
@@ -247,6 +257,8 @@ public static class AdSecurity
                     item["first_seen_utc"] = source["first_seen_utc"]?.DeepClone();
                 }
                 item["channel"] = source["event_channel"]?.DeepClone();
+                if (source.Text("side_events") is {} sideEvents)
+                    item["side_events"] = JsonNode.Parse(sideEvents);
                 if (source.Int("problem_id") is > 0 and var problemId)
                     item["change_problem"] = Obj(new { id = problemId, severity = source.Text("problem_severity") });
                 if (source.Text("directory_object") is {} objectName)

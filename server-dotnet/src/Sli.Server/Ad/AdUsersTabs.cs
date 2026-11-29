@@ -101,8 +101,8 @@ internal static class AdUsersTabs
         // This list uses account counts and facets. Search and deviation sorts
         // still need complete row summaries before pagination.
         bool accountPage = request.Tab == "all" && request.Action == "view" && request.Params.Text("account_rows") == "yes"
-            && request.Sort is (null or "name") && (request.Params.Text("view") is null or "all")
-            && new[] { "q", "group", "reason", "information" }.All(key => request.Params.Text(key) is null);
+            && request.Sort is (null or "name" or "state" or "department" or "activity") && (request.Params.Text("view") is null or "all")
+            && new[] { "reason", "information" }.All(key => request.Params.Text(key) is null);
         var accountFacets = new[] { "department", "company", "ou" }.Where(key => fields([key == "ou" ? "technical" : "hr"])).ToArray();
         bool? accountState = request.Params.Text("account_state") switch { "enabled" => true, "disabled" => false, _ => null };
         int privilegedAccounts = 0;
@@ -127,11 +127,20 @@ internal static class AdUsersTabs
                     if (request.Params.Text("account_state") is not null && AdInventoryRows.Bool(account["enabled"]) != accountState
                         || filterOptions.Keys.Any(key => request.Params.Text(key) is {} selected
                             && (!accountFacets.Contains(key) || account.Text(key) != selected))) continue;
-                    string? name = account.Text("displayName") ?? account.Text("name");
+                    if (request.Params.Text("group") is {} selectedGroup
+                        && (!privilege || !AdInventoryRows.MatchesUserGroup(account, request.Tab, request.Params.Text("relation"), selectedGroup))) continue;
+                    string? name = account.Text("samAccountName") ?? account.Text("displayName") ?? account.Text("name");
                     if (request.QualifyNames)
                         name = (account.Text("domainName") ?? source.Text("fqdn") ?? source.Int("domain_id").ToString())
                             + "\\" + (account.Text("samAccountName") ?? name);
-                    var keyRow = new JsonObject { ["display_name"] = name };
+                    if (request.Params.Text("q") is {} query && !AdInventoryRows.MatchesUserSearch(account, query, name)) continue;
+                    var keyRow = new JsonObject
+                    {
+                        ["display_name"] = name, ["sam"] = name, ["enabled"] = account["enabled"]?.DeepClone(),
+                        ["department"] = accountFacets.Contains("department") ? account["department"]?.DeepClone() : null,
+                        ["activity_at"] = AdInventoryRows.Activity(account).Value?.DeepClone(),
+                        ["entity_id"] = account["entityId"]?.DeepClone(), ["id"] = account["id"]?.DeepClone()
+                    };
                     rows.Add(keyRow);
                     pageInputs!.Add(keyRow, (account, source, observed));
                     if (privilege && AdInventoryRows.Privileged(account))
@@ -231,7 +240,7 @@ internal static class AdUsersTabs
             row["observed_at_utc"] = raw["sourceStates"]?["directory"]?["observed_at"]?.DeepClone() ?? JsonValue.Create(observed);
             if (privilege)
             {
-                SetPrivileges(row, raw, includeDetails && historical);
+                SetPrivileges(row, raw, includeDetails);
                 if (includeDetails)
                 {
                     if (historical) row["direct_memberships"] = DirectMemberships(raw);

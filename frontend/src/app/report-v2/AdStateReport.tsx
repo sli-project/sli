@@ -1,9 +1,9 @@
 import { Select } from "../../design-system/Select";
-import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useInfiniteQuery, useQueries } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
-import { DataTable, FactList, Icon, ReportLayout, SeverityBadge, StateView, TabList, Tabs, useDateFormatters, type TableColumn } from "../../design-system";
+import { DataTable, FactList, Icon, ReportLayout, SeverityBadge, StateView, TabList, Tabs, type TableColumn } from "../../design-system";
 import { plural, t, type MessageKey } from "../../i18n";
 import { formatNumber, EMPTY_VALUE } from "../../shared/format";
 import { useTimeZone } from "../../shared/time-zone";
@@ -12,26 +12,29 @@ import { preserveNavigationView } from "../navigation";
 import { tableColumns } from "./DetailSection";
 import { withReturnTo } from "./legacy";
 import { ReportDenied } from "./ReportDenied";
-import { apiParams, searchFromValues, valuesFromSearch, valuesReady, reportHref } from "./state";
+import { apiParams, searchFromValues, valuesFromSearch, valuesReady, reportHref, paramOptions } from "./state";
 
 type Row = Record<string, unknown>;
-const tabs = ["controls", "spn_collisions", "semantic"] as const;
-const areas = ["password_policy", "domain_controller", "domain", "replication_link", "domain_trust", "other"] as const;
-const results = ["all", "failed", "passed", "unassessed"] as const;
-type ParameterFilters = { result: (typeof results)[number]; query: string; area: string };
+const tabs = ["controls", "changes", "privileged_changes", "spn_collisions", "semantic"] as const;
+const categories = ["domain_controllers", "replication", "dns", "policies", "trusts", "other"] as const;
+const objectTypes = ["password_policy", "domain_controller", "domain", "replication_link", "domain_trust"] as const;
+const category = (row: Row) => categories.find((key) => key === row.category) ?? "other";
+const results = ["all", "failed", "not_evaluated", "policy_not_defined", "passed"] as const;
+type ParameterFilters = { result: (typeof results)[number]; query: string; category: string; objectType: string };
 const copy = (key: string, params?: Record<string, string | number>) => t(`reports.ad.state.${key}` as MessageKey, params);
 const id = (row: Row) => String(row.row_id ?? row.id ?? "");
-const area = (row: Row) => areas.find((value) => value === row.entity_type) ?? "other";
+
 const observed = (row: Row) => row.qualification === "failed" || row.qualification === "passed"
   || (row.actual_value != null && !["", "—", "unknown", "unavailable", "timeout", "not_collected", "not_evaluated", "partial"].includes(String(row.actual_value).toLowerCase()));
-const group = (row: Row) => row.qualification === "failed" || row.qualification === "passed" ? row.qualification : "unassessed";
-const outcome = (row: Row) => row.qualification === "failed" ? copy("deviation") : row.qualification === "passed" ? copy("passed") : copy("filter.unassessed");
+const group = (row: Row) => row.qualification === "failed" || row.qualification === "passed" || row.qualification === "policy_not_defined"
+  ? row.qualification : "not_evaluated";
+const outcome = (row: Row) => row.qualification === "failed" ? copy("deviation") : row.qualification === "passed" ? copy("passed") : copy("filter.not_evaluated");
 const label = (row: Row) => String(row.label ?? EMPTY_VALUE);
-const objectName = (row: Row) => String((area(row) === "password_policy" ? row.domain_name : row.entity_name) ?? EMPTY_VALUE).slice(0, 512);
-const expected = (row: Row) => row.authority === "not_defined" ? EMPTY_VALUE : String(row.expected_condition ?? EMPTY_VALUE);
+const objectName = (row: Row) => String((row.entity_type === "password_policy" ? row.domain_name : row.entity_name) ?? EMPTY_VALUE).slice(0, 512);
+const expected = (row: Row) => row.authority === "not_defined" || group(row) === "policy_not_defined" ? copy("no_requirement") : String(row.expected_condition ?? EMPTY_VALUE);
 const entityId = (entity: unknown) => /^[1-9]\d*$/.test(String(entity)) ? String(entity) : null;
-const source = (row: Row) => row.authority === "collector_diagnostic" && area(row) === "domain_controller" ? copy("diagnostics")
-  : row.source_section === "domain_health" && area(row) === "replication_link" ? copy("replication")
+const source = (row: Row) => row.actual_value === "not_collected" ? EMPTY_VALUE : row.authority === "collector_diagnostic" && row.entity_type === "domain_controller" ? copy("diagnostics")
+  : row.source_section === "domain_health" && row.entity_type === "replication_link" ? copy("replication")
   : row.source_section === "domain_posture" || row.source_section === "domain_health" ? copy("directory_source") : EMPTY_VALUE;
 const inApp = (path: string) => withReturnTo(path, `${window.location.pathname}${window.location.search}`);
 
@@ -40,11 +43,11 @@ function entityLink(name: string, entity: unknown) {
 }
 
 function objectLink(row: Row) {
-  return entityLink(objectName(row), area(row) === "password_policy" ? row.domain_entity_id : row.entity_id);
+  return entityLink(objectName(row), row.entity_type === "password_policy" ? row.domain_entity_id : row.entity_id);
 }
 
 function controllerEvents(row: Row) {
-  const host = area(row) === "domain_controller" && typeof row.object_context === "object" && row.object_context !== null
+  const host = row.entity_type === "domain_controller" && typeof row.object_context === "object" && row.object_context !== null
     ? (row.object_context as Row).dns_host_name : undefined;
   return typeof host === "string" && host ? <a href={inApp(reportHref("events.journal", { server: host.slice(0, 256), domain: String(row.domain_id ?? "") }))}>{copy("object_events")}</a> : null;
 }
@@ -98,6 +101,8 @@ function quantity(unit: "characters" | "passwords" | "attempts" | "days" | "minu
 
 function valueText(item: Row, parameter = item): string {
   const value = item.actual_value;
+  if (value === "not_collected") return copy("not_collected");
+  if (value === "unavailable" || value === "timeout") return t("reports.renderer.branch_state.unavailable");
   const number = typeof value === "number" ? value : typeof value === "string" && /^\d+$/.test(value) ? Number(value) : null;
   switch (parameter.control_id) {
     case "dc.advertising": if (value === "passed") return copy("advertised"); break;
@@ -125,102 +130,98 @@ function valueText(item: Row, parameter = item): string {
   return observed(item) || parameter !== item ? String(item.actual_text ?? EMPTY_VALUE).slice(0, 512) : EMPTY_VALUE;
 }
 
-function CheckFacts({ row }: { row: Row }) {
-  const { formatCell } = useDateFormatters();
-  const objectContext = row.object_context as Row | undefined;
+function CheckFacts({ row, rows, onOpen, reportKey, params }: { row: Row; rows: Row[]; onOpen: (row: Row) => void; reportKey: string; params: string }) {
+  const utc = (value: unknown) => typeof value === "string" && Number.isFinite(Date.parse(value))
+    ? new Date(value).toISOString().replace("T", " ").replace(".000Z", " UTC").replace(/Z$/, " UTC") : EMPTY_VALUE;
   const context = Array.isArray(row.context) ? row.context.flatMap((item: Row) =>
     typeof item.label === "string" && typeof item.value === "string" && item.value !== EMPTY_VALUE
-      ? [{ label: item.label, value: item.code === "last_replication_attempt_utc"
-          ? formatCell(objectContext?.last_replication_attempt_utc, "datetime") : item.value }] : []) : [];
+      ? [{ label: item.label, value: typeof item.code === "string" && item.code.endsWith("_utc") ? utc((row.object_context as Row | undefined)?.[item.code]) : item.value }] : []) : [];
+  const related = rows.filter((item) => item !== row && row.entity_id != null && item.entity_id === row.entity_id && item.domain_id === row.domain_id);
   return <>
+    <h3>{copy("observation")}</h3>
+    <FactList facts={[
+      { label: copy("actual"), value: valueText(row) },
+      { label: copy("expected"), value: expected(row) },
+      { label: copy("source"), value: source(row) },
+      { label: copy("observed"), value: utc(row.observed_at_utc) },
+    ]}/>
+    <ParameterHistory row={row} reportKey={reportKey} params={params}/>
+    <h3>{copy("object")}</h3>
     <FactList facts={[
       { label: copy("object"), value: objectLink(row) },
-      { label: copy("actual"), value: valueText(row) },
-      ...(expected(row) !== EMPTY_VALUE ? [{ label: copy("expected"), value: expected(row) }] : []),
+      { label: copy("object_type"), value: objectTypes.some((key) => key === row.entity_type) ? copy('area.' + row.entity_type) : EMPTY_VALUE },
+      { label: copy("domain"), value: String(row.domain_name ?? EMPTY_VALUE) },
       ...context,
     ]}/>
-    {controllerEvents(row)}
+    {row.entity_type === "domain_controller" && entityId(row.entity_id)
+      ? <p>{entityLink(copy("controller"), row.entity_id)}{" "}{controllerEvents(row)}</p> : controllerEvents(row)}
+    <h3>{copy("rule")}</h3>
+    <FactList facts={[
+      { label: copy("authority"), value: String(row.authority_text ?? EMPTY_VALUE) },
+      { label: copy("control_id"), value: String(row.control_id ?? EMPTY_VALUE) },
+    ]}/>
+    {related.length ? <><h3>{copy("related")}</h3><ul>{related.map((item) => <li key={id(item)}>
+      <button type="button" className="sli-ds-link-button" onClick={() => onOpen(item)}>{label(item)} · {outcome(item)}</button>
+    </li>)}</ul></> : null}
   </>;
 }
 
-const wideQuery = "(min-width: 2200px)";
-function subscribeWide(listener: () => void) {
-  const media = window.matchMedia?.(wideQuery);
-  media?.addEventListener("change", listener);
-  return () => media?.removeEventListener("change", listener);
-}
-
-function parameterRows(rows: Row[], { query, area: filterArea }: ParameterFilters) {
-  const search = query.trim().toLocaleLowerCase();
-  return rows.filter((row) => (!filterArea || area(row) === filterArea)
-    && (!search || [label(row), objectName(row), valueText(row)].some((value) => value.toLocaleLowerCase().includes(search))));
-}
-
-function Parameters({ rows, reportKey, params, initialOpen, filters, setFilters, wide, spn }: {
-  rows: Row[]; reportKey: string; params: string; initialOpen?: string; wide: boolean;
-  filters: ParameterFilters; setFilters: (filters: ParameterFilters) => void; spn?: ReactNode;
+function Parameters({ rows, initialOpen, filters, setFilters, reportKey, params }: {
+  reportKey: string; params: string; rows: Row[]; initialOpen?: string; filters: ParameterFilters; setFilters: (filters: ParameterFilters) => void;
 }) {
-  const { result, query, area: filterArea } = filters;
-  const [collapsed, setCollapsed] = useState(() => ["passed", "unassessed"].filter((key) =>
-    !rows.some((row) => id(row) === initialOpen && group(row) === key)));
+  const [pageSize, setPageSize] = useState(50);
+  const [requestedPage, setPage] = useState(0);
+  const updateFilters = (next: ParameterFilters) => { setPage(0); setExpanded(undefined); setFilters(next); };
   const [expanded, setExpanded] = useState<string | undefined>(initialOpen);
+  const { result, query, category: filterCategory, objectType } = filters;
   const open = (row: Row) => setExpanded((current) => current === id(row) ? undefined : id(row));
-  const matching = parameterRows(rows, filters);
+  const search = query.trim().toLocaleLowerCase();
+  const matching = rows.filter((row) => (!filterCategory || category(row) === filterCategory)
+    && (!objectType || row.entity_type === objectType)
+    && (!search || [label(row), objectName(row)].some((value) => value.toLocaleLowerCase().includes(search))));
   const count = (status: string) => status === "all" ? matching.length : matching.filter((row) => group(row) === status).length;
-  const visible = (["failed", "unassessed", "passed"] as const)
-    .filter((status) => result === "all" || status === result)
-    .flatMap((status) => matching.filter((row) => group(row) === status));
-
+  const visible = results.slice(1).filter((status) => result === "all" || status === result)
+    .flatMap((status) => matching.filter((row) => group(row) === status)
+      .sort((a, b) => objectName(a).localeCompare(objectName(b)) || label(a).localeCompare(label(b)) || id(a).localeCompare(id(b))));
   const columns: TableColumn<Row>[] = [
-    { key: "label", label: copy("parameter"), render: (row) => <button type="button" className="sli-ds-table__disclosure" aria-expanded={expanded === id(row)}
-      onClick={(event) => { event.stopPropagation(); open(row); }}><Icon name="chevron"/>{label(row)}</button> },
-    { key: "object", label: copy("object"), render: objectLink },
-    { key: "actual", label: copy("actual"), render: (row) => valueText(row) },
-    { key: "expected", label: copy("expected"), render: expected },
-    { key: "result", label: copy("result"), render: (row) => row.qualification === "failed"
-      ? <span style={{ color: "var(--sli-danger)" }}><span aria-hidden="true">✕ </span>{outcome(row)}</span>
-      : outcome(row) },
-    { key: "observed_at_utc", label: copy("observed"), kind: "datetime" },
+    { key: "label", label: copy("check"), render: (row) => <button type="button" className="sli-ds-table__disclosure" aria-description={outcome(row)} aria-expanded={expanded === id(row)}
+      onClick={(event) => { event.stopPropagation(); open(row); }}>
+      <span aria-hidden="true" title={outcome(row)} style={{ color: row.qualification === "failed"
+        ? "var(--sli-danger)" : row.qualification === "passed" ? "var(--sli-success)" : "var(--sli-text-muted)" }}>
+        {row.qualification === "failed" ? "✕" : row.qualification === "passed" ? "✓" : "?"}</span>{label(row)}</button> },
+    { key: "object", label: copy("object"), render: (row) => <span>{objectLink(row)}</span> },
+    { key: "actual", label: copy("actual"), render: (row) => <span>{valueText(row)}</span> },
+    { key: "expected", label: copy("expected"), render: (row) => <span>{expected(row)}</span> },
+    { key: "source", label: copy("source"), render: (row) => <span>{source(row)}</span> },
   ];
-  if (wide) columns.push({ key: "previous", label: copy("previous"), render: (row) => row.previous_value == null ? EMPTY_VALUE : valueText({ actual_value: row.previous_value, actual_text: row.previous_text }, row) },
-    { key: "source", label: copy("source"), render: source });
+  const page = Math.min(requestedPage, Math.max(0, Math.ceil(visible.length / pageSize) - 1));
+  const start = page * pageSize;
+  const pageRows = visible.slice(start, start + pageSize);
+  const all = [{ value: "", label: copy("filter.all") }];
   return <>
     <div className="sli-ds-table__toolbar" role="group" aria-label={copy("result")}>
-      {results.filter((status) => status !== "unassessed" || count(status) > 0 || status === result).map((status) => <button key={status} type="button" className="sli-ds-chip" aria-pressed={status === result} onClick={() => setFilters({ ...filters, result: status })}>{copy(`filter.${status}`)} <strong>{formatNumber(count(status))}</strong></button>)}
-      <label className="sli-ds-field"><input type="search" maxLength={256} aria-label={copy("search")} placeholder={copy("search")} value={query} onChange={(event) => setFilters({ ...filters, query: event.target.value })}/></label>
-      <div className="sli-ds-table__toolbar-choice"><span style={{ whiteSpace: "nowrap" }}>{copy("area")}</span> <span className="sli-ds-field" style={{ minWidth: "var(--sli-field-min-width)" }}><Select label={String(copy("area")) + String("")} value={filterArea} onChange={(selectedValue) => setFilters({ ...filters, area: selectedValue })}
-        options={[{ value: "", label: copy("filter.all") }, ...(areas.filter((key) => rows.some((row) => area(row) === key)).map((key) => ({ value: key, label: copy(`area.${key}`) })) ?? [])]}/></span></div>
-      {spn}
+      {results.map((status) => ({ status, total: count(status) }))
+        .filter(({ status, total }) => status === "all" || status === result || total > 0)
+        .map(({ status, total }) => <button key={status} type="button" className="sli-ds-chip" aria-pressed={status === result}
+          onClick={() => updateFilters({ ...filters, result: status })}>{copy(`filter.${status}`)} <strong>{formatNumber(total)}</strong></button>)}
+      <label className="sli-ds-field"><input type="search" maxLength={256} aria-label={copy("search")} placeholder={copy("search")} value={query}
+        onChange={(event) => updateFilters({ ...filters, query: event.target.value })}/></label>
+      <div className="sli-ds-table__toolbar-choice"><span>{copy("category")}</span><Select label={copy("category")} value={filterCategory} onChange={(value) => updateFilters({ ...filters, category: value })}
+        options={all.concat(categories.filter((key) => rows.some((row) => category(row) === key)).map((key) => ({ value: key, label: copy(`category.${key}`) })))}/></div>
+      <div className="sli-ds-table__toolbar-choice"><span>{copy("object_type")}</span><Select label={copy("object_type")} value={objectType} onChange={(value) => updateFilters({ ...filters, objectType: value })}
+        options={all.concat(objectTypes.filter((key) => rows.some((row) => row.entity_type === key)).map((key) => ({ value: key, label: copy(`area.${key}`) })))}/></div>
     </div>
-    <DataTable caption={copy("tab.controls")} columns={columns} rows={visible} rowKey={id} showFooter={false} emptyContent={EMPTY_VALUE} pageScroll wrapCells="all"
-      selectedKey={expanded} onRowClick={open} rowGroup={result === "all" ? (row) => {
-        const key = group(row);
-        const closed = collapsed.includes(key);
-        return { key, collapsed: closed, heading: <>
-          <button type="button" className="sli-ds-table__disclosure" aria-expanded={!closed} onClick={() => setCollapsed((current) => current.includes(key) ? current.filter((item) => item !== key) : [...current, key])}><Icon name="chevron"/><strong>{copy(`filter.${key}`)}</strong></button>
-          <span className="sli-ds-table__group-count">{formatNumber(count(key))}</span>
-        </> };
-      } : undefined} rowDetail={(row) => expanded === id(row) ? <div className="sli-ds-table__detail"><CheckFacts row={row}/>
-        <ParameterHistory row={row} reportKey={reportKey} params={params}/></div> : null}/>
+    <DataTable caption={copy("tab.controls")} columns={columns} rows={pageRows} columnSample={visible} rowKey={id} total={visible.length}
+      pageSize={{ value: pageSize, options: [25, 50, 100, 200], onChange: (size) => { setPageSize(size); setPage(0); } }}
+      pagination={{ start: start + 1, onPrevious: page > 0 ? () => setPage(page - 1) : undefined,
+        onNext: start + pageSize < visible.length ? () => setPage(page + 1) : undefined,
+        pageLabel: t("table.range", { from: formatNumber(pageRows.length ? start + 1 : 0), to: formatNumber(start + pageRows.length), total: formatNumber(visible.length) }) }}
+      emptyContent={copy("no_checks")} pageScroll wrapCells="all" selectedKey={expanded} onRowClick={open}
+      rowDetail={(row) => expanded === id(row) ? <div className="sli-ds-table__detail"><CheckFacts row={row} rows={rows} reportKey={reportKey} params={params} onOpen={(item) => {
+        updateFilters({ result: "all", query: label(item), category: "", objectType: "" });
+        setExpanded(id(item));
+      }}/></div> : null}/>
   </>;
-}
-
-function collisions(result?: ReportResultDto): Array<Row & { row_id: string; owners: Row[] }> {
-  const grouped = new Map<string, Map<string, Row>>();
-  for (const row of result?.collections?.spn_collisions ?? []) {
-    const entity = entityId(row.entity_id);
-    const spn = row.normalized_spn ?? row.spn;
-    const ownerCount = Number(row.owner_count);
-    if (!entity || !entityId(row.domain_id) || !row.run_id || !spn || !Number.isInteger(ownerCount) || ownerCount < 2) continue;
-    const key = JSON.stringify([String(row.domain_id), row.run_id, spn]);
-    const owners = grouped.get(key) ?? new Map<string, Row>();
-    owners.set(entity, row);
-    grouped.set(key, owners);
-  }
-  return [...grouped].map(([row_id, group]) => {
-    const owners = [...group.values()];
-    return { ...owners[0], row_id, owners };
-  });
 }
 
 export function AdStateReport({ definition: sourceDefinition, initialSearch }: { definition: ReportDefinitionDto; initialSearch?: string }) {
@@ -228,43 +229,71 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
   const definition = useMemo(() => ({ ...sourceDefinition,
     params: sourceDefinition.params.filter((param) => param.kind !== "period"),
   }), [sourceDefinition]);
-  const wide = useSyncExternalStore(subscribeWide, () => window.matchMedia?.(wideQuery)?.matches ?? false, () => false);
-  const [values] = useState(() => {
+  const [values, setValues] = useState(() => {
     const initial = valuesFromSearch(definition, new URLSearchParams(initialSearch ?? window.location.search));
     if (initial.view === "all") initial.view = "overview";
     return initial;
   });
   const [filters, setFilters] = useState<ParameterFilters>(() => ({
-    result: values.qualification === "failed" || values.qualification === "passed" ? values.qualification : values.view === "risks" ? "failed" : "all",
+    result: results.find((status) => status === values.qualification) ?? (values.view === "risks" ? "failed" : "all"),
     query: typeof values.q === "string" ? values.q : "",
-    area: areas.find((area) => area === values.entity_type) ?? "",
+    objectType: objectTypes.find((type) => type === values.entity_type) ?? "",
+    category: categories.find((key) => key === values.view) ?? "",
   }));
   const views = tabs.flatMap((key) => definition.views.filter((view) => view.key === key));
   const [selected, select] = useState(() => new URLSearchParams(initialSearch ?? window.location.search).get("tab") ?? "controls");
   const active = views.find((view) => view.key === selected) ?? views[0];
   const initialOpen = typeof values.row_id === "string" ? values.row_id : undefined;
+  const history = active.key === "changes" || active.key === "privileged_changes";
+  const [period, setPeriod] = useState(() => new URLSearchParams(initialSearch ?? window.location.search).get("period") ?? "24h");
+  const [initialPeriod] = useState(() => new URLSearchParams(initialSearch ?? window.location.search));
   const ready = valuesReady(definition, values, active.key);
   const queryParams = (tab: string) => {
     const params = apiParams(definition, values, { timeZone, view: tab });
     params.set("tab", tab);
     if (tab === "controls") {
-      if (wide) params.set("include_previous", "true");
-      if (["passed", "failed"].includes(String(values.qualification))) params.delete("qualification");
-      if (areas.some((area) => area === values.entity_type)) params.delete("entity_type");
-      params.delete("q");
-      if (values.view === "risks") params.delete("view");
-    } else for (const name of ["row_id", "view", "qualification", "entity_type", "q"]) params.delete(name);
+      for (const name of ["row_id", "qualification", "entity_type", "q"]) params.delete(name);
+      params.set("view", "overview");
+    } else {
+      for (const name of ["row_id", "view", "qualification", "entity_type", "q"]) params.delete(name);
+      if (tab === "changes" || tab === "privileged_changes") {
+        params.set("period", period);
+        if (period === "custom") for (const key of ["from", "to"]) {
+          const bound = initialPeriod.get(key);
+          if (bound) params.set(key, bound);
+        }
+      }
+    }
     return params;
   };
   const queries = useQueries({ queries: views.map((view) => {
     const params = queryParams(view.key).toString();
     return { queryKey: ["report-v2", "data", definition.key, params], queryFn: () => api.reportV2Data(definition.key, new URLSearchParams(params)),
-      enabled: ready && view.access?.allowed !== false, retry: false, staleTime: 60_000, refetchOnWindowFocus: false };
+      enabled: ready && view.access?.allowed !== false && !["changes", "privileged_changes"].includes(view.key), retry: false, staleTime: 60_000, refetchOnWindowFocus: false };
   }) });
   const byTab = Object.fromEntries(views.map((view, i) => [view.key, queries[i]]));
-  const current = byTab[active.key];
-  const controls = byTab.controls?.data?.items.filter((row) => observed(row) && row.control_id !== "dc.operating_system_version") ?? [];
-  const spns = collisions(byTab.spn_collisions?.data);
+  const ordinary = byTab[active.key];
+  const historyParams = history ? queryParams(active.key).toString() : "";
+  const changeHistory = useInfiniteQuery({
+    queryKey: ["report-v2", "history", definition.key, historyParams],
+    queryFn: ({ pageParam, signal }) => {
+      const params = new URLSearchParams(historyParams);
+      if (pageParam) params.set("cursor", pageParam);
+      return api.reportV2Data(definition.key, params, signal);
+    },
+    initialPageParam: null as string | null,
+    getNextPageParam: (last, _pages, _cursor, cursors) => last.has_more && last.next_cursor && !cursors.includes(last.next_cursor) ? last.next_cursor : null,
+    enabled: history && ready && active.access?.allowed !== false,
+    retry: false, staleTime: 60_000, refetchOnWindowFocus: false,
+  });
+  const current = history ? { ...changeHistory, data: changeHistory.data?.pages[0] } : ordinary;
+  const controls = byTab.controls?.data?.items ?? [];
+  const spns = [...new Map((byTab.spn_collisions?.data?.collections?.spn_collisions ?? []).flatMap((row) => {
+    const entity = entityId(row.entity_id);
+    const name = row.normalized_spn ?? row.spn;
+    return entity && entityId(row.domain_id) && row.run_id && typeof name === "string" && Number(row.owner_count) >= 2
+      ? [[JSON.stringify([String(row.domain_id), row.run_id, name, entity]), row] as const] : [];
+  })).values()];
   const countFor = (key: string) => {
     const data = byTab[key]?.data;
     if (!data || ["error", "denied", "unavailable", "not_collected", "processing"].includes(data.state)) return undefined;
@@ -272,44 +301,62 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
     if (key === "spn_collisions") return spns.length || (data.state === "ok" || data.state === "empty" ? 0 : undefined);
     return data.collections?.[key]?.length;
   };
-  const displayKey = active.key === "spn_collisions" ? "controls" : active.key;
-  const displayViews = views.filter((view) => view.key !== "spn_collisions" && view.access?.allowed !== false);
-  const title = copy(`tab.${active.key}`);
+  const displayKey = active.key === "privileged_changes" ? "changes" : active.key;
+  const displayViews = views.filter((view) => view.key !== "privileged_changes" && view.access?.allowed !== false);
+  const title = active.key === "privileged_changes" ? copy("mode.privileged_changes") : copy(`tab.${active.key}`);
   const denied = active.access?.allowed === false || current.data?.state === "denied" || current.error instanceof ApiResponseError && [401, 403].includes(current.error.status);
   const failed = current.isError || current.data?.state === "error";
   const exportParams = queryParams(active.key);
   const detailParams = queryParams("controls");
-  for (const key of ["row_id", "view", "qualification", "entity_type", "q", "tab", "include_previous"]) detailParams.delete(key);
+  for (const key of ["view", "tab", "limit"]) detailParams.delete(key);
   const domain = String(values.domain ?? values.domain_id ?? "") || undefined;
+  const domains = paramOptions(sourceDefinition, "domain");
+  const domainField = domains.length ? <Select label={copy("domain")} value={domain ?? ""} options={[{ value: "", label: copy("filter.all") }, ...domains]}
+    onChange={(value) => setValues((current) => ({ ...current, domain: value || undefined, domain_id: undefined,
+      scope: value ? undefined : "all", row_id: undefined }))}/> : null;
   exportParams.delete("limit");
   exportParams.delete("include_previous");
   if (active.key === "controls") {
-    if (filters.result === "passed" || filters.result === "failed") exportParams.set("qualification", filters.result);
+    if (filters.result !== "all") exportParams.set("qualification", filters.result);
     if (filters.query.trim()) exportParams.set("q", filters.query.trim());
-    if (filters.area && filters.area !== "other") exportParams.set("entity_type", filters.area);
+    if (filters.objectType) exportParams.set("entity_type", filters.objectType);
+    if (filters.category && filters.category !== "other") exportParams.set("view", filters.category);
   }
   useEffect(() => {
     const search = searchFromValues(definition, { ...values,
-      view: values.view === "risks" ? undefined : values.view,
-      qualification: filters.result === "passed" || filters.result === "failed" ? filters.result : undefined,
-      q: filters.query.trim() || undefined, entity_type: filters.area || undefined,
+      view: filters.category && filters.category !== "other" ? filters.category : "overview",
+      qualification: filters.result !== "all" ? filters.result : undefined,
+      q: filters.query.trim() || undefined, entity_type: filters.objectType || undefined,
     });
     if (active.key !== "controls") search.set("tab", active.key);
+    if (history) {
+      search.set("period", period);
+      if (period === "custom") for (const key of ["from", "to"]) {
+        const bound = initialPeriod.get(key);
+        if (bound) search.set(key, bound);
+      }
+    }
     const currentSearch = window.location.search;
     preserveNavigationView(search, currentSearch);
     const returnTo = safeInvestigationReturnTo(new URLSearchParams(currentSearch).get("return_to"), "");
     if (returnTo) search.set("return_to", returnTo);
     const query = search.toString();
     window.history.replaceState(window.history.state, "", `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`);
-  }, [active.key, definition, filters, values]);
+  }, [active.key, definition, filters, history, period, initialPeriod, values]);
 
   let rows = current.data?.collections?.[active.source ?? active.key] ?? current.data?.items ?? [];
-  let columns = tableColumns(active.columns ?? [], timeZone);
+  if (history) rows = changeHistory.data?.pages.flatMap((page) => page.collections?.[active.key] ?? page.items) ?? [];
+  let columns = tableColumns((active.columns ?? []).filter((column) => !column.key.endsWith("_sha256")), timeZone);
+  if (history) columns = columns.map((column) => ["object_id", "entity_id", "group_id"].includes(column.key)
+    ? { ...column, render: (row) => {
+      const value = column.value?.(row);
+      return entityLink(String(value ?? EMPTY_VALUE), value);
+    } } : column);
   if (active.key === "spn_collisions") {
     rows = spns;
     columns = [
       { key: "spn", label: "SPN", render: (row) => String(row.spn ?? EMPTY_VALUE) },
-      { key: "owners", label: copy("owners"), render: (row) => (row.owners as Row[]).map((owner, index) => <span key={String(owner.entity_id)}>{index > 0 ? ", " : ""}{entityLink(String(owner.entity_name ?? EMPTY_VALUE), owner.entity_id)}</span>) },
+      { key: "owner", label: copy("owners"), render: (row) => entityLink(String(row.entity_name ?? EMPTY_VALUE), row.entity_id) },
       { key: "observed_at_utc", label: copy("detected"), kind: "datetime" },
     ];
   } else if (active.key === "semantic") {
@@ -324,35 +371,40 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
   }
   const resultState = current.data?.state;
   const confirmed = resultState === "ok" || resultState === "empty";
-  const collectionTab = active.key === "spn_collisions" || active.key === "semantic";
+  const collectionTab = active.key === "spn_collisions" || active.key === "semantic" || history;
   const hasCollection = confirmed || (resultState === "partial" || resultState === "stale") &&
     Array.isArray(current.data?.collections?.[active.key]);
   const emptyLine = collectionTab && rows.length === 0 && (hasCollection
-    ? copy(active.key === "spn_collisions" ? "no_collisions" : "no_linked_findings") : EMPTY_VALUE);
+    ? copy(history ? resultState === "partial" ? "history_incomplete" : "no_changes" : active.key === "spn_collisions" ? "no_collisions" : "no_linked_findings") : history ? copy("not_collected") : EMPTY_VALUE);
 
   return <Tabs items={displayViews.map((view) => {
     const count = countFor(view.key);
     return { key: view.key, label: <>{copy(`tab.${view.key}`)}{typeof count === "number" ? <> <strong>{formatNumber(count)}</strong></> : null}</> };
   })} active={displayKey} onChange={select}>
-    <ReportLayout title={copy("title")} domain={domain} tabs={<TabList label={t("reports.views.tabs_aria")}/>} tabbed panel
+    <ReportLayout title={copy("title")} domain={domain} domainPicker={domainField} tabs={<TabList label={t("reports.views.tabs_aria")}/>} tabbed panel
       state={denied ? "denied" : failed ? "error" : current.isLoading ? "loading" : "ok"}
       stateView={denied ? <ReportDenied reportKey={definition.key} title={copy("title")}/> : failed ? <Failure subject={title} retry={() => void current.refetch()}/> : undefined}
       controls={denied ? undefined : {
         onRefresh: ready ? () => {
-          for (const query of queries) if (query.isEnabled) void query.refetch({ cancelRefetch: false });
+          if (history) void changeHistory.refetch({ cancelRefetch: false });
+          else for (const query of queries) if (query.isEnabled) void query.refetch({ cancelRefetch: false });
         } : undefined,
         refreshing: current.isFetching,
         dataAsOf: !failed && typeof current.data?.coverage.observed_at_utc === "string" ? current.data.coverage.observed_at_utc : undefined,
       }}
-      actions={definition.export && ready && !denied && !failed && (active.key !== "controls" || filters.result !== "unassessed") ? <a className="sli-ds-button" href={`/api/v2/reports/${definition.key}/export.csv?${exportParams}`} download><Icon name="download"/>{t("reports.renderer.export_csv")}</a> : null}>
-      {active.key === "controls" ? <Parameters key={detailParams.toString()} rows={controls} reportKey={definition.key} params={detailParams.toString()}
-        filters={filters} setFilters={setFilters} wide={wide} initialOpen={initialOpen}
-        spn={(countFor("spn_collisions") ?? 0) > 0 ? <button type="button" className="sli-ds-chip" onClick={() => select("spn_collisions")}>
-          {copy("tab.spn_collisions")} <strong>{formatNumber(spns.length)}</strong>
-        </button> : null}/> : <>
-        {active.key === "spn_collisions" ? <button type="button" className="sli-ds-button" onClick={() => select("controls")}>{copy("tab.controls")}</button> : null}
+      actions={definition.export && ready && !denied && !failed && (active.key !== "controls" || filters.category !== "other") ? <a className="sli-ds-button" href={`/api/v2/reports/${definition.key}/export.csv?${exportParams}`} download><Icon name="download"/>{t("reports.renderer.export_csv")}</a> : null}>
+      {active.key === "controls" ? <Parameters key={domain} rows={controls} reportKey={definition.key} params={detailParams.toString()} filters={filters} setFilters={setFilters} initialOpen={initialOpen}/> : <>
+        {history ? <div className="sli-ds-table__toolbar">
+          <Select label={copy("tab.changes")} value={active.key} onChange={select} options={views
+            .filter((view) => ["changes", "privileged_changes"].includes(view.key) && view.access?.allowed !== false)
+            .map((view) => ({ value: view.key, label: copy("mode." + view.key) }))}/>
+          <Select label={t("period.label")} value={period} onChange={setPeriod} options={["24h", "7d", "30d", ...(period === "custom" ? ["custom"] : [])]
+            .map((value) => ({ value, label: copy("period." + value) }))}/>
+        </div> : null}
         {emptyLine ? <p role="status">{emptyLine}</p> : <DataTable caption={title} columns={columns} rows={rows} rowKey={(row) => String(row.row_id ?? row.finding_id ?? row.id ?? JSON.stringify(row))}
-          showFooter={false} emptyContent={EMPTY_VALUE} pageScroll wrapCells="all"/>}
+          showFooter={history && Boolean(changeHistory.hasNextPage)} hasMore={history && changeHistory.hasNextPage}
+          loadingMore={history && changeHistory.isFetchingNextPage} onLoadMore={() => void changeHistory.fetchNextPage()}
+          emptyContent={EMPTY_VALUE} pageScroll wrapCells="all"/>}
       </>}
     </ReportLayout>
   </Tabs>;
