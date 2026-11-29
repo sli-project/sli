@@ -1601,7 +1601,7 @@
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4689.summary": "Source-native process lifecycle evidence; an end exists only when exact compatible 4689 is observed before PID reuse.",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4697.title": "Service installed",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4697.summary": "Source-native administrative activity evidence; process attachment is allowed only through an exact native process bridge.",
-  "events.semantic.System:Service Control Manager:7045.title": "Service installed",
+  "events.semantic.System:Service Control Manager:7045.title": "Установка службы",
   "events.semantic.System:Service Control Manager:7045.summary": "Source-native service installation evidence; the event does not prove a causal process attachment.",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4698.title": "Scheduled task created",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4698.summary": "Source-native administrative activity evidence; process attachment is allowed only through an exact native process bridge.",

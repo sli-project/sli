@@ -24,6 +24,18 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
     public Task<ReportExport> ExportAsync(ReportQueryContext c, CancellationToken ct) => exports.ExportAsync(c, ct);
     public async Task<JsonObject> QueryAsync(ReportQueryContext c, CancellationToken ct)
     {
+        if (c.Params.Text("q").Trim().Length == 0) return await ReadAsync(c, ct);
+        // Interactive search has a response budget. Cancel the SQL work as well
+        // as the HTTP wait, and return the existing report timeout response.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromMilliseconds(1800));
+        try { return await ReadAsync(c, deadline.Token); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && deadline.IsCancellationRequested)
+        { throw new TimeoutException("journal_search_timeout"); }
+    }
+
+    private async Task<JsonObject> ReadAsync(ReportQueryContext c, CancellationToken ct)
+    {
         var journal = await AuthorizeFindingAsync(database, c, Options(c), ct);
         var subject = await facts.LoadAsync(c.Principal, ct);
         var projection = JsonSerializer.SerializeToNode(AccessReadProjection.Compose(c.Principal, subject, c.Access.Capabilities, c.Access, false))!.AsObject();
@@ -45,6 +57,7 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
         // Dependencies belong to one projected row, never a union of grant branches.
         var identities = rows.Select(Identity).Where(i => i.HasValue).Select(i => i!.Value).ToHashSet();
         var titles = new Dictionary<(string Key, long EventId, string Channel), JsonObject>();
+        var localizedTitles = new Dictionary<(long EventId, string Channel, string Provider), JsonObject?>();
         var exactAccess = new HashSet<long>();
         var evidence = new Dictionary<JsonObject, HashSet<long>>(ReferenceEqualityComparer.Instance);
         var exactScopes = new Dictionary<(long Domain, long Server, string Channel), bool>();
@@ -65,17 +78,26 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
             if (Integer(source["id"], out long eventId)) exactAccess.Add(eventId);
             string provider = source["provider_name"]?.ToString().Trim() ?? "";
             if (provider.Length == 0) return;
-            var lookup = source.Copy(); lookup["provider_name"] = provider; lookup["channel"] = identity.Channel.Trim();
-            if (EventListProjection.ExactTitleEntry(lookup) is not {} entry) return;
-            string code = $"events.semantic.{entry["channel"]}:{entry["provider_name"]}:{identity.EventId}.title";
-            string english = ReportResult.Message(code, true).Text("text");
-            if (english == code) english = ReportResult.Message("events.unknown_type", true).Text("text");
-            string russian = identity.EventId is 4688 or 6416 ? ReportResult.Message(code, false).Text("text") : code;
-            if (russian == code) russian = entry["title"]!.GetValue<string>();
-            var title = ReportResult.Message("events.catalog_title");
-            title["params"] = new JsonObject { ["ru"] = russian, ["en"] = english };
-            title["text"] = russian;
-            titles[identity] = title;
+            var catalogKey = (identity.EventId, Channel: identity.Channel.Trim(), Provider: provider);
+            if (!localizedTitles.TryGetValue(catalogKey, out var title))
+            {
+                var lookup = source.Copy();
+                lookup["provider_name"] = catalogKey.Provider;
+                lookup["channel"] = catalogKey.Channel;
+                if (EventListProjection.ExactTitleEntry(lookup) is { } entry)
+                {
+                    string code = $"events.semantic.{entry["channel"]}:{entry["provider_name"]}:{identity.EventId}.title";
+                    string english = ReportResult.Message(code, true).Text("text");
+                    if (english == code) english = ReportResult.Message("events.unknown_type", true).Text("text");
+                    string russian = identity.EventId is 4688 or 6416 or 7045 ? ReportResult.Message(code, false).Text("text") : code;
+                    if (russian == code) russian = entry["title"]!.GetValue<string>();
+                    title = ReportResult.Message("events.catalog_title");
+                    title["params"] = new JsonObject { ["ru"] = russian, ["en"] = english };
+                    title["text"] = russian;
+                }
+                localizedTitles.Add(catalogKey, title);
+            }
+            if (title is not null) titles[identity] = title;
         }
 
         if (journal is not null)
@@ -156,8 +178,8 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
             row["on_behalf"] = actor is not null && actor != (target ?? actor) ? actor : null;
             row["presentation_messages"] = new JsonObject { ["title_text"] = title };
             if (target is null && actor is null) row["presentation_messages"]!["participant"] = ReportResult.Message("events.participant_unknown");
-            if (c.WorkstationServerId is not null)
-                row["journal_evidence_available"] = row["journal_expandable"]?.GetValue<bool>() != true
+            if (journal is not null || c.WorkstationServerId is not null)
+                row["journal_evidence_available"] = (c.WorkstationServerId is null || !row.Flag("journal_expandable"))
                     && Integer(row["id"], out long eventId) && exactAccess.Contains(eventId);
         }
         await RemoveOwnAuditLinksAsync(rows, ct);
@@ -278,7 +300,7 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
             throw new ReportRequestException("report_parameter_invalid:finding");
         bool interactive = finding.HasValue || eventCode.HasValue || !string.IsNullOrEmpty(computer) || !string.IsNullOrEmpty(sourceIp) ||
             c.Params["hide_open_problem_evidence"] is not null || part != JournalPart.Full;
-        bool useJournal = interactive || source is not null || c.WorkstationServerId.HasValue || c.Params["collapse"] is not null || expand.HasValue || before.HasValue || result.Length > 0 ||
+        bool useJournal = c.Params.Text("q").Trim().Length > 0 || interactive || source is not null || c.WorkstationServerId.HasValue || c.Params["collapse"] is not null || expand.HasValue || before.HasValue || result.Length > 0 ||
             pivot.Length > 0 || view is "groups" or "audit" or "failures" or "service";
         return useJournal || domain.HasValue
             ? new(useJournal && c.Action == "view" && c.Params.Text("collapse") != "off", expand, before, view, result, pivot, domain)

@@ -42,9 +42,86 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
+    private sealed class SearchTimings(IReportDatabase database, ITestOutputHelper output) : IReportDatabase
+    {
+        public async Task<IReportSession> OpenAsync(bool write, CancellationToken ct) =>
+            new SearchSession(await database.OpenAsync(write, ct), output);
+
+        private sealed class SearchSession(IReportSession session, ITestOutputHelper output) : IReportSession
+        {
+            public async Task<IReadOnlyList<JsonObject>> QueryAsync(string sql, IReadOnlyList<object?> values, CancellationToken ct)
+            {
+                var clock = Stopwatch.StartNew();
+                try { return await session.QueryAsync(sql, values, ct); }
+                finally
+                {
+                    string stage = sql.StartsWith("with short_events", StringComparison.Ordinal) ? "window rows"
+                        : sql.StartsWith("select greatest", StringComparison.Ordinal) ? "seek"
+                        : sql.StartsWith("set local", StringComparison.Ordinal) ? "setup" : "recorder lookup";
+                    output.WriteLine(FormattableString.Invariant($"  journal {stage}: {clock.Elapsed.TotalMilliseconds:F1} ms"));
+                }
+            }
+            public Task CommitAsync(CancellationToken ct) => session.CommitAsync(ct);
+            public ValueTask DisposeAsync() => session.DisposeAsync();
+        }
+    }
+
     private const string Explain = "explain (analyze, buffers, timing off, serialize text, format json) ";
     private static readonly (string Label, int Hours)[] Periods = [("2 h", 2), ("24 h", 24), ("7 d", 168)];
     private static readonly JournalOptions Options = new(true, null, null, "all", "", "", 1);
+
+    [Fact]
+    public async Task Search_returns_exact_codes_accounts_and_recorders_under_two_seconds()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.InstallAsync(ct, throughVersion: 425);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await SeedAsync(fixture, end, ct);
+        await using (var db = await fixture.Pg.OpenAsync(ct))
+        await using (var seed = new NpgsqlCommand("""
+            update servers set hostname='LAB-DC01' where id=900001;
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+            values(610000,@end-interval '1 minute',4688,1,'EXAMPLE\Administrator',null,null,'LAB-DC01',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing",
+                  "$principals":{"SubjectUserName":"Administrator","SubjectDomainName":"EXAMPLE"}}',
+                '{}','{"NewProcessName":"example.exe"}');
+            """, db))
+        {
+            seed.Parameters.AddWithValue("end", end);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+
+        // The installed application reuses pooled connections across report reads.
+        var settings = new NpgsqlConnectionStringBuilder(fixture.Dsn("adlog_user")) { Pooling = true };
+        var connections = new PostgresConnectionFactory(new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["ConnectionStrings:Sli"] = settings.ConnectionString }).Build());
+        var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
+        var reader = new EventsJournalReader(new ReportRunner(new SearchTimings(new ReportDatabase(connections), output)),
+            new ReportFixture.FactsRepo(facts), new SemanticDatabase(connections), null!);
+        await using var host = await ReportFixture.Start(facts,
+            new ReportDefinitionRegistry().Get("events.journal")!, nativeReader: reader);
+        string from = Uri.EscapeDataString(end.AddHours(-24).ToString("O", CultureInfo.InvariantCulture));
+        string to = Uri.EscapeDataString(end.ToString("O", CultureInfo.InvariantCulture));
+        string request = $"/api/v2/reports/events.journal/data?period=custom&from={from}&to={to}&collapse=on&journal_part=rows";
+        using (var initialPage = await host.Client.GetAsync(request + "&limit=1", ct))
+            Assert.True(initialPage.IsSuccessStatusCode, (await ReportFixture.Body(initialPage)).ToJsonString());
+        var failures = new List<string>();
+        foreach (string term in new[] { "4688", "Administrator", "LAB-DC01" })
+        {
+            var clock = Stopwatch.StartNew();
+            using var response = await host.Client.GetAsync(
+                request + "&limit=50&q=" + term, ct);
+            var body = await ReportFixture.Body(response);
+            clock.Stop();
+            output.WriteLine(FormattableString.Invariant($"{term}: {clock.Elapsed.TotalMilliseconds:F1} ms"));
+            if (!response.IsSuccessStatusCode) failures.Add($"{term}: {body["error"]}");
+            else if (!body["items"]!.AsArray().Any(row => row!["id"]!.GetValue<long>() == 610000))
+                failures.Add($"{term}: expected matching event missing");
+            if (clock.Elapsed >= TimeSpan.FromSeconds(2)) failures.Add($"{term} took {clock.Elapsed.TotalMilliseconds:F1} ms");
+        }
+        Assert.Empty(failures);
+    }
 
     [Fact]
     public async Task Cold_postgres_page_preserves_rows_within_the_read_and_time_budgets()

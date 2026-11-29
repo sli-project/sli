@@ -392,6 +392,7 @@ body { margin: 0; overflow-x: hidden; background: var(--sli-bg); color: var(--sl
 .sli-ds-shell__search input:focus-visible { outline: none; }
 .sli-ds-shell__search input::placeholder { color: var(--sli-text-muted); }
 .sli-ds-shell__search-results { position: absolute; inset-block-start: calc(100% + var(--sli-space-1)); inset-inline: 0; width: auto; }
+.sli-ds-shell__search-results .sli-ds-suggestions__list { max-height: min(60vh, calc(var(--sli-row-height) * 14)); }
 .sli-ds-shell__search-results a { display: block; }
 .sli-ds-shell__label-title { font-size: var(--sli-text-md); max-width: 18ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sli-ds-shell__control { min-height: var(--sli-control-height); }

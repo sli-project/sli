@@ -43,6 +43,7 @@ vi.mock("../api/client", async (importOriginal) => {
       agents: vi.fn().mockResolvedValue({ items: [] }),
       logout: vi.fn().mockResolvedValue({}),
       v4Objects: vi.fn(),
+      reportV2Data: vi.fn(),
     },
   };
 });
@@ -424,22 +425,34 @@ describe("AppShell", () => {
     expect(screen.getByRole("searchbox", { name: "Глобальный поиск" })).toBeTruthy();
   });
 
-  it.each(["Enter", "submit"])("filters the event journal from the top search using %s", async (method) => {
-    state.access = { ...userAccess, capabilities: ["problem.view", "events.view"] };
+  it.each(["Enter", "submit"])("shows grouped global results after %s", async (method) => {
+    const groups = ["ad.gpo.v2", "security.problems", "events.journal"];
+    state.access = { ...userAccess, capabilities: ["problem.view", "events.view"],
+      reports: groups.map((report_key) => ({ report_key, allowed: true })) };
+    const policyGuid = "41700000-0000-4000-8000-000000000002";
+    vi.mocked(api.reportV2Data).mockImplementation(async (key) => ({
+      contract_id: "sli.report-result.v2", report_key: key, state: "ok",
+      has_more: false, next_cursor: null, filtered_count: null, metrics: [], series: {}, filter_options: {},
+      state_details: { reason: "query_completed" }, limitations: [], window: {},
+      items: key === "ad.gpo.v2" ? [{ guid: policyGuid, display_name: "Example policy" }]
+        : key === "security.problems" ? [{ id: 41, title_text: "Example problem" }]
+        : [{ id: 42, title_text: "Example event", journal_evidence_available: true },
+            { id: 43, title_text: "Restricted event", journal_evidence_available: false }],
+      coverage: { domain_id: 7 },
+    }));
     await renderShell();
-    const submit = async (value: string) => {
-      const input = screen.getByRole("searchbox", { name: "Глобальный поиск" });
-      await userEvent.clear(input);
-      await userEvent.type(input, value);
-      if (method === "Enter") await userEvent.keyboard("{Enter}");
-      else await userEvent.click(screen.getByRole("button", { name: "Выполнить поиск" }));
-    };
-    await submit("  4728  ");
+    const input = screen.getByRole("searchbox", { name: "Глобальный поиск" });
+    await userEvent.type(input, "Example");
+    if (method === "Enter") await userEvent.keyboard("{Enter}");
+    else await userEvent.click(screen.getByRole("button", { name: "Выполнить поиск" }));
+    expect((await screen.findByRole("link", { name: "Example policy" })).getAttribute("href")).toContain("domain=7&policy=" + policyGuid);
+    expect(screen.getByRole("link", { name: "Example problem" }).getAttribute("href")).toContain("id=41");
+    expect(screen.getByRole("link", { name: "Example event" }).getAttribute("href")).toContain("/app/events/42?");
+    expect(screen.queryByText("Restricted event")).toBeNull();
+    expect(screen.getByRole("heading", { name: "Главная страница" })).toBeTruthy();
+    await userEvent.click(screen.getByRole("link", { name: "Искать в журнале событий" }));
     expect(await screen.findByRole("heading", { name: "Журнал событий" })).toBeTruthy();
-    expect(screen.getByLabelText("Journal query").textContent).toBe("4728");
-    await submit('"example.test"');
-    await waitFor(() => expect(screen.getByLabelText("Journal query").textContent).toBe('"example.test"'));
-    expect(within(screen.getByRole("navigation", { name: "Разделы" })).queryByRole("link", { name: "Объекты и сущности" })).toBeNull();
+    expect(screen.getByLabelText("Journal query").textContent).toBe("Example");
   });
 
   it("opens the navigation from the mobile toggle and closes it on Escape", async () => {

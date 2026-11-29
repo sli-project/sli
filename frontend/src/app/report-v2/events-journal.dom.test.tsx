@@ -261,6 +261,19 @@ it.each(["ok", "partial", "stale", "processing"] as const)("shows journal facts 
   expect(requests.some((url) => url.searchParams.get("view") === "service")).toBe(true);
 });
 
+it("shows service names and hides inapplicable account and result columns", async () => {
+  window.history.replaceState(null, "", "/app/report/events.journal?domain=7&view=service");
+  journal({ serviceRows: true, items: [event(18, "Service state changed", {
+    event_id: 7036, journal_service_name: "Example Service", journal_account: null, journal_initiator: null,
+    journal_result: null, journal_address: null, logon_type: null,
+  })] });
+  const service = await screen.findByText("Service state changed · Example Service");
+  expect(screen.queryByRole("columnheader", { name: "Account" })).toBeNull();
+  expect(screen.queryByRole("columnheader", { name: "Result" })).toBeNull();
+  fireEvent.click(service);
+  expect(await screen.findByText("Example Service")).toBeTruthy();
+});
+
 it("shows distinct subjects and links findings and changes by exact ID", async () => {
   const changed = event(7, "Group membership changed", { event_id: 4728, journal_change_domain: 7,
     journal_account: "<test-group>", journal_address: null, logon_type: null,
@@ -318,8 +331,8 @@ it("only loads source rows on expansion and keeps the original query window", as
   expect(within(nested).getByText("Second source failure")).toBeTruthy();
   const sourceLinks = within(nested).getAllByRole<HTMLAnchorElement>("link", { name: "4625" });
   expect(sourceLinks.map((link) => new URL(link.href).pathname)).toEqual(["/app/events/6", "/app/events/5"]);
-  expect(within(nested).getByRole("link", { name: "REPORTED\\synthetic.user" })).toBeTruthy();
-  expect(within(nested).getByRole("link", { name: "synthetic.user" })).toBeTruthy();
+  expect(within(nested).getAllByRole("link", { name: "EXAMPLE\\synthetic.user" })).toHaveLength(2);
+  expect(within(nested).queryByRole("link", { name: "REPORTED\\synthetic.user" })).toBeNull();
   expect(within(nested).queryByRole("button", { name: "Expand repeats" })).toBeNull();
   fireEvent.click(screen.getAllByRole("button", { name: "Hide repeats" })[0]);
   expect(screen.queryByText("First source failure")).toBeNull();
