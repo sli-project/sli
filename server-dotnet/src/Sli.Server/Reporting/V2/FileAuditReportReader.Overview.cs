@@ -80,15 +80,18 @@ public sealed partial class FileAuditReportReader
                 ["collection_scope_id"] = row["collection_scope_id"]?.DeepClone()
             }).ToArray());
         if (configured.Count == 0) return;
-        var result = (await session.QueryAsync("""
-            select public.file_action_series488($1::jsonb,'overview',$2,$3,$4,$5,$6,$7,$8::jsonb,1) as data
-            """, ct, configured, from, to, Text(context.Params, "path"),
-            context.Params.Text("include_nested", "true") == "true", Text(context.Params, "employee"),
-            Text(context.Params, "operation"), options))[0];
-        var counts = Array(result?["data"]?["action_totals"]).OfType<JsonObject>().ToDictionary(ShareKey);
+        var counts = await ProjectedActionCountsAsync(session, configured, from, to, Text(context.Params, "path"),
+            context.Params.Text("include_nested", "true") == "true", Text(context.Params, "employee"), Text(context.Params, "operation"), options, ct);
         foreach (var row in rows.OfType<JsonObject>())
             if (row["native_action_observations"] is JsonValue native && native.TryGetValue<long>(out var count))
                 row["action_observations"] = count + (counts.GetValueOrDefault(ShareKey(row))?["count"]?.GetValue<long>() ?? 0);
+    }
+
+    private static async Task<Dictionary<string, JsonObject>> ProjectedActionCountsAsync(ISemanticSession session, JsonArray roots,
+        DateTime from, DateTime to, string? path, bool nested, string? employee, string? operation, JsonObject options, CancellationToken ct)
+    {
+        var result = (await session.QueryAsync(ActionSeriesSql, ct, roots, "overview", from, to, path, nested, employee, operation, options, 1))[0];
+        return Array(result?["data"]?["action_totals"]).OfType<JsonObject>().ToDictionary(ShareKey);
     }
 
     private static async Task<Dictionary<string, JsonObject>> OverviewFactsAsync(ISemanticSession session,

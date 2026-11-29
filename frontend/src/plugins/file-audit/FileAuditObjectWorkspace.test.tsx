@@ -9,8 +9,10 @@ import { FileAuditComparison } from "./FileAuditComparison";
 import type { FileAuditDetailResult, FileAuditObservation } from "./acl";
 import { t } from "../../i18n";
 
-const state = vi.hoisted(() => ({ detail: vi.fn(), access: { reports: [{ report_key: "file-audit.permissions", allowed: true }] } }));
-vi.mock("../../api/client", async original => ({ ...await original<typeof import("../../api/client")>(), api: { reportV2Detail: state.detail } }));
+const state = vi.hoisted(() => ({ detail: vi.fn(), data: vi.fn(), access: { reports: [{ report_key: "file-audit.permissions", allowed: true },
+  { report_key: "file-audit.actions", allowed: true }, { report_key: "file-audit.permission-changes", allowed: true },
+  { report_key: "file-audit.audit-state", allowed: true }] } }));
+vi.mock("../../api/client", async original => ({ ...await original<typeof import("../../api/client")>(), api: { reportV2Detail: state.detail, reportV2Data: state.data } }));
 vi.mock("../../app/App", () => ({ useEffectiveAccess: () => state.access }));
 vi.mock("../../app/report-v2/ReportDenied", () => ({ ReportDenied: () => <p role="alert">Denied</p> }));
 const snapshot = "00000000-0000-4000-8000-000000000001";
@@ -45,16 +47,69 @@ beforeEach(() => {
   window.history.replaceState({}, "", `/app/report/file-audit.permissions?${new URLSearchParams({ share, snapshot_id: snapshot, object_path: path })}`);
   state.access.reports[0].allowed = true;
   state.detail.mockReset().mockImplementation(async () => response());
+  state.data.mockReset().mockResolvedValue(response());
 });
 afterEach(() => { cleanup(); client?.clear(); });
 
-it("pages and searches the entire retained ACL and preserves unknown ACE types", async () => {
+it("keeps the selected scan in the URL and shows resource descendants in Actions", async () => {
+  state.detail.mockImplementation(async () => {
+    const result = response();
+    result.detail!.snapshot.id = "00000000-0000-4000-8000-000000000002";
+    return result;
+  });
   mount();
+  await userEvent.click(await screen.findByRole("tab", { name: t("file-audit.screen.actions") }));
+  await screen.findByText(t("file-audit.screen.empty_actions"));
+  expect((state.data.mock.calls[0][1] as URLSearchParams).get("include_nested")).toBe("true");
+  expect(new URLSearchParams(window.location.search).get("snapshot_id")).toBe(snapshot);
+  expect(screen.queryByRole("table")).toBeNull();
+});
+
+it("renders an equal snapshot comparison as a single status", () => {
+  const before = observation(), after = observation();
+  render(<FileAuditComparison comparison={{ state: "available", reason: null, identity_basis: "path", before, after }} pageSize={50}/>);
+  expect(screen.getByRole("status").textContent).toBe(t("file-audit.compare.no_differences"));
+  expect(screen.queryByRole("table")).toBeNull();
+  expect(screen.queryByRole("checkbox")).toBeNull();
+});
+
+it("opens populated folders on demand and displays a single decoded audit entry", async () => {
+  const folder = `${path}\\Reports`, file = `${folder}\\example-1.txt`;
+  state.detail.mockImplementation(async () => {
+    const result = response();
+    const audit = { ...result.detail!.object!.dacl.aces[0], type: "audit" as const, sid: "S-1-1-0",
+      ace_type: "AU", mask: null, mask_raw: "CCDCLCDTSDWDWO" };
+    result.detail!.object!.sacl = { state: "complete", raw: "S:", aces: [audit, { ...audit, ordinal: 2 }] };
+    result.collections!.objects = [
+      { path, object_type: "directory" }, { path: `${path}\\example.txt`, object_type: "file" }, { path: folder, object_type: "directory" },
+      ...Array.from({ length: 11 }, (_, i) => ({ path: `${folder}\\example-${i + 1}.txt`, object_type: "file" })),
+    ];
+    return result;
+  });
+  mount();
+  const tree = within(await screen.findByRole("navigation", { name: t("file-audit.workspace.retained_objects") }));
+  expect(tree.queryByRole("button", { name: "example-1.txt" })).toBeNull();
+  await userEvent.click(tree.getByRole("button", { name: t("file-audit.screen.expand_folder", { path: folder }) }));
+  expect(tree.getByRole("button", { name: "example-1.txt" }).getAttribute("title")).toBe(file);
+  await userEvent.click(screen.getByRole("tab", { name: t("file-audit.screen.audit") }));
+  const audit = within(await screen.findByRole("table", { name: t("file-audit.acl.sacl") }));
+  expect(audit.getAllByRole("row")).toHaveLength(2);
+  expect(audit.getByText(new RegExp(t("file-audit.acl.right.change_permissions")))).toBeTruthy();
+  expect(audit.queryByText("CCDCLCDTSDWDWO")).toBeNull();
+  expect(state.data).not.toHaveBeenCalled();
+});
+
+it("pages and searches the entire retained ACL and preserves unknown ACE types", async () => {
+  const view = mount();
   const acl = within(await screen.findByRole("region", { name: t("file-audit.acl.ntfs") }));
   expect(acl.getAllByRole("row")).toHaveLength(51);
   fireEvent.click(acl.getByRole("radio", { name: "200" }));
   expect(acl.getAllByRole("row")).toHaveLength(127);
-  fireEvent.change(acl.getByLabelText(t("file-audit.acl.search")), { target: { value: "S-1-5-21-100000001-200000002-300000003-1125" } });
+  const search = acl.getByLabelText(t("file-audit.acl.search")) as HTMLInputElement;
+  const lastSid = "S-1-5-21-100000001-200000002-300000003-1125";
+  fireEvent.change(search, { target: { value: lastSid } });
+  view.rerender(<QueryClientProvider client={client}><FileAuditObjectWorkspace {...props()}/></QueryClientProvider>);
+  expect(search.value).toBe(lastSid);
   await chooseOption(acl.getByLabelText(t("file-audit.acl.filter"), { selector: "button" }), "inherited");
   expect(acl.getAllByRole("row")).toHaveLength(2);
   expect(acl.getByText("Тип XA")).toBeTruthy();

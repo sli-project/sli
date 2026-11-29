@@ -385,8 +385,27 @@ public sealed partial class FileAuditReportReader
                 keys.Add(new JsonObject { ["row_id"] = groupByMember[Text(match, "row_id")!], ["finding_id"] = match!["finding_id"]!.DeepClone() });
         }
         if (keys.Count == 0 && !massEpisodes) return;
-        string episodeLinks = massEpisodes ? "union all select row_id,finding_id from public.file_mass_problem_links466($3::jsonb)" : "";
-        object?[] arguments = massEpisodes ? [keys, domains, rows] : [keys, domains];
+        if (massEpisodes)
+        {
+            var results = rows.OfType<JsonObject>().SelectMany(row =>
+            {
+                var merges = Array(row["mass_result_ids"]);
+                row.Remove("mass_result_ids");
+                return (merges.Count == 0 ? new JsonArray(row["id"]?.DeepClone()) : merges).Select(id => new JsonObject
+                {
+                    ["id"] = id?.DeepClone(), ["row_id"] = row["id"]?.DeepClone(), ["agent_id"] = row["agent_id"]?.DeepClone(),
+                    ["source_instance_id"] = row["source_instance_id"]?.DeepClone(), ["collection_scope_id"] = row["collection_scope_id"]?.DeepClone(),
+                });
+            });
+            foreach (var batch in results.Chunk(200))
+            {
+                var byResult = batch.ToDictionary(row => Text(row, "id")!, row => Text(row, "row_id")!);
+                var found = await session.QueryAsync("select row_id,finding_id from public.file_mass_problem_links466($1::jsonb)", ct, new JsonArray(batch));
+                foreach (var match in found)
+                    keys.Add(new JsonObject { ["row_id"] = byResult[Text(match, "row_id")!], ["finding_id"] = match!["finding_id"]!.DeepClone() });
+            }
+        }
+        if (keys.Count == 0) return;
         var problems = await session.QueryAsync($"""
             with keys as (select * from jsonb_to_recordset($1::jsonb) k(row_id text,event_id bigint,fingerprint text,finding_id bigint)),
             links as (
@@ -395,7 +414,6 @@ public sealed partial class FileAuditReportReader
                 select k.row_id,f.id from keys k join public.findings_active f using(fingerprint)
                 union all
                 select row_id,finding_id from keys where finding_id is not null
-                {episodeLinks}
             )
             select distinct on (row_id) row_id,findings.id as problem_id
             from links join public.findings_active findings on findings.id=links.finding_id
@@ -405,7 +423,7 @@ public sealed partial class FileAuditReportReader
               and not exists(select 1 from semantic_suppressions risk where risk.finding_id=findings.id
                   and risk.kind='risk_acceptance' and risk.state='active' and risk.expires_at>statement_timestamp())
             order by row_id,case findings.severity when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end,findings.id desc
-            """, ct, arguments);
+            """, ct, keys, domains);
         var byId = problems.OfType<JsonObject>().ToDictionary(row => Text(row, "row_id")!);
         foreach (var row in rows.OfType<JsonObject>())
             if (byId.TryGetValue(Text(row, "id")!, out var problem)) row["problem_id"] = problem["problem_id"]?.DeepClone();

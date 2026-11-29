@@ -13,8 +13,12 @@ async function readResponse(page, step, path, action, accepts = () => true) {
   const observed = [];
   const observe = response => {
     const target = new URL(response.url());
-    if (target.pathname.startsWith('/api/v2/reports/file-audit.'))
-      observed.push({ path: target.pathname, status: response.status(), limit: target.searchParams.get('limit') });
+    if (!target.pathname.startsWith('/api/v2/reports/file-audit.')) return;
+    const entry = { path: target.pathname, status: response.status(), limit: target.searchParams.get('limit') };
+    observed.push(entry);
+    if (entry.status >= 400) void response.json().then(body => {
+      if (typeof body.error === 'string' && /^[a-z_]+$/.test(body.error)) entry.error = body.error;
+    }).catch(() => {});
   };
   page.on('response', observe);
   // Attach the response listener before acting, but report a failed UI action
@@ -141,19 +145,21 @@ async function verifyFileServers(page, { url, directory, fixture }) {
   await expect(permissionCount()).toBeVisible();
   const resourceUrl = page.url();
   await screenshot('01-resources.png', overview);
-  const objects = await readResponse(page, 'open permission objects', reportPath('permissions'),
-    () => page.getByRole('tab', { name: 'Права', exact: true }).click(), params => params.get('view') === 'objects');
-  assert.ok(objects.body.items.some(row => row.path === fixture.path && row.snapshot_id === fixture.snapshot_id),
-    'The default permissions view must list the root from the current snapshot');
-  await expect(page.getByRole('tab', { name: 'Права', exact: true })).toHaveAttribute('aria-selected', 'true');
-  await expect(page.getByRole('table', { name: 'Права', exact: true })
-    .getByRole('button', { name: fixture.path, exact: true })).toBeVisible();
-  const checks = await readResponse(page, 'show permission findings only', reportPath('permissions'),
-    () => page.getByRole('checkbox', { name: 'Только замечания к правам' }).check(), params => params.get('view') !== 'objects');
+  const permissionTab = page.getByRole('tab', { name: 'Права', exact: true });
+  const findingsOnly = page.getByRole('checkbox', { name: 'Только замечания к правам' });
+  const checks = await readResponse(page, 'open permission findings', reportPath('permissions'),
+    () => permissionTab.click(), params => params.get('view') !== 'objects');
   assert.deepEqual(checks.body.items, [], 'The fixture has no permission findings');
+  await expect(findingsOnly).toBeChecked();
   await expect(page.getByRole('status').filter({ hasText: /^Для выбранных ресурсов нет замечаний к правам\.$/ })).toBeVisible();
   await expect(page.getByRole('table', { name: 'Права', exact: true })).toHaveCount(0);
-  await readResponse(page, 'return to Overview', reportPath('overview'), () => overviewTab.click());
+  const objects = await readResponse(page, 'open permission inventory', reportPath('permissions'),
+    () => findingsOnly.uncheck(), params => params.get('view') === 'objects');
+  assert.ok(objects.body.items.some(row => row.path === fixture.path && row.snapshot_id === fixture.snapshot_id),
+    'The inventory must list the root from the current snapshot');
+  await expect(page.getByRole('table', { name: 'Права', exact: true })
+    .getByRole('button', { name: fixture.path, exact: true })).toBeVisible();
+  await overviewTab.click();
   await expect(rootRow()).toHaveCount(1);
 
   const changes = await readResponse(page, 'open observation count', reportPath('permission-changes'),
@@ -209,6 +215,14 @@ async function verifyFileServers(page, { url, directory, fixture }) {
   await search.fill('');
   await expect(aceRows).toHaveCount(126);
   await screenshot('02-permissions.png', permissions);
+
+  const activity = await readResponse(page, 'open resource actions', reportPath('actions'),
+    () => page.getByRole('tab', { name: 'Действия', exact: true }).click());
+  assertWindow(activity.params, fixture);
+  assert.equal(activity.params.get('include_nested'), 'true');
+  assert.equal(activity.body.coverage.action_observation_count, fixture.event_count);
+  assert.equal(new URL(page.url()).searchParams.get('snapshot_id'), fixture.snapshot_id);
+  await page.getByRole('tab', { name: 'Права', exact: true }).click();
 
   const compared = await readResponse(page, 'compare retained snapshots', detailPath,
     () => page.getByRole('button', { name: 'Сравнение снимков', exact: true }).click(),

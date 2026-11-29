@@ -9,6 +9,17 @@ type Layer = "ntfs" | "smb" | "owner" | "sacl";
 const aclAt = (item: FileAuditObservation | undefined, layer: Layer) => layer === "smb" ? item?.share.dacl
   : layer === "sacl" ? item?.object?.sacl : item?.object?.dacl;
 
+export function equalObservations(before?: FileAuditObservation, after?: FileAuditObservation) {
+  if (!before?.object || !after?.object || before.object.owner_sid !== after.object.owner_sid
+      || before.object.sacl_protected !== after.object.sacl_protected) return false;
+  return (["smb", "ntfs", "sacl"] as const).every(layer => {
+    const oldAcl = aclAt(before, layer), newAcl = aclAt(after, layer);
+    if (layer === "sacl" && oldAcl?.state === "missing" && newAcl?.state === "missing") return true;
+    return oldAcl?.state === "complete" && newAcl?.state === "complete" && oldAcl.raw === newAcl.raw
+      && oldAcl.flags_raw === newAcl.flags_raw && aclDifferences(oldAcl, newAcl)?.every(row => row.change === "unchanged");
+  });
+}
+
 export function FileAuditComparison({ comparison, pageSize: initialSize, eventsHref }: { comparison: Comparison; pageSize: number; eventsHref?: string }) {
   const [copyState, setCopyState] = useState<"copied" | "failed">();
   const [layer, setLayer] = useState<Layer>("ntfs");
@@ -17,6 +28,7 @@ export function FileAuditComparison({ comparison, pageSize: initialSize, eventsH
   const [selected, setSelected] = useState<string | null>(null);
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(initialSize);
+  const filterValues = useMemo(() => ({ search, onlyChanges: String(onlyChanges) }), [search, onlyChanges]);
   const before = comparison.before, after = comparison.after;
   const beforeFlags = aclAt(before, layer)?.flags_raw, afterFlags = aclAt(after, layer)?.flags_raw;
   const flagsChanged = layer !== "owner" && beforeFlags !== undefined && afterFlags !== undefined && beforeFlags !== afterFlags;
@@ -24,6 +36,7 @@ export function FileAuditComparison({ comparison, pageSize: initialSize, eventsH
   const rows = useMemo(() => changes?.filter(row => (!onlyChanges || row.change !== "unchanged")
     && (!search || [row.before, row.after].flatMap(ace => ace ? [aceSubject(ace), ace.sid, ace.raw, aceRights(ace)] : [])
       .some(value => value?.toLocaleLowerCase().includes(search.toLocaleLowerCase())))) ?? [], [changes, onlyChanges, search]);
+  if (equalObservations(before, after)) return <p role="status">{t("file-audit.compare.no_differences")}</p>;
   const reset = () => { setPage(0); setSelected(null); };
   const labels = { ntfs: t("file-audit.acl.ntfs"), smb: t("file-audit.acl.smb"), owner: t("file-audit.workspace.owner"), sacl: t("file-audit.acl.sacl") };
   const rights = (ace?: AclDifference["before"]) => ace
@@ -76,7 +89,7 @@ export function FileAuditComparison({ comparison, pageSize: initialSize, eventsH
       toolbar={<FilterBar layout="inline" applyInline compact primaryKeys={["onlyChanges", "search"]} fields={[
         { key: "onlyChanges", kind: "checkbox", label: t("file-audit.compare.only_changes"), onValue: "true", offValue: "false" },
         { key: "search", kind: "text", label: t("file-audit.acl.search"), placeholder: t("file-audit.acl.search"), immediate: true },
-      ]} values={{ search, onlyChanges: String(onlyChanges) }} onApply={next => {
+      ]} values={filterValues} onApply={next => {
         reset(); setSearch(String(next.search ?? "")); setOnlyChanges(next.onlyChanges === "true");
       }}/>}
       total={rows.length}

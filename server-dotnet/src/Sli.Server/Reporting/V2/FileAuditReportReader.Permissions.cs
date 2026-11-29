@@ -94,15 +94,16 @@ public sealed partial class FileAuditReportReader
     // Only durable facts are queried, never their duplicate hot copies.
     private const string ActionMerge = """
         , native_page as (
-            select * from native where $9->>'at' is null or
-                (observed_at,id)<(($9->>'at')::timestamptz,$9->>'id')
-            order by observed_at desc,id desc limit ($10+1)
+            select n.* from native n where $9->>'at' is null or
+                (case when $9->>'burst_partition'='regular' then last_seen else observed_at end,id)
+                    <(($9->>'at')::timestamptz,$9->>'id')
+            order by case when $9->>'burst_partition'='regular' then last_seen else observed_at end desc,id desc limit ($10+1)
         ), merged as materialized (
             select row->>'id' as id,(row->>'observed_at')::timestamptz as observed_at,
                 jsonb_build_object('record_unit','normalized_action')||row as row
             from legacy cross join lateral jsonb_array_elements(data->'items') l(row)
             union all
-            select p.id,p.observed_at,jsonb_build_object('id',p.id,'action_id',p.id,'observed_at',p.observed_at,
+            select p.id,case when $9->>'burst_partition'='regular' then p.last_seen else p.observed_at end,jsonb_build_object('id',p.id,'action_id',p.id,'observed_at',p.observed_at,
                 'agent_id',p.agent_id,'source_instance_id',p.source_instance_id,'collection_scope_id',p.collection_scope_id,
                 'subject_sid',p.actor,'path',p.path,'old_path',p.old_path,'operation',p.operation,'outcome',p.outcome,
                 'client_ip',p.client_ip,'domain_id',p.domain_id,'correlation_state','not_attempted',
@@ -147,7 +148,7 @@ public sealed partial class FileAuditReportReader
         )
         """ + ActionMerge;
 
-    private const string FileActionGroupsSql = NativePermissionCandidates + """
+    internal const string FileActionGroupsSql = NativePermissionCandidates + """
         , legacy as materialized (
             select case when $9->>'record_unit'='saved_event_group' then
                 jsonb_build_object('service_filter_version',1,'items','[]'::jsonb,'filtered_count',0,'has_more',false,'after',null)
@@ -155,7 +156,7 @@ public sealed partial class FileAuditReportReader
         )
         """ + ActionMerge;
 
-    private const string PermissionOverviewSql = NativePermissionCandidates + """
+    internal const string PermissionOverviewSql = NativePermissionCandidates + """
         , legacy as materialized (
             -- Root rows have no actor or operation. Apply those filters only
             -- to native observations, never to the inventory root itself.

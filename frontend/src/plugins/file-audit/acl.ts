@@ -15,10 +15,10 @@ export type FileAuditObservation = { resource?: { source_name?: string }; snapsh
 export type FileAuditComparison = { state: "available" | "unavailable" | "not_requested"; reason: string | null;
   identity_basis: "file_id" | "path" | null; before?: FileAuditObservation; after?: FileAuditObservation };
 export type FileAuditDetailResult = ReportResultDto & { detail?: FileAuditObservation & { comparison: FileAuditComparison } };
-export const aceSubject = (ace: FileAuditAce) => ace.name || ({
+export const aceSubject = (ace: FileAuditAce) => (ace.name || ({
   "S-1-1-0": "Everyone", "S-1-5-32-544": "BUILTIN\\Administrators",
   "S-1-5-11": "NT AUTHORITY\\Authenticated Users", "S-1-5-18": "NT AUTHORITY\\SYSTEM",
-} as Record<string, string>)[ace.sid] || ace.sid;
+} as Record<string, string>)[ace.sid] || ace.sid).slice(0, 256);
 export type AceFilter = "all" | "explicit" | "inherited" | "deny";
 export type AclDifference = { id: string; change: "added" | "removed" | "changed" | "unchanged"; before?: FileAuditAce; after?: FileAuditAce };
 

@@ -61,6 +61,8 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                     to_regprocedure('public.file_action_problems462(jsonb)') is not null as action_episodes,
                     to_regprocedure('public.file_action_group_page466(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as action_groups,
                     to_regprocedure('public.file_action_series488(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as action_series,
+                    exists (select 1 from public.schema_migrations where version=500 and name='file_audit_report_reads') as action_batches,
+                    exists (select 1 from public.platform_settings where key='security.working_time' and value<>'' and value<>'null') as schedule_configured,
                     exists (select 1 from pg_attribute where attrelid='public.sli_agents'::regclass
                         and attname='machine_role' and not attisdropped) as agent_machine_role
                 """, ct))[0]!.AsObject();
@@ -70,7 +72,8 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                 && discovery.Flag("catalog_available");
             if (catalog) discovered = await CatalogRootsAsync(session, discovered, ct);
             if (discovered.Count > 1000) return ReportResult.Create(context.Definition.Key, "partial", coverage: new() { ["state"] = "unknown", ["reason"] = "result_truncated" }, limitations: [new JsonObject { ["code"] = "root_limit", ["text"] = "Область превышает 1000 шар. Уточните назначенную область доступа." }]);
-            bool serversOnly = tab == "overview" && context.Params.Text("source_kind", "server") == "server";
+            bool serversOnly = tab == "overview" && context.Params.Text("source_kind", "server") == "server"
+                || tab == "audit-state" && context.Params.Text("source_kind") == "server";
             if (serversOnly)
                 discovered = new JsonArray(discovered.OfType<JsonObject>()
                     .Where(root => !root.Flag("workstation") && Text(root, "source_kind") != "workstation")
@@ -150,12 +153,12 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                     : MassRowsSql;
                 if (context.Params["activity"] is { } activity) options["activity"] = activity.DeepClone();
                 if (scheduled) options["record_unit"] = "normalized_action";
-                Task<JsonArray> ReadRows(JsonArray scopedRoots, JsonObject paging, int size) => session.QueryAsync(sql, ct, scopedRoots, scheduled ? "actions" : tab, from, to,
+                Task<JsonArray> ReadRows(JsonArray scopedRoots, JsonObject paging, int size, DateTime? since = null) => session.QueryAsync(sql, ct, scopedRoots, scheduled ? "actions" : tab, since ?? from, to,
                     Text(context.Params, "path"), context.Params.Text("include_nested", "true") == "true",
                     Text(context.Params, "employee"), operation, paging, size);
                 data = objectView ? await ObjectRows(session, context, readRoots, after, discovery.Flag("action_series"), ct)
                     : burstScreen ? await ReadBurstScreenAsync(session, context, tab, readRoots, from, to, options,
-                        discovery.Flag("action_series"), ct)
+                        discovery.Flag("action_series"), discovery.Flag("action_batches"), ct)
                     : screenRows ? await ReadScreenActions(session, context, tab, options, (paging, size) => ReadRows(readRoots, paging, size), calendar, ct)
                     : tab == "overview" && overviewFacts.Count > 0
                     ? await PrioritizedOverviewAsync(readRoots, overviewFacts, options, context.Paging.Limit,
@@ -164,6 +167,12 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                 if (data["service_filter_version"]?.GetValue<int>() != 1) return Unreadable(context);
                 if (tab == "overview" && discovery.Flag("action_series"))
                     await OverviewActionCountsAsync(session, context, Array(data["items"]), from, to, options, ct);
+                if (screenRows && tab != "out-of-hours" && Array(data["items"]).Count == 0 && after is null
+                    && to - from < TimeSpan.FromDays(30) && context.Params["account_search"] is null && context.Params["path_search"] is null)
+                {
+                    var latest = (await ReadRows(readRoots, options, 1, to.AddDays(-30)))[0]?["data"]?["items"]?.AsArray().FirstOrDefault();
+                    data["latest_activity_at"] = (latest?["last_seen_utc"] ?? latest?["details"]?["window_end"] ?? latest?["observed_at"])?.DeepClone();
+                }
                 if (tab is "overview" or "audit-state")
                 {
                     var items = Array(data["items"]);
@@ -182,6 +191,12 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
             if (tab == "overview")
                 foreach (var row in Array(data["items"]).OfType<JsonObject>())
                     if (overviewFacts.TryGetValue(ShareKey(row), out var fact)) row["top_fact"] = fact;
+            if (discovery.Flag("action_groups"))
+            {
+                data["schedule_configured"] = discovery.Flag("schedule_configured");
+                if (tab == "out-of-hours" && readRoots.Count == 0 && !discovery.Flag("schedule_configured"))
+                    data["schedule_not_configured"] = true;
+            }
             if (auditResources is not null) data["audit_resources"] = auditResources;
             if (catalog)
             {
@@ -282,6 +297,7 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
         foreach (var row in items.OfType<JsonObject>())
         {
             row.Remove("member_actions");
+            row.Remove("mass_result_ids");
             var root = roots.FirstOrDefault(r => ShareKey(r!) == ShareKey(row)); row["share_label"] = Label(root);
             foreach (string field in new[] { "source_name", "share_name", "source_kind" })
                 if (root?[field] is { } value) row[field] = field == "source_name" ? JsonValue.Create(SourceName(root)) : value.DeepClone();
@@ -327,6 +343,9 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
         if (objectView) { coverage["inventory_scope"] = "retained_snapshot_pages"; coverage["record_unit"] = "observed_object"; }
         if (data["native_group_count"] is { } nativeGroups) coverage["native_group_count"] = nativeGroups.DeepClone();
         if (data.ContainsKey("native_event_count")) coverage["native_event_count"] = data["native_event_count"]?.DeepClone();
+        if (data["action_observation_count"] is { } count) coverage["action_observation_count"] = count.DeepClone();
+        if (data["schedule_configured"] is { } schedule) coverage["schedule_configured"] = schedule.DeepClone();
+        if (data["latest_activity_at"] is { } lastActivity) coverage["latest_activity_at"] = lastActivity.DeepClone();
         if (data["audit_resources"] is { } auditResources) coverage["audit_resources"] = auditResources.DeepClone();
         var collections = tab == "overview" ? new JsonObject { ["timeline"] = rootObservationFilter ? new JsonArray() : data["timeline"]?.DeepClone() ?? new JsonArray() } : tab == "permissions" && !objectView ? new JsonObject { ["groups"] = Groups(Array(data["inventory"]), Text(context.Params, "employee")) } : new JsonObject();
         var result = ReportResult.Create(context.Definition.Key, roots.Count > 0 ? "partial" : "not_collected", items, coverage, collections, [new JsonObject { ["code"] = "coverage_unverified", ["text"] = "Полнота сбора за выбранный период не подтверждена." }]);

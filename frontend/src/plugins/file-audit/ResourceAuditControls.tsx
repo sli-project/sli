@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { api, ApiResponseError } from "../../api/client";
 import { Button, Checkbox, type TableColumn, useOverlays } from "../../design-system";
 import { t } from "../../i18n";
+import { formatNumber } from "../../shared/format";
 import type { FileAuditRow } from "./report";
 
 type Action = "apply" | "restore";
@@ -16,7 +17,7 @@ function target(row: FileAuditRow): Target | undefined {
     || typeof agent_id !== "string" || typeof source_instance_id !== "string" || typeof collection_scope_id !== "string"
     || typeof audit_revision !== "number" || typeof audit_state !== "string"
     || audit_state === "applying" || audit_state === "restoring") return undefined;
-  return { id, share: share_name, server: source_name, agent: agent_id, source: source_instance_id,
+  return { id, share: share_name.slice(0, 256), server: source_name.slice(0, 256), agent: agent_id, source: source_instance_id,
     scope: collection_scope_id, revision: audit_revision, state: audit_state, canRestore: audit_state === "enabled" || row.audit_can_restore === true };
 }
 
@@ -26,12 +27,17 @@ export function useResourceAuditControls(rows: FileAuditRow[], page: string, ref
   const [pending, setPending] = useState<Record<string, { revision: number; action: Action }>>({});
   const [errors, setErrors] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  const [expandedPage, setExpandedPage] = useState<string | null>(null);
   const submitting = useRef(false);
-  const displayRows = rows.map(row => {
+  const currentRows = rows.map(row => {
     const operation = pending[String(row.id)];
     return operation && Number(row.audit_policy_revision ?? 0) < operation.revision
       ? { ...row, audit_state: operation.action === "apply" ? "applying" : "restoring" } : row;
   });
+  const disabledCount = currentRows.filter(row => row.audit_state === "disabled" && row.audit_reason === "policy_not_assigned").length;
+  const expanded = expandedPage === page;
+  const grouped = disabledCount > 1;
+  const displayRows = grouped && !expanded ? currentRows.filter(row => row.audit_state !== "disabled" || row.audit_reason !== "policy_not_assigned") : currentRows;
   const targets = displayRows.flatMap(row => target(row) ?? []);
   const selected = targets.filter(row => selection.page === page && selection.ids.includes(row.id));
   const canChange = (action: Action, row: Target) => action === "apply"
@@ -99,8 +105,14 @@ export function useResourceAuditControls(rows: FileAuditRow[], page: string, ref
         })}/> : null}</span>;
     },
   } : undefined;
-  return { displayRows, column, toolbar: column ? <>
-    <Button disabled={busy || !selected.some(row => canChange("apply", row))} onClick={() => change("apply")}>{t("file-audit.resources.enable")}</Button>
-    <Button disabled={busy || !selected.some(row => canChange("restore", row))} onClick={() => change("restore")}>{t("file-audit.resources.disable")}</Button>
+  return { displayRows, column, toolbar: grouped || column ? <>
+    {grouped ? <><span>{t("file-audit.audit.disabled_count", { count: formatNumber(disabledCount) })}</span>
+      <Button aria-expanded={expanded} onClick={() => { setExpandedPage(expanded ? null : page); setSelection({ page, ids: [] }); }}>
+        {t(expanded ? "file-audit.audit.hide_disabled" : "file-audit.audit.show_disabled")}
+      </Button></> : null}
+    {column ? <>
+      <Button disabled={busy || !selected.some(row => canChange("apply", row))} onClick={() => change("apply")}>{t("file-audit.resources.enable")}</Button>
+      <Button disabled={busy || !selected.some(row => canChange("restore", row))} onClick={() => change("restore")}>{t("file-audit.resources.disable")}</Button>
+    </> : null}
   </> : undefined, errors };
 }

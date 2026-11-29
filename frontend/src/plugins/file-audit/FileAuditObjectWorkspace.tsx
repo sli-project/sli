@@ -10,6 +10,7 @@ import { ReportDenied } from "../../app/report-v2/ReportDenied";
 import { FileAuditAclTable } from "./FileAuditAclTable";
 import { FileAuditComparison } from "./FileAuditComparison";
 import { FileAuditObjectActivity } from "./FileAuditActivity";
+import { hostText } from "./FileAuditCells";
 import { fileAuditHref } from "./report";
 import { withDomain } from "../../app/domain-navigation";
 import type { FileAuditDetailResult } from "./acl";
@@ -20,6 +21,8 @@ const knownReasons = new Set(["snapshot_unavailable", "object_unavailable", "pol
 // A browser handoff also carries navigation/domain context, which the detail API rejects.
 const detailQueryKeys = new Set(["file_server_domain", "period", "from", "to", "source_kind", "path", "include_nested", "employee", "share",
   "operation", "show_service", "source_instance_id", "device_id", "tz", "limit"]);
+const foldedPath = (path: string) => path.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+const baseName = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 
 export function FileAuditObjectWorkspace({ snapshotId: initialSnapshot, objectPath: initialPath, params: initialParams, backHref,
   session, pageSize, onBack }: { snapshotId: string; objectPath: string; params: string; backHref: string;
@@ -33,7 +36,8 @@ export function FileAuditObjectWorkspace({ snapshotId: initialSnapshot, objectPa
   const [active, setActive] = useState<ObjectTab>(
     initialTab === "comparison" ? "changes" : objectTabs.find(tab => tab === initialTab) ?? "permissions");
   const [comparing, setComparing] = useState(initialTab === "comparison");
-  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const [expandedNodes, setExpandedNodes] = useState<Record<string, boolean>>({});
+  const [showRootFiles, setShowRootFiles] = useState<boolean>();
   const [compareId, setCompareId] = useState(initial.get("compare_snapshot_id") ?? "");
   const [copied, setCopied] = useState<"idle" | "path" | "unc" | "failed">("idle");
   const params = new URLSearchParams([...new URLSearchParams(initialParams)].filter(([key]) => detailQueryKeys.has(key)));
@@ -42,11 +46,12 @@ export function FileAuditObjectWorkspace({ snapshotId: initialSnapshot, objectPa
   const canView = access?.reports?.some(report => report.report_key === "file-audit.permissions" && report.allowed) ?? false;
   const query = useQuery({ queryKey: ["report-v2", "file-audit", session, "acl", snapshotId, paramsKey],
     queryFn: async () => await api.reportV2Detail("file-audit.permissions", snapshotId, params) as FileAuditDetailResult,
-    enabled: canView && Boolean(snapshotId && path && params.getAll("share").length === 1), retry: false, refetchOnWindowFocus: false });
+    enabled: canView && Boolean(snapshotId && path && params.getAll("share").length === 1), staleTime: 60_000,
+    retry: false, refetchOnWindowFocus: false });
   const denied = !canView || query.data?.access?.allowed === false || query.data?.state === "denied"
     || query.error instanceof ApiResponseError && [401, 403].includes(query.error.status);
   const failed = Boolean(query.error) || query.data?.state === "error";
-  const result = !denied && !failed && !query.isFetching ? query.data : undefined;
+  const result = !denied && !failed ? query.data : undefined;
   const detail = result?.detail;
   const object = detail?.object;
   const snapshots = result?.collections?.snapshots ?? [];
@@ -85,13 +90,12 @@ export function FileAuditObjectWorkspace({ snapshotId: initialSnapshot, objectPa
   const changeTab = (tab: ObjectTab, compare = false) => {
     setActive(tab); setComparing(compare);
     updateAddress({ object_tab: compare ? "comparison" : tab === "permissions" ? null : tab,
-      compare_snapshot_id: compare ? beforeId : null, snapshot_id: observedSnapshot });
+      compare_snapshot_id: compare ? beforeId : null });
   };
-  const state: ResultState = denied ? "denied" : failed ? "error" : query.isFetching || query.isPending ? "loading"
+  const state: ResultState = denied ? "denied" : failed ? "error" : query.isPending ? "loading"
     : !detail ? "not_collected" : "ok";
   const stateView = denied ? <ReportDenied reportKey="file-audit.permissions"/> : failed
     ? <StateView state="error" detail={t("file-audit.screen.load_error", { subject: t("file-audit.workspace.snapshot") })} onRetry={() => void query.refetch()}/> : <StateView state="not_collected" detail={t("file-audit.workspace.snapshot_missing")}/>;
-  const title = denied ? t("file-audit.title") : path.split(/[\\/]/).filter(Boolean).at(-1) || path;
   const comparisonDenied = comparisonQuery.data?.access?.allowed === false || comparisonQuery.data?.state === "denied"
     || comparisonQuery.error instanceof ApiResponseError && [401, 403].includes(comparisonQuery.error.status);
   const comparison = !comparisonDenied && comparisonQuery.data?.state !== "error" ? comparisonQuery.data?.detail?.comparison : undefined;
@@ -103,9 +107,10 @@ export function FileAuditObjectWorkspace({ snapshotId: initialSnapshot, objectPa
   const canChanges = access?.reports?.some(report => report.report_key === "file-audit.permission-changes" && report.allowed) ?? false;
   const unavailable = comparison?.reason && knownReasons.has(comparison.reason)
     ? t(`file-audit.compare.reason.${comparison.reason}` as MessageKey) : t("file-audit.compare.missing");
-  const server = detail?.resource?.source_name?.slice(0, 256);
-  const share = detail?.share.name?.slice(0, 256);
+  const server = hostText(detail?.resource?.source_name, 256);
+  const share = hostText(detail?.share.name, 256);
   const root = detail?.share.path;
+  const title = denied ? t("file-audit.title") : share || baseName(root ?? path);
   const unc = server && share && root ? "\\\\" + server + "\\" + share + path.slice(root.replace(/\\+$/, "").length) : null;
   const copy = async (kind: "path" | "unc") => {
     try {
@@ -113,73 +118,82 @@ export function FileAuditObjectWorkspace({ snapshotId: initialSnapshot, objectPa
       setCopied(kind);
     } catch { setCopied("failed"); }
   };
-  const folders = [...new Set(objects.filter(row => typeof row.path === "string").map(row => String(row.path)))];
+  const nodes = new Map(objects.flatMap(row => {
+    const objectPath = hostText(row.path);
+    return objectPath ? [[foldedPath(objectPath), { path: objectPath, directory: row.object_type === "directory" }] as const] : [];
+  }));
   const objectTabItems = [
     { key: "permissions", label: t("file-audit.screen.permissions") },
     { key: "changes", label: t("file-audit.workspace.changes") },
     { key: "actions", label: t("file-audit.screen.actions") },
     { key: "audit-state", label: t("file-audit.screen.audit") },
   ];
-  const byParent = new Map<string | undefined, string[]>();
-  for (const folder of folders) {
-    const lower = folder.toLowerCase();
-    let parent: string | undefined;
-    for (const candidate of folders) {
-      if (candidate !== folder && lower.startsWith(candidate.replace(/\\+$/, "").toLowerCase() + "\\")
-          && (!parent || candidate.length > parent.length)) parent = candidate;
-    }
-    byParent.set(parent, [...(byParent.get(parent) ?? []), folder]);
+  const byParent = new Map<string, string[]>();
+  for (const key of nodes.keys()) {
+    let parent = key.slice(0, Math.max(0, key.lastIndexOf("\\")));
+    while (parent && !nodes.get(parent)?.directory) parent = parent.slice(0, Math.max(0, parent.lastIndexOf("\\")));
+    const siblings = byParent.get(parent);
+    if (siblings) siblings.push(key); else byParent.set(parent, [key]);
   }
-  const folderList = (parent?: string) => <ul>{byParent.get(parent)?.map(folder => {
-    const children = byParent.has(folder);
-    const expanded = !collapsed.has(folder);
-    return <li key={folder}>
-      {children ? <Button icon={expanded ? "chevron-down" : "chevron-right"} variant="ghost"
-        aria-label={t(expanded ? "file-audit.screen.collapse_folder" : "file-audit.screen.expand_folder", { path: folder })}
-        aria-expanded={expanded} onClick={() => setCollapsed(current => {
-          const next = new Set(current);
-          if (expanded) next.add(folder); else next.delete(folder);
-          return next;
-        })}/> : null}
-      <Button variant="ghost" aria-current={folder === path ? "page" : undefined} title={folder}
-        onClick={() => selectObject(folder)}>{folder.split(/[\\/]/).filter(Boolean).at(-1) ?? folder}</Button>
-      {children && expanded ? folderList(folder) : null}
+  const selectedPath = foldedPath(path);
+  const rootKey = foldedPath(root ?? "");
+  const rootFiles = (byParent.get(rootKey) ?? []).filter(key => !nodes.get(key)!.directory);
+  const groupRootFiles = Boolean(rootKey && rootFiles.length > 10);
+  const rootFilesVisible = showRootFiles ?? rootFiles.includes(selectedPath);
+  const folderList = (parent = "", onlyFiles = false) => <ul>{byParent.get(parent)?.filter(key =>
+    parent !== rootKey || !groupRootFiles || nodes.get(key)!.directory !== onlyFiles).sort((left, right) =>
+      Number(nodes.get(right)!.directory) - Number(nodes.get(left)!.directory) || left.localeCompare(right, undefined, { numeric: true })
+    ).map(key => {
+    const node = nodes.get(key)!;
+    const children = byParent.get(key) ?? [];
+    const expanded = expandedNodes[key] ?? (key === rootKey || selectedPath.startsWith(key + "\\")
+      || children.filter(child => !nodes.get(child)!.directory).length <= 10);
+    return <li key={key}>
+      {children.length ? <Button icon={expanded ? "chevron-down" : "chevron-right"} variant="ghost"
+        aria-label={t(expanded ? "file-audit.screen.collapse_folder" : "file-audit.screen.expand_folder", { path: node.path })}
+        aria-expanded={expanded} onClick={() => setExpandedNodes(current => ({ ...current, [key]: !expanded }))}/> : null}
+      <Button variant="ghost" aria-current={key === selectedPath ? "page" : undefined} title={node.path}
+        onClick={() => selectObject(node.path)}>{baseName(node.path)}</Button>
+      {children.length && expanded ? folderList(key) : null}
     </li>;
-  })}</ul>;
+  })}{parent === rootKey && groupRootFiles && !onlyFiles ? <li>
+    <Button icon={rootFilesVisible ? "chevron-down" : "chevron-right"} variant="ghost" aria-expanded={rootFilesVisible}
+      onClick={() => setShowRootFiles(!rootFilesVisible)}>{t("file-audit.workspace.files", { count: rootFiles.length })}</Button>
+    {rootFilesVisible ? folderList(rootKey, true) : null}
+  </li> : null}</ul>;
   return <div className="sli-file-audit sli-file-audit--object">
     <Tabs items={objectTabItems} active={active} onChange={tab => changeTab(tab as ObjectTab)}>
     <ReportLayout title={title.slice(0, 256)} subtitle={denied ? undefined : <span className="sli-file-audit__path">
-      {path.slice(0, 4096)}{unc ? <> · {unc.slice(0, 4096)}</> : null}</span>}
+      {hostText(path)}</span>}
       state={state} stateView={stateView} controls={{ showBreadcrumbs: true }} tabbed
       tabs={detail ? <TabList label={t("file-audit.workspace.object_tabs")} variant="underline"/> : undefined}
-      crumbs={[{ label: t("file-audit.title"), href: backHref }, ...[server, share].flatMap(label => label ? [{ label }] : [])]}
-      meta={detail ? <>{detail.snapshot.observed_at ? <span>{t("file-audit.workspace.snapshot")} · {stamp(detail.snapshot.observed_at)} · {timeZone}</span> : null}
-        {object?.owner_sid ? <span>{t("file-audit.workspace.owner")} · {object.owner_name ?? object.owner_sid}</span> : null}</> : null}
+      crumbs={[{ label: t("file-audit.title"), href: backHref }, ...(server ? [{ label: server }] : [])]}
+      meta={detail ? <>{detail.snapshot.observed_at ? <span>{t("file-audit.workspace.snapshot")} · {stamp(detail.snapshot.observed_at)}</span> : null}
+        {object?.owner_sid ? <span>{t("file-audit.workspace.owner")} · {hostText(object.owner_name ?? object.owner_sid, 256)}</span> : null}</> : null}
       actions={<><a className="sli-ds-button" href={backHref} onClick={onBack ? event => { event.preventDefault(); onBack(); } : undefined}>{t("file-audit.workspace.back")}</a>
         {!denied && detail && active !== "changes" ? <Button onClick={() => changeTab("changes", true)}>{t("file-audit.compare.title")}</Button> : null}
         {!denied && object && navigator.clipboard ? <Button onClick={() => void copy("path")}>{t(copied === "path" ? "file-audit.workspace.copied" : "file-audit.workspace.copy_path")}</Button> : null}
         {!denied && unc && navigator.clipboard ? <Button onClick={() => void copy("unc")}>{t(copied === "unc" ? "file-audit.workspace.copied" : "file-audit.overview.copy_unc")}</Button> : null}</>}>
       {copied === "failed" ? <p role="alert">{t("file-audit.workspace.copy_error")}</p> : null}
       {detail && active === "permissions" ? <div className="sli-file-audit__object-grid">
-        {folders.length ? <nav className="sli-file-audit__object-tree" aria-label={t("file-audit.workspace.retained_objects")}>
+        {nodes.size ? <nav className="sli-file-audit__object-tree" aria-label={t("file-audit.workspace.retained_objects")}>
           {folderList()}
         </nav> : null}
         <div className="sli-file-audit__acl-content" key={`${snapshotId}:${path}`}>
-          <FileAuditAclTable acl={detail.share.dacl} title={`${t("file-audit.acl.smb")} · ${detail.share.name}`} initialPageSize={pageSize} shareLevel/>
+          <FileAuditAclTable acl={detail.share.dacl} title={t("file-audit.acl.smb")} initialPageSize={pageSize} shareLevel/>
           {object ? <FileAuditAclTable acl={object.dacl} title={t("file-audit.acl.ntfs")} initialPageSize={pageSize}/>
             : <p className="sli-file-audit__local-state">{missingObject}</p>}
         </div>
       </div> : null}
-      {detail && active === "audit-state" ? <>
-        {object ? <FileAuditAclTable acl={object.sacl} title={t("file-audit.acl.sacl")} initialPageSize={pageSize}/> : <p role="status">{missingObject}</p>}
-        <FileAuditObjectActivity tab="audit-state" params={paramsKey} session={session} pageSize={pageSize}/>
-      </> : null}
-      {detail && active === "actions" ? <FileAuditObjectActivity tab="actions" params={paramsKey} session={session} pageSize={pageSize}/> : null}
+      {detail && active === "audit-state" ? object
+        ? <FileAuditAclTable acl={object.sacl} title={t("file-audit.acl.sacl")} initialPageSize={pageSize} auditLevel/>
+        : <p role="status">{missingObject}</p> : null}
+      {detail && active === "actions" ? <FileAuditObjectActivity key={path} tab="actions" params={paramsKey} session={session} pageSize={pageSize}/> : null}
       {detail && active === "changes" ? <div className="sli-file-audit__segments" role="group" aria-label={t("file-audit.workspace.changes")}>
         <Button aria-pressed={!comparing} onClick={() => changeTab("changes")}>{t("file-audit.compare.events")}</Button>
         <Button aria-pressed={comparing} onClick={() => changeTab("changes", true)}>{t("file-audit.compare.title")}</Button>
       </div> : null}
-      {detail && active === "changes" && !comparing ? <FileAuditObjectActivity tab="permission-changes" params={paramsKey} session={session} pageSize={pageSize}/> : null}
+      {detail && active === "changes" && !comparing ? <FileAuditObjectActivity key={path} tab="permission-changes" params={paramsKey} session={session} pageSize={pageSize}/> : null}
       {detail && active === "changes" && comparing ? <>
         <FilterBar layout="inline" applyInline compact primaryKeys={["before", "after"]}
           fields={[

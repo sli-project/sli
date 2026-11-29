@@ -22,6 +22,32 @@ namespace Sli.Server.Tests.Reporting;
 public sealed class FileAuditReportTests
 {
     [Fact]
+    public void Mass_rows_merge_overlapping_rules_for_the_same_paths_and_keep_distinct_windows()
+    {
+        JsonObject Rule(string operation, string stamp) => new()
+        {
+            ["id"] = operation + stamp, ["agent_id"] = "fixture-agent", ["source_instance_id"] = "fixture-source",
+            ["collection_scope_id"] = "fixture-share", ["subject_sid"] = FileServersReportFixture.Subject,
+            ["observed_at"] = stamp, ["rule_code"] = "file-audit.mass-" + operation,
+            ["details"] = new JsonObject { ["window_start"] = stamp, ["window_end"] = stamp, ["distinct_files"] = 110 },
+            ["evidence"] = new JsonArray(Enumerable.Range(1, 110).Select(n => (JsonNode)new JsonObject
+            {
+                ["action_id"] = operation + n + stamp, ["path"] = $@"C:\Finance\nested\example-{n}.txt",
+                ["observed_at"] = stamp, ["operation"] = operation, ["generation"] = "fixture-generation",
+            }).ToArray()),
+        };
+        const string time = "2026-11-28T07:29:30Z";
+        var rows = FileAuditReportReader.MassRows([], [Rule("read", time), Rule("write", time),
+            Rule("write", "2026-11-28T10:52:49Z")], []);
+        Assert.Equal(2, rows.Count);
+        var burst = Assert.Single(rows, row => row["mass_result_ids"] is not null);
+        Assert.Equal(110, burst["details"]!["distinct_files"]!.GetValue<int>());
+        Assert.Equal(110, burst["burst"]!["operation_counts"]!["read"]!.GetValue<int>());
+        Assert.Equal(110, burst["burst"]!["operation_counts"]!["write"]!.GetValue<int>());
+        Assert.Equal(110, burst["burst"]!["files"]!.AsArray().Count);
+    }
+
+    [Fact]
     public async Task Audit_lists_cached_unaudited_shares_and_a_second_apply_keeps_the_first()
     {
         var ct = TestContext.Current.CancellationToken;
