@@ -3,15 +3,16 @@ import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import type { ReportColumnDto } from "../../api/report-v2-types";
-import { Chart, Checkbox, DataTable, DetailDrawer, FactList, SeverityBadge, Tabs, TabList, TabPanel, periodBounds } from "../../design-system";
+import { Chart, Checkbox, DataTable, DetailDrawer, FactList, SeverityBadge, StateView, Tabs, TabList, TabPanel, periodBounds } from "../../design-system";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
 import { eventEvidenceHref, exactNavigationId } from "../../app/event-presentation";
 import { CopyFactsButton, rowFactsText } from "../../app/report-v2/DetailSection";
 import { withReturnTo } from "../../app/report-v2/legacy";
 import { t } from "../../i18n";
 import { browserTimeZone } from "../../shared/date-time";
-import { formatNumber } from "../../shared/format";
-import { userActivitySource, userDeviations, UserStateMark, userObject as object, userObjects as objects, userText as text } from "./UserChecks";
+import { EMPTY_VALUE, formatNumber } from "../../shared/format";
+import { entityProfileValue } from "../../app/entity-profile";
+import { userActivitySource, userDeviations, userDisplayText, UserStateMark, userObject as object, userObjects as objects, userText as text } from "./UserChecks";
 import { useEntityOpenProblems } from "./EntityCardReports";
 
 type Row = Record<string, unknown>;
@@ -24,7 +25,7 @@ const tabs = ["important", "account", "rights", "activity"] as const;
 
 function GroupLink({ group }: { group: Row }) {
   const id = groupId(group.id);
-  const name = text(group.name);
+  const name = userDisplayText(group.name);
   return name && id ? <a href={withReturnTo(`/app/entities/${id}`, window.location.pathname + window.location.search)}>{name}</a> : name ?? missing();
 }
 
@@ -34,11 +35,12 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 
 export function UserPrivileges({ row, showMemberships = true }: { row: Row; showMemberships?: boolean }) {
   const paths = objects(row.privilege_paths).filter((path) => path.relation === "nested" && objects(path.nodes).length > 2);
-  const groups = showMemberships ? objects(row.direct_memberships) : [];
+  const pathGroups = new Set(paths.map((path) => objects(path.nodes)[1]?.id).filter(Boolean));
+  const groups = showMemberships ? objects(row.direct_memberships).filter((group) => !pathGroups.has(group.id)) : [];
   return <>
     {paths.length ? <Section title={cardText("privilege_path")}>
       {paths.map((path) => <ol className="sli-ds-path" key={String(path.groupId ?? objects(path.nodes).at(-1)?.id)}>
-        <li>{text(row.sam) ?? text(row.display_name) ?? missing()}</li>
+        <li>{userDisplayText(row.sam) ?? userDisplayText(row.display_name) ?? missing()}</li>
         {objects(path.nodes).slice(1).map((group, index) => <li key={String(group.id)}>
           <GroupLink group={group}/> · {cardText(index > 0 ? "nested" : path.first_relation === "primary" || path.relation === "primary" ? "primary" : "direct")}
         </li>)}
@@ -46,11 +48,28 @@ export function UserPrivileges({ row, showMemberships = true }: { row: Row; show
     </Section> : null}
     {groups.length ? <Section title={cardText("direct_membership")}>
       <DataTable caption={cardText("direct_membership")} rows={groups} rowKey={(group) => String(group.id)}
-        columns={[{ key: "group", label: cardText("group"), render: (group) => <GroupLink group={group}/> },
-          { key: "relation", label: cardText("membership"), render: () => cardText("direct") }]}
+        columns={[{ key: "group", label: cardText("group"), render: (group) => <GroupLink group={group}/> }]}
         wrapCells="all" stickyHeader={false} showFooter={false}/>
     </Section> : null}
   </>;
+}
+
+function logonSource(value: unknown) {
+  const source = userDisplayText(value);
+  if (!source?.includes(":")) return source;
+  try {
+    const address = new URL(`http://[${source.split("%", 1)[0]}]/`).hostname;
+    if (address === "[::1]") return "127.0.0.1";
+    if (address === "[::]" || /^\[fe[89ab][0-9a-f]:/i.test(address)) return null;
+    const mapped = /^\[::ffff:([0-9a-f]+):([0-9a-f]+)\]$/i.exec(address);
+    if (mapped) return mapped.slice(1).flatMap((word) => {
+      const number = Number.parseInt(word, 16);
+      return [number >> 8, number & 255];
+    }).join(".");
+  } catch {
+    return null;
+  }
+  return source;
 }
 
 function Timeline({ rows, returnTo }: { rows: Row[]; returnTo: string }) {
@@ -58,20 +77,23 @@ function Timeline({ rows, returnTo }: { rows: Row[]; returnTo: string }) {
   const { formatDateTime } = useDateFormatters();
   const label = (row: Row) => [
     t(Number(row.event_id) === 4624 ? "reports.ad.users.event.success" : "reports.ad.users.event.failure"),
-    ...new Set([row.target, row.actor, row.source].map(text).filter((value) => value && value !== "-" && value !== "S-1-0-0")),
+    ...new Set([userDisplayText(row.target), userDisplayText(row.actor), logonSource(row.source)].filter(Boolean)),
   ].join(" · ");
-  const groups: Row[][] = [];
-  for (const row of rows) {
-    const last = groups.at(-1);
-    if (collapse && last && label(last[0]) === label(row)) last.push(row);
-    else groups.push([row]);
+  const grouped = new Map<string, Row[]>();
+  if (collapse) for (const row of rows) {
+    const key = label(row);
+    const group = grouped.get(key);
+    if (group) group.push(row);
+    else grouped.set(key, [row]);
   }
+  const groups = collapse ? [...grouped.values()] : rows.map((row) => [row]);
+  const firstSeen = (row: Row) => text(row.first_seen_utc) ?? text(row.at_utc);
   const entry = (row: Row, index: number) => {
     const href = eventEvidenceHref(row.id);
     const time = formatDateTime(text(row.at_utc));
     const repeats = typeof row.event_count === "number" && row.event_count > 1 ? row.event_count : null;
     return <li key={`${row.id ?? row.summary_key}:${index}`}>
-      {label(row)}{repeats ? ` ×${repeats}` : ""} · {repeats && row.first_seen_utc !== row.at_utc ? `${formatDateTime(text(row.first_seen_utc))}–` : ""}
+      {label(row)}{repeats ? ` ×${repeats}` : ""} · {repeats && firstSeen(row) !== row.at_utc ? `${formatDateTime(firstSeen(row))}–` : ""}
       {href ? <a href={withReturnTo(href, returnTo)}>{time}</a> : time}
     </li>;
   };
@@ -79,9 +101,13 @@ function Timeline({ rows, returnTo }: { rows: Row[]; returnTo: string }) {
   return <>
     <Checkbox checked={collapse} onChange={(event) => setCollapse(event.target.checked)}>{cardText("collapse")}</Checkbox>
     <ul className="sli-ds-path">{groups.map((group, index) => {
-      const count = group.reduce((sum, row) => sum + (typeof row.event_count === "number" ? row.event_count : 1), 0);
+      const count = group.every((row) => row.event_count !== null)
+        ? group.reduce((sum, row) => sum + (typeof row.event_count === "number" ? row.event_count : 1), 0) : null;
+      const first = group.map(firstSeen).filter((value): value is string => !!value)
+        .sort((left, right) => Date.parse(left) - Date.parse(right))[0];
+      const latest = text(group[0].at_utc);
       return group.length === 1 ? entry(group[0], index) : <li key={index}><details>
-        <summary>{label(group[0])} ×{count} · {formatDateTime(text(group.at(-1)?.first_seen_utc))}–{formatDateTime(text(group[0].at_utc))}</summary>
+        <summary>{label(group[0])}{count !== null ? ` ×${count}` : ""} · {first && first !== latest ? `${formatDateTime(first)}–` : ""}{formatDateTime(latest)}</summary>
         <ul className="sli-ds-path">{group.map(entry)}</ul>
       </details></li>;
     })}</ul>
@@ -106,18 +132,36 @@ function LogonStrip({ row }: { row: Row }) {
 }
 
 export function useUserCardDetail(id: string | null, domain: string | null, timeZone: string, enabled: boolean,
-  bounds: { from: string; to: string }) {
+  bounds: { from: string; to: string }, includeActivity: boolean) {
   const zone = timeZone === "browser" ? browserTimeZone() : timeZone;
-  const params = new URLSearchParams({ tab: "all", tz: zone, period: "custom", ...bounds });
+  const params = new URLSearchParams({ tab: "all", tz: zone, period: "custom", ...bounds, ...(includeActivity ? {} : { include_activity: "no" }) });
   if (domain) params.set("domain", domain);
   return useQuery({ queryKey: ["ad-user-card", id, params.toString()], enabled: !!id && enabled,
-    queryFn: async () => (await api.reportV2Detail("ad.users.v2", id!, params)).items[0] ?? null,
+    queryFn: async ({ signal }) => {
+      const result = await api.reportV2Detail("ad.users.v2", id!, params, signal);
+      if (result.state === "error") throw new Error(result.state);
+      return result.items[0] ?? null;
+    },
     retry: false, staleTime: 60_000, refetchOnWindowFocus: false });
 }
 
-export function UserLogonActivity({ row, returnTo }: { row: Row; returnTo: string }) {
+export function UserLogonActivity({ row, returnTo, showChart = true }: { row: Row; returnTo: string; showChart?: boolean }) {
   const events = objects(row.timeline).filter((event) => [4624, 4625].includes(Number(event.event_id)));
-  return <><LogonStrip row={row}/><Timeline rows={events} returnTo={returnTo}/></>;
+  if (!events.length) return <p>{t(row.logon_totals === null ? "entities.card.periodEmpty" : "reports.ad.users.card.logons_not_collected")}</p>;
+  return <>{showChart ? <LogonStrip row={row}/> : null}<Timeline rows={events} returnTo={returnTo}/></>;
+}
+
+export function UserRawData({ row }: { row: Row }) {
+  const reasons = objects(row.review_reasons).length ? objects(row.review_reasons) : objects(row.reasons);
+  const attributes = [...new Set(reasons.map((reason) => text(reason.attribute)).filter(Boolean))];
+  const activitySource = text(row.activity_source);
+  const facts = [
+    { label: "SID", value: text(row.sid) },
+    { label: "DN", value: text(row.dn) },
+    { label: cardText("last_activity"), value: activitySource?.includes("lastLogon") ? activitySource : null },
+    { label: t("reports.ad.users.list.deviation"), value: attributes.join(", ") },
+  ].filter((fact) => fact.value).map((fact) => ({ ...fact, value: fact.value!.slice(0, 1024) }));
+  return facts.length ? <details><summary>{t("events.card.tabRaw")}</summary><FactList facts={facts}/></details> : null;
 }
 
 export function UserCard({ selected, columns, timeZone, initialTab, historical, allowJournal, allowProblems, allowChanges, onClose }: {
@@ -129,38 +173,44 @@ export function UserCard({ selected, columns, timeZone, initialTab, historical, 
   const id = exactNavigationId(selected.entity_id, "entity_id");
   const domain = exactNavigationId(selected.domain_id, "entity_id");
   const [bounds] = useState(() => periodBounds({ preset: "30d" })!);
-  const query = useUserCardDetail(id, domain, timeZone, !historical, bounds);
+  const query = useUserCardDetail(id, domain, timeZone, !historical && tab !== "important", bounds, tab === "activity" || tab === "account");
   const row = { ...selected, ...query.data };
-  const sam = text(row.sam);
-  const account = sam && text(row.domain_name) && !sam.includes("\\") ? `${row.domain_name}\\${sam}` : sam;
-  const name = text(row.display_name) ?? account ?? missing();
+  const sam = userDisplayText(row.sam);
+  const domainName = userDisplayText(row.domain_name);
+  const account = sam && domainName && !sam.includes("\\") ? `${domainName}\\${sam}` : sam;
+  const name = userDisplayText(row.display_name) ?? account ?? cardText("account");
   const returnTo = window.location.pathname + window.location.search;
   const journalParams = new URLSearchParams({ q: text(row.sid) ?? sam ?? "", period: "30d" });
   if (domain) journalParams.set("domain", domain);
   const scope = id && domain ? { entity_id: id, domain } : null;
   const { count: openCount, params: problemsParams } = useEntityOpenProblems(scope, allowProblems);
   const canSee = (key: string) => columns.some((column) => column.key === key);
-  const events = objects(row.timeline).filter((event) => [4624, 4625].includes(Number(event.event_id)));
   const computers = objects(row.computers);
   const deviations = userDeviations(row);
   const values = [
     { key: "state", label: cardText("ad_state"), value: typeof row.enabled === "boolean"
       ? <><UserStateMark enabled={row.enabled}/> {cardText(row.enabled ? "enabled" : "disabled")}</> : null },
-    { key: "department", label: cardText("department"), value: text(row.department) },
-    { key: "ou", label: "OU", value: text(row.ou) },
+    { key: "department", label: cardText("department"), value: userDisplayText(row.department) },
+    { key: "ou", label: "OU", value: text(row.ou) ? userDisplayText(entityProfileValue("ou", row.ou, String)) : null },
     { key: "password_last_set", label: cardText("password_last_set"), value: formatCell(row.password_last_set, "date") },
-    { key: "activity", label: cardText("last_activity"), value: formatDateTime(text(row.activity_at)) },
-    { key: "activity_source", label: cardText("activity_source"), value: userActivitySource(row.activity_source) },
+    { key: "activity", label: cardText("last_activity"), value: row.activity_at
+      ? [formatDateTime(text(row.activity_at)), userActivitySource(row.activity_source)].filter(Boolean).join(" · ") : null },
     ...(row.last_workplace ? [{ key: "last_workplace", label: t("reports.ad.users.list.computer"), value: <LastWorkplace row={row} allowLogons={false} returnTo={returnTo}/> }] : []),
-  ].filter((fact) => canSee(fact.key) && (fact.key !== "department" || fact.value !== null));
-  return <DetailDrawer open responsive title={name} subtitle={account !== name ? account : undefined} onClose={onClose} footer={<>
+  ].filter((fact) => canSee(fact.key) && fact.value !== null && fact.value !== EMPTY_VALUE);
+  const copiedColumns = columns.filter((column) => values.some((fact) => fact.key === column.key));
+  const copiedRow = { ...row, ou: values.find((fact) => fact.key === "ou")?.value };
+  return <DetailDrawer open title={name} subtitle={account !== name ? account : undefined} onClose={onClose}
+    headerActions={id ? <a className="sli-ds-button" href={withReturnTo(`/app/entities/${id}`, returnTo)}>{cardText("open_account")}</a> : undefined} footer={<>
     {allowJournal && sam ? <a className="sli-ds-button" data-variant="primary" href={withReturnTo(`/app/report/events.journal?${journalParams}`, returnTo)}>{cardText("journal")}</a> : null}
-    <CopyFactsButton text={rowFactsText(name, columns, row, timeZone)}/>
+    <CopyFactsButton text={rowFactsText(name, copiedColumns, copiedRow, timeZone)}/>
   </>}>
     <Tabs items={tabs.map((key) => ({ key, label: cardText(key) }))} active={tab} onChange={setTab}>
       <TabList label={cardText("tabs")}/>
       <TabPanel>
-        {query.isError ? <div role="alert">{cardText("load_error")} <button type="button" className="sli-ds-button" onClick={() => void query.refetch()}>{t("state.retry")}</button></div> : null}
+        {tab !== "important" && query.isLoading ? <StateView state="loading"/> : null}
+        {tab !== "important" && query.isError ? <StateView state="error"
+          detail={cardText(tab === "activity" ? "activity_error" : tab === "rights" ? "rights_error" : "load_error")}
+          onRetry={() => void query.refetch()}/> : null}
         {tab === "important" ? <>
           {scope && (allowProblems || allowChanges) ? <ul className="sli-ds-path">
             {allowProblems ? <li><a href={withReturnTo(`/app/report/security.problems?${problemsParams}`, returnTo)}>
@@ -175,8 +225,9 @@ export function UserCard({ selected, columns, timeZone, initialTab, historical, 
               {reason.severity ? <><SeverityBadge severity={reason.severity}/> </> : null}{reason.label}
             </li>)}</ul>
           </Section> : Array.isArray(row.reasons) ? <p>{cardText("no_deviations")}</p> : null}
+          <UserRawData row={row}/>
         </> : tab === "account" ? <>
-          <FactList facts={values}/>
+          {values.length ? <FactList facts={values}/> : null}
           {computers.length ? <Section title={cardText("computers")}>
             <DataTable caption={cardText("computers")} rows={computers} rowKey={(computer) => String(computer.computer)} columns={[
               { key: "computer", label: cardText("computer") },
@@ -187,11 +238,9 @@ export function UserCard({ selected, columns, timeZone, initialTab, historical, 
               } },
             ]} wrapCells="all" stickyHeader={false} showFooter={false}/>
           </Section> : null}
+          <UserRawData row={row}/>
         </> : tab === "rights" ? <UserPrivileges row={row}/>
-          : <>
-            <UserLogonActivity row={row} returnTo={returnTo}/>
-            {!query.isFetching && !query.isError && !events.length ? <p>{missing()}</p> : null}
-          </>}
+          : !query.isFetching && !query.isError ? <UserLogonActivity row={row} returnTo={returnTo}/> : null}
       </TabPanel>
     </Tabs>
   </DetailDrawer>;

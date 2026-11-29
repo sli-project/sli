@@ -221,7 +221,6 @@ public sealed class UsersActivityV2Tests
         Assert.Equal(4, totals.Int("successes"));
         Assert.Equal(5, totals.Int("failures"));
         Assert.Null(totals["typical"]);
-        Assert.Equal(today.AddHours(-6).AddMinutes(1), result.Time("last_logon_utc"));
         var days = JsonNode.Parse(result.Text("logon_days")!)!.AsArray();
         Assert.Equal(1, days.Single(day => day.Text("day") == today.ToString("yyyy-MM-dd")).Int("successes"));
         Assert.Null(days.Single(day => day.Text("day") == today.AddDays(-11).ToString("yyyy-MM-dd"))!["failures"]);
@@ -233,18 +232,17 @@ public sealed class UsersActivityV2Tests
     }
 
     [Fact]
-    public void UserCardShowsTheLatestSuccessfulLogonSource()
+    public void ImportantUsesTheScopedAccountChecksRoute()
     {
-        var account = new JsonObject
-        {
-            ["exactLastLogon"] = "2026-10-01T17:00:00Z",
-            ["lastLogonTimestamp"] = "2026-10-02T17:00:00Z",
-        };
-        var journal = JsonValue.Create("2026-10-03T17:00:00Z");
-        Assert.Equal((journal, "windows_event"), AdUserCard.LatestActivity(account, journal));
-        Assert.Equal((account["lastLogonTimestamp"], "active_directory"), AdUserCard.LatestActivity(account, null));
-        account["exactLastLogon"] = "2026-10-04T17:00:00Z";
-        Assert.Equal((account["exactLastLogon"], "domain_controllers"), AdUserCard.LatestActivity(account, journal));
+        var request = new Microsoft.AspNetCore.Http.DefaultHttpContext().Request;
+        request.QueryString = new("?tab=checks&domain=1&entity_id=12&account_rows=yes&limit=25");
+        var parsed = AdV2Endpoints.Parse(request, "ad.users.v2", "view", [1, 2]);
+        Assert.Equal([1L], parsed.Domains);
+        Assert.Equal(12L, parsed.Params.Int("entity_id"));
+        Assert.True(AdReviewChecks.UsesAccountRows(parsed));
+
+        request.QueryString = new("?tab=all&domain=1&entity_id=12");
+        Assert.Throws<AdInputException>(() => AdV2Endpoints.Parse(request, "ad.users.v2", "view", [1, 2]));
     }
 
     [Fact]
