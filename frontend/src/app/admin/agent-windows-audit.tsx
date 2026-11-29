@@ -65,7 +65,7 @@ function auditMatch(row: AuditRow) {
     if (row.state === "missing" || row.state === "restored") return false;
   }
   return row.actual_success == null || row.actual_failure == null ? null
-    : row.actual_success === row.success && row.actual_failure === row.failure;
+    : (!row.success || row.actual_success) && (!row.failure || row.actual_failure);
 }
 
 export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone = "browser", savedAt }: {

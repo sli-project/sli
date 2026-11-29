@@ -62,7 +62,7 @@ internal sealed class HomeDecisionSummary(HomeSummaryReaders reads)
                 if (row["object_names"] is JsonArray names)
                 {
                     foreach (var name in names.Select(n => n?.GetValue<string>()).Where(n => !string.IsNullOrWhiteSpace(n)).Distinct())
-                        objects.Add(IdentityObject(name!, row, exact, labels));
+                        objects.Add(IdentityObject(name!, row, exact, labels, query.Language));
                 }
                 else if (row["objects"] is JsonArray samples)
                     foreach (var sample in samples.OfType<JsonObject>())
@@ -134,7 +134,7 @@ internal sealed class HomeDecisionSummary(HomeSummaryReaders reads)
         return result;
     }
     internal static JsonObject IdentityObject(string value, JsonObject group, bool exact,
-        Dictionary<(long Finding, string Value), IReadOnlyList<JsonObject>?> batch)
+        Dictionary<(long Finding, string Value), IReadOnlyList<JsonObject>?> batch, string language = "")
     {
         var context = new JsonObject { ["principals"] = new JsonObject(), ["principal_states"] = new JsonObject() };
         string? sid = ProblemRepository.Sid(value);
@@ -153,7 +153,7 @@ internal sealed class HomeDecisionSummary(HomeSummaryReaders reads)
         }
         var obj = ProblemPresentation.IdentityObject(value, context, group.Text("domain_name"));
         if (ProblemPresentation.IsPasswordFinding(group.Text("rule_code") ?? "") && obj.Text("name") is { } account)
-            obj["name"] = ProblemPresentation.EscapePasswordAccount(account, limit: 512);
+            obj["name"] = ProblemPresentation.DisplayAccount(account, language);
         if (obj.Text("name_state") == "named") obj["snapshot_name"] = true;
         if (!exact) obj.Remove("source");
         return obj;

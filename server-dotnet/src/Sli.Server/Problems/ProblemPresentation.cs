@@ -103,34 +103,40 @@ public static class ProblemPresentation
         return new JsonArray(addresses.Select(value => (JsonNode?)JsonValue.Create(value)).ToArray());
     }
 
-    private static JsonArray AttackAccounts(JsonNode? facts, JsonNode? aliases)
+    private static JsonArray AttackAccounts(JsonNode? facts, JsonNode? aliases, string language)
     {
         var names = ProblemJson.Array(facts?["accounts"] ?? aliases?["accounts"])
             .Select(ProblemJson.Text).Prepend(ProblemJson.Text(facts?["account"]))
-            .Where(name => !string.IsNullOrWhiteSpace(name)).Distinct(StringComparer.OrdinalIgnoreCase);
-        return new JsonArray(names.Select(name => (JsonNode?)JsonValue.Create(EscapePasswordAccount(name))).ToArray());
+            .Select(name => DisplayAccount(name, language)).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase);
+        return new JsonArray(names.Select(name => (JsonNode?)JsonValue.Create(name)).ToArray());
     }
 
     internal static bool IsDcCatalogFinding(string rule) => rule is "semantic.security.dc_scheduled_task_created" or "semantic.security.dc_service_installed";
     internal static bool IsPasswordFinding(string rule) => rule is "semantic.qw.password-brute-force" or "semantic.qw.password-spray";
 
-    internal static string? EscapePasswordAccount(string? name, int limit = 2048)
+    internal static string? DisplayAccount(string? name, string language, int limit = 256)
     {
-        if (name is null) return null;
-        bool unreadable = name.All(c => c == '?') || Regex.IsMatch(name,
-            @"^[Ïï]»¿|(?:§[\u00C0-\u00FF]){2}|(?:[РС][\u0400-\u045f\u2010-\u203f]){2}|(?:[ÐÑ][\u0080-\u00bf\u2010-\u203f]){2}|[ÃÂ][\u0080-\u00bf]");
-        if (!unreadable && !name.Contains('\uFFFD')) return name;
-        var escaped = new StringBuilder();
-        foreach (var rune in name.EnumerateRunes())
-        {
-            string part = rune.Value == 0xfffd || unreadable && (rune.Value is < 32 or > 126 or '?')
-                ? rune.Value <= 0xffff ? $"\\u{rune.Value:X4}" : $"\\U{rune.Value:X8}"
-                : rune.ToString();
-            if (escaped.Length + part.Length > limit) break;
-            escaped.Append(part);
-        }
-        return escaped.ToString();
+        name = name?.Trim();
+        if (name is null or "" or "-" or "—") return null;
+        name = DecodeAccountName(name);
+        if (ProblemRepository.Sid(name) is not null || Guid.TryParse(name, out _) ||
+            Regex.IsMatch(name, @"\A(?:CN|OU|DC)=.+,", RegexOptions.IgnoreCase) || Regex.IsMatch(name, @"%%[0-9]{4,}")) return null;
+        return IsUnreadableAccountName(name) ? ProblemJson.Text(Message("problems.queue.unreadableAccount", language)["text"])
+            : string.Concat(name.EnumerateRunes().Take(limit).Select(rune => rune.ToString()));
     }
+
+    internal static string DecodeAccountName(string name) =>
+        Regex.Replace(name, @"\\(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8}))", match =>
+        {
+            var shortEscape = match.Groups[1];
+            if (shortEscape.Success) return ((char)int.Parse(shortEscape.Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture)).ToString();
+            return int.TryParse(match.Groups[2].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var value) &&
+                Rune.TryCreate(value, out var rune) ? rune.ToString() : "\uFFFD";
+        });
+    internal static bool IsUnreadableAccountName(string name) =>
+        name.All(c => c == '?') || name.EnumerateRunes().Any(rune => rune.Value == 0xfffd ||
+            Rune.GetUnicodeCategory(rune) is UnicodeCategory.Control or UnicodeCategory.Format) || Regex.IsMatch(name,
+            @"\\[uU][0-9a-fA-F]|^[Ïï]»¿|(?:§[\u00C0-\u00FF]){2}|(?:[РС][\u0400-\u045f\u2010-\u203f]){2}|(?:[ÐÑ][\u0080-\u00bf\u2010-\u203f]){2}|[ÃÂ][\u0080-\u00bf]");
 
     private static bool MultiAddressSpray(JsonObject finding) =>
         ProblemJson.Text(finding["rule_code"]) == "semantic.qw.password-spray" &&
@@ -181,8 +187,8 @@ public static class ProblemPresentation
             parameters["account"] = Name(finding["presentation_facts"]?["account"] ?? finding["account"] ?? finding["target"]);
             parameters["target"] = Name(finding["target"]);
             if (IsPasswordFinding(ProblemJson.Text(finding["rule_code"]))) {
-                parameters["account"] = EscapePasswordAccount((string?)parameters["account"]);
-                parameters["target"] = EscapePasswordAccount((string?)parameters["target"]);
+                parameters["account"] = DisplayAccount((string?)parameters["account"], language);
+                parameters["target"] = DisplayAccount((string?)parameters["target"], language);
             }
             var hosts = ProblemJson.Array(finding["evidence"]).OfType<JsonObject>().Select(e => Name(e["hostname"])).Where(h => h is not null).Distinct().ToArray();
             parameters["computer"] = Name(finding["computer"] ?? finding["hostname"] ?? finding["presentation_facts"]?["computer"]) ?? (hosts.Length == 1 ? hosts[0] : null);
@@ -572,8 +578,9 @@ public static class ProblemPresentation
                 bool identityAllowed = access.Fields("identity_basic");
                 bool sourceAllowed = access.Fields("identity_basic", "technical");
                 queueRow["queue_attack"] = new JsonObject {
-                    ["accounts"] = identityAllowed ? AttackAccounts(witnesses, aliases) : null,
+                    ["accounts"] = identityAllowed ? AttackAccounts(witnesses, aliases, language) : null,
                     ["addresses"] = sourceAllowed ? AttackAddresses(finding, witnesses, aliases) : null,
+                    ["address_counts"] = sourceAllowed ? finding["queue_attack_address_counts"]?.DeepClone() : null,
                     ["account_count"] = identityAllowed ? witnesses?["account_count"]?.DeepClone() : null,
                     ["address_count"] = sourceAllowed ? witnesses?["address_count"]?.DeepClone() : null,
                     // Only a published threshold total counts attempts beyond the retained evidence.
