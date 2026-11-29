@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Runtime.InteropServices;
 using Sli.Agent.Core;
 using Sli.Agent.Protocol;
 using Sli.Agent.Tests.Support;
@@ -105,6 +106,32 @@ public class AdDcModuleTests
         var config = new JsonObject { ["source_name"] = "fixture-dc", ["connect_address"] = "fixture-endpoint", ["channels"] = new JsonObject { ["Security"] = true, ["System"] = false, ["Directory Service"] = false } };
         foreach (var (key, value) in extra ?? []) config[key] = value?.DeepClone();
         return new AdDcModule(Helpers.HostId, AdDcConfig.Parse(config, Catalog), source, Catalog);
+    }
+
+    [Theory]
+    [InlineData("Администратор", false)]
+    [InlineData("fixture-🌐", false)]
+    [InlineData("Администратор", true)]
+    [InlineData(null, false)]
+    public void AccountNamesSurviveTheWindowsRenderAndPacketRoundTrip(string? name, bool bom)
+    {
+        // D800 followed by '<' is an invalid UTF-16LE sequence in the native render.
+        string renderedName = name ?? new string(MemoryMarshal.Cast<byte, char>(new byte[] { 0x00, 0xd8 }));
+        string xml = (bom ? "\uFEFF" : "") + $"""
+            <Event xmlns="{EventXml.Namespace}"><System><Provider Name="Microsoft-Windows-Security-Auditing"/>
+            <EventID>4625</EventID><EventRecordID>1</EventRecordID><TimeCreated SystemTime="{Iso8601.Format(Helpers.Now)}"/>
+            <Channel>Security</Channel><Computer>dc.example.test</Computer></System>
+            <EventData><Data Name="TargetUserName">{renderedName}</Data></EventData></Event>
+            """;
+        var source = new ScriptedSource { Script = new JsonObject { ["mode"] = "rows",
+            ["rows"] = new JsonArray(new JsonObject { ["xml"] = xml, ["bookmark"] = "fixture-bookmark" }) } };
+        var sample = Module(source).Collect(null, Helpers.Now).Sample!;
+        var packet = JsonNode.Parse(CanonicalJson.ToBytes(sample.Payload));
+        var row = Assert.Single(packet!["records"]!.AsArray())!["payload"]!.AsObject();
+        var expected = name ?? "\uFFFD";
+        Assert.Equal(expected, (string?)Assert.Single(row["properties"]!.AsArray()));
+        Assert.Equal(expected, EventXml.ParseBounded((string)row["xml"]!).Descendants()
+            .Single(element => (string?)element.Attribute("Name") == "TargetUserName").Value);
     }
 
     [Fact]
