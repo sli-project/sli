@@ -1090,6 +1090,7 @@ export type EventDetail = EventItem & {
   event_record_id?: number | null;
   message_text?: string;
   event_data?: Record<string, unknown>;
+  journal_finding_id?: number;
   semantics?: {
     watch_priority?: { base_severity: string; effective_severity: string; reason: "watch" };
     title: string;
@@ -2371,6 +2372,13 @@ export const api = {
   reportV2Definition: (key: string) => request<ReportDefinitionDto>(`/api/v2/reports/${encodeURIComponent(key)}`).then(localizeReportDefinition),
   reportV2Detail: (key: string, rowId: string, params: URLSearchParams, signal?: AbortSignal) => request<ReportResultDto>(`/api/v2/reports/${encodeURIComponent(key)}/rows/${encodeURIComponent(rowId)}/detail?${params.toString()}`, signal).then((result) => localizeReportResult(result, params.get("tz") ?? undefined)),
   reportV2Data: (key: string, params: URLSearchParams, signal?: AbortSignal) => request<ReportResultDto>(`/api/v2/reports/${encodeURIComponent(key)}/data?${params.toString()}`, signal).then((result) => localizeReportResult(result, params.get("tz") ?? undefined)),
+  async exportJournalCsv(params: URLSearchParams) {
+    const response = await fetch(`/api/v2/reports/events.journal/export.csv?${params}`, {
+      credentials: "same-origin", headers: { Accept: "text/csv", "Accept-Language": getLocale() },
+    });
+    if (!response.ok) throw await apiResponseError(response);
+    return { blob: await response.blob(), truncated: response.headers.get("X-Sli-Export-Truncated") === "true" };
+  },
   problemPasswordCoverage: (params: URLSearchParams, signal: AbortSignal) =>
     request<ReportResultDto>(`/api/v2/reports/security.problems/password-coverage?${params.toString()}`, signal),
   bootstrap: () => request<Bootstrap>("/api/v1/ui/bootstrap"),
@@ -2500,11 +2508,12 @@ export const api = {
   v4ReportAccessSummary: (key: string) => request<V4ReportAccessSummary>(`/api/v1/reports/${encodeURIComponent(key)}/access-summary`),
   v4PublishReport: (body: Record<string, unknown>) => requestMutation<{ item: Record<string, unknown> }>("/api/v1/reports/definitions", "POST", body),
   events: (params = new URLSearchParams()) => request<EventsResponse>(`/api/v1/events?${params.toString()}`),
-  event: (eventDbId: string) => request<{ api_version: "v1"; item: EventDetail }>(`/api/v1/events/${encodeURIComponent(eventDbId)}`),
+  event: (eventDbId: string, signal?: AbortSignal, includeJournalProblem = false) => request<{ api_version: "v1"; item: EventDetail }>(
+    `/api/v1/events/${encodeURIComponent(eventDbId)}${includeJournalProblem ? "?journal_problem=1" : ""}`, signal),
   eventsBatch: (eventDbIds: readonly number[]) => requestEventBatch(eventDbIds),
   eventAvailable: async (eventDbId: string) => (await requestEventBatch([eventDbId])).items.length > 0,
-  eventRelations: (eventDbId: number) => request<EventRelations>(`/api/v1/events/${encodeURIComponent(String(eventDbId))}/relations`),
-  eventEntities: (eventDbId: number) => request<EventEntities>(`/api/v1/events/${encodeURIComponent(String(eventDbId))}/entities`),
+  eventRelations: (eventDbId: number, signal?: AbortSignal) => request<EventRelations>(`/api/v1/events/${encodeURIComponent(String(eventDbId))}/relations`, signal),
+  eventEntities: (eventDbId: number, signal?: AbortSignal) => request<EventEntities>(`/api/v1/events/${encodeURIComponent(String(eventDbId))}/entities`, signal),
   operations: () => request<OperationsOverview>("/api/v1/operations/overview"),
   operationsWorkers: () => request<Pick<OperationsOverview, "workers">>("/api/v1/operations/overview?view=workers"),
   storageOverview: () => request<StorageOverview>("/api/v1/operations/overview?view=storage"),

@@ -14,11 +14,13 @@ const EVENT_PATH = "/app/events/517548?time_from=2026-09-10T00%3A00%3A00Z&time_t
 async function render(options: { role?: string; relations?: unknown; entities?: unknown; semantics?: Record<string, unknown>; sourceState?: EventDetail["source_payload_state"]; returnTo?: string } = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   client.setQueryData(["bootstrap"], { effective_role: options.role ?? "viewer" });
-  client.setQueryData(["event", "517548"], { item: {
+  const fromJournal = options.returnTo?.startsWith("/app/report/events.journal?");
+  client.setQueryData(fromJournal ? ["event", "517548", "journal"] : ["event", "517548"], { item: {
     event_db_id: 517548, event_id: 4722, time_created_utc: "2026-09-10T12:00:00Z", subject: "admin", target: "S-1-5-21-affected",
     server: "dc01.example.test", source: null, provider_name: null, event_record_id: null, event_data: { TargetUserName: "analyst" }, message_text: null,
     semantics: options.semantics ?? { title: "Изменение учётной записи", final_risk: "low", risk: "Низкий", assessment_confidence: "unknown", summary: "Наблюдение.", facts: [["Что изменилось", "Пароль"]], checks: [], known: true, classification_origin: "catalog_base", card_completeness: "not_applicable" },
     source_payload_state: options.sourceState,
+    ...(fromJournal ? { level: 0, event_record_id: 21354, journal_finding_id: 42 } : {}),
   } });
   if (options.relations !== null) client.setQueryData(["event-relations", "517548"], options.relations ?? { items: [] });
   client.setQueryData(["event-entities", "517548"], options.entities ?? { items: [] });
@@ -52,6 +54,18 @@ it("renders the exact event facts from the api response", async () => {
   expect(html).toContain("Пароль");
   expect(html).toContain("dc01.example.test");
   expect(html).toContain("12:00:00");
+});
+
+it("shows the authorized problem, Windows level, record number and related count from the journal", async () => {
+  const document = new DOMParser().parseFromString(await render({
+    returnTo: "/app/report/events.journal?view=all&domain=1",
+    entities: { items: [{ id: 7 }], evidence_status: "present", limit: 30 },
+    relations: { items: [{ related_event_db_id: 21355 }] },
+  }), "text/html");
+  expect(document.querySelector('a[href="/app/report/security.problems?id=42"]')).toBeTruthy();
+  expect(document.querySelector("dl")?.textContent).toContain("21354");
+  expect(document.querySelector("dl")?.textContent).toContain(t("reports.v2.events.journal.level") + "0");
+  expect([...document.querySelectorAll('[role="tab"]')].some(tab => tab.textContent === `${t("events.card.tabRelated")} · 3`)).toBe(true);
 });
 
 it.each(["ru", "en"] as const)("provides a visible return action with the exact workstation context in %s", async locale => {
@@ -218,7 +232,7 @@ it("renders English semantic descriptions and relation reasons without changing 
   }
 });
 
-it("renders audit event facts and catalog checks in English", async () => {
+it("renders audit event facts in English without a generic checks section", async () => {
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
   setLocale("en");
   try {
@@ -230,7 +244,7 @@ it("renders audit event facts and catalog checks in English", async () => {
     } });
     expect(html).toContain("Audit policy changed");
     expect(html).toContain("Server");
-    expect(html).toContain("Check who changed the audit policy and why");
+    expect(html).not.toContain("Check who changed the audit policy and why");
     expect(html).not.toContain("Изменена политика аудита");
     expect(html).not.toContain("Проверить, кто");
   } finally { setLocale("ru"); vi.restoreAllMocks(); }

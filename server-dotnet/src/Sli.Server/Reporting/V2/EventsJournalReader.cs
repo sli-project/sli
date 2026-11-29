@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Globalization;
+using System.Net;
 using Sli.Server.Access;
 using Sli.Server.Access.Administration;
 using Sli.Server.Ad;
@@ -242,6 +243,18 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
         long? Id(string key) => c.Params[key] is null ? null : long.TryParse(c.Params[key]!.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out long id) && id > 0
             ? id : throw new ReportRequestException("report_parameter_invalid:" + key);
         long? expand = Id("expand"), before = Id("before"), domain = Id("domain"), finding = Id("finding");
+        long? eventCode = Id("event_code");
+        if (eventCode > int.MaxValue) throw new ReportRequestException("report_parameter_invalid:event_code");
+        string? computer = c.Params["computer"]?.ToString().Trim();
+        string? sourceIp = c.Params["source_ip"]?.ToString().Trim();
+        if (!string.IsNullOrEmpty(sourceIp))
+        {
+            bool ipv6 = sourceIp.Contains(':');
+            if (sourceIp.Contains('%') || !IPAddress.TryParse(sourceIp, out var address) ||
+                !ipv6 && sourceIp != address.ToString())
+                throw new ReportRequestException("report_parameter_invalid:source_ip");
+            sourceIp = (address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address).ToString();
+        }
         if (c.Action == "export" && (expand.HasValue || before.HasValue)) throw new ReportRequestException("report_parameter_invalid:expand");
         string view = c.Params.Text("view", "all"), result = c.Params.Text("result"), pivot = c.Params.Text("pivot");
         if (expand.HasValue && before.HasValue) throw new ReportRequestException("report_parameter_invalid:before");
@@ -263,7 +276,8 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
             throw new ReportRequestException("report_parameter_invalid:journal_part");
         if (finding.HasValue && (c.WorkstationServerId.HasValue || source is not null))
             throw new ReportRequestException("report_parameter_invalid:finding");
-        bool interactive = finding.HasValue || c.Params["hide_open_problem_evidence"] is not null || part != JournalPart.Full;
+        bool interactive = finding.HasValue || eventCode.HasValue || !string.IsNullOrEmpty(computer) || !string.IsNullOrEmpty(sourceIp) ||
+            c.Params["hide_open_problem_evidence"] is not null || part != JournalPart.Full;
         bool useJournal = interactive || source is not null || c.WorkstationServerId.HasValue || c.Params["collapse"] is not null || expand.HasValue || before.HasValue || result.Length > 0 ||
             pivot.Length > 0 || view is "groups" or "audit" or "failures" or "service";
         return useJournal || domain.HasValue
@@ -271,6 +285,9 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
                 {
                     ServerId = c.WorkstationServerId, SourceInstanceId = source, SourcePlugin = plugin, StationProgram = c.WorkstationProgram,
                     WorkstationFailures = c.WorkstationFailures,
+                    SourceExport = c.Action == "export",
+                    EventCode = eventCode, Computer = string.IsNullOrEmpty(computer) ? null : computer,
+                    SourceIp = string.IsNullOrEmpty(sourceIp) ? null : sourceIp,
                     IncludePeriodMetadata = interactive, Part = part,
                     HideOpenEvidenceFor = !finding.HasValue && c.Params.Text("hide_open_problem_evidence") == "on" ? c.Access : null,
                     PageOnly = c.Action == "view" && c.WorkstationServerId is null && source is null && before is null
@@ -369,7 +386,7 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
         var result = ReportResult.Create(c.Definition.Key, state, new JsonArray(rows.Select(r => (JsonNode?)r.DeepClone()).ToArray()), raw["coverage"] as JsonObject,
             limitations: new JsonArray(new JsonObject { ["code"] = "no_risk_in_slice", ["text"] = "Оценка риска не входит в этот срез. Название показывается только при точном совпадении источника и разрешённом доступе к доказательству; неизвестный участник не восстанавливается." }));
         result["has_more"] = raw["has_more"]?.DeepClone() ?? JsonValue.Create(false); result["next_cursor"] = raw["next_cursor"]?.DeepClone();
-        foreach (string field in new[] { "filtered_count", "journal_event_count", "journal_counts", "journal_varying_columns", "journal_summary_pending" })
+        foreach (string field in new[] { "filtered_count", "journal_event_count", "journal_counts", "journal_summary_pending" })
             if (raw[field] is { } value) result[field] = value.DeepClone();
         result["window"] = new JsonObject { ["from_utc"] = c.Params["period"]!["from_utc"]!.DeepClone(), ["to_utc_exclusive"] = c.Params["period"]!["to_utc"]!.DeepClone() };
         return result;
