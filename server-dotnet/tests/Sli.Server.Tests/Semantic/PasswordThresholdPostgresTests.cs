@@ -17,6 +17,69 @@ namespace Sli.Server.Tests.Semantic;
 public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
 {
     [Fact]
+    public async Task Catchup_publishes_fresh_password_findings_before_draining_account_and_risk_backlogs()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var now = DateTimeOffset.UtcNow;
+        var initial = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: now.AddMinutes(-22), eventKinds: [4625]);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, initial, ct);
+        await PostCollectionPostgres.Sql(owner, """
+            update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc';
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
+                values(gen_random_uuid(),1,1,'telegram',true);
+            """, ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var scope = await Scope(worker, ct);
+        var settings = new SemanticRuntimeSettings(true, true, false, true, true, true);
+        var production = new SemanticProduction(runtime, settings, SemanticRuntimeSettings.FindingsMode, 16);
+        Assert.Equal(0, await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Brute, now.AddMinutes(-21), ct));
+        Assert.Equal(0, await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Spray, now.AddMinutes(-21), ct));
+        Assert.Equal(0, (await production.ProcessDefaultDetections(worker, ct)).Result.Number("failed"));
+
+        // Approximately 20 minutes of input at 460,000 events per day.
+        await PasswordFirstBatchPostgresTests.SeedBacklog(owner, ct, total: 6400, spacing: 1200.0 / 6399, accountCount: 130);
+        long accountPendingBefore = await Count("select count(*) from account_detection_pending451");
+        Assert.True(accountPendingBefore > 128);
+        Assert.True(await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Brute, now.AddMinutes(-11), ct) > 0);
+
+        var elapsed = Stopwatch.StartNew();
+        var result = await production.RunOnceAsync(worker, ct);
+        elapsed.Stop();
+        long accountPendingAfter = await Count("select count(*) from account_detection_pending451");
+        long riskPendingAfter = await Count("select count(*) from semantic_risk_evaluation_jobs where evaluation_status='queued'");
+        output.WriteLine($"First catch-up cycle: {elapsed.Elapsed.TotalSeconds:F2}s for 6400 native events. " +
+            $"Account pending: {accountPendingBefore} to {accountPendingAfter}, risk pending: {riskPendingAfter}, " +
+            $"semantic outbox completed: {result["processing"].Number("completed")}.");
+        Assert.Equal(0, result.Number("failed"));
+        Assert.True(result["detections"].Flag("account_work_remaining"));
+        Assert.True(SemanticProduction.CycleHasWork(result));
+        Assert.InRange(accountPendingAfter, 1, accountPendingBefore - 1);
+        Assert.True(riskPendingAfter > 0);
+        Assert.Equal(2, await Count("""
+            select count(distinct rule_id) from semantic_identity_attack_episodes_v301
+            where rule_id in ('qw.password-brute-force','qw.password-spray') and entity_key=repeat('0',64)
+              and (password_state418->>'cursor')::bigint=(select max(event_id) from event_hot)
+            """));
+        Assert.Equal(1, await Count("""
+            select count(*) from (
+                select evidence_at from notification_outbox
+                where channel='telegram' and state='pending' order by created_at,id limit 1
+            ) first_alert where evidence_at>=now()-interval '10 minutes'
+            """));
+        Assert.True(elapsed.Elapsed < TimeSpan.FromMinutes(10));
+
+        async Task<long> Count(string sql)
+        {
+            await using var command = new NpgsqlCommand(sql, owner);
+            return (long)(await command.ExecuteScalarAsync(ct))!;
+        }
+    }
+
+    [Fact]
     public void BruteForceUsesTheCollectionDomainAndFoldedAccount()
     {
         var scope = new PasswordScope("00000000-0000-0000-0000-000000000001", "sli.windows.ad-dc", "synthetic", "generation", "");
