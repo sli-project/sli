@@ -311,7 +311,8 @@ it.each(["en", "ru"] as const)("shows the problem card's facts, action and expan
   const attack = {
     id: 1700, status: "new", severity: "high", title_text: "Failed sign-ins", rule_code: "semantic.qw.password-spray",
     first_seen_utc: "2026-11-26T03:00:00Z", last_seen_utc: "2026-11-26T03:09:00Z", evidence_total: 1,
-    queue_attack: { accounts: ["Tatiana", "backup", "TATIANA", "Victoria", "admins", "bad�name", "РўРµСЃС‚"], addresses: ["203.0.113.5"] },
+    queue_attack: { accounts: ["Tatiana", "backup", "TATIANA", "Victoria", "admins", "bad�name", "РўРµСЃС‚"],
+      addresses: ["203.0.113.5"], event_count: 64 },
     what_happened: "Failed sign-ins were recorded.", next_text: "Check the affected accounts.",
     presentation_messages: {
       what_happened: { code: "security.problems.presentation.spray_threshold_what", rendered: true, text: "Failed sign-ins were recorded." },
@@ -333,12 +334,14 @@ it.each(["en", "ru"] as const)("shows the problem card's facts, action and expan
   render(<QueryClientProvider client={client}><OverlayProvider><ProblemsQueue definition={raw}/></OverlayProvider></QueryClientProvider>);
 
   const drawer = within(await screen.findByRole("dialog"));
-  const title = await drawer.findByRole("heading", { name: /Tatiana, backup, Victoria/ });
-  expect(title.textContent).toContain(locale === "en" ? "and 1 more" : "и ещё 1");
-  expect(title.textContent).not.toMatch(/admins|TATIANA|bad�name|РўРµСЃС‚/);
+  await drawer.findByRole("heading", { name: locale === "en"
+    ? "Password spray · 203.0.113.5 · 4 accounts · 64 attempts"
+    : "Перебор учётных записей · 203.0.113.5 · 4 учётные записи · 64 попытки" });
   const what = drawer.getByText(locale === "en" ? "What happened" : "Что случилось");
   const action = await drawer.findByText(locale === "en" ? "What to do" : "Что сделать");
   expect(what.parentElement?.textContent).toContain("203.0.113.5");
+  expect(what.parentElement?.textContent).toContain("Tatiana, backup, Victoria, admins");
+  expect(what.parentElement?.textContent).not.toMatch(/TATIANA|bad�name|РўРµСЃС‚/);
   expect(what.parentElement?.textContent).toContain("10:00:00");
   expect(what.parentElement?.textContent).toContain("10:09:00");
   expect(action.parentElement?.textContent).toContain(locale === "en" ? "block 203.0.113.5" : "заблокируйте адрес 203.0.113.5");
@@ -349,13 +352,12 @@ it.each(["en", "ru"] as const)("shows the problem card's facts, action and expan
   expect(events.queryByRole("img")).toBeNull();
   expect(drawer.queryByText(/semantic\.qw\.|EventRecordID|25735126|Опубликовано|Published|Участник|Participant/)).toBeNull();
   expect(drawer.queryByText(/Сервис семантического анализа|Semantic analysis service|Создана по опубликованному/)).toBeNull();
-  const expand = events.getByRole("button", { name: /4625/ });
-  expect(expand.textContent).toContain(t("events.semantic.Security:Microsoft-Windows-Security-Auditing:4625.title"));
+  const expand = events.getByRole("button", { name: locale === "en" ? "Failed logon" : "Неуспешный вход" });
   fireEvent.click(expand);
   expect(events.getByText(locale === "en" ? "Windows event record number" : "Номер записи в журнале Windows")).toBeTruthy();
   expect(events.getByText("25735126")).toBeTruthy();
   expect(events.getByRole("link", { name: /Open original event|Открыть исходное событие/ }).getAttribute("href")).toBe("/app/events/42");
-  fireEvent.click(events.getByRole("button", { name: /4625/ }));
+  fireEvent.click(expand);
   expect(events.queryByText("25735126")).toBeNull();
 });
 
