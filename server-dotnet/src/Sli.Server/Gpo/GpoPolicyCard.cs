@@ -35,8 +35,9 @@ internal static class GpoPolicyCard
             if (setting.TryGetPropertyValue("audit_mode", out var mode)
                 && (mode is not JsonValue value || !value.TryGetValue<string>(out var mask) || mask is not ("0" or "1" or "2" or "3" or "4")))
                 setting.Remove("audit_mode");
+        var settingRows = Array(GpoSettings.RowsFor(rawSettings));
         var links = Select("links", "scope_name", "order", "enabled", "enforced");
-        var permissions = Select("permissions", "trustee_name", "permission");
+        var permissions = Select("permissions", "trustee_name", "trustee_sid", "permission", "denied");
         var current = Observation(snapshot, policy);
         if (exact is not null) current["observed_at"] = Iso(exact.ObservedAt);
         var versions = new JsonArray(current);
@@ -49,11 +50,17 @@ internal static class GpoPolicyCard
         bool historyRequested = request.Tab == "changes";
         var data = historyRequested ? new JsonObject() : new JsonObject
         {
-            ["settings"] = settings, ["setting_rows"] = Array(GpoSettings.RowsFor(rawSettings)),
+            ["settings"] = settings, ["setting_rows"] = settingRows,
             ["links"] = links, ["permissions"] = permissions, ["versions"] = versions,
         };
         var coverage = new JsonObject { ["observed_at_utc"] = snapshot["observed_at"]?.DeepClone() };
         var items = historyRequested && exact is null ? null : new JsonArray(Project(policy, "id", "display_name", "guid", "gpo_status"));
+        if (items?[0] is JsonObject item)
+        {
+            item["unlinked"] = GpoInventory.Reasons(policy, snapshot).OfType<JsonObject>().Any(reason => reason.Text("code") == "unlinked");
+            item["setting_count"] = settingRows.Count > 0 || (policy["source_states"]?["report"] ?? snapshot["source_states"]?["report"]).Text("status") == "observed"
+                ? JsonValue.Create(settingRows.Count) : null;
+        }
         coverage["domain_id"] = domain;
         coverage["snapshot_id"] = exact is null ? pair["snapshot_id"]?.DeepClone() : JsonValue.Create(exact.Id.ToString("D"));
         if (exact is not null) coverage["observed_at_utc"] = Iso(exact.ObservedAt);
@@ -72,7 +79,7 @@ internal static class GpoPolicyCard
             var from = exact is null ? request.From : to - (request.To - request.From);
             var history = await store.PolicyHistoryAsync([domain], from, to, policyId, policy.Text("guid"), ct);
             coverage["policy_history_state"] = history["state"]?.DeepClone();
-            var names = settings.OfType<JsonObject>().ToDictionary(row => row.Text("id"), row => row.Text("setting_name"));
+            var names = rawSettings.ToDictionary(row => row.Text("id"), row => row.Text("setting_name"));
             var targets = links.OfType<JsonObject>().ToDictionary(row => row.Text("id"), row => row.Text("scope_name"));
             data["changes"] = Array(history.Rows("items").Where(Displayable).Select(change => {
                 var row = Project(change, "id", "object_id", "object_type", "kind", "field", "observed_at", "before_value", "after_value");
