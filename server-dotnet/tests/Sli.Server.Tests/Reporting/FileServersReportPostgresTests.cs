@@ -22,9 +22,7 @@ public sealed class FileServersReportPostgresTests
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 465);
-        var migration = MigrationDirectory.Read(466).Single(item => item.Version == 466);
-        await fixture.Pg.ApplyFileAsync(migration.Path, null, ct);
+        await fixture.StartAsync(ct, throughVersion: 467);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var sample = await FileServersReportFixture.SeedAsync(owner, ct);
         var first = DateTimeOffset.Parse(sample["first_seen_utc"]!.ToString(), System.Globalization.CultureInfo.InvariantCulture);
@@ -77,9 +75,9 @@ public sealed class FileServersReportPostgresTests
             new ReportDefinitionRegistry().Get(key), nativeReader: reader);
         string filter = $"source_kind=server&period=custom&from={Uri.EscapeDataString(sample["from_utc"]!.ToString())}"
             + $"&to={Uri.EscapeDataString(sample["to_utc"]!.ToString())}";
-        async Task<JsonObject> Read(string args, bool series = false)
+        async Task<JsonObject> Read(string args, bool grouped = false)
         {
-            using var response = await host.Client.GetAsync("/api/v2/reports/" + key + "/data?" + filter + (series ? "" : "&record_unit=normalized_action") + args, ct);
+            using var response = await host.Client.GetAsync("/api/v2/reports/" + key + "/data?" + filter + (grouped ? "" : "&record_unit=normalized_action") + args, ct);
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             return await ReportFixture.Body(response);
         }
@@ -180,18 +178,29 @@ public sealed class FileServersReportPostgresTests
         Assert.Equal(12, repeatedPaths.DistinctFiles);
         Assert.Empty(repeatedPaths.Results);
 
-        var collapsed = await Read("&limit=1", series: true);
-        Assert.Equal(4, collapsed["filtered_count"]!.GetValue<int>());
-        var checks = await Read("&operation=access_check", series: true);
+        var groupedPage = await Read("", grouped: true);
+        var grouped = Assert.Single(groupedPage["items"]!.AsArray(), row => row?["record_unit"]?.ToString() == "file_burst")!;
+        Assert.Equal(4, groupedPage["filtered_count"]!.GetValue<int>());
+        Assert.Contains(groupedPage["items"]!.AsArray(), row => row?["record_unit"]?.ToString() == "saved_event_group");
+        Assert.Equal(110, grouped["burst"]!["files"]!.AsArray().Count);
+        Assert.Equal(110, grouped["burst"]!["operation_counts"]!["write"]!.GetValue<int>());
+
+        const string massKey = "file-audit.mass-operations";
+        await using var massHost = await ReportFixture.Start(FileAuditReportTests.Facts("mass-operations"),
+            new ReportDefinitionRegistry().Get(massKey), nativeReader: reader);
+        using var massResponse = await massHost.Client.GetAsync("/api/v2/reports/" + massKey + "/data?" + filter, ct);
+        Assert.Equal(HttpStatusCode.OK, massResponse.StatusCode);
+        var massPage = await ReportFixture.Body(massResponse);
+        var massBurst = Assert.Single(massPage["items"]!.AsArray())!;
+        Assert.Equal(grouped["id"]!.ToString(), massBurst["id"]!.ToString());
+        Assert.Equal(110, massBurst["details"]!["distinct_files"]!.GetValue<int>());
+
+        var checks = await Read("&operation=access_check", grouped: true);
         var accessCheck = Assert.Single(checks["items"]!.AsArray())!;
         Assert.Equal("access_check", accessCheck["operation"]!.ToString());
         Assert.Equal(5145, accessCheck["event_code"]!.GetValue<int>());
-        var grouped = await Read("&operation=write&limit=50", series: true);
-        var burst = Assert.Single(grouped["items"]!.AsArray(), item => item?["series_paths"] is JsonArray)!;
-        Assert.Equal(110, burst["series_paths"]!.AsArray().Count);
-        Assert.Equal(111, burst["count"]!.GetValue<int>());
-        var member = await Read("&operation=write&path_search=file-1.txt&include_nested=false", series: true);
-        Assert.Equal(2, Assert.Single(member["items"]!.AsArray())!["count"]!.GetValue<int>());
+        var member = await Read("&operation=write&path_search=file-1.txt&include_nested=false", grouped: true);
+        Assert.Equal(grouped["id"]!.ToString(), Assert.Single(member["items"]!.AsArray())!["id"]!.ToString());
 
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(upgrade.Path, ".rollback.sql"), null, ct);
         Assert.False((await RuleContext())["complete"]!.GetValue<bool>());

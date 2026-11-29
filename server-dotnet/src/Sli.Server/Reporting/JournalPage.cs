@@ -11,6 +11,7 @@ using static Sli.Server.Reporting.ReportJson;
 namespace Sli.Server.Reporting;
 
 internal enum JournalPart { Full, Rows, Summary }
+internal sealed record JournalFinding(long Id, string[] Origins, DateTimeOffset From, DateTimeOffset To);
 
 internal sealed record JournalOptions(bool Collapse, long? Expand, long? Before, string View, string Result, string Pivot, long? Domain)
 {
@@ -18,10 +19,12 @@ internal sealed record JournalOptions(bool Collapse, long? Expand, long? Before,
     internal string? SourceInstanceId { get; init; }
     internal string? SourcePlugin { get; init; }
     internal string? StationProgram { get; init; }
+    internal StationFailureRows? WorkstationFailures { get; init; }
     internal bool PageOnly { get; init; }
     internal JournalPart Part { get; init; }
     internal bool IncludePeriodMetadata { get; init; }
     internal AccessDecision? HideOpenEvidenceFor { get; init; }
+    internal JournalFinding? Finding { get; init; }
 }
 
 internal static class JournalPage
@@ -48,6 +51,7 @@ internal static class JournalPage
         bool accounts = security && fields.Contains("subject_user_name") && fields.Contains("target_user_name");
         bool workstation = technical && options.SourcePlugin == "sli.workstations";
         bool canGroup = (identity || workstation && options.ServerId is not null) && accounts && technical;
+        if (options.Finding is not null && !canGroup) throw new ReportException("report_field_access_denied", 403);
         bool groupRepeats = canGroup && options.Before is null
             && (options.Collapse || options.Expand.HasValue && !options.IncludePeriodMetadata);
         bool pairActions = groupRepeats || canGroup && options.Before is null && options.IncludePeriodMetadata;
@@ -82,6 +86,11 @@ internal static class JournalPage
                   + Fold(WorkstationActivity.ProgramKeySql("btrim(event.fields->>'NewProcessName')")) + "="
                   + Fold(WorkstationActivity.ProgramKeySql(sql.Parameter(program) + "::text"))
                 : "false");
+        if (options.WorkstationFailures is { } failures)
+            sql.Predicates.Add(workstation && security && options.ServerId is not null
+                ? "event.event_id=4625 and event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing'"
+                  + $" and (event.id=any({sql.Parameter(failures.EventIds)}) or event.summary_key=any({sql.Parameter(failures.SummaryKeys)}))"
+                : "false");
         string searchMatch = "true";
         if (search.Length > 0)
         {
@@ -108,7 +117,7 @@ internal static class JournalPage
 
         var start = DateTimeOffset.Parse(query["time_from"], CultureInfo.InvariantCulture).ToUniversalTime();
         var end = DateTimeOffset.Parse(query["time_to"], CultureInfo.InvariantCulture).ToUniversalTime();
-        bool pageOnly = options.PageOnly && options.Before is null && start >= boundary;
+        bool pageOnly = options.PageOnly && options.Before is null && (options.Finding is not null || start >= boundary);
         bool summaryOnly = options.Part == JournalPart.Summary;
         long[]? pageLogonKinds = pageOnly && security && technical && options.Expand is null ? options.View switch
         {
@@ -120,24 +129,82 @@ internal static class JournalPage
         int scanStartIndex = sql.Values.Count;
         string from = sql.Parameter(start);
         string to = sql.Parameter(end);
-        string hotBoundary = sql.Parameter(boundary);
+        string? findingSource = options.Finding is { } finding
+            ? FindingSource(sql.Parameter(finding.Id), sql.Parameter(finding.Origins))
+            : null;
         // Both sides of every logon pairing are in the authentication category.
-        string focus = pageLogonKinds is null ? "" : $"h.event_kind=any({sql.Parameter(pageLogonKinds)}) and ";
-        string source = EntityShortSql.Source(hotBoundary, daily: start < boundary)
+        string focus = pageOnly && options.View == "service" ? ServiceFocus(sql.Parameter(Views["authentication"])) + " and "
+            : pageLogonKinds is null ? "" : $"h.event_kind=any({sql.Parameter(pageLogonKinds)}) and ";
+        string pageResult = options.View == "failures" ? "failure" : options.Result;
+        if (pageLogonKinds is not null && pageResult.Length > 0)
+            focus += StoredOutcome + "=" + sql.Parameter(pageResult) + " and ";
+        string source = findingSource is not null ? $"""
+            select distinct on (h.time_created_utc,h.event_id)
+                   h.event_id as id,h.time_created_utc,h.event_kind as event_id,h.domain_id,
+                   h.actor,h.target,h.source,h.computer,h.method,h.outcome,h.fields,
+                   (h.method->>'$server_id')::bigint as server_id,
+                   h.method->>'$channel' as channel,h.method->>'$provider' as provider_name,
+                   null::date as day,1::bigint as event_count,h.time_created_utc as first_seen_utc,
+                   h.time_created_utc as last_seen_utc,''::text as summary_key
+            from {findingSource} and {focus}h.time_created_utc>={from} and h.time_created_utc<{to}
+            order by h.time_created_utc,h.event_id,h.evidence_role
+            """ : EntityShortSql.Source(sql.Parameter(boundary), daily: start < boundary)
             .Replace("from event_hot h where ", $"from event_hot h where h.time_created_utc>={from} and h.time_created_utc<{to} and {focus}", StringComparison.Ordinal)
             .Replace("from event_cold_facts h where ", $"from event_cold_facts h where h.time_created_utc>={from} and h.time_created_utc<{to} and {focus}", StringComparison.Ordinal)
             .Replace("from event_cold_daily d where ", $"from event_cold_daily d where d.day>=({from} at time zone 'UTC')::date and d.day<=(({to}-interval '1 microsecond') at time zone 'UTC')::date and ", StringComparison.Ordinal);
         string where = scope + (sql.Predicates.Count == 0 ? "" :
             (scope.Length > 0 ? " and " : " where ") + string.Join(" and ", sql.Predicates.Select(p => "(" + p + ")")));
+        const string ScopedSource = """
+            from (select e.*,e.actor as subject_user_name,e.target as target_user_name,e.source as ip_address,
+                         e.source as workstation_name,e.fields->>'TargetLogonId' as logon_id from short_events e) event
+            join servers server on server.id=event.server_id and server.domain_id=event.domain_id
+            cross join lateral (select event.channel as value) channel
+            """;
+
+        // Prefer indexed time windows and avoid compiling the per-row expressions.
+        await db.QueryAsync("set local jit=off", [], ct);
+        if (summaryOnly && options.Finding is not null && options.View == "failures" && search.Length == 0)
+        {
+            // These totals count source events. Cursor paging does not need
+            // the number of repeat groups or a period-wide pairing pass.
+            var totals = (await db.QueryAsync($"""
+                with short_events as ({source}),
+                scoped as (
+                    select event.event_id,{JournalOutcome("event.channel", "event.provider_name", "event.event_id", "event.outcome")} as result
+                    {ScopedSource}
+                    {where}
+                )
+                select count(*) as all_count,
+                       count(*) filter (where (event_id=any({sql.Parameter(Views["authentication"])}) or event_id=4740)
+                                        and result='failure') as failure_count
+                from scoped
+                {(options.Result.Length > 0 ? "where result=" + sql.Parameter(options.Result) : "")}
+                """, sql.Values, ct)).Single();
+            return new JsonObject
+            {
+                ["items"] = new JsonArray(),
+                ["state"] = "empty",
+                ["limits"] = new JsonObject { ["rows"] = limit },
+                ["journal_event_count"] = totals["failure_count"]?.DeepClone(),
+                ["journal_counts"] = new JsonObject
+                {
+                    ["all"] = totals["all_count"]?.DeepClone(),
+                    ["failures"] = totals["failure_count"]?.DeepClone(),
+                },
+            };
+        }
 
         string category = "null::text";
         if (security)
             category = "case " + string.Join(" ", Views.Select(view => $"when event_id=any({sql.Parameter(view.Value)}) then '{view.Key}'")) + " end";
         string outcome = security && technical ? JournalOutcome("channel", "provider_name", "event_id", "outcome") : "null::text";
-        string service = accounts && technical ? $"""
+        string service = security && technical ? $"""
             coalesce(({NativeSecurity} and event_id=any({sql.Parameter(Views["authentication"])})
                 and (right(journal_account,1)='$' or journal_account_sid in ('S-1-5-18','S-1-5-19','S-1-5-20')
+                     or journal_account_sid like 'S-1-5-83-%' or starts_with(lower(journal_account),'nt virtual machine'||chr(92))
+                     or lower(journal_account) in ('nt authority'||chr(92)||'system','nt authority'||chr(92)||'система')
                      or (event_id in (4624,4625) and journal_logon_type='5')))
+                {(workstation ? "" : $"or ({NativeSecurity} and event_id=4688)")}
                 or (channel='System' and provider_name='Service Control Manager' and event_id in (7035,7036))
                 or lower(channel) like '%taskscheduler%',false)
             """ : "false";
@@ -162,6 +229,7 @@ internal static class JournalPage
                        coalesce(local_account.display_name,subjects.account) as journal_account,
                        subjects.account as journal_reported_account,subjects.initiator as journal_initiator,
                        {Fold("local_account.name")} as local_account_key,subjects.account_sid as journal_account_sid,
+                       nullif(nullif(btrim(coalesce(event.fields->>'NewProcessName',event.method->>'NewProcessName')),''),'-') as journal_process,
                        address.value as journal_address,
                        {(accounts ? "coalesce(source_fields.workstation,case when address.value is null then left(nullif(nullif(nullif(btrim(event.source),''),'-'),'—'),256) end)" : "null::text")} as journal_workstation,
                        coalesce(event.outcome->>'LogonType',event.method->>'LogonType',event.fields->>'LogonType') as journal_logon_type,
@@ -172,10 +240,7 @@ internal static class JournalPage
                            end from '^0[xX]([0-9a-fA-F]+)$')),'0'),'') as logon_session,
                        {category} as journal_category,{outcome} as journal_result,{workstationFields} as workstation_event,
                        ({(pairActions ? searchMatch : "true")}) is true as journal_search_match
-                from (select e.*,e.actor as subject_user_name,e.target as target_user_name,e.source as ip_address,
-                             e.source as workstation_name,e.fields->>'TargetLogonId' as logon_id from short_events e) event
-                join servers server on server.id=event.server_id and server.domain_id=event.domain_id
-                cross join lateral (select event.channel as value) channel
+                {ScopedSource}
                 cross join lateral (select coalesce(nullif(event.computer,''),server.hostname) as computer) origin
                 {SubjectJoin(accounts, workstation)}
                 {ConnectionJoin(accounts)}
@@ -209,19 +274,29 @@ internal static class JournalPage
                     string scopeChannels = sql.Parameter(allowed.Select(origin => origin.Channel).ToArray());
                     string domainFilter = domains is null ? "null" : sql.Parameter(domains);
                     statement += $"""
-                        , open_problem_evidence as materialized (
-                            select distinct event.id
+                        , linked_candidates as materialized (
+                            select event.id,linked.finding_id
                             from candidates event
                             join unnest({scopeIds}::bigint[],{scopeChannels}::text[]) allowed(server_id,channel)
                                 on (allowed.server_id,allowed.channel)=(event.server_id,event.channel)
-                            join finding_event_details337 linked on linked.event_db_id=event.id
+                            cross join lateral (
+                                select distinct finding_id from finding_event_details337 copy
+                                where copy.event_db_id=event.id and copy.time_created_utc=event.time_created_utc
+                            ) linked
+                        ),
+                        open_findings as materialized (
+                            select findings.id from (select distinct finding_id from linked_candidates) linked
                             join findings_active findings on findings.id=linked.finding_id
                             left join lateral (
                                 select state,expires_at from semantic_suppressions
                                 where finding_id=findings.id and kind='risk_acceptance' order by id desc limit 1
                             ) risk on true
-                            where ({ProblemRepository.EffectiveStatus}) not in ('closed','false_positive')
+                            where ({ProblemRepository.EffectiveStatus}) in ('new','confirmed','repeated','active','review')
                               and {EventsJournalReader.ProblemLinkVisibility(domainFilter)}
+                        ),
+                        open_problem_evidence as materialized (
+                            select distinct linked.id from linked_candidates linked
+                            join open_findings findings on findings.id=linked.finding_id
                         ),
                         hidden_events as (
                             select id from open_problem_evidence
@@ -243,7 +318,7 @@ internal static class JournalPage
         string serviceColumn = pairActions ? "action_service" : "journal_service";
         string categoryWhere = options.View switch
         {
-            "all" when options.Before is null => $"where not {serviceColumn}",
+            "all" when options.Before is null && options.Finding is null => $"where not {serviceColumn}",
             "authentication" => $"where journal_category='authentication' and not {serviceColumn}",
             "failures" => "where " + Failure,
             "service" => $"where {serviceColumn}",
@@ -260,12 +335,19 @@ internal static class JournalPage
             string computerMatch = technical ? "nullif(lower(peer.journal_computer),'')=nullif(lower(anchor.journal_computer),'')" : "false";
             statement += $"""
                 , anchor as materialized (select * from {population} where id={sql.Parameter(before)}),
-                visible as (
-                    select peer.*,false as journal_expandable,({accountMatch}) is true as journal_account_match
+                earlier as (
+                    select peer.*,({accountMatch}) is true as journal_account_match,
+                           row_number() over (partition by peer.server_id,peer.channel,peer.provider_name,peer.event_id,
+                               lower(peer.journal_account),lower(peer.journal_initiator),peer.target,peer.journal_address,
+                               peer.journal_logon_type,peer.journal_result,peer.summary_key
+                               order by peer.time_created_utc desc,peer.id desc) as previous_rank
                     from {population} peer cross join anchor
-                    where peer.domain_id=anchor.domain_id and peer.last_seen_utc<anchor.time_created_utc
+                    where peer.domain_id=anchor.domain_id
+                      and (peer.last_seen_utc,coalesce(peer.id,0))<(anchor.time_created_utc,anchor.id)
                       and ({computerMatch} or {accountMatch})
-                )
+                      {(workstation ? "" : "and not peer.journal_service")}
+                ),
+                visible as (select *,false as journal_expandable from earlier where previous_rank=1)
                 """;
         }
         else if (pairActions)
@@ -281,7 +363,8 @@ internal static class JournalPage
                     {pairedSearch}
                 ),
                 selected as (select * from classified {categoryWhere})
-                """ + PairedActions(workstation, groupRepeats);
+                """ + PairedActions(workstation, groupRepeats,
+                    options.View == "service" || options.Finding is not null && options.View == "all");
             population = "classified";
             if (options.Expand is { } expand)
                 statement += $"""
@@ -319,7 +402,9 @@ internal static class JournalPage
                                     and min(lower(journal_initiator)) over w=max(lower(journal_initiator)) over w
                                     then journal_initiator end as group_initiator,
                                case when min(lower(journal_computer)) over w=max(lower(journal_computer)) over w
-                                    then journal_computer end as group_computer
+                                    then journal_computer end as group_computer,
+                               case when min(action_workstation) over w=max(action_workstation) over w
+                                    then min(action_workstation) over w end as group_workstation
                         from actions where repeat_key is not null
                         window w as (partition by repeat_key order by time_created_utc desc,id desc
                                      rows between unbounded preceding and unbounded following)
@@ -328,7 +413,7 @@ internal static class JournalPage
                         select *,source_count>1 as journal_expandable from repeated where repeat_rank=1
                         union all
                         select *,null,null,1,null,case when companion_id is null then 1 else 2 end,
-                               journal_initiator,journal_computer,companion_id is not null
+                               journal_initiator,journal_computer,action_workstation,companion_id is not null
                         from actions where repeat_key is null
                     )
                     """;
@@ -355,10 +440,10 @@ internal static class JournalPage
         if (includeTotals)
         {
             // Counts cover the admitted candidates before grouping or applying the page cursor.
-            string all = $"not {serviceColumn}";
+            string all = options.Finding is null ? $"not {serviceColumn}" : "true";
             var predicates = Views.Keys.ToDictionary(key => key, key => $"journal_category='{key}'");
             predicates["all"] = all;
-            predicates["authentication"] += " and " + all;
+            predicates["authentication"] += $" and not {serviceColumn}";
             predicates["failures"] = Failure;
             predicates["service"] = serviceColumn;
             string sums = string.Join(",", predicates.Select(entry =>
@@ -370,7 +455,8 @@ internal static class JournalPage
         else if (metadata)
             eventCount = $"(select coalesce(sum(event_count),0) from candidates {categoryWhere})";
         string priority = options.Before.HasValue ? "journal_account_match desc," : "";
-        bool includeMembers = pairActions && options.Expand is null;
+        bool pairedRows = pairActions && options.Expand is null;
+        bool includeMembers = pairedRows && options.Finding is null;
         string memberLookup = includeMembers ? $"""
             , page_actions as (
                 {(groupRepeats ? """
@@ -414,14 +500,12 @@ internal static class JournalPage
         statement += "\n" + (summaryOnly ? "select meta.* from meta" : $"""
             select meta.*,(
                 select coalesce(jsonb_agg(
-                    (to_jsonb(page)-array['repeat_key','repeat_rank','journal_account_sid','journal_account_match','journal_service','action_service','journal_search_match'])
+                    (to_jsonb(page)-array['repeat_key','repeat_rank','journal_account_sid','journal_account_match','journal_service','action_service','journal_search_match','journal_process','previous_rank','action_key','bucket'])
                     {(includeMembers ? "||jsonb_build_object('_journal_members',page_members.members)" : "")}
                     order by {priority}page.time_created_utc desc,coalesce(page.id,0) desc,page.summary_key desc
                 ),'[]'::jsonb) from page {(includeMembers ? "left join page_members on page_members.anchor_id=page.id" : "")}
             ) as items from meta
             """);
-        // LLVM compilation is more expensive than running these report queries.
-        await db.QueryAsync("set local jit=off", [], ct);
         JsonObject meta = new();
         JsonObject[] rows;
         if (pageOnly)
@@ -444,6 +528,7 @@ internal static class JournalPage
                     if (storedRow[aggregate] is { } value) sourceRow[field] = value.DeepClone();
                 sourceRow["journal_initiator"] = storedRow["group_initiator"]?.DeepClone();
                 sourceRow["journal_computer"] = storedRow["group_computer"]?.DeepClone();
+                if (storedRow.ContainsKey("group_workstation")) sourceRow["action_workstation"] = storedRow["group_workstation"]?.DeepClone();
             }
             var row = EventReadService.ShortRow(sourceRow);
             var item = new JsonObject();
@@ -473,8 +558,8 @@ internal static class JournalPage
                 item["journal_account"] = storedRow["journal_account"]?.DeepClone();
                 if (!grouped) item["journal_reported_account"] = storedRow["journal_reported_account"]?.DeepClone();
                 item["journal_initiator"] = row["journal_initiator"]?.DeepClone();
-                item["journal_address"] = row[includeMembers ? "action_address" : "journal_address"]?.DeepClone();
-                item["journal_workstation"] = row[includeMembers ? "action_workstation" : "journal_workstation"]?.DeepClone();
+                item["journal_address"] = row[pairedRows ? "action_address" : "journal_address"]?.DeepClone();
+                item["journal_workstation"] = row[pairedRows ? "action_workstation" : "journal_workstation"]?.DeepClone();
                 item["logon_type"] = storedRow["journal_logon_type"]?.DeepClone();
                 foreach (string field in new[] { "actor", "target", "ip_address" })
                     item[field] = row[field]?.DeepClone();
@@ -514,18 +599,23 @@ internal static class JournalPage
             return parameter;
         }
         var filters = new List<string>();
+        if (options.Domain is { } domain) filters.Add($"h.domain_id={Value(domain)}");
         if (expand.HasValue) filters.Add($"h.event_id={Value(expand.Value)}");
+        if (options.View == "service") filters.Add(ServiceFocus(Value(Views["authentication"])));
         if (logonKinds is not null)
         {
-            if (options.Domain is { } domain) filters.Add($"h.domain_id={Value(domain)}");
             filters.Add($"h.event_kind=any({Value(logonKinds)})");
             if (options.View == "failures" && options.Result == "success") return [];
             string wantedResult = options.View == "failures" ? "failure" : options.Result;
             if (wantedResult.Length > 0)
-                filters.Add(JournalOutcome("h.method->>'$channel'", "h.method->>'$provider'", "h.event_kind", "h.outcome") + "=" + Value(wantedResult));
+                filters.Add(StoredOutcome + "=" + Value(wantedResult));
         }
         string eligibility = filters.Count > 0 ? "and " + string.Join(" and ", filters) : "";
-        string seek = $"""
+        string seek = options.Finding is { } finding ? $"""
+            select (select time_created_utc from {FindingSource(Value(finding.Id), Value(finding.Origins))}
+                    and time_created_utc>=@p0 and time_created_utc<@p1 {eligibility}
+                    order by time_created_utc desc limit 1) as window_event
+            """ : $"""
             select greatest(
                 (select time_created_utc from event_hot h where time_created_utc>=@p0 and time_created_utc<@p1 {eligibility}
                     order by time_created_utc desc limit 1),
@@ -558,6 +648,39 @@ internal static class JournalPage
         }
         return rows.ToArray();
     }
+
+    internal static string FindingOrigin(string origins) => $"""
+        ((h.method->>'$server_id')||':'||(h.method->>'$channel'))=any({origins}::text[])
+        """;
+
+    private static string FindingSource(string id, string origins) =>
+        $"finding_event_copies337 h where h.finding_id={id} and {FindingOrigin(origins)}";
+
+    private static string ServiceFocus(string authentication) => $$"""
+        ((h.method->>'$channel'='Security' and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
+              and (h.event_kind in (4688,4625,4672,4776)
+                or (h.event_kind=4624 and nullif(h.fields->>'TargetLogonId','') not in ('-','0x0'))
+                or (h.event_kind=any({{authentication}}) and (
+                    coalesce(h.outcome->>'LogonType',h.method->>'LogonType',h.fields->>'LogonType')='5'
+                    or lower(h.method#>>'{$principals,TargetDomainName}')='nt virtual machine'
+                    or lower(h.method#>>'{$principals,SubjectDomainName}')='nt virtual machine'
+                    or exists (
+                        select 1 from unnest(array[h.actor,h.target,
+                            h.method#>>'{$principals,TargetUserName}',h.method#>>'{$principals,SubjectUserName}',
+                            h.method#>>'{$principals,TargetUserSid}',h.method#>>'{$principals,TargetSid}',
+                            h.method#>>'{$principals,SubjectUserSid}']) principal(value)
+                        where right(split_part(btrim(value),'@',1),1)='$'
+                            or btrim(value) in ('S-1-5-18','S-1-5-19','S-1-5-20')
+                            or starts_with(btrim(value),'S-1-5-83-')
+                            or starts_with(lower(btrim(value)),'nt virtual machine'||chr(92))
+                            or lower(btrim(value)) in ('system','система','nt authority'||chr(92)||'system','nt authority'||chr(92)||'система')
+                    )
+                ))))
+         or (h.method->>'$channel'='System' and h.method->>'$provider'='Service Control Manager' and h.event_kind in (7035,7036))
+         or lower(h.method->>'$channel') like '%taskscheduler%')
+        """;
+
+    private static readonly string StoredOutcome = JournalOutcome("h.method->>'$channel'", "h.method->>'$provider'", "h.event_kind", "h.outcome");
 
     private static string JournalOutcome(string channel, string provider, string eventKind, string outcome) => $"""
         case when {channel}='Security' and {provider}='Microsoft-Windows-Security-Auditing' then
@@ -602,10 +725,8 @@ internal static class JournalPage
                 and companion.bucket=buckets.bucket and companion.match_key=primary_event.match_key
                 and companion.event_id=case primary_event.event_id when 4624 then 4672 when 4625 then 4776 end
             where abs(extract(epoch from primary_event.time_created_utc-companion.time_created_utc))<=2
-              and (primary_event.event_id=4624 or
-                   (companion.time_created_utc<=primary_event.time_created_utc
-                    and (primary_event.journal_address is null or companion.journal_address is null
-                         or primary_event.journal_address=companion.journal_address)))
+              and (primary_event.event_id=4624 or primary_event.journal_address is null
+                   or companion.journal_address is null or primary_event.journal_address=companion.journal_address)
         ),
         ranked as (
             select *,
@@ -623,7 +744,7 @@ internal static class JournalPage
               and (privileged or same_address or first_address is not distinct from last_address)
         )
         """;
-    private static string PairedActions(bool workstation, bool groupRepeats)
+    private static string PairedActions(bool workstation, bool groupRepeats, bool service)
     {
         string processRepeat = workstation ? $"""
             when id is not null and {NativeSecurity} and event_id=4688
@@ -633,16 +754,33 @@ internal static class JournalPage
                         {Fold("coalesce(journal_account_sid,journal_account)")},
                         {Fold("journal_initiator")},workstation_event->>'image_path',workstation_event->>'parent_image_path',
                         workstation_event->>'command_line',journal_result]
+            """ : service ? $"""
+            when id is not null and {NativeSecurity} and event_id=4688 and journal_process is not null
+                and coalesce(journal_account_sid,journal_account) is not null
+            then array['service',domain_id::text,server_id::text,'4688',
+                        {Fold("coalesce(journal_account_sid,journal_account)")},{Fold("journal_process")},journal_result]
             """ : "";
+        string consecutive = service && groupRepeats ? """
+            case when action_key[1]='service' then action_key || array[(
+                row_number() over (partition by domain_id,server_id,channel,bucket order by time_created_utc,id)
+                - row_number() over (partition by domain_id,server_id,channel,bucket,action_key order by time_created_utc,id)
+            )::text,bucket::text] else action_key end
+            """ : "action_key";
         return $"""
-        , actions as materialized (
+        , keyed_actions as (
             select selected.*,pairs.companion_id,
                    coalesce(journal_address,pairs.companion_address) as action_address,
                    coalesce(journal_workstation,pairs.companion_workstation) as action_workstation,
                    case when pairs.privileged then 'privileged_logon'
                         when id is not null and event_id=4625 and {NativeSecurity} then 'failed_logon' end as journal_action,
                    {(groupRepeats ? $"""
-                   case when id is not null and {NativeSecurity}
+                   case when id is not null and {NativeSecurity} and event_id=4624 and journal_service
+                        and coalesce(journal_account_sid,journal_account) is not null
+                        and {(service && !workstation ? "true" : "false")}
+                   then array['service',domain_id::text,server_id::text,'4624',
+                       {Fold("coalesce(journal_account_sid,journal_account)")},journal_address,journal_logon_type,
+                       journal_result,case when pairs.privileged then 'privileged' end]
+                   when id is not null and {NativeSecurity}
                         and event_id in (4624,4625,4776)
                         and coalesce(local_account_key,journal_account_sid,journal_account) is not null
                         and coalesce(journal_address,pairs.companion_address) is not null
@@ -655,9 +793,15 @@ internal static class JournalPage
                              coalesce(journal_address,pairs.companion_address),journal_logon_type,journal_result]
                         {processRepeat}
                    end
-                   """ : "null::text[]")} as repeat_key
+                   """ : "null::text[]")} as action_key
             from selected left join pairs on pairs.primary_id=selected.id
             where not exists(select 1 from pairs companion where companion.companion_id=selected.id)
+        )
+        , actions as materialized (
+            select keyed.*,{consecutive} as repeat_key
+            from (select keyed_actions.*,
+                         (floor(extract(epoch from time_created_utc)/600))::bigint as bucket
+                  from keyed_actions) keyed
         )
         """;
     }
@@ -670,8 +814,8 @@ internal static class JournalPage
             ("account", Fold("coalesce(journal_account,'')"), accounts),
             ("initiator", grouped ? "lower(coalesce(group_initiator,''))" : "lower(coalesce(journal_initiator,''))", accounts),
             ("computer", grouped ? "lower(coalesce(group_computer,''))" : "lower(coalesce(journal_computer,''))", technical),
-            ("address", paired ? "lower(coalesce(action_address,action_workstation,''))"
-                                : "lower(coalesce(journal_address,journal_workstation,''))", accounts),
+            ("address", paired ? "coalesce(action_address,'')" : "coalesce(journal_address,'')", accounts),
+            ("workstation", paired ? "coalesce(action_workstation,'')" : "coalesce(journal_workstation,'')", accounts),
             ("logonType", "case when journal_logon_type in ('2','3','4','5','7','8','9','10','11','12','13') then journal_logon_type else '' end", accounts),
             ("result", "coalesce(journal_result,'')", security && technical),
             ("code", "coalesce(event_id,0)", security),
@@ -744,14 +888,17 @@ internal static class JournalPage
         string processAccount = workstation ? """
             when 4688 then coalesce(principals.target_name,principals.target_sid,principals.subject_name,principals.subject_sid,
                 case when principals.actor ~* '^S-1-[0-9]+(-[0-9]+)+$' then principals.actor end)
-            """ : "";
+            """ : """
+            when 4688 then coalesce(principals.subject_name,principals.subject_sid,principals.actor,principals.null_sid)
+            """;
         string processSid = workstation ? """
             when native.native_code=4688 then case when principals.target_name is not null or principals.target_sid is not null
                 then principals.target_sid else principals.subject_sid end
-            """ : "";
+            """ : "when native.native_code=4688 then principals.subject_sid";
         return $"""
             cross join lateral (select {Principal("Target")} as target_name,{Principal("Subject")} as subject_name,
                 nullif({targetSid},'S-1-0-0') as target_sid,nullif({subjectSid},'S-1-0-0') as subject_sid,
+                case when {subjectSid}='S-1-0-0' or {Clean("event.actor")}='S-1-0-0' then 'S-1-0-0' end as null_sid,
                 case when lower({actor}) not in (lower(origin.computer),split_part(lower(origin.computer),'.',1)) then {actor} end as actor,
                 case when lower({target}) not in (lower(origin.computer),split_part(lower(origin.computer),'.',1)) then {target} end as target
                 offset 0
@@ -761,12 +908,13 @@ internal static class JournalPage
             ) native
             cross join lateral (
                 select case native.native_code
-                    when 4624 then coalesce(principals.target_name,principals.actor)
+                    when 4624 then coalesce(principals.target_name,principals.actor,principals.target_sid)
                     when 4625 then coalesce(principals.target_name,principals.actor)
                     when 4672 then coalesce(principals.subject_name,principals.target_name,principals.actor)
-                    when 4776 then case when principals.actor=principals.target_sid then coalesce(principals.target_name,principals.actor) else principals.actor end
+                    when 4776 then case when principals.actor is null or principals.actor=principals.target_sid
+                        then coalesce(principals.target_name,principals.actor) else principals.actor end
                     {processAccount}
-                    else coalesce(principals.target_name,principals.target,principals.subject_name,principals.actor)
+                    else coalesce(principals.target_name,principals.target,principals.subject_name,principals.actor,principals.null_sid)
                     end as account,
                     case when native.native_code in (4672,4776) then null
                          when native.native_code in (4624,4625) then principals.subject_name

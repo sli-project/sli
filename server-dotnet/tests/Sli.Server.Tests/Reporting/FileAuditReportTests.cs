@@ -35,14 +35,14 @@ public sealed class FileAuditReportTests
         var agent = Guid.Parse("11111111-1111-4111-8111-111111111111");
         var source = Guid.Parse("22222222-2222-4222-8222-222222222222").ToString("D");
         await PostCollectionPostgres.Sql(owner, """
-            insert into public.sli_agents(id,host_id,key_fingerprint,registration_host_name,machine_role,policy_revision,collection_policy)
+            insert into public.sli_agents(id,host_id,key_fingerprint,registration_host_name,machine_role,policy_revision,collection_policy,rights_probe)
             values('11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222',
-                repeat('a',64),'LAB-DC01','domain_controller',1,'{"manage_windows_audit":true}'),
+                repeat('a',64),'fs.example.test','domain_controller',1,'{"manage_windows_audit":true}','{"windows_product_type":"LanmanNT"}'),
                 ('33333333-3333-4333-8333-333333333333','44444444-4444-4444-8444-444444444444',
-                repeat('b',64),'USER-ПК','workstation',1,'{}');
+                repeat('b',64),'workstation.example.test','workstation',1,'{}','{"windows_product_type":"WinNT"}');
             insert into public.sli_file_audit_smb_catalog(agent_id,source_id,supported_until,request_id,expires_at,cached_at,cached_shares)
             select id,host_id::text,now()+interval '15 minutes',id,now()-interval '1 minute',now()-interval '6 minutes',
-                case when machine_role='workstation' then '[{"Name":"Users","Path":"C:\\Users"}]'::jsonb else
+                case when machine_role='workstation' then '[{"Name":"WorkstationShare","Path":"C:\\Users"}]'::jsonb else
                 '[{"Name":"LAB-Exchange","Path":"C:\\SLI-Lab-Files\\Обмен"},{"Name":"Projects","Path":"C:\\Projects"},
                   {"Name":"NETLOGON","Path":"C:\\Netlogon"},{"Name":"SYSVOL","Path":"C:\\Sysvol"},
                   {"Name":"SLIFileAuditPilot20261124$","Path":"C:\\Pilot"},
@@ -53,14 +53,23 @@ public sealed class FileAuditReportTests
         var report = new FileAuditReportReader(new SemanticDatabase(new PostgresConnections(fixture)));
         var definition = new ReportDefinitionRegistry().Get("file-audit.audit-state");
         await using var app = await ReportFixture.Start(Facts("audit-state"), definition, nativeReader: report);
-        using var response = await app.Client.GetAsync("/api/v2/reports/file-audit.audit-state/data?source_kind=server", ct);
+        const string auditPath = "/api/v2/reports/file-audit.audit-state/data";
+        using var response = await app.Client.GetAsync(auditPath, ct);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var result = await ReportFixture.Body(response);
         var shares = result["items"]!.AsArray().OfType<JsonObject>().ToDictionary(row => row["share_name"]!.GetValue<string>());
-        Assert.Equal(new[] { "LAB-Exchange", "NETLOGON", "Projects", "SLIFileAuditPilot20261124$", "SYSVOL" }, shares.Keys.Order());
+        string[] serverShares = ["LAB-Exchange", "NETLOGON", "Projects", "SLIFileAuditPilot20261124$", "SYSVOL"];
+        Assert.Equal(serverShares.Append("WorkstationShare"), shares.Keys.Order());
         Assert.All(shares.Values, row => Assert.Equal("disabled", row["audit_state"]!.GetValue<string>()));
-        Assert.Equal(5, result["coverage"]!["audit_resources"]!["shares"]!.GetValue<int>());
+        Assert.Equal(6, result["coverage"]!["audit_resources"]!["shares"]!.GetValue<int>());
+        Assert.Equal(1, result["coverage"]!["audit_resources"]!["servers"]!.GetValue<int>());
         Assert.Equal("server_file_activity", result["coverage"]!["supported_collection_mode"]!.GetValue<string>());
+
+        using var serverAudit = await app.Client.GetAsync(auditPath + "?source_kind=server", ct);
+        Assert.Equal(HttpStatusCode.OK, serverAudit.StatusCode);
+        var scoped = await ReportFixture.Body(serverAudit);
+        Assert.Equal(serverShares, scoped["items"]!.AsArray()
+            .Select(row => row!["share_name"]!.GetValue<string>()).Order());
 
         await using var db = await fixture.Pg.OpenAsync(ct, "adlog_user");
         var service = new FileAuditControlService(new AgentControlAudit());
@@ -134,7 +143,7 @@ public sealed class FileAuditReportTests
         using var allOverview = await overview.Client.GetAsync(overviewPath + "&show_all_resources=true", ct);
         Assert.Equal(HttpStatusCode.OK, allOverview.StatusCode);
         var all = await ReportFixture.Body(allOverview);
-        Assert.Equal(shares.Keys.Order(), all["items"]!.AsArray().Select(row => row!["share_name"]!.GetValue<string>()).Order());
+        Assert.Equal(serverShares, all["items"]!.AsArray().Select(row => row!["share_name"]!.GetValue<string>()).Order());
         Assert.All(all["items"]!.AsArray().Where(row => row!["share_name"]!.GetValue<string>() != "LAB-Exchange"),
             row => Assert.Null(row!["top_fact"]));
 
@@ -380,12 +389,16 @@ public sealed class FileAuditReportTests
         public JsonArray Roots = [Root()]; public int Opens, Pages, Decisions, Commits;
         public object?[]? Last; public Exception? Failure; public JsonObject? Page;
         public JsonArray OverviewMass = [], OverviewAcl = [], OverviewSeverities = [];
+        public JsonArray? BurstActions;
+        public JsonArray PublishedMass = [];
         public bool PageOverviewByRoot;
         public Task<ISemanticSession> OpenAsync(bool write, CancellationToken ct) { Assert.False(write); Opens++; return Task.FromResult<ISemanticSession>(this); }
         public Task<JsonArray> QueryAsync(string sql, CancellationToken ct, params object?[] values)
         {
             if (Failure is not null) throw Failure;
-            if (sql.Contains("report_roots")) return Task.FromResult(new JsonArray(new JsonObject { ["roots"] = Roots.DeepClone() }));
+            if (sql.Contains("report_roots")) return Task.FromResult(new JsonArray(new JsonObject {
+                ["roots"] = Roots.DeepClone(), ["file_activity"] = BurstActions is not null, ["action_groups"] = BurstActions is not null,
+            }));
             if (sql.Contains("read_file_ransom_details")) { Decisions++; return Task.FromResult(new JsonArray(new JsonObject { ["decisions"] = new JsonObject() })); }
             if (sql.Contains("ids(fingerprint)")) return Task.FromResult(OverviewSeverities.DeepClone().AsArray());
             if (sql.Contains("null,true,null,null,$5"))
@@ -396,6 +409,18 @@ public sealed class FileAuditReportTests
                 } }));
             }
             if (sql.Contains("as r(root)") || sql.Contains("ad_context_entity_aliases")) return Task.FromResult(new JsonArray());
+            if (BurstActions is not null)
+            {
+                var items = (string)values[1]! == "actions" ? BurstActions : PublishedMass;
+                var offset = (values[8] as JsonObject)?["id"] is null ? 0 : 200;
+                var rows = items.Skip(offset).Take(200).Select(row => row?.DeepClone()).ToArray();
+                return Task.FromResult(new JsonArray(new JsonObject { ["data"] = new JsonObject {
+                    ["service_filter_version"] = 1, ["items"] = new JsonArray(rows),
+                    ["has_more"] = offset + rows.Length < items.Count,
+                    ["after"] = rows.Length == 0 ? null : new JsonObject { ["id"] = rows[^1]!["id"]?.DeepClone(),
+                        ["at"] = rows[^1]!["observed_at"]?.DeepClone() },
+                } }));
+            }
             Assert.Contains("report_rows($1::jsonb", sql); Pages++; Last = values;
             if (PageOverviewByRoot)
             {
@@ -416,6 +441,104 @@ public sealed class FileAuditReportTests
         }
         public Task CommitAsync(CancellationToken ct) { Commits++; return Task.CompletedTask; }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    [Fact]
+    public async Task Same_110_path_burst_is_visible_in_actions_and_mass_operations_without_a_stored_rule()
+    {
+        const string rootPath = @"C:\SLI-Lab-Files\Обмен";
+        const string laterFolder = rootPath + @"\burst-20261128-101623";
+        const string earlierFolder = rootPath + @"\burst-20261128-065249";
+        const string start = "2026-11-28T14:16:23+04:00", end = "2026-11-28T14:16:44+04:00";
+        const string earlier = "2026-11-28T10:52:49+04:00";
+        var root = Root();
+        root["path"] = rootPath;
+        root["share_name"] = "LAB-Exchange";
+        var actions = new JsonArray();
+        var publishedEvidence = new JsonArray();
+        JsonObject Action(string id, string path, string operation, string first, string last, long count)
+        {
+            var row = root.Copy();
+            row["id"] = id;
+            row["path"] = path;
+            row["operation"] = operation;
+            row["observed_at"] = last;
+            row["first_seen_utc"] = first;
+            row["last_seen_utc"] = last;
+            row["record_unit"] = "action_group";
+            row["count"] = count;
+            row["outcome"] = "success";
+            row["object_type"] = "unknown";
+            row["logon_id"] = "0x10";
+            row["server_process_id"] = 4;
+            row["subject_sid"] = "S-1-5-21-100000001-200000002-300000003-500";
+            row["event_code"] = 4663;
+            row["evidence"] = new JsonArray(
+                new JsonObject { ["event_id"] = 4663, ["record_id"] = 27774021, ["generation"] = "fixture-generation", ["role"] = "primary" },
+                new JsonObject { ["event_id"] = 4656, ["record_id"] = 27774020, ["generation"] = "fixture-generation", ["role"] = "handle_context" });
+            return row;
+        }
+        for (int number = 1; number <= 110; number++)
+        {
+            string path = $@"{laterFolder}\doc-{number:000}.txt";
+            actions.Add(Action("write-" + number, path, "write", start, end, 2));
+            actions.Add(Action("right-" + number, path, "delete_right", end, end, 1));
+            if (number == 110)
+            {
+                var rename = Action("rename-110", path + ".locked", "rename", end, end, 1);
+                rename["old_path"] = path;
+                actions.Add(rename);
+            }
+            var saved = Action("previous-" + number, $@"{earlierFolder}\doc-{number:000}.txt", "write", earlier, earlier, 1);
+            actions.Add(saved);
+            var reference = saved.Copy();
+            reference["action_id"] = saved["id"]?.DeepClone();
+            publishedEvidence.Add(reference);
+        }
+        var published = Action("earlier-result", earlierFolder, "write", earlier, earlier, 110);
+        published["result_id"] = "earlier-result";
+        published["rule_code"] = "file-audit.mass-write";
+        published["details"] = new JsonObject { ["distinct_files"] = 110, ["window_start"] = earlier,
+            ["window_end"] = earlier, ["threshold"] = 100, ["window_seconds"] = 300 };
+        published["evidence"] = publishedEvidence;
+        // Source pages deliberately split the source file rows before report grouping.
+        var database = new Database { Roots = [root], BurstActions = actions,
+            PublishedMass = new JsonArray(published) };
+        var reader = new FileAuditReportReader(database);
+        var registry = new ReportDefinitionRegistry();
+        var ct = TestContext.Current.CancellationToken;
+        async Task<JsonObject> Read(string tab, string suffix = "")
+        {
+            var key = "file-audit." + tab;
+            await using var host = await ReportFixture.Start(Facts(tab), registry.Get(key), nativeReader: reader);
+            using var response = await host.Client.GetAsync($"/api/v2/reports/{key}/data?source_kind=server&period=custom"
+                + "&from=2026-11-28T00:00:00Z&to=2026-11-29T00:00:00Z&limit=1" + suffix, ct);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            return await ReportFixture.Body(response);
+        }
+        var page = await Read("actions");
+        Assert.Equal(2, page["filtered_count"]!.GetValue<int>());
+        var burst = Assert.Single(page["items"]!.AsArray())!;
+        Assert.Equal(laterFolder, burst["path"]!.ToString());
+        Assert.Equal(110, burst["count"]!.GetValue<int>());
+        Assert.Equal(109, burst["burst"]!["operation_counts"]!["write"]!.GetValue<int>());
+        Assert.Equal(1, burst["burst"]!["operation_counts"]!["rename"]!.GetValue<int>());
+        var files = burst["burst"]!["files"]!.AsArray();
+        Assert.Equal(110, files.Count);
+        var renamed = Assert.Single(files, row => row!["operation"]!.ToString() == "rename")!;
+        Assert.Equal(laterFolder + @"\doc-110.txt", renamed["old_path"]!.ToString());
+        Assert.Equal(laterFolder + @"\doc-110.txt.locked", renamed["path"]!.ToString());
+
+        var mass = await Read("mass-operations");
+        Assert.Equal(2, mass["filtered_count"]!.GetValue<int>());
+        var observed = Assert.Single(mass["items"]!.AsArray())!;
+        Assert.Equal(burst["id"]!.ToString(), observed["id"]!.ToString());
+        Assert.Null(observed["result_id"]);
+        Assert.True(JsonNode.DeepEquals(burst["burst"], observed["burst"]));
+        var older = await Read("mass-operations", "&cursor=" + Uri.EscapeDataString(mass["next_cursor"]!.ToString()));
+        var stored = Assert.Single(older["items"]!.AsArray())!;
+        Assert.Equal("earlier-result", stored["id"]!.ToString());
+        Assert.Equal(earlierFolder, stored["burst"]!["folder"]!.ToString());
     }
 
     [Fact]

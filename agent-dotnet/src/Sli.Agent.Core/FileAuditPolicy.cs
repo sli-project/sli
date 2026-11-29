@@ -9,6 +9,8 @@ public sealed record FileAuditPolicy(JsonObject Value)
 {
     public const string ModuleId = "sli.file-audit";
     public const string ActionContract = "sli.file-audit.action.v1";
+    public const int DefaultMassOperationFiles = 100;
+    public const int DefaultMassOperationSeconds = 300;
     public JsonArray Roots => Value["roots"]!.AsArray();
     public string Revision => Value["policy_revision"]!.GetValue<string>();
     public bool Workstation => Value["source_kind"]?.GetValue<string>() == "workstation";
@@ -42,7 +44,7 @@ public sealed record FileAuditPolicy(JsonObject Value)
         {
             ["max_events"]=(1000,1,10000), ["max_bytes"]=(1048576,1024,8388608), ["wall_seconds"]=(30,1,120),
             ["spool_bytes"]=(268435456,1048576,1073741824), ["inventory_depth"]=(16,0,64), ["inventory_objects"]=(10000,1,100000),
-            ["mass_operation_files"]=(100,1,1000000), ["mass_operation_seconds"]=(300,1,86400)
+            ["mass_operation_files"]=(DefaultMassOperationFiles,1,1000000), ["mass_operation_seconds"]=(DefaultMassOperationSeconds,1,86400)
         };
         var allowed = limits.Keys.Concat(["policy_revision","source_name","roots","source_kind","optional_events","service_account_exclusions","initial_read_hours"]).ToHashSet();
         if (config.Any(p => !allowed.Contains(p.Key))) throw Invalid();

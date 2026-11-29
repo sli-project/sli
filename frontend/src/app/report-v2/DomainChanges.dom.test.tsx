@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import definitions from "../../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import { localeRuntime, setLocale } from "../../i18n";
+import { TimeZoneContext } from "../../shared/time-zone";
 import { ReportRenderer } from "./ReportRenderer";
 
 const key = "security.events.chains";
@@ -70,6 +71,55 @@ function openReport(noValues = false) {
   </QueryClientProvider>);
   return requests;
 }
+
+it("shows the LAB lockout interval, readable account facts and an exact problem link", async () => {
+  window.history.replaceState({}, "", "/app/report/security.events.chains?period=7d");
+  const lockout = {
+    event_db_id: 47401, domain_id: 7, event_id: 4740, event_family: "account_lock",
+    first_seen_utc: "2026-11-27T01:04:00Z", time_created_utc: "2026-11-27T16:07:00Z",
+    repeat_count: 10, change_text: "Account locked out", change: { kind: "locked" },
+    affected_account: { name: "Guest" }, actor: { name: "LAB-DC01$", sid: "S-1-0-0" },
+    source_host: { hostname: "LAB-DC01" }, outcome_code: "unknown",
+    change_problem: { id: 1689, severity: "high" },
+  };
+  const flags = {
+    ...lockout, event_db_id: 47381, event_id: 4738, repeat_count: undefined, change_problem: undefined,
+    change_text: "Account changed", affected_account: { name: "CN=lab.u960,OU=LAB-Live-Sim,DC=example,DC=test" },
+    change: { kind: "attributes_changed", attributes: { old_user_account_control: "0x10", new_user_account_control: "0x11" } },
+  };
+  const passwordFlag = {
+    ...flags, event_db_id: 47382,
+    change: { kind: "attributes_changed", attributes: { old_user_account_control: "0x10", new_user_account_control: "0x14" } },
+  };
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), window.location.origin);
+    const body = url.pathname.endsWith("/data") ? {
+      contract_id: "sli.report-result.v2", report_key: key, state: "ok", items: [lockout, flags, passwordFlag],
+      change_counts: { all: 12, accounts: 12, groups: 0, passwords: 0, audit: 0 },
+      change_columns: { field: true, value: true, result: false }, filtered_count: 3,
+      has_more: false, next_cursor: null, metrics: [], series: {}, coverage: {}, limitations: [], window: windowBounds,
+      filter_options: definition.filter_options,
+    } : definition;
+    return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+  }));
+  render(<QueryClientProvider client={new QueryClient()}>
+    <TimeZoneContext.Provider value={{ timeZone: "Asia/Bangkok", setTimeZone: () => undefined }}>
+      <ReportRenderer reportKey={key}/>
+    </TimeZoneContext.Provider>
+  </QueryClientProvider>);
+  const batch = await screen.findByRole("button", { name: /Account locked out.*×10/ });
+  const row = within(batch.closest("tr")!);
+  expect(row.getByText(/08:04:00–23:07:00/)).toBeTruthy();
+  expect(row.getByText("Guest")).toBeTruthy();
+  expect(row.getByText("Domain controller LAB-DC01")).toBeTruthy();
+  expect(row.getByText("High")).toBeTruthy();
+  expect(row.getByRole("link", { name: "Problem #1689" }).getAttribute("href")).toContain("id=1689");
+  expect(screen.getAllByText("lab.u960 (LAB-Live-Sim)")).toHaveLength(2);
+  expect(screen.getByText("Disabled")).toBeTruthy();
+  expect(screen.getByText("Password not required")).toBeTruthy();
+  expect(screen.queryByRole("columnheader", { name: "Operation outcome" })).toBeNull();
+  expect(screen.queryByRole("tab", { name: "Audit 0" })).toBeNull();
+});
 
 it("shows server counts and sends the selected tab and operation", async () => {
   const requests = openReport();

@@ -28,26 +28,29 @@ public sealed class WorkstationActivityTests
     {
         var report = Read(Event(4688) with { Path = path });
         Assert.Equal(writable, Assert.Single(report.Programs).Writable);
-        Assert.Equal(writable ? "high" : null, report.Importance(1, null));
+        Assert.Equal(writable ? "medium" : null, report.Importance(1, null));
     }
 
     [Theory]
-    [InlineData(@"C:\Users\example\Downloads\example.exe", true, null, "high")]
-    [InlineData(@"%TEMP%\example.exe", true, null, "high")]
-    [InlineData(@"C:\Users\example\AppData\Local\Temp\example.exe", true, null, "high")]
+    [InlineData(@"C:\Users\example\Downloads\example.exe", true, null, "low")]
+    [InlineData(@"C:\Users\example\Downloads\example.exe", false, null, "high")]
+    [InlineData(@"C:\Users\example\Downloads\example.exe", null, null, "medium")]
+    [InlineData(@"E:\example.exe", false, "removable", "high")]
+    [InlineData(@"%TEMP%\example.exe", true, null, "low")]
+    [InlineData(@"C:\Users\example\AppData\Local\Temp\example.exe", true, null, "low")]
     [InlineData(@"C:\Users\example\Desktop\example.exe", false, null, "high")]
-    [InlineData(@"\\example.test\share\example.exe", true, null, "high")]
-    [InlineData(@"E:\example.exe", true, "removable", "high")]
+    [InlineData(@"\\example.test\share\example.exe", true, null, "low")]
+    [InlineData(@"E:\example.exe", true, "removable", "low")]
     [InlineData(@"Z:\example.exe", false, "network", "high")]
-    [InlineData(@"C:\$Recycle.Bin\example\example.exe", true, null, "high")]
+    [InlineData(@"C:\$Recycle.Bin\example\example.exe", true, null, "low")]
     [InlineData(@"C:\Users\example\AppData\Local\Programs\Example\example.exe", false, null, "low")]
     [InlineData(@"C:\Users\example\AppData\Local\Microsoft\WinGet\Packages\Example\example.exe", null, null, "low")]
     [InlineData(@"C:\Users\example\AppData\Local\Microsoft\WindowsApps\example.exe", null, null, "low")]
     [InlineData(@"C:\Users\example\AppData\Roaming\Example\Update.exe", false, null, "low")]
     [InlineData(@"C:\Users\example\AppData\Local\Example\example.exe", true, null, "low")]
-    [InlineData(@"C:\Users\example\AppData\Local\Example\example.exe", false, null, "high")]
-    [InlineData(@"C:\Users\example\AppData\Local\Example\example.exe", null, null, "high")]
-    [InlineData(@"C:\Users\example\Documents\example.exe", true, null, null)]
+    [InlineData(@"C:\Users\example\AppData\Local\Example\example.exe", false, null, "medium")]
+    [InlineData(@"C:\Users\example\AppData\Local\Example\example.exe", null, null, "medium")]
+    [InlineData(@"C:\Users\example\Documents\example.exe", true, null, "low")]
     public void Ranks_program_location_and_verified_signature(string path, bool? signed, string? drive, string? severity)
     {
         var report = Read(Event(4688) with { Path = path, Signed = signed, DriveType = drive });
@@ -74,30 +77,81 @@ public sealed class WorkstationActivityTests
     }
 
     [Theory]
-    [InlineData(-23 * 60, "high")]
-    [InlineData(-23 * 60 - 1, "medium")]
-    public void Unknown_signer_changes_priority_at_the_24_hour_boundary(int firstMinute, string severity)
+    [InlineData(-23 * 60 + 1, "high")]
+    [InlineData(-23 * 60, "medium")]
+    public void Unsigned_download_must_have_been_seen_for_the_first_time_less_than_24_hours_ago(int firstMinute, string severity)
     {
-        const string path = @"C:\Users\example\Documents\example.exe";
-        var report = Read(Event(4688, firstMinute, 2) with { Path = path }, Event(4688) with { Path = path });
+        const string path = @"C:\Users\example\Downloads\example.exe";
+        var report = Read(Event(4688, firstMinute, 2) with { Path = path }, Event(4688) with { Path = path, Signed = false });
         Assert.Equal(severity, report.Importance(1, null));
         Assert.Equal(severity, Assert.Single(report.Notable).Severity);
     }
 
     [Fact]
-    public void Developer_tool_fixture_has_no_high_facts()
+    public void Stand_developer_tools_without_signature_measurements_do_not_rank_high_and_versions_group()
     {
         const string local = @"C:\Users\example\AppData\Local\";
-        var paths = new[] { @"Programs\Python\Python310\python.exe",
-            @"OpenAI\Codex\bin\1234567890abcdef\codex.exe", @"OpenAI\Codex\bin\fedcba0987654321\codex.exe",
-            @"OpenAI\Codex\bin\1234567890abcdef\codex-windows-sandbox-setup.exe",
-            @"Claude-Data\Example\claude.exe", @"hermes\node\node.exe",
-            @"Microsoft\WinGet\Packages\BurntSushi.ripgrep_Example\rg.exe" };
-        var report = Read(paths.Select((path, index) => Event(4688, index, index + 1) with { Path = local + path,
-            Signed = index is > 0 and < 6 ? true : null, Count = index == 3 ? 548 : index == 6 ? 170 : 1 }).ToArray());
-        Assert.Empty(report.Notable);
-        Assert.Equal(6, report.Programs.Length);
-        Assert.All(report.Programs, program => Assert.Equal("low", program.Severity));
+        var paths = new (string Path, int Count, bool? Signed)[]
+        {
+            (local + @"Claude\app-1.2.3\claude.exe", 1, null),
+            (local + @"Claude\app-1.3.2\claude.exe", 1, null),
+            (@"C:\Users\example\AppData\Roaming\Telegram Desktop\Telegram.exe", 1, null),
+            (@"C:\Program Files\Git\bin\bash.exe", 55, null),
+            (@"C:\Program Files\Git\usr\bin\sh.exe", 1, null),
+            (local + @"hermes\node\node.exe", 1, null),
+            (local + @"Example\esbuild.exe", 1, false),
+            (local + @"ms-playwright\chrome-headless-shell\chrome-headless-shell.exe", 26, null),
+            (local + @"Programs\Python\Python310\python.exe", 1, null),
+            (@"C:\Program Files\Git\cmd\git.exe", 1, null),
+        };
+        var report = Read(paths.Select((program, index) => Event(4688, index, index + 1) with
+            { Path = program.Path, Signed = program.Signed, Count = program.Count }).ToArray());
+        Assert.DoesNotContain(report.Notable, row => row.Severity == "high");
+        var appData = Assert.Single(report.Notable);
+        Assert.Equal("appdata_programs", appData.Fact);
+        Assert.Equal(5, appData.Programs!.Length);
+        Assert.Equal(31, appData.Count);
+        Assert.Equal(9, report.Programs.Length);
+        Assert.Equal(2, Assert.Single(report.Programs, row => row.Name == "claude.exe").Count);
+        Assert.Equal(55, Assert.Single(report.Programs, row => row.Name == "bash.exe").Count);
+    }
+
+    [Fact]
+    public void Stand_interactive_logon_pair_and_program_resolve_the_same_local_user()
+    {
+        const string user = @"USER-ПК\user";
+        const string sid = "S-1-5-21-100000001-200000002-300000003-1001";
+        var last = DateTimeOffset.Parse("2026-11-29T09:10:27+07:00");
+        var rows = new[] {
+            Event(4624, id: 1) with { First = last.AddMinutes(-40), Last = last, Count = 2108,
+                LogonType = "2", Account = user, AccountSid = sid },
+            Event(4625, id: 2) with { Id = null, SummaryKey = "retained-group", First = last.AddMinutes(-3), Last = last.AddMinutes(-1), Count = 35,
+                LogonType = "2", Account = sid, AccountSid = sid, Source = "192.0.2.41" },
+            Event(4688, id: 3) with { First = last.AddMinutes(-5), Last = last.AddMinutes(-5),
+                Path = @"C:\Program Files\Git\bin\bash.exe", Account = sid, AccountSid = sid },
+        };
+        var report = WorkstationActivity.Rank(rows, last.AddHours(-1), last.AddMinutes(1), "USER-ПК");
+        var logon = Assert.Single(report.Logons);
+        Assert.Equal(user, logon.Account);
+        Assert.Equal(2143, logon.Count);
+        Assert.Equal(35, logon.Failures);
+        Assert.Equal(last, logon.Last);
+        Assert.Equal(["192.0.2.41"], logon.Sources);
+        var failures = Assert.IsType<StationFailureRows>(report.Failures(logon.FailureKey!));
+        Assert.Empty(failures.EventIds);
+        Assert.Equal(["retained-group"], failures.SummaryKeys);
+        Assert.Equal([user], Assert.Single(report.Programs).Users);
+    }
+
+    [Fact]
+    public void Stand_audio_endpoint_aliases_collapse_and_storage_precedes_audio()
+    {
+        const string audio = "Головной телефон (Baseus Bowie 30 Max Hands-Free AG Audio)";
+        var report = Read(Event(6416) with { DeviceClass = "DiskDrive", DeviceId = Usb },
+            Event(6416, 1, 2) with { DeviceClass = "AudioEndpoint", DeviceId = @"SWD\MMDEVAPI\first", Name = audio },
+            Event(6416, 2, 3) with { DeviceClass = "audioendpoint", DeviceId = @"SWD\MMDEVAPI\second", Name = audio });
+        Assert.Collection(report.Devices, storage => Assert.Equal("DiskDrive", storage.Class),
+            endpoint => { Assert.Equal(audio, endpoint.Name); Assert.Equal(Start.AddMinutes(2), endpoint.Last); });
     }
 
     [Theory]
@@ -139,7 +193,7 @@ public sealed class WorkstationActivityTests
         const string writable = @"C:\Temp\example.exe";
         var report = Read(Event(4688, -7 * 1440, 2) with { Path = known },
             Event(4688, -60, 3) with { Path = known }, Event(4688, 1, 4) with { Path = known },
-            Event(4688, 2, 5) with { Path = writable }, Event(4688, 3, 6) with { Path = writable },
+            Event(4688, 2, 5) with { Path = writable, Signed = false }, Event(4688, 3, 6) with { Path = writable, Signed = false },
             Event(4688, 4, 7) with { Path = novel }, Event(4688, 5, 8) with { Path = novel });
 
         Assert.Collection(report.Notable,

@@ -58,10 +58,18 @@ internal sealed partial class SemanticProduction
     private static int EncodingSize(JsonNode node) => System.Text.Encoding.UTF8.GetByteCount(CanonicalJson.Serialize(node));
     // Integration tests can decorate source queries while retaining the owned PostgreSQL transaction and COMMIT.
     internal async Task<(JsonObject Result, JsonArray Sources)> ProcessDefaultDetections(NpgsqlConnection db, CancellationToken ct,
-        Func<ISemanticSession, ISemanticSession>? sourceSession = null)
+        Func<ISemanticSession, ISemanticSession>? sourceSession = null, bool drainAccounts = true, JsonArray? discovered = null)
     {
-        int jobs = 0, failed = 0, waiting = 0, resources = 0, completed = 0; JsonArray sources = []; JsonNode? importProgress = null; var diagnostics = new DetectionDiagnostics();
-        try { await using var tx = await db.BeginTransactionAsync(ct); sources = await new SemanticSession(db,tx,diagnostics:diagnostics).QueryAsync("select source from public.default_detection_sources()",ct); importProgress = await Detections.DetectionProducer.ReadImportProgress(new Detections.DetectionSql(db,tx),ct); await tx.CommitAsync(ct); }
+        int jobs = 0, failed = 0, waiting = 0, resources = 0, completed = 0; JsonArray sources = discovered ?? []; JsonNode? importProgress = null; var diagnostics = new DetectionDiagnostics();
+        bool accountWorkRemaining = false;
+        try
+        {
+            await using var tx = await db.BeginTransactionAsync(ct);
+            if (discovered is null)
+                sources = await new SemanticSession(db, tx, diagnostics: diagnostics).QueryAsync("select source from public.default_detection_sources()", ct);
+            importProgress = await Detections.DetectionProducer.ReadImportProgress(new Detections.DetectionSql(db, tx), ct);
+            await tx.CommitAsync(ct);
+        }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception error) { diagnostics.Add(error); failed++; }
         foreach (var row in sources)
@@ -93,7 +101,8 @@ internal sealed partial class SemanticProduction
                                 ["cursor"] = new JsonObject { ["account_batches_committed"] = batches, ["account_events_evaluated"] = evaluated },
                                 ["heartbeat"] = SemanticJson.Stamp(DateTimeOffset.UtcNow)
                             });
-                        } while (more);
+                        } while (more && drainAccounts);
+                        accountWorkRemaining |= more;
                     }
                     await using var tx = await connection.BeginTransactionAsync(ct);
                     var session = new SemanticSession(connection,tx,diagnostics:sourceDiagnostics);
@@ -116,6 +125,7 @@ internal sealed partial class SemanticProduction
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception error) { diagnostics.Add(error); failed++; }
         var result = new JsonObject { ["sources"] = sources.Count + resources, ["completed"] = completed, ["jobs"] = jobs, ["failed"] = failed, ["failure_reasons"] = diagnostics.Counts };
+        result["account_work_remaining"] = accountWorkRemaining;
         if (importProgress is not null) result["import_summary"] = importProgress;
         if (waiting > 0) result["file_ransom_status"] = new JsonObject { ["code"] = "source_policy_waiting", ["sources"] = waiting, ["message_code"] = "operations.actions.fileRansomPolicyWaiting", ["retry_after_seconds"] = 60 };
         diagnostics.Write("default_detections"); return (result, sources);

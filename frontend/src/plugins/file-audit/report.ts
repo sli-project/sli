@@ -19,8 +19,6 @@ export function fileAuditPageSize(value: unknown, maximum = 200): number {
 }
 
 export type FileServerView = FileAuditTab;
-export const ACTION_FILTERS = ["all", "delete", "changes", "permission-changes", "access-denials", "out-of-hours"] as const;
-export type ActionFilter = typeof ACTION_FILTERS[number];
 
 export const FILE_ACTIVITY_VIEWS = ["actions", "mass-operations", "permission-changes", "access-denials", "out-of-hours"] as const;
 export type FileActivityView = typeof FILE_ACTIVITY_VIEWS[number];
@@ -38,7 +36,8 @@ export function fileAuditFields(view: FileServerView, servers: SelectOptions = [
     { key: "share", label: t("file-audit.workspace.resource_path"), kind: "select", options: shares },
     ...(view === "actions" ? [{ key: "operation", label: t("file-audit.activity.operation"), kind: "select" as const, options: [
       { value: "", label: t("filters.any") },
-      ...(["read", "write", "delete", "rename"] as const).map(value => ({
+      { value: "changes", label: t("file-audit.activity.changes") },
+      ...(["read", "write", "delete", "rename", "delete_right"] as const).map(value => ({
         value, label: t(`reports.v2.file-audit.actions.columns.operation.labels.${value}`),
       })),
       { value: "access_check", label: t("reports.v2.file-audit.actions.columns.operation.labels.access_check") },

@@ -155,12 +155,6 @@ public sealed partial class FileAuditReportReader
         )
         """ + ActionMerge;
 
-    private const string FileActionSeriesSql = NativePermissionCandidates + """
-        , legacy as materialized (
-            select public.file_action_series488($1::jsonb,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) as data
-        )
-        """ + ActionMerge;
-
     private const string PermissionOverviewSql = NativePermissionCandidates + """
         , legacy as materialized (
             -- Root rows have no actor or operation. Apply those filters only

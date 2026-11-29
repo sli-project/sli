@@ -11,7 +11,7 @@ import remoteAccess from "../../../../config/plugin_settings_schema/sli.remote-a
 import sigma from "../../../../config/plugin_settings_schema/sli.sigma.settings.json";
 import workstations from "../../../../config/plugin_settings_schema/sli.workstations.settings.json";
 import workspaceDeclarations from "../../../../server-dotnet/src/Sli.Server/Workspace/declarations.json";
-import type { PluginState } from "../../api/client";
+import type { AgentCollectionHealth, PluginState } from "../../api/client";
 import type { PluginSettings, SettingsSchema } from "../../api/plugin-settings-types";
 import { localeRuntime, setLocale, t } from "../../i18n";
 import { PluginPage } from "./plugin-page";
@@ -33,6 +33,7 @@ let sigmaMatches = 4;
 let radiusSources: Array<{ source_instance_id: string; source_state: string }>;
 let client: QueryClient;
 let pluginStates: Record<string, Partial<PluginState>>;
+let agentCollection: AgentCollectionHealth | undefined;
 let setupSources: Array<{ pack_id: string; enabled: boolean; data_state: string;
   instances?: Array<{ source_instance_id: string; last_data_utc: string | null; data_state: string }> }>;
 const plugin = (plugin_id: string) => ({ plugin_id, installed: true, configured: true, enabled: plugin_id !== "sli.remote-access",
@@ -44,7 +45,7 @@ const plugin = (plugin_id: string) => ({ plugin_id, installed: true, configured:
 
 beforeEach(() => {
   settings = original(); requests = []; rejectKey = ""; denySettings = false; radiusSources = []; sigmaEnabled = true;
-  pluginStates = {}; setupSources = [];
+  pluginStates = {}; setupSources = []; agentCollection = undefined;
   sigmaRulesAvailable = true; sigmaReadFailed = false; sigmaMatches = 4;
   access.subject.coarse_role = "admin"; access.platform_owner = true;
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
@@ -69,7 +70,7 @@ beforeEach(() => {
     if (path === "/api/v1/plugins") return json({ items: ["sli.ad", "sli.gpo", "sli.workstations", "sli.file-audit", "sli.remote-access", "sli.sigma"].map(plugin), can_manage: true });
     if (path === "/api/v1/plugins/sli.ad") return json({ item: { ...plugin("sli.ad"), enabled: false } });
     if (path === "/api/v1/operations/plugins/sli.remote-access") return json({ item: { observed: { status: "ok", sources: radiusSources } } });
-    if (path === "/api/v1/setup/status") return json({ sources: setupSources, domains: [
+    if (path === "/api/v1/setup/status") return json({ agent_collection: agentCollection, sources: setupSources, domains: [
       { fqdn: "one.example.invalid", observed_at_utc: "2026-10-29T01:00:00Z" }, { fqdn: "two.example.invalid", observed_at_utc: null },
     ], domain_controllers: [{ hostname: "DC-01", domain: "one.example.invalid", enabled: true }, { hostname: "DC-02", domain: "two.example.invalid", enabled: true }] });
     if (path === "/api/v1/admin/agents") return json({ items: [] });
@@ -166,9 +167,23 @@ it.each(["sli.ad", "sli.gpo"])("retains domain setup in Connection for %s", asyn
   }
 });
 
-it("uses Resources counts in the file audit header and has no Connection tab", async () => {
+it("shows resource and silent agent counts together on the file audit Resources tab", async () => {
+  agentCollection = {
+    state: "error", checked_at_utc: "2026-11-28T10:00:00Z", active_agents: 1, current_agents: 0,
+    items: [{
+      id: "fixture-agent", host_id: "fixture-host", name: "fixture-server", domains: ["example.test"], href: "/app/agents",
+      state: "error", connection: "online", last_seen: "2026-11-28T10:00:00Z", last_packet_at: null,
+      policy_revision: 1, applied_policy_revision: 1,
+      modules: [{ module_id: "sli.file-audit", channels: [{
+        channel: null, state: "error", failure_reason: "packet_missing",
+        last_packet_at: null, last_import_at: null, import_lag_seconds: null, budget_seconds: 300,
+      }] }],
+    }],
+  };
   mount("sli.file-audit");
-  expect(await screen.findByText(t("file-audit.resources.summary", { status: t("plugins.enabled"), servers: 1, audited: 1, shares: 6 }), { exact: false })).toBeTruthy();
+  const resources = t("file-audit.resources.summary", { status: t("plugins.enabled"), servers: 1, audited: 1, shares: 6 });
+  const silent = t("plugins.silentAgents", { count: 1 });
+  expect(await screen.findByText(`${resources} · ${silent}`, { selector: "header p" })).toBeTruthy();
   expect(screen.getByRole("tab", { name: "Ресурсы", selected: true })).toBeTruthy();
   expect(within(screen.getByRole("tabpanel")).getByRole("link", { name: "Файловые серверы → Аудит" }).getAttribute("href"))
     .toBe("/app/report/file-audit.overview?tab=audit-state");
