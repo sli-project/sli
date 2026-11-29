@@ -323,7 +323,7 @@ for (const screen of screens) {
       await first.getByRole('link', { name: new RegExp(`^${title}`) }).first().click();
       const panel = page.getByRole('dialog', { name: title });
       await expect(panel).toBeInViewport({ ratio: 1 });
-      await expect(panel.getByText('4625', { exact: true })).toBeVisible();
+      await expect(panel.getByRole('button', { name: 'Неудачный вход', exact: true })).toBeVisible();
       expect(await panel.locator('.sli-ds-drawer__body').evaluate(box => box.scrollWidth - box.clientWidth)).toBeLessThanOrEqual(1);
       const panelScreenshot = testInfo.outputPath('problem-panel.png');
       await page.screenshot({ path: panelScreenshot });
@@ -382,7 +382,7 @@ for (const width of [1920, 2560]) {
     const panel = queue.locator('.sli-ds-drawer__panel');
     await expect(panel).toBeVisible();
     await expect(panel).toHaveJSProperty('role', width === 1920 ? 'dialog' : null);
-    const eventButtons = panel.getByRole('button', { name: '4625', exact: true });
+    const eventButtons = panel.getByRole('button', { name: 'Неудачный вход', exact: true });
     await expect(eventButtons).toHaveCount(25);
     const journal = panel.getByRole('link', { name: 'Открыть в журнале' });
     await expect(journal).toHaveAttribute('href', '/app/report/events.journal?finding=1&domain=1&hide_open_problem_evidence=off');
