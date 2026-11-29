@@ -18,16 +18,16 @@ internal static class EntityShortSql
             + "\nunion all\n" + facts;
     }
 
-    internal static string Cte(string boundary, string entity,bool daily=true)
+    internal static string Cte(string boundary, string entity, bool daily = true, string exactFilter = "", string dailyFilter = "")
     {
         string Filter(string alias, bool daily = false) => $"""
             (keys.domain_id is null or {alias}.domain_id=keys.domain_id)
             and public.short_event_entity_keys339({alias}.event_kind,{alias}.actor,{alias}.target,{alias}.source,{alias}.computer,{alias}.method,{(daily ? "'{}'::jsonb" : alias+".fields")}) && keys.natural_keys
             """;
         string source = Source(boundary,daily)
-            .Replace("from event_hot h where", "from event_hot h cross join entity_keys keys where " + Filter("h") + " and", StringComparison.Ordinal)
-            .Replace("from event_cold_facts h where", "from event_cold_facts h cross join entity_keys keys where " + Filter("h") + " and", StringComparison.Ordinal)
-            .Replace("from event_cold_daily d where", "from event_cold_daily d cross join entity_keys keys where " + Filter("d",true) + " and", StringComparison.Ordinal);
+            .Replace("from event_hot h where", "from event_hot h cross join entity_keys keys where " + Filter("h") + exactFilter + " and", StringComparison.Ordinal)
+            .Replace("from event_cold_facts h where", "from event_cold_facts h cross join entity_keys keys where " + Filter("h") + exactFilter + " and", StringComparison.Ordinal)
+            .Replace("from event_cold_daily d where", "from event_cold_daily d cross join entity_keys keys where " + Filter("d",true) + dailyFilter + " and", StringComparison.Ordinal);
         return $"with entity_keys as materialized (select * from public.entity_event_keys339({entity}::integer)),short_events as ({source}) ";
     }
 

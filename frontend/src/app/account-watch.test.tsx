@@ -51,6 +51,8 @@ it("starts from the card with a mandatory reason and a future default expiry", a
   mount(12);
   const start = await screen.findByRole("button", { name: t("watch.start") });
   await waitFor(() => expect((start as HTMLButtonElement).disabled).toBe(false));
+  expect(screen.queryByRole("table")).toBeNull();
+  expect(document.querySelector(".sli-ds-callout")).toBeNull();
   fireEvent.click(start);
   const drawer = within(screen.getByRole("dialog"));
   const expiry = drawer.getByLabelText(t("watch.expiresAt")) as HTMLInputElement;

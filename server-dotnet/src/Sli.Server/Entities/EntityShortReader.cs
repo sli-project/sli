@@ -12,17 +12,29 @@ public sealed partial class EntityReader
     {
         var args = new Dictionary<string,object> { ["id"]=id,["limit"]=limit,["boundary"]=Boundary };
         var filters = new List<string> { "e.channel is not null and e.provider_name is not null" };
+        string exactFilter = "", dailyFilter = "";
         if(options.BeforeTime is not null) {
             filters.Add("(e.time_created_utc,coalesce(e.id,0),e.summary_key)<(@before,@before_id,@before_group)");
             args["before"]=DateTimeOffset.Parse(options.BeforeTime,CultureInfo.InvariantCulture).UtcDateTime;
             args["before_id"]=options.BeforeId!.Value; args["before_group"]=options.BeforeSummaryKey ?? "";
         }
-        if(options.From is not null) {
-            filters.Add("(case when e.day is null then e.time_created_utc>=@start else e.day>=(@start at time zone 'UTC')::date end)");
-            args["start"]=DateTimeOffset.Parse(options.From,CultureInfo.InvariantCulture).UtcDateTime;
+        if (options.From is not null)
+        {
+            var start = DateTimeOffset.Parse(options.From, CultureInfo.InvariantCulture).UtcDateTime;
+            exactFilter += " and h.time_created_utc>=@start";
+            dailyFilter += " and d.day>=@first_day";
+            args["start"] = start;
+            args["first_day"] = DateOnly.FromDateTime(start);
         }
-        if(options.To is not null) { filters.Add("e.time_created_utc<@end"); args["end"]=DateTimeOffset.Parse(options.To,CultureInfo.InvariantCulture).UtcDateTime; }
-        return Read(EntityShortSql.Cte("@boundary","@id") + $"""
+        if (options.To is not null)
+        {
+            var end = DateTimeOffset.Parse(options.To, CultureInfo.InvariantCulture).UtcDateTime;
+            exactFilter += " and h.time_created_utc<@end";
+            dailyFilter += end.TimeOfDay == TimeSpan.Zero ? " and d.day<@end_day" : " and d.day<=@end_day";
+            args["end"] = end;
+            args["end_day"] = DateOnly.FromDateTime(end);
+        }
+        return Read(EntityShortSql.Cte("@boundary", "@id", exactFilter: exactFilter, dailyFilter: dailyFilter) + $"""
             select e.id as event_db_id,s.id as server_id,e.domain_id,e.channel,e.summary_key
             from short_events e join servers s on s.id=e.server_id and s.domain_id=e.domain_id
             {(filters.Count==0 ? "" : "where "+string.Join(" and ",filters))}
@@ -36,7 +48,8 @@ public sealed partial class EntityReader
         if(security) columns += ",e.event_id,e.time_created_utc as time_utc,to_char(e.day,'YYYY-MM-DD') as day,e.event_count,e.first_seen_utc,e.last_seen_utc";
         if(technical) columns += ",e.provider_name,link.link_role,1.0 as confidence";
         if(technical && security) columns += ",e.method#>>'{$principals,SubjectUserName}' as actor,e.method#>>'{$principals,TargetUserName}' as target";
-        return Read(EntityShortSql.Cte("@boundary","@id") + $"""
+        return Read(EntityShortSql.Cte("@boundary", "@id", daily: summaryKeys.Length > 0,
+            exactFilter: " and h.event_id=any(@event_ids)") + $"""
             select distinct {columns},e.time_created_utc as sort_time_utc from short_events e
             join servers s on s.id=e.server_id and s.domain_id=e.domain_id
             cross join entity_keys keys

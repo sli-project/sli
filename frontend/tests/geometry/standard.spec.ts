@@ -111,7 +111,6 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
   await page.route(url => url.pathname.startsWith('/api/'), async route => {
     const { pathname, searchParams } = new URL(route.request().url());
     const problemDetail = pathname.match(/^\/api\/v2\/reports\/security\.problems\/rows\/([12])\/detail$/);
-    const userDetail = pathname.match(/^\/api\/v2\/reports\/ad\.users\.v2\/rows\/(\d+)\/detail$/);
     let body: unknown;
     let status = 200;
     if (pathname === '/api/v1/ui/bootstrap') body = { api_version: 'v1', effective_role: 'admin',
@@ -145,12 +144,6 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
     }
     else if (pathname === '/api/v1/events/1' && firstProblemEvidence > 1 && route.request().method() === 'GET') {
       body = { item: { event_db_id: 1, event_id: 4625, time_created_utc: observed } };
-    }
-    else if (userDetail && route.request().method() === 'GET') {
-      const definition = definitions.get('ad.users.v2')!;
-      body = { ...resultFor(definition, 0), items: [
-        { ...rowFor(definition.columns, Number(userDetail[1]) - 1), entity_id: Number(userDetail[1]), enabled: true },
-      ] };
     }
     else if (pathname === '/api/v2/reports/security.problems/password-coverage' && route.request().method() === 'GET') {
       body = {
@@ -366,11 +359,9 @@ for (const screen of screens) {
       await expect(first.getByText(userDeviationLabel, { exact: true })).toBeVisible();
       const account = first.getByRole('link', { name: 'Объект 1', exact: true });
       await expect(account).toHaveAttribute('href', /^\/app\/entities\/1\?return_to=/);
-      await Promise.all([
-        page.waitForResponse(response => new URL(response.url()).pathname === '/api/v2/reports/ad.users.v2/rows/1/detail' && response.ok()),
-        first.press('Enter'),
-      ]);
+      await first.press('Enter');
       const panel = page.getByRole('dialog', { name: 'Объект 1' });
+      await expect(panel.getByRole('tab', { name: 'Важное', exact: true, selected: true })).toBeVisible();
       await expect(panel.getByRole('listitem').filter({ hasText: userDeviationLabel })).toBeVisible();
       await expect(list).toBeVisible();
       await page.keyboard.press('Escape');
