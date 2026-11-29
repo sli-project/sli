@@ -8641,6 +8641,18 @@
     "key": "file-audit.overview",
     "params": [
       {
+        "key": "show_all_resources",
+        "label": "Show all resources",
+        "kind": "choice",
+        "options": [
+          { "value": "true", "label": "Yes" },
+          { "value": "false", "label": "No" }
+        ],
+        "max_length": 5,
+        "hidden": true,
+        "field_categories": []
+      },
+      {
         "key": "path_search",
         "label": "Path or resource",
         "kind": "text",

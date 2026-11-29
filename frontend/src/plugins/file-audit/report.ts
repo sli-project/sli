@@ -131,7 +131,10 @@ export function fileAuditShare(row: FileAuditRow): string | null {
 export function fileAuditHref(tab: FileAuditTab, params: URLSearchParams, row?: FileAuditRow, extra: Record<string, string | null> = {}): string {
   const query = new URLSearchParams(params);
   for (const key of ["cursor", "detail_row", "snapshot_id", "compare_snapshot_id", "object_path", "view", "page_index"]) query.delete(key);
-  if (tab !== "overview") query.delete("deviations_only");
+  if (tab !== "overview") {
+    query.delete("deviations_only");
+    query.delete("show_all_resources");
+  }
   if (tab !== "overview" && tab !== "actions") query.delete("path_search");
   query.set("tab", tab);
   const share = row ? fileAuditShare(row) : null;
