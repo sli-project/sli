@@ -5,6 +5,7 @@ import { t } from "../../i18n";
 import { formatDateTime } from "../../design-system";
 import { formatDateTime as formatZonedDateTime } from "../../shared/date-time";
 import { useTimeZone } from "../../shared/time-zone";
+import { formatNumber } from "../../shared/format";
 
 type Row = Record<string, unknown>;
 const object = (value: unknown): Row => value && typeof value === "object" ? value as Row : {};
@@ -15,16 +16,24 @@ export function dnsColumnLabel(rows: Row[], timeZone?: string) {
   return dates.length === 1 ? t("reports.ad.additions.dns_on", { date: dates[0] }) : t("reports.ad.additions.dns_label");
 }
 
-export function formatAgentStatus(row: Row, timeZone: string): string {
+export function formatAgentStatus(row: Row, timeZone: string, compact = false): string {
   const agent = object(row.sli_agent);
   const state = agent.state;
   if (state === "absent") return t("reports.ad.additions.agent.absent");
-  if (state !== "installed" && state !== "silent") return t("table.noValue");
+  if (state !== "installed" && state !== "silent") return agent.reason === "ambiguous_binding" || agent.reason === "unbound_registry"
+    ? t("reports.computers.agent_ambiguous") : t("table.noValue");
   const stamp = text(agent.last_seen_utc);
   const label = stamp
     ? t(state === "silent" ? "reports.computers.agent_silent" : "reports.computers.agent_connected", { time: formatZonedDateTime(stamp, timeZone, { withYear: false }) })
     : t(state === "silent" ? "reports.ad.additions.agent.silent" : "reports.computers.registered");
-  return [text(agent.version), label].filter(Boolean).join(" · ");
+  const age = typeof agent.age_seconds === "number" && agent.age_seconds >= 0 ? agent.age_seconds : null;
+  const elapsed = age === null ? null : age >= 86400
+    ? t("reports.computers.agent_age_days", { count: formatNumber(Math.floor(age / 86400)) })
+    : age >= 3600 ? t("reports.computers.agent_age_hours", { count: formatNumber(Math.floor(age / 3600)) })
+    : t("reports.computers.agent_age_minutes", { count: formatNumber(Math.floor(age / 60)) });
+  const status = compact && elapsed
+    ? t(state === "silent" ? "reports.ad.additions.agent.silent" : "reports.computers.registered") : label;
+  return [text(agent.version), status, elapsed].filter(Boolean).join(" · ");
 }
 
 export function AgentStatus({ row }: { row: Row }) {

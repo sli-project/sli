@@ -39,6 +39,23 @@ it("shows observed computer facts and uses dashes for missing inventory cells", 
   const empty = within(screen.getByRole("row", { name: /PC-EMPTY/ }));
   expect(empty.getAllByRole("cell").slice(1).map((cell) => cell.textContent)).toEqual(["—", "—", "—"]);
 });
+it("keeps missing, failed and denied DNS and LAPS facts local to their cells", () => {
+  const columns = ["display_name", "operating_system", "ip_addresses", "laps_state"].map((key): ReportColumnDto =>
+    ({ key, path: key, label: key, kind: "text" }));
+  const rows = [
+    { ...workstation, operating_system: "Windows 11 Pro" },
+    { ...workstation, entity_id: 8, display_name: "PC-DENIED", dns_ip: { state: "denied" }, laps_password_expiration_status: "denied" },
+    { ...workstation, entity_id: 9, display_name: "PC-ERROR", dns_ip: { state: "failed" }, laps_password_expiration_status: "error" },
+  ];
+  render(<DataTable caption="Computers" columns={computerInventoryColumns(columns, "UTC", vi.fn())}
+    rows={rows} rowKey={(row) => String(row.entity_id)}/>);
+  const cells = (name: string) => within(screen.getByRole("row", { name: new RegExp(name) }))
+    .getAllByRole("cell").slice(1).map((cell) => cell.textContent);
+  expect(cells("PC-TEST")).toEqual(["Windows 11 Pro", "—", "—"]);
+  expect(cells("PC-DENIED").slice(1)).toEqual([t("reports.computers.access_denied"), t("reports.computers.access_denied")]);
+  expect(cells("PC-ERROR").slice(1)).toEqual([t("reports.computers.dns_error"), t("reports.computers.laps_error")]);
+});
+
 it("shows the agent version and last contact in the inventory", () => {
   const stamp = "2026-01-12T10:49:00Z";
   const time = formatZonedDateTime(stamp, "UTC", { withYear: false });
@@ -195,7 +212,8 @@ it("keeps identical observations on separate selectable rows for an older respon
 });
 
 it("shows grouped stored logons and pages them independently of the computer list", async () => {
-  const grouped = { ...observation("101", "53"), logon_type: "3", source: "SOURCE-PC / 192.0.2.21", repeat_count: 4 };
+  const grouped = { ...observation("101", "53"), user_display_name: "Alice Morgan",
+    logon_type: "3", source: "SOURCE-PC / 192.0.2.21", repeat_count: 4, source_event_ids: [81, 72, 68, 59] };
   const next = { ...observation("102", "37", 82), user_name: "EXAMPLE\\second" };
   const request = vi.spyOn(api, "reportV2Detail").mockImplementation(async (_key, _row, params) =>
     params.get("cursor") ? page([next]) : page([grouped], "next-group"));
@@ -207,18 +225,37 @@ it("shows grouped stored logons and pages them independently of the computer lis
   </QueryClientProvider>);
   const table = await screen.findByRole("table");
   const row = within(table).getAllByRole("row")[1];
-  expect(row.textContent).toContain("SOURCE-PC");
-  expect(row.textContent).toContain("192.0.2.21");
+  expect(within(row).getByText("Alice Morgan")).toBeTruthy();
   expect(row.textContent).toContain("×4");
-  expect(within(row).getByRole("link", { name: new RegExp(t("reports.computers.open_event")) }).getAttribute("href")).toMatch(/^\/app\/events\/81(?:\?|$)/);
-  expect(within(row).queryByText("#81")).toBeNull();
+  expect(within(row).queryByRole("link")).toBeNull();
+  fireEvent.click(within(row).getByRole("button", { name: t("reports.computers.open_events", { count: 4 }) }));
+  for (const event of [81, 72, 68, 59]) {
+    expect(screen.getByRole("link", { name: "#" + event }).getAttribute("href")?.split("?")[0]).toBe("/app/events/" + event);
+  }
   expect(request.mock.calls[0][1]).toBe("host-1-cGMtdGVzdA");
   expect(request.mock.calls[0][2].get("limit")).toBe("50");
   fireEvent.click(screen.getByRole("button", { name: t("table.next") }));
   await within(table).findByText("EXAMPLE\\second");
   expect(within(table).queryByText("EXAMPLE\\test")).toBeNull();
+  expect(screen.queryByRole("link", { name: "#81" })).toBeNull();
+  expect(within(table).getByRole("link", { name: "#82" }).getAttribute("href")?.split("?")[0]).toBe("/app/events/82");
   const nextParams = request.mock.calls[1][2];
   expect(nextParams.get("cursor")).toBe("next-group");
   expect(nextParams.get("service_logons")).toBe("yes");
   expect(nextParams.get("from")).toBe("2026-01-01T00:00:00Z");
+});
+
+it("retries a failed observation page without showing it as zero observations", async () => {
+  const read = vi.spyOn(api, "reportV2Detail")
+    .mockResolvedValueOnce({ ...page([]), state: "error" })
+    .mockResolvedValueOnce(page([observation("101", "53")]));
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ComputerPanel row={{ ...workstation, computer_key: "7" }} logons logonParams="period=30d"
+      onClose={() => {}} timeZone="UTC"/>
+  </QueryClientProvider>);
+  const retry = await screen.findByRole("button", { name: t("state.retry") });
+  expect(screen.queryByRole("table")).toBeNull();
+  fireEvent.click(retry);
+  expect(await screen.findByRole("link", { name: "#81" })).toBeTruthy();
+  expect(read).toHaveBeenCalledTimes(2);
 });

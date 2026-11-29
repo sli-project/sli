@@ -37,7 +37,9 @@ internal static class NotificationAlert
                     then (select min(hostname) from events where hostname not in ('','-') having count(distinct hostname)=1) end as computer,
                 (select min(ip_address) from events where ip_address not in ('','-','::','0.0.0.0')
                     having count(distinct ip_address)=1) as source_address,
-                public.notification_server_zone()
+                public.notification_server_zone(),
+                (select to_jsonb(j)->>'evidence_at' from public.notification_outbox j
+                    where j.id=@job and j.lease_token=@lease)
             from alert cross join lateral jsonb_to_record(finding) as f(id bigint,rule_code text)
             where finding is not null
             """, db, tx);
@@ -51,6 +53,7 @@ internal static class NotificationAlert
         if (!rows.IsDBNull(3)) finding["source"] = rows.GetString(3);
         else if (!System.Net.IPAddress.TryParse(ProblemJson.Text(finding["source"]), out _)) finding.Remove("source");
         var zone = rows.IsDBNull(4) ? null : AdSnapshotSchedule.FindIanaZone(rows.GetString(4));
+        if (!rows.IsDBNull(5)) finding["notification_evidence_at"] = rows.GetString(5);
         await rows.DisposeAsync();
         if (ProblemPresentation.IsDcCatalogFinding(ProblemJson.Text(finding["rule_code"])))
         {

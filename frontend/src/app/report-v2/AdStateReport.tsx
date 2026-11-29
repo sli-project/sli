@@ -200,8 +200,10 @@ function Parameters({ rows, initialOpen, filters, setFilters, reportKey, params 
   const all = [{ value: "", label: copy("filter.all") }];
   return <>
     <div className="sli-ds-table__toolbar" role="group" aria-label={copy("result")}>
-      {results.map((status) => <button key={status} type="button" className="sli-ds-chip" aria-pressed={status === result}
-        onClick={() => updateFilters({ ...filters, result: status })}>{copy(`filter.${status}`)} <strong>{formatNumber(count(status))}</strong></button>)}
+      {results.map((status) => ({ status, total: count(status) }))
+        .filter(({ status, total }) => status === "all" || status === result || total > 0)
+        .map(({ status, total }) => <button key={status} type="button" className="sli-ds-chip" aria-pressed={status === result}
+          onClick={() => updateFilters({ ...filters, result: status })}>{copy(`filter.${status}`)} <strong>{formatNumber(total)}</strong></button>)}
       <label className="sli-ds-field"><input type="search" maxLength={256} aria-label={copy("search")} placeholder={copy("search")} value={query}
         onChange={(event) => updateFilters({ ...filters, query: event.target.value })}/></label>
       <div className="sli-ds-table__toolbar-choice"><span>{copy("category")}</span><Select label={copy("category")} value={filterCategory} onChange={(value) => updateFilters({ ...filters, category: value })}

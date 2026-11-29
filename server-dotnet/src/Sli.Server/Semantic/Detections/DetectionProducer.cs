@@ -35,6 +35,7 @@ public sealed record DetectionBatch(int Sources=0,int Jobs=0,int Failed=0)
     [System.Text.Json.Serialization.JsonPropertyName("failure_reasons")]
     public JsonObject FailureReasons {get;init;} = new();
     public JsonObject ImportSummary {get;init;} = new();
+    internal JsonArray? DefaultSources { get; init; }
 }
 
 // Runs with the same restricted, non-pooled semantic login as PasswordProducer.
@@ -54,11 +55,12 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
     {
         if(ct.IsCancellationRequested)return new();var diagnostics=new DetectionDiagnostics();D.Require(db.FullState==ConnectionState.Open,"detection_connection_not_idle");var sources=new List<(JsonObject Source,bool Identity)>();JsonObject importSummary=refreshImport?await RefreshImportSummary(db,ct):new();
         bool passwordThresholds;
+        JsonArray defaultSources;
         try { await using(var tx=await db.BeginTransactionAsync(ct)){
             var sql=new DetectionSql(db,tx,diagnostics);
             passwordThresholds=(await sql.Rows("select to_regprocedure('public.password_threshold_pass418(jsonb,text,timestamptz)') is not null as enabled",ct)).Single()["enabled"]!.GetValue<bool>();
-            IEnumerable<JsonNode?> rows=discovered is null ? await sql.Rows("select source from public.default_detection_sources()",ct) : discovered;
-            foreach(var row in rows){var source=row!["source"]!.AsObject();if(D.Text(source["scope"]?["plugin_id"]) is "sli.windows.ad-dc" or "sli.ad-snapshot")sources.Add((source,true));}
+            defaultSources = discovered ?? new JsonArray((await sql.Rows("select source from public.default_detection_sources()", ct)).ToArray());
+            foreach(var row in defaultSources){var source=row!["source"]!.AsObject();if(D.Text(source["scope"]?["plugin_id"]) is "sli.windows.ad-dc" or "sli.ad-snapshot")sources.Add((source,true));}
             foreach(var row in await sql.Rows("select source from public.t109_detection_sources()",ct))sources.Add((row["source"]!.AsObject(),false));importSummary=await ReadImportProgress(sql,ct);await tx.CommitAsync(ct);
         }}catch(OperationCanceledException)when(ct.IsCancellationRequested){throw;}
         catch(Exception error){diagnostics.Add(error);diagnostics.Write("detections");D.Require(db.FullState==ConnectionState.Open,"detection_session_lost");return new(0,0,1){FailureReasons=diagnostics.Counts,ImportSummary=importSummary};}
@@ -92,7 +94,7 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
         }
         if(Work is null || Runtime is null) {
             var result=await RunSources(sources,(source,identity)=>Run(db,source,identity,diagnostics),()=>db.FullState==ConnectionState.Open,ct,diagnostics);
-            return result with {ImportSummary=importSummary};
+            return result with {ImportSummary=importSummary, DefaultSources=defaultSources};
         }
         int added=0,failed=0,completed=0;
         foreach(var (source,identity) in sources) {
@@ -106,7 +108,7 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
             if(batch is null)continue;added+=batch.Jobs;failed+=batch.Failed;completed+=batch.Completed;
             foreach(var (key,value) in batch.FailureReasons)for(int i=0;i<value!.GetValue<int>();i++)diagnostics.Add(new JsonObject{["reason"]=key});
         }
-        return new(sources.Count,added,failed){Completed=completed,FailureReasons=diagnostics.Counts,ImportSummary=importSummary};
+        return new(sources.Count,added,failed){Completed=completed,FailureReasons=diagnostics.Counts,ImportSummary=importSummary,DefaultSources=defaultSources};
     }
     internal static async Task<JsonObject> RefreshImportSummary(NpgsqlConnection db,CancellationToken ct)
     {

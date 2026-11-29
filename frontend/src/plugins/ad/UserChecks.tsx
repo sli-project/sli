@@ -157,7 +157,7 @@ export function UserCheckFilters({ options, selected, total, onChange }: {
   options: ReportOption[]; selected: string; total?: number; onChange: (check: string) => void;
 }) {
   const checks = options.filter(({ count }) => typeof count === "number" && count > 0);
-  if (!checks.length && !selected) return null;
+  if (!selected && (!checks.length || checks.length === 1 && checks[0].count === total)) return null;
   return <div className="sli-ds-header__actions" role="group" aria-label={t("reports.v2.ad.users.v2.params.check.label")}>
     <button type="button" className="sli-ds-chip" aria-pressed={!selected} onClick={() => onChange("")}>
       {t("reports.ad.users.list.all")}{typeof total === "number" ? " " + formatNumber(total) : ""}

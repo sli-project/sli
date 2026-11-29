@@ -331,7 +331,7 @@ public sealed partial class SecurityProblemsV2Tests
         using var description = await host.Client.GetAsync(path + "&id=159", Ct);
         Assert.Equal(HttpStatusCode.OK, description.StatusCode);
         var problem = Assert.Single((await ReportFixture.Body(description))["items"]!.AsArray())!;
-        Assert.Equal("client-159.example.test", problem["actor_text"]!.ToString());
+        Assert.Null(problem["actor_text"]);
         Assert.Contains("user-159", problem["what_happened"]!.ToString());
         Assert.Equal("fixture comment", Assert.Single(problem["status_history"]!.AsArray())!["note"]!.ToString());
         using var evidence = await host.Client.GetAsync("/api/v2/reports/security.problems/rows/159/detail?population=open&limit=20", Ct);

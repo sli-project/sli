@@ -41,7 +41,7 @@ export function StationHardware({ hardware, timeZone }: { hardware: Inventory | 
     </section>)}
     <section><h2>{t("workstations.hardware.history")}</h2><DataTable<HardwareChange>
       caption={t("workstations.hardware.history")} rows={hardware.changes} rowKey={row => row.id}
-      compact density="compact" localPagination emptyContent={t("workstations.hardware.history_empty")} columns={[
+      compact density="compact" localPagination emptyContent={t("workstations.hardware.history_empty", { time: formatDateTime(hardware.observed_at, timeZone, { seconds: true }) })} columns={[
         { key: "time", label: t("workstations.hardware.time"), minWidth: "10rem", value: row => formatDateTime(row.time, timeZone, { seconds: true }) },
         { key: "kind", label: t("workstations.hardware.change"), value: row => t(`workstations.hardware.${row.kind}`) },
         { key: "component", label: t("workstations.hardware.component"), value: row => [hardwareSection(row.section), row.component,

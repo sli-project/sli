@@ -50,6 +50,8 @@ internal static class GpoInventory
             foreach(string field in new[]{"directory_version","sysvol_version"})
                 if(long.TryParse(policy[side].Text(field),NumberStyles.Integer,CultureInfo.InvariantCulture,out long value)&&value>=0)
                     versions[side+"_"+field]=value;
+        versions["sysvol_status"] = GpoPolicyCard.Bounded(policy["source_states"]?["gpt"]?["status"]
+            ?? policy["source_states"]?["sysvol_gpt"]?["status"] ?? policy["gpt"]?["status"]);
         return versions;
     }
 
@@ -57,9 +59,19 @@ internal static class GpoInventory
     {
         var row=Row(policy);
         foreach(var version in Versions(policy)) row[version.Key]=version.Value?.DeepClone();
-        var counts = GpoSettings.RowsFor(settings).CountBy(setting => setting.Text("side")).ToDictionary();
+        ProjectSettingCounts(row, policy, snapshot, GpoSettings.RowsFor(settings));
+        row["unlinked"]=policy.Rows("reasons").Any(reason=>reason.Text("code")=="unlinked");
+        if(row.Number("link_count")==0&&!row.True("unlinked")) row["link_count"]=null;
+        return row;
+    }
+
+    internal static void ProjectSettingCounts(JsonObject row, JsonObject policy, JsonObject snapshot, IEnumerable<JsonObject> settings)
+    {
+        var counts = settings.CountBy(setting => setting.Text("side")).ToDictionary();
         int count = counts.Values.Sum();
-        bool observed = (policy["source_states"]?["report"] ?? snapshot["source_states"]?["report"]).Text("status") == "observed";
+        var reportState = policy["source_states"]?["report"] ?? snapshot["source_states"]?["report"];
+        bool observed = reportState.Text("status") == "observed";
+        row["setting_status"] = GpoPolicyCard.Bounded(reportState?["status"]);
         row["setting_count"] = count > 0 || observed ? JsonValue.Create(count) : null;
         foreach (string side in new[] { "computer", "user" })
         {
@@ -67,9 +79,6 @@ internal static class GpoInventory
             string status = policy[side]?["source_state"].Text("status") ?? "";
             row[side + "_setting_count"] = sideCount > 0 || observed && status is "" or "observed" ? JsonValue.Create(sideCount) : null;
         }
-        row["unlinked"]=policy.Rows("reasons").Any(reason=>reason.Text("code")=="unlinked");
-        if(row.Number("link_count")==0&&!row.True("unlinked")) row["link_count"]=null;
-        return row;
     }
     internal static JsonObject Row(JsonObject g)
     {
@@ -86,6 +95,7 @@ internal static class GpoInventory
         bool unlinked=view is "unlinked" or "unlinked_version_mismatch";
         if(unlinked&&!linksObserved) return (new(),0,true);
         string term = Fold(query);
+        string guidTerm = nameOnly && Guid.TryParse(query, out var guid) ? guid.ToString("D") : term;
         var rows=new List<JsonObject>();
         foreach(var original in snapshot.Rows("gpos"))
         {
@@ -95,7 +105,7 @@ internal static class GpoInventory
             if(view=="linked"&&!linked||unlinked&&(linked||g["source_states"]?["links"].Text("status")!="observed")) continue;
             if(view is "version_mismatch" or "unlinked_version_mismatch"&&!VersionMismatch(g)) continue;
             if (nameOnly
-                ? Fold(g.Text("display_name")).Contains(term, StringComparison.Ordinal) || Fold(g.Text("guid")).Contains(term, StringComparison.Ordinal)
+                ? Fold(g.Text("display_name")).Contains(term, StringComparison.Ordinal) || Fold(g.Text("guid")).Contains(guidTerm, StringComparison.Ordinal)
                 : Contains(g, query)) rows.Add(g);
         }
         rows=rows.OrderBy(g=>g.Rows("reasons").Select(Score).DefaultIfEmpty(1000).Min()).ToList();return (Array(rows.Take(10000)),rows.Count,false);

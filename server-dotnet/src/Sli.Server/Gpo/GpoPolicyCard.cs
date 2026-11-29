@@ -30,14 +30,14 @@ internal static class GpoPolicyCard
         string policyId = policy.Text("id");
 
         var rawSettings = snapshot.Rows("settings").Where(row => row.Text("gpo_id") == policyId).ToArray();
-        var settings = Array(rawSettings.Select(row => Project(row, "id", "side", "setting_name", "category", "extension", "path", "value_display", "audit_mode")));
+        var settings = Array(rawSettings.Select(row => GpoSettings.Project(row, "audit_mode")));
         foreach (var setting in settings.OfType<JsonObject>())
             if (setting.TryGetPropertyValue("audit_mode", out var mode)
                 && (mode is not JsonValue value || !value.TryGetValue<string>(out var mask) || mask is not ("0" or "1" or "2" or "3" or "4")))
                 setting.Remove("audit_mode");
         var settingRows = Array(GpoSettings.RowsFor(rawSettings));
-        var links = Select("links", "scope_name", "order", "enabled", "enforced");
-        var permissions = Select("permissions", "trustee_name", "trustee_sid", "permission", "denied");
+        var rawLinks = snapshot.Rows("links").Where(row => row.Text("gpo_id") == policyId).ToArray();
+        var permissions = Select("permissions", "trustee_name", "trustee_sid", "permission", "denied", "inherited");
         var current = Observation(snapshot, policy);
         if (exact is not null) current["observed_at"] = Iso(exact.ObservedAt);
         var versions = new JsonArray(current);
@@ -48,18 +48,23 @@ internal static class GpoPolicyCard
             versions.Add(Observation(previous, oldPolicy));
 
         bool historyRequested = request.Tab == "changes";
+        var linkPaths = historyRequested ? null : GpoEffectiveAccess.LinkedScopes(snapshot, policyId: policyId);
+        var links = linkPaths is null ? new JsonArray() : Links(linkPaths, rawLinks, policy);
         var data = historyRequested ? new JsonObject() : new JsonObject
         {
             ["settings"] = settings, ["setting_rows"] = settingRows,
             ["links"] = links, ["permissions"] = permissions, ["versions"] = versions,
+            ["aces"] = Aces(snapshot, policyId, permissions),
         };
         var coverage = new JsonObject { ["observed_at_utc"] = snapshot["observed_at"]?.DeepClone() };
         var items = historyRequested && exact is null ? null : new JsonArray(Project(policy, "id", "display_name", "guid", "gpo_status"));
         if (items?[0] is JsonObject item)
         {
+            item["owner"] = Bounded(policy["owner"]?["name"]);
+            item["owner_sid"] = Bounded(policy["owner"]?["sid"]);
             item["unlinked"] = GpoInventory.Reasons(policy, snapshot).OfType<JsonObject>().Any(reason => reason.Text("code") == "unlinked");
-            item["setting_count"] = settingRows.Count > 0 || (policy["source_states"]?["report"] ?? snapshot["source_states"]?["report"]).Text("status") == "observed"
-                ? JsonValue.Create(settingRows.Count) : null;
+            item["link_count"] = rawLinks.Length > 0 || item.True("unlinked") ? JsonValue.Create(rawLinks.Length) : null;
+            GpoInventory.ProjectSettingCounts(item, policy, snapshot, settingRows.OfType<JsonObject>());
         }
         coverage["domain_id"] = domain;
         coverage["snapshot_id"] = exact is null ? pair["snapshot_id"]?.DeepClone() : JsonValue.Create(exact.Id.ToString("D"));
@@ -67,22 +72,26 @@ internal static class GpoPolicyCard
         if (!historyRequested)
         {
             var sources = new JsonObject();
-            foreach (string source in new[] { "report", "links", "permissions" })
+            foreach (string source in new[] { "report", "links", "permissions", "acl" })
                 sources[source] = Bounded(policy["source_states"]?[source]?["status"] ?? snapshot["source_states"]?[source]?["status"]);
             sources["gpt"] = Bounded(policy["source_states"]?["gpt"]?["status"] ?? policy["source_states"]?["sysvol_gpt"]?["status"]);
             coverage["policy_sources"] = sources;
+            coverage["links_truncated"] = linkPaths?["coverage"]?["truncated"]?.DeepClone();
         }
+        JsonObject? window = null;
         if (historyRequested && domain > 0)
         {
             // The history reader uses a half-open interval and PostgreSQL timestamps have microsecond precision.
             var to = exact?.ObservedAt.AddTicks(10) ?? request.To;
             var from = exact is null ? request.From : to - (request.To - request.From);
             var history = await store.PolicyHistoryAsync([domain], from, to, policyId, policy.Text("guid"), ct);
+            window = new JsonObject { ["from_utc"] = Iso(from), ["to_utc_exclusive"] = Iso(to) };
             coverage["policy_history_state"] = history["state"]?.DeepClone();
             var names = rawSettings.ToDictionary(row => row.Text("id"), row => row.Text("setting_name"));
-            var targets = links.OfType<JsonObject>().ToDictionary(row => row.Text("id"), row => row.Text("scope_name"));
+            var targets = rawLinks.ToDictionary(row => row.Text("id"), row => row.Text("scope_name"));
             data["changes"] = Array(history.Rows("items").Where(Displayable).Select(change => {
-                var row = Project(change, "id", "object_id", "object_type", "kind", "field", "observed_at", "before_value", "after_value");
+                var row = Project(change, "id", "object_id", "object_type", "kind", "field", "observed_at",
+                    "before_value", "after_value", "before_sha256", "after_sha256");
                 string? name = change.Text("object_type") switch {
                     "gpo_setting" => names.GetValueOrDefault(change.Text("object_id")),
                     "gpo_link" => targets.GetValueOrDefault(change.Text("object_id")),
@@ -92,11 +101,47 @@ internal static class GpoPolicyCard
                 return row;
             }));
         }
-        return GpoReport.Result("ok", items, coverage, data);
+        return GpoReport.Result("ok", items, coverage, data, window: window);
 
         JsonArray Select(string collection, params string[] fields) => Array(snapshot.Rows(collection)
             .Where(row => row.Text("gpo_id") == policyId)
             .Select(row => Project(row, ["id", .. fields])));
+    }
+
+    static JsonArray Links(JsonObject paths, JsonObject[] rawLinks, JsonObject policy)
+    {
+        var rows = paths.Rows("items").ToArray();
+        var directIds = rows.Where(row => !row.True("inherited")).Select(row => row.Text("link_id")).ToHashSet();
+        var direct = rawLinks.Where(row => !directIds.Contains(row.Text("id"))).Select(link =>
+        {
+            var row = Project(link, "id", "scope_name", "scope_type", "scope_dn", "order", "enabled", "enforced");
+            row["inherited"] = false;
+            row["wmi_filter_id"] = Bounded(policy["wmi_filter_id"]);
+            row["wmi_state"] = Bounded(policy["source_states"]?["wmi_filter"]?["status"]);
+            return row;
+        });
+        return Array(rows.Select(row =>
+        {
+            var projected = Project(row, "id", "scope_name", "scope_type", "scope_dn", "path", "order", "enabled", "enforced",
+                "inherited", "inheritance_blocked", "outcome", "wmi_filter_id", "wmi_name", "wmi_state");
+            projected["wmi_queries"] = Array((row["wmi_queries"] as JsonArray ?? []).Select(Bounded).OfType<JsonNode>());
+            return projected;
+        }).Concat(direct));
+    }
+
+    static JsonArray Aces(JsonObject snapshot, string policyId, JsonArray permissions)
+    {
+        var names = permissions.OfType<JsonObject>().Where(row => row.Text("trustee_name").Length > 0)
+            .ToLookup(row => row.Text("trustee_sid"), row => row.Text("trustee_name"), StringComparer.OrdinalIgnoreCase);
+        return Array(snapshot.Rows("acl").Where(row => row.Text("gpo_id") == policyId)
+            .OrderBy(row => row.Number("ace_index")).Select(ace =>
+            {
+                var row = Project(ace, "id", "ace_index", "trustee_sid", "inherited", "access_mask");
+                row["trustee_name"] = Bounded(JsonValue.Create(names[ace.Text("trustee_sid")].FirstOrDefault()));
+                row["denied"] = ace.Text("access_control_type") switch { "Allow" => false, "Deny" => true, _ => (bool?)null };
+                row["rights"] = Array(GpoEffectiveAccess.Rights(ace).Select(right => (JsonNode)JsonValue.Create(right)!));
+                return row;
+            }));
     }
 
     static bool Displayable(JsonObject change) => (change.Text("object_type"), change.Text("field")) switch

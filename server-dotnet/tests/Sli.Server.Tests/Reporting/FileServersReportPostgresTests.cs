@@ -103,6 +103,26 @@ public sealed class FileServersReportPostgresTests
         using var csv = await host.Client.GetAsync("/api/v2/reports/" + key + "/export.csv?" + filter, ct);
         Assert.Equal(HttpStatusCode.OK, csv.StatusCode);
         Assert.Equal("111", csv.Headers.GetValues("X-Sli-Export-Rows").Single());
+
+        var groupedFilter = filter.Replace("&record_unit=normalized_action", "", StringComparison.Ordinal);
+        using var groupedResponse = await host.Client.GetAsync("/api/v2/reports/" + key + "/data?" + groupedFilter, ct);
+        Assert.Equal(HttpStatusCode.OK, groupedResponse.StatusCode);
+        var groupedPage = await ReportFixture.Body(groupedResponse);
+        var grouped = Assert.Single(groupedPage["items"]!.AsArray(), row => row?["record_unit"]?.ToString() == "file_burst")!;
+        Assert.Equal(3, groupedPage["filtered_count"]!.GetValue<int>());
+        Assert.Contains(groupedPage["items"]!.AsArray(), row => row?["record_unit"]?.ToString() == "saved_event_group");
+        Assert.Equal(110, grouped["burst"]!["files"]!.AsArray().Count);
+        Assert.Equal(110, grouped["burst"]!["operation_counts"]!["write"]!.GetValue<int>());
+
+        const string massKey = "file-audit.mass-operations";
+        await using var massHost = await ReportFixture.Start(FileAuditReportTests.Facts("mass-operations"),
+            new ReportDefinitionRegistry().Get(massKey), nativeReader: reader);
+        using var massResponse = await massHost.Client.GetAsync("/api/v2/reports/" + massKey + "/data?" + groupedFilter, ct);
+        Assert.Equal(HttpStatusCode.OK, massResponse.StatusCode);
+        var massPage = await ReportFixture.Body(massResponse);
+        var massBurst = Assert.Single(massPage["items"]!.AsArray())!;
+        Assert.Equal(grouped["id"]!.ToString(), massBurst["id"]!.ToString());
+        Assert.Equal(110, massBurst["details"]!["distinct_files"]!.GetValue<int>());
     }
 
     [Fact]

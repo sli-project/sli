@@ -349,7 +349,9 @@ it("keeps unassessed observations in the five-column table and filters replicati
   await chooseOption(screen.getByLabelText("Category", { selector: "button" }), "replication");
   expect(within(table).getAllByText("Replication neighbor metadata").length).toBeGreaterThan(0);
   expect(within(table).getByText("Other replication result")).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "Passed 0" }));
+  expect(screen.queryByRole("button", { name: "Passed 0" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Not assessed 1" }));
+  expect(within(table).getByText("Other replication result")).toBeTruthy();
   expect(within(table).queryByText("Replication result")).toBeNull();
   expect(new URLSearchParams(window.location.search).get("domain")).toBe("2");
 });
