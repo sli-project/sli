@@ -8,15 +8,15 @@ namespace Sli.Server.Workstations;
 internal static partial class WorkstationActivityReader
 {
     internal static async Task<WorkstationActivity> ReadAsync(NpgsqlConnection db, ReportQueryContext context,
-        JsonObject station, DateTimeOffset boundary, CancellationToken ct, bool aggregateLaunches = false)
+        JsonObject station, DateTimeOffset boundary, CancellationToken ct, bool aggregateLaunches = false, bool logonsOnly = false)
     {
-        var activities = await ReadPageAsync(db, context, [station], boundary, ct, aggregateLaunches);
+        var activities = await ReadPageAsync(db, context, [station], boundary, ct, aggregateLaunches, logonsOnly: logonsOnly);
         return activities.GetValueOrDefault(station.Text("station_id")!) ?? WorkstationActivity.Rank([],
             Ws.Time(context.Params["period"].Text("from_utc")), Ws.Time(context.Params["period"].Text("to_utc")), "");
     }
 
     internal static async Task<Dictionary<string, WorkstationActivity>> ReadPageAsync(NpgsqlConnection db, ReportQueryContext context,
-        List<JsonObject> stations, DateTimeOffset boundary, CancellationToken ct, bool aggregateLaunches = true, bool highOnly = false)
+        List<JsonObject> stations, DateTimeOffset boundary, CancellationToken ct, bool aggregateLaunches = true, bool highOnly = false, bool logonsOnly = false)
     {
         var from = Ws.Time(context.Params["period"].Text("from_utc"));
         var to = Ws.Time(context.Params["period"].Text("to_utc"));
@@ -42,7 +42,7 @@ internal static partial class WorkstationActivityReader
             where {{alias}}.domain_id=(@p0->>'domain_id')::bigint
                 and {{alias}}.method->>'$server_id'=@p0->>'server_id'
                 and {{alias}}.method#>>'{$origin,source_instance_id}'=@p0->>'source_id'
-                and (@p0->'channels') ? ({{alias}}.method->>'$channel')
+                and {{alias}}.method->>'$channel'=any(array(select jsonb_object_keys(@p0->'channels')))
                 and {{alias}}.method#>>'{$origin,plugin_id}'='sli.workstations' and
             """ : $$"""
             cross join lateral jsonb_to_recordset(@p0 -> (
@@ -51,10 +51,11 @@ internal static partial class WorkstationActivityReader
             )) as s(station_key text,identities boolean)
             where {{alias}}.method#>>'{$origin,plugin_id}'='sli.workstations' and
             """;
-        const string periodSelection = """
-            h.time_created_utc>=@p1 and h.time_created_utc<@p2
-                and h.event_kind in (1102,4624,4625,4688,4719,4720,4732,6416,7045)
-            """;
+        const string period = "h.time_created_utc>=@p1 and h.time_created_utc<@p2";
+        bool groupLaunches = aggregateLaunches && !highOnly && !logonsOnly;
+        string kinds = logonsOnly ? "4624,4625" : groupLaunches ? "1102,4624,4625,4719,4720,4732,6416,7045"
+            : "1102,4624,4625,4688,4719,4720,4732,6416,7045";
+        string periodSelection = $"{period} and h.event_kind in ({kinds})";
         const string historySelection = """
             h.time_created_utc<@p1 and h.time_created_utc<@p2 and h.event_kind in (4688,6416)
                 and h.method->>'$channel'='Security' and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
@@ -96,7 +97,7 @@ internal static partial class WorkstationActivityReader
                 .Select(group => new KeyValuePair<string, JsonNode?>(group.Key,
                     System.Text.Json.JsonSerializer.SerializeToNode(group.Select(row => new { row.station_key, row.identities })))));
         var scopeJson = highOnly ? System.Text.Json.JsonSerializer.SerializeToNode(scope) : DetailScope();
-        object?[] args = [scopeJson, from, to, boundary, WorkstationActivity.ProgramHistory];
+        object?[] args = [scopeJson, from, to, boundary];
         if (highOnly)
         {
             // Older and signed launches still determine when a candidate program was first seen.
@@ -109,21 +110,20 @@ internal static partial class WorkstationActivityReader
                 { ["station_key"] = row.Station, ["bucket"] = row.Bucket }).ToArray())];
         }
 
-        string sourceSql = highOnly ? FleetSource(from < boundary) : $$"""
-            {{Source(periodSelection, daily: from < boundary)}}
-            union all
-            {{Source(historySelection, daily: false, history: true)}}
-            """;
+        string sourceSql = highOnly ? FleetSource(from < boundary) : Source(periodSelection, daily: from < boundary);
+        if (!highOnly && !logonsOnly) sourceSql += "\nunion all\n" + Source(historySelection, daily: false, history: true);
         string programKey = WorkstationActivity.ProgramKeySql("btrim(fields->>'NewProcessName')");
         string currentProgramKey = WorkstationActivity.ProgramKeySql("path");
-        // Only the feed needs a rank bound to every individual event ID.
-        // A UTC day is shorter than the seven-day program reappearance window.
+        // The activity view needs the first and last launch and the total for
+        // each executable and principal. Only the legacy combined view uses
+        // the individual event IDs for journal severity.
         // Project the launch keys before sorting to keep the raw event JSON out of the sort.
         const string process = """
-            event_id=4688 and channel='Security' and provider_name='Microsoft-Windows-Security-Auditing' and first_seen_utc>=@p1
+            h.event_kind=4688 and h.method->>'$channel'='Security'
+                and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
             """;
-        string activitySource = aggregateLaunches && !highOnly ? $$"""
-            select * from source where ({{process}}) is not true
+        string activitySource = groupLaunches ? $$"""
+            select * from source
             union all
             select station_key,identities,min(id),4688,'Security','Microsoft-Windows-Security-Auditing',
                 min(first_seen_utc),max(first_seen_utc),count(*),''::text,
@@ -133,7 +133,6 @@ internal static partial class WorkstationActivityReader
                     'SubjectUserName',subject_name,'SubjectDomainName',subject_domain,'SubjectUserSid',subject_sid)
             from (
                 select station_key,identities,id,first_seen_utc,
-                    date_trunc('day',first_seen_utc,'UTC') as utc_day,
                     case when identities then actor end as actor,
                     case when identities then method->'$principals' end as principals,
                     fields->>'NewProcessName' as path,fields->>'ProcessSignatureStatus' as signature_status,fields->>'ProcessDriveType' as drive_type,
@@ -143,10 +142,10 @@ internal static partial class WorkstationActivityReader
                     case when identities then fields->>'SubjectUserName' end as subject_name,
                     case when identities then fields->>'SubjectDomainName' end as subject_domain,
                     case when identities then fields->>'SubjectUserSid' end as subject_sid
-                from source where {{process}}
+                from ({{Source(period + " and " + process, daily: false)}}) launches_in_period
                 offset 0
             ) launches
-            group by path,utc_day,station_key,identities,actor,principals,signature_status,drive_type,
+            group by path,station_key,identities,actor,principals,signature_status,drive_type,
                 target_name,target_domain,target_sid,subject_name,subject_domain,subject_sid
             """ : "select * from source";
 
@@ -179,7 +178,7 @@ internal static partial class WorkstationActivityReader
                            case when subject_domain is not null and strpos(subject_name,chr(92))=0 and strpos(subject_name,'@')=0
                                 then left(subject_domain||chr(92)||subject_name,256) else subject_name end
                        end as process_user,
-                       case when event.identities and event_id=4625 then
+                       case when event.identities and event_id in (4624,4625) then
                           coalesce({{Principal("IpAddress")}},{{Principal("ClientAddress")}},{{Principal("SourceNetworkAddress")}},
                                    {{Principal("WorkstationName")}},{{Principal("Workstation")}},nullif(nullif(event.source,'-'),''))
                        end as failure_source,
@@ -218,12 +217,6 @@ internal static partial class WorkstationActivityReader
                     and channel='Security' and provider_name='Microsoft-Windows-Security-Auditing'
                 order by station_key,first_seen_utc,id
             ),
-            previous_programs as (
-                select distinct on (station_key,program_key) * from observations
-                where first_seen_utc>=@p1-@p4 and first_seen_utc<@p1 and event_id=4688 and path is not null
-                    and channel='Security' and provider_name='Microsoft-Windows-Security-Auditing'
-                order by station_key,program_key,first_seen_utc desc,id desc
-            ),
             first_program_starts as (
                 select distinct on (station_key,program_key) * from observations
                 where first_seen_utc<@p1 and event_id=4688 and channel='Security'
@@ -240,7 +233,6 @@ internal static partial class WorkstationActivityReader
             )
             select * from observations where first_seen_utc>=@p1
             union all select * from first_process
-            union all select * from previous_programs
             union all select * from first_program_starts
             union all select * from previous_devices
             {{(highOnly ? FleetPresence(from < boundary) : "")}}
@@ -249,7 +241,7 @@ internal static partial class WorkstationActivityReader
         var histories = new Dictionary<string, List<StationObservation>>(StringComparer.Ordinal);
         // The planner underestimates the filtered launch stream. Prefer hashing
         // its groups instead of sorting the stream on disk in the detail transaction.
-        if (aggregateLaunches && !highOnly)
+        if (groupLaunches)
             await Ws.Exec(db, "set local enable_sort=off", ct);
         await using var command = Ws.Command(db, sql, args);
         await using (var reader = await command.ExecuteReaderAsync(ct))
@@ -282,5 +274,6 @@ internal static partial class WorkstationActivityReader
         row.Text(field)?.Trim() is { Length: > 0 } text && text is not ("-" or "—" or "S-1-0-0") ? text : null;
 
     private static string? Clean(NpgsqlDataReader row, int field) =>
-        !row.IsDBNull(field) && row.GetString(field).Trim() is { Length: > 0 } text && text is not ("-" or "—" or "S-1-0-0") ? text : null;
+        !row.IsDBNull(field) && row.GetString(field).Trim() is { Length: > 0 } text && text is not ("-" or "—" or "S-1-0-0")
+            ? field == 9 ? text : text[..Math.Min(text.Length, 512)] : null;
 }

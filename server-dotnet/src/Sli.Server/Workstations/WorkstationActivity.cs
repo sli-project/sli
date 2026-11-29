@@ -29,7 +29,7 @@ internal sealed record StationFact(string Fact, string Severity, string? Object,
 internal sealed record StationProgram(string Name, string Path, bool Writable, DateTimeOffset First, DateTimeOffset Last, long Count, string[] Users, string? Severity);
 internal sealed record StationLogon(string? Account, string? Type, DateTimeOffset First, DateTimeOffset Last, long Count, long Failures, string[] Sources, string? FailureKey);
 internal sealed record StationFailureRows(long[] EventIds, string[] SummaryKeys);
-internal sealed record StationDevice(string? Class, string? Name, DateTimeOffset First, DateTimeOffset Last, long Count, string? Severity);
+internal sealed record StationDevice(string? Class, string? Name, DateTimeOffset First, DateTimeOffset Last, long Count, string? Severity, int DeviceCount);
 
 internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[] programs, StationLogon[] logons, StationDevice[] devices,
     Dictionary<(long?, string?), int> importance, Dictionary<string, StationFailureRows> failureRows)
@@ -39,7 +39,7 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
     private static readonly StringComparer Names = StringComparer.OrdinalIgnoreCase;
     private const string VersionFolder = @"(?i)/(bin/[0-9a-f]{7,64}|(app-|v)[0-9]+([.][0-9]+)+([+-][a-z0-9.-]+)?|[0-9]+([.][0-9]+){2,3}([+-][a-z0-9.-]+)?|chromium(_headless_shell|[-]headless[-]shell)?-[0-9]+)(?=/)";
     private static readonly Regex VersionPath = new(VersionFolder, RegexOptions.CultureInvariant);
-    internal static readonly TimeSpan ProgramHistory = TimeSpan.FromDays(7);
+    private static readonly TimeSpan ProgramHistory = TimeSpan.FromDays(7);
     internal static readonly TimeSpan HighProgramAge = TimeSpan.FromHours(24);
     private static readonly TimeSpan FailureWindow = TimeSpan.FromMinutes(10);
     private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
@@ -91,20 +91,19 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
                 return (Row: row, info.Key, info.Location);
             }).ToArray();
         var firstProgramStart = processRows.GroupBy(process => process.Key, Names)
-            .ToDictionary(group => group.Key, group => group.First().Row.First, Names);
+            .ToDictionary(group => group.Key, group => group.First().Row, Names);
         var writablePrograms = new Dictionary<string, (int Priority, StationFact Fact)>(Names);
         var appDataPrograms = new Dictionary<string, string>(Names);
-        var lastProgramStart = new Dictionary<string, DateTimeOffset>(Names);
         DateTimeOffset? firstProcess = null;
         foreach (var (row, key, location) in processRows)
         {
             firstProcess ??= row.First;
             if (row.First >= from)
             {
-                if (location != ProgramLocation.Other)
+                if (location != ProgramLocation.Other && !(location == ProgramLocation.StandardInstall && row.Signed == true))
                 {
                     int priority = location == ProgramLocation.Suspicious && row.Signed == false
-                        && to - firstProgramStart[key] < HighProgramAge ? High
+                        && to - firstProgramStart[key].First < HighProgramAge ? High
                         : location == ProgramLocation.StandardInstall || row.Signed == true ? Low : Medium;
                     if (priority >= Medium)
                     {
@@ -127,12 +126,10 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
                     }
                     importance[(row.Id, row.SummaryKey)] = priority;
                 }
-                else if (row.First - firstProcess.Value >= ProgramHistory &&
-                    (!lastProgramStart.TryGetValue(key, out var previous) || row.First - previous > ProgramHistory))
+                else if (row.Signed != true && location == ProgramLocation.Other && row.First - firstProcess.Value >= ProgramHistory
+                    && to - row.First <= ProgramHistory && ReferenceEquals(row, firstProgramStart[key]))
                     Flag(row with { Last = row.First, Count = 1 }, "new_program", Medium, row.Path, key);
             }
-            if (!lastProgramStart.TryGetValue(key, out var last) || row.Last > last)
-                lastProgramStart[key] = row.Last;
         }
         var mediumLaunches = writablePrograms.Values.Where(item => item.Priority == Medium).Select(item => item.Fact).ToArray();
         foreach (var (key, (priority, fact)) in writablePrograms)
@@ -190,9 +187,8 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
 
         var programs = processRows.Where(process => process.Row.First >= from).GroupBy(process => process.Key, Names).Select(group =>
             {
-                var first = group.First().Row;
                 return new StationProgram(group.Key.Split('/')[^1], group.MaxBy(process => process.Row.Last).Row.Path!,
-                    group.Any(process => process.Location != ProgramLocation.Other), first.First,
+                    group.Any(process => process.Location != ProgramLocation.Other), firstProgramStart[group.Key].First,
                     group.Max(process => process.Row.Last), group.Sum(process => process.Row.Count),
                     group.Select(process => process.Row.ProcessUser ?? process.Row.Account).OfType<string>()
                         .Distinct(Names).Order(Names).ToArray(),
@@ -213,17 +209,35 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
                     failures.Select(row => row.SummaryKey).OfType<string>().ToArray()));
                 return new StationLogon(group.First().Account, group.Key.LogonType, group.Min(row => row.First), group.Max(row => row.Last),
                     group.Sum(row => row.Count), failures.Sum(row => row.Count),
-                    failures.Select(row => row.Source).OfType<string>().Distinct(Names).Order(Names).ToArray(), failureKey);
+                    group.Select(row => row.Source ?? (row.Code == 4624 && row.LogonType is "2" or "11" ? host : null))
+                        .OfType<string>().Where(source => source.Length > 0).Distinct(Names).Order(Names).ToArray(), failureKey);
             })
             .OrderByDescending(row => row.Last).ThenBy(row => row.Account, Names).ThenBy(row => row.Type, StringComparer.Ordinal).ToArray();
-        var devices = current.Where(row => IsSecurity(row, 6416) && (row.DeviceId is not null || row.Name is not null))
+        var devicesByIdentity = current.Where(row => IsSecurity(row, 6416) && (row.DeviceId is not null || row.Name is not null))
             .GroupBy(row => row.DeviceClass?.Equals("AudioEndpoint", StringComparison.OrdinalIgnoreCase) == true && row.Name is not null
                 ? "audio\n" + row.Name : row.DeviceId ?? row.DeviceClass + "\n" + row.Name, Names)
-            .OrderByDescending(group => group.Any(row => row.DeviceId is not null && UsbStorage(row)))
-            .ThenByDescending(group => group.Max(row => row.Last)).ThenBy(group => group.Last().Name, Names)
-            .Select(group => new StationDevice(group.Last().DeviceClass, group.Last().Name ?? group.Last().DeviceId,
-                group.First().First, group.Max(row => row.Last), group.Sum(row => row.Count),
-                Severity(group.Max(row => importance.GetValueOrDefault((row.Id, row.SummaryKey)))))).ToArray();
+            .Select(group =>
+            {
+                var last = group.Last();
+                var device = new StationDevice(last.DeviceClass, last.Name ?? last.DeviceId, group.First().First,
+                    group.Max(row => row.Last), group.Sum(row => row.Count),
+                    Severity(group.Max(row => importance.GetValueOrDefault((row.Id, row.SummaryKey)))), 1);
+                bool usb = last.DeviceId?.StartsWith(@"USB\", StringComparison.OrdinalIgnoreCase) == true
+                    || last.DeviceId?.StartsWith(@"HID\", StringComparison.OrdinalIgnoreCase) == true
+                    || last.DeviceId?.StartsWith(@"USBSTOR\", StringComparison.OrdinalIgnoreCase) == true;
+                return (Group: usb && last.Name is not null ? (last.DeviceClass + "\n" + last.Name) : group.Key, Device: device);
+            });
+        var devices = devicesByIdentity.GroupBy(row => row.Group, Names).Select(group => group.Select(row => row.Device))
+            .Select(group =>
+            {
+                var representative = group.MaxBy(row => row.Last)!;
+                return representative with
+                {
+                    First = group.Min(row => row.First), Count = group.Sum(row => row.Count), DeviceCount = group.Count(),
+                    Severity = group.Select(row => row.Severity).FirstOrDefault(severity => severity is not null)
+                };
+            })
+            .OrderByDescending(row => row.Severity is not null).ThenByDescending(row => row.Last).ThenBy(row => row.Name, Names).ToArray();
         var ranked = facts.OrderByDescending(entry => entry.Key.Priority).ThenByDescending(entry => entry.Value.Last)
             .ThenBy(entry => entry.Key.Fact, StringComparer.Ordinal).ThenBy(entry => entry.Key.Key, StringComparer.Ordinal)
             .Select(entry => entry.Value).ToArray();

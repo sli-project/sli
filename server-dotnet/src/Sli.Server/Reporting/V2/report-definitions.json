@@ -13557,7 +13557,7 @@
         "label": "Программа",
         "kind": "text",
         "field_categories": [],
-        "max_length": 256,
+        "max_length": 1024,
         "hidden": true
       },
       {

@@ -33,9 +33,11 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
                         int start = message.IndexOf("plan:\n{", StringComparison.Ordinal);
                         if (start < 0) return;
                         var plan = JsonNode.Parse(message[(start + 6)..])!;
-                        if (!IsListPlan(plan)) return;
+                        if (!IsReportPlan(plan)) return;
                         plans.Add(plan);
-                        output.WriteLine(message[..start].TrimEnd());
+                        string kind = plan.Text("Query Text") is { } query && query.Contains("window_event", StringComparison.Ordinal)
+                            ? "seek" : "read";
+                        output.WriteLine($"{kind} {message[..start].TrimEnd()}, {Blocks(plan["Plan"]!)} blocks");
                     };
                     await Ws.Exec(db, """
                         load 'auto_explain';
@@ -142,12 +144,90 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
         Assert.Equal(60000L, await Ws.Scalar(owner, "select count(*) from event_hot where time_created_utc>=@p0 and time_created_utc<@p1", ct, from, to));
     }
 
-    private static async Task SeedHistory(NpgsqlConnection db, JsonObject sample, DateTimeOffset from, CancellationToken ct)
+    [Fact]
+    public async Task Station_event_pages_bound_reads_for_thirty_days_of_process_starts()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var sample = await NativeWorkstationsReportFixture.SeedAsync(owner, ct, count: 2);
+        var to = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-25), TimeSpan.Zero);
+        var from = to.AddDays(-30);
+        await SeedHistory(owner, sample, from, ct, days: 30);
+
+        var plans = new List<JsonNode>();
+        await using var dataSource = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(fixture.Pg.ConnectionString)
+            { Pooling = true, MaxPoolSize = 1 }.ConnectionString);
+        var ownerId = Assert.IsType<Guid>(await Ws.Scalar(owner, "select id from sli_p04_test_owner", ct));
+        var connections = new Connections(dataSource, ownerId, plans, output);
+        var definitions = new ReportDefinitionRegistry();
+        var facts = new ReportFixture.FactsRepo(WorkstationWorkspaceTests.AuthorizedFacts());
+        var settings = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            { ["Sli:Storage:HotRetentionDays"] = "60" }).Build();
+        var runner = new ReportRunner(new ReportDatabase(connections), settings);
+        var database = new SemanticDatabase(connections);
+        var journal = new EventsJournalReader(runner, facts, database, new BuiltinReportExports(runner, facts, null!, database));
+        var reader = new WorkstationWorkspaceReader(connections, facts, journal, definitions);
+        await using var host = await ReportFixture.Start(facts.Value, definitions.Get("workstations.overview"),
+            nativeReader: reader, workstationRoutes: true);
+        string detail = $"/api/v2/reports/workstations.overview/rows/{sample.Text("station_id")}/detail?period=custom&from="
+            + Uri.EscapeDataString(from.ToString("O")) + "&to=" + Uri.EscapeDataString(to.ToString("O"));
+
+        async Task<JsonNode> Read(string label, string query, long bufferBudget, double rowBudget)
+        {
+            plans.Clear();
+            var watch = Stopwatch.StartNew();
+            using var response = await host.Client.GetAsync(detail + query, ct);
+            var result = await ReportFixture.Body(response);
+            Assert.True(response.StatusCode == HttpStatusCode.OK && result.Text("state") == "ok", result.ToJsonString());
+            var detailResult = result["detail"]!;
+            Assert.True(detailResult["events"].Text("state") is "ok" or "empty",
+                $"Station request took {watch.Elapsed.TotalMilliseconds:F0} ms. {detailResult["events"]!.ToJsonString()}");
+            var relevant = plans.Where(plan => Nodes(plan["Plan"]!).Any(node =>
+                node.Text("Relation Name")?.StartsWith("ws29_hot_", StringComparison.Ordinal) == true)).ToArray();
+            Assert.NotEmpty(relevant);
+            long blocks = relevant.Sum(plan => Blocks(plan["Plan"]!));
+            double rows = relevant.SelectMany(plan => Nodes(plan["Plan"]!))
+                .Where(node => node.Text("Relation Name")?.StartsWith("ws29_hot_", StringComparison.Ordinal) == true).Sum(Examined);
+            output.WriteLine($"{label}: {watch.Elapsed.TotalMilliseconds:F0} ms, {blocks} blocks, {rows:F0} rows");
+            Assert.True(blocks < bufferBudget && rows < rowBudget, $"Workstation event request used {blocks} blocks and read {rows:F0} rows.");
+            return detailResult;
+        }
+
+        // The initial seek may scan one daily partition. A cursor near a
+        // date boundary may touch two while retaining the same buffer budget.
+        var first = (await Read("First event page", "&detail_part=events&event_limit=25", 2500, 10000))["events"]!;
+        Assert.Equal(25, first["items"]!.AsArray().Count);
+        Assert.Null(first["filtered_count"]);
+        Assert.True(first["has_more"]!.GetValue<bool>());
+        string cursor = Uri.EscapeDataString(first.Text("next_cursor")!);
+        var second = (await Read("Next event page", "&detail_part=events&event_limit=25&event_cursor=" + cursor, 2500, 19000))["events"]!;
+        Assert.Equal(25, second["items"]!.AsArray().Count);
+        var firstIds = first["items"]!.AsArray().Select(row => row.Number("id")).ToArray();
+        var secondIds = second["items"]!.AsArray().Select(row => row.Number("id")).ToArray();
+        Assert.All(firstIds.Concat(secondIds), id => Assert.True(id > 0));
+        Assert.Empty(firstIds.Intersect(secondIds));
+
+        string byProgram = "&detail_part=events&event_limit=1&program=" + Uri.EscapeDataString(@"D:\Temp\repeat.exe");
+        var filtered = (await Read("First program event page", byProgram, 2500, 600))["events"]!;
+        Assert.Equal(@"D:\Temp\repeat.exe", Assert.Single(filtered["items"]!.AsArray())!["workstation_event"].Text("image_path"));
+        Assert.True(filtered["has_more"]!.GetValue<bool>());
+        var last = (await Read("Next program event page", byProgram + "&event_cursor=" + Uri.EscapeDataString(filtered.Text("next_cursor")!), 2500, 600))["events"]!;
+        Assert.Single(last["items"]!.AsArray());
+        Assert.False(last["has_more"]!.GetValue<bool>());
+
+        var activity = await Read("Station activity", "&detail_part=activity", 65000, 300000);
+        Assert.Equal(270000L, activity["activity"]!["programs"]!.AsArray().Sum(row => row!.Number("count")));
+        Assert.Equal(1, activity["station"]!.Number("high_count"));
+    }
+
+    private static async Task SeedHistory(NpgsqlConnection db, JsonObject sample, DateTimeOffset from, CancellationToken ct, int days = 7)
     {
         var origin = new JsonObject { ["plugin_id"] = "sli.workstations", ["source_instance_id"] = sample.Text("source_instance_id") };
         var method = new JsonObject { ["$origin"] = origin, ["$server_id"] = sample.Number("server_id"),
             ["$channel"] = "Security", ["$provider"] = "Microsoft-Windows-Security-Auditing" };
-        for (int day = 0; day < 7; day++)
+        for (int day = 0; day < days; day++)
         {
             string table = "ws29_hot_" + day;
             var start = from.AddDays(day);
@@ -158,15 +238,16 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
                 create table {{table}} (like event_hot including defaults including constraints);
                 insert into {{table}}(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
                 select 20000000+@p0*10000+n,@p1+n*interval '8 seconds',4688,@p2,@p3,@p4,'{}',
-                    jsonb_build_object('NewProcessName',case when @p0=6 and n=1 then 'D:\Temp\new.exe'
-                        when @p0=0 and n=1 or @p0=6 and n=2 then 'D:\Temp\repeat.exe'
+                    jsonb_build_object('NewProcessName',case when @p0=@p5 and n=1 then 'D:\Temp\new.exe'
+                        when @p0=0 and n=1 or @p0=@p5 and n=2 then 'D:\Temp\repeat.exe'
                         else 'C:\Program Files\Example\ordinary.exe' end,
-                        'ProcessSignatureStatus',case when @p0=6 and n in (1,2) or n%10=0 then 'unsigned' else 'signed' end)
-                from generate_series(1,case when @p0=6 then 6000 else 9000 end) n;
+                        'ProcessSignatureStatus',case when @p0=@p5 and n in (1,2) or n%10=0 then 'unsigned' else 'signed' end,
+                        'TargetUserName',case when @p5=29 then 'example-'||(n%40) end)
+                from generate_series(1,case when @p0=6 and @p5=6 then 6000 else 9000 end) n;
                 alter table {{table}} owner to adlog_storage_owner;
                 alter table event_hot attach partition {{table}} for values from ('{{lower}} 00:00:00+00') to ('{{upper}} 00:00:00+00');
                 analyze {{table}};
-                """, ct, day, start, sample.Number("domain_id"), sample.Text("host_name"), method);
+                """, ct, day, start, sample.Number("domain_id"), sample.Text("host_name"), method, days - 1);
         }
         await Ws.Exec(db, """
             insert into sli_agent_audit(action,actor,target)
@@ -184,8 +265,9 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
             foreach (var node in Nodes(child!)) yield return node;
     }
 
-    private static bool IsListPlan(JsonNode plan) => plan.Text("Query Text") is { } query
-        && (query.Contains("workstation_row", StringComparison.Ordinal) || query.Contains("station_key", StringComparison.Ordinal));
+    private static bool IsReportPlan(JsonNode plan) => plan.Text("Query Text") is { } query
+        && (query.Contains("workstation_row", StringComparison.Ordinal) || query.Contains("station_key", StringComparison.Ordinal)
+            || query.Contains("window_event", StringComparison.Ordinal) || query.Contains("with short_events", StringComparison.Ordinal));
 
     private static long Blocks(JsonNode node) => node.Number("Shared Hit Blocks") + node.Number("Shared Read Blocks");
     private static double Examined(JsonNode node)

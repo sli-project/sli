@@ -284,14 +284,16 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
             ? new(useJournal && c.Action == "view" && c.Params.Text("collapse") != "off", expand, before, view, result, pivot, domain)
                 {
                     ServerId = c.WorkstationServerId, SourceInstanceId = source, SourcePlugin = plugin, StationProgram = c.WorkstationProgram,
+                    StationPageChannels = c.WorkstationPageChannels,
                     WorkstationFailures = c.WorkstationFailures,
                     SourceExport = c.Action == "export",
                     EventCode = eventCode, Computer = string.IsNullOrEmpty(computer) ? null : computer,
                     SourceIp = string.IsNullOrEmpty(sourceIp) ? null : sourceIp,
                     IncludePeriodMetadata = interactive, Part = part,
                     HideOpenEvidenceFor = !finding.HasValue && c.Params.Text("hide_open_problem_evidence") == "on" ? c.Access : null,
-                    PageOnly = c.Action == "view" && c.WorkstationServerId is null && source is null && before is null
-                        && (!interactive || expand.HasValue || c.Paging.Cursor is not null || part == JournalPart.Rows),
+                    PageOnly = c.WorkstationPageChannels is not null ||
+                        c.Action == "view" && c.WorkstationServerId is null && source is null && before is null
+                            && (!interactive || expand.HasValue || c.Paging.Cursor is not null || part == JournalPart.Rows),
                 } : null;
     }
 
