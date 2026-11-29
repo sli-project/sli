@@ -460,10 +460,16 @@ public sealed partial class ProblemQueuePagingTests
             var result = await repository.FindingsAsync(request, access, ct);
             return result["items"]!.AsArray().Select(row => row!["id"]!.GetValue<long>()).ToArray();
         }
-        Assert.Contains(207L, await Findings(query, all));
-        Assert.Contains(206L, await Findings(query, scoped));
-        Assert.DoesNotContain(207L, await Findings(query, scoped));
-        Assert.DoesNotContain(210L, await Findings(query, all));
+        foreach (bool grouped in new[] { false, true })
+        {
+            var request = query with { GroupQueue = grouped };
+            var allFindings = await Findings(request, all);
+            var scopedFindings = await Findings(request, scoped);
+            Assert.Contains(207L, allFindings);
+            Assert.Contains(206L, scopedFindings);
+            Assert.DoesNotContain(207L, scopedFindings);
+            Assert.DoesNotContain(210L, allFindings);
+        }
         var detail = SecurityProblemsReader.Input(context, "207") with { Compact = true };
         Assert.Equal(207L, Assert.Single(await Findings(detail, all)));
         Assert.Empty(await Findings(detail, scoped));
