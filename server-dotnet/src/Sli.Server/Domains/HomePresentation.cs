@@ -48,7 +48,7 @@ internal static class HomePresentation
             var addresses = totals?["addresses"] is null ? password.Number("addresses") : totals.Number("addresses");
             var name = accounts > 1
                 ? NumberMessage(query.OpenQueue && totals?["accounts"] is null ? "sample_accounts" : "accounts", accounts)
-                : DisplayName(totals.Text("account") ?? password.Text("account"));
+                : ProblemPresentation.EscapePasswordAccount(DisplayName(totals.Text("account") ?? password.Text("account")), limit: 512);
             string? title = Title();
 
             var attempts = totals?["attempts"] is null ? password.Number("attempts") : totals.Number("attempts");

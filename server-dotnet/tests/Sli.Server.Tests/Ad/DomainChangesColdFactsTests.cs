@@ -201,6 +201,60 @@ public sealed class DomainChangesColdFactsTests
         Assert.Equal(5000L, AdJson.Int(individual, "filtered_count"));
         Assert.All(individual["items"]!.AsArray(), item => Assert.Null(item!["repeat_count"]));
 
+        var lockoutsFrom = DateTimeOffset.Parse("2026-11-27T08:04:00+07:00");
+        var lockoutsTo = DateTimeOffset.Parse("2026-11-27T23:07:00+07:00");
+        var labWindow = new AdPeriod(lockoutsFrom, lockoutsTo.AddHours(1));
+        await PostCollectionPostgres.Sql(db, "update servers set hostname='LAB-DC01' where id=1", ct);
+        await AdJson.ReadAsync(db, """
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+            select 6000+n,$1::timestamptz+($2::timestamptz-$1::timestamptz)*n/9,4740,domain_id,'S-1-0-0','Guest',source,computer,
+                jsonb_set(method,'{$principals}',jsonb_build_object(
+                    'SubjectUserSid','S-1-0-0','SubjectUserName','LAB-DC01$','TargetUserName','Guest','TargetSid',$3::text)),outcome,fields
+            from event_cold_facts cross join generate_series(0,9) n where event_id=1
+            """, ct, lockoutsFrom.UtcDateTime, lockoutsTo.UtcDateTime, Target);
+        await PostCollectionPostgres.Sql(db, """
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+            select 6100+n,time_created_utc,code,domain_id,actor,target,source,computer,method,outcome,'{"CallerComputerName":"n7e0278"}'::jsonb
+            from event_cold_facts cross join (values (0,4625),(1,4776)) as auth(n,code) where event_id=6000;
+            create table finding_event_details337(event_db_id bigint, finding_id bigint);
+            create table findings_active(id bigint, rule_code text, severity text, domain_id bigint, published boolean);
+            create table semantic_suppressions(finding_id bigint, kind text, state text, expires_at timestamptz, semantic_type text);
+            create function is_semantic_finding_published_v1(bigint) returns boolean language sql as
+            $$select published from findings_active where id=$1$$;
+            create function semantic_finding_in_domains_v265(bigint,bigint[]) returns boolean language sql as
+            $$select domain_id=any($2) from findings_active where id=$1$$;
+            create function semantic_finding_suppressed_v160(bigint,text) returns boolean language sql as $$select false$$;
+            insert into findings_active values
+                (1689,'synthetic.lockout','high',7,true),
+                (1690,'synthetic.lockout','critical',8,true),
+                (1691,'synthetic.lockout','critical',7,false),
+                (1692,'synthetic.lockout','critical',7,true);
+            insert into finding_event_details337 values (6000,1689),(6001,1690),(6002,1691),(6100,1692);
+            """, ct);
+        var labRequest = Request(limit: 25, filters: changes) with { Period = labWindow };
+        watch.Restart();
+        var lab = await current.ReadAsync(labRequest with { ChangeProblemDomains = [7] }, false, ct);
+        watch.Stop();
+        TestContext.Current.TestOutputHelper?.WriteLine($"Domain changes, ten LAB Guest lockouts across 15 h 03 min, with an unrelated 4625/4776 pair: {watch.Elapsed.TotalMilliseconds:F1} ms");
+        var guest = Assert.Single(lab["items"]!.AsArray())!.AsObject();
+        Assert.Equal(4740L, AdJson.Int(guest, "event_id"));
+        Assert.Equal(10L, AdJson.Int(guest, "repeat_count"));
+        Assert.Equal(lockoutsFrom, guest.Time("first_seen_utc"));
+        Assert.Equal(lockoutsTo, guest.Time("time_created_utc"));
+        Assert.Equal(10L, AdJson.Int(lab["change_counts"], "accounts"));
+        Assert.Equal(1L, AdJson.Int(lab, "filtered_count"));
+        Assert.Equal(1689L, AdJson.Int(guest["change_problem"], "id"));
+        Assert.Equal("high", AdJson.Text(guest["change_problem"], "severity"));
+        Assert.Null(Assert.Single((await current.ReadAsync(labRequest, false, ct))["items"]!.AsArray())!["change_problem"]);
+        var labMembers = await current.ReadAsync(labRequest with
+        {
+            ChangeProblemDomains = [7],
+            Filters = new JsonObject { ["changes_view"] = "all", ["repeat_mode"] = "collapsed", ["batch"] = 6009L },
+        }, false, ct);
+        var allLockouts = labMembers["items"]!.AsArray();
+        Assert.Equal(10, allLockouts.Count);
+        Assert.Equal(6000L, AdJson.Int(Assert.Single(allLockouts, item => item!["change_problem"] is not null), "event_db_id"));
+
         const string before = "previous@example.test", after = "current@example.test";
         const string guid = "55555555-1111-4222-9000-555555555555";
         const string firstManifest = "55555555-1111-4222-9000-555555555556";

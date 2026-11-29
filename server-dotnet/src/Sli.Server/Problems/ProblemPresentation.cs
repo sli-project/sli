@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -107,11 +108,30 @@ public static class ProblemPresentation
         var names = ProblemJson.Array(facts?["accounts"] ?? aliases?["accounts"])
             .Select(ProblemJson.Text).Prepend(ProblemJson.Text(facts?["account"]))
             .Where(name => !string.IsNullOrWhiteSpace(name)).Distinct(StringComparer.OrdinalIgnoreCase);
-        return new JsonArray(names.Select(name => (JsonNode?)JsonValue.Create(name)).ToArray());
+        return new JsonArray(names.Select(name => (JsonNode?)JsonValue.Create(EscapePasswordAccount(name))).ToArray());
     }
 
     internal static bool IsDcCatalogFinding(string rule) => rule is "semantic.security.dc_scheduled_task_created" or "semantic.security.dc_service_installed";
     internal static bool IsPasswordFinding(string rule) => rule is "semantic.qw.password-brute-force" or "semantic.qw.password-spray";
+
+    internal static string? EscapePasswordAccount(string? name, int limit = 2048)
+    {
+        if (name is null) return null;
+        bool unreadable = name.All(c => c == '?') || Regex.IsMatch(name,
+            @"^[Ïï]»¿|(?:§[\u00C0-\u00FF]){2}|(?:[РС][\u0400-\u045f\u2010-\u203f]){2}|(?:[ÐÑ][\u0080-\u00bf\u2010-\u203f]){2}|[ÃÂ][\u0080-\u00bf]");
+        if (!unreadable && !name.Contains('\uFFFD')) return name;
+        var escaped = new StringBuilder();
+        foreach (var rune in name.EnumerateRunes())
+        {
+            string part = rune.Value == 0xfffd || unreadable && (rune.Value is < 32 or > 126 or '?')
+                ? rune.Value <= 0xffff ? $"\\u{rune.Value:X4}" : $"\\U{rune.Value:X8}"
+                : rune.ToString();
+            if (escaped.Length + part.Length > limit) break;
+            escaped.Append(part);
+        }
+        return escaped.ToString();
+    }
+
     private static bool MultiAddressSpray(JsonObject finding) =>
         ProblemJson.Text(finding["rule_code"]) == "semantic.qw.password-spray" &&
         ProblemJson.Bool(finding["presentation_facts"]?["campaign"]) &&
@@ -160,6 +180,10 @@ public static class ProblemPresentation
             parameters["actor"] = Name(finding["identity_context"]?["actor"]?["label"] ?? finding["actor"] ?? finding["presentation_facts"]?["actor"]);
             parameters["account"] = Name(finding["presentation_facts"]?["account"] ?? finding["account"] ?? finding["target"]);
             parameters["target"] = Name(finding["target"]);
+            if (IsPasswordFinding(ProblemJson.Text(finding["rule_code"]))) {
+                parameters["account"] = EscapePasswordAccount((string?)parameters["account"]);
+                parameters["target"] = EscapePasswordAccount((string?)parameters["target"]);
+            }
             var hosts = ProblemJson.Array(finding["evidence"]).OfType<JsonObject>().Select(e => Name(e["hostname"])).Where(h => h is not null).Distinct().ToArray();
             parameters["computer"] = Name(finding["computer"] ?? finding["hostname"] ?? finding["presentation_facts"]?["computer"]) ?? (hosts.Length == 1 ? hosts[0] : null);
             if (parameters["computer"] is null && ProblemJson.Text(finding["rule_code"]).StartsWith("semantic.qw.agent-", StringComparison.Ordinal)) parameters["computer"] = Name(finding["target"]);

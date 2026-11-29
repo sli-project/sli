@@ -75,6 +75,11 @@ internal static class WorkstationHardwareInventory
                     var was = old[field];
                     // Missing values establish neither a transition nor a removal.
                     if (field is "id" or "disk_id" or "partition" or "system" || was is null || now is null || JsonNode.DeepEquals(was, now)) continue;
+                    if (field is "model" or "serial" or "manufacturer" &&
+                        (FirmwareText(Ws.Text(old, field)) is null || FirmwareText(Ws.Text(current, field)) is null)) continue;
+                    // Older agents could report the controller interface when the actual disk bus was unavailable.
+                    if (section == "disk" && field == "interface" &&
+                        (Ws.Text(old, field) is "IDE" or "SCSI" || Ws.Text(current, field) is "IDE" or "SCSI")) continue;
                     bool version = field is "version" or "tpm_version";
                     bool replacement = field is "serial" or "model" or "mac";
                     string? severity = (section, field) switch
@@ -93,8 +98,16 @@ internal static class WorkstationHardwareInventory
         return changes;
     }
 
-    private static string? ComponentName(JsonObject row) => Ws.Text(row, "model") ?? Ws.Text(row, "name")
-        ?? Ws.Text(row, "mount") ?? Ws.Text(row, "slot") ?? Ws.Text(row, "serial");
+    private static string? ComponentName(JsonObject row) => FirmwareText(Ws.Text(row, "model")) ?? Ws.Text(row, "name")
+        ?? Ws.Text(row, "mount") ?? Ws.Text(row, "slot") ?? FirmwareText(Ws.Text(row, "serial"));
+
+    private static string? FirmwareText(string? value) => value?.Trim().ToUpperInvariant() switch
+    {
+        "" or "DEFAULT STRING" or "UNDEFINED" or "UNKNOWN" or "NOT SPECIFIED" or "NOT APPLICABLE" or "NONE"
+            or "SYSTEM PRODUCT NAME" or "SYSTEM SERIAL NUMBER" or "SYSTEM MANUFACTURER"
+            or "TO BE FILLED BY O.E.M." or "TO BE FILLED BY OEM" => null,
+        _ => value,
+    };
 
     internal static async Task StoreAsync(NpgsqlConnection db, NpgsqlTransaction tx, WorkstationJournalScope scope,
         Guid source, Guid packetId, DateTimeOffset observedAt, JsonObject inventory, CancellationToken ct)
@@ -161,6 +174,29 @@ internal static class WorkstationHardwareInventory
         command.Parameters.AddWithValue("from", Iso8601.ParseUtc(context.Params["period"]!["from_utc"]!.GetValue<string>()).UtcDateTime);
         command.Parameters.AddWithValue("to", Iso8601.ParseUtc(context.Params["period"]!["to_utc"]!.GetValue<string>()).UtcDateTime);
         return await command.ExecuteScalarAsync(ct) is string result ? JsonNode.Parse(result)!.AsObject() : null;
+    }
+
+    internal static async Task AddChangeFlagsAsync(NpgsqlConnection db, NpgsqlTransaction tx, ReportQueryContext context,
+        List<JsonObject> stations, CancellationToken ct)
+    {
+        var scoped = stations.Where(station => Ws.Number(station, "server_id") > 0 && Ws.Number(station, "domain_id") > 0
+            && Guid.TryParse(station.Text("source_instance_id"), out _)).ToArray();
+        if (scoped.Length == 0) return;
+        await using var command = new NpgsqlCommand($"""
+            select p.ordinal,exists(select 1 from {Changes} c
+                where c.server_id=i.server_id and c.domain_id=i.domain_id and c.source_id=i.source_id
+                and c.observed_at>=@from and c.observed_at<@to)
+            from unnest(@servers::bigint[],@domains::bigint[],@sources::uuid[])
+                with ordinality as p(server_id,domain_id,source_id,ordinal)
+            join {Latest} i using(server_id,domain_id,source_id)
+            """, db, tx);
+        command.Parameters.AddWithValue("servers", scoped.Select(station => Ws.Number(station, "server_id")).ToArray());
+        command.Parameters.AddWithValue("domains", scoped.Select(station => Ws.Number(station, "domain_id")).ToArray());
+        command.Parameters.AddWithValue("sources", scoped.Select(station => Guid.Parse(station.Text("source_instance_id")!)).ToArray());
+        command.Parameters.AddWithValue("from", Ws.Time(context.Params["period"].Text("from_utc")).UtcDateTime);
+        command.Parameters.AddWithValue("to", Ws.Time(context.Params["period"].Text("to_utc")).UtcDateTime);
+        await using var projected = await command.ExecuteReaderAsync(ct);
+        while (await projected.ReadAsync(ct)) scoped[projected.GetInt64(0) - 1]["hardware_changed"] = projected.GetBoolean(1);
     }
 
     private static void BindStation(NpgsqlCommand command, long server, long domain, Guid source)

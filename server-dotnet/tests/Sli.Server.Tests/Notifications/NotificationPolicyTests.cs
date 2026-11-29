@@ -89,6 +89,27 @@ public class NotificationPolicyTests
         Assert.False(Sli.Server.Access.ResourceAccessDecisions.ReportAction(Decision("all","technical"),"security.queue","view",null,fields).Allowed);
         Assert.False(Sli.Server.Access.ResourceAccessDecisions.ReportAction(Decision("domain","security"),"security.queue","view",null,fields).Allowed);
     }
+
+    [Theory]
+    [InlineData("en", "Event: 29.11 06:12", "Detected: 29.11 08:20")]
+    [InlineData("ru", "Событие: 29.11 06:12", "Обнаружено: 29.11 08:20")]
+    public void Delayed_alert_shows_event_and_detection_times(string language, string eventTime, string detectedTime)
+    {
+        var detected = new DateTime(2026, 11, 29, 1, 20, 0, DateTimeKind.Utc);
+        var job = new NotificationJob(Guid.Empty, Guid.Empty, 1, "semantic_finding", Guid.Empty, 1, 1,
+            Guid.Empty, detected, "high", "pipeline_delay", 128);
+        var finding = new JsonObject
+        {
+            ["id"] = 42, ["rule_code"] = "semantic.qw.password-brute-force",
+            ["notification_evidence_at"] = "2026-11-28T23:12:00Z"
+        };
+        var access = ProblemLifecycleTests.Access("security.queue", fields: ["security"]);
+        string message = NotificationMessage.Format(job, "https://sli.invalid", finding, access, language,
+            TimeZoneInfo.FindSystemTimeZoneById("Asia/Bangkok"));
+        Assert.Contains(eventTime, message);
+        Assert.Contains(detectedTime, message);
+        Assert.Contains("/report/security.problems?id=42", message);
+    }
     [Theory] [InlineData("http://proxy.invalid:80",true)] [InlineData("http://999.1.1.1:80",false)] [InlineData("http://name_with_underscore:80",false)] [InlineData("http://proxy.invalid:80/",false)]
     public void ProxyMustMatchFrozenCredentialFreeContract(string proxy,bool valid)
     {
