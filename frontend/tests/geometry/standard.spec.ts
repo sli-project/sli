@@ -493,7 +493,7 @@ test('computer inventory card stays beside its list at 1920 and 2560', async ({ 
     await page.setViewportSize({ width, height: 1080 });
     await page.goto('/app/report/ad.computers.v6?tab=computers&domain=1');
     const table = page.getByRole('table', { name: 'Все компьютеры' });
-    await expect(table.getByRole('button', { name: 'Объект 1', exact: true })).toBeVisible();
+    await table.getByRole('button', { name: 'Объект 1', exact: true }).click();
     const card = page.getByRole('complementary', { name: 'Объект 1' });
     await expect(card).toBeVisible();
     const list = await table.boundingBox();

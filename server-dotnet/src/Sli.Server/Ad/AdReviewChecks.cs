@@ -81,6 +81,7 @@ internal static class AdReviewChecks
         bool accountRows = UsesAccountRows(request);
         var accounts = new List<JsonObject>();
         var accountCounts = new Dictionary<string, int>();
+        long entityFilter = request.Params.Int("entity_id");
         if(request.Params.Text("check") is {} requested&&!Templates[kind]!.AsObject().ContainsKey(requested))throw new AdInputException("report_check_invalid");
         var matched=Templates[kind]!.AsObject().ToDictionary(p=>p.Key,_=>new List<JsonObject>());var unknown=matched.Keys.ToDictionary(k=>k,_=>0);int population=0;
         int noAgentPopulation = 0;
@@ -116,10 +117,13 @@ internal static class AdReviewChecks
             var predecessor=accountRows||previous is null?null:await AdV2Store.PreviousSnapshot(db,previous,family,ct);
             var baselinePredecessor=baseline is null?null:await AdV2Store.PreviousSnapshot(db,baseline,family,ct);
             string Identity(JsonObject r)=>(r.Text("objectGuid")??r.Text("sid")??r.Text("entityId")??"").ToLowerInvariant();
-            bool Matches(JsonObject r) => users
-                ? request.Params.Text("q") is not {} q || new[] { r.Text("samAccountName"), r.Text("displayName"), r.Text("ou") }
-                    .Any(value => value?.Contains(q, StringComparison.OrdinalIgnoreCase) == true)
-                : AdInventoryRows.MatchesComputerSearch(r, request.Params.Text("q"));
+            long EntityId(JsonObject r) => users ? r.Int("entityId")
+                : source["entity_ids"].Int((r.Text("objectGuid") ?? "").ToLowerInvariant());
+            bool Matches(JsonObject r) => (entityFilter == 0 || EntityId(r) == entityFilter)
+                && (users
+                    ? request.Params.Text("q") is not {} q || new[] { r.Text("samAccountName"), r.Text("displayName"), r.Text("ou") }
+                        .Any(value => value?.Contains(q, StringComparison.OrdinalIgnoreCase) == true)
+                    : AdInventoryRows.MatchesComputerSearch(r, request.Params.Text("q")));
             JsonObject[] Objects(JsonObject? s)=>s?["snapshot"]?[collection] is JsonArray array?array.OfType<JsonObject>().Where(r=>Identity(r).Length>0).GroupBy(Identity).Select(g=>(JsonObject)g.Last().DeepClone()).ToArray():[];
             var currentObjects=Objects(source);var previousObjects=Objects(previous);var baseObjects=Objects(baseline);
             var inventoryIdentities = computerInventoryTruncated
@@ -178,7 +182,8 @@ internal static class AdReviewChecks
                     if(value is null){unknown[key]++;unassessed.Add((source.Int("domain_id"),identity));continue;}if(value!=true)continue;
                     affected.Add((source.Int("domain_id"),identity));
                     matchedIdentities[key].Add((source.Int("domain_id"),identity));
-                    var item=Obj(new{entity_id=users?(long?)raw.Int("entityId"):source["entity_ids"]?[raw.Text("objectGuid")??""]?.GetValue<long>(),name=users?raw.Text("samAccountName")??raw.Text("displayName"):raw.Text("name"),observed_at_utc=Iso(at),domain_id=source.Int("domain_id"),domain_name=source.Text("fqdn"),computer_type=users?null:raw.Text("deviceType")});
+                    long entityId = EntityId(raw);
+                    var item=Obj(new{entity_id=users||entityId>0?(long?)entityId:null,name=users?raw.Text("samAccountName")??raw.Text("displayName"):raw.Text("name"),observed_at_utc=Iso(at),domain_id=source.Int("domain_id"),domain_name=source.Text("fqdn"),computer_type=users?null:raw.Text("deviceType")});
                     item["change"]=Change(related,key,raw);
                     if(users){var activity=AdInventoryRows.Activity(raw);item["enabled"]=raw["enabled"]?.DeepClone();item["sam"]=raw["samAccountName"]?.DeepClone();item["activity_at"]=activity.Value?.DeepClone();item["ou"]=raw["ou"]?.DeepClone();item["password_last_set"]=raw["passwordLastSet"]?.DeepClone();item["membership_paths"]=raw["memberships"]?["paths"]?.DeepClone();}
                     else if (computer is not null)
@@ -194,6 +199,7 @@ internal static class AdReviewChecks
         var rows=new List<JsonObject>();bool missing=sources.Count==0||sources.Any(s=>s["snapshot"] is null);
         foreach(var (key,template) in accountRows ? new JsonObject() : Templates[kind]!.AsObject())
         {
+            if (entityFilter > 0 && matched[key].Count == 0) continue;
             var row=(JsonObject)template!.DeepClone();row["id"]=kind+":"+key;row["key"]=key;row["section"]=row.Text("severity")=="low"?"hygiene":"review";
             bool uncertain=missing||unknown[key]>0||key=="no_sli_agent"&&computerInventoryTruncated;
             int checkPopulation = key == "no_sli_agent" ? noAgentPopulation : population;

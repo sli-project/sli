@@ -2138,6 +2138,16 @@
         ]
       },
       {
+        "key": "journal_part",
+        "label": "Journal response",
+        "kind": "choice",
+        "hidden": true,
+        "options": [
+          { "value": "rows", "label": "Rows" },
+          { "value": "summary", "label": "Summary" }
+        ]
+      },
+      {
         "key": "expand",
         "label": "Repeat group",
         "kind": "int",

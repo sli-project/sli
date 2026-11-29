@@ -1,5 +1,5 @@
 import { Select } from "../../design-system/Select";
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto } from "../../api/report-v2-types";
@@ -8,7 +8,7 @@ import { Icon } from "../../design-system/Icon";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
 import { plural, t, type MessageKey } from "../../i18n";
 import { auditLeaf, auditLeafLabel, auditLeafValue } from "./gpo-audit-setting";
-import { displaySettings, gpoSettingLabel, gpoSettingMetadata, type Setting } from "./gpo-settings";
+import { displaySetting, displaySettings, gpoSettingLabel, gpoSettingMetadata, type Setting } from "./gpo-settings";
 import { GpoSnapshotComparison } from "./GpoSnapshotComparison";
 import { ReportDenied } from "../../app/report-v2/ReportDenied";
 
@@ -32,7 +32,7 @@ type LinkRow = { id: string; scope_name?: string; order?: number; enabled?: bool
 type Permission = { id: string; trustee_name?: string; permission?: string };
 type Change = { id: string; object_id: string; object_type: string; field: string; kind: string; name?: string;
   observed_at?: string; before_value?: string | null; after_value?: string | null };
-type CardCollections = { settings?: Setting[]; links?: LinkRow[]; permissions?: Permission[]; versions?: Versions[]; changes?: Change[] };
+type CardCollections = { settings?: Setting[]; setting_rows?: Setting[]; links?: LinkRow[]; permissions?: Permission[]; versions?: Versions[]; changes?: Change[] };
 const tabs = ["settings", "links", "rights", "versions", "changes"] as const;
 export type PolicyTab = typeof tabs[number];
 
@@ -128,7 +128,8 @@ export function GpoPolicyCard({ definition, domain, initial, backHref }: {
   });
   const content = () => {
     switch (tab) {
-      case "settings": return fields?.settings?.length ? <PolicySettings settings={fields.settings} changes={changes} item={item}
+      case "settings": return (fields?.setting_rows ?? fields?.settings)?.length ? <PolicySettings settings={fields?.settings ?? []}
+        settingRows={fields?.setting_rows} changes={changes} item={item}
         selectItem={(id) => changeLocation("settings", id)}/> : item ? t("reports.gpo.setting_unavailable") : "—";
       case "links": return <CardTable caption={t("reports.gpo.links")} rows={fields?.links ?? []} columns={[
         { key: "scope_name", label: t("reports.gpo.scope") },
@@ -182,18 +183,18 @@ function CardTable<Row extends { id: string }>({ caption, rows, columns }: { cap
   return <DataTable caption={caption} rows={rows} columns={columns} rowKey={(row) => row.id} stickyHeader={false} showFooter={false} emptyContent="—"/>;
 }
 
-function PolicySettings({ settings, changes, item, selectItem }: {
-  settings: Setting[]; changes: Change[]; item: string | null; selectItem: (id: string | null) => void;
+function PolicySettings({ settings, settingRows, changes, item, selectItem }: {
+  settings: Setting[]; settingRows?: Setting[]; changes: Change[]; item: string | null; selectItem: (id: string | null) => void;
 }) {
   const { formatDateTime } = useDateFormatters();
-  const display = displaySettings(settings);
-  const [side, setSide] = useState<Side>(() => display.find((row) => row.id === item)?.side
-    ?? (display.some((row) => row.side === "computer") ? "computer" : "user"));
+  const display = useMemo(() => settingRows ? settingRows.map(displaySetting) : displaySettings(settings), [settingRows, settings]);
+  const [side, setSide] = useState<Side | "">("");
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("");
   const [pageSize, setPageSize] = useState(50);
   const [page, setPage] = useState<number>();
-  const matchingSide = display.filter((row) => row.side === side);
+  const matchingSide = side ? display.filter((row) => row.side === side) : display;
+  const components = sides.map((key) => ({ key, count: display.filter((row) => row.side === key).length })).filter(({ count }) => count > 0);
   const categories = [...new Set(matchingSide.map((row) => row.category).filter((value): value is string => Boolean(value)))].sort((left, right) => left.localeCompare(right));
   const text = query.trim().toLocaleLowerCase();
   const rows = matchingSide.filter((row) => (!category || row.category === category) &&
@@ -217,18 +218,19 @@ function PolicySettings({ settings, changes, item, selectItem }: {
       <Icon name={item === row.id ? "chevron-down" : "chevron"}/>{row.setting_name || "—"}
     </button> },
     { key: "value_display", label: t("reports.gpo.value"), width: "27%" },
+    ...(components.length > 1 && !side ? [{ key: "side", label: t("reports.gpo.component"), render: (row: Setting) => t(`reports.gpo.${row.side}`) }] : []),
     ...(matchingSide.some((row) => row.registry_path) ? [{ key: "registry_path", label: t("reports.gpo.path"),
       render: (row: Setting) => row.registry_path }] : []),
   ];
   return <>
     <div className="sli-ds-split-report__toolbar">
-      <div className="sli-ds-header__meta">
-        {sides.map((key) => {
-          const count = display.filter((row) => row.side === key).length;
-          return count ? <button type="button" key={key} className="sli-ds-chip" aria-pressed={side === key}
-            onClick={() => { setSide(key); setCategory(""); setQuery(""); setPage(0); selectItem(null); }}>{t(`reports.gpo.${key}`)} <b>{count}</b></button> : null;
-        })}
-      </div>
+      {components.length > 1 && <div className="sli-ds-header__meta" role="group" aria-label={t("reports.gpo.component")}>
+        {[{ key: "" as const, count: display.length }, ...components].map(({ key, count }) =>
+          <button type="button" key={key} className="sli-ds-chip" aria-pressed={side === key}
+            onClick={() => { setSide(key); setCategory(""); setQuery(""); setPage(0); selectItem(null); }}>
+            {key ? t(`reports.gpo.${key}`) : t("reports.gpo.all_settings")} <b>{count}</b>
+          </button>)}
+      </div>}
       <label className="sli-ds-field" data-grow="" data-search=""><Icon name="search"/><input type="search" aria-label={t("reports.gpo.search_settings")} placeholder={t("reports.gpo.search_settings")}
         value={query} onChange={(event) => { setQuery(event.target.value); setPage(0); }}/></label>
       {categories.length ? <div className="sli-ds-field"><Select label={t("reports.gpo.category")} value={category} onChange={(selectedValue) => { setCategory(selectedValue); setPage(0); }}
