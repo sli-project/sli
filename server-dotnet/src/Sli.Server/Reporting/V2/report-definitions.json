@@ -2148,6 +2148,12 @@
         ]
       },
       {
+        "key": "finding",
+        "label": "Problem",
+        "kind": "int",
+        "hidden": true
+      },
+      {
         "key": "expand",
         "label": "Repeat group",
         "kind": "int",

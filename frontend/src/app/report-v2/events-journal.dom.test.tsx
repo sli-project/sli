@@ -30,8 +30,8 @@ beforeEach(() => {
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 function journal({
-  state = "ok", items = [exact, group], failure, pages = false, filterEvidence = false,
-}: { state?: ReportResultDto["state"]; items?: Record<string, unknown>[]; failure?: "definition" | "data"; pages?: boolean; filterEvidence?: boolean } = {}) {
+  state = "ok", items = [exact, group], failure, pages = false, filterEvidence = false, serviceRows = false,
+}: { state?: ReportResultDto["state"]; items?: Record<string, unknown>[]; failure?: "definition" | "data"; pages?: boolean; filterEvidence?: boolean; serviceRows?: boolean } = {}) {
   const requests: URL[] = [];
   const data: ReportResultDto = {
     contract_id: "sli.report-result.v2", report_key: "events.journal", state, items,
@@ -55,7 +55,7 @@ function journal({
         event(5, "Second source failure", { journal_reported_account: "synthetic.user" }),
       ], next_cursor: null }
       : params.has("cursor") ? { ...data, items: [event(1, "Next page event")], next_cursor: null }
-      : params.get("view") === "service" ? { ...data, items: [], state: "empty" }
+      : params.get("view") === "service" && !serviceRows ? { ...data, items: [], state: "empty" }
       : filterEvidence && params.get("hide_open_problem_evidence") === "on"
         ? { ...data, items: [group], filtered_count: 1, journal_counts: { all: 18, authentication: 18, failures: 18, service: 0 } }
         : data;
@@ -79,6 +79,39 @@ it("hides open problem evidence by default and restores its link and counts when
   await screen.findByRole("tab", { name: "All 19" });
   expect(await screen.findByRole("link", { name: "Problem #42" })).toBeTruthy();
   expect(requests.at(-1)?.searchParams.get("hide_open_problem_evidence")).toBe("off");
+});
+
+it("opens a problem in the grouped journal with separate address and workstation columns", async () => {
+  window.history.replaceState(null, "", "/app/report/events.journal?finding=1689&domain=7");
+  const requests = journal({ items: [event(8, "Logon failed", {
+    event_id: 4625, journal_result: "failure", event_count: 106, journal_source_count: 107,
+    journal_finding_id: 1689, journal_expandable: true, journal_workstation: "n7e0278",
+  })] });
+  expect((await screen.findAllByRole("link", { name: "Problem #1689" }))[0]?.getAttribute("href"))
+    .toContain("id=1689");
+  expect((await screen.findByRole("tab", { name: /Logon failures/ })).getAttribute("aria-selected")).toBe("true");
+  expect(await screen.findByRole("cell", { name: "n7e0278" })).toBeTruthy();
+  expect(screen.getByRole("columnheader", { name: "Account" })).toBeTruthy();
+  expect(screen.getByRole("columnheader", { name: "Workstation" })).toBeTruthy();
+  expect(screen.getByRole("cell", { name: "106" })).toBeTruthy();
+  const request = requests.find((url) => url.pathname.endsWith("/events.journal/data"))!;
+  expect(Object.fromEntries(request.searchParams)).toMatchObject({
+    finding: "1689", domain: "7", view: "failures", collapse: "on",
+  });
+});
+
+it("starts Service with the rows-only request and labels Windows principals", async () => {
+  window.history.replaceState(null, "", "/app/report/events.journal?domain=7&view=service&period=7d");
+  const requests = journal({ items: [
+    event(17, "Process created", { event_id: 4688, event_count: 6, journal_account: "S-1-0-0", journal_initiator: null }),
+    event(18, "Logon succeeded", { event_count: 39, journal_account: "NT AUTHORITY\\СИСТЕМА", journal_initiator: null }),
+    event(19, "Logon succeeded", { journal_account: "NT VIRTUAL MACHINE\\D7EBF889-1E24-533D-8B80-F121059EA691" }),
+  ], serviceRows: true });
+  await screen.findByText("×6");
+  expect(screen.getAllByText("System", { exact: true })).toHaveLength(2);
+  expect(screen.getByText("Service", { exact: true })).toBeTruthy();
+  expect(screen.queryByText("S-1-0-0")).toBeNull();
+  expect(requests.find((url) => url.searchParams.get("view") === "service")?.searchParams.get("journal_part")).toBe("rows");
 });
 
 it.each([
@@ -300,8 +333,7 @@ it("opens authorized pivots, earlier events and the exact event from the same pa
   const context = within(detail);
   expect(new URL(context.getByRole("link", { name: "Open problem" }).getAttribute("href")!, window.location.href).searchParams.get("id")).toBe("42");
   expect((await context.findByRole("link", { name: "Source event" })).getAttribute("href")).toContain("/app/events/4?");
-  fireEvent.click(context.getByRole("tab", { name: "Source event" }));
-  expect(context.getByText(/AuthenticationPackageName/).textContent).toContain("Kerberos");
+  expect(context.queryByRole("tab", { name: "Source event" })).toBeNull();
   expect(context.getByRole("heading", { name: "Before this event" })).toBeTruthy();
   fireEvent.click(context.getByRole("button", { name: "Previous logon failure" }));
   expect(await context.findByRole("heading", { name: "Previous logon failure" })).toBeTruthy();

@@ -1,6 +1,6 @@
 import { EventJournal } from "./journal";
 import { DomainChanges } from "./DomainChanges";
-import { ProblemsQueue, ProblemJournal } from "./ProblemsQueue";
+import { ProblemsQueue } from "./ProblemsQueue";
 import { workstationColumns } from "./workstation-columns";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
 import { formatClockWithOffset, isValidTimeZone, localDateTimeToUtc } from "../../shared/date-time";
@@ -140,12 +140,7 @@ export function ReportRenderer({ reportKey, initialSearch, ...tabs }: { reportKe
     ? <StateView state="empty" titleMessage={{ code: "pluginPage.noDomains", params: {} }} detail={
       <a className="sli-ds-button" href="/app/setup#setup-domains">{t("setup.domain.add")}</a>
     }/> : <FirstAdSource/>}/>;
-  if (reportKey === "events.journal") {
-    const query = new URLSearchParams(initialSearch ?? window.location.search);
-    const finding = Number(query.get("finding"));
-    if (Number.isSafeInteger(finding) && finding > 0) return <ProblemJournal definition={definition.data} finding={finding} domain={query.get("domain") ?? ""}/>;
-    return <EventJournal definition={definition.data} initialSearch={initialSearch}/>;
-  }
+  if (reportKey === "events.journal") return <EventJournal definition={definition.data} initialSearch={initialSearch}/>;
   if (reportKey === "workstations.overview") return <WorkstationsReport definition={definition.data} initialSearch={initialSearch}/>;
   if (reportKey === "security.events.chains" && definition.data.params.some(({ key }) => key === "changes_view")) {
     const search = new URLSearchParams(initialSearch ?? window.location.search);
