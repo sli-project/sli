@@ -86,16 +86,44 @@ public sealed class AdInventoryTests
         Assert.DoesNotContain(rows, row => AdJson.Text(row, "control_id") == "password.minimum_age" && AdJson.Text(row, "qualification") == "passed");
     }
 
-    [Fact] public void Infrastructure_reports_the_controller_os_name_once()
+    [Fact] public void Infrastructure_preserves_the_os_version_without_a_requirement()
     {
         var entity = new JsonObject {
             ["entity_id"] = 7L, ["entity_type"] = "ad_computer", ["display_name"] = "dc.example.test",
             ["source_section"] = "domain_health", ["observed_at_utc"] = "2026-11-22T01:45:00Z",
             ["record"] = """{"attributes":{"infrastructure_role":"domain_controller","operating_system":"Windows Server 2019 Standard","operating_system_version":"10.0 (17763)"}}"""
         };
-        var row = Assert.Single(AdInfrastructure.Compose([entity], new()));
-        Assert.Equal("Windows Server 2019 Standard", AdJson.Text(row, "actual_value"));
+        var rows = AdInfrastructure.Compose([entity], new());
+        Assert.Equal("Windows Server 2019 Standard", AdJson.Text(Assert.Single(rows, r => AdJson.Text(r, "control_id") == "dc.operating_system"), "actual_value"));
+        var version = Assert.Single(rows, r => AdJson.Text(r, "control_id") == "dc.operating_system_version");
+        Assert.Equal("10.0 (17763)", AdJson.Text(version, "actual_value"));
+        Assert.Equal("policy_not_defined", AdJson.Text(version, "qualification"));
     }
+    [Fact]
+    public void Infrastructure_distinguishes_replication_zero_and_missing_observations_from_unset_quota()
+    {
+        JsonObject Record(long id, string type, string attributes) => new()
+        {
+            ["entity_id"] = id, ["entity_type"] = type, ["source_section"] = "domain_health",
+            ["domain_name"] = "example.test", ["observed_at_utc"] = "2026-11-29T06:06:00Z",
+            ["record"] = "{\"attributes\":" + attributes + "}"
+        };
+        var rows = AdInfrastructure.Compose([
+            Record(1, "replication_link", """{"last_replication_result":null,"consecutive_failure_count":0}"""),
+            Record(2, "domain", """{"ldap_signing_requirement":"not_collected","machine_account_quota":10}"""),
+        ], new());
+        JsonObject ByControl(string id) => Assert.Single(rows, row => AdJson.Text(row, "control_id") == id);
+        Assert.Equal("not_evaluated", AdJson.Text(ByControl("replication.result_code"), "qualification"));
+        Assert.Equal("passed", AdJson.Text(ByControl("replication.consecutive_failures"), "qualification"));
+        Assert.Equal("not_evaluated", AdJson.Text(ByControl("domain.ldap_signing"), "qualification"));
+        var quota = ByControl("domain.machine_account_quota");
+        Assert.Equal(10, quota["actual_value"]!.GetValue<int>());
+        Assert.Equal("policy_not_defined", AdJson.Text(quota, "qualification"));
+        var csv = AdInfrastructure.CsvControls(new JsonArray(quota.DeepClone()));
+        Assert.Contains("10;", csv);
+        Assert.Contains("policy_not_defined", csv);
+    }
+
     [Fact] public void Cursor_interoperates_with_python_and_rejects_another_domain_or_filter()
     {
         using var stream=typeof(AdInventoryTests).Assembly.GetManifestResourceStream("Sli.Server.Tests.Ad.control-reference.json")!;

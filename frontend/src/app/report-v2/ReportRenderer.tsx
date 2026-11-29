@@ -11,8 +11,10 @@ import {
   type FilterValues, type PeriodPreset, type PeriodValue, type ResultState, type SortState,
 } from "../../design-system";
 import type { PageHeaderControls } from "../../design-system/PageHeader";
+import { DateInput, isPeriodBoundary } from "../../design-system/PeriodPicker";
 import { TableDensity } from "../../design-system/TableDensity";
 import { t } from "../../i18n";
+import { formatNumber } from "../../shared/format";
 import { reportMetadataText } from "../../i18n/report-metadata";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
@@ -40,7 +42,7 @@ import { FileAuditReport } from "../../plugins/file-audit/FileAuditReport";
 import { WorkstationsReport } from "../../plugins/workstations/WorkstationsReport";
 import { isFileAuditReport } from "../../plugins/file-audit/report";
 import { ComputerChecks } from "../../plugins/ad/ComputerChecks";
-import { UserCheckFilters, userAccountCount, userTableColumns } from "../../plugins/ad/UserChecks";
+import { UserCheckFilters, userAccountCount, userAccountLink, userTableColumns } from "../../plugins/ad/UserChecks";
 import { UserCard } from "../../plugins/ad/UserCard";
 import { gpoReportDefinition } from "../../plugins/ad/gpo-report";
 import { GpoPolicyReport } from "../../plugins/ad/GpoPolicyReport";
@@ -215,7 +217,6 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     if (independentUsers && ["active", "disabled"].includes(search.get("tab") ?? "")) initial.account_state = search.get("tab") === "disabled" ? "disabled" : "enabled";
     if (independentUsers && initial.domain_id && !initial.domain) { initial.domain = initial.domain_id; delete initial.domain_id; }
     if (independentUsers && initial.account_state === "unknown") delete initial.account_state;
-    if (independentUsers) delete initial.department;
     if (computerReport && initial.view === "changes") initial.view = "all";
     return initial;
   });
@@ -232,7 +233,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   const [queuePreset, setQueuePreset] = useState<PeriodPreset>("custom");
   const [originalPeriod, setOriginalPeriod] = useState<string | null>(null);
   const views = useMemo(() => {
-    const declared = domainEvents ? definition.views.filter((item) => item.key === "events") : independentUsers ? definition.views.filter((item) => ["checks", "privileged", "all"].includes(item.key)) : definition.views;
+    const declared = domainEvents ? definition.views.filter((item) => item.key === "events") : independentUsers ? definition.views.filter((item) => ["checks", "privileged", "changes", "all", "disabled_active"].includes(item.key)) : definition.views;
     return declared.length ? declared : [{ kind: "table" as const, key: "table", source: "items" }];
   }, [definition.views, independentUsers, domainEvents]);
   const [activeView, setActiveView] = useState(() => {
@@ -245,6 +246,8 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   });
   const view = views.find((item) => item.key === activeView) ?? views[0];
   const userReview = independentUsers && view.key === "checks";
+  const userHistory = independentUsers && ["changes", "disabled_active"].includes(view.key);
+  const usersEmpty = userReview ? "reports.ad.users.no_checks" : userHistory ? "reports.ad.users.list.period_empty" : "reports.ad.users.list.empty";
   const canLinkReport = (key: string) => !access || access.reports.some((report) => report.allowed
     && (report.report_key === key || report.target_path === `/app/report/${key}`));
   const selectUser = (row: Row, tab = "important") => {
@@ -333,6 +336,10 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       else params.delete("account_rows");
       if (activeView !== "checks") params.delete("check");
       if (activeView !== "privileged") params.delete("as_of");
+      if (activeView !== "changes" && activeView !== "disabled_active") {
+        for (const key of ["period", "from", "to"]) params.delete(key);
+      }
+      if ((activeView === "changes" || activeView === "disabled_active") && !params.has("period")) params.set("period", "7d");
     }
     if (vpnPeriod) {
       params.set("period", "custom");
@@ -360,14 +367,13 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     retry: false,
     // On refetch (new filters/sort) keep the previous result visible with a
     // busy indicator instead of blanking to a skeleton.
-    placeholderData: userReview ? (previous, query) => {
+    placeholderData: independentUsers ? (previous, query) => {
       const scope = (params: string) => {
-        const filters = new URLSearchParams(params);
-        filters.delete("check");
-        return filters.toString();
+        const input = new URLSearchParams(params);
+        return ["tab", "domain", "domain_id", "scope"].map((key) => input.get(key)).join("|");
       };
-      return scope(String(query?.queryKey[3] ?? "")) === scope(baseParams) ? previous : undefined;
-    } : independentUsers || computersScreen ? undefined : keepPreviousData,
+      return !userReview && scope(String(query?.queryKey[3] ?? "")) === scope(baseParams) ? previous : undefined;
+    } : computersScreen ? undefined : keepPreviousData,
     // Report queries are heavy and an infinite query refetches every loaded
     // page: do not repeat them on each window focus; a minute is fresh enough
     // (filters, paging and retries still request explicitly).
@@ -450,14 +456,16 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     ? { ...definition, params: definition.params.map((param) => param.key === "domain" ? { ...param, hidden: false } : param) }
     : definition, liveOptions, activeView).filter((field) =>
     independentUsers ? (["domain", "q"].includes(field.key)
-      || field.key === "account_state" && userReview
-      || ["account_state", "ou"].includes(field.key) && (view.key === "all" || view.key === "privileged"))
+      || userHistory && field.kind === "period"
+      || !userHistory && ["account_state", "department", "ou"].includes(field.key)
+      || ["all", "privileged"].includes(view.key) && field.key === "group"
+      || view.key === "privileged" && field.key === "relation")
       : !computerReport || (field.key === "domain" || field.key === "domain_id" || field.key === "period" || field.key === "q" && view.key !== "checks"
         || view.key === "computers" && ["type", "enabled", "activity"].includes(field.key))).map((field) => {
       if (independentUsers && field.key === "q" && field.kind === "text") return { ...field,
-        placeholder: t(view.key === "all" || view.key === "privileged" ? "reports.ad.users.list.search" : "reports.ad.users.list.search_account") };
+        placeholder: t("reports.ad.users.list.search_account") };
       if (independentUsers && field.kind === "select" && field.key !== "domain") return { ...field,
-        options: [{ value: "", label: t("reports.ad.users.list.all") }, ...field.options.filter((option) => option.value !== ""
+        options: [...(field.key === "relation" ? [] : [{ value: "", label: t("reports.ad.users.list.all") }]), ...field.options.filter((option) => option.value !== ""
           && (field.key !== "account_state" || option.value !== "unknown"))] };
       if (computerLogons && field.key === "service_logons") return { key: field.key, kind: "checkbox" as const,
         label: t("reports.v2.ad.computer-logons.params.service_logons.label"), onValue: "yes", offValue: "no" };
@@ -472,7 +480,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
           count: counts ? counts.find((bucket) => bucket.value === option.value)?.count ?? (first?.state === "ok" ? 0 : undefined) : undefined })) };
       }
       return field;
-    }), [definition, liveOptions, activeView, computerReport, computerLogons, computersScreen, independentUsers, userReview, view.key, first?.state]);
+    }), [definition, liveOptions, activeView, computerReport, computerLogons, computersScreen, independentUsers, userHistory, view.key, first?.state]);
   const headerPeriodField = fields.find((field) => field.kind === "period");
   const computerDomainField = computersScreen ? fields.find((field) => field.kind === "select" && field.key === "domain") : undefined;
   const bodyFields = fields.filter((field) => field !== computerDomainField && field !== headerPeriodField)
@@ -506,7 +514,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     }
   }
   else if (first) {
-    state = first.state;
+    state = userHistory && first.coverage.state === "unavailable" ? "unavailable" : first.state;
     if (state === "error" || state === "not_collected") stateDetail = first.limitations.map((item) => item.text).join(" ") || undefined;
     if (state === "denied") stateDetail = accessReason(first.access);
     if (state === "empty") stateDetail = definition.key === "workstations.usb" ? t("workstations.usb.empty") : reportEmptyText(view, definition.title);
@@ -549,14 +557,16 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   const pagination = (size: number) => ({
     start: userPage * size + 1,
     end: userPage * size + rows.length,
-    busy: data.isFetchingNextPage,
+    busy: data.isFetchingNextPage || independentUsers && data.isPlaceholderData,
     onPrevious: userPage > 0 ? () => { setSelected(null); setUserPaging({ params: baseParams, index: userPage - 1 }); } : undefined,
     onNext: data.data?.pages[userPage]?.has_more ? () => { setSelected(null); void (async () => {
       if (!data.data?.pages[userPage + 1]) { const next = await data.fetchNextPage(); if (next.isError) return; }
       setUserPaging({ params: baseParams, index: userPage + 1 });
     })(); } : undefined,
   });
-  const userTablePaging = { pagination: pagination(userPageSize), density: userDensity, total: first?.filtered_count,
+  const userTablePaging = { pagination: { ...pagination(userPageSize),
+      pageLabel: t("table.range", { from: formatNumber(userPage * userPageSize + 1), to: formatNumber(userPage * userPageSize + rows.length),
+        total: typeof first?.filtered_count === "number" ? formatNumber(first.filtered_count) : t("table.noValue") }) }, density: userDensity, total: first?.filtered_count,
     pageSize: { value: userPageSize, options: [25, 50, 100, 200], onChange: (size: number) => {
       setSelected(null); setUserPaging({ params: "", index: 0 }); setUserPageSize(size);
     } } };
@@ -618,7 +628,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     const count = independentUsers && item.access?.allowed !== false && first && !data.error
       ? item.key === view.key ? item.key === "checks" ? first.coverage.affected_objects : first.filtered_count
         : view.key === "all" && item.key === "privileged" ? first.coverage.privileged_accounts : undefined : undefined;
-    return { key: item.key, label: <>{label}{typeof count === "number" ? <> <span>{userAccountCount(count)}</span></> : null}{itemBranch ? <> <span className="sli-ds-badge" data-tone={itemBranch.state === "ok" ? "success" : itemBranch.state === "not_requested" || itemBranch.state === "empty" ? "neutral" : "warning"}>{t(`reports.renderer.branch_state.${itemBranch.state}`)}</span></> : null}</> };
+    return { key: item.key, label: <>{label}{typeof count === "number" ? <> <span>{userHistory ? formatNumber(count) : userAccountCount(count)}</span></> : null}{itemBranch ? <> <span className="sli-ds-badge" data-tone={itemBranch.state === "ok" ? "success" : itemBranch.state === "not_requested" || itemBranch.state === "empty" ? "neutral" : "warning"}>{t(`reports.renderer.branch_state.${itemBranch.state}`)}</span></> : null}</> };
   });
   const linkedViews = additionalTabs.map((item) => ({ key: item.key, label: <>{item.label}</> }));
   const listPagination = { ...pagination(computerPageSize),
@@ -689,7 +699,10 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       active: metric.filter ? isPresetActive(definition, values, metric.filter) : undefined,
     }))}/> : null}
     filters={<>
-      {independentUsers && view.key === "privileged" ? <label className="sli-ds-field">{t("reports.ad.users.as_of")}<input type="date" value={String(values.as_of ?? "")} onChange={(event) => { setSelected(null); setValues((current) => ({ ...current, as_of: event.target.value })); }}/></label> : null}
+      {independentUsers && view.key === "privileged" ? <div className="sli-ds-field"><span>{t("reports.ad.users.as_of")}</span><DateInput label={t("reports.ad.users.as_of")} defaultValue={String(values.as_of ?? "")} precision="date" onChange={(value) => {
+        if (value && !isPeriodBoundary(value, "date")) return;
+        setSelected(null); setValues((current) => ({ ...current, as_of: value }));
+      }}/></div> : null}
       {!gpoReport && !infrastructure && !domainEvents && !independentUsers && !computersScreen && presets.length ? <div className="sli-ds-header__meta" role="group" aria-label={t("reports.renderer.quick_scenarios")}>
         {presets.map((preset) => <button key={preset.label} type="button" className="sli-ds-chip" aria-pressed={isPresetActive(definition, values, preset.params)} onClick={() => selectPreset(preset.params)}>{preset.label}</button>)}
       </div> : null}
@@ -738,7 +751,8 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       <div className="sli-ds-header__actions">
         <TableDensity compact={userDensity === "compact"} onChange={(value) => setUserDensity(value ? "compact" : "comfortable")}/>
         <span ref={setUserColumnsTarget}/>
-        <button type="button" className="sli-ds-button" aria-pressed={!!selected} disabled={!selected && !rows.length} onClick={() => selected ? setSelected(null) : selectUser(rows[0])}>{t("reports.ad.users.list.details")}</button>
+        {!userHistory ? <button type="button" className="sli-ds-button" aria-pressed={!!selected} disabled={!selected && !rows.length}
+          onClick={() => selected ? setSelected(null) : selectUser(rows[0])}>{t("reports.ad.users.list.details")}</button> : null}
       </div>
     </div> : <ViewTabs views={displayedViews}/>}
     tabbed={views.length + (computersScreen ? linkedViews.length : 0) > 1}
@@ -747,8 +761,9 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     stateMessage={first?.state === state ? first.state_message : undefined}
     stateDetail={state === "empty" ? <>{stateDetail}{emptyDetail}</> : stateDetail}
     stateActions={state === "empty" ? emptyActions : vpnTimeoutRetry}
-    stateView={independentUsers && (state === "error" || state === "unavailable") ? <div role="alert">{t("reports.ad.users.list.load_error")} <button type="button" className="sli-ds-button" onClick={() => void data.refetch()}>{t("state.retry")}</button></div>
-      : independentUsers && state === "empty" ? <p>{t(userReview ? "reports.ad.users.no_checks" : "reports.ad.users.list.empty")}</p>
+    stateView={independentUsers && (state === "error" || state === "unavailable") ? <div role="alert">{userHistory ? t("reports.ad.users.list.history_error", { subject: view.title ?? definition.title })
+      : t("reports.ad.users.list.load_error")} <button type="button" className="sli-ds-button" onClick={() => void data.refetch()}>{t("state.retry")}</button></div>
+      : independentUsers && state === "empty" ? <p>{t(usersEmpty)}</p>
       : eventListFailure ? <EventListError reportKey={definition.key} onRetry={() => void data.refetch()}/>
       : domainEvents && state === "empty" ? domainEventsEmpty
       : computersScreen && state === "empty" && computerEmptyView ? computerEmptyView
@@ -763,7 +778,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     sideSize={computerLogons ? "wide" : "standard"}
     side={fullWidthComputerDetail ? undefined : computerPanel}
     split={independentUsers}
-    drawer={computersScreen ? undefined : independentUsers ? selected ? <UserCard key={`${selected.domain_id}:${selected.entity_id ?? selected.id}:${userDetailTab}`} selected={selected} columns={definition.columns} timeZone={timeZone}
+    drawer={computersScreen ? undefined : independentUsers ? selected && !userHistory ? <UserCard key={`${selected.domain_id}:${selected.entity_id ?? selected.id}:${userDetailTab}`} selected={selected} columns={definition.columns} timeZone={timeZone}
       initialTab={userDetailTab} historical={view.key === "privileged" && Boolean(values.as_of)}
       allowJournal={canLinkReport("events.journal")} allowProblems={canLinkReport("security.problems")}
       allowChanges={canLinkReport("security.events.chains")} onClose={() => setSelected(null)}/> : undefined
@@ -790,10 +805,14 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       ? <ReportState state={branch.state} details={{ reason: branch.reason, limitations: branch.limitations }}
         detail={branchDetail} subject={view.title || definition.title} canDiagnose={access?.capabilities.includes("operations.view") ?? false} onRetry={() => void data.refetch()}/>
       : independentUsers
-      ? rows.length ? <DataTable key={view.key} caption={view.title ?? definition.title} columns={userTableColumns(definition.columns, selectUser, timeZone, userReview, userReview ? String(values.check ?? "") : undefined)}
-        rows={rows} rowKey={(row) => String(row[definition.row_key])} sort={sort} onSort={toggleSort} onRowClick={selectUser}
-        selectedKey={selected ? String(selected[definition.row_key]) : null} columnsControlTarget={userColumnsTarget} wrapCells="all" pageScroll {...userTablePaging}/>
-        : <p>{t(state === "not_collected" ? "table.noValue" : userReview ? "reports.ad.users.no_checks" : "reports.ad.users.list.empty")}</p>
+      ? rows.length ? <DataTable key={view.key} caption={view.title ?? definition.title} columns={userHistory ? tableColumns((view.columns ?? []).filter((column) =>
+          !["quality", "note", "evidence", "source_id"].includes(column.key)), timeZone).map((column) => column.key === "name"
+            ? { ...column, render: (row: Row) => userAccountLink(row, String(column.value?.(row) ?? t("table.noValue"))) } : column)
+          : userTableColumns(definition.columns, selectUser, timeZone, userReview, userReview ? String(values.check ?? "") : undefined,
+            view.key === "privileged")}
+        rows={rows} rowKey={rowKey} sort={sort} onSort={toggleSort} onRowClick={userHistory || data.isPlaceholderData ? undefined : selectUser}
+        selectedKey={selected ? String(selected[definition.row_key]) : null} columnsControlTarget={userColumnsTarget} wrapCells="all" {...userTablePaging}/>
+        : <p>{t(state === "not_collected" ? "reports.state.not_collected" : usersEmpty)}</p>
       : computerReport && view.key === "checks"
       ? <ComputerChecks result={first} onSelect={chooseComputer} params={baseParams}/>
       : fullWidthComputerDetail && computerPanel ? computerPanel

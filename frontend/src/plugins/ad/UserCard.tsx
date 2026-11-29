@@ -1,3 +1,4 @@
+import { LastWorkplace } from "./ReportAdditions";
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
@@ -10,7 +11,7 @@ import { withReturnTo } from "../../app/report-v2/legacy";
 import { t } from "../../i18n";
 import { browserTimeZone } from "../../shared/date-time";
 import { formatNumber } from "../../shared/format";
-import { userDeviations, UserStateMark, userObject as object, userObjects as objects, userText as text } from "./UserChecks";
+import { userActivitySource, userDeviations, UserStateMark, userObject as object, userObjects as objects, userText as text } from "./UserChecks";
 import { useEntityOpenProblems } from "./EntityCardReports";
 
 type Row = Record<string, unknown>;
@@ -31,12 +32,12 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   return <section className="sli-ds-fact-section"><h3>{title}</h3>{children}</section>;
 }
 
-function Privileges({ row }: { row: Row }) {
+export function UserPrivileges({ row, showMemberships = true }: { row: Row; showMemberships?: boolean }) {
   const paths = objects(row.privilege_paths).filter((path) => path.relation === "nested" && objects(path.nodes).length > 2);
-  const groups = objects(row.direct_memberships);
+  const groups = showMemberships ? objects(row.direct_memberships) : [];
   return <>
     {paths.length ? <Section title={cardText("privilege_path")}>
-      {paths.map((path) => <ol className="sli-ds-path" key={String(path.groupId)}>
+      {paths.map((path) => <ol className="sli-ds-path" key={String(path.groupId ?? objects(path.nodes).at(-1)?.id)}>
         <li>{text(row.sam) ?? text(row.display_name) ?? missing()}</li>
         {objects(path.nodes).slice(1).map((group, index) => <li key={String(group.id)}>
           <GroupLink group={group}/> · {cardText(index > 0 ? "nested" : path.first_relation === "primary" || path.relation === "primary" ? "primary" : "direct")}
@@ -104,12 +105,6 @@ function LogonStrip({ row }: { row: Row }) {
   </Section>;
 }
 
-export function userActivitySource(value: unknown): string | null {
-  if (value === "windows_event") return cardText("source_event");
-  if (value === "domain_controllers" || text(value)?.includes("lastLogon across")) return cardText("source_dc");
-  return text(value) ? cardText("source_ad") : null;
-}
-
 export function useUserCardDetail(id: string | null, domain: string | null, timeZone: string, enabled: boolean,
   bounds: { from: string; to: string }) {
   const zone = timeZone === "browser" ? browserTimeZone() : timeZone;
@@ -156,6 +151,7 @@ export function UserCard({ selected, columns, timeZone, initialTab, historical, 
     { key: "password_last_set", label: cardText("password_last_set"), value: formatCell(row.password_last_set, "date") },
     { key: "activity", label: cardText("last_activity"), value: formatDateTime(text(row.activity_at)) },
     { key: "activity_source", label: cardText("activity_source"), value: userActivitySource(row.activity_source) },
+    ...(row.last_workplace ? [{ key: "last_workplace", label: t("reports.ad.users.list.computer"), value: <LastWorkplace row={row} allowLogons={false} returnTo={returnTo}/> }] : []),
   ].filter((fact) => canSee(fact.key) && (fact.key !== "department" || fact.value !== null));
   return <DetailDrawer open responsive title={name} subtitle={account !== name ? account : undefined} onClose={onClose} footer={<>
     {allowJournal && sam ? <a className="sli-ds-button" data-variant="primary" href={withReturnTo(`/app/report/events.journal?${journalParams}`, returnTo)}>{cardText("journal")}</a> : null}
@@ -191,7 +187,7 @@ export function UserCard({ selected, columns, timeZone, initialTab, historical, 
               } },
             ]} wrapCells="all" stickyHeader={false} showFooter={false}/>
           </Section> : null}
-        </> : tab === "rights" ? <Privileges row={row}/>
+        </> : tab === "rights" ? <UserPrivileges row={row}/>
           : <>
             <UserLogonActivity row={row} returnTo={returnTo}/>
             {!query.isFetching && !query.isError && !events.length ? <p>{missing()}</p> : null}

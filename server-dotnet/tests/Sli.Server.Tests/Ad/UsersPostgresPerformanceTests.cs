@@ -14,6 +14,7 @@ namespace Sli.Server.Tests.Ad;
 
 public sealed class UsersPostgresPerformanceTests
 {
+    private const int StandSizedAccounts = 168;
     private const string SidPrefix = "S-1-5-21-100000001-200000002-300000003-";
     private static readonly string[] Tabs = ["checks", "privileged", "changes", "all", "disabled_active"];
 
@@ -40,9 +41,9 @@ public sealed class UsersPostgresPerformanceTests
         if (!baseline) await fixture.Pg.ApplyFileAsync(migration, null, ct);
         await PostCollectionPostgres.Sql(setup, "vacuum (analyze) event_hot", ct);
         var violations = new List<string>();
-        foreach (int accounts in new[] { 54, 10_000 })
+        foreach (int accounts in new[] { StandSizedAccounts, 10_000 })
         {
-            var snapshotDay = accounts == 54 ? day : day.AddSeconds(1);
+            var snapshotDay = accounts == StandSizedAccounts ? day : day.AddSeconds(1);
             await SeedSnapshot(setup, snapshotDay.AddHours(22), accounts, previous: true, ct);
             await SeedSnapshot(setup, snapshotDay.AddHours(23), accounts, previous: false, ct);
             await PostCollectionPostgres.Sql(setup, "analyze", ct);
@@ -163,9 +164,9 @@ public sealed class UsersPostgresPerformanceTests
             values(@manifest,'users_v2','sli.users-report.v2',@id::text,@at,'complete',@hash);
             """, db);
         command.Parameters.AddWithValue("at", at);
-        // The immutable 54-account pair occupies the previous day's slots.
+        // The stand-sized snapshot pair occupies the previous day's immutable slots.
         command.Parameters.AddWithValue("slot", new DateTimeOffset(at.UtcDateTime.Date, TimeSpan.Zero)
-            .AddDays(count == 54 ? -1 : 0).AddHours(previous ? 0 : 12));
+            .AddDays(count == StandSizedAccounts ? -1 : 0).AddHours(previous ? 0 : 12));
         long snapshotId = 2L * count + (previous ? 0 : 1);
         command.Parameters.AddWithValue("id", snapshotId);
         command.Parameters.AddWithValue("count", count);

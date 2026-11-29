@@ -99,3 +99,26 @@ it("shows an integer per-day axis and a line legend for successful logons", () =
     { name: "Successes", icon: expect.stringMatching(/^path:\/\//) },
   ] });
 });
+
+it("loads user-specific unmet checks on Important and keeps privilege paths available on Groups", async () => {
+  const data = vi.spyOn(api, "reportV2Data").mockImplementation(async (key, params) => {
+    if (key === "ad.users.v2" && params.get("entity_id") === "7" && params.get("domain") === "1"
+      && params.get("tab") === "checks" && params.get("account_rows") === "yes") {
+      return report([{ entity_id: 7, review_reasons: [{ key: "locked_out", label: "Observed lockout", severity: "high" }] }]);
+    }
+    return report([]);
+  });
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(report([{
+    sam: "synthetic-account",
+    privilege_paths: [{ relation: "nested", groupId: "group:42", nodes: [
+      { id: "user:7" }, { id: "group:33", name: "Tier1-Admins" }, { id: "group:42", name: "Server Operators" },
+    ] }],
+  }]));
+  const view = mount("ad_user");
+  expect(await screen.findByText("Observed lockout")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(data.mock.calls.some(([key, params]) => key === "ad.users.v2" && params.get("entity_id") === "7")).toBe(true);
+  view.open("groups");
+  const privilege = screen.getByRole("link", { name: "Server Operators" });
+  expect(privilege.getAttribute("href")).toContain("/app/entities/42");
+});

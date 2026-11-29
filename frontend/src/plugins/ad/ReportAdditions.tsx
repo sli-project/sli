@@ -1,3 +1,5 @@
+import { withReturnTo } from "../../app/report-v2/legacy";
+import { exactNavigationId } from "../../app/event-presentation";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
 import { t } from "../../i18n";
 import { formatDateTime } from "../../design-system";
@@ -39,7 +41,7 @@ export function DnsIp({ row }: { row: Row }) {
     {at ? <small className="sli-ds-muted" style={{ display: "block" }}>{t("reports.ad.additions.dns_at", { date: formatDateTime(at) })}</small> : null}</span>;
 }
 
-export function LastWorkplace({ row, compact = false }: { row: Row; compact?: boolean }) {
+export function LastWorkplace({ row, compact = false, allowLogons = true, returnTo }: { row: Row; compact?: boolean; allowLogons?: boolean; returnTo?: string }) {
   const { formatDateTime } = useDateFormatters();
   const workplace = object(row.last_workplace);
   const computer = text(workplace.computer);
@@ -50,11 +52,13 @@ export function LastWorkplace({ row, compact = false }: { row: Row; compact?: bo
   const missing = t("table.noValue");
   const kind = workplace.kind === "rdp" ? t("reports.ad.additions.rdp") : workplace.kind === "local" ? t("reports.ad.additions.local_logon") : missing;
   const timeAndKind = at ? `${formatDateTime(at)} · ${kind}` : null;
-  const logons = row.sam ? t("reports.ad.additions.all_user_logons") : null;
+  const logons = allowLogons && row.sam && row.domain_id != null ? t("reports.ad.additions.all_user_logons") : null;
+  const computerId = exactNavigationId(workplace.computer_id, "entity_id");
+  const link = (path: string) => returnTo ? withReturnTo(path, returnTo) : path;
   const title = [computer && timeAndKind ? `${computer} · ${timeAndKind}` : missing, logons].filter(Boolean).join(" · ");
   return <span className={compact ? "sli-ds-table__cell-line" : undefined} title={compact ? title : undefined}>
-    <span>{computer && timeAndKind ? <>{typeof workplace.computer_id === "number" && workplace.computer_id > 0
-      ? <a href={`/app/entities/${workplace.computer_id}`} onClick={(event) => event.stopPropagation()}>{computer}</a> : computer} · {timeAndKind}</> : missing}</span>
-    {logons ? <a style={compact ? undefined : { display: "block" }} href={`/app/report/ad.computer-logons?${params}`} onClick={(event) => event.stopPropagation()}>{logons}</a> : null}
+    <span>{computer && timeAndKind ? <>{computerId
+      ? <a href={link("/app/entities/" + computerId)} onClick={(event) => event.stopPropagation()}>{computer}</a> : computer} · {timeAndKind}</> : missing}</span>
+    {logons ? <a style={compact ? undefined : { display: "block" }} href={link("/app/report/ad.computer-logons?" + params)} onClick={(event) => event.stopPropagation()}>{logons}</a> : null}
   </span>;
 }
