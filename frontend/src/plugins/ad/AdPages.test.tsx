@@ -125,9 +125,9 @@ it.each(captions)("renders bundled %s with the same caption, rows, export and qu
     }
     return new Response(JSON.stringify(url.includes("/data?") ? result : reportDefinition(key, title)));
   }));
-  window.history.replaceState(null, "", `/app/report/${key}?domain=1&nav_view=logons`);
-  const { rerender, client } = mount(<PluginReportPage reportKey={key} pilotEnabled={false}/>);
   const computerInventory = key === "ad.computers.v6";
+  window.history.replaceState(null, "", `/app/report/${key}?domain=1&nav_view=logons${computerInventory ? "&tab=computers" : ""}`);
+  const { rerender, client } = mount(<PluginReportPage reportKey={key} pilotEnabled={false}/>);
   const caption = computerInventory ? "Все компьютеры" : title;
   const table = await screen.findByRole("table", { name: caption });
   expect(within(table).getByRole("columnheader", { name: computerInventory || computerLogons ? "Компьютер" : key === "ad.users.v2" ? "Учётная запись / ФИО" : "Объект" })).toBeTruthy();
@@ -159,7 +159,7 @@ it.each(captions)("renders bundled %s with the same caption, rows, export and qu
     expect(screen.getByRole("link", { name: "Экспорт CSV" }).getAttribute("href"))
       .toContain(`/api/v2/reports/${key}/export.csv?`);
   }
-  const before = table.outerHTML;
+  const before = screen.getByRole("table", { name: caption }).outerHTML;
   rerender(<QueryClientProvider client={client}><PluginReportPage reportKey={key} pilotEnabled/></QueryClientProvider>);
   expect(screen.getByRole("table", { name: caption }).outerHTML).toBe(before);
   expect(requests.every((url) => url === `/api/v2/reports/${key}` || url.startsWith(`/api/v2/reports/${key}/`))).toBe(true);
