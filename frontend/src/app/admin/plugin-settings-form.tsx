@@ -7,6 +7,7 @@ import type { PluginSettings, SettingsSchema } from "../../api/plugin-settings-t
 import { Button } from "../../design-system";
 import { SearchMultiSelect } from "../../design-system/SearchMultiSelect";
 import { t, type MessageKey } from "../../i18n";
+import { useEffectiveAccess } from "../App";
 import { initialSetting, schemaTypes, validSetting, workstationLogonPolicy, workstationLogonPolicyKey } from "./plugin-settings-model";
 
 const text = (key: string | undefined, fallback: string) => key ? t(key as MessageKey) : fallback;
@@ -95,7 +96,11 @@ function ValueEditor({ node, value, onChange, label, id, describedBy }: {
 export function PluginSettingsForm({ data, canEdit }: { data: PluginSettings; canEdit: boolean }) {
   const client = useQueryClient();
   const prefix = useId();
-  const properties = Object.entries(data.schema.properties ?? {});
+  const access = useEffectiveAccess();
+  const retentionKey = "ad.snapshot_history_days";
+  const storageOwnsRetention = data.plugin_id === "sli.ad" && Object.hasOwn(data.schema.properties ?? {}, retentionKey);
+  const canOpenStorage = access?.platform_owner || access?.capabilities.includes("operations.view");
+  const properties = Object.entries(data.schema.properties ?? {}).filter(([key]) => !storageOwnsRetention || key !== retentionKey);
   // Never copy current secret values or defaults into form state or the DOM.
   const [values, setValues] = useState<Record<string, unknown>>(() => Object.fromEntries(properties.map(([key, node]) => [key, node["x-secret"] ? "" : data.values[key] ?? node.default ?? null])));
   const [baseline, setBaseline] = useState(values);
@@ -167,6 +172,7 @@ export function PluginSettingsForm({ data, canEdit }: { data: PluginSettings; ca
       {properties.some(([, node]) => node["x-group"] === "advanced") ? <details className="sli-ds-filters__additional"><summary>{t("pluginPage.advanced")}</summary>{fields(true)}</details> : null}
       <Button type="submit" disabled={!changed.length}>{t(busy ? "plugins.saving" : "platformSettings.save")}</Button>
     </fieldset> : null}
+    {storageOwnsRetention && canOpenStorage ? <a href="/app/operations#history-retention">{t("operations.history.storageLink")}</a> : null}
     {data.plugin_id === "sli.ad" ? <p>{t("pluginPage.noOverrides")}</p> : null}
     {data.schema["x-core-settings"]?.length ? <a href="/app/platform-settings">{t("pluginPage.coreSettings")}</a> : null}
     {error ? <p role="alert">{error}</p> : null}{message ? <p role="status">{message}</p> : null}

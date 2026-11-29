@@ -33,18 +33,24 @@ it.each(["ru", "en"] as const)("names rare-event audit requirements and their jo
     "Изменение политики проверки подлинности", "Изменение политики авторизации"]
     : ["Directory Service Access", "Other Account Management Events", "Authentication Policy Change", "Authorization Policy Change"];
   for (const label of labels) {
-    const row = screen.getByText(label).closest("tr")!;
-    expect(within(row).getByText(t("shell.nav.events"))).toBeTruthy();
+    const row = screen.getByRole("button", { name: label });
+    fireEvent.click(row);
+    expect(screen.getByText(t("shell.nav.events"))).toBeTruthy();
+    fireEvent.click(row);
   }
 });
 it.each(["ru", "en"] as const)("shows DC requirements and dependencies without GUID or old GPO instructions in %s", (locale) => {
   setLocale(locale);
   const { container } = render(<AgentWindowsAuditStatus agent={{ ...agent, windows_audit: observation }}/>);
   const table = screen.getByRole("table");
-  expect(within(table).getByRole("columnheader", { name: locale === "ru" ? "Зачем" : "Why" })).toBeTruthy();
-  expect(table.textContent).toContain(`1. ${t("security.problems.presentation.qw.password-brute-force.title")}`);
-  expect(table.textContent).toContain(`2. ${t("security.problems.presentation.qw.password-spray.title")}`);
-  expect(table.textContent).toContain(`5. ${t("security.problems.presentation.asrep_title")}`);
+  expect(within(table).getAllByRole("columnheader").map((header) => header.textContent)).toEqual(
+    locale === "ru" ? ["Подкатегория", "Сейчас", "Нужно"] : ["Subcategory", "Current", "Required"]);
+  expect(table.textContent).toContain("✕");
+  const names = ["security.problems.presentation.qw.password-brute-force.title",
+    "security.problems.presentation.qw.password-spray.title", "security.problems.presentation.asrep_title"] as const;
+  for (const name of names) expect(within(table).queryByText(t(name))).toBeNull();
+  fireEvent.click(within(table).getByRole("button", { name: t("agents.auditSubcategory.kerberos_authentication_service") }));
+  for (const name of names) expect(within(table).getByText(t(name))).toBeTruthy();
   expect(container.innerHTML).not.toMatch(/0cce9242|69ae-11d9|Примените GPO|gpupdate/);
 });
 it.each(["ru", "en"] as const)("shows confirmed time per setting in %s", (locale) => {
@@ -53,7 +59,11 @@ it.each(["ru", "en"] as const)("shows confirmed time per setting in %s", (locale
   render(<AgentWindowsAuditStatus agent={{ ...agent, windows_audit: { ...observation, management_state: "applied", families: {
     domain_controller: { state: "ok", required: [row], non_security_channels: [] },
   } } }} timeZone="UTC"/>);
-  expect(screen.getByRole("table").textContent).toMatch(locale === "ru" ? /Включено в 01:18/ : /Enabled at 01:18/);
+  const table = screen.getByRole("table");
+  expect(within(table).queryByRole("button", { name: t("agents.auditSubcategory.kerberos_authentication_service") })).toBeNull();
+  fireEvent.click(within(table).getByRole("button", { name: locale === "ru" ? "Настроено правильно: 1" : "Configured correctly: 1" }));
+  expect(table.textContent).toContain("✓");
+  expect(table.textContent).toMatch(locale === "ru" ? /Включено в 01:18/ : /Enabled at 01:18/);
 });
 it("names the policy and copies a command without exposing GUIDs", async () => {
   const writeText = vi.fn().mockResolvedValue(undefined);
@@ -62,7 +72,9 @@ it("names the policy and copies a command without exposing GUIDs", async () => {
   const { container } = render(<AgentWindowsAuditStatus agent={{ ...agent, windows_audit: { ...observation, management_state: "blocked", families: {
     domain_controller: { state: "managed_by_gpo", required: [row], non_security_channels: [] },
   } } }}/>);
-  expect(screen.getByText("Задаёт политика LAB Audit")).toBeTruthy();
+  expect(screen.getByText("Задаёт групповая политика LAB Audit")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: t("agents.copy") })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: t("agents.auditSubcategory.kerberos_authentication_service") }));
   fireEvent.click(screen.getByRole("button", { name: t("agents.copy") }));
   expect(writeText).toHaveBeenCalledWith(expect.stringContaining("/success:enable /failure:enable"));
   expect(container.innerHTML).not.toMatch(/0cce9242|69ae-11d9|Примените GPO|gpupdate/);
@@ -84,6 +96,7 @@ it("names the audit command when clipboard access is unavailable", async () => {
   render(<AgentWindowsAuditStatus agent={{ ...agent, windows_audit: { ...observation, management_state: "blocked", families: {
     domain_controller: { state: "managed_by_gpo", required: [row], non_security_channels: [] },
   } } }}/>);
+  fireEvent.click(screen.getByRole("button", { name: t("agents.auditSubcategory.kerberos_authentication_service") }));
   fireEvent.click(screen.getByRole("button", { name: t("agents.copy") }));
   expect((await screen.findByRole("alert")).textContent).toBe("Не удалось скопировать команду аудита");
 });
@@ -99,7 +112,8 @@ it.each(["ru", "en"] as const)("requires separate AD consent before enabling dom
     domain_controller: { state: "missing", required: [row], non_security_channels: [] },
   } } }} change={change}/>);
   expect(screen.getByRole("table").textContent).toContain(locale === "ru" ? "Запись аудита на корне домена" : "Domain root audit entry");
-  fireEvent.click(screen.getByRole("button", { name: t("agents.auditSubcategory.domain_root_sacl") }));
+  const controls = within(screen.getByRole("checkbox", { name: t("agents.manageWindowsAudit") }).closest("form")!);
+  fireEvent.click(controls.getByRole("button", { name: t("agents.auditSubcategory.domain_root_sacl") }));
   expect(change).not.toHaveBeenCalled();
   const dialog = screen.getByRole("dialog");
   expect(dialog.textContent).toContain("LAB-DC01");
@@ -116,6 +130,7 @@ it.each(["ok", "missing", "restored"] as const)("shows the domain-root result %s
     domain_controller: { state: state === "ok" ? "ok" : "missing", required: [row], non_security_channels: [] },
   } } }} timeZone="UTC"/>);
   const table = screen.getByRole("table");
+  if (state === "ok") fireEvent.click(within(table).getByRole("button", { name: "Настроено правильно: 1" }));
   expect(table.textContent).toContain({ ok: "Настроен", missing: "Не настроен", restored: "Отменён" }[state]);
   if (state === "ok") expect(table.textContent).toContain("Включено в 01:18");
   expect(within(table).queryByText(/auditpol/)).toBeNull();

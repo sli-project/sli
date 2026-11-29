@@ -10,6 +10,16 @@ import * as actions from "../operations-actions";
 import { OperationsPage } from "./operations";
 import { SystemStatusPage } from "./status";
 
+
+function openRow(cell: HTMLElement) {
+  fireEvent.click(cell.closest("tr")!);
+  return within(screen.getByRole("dialog"));
+}
+
+async function openStorage() {
+  const table = await screen.findByRole("table", { name: t("operations.page.title") });
+  return openRow(within(table).getByRole("cell", { name: t("operations.disk.title") }));
+}
 const access = vi.hoisted(() => ({ platform_owner: true, subject: { coarse_role: "admin" }, capabilities: ["operations.view"] }));
 vi.mock("../App", () => ({ useTimeZone: () => ({ timeZone: "UTC" }), useEffectiveAccess: () => access }));
 
@@ -48,23 +58,27 @@ it("links to the single disk usage table in Storage", async () => {
   const disk = await screen.findByRole("table", { name: t("operations.disk.title") });
   expect(within(disk).getByText("23 ГБ")).toBeTruthy();
   expect(screen.getAllByText("81 ГБ")).toHaveLength(1);
-  expect(screen.getByRole("link", { name: t("operations.page.title") }).getAttribute("href")).toBe("/app/operations");
-  expect(screen.getByRole("link", { name: t("shell.adminNav.allPlugins") }).getAttribute("href")).toBe("/app/plugins");
+  expect((await openStorage()).getByRole("link", { name: t("operations.page.title") }).getAttribute("href")).toBe("/app/operations");
+  expect(screen.queryByRole("link", { name: t("shell.adminNav.allPlugins") })).toBeNull();
   expect(screen.queryByRole("table", { name: t("plugins.title") })).toBeNull();
   expect(api.plugins).not.toHaveBeenCalled();
 });
 
-it.each([true, false, null])("shows the latest backup and reports a shared disk only when confirmed (%s)", async (sameDisk) => {
+it.each([true, false, null])("reports a shared backup disk only when confirmed (%s)", async (sameDisk) => {
   setLocale("ru");
   const time = "2026-11-14T01:16:00Z";
   vi.mocked(api.storageOverview).mockResolvedValue({ storage: { footprint: {
     components: [], backups: { last_backup_at_utc: time, same_disk_as_postgres: sameDisk },
   } } });
   renderPage();
-  const line = await screen.findByText(/^Последняя копия:/);
-  expect(line.textContent).toBe(t(sameDisk ? "systemStatus.lastBackupSameDisk" : "systemStatus.lastBackup", {
-    time: formatDateTime(time, "UTC"),
-  }));
+  const table = await screen.findByRole("table", { name: t("operations.page.title") });
+  const warning = within(table).queryByText(t("systemStatus.backupSameDisk"));
+  if (sameDisk) {
+    expect(warning).toBeTruthy();
+    expect(openRow(warning!).getByText(formatDateTime(time, "UTC"))).toBeTruthy();
+  } else {
+    expect(warning).toBeNull();
+  }
 });
 
 it.each(["ru", "en"] as const)("shows disk admission refusal with an action and clears it after recovery (%s)", async (locale) => {
@@ -72,7 +86,7 @@ it.each(["ru", "en"] as const)("shows disk admission refusal with an action and 
   vi.mocked(api.storageOverview).mockResolvedValue({ storage: { agent_inbox_capacity: "full" } });
   renderPage();
   const line = await screen.findByText(t("systemStatus.inboxDiskFull"));
-  expect(line.tagName).toBe("P");
+  expect(line.tagName).toBe("TD");
   expect(line.closest(".sli-ds-state--banner, details")).toBeNull();
   expect(line.textContent).toContain(locale === "ru" ? "Увеличьте диск сервера" : "Expand the server disk");
   vi.mocked(api.storageOverview).mockResolvedValue({ storage: { agent_inbox_capacity: "ok" } });
@@ -94,11 +108,13 @@ it.each(["en", "ru"] as const)("shows the failed GPO source and observation time
     gpo_failed_sources: ["acl"], gpo_observed_at: observed }] };
   vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent, modules: [...agent.modules, failedModule] }]));
   renderPage();
-  const message = t("systemStatus.gpoSourceFailure", {
-    name: agent.name, source: t("systemStatus.gpoSource.acl"), time: formatDateTime(observed, "UTC"),
-  });
-  expect((await screen.findByText(message)).tagName).toBe("P");
+  const message = t("systemStatus.gpoSourceFailure", { source: t("systemStatus.gpoSource.acl") });
+  const row = (await screen.findByText(message)).closest("tr")!;
+  expect(within(row).getByText(agent.name)).toBeTruthy();
+  expect(within(row).getByText(formatDateTime(observed, "UTC"))).toBeTruthy();
   expect(screen.getAllByText(message)).toHaveLength(1);
+  fireEvent.keyDown(row, { key: "Enter" });
+  expect(within(screen.getByRole("dialog")).getByText(t("systemStatus.gpoAction"))).toBeTruthy();
   vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent, modules: [...agent.modules, {
     ...failedModule, channels: [{ ...failedModule.channels[0], gpo_failed_sources: [] }],
   }] }]));
@@ -116,7 +132,7 @@ it.each(["en", "ru"] as const)("names the missing authorization in one line and 
   await screen.findByText(message);
   const line = screen.getAllByText(message);
   expect(line).toHaveLength(1);
-  expect(line[0].tagName).toBe("P");
+  expect(line[0].tagName).toBe("TD");
   vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { status: "ok", items: [{ ...worker, state: "active", status: "idle", details: {} }] } });
   await clients[clients.length - 1].invalidateQueries({ queryKey: ["operations-workers"] });
   await waitFor(() => expect(screen.queryByText(message)).toBeNull());
@@ -129,7 +145,7 @@ it.each(["en", "ru"] as const)("shows one line for recent event lag above five m
   renderPage();
   const message = t("systemStatus.liveEventLag", { minutes: 5, seconds: 1 });
   const line = await screen.findByText(message);
-  expect(line.tagName).toBe("P");
+  expect(line.tagName).toBe("TD");
   expect(line.closest(".sli-ds-state--banner")).toBeNull();
 
   vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { ...operations.workers,
@@ -154,24 +170,30 @@ it.each(["ru", "en"] as const)("shows the retained packet refusal in the source 
   expect(document.body.textContent).not.toContain("short_event_attestation_failed");
 });
 
-it.each(["ru", "en"] as const)("shows a declared data gap as one plain line in %s", async (locale) => {
+it.each(["ru", "en"] as const)("resolves names by agent ID and lists each logged gap once (%s)", async (locale) => {
   setLocale(locale);
-  const data = setup([{ ...agent }]);
-  data.agent_collection!.items[0].data_gaps = [
-    ...Array.from({ length: 2 }, () => ({ module_id: "sli.windows.ad-dc", from_utc: "2026-11-01T01:16:00Z", to_utc: "2026-11-15T01:16:00Z" })),
-    { module_id: "sli.windows.ad-dc", from_utc: "2026-11-11T01:16:00Z", to_utc: "2026-11-11T01:20:59Z" },
-  ];
-  vi.mocked(api.setupStatus).mockResolvedValue(data);
+  const from_utc = "2026-11-14T01:16:00Z";
+  const to_utc = "2026-11-14T02:40:00Z";
+  const gap = { module_id: "sli.windows.ad-dc", from_utc, to_utc };
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent, name: "", data_gaps: [
+    gap, { ...gap, module_id: "sli.windows.ad-dc-history" }, { ...gap, to_utc: "2026-11-14T01:20:59Z" },
+  ] }]));
+  const lookup = vi.spyOn(api, "agents").mockResolvedValue({ items: [{ id: agent.id, host_id: agent.host_id,
+    host_name: "dc.example.test", status: "active", last_seen: null, policy_revision: 1, applied_policy_revision: 1,
+    assigned_modules: [], certificates: [], rights_probe: {} }] });
   renderPage();
-  const line = await screen.findByText(locale === "ru" ? /^LAB-DC01 · Пропуск в сборе событий Windows/ : /^LAB-DC01 · Gap in Windows event collection/);
-  expect(line.tagName).toBe("P");
-  expect(line.textContent).toContain(locale === "ru" ? "01.11.2026" : "Nov 1, 2026");
-  expect(line.textContent).toContain(locale === "ru" ? "15.11.2026" : "Nov 15, 2026");
-  expect(line.closest(".sli-ds-state--banner, details")).toBeNull();
-  expect(screen.getAllByText(locale === "ru" ? /^LAB-DC01 · Пропуск/ : /^LAB-DC01 · Gap/)).toHaveLength(1);
-  expect(screen.getAllByText(t("systemStatus.sources"))).toHaveLength(1);
-  expect(screen.getAllByText(t("systemStatus.services"))).toHaveLength(1);
+  const table = within(await screen.findByRole("table", { name: t("systemStatus.gap.title") }));
+  const name = await table.findByRole("cell", { name: "dc.example.test" });
+  expect(lookup).toHaveBeenCalledWith(agent.id);
+  expect(table.getAllByRole("row")).toHaveLength(2);
+  expect(table.getByText(t("systemStatus.gap.summary", {
+    type: t("systemStatus.dataGap.events"), duration: t("systemStatus.gap.hours", { hours: 1, minutes: 24 }),
+  }))).toBeTruthy();
+  expect(table.getByText(formatDateTime(to_utc, "UTC"))).toBeTruthy();
+  expect(openRow(name).getByText(formatDateTime(from_utc, "UTC"))).toBeTruthy();
+  expect(screen.queryByText(agent.id)).toBeNull();
 });
+
 function renderPage() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   clients.push(client);
@@ -199,21 +221,18 @@ it.each([["admin", false], ["operator", true], ["viewer", true]] as const)("hide
   expect(screen.queryByRole("link", { name: t("systemStatus.serverConsole") })).toBeNull();
 });
 
-it.each(["ru", "en"] as const)("shows one Security log full line with the exact record ID and action in %s", async (locale) => {
+it.each(["ru", "en"] as const)("names the computer and action without exposing the Security record ID (%s)", async (locale) => {
   setLocale(locale);
   const event = { server: "dc.example.test", time_created_utc: "2026-11-14T01:16:42Z", record_id: "9007199254740993" };
   vi.mocked(api.securityLogFull).mockResolvedValue({ items: [event] });
   renderPage();
-  const message = locale === "ru" ? /журнал Security заполнился/ : /the Security log filled up/;
-  const line = await screen.findByText(message);
-  expect(line.tagName).toBe("P");
-  expect(line.closest(".sli-ds-state--banner, details")).toBeNull();
-  expect(line.textContent).toContain(event.server);
-  expect(line.textContent).toContain(formatDateTime(event.time_created_utc, "UTC", { seconds: true }));
-  expect(line.textContent).toContain(event.record_id);
-  expect(line.textContent).toContain(locale === "ru" ? "Часть событий аудита могла не записаться" : "Some audit events may not have been recorded");
-  expect(line.textContent).toContain(locale === "ru" ? "включите перезапись" : "enable overwriting");
-  expect(screen.getAllByText(message)).toHaveLength(1);
+  const message = t("systemStatus.securityLogFull");
+  const cell = await screen.findByText(message);
+  const row = within(cell.closest("tr")!);
+  expect(row.getByText(event.server)).toBeTruthy();
+  expect(row.getByText(formatDateTime(event.time_created_utc, "UTC", { seconds: true }))).toBeTruthy();
+  expect(openRow(cell).getByText(t("systemStatus.securityLogAction"))).toBeTruthy();
+  expect(screen.queryByText(event.record_id)).toBeNull();
   vi.mocked(api.securityLogFull).mockResolvedValue({ items: [] });
   await clients[clients.length - 1].invalidateQueries({ queryKey: ["operations-security-log-full"] });
   await waitFor(() => expect(screen.queryByText(message)).toBeNull());
@@ -224,10 +243,9 @@ it.each(["ru", "en"] as const)("shows an unresolved password detection domain wi
   vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent, password_domain_required: true }]));
   renderPage();
   const line = await screen.findByText(t("systemStatus.passwordDomainRequired", { name: agent.name }));
-  const row = line.closest("tr")!;
   expect(line.textContent).toContain("LAB-DC01");
   expect(line.closest(".sli-ds-state--banner, details")).toBeNull();
-  expect(within(row).getByRole("link", { name: t("systemStatus.setPasswordDomain") }).getAttribute("href"))
+  expect(openRow(line).getByRole("link", { name: t("systemStatus.setPasswordDomain") }).getAttribute("href"))
     .toBe(`/app/agents?agent_id=${agent.id}&configure=password-domain`);
   vi.mocked(api.setupStatus).mockResolvedValue(setup([agent]));
   await clients[clients.length - 1].invalidateQueries({ queryKey: ["setup-status"] });
@@ -254,7 +272,7 @@ afterEach(() => { cleanup(); clients.splice(0).forEach((client) => client.clear(
 it.each([
   ["en", "Nov 21, 2026"],
   ["ru", "21.11.2026"],
-] as const)("shows the installed release, commit and date in the %s heading", async (locale, date) => {
+] as const)("shows the installed version and date without build hashes in %s", async (locale, date) => {
   setLocale(locale);
   const release_tag = "beta1-0123456789ab";
   const git_commit = "0123456789abcdef0123456789abcdef01234567";
@@ -262,15 +280,15 @@ it.each([
     project_version: "2026.10.16", release_tag, git_commit, installed_at_utc: "2026-11-21T01:02:03Z",
   } });
   renderPage();
-  expect(await screen.findByText(t("systemStatus.version", { version: release_tag, commit: git_commit.slice(0, 8), date }),
-    { exact: false })).toBeTruthy();
+  expect(await screen.findByText(t("systemStatus.version", { version: "beta1", date }))).toBeTruthy();
+  expect(document.body.textContent).not.toContain(git_commit.slice(0, 8));
 });
 
-it("shows dashes for missing release metadata", async () => {
+it("names the missing installed version", async () => {
   setLocale("en");
   vi.mocked(api.diagnostics).mockResolvedValue({ status: "ok" });
   renderPage();
-  expect(await screen.findByText("SLI — · commit — · installed —", { exact: false })).toBeTruthy();
+  expect(await screen.findByText(t("systemStatus.versionUnavailable"))).toBeTruthy();
 });
 
 it.each(["ru", "en"] as const)("keeps one source and shows duplicate, identity conflict and old-version actions as table rows (%s)", async (locale) => {
@@ -280,9 +298,8 @@ it.each(["ru", "en"] as const)("keeps one source and shows duplicate, identity c
   vi.mocked(api.setupStatus).mockResolvedValue(data);
   renderPage();
   expect(await screen.findByText(locale === "ru" ? "Заменён версией 1.1.0" : "Replaced by version 1.1.0")).toBeTruthy();
-  expect(screen.getByText(t("agents.twoAgents", { name: "LAB-DC01" }))).toBeTruthy();
-  expect(screen.getByText(t("agents.removeExtra"))).toBeTruthy();
   expect(screen.getByText(t("agents.identityConflict"))).toBeTruthy();
+  expect(openRow(screen.getByText(t("agents.twoAgents", { name: "LAB-DC01" }))).getByText(t("agents.removeExtra"))).toBeTruthy();
   const sources = screen.getByRole("table", { name: t("systemStatus.sources") });
   expect(within(sources).getAllByRole("row")).toHaveLength(2);
 });
@@ -293,8 +310,8 @@ it.each(["ru", "en"] as const)("shows erroneously revoked agents with the regist
   data.agent_collection!.replaced_agents = [{ id: "revoked-agent", name: "dc.example.test", certificate_reissue_required: true }];
   vi.mocked(api.setupStatus).mockResolvedValue(data);
   renderPage();
-  expect(await screen.findByText(t("agents.certificateReissueRequired", { name: "dc.example.test" }))).toBeTruthy();
-  expect(screen.getByRole("link", { name: t("agents.registerAgain") }).getAttribute("href")).toBe("/app/agents?register=1");
+  const fact = await screen.findByText(t("agents.certificateReissueRequired", { name: "dc.example.test" }));
+  expect(openRow(fact).getByRole("link", { name: t("agents.registerAgain") }).getAttribute("href")).toBe("/app/agents?register=1");
   expect(screen.queryByRole("button", { name: t("agents.removeOld") })).toBeNull();
 });
 
@@ -310,7 +327,8 @@ it.each(["ru", "en"] as const)("names checks blocked by missing DC auditing in %
   renderPage();
   const checks = await screen.findByRole("table", { name: locale === "ru" ? "Неработающие проверки" : "Checks not running" });
   expect(checks.textContent).toContain("LAB-DC01");
-  expect(within(checks).getAllByRole("link", { name: locale === "ru" ? "Включите аудит на LAB-DC01" : "Enable auditing on LAB-DC01" }).length).toBeGreaterThan(0);
+  expect(openRow(within(checks).getAllByRole("cell", { name: agent.name })[0])
+    .getByRole("link", { name: t("systemStatus.auditEnable", { name: agent.name }) })).toBeTruthy();
   expect(screen.getByRole("table", { name: t("systemStatus.sources") }).textContent).toContain(locale === "ru" ? "Аудит Windows выключен" : "Windows auditing is off");
 });
 
@@ -327,29 +345,31 @@ it("links one source row with the reported audit cause, time and corrective acti
   const table = screen.getByRole("table", { name: "Источники" });
   const row = within(table).getAllByRole("row")[1];
   expect(within(row).getByText(fact.textContent!)).toBe(fact);
-  expect(within(row).getByText("Включите аудит в политике домена")).toBeTruthy();
-  expect(within(row).getByRole("link", { name: source.name }).getAttribute("href")).toBe(`/app/agents?agent_id=${source.id}`);
+  const details = openRow(fact);
+  expect(details.getByText("Включите аудит в политике домена")).toBeTruthy();
+  expect(details.getByRole("link", { name: t("systemStatus.openAgent") }).getAttribute("href")).toBe(`/app/agents?agent_id=${source.id}`);
 });
 
 it("does not show a failure while a successful response is still pending", async () => {
   let resolve!: (value: OperationsOverview) => void;
   vi.mocked(api.operationsWorkers).mockReturnValue(new Promise((done) => { resolve = done; }));
   renderPage();
-  await screen.findByRole("table", { name: "Источники" });
+  await screen.findByText(t("systemStatus.noSources"));
   expect(screen.queryByText("Не загрузились Службы сервера")).toBeNull();
   expect(screen.queryByText("Не загрузились Диск")).toBeNull();
   resolve(operations);
-  expect(await screen.findByText(t("systemStatus.servicesRunningOne"))).toBeTruthy();
+  expect(await screen.findByText(t("systemStatus.service.running"))).toBeTruthy();
 });
 
-it("shows three first-run steps without agents and links to the next actions", async () => {
+it("shows first-run actions before any agent has connected", async () => {
   renderPage();
-  const steps = await screen.findByRole("list", { name: "Первый запуск" });
-  expect(within(steps).getAllByRole("listitem")).toHaveLength(3);
-  expect(steps.textContent).toContain("Первые данные: ждём");
-  expect(within(steps).getByRole("link", { name: "Подключить" }).getAttribute("href")).toBe("/app/agents");
-  expect(within(steps).getByRole("link", { name: "Настроить" }).getAttribute("href")).toBe("/app/notifications");
-  expect(screen.queryByText(/Неизвестно|Не определено|Нет данных|не подтвержд/)).toBeNull();
+  const steps = within(await screen.findByRole("table", { name: t("systemStatus.firstRun") }));
+  expect(steps.getByText(t("systemStatus.step.waiting"))).toBeTruthy();
+  expect(openRow(steps.getByText(t("systemStatus.step.agent"))).getByRole("link", { name: t("systemStatus.connect") })
+    .getAttribute("href")).toBe("/app/agents");
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(openRow(steps.getByText(t("systemStatus.step.notifications"))).getByRole("link", { name: t("systemStatus.configure") })
+    .getAttribute("href")).toBe("/app/notifications");
 });
 
 it("keeps table skeletons visible until slow sources and services finish", async () => {
@@ -358,12 +378,12 @@ it("keeps table skeletons visible until slow sources and services finish", async
   vi.mocked(api.setupStatus).mockImplementation(() => new Promise((resolve) => { resolveSetup = resolve; }));
   vi.mocked(api.operationsWorkers).mockImplementation(() => new Promise((resolve) => { resolveWorkers = resolve; }));
   renderPage();
-  await screen.findByRole("link", { name: t("operations.page.title") });
+  await screen.findByRole("table", { name: t("operations.page.title") });
   expect(screen.getAllByRole("status").filter((element) => element.getAttribute("aria-busy") === "true")).toHaveLength(2);
   expect(screen.queryByText(/Не загрузились/)).toBeNull();
   resolveSetup(setup([agent])); resolveWorkers({ workers: operations.workers });
   expect(await screen.findByRole("table", { name: "Источники" })).toBeTruthy();
-  expect(await screen.findByText(t("systemStatus.servicesRunningOne"))).toBeTruthy();
+  expect(await screen.findByText(t("systemStatus.service.running"))).toBeTruthy();
   expect(screen.queryAllByRole("status").filter((element) => element.getAttribute("aria-busy") === "true")).toHaveLength(0);
 });
 
@@ -375,9 +395,9 @@ it("shows the actual launch time of a disabled service", async () => {
   renderPage();
   const table = await screen.findByRole("table", { name: "Службы сервера" });
   expect(table.textContent).not.toContain("13.11, 12:00");
-  expect(table.textContent).toContain("12.11, 09:30");
-  expect(table.textContent).toContain(t("systemStatus.service.disabled"));
+  const disabled = within(table).getByText(t("systemStatus.service.disabled"));
   expect(table.textContent).not.toContain(t("systemStatus.service.failed"));
+  expect(openRow(disabled).getByText("12.11, 09:30")).toBeTruthy();
 });
 
 it("hides onboarding when an agent has sent data and a channel is configured", async () => {
@@ -385,9 +405,9 @@ it("hides onboarding when an agent has sent data and a channel is configured", a
   vi.mocked(api.notificationWorkspace).mockResolvedValue(notifications(true));
   renderPage();
   await waitFor(() => expect(api.telegramSetup).toHaveBeenCalledWith("status"));
-  await waitFor(() => expect(screen.queryByRole("list", { name: "Первый запуск" })).toBeNull());
-  expect(await screen.findByText("LAB-DC01 присылает данные")).toBeTruthy();
-  expect(screen.getByRole("link", { name: t("operations.page.title") })).toBeTruthy();
+  await waitFor(() => expect(screen.queryByRole("table", { name: "Первый запуск" })).toBeNull());
+  expect(await screen.findByText(t("systemStatus.source.receiving"))).toBeTruthy();
+  expect(screen.getByRole("table", { name: t("operations.page.title") })).toBeTruthy();
 });
 
 it("counts a connected controller before its first import and without a legacy target", async () => {
@@ -397,8 +417,7 @@ it("counts a connected controller before its first import and without a legacy t
   waiting.modules[0].channels[0] = { ...waiting.modules[0].channels[0], state: "waiting", last_packet_at: null, last_import_at: null };
   vi.mocked(api.setupStatus).mockResolvedValue(setup([waiting]));
   renderPage();
-  const step = (await screen.findByText(t("setup.controllers.currentCount", { count: 1 }))).closest("li")!;
-  expect(within(step).getByLabelText(t("systemStatus.done"))).toBeTruthy();
+  expect(await screen.findByText(t("setup.controllers.currentCount", { count: 1 }))).toBeTruthy();
   expect(screen.queryByText(t("systemStatus.step.agent"))).toBeNull();
   expect(await screen.findByText(t("systemStatus.step.waiting"))).toBeTruthy();
 });
@@ -408,8 +427,10 @@ it("does not call an enabled channel configured without a saved token and chat",
   vi.mocked(api.notificationWorkspace).mockResolvedValue(notifications(true));
   vi.mocked(api.telegramSetup).mockResolvedValue({ secret_set: false, chat_bound: false });
   renderPage();
-  expect(await screen.findByRole("list", { name: "Первый запуск" })).toBeTruthy();
-  expect(await screen.findByText(/Первые данные: получены в/)).toBeTruthy();
+  expect(await screen.findByRole("table", { name: "Первый запуск" })).toBeTruthy();
+  const table = within(await screen.findByRole("table", { name: t("systemStatus.firstRun") }));
+  expect(table.getByText(t("systemStatus.step.notifications"))).toBeTruthy();
+  expect(within(table.getByText(t("systemStatus.firstData")).closest("tr")!).getByText(t("systemStatus.done"))).toBeTruthy();
 });
 
 it("shows a silent source with its name, last packet time and action", async () => {
@@ -421,7 +442,7 @@ it("shows a silent source with its name, last packet time and action", async () 
   renderPage();
   const table = within(await screen.findByRole("table", { name: t("systemStatus.sources") }));
   const fact = table.getByText("LAB-DC01 не присылает данные с 08.11, 01:16");
-  expect(within(fact.closest("tr")!).getByText("Проверьте службу SLIAgentNet")).toBeTruthy();
+  expect(openRow(fact).getByText("Проверьте службу SLIAgentNet")).toBeTruthy();
   expect(screen.queryByText(t("setup.controllers.currentCount", { count: 1 }))).toBeNull();
 });
 
@@ -433,7 +454,7 @@ it("does not call the agent silent when another channel has received data", asyn
   vi.mocked(api.setupStatus).mockResolvedValue(setup([mixed]));
   renderPage();
   const row = (await screen.findByText(t("systemStatus.source.receiving", { name: agent.name }))).closest("tr")!;
-  expect(within(row).getByText("14.11, 01:15")).toBeTruthy();
+  expect(openRow(row).getByText("14.11, 01:15")).toBeTruthy();
   expect(screen.queryByText(/не присылает данные с/)).toBeNull();
 });
 
@@ -443,8 +464,7 @@ it("keeps the source receiving and the controller step checked during a normal i
   data.agent_collection!.items[0].modules[0].channels[0].last_packet_at = "2026-11-14T01:14:40Z";
   vi.mocked(api.setupStatus).mockResolvedValue(data);
   renderPage();
-  const step = (await screen.findByText(t("setup.controllers.currentCount", { count: 1 }))).closest("li")!;
-  expect(within(step).getByLabelText(t("systemStatus.done"))).toBeTruthy();
+  expect(await screen.findByText(t("setup.controllers.currentCount", { count: 1 }))).toBeTruthy();
 
   const pending = structuredClone(data);
   const channel = pending.agent_collection!.items[0].modules[0].channels[0];
@@ -454,9 +474,10 @@ it("keeps the source receiving and the controller step checked during a normal i
   await clients.at(-1)!.invalidateQueries({ queryKey: ["setup-status"] });
 
   const row = (await screen.findByText(t("systemStatus.source.receiving", { name: agent.name }))).closest("tr")!;
-  expect(within(row).getByText(formatDateTime(channel.last_packet_at, "UTC", { withYear: false }))).toBeTruthy();
-  expect(within(row).queryByText(t("systemStatus.action.agent"))).toBeNull();
-  expect(within(step).getByLabelText(t("systemStatus.done"))).toBeTruthy();
+  const details = openRow(row);
+  expect(details.getByText(formatDateTime(channel.last_packet_at, "UTC", { withYear: false }))).toBeTruthy();
+  expect(details.queryByText(t("systemStatus.action.agent"))).toBeNull();
+  expect(screen.getByText(t("setup.controllers.currentCount", { count: 1 }))).toBeTruthy();
 });
 
 it("shows receiving without a service action when the server reports lagging", async () => {
@@ -468,14 +489,14 @@ it("shows receiving without a service action when the server reports lagging", a
   renderPage();
 
   const row = (await screen.findByText(t("systemStatus.source.receiving", { name: agent.name }))).closest("tr")!;
-  expect(within(row).queryByText(t("systemStatus.action.agent"))).toBeNull();
+  expect(openRow(row).queryByText(t("systemStatus.action.agent"))).toBeNull();
 });
 
 it("keeps the service result and Storage link visible when sources fail", async () => {
   vi.mocked(api.setupStatus).mockRejectedValue(new Error("fixture failure"));
   renderPage();
-  expect(await screen.findByText(t("systemStatus.servicesRunningOne"))).toBeTruthy();
-  expect(screen.getByRole("link", { name: t("operations.page.title") })).toBeTruthy();
+  expect(await screen.findByText(t("systemStatus.service.running"))).toBeTruthy();
+  expect(await screen.findByRole("table", { name: t("operations.page.title") })).toBeTruthy();
   expect(screen.getByText("Не загрузились Источники")).toBeTruthy();
   expect(screen.queryByRole("table", { name: "Источники" })).toBeNull();
 });
@@ -485,11 +506,11 @@ it("shows source data while the server request is still pending, then handles it
   vi.mocked(api.operationsWorkers).mockImplementation(() => new Promise((_resolve, fail) => { reject = fail; }));
   vi.mocked(api.setupStatus).mockResolvedValue(setup([agent]));
   renderPage();
-  expect(await screen.findByText("LAB-DC01 присылает данные")).toBeTruthy();
+  expect(await screen.findByText(t("systemStatus.source.receiving"))).toBeTruthy();
   reject(new Error("fixture failure"));
   expect(await screen.findByText("Не загрузились Службы сервера")).toBeTruthy();
   expect(screen.getByRole("table", { name: "Источники" })).toBeTruthy();
-  expect(screen.getByRole("link", { name: t("operations.page.title") })).toBeTruthy();
+  expect(screen.getByRole("table", { name: t("operations.page.title") })).toBeTruthy();
   expect(api.operations).not.toHaveBeenCalled();
 });
 
@@ -501,7 +522,7 @@ it("excludes archived domains and hidden modules and services", async () => {
   vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { items: [...operations.workers.items,
     { worker_name: "radius_accounting", label: "Hidden service", state: "active" }] } });
   renderPage();
-  expect(await screen.findByText("LAB-DC01 присылает данные")).toBeTruthy();
+  expect(await screen.findByText(t("systemStatus.source.receiving"))).toBeTruthy();
   expect(screen.queryByText(/archived-host|hidden-host|Hidden service/)).toBeNull();
 });
 
@@ -510,8 +531,11 @@ it.each(["ru", "en"] as const)("localizes the page and copies the update command
   const writeText = vi.fn().mockResolvedValue(undefined);
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
   const { container } = renderPage();
-  await screen.findByText(t("systemStatus.servicesRunningOne"));
-  fireEvent.click(screen.getByRole("button", { name: t("systemStatus.copy") }));
+  await screen.findByText(t("systemStatus.service.running"));
+  const copy = screen.getByRole("button", { name: t("systemStatus.copy") });
+  expect(copy.getAttribute("title")).toBe("sudo apt update && sudo apt upgrade");
+  expect(container.textContent).not.toContain("sudo apt update");
+  fireEvent.click(copy);
   await screen.findByRole("button", { name: t("systemStatus.copied") });
   expect(writeText).toHaveBeenCalledWith("sudo apt update && sudo apt upgrade");
   expect(container.textContent).not.toContain("01.11"); // Build time is not installation time.
@@ -521,7 +545,7 @@ it.each(["ru", "en"] as const)("localizes the page and copies the update command
 it("downloads the existing diagnostics export", async () => {
   const download = vi.spyOn(actions, "downloadOperationsExport").mockReturnValue("2026-11-14T01:16:00Z");
   renderPage();
-  await screen.findByText(t("systemStatus.servicesRunningOne"));
+  await screen.findByText(t("systemStatus.service.running"));
   fireEvent.click(screen.getByRole("button", { name: "Скачать диагностику" }));
   await waitFor(() => expect(download).toHaveBeenCalledWith(operations));
 });
@@ -533,7 +557,7 @@ it("shows lost connection for an agent that connected before and has an enabled 
   vi.mocked(api.setupStatus).mockResolvedValue(setup([lost]));
   renderPage();
   const fact = await screen.findByText("Агент на LAB-DC01 не выходит на связь с 13.11, 20:00");
-  expect(within(fact.closest("tr")!).getByText("Проверьте службу SLIAgentNet")).toBeTruthy();
+  expect(openRow(fact).getByText("Проверьте службу SLIAgentNet")).toBeTruthy();
   expect(screen.queryByText("LAB-DC01 ещё не присылал данные")).toBeNull();
 });
 
@@ -564,14 +588,14 @@ it("names a silent expected channel and its own deadline while another channel i
   vi.mocked(api.setupStatus).mockResolvedValue(setup([partial]));
   renderPage();
   const fact = await screen.findByText("LAB-DC01 не присылает данные из канала Directory Service с 14.11, 00:30");
-  expect(within(fact.closest("tr")!).getByText("Проверьте службу SLIAgentNet")).toBeTruthy();
+  expect(openRow(fact).getByText("Проверьте службу SLIAgentNet")).toBeTruthy();
   expect(fact.textContent).not.toContain("01:15");
 });
 
 it("gives no warning for an intentionally disabled channel", async () => {
   vi.mocked(api.setupStatus).mockResolvedValue(setup([agent]));
   renderPage();
-  expect(await screen.findByText("LAB-DC01 присылает данные")).toBeTruthy();
+  expect(await screen.findByText(t("systemStatus.source.receiving"))).toBeTruthy();
   expect(screen.queryByText(/Directory Service/)).toBeNull();
 });
 
@@ -595,7 +619,7 @@ it.each(["ru", "en"] as const)("confirms restoring the previously delivering age
     since: formatDateTime("2026-11-14T00:30:00Z", "UTC", { withYear: false }),
     until: formatDateTime("2026-11-14T00:00:00Z", "UTC", { withYear: false }) }));
   const label = t("agents.restoreOld");
-  fireEvent.click(within(fact.closest("tr")!).getByRole("button", { name: label }));
+  fireEvent.click(openRow(fact).getByRole("button", { name: label }));
   expect(action).not.toHaveBeenCalled();
   const dialog = screen.getByRole("dialog");
   expect(dialog.textContent).toContain("LAB-DC01");
@@ -608,8 +632,8 @@ it("does not offer restoration for a revoked old agent", async () => {
     agent_id: "old-agent", last_packet_at: "2026-11-14T00:00:00Z", since: null, can_restore: false,
   } }]));
   renderPage();
-  await screen.findByText(/новый агент/);
-  expect(screen.queryByRole("button", { name: t("agents.restoreOld") })).toBeNull();
+  const fact = await screen.findByText(/новый агент/);
+  expect(openRow(fact).queryByRole("button", { name: t("agents.restoreOld") })).toBeNull();
 });
 
 it("cancels restoration without changing agents and keeps a failed restoration in the dialog", async () => {
@@ -618,7 +642,7 @@ it("cancels restoration without changing agents and keeps a failed restoration i
   } }]));
   const action = vi.spyOn(api, "agentAction").mockRejectedValue(new Error("agent_restore_conflict"));
   renderPage();
-  fireEvent.click(await screen.findByRole("button", { name: t("agents.restoreOld") }));
+  fireEvent.click(openRow(await screen.findByText(/новый агент/)).getByRole("button", { name: t("agents.restoreOld") }));
   fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: t("agents.cancel") }));
   expect(action).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: t("agents.restoreOld") }));
@@ -636,8 +660,9 @@ it.each(["ru", "en"] as const)("shows running file-backed services and hides ret
       ({ worker_name, label: "", state: "stale", status: "stopped" })),
   ] } });
   renderPage();
-  await screen.findByText(t("systemStatus.servicesRunning", { count: 2 }));
-  expect(screen.queryByRole("table", { name: t("systemStatus.services") })).toBeNull();
+  const services = within(await screen.findByRole("table", { name: t("systemStatus.services") }));
+  expect(services.getAllByText(t("systemStatus.service.running"))).toHaveLength(2);
+  expect(services.getAllByRole("row")).toHaveLength(3);
   vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { items: [
     { worker_name: "notification_delivery", label: "", state: "active", status: "running" },
     { worker_name: "core_job_executor_light", label: "", state: "stale", status: "failed" },
@@ -646,7 +671,7 @@ it.each(["ru", "en"] as const)("shows running file-backed services and hides ret
   const issues = await screen.findByRole("table", { name: t("systemStatus.services") });
   expect(within(issues).getByText(t("systemStatus.service.light"))).toBeTruthy();
   expect(within(issues).getByText(t("systemStatus.service.failed"))).toBeTruthy();
-  expect(within(issues).queryByText(t("systemStatus.service.notifications"))).toBeNull();
+  expect(within(issues).getByText(t("systemStatus.service.notifications"))).toBeTruthy();
 });
 
 it.each(["en", "ru"] as const)("shows live and historical password backlogs independently of the process in %s", async (locale) => {
@@ -669,7 +694,7 @@ it.each(["en", "ru"] as const)("shows live and historical password backlogs inde
   expect(row.textContent).toContain(formatDateTime(observed, "UTC", { withYear: false, seconds: true }));
   expect(within(table).getByText(t("systemStatus.passwordDetection.historyPending"))).toBeTruthy();
   expect(within(table).queryByText(t("systemStatus.passwordDetection.stalled"))).toBeNull();
-  expect(screen.getByText(t("systemStatus.servicesRunningOne"))).toBeTruthy();
+  expect(screen.getByText(t("systemStatus.service.running"))).toBeTruthy();
 
   vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { ...workers, password_detection: { status: "ok", items: [
     { rule_id: "qw.password-brute-force", state: "recovered", observed_at: "2026-11-22T21:25:08Z" },
@@ -715,7 +740,7 @@ it("shows failed and stalled rules with their own observed time while the proces
   const stalled = within(table).getByText(t("systemStatus.passwordDetection.stalled")).closest("tr")!;
   expect(failure.textContent).toContain(formatDateTime(failedAt, "UTC", { withYear: false, seconds: true }));
   expect(stalled.textContent).toContain(formatDateTime(stalledAt, "UTC", { withYear: false, seconds: true }));
-  expect(screen.getByText(t("systemStatus.servicesRunningOne"))).toBeTruthy();
+  expect(screen.getByText(t("systemStatus.service.running"))).toBeTruthy();
 });
 
 it("reports missing password telemetry without a healthy rule result", async () => {

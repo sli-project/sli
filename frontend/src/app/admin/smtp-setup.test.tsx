@@ -93,6 +93,9 @@ it("requires a first password and recipient mailbox before saving from zero", as
   mock.status.mockResolvedValue({ ...status(), host: "", username: "", sender: "", secret_set: false, enabled: false,
     recipients: [{ user_id: 2, mailbox: "" }] });
   mount(); await screen.findByLabelText(t("notify.smtp.host"));
+  expect(screen.getByPlaceholderText("smtp.example.test")).toBeTruthy();
+  expect(screen.getByText(t("notify.smtp.missing", { field: t("notify.smtp.host") }))).toBeTruthy();
+  expect(screen.queryByText(/ID пользователя/)).toBeNull();
   for (const [key, value] of [["host", "mail.example.test"], ["username", "test-login"], ["sender", "sender@example.test"]] as const)
     fireEvent.change(screen.getByLabelText(t(`notify.smtp.${key}`)), { target: { value } });
   expect((screen.getByRole("button", { name: t("notify.save") }) as HTMLButtonElement).disabled).toBe(true);
@@ -150,12 +153,12 @@ it("reloads a changed revision after a failed save before retrying or testing", 
   expect(mock.test).not.toHaveBeenCalled();
 });
 
-it("keeps recipient identities at the bottom of the panel, outside the fields", async () => {
+it("shows recipient addresses without exposing their internal IDs", async () => {
   mock.status.mockResolvedValue({ ...status(), recipients: [{ user_id: 2, mailbox: "recipient@example.test" }, { user_id: 5, mailbox: "" }] });
   mount(); await screen.findByLabelText(t("notify.smtp.host"));
-  const identity = screen.getByText("5");
-  expect(identity.closest("dl")).not.toBeNull();
-  expect(identity.closest(".sli-ds-field")).toBeNull();
+  expect(screen.getByLabelText(t("notify.smtp.selfRecipient"))).toHaveProperty("value", "recipient@example.test");
+  expect(screen.getByLabelText(t("notify.smtp.recipient", { number: 2 }))).toHaveProperty("value", "");
+  expect(screen.queryByText("5", { exact: true })).toBeNull();
   expect(screen.queryByDisplayValue("5")).toBeNull();
   expect(screen.queryByRole("group")).toBeNull();
 });

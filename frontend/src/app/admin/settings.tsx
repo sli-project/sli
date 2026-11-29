@@ -1,11 +1,10 @@
 import { Select } from "../../design-system/Select";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
-import { Button, ComboBox, Input, Label, ListBox, ListBoxItem, Popover } from "react-aria-components";
+import { Button as AriaButton, ComboBox, Input, Label, ListBox, ListBoxItem, Popover } from "react-aria-components";
 import { api } from "../../api/client";
-import { PageHeader, StateView } from "../../design-system";
+import { Button, Icon, PageHeader, StateView } from "../../design-system";
 import { useTimeZone } from "../../shared/time-zone";
-import { roleLabel } from "../report-labels";
 import { getLocale, LOCALES, setLocale, t, type Locale } from "../../i18n";
 import { formatClockWithOffset, formatDateTime } from "../../shared/date-time";
 
@@ -46,7 +45,7 @@ export function SettingsPage() {
       return Number.isFinite(instant) ? new Date(instant) : undefined;
     } catch { return undefined; }
   });
-  const [saveError, setSaveError] = useState(false);
+  const [saveError, setSaveError] = useState<"displayZone" | "serverZone">();
   const zones = useMemo(() => [...new Set([...Intl.supportedValuesOf("timeZone"), "UTC", ...(timeZone === "browser" ? [] : [timeZone])])], [timeZone]);
   const options = useMemo(() => {
     const now = new Date();
@@ -68,13 +67,13 @@ export function SettingsPage() {
 
   return <section className="sli-ds-report">
     <PageHeader title={t("shell.adminNav.locale")}/>
-    {principal ? <p className="sli-ds-header__subtitle">{principal.username ?? "—"} · {principal.role ? roleLabel(principal.role) : "—"}</p> : null}
-    {bootstrap.isLoading ? <StateView state="loading" compact/> : bootstrap.error ? <p role="alert">{t("operations.settings.load_error")} <button type="button" className="sli-ds-button" onClick={() => void bootstrap.refetch()}>{t("state.retry")}</button></p> : null}
-    <form className="sli-ds-report__views" onSubmit={async (event) => {
+    {bootstrap.isLoading ? <StateView state="loading" compact/> : bootstrap.error ? <p role="alert">{t("operations.settings.load_error")} <Button onClick={() => void bootstrap.refetch()}>{t("state.retry")}</Button></p> : null}
+    <form className="sli-ds-form" onSubmit={async (event) => {
       event.preventDefault();
       if (!changed || saving) return;
-      setSaveError(false);
+      setSaveError(undefined);
       setSaving(true);
+      let savingField: typeof saveError = "serverZone";
       try {
         if (serverZoneChanged) {
           const { item } = await api.updatePlatformSetting(serverTimeZoneKey, serverZone);
@@ -82,44 +81,55 @@ export function SettingsPage() {
             current && { items: current.items.map(setting => setting.key === item.key ? item : setting) });
           setServerZone(undefined);
         }
-        setTimeZone(zone);
+        savingField = "displayZone";
+        if (zone !== timeZone) setTimeZone(zone);
         const saved = new Date();
         // Keep the result visible after changing the interface language reloads the page.
         try { sessionStorage.setItem("sli.profile.savedAt", saved.toISOString()); } catch { /* The result remains visible until reload. */ }
         setSavedAt(saved);
         if (language !== getLocale()) setLocale(language);
       } catch {
-        setSaveError(true);
+        setSaveError(savingField);
         setSavedAt(undefined);
       } finally {
         setSaving(false);
       }
     }}>
-      <div className="sli-ds-field" data-layout="row"><label htmlFor="settings-language">{t("shell.profile.language.title")}</label>
-        <Select label={t("shell.profile.language.title")} id="settings-language" value={language} aria-describedby={saveError ? "settings-save-error" : undefined} onChange={(selectedValue) => setLanguage(selectedValue as Locale)}
-          options={LOCALES.map((locale) => ({ value: locale, label: t(`shell.profile.language.${locale}`) }))}/></div>
-      <ComboBox className="sli-ds-field" data-layout="row" selectedKey={zone} defaultItems={options} menuTrigger="focus"
+      <div className="sli-ds-field" data-width="compact">
+        <label htmlFor="settings-language">{t("shell.profile.language.title")}</label>
+        <Select label={t("shell.profile.language.title")} id="settings-language" value={language} disabled={saving}
+          onChange={(selectedValue) => setLanguage(selectedValue as Locale)}
+          options={LOCALES.map((locale) => ({ value: locale, label: t(`shell.profile.language.${locale}`) }))}/>
+      </div>
+      <ComboBox className="sli-ds-field" selectedKey={zone} defaultItems={options} menuTrigger="focus" isDisabled={saving}
         defaultFilter={(text, input) => `${text} ${zoneNames.get(text) ?? ""}`.toLocaleLowerCase().includes(input.trim().toLocaleLowerCase())}
-        onSelectionChange={(key) => { if (key !== null) setZone(String(key)); }}>
+        onSelectionChange={(key) => {
+          if (key === null) return;
+          if (saveError === "displayZone") setSaveError(undefined);
+          setZone(String(key));
+        }}>
         <Label>{t("operations.settings.tz_title")}</Label>
-        <div className="sli-ds-field__control"><Input aria-describedby={saveError ? "settings-save-error" : undefined}/>
-          <Button className="sli-ds-button" aria-label={t("operations.settings.tz_title")}>▾</Button></div>
+        <div className="sli-ds-field__control"><Input aria-describedby={saveError === "displayZone" ? "settings-zone-error" : undefined}/>
+          <AriaButton className="sli-ds-button" aria-label={t("operations.settings.tz_title")}><Icon name="chevron-down"/></AriaButton></div>
+        {saveError === "displayZone" ? <span id="settings-zone-error" className="sli-ds-field__error" role="alert">{t("operations.settings.display_tz_save_error")}</span> : null}
         <Popover className="sli-ds-suggestions" isNonModal>
           <ListBox className="sli-ds-suggestions__list" renderEmptyState={() => t("filters.no_matches")}>
             {(option: { id: string; label: string }) => <ListBoxItem id={option.id} textValue={option.label} className="sli-ds-suggestions__item">{option.label}</ListBoxItem>}
           </ListBox>
         </Popover>
       </ComboBox>
-      {storedServerZone !== undefined ? <div className="sli-ds-field" data-layout="row">
+      {storedServerZone !== undefined ? <div className="sli-ds-field">
         <label htmlFor="settings-server-time-zone">{t("operations.settings.server_tz_title")}</label>
-        <Select label={t("operations.settings.server_tz_title")} id="settings-server-time-zone" value={serverZone ?? storedServerZone} disabled={saving} aria-describedby={saveError ? "settings-save-error" : undefined} onChange={(selectedValue) => setServerZone(selectedValue)}
+        <Select label={t("operations.settings.server_tz_title")} id="settings-server-time-zone" value={serverZone ?? storedServerZone} disabled={saving}
+          aria-describedby={saveError === "serverZone" ? "settings-save-error" : undefined}
+          onChange={(selectedValue) => { if (saveError === "serverZone") setSaveError(undefined); setServerZone(selectedValue); }}
           options={[{ value: "host", label: t("operations.settings.server_tz_host") }, ...serverZones.map(({ id, label }) => ({ value: id, label }))]}/>
+        {saveError === "serverZone" ? <span id="settings-save-error" className="sli-ds-field__error" role="alert">{t("operations.settings.save_error")}</span> : null}
       </div> : null}
-      {canSetServerZone && settings.isError ? <p role="alert">{t("operations.settings.server_tz_load_error")}</p> : null}
-      {saveError ? <p id="settings-save-error" className="sli-ds-field__error" role="alert">{t("operations.settings.save_error")}</p> : null}
+      {canSetServerZone && settings.isError ? <p role="alert">{t("operations.settings.server_tz_load_error")} <Button onClick={() => void settings.refetch()}>{t("state.retry")}</Button></p> : null}
       <div className="sli-ds-state__actions">
-        <button type="submit" className="sli-ds-button" data-variant="primary" disabled={!changed || saving}>{t("operations.settings.save")}</button>
-        {savedAt && !changed ? <span role="status">{t("operations.settings.saved", { time: formatDateTime(savedAt, timeZone) })}</span> : null}
+        <Button type="submit" variant="primary" disabled={!changed || saving}>{t("operations.settings.save")}</Button>
+        {savedAt && !changed ? <span role="status">{t("operations.settings.saved", { time: formatDateTime(savedAt, timeZone, { timeOnly: true }) })}</span> : null}
       </div>
     </form>
   </section>;

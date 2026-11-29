@@ -7,6 +7,23 @@ using Xunit;
 namespace Sli.Server.Tests.Notifications;
 public class NotificationPolicyTests
 {
+    [Theory]
+    [InlineData("en")]
+    [InlineData("ru")]
+    public void Spray_journal_title_mentions_the_source_only_once(string language)
+    {
+        const string source = "192.0.2.10";
+        var finding = JsonNode.Parse("""
+            {"id":42,"rule_code":"semantic.qw.password-spray","severity":"high",
+             "presentation_facts":{"version":1,"source":"192.0.2.10","attempts":13,"account_count":13,"address_count":1}}
+            """)!.AsObject();
+        var access = ProblemLifecycleTests.Access("security.queue", fields: ["security", "identity_basic", "technical"]);
+        string title = NotificationMessage.ProblemHeadline(finding, "high", access, language);
+        Assert.Equal(2, title.Split(source).Length);
+        var restricted = ProblemLifecycleTests.Access("security.queue", fields: ["security"]);
+        Assert.DoesNotContain(source, NotificationMessage.ProblemHeadline(finding, "high", restricted, language));
+    }
+
     [Fact]
     public void One_hundred_updates_to_the_same_open_problem_admit_only_the_initial_alert()
     {
