@@ -87,10 +87,23 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
             var from = DateTimeOffset.Parse(context.Params["period"]!["from_utc"]!.GetValue<string>(), CultureInfo.InvariantCulture).UtcDateTime;
             var to = WindowEnd(context);
             var overviewFacts = new Dictionary<string, JsonObject>();
+            JsonObject? auditResources = null;
             if (tab == "overview")
             {
                 readRoots = new JsonArray(readRoots.Where(root => ResourceMatches(root!, Text(context.Params, "path_search"),
                     context.Params.Text("include_nested", "true") == "true")).Select(root => root!.DeepClone()).ToArray());
+                if (context.Params["source_kind"] is null || context.Params.Text("source_kind") == "server")
+                {
+                    var audited = readRoots.Where(root => AuditedResource(root!)).ToArray();
+                    auditResources = new JsonObject
+                    {
+                        ["servers"] = readRoots.Select(root => Text(root, "agent_id")).Distinct().Count(),
+                        ["audited"] = audited.Length,
+                        ["shares"] = readRoots.Count,
+                    };
+                    if (context.Params.Text("show_all_resources") != "true")
+                        readRoots = new JsonArray(audited.Select(root => root!.DeepClone()).ToArray());
+                }
                 overviewFacts = await OverviewFactsAsync(session, readRoots, from, to, ct);
                 if (context.Params.Text("deviations_only") == "true")
                     readRoots = new JsonArray(readRoots.Where(root => overviewFacts.ContainsKey(ShareKey(root!))).Select(root => root!.DeepClone()).ToArray());
@@ -119,12 +132,15 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                     : "select sli_plugin_file_audit.report_rows($1::jsonb,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) as data";
                 if (context.Params["activity"] is { } activity) options["activity"] = activity.DeepClone();
                 if (scheduled) options["record_unit"] = "normalized_action";
-                Task<JsonArray> Read(JsonObject paging, int size) => session.QueryAsync(sql, ct, readRoots, scheduled ? "actions" : tab, from, to,
+                Task<JsonArray> ReadRows(JsonArray scopedRoots, JsonObject paging, int size) => session.QueryAsync(sql, ct, scopedRoots, scheduled ? "actions" : tab, from, to,
                     Text(context.Params, "path"), context.Params.Text("include_nested", "true") == "true",
                     Text(context.Params, "employee"), operation, paging, size);
                 data = objectView ? await ObjectRows(session, context, readRoots, after, ct)
-                    : screenRows ? await ReadScreenActions(session, context, tab, options, Read, calendar, ct)
-                    : (await Read(options, context.Paging.Limit))[0]!["data"]!.AsObject();
+                    : screenRows ? await ReadScreenActions(session, context, tab, options, (paging, size) => ReadRows(readRoots, paging, size), calendar, ct)
+                    : tab == "overview" && overviewFacts.Count > 0
+                    ? await PrioritizedOverviewAsync(readRoots, overviewFacts, options, context.Paging.Limit,
+                        async (scopedRoots, paging, size) => (await ReadRows(scopedRoots, paging, size))[0]!["data"]!.AsObject())
+                    : (await ReadRows(readRoots, options, context.Paging.Limit))[0]!["data"]!.AsObject();
                 if (data["service_filter_version"]?.GetValue<int>() != 1) return Unreadable(context);
                 if (tab is "overview" or "audit-state") await ResourceAuditAsync(session, context, Array(data["items"]), ct);
                 if (tab == "out-of-hours" && discovery.Flag("action_groups") && !scheduled)
@@ -135,9 +151,10 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
             if (tab == "overview")
                 foreach (var row in Array(data["items"]).OfType<JsonObject>())
                     if (overviewFacts.TryGetValue(ShareKey(row), out var fact)) row["top_fact"] = fact;
+            if (auditResources is not null) data["audit_resources"] = auditResources;
             if (catalog)
             {
-                data["audit_resources"] = new JsonObject
+                data["audit_resources"] ??= new JsonObject
                 {
                     ["servers"] = readRoots.OfType<JsonObject>().Where(root => !root.Flag("workstation"))
                         .Select(root => Text(root, "source_instance_id")).Distinct(StringComparer.Ordinal).Count(),

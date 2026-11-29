@@ -135,6 +135,31 @@ public sealed class FileServersReportTests
     }
 
     [Fact]
+    public async Task Resource_permissions_read_the_root_page_of_the_selected_scan()
+    {
+        var db = new InventoryDatabase();
+        const string scan = "41600000-0000-4000-8000-000000000005";
+        db.Current["snapshot"]!["scan_id"] = scan;
+        db.Current["snapshot"]!["observed_at"] = "2026-11-28T21:14:00Z";
+        db.Current["object"] = null;
+        db.Current["object_state"] = "not_observed";
+        db.Prior["snapshot"]!["scan_id"] = scan;
+        db.Prior["snapshot"]!["page_number"] = 0;
+        db.Prior["snapshot"]!["policy_revision"] = "2";
+        db.Prior["snapshot"]!["observed_at"] = "2026-11-28T21:13:00Z";
+        db.Current["snapshots"] = new JsonArray(db.Current["snapshot"]!.DeepClone(), db.Prior["snapshot"]!.DeepClone());
+        await using var host = await ReportFixture.Start(FileAuditReportTests.Facts("permissions"),
+            new ReportDefinitionRegistry().Get("file-audit.permissions"), nativeReader: new FileAuditReportReader(db));
+        using var response = await host.Client.GetAsync(DetailUrl(), TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var detail = (await ReportFixture.Body(response))["detail"]!;
+        Assert.Equal("2026-11-28T21:13:00Z", detail["snapshot"]!["observed_at"]!.ToString());
+        Assert.Equal("complete", detail["share"]!["dacl"]!["state"]!.ToString());
+        Assert.Equal("complete", detail["object"]!["dacl"]!["state"]!.ToString());
+        Assert.Equal(2, db.SnapshotReads);
+    }
+
+    [Fact]
     public async Task Two_hundred_and_exact_source_filters_reach_the_reader()
     {
         var db = new FileAuditReportTests.Database { Roots = [FileAuditReportTests.Root(), FileAuditReportTests.Root("other")] };

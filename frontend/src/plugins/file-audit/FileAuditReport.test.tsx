@@ -76,23 +76,25 @@ it("keeps the donor tab order and the same period on direct Actions links and ta
   await screen.findByRole("table", { name: t("file-audit.screen.permissions") });
   expect(mocks.data.mock.calls.at(-1)?.[1].get("from")).toBe(from);
   expect(mocks.data.mock.calls.at(-1)?.[1].get("view")).not.toBe("objects");
-  expect(screen.getAllByText(t("period.24h"), { selector: "summary span" })).toHaveLength(1);
+  expect(screen.queryByText(t("period.24h"), { selector: "summary span" })).toBeNull();
 });
 
-it("shows nine resources on two servers and sends the deviations filter to the overview reader", async () => {
-  const shares = ["Finance", "Projects", "Archive", "Public", "Design", "HR", "Reports", "QA", "Transfer"];
+it("defaults to audited resources and requests all nine authorized server resources on demand", async () => {
+  const shares = ["LAB-Exchange", "NETLOGON", "SYSVOL", "SLIFileAuditPilot20261124$", "Design", "HR", "Reports", "QA", "Transfer"];
   const rows = shares.map((share_name, index) => ({
-    id: share_name, share_name, source_name: index < 5 ? "fs-01.example.test" : "fs-02.example.test",
+    id: share_name, share_name, source_name: index < 5 ? "LAB-DC01" : "fs-02.example.test",
     source_instance_id: index < 5 ? "fixture-source-1" : "fixture-source-2",
     agent_id: index < 5 ? "fixture-agent-1" : "fixture-agent-2",
-    collection_scope_id: "fixture-root-" + index, path: "C:\\Shares\\" + share_name,
-    permission_changes: index === 0 ? 7 : 0, permission_change_groups: index === 0 ? 1 : 0,
-    top_fact: index === 0 ? { kind: "mass", rule: "file-audit.mass-write", severity: "medium", paths: 110, id: "saved-result" }
-      : index === 1 ? { kind: "audit_disabled" } : undefined,
+    collection_scope_id: "fixture-root-" + index, path: index === 0 ? "C:\\SLI-Lab-Files\\Обмен" : "C:\\Shares\\" + share_name,
+    permission_changes: index === 0 ? 0 : null, permission_change_groups: 0,
+    observed_at: index === 0 ? "2026-11-28T21:13:00Z" : undefined,
+    snapshot_id: index === 0 ? "41600000-0000-4000-8000-000000000004" : undefined,
+    top_fact: index === 0 ? { kind: "mass", rule: "file-audit.mass-write", severity: "medium", paths: 110, id: "saved-result" } : undefined,
   }));
   mocks.data.mockImplementation(async (key, params) => {
-    const items = params.get("deviations_only") === "true" ? rows.filter(row => row.top_fact) : rows;
-    return { ...result(key, params), items, filtered_count: items.length, has_more: false, next_cursor: null };
+    const items = params.get("show_all_resources") === "true" ? rows : rows.slice(0, 1);
+    return { ...result(key, params), items, filtered_count: items.length, has_more: false, next_cursor: null,
+      coverage: { state: "complete", audit_resources: { shares: rows.length, audited: 1 } } };
   });
   mount(declaration("file-audit.overview"));
   const table = within(await screen.findByRole("table", { name: t("file-audit.screen.overview") }));
@@ -100,18 +102,16 @@ it("shows nine resources on two servers and sends the deviations filter to the o
     t("file-audit.workspace.server"), t("file-audit.workspace.resource_path"), t("file-audit.overview.fact"),
     t("file-audit.workspace.permission_changes"), t("file-audit.overview.latest_change"), t("file-audit.overview.snapshot"),
   ]);
-  expect(table.getAllByRole("row").slice(1)).toHaveLength(9);
-  expect(table.getAllByText("fs-01.example.test")).toHaveLength(5);
-  expect(table.getAllByText("fs-02.example.test")).toHaveLength(4);
+  expect(table.getAllByRole("row").slice(1)).toHaveLength(1);
   expect(table.getByText(new RegExp(t("file-audit.overview.mass_write", { count: 110 })))).toBeTruthy();
-  expect(table.getByText(t("file-audit.overview.audit_disabled"))).toBeTruthy();
-  expect(table.queryByRole("checkbox")).toBeNull();
-  expect(screen.getByText(t("file-audit.overview.count_many", { count: 9 }))).toBeTruthy();
-  await userEvent.click(screen.getByRole("checkbox", { name: t("file-audit.overview.deviations") }));
-  await waitFor(() => expect(mocks.data.mock.calls.at(-1)?.[1].get("deviations_only")).toBe("true"));
-  expect(await screen.findByText(t("file-audit.overview.count_few", { count: 2 }))).toBeTruthy();
-  expect(screen.getAllByRole("row").slice(1)).toHaveLength(2);
-  expect(screen.getByRole("link", { name: t("file-audit.overview.export") }).getAttribute("href")).toContain("deviations_only=true");
+  const snapshotCell = within(table.getByRole("row", { name: /LAB-Exchange/ })).getAllByRole("cell").at(-1)!;
+  const snapshotLink = new URL(within(snapshotCell).getByRole("link").getAttribute("href")!, window.location.origin);
+  expect(snapshotLink.searchParams.get("object_path")).toBe(rows[0].path);
+  expect(snapshotLink.searchParams.get("snapshot_id")).toBe(rows[0].snapshot_id);
+  await userEvent.click(screen.getByRole("button", { name: t("file-audit.overview.show_all", { count: 9 }) }));
+  await screen.findByText("NETLOGON");
+  expect(screen.getAllByRole("row").slice(1)).toHaveLength(9);
+  expect(screen.getByRole("link", { name: t("reports.renderer.export_csv") }).getAttribute("href")).toContain("show_all_resources=true");
   expect(mocks.data.mock.calls.at(-1)?.[1].get("cursor")).toBeNull();
 });
 
@@ -123,6 +123,10 @@ it("gives the next action for empty Actions and Permissions tabs", async () => {
   await userEvent.click(screen.getByRole("tab", { name: t("file-audit.screen.permissions") }));
   expect(await screen.findByText(t("file-audit.screen.empty_permissions"))).toBeTruthy();
   expect(screen.queryByText(t("file-audit.screen.empty_actions"))).toBeNull();
+  expect(screen.queryByRole("columnheader")).toBeNull();
+  await userEvent.click(screen.getByRole("tab", { name: t("file-audit.tabs.permission-changes") }));
+  expect(await screen.findByText(t("file-audit.screen.empty_permission_changes"))).toBeTruthy();
+  expect(screen.queryByRole("columnheader")).toBeNull();
 });
 
 it("shows workstation shares in Audit alongside server shares", async () => {
@@ -162,7 +166,6 @@ it.each([
   mount(declaration("file-audit.audit-state"));
   const row = await screen.findByRole("row", { name: /Fixture share/ });
   expect(row.textContent).toContain(t(message));
-  expect(row.textContent).not.toContain(t("file-audit.screen.no_batch"));
 });
 
 it("shows all catalog shares and applies audit to the two confirmed selections", async () => {
@@ -177,9 +180,9 @@ it("shows all catalog shares and applies audit to the two confirmed selections",
       id: share_name, share_name, source_name: "fs.example.test", path: `C:\\Shares\\${share_name}`,
       agent_id, source_instance_id, collection_scope_id: `scope:${index}`, audit_revision: 3,
       audit_state: index === 0 || verified && index <= 2 ? "enabled" : "disabled",
-      audit_checked_at: index === 0 || verified && index <= 2 ? "2026-11-26T08:00:00Z" : null,
+      audit_checked_at: index === 0 || verified && index <= 2 ? "2026-11-28T21:13:00Z" : null,
       audit_policy_revision: verified ? 4 : 3,
-      audit_received_at: receivedBatch && index === 1 ? "2026-11-26T08:15:00Z" : null,
+      audit_received_at: receivedBatch && index === 1 ? "2026-11-28T07:24:00Z" : null,
     })),
   }));
   mocks.agentAction.mockResolvedValue({ command_id: "apply-shares", policy_revision: 4, state: "pending" });
@@ -188,8 +191,9 @@ it("shows all catalog shares and applies audit to the two confirmed selections",
   expect(table.getAllByRole("row").slice(1)).toHaveLength(6);
   expect(table.getByRole("row", { name: /Finance/ }).textContent).toContain(t("file-audit.resources.enabled"));
   expect(table.getByRole("row", { name: /Projects/ }).textContent).toContain(t("file-audit.resources.disabled"));
-  for (const key of ["condition", "observed", "checked"] as const)
-    expect(table.getByRole("columnheader", { name: t(`file-audit.audit.${key}`) })).toBeTruthy();
+  expect(table.getByRole("columnheader", { name: t("file-audit.audit.checked") })).toBeTruthy();
+  expect(table.queryByRole("columnheader", { name: t("file-audit.audit.last_batch") })).toBeNull();
+  expect(screen.queryByText(t("period.24h"), { selector: "summary span" })).toBeNull();
   for (const share of ["Projects", "Archive"]) await userEvent.click(within(table.getByRole("row", { name: new RegExp(share) })).getByRole("checkbox"));
   expect(table.getByRole("checkbox", { name: t("file-audit.resources.selectPage") })).toHaveProperty("indeterminate", true);
   await userEvent.click(screen.getByRole("button", { name: t("file-audit.resources.enable") }));
@@ -204,12 +208,14 @@ it("shows all catalog shares and applies audit to the two confirmed selections",
   verified = true;
   await act(() => client.invalidateQueries({ queryKey: ["report-v2", "file-audit"] }));
   const projects = within(table.getByRole("row", { name: /Projects/ }));
-  expect(await projects.findByText(t("file-audit.screen.no_batch"))).toBeTruthy();
-  expect(projects.getByText(new RegExp(t("file-audit.resources.enabled")))).toBeTruthy();
+  expect(await projects.findByText(t("file-audit.resources.enabled"))).toBeTruthy();
   receivedBatch = true;
   await act(() => client.invalidateQueries({ queryKey: ["report-v2", "file-audit"] }));
-  expect(await projects.findByText(new RegExp(t("file-audit.screen.last_batch", { time: ".*08:15" })))).toBeTruthy();
-  expect(projects.queryByText(t("file-audit.screen.no_batch"))).toBeNull();
+  expect(await projects.findByRole("cell", { name: /07:24/ })).toBeTruthy();
+  const columns = table.getAllByRole("columnheader").map(cell => cell.textContent);
+  const cells = projects.getAllByRole("cell");
+  expect(cells[columns.indexOf(t("file-audit.audit.last_batch"))].textContent).toContain("07:24");
+  expect(cells[columns.indexOf(t("file-audit.audit.checked"))].textContent).toContain("21:13");
 });
 
 it("requests a check for the selected manageable resource and shows the fresh result", async () => {
@@ -371,7 +377,7 @@ it("shows a next action for an empty successful result and keeps export independ
   mocks.access.capabilities = ["file-audit.view"];
   mocks.data.mockImplementation(async (key, params) => ({ ...result(key, params), items: [], has_more: false, filtered_count: 0 }));
   mount();
-  const table = await screen.findByRole("table");
-  expect(within(table).getByText(t("file-audit.screen.empty_actions"))).toBeTruthy();
+  expect(await screen.findByText(t("file-audit.screen.empty_actions"))).toBeTruthy();
+  expect(screen.queryByRole("table")).toBeNull();
   expect(screen.queryByRole("link", { name: /CSV/ })).toBeNull();
 });

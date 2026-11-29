@@ -35,22 +35,19 @@ public sealed class FileAuditReportTests
         var agent = Guid.Parse("11111111-1111-4111-8111-111111111111");
         var source = Guid.Parse("22222222-2222-4222-8222-222222222222").ToString("D");
         await PostCollectionPostgres.Sql(owner, """
-            insert into public.sli_agents(id,host_id,key_fingerprint,registration_host_name,policy_revision,collection_policy)
+            insert into public.sli_agents(id,host_id,key_fingerprint,registration_host_name,machine_role,policy_revision,collection_policy,rights_probe)
             values('11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222',
-                repeat('a',64),'fs.example.test',1,'{"manage_windows_audit":true}');
+                repeat('a',64),'fs.example.test','domain_controller',1,'{"manage_windows_audit":true}','{"windows_product_type":"LanmanNT"}'),
+                ('33333333-3333-4333-8333-333333333333','44444444-4444-4444-8444-444444444444',
+                repeat('b',64),'workstation.example.test','workstation',1,'{}','{"windows_product_type":"WinNT"}');
             insert into public.sli_file_audit_smb_catalog(agent_id,source_id,supported_until,request_id,expires_at,cached_at,cached_shares)
             select id,host_id::text,now()+interval '15 minutes',id,now()-interval '1 minute',now()-interval '6 minutes',
-                '[{"Name":"Finance","Path":"C:\\Finance"},{"Name":"Projects","Path":"C:\\Projects"},
+                case when machine_role='workstation' then '[{"Name":"WorkstationShare","Path":"C:\\Users"}]'::jsonb else
+                '[{"Name":"LAB-Exchange","Path":"C:\\SLI-Lab-Files\\Обмен"},{"Name":"Projects","Path":"C:\\Projects"},
                   {"Name":"NETLOGON","Path":"C:\\Netlogon"},{"Name":"SYSVOL","Path":"C:\\Sysvol"},
-                  {"Name":"ADMIN$","Path":"C:\\Windows"},{"Name":"C$","Path":"C:\\"}]'
-            from public.sli_agents where id='11111111-1111-4111-8111-111111111111';
-            insert into public.sli_agents(id,host_id,key_fingerprint,registration_host_name,machine_role,rights_probe)
-            values('33333333-3333-4333-8333-333333333333','44444444-4444-4444-8444-444444444444',
-                repeat('b',64),'workstation.example.test','workstation','{"windows_product_type":"WinNT"}');
-            insert into public.sli_file_audit_smb_catalog(agent_id,source_id,supported_until,request_id,expires_at,cached_at,cached_shares)
-            select id,host_id::text,now()+interval '15 minutes',id,now()-interval '1 minute',now()-interval '6 minutes',
-                '[{"Name":"WorkstationShare","Path":"C:\\Users"}]'
-            from public.sli_agents where id='33333333-3333-4333-8333-333333333333';
+                  {"Name":"SLIFileAuditPilot20261124$","Path":"C:\\Pilot"},
+                  {"Name":"ADMIN$","Path":"C:\\Windows"},{"Name":"C$","Path":"C:\\"}]'::jsonb end
+            from public.sli_agents where id in ('11111111-1111-4111-8111-111111111111','33333333-3333-4333-8333-333333333333');
             """, ct);
 
         var report = new FileAuditReportReader(new SemanticDatabase(new PostgresConnections(fixture)));
@@ -60,9 +57,10 @@ public sealed class FileAuditReportTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var result = await ReportFixture.Body(response);
         var shares = result["items"]!.AsArray().OfType<JsonObject>().ToDictionary(row => row["share_name"]!.GetValue<string>());
-        Assert.Equal(new[] { "Finance", "NETLOGON", "Projects", "SYSVOL", "WorkstationShare" }, shares.Keys.Order());
+        string[] serverShares = ["LAB-Exchange", "NETLOGON", "Projects", "SLIFileAuditPilot20261124$", "SYSVOL"];
+        Assert.Equal(serverShares.Append("WorkstationShare"), shares.Keys.Order());
         Assert.All(shares.Values, row => Assert.Equal("disabled", row["audit_state"]!.GetValue<string>()));
-        Assert.Equal(5, result["coverage"]!["audit_resources"]!["shares"]!.GetValue<int>());
+        Assert.Equal(6, result["coverage"]!["audit_resources"]!["shares"]!.GetValue<int>());
         Assert.Equal(1, result["coverage"]!["audit_resources"]!["servers"]!.GetValue<int>());
         Assert.Equal("server_file_activity", result["coverage"]!["supported_collection_mode"]!.GetValue<string>());
 
@@ -74,7 +72,7 @@ public sealed class FileAuditReportTests
         var check = new JsonObject
         {
             ["agent_id"] = agent.ToString("D"), ["source_instance_id"] = source, ["expected_revision"] = 1,
-            ["collection_scope_id"] = shares["Finance"]["collection_scope_id"]?.DeepClone(),
+            ["collection_scope_id"] = shares["LAB-Exchange"]["collection_scope_id"]?.DeepClone(),
         };
         await using (var tx = await db.BeginTransactionAsync(ct))
         {
@@ -94,7 +92,7 @@ public sealed class FileAuditReportTests
             Assert.Equal(expected + 1, queued.GetProperty("policy_revision").GetInt64());
             await tx.CommitAsync(ct);
         }
-        await Enable("Finance", 1);
+        await Enable("LAB-Exchange", 1);
         await Enable("Projects", 2);
         await using (var tx = await db.BeginTransactionAsync(ct))
         {
@@ -114,11 +112,34 @@ public sealed class FileAuditReportTests
         {
             Assert.True(await rows.ReadAsync(ct));
             var roots = JsonNode.Parse(rows.GetString(0))!.AsArray();
-            Assert.Equal(new[] { "Finance", "Projects" }, roots.Select(root => root!["share_name"]!.ToString()));
+            Assert.Equal(new[] { "LAB-Exchange", "Projects" }, roots.Select(root => root!["share_name"]!.ToString()));
             Assert.True(rows.GetBoolean(1));
             Assert.False(rows.GetBoolean(2));
             Assert.False(rows.GetBoolean(3));
         }
+        // The stand had one verified resource alongside unmonitored catalogue rows.
+        await PostCollectionPostgres.Sql(owner, """
+            update public.sli_agents a set file_audit=jsonb_set(jsonb_set(jsonb_set(a.file_audit, '{state}', '"verified"'),
+                '{request,command,collection_scope_ids}',jsonb_build_array(root->>'collection_scope_id')), '{permissions_retained}',
+                jsonb_build_object(root->>'collection_scope_id',jsonb_build_object('observed_at_utc','2026-11-28T21:13:00Z')))
+            from public.sli_agents b
+            cross join lateral jsonb_array_elements(b.assigned_modules#>'{0,config,roots}') root
+            where a.id=b.id and a.id='11111111-1111-4111-8111-111111111111' and root->>'share_name'='LAB-Exchange';
+            """, ct);
+        await using var overview = await ReportFixture.Start(Facts("overview"), new ReportDefinitionRegistry().Get("file-audit.overview"), nativeReader: report);
+        const string overviewPath = "/api/v2/reports/file-audit.overview/data?source_kind=server";
+        using var defaultOverview = await overview.Client.GetAsync(overviewPath, ct);
+        Assert.Equal(HttpStatusCode.OK, defaultOverview.StatusCode);
+        var audited = await ReportFixture.Body(defaultOverview);
+        Assert.Equal("LAB-Exchange", Assert.Single(audited["items"]!.AsArray())!["share_name"]!.GetValue<string>());
+        Assert.Equal(5, audited["coverage"]!["audit_resources"]!["shares"]!.GetValue<int>());
+        using var allOverview = await overview.Client.GetAsync(overviewPath + "&show_all_resources=true", ct);
+        Assert.Equal(HttpStatusCode.OK, allOverview.StatusCode);
+        var all = await ReportFixture.Body(allOverview);
+        Assert.Equal(serverShares, all["items"]!.AsArray().Select(row => row!["share_name"]!.GetValue<string>()).Order());
+        Assert.All(all["items"]!.AsArray().Where(row => row!["share_name"]!.GetValue<string>() != "LAB-Exchange"),
+            row => Assert.Null(row!["top_fact"]));
+
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(activityMigration, ".rollback.sql"), null, ct);
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
     }
@@ -361,6 +382,7 @@ public sealed class FileAuditReportTests
         public JsonArray Roots = [Root()]; public int Opens, Pages, Decisions, Commits;
         public object?[]? Last; public Exception? Failure; public JsonObject? Page;
         public JsonArray OverviewMass = [], OverviewAcl = [], OverviewSeverities = [];
+        public bool PageOverviewByRoot;
         public Task<ISemanticSession> OpenAsync(bool write, CancellationToken ct) { Assert.False(write); Opens++; return Task.FromResult<ISemanticSession>(this); }
         public Task<JsonArray> QueryAsync(string sql, CancellationToken ct, params object?[] values)
         {
@@ -377,7 +399,20 @@ public sealed class FileAuditReportTests
             }
             if (sql.Contains("as r(root)") || sql.Contains("ad_context_entity_aliases")) return Task.FromResult(new JsonArray());
             Assert.Contains("report_rows($1::jsonb", sql); Pages++; Last = values;
-            var row = Root(); row["id"] = "row-1"; row["subject_sid"] = "S-1-5-21-100000001-200000002-300000003-1001"; row["rule_code"] = "file-audit.mass-write";
+            if (PageOverviewByRoot)
+            {
+                var root = Assert.Single((JsonArray)values[0]!)!.AsObject().Copy();
+                string id = $"{root["agent_id"]}:{root["source_instance_id"]}:{root["collection_scope_id"]}";
+                root["id"] = id;
+                bool include = ((JsonObject)values[8]!)["id"]?.ToString() != id;
+                return Task.FromResult(new JsonArray(new JsonObject { ["data"] = new JsonObject
+                {
+                    ["service_filter_version"] = 1, ["items"] = include ? new JsonArray(root) : new JsonArray(),
+                    ["filtered_count"] = 1L, ["has_more"] = false,
+                    ["after"] = include ? new JsonObject { ["id"] = id, ["at"] = "2026-11-28T21:13:00Z" } : null,
+                } }));
+            }
+            var row = ((JsonArray)values[0]!)[0]!.AsObject().Copy(); row["id"] = "row-1"; row["subject_sid"] = "S-1-5-21-100000001-200000002-300000003-1001"; row["rule_code"] = "file-audit.mass-write";
             row["details"] = new JsonObject { ["distinct_files"] = 100, ["window_seconds"] = 300, ["operation"] = "write" }; row["evidence"] = new JsonArray(new JsonObject { ["path"] = @"C:\share\file", ["payload_sha256"] = new string('a',64) });
             return Task.FromResult(new JsonArray(new JsonObject { ["data"] = Page?.DeepClone() ?? new JsonObject { ["service_filter_version"] = 1, ["items"] = new JsonArray(row), ["filtered_count"] = 1, ["has_more"] = false, ["summary"] = new JsonObject { ["write"] = 1 } } }));
         }
@@ -389,13 +424,17 @@ public sealed class FileAuditReportTests
     public async Task Overview_prioritizes_stored_severity_and_filters_roots_before_paging()
     {
         var root = Root();
+        root["source_name"] = "LAB-DC01";
+        root["share_name"] = "LAB-Exchange";
+        root["path"] = @"C:\SLI-Lab-Files\Обмен";
         var quiet = Root("other");
+        quiet["share_name"] = "Projects";
         var mass = root.Copy();
         mass["rule_code"] = "file-audit.mass-write";
         mass["id"] = "mass";
         mass["result_id"] = "mass";
-        mass["observed_at"] = "2026-11-26T08:00:00Z";
-        mass["details"] = new JsonObject { ["distinct_files"] = 110 };
+        mass["observed_at"] = "2026-11-28T10:52:49+07:00";
+        mass["details"] = new JsonObject { ["distinct_files"] = 110, ["path"] = @"C:\SLI-Lab-Files\Обмен\burst-20261128-065249" };
         var acl = root.Copy();
         acl["rule_code"] = "file-audit.broad-write";
         acl["id"] = "acl";
@@ -404,7 +443,7 @@ public sealed class FileAuditReportTests
         acl["details"] = new JsonObject { ["layer"] = "ntfs" };
         var db = new Database
         {
-            Roots = [root, quiet], OverviewMass = [mass], OverviewAcl = [acl],
+            Roots = [quiet, root], OverviewMass = [mass], OverviewAcl = [acl], PageOverviewByRoot = true,
             OverviewSeverities = [
                 new JsonObject { ["fingerprint"] = "file-audit:mass", ["severity"] = "medium" },
                 new JsonObject { ["fingerprint"] = "file-audit:acl", ["severity"] = "low" },
@@ -420,8 +459,22 @@ public sealed class FileAuditReportTests
         Assert.Equal("mass", fact["kind"]!.GetValue<string>());
         Assert.Equal("medium", fact["severity"]!.GetValue<string>());
         Assert.Equal(110, fact["paths"]!.GetValue<int>());
+        Assert.Equal("2026-11-28T10:52:49+07:00", fact["at"]!.GetValue<string>());
         Assert.Single((JsonArray)db.Last![0]!);
         Assert.Equal(1, result["filtered_count"]!.GetValue<int>());
+        var ct = TestContext.Current.CancellationToken;
+        const string firstPageUrl = "/api/v2/reports/file-audit.overview/data?limit=1";
+        using var firstPage = await host.Client.GetAsync(firstPageUrl, ct);
+        Assert.Equal(HttpStatusCode.OK, firstPage.StatusCode);
+        var firstPageBody = await ReportFixture.Body(firstPage);
+        Assert.Equal("LAB-Exchange", Assert.Single(firstPageBody["items"]!.AsArray())!["share_name"]!.GetValue<string>());
+        Assert.Equal(2, firstPageBody["filtered_count"]!.GetValue<int>());
+        var cursor = firstPageBody["next_cursor"]!.GetValue<string>();
+        using var secondPage = await host.Client.GetAsync(firstPageUrl + "&cursor=" + Uri.EscapeDataString(cursor), ct);
+        Assert.Equal(HttpStatusCode.OK, secondPage.StatusCode);
+        var secondPageBody = await ReportFixture.Body(secondPage);
+        Assert.Equal("Projects", Assert.Single(secondPageBody["items"]!.AsArray())!["share_name"]!.GetValue<string>());
+        Assert.False(secondPageBody["has_more"]!.GetValue<bool>());
         root["path"] = @"C:\Shares\FinanceOld";
         Assert.False(FileAuditReportReader.ResourceMatches(root, @"c:/shares/Finance", nested: true));
         Assert.True(FileAuditReportReader.ResourceMatches(root, @"c:/shares", nested: true));
