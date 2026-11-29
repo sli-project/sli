@@ -281,8 +281,9 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
         var spray = Enumerable.Range(1, 40).SelectMany(address => Enumerable.Range(1, 18)
             .Select(user => (Account: $"spray-user-{user}", Address: $"192.0.2.{address}",
                 At: start.AddMinutes(9 * (address - 1)).AddSeconds(user - 1))));
-        var brute = Enumerable.Range(1, 3).SelectMany(account => Enumerable.Range(1, 20)
-            .Select(address => (Account: $"brute-user-{account}", Address: $"198.51.100.{address}",
+        var brute = new[] { ("ADMIN", "Admin"), ("Administrator", "ADMINISTRATOR"), ("Администратор", "АДМИНИСТРАТОР") }
+            .SelectMany(names => Enumerable.Range(1, 20)
+            .Select(address => (Account: address % 2 == 0 ? names.Item1 : names.Item2, Address: $"198.51.100.{address}",
                 At: start.AddMinutes(350).AddSeconds(address))));
         var attacks = spray.Concat(brute).OrderBy(item => item.At).ToArray();
         var last = attacks[^1].At;
