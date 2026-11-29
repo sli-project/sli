@@ -114,27 +114,29 @@ public static class ProblemPresentation
     internal static bool IsDcCatalogFinding(string rule) => rule is "semantic.security.dc_scheduled_task_created" or "semantic.security.dc_service_installed";
     internal static bool IsPasswordFinding(string rule) => rule is "semantic.qw.password-brute-force" or "semantic.qw.password-spray";
 
-    internal static bool HasUnreadableAccountEncoding(string name) => name.All(c => c == '?') || name.Contains('\uFFFD') ||
-        Regex.IsMatch(name, @"^[Ïï]»¿|(?:§[\u00C0-\u00FF]){2}|(?:[РС][\u0400-\u045f\u2010-\u203f]){2}|(?:[ÐÑ][\u0080-\u00bf\u2010-\u203f]){2}|[ÃÂ][\u0080-\u00bf]");
-
     internal static string? DisplayAccount(string? name, string language, int limit = 256)
     {
         name = name?.Trim();
         if (name is null or "" or "-" or "—") return null;
-        name = Regex.Replace(name, @"\\(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8}))", match =>
+        name = DecodeAccountName(name);
+        if (ProblemRepository.Sid(name) is not null || Guid.TryParse(name, out _) ||
+            Regex.IsMatch(name, @"\A(?:CN|OU|DC)=.+,", RegexOptions.IgnoreCase) || Regex.IsMatch(name, @"%%[0-9]{4,}")) return null;
+        return IsUnreadableAccountName(name) ? ProblemJson.Text(Message("problems.queue.unreadableAccount", language)["text"])
+            : string.Concat(name.EnumerateRunes().Take(limit).Select(rune => rune.ToString()));
+    }
+
+    internal static string DecodeAccountName(string name) =>
+        Regex.Replace(name, @"\\(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8}))", match =>
         {
             var shortEscape = match.Groups[1];
             if (shortEscape.Success) return ((char)int.Parse(shortEscape.Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture)).ToString();
             return int.TryParse(match.Groups[2].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var value) &&
                 Rune.TryCreate(value, out var rune) ? rune.ToString() : "\uFFFD";
         });
-        if (ProblemRepository.Sid(name) is not null || Guid.TryParse(name, out _) ||
-            Regex.IsMatch(name, @"\A(?:CN|OU|DC)=.+,", RegexOptions.IgnoreCase) || Regex.IsMatch(name, @"%%[0-9]{4,}")) return null;
-        bool unreadable = HasUnreadableAccountEncoding(name) || name.EnumerateRunes().Any(rune =>
-            Rune.GetUnicodeCategory(rune) is UnicodeCategory.Control or UnicodeCategory.Format) || Regex.IsMatch(name, @"\\[uU][0-9a-fA-F]");
-        return unreadable ? ProblemJson.Text(Message("problems.queue.unreadableAccount", language)["text"])
-            : string.Concat(name.EnumerateRunes().Take(limit).Select(rune => rune.ToString()));
-    }
+    internal static bool IsUnreadableAccountName(string name) =>
+        name.All(c => c == '?') || name.EnumerateRunes().Any(rune => rune.Value == 0xfffd ||
+            Rune.GetUnicodeCategory(rune) is UnicodeCategory.Control or UnicodeCategory.Format) || Regex.IsMatch(name,
+            @"\\[uU][0-9a-fA-F]|^[Ïï]»¿|(?:§[\u00C0-\u00FF]){2}|(?:[РС][\u0400-\u045f\u2010-\u203f]){2}|(?:[ÐÑ][\u0080-\u00bf\u2010-\u203f]){2}|[ÃÂ][\u0080-\u00bf]");
 
     private static bool MultiAddressSpray(JsonObject finding) =>
         ProblemJson.Text(finding["rule_code"]) == "semantic.qw.password-spray" &&

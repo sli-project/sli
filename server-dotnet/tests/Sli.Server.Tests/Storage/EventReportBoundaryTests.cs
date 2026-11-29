@@ -42,6 +42,42 @@ public sealed class EventReportBoundaryTests
         Assert.Null(facts["initiator"]);
     }
 
+    [Theory]
+    [InlineData(4624, "EXAMPLE", "EXAMPLE\\Аnalyst", "WS-EXAMPLE")]
+    [InlineData(4625, "EXAMPLE", "EXAMPLE\\Аnalyst", "WS-EXAMPLE")]
+    [InlineData(4776, null, "Аnalyst", "WS-CREDENTIAL")]
+    [InlineData(4740, "EXAMPLE", "EXAMPLE\\Аnalyst", "WS-EXAMPLE")]
+    public void Card_facts_read_target_names_from_postgres_short_rows(
+        int eventId, string? domain, string account, string workstation)
+    {
+        var method = new JsonObject
+        {
+            ["$principals"] = new JsonObject
+            {
+                ["SubjectUserName"] = eventId == 4625 ? "-" : "operator",
+                ["SubjectUserSid"] = eventId == 4625 ? "S-1-0-0" : null,
+                ["TargetUserName"] = @"\u0410nalyst",
+                ["TargetDomainName"] = domain,
+                ["WorkstationName"] = "WS-EXAMPLE",
+                ["Workstation"] = "WS-CREDENTIAL",
+            },
+        };
+        var row = EventReadService.ShortRow(new JsonObject
+        {
+            ["event_id"] = eventId,
+            ["channel"] = "Security",
+            ["provider_name"] = "Microsoft-Windows-Security-Auditing",
+            ["actor"] = "S-1-5-21-100000001-200000002-300000003-501",
+            ["target"] = "S-1-5-21-100000001-200000002-300000003-501",
+            ["method"] = method.ToJsonString(),
+        });
+
+        var facts = EventDetailProjection.Normalize(row, [])["card_facts"]!;
+        Assert.Equal(account, facts["account"]?.GetValue<string>());
+        Assert.Equal(workstation, facts["workstation"]?.GetValue<string>());
+        Assert.Equal(eventId == 4625 ? null : "operator", facts["initiator"]?.GetValue<string>());
+    }
+
     [Fact]
     public void UiEventFiltersDefaultMalformedPagingAndForwardSemanticFields()
     {

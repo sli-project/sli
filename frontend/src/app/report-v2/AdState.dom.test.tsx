@@ -2,6 +2,7 @@
 import { chooseOption } from "../../../tests/select-option";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import definitions from "../../../../server-dotnet/src/Sli.Server/Ad/report-definitions.json";
 import { api, ApiResponseError } from "../../api/client";
@@ -225,10 +226,10 @@ it("opens check details by keyboard without moving history out of its row", asyn
   renderReport();
   const toggle = await screen.findByRole("button", { name: "Lockout threshold" });
   toggle.focus();
-  fireEvent.click(toggle);
+  await userEvent.keyboard("{Enter}");
   const history = await screen.findByRole("table", { name: /Value history · Lockout threshold/ });
   const details = within(history.closest("tr[data-detail]")!);
-  expect(details.queryByText("5–10")).toBeNull();
+  expect(details.getByText("5–10")).toBeTruthy();
   expect(screen.getByRole("link", { name: "example.test" }).getAttribute("href")).toContain("/app/entities/42");
   expect(screen.queryByRole("complementary")).toBeNull();
   expect(details.queryByText("Report rule")).toBeNull();
