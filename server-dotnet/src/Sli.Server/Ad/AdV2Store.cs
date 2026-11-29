@@ -201,7 +201,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
                 activity = await AdUsersActivity.LoadAsync(db, AdUsersActivity.Users(sources), watchGroups,
                     request.Domains, request.Params, false, ct, configuration, includeUnmatchedLogonCount: request.Tab != "all");
         }
-        var policy=Obj(new{password_age=365,inactivity=90});var exceptions=new JsonObject();
+        var policy=AdInventoryRows.DefaultHygienePolicy.DeepClone().AsObject();var exceptions=new JsonObject();
         if(users)
         {
             var settings=await AdJson.ReadAsync(db,"select key,value from platform_settings where key=any($1)",ct,(object)new[]{"ad.password_max_age_days","ad.inactivity_days","ad.service_account_exceptions"});

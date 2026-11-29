@@ -33,7 +33,7 @@ export function SigmaLiveRules() {
     onSuccess: (result) => client.setQueryData(queryKey, result),
     onError: () => void client.invalidateQueries({ queryKey }),
   });
-  if (rules.isPending) return <StateView state="loading"/>;
+  if (rules.isPending) return <StateView state="loading" skeleton="table"/>;
   if (rules.isError) {
     const denied = rules.error instanceof ApiResponseError && [401, 403].includes(rules.error.status);
     if (denied) return <p role="status">{t("state.denied.title")}</p>;
@@ -41,6 +41,7 @@ export function SigmaLiveRules() {
   }
   if (!rules.data.rules.length) return <p role="status">{t("security.sigma.live.catalog_empty")}</p>;
   const selected = rules.data.rules.find(row => row.rule_id === selectedRuleId);
+  const description = selected && ruleTitleKeys[selected.rule_id]?.replace(".title.", ".detection.") as MessageKey | undefined;
   const columns: TableColumn<SigmaLiveRule>[] = [
     { key: "rule", label: t("security.sigma.live.rule"), render: (row) => <>
       <Checkbox role="switch" aria-label={t("security.sigma.live.toggle", { rule: ruleTitle(row) })} checked={row.enabled} disabled={change.isPending}
@@ -58,8 +59,10 @@ export function SigmaLiveRules() {
     columns.push({ key: "matches", label: t("security.sigma.live.matches"), render: row => row.matches_24h });
   }
   return <>
-    <DataTable columns={columns} rows={rules.data.rules} rowKey={row => row.rule_id} caption={t("security.sigma.list.title")}/>
+    <DataTable columns={columns} rows={rules.data.rules} rowKey={row => row.rule_id}
+      onRowClick={row => setSelectedRuleId(row.rule_id)} caption={t("pluginPage.tab.rules")}/>
     {selected ? <DetailDrawer open title={ruleTitle(selected)} onClose={() => setSelectedRuleId(undefined)}>
+      {description ? <p>{t(description)}</p> : null}
       <FactList facts={[
         { label: t("security.sigma.live.originalTitle"), value: <a href={selected.source_uri} target="_blank" rel="noreferrer">{selected.title}</a> },
         { label: t("security.sigma.live.author"), value: selected.author },

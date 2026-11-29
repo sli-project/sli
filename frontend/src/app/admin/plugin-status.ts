@@ -23,10 +23,10 @@ const collectionModules: Record<string, string[]> = {
 };
 
 export function pluginSilentAgents(item: PluginState, health: AgentCollectionHealth | null | undefined) {
-  if (!item.enabled || !collectionModules[item.plugin_id]) return 0;
+  if (!item.enabled || !collectionModules[item.plugin_id]) return [];
   return [...agentObservations(health).values()].filter((agent) => isSilentAgent(agent)
     && agent.modules.some((module) => collectionModules[item.plugin_id].includes(module.module_id)
-      && module.channels.some((channel) => channel.state !== "disabled" && channel.state !== "paused"))).length;
+      && module.channels.some((channel) => channel.state !== "disabled" && channel.state !== "paused")));
 }
 
 type ResourceCounts = { servers: number; audited: number; shares: number };
@@ -49,6 +49,9 @@ export function useFileAuditResourceCounts(enabled: boolean, accessRevision: str
 export const moduleRows = (items: PluginState[]) => Object.keys(moduleNames)
   .flatMap((id) => items.filter((item) => item.plugin_id === id));
 export const moduleName = (item: PluginState) => t(moduleNames[item.plugin_id as keyof typeof moduleNames]);
+export function radiusUnavailable(item: PluginState, preview?: boolean) {
+  return item.plugin_id === "sli.remote-access" && (preview === false || !item.enabled && (!item.installed || !item.configured));
+}
 export function pluginNextAction(status: PluginState["status"]) {
   const requirement = status?.check_agent_requirement;
   if (status?.reason === "outdated_agent" && requirement) {
@@ -56,10 +59,24 @@ export function pluginNextAction(status: PluginState["status"]) {
   }
   return status?.next_action ? t(`plugins.next.${status.next_action}`) : undefined;
 }
-export function moduleStatusText(item: PluginState, timeZone: string, serverCount?: number, silentAgents = 0) {
+export function moduleStatusText(item: PluginState, timeZone: string, serverCount?: number, silentAgents: ReturnType<typeof pluginSilentAgents> = []) {
   const status = item.status;
+  if (radiusUnavailable(item)) return t("pluginPage.radius.betaUnavailable");
   if (!status) return t("plugins.unavailable");
   if (status.state === "disabled") return t("plugins.status.disabled");
+  if (item.plugin_id === "sli.file-audit" && (silentAgents.length || status.reason === "collection_delayed")) {
+    const name = silentAgents.length === 1 ? silentAgents[0].name
+      : !silentAgents.length ? status.error_object || (item.source_names?.length === 1 ? item.source_names[0] : null) : null;
+    const lastData = !silentAgents.length ? moduleLastData(item) : silentAgents.length === 1
+      ? silentAgents[0].modules.filter(module => module.module_id === "sli.file-audit")
+        .flatMap(module => module.channels).map(channel => channel.last_import_at)
+        .filter((stamp): stamp is string => !!stamp && Number.isFinite(Date.parse(stamp)))
+        .sort((left, right) => Date.parse(right) - Date.parse(left))[0] : undefined;
+    const hours = lastData ? Math.floor((Date.now() - Date.parse(lastData)) / 3_600_000) : 0;
+    if (name) return hours > 0 ? t("plugins.status.checkAgentSince", { hours: formatNumber(hours), name })
+      : t("plugins.status.checkAgent", { name });
+    return silentAgents.length ? t("plugins.silentAgents", { count: silentAgents.length }) : t("plugins.status.deliveryDelayed");
+  }
   const count = item.plugin_id === "sli.file-audit" ? serverCount : item.source_count;
   const noun = item.plugin_id === "sli.file-audit" ? "servers"
     : item.plugin_id === "sli.workstations" ? "computers" : "sources";
@@ -89,7 +106,7 @@ export function moduleStatusText(item: PluginState, timeZone: string, serverCoun
       }
       break;
   }
-  return [t("plugins.enabled"), detail, silentAgents ? t("plugins.silentAgents", { count: silentAgents }) : pluginNextAction(status)]
+  return [t("plugins.enabled"), detail, silentAgents.length ? t("plugins.silentAgents", { count: silentAgents.length }) : pluginNextAction(status)]
     .filter(Boolean).join(" · ");
 }
 

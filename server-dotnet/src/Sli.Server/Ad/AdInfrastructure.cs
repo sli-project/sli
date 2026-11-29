@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using Sli.Server.InstallationSetup;
 using static Sli.Server.Ad.AdJson;
 
 namespace Sli.Server.Ad;
@@ -111,7 +112,7 @@ internal static class AdInfrastructure
             "password_min_length" => number is {} length ? length >= 12 : null,
             "password_history_length" => number is {} history ? history >= 12 : null,
             "password_min_age" => duration is {} minAge ? minAge.TotalDays >= 1 : null,
-            "password_max_age" => duration is {} maxAge ? maxAge.TotalDays is > 0 and <= 180 : null,
+            "password_max_age" => duration is {} maxAge ? maxAge.TotalDays > 0 && maxAge.TotalDays <= InstallationSettings.AdPasswordMaxAgeDays : null,
             "password_properties" => number is {} properties ? (properties & 1) == 1 : null,
             "lockout_threshold" => number is {} threshold ? threshold is >= 5 and <= 10 : null,
             "lockout_duration" => duration is {} lockout ? lockout == TimeSpan.Zero || lockout.TotalMinutes >= 15 : null,
@@ -167,6 +168,12 @@ internal static class AdInfrastructure
                 if(row.Text("expected_condition")=="Сборщик должен вернуть passed")row["expected_condition"]="Проверка репликации должна завершиться успешно";
                 bool unset=row.Text("authority")=="not_defined",zero=row.Text("control_id") is "replication.result_code" or "replication.consecutive_failures";
                 var messages= row["presentation_messages"] as JsonObject ?? new();foreach(var(target,code)in new[]{("label","controls."+row.Text("control_id")+".label"),("expected_condition","controls."+(unset?"policy_unset":zero?"zero.expected":row.Text("control_id")+".expected")),("authority_text","authority."+row.Text("authority"))})if(AdPresentation.Message("reports.v2.ad.infrastructure."+code) is {} message)messages[target]=message;
+                if (field == "password_max_age")
+                {
+                    int days = InstallationSettings.AdPasswordMaxAgeDays;
+                    row["expected_condition"] = $"≤ {days} дней";
+                    messages["expected_condition"] = AdPresentation.Message("reports.v2.ad.infrastructure.controls.password.maximum_age.expected", Obj(new { days }));
+                }
                 if (qualification is "passed" or "failed" && FactSource(kind, field, attrs) is { } source &&
                     AdPresentation.Message("reports.v2.ad.infrastructure.sources." + source) is { } sourceMessage)
                 {
