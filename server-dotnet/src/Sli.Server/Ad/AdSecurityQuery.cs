@@ -222,20 +222,6 @@ internal sealed class AdSecurityQuery
         string namedMember = $"({NativeValue("membership_member_name")} or {NativeValue("membership_member_sid")})";
         string namedGroup = $"({NativeValue("target_user_name")} or {NativeValue("target_user_sid")})";
         const string stableOperation = "4720,4722,4725,4726,4727,4730,4731,4734,4740,4754,4758,4767";
-        if (selected.Contains(4740))
-        {
-            // Only exact, published evidence assigns a lockout to the brute-force problem.
-            selection += " and " + """
-                (event.event_id<>4740 or not exists (
-                    select 1 from finding_event_details337 evidence
-                    join findings_active finding on finding.id=evidence.finding_id
-                    where evidence.event_db_id=event.id
-                      and finding.rule_code='semantic.qw.password-brute-force'
-                      and public.is_semantic_finding_published_v1(finding.id)
-                      and public.semantic_finding_in_domains_v265(finding.id,array[event.domain_id]::bigint[])
-                ))
-                """;
-        }
         // A filter can select the main operation without selecting its companion record.
         // Read neighboring operation types inside the same domain and time bounds.
         string sourceFilter = request.Export ? selection : $"event.event_id=any({Param(AdSecurity.ChangeEventIds())})";
@@ -267,10 +253,26 @@ internal sealed class AdSecurityQuery
             )
             group by side.event_db_id having count(*)=1
             """;
-        string problemColumns = "", problemJoin = "";
+        string problemColumns = "", problemJoin = "", auditJoin = "";
+        string auditProblem = "null::bigint";
         if (request.ChangeProblemDomains is not { Length: 0 })
         {
             string domains = request.ChangeProblemDomains is null ? "null" : Param(request.ChangeProblemDomains);
+            if (request.Filters.Text("repeat_mode") == "collapsed" && selected.Contains(4719))
+            {
+                auditProblem = "audit_link.problem_id";
+                auditJoin = $"""
+                    left join lateral (
+                        select findings.id as problem_id
+                        from finding_event_details337 linked
+                        join findings_active findings on findings.id=linked.finding_id
+                        where event.event_id=4719 and linked.event_db_id=event.id
+                          and {EventsJournalReader.ProblemLinkVisibility(domains)}
+                        order by case findings.severity when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end, findings.id desc
+                        limit 1
+                    ) audit_link on true
+                    """;
+            }
             string evidence = request.Filters["batch"] is not null || request.Filters.Text("repeat_mode") != "collapsed"
                 ? "select page.event_db_id"
                 : "select event_db_id from grouped where tab=page.tab and group_anchor=page.event_db_id";
@@ -285,7 +287,9 @@ internal sealed class AdSecurityQuery
                         select event_db_id from main_events
                         union all select side_id from side_links join main_events on main_id=event_db_id
                     ) and {EventsJournalReader.ProblemLinkVisibility(domains)}
-                    order by case findings.severity when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end, findings.id desc
+                    order by (findings.id=page.audit_problem_id) desc nulls last,
+                        (page.event_id=4740 and findings.rule_code='semantic.qw.password-brute-force') desc,
+                        case findings.severity when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end, findings.id desc
                     limit 1
                 ) problem_link on true
                 """;
@@ -302,8 +306,10 @@ internal sealed class AdSecurityQuery
                     coalesce(event.method->'$principals'->>'IpAddress', event.method->'$principals'->>'ClientAddress',
                              event.method->'$principals'->>'SourceNetworkAddress',event.source) as source_ip,
                     {selection} as matches_filter,
+                    {auditProblem} as audit_problem_id,
                     case {category} end as change_view,
                     case when event.event_id in (5136,5137,5141) then nullif(event.fields->>'ObjectDN','') end as directory_object,
+                    case when event.event_id in (5136,5137,5141) then event.target end as directory_target,
                     case when {actorSid} ~* '^S-1-[0-9]+(-[0-9]+)+$' and {actorSid}<>'S-1-0-0' then
                         case when {actorSid} in ('S-1-5-18','S-1-5-19','S-1-5-20') then server.id||':' else '' end || upper({actorSid})
                          when event.event_id=4740 and lower(split_part({actorName},chr(92),-1))=lower(split_part(server.hostname,'.',1)||'$')
@@ -322,18 +328,31 @@ internal sealed class AdSecurityQuery
                     end as object_field,
                     case when event.event_id not in ({stableOperation},4728,4729,4732,4733,4756,4757)
                          then event.fields end as operation_values
-                {joins} {scope} and {sourceFilter} and event.day is null and event.id>0
+                {joins} {auditJoin} {scope} and {sourceFilter} and event.day is null and event.id>0
             ), side_links as materialized ({sideEvents}
             ), grouped as materialized (
                 select candidates.*,tabs.tab,first_value(event_db_id) over batch as group_anchor,
-                    count(*) over batch as repeat_count,min(time_created_utc) over batch as first_seen_utc
+                    count(*) over batch as repeat_count,min(time_created_utc) over batch as first_seen_utc,
+                    audit_problem_id is not null
+                        and min(coalesce(source_host,'')) over batch=max(coalesce(source_host,'')) over batch as audit_batch_same_host,
+                    audit_problem_id is not null and count(initiator_key) over batch=count(*) over batch
+                        and min(initiator_key) over batch=max(initiator_key) over batch as audit_batch_same_actor
                 from candidates cross join lateral (values ('all'),(change_view)) tabs(tab)
                 where matches_filter and not exists(
                     select 1 from side_links join candidates main on main.event_db_id=main_id
                     where side_id=candidates.event_db_id and main.matches_filter
                 )
-                window batch as (partition by tab,server_id,initiator_key,object_key,event_id,object_field,
-                    audit_keywords,result_code,operation_values,caller_computer,source_ip,{groupId}
+                window batch as (partition by tab,audit_problem_id,event_id,
+                    case when audit_problem_id is null then server_id end,
+                    case when audit_problem_id is null then initiator_key end,
+                    case when audit_problem_id is null then object_key end,
+                    case when audit_problem_id is null then object_field end,
+                    case when audit_problem_id is null then audit_keywords end,
+                    case when audit_problem_id is null then result_code end,
+                    case when audit_problem_id is null then operation_values end,
+                    case when audit_problem_id is null then caller_computer end,
+                    case when audit_problem_id is null then source_ip end,
+                    case when audit_problem_id is null then {groupId} end
                     order by time_created_utc desc,event_db_id desc rows between unbounded preceding and unbounded following)
             ), selected_rows as materialized (
                 select * from grouped where tab={view} and {filter}
@@ -346,11 +365,13 @@ internal sealed class AdSecurityQuery
                         when 4755 then {groupAttributes}
                         when 4764 then {NativeValue("coalesce(fields->>'NewGroupType',fields->>'new_group_type')")}
                         when 4781 then {NativeValue("account_name_after")}
-                        when 4719 then {NativeValue("coalesce(fields->>'AuditPolicyChanges',fields->>'audit_policy_changes')")}
+                        when 4719 then not (audit_problem_id is not null and repeat_count>1 and group_anchor=event_db_id and {Param(request.Filters["batch"] is null)})
+                            and {NativeValue("coalesce(fields->>'AuditPolicyChanges',fields->>'audit_policy_changes')")}
                         when 4739 then {NativeValue("fields->>'MinPasswordLength'")} or {NativeValue("fields->>'PasswordHistoryLength'")} or {NativeValue("fields->>'LockoutThreshold'")}
-                        when 5136 then lower(fields->>'AttributeLDAPDisplayName') in ('description','displayname','userprincipalname')
+                        when 5136 then lower(fields->>'AttributeLDAPDisplayName') in ('description','displayname','userprincipalname','versionnumber')
                             and {NativeValue("fields->>'AttributeValue'")}
                         else event_id in ({stableOperation})
+                            or event_id in (4723,4724)
                             or (event_id in (4728,4729,4732,4733,4756,4757) and {namedMember} and {namedGroup})
                     end as has_value, event_id in (4723,4724)
                         or event_id=5136 and {NativeValue("fields->>'AttributeLDAPDisplayName'")} as field_only
