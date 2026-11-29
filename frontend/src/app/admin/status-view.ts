@@ -21,17 +21,27 @@ const gapMessages: Record<string, MessageKey> = {
 };
 
 export function statusSourceGaps(health: AgentCollectionHealth | null | undefined, timeZone: string) {
-  return [...new Map((health?.items ?? []).flatMap((agent) => (agent.data_gaps ?? []).filter((gap) =>
-    Date.parse(gap.to_utc) - Date.parse(gap.from_utc) >= 5 * 60_000).map((gap) => {
+  const gaps = (health?.items ?? []).flatMap((agent) => (agent.data_gaps ?? []).flatMap((gap) => {
+    const start = Date.parse(gap.from_utc), end = Date.parse(gap.to_utc);
+    if (!(end - start >= 5 * 60_000)) return [];
     const message = gap.module_id && Object.hasOwn(gapMessages, gap.module_id) ? gapMessages[gap.module_id] : "systemStatus.dataGap";
-    const id = [agent.id, message, gap.from_utc, gap.to_utc].join(":");
-    const text = t(message, {
-      computer: agent.name.trim().slice(0, 200) || t("agents.enrollmentReason.unknownComputer"),
+    const name = agent.name.trim().slice(0, 200);
+    const minutes = Math.round((end - start) / 60_000);
+    return [{
+      id: [agent.host_id || agent.id, message, start, end].join(":"),
+      name, type: t(message), end,
       from: formatDateTime(gap.from_utc, timeZone),
       to: formatDateTime(gap.to_utc, timeZone),
-    });
-    return [id, text] as const;
-  }))).entries()];
+      duration: minutes >= 60
+        ? t("systemStatus.gap.hours", { hours: Math.floor(minutes / 60), minutes: minutes % 60 })
+        : t("systemStatus.gap.minutes", { minutes }),
+    }];
+  }));
+  const unique = new Map<string, (typeof gaps)[number]>();
+  for (const gap of gaps) {
+    if (!unique.get(gap.id)?.name) unique.set(gap.id, gap);
+  }
+  return [...unique.values()].sort((left, right) => right.end - left.end);
 }
 
 const gpoSources: Record<string, MessageKey> = {
@@ -50,8 +60,10 @@ export function statusGpoSourceFailures(health: AgentCollectionHealth | null | u
     if (!gpo?.gpo_observed_at) return [];
     const time = formatDateTime(gpo.gpo_observed_at, timeZone);
     const name = agent.name.trim().slice(0, 200) || t("agents.enrollmentReason.unknownComputer");
-    return (gpo.gpo_failed_sources ?? []).filter((source) => Object.hasOwn(gpoSources, source))
-      .map((source) => [`${agent.id}:${source}`, t("systemStatus.gpoSourceFailure", { name, source: t(gpoSources[source]), time })] as const);
+    const checks = [...new Set(gpo.gpo_failed_sources)].filter((source) => Object.hasOwn(gpoSources, source));
+    return checks.length ? [{ id: agent.id, name, time,
+      reason: t("systemStatus.gpoSourceFailure", { source: checks.map((check) => t(gpoSources[check])).join(", ") }),
+    }] : [];
   });
 }
 
@@ -81,8 +93,9 @@ export function statusAdDcImportIssue(workers: RuntimeWorker[]) {
 }
 
 function missingAudit(agent: AgentCollectionHealth["items"][number]) {
-  if (agent.windows_audit?.policy_revision !== agent.policy_revision || ["disabled", "paused"].includes(agent.state)) return [];
-  return (agent.windows_audit?.families.domain_controller?.required ?? []).filter(missingAuditSetting);
+  const audit = agent.windows_audit;
+  if (!audit || audit.policy_revision !== agent.policy_revision || ["disabled", "paused"].includes(agent.state)) return [];
+  return (audit.families.domain_controller?.required ?? []).filter(missingAuditSetting);
 }
 
 export function statusAuditChecks(health: AgentCollectionHealth | null | undefined, domains: SetupDomain[]) {
@@ -91,7 +104,7 @@ export function statusAuditChecks(health: AgentCollectionHealth | null | undefin
     .flatMap((agent) => {
       const missing = missingAudit(agent);
       const checks = new Set(missing.flatMap((row) => [...(row.detections ?? []).map(String), ...(row.domain_changes ? ["domain"] : [])]));
-      const name = agent.name.trim().slice(0, 200) || EMPTY_VALUE;
+      const name = agent.name.trim().slice(0, 200) || t("agents.enrollmentReason.unknownComputer");
       return [...checks].map((check) => ({ id: `${agent.id}:${check}`, name,
         check: check === "domain" ? t("agents.auditDomainChanges") : auditDetectionName(Number(check)),
         action: t("systemStatus.auditEnable", { name }), href: `/app/agents?agent_id=${encodeURIComponent(agent.id)}` }));
@@ -110,7 +123,7 @@ export function statusSources(health: AgentCollectionHealth | null | undefined, 
       const rejected = active.find((channel) => channel.import_failure_reason);
       const availability = agentAvailability(agent);
       const lastData = newestAgentTime((availability.state === "silent" ? active : channels).map((channel) => channel.last_packet_at));
-      const name = agent.name.trim().slice(0, 200) || EMPTY_VALUE;
+      const name = agent.name.trim().slice(0, 200) || t("agents.enrollmentReason.unknownComputer");
       const diagnosis = availability.state === "online" && active.length
         ? collectionDiagnosis(agent, timeZone, agent.collection_interval_seconds)
         : null;
@@ -186,7 +199,6 @@ export function statusPasswordRules(status: PasswordDetectionStatus | undefined,
   return status.items.filter(({ rule_id, state }) => Object.hasOwn(passwordRules, rule_id) && Object.hasOwn(passwordStates, state))
     .map(({ rule_id, state, observed_at }) => ({
       id: rule_id, name: t(passwordRules[rule_id]), state: t(passwordStates[state]),
-      tone: state === "failed" || state === "stalled" ? "error" : ["current", "quiet", "recovered"].includes(state) ? "current" : "neutral",
       observed: formatDateTime(observed_at, timeZone, { withYear: false, seconds: true }),
     }));
 }
@@ -198,7 +210,7 @@ export function statusServices(workers: RuntimeWorker[], timeZone: string) {
     const unobserved = worker.state === "unknown" || worker.state === "not_registered";
     return { id: worker.worker_name, name: t(services[worker.worker_name]),
       state: t(running ? "systemStatus.service.running" : stopped ? "systemStatus.service.disabled" : unobserved ? "systemStatus.service.check" : "systemStatus.service.failed"),
-      tone: running ? "current" : stopped || unobserved ? "neutral" : "error",
+      checked: formatDateTime(worker.heartbeat_at, timeZone, { withYear: false }),
       started: formatDateTime(worker.started_at, timeZone, { withYear: false }),
     };
   });

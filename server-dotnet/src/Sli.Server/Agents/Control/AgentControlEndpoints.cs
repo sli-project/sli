@@ -117,7 +117,7 @@ public static class AgentControlEndpoints
             var output = authorizedOperation is not null ? await authorizedOperation(db, tx, body is null ? default : body.RootElement, principal, new CapabilityComposer().Compose(facts), durable) : rawOperation is not null ? await rawOperation(db, tx, actor, durable) : operation is not null ? await operation(db, tx, body is null ? default : body.RootElement, actor, durable) : (context.Request.Method, route) switch
             {
                 ("GET", "/api/v1/admin/agents") => await management.ListAgentsAsync(db, tx, Values(context, "agent_id").FirstOrDefault(), actor, durable,
-                    Values(context, "after").FirstOrDefault()),
+                    Values(context, "after").FirstOrDefault(), Values(context, "history_before").FirstOrDefault()),
                 ("GET", ConsoleTokens) => await management.ListConsoleTokensAsync(db, tx, actor, durable),
                 ("GET", ConsoleTokens + "/settings") => await management.ReadConsoleSettingsAsync(db, tx, durable),
                 ("GET", _) => await management.ListTokensAsync(db, tx, actor, durable),

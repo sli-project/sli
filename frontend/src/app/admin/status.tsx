@@ -1,7 +1,7 @@
-import { useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useState, type ReactNode } from "react";
+import { useQueries, useQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
-import { DataTable, LoadingRegion, PageHeader, TableSkeleton, type TableColumn } from "../../design-system";
+import { Button, DataTable, DetailDrawer, FactList, LoadingRegion, PageHeader, TableSkeleton, type TableColumn } from "../../design-system";
 import { t } from "../../i18n";
 import { EMPTY_VALUE } from "../../shared/format";
 import { formatDate, formatDateTime } from "../../shared/date-time";
@@ -9,19 +9,66 @@ import { useEffectiveAccess, useTimeZone } from "../App";
 import { downloadOperationsExport } from "../operations-actions";
 import { statusAdDcImportIssue, statusAuditChecks, statusGpoSourceFailures, statusPasswordRules, statusServices, statusSourceGaps, statusSources } from "./status-view";
 import { RestoreAgentAction } from "./agent-restore-action";
-import { OldAgentsTable } from "./agent-removal-status";
 import { useAgentSetup } from "./agent-state";
 
 const updateCommand = "sudo apt update && sudo apt upgrade";
 
-function Status({ tone, children }: { tone: string; children: ReactNode }) {
-  return <span className="sli-ds-shell__freshness" data-state={tone}><span className="sli-ds-shell__light" aria-hidden="true"/>{children}</span>;
+type StatusRow = {
+  id: string;
+  name: string;
+  state: string;
+  checked?: string;
+  facts?: Array<{ label: string; value: ReactNode }>;
+  action?: ReactNode;
+};
+
+function StatusArea({ id, title, rows, pending, retry, empty, nameLabel, timeLabel }: {
+  id: string; title: string; rows: StatusRow[]; pending?: boolean; retry?: () => unknown;
+  empty?: string; nameLabel?: string; timeLabel?: string;
+}) {
+  const [selectedId, setSelectedId] = useState<string>();
+  const selected = rows.find((row) => row.id === selectedId);
+  useEffect(() => {
+    if (selectedId && (!selected || retry)) setSelectedId(undefined);
+  }, [selectedId, selected, retry]);
+  const checkedLabel = timeLabel ?? t("systemStatus.lastCheck");
+  const missingCheck = t("systemStatus.unchecked");
+  const columns: TableColumn<StatusRow>[] = [
+    { key: "name", label: nameLabel ?? t("systemStatus.component"), wrap: true },
+    { key: "state", label: t("systemStatus.state"), wrap: true },
+    { key: "checked", label: checkedLabel, render: (row) => row.checked || missingCheck },
+  ];
+  return <section className="sli-ds-home-section" aria-labelledby={id}>
+    <h2 id={id} className="sli-ds-section-title">{title}</h2>
+    {pending ? <LoadingRegion><TableSkeleton columns={columns.length}/></LoadingRegion>
+      : retry ? <p role="status">{t("systemStatus.failed", { table: title })} <Button onClick={() => void retry()}>{t("systemStatus.retry")}</Button></p>
+      : rows.length ? <DataTable columns={columns} rows={rows} rowKey={(row) => row.id} labelledBy={id} showFooter={false}
+        onRowClick={(row) => setSelectedId(row.id)} selectedKey={selectedId}/>
+      : empty ? <p>{empty}</p> : null}
+    {selected && !retry ? <DetailDrawer open title={selected.name} onClose={() => setSelectedId(undefined)} footer={selected.action}>
+      <FactList facts={[
+        { label: t("systemStatus.state"), value: selected.state },
+        { label: checkedLabel, value: selected.checked || missingCheck },
+        ...(selected.facts ?? []),
+      ]}/>
+    </DetailDrawer> : null}
+  </section>;
 }
 
-/** Each request has its own result; a failed source never hides server health. */
+function agentLink(href: string) {
+  return <a className="sli-ds-button" href={href}>{t("systemStatus.openAgent")}</a>;
+}
+
+function checkedAt(time: string | undefined | null, timeZone: string) {
+  const formatted = formatDateTime(time, timeZone);
+  return formatted === EMPTY_VALUE ? undefined : formatted;
+}
+
+/** Each area keeps its health result independent of the other requests. */
 export function SystemStatusPage() {
   const access = useEffectiveAccess();
   const canViewOperations = Boolean(access?.platform_owner || access?.capabilities.includes("operations.view"));
+  const canViewAgents = Boolean(access?.platform_owner || access?.capabilities.includes("access.manage"));
   const { timeZone } = useTimeZone();
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
@@ -32,149 +79,175 @@ export function SystemStatusPage() {
   const operations = useQuery({ queryKey: ["operations-workers"], queryFn: api.operationsWorkers, ...options });
   const storage = useQuery({ queryKey: ["operations-storage"], queryFn: api.storageOverview, ...options });
   const diagnostics = useQuery({ queryKey: ["operations-diagnostics"], queryFn: api.diagnostics, ...options });
-  const securityLogFull = useQuery({ queryKey: ["operations-security-log-full"], queryFn: api.securityLogFull, ...options,
-    enabled: canViewOperations });
+  const securityLogFull = useQuery({ queryKey: ["operations-security-log-full"], queryFn: api.securityLogFull, ...options, enabled: canViewOperations });
   const notifications = useQuery({ queryKey: ["system-status-notifications"], queryFn: () => api.notificationWorkspace(new URLSearchParams()), ...options });
   const smtp = useQuery({ queryKey: ["smtp-setup"], queryFn: api.smtpSetupStatus, ...options,
     enabled: !!notifications.data?.can_configure && notifications.data.channels.some((channel) => channel.kind === "smtp" && channel.enabled) });
   const telegram = useQuery({ queryKey: ["telegram-setup-status"], queryFn: () => api.telegramSetup("status"), ...options,
     enabled: !!notifications.data?.can_configure && notifications.data.channels.some((channel) => channel.kind === "telegram" && channel.enabled) });
-  const health = setup.data?.agent_collection;
+  const collection = setup.data?.agent_collection;
+  const unnamed = canViewAgents ? collection?.items.filter((agent) => !agent.name.trim() && agent.data_gaps?.length) ?? [] : [];
+  const identities = useQueries({ queries: unnamed.map(({ id }) => ({
+    queryKey: ["system-status-gap-agent", id], queryFn: () => api.agents(id), retry: false, staleTime: 60_000,
+  })) });
+  const names = new Map(unnamed.map(({ id, host_id }, index) => {
+    const item = identities[index].data?.items.find((candidate) => candidate.id === id);
+    const name = [item?.host_name, item?.hostname].map((value) => value?.trim()).find((value) => value && value !== id && value !== host_id);
+    return [id, name];
+  }));
+  const health = collection && { ...collection, items: collection.items.map((agent) =>
+    ({ ...agent, name: agent.name.trim() || names.get(agent.id) || "" })) };
+  const domains = setup.data?.domains ?? [];
+  const lastCheck = checkedAt(health?.checked_at_utc, timeZone);
+  const sources = statusSources(health, domains, timeZone);
   const gaps = statusSourceGaps(health, timeZone);
   const gpoFailures = statusGpoSourceFailures(health, timeZone);
-  const sources = statusSources(health, setup.data?.domains ?? [], timeZone);
-  const auditChecks = statusAuditChecks(health, setup.data?.domains ?? []);
-  const agentIssues = (health?.items ?? []).flatMap((agent) => [
-    ...(agent.password_domain_required ? [{ id: `${agent.id}:password-domain`, name: agent.name,
-      state: t("systemStatus.passwordDomainRequired", { name: agent.name }), plain: true,
-      action: <a href={`/app/agents?agent_id=${encodeURIComponent(agent.id)}&configure=password-domain`}>{t("systemStatus.setPasswordDomain")}</a> }] : []),
-    ...(agent.duplicate_agents && agent.duplicate_agents > 1 ? [{ id: `${agent.id}:duplicate`, name: agent.name,
-      state: t("agents.twoAgents", { name: agent.name }), action: t("agents.removeExtra"), plain: false }] : []),
-    ...(agent.identity_conflict ? [{ id: `${agent.id}:identity`, name: agent.name,
-      state: t("agents.identityConflict"), action: t("agents.checkIdentity"), plain: false }] : []),
-  ]);
+  const auditChecks = statusAuditChecks(health, domains);
+  const agentIssues: StatusRow[] = (health?.items ?? []).flatMap((agent) => {
+    const name = agent.name || t("agents.enrollmentReason.unknownComputer");
+    const href = `/app/agents?agent_id=${encodeURIComponent(agent.id)}`;
+    return [
+      ...(agent.password_domain_required ? [{ id: `${agent.id}:password-domain`, name, checked: lastCheck,
+        state: t("systemStatus.passwordDomainRequired", { name }),
+        action: canViewAgents ? <a className="sli-ds-button" href={`${href}&configure=password-domain`}>{t("systemStatus.setPasswordDomain")}</a> : null }] : []),
+      ...(agent.duplicate_agents && agent.duplicate_agents > 1 ? [{ id: `${agent.id}:duplicate`, name, checked: lastCheck,
+        state: t("agents.twoAgents", { name }), facts: [{ label: t("systemStatus.action"), value: t("agents.removeExtra") }], action: canViewAgents ? agentLink(href) : null }] : []),
+      ...(agent.identity_conflict ? [{ id: `${agent.id}:identity`, name, checked: lastCheck,
+        state: t("agents.identityConflict"), facts: [{ label: t("systemStatus.action"), value: t("agents.checkIdentity") }], action: canViewAgents ? agentLink(href) : null }] : []),
+    ];
+  });
+  for (const agent of health?.replaced_agents ?? []) {
+    const state = agent.certificate_reissue_required ? t("agents.certificateReissueRequired", { name: agent.name })
+      : agent.replacement_version ? t("agents.replacedByVersion", { version: agent.replacement_version }) : t("agents.replaced");
+    agentIssues.push({ id: `${agent.id}:replaced`, name: agent.name || t("agents.enrollmentReason.unknownComputer"), state, checked: lastCheck,
+      facts: agent.agent_version ? [{ label: t("agents.version"), value: agent.agent_version }] : [],
+      action: agent.certificate_reissue_required && access?.platform_owner
+        ? <a className="sli-ds-button" href="/app/agents?register=1">{t("agents.registerAgain")}</a>
+        : canViewAgents ? <a className="sli-ds-button" href="/app/agents">{t("agents.title")}</a> : null,
+    });
+  }
+
   const workers = operations.data?.workers;
-  const services = statusServices(workers?.items ?? [], timeZone);
-  const serviceIssues = services.filter((service) => service.tone !== "current");
-  const outboxLag = workers?.semantic_outbox_lag;
-  const liveAge = outboxLag?.status === "ok" ? outboxLag.live_age_seconds : null;
-  const passwordRules = statusPasswordRules(workers?.password_detection, timeZone);
-  const passwordRulesRunning = passwordRules.length === 2
-    && workers?.password_detection?.items.every((rule) => rule.state === "current");
+  const liveAge = workers?.semantic_outbox_lag?.status === "ok" ? workers.semantic_outbox_lag.live_age_seconds : null;
+  const services: StatusRow[] = statusServices(workers?.items ?? [], timeZone).map((service) => ({
+    ...service, checked: service.checked === EMPTY_VALUE ? undefined : service.checked,
+    facts: service.started === EMPTY_VALUE ? [] : [{ label: t("systemStatus.started"), value: service.started }],
+  }));
   const importIssue = statusAdDcImportIssue(workers?.items ?? []);
-  const backup = storage.data?.storage.footprint?.backups;
+  if (importIssue) services.push({ id: "import", name: t("systemStatus.collect.events"), state: importIssue });
+  const passwordRules: StatusRow[] = statusPasswordRules(workers?.password_detection, timeZone).map((rule) => ({
+    ...rule, checked: rule.observed === EMPTY_VALUE ? undefined : rule.observed,
+  }));
+  if (liveAge != null && liveAge > 300) {
+    passwordRules.push({ id: "live-lag", name: t("systemStatus.eventAnalysis"), state: t("systemStatus.liveEventLag", {
+      minutes: Math.floor(liveAge / 60), seconds: liveAge % 60,
+    }) });
+  }
   const latest = sources.map((source) => source.lastData).filter((time): time is string => Boolean(time))
     .sort((a, b) => Date.parse(b) - Date.parse(a))[0];
+  const sourcesReady = !setup.isError && health && health.state !== "unavailable" && !health.diagnostics;
   const controllers = sources.filter((source) => source.domainController);
-  const connectedControllers = !setup.isError && health && health.state !== "unavailable"
-    ? controllers.filter((source) => source.connected).length : undefined;
+  const connectedControllers = sourcesReady ? controllers.filter((source) => source.connected).length : undefined;
   const silentController = controllers.find((source) => !source.connected && source.href);
-  const connected = connectedControllers !== undefined && connectedControllers > 0;
+  const connected = (connectedControllers ?? 0) > 0;
   const channelReady = !notifications.isError && (notifications.data?.channels.some((channel) => channel.enabled && (channel.last_accepted_at
     || (channel.kind === "smtp" && !smtp.isError && smtp.data?.host && smtp.data.sender && smtp.data.secret_set && smtp.data.needs_save === false)
     || (channel.kind === "telegram" && !telegram.isError && telegram.data?.secret_set && telegram.data.chat_bound))) ?? false);
-  const sourcesReady = !setup.isError && health && health.state !== "unavailable" && !health.diagnostics;
+  const notificationsFailed = notifications.isError || smtp.isError || telegram.isError;
   const showSteps = connectedControllers !== undefined && !(connected && channelReady && latest);
-  const controllerCount = connected ? t("setup.controllers.currentCount", { count: connectedControllers }) : null;
   const release = diagnostics.data?.release_metadata;
+  const version = (release?.release_tag || release?.project_version)?.replace(/(?:^|[-+])[0-9a-f]{7,64}$/i, "");
+  const installed = formatDate(release?.installed_at_utc, timeZone);
   const webConsole = diagnostics.data?.web_console;
   const consoleUrl = access?.subject?.coarse_role === "admin" && !diagnostics.isError && webConsole?.available ? webConsole.url : null;
-  const failed = (label: string, retry: () => unknown) => <p role="status">{t("systemStatus.failed", { table: label })} <button type="button" className="sli-ds-button" onClick={() => void retry()}>{t("systemStatus.retry")}</button></p>;
-  const loading = (columns: number) => <LoadingRegion><TableSkeleton columns={columns}/></LoadingRegion>;
-  const sourceColumns: TableColumn<(typeof sources)[number]>[] = [
-    { key: "name", label: t("systemStatus.computer"), render: (row) => row.href
-      ? <a href={row.href}>{row.name === EMPTY_VALUE ? t("systemStatus.openAgent") : row.name}</a> : row.name },
-    { key: "collection", label: t("systemStatus.collection") },
-    { key: "time", label: t("systemStatus.lastData") },
-    { key: "state", label: t("systemStatus.state") },
-    { key: "action", label: t("systemStatus.action"), render: (row) => row.fallback ? access?.platform_owner ? <RestoreAgentAction agentId={row.fallback.agent_id} currentAgentId={row.currentAgent} name={row.name} canRestore={row.fallback.can_restore}/> : EMPTY_VALUE : row.action },
-  ];
-  const serviceColumns: TableColumn<(typeof services)[number]>[] = [
-    { key: "name", label: t("systemStatus.service") },
-    { key: "state", label: t("systemStatus.state"), render: (row) => <Status tone={row.tone}>{row.state}</Status> },
-    { key: "started", label: t("systemStatus.started") },
-  ];
+
+  const storageRows: StatusRow[] = [];
+  const capacity = storage.data?.storage.agent_inbox_capacity;
+  const storageLink = canViewOperations ? <a className="sli-ds-button" href="/app/operations">{t("operations.page.title")}</a> : null;
+  const storageChecked = checkedAt(storage.data?.generated_at_utc, timeZone);
+  if (capacity || storageLink) storageRows.push({ id: "disk", name: t("operations.disk.title"), action: storageLink,
+    checked: capacity ? storageChecked : undefined,
+    state: t(capacity === "full" ? "systemStatus.inboxDiskFull" : capacity === "unavailable" ? "systemStatus.inboxDiskUnavailable"
+      : capacity === "ok" ? "systemStatus.inboxDiskOk" : "systemStatus.diskUnchecked"),
+  });
+  const backup = storage.data?.storage.footprint?.backups;
+  if (backup?.same_disk_as_postgres === true) storageRows.push({ id: "backup", name: t("operations.backup.title"),
+    state: t("systemStatus.backupSameDisk"), checked: storageChecked, action: storageLink,
+    facts: backup.last_backup_at_utc ? [{ label: t("operations.backup.last"), value: checkedAt(backup.last_backup_at_utc, timeZone) }] : [],
+  });
 
   return <section className="sli-ds-report">
     <PageHeader title={t("shell.adminNav.status")} actions={<>
       {consoleUrl ? <a className="sli-ds-button" href={consoleUrl} target="_blank" rel="noopener noreferrer">{t("systemStatus.serverConsole")}</a> : null}
-      <button type="button" className="sli-ds-button" disabled={exporting} onClick={() => {
+      <Button title={updateCommand} onClick={async () => {
+        try { await navigator.clipboard.writeText(updateCommand); setCopied(true); setCopyError(false); }
+        catch { setCopyError(true); setCopied(false); }
+      }}>{t(copied ? "systemStatus.copied" : "systemStatus.copy")}</Button>
+      <Button disabled={exporting} onClick={() => {
         setExporting(true);
         void api.operations().then((data) => { downloadOperationsExport(data); setExportError(false); })
           .catch(() => setExportError(true)).finally(() => setExporting(false));
-      }}>{t("systemStatus.download")}</button>
-    </>} meta={<>
-      <span>{t("systemStatus.version", {
-        version: release?.release_tag || release?.project_version || EMPTY_VALUE,
-        commit: release?.git_commit?.slice(0, 8) || EMPTY_VALUE,
-        date: formatDate(release?.installed_at_utc, timeZone),
-      })} · </span>
-      <span>{t("systemStatus.updateCommand")} <code>{updateCommand}</code></span> <button type="button" className="sli-ds-button" onClick={() => {
-        void (async () => {
-          try { await navigator.clipboard.writeText(updateCommand); setCopied(true); setCopyError(false); }
-          catch { setCopyError(true); setCopied(false); }
-        })();
-      }}>{t(copied ? "systemStatus.copied" : "systemStatus.copy")}</button>
-    </>}/>
+      }}>{t("systemStatus.download")}</Button>
+    </>} meta={diagnostics.isError ? <span role="status">{t("systemStatus.versionUnavailable")} <Button onClick={() => void diagnostics.refetch()}>{t("systemStatus.retry")}</Button></span>
+      : version ? t(installed === EMPTY_VALUE ? "systemStatus.versionOnly" : "systemStatus.version", { version, date: installed })
+      : diagnostics.isPending ? null : t("systemStatus.versionUnavailable")}/>
     {copyError ? <p role="alert">{t("systemStatus.copyFailed")}</p> : null}
     {exportError ? <p role="alert">{t("systemStatus.downloadFailed")}</p> : null}
-    {showSteps ? <ol aria-label={t("systemStatus.firstRun")}>
-      <li><span aria-label={t(connected ? "systemStatus.done" : "systemStatus.pending")}>{connected ? "✓" : "○"}</span> {connected
-        ? controllerCount
-        : silentController?.href ? <a href={silentController.href}>{t("systemStatus.openAgent")}</a>
-        : <>{t("systemStatus.step.agent")} <a className="sli-ds-button" href="/app/agents">{t("systemStatus.connect")}</a></>}</li>
-      <li><span aria-label={t(channelReady ? "systemStatus.done" : "systemStatus.pending")}>{channelReady ? "✓" : "○"}</span> {t("systemStatus.step.notifications")} <a className="sli-ds-button" href="/app/notifications">{t("systemStatus.configure")}</a></li>
-      <li><span aria-label={t(latest ? "systemStatus.done" : "systemStatus.pending")}>{latest ? "✓" : "○"}</span> {latest ? t("systemStatus.step.received", { time: formatDateTime(latest, timeZone, { withYear: false }) }) : t("systemStatus.step.waiting")}</li>
-    </ol> : null}
-    {showSteps && (notifications.isError || smtp.isError || telegram.isError) ? failed(t("systemStatus.notifications"), () => Promise.all([notifications.refetch(), smtp.isEnabled ? smtp.refetch() : null, telegram.isEnabled ? telegram.refetch() : null])) : null}
-    <h2 id="status-sources" className="sli-ds-section-title">{t("systemStatus.sources")}</h2>
-    {!showSteps && controllerCount ? <p>{controllerCount}</p> : null}
-    {setup.isPending ? loading(sourceColumns.length) : sourcesReady ? <DataTable columns={sourceColumns} rows={sources} rowKey={(row) => row.id} labelledBy="status-sources" showFooter={false}/>
-      : failed(t("systemStatus.sources"), setup.refetch)}
-    {gaps.map(([key, gap]) => <p key={key}>{gap}</p>)}
-    {gpoFailures.map(([key, failure]) => <p key={key}>{failure}</p>)}
-    {canViewOperations && securityLogFull.data?.items.map((event) => <p key={`${event.server}:${event.time_created_utc}:${event.record_id}`}>
-      {t("systemStatus.securityLogFull", { computer: event.server, time: formatDateTime(event.time_created_utc, timeZone, { seconds: true }), record: event.record_id })}
-    </p>)}
-    {canViewOperations && securityLogFull.isError ? failed(t("systemStatus.securityLogEvents"), securityLogFull.refetch) : null}
-    {agentIssues.length ? <><h2 id="status-agents" className="sli-ds-section-title">{t("agents.title")}</h2><DataTable columns={[
-      { key: "name", label: t("systemStatus.computer") },
-      { key: "state", label: t("systemStatus.state"), render: (row) => row.plain ? row.state : <Status tone="error">{row.state}</Status> },
-      { key: "action", label: t("systemStatus.action"), render: (row) => row.action },
-    ]} rows={agentIssues} rowKey={(row) => row.id} labelledBy="status-agents" showFooter={false}/></> : null}
-    <OldAgentsTable agents={health?.replaced_agents ?? []} canRemove={Boolean(access?.platform_owner)}/>
-    <h2 id="status-services" className="sli-ds-section-title">{t("systemStatus.services")}</h2>
-    {operations.isPending ? loading(serviceColumns.length) : workers?.status !== "unavailable" && services.length > 0 && !operations.isError
-      ? serviceIssues.length > 0
-        ? <DataTable columns={serviceColumns} rows={serviceIssues} rowKey={(row) => row.id} labelledBy="status-services" showFooter={false}/>
-        : <p>{t(services.length === 1 ? "systemStatus.servicesRunningOne" : "systemStatus.servicesRunning", { count: services.length })}</p>
-      : failed(t("systemStatus.services"), operations.refetch)}
-    {!operations.isError && liveAge != null && liveAge > 300 ? <p>{t("systemStatus.liveEventLag", {
-      minutes: Math.floor(liveAge / 60), seconds: liveAge % 60,
-    })}</p> : null}
-    {canViewOperations && !operations.isPending && !operations.isError ? <>
-      <h2 id="status-password-detection" className="sli-ds-section-title">{t("systemStatus.passwordDetection.title")}</h2>
-      {passwordRulesRunning ? <p>{t("systemStatus.passwordDetection.running")}</p> : passwordRules.length ? <DataTable columns={[
-        { key: "name", label: t("systemStatus.passwordDetection.rule") },
-        { key: "state", label: t("systemStatus.state"), render: (row) => <Status tone={row.tone}>{row.state}</Status> },
-        { key: "observed", label: t("systemStatus.passwordDetection.observed") },
-      ]} rows={passwordRules} rowKey={(row) => row.id} labelledBy="status-password-detection" showFooter={false}/>
-        : <p role="status">{t("systemStatus.passwordDetection.unavailable")}</p>}
-    </> : null}
-    {importIssue ? <p>{importIssue}</p> : null}
-    {canViewOperations ? <p><a href="/app/plugins">{t("shell.adminNav.allPlugins")}</a></p> : null}
-    {auditChecks.length ? <><h2 id="status-audit-checks" className="sli-ds-section-title">{t("systemStatus.auditChecks")}</h2>
-      <DataTable columns={[
-        { key: "name", label: t("systemStatus.computer") }, { key: "check", label: t("systemStatus.auditCheck") },
-        { key: "action", label: t("systemStatus.action"), render: (row) => <a href={row.href}>{row.action}</a> },
-      ]} rows={auditChecks} rowKey={(row) => row.id} labelledBy="status-audit-checks" showFooter={false}/></> : null}
-    {canViewOperations ? <p><a href="/app/operations">{t("operations.page.title")}</a></p> : null}
-    {storage.isError ? failed(t("operations.disk.title"), storage.refetch) : null}
-    {backup?.last_backup_at_utc && !storage.isError ? <p>{t(backup.same_disk_as_postgres === true
-      ? "systemStatus.lastBackupSameDisk" : "systemStatus.lastBackup", {
-      time: formatDateTime(backup.last_backup_at_utc, timeZone),
-    })}</p> : null}
-    {storage.data?.storage.agent_inbox_capacity === "full" ? <p>{t("systemStatus.inboxDiskFull")}</p> : null}
-    {storage.data?.storage.agent_inbox_capacity === "unavailable" ? <p>{t("systemStatus.inboxDiskUnavailable")}</p> : null}
+    {showSteps ? <StatusArea id="status-first-run" title={t("systemStatus.firstRun")} rows={[
+        { id: "controllers", name: t("systemStatus.controllers"), checked: lastCheck,
+          state: connected ? t("setup.controllers.currentCount", { count: connectedControllers }) : t("systemStatus.step.agent"),
+          action: silentController?.href ? agentLink(silentController.href) : <a className="sli-ds-button" href="/app/agents">{t("systemStatus.connect")}</a> },
+        { id: "notifications", name: t("systemStatus.notifications"),
+          state: notificationsFailed ? t("systemStatus.failed", { table: t("systemStatus.notifications") })
+            : t(channelReady ? "systemStatus.done" : "systemStatus.step.notifications"),
+          action: notificationsFailed ? <Button onClick={() => void Promise.all([
+            notifications.refetch(), smtp.isEnabled ? smtp.refetch() : null, telegram.isEnabled ? telegram.refetch() : null,
+          ])}>{t("systemStatus.retry")}</Button> : <a className="sli-ds-button" href="/app/notifications">{t("systemStatus.configure")}</a> },
+        { id: "received", name: t("systemStatus.firstData"), state: t(latest ? "systemStatus.done" : "systemStatus.step.waiting"),
+          checked: checkedAt(latest, timeZone) },
+      ]}/> : null}
+    <StatusArea id="status-sources" title={t("systemStatus.sources")} nameLabel={t("systemStatus.computer")}
+      pending={setup.isPending} retry={sourcesReady ? undefined : setup.refetch} empty={t("systemStatus.noSources")}
+      rows={sources.map((source) => ({
+        ...source, checked: lastCheck,
+        facts: [
+          { label: t("systemStatus.collection"), value: source.collection === EMPTY_VALUE ? t("systemStatus.notCollected") : source.collection },
+          { label: t("systemStatus.lastData"), value: source.lastData ? source.time : t("systemStatus.notCollected") },
+          ...(source.action === EMPTY_VALUE ? [] : [{ label: t("systemStatus.action"), value: source.action }]),
+        ],
+        action: source.fallback && access?.platform_owner ? <RestoreAgentAction agentId={source.fallback.agent_id}
+          currentAgentId={source.currentAgent} name={source.name} canRestore={source.fallback.can_restore}/>
+          : canViewAgents ? agentLink(source.href ?? `/app/agents?agent_id=${encodeURIComponent(source.id)}`) : null,
+      }))}/>
+    {gaps.length ? <StatusArea id="status-gaps" title={t("systemStatus.gap.title")} nameLabel={t("systemStatus.computer")} timeLabel={t("systemStatus.gap.end")}
+      rows={gaps.map((gap) => ({ id: gap.id, name: gap.name || t("agents.enrollmentReason.unknownComputer"),
+        state: t("systemStatus.gap.summary", { type: gap.type, duration: gap.duration }), checked: gap.to,
+        facts: [{ label: t("systemStatus.gap.start"), value: gap.from }],
+      }))}/> : null}
+    {gpoFailures.length ? <StatusArea id="status-gpo" title={t("systemStatus.gpoChecks")} nameLabel={t("systemStatus.computer")}
+      rows={gpoFailures.map((failure) => ({
+        id: failure.id, name: failure.name, state: failure.reason, checked: failure.time,
+        facts: [{ label: t("systemStatus.action"), value: t("systemStatus.gpoAction") }],
+        action: canViewAgents ? agentLink(`/app/agents?agent_id=${encodeURIComponent(failure.id)}`) : null,
+      }))}/> : null}
+    {canViewOperations && (securityLogFull.isError || !!securityLogFull.data?.items.length) ? <StatusArea id="status-security-log"
+      title={t("systemStatus.securityLogEvents")} nameLabel={t("systemStatus.computer")} retry={securityLogFull.isError ? securityLogFull.refetch : undefined}
+      rows={(securityLogFull.data?.items ?? []).map((event) => ({
+        id: `${event.server}:${event.time_created_utc}:${event.record_id}`, name: event.server,
+        state: t("systemStatus.securityLogFull"), checked: formatDateTime(event.time_created_utc, timeZone, { seconds: true }),
+        facts: [{ label: t("systemStatus.action"), value: t("systemStatus.securityLogAction") }],
+      }))}/> : null}
+    {agentIssues.length ? <StatusArea id="status-agents" title={t("agents.title")} nameLabel={t("systemStatus.computer")} rows={agentIssues}/> : null}
+    <StatusArea id="status-services" title={t("systemStatus.services")} pending={operations.isPending}
+      retry={operations.isError || !workers || workers.status === "unavailable" ? operations.refetch : undefined}
+      empty={t("systemStatus.noServices")} rows={services}/>
+    {canViewOperations && !operations.isPending && !operations.isError ? <StatusArea id="status-password-detection"
+      title={t("systemStatus.passwordDetection.title")} empty={t("systemStatus.passwordDetection.unavailable")} rows={passwordRules}/> : null}
+    {auditChecks.length ? <StatusArea id="status-audit-checks" title={t("systemStatus.auditChecks")} nameLabel={t("systemStatus.computer")}
+      rows={auditChecks.map((check) => ({ ...check, checked: lastCheck, state: check.check,
+        action: <a className="sli-ds-button" href={check.href}>{check.action}</a>,
+      }))}/> : null}
+    {storageRows.length || storage.isError ? <StatusArea id="status-storage" title={t("operations.page.title")} rows={storageRows} pending={storage.isPending}
+      retry={storage.isError ? storage.refetch : undefined}/> : null}
   </section>;
 }

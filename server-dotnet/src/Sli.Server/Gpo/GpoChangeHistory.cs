@@ -45,10 +45,9 @@ internal static class GpoChangeHistory
                 var payload=JsonNode.Parse(record.Text("payload_json"))!.AsObject();if(Hash(new JsonArray(batch,payload.DeepClone()))!=record.Text("record_id")) throw new InvalidDataException("snapshot_history_record_hash_mismatch");
                 if(policyId is not null)
                 {
-                    var objectId=payload.Text("object_id");
-                    bool matches=payload.Text("object_type")=="gpo"
-                        ? objectId==policyId||!string.IsNullOrEmpty(guid)&&string.Equals(objectId.Trim('{','}'),guid.Trim('{','}'),StringComparison.OrdinalIgnoreCase)
-                        : payload.Text("related_object_id")==policyId;
+                    var reference=payload.Text(payload.Text("object_type")=="gpo"?"object_id":"related_object_id");
+                    bool matches=reference==policyId||Guid.TryParse(guid,out var policyGuid)
+                        &&Guid.TryParse(reference,out var recordGuid)&&policyGuid==recordGuid;
                     if(!matches) continue;
                     payload["before_value"]=VerifiedValue(record["before_value"],payload.Text("before_sha256"));
                     payload["after_value"]=VerifiedValue(record["after_value"],payload.Text("after_sha256"));

@@ -15,7 +15,7 @@ const history = { key: "ad.snapshot_history_days", value: "365", source: "defaul
 const overview = () => ({ storage: {
   postgres_volume: { mount_point: "/fixture-history", used_bytes: 23 * 2 ** 30, free_bytes: 80 * 2 ** 30 },
   postgres_volume_forecast_days: 28,
-  footprint: { backups: { last_backup_at_utc: "2026-11-13T10:00:00Z" } },
+  footprint: { components: [{ key: "postgres_database", bytes: 12 * 2 ** 30 }], backups: { last_backup_at_utc: "2026-11-13T10:00:00Z" } },
 } });
 function mount() {
   return render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><OperationsPage/></QueryClientProvider>);
@@ -36,7 +36,10 @@ it.each(["ru", "en"] as const)("shows disk use and the measured forecast in %s",
   expect(within(disk).getAllByRole("row")).toHaveLength(2);
   expect(within(disk).getByText(locale === "ru" ? "23 ГБ" : "23 GB")).toBeTruthy();
   expect(within(disk).getByText(locale === "ru" ? "80 ГБ" : "80 GB")).toBeTruthy();
-  expect(screen.getByText(t("operations.disk.forecast", { days: locale === "ru" ? "28 дней" : "28 days" }))).toBeTruthy();
+  for (const key of ["used", "free", "forecastColumn", "database"] as const)
+    expect(within(disk).getByRole("columnheader", { name: t(`operations.disk.${key}`) })).toBeTruthy();
+  expect(within(disk).getByRole("cell", { name: locale === "ru" ? "28 дней" : "28 days" })).toBeTruthy();
+  expect(within(disk).getByRole("cell", { name: locale === "ru" ? "12 ГБ" : "12 GB" })).toBeTruthy();
   expect(disk.textContent).not.toMatch(/PostgreSQL|fixture-history/);
   expect(screen.getByRole("table", { name: t("operations.backup.title") }).textContent).toContain("13");
 });
@@ -50,7 +53,8 @@ it("keeps a measured zero without substituting an application disk or making up 
   const disk = await screen.findByRole("table", { name: t("operations.disk.title") });
   expect(within(disk).getByText("0 Б")).toBeTruthy();
   expect(within(disk).getByText("1 ГБ")).toBeTruthy();
-  expect(screen.queryByText(/Места хватит/)).toBeNull();
+  expect(within(disk).getByRole("cell", { name: t("operations.disk.noForecast") })).toBeTruthy();
+  expect(within(disk).queryByRole("columnheader", { name: t("operations.disk.database") })).toBeNull();
 });
 
 it("keeps disk usage visible while retention is loading", async () => {
@@ -65,17 +69,19 @@ it("validates retention and shows the new period only after the server confirms"
   await screen.findByText("История хранится 365 дней");
   fireEvent.click(screen.getByRole("button", { name: t("operations.history.edit") }));
   const days = screen.getByRole("spinbutton", { name: t("operations.history.days") });
+  const range = t("operations.history.range", { min: 7, max: 3650 });
+  expect(document.getElementById(days.getAttribute("aria-describedby")!)?.textContent).toBe(range);
   const save = screen.getByRole("button", { name: t("operations.settings.save") }) as HTMLButtonElement;
   expect(save.disabled).toBe(true);
   fireEvent.change(days, { target: { value: "6" } });
   expect(save.disabled).toBe(true);
-  expect(screen.getByRole("alert").textContent).toBe(t("operations.history.range"));
+  expect(screen.getByRole("alert").textContent).toBe(range);
   expect(state.update).not.toHaveBeenCalled();
   fireEvent.change(days, { target: { value: "730" } });
   state.update.mockRejectedValueOnce(new Error("fixture_error"));
   fireEvent.click(save);
   await screen.findByText(t("operations.history.saveError"));
-  expect(screen.getByText("История хранится 365 дней")).toBeTruthy();
+  expect((days as HTMLInputElement).value).toBe("730");
   expect(screen.queryByText("История хранится 730 дней")).toBeNull();
   fireEvent.click(save);
   await screen.findByText("История хранится 730 дней");

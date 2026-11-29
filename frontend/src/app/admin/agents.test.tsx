@@ -9,13 +9,14 @@ import { localeRuntime, setLocale, t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 
 const state = vi.hoisted(() => ({ list: vi.fn(), action: vi.fn(), token: vi.fn(), accessRevision: "first", owner: false, capabilities: [] as string[], deploymentDirectory: vi.fn(), deploymentTemplates: vi.fn(), deploymentTokens: vi.fn(), deploymentIssue: vi.fn(), deploymentWaves: vi.fn(),
-  configurePackage: vi.fn(), consoleSettings: vi.fn(), consoleTokens: vi.fn(), revokeConsoleToken: vi.fn(), setupStatus: vi.fn() }));
+  configurePackage: vi.fn(), consoleSettings: vi.fn(), consoleTokens: vi.fn(), revokeConsoleToken: vi.fn(), setupStatus: vi.fn(), policyHistory: vi.fn() }));
 vi.mock("../App", () => ({ useEffectiveAccess: () => ({ platform_owner: state.owner, capabilities: state.capabilities, subject: { type: "session", id: 1, username: "fixture-owner" }, evaluated_at_utc: state.accessRevision }), useTimeZone: () => ({ timeZone: "UTC" }) }));
 vi.mock("../../api/client", async (original) => ({ ...await original<typeof import("../../api/client")>(), api: {
   agentDeploymentDirectory: (body: { domain_id?: number }) => state.deploymentDirectory(body),
   agentTemplates: () => state.deploymentTemplates(), agentGroupTokens: () => state.deploymentTokens(),
   createAgentGroupToken: (body: unknown) => state.deploymentIssue(body), agentUpdateWaves: () => state.deploymentWaves(),
   agents: (id?: string, after?: string) => state.list(id, after), agentAction: (kind: string, body: unknown) => state.action(kind, body), createAgentToken: (body: unknown) => state.token(body),
+  agentPolicyHistory: (id: string, before: string) => state.policyHistory(id, before),
   setupStatus: () => state.setupStatus(),
   agentInstallPackage: () => state.consoleSettings(),
   configureAgentInstallPackage: (settings: unknown) => state.configurePackage(settings), agentConsoleTokens: () => state.consoleTokens(),
@@ -224,7 +225,9 @@ it.each(["ru", "en"] as const)("keeps the list compact and opens existing contro
     collection_policy: { state: "active", interval_seconds: 60, batch_size: 32, rate_limit_per_minute: 120, spool_max_bytes: 67108864 },
     windows_audit: { policy_revision: 2, reported_at: "2026-11-13T00:00:00Z", management_state: "applied", command_line_enabled: true, families: {
       logons: { state: "ok", required: [{ guid: "fixture-logon", subcategory: "logon", success: true, failure: true, actual_success: true, actual_failure: true }], non_security_channels: [] } } },
-    policy_audit: [{ id: 1, action: "policy_ack", actor: "fixture-admin", occurred_at: "2026-11-13T00:00:00Z", details: {} }],
+    policy_audit: Array.from({ length: 5 }, (_, index) => ({
+      id: 5 - index, action: "policy_ack", actor: `agent:${agent.id}`, occurred_at: "2026-11-13T00:00:00Z", details: { revision: 2 },
+    })),
   }] });
   mount();
   const table = await screen.findByRole("table");
@@ -234,11 +237,45 @@ it.each(["ru", "en"] as const)("keeps the list compact and opens existing contro
   expect(within(table).queryByText(agent.host_id)).toBeNull();
   expect(screen.queryByRole("dialog")).toBeNull();
   const drawer = await openCard();
-  for (const key of ["agents.collection", "agents.windowsAudit", "agents.certificate", "agents.audit", "agents.actions"] as const)
+  for (const key of ["agents.status", "agents.collection", "agents.windowsAudit", "agents.actions"] as const)
     expect(within(drawer).getByRole("heading", { name: t(key) })).toBeTruthy();
-  expect(within(drawer).getByText(agent.host_id)).toBeTruthy();
-  expect(within(drawer).getByText(agent.id)).toBeTruthy();
+  expect(within(drawer).queryByText(agent.host_id)).toBeNull();
+  expect(within(drawer).queryByText(agent.id)).toBeNull();
+  const history = within(drawer).getByRole("button", { name: locale === "ru" ? "История" : "History" });
+  expect(history.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(history);
+  const acknowledgment = within(drawer).getByText(/(?:Агент применил настройки|Agent applied settings).*×5/);
+  expect(acknowledgment.textContent).not.toContain(agent.id);
+  const technical = within(drawer).getByRole("button", { name: locale === "ru" ? "Технические сведения" : "Technical details" });
+  expect(technical.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(technical);
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  fireEvent.click(within(drawer).getByRole("button", { name: locale === "ru" ? "Скопировать: Идентификатор агента" : "Copy: Agent ID" }));
+  expect(writeText).toHaveBeenCalledWith(agent.id);
+  await within(drawer).findByRole("status");
   fireEvent.keyDown(document, { key: "Escape" }); expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("previews five history entries and fetches older changes only after Show all", async () => {
+  state.list.mockResolvedValue({ items: [{ ...agent, policy_audit_next_cursor: "6",
+    policy_audit: Array.from({ length: 6 }, (_, index) => ({
+      id: 11 - index, action: "policy_update", actor: index === 5 ? "admin" : "session:123",
+      occurred_at: "2026-11-13T00:00:00Z", details: { interval_seconds: 60 + index },
+    })),
+  }] });
+  state.policyHistory.mockResolvedValue({ policy_audit_next_cursor: null, policy_audit: [
+    { id: 5, action: "module_assign", actor: "system:agent-registration", occurred_at: "2026-11-12T00:00:00Z", details: {} },
+  ] });
+  mount();
+  const card = within(await openCard());
+  fireEvent.click(card.getByRole("button", { name: "История" }));
+  expect(card.getAllByRole("listitem")).toHaveLength(5);
+  expect(state.policyHistory).not.toHaveBeenCalled();
+  fireEvent.click(card.getByRole("button", { name: "Показать все" }));
+  expect(await card.findByText(/Настройки модуля изменены.*Установка/)).toBeTruthy();
+  expect(card.getByText(/Настройки сбора изменены.* · admin$/)).toBeTruthy();
+  expect(state.policyHistory).toHaveBeenCalledExactlyOnceWith(agent.id, "6");
 });
 
 it("shows disabled computers only in their quick filter and counts each group", async () => {

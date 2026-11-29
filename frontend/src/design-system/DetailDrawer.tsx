@@ -3,7 +3,7 @@ import { t } from "../i18n";
 import { Button } from "./Primitives";
 
 /** Side panel for a selected row or entity; traps focus and closes on Escape. */
-export function DetailDrawer({ open, title, subtitle, eyebrow, headerActions, onClose, children, footer, inline: inlineRequested = false, inlineDialog = false, inlineKeyboard = true, responsive = false, expanded = false }: {
+export function DetailDrawer({ open, title, subtitle, eyebrow, headerActions, onClose, children, footer, size, inline: inlineRequested = false, inlineDialog = false, inlineKeyboard = true, responsive = false, expanded = false }: {
   open: boolean;
   title: string;
   subtitle?: ReactNode;
@@ -12,6 +12,7 @@ export function DetailDrawer({ open, title, subtitle, eyebrow, headerActions, on
   onClose: () => void;
   children: ReactNode;
   footer?: ReactNode;
+  size?: "wide";
   inline?: boolean;
   inlineDialog?: boolean;
   /** A permanently embedded panel can leave keyboard handling to the page. */
@@ -57,7 +58,7 @@ export function DetailDrawer({ open, title, subtitle, eyebrow, headerActions, on
   }, [open, inline, inlineRequested, inlineDialog, inlineKeyboard]);
 
   if (!open) return null;
-  return <div className="sli-ds-drawer" data-open data-inline={inline || undefined} data-responsive={responsive || undefined} data-expanded={expanded || undefined}>
+  return <div className="sli-ds-drawer" data-open data-size={size} data-inline={inline || undefined} data-responsive={responsive || undefined} data-expanded={expanded || undefined}>
     {inline ? null : <div className="sli-ds-drawer__scrim" onClick={onClose} aria-hidden="true"/>}
     <aside ref={panel} className="sli-ds-drawer__panel" role={!inline || inlineDialog ? "dialog" : undefined} aria-modal={inline ? undefined : true} aria-labelledby={titleId} tabIndex={inline && !inlineKeyboard ? undefined : -1}
       onKeyDown={inline && !inlineRequested ? (event) => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } } : undefined}>
