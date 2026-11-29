@@ -721,12 +721,12 @@ it.each(["ru", "en"] as const)("routes File Servers views to their declared data
   };
   const views = [
     ["overview", "file-audit.screen.overview"],
-    ["actions", "file-audit.screen.actions"],
-    ["mass-operations", "file-audit.tabs.mass-operations"],
-    ["permission-changes", "file-audit.tabs.permission-changes"],
-    ["access-denials", "file-audit.tabs.access-denials"],
-    ["out-of-hours", "file-audit.tabs.out-of-hours"],
-    ["permissions", "file-audit.screen.permissions"],
+    ["actions", "file-audit.screen.actions", "file-audit.screen.empty_actions"],
+    ["mass-operations", "file-audit.tabs.mass-operations", "file-audit.activity.no_mass_operations"],
+    ["permission-changes", "file-audit.tabs.permission-changes", "file-audit.screen.empty_permission_changes"],
+    ["access-denials", "file-audit.tabs.access-denials", "file-audit.activity.no_denials"],
+    ["out-of-hours", "file-audit.tabs.out-of-hours", "file-audit.activity.no_out_of_hours"],
+    ["permissions", "file-audit.screen.permissions", "file-audit.screen.empty_permissions"],
     ["audit-state", "file-audit.tabs.audit-state"],
   ] as const;
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
@@ -741,13 +741,18 @@ it.each(["ru", "en"] as const)("routes File Servers views to their declared data
       : { ...declaration, filter_options: {} });
   }));
   renderReport("file-audit.actions");
-  await screen.findByRole("table", { name: t("file-audit.screen.actions") });
+  await screen.findByText(t("file-audit.screen.empty_actions"), { selector: '[role="status"]' });
   expect(screen.getByRole("tab", { name: t("file-audit.screen.actions"), selected: true })).toBeTruthy();
   expect(screen.getAllByRole("tab").map(tab => tab.textContent)).toEqual(views.map(([, title]) => t(title)));
-  for (const [view, title] of views) {
+  for (const [view, title, emptyMessage] of views) {
     const name = t(title);
-    await userEvent.click(screen.getByRole("tab", { name }));
-    await screen.findByRole("table", { name });
+    fireEvent.click(screen.getByRole("tab", { name }));
+    if (emptyMessage) {
+      await screen.findByText(t(emptyMessage), { selector: '[role="status"]' });
+      expect(screen.queryByRole("table")).toBeNull();
+    } else {
+      await screen.findByRole("table", { name });
+    }
     expect(requested.some(url => url.includes(`/file-audit.${view}/data?`))).toBe(true);
     for (const action of ["file-audit.resources.enable", "file-audit.resources.disable"] as const) {
       const button = { name: t(action) };
