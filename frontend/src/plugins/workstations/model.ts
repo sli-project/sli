@@ -42,11 +42,13 @@ export function stationRows(items: Row[]): Station[] {
       || (!sourceText(row.agent_key) && !(row.agent_key === null && /^ws:ad:[1-9]\d*$/.test(row.station_id)))
       || !["enabled", "disabled", "unbound"].includes(String(row.collection_state))
       || !["supported", "unsupported", "unbound"].includes(String(profile.state))) throw new Error("workstation_response_invalid");
+    const domainName = sourceText(row.domain_name);
     return {
       station_id: row.station_id, agent_key: sourceText(row.agent_key), agent_version: sourceText(row.agent_version),
       transport_agent_id: sourceText(row.transport_agent_id),
       source_instance_id: sourceText(row.source_instance_id), display_name: sourceText(row.display_name), host_name: sourceText(row.host_name),
-      domain_id: positiveId(row.domain_id), domain_name: sourceText(row.domain_name), server_id: positiveId(row.server_id),
+      domain_id: positiveId(row.ad_domain_id) ?? (domainName ? positiveId(row.domain_id) : null),
+      domain_name: domainName, server_id: positiveId(row.server_id),
       operating_system: sourceText(row.operating_system), operating_system_version: sourceText(row.operating_system_version),
       model: sourceText(row.model),
       metadata_observed_at: timestamp(row.metadata_observed_at), agent_status: sourceText(row.agent_status), last_seen: timestamp(row.last_seen),

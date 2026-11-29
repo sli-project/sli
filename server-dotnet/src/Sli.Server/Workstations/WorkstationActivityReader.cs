@@ -5,7 +5,7 @@ using Sli.Server.Reporting.V2;
 
 namespace Sli.Server.Workstations;
 
-internal static class WorkstationActivityReader
+internal static partial class WorkstationActivityReader
 {
     internal static async Task<WorkstationActivity> ReadAsync(NpgsqlConnection db, ReportQueryContext context,
         JsonObject station, DateTimeOffset boundary, CancellationToken ct, bool aggregateLaunches = false)
@@ -83,7 +83,7 @@ internal static class WorkstationActivityReader
                     and d.day>=(@p1 at time zone 'UTC')::date and d.day<=(@p2 at time zone 'UTC')::date
                     and d.event_kind in (1102,4624,4625,4719,4720) and
                 """ + " ", StringComparison.Ordinal);
-        JsonObject ScopeRows() => singleStation
+        JsonObject DetailScope() => singleStation
             ? new JsonObject
             {
                 ["station_key"] = scope[0].station_key, ["domain_id"] = scope[0].domain_id,
@@ -95,25 +95,25 @@ internal static class WorkstationActivityReader
                     $"{row.domain_id}:{row.server_id}:{row.source_id}:{row.channel}"), StringComparer.Ordinal)
                 .Select(group => new KeyValuePair<string, JsonNode?>(group.Key,
                     System.Text.Json.JsonSerializer.SerializeToNode(group.Select(row => new { row.station_key, row.identities })))));
-        string periodSource = Source(periodSelection, daily: from < boundary);
-        var presentStations = new HashSet<string>(StringComparer.Ordinal);
+        var scopeJson = highOnly ? System.Text.Json.JsonSerializer.SerializeToNode(scope) : DetailScope();
+        object?[] args = [scopeJson, from, to, boundary, WorkstationActivity.ProgramHistory];
         if (highOnly)
         {
-            // Only unsigned launches from the last 24 hours and the high
-            // security changes can contribute to the fleet rank.
-            var possibleHigh = await Ws.Rows(db, $$"""
-                select station_key, coalesce(bool_or(event_id in (1102,4719,4732,7045) or
-                    event_id=4688 and first_seen_utc>@p2-interval '24 hours' and fields->>'ProcessSignatureStatus'='unsigned'),false) as candidate
-                from ({{periodSource}}) event
-                where first_seen_utc>=@p1
-                group by station_key
-                """, ct, ScopeRows(), from, to, boundary);
-            presentStations.UnionWith(possibleHigh.Select(row => row.Text("station_key")!));
-            var candidates = possibleHigh.Where(row => row["candidate"]!.GetValue<bool>()).Select(row => row.Text("station_key")).ToHashSet();
-            scope = scope.Where(row => candidates.Contains(row.station_key)).ToArray();
-            if (scope.Length == 0)
-                return presentStations.ToDictionary(id => id, _ => WorkstationActivity.Rank([], from, to, ""));
+            // Older and signed launches still determine when a candidate program was first seen.
+            var recent = to - from > WorkstationActivity.HighProgramAge ? to - WorkstationActivity.HighProgramAge : from;
+            var candidates = await Ws.Rows(db, FleetCandidates, ct, scopeJson, recent, to, boundary);
+            var buckets = candidates.Where(row => Clean(row, "path") is { } path
+                    && WorkstationActivity.IsSuspiciousProgramLocation(path, Clean(row, "drive_type")))
+                .Select(row => (Station: row.Text("station_key")!, Bucket: row.Text("bucket")!)).Distinct();
+            args = [..args, new JsonArray(buckets.Select(row => (JsonNode)new JsonObject
+                { ["station_key"] = row.Station, ["bucket"] = row.Bucket }).ToArray())];
         }
+
+        string sourceSql = highOnly ? FleetSource(from < boundary) : $$"""
+            {{Source(periodSelection, daily: from < boundary)}}
+            union all
+            {{Source(historySelection, daily: false, history: true)}}
+            """;
         string programKey = WorkstationActivity.ProgramKeySql("btrim(fields->>'NewProcessName')");
         string currentProgramKey = WorkstationActivity.ProgramKeySql("path");
         // Only the feed needs a rank bound to every individual event ID.
@@ -122,7 +122,7 @@ internal static class WorkstationActivityReader
         const string process = """
             event_id=4688 and channel='Security' and provider_name='Microsoft-Windows-Security-Auditing' and first_seen_utc>=@p1
             """;
-        string activitySource = aggregateLaunches ? $$"""
+        string activitySource = aggregateLaunches && !highOnly ? $$"""
             select * from source where ({{process}}) is not true
             union all
             select station_key,identities,min(id),4688,'Security','Microsoft-Windows-Security-Auditing',
@@ -154,12 +154,10 @@ internal static class WorkstationActivityReader
             $"coalesce(nullif(nullif(nullif(btrim(event.method#>>'{{$principals,{field}}}'),''),'-'),'—')," +
             $"nullif(nullif(nullif(btrim(event.fields->>'{field}'),''),'-'),'—'))";
         string sql = $$"""
-            with source as not materialized (
+            with {{(highOnly ? ScopeRows + "," : "")}} source as not materialized (
                 select station_key,identities,id,event_id,channel,provider_name,first_seen_utc,last_seen_utc,event_count,summary_key,
                     actor,target,source,method,outcome,fields
-                from ({{periodSource}}
-                    union all
-                    {{Source(historySelection, daily: false, history: true)}}) scoped
+                from ({{sourceSql}}) scoped
             ),
             activity_source as ({{activitySource}}),
             observations as materialized (
@@ -245,6 +243,7 @@ internal static class WorkstationActivityReader
             union all select * from previous_programs
             union all select * from first_program_starts
             union all select * from previous_devices
+            {{(highOnly ? FleetPresence(from < boundary) : "")}}
             """;
 
         var histories = new Dictionary<string, List<StationObservation>>(StringComparer.Ordinal);
@@ -252,8 +251,7 @@ internal static class WorkstationActivityReader
         // its groups instead of sorting the stream on disk in the detail transaction.
         if (aggregateLaunches && !highOnly)
             await Ws.Exec(db, "set local enable_sort=off", ct);
-        await using var command = Ws.Command(db, sql, ScopeRows(),
-            from, to, boundary, WorkstationActivity.ProgramHistory);
+        await using var command = Ws.Command(db, sql, args);
         await using (var reader = await command.ExecuteReaderAsync(ct))
             while (await reader.ReadAsync(ct))
             {
@@ -261,7 +259,7 @@ internal static class WorkstationActivityReader
                 if (!histories.TryGetValue(key, out var history)) histories[key] = history = [];
                 history.Add(Observation(reader));
             }
-        var readable = highOnly ? presentStations : scope.Select(row => row.station_key).ToHashSet(StringComparer.Ordinal);
+        var readable = highOnly ? histories.Keys.ToHashSet(StringComparer.Ordinal) : scope.Select(row => row.station_key).ToHashSet(StringComparer.Ordinal);
         return stations.Where(station => readable.Contains(station.Text("station_id")!))
             .ToDictionary(station => station.Text("station_id")!, station => WorkstationActivity.Rank(
                 histories.GetValueOrDefault(station.Text("station_id")!) ?? [], from, to,
@@ -279,6 +277,9 @@ internal static class WorkstationActivityReader
             LogonType = Clean(row, 18), DeviceId = Clean(row, 19), DeviceClass = Clean(row, 20),
             GroupSid = Clean(row, 21), TargetDomain = Clean(row, 22),
         };
+
+    private static string? Clean(JsonObject row, string field) =>
+        row.Text(field)?.Trim() is { Length: > 0 } text && text is not ("-" or "—" or "S-1-0-0") ? text : null;
 
     private static string? Clean(NpgsqlDataReader row, int field) =>
         !row.IsDBNull(field) && row.GetString(field).Trim() is { Length: > 0 } text && text is not ("-" or "—" or "S-1-0-0") ? text : null;

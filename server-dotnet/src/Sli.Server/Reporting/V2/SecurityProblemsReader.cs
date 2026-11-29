@@ -54,7 +54,7 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
             FindingId = rowId is null ? Id("id") : long.TryParse(rowId, out long finding) && finding > 0 ? finding : throw new ReportRequestException("report_row_not_found", 404),
             RuleCode = S("rule_code"), CreatedFrom = S("created_from"), CreatedTo = S("created_to"), Cohort = S("cohort"),
             Population = entityOpen ? "open" : queueView is null ? population : null, BeforeId = before, BeforeSeen = beforeSeen,
-            ExcludeDeferred = entityOpen,
+            ExcludeDeferred = entityOpen, IncludeWorkgroup = c.Params["domain"] is not null,
             OldestFirst = c.Paging.Direction == "asc", PageQueue = true,
             SeverityFirst = severityFirst, BeforeSeverity = beforeSeverity,
             QueueView = queueView, QueueAssignee = S("queue_assignee") is {} owner ? owner == "-" ? "" : owner : null,

@@ -209,6 +209,8 @@ public sealed record RiskInput(string Action, long? Id, string Actor, string? Re
 
 public sealed record FindingQuery(string? Status, string? Severity, string? Search, string? From, string? To, string? Risk, long? EntityId, long[]? Domains, int Limit, bool Suppressed)
 {
+    internal long[]? WorkgroupDomains { get; init; }
+    internal bool IncludeWorkgroup { get; init; }
     public long? FindingId { get; init; }
     public long? BeforeId { get; init; }
     public DateTimeOffset? BeforeSeen { get; init; }

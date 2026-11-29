@@ -270,6 +270,15 @@ public sealed class NativeWorkstationsReportPostgresTests
         await Get("/api/v2/reports/workstations.overview/data?" + filter + "&limit=100&cursor="
             + Uri.EscapeDataString(twoHundred["next_cursor"]!.ToString()), HttpStatusCode.BadRequest);
 
+        var signIn = DateTimeOffset.Parse(sample.Text("group_first_seen_utc")!);
+        string signInWindow = $"period=custom&from={Uri.EscapeDataString(signIn.ToString("O"))}"
+            + $"&to={Uri.EscapeDataString(signIn.AddHours(1).ToString("O"))}";
+        var signInOnly = await Get("/api/v2/reports/workstations.overview/data?" + signInWindow + "&limit=25");
+        var signInRows = signInOnly["items"]!.AsArray();
+        Assert.Equal(sample.Text("station_id"), signInRows[0].Text("station_id"));
+        Assert.Equal(0, signInRows[0]!["high_count"]!.GetValue<int>());
+        Assert.Null(signInRows[1]!["high_count"]);
+
         var body = await Get(detailPath + "&event_limit=200");
         var station = body["detail"]!["station"]!;
         Assert.Equal(sample["station_id"]!.ToString(), station["station_id"]!.ToString());

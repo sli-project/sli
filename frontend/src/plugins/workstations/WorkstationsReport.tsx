@@ -10,7 +10,7 @@ import { plural, t } from "../../i18n";
 import { formatNumber } from "../../shared/format";
 import { appliedFilters, closeStation, exactWindow, filterValues, fleetReturnHref, initialSearch, localHref, PAGE_SIZES, pageSize, paging,
   patchedSearch, requestParams, resetEvents, stationRows, WORKSTATIONS_KEY, type Station } from "./model";
-import { CollectionIndicator, StationName, WorkstationWorkspace } from "./WorkstationWorkspace";
+import { CollectionIndicator, WorkstationWorkspace } from "./WorkstationWorkspace";
 import { hardwareValue } from "./hardware-model";
 import "./workstations.css";
 
@@ -73,13 +73,13 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
   const query = useQuery({ queryKey: [WORKSTATIONS_KEY, session, "fleet", params?.toString()],
     queryFn: () => api.reportV2Data(WORKSTATIONS_KEY, params!), enabled: allowed && !stationId && Boolean(params),
     retry: false, refetchOnWindowFocus: false, staleTime: 30_000 });
-  const denied = !allowed || query.data?.access?.allowed === false || query.data?.state === "denied"
-    || query.error instanceof ApiResponseError && [401, 403].includes(query.error.status);
+  const denied = !allowed || !query.isFetching && (query.data?.access?.allowed === false || query.data?.state === "denied"
+    || query.error instanceof ApiResponseError && [401, 403].includes(query.error.status));
   const result = !denied && !query.error && !query.isFetching ? query.data : undefined;
   let rows: Station[] = [], invalid = false;
   try { rows = result ? stationRows(result.items) : []; } catch { invalid = true; }
-  const state: ResultState = denied ? "denied" : query.error || invalid || result?.state === "error" ? "error"
-    : !params ? "empty" : query.isPending || query.isFetching ? "loading" : result?.state ?? "loading";
+  const state: ResultState = denied ? "denied" : !params ? "empty" : query.isPending || query.isFetching ? "loading"
+    : query.error || invalid || result?.state === "error" ? "error" : result?.state ?? "loading";
   useEffect(() => {
     if (lastStation.current && !stationId && list.current) {
       const viewport = list.current.querySelector<HTMLElement>(".sli-ds-table__scroll");
@@ -115,8 +115,16 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
     open(row);
   };
   const columns: TableColumn<Station>[] = [
-    { key: "station", label: t("workstations.overview.station"), width: "24%", minWidth: "15rem", render: row => <span className="sli-workstations__station-cell">{row.agent_key && <CollectionIndicator station={row}/>}<a className="sli-ds-table__link" title={row.host_name ?? row.display_name ?? undefined}
-      href={stationHref(row)} onClick={event => openStation(event, row)}><StationName station={row}/></a></span> },
+    { key: "station", label: t("workstations.overview.station"), width: "32%", minWidth: "20rem", render: row => {
+      const name = row.display_name ?? row.host_name ?? t("workstations.overview.unnamed");
+      const subtitleId = `station-domain-${row.station_id}`;
+      return <span className="sli-workstations__station-cell">{row.agent_key && <CollectionIndicator station={row}/>}
+        <a className="sli-ds-table__link" title={row.host_name ?? row.display_name ?? undefined}
+          aria-label={name} aria-describedby={row.domain_name ? subtitleId : undefined}
+          href={stationHref(row)} onClick={event => openStation(event, row)}>
+          <span className="sli-workstations__cell"><span>{name}</span><small id={subtitleId}>{row.domain_name ?? "—"}</small></span>
+        </a></span>;
+    } },
     { key: "os", label: t("workstations.overview.os"), render: row => <span className="sli-workstations__cell"><span>{row.operating_system ?? "—"}</span>
       {row.operating_system_version ? <small>{row.operating_system_version}</small> : null}</span>, hiddenByDefault: false },
     { key: "model", label: t("workstations.hardware.model"), value: row => hardwareValue(row.model, "model", "computer"), hiddenByDefault: true },

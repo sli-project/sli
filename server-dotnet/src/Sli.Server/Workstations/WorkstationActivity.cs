@@ -40,6 +40,7 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
     private const string VersionFolder = @"(?i)/(bin/[0-9a-f]{7,64}|(app-|v)[0-9]+([.][0-9]+)+([+-][a-z0-9.-]+)?|[0-9]+([.][0-9]+){2,3}([+-][a-z0-9.-]+)?|chromium(_headless_shell|[-]headless[-]shell)?-[0-9]+)(?=/)";
     private static readonly Regex VersionPath = new(VersionFolder, RegexOptions.CultureInvariant);
     internal static readonly TimeSpan ProgramHistory = TimeSpan.FromDays(7);
+    internal static readonly TimeSpan HighProgramAge = TimeSpan.FromHours(24);
     private static readonly TimeSpan FailureWindow = TimeSpan.FromMinutes(10);
     private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
 
@@ -103,7 +104,7 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
                 if (location != ProgramLocation.Other)
                 {
                     int priority = location == ProgramLocation.Suspicious && row.Signed == false
-                        && to - firstProgramStart[key] < TimeSpan.FromHours(24) ? High
+                        && to - firstProgramStart[key] < HighProgramAge ? High
                         : location == ProgramLocation.StandardInstall || row.Signed == true ? Low : Medium;
                     if (priority >= Medium)
                     {
@@ -284,6 +285,9 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
         or "%PROGRAMFILES%" or "%PROGRAMFILES(X86)%" or "%PROGRAMW6432%";
 
     private enum ProgramLocation { Other, Writable, AppData, StandardInstall, Suspicious }
+
+    internal static bool IsSuspiciousProgramLocation(string path, string? driveType) =>
+        Location(path, driveType) == ProgramLocation.Suspicious;
 
     private static ProgramLocation Location(string path, string? driveType)
     {

@@ -41,10 +41,12 @@ export function DomainSwitcher({ access, domain }: { access: Awaited<ReturnType<
     setQuery("");
     trigger.current?.focus();
     const allScope = location.pathname === "/" ? "accessible" : "all";
-    void navigate({ search: ((previous: Record<string, unknown>) => ({ ...previous, domain: id, domain_id: undefined, scope: id === undefined ? allScope : undefined })) as never });
+    void navigate({ search: ((previous: Record<string, unknown>) => ({ ...previous,
+      ...(selected !== (id === undefined ? null : String(id)) ? { cursor: undefined, event_cursor: undefined } : {}),
+      domain: id, domain_id: undefined, scope: id === undefined ? allScope : undefined })) as never });
   };
-  const count = (value: number | null | undefined) => value == null ? <span className="sli-ds-domain__count">—</span>
-    : value > 0 ? <span className="sli-ds-domain__count">{value}</span> : null;
+  const count = (value: number | null | undefined) => value != null && value > 0
+    ? <span className="sli-ds-domain__count">{value}</span> : null;
   const label = items.find((item) => String(item.id) === selected)?.display_name ?? (selected ? "—" : t("shell.domain.all"));
   return <details className="sli-ds-domain" ref={container} onToggle={(event) => { if (event.currentTarget.open) setOpened(true); else setQuery(""); }}
     onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); if (container.current) container.current.open = false; trigger.current?.focus(); } }}>

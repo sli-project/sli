@@ -19,7 +19,7 @@ internal static class NativeWorkstationsReportFixture
     internal static readonly Guid Source = new("41800000-0000-4000-8000-000000000001");
     internal const string Host = "WS-WORKSPACE-001.example.test";
 
-    internal static async Task<JsonObject> SeedAsync(NpgsqlConnection owner, CancellationToken ct)
+    internal static async Task<JsonObject> SeedAsync(NpgsqlConnection owner, CancellationToken ct, int count = Count)
     {
         var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         var repeatWindow = now.AddSeconds(-(now.ToUnixTimeSeconds() % 600)).AddMinutes(-10);
@@ -55,13 +55,13 @@ internal static class NativeWorkstationsReportFixture
             select public.set_workstation_journal_grant412(id,true) from sli_agents where id::text like '41700000-0000-4000-8000-%';
             update sli_agents set rights_probe='{"windows_product_type":"WinNT","windows_product":{"name":"Windows 11 Pro","version":"10.0.26100"}}'
                 where id=@agent;
-            """, ("domain", domain), ("count", Count), ("now", now.UtcDateTime), ("policy", policy), ("agent", Agent));
+            """, ("domain", domain), ("count", count), ("now", now.UtcDateTime), ("policy", policy), ("agent", Agent));
         await using (var bindings = new NpgsqlCommand("""
             select count(*) from sli_agents a
             cross join lateral public.workstation_journal_scope412(a.id,null,null) binding
             where a.id::text like '41700000-0000-4000-8000-%'
             """, owner))
-            if (Convert.ToInt64(await bindings.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture) != Count)
+            if (Convert.ToInt64(await bindings.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture) != count)
                 throw new InvalidOperationException("The workstation fixture must create all current authoritative bindings.");
         await using var serverQuery = new NpgsqlCommand("select id from servers where domain_id=@domain and hostname=@host", owner);
         serverQuery.Parameters.AddWithValue("domain", domain); serverQuery.Parameters.AddWithValue("host", Host);
@@ -155,7 +155,7 @@ internal static class NativeWorkstationsReportFixture
         {
             ["station_id"] = Agent.ToString("D"), ["agent_id"] = Agent.ToString("D"),
             ["source_instance_id"] = Source.ToString("D"), ["host_name"] = Host, ["domain_id"] = domain,
-            ["server_id"] = server, ["fixture_count"] = Count, ["search"] = "WS-WORKSPACE-",
+            ["server_id"] = server, ["fixture_count"] = count, ["search"] = "WS-WORKSPACE-",
             ["from_utc"] = first.AddDays(-1).ToString("O", CultureInfo.InvariantCulture),
             ["to_utc"] = now.AddSeconds(1).ToString("O", CultureInfo.InvariantCulture),
             ["exact_event_id"] = ExactEvent, ["repeat_event_id"] = ExactEvent + 2, ["repeat_count"] = 2,
