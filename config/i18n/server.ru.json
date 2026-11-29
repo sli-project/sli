@@ -779,6 +779,8 @@
   "notifications.message.computer": "Компьютер: {value}",
   "notifications.message.count": "Срабатывания: {value}",
   "notifications.message.first": "Впервые: {value}",
+  "notifications.message.event": "Событие: {value}",
+  "notifications.message.detected": "Обнаружено: {value}",
   "notifications.message.late": "доставлено с задержкой на {value} мин",
   "notifications.bot.choose": "Выберите язык оповещений.",
   "notifications.bot.help": "/language — Выбрать язык оповещений\n/start — Показать команды\n/help — Показать команды",

@@ -198,22 +198,22 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
             step = "expire_semantic_suppressions_v160";
             await using (var tx = await db.BeginTransactionAsync(ct))
             { await new SemanticSession(db, tx).QueryAsync("select expire_semantic_suppressions_v160()", ct); await tx.CommitAsync(ct); }
-            JsonArray? discovered = null;
-            step = "default_detections"; result["detections"] = await Stage("default_detections", db, async connection => {
-                var defaults = await ProcessDefaultDetections(connection, ct); discovered = defaults.Sources; return defaults.Result;
-            }, ct);
-            step = "file_ransom_risk";
-            var fileRisk = await Stage(step, db, connection => ProcessRisk(connection, ct, fileEpisodesOnly: true), ct);
-            // Keep the cycle result key for existing worker telemetry. Password
-            // thresholds now run alongside the other native threshold rules.
+            // Native password thresholds read the short event store directly.
+            // Give them a turn before the account detector drains pending work.
             step = "password_producer"; result["password_producer"] = await work.Run("password_producer", async () => {
                 if (Stopping) return EmptyStage();
                 await using var detectorDb = await runtime.OpenAsync(ct);
                 var batch = await new Detections.DetectionProducer(new(), new()) { Work = work, Runtime = runtime }
-                    .RunOnceAsync(detectorDb, ct, independent ? null : discovered, refreshImport: false);
+                    .RunOnceAsync(detectorDb, ct, refreshImport: false);
                 return new JsonObject { ["sources"] = batch.Sources, ["completed"] = batch.Completed, ["failed"] = batch.Failed,
                     ["jobs"] = batch.Jobs, ["skipped"] = 0, ["failure_reasons"] = batch.FailureReasons, ["import_summary"] = batch.ImportSummary };
             }, ct) ?? EmptyStage();
+            step = "fresh_password_risk";
+            var freshPasswordRisk = await Stage(step, db, connection => ProcessRisk(connection, ct, freshPasswordsOnly: true), ct);
+            step = "default_detections"; result["detections"] = await Stage(step, db, async connection =>
+                (await ProcessDefaultDetections(connection, ct, drainAccounts: false)).Result, ct);
+            step = "file_ransom_risk";
+            var fileRisk = await Stage(step, db, connection => ProcessRisk(connection, ct, fileEpisodesOnly: true), ct);
             step = "password_risk"; var passwordRisk = await work.Run("password_risk", async () => {
                 if (Stopping) return EmptyStage();
                 var batch = await new PasswordRiskConsumer(runtime, new(MaxJobs: RiskBatchSize(limit))).RunOnceAsync(ct);
@@ -222,9 +222,9 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
             step = "sigma"; result["sigma"] = await Stage("sigma", db, connection => ProcessSigma(connection,ct), ct);
             step = "risk"; var risk = await Stage("risk", db, connection => ProcessRisk(connection,ct), ct);
             foreach (string counter in new[] { "claimed", "completed", "failed", "published" })
-                risk[counter] = risk.Number(counter) + fileRisk.Number(counter);
+                risk[counter] = risk.Number(counter) + fileRisk.Number(counter) + freshPasswordRisk.Number(counter);
             if (risk["modes"] is JsonObject modes)
-                modes["enabled"] = modes.Number("enabled") + fileRisk["modes"].Number("enabled");
+                modes["enabled"] = modes.Number("enabled") + fileRisk["modes"].Number("enabled") + freshPasswordRisk["modes"].Number("enabled");
             result["risk"] = risk; result["risk_queued"] = risk["queued"].Copy(); result["findings_created"] = risk.Number("published") + passwordRisk.Number("published");
             if (result["password_producer"].Number("completed") > 0 && result["password_producer"].Number("failed") == 0)
             {
@@ -278,7 +278,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
     internal static JsonObject CycleFailure(Exception error)
     {
         string step = error is WorkerFailure { Step: "production_admission" or "processing_outbox" or "producer_backfill" or "import_summary" or "dispatch" or "expire_semantic_suppressions_v160"
-            or "default_detections" or "password_producer" or "password_risk" or "sigma" or "risk" } failure ? failure.Step : "cycle";
+            or "default_detections" or "password_producer" or "password_risk" or "fresh_password_risk" or "sigma" or "risk" } failure ? failure.Step : "cycle";
         var diagnostic = DetectionDiagnostics.Describe(error, step);
         return new() { ["status"] = "error", ["failed"] = 1, ["error"] = diagnostic };
     }
@@ -379,6 +379,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
     internal static bool CycleHasWork(JsonNode? result) => result.Number("completed") > 0 || result.Number("failed") > 0
         || result?["processing"].Number("claimed") > 0 || result?["dispatch"].Number("claimed") > 0 || result?["risk"].Number("claimed") > 0
         || result?["password_producer"].Number("jobs") > 0 || result?["password_risk"].Number("claimed") > 0
+        || result?["detections"].Flag("account_work_remaining") == true
         || result.Number("risk_queued") > 0 || result?["producer_backfill"].Number("scanned") > 0;
 
     internal static async Task<int> RunCyclesAsync(SemanticProductionOptions options, Func<CancellationToken, Task<JsonObject>> cycle,
