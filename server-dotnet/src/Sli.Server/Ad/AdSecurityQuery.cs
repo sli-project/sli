@@ -26,7 +26,7 @@ internal sealed class AdSecurityQuery
     {
         var q = new AdSecurityQuery(); var f = r.Filters;
         bool changes = f["changes_view"] is not null;
-        string joins=AdColdFactsSql.Joins(config,authentication:!changes);
+        string joins=AdColdFactsSql.Joins(config,authentication:!changes,includeRecordId:changes);
         string metadata=",event.day,event.event_count,event.first_seen_utc,event.last_seen_utc,event.summary_key,event.actor,event.target,event.source,event.computer,event.fields::text as compact_fields,event.fields->>'CallerComputerName' as caller_computer ";
         q.selected = f["event_id"] is not null ? [checked((int)f.Int("event_id"))]
             : (changes ? AdSecurity.ChangeEventIds() : AdReportStore.EventIds("security"))
@@ -38,11 +38,12 @@ internal sealed class AdSecurityQuery
         string start = q.Param(r.Period!.Start.UtcDateTime), end = q.Param(r.Period.End.UtcDateTime);
         string day = "event.day";
         const string securityChannel = "(channel.value='Security' and ((event.event_id=1102 and provider.value='Microsoft-Windows-Eventlog') or (event.event_id<>1102 and provider.value='Microsoft-Windows-Security-Auditing')))";
-        string where = $" where event.domain_id={domain} and server.role='domain_controller' and event.event_id=any({codes}) and {securityChannel} and (case when {day} is null then event.time_created_utc>={start} else {day}>=({start} at time zone 'UTC')::date end) and event.time_created_utc<{end}";
+        string scope = $" where event.domain_id={domain} and server.role='domain_controller' and {securityChannel} and (case when {day} is null then event.time_created_utc>={start} else {day}>=({start} at time zone 'UTC')::date end) and event.time_created_utc<{end}";
+        string selection = $"event.event_id=any({codes})";
         void Identity(string name, string sid, string value)
         {
             if (f.Text(name) is not {} filter) return;
-            string p = q.Param(filter); where += $" and (lower(coalesce({sid},''))=lower({p}) or lower(coalesce({value},''))=lower({p}))";
+            string p = q.Param(filter); selection += $" and (lower(coalesce({sid},''))=lower({p}) or lower(coalesce({value},''))=lower({p}))";
         }
         string actorName = changes ? "coalesce(event.method->'$principals'->>'SubjectUserName',event.subject_user_name)" : "event.subject_user_name";
         string actorSid = changes ? "coalesce(event.method->'$principals'->>'SubjectUserSid',event.subject_user_sid)" : "event.subject_user_sid";
@@ -53,35 +54,35 @@ internal sealed class AdSecurityQuery
         if (changes && maintenance)
         {
             if (q.selected.Contains(4719))
-                where += " and case when event.event_id=4719 then public.sli_audit_apply421(event.id,event.time_created_utc) is null else true end";
+                selection += " and case when event.event_id=4719 then public.sli_audit_apply421(event.id,event.time_created_utc) is null else true end";
             if (q.selected.Any(id => id is 5136 or 5137 or 5141) && AdSecurity.OwnAuditGpo(config, r.Domain) is { } objectId)
-                where += $" and (event.event_id not in (5136,5137,5141) or lower(trim(both '{{}}' from event.target)) is distinct from {q.Param(objectId.ToString())})";
+                selection += $" and (event.event_id not in (5136,5137,5141) or lower(trim(both '{{}}' from event.target)) is distinct from {q.Param(objectId.ToString())})";
         }
         Identity("actor", actorSid, actorName);
         if (changes && f.Text("target_account") is {} account)
         {
             // A member is the affected object on a membership change.
             string member = q.Param(account);
-            where += $" and ((not event.event_id=any({q.Param(AdHistory.Ids("SECURITY_EVENTS_GROUP_EVENT_IDS"))}) and (lower({targetSid})=lower({member}) or lower({targetName})=lower({member}))) or lower(facts.membership_member_sid)=lower({member}) or lower(facts.membership_member_name)=lower({member}))";
+            selection += $" and ((not event.event_id=any({q.Param(AdHistory.Ids("SECURITY_EVENTS_GROUP_EVENT_IDS"))}) and (lower({targetSid})=lower({member}) or lower({targetName})=lower({member}))) or lower(facts.membership_member_sid)=lower({member}) or lower(facts.membership_member_name)=lower({member}))";
         }
         else
         {
             Identity("target_account", targetSid, targetName);
-            if (f["target_account"] is not null) where += $" and not event.event_id=any({q.Param(AdHistory.Ids("SECURITY_EVENTS_GROUP_EVENT_IDS"))})";
+            if (f["target_account"] is not null) selection += $" and not event.event_id=any({q.Param(AdHistory.Ids("SECURITY_EVENTS_GROUP_EVENT_IDS"))})";
         }
         Identity("group", targetSid, targetName);
-        if (f["group"] is not null) where += $" and event.event_id=any({q.Param(AdHistory.Ids("SECURITY_EVENTS_GROUP_EVENT_IDS"))})";
-        if (f.Text("source_host") is {} host) where += $" and lower(server.hostname)=lower({q.Param(host)})";
+        if (f["group"] is not null) selection += $" and event.event_id=any({q.Param(AdHistory.Ids("SECURITY_EVENTS_GROUP_EVENT_IDS"))})";
+        if (f.Text("source_host") is {} host) selection += $" and lower(server.hostname)=lower({q.Param(host)})";
         if (f.Text("q") is {} text)
         {
             string fields = changes ? ",event.fields::text, facts.account_name_before, facts.account_name_after" : "";
-            where += $" and concat_ws(' ',{actorSid},{actorName},{targetSid},{targetName},facts.membership_member_sid,facts.membership_member_name,server.hostname{fields}) ilike {q.Param("%" + text.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%")}";
+            selection += $" and concat_ws(' ',{actorSid},{actorName},{targetSid},{targetName},facts.membership_member_sid,facts.membership_member_name,server.hostname{fields}) ilike {q.Param("%" + text.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%")}";
         }
-        if (f["event_db_id"] is not null) where += $" and event.id={q.Param(f.Int("event_db_id"))}";
+        if (f["event_db_id"] is not null) selection += $" and event.id={q.Param(f.Int("event_db_id"))}";
         if (f["entity_id"] is not null)
         {
             string entity = q.Param(f.Int("entity_id"));
-            where += " and " + EntityShortSql.Matches(entity);
+            selection += " and " + EntityShortSql.Matches(entity);
         }
         if (f.Text("outcome") is {} outcome)
         {
@@ -91,14 +92,23 @@ internal sealed class AdSecurityQuery
                 var values = AdHistory.Taxonomy["SECURITY_AUDIT_" + value.ToUpperInvariant() + "_KEYWORDS"]!.AsArray().Select(n => n!.GetValue<string>()).ToArray();
                 return $"(lower(coalesce(keywords.value,''))=any({q.Param(values)}) or replace(lower(coalesce(keywords.value,'')),' ','') like '%audit{value}%')";
             }
-            string Success()=>$"(event.event_id=4624 or (event.event_id=any({mixed}) and {Match("success")}))";
-            string Failure()=>$"(event.event_id in (4625,4771) or (event.event_id=any({mixed}) and {Match("failure")}))";
-            where += outcome switch { "success" => " and " + Success(), "failure" => " and " + Failure(), _ => $" and not ({Success()} or {Failure()})" };
+            string WithOutcome(string value)
+            {
+                var ids = AdHistory.Map("_SECURITY_EVENT_STATIC_OUTCOME_BY_EVENT_ID")
+                    .Where(pair => pair.Value?.ToString() == value).Select(pair => int.Parse(pair.Key)).ToArray();
+                return $"(event.event_id=any({q.Param(ids)}) or (event.event_id=any({mixed}) and {Match(value)}))";
+            }
+            selection += outcome switch
+            {
+                "success" or "failure" => " and " + WithOutcome(outcome),
+                _ => $" and not ({WithOutcome("success")} or {WithOutcome("failure")})",
+            };
         }
         // Find present kinds in one pass. The short-store time indexes do not
         // index Windows event kinds: a probe for every absent kind repeatedly
         // scanned the same retained window. Cursor paging must not narrow it.
         string categoryJoins = joins;
+        string where = $"{scope} and {selection}";
         q.categorySql = $"""
             with present as materialized (
                 select event.event_id {categoryJoins} {where} group by event.event_id
@@ -116,7 +126,7 @@ internal sealed class AdSecurityQuery
         q.DailySql = $"select to_char(event.time_created_utc at time zone ${q.Args.Count + 1},'YYYY-MM-DD') as date,event.event_id,sum(event.event_count) as count " + joins + where + " group by 1,event.event_id order by 1,event.event_id";
         if (changes)
         {
-            q.SelectChanges(r, joins, where, actorName, actorSid, targetName, targetSid);
+            q.SelectChanges(r, joins, scope, selection, actorName, actorSid, targetName, targetSid);
             return q;
         }
         string pageWhere = "attempt_row=1", windowWhere = where;
@@ -167,7 +177,8 @@ internal sealed class AdSecurityQuery
         return q;
     }
 
-    private void SelectChanges(AdReportRequest request, string joins, string where, string actorName, string actorSid, string targetName, string targetSid)
+    private void SelectChanges(AdReportRequest request, string joins, string scope, string selection,
+        string actorName, string actorSid, string targetName, string targetSid)
     {
         ChangeCounts = true;
         string view = Param(request.Filters.Text("changes_view")!);
@@ -175,7 +186,7 @@ internal sealed class AdSecurityQuery
             (Name: name, Codes: Param(selected.Where(id => AdSecurity.ChangeView(id) == name).ToArray()))).ToArray();
         string category = string.Join(" ", categories.Select(pair => $"when event.event_id=any({pair.Codes}) then '{pair.Name}'"));
         string counts = string.Join(", ", AdSecurity.ChangeViews.Select(name =>
-            $"count(*) filter (where tab='{name}') as \"{name}\""));
+            $"count(*) filter (where tab='{name}' and group_anchor=event_db_id) as \"{name}\""));
         const string requiresField = "4719,4728,4729,4732,4733,4756,4757,5136";
         string groupId = request.Filters.Text("repeat_mode") == "collapsed"
             ? $"case when initiator_key is null or object_key is null or (event_id in ({requiresField}) and object_field is null) then event_db_id else 0 end"
@@ -203,10 +214,54 @@ internal sealed class AdSecurityQuery
         }
         string accountAttributes = AttributeValue("ACCOUNT");
         string groupAttributes = AttributeValue("GROUP");
-        string mixedOutcomes = Param(AdHistory.Ids("SECURITY_EVENTS_MIXED_OUTCOME_EVENT_IDS"));
         string namedMember = $"({NativeValue("membership_member_name")} or {NativeValue("membership_member_sid")})";
         string namedGroup = $"({NativeValue("target_user_name")} or {NativeValue("target_user_sid")})";
-        const string stableOperation = "4720,4722,4725,4726,4727,4730,4731,4734,4740,4754,4755,4767";
+        const string stableOperation = "4720,4722,4725,4726,4727,4730,4731,4734,4740,4754,4758,4767";
+        if (selected.Contains(4740))
+        {
+            // Only exact, published evidence assigns a lockout to the brute-force problem.
+            selection += " and " + """
+                (event.event_id<>4740 or not exists (
+                    select 1 from finding_event_details337 evidence
+                    join findings_active finding on finding.id=evidence.finding_id
+                    where evidence.event_db_id=event.id
+                      and finding.rule_code='semantic.qw.password-brute-force'
+                      and public.is_semantic_finding_published_v1(finding.id)
+                      and public.semantic_finding_in_domains_v265(finding.id,array[event.domain_id]::bigint[])
+                ))
+                """;
+        }
+        // A filter can select the main operation without selecting its companion record.
+        // Read neighboring operation types inside the same domain and time bounds.
+        string sourceFilter = request.Export ? selection : $"event.event_id=any({Param(AdSecurity.ChangeEventIds())})";
+        // Adjacent records on the same controller can describe the same operation.
+        // Keep independent attribute changes and records with more than one candidate.
+        string sideEvents = request.Export ? "select null::bigint as side_id,null::bigint as main_id where false" : $"""
+            select side.event_db_id as side_id, min(primary_event.event_db_id) as main_id
+            from candidates side
+            cross join lateral (values (side.event_record_id-1),(side.event_record_id+1)) neighbor(record_id)
+            join candidates primary_event on primary_event.server_id=side.server_id
+                and primary_event.event_record_id=neighbor.record_id
+                and primary_event.initiator_key=side.initiator_key and primary_event.object_key=side.object_key
+                and primary_event.time_created_utc between side.time_created_utc - interval '2 seconds'
+                                                       and side.time_created_utc + interval '2 seconds'
+            cross join lateral (select side.compact_fields::jsonb as fields) native
+            where side.event_record_id>0 and primary_event.event_record_id>0 and (
+                (side.event_id,primary_event.event_id) in ((4735,4732),(4735,4733),(4737,4728),(4737,4729),(4755,4756),(4755,4757))
+                    and not exists(select 1 from jsonb_each_text(fields) attr where {NativeValue("attr.value")})
+                or side.event_id=4738 and primary_event.event_id in (4720,4722,4725,4726)
+                    and not exists(select 1 from jsonb_each_text(fields - array['OldUacValue','NewUacValue']) attr where {NativeValue("attr.value")})
+                    and (not {NativeValue("fields->>'OldUacValue'")} and not {NativeValue("fields->>'NewUacValue'")}
+                         or case when fields->>'OldUacValue' ~* '^0x[0-9a-f]+$' and length(fields->>'OldUacValue')<=10
+                                   and fields->>'NewUacValue' ~* '^0x[0-9a-f]+$' and length(fields->>'NewUacValue')<=10 then
+                             (('x'||lpad(substr(fields->>'OldUacValue',3),8,'0'))::bit(32)::int #
+                              ('x'||lpad(substr(fields->>'NewUacValue',3),8,'0'))::bit(32)::int) = 1
+                             and (('x'||lpad(substr(fields->>'NewUacValue',3),8,'0'))::bit(32)::int & 1) =
+                                 case primary_event.event_id when 4722 then 0 when 4725 then 1 end
+                         else false end)
+            )
+            group by side.event_db_id having count(*)=1
+            """;
         string problemColumns = "", problemJoin = "";
         if (request.ChangeProblemDomains is not { Length: 0 })
         {
@@ -220,20 +275,28 @@ internal sealed class AdSecurityQuery
                     select findings.id as problem_id,findings.severity as problem_severity
                     from finding_event_details337 linked
                     join findings_active findings on findings.id=linked.finding_id
-                    where linked.event_db_id in ({evidence}) and {EventsJournalReader.ProblemLinkVisibility(domains)}
+                    where linked.event_db_id in (
+                        with main_events as ({evidence})
+                        select event_db_id from main_events
+                        union all select side_id from side_links join main_events on main_id=event_db_id
+                    ) and {EventsJournalReader.ProblemLinkVisibility(domains)}
                     order by case findings.severity when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end, findings.id desc
                     limit 1
                 ) problem_link on true
                 """;
         }
         SelectSql = $"""
-            with candidates as (
+            with candidates as materialized (
                 select event.id as event_db_id,event.domain_id,event.server_id,event.event_record_id,event.event_id,event.time_created_utc,
                     server.hostname as source_host,channel.value as event_channel,keywords.value as audit_keywords,
                     {actorSid} as subject_user_sid, {actorName} as subject_user_name,
                     {targetSid} as target_user_sid,{targetName} as target_user_name,
                     facts.membership_member_sid,facts.membership_member_name,facts.account_name_before,facts.account_name_after,
                     facts.result_code,event.source_core_sha256,facts.source_facts_sha256,event.fields::text as compact_fields,
+                    coalesce(event.fields->>'CallerComputerName',event.fields->>'CallerComputer') as caller_computer,
+                    coalesce(event.method->'$principals'->>'IpAddress', event.method->'$principals'->>'ClientAddress',
+                             event.method->'$principals'->>'SourceNetworkAddress',event.source) as source_ip,
+                    {selection} as matches_filter,
                     case {category} end as change_view,
                     case when event.event_id in (5136,5137,5141) then nullif(event.fields->>'ObjectDN','') end as directory_object,
                     case when {actorSid} ~* '^S-1-[0-9]+(-[0-9]+)+$' and {actorSid}<>'S-1-0-0' then
@@ -254,23 +317,28 @@ internal sealed class AdSecurityQuery
                     end as object_field,
                     case when event.event_id not in ({stableOperation},4728,4729,4732,4733,4756,4757)
                          then event.fields end as operation_values
-                {joins} {where} and event.day is null and event.id>0
+                {joins} {scope} and {sourceFilter} and event.day is null and event.id>0
+            ), side_links as materialized ({sideEvents}
             ), grouped as materialized (
                 select candidates.*,tabs.tab,first_value(event_db_id) over batch as group_anchor,
                     count(*) over batch as repeat_count,min(time_created_utc) over batch as first_seen_utc
                 from candidates cross join lateral (values ('all'),(change_view)) tabs(tab)
+                where matches_filter and not exists(
+                    select 1 from side_links join candidates main on main.event_db_id=main_id
+                    where side_id=candidates.event_db_id and main.matches_filter
+                )
                 window batch as (partition by tab,server_id,initiator_key,object_key,event_id,object_field,
-                    audit_keywords,result_code,operation_values,{groupId}
+                    audit_keywords,result_code,operation_values,caller_computer,source_ip,{groupId}
                     order by time_created_utc desc,event_db_id desc rows between unbounded preceding and unbounded following)
             ), selected_rows as materialized (
                 select * from grouped where tab={view} and {filter}
             ), column_values as (
-                select event_id,audit_keywords,
+                select
                     case event_id
                         when 4738 then {accountAttributes}
                         when 4735 then {groupAttributes}
                         when 4737 then {groupAttributes}
-                        when 4758 then {groupAttributes}
+                        when 4755 then {groupAttributes}
                         when 4764 then {NativeValue("coalesce(fields->>'NewGroupType',fields->>'new_group_type')")}
                         when 4781 then {NativeValue("account_name_after")}
                         when 4719 then {NativeValue("coalesce(fields->>'AuditPolicyChanges',fields->>'audit_policy_changes')")}
@@ -285,15 +353,18 @@ internal sealed class AdSecurityQuery
             ), columns as (
                 select coalesce(bool_or(has_value or field_only),false) as column_field,
                        coalesce(bool_or(has_value),false) as column_value,
-                       jsonb_agg(distinct jsonb_build_object('event_id',event_id,'audit_keywords',audit_keywords))
-                            filter (where event_id=any({mixedOutcomes})) as column_outcomes
+                       count(*)>0 as column_result
                 from column_values
             ), counts as (
                 select {counts},(select count(*) from selected_rows) as display_count from grouped
             ), page as (
                 select * from selected_rows {seek} order by time_created_utc {order},event_db_id {order} limit {limit}
             )
-            select page.*,counts.*,columns.*{problemColumns} from counts cross join columns left join page on true
+            select page.*,counts.*,columns.*{problemColumns},
+                (select jsonb_agg(jsonb_build_object('event_db_id',side_id,'event_id',side.event_id,
+                    'event_record_id',side.event_record_id,'time_created_utc',side.time_created_utc) order by side.time_created_utc,side_id)
+                 from side_links join candidates side on side.event_db_id=side_id where main_id=page.event_db_id) as side_events
+            from counts cross join columns left join page on true
             {problemJoin}
                 order by page.time_created_utc {order},page.event_db_id {order}
             """;

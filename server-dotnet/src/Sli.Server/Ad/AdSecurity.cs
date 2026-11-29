@@ -143,7 +143,13 @@ public static class AdSecurity
             foreach (var (part, entity) in new[] { ("actor", "actor_entity_id"), ("member", "member_entity_id"), (group ? "group" : "affected_account", "target_entity_id") })
                 if (e.Int(entity) > 0 && row[part]!.Text("state") == "observed") row[part]!["entity_id"] = e.Int(entity);
             row["source_host"] = e.WindowsText("source_host") is {} host ? Obj(new { state = "observed", hostname = host }) : Unknown();
-            if (id == 4740) row["caller_computer"] = e.WindowsText("caller_computer") is {} caller ? Obj(new { state = "observed", hostname = caller }) : Unknown();
+            if (e.WindowsText("caller_computer") is {} caller)
+                row["caller_computer"] = Obj(new { state = "observed", hostname = caller });
+            else if (id == 4740)
+                row["caller_computer"] = Unknown();
+            if (request.Filters["changes_view"] is not null && e.WindowsText("source_ip") is {} source
+                && (source.Contains('.') || source.Contains(':')) && System.Net.IPAddress.TryParse(source, out _))
+                row["source_ip"] = source;
             string outcome = OutcomeValue(e);
             row["outcome"] = outcome == "unknown" ? Unknown("event_outcome_not_proven_by_scoped_contract") : Obj(new { state = "observed", value = outcome, basis = AdHistory.Map("_SECURITY_EVENT_STATIC_OUTCOME_BY_EVENT_ID").ContainsKey(id.ToString()) ? "event_id" : "audit_keywords" });
             if (e.WindowsText("result_code") is {} result && !AdHistory.Map("_SECURITY_EVENT_STATIC_OUTCOME_BY_EVENT_ID").ContainsKey(id.ToString())) row["outcome"]!["result_code"] = result;
@@ -234,8 +240,7 @@ public static class AdSecurity
             {
                 field = counts["column_field"]!.GetValue<bool>(),
                 value = counts["column_value"]!.GetValue<bool>(),
-                result = counts["column_outcomes"] is JsonArray outcomes
-                    && outcomes.OfType<JsonObject>().Any(row => OutcomeValue(row) is "success" or "failure"),
+                result = counts["column_result"]!.GetValue<bool>(),
             });
             var sourceById = rows.ToDictionary(row => row.Int("event_db_id"));
             foreach (var item in result["items"]!.AsArray().OfType<JsonObject>())
@@ -247,6 +252,8 @@ public static class AdSecurity
                     item["first_seen_utc"] = source["first_seen_utc"]?.DeepClone();
                 }
                 item["channel"] = source["event_channel"]?.DeepClone();
+                if (source.Text("side_events") is {} sideEvents)
+                    item["side_events"] = JsonNode.Parse(sideEvents);
                 if (source.Int("problem_id") is > 0 and var problemId)
                     item["change_problem"] = Obj(new { id = problemId, severity = source.Text("problem_severity") });
                 if (source.Text("directory_object") is {} objectName)
