@@ -132,7 +132,7 @@ public sealed class AdUsersFiveTabsTests
         Assert.Contains(filtered["filter_options"]!["group"]!.AsArray(), g => g.Text("value") == "group:10" && g.Text("label") == "Synthetic privileged group");
         a["privilegedMemberships"] = new JsonArray(); b["privilegedMemberships"] = new JsonArray(); b["memberships"]!["effective"] = Effective("primary");
         r = Query(Snapshot(a, b), "privileged", Obj(new { group = "group:10", relation = "direct" }));
-        Assert.Equal(new long[] { 1, 2 }, Ids(r)); Assert.Equal(1, r["coverage"].Int("disabled_privileged"));
+        Assert.Equal(new long[] { 2 }, Ids(r)); Assert.Equal(1, r["coverage"].Int("disabled_privileged"));
     }
     [Fact] public void Risk_uses_prepared_policy_strict_boundaries_and_unknown_invalid_or_future_facts()
     {

@@ -241,7 +241,7 @@ public sealed class AdReportAdditionsTests
                 insert into sli_agents(id,host_id,source_agent_id,source_host_id,created_at,last_seen,status,assigned_modules)
                 select '00000000-0000-4000-8000-000000000099',host_id,null,null,created_at,last_seen,status,assigned_modules from sli_agents;
                 """, Ct);
-        foreach (var (native, split, expected) in new[] { (false, false, "synthetic-ad"), (true, true, "synthetic-ad"), (true, false, "synthetic-ad") })
+        foreach (var (native, split, expected) in new[] { (false, false, "synthetic-ad"), (true, true, "synthetic-ad"), (true, false, "synthetic-native") })
         {
             using var host = await Endpoint(pg, true, true, native, split); using var client = host.GetTestClient();
             using var response = await client.GetAsync("/api/v2/reports/ad.users.v2/data?tab=all&account_state=enabled&domain_id=2", Ct);

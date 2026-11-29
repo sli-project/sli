@@ -50,10 +50,10 @@
     "4754": "group_created",
     "4730": "group_deleted",
     "4734": "group_deleted",
-    "4755": "group_deleted",
+    "4755": "group_changed",
     "4737": "group_changed",
     "4735": "group_changed",
-    "4758": "group_changed",
+    "4758": "group_deleted",
     "4764": "group_type_changed",
     "4719": "audit_policy_changed",
     "1102": "security_log_cleared"
@@ -97,6 +97,11 @@
     "4625": "failure",
     "4771": "failure"
   },
+  "SECURITY_CHANGE_AUDIT_SUCCESS_EVENT_IDS": [
+    1102, 4719, 4720, 4722, 4725, 4726, 4727, 4728, 4729, 4730,
+    4731, 4732, 4733, 4734, 4735, 4737, 4738, 4739, 4754, 4755,
+    4756, 4757, 4758, 4764, 4767, 4781, 5136, 5137, 5141
+  ],
   "SECURITY_AUDIT_SUCCESS_KEYWORDS": [
     "-9214364837600034816",
     "0x20000000000000",

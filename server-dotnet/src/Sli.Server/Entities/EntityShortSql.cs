@@ -6,14 +6,14 @@ namespace Sli.Server.Entities;
 // Facts remain individual after hot retention; daily groups never acquire IDs.
 internal static class EntityShortSql
 {
-    internal static string Source(string boundary,bool daily=true)
+    internal static string Source(string boundary,bool daily=true,bool includeRecordId=false)
     {
-        string facts = EventReadService.ShortSource(boundary, daily:false)
+        string facts = EventReadService.ShortSource(boundary, daily:false, includeRecordId:includeRecordId)
             .Replace($"from event_hot h where h.time_created_utc>={boundary}",
                 $"from event_cold_facts h where (h.time_created_utc<{boundary} or not exists(select 1 from event_hot hot where hot.event_id=h.event_id and hot.time_created_utc>={boundary}))", StringComparison.Ordinal);
         // A dimension digest repeats on different days. Entity hydration uses
         // the key independently of the cursor time, so include the UTC day.
-        return EventReadService.ShortSource(boundary,daily).Replace("encode(d.grouping_key,'hex')",
+        return EventReadService.ShortSource(boundary,daily,includeRecordId).Replace("encode(d.grouping_key,'hex')",
             "encode(sha256(convert_to(to_char(d.day,'YYYY-MM-DD')||':'||encode(d.grouping_key,'hex'),'UTF8')),'hex')",StringComparison.Ordinal)
             + "\nunion all\n" + facts;
     }

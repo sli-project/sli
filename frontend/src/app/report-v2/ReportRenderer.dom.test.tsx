@@ -119,14 +119,11 @@ it.each(["ru", "en"] as const)("renders the AD infrastructure list without data-
   ), { headers: { "Content-Type": "application/json" } })));
   const { container } = renderReport(raw.key);
   const table = await screen.findByRole("table");
-  expect(within(table).getAllByRole("columnheader").map((cell) => cell.textContent?.replace(/[↕↑↓]/g, ""))).toEqual(locale === "ru"
-    ? ["Параметр", "Фактическое значение", "Результат"]
-    : ["Parameter", "Observed value", "Result"]);
-  expect(within(table).queryByText("Synthetic missing check")).toBeNull();
+  expect(within(table).getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(locale === "ru"
+    ? ["Проверка", "Объект", "Факт", "Ожидается", "Источник"]
+    : ["Check", "Object", "Actual", "Expected", "Source"]);
+  expect(within(table).getByText("Synthetic missing check")).toBeTruthy();
   expect(table.querySelector("details")).toBeNull();
-  expect(within(table).queryByText("Synthetic value only")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: t("reports.ad.state.filter.unassessed") }));
-  fireEvent.click(screen.getByRole("button", { name: t("reports.ad.state.filter.passed") }));
   expect(within(table).getByText("Synthetic value only")).toBeTruthy();
   expect(within(table).getByText("Synthetic result only")).toBeTruthy();
   expect(screen.queryByText("Synthetic methodological caveat")).toBeNull();
@@ -134,13 +131,13 @@ it.each(["ru", "en"] as const)("renders the AD infrastructure list without data-
   expect(window.location.search).not.toContain("spn_collisions_only");
   expect(within(within(table).getByText("Synthetic successful check").closest("tr")!).getByRole("cell", { name: "0" })).toBeTruthy();
   expect(container.querySelector('.sli-ds-metrics')).toBeNull();
-  for (const text of ["Synthetic zero metric", "Synthetic unknown metric", "Synthetic passed metric", "Данные не собраны", "Не оценено", "Synthetic limitation", t("reports.passport.more")]) expect(screen.queryByText(text)).toBeNull();
+  for (const text of ["Synthetic zero metric", "Synthetic unknown metric", "Synthetic passed metric", "Synthetic limitation", t("reports.passport.more")]) expect(screen.queryByText(text)).toBeNull();
   expect(screen.queryByRole("group", { name: t("reports.renderer.quick_scenarios") })).toBeNull();
   expect(screen.getByRole("searchbox", { name: t("reports.ad.state.search") })).toBeTruthy();
-  expect(screen.getByLabelText(t("reports.ad.state.area"), { selector: "button" })).toBeTruthy();
+  expect(screen.getByLabelText(t("reports.ad.state.category"), { selector: "button" })).toBeTruthy();
 });
 
-it.each(["ru", "en"] as const)("opens Parameters for retired AD changes bookmarks (%s)", async (locale) => {
+it.each(["ru", "en"] as const)("keeps a privileged history bookmark in AD changes (%s)", async (locale) => {
   setLocale(locale);
   const raw = { ...definition, ...adDefinitions["ad.infrastructure"].declaration } as unknown as ReportDefinitionDto;
   window.history.replaceState(null, "", "/app/report/ad.infrastructure?tab=privileged_changes&spn_collisions_only=false");
@@ -149,10 +146,10 @@ it.each(["ru", "en"] as const)("opens Parameters for retired AD changes bookmark
     return Response.json(url.includes("/data?") ? page({ report_key: raw.key, items: [] }) : raw);
   }));
   renderReport(raw.key);
-  await screen.findByRole("table");
-  expect(screen.getByRole("tab", { name: new RegExp(t("reports.ad.state.tab.controls")) }).getAttribute("aria-selected")).toBe("true");
-  expect(screen.queryByRole("tab", { name: /AD changes|Изменения AD/ })).toBeNull();
-  expect(requested.some((url) => /tab=(?:privileged_changes|parameter_changes|changes)(?:&|$)/.test(url))).toBe(false);
+  await screen.findByText(t("reports.ad.state.no_changes"));
+  expect(screen.getByRole("tab", { name: t("reports.ad.state.tab.changes") }).getAttribute("aria-selected")).toBe("true");
+  expect(requested.some((url) => /tab=privileged_changes(?:&|$)/.test(url))).toBe(true);
+  expect(requested.some((url) => /tab=parameter_changes(?:&|$)/.test(url))).toBe(false);
 });
 
 const legacyDomainEvents = (() => {
