@@ -55,7 +55,7 @@ function reportDefinition(key: string, title: string): ReportDefinitionDto {
 
 function reportResult(key: string): ReportResultDto {
   return { contract_id: "sli.report-result.v2", report_key: key, state: "ok",
-    items: [{ id: 7, name: "synthetic-object", display_name: "synthetic-object" }], filtered_count: 1, has_more: false, next_cursor: null,
+    items: [{ id: 7, entity_id: 7, name: "synthetic-object", display_name: "synthetic-object" }], filtered_count: 1, has_more: false, next_cursor: null,
     metrics: [], series: {}, coverage: {}, filter_options: {}, limitations: [], window: {},
   };
 }
@@ -137,7 +137,11 @@ it.each(captions)("renders bundled %s with the same caption, rows, export and qu
     expect(within(table).getByRole("button", { name: "synthetic-object" })).toBeTruthy();
     expect(requests.some((url) => new URL(url, "http://example.test").searchParams.get("tab") === "computers")).toBe(true);
   } else if (key === "ad.users.v2") {
-    fireEvent.click(within(table).getByRole("button", { name: "synthetic-object" }));
+    const link = within(table).getByRole("link", { name: "synthetic-object" });
+    const destination = new URL(link.getAttribute("href")!, window.location.origin);
+    expect(destination.pathname).toBe("/app/entities/7");
+    expect(destination.searchParams.get("return_to")).toContain(`/app/report/${key}?domain=1`);
+    fireEvent.click(link.closest("tr")!);
     expect(await screen.findByRole("dialog")).toBeTruthy();
     fireEvent.keyDown(document, { key: "Escape" });
   } else if (computerLogons) {

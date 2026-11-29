@@ -15,7 +15,7 @@ it("shows agent versions with their contact state and leaves an unresolved match
     <div><AgentStatus row={{ sli_agent: { state: "unknown" } }}/></div></>);
   expect(screen.getByText(/1\.2\.3 · На связи/)).toBeTruthy();
   expect(screen.getByText(/2\.3\.4 · Нет связи с/)).toBeTruthy();
-  expect(screen.getByText("Нет агента")).toBeTruthy();
+  expect(screen.getByText("Нет регистрации")).toBeTruthy();
   expect(screen.getByText("—")).toBeTruthy();
 });
 
@@ -46,7 +46,7 @@ it("shows the workplace and URL-encodes the exact account and domain filter", ()
 
 it("shows a dash and keeps logon navigation available when the workplace is absent", () => {
   setLocale("en");
-  render(<LastWorkplace compact row={{ sam: "synthetic-account" }}/>);
+  render(<LastWorkplace compact row={{ sam: "synthetic-account", domain_id: 2 }}/>);
   expect(screen.getByText("—")).toBeTruthy();
   expect(screen.getByRole("link", { name: "All user logons" })).toBeTruthy();
 });

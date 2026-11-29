@@ -99,3 +99,43 @@ it("shows an integer per-day axis and a line legend for successful logons", () =
     { name: "Successes", icon: expect.stringMatching(/^path:\/\//) },
   ] });
 });
+
+it("loads user-specific unmet checks on Important and keeps privilege paths available on Groups", async () => {
+  const data = vi.spyOn(api, "reportV2Data").mockImplementation(async (key, params) => {
+    if (key === "ad.users.v2" && params.get("entity_id") === "7" && params.get("domain") === "1"
+      && params.get("tab") === "checks" && params.get("account_rows") === "yes") {
+      return report([{ entity_id: 7, review_reasons: [{ key: "locked_out", label: "Observed lockout", severity: "high" }] }]);
+    }
+    return report([]);
+  });
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(report([{
+    sam: "synthetic-account",
+    privilege_paths: [{ relation: "nested", groupId: "group:42", nodes: [
+      { id: "user:7" }, { id: "group:33", name: "Tier1-Admins" }, { id: "group:42", name: "Server Operators" },
+    ] }],
+  }]));
+  const view = mount("ad_user");
+  expect(await screen.findByText("Observed lockout")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(data.mock.calls.some(([key, params]) => key === "ad.users.v2" && params.get("entity_id") === "7")).toBe(true);
+  view.open("groups");
+  const privilege = screen.getByRole("link", { name: "Server Operators" });
+  expect(privilege.getAttribute("href")).toContain("/app/entities/42");
+});
+
+it("shows observed computer DNS and LAPS expiry metadata in the full properties view", async () => {
+  const data = vi.spyOn(api, "reportV2Data").mockImplementation(async (_key, params) => params.get("tab") === "computers"
+    ? report([{ entity_id: 7, enabled: true, computer_type: "workstation", operating_system: "Windows 11 Pro",
+      ou_path: "Workstations", distinguished_name: "CN=LAB-WS01,OU=Workstations,DC=example,DC=test",
+      dns_ip: { state: "observed", addresses: ["192.0.2.20"], observed_at_utc: "2026-11-26T20:26:00Z" },
+      laps: { state: "expired", expiration_utc: "2026-11-25T20:26:00Z", source_attribute: "msLAPS-PasswordExpirationTime",
+        unused_fixture_field: "fixture-secret-value" },
+    }]) : report([]));
+  mount("ad_computer", "properties");
+  expect(await screen.findByText("192.0.2.20")).toBeTruthy();
+  expect(screen.getByText("CN=LAB-WS01,OU=Workstations,DC=example,DC=test")).toBeTruthy();
+  expect(screen.getByText("msLAPS-PasswordExpirationTime")).toBeTruthy();
+  expect(screen.getByText(new RegExp(t("reports.v2.ad.computers.v6.columns.laps_state.labels.expired")))).toBeTruthy();
+  expect(screen.queryByText("fixture-secret-value")).toBeNull();
+  expect(data.mock.calls.find(([, params]) => params.get("tab") === "computers")?.[1].get("entity_id")).toBe("7");
+});

@@ -21,7 +21,8 @@ const windowBounds = { from_utc: "2026-11-21T01:00:00Z", to_utc_exclusive: "2026
 const groupChange = {
   event_db_id: 30, event_record_id: 112, event_id: 4728, domain_id: 7, time_created_utc: "2026-11-21T02:30:20Z",
   change_text: "Group member added", change: { kind: "member_added" }, outcome_code: "success",
-  actor: { name: "operator" }, member: { name: "example.user" }, group: { name: "Administrators" },
+  actor: { name: "operator", sid: "S-1-5-21-100000001-200000002-300000003-1001" },
+  member: { name: "CN=example.user,OU=Users,DC=example,DC=test" }, group: { name: "Administrators" },
   source_host: { hostname: "dc01.example.test" }, channel: "Security",
 };
 const attributeChange = {
@@ -34,6 +35,10 @@ const verifiedChange = {
     kind: "attributes_changed", attributes: { user_principal_name: "current@example.test" },
     previous_attributes: { user_principal_name: { value: "previous@example.test", observed_at_utc: windowBounds.from_utc } },
   },
+};
+const passwordReset = {
+  ...attributeChange, event_db_id: 33, event_id: 4724, change_text: "Password reset attempt",
+  change: { kind: "password_reset_attempt" }, outcome_code: "unknown",
 };
 
 beforeEach(() => {
@@ -56,10 +61,12 @@ function openReport(noValues = false) {
       const members = [groupChange, { ...groupChange, event_db_id: 29, member: { name: "other.user" } }];
       const groups = individual || expanded ? members : [{ ...groupChange, repeat_count: 2, first_seen_utc: "2026-11-21T02:30:10Z" }];
       const items = params.get("changes_view") === "accounts" ? [attributeChange, verifiedChange]
-        : params.get("changes_view") === "groups" || expanded || params.has("group") ? groups : [...groups, attributeChange, verifiedChange];
+        : params.get("changes_view") === "groups" || expanded || params.has("group") ? groups
+          : params.get("changes_view") === "passwords" ? [passwordReset] : [...groups, attributeChange, verifiedChange, passwordReset];
+      const visibleGroups = individual ? 2 : 1;
       body = {
-        contract_id: "sli.report-result.v2", report_key: key, state: "ok", items: noValues ? [{ ...groupChange, change: {}, member: null, outcome_code: "unknown" }] : items,
-        change_counts: { all: 4, accounts: 2, groups: 2, passwords: 0, audit: 0 },
+        contract_id: "sli.report-result.v2", report_key: key, state: "ok", items: noValues ? [{ ...groupChange, change: {}, member: null, outcome_code: "" }] : items,
+        change_counts: { all: visibleGroups + 3, accounts: 2, groups: visibleGroups, passwords: 1, audit: 0 },
         has_more: false, next_cursor: null, filtered_count: items.length, metrics: [], series: {},
         filter_options: definition.filter_options, coverage: {}, limitations: [], window: windowBounds,
       };
@@ -72,19 +79,19 @@ function openReport(noValues = false) {
   return requests;
 }
 
-it("shows the LAB lockout interval, readable account facts and an exact problem link", async () => {
+it("shows the lockout interval, system initiator and an exact problem link", async () => {
   window.history.replaceState({}, "", "/app/report/security.events.chains?period=7d");
   const lockout = {
     event_db_id: 47401, domain_id: 7, event_id: 4740, event_family: "account_lock",
     first_seen_utc: "2026-11-27T01:04:00Z", time_created_utc: "2026-11-27T16:07:00Z",
-    repeat_count: 10, change_text: "Account locked out", change: { kind: "locked" },
+    repeat_count: 11, change_text: "Account locked out", change: { kind: "locked" },
     affected_account: { name: "Guest" }, actor: { name: "LAB-DC01$", sid: "S-1-0-0" },
-    source_host: { hostname: "LAB-DC01" }, outcome_code: "unknown",
+    source_host: { hostname: "LAB-DC01" }, outcome_code: "success",
     change_problem: { id: 1689, severity: "high" },
   };
   const flags = {
     ...lockout, event_db_id: 47381, event_id: 4738, repeat_count: undefined, change_problem: undefined,
-    change_text: "Account changed", affected_account: { name: "CN=lab.u960,OU=LAB-Live-Sim,DC=example,DC=test" },
+    change_text: "Account changed", affected_account: { name: "CN=example.user,OU=Users,DC=example,DC=test" },
     change: { kind: "attributes_changed", attributes: { old_user_account_control: "0x10", new_user_account_control: "0x11" } },
   };
   const passwordFlag = {
@@ -95,8 +102,8 @@ it("shows the LAB lockout interval, readable account facts and an exact problem 
     const url = new URL(String(input), window.location.origin);
     const body = url.pathname.endsWith("/data") ? {
       contract_id: "sli.report-result.v2", report_key: key, state: "ok", items: [lockout, flags, passwordFlag],
-      change_counts: { all: 12, accounts: 12, groups: 0, passwords: 0, audit: 0 },
-      change_columns: { field: true, value: true, result: false }, filtered_count: 3,
+      change_counts: { all: 3, accounts: 3, groups: 0, passwords: 0, audit: 0 },
+      change_columns: { field: true, value: true, result: true }, filtered_count: 3,
       has_more: false, next_cursor: null, metrics: [], series: {}, coverage: {}, limitations: [], window: windowBounds,
       filter_options: definition.filter_options,
     } : definition;
@@ -107,26 +114,27 @@ it("shows the LAB lockout interval, readable account facts and an exact problem 
       <ReportRenderer reportKey={key}/>
     </TimeZoneContext.Provider>
   </QueryClientProvider>);
-  const batch = await screen.findByRole("button", { name: /Account locked out.*×10/ });
+  const batch = await screen.findByRole("button", { name: /Account locked out.*×11/ });
   const row = within(batch.closest("tr")!);
   expect(row.getByText(/08:04:00–23:07:00/)).toBeTruthy();
   expect(row.getByText("Guest")).toBeTruthy();
-  expect(row.getByText("Domain controller LAB-DC01")).toBeTruthy();
+  expect(row.getByText("System (LAB-DC01)")).toBeTruthy();
   expect(row.getByText("High")).toBeTruthy();
   expect(row.getByRole("link", { name: "Problem #1689" }).getAttribute("href")).toContain("id=1689");
-  expect(screen.getAllByText("lab.u960 (LAB-Live-Sim)")).toHaveLength(2);
+  expect(screen.getAllByText("example.user")).toHaveLength(2);
   expect(screen.getByText("Disabled")).toBeTruthy();
   expect(screen.getByText("Password not required")).toBeTruthy();
-  expect(screen.queryByRole("columnheader", { name: "Operation outcome" })).toBeNull();
+  expect(row.getByTitle("Success")).toBeTruthy();
   expect(screen.queryByRole("tab", { name: "Audit 0" })).toBeNull();
 });
 
 it("shows server counts and sends the selected tab and operation", async () => {
   const requests = openReport();
   expect(await screen.findByRole("tab", { name: "All changes 4" })).toBeTruthy();
-  expect(screen.getByRole("tab", { name: "Groups 2" })).toBeTruthy();
+  expect(screen.getByRole("tab", { name: "Groups 1" })).toBeTruthy();
+  expect(screen.queryByRole("tab", { name: /Audit/ })).toBeNull();
   const table = within(screen.getByRole("table", { name: "Domain changes" }));
-  expect(table.getByRole("columnheader", { name: "Operation outcome" })).toBeTruthy();
+  expect(table.getByRole("columnheader", { name: "Outcome" })).toBeTruthy();
   expect(table.getAllByTitle("Success").length).toBeGreaterThan(0);
   expect(table.getByRole("columnheader", { name: "Change" })).toBeTruthy();
   expect(table.queryByText(/· 4728/)).toBeNull();
@@ -151,7 +159,7 @@ it("omits field, value and outcome columns when the result has none", async () =
   openReport(true);
   await screen.findByText(/Group member added/);
   const table = within(screen.getByRole("table", { name: "Domain changes" }));
-  for (const name of ["Field / group", "Value / operation", "Operation outcome"])
+  for (const name of ["Field / group", "Value / operation", "Outcome"])
     expect(table.queryByRole("columnheader", { name })).toBeNull();
   expect(table.getByRole("columnheader", { name: "Change" })).toBeTruthy();
 });
@@ -159,6 +167,8 @@ it("omits field, value and outcome columns when the result has none", async () =
 it("requests batch members only after expansion and opens their source event and group history", async () => {
   const requests = openReport();
   const batch = await screen.findByRole("button", { name: /Group member added.*×2/ });
+  expect(batch.closest("tr")!.cells[0].textContent).toMatch(/\d{2}:30:20$/);
+  expect(batch.closest("tr")!.cells[0].textContent).not.toContain("–");
   expect(requests.some(({ searchParams }) => searchParams.has("batch"))).toBe(false);
   expect((screen.getByRole("checkbox", { name: "Collapse repeats" }) as HTMLInputElement).checked).toBe(true);
   fireEvent.click(batch);
@@ -179,4 +189,48 @@ it("requests batch members only after expansion and opens their source event and
   expect(requests.at(-1)?.searchParams.get("domain")).toBe("7");
   fireEvent.click(screen.getByRole("checkbox", { name: "Collapse repeats" }));
   await waitFor(() => expect(requests.at(-1)?.searchParams.get("repeat_mode")).toBe("individual"));
+  expect(await screen.findByRole("tab", { name: "Groups 2" })).toBeTruthy();
+});
+
+it("keeps source, participants and related records distinct in the event card", async () => {
+  const change = { ...groupChange, caller_computer: { hostname: "client.example.test" }, source_ip: "192.0.2.24",
+    side_events: [{ event_db_id: 28, event_record_id: 111, event_id: 4737, time_created_utc: groupChange.time_created_utc }] };
+  const response = { contract_id: "sli.report-result.v2", report_key: key, state: "ok", items: [change],
+    change_counts: { all: 1, accounts: 0, groups: 1, passwords: 0, audit: 0 }, filtered_count: 1,
+    has_more: false, metrics: [], series: {}, coverage: {}, limitations: [], window: windowBounds, filter_options: definition.filter_options };
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => new Response(
+    JSON.stringify(String(input).includes("/data?") ? response : definition), { headers: { "Content-Type": "application/json" } },
+  )));
+  render(<QueryClientProvider client={new QueryClient()}><ReportRenderer reportKey={key}/></QueryClientProvider>);
+  const row = (await screen.findByText("example.user")).closest("tr")!;
+  expect(row.textContent).not.toContain("OU=Users");
+  fireEvent.click(row);
+  const details = within(screen.getByRole("complementary", { name: "Group member added" }));
+  const side = details.getByRole("link", { name: "Group changed" });
+  expect(new URL(side.getAttribute("href")!, window.location.origin).pathname).toBe("/app/events/28");
+  fireEvent.click(details.getByRole("tab", { name: "Participants" }));
+  expect(details.getByText("operator")).toBeTruthy();
+  expect(details.getByText(groupChange.actor.sid)).toBeTruthy();
+  expect(details.getByText("example.user")).toBeTruthy();
+  expect(details.getByText("Administrators", { selector: "dd" })).toBeTruthy();
+  expect(details.getByText(groupChange.member.name)).toBeTruthy();
+  fireEvent.click(details.getByRole("tab", { name: "Source event" }));
+  expect(details.getByText("dc01.example.test")).toBeTruthy();
+  expect(details.getByText("client.example.test")).toBeTruthy();
+  expect(details.getByText("192.0.2.24")).toBeTruthy();
+  expect(details.getByText("112")).toBeTruthy();
+});
+
+it("shows an undetermined password-reset outcome and the CSV limit before download", async () => {
+  openReport();
+  fireEvent.click(await screen.findByRole("tab", { name: "Passwords 1" }));
+  const row = (await screen.findByText(/Password reset attempt/)).closest("tr")!;
+  expect(within(row).getByText("Not determined")).toBeTruthy();
+  expect(within(row).queryByTitle("Success")).toBeNull();
+  expect(within(row).queryByRole("link")).toBeNull();
+  fireEvent.click(row);
+  const details = within(screen.getByRole("complementary", { name: "Password reset attempt" }));
+  expect(details.getByText("Not determined")).toBeTruthy();
+  const csv = screen.getByRole("link", { name: "Export CSV (first 500 events)" });
+  expect(csv.getAttribute("href")).toContain("changes_view=passwords");
 });

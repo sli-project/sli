@@ -8,7 +8,7 @@ import { displaySetting, maskedValue, type Setting } from "./gpo-settings";
 
 const sides = ["computer", "user"] as const;
 type Side = typeof sides[number];
-export type Versions = Partial<Record<`${Side}_${"directory_version" | "sysvol_version"}`, number | null>>;
+export type Versions = Partial<Record<`${Side}_${"directory_version" | "sysvol_version"}`, number | null>> & { sysvol_status?: string | null };
 type SnapshotChoice = Versions & { id: string; observed_at: string };
 type SnapshotPair = { before: string; after: string };
 type Difference = Setting & {

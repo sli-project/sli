@@ -212,6 +212,8 @@ public sealed record FindingQuery(string? Status, string? Severity, string? Sear
     public long? FindingId { get; init; }
     public long? BeforeId { get; init; }
     public DateTimeOffset? BeforeSeen { get; init; }
+    public int? BeforeSeverity { get; init; }
+    public bool SeverityFirst { get; init; }
     public bool OldestFirst { get; init; }
     public string? RuleCode { get; init; }
     public string? CreatedFrom { get; init; }

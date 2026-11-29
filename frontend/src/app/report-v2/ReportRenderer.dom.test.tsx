@@ -119,14 +119,11 @@ it.each(["ru", "en"] as const)("renders the AD infrastructure list without data-
   ), { headers: { "Content-Type": "application/json" } })));
   const { container } = renderReport(raw.key);
   const table = await screen.findByRole("table");
-  expect(within(table).getAllByRole("columnheader").map((cell) => cell.textContent?.replace(/[↕↑↓]/g, ""))).toEqual(locale === "ru"
-    ? ["Параметр", "Фактическое значение", "Результат"]
-    : ["Parameter", "Observed value", "Result"]);
-  expect(within(table).queryByText("Synthetic missing check")).toBeNull();
+  expect(within(table).getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(locale === "ru"
+    ? ["Проверка", "Объект", "Факт", "Ожидается", "Источник"]
+    : ["Check", "Object", "Actual", "Expected", "Source"]);
+  expect(within(table).getByText("Synthetic missing check")).toBeTruthy();
   expect(table.querySelector("details")).toBeNull();
-  expect(within(table).queryByText("Synthetic value only")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: t("reports.ad.state.filter.unassessed") }));
-  fireEvent.click(screen.getByRole("button", { name: t("reports.ad.state.filter.passed") }));
   expect(within(table).getByText("Synthetic value only")).toBeTruthy();
   expect(within(table).getByText("Synthetic result only")).toBeTruthy();
   expect(screen.queryByText("Synthetic methodological caveat")).toBeNull();
@@ -134,13 +131,13 @@ it.each(["ru", "en"] as const)("renders the AD infrastructure list without data-
   expect(window.location.search).not.toContain("spn_collisions_only");
   expect(within(within(table).getByText("Synthetic successful check").closest("tr")!).getByRole("cell", { name: "0" })).toBeTruthy();
   expect(container.querySelector('.sli-ds-metrics')).toBeNull();
-  for (const text of ["Synthetic zero metric", "Synthetic unknown metric", "Synthetic passed metric", "Данные не собраны", "Не оценено", "Synthetic limitation", t("reports.passport.more")]) expect(screen.queryByText(text)).toBeNull();
+  for (const text of ["Synthetic zero metric", "Synthetic unknown metric", "Synthetic passed metric", "Synthetic limitation", t("reports.passport.more")]) expect(screen.queryByText(text)).toBeNull();
   expect(screen.queryByRole("group", { name: t("reports.renderer.quick_scenarios") })).toBeNull();
   expect(screen.getByRole("searchbox", { name: t("reports.ad.state.search") })).toBeTruthy();
-  expect(screen.getByLabelText(t("reports.ad.state.area"), { selector: "button" })).toBeTruthy();
+  expect(screen.getByLabelText(t("reports.ad.state.category"), { selector: "button" })).toBeTruthy();
 });
 
-it.each(["ru", "en"] as const)("opens Parameters for retired AD changes bookmarks (%s)", async (locale) => {
+it.each(["ru", "en"] as const)("keeps a privileged history bookmark in AD changes (%s)", async (locale) => {
   setLocale(locale);
   const raw = { ...definition, ...adDefinitions["ad.infrastructure"].declaration } as unknown as ReportDefinitionDto;
   window.history.replaceState(null, "", "/app/report/ad.infrastructure?tab=privileged_changes&spn_collisions_only=false");
@@ -149,10 +146,10 @@ it.each(["ru", "en"] as const)("opens Parameters for retired AD changes bookmark
     return Response.json(url.includes("/data?") ? page({ report_key: raw.key, items: [] }) : raw);
   }));
   renderReport(raw.key);
-  await screen.findByRole("table");
-  expect(screen.getByRole("tab", { name: new RegExp(t("reports.ad.state.tab.controls")) }).getAttribute("aria-selected")).toBe("true");
-  expect(screen.queryByRole("tab", { name: /AD changes|Изменения AD/ })).toBeNull();
-  expect(requested.some((url) => /tab=(?:privileged_changes|parameter_changes|changes)(?:&|$)/.test(url))).toBe(false);
+  await screen.findByText(t("reports.ad.state.no_changes"));
+  expect(screen.getByRole("tab", { name: t("reports.ad.state.tab.changes") }).getAttribute("aria-selected")).toBe("true");
+  expect(requested.some((url) => /tab=privileged_changes(?:&|$)/.test(url))).toBe(true);
+  expect(requested.some((url) => /tab=parameter_changes(?:&|$)/.test(url))).toBe(false);
 });
 
 const legacyDomainEvents = (() => {
@@ -311,7 +308,8 @@ it.each(["en", "ru"] as const)("shows the problem card's facts, action and expan
   const attack = {
     id: 1700, status: "new", severity: "high", title_text: "Failed sign-ins", rule_code: "semantic.qw.password-spray",
     first_seen_utc: "2026-11-26T03:00:00Z", last_seen_utc: "2026-11-26T03:09:00Z", evidence_total: 1,
-    queue_attack: { accounts: ["Tatiana", "backup", "TATIANA", "Victoria", "admins", "bad�name", "РўРµСЃС‚"], addresses: ["203.0.113.5"] },
+    queue_attack: { accounts: ["Tatiana", "backup", "TATIANA", "Victoria", "admins", "bad�name", "РўРµСЃС‚"],
+      addresses: ["203.0.113.5"], event_count: 64 },
     what_happened: "Failed sign-ins were recorded.", next_text: "Check the affected accounts.",
     presentation_messages: {
       what_happened: { code: "security.problems.presentation.spray_threshold_what", rendered: true, text: "Failed sign-ins were recorded." },
@@ -333,12 +331,14 @@ it.each(["en", "ru"] as const)("shows the problem card's facts, action and expan
   render(<QueryClientProvider client={client}><OverlayProvider><ProblemsQueue definition={raw}/></OverlayProvider></QueryClientProvider>);
 
   const drawer = within(await screen.findByRole("dialog"));
-  const title = await drawer.findByRole("heading", { name: /Tatiana, backup, Victoria/ });
-  expect(title.textContent).toContain(locale === "en" ? "and 1 more" : "и ещё 1");
-  expect(title.textContent).not.toMatch(/admins|TATIANA|bad�name|РўРµСЃС‚/);
+  await drawer.findByRole("heading", { name: locale === "en"
+    ? "Password spray · 203.0.113.5 · 4 accounts · 64 attempts"
+    : "Перебор учётных записей · 203.0.113.5 · 4 учётные записи · 64 попытки" });
   const what = drawer.getByText(locale === "en" ? "What happened" : "Что случилось");
   const action = await drawer.findByText(locale === "en" ? "What to do" : "Что сделать");
   expect(what.parentElement?.textContent).toContain("203.0.113.5");
+  expect(what.parentElement?.textContent).toContain("Tatiana, backup, Victoria, admins");
+  expect(what.parentElement?.textContent).not.toMatch(/TATIANA|bad�name|РўРµСЃС‚/);
   expect(what.parentElement?.textContent).toContain("10:00:00");
   expect(what.parentElement?.textContent).toContain("10:09:00");
   expect(action.parentElement?.textContent).toContain(locale === "en" ? "block 203.0.113.5" : "заблокируйте адрес 203.0.113.5");
@@ -349,13 +349,12 @@ it.each(["en", "ru"] as const)("shows the problem card's facts, action and expan
   expect(events.queryByRole("img")).toBeNull();
   expect(drawer.queryByText(/semantic\.qw\.|EventRecordID|25735126|Опубликовано|Published|Участник|Participant/)).toBeNull();
   expect(drawer.queryByText(/Сервис семантического анализа|Semantic analysis service|Создана по опубликованному/)).toBeNull();
-  const expand = events.getByRole("button", { name: /4625/ });
-  expect(expand.textContent).toContain(t("events.semantic.Security:Microsoft-Windows-Security-Auditing:4625.title"));
+  const expand = events.getByRole("button", { name: locale === "en" ? "Failed logon" : "Неуспешный вход" });
   fireEvent.click(expand);
   expect(events.getByText(locale === "en" ? "Windows event record number" : "Номер записи в журнале Windows")).toBeTruthy();
   expect(events.getByText("25735126")).toBeTruthy();
   expect(events.getByRole("link", { name: /Open original event|Открыть исходное событие/ }).getAttribute("href")).toBe("/app/events/42");
-  fireEvent.click(events.getByRole("button", { name: /4625/ }));
+  fireEvent.click(expand);
   expect(events.queryByText("25735126")).toBeNull();
 });
 
@@ -1884,7 +1883,7 @@ it.each((["ru", "en"] as const).flatMap(locale => ["ok", "empty", "partial", "no
 });
 
 
-it("shows only the four non-overlapping Computers activity choices and sends the selected bucket", async () => {
+it("filters Computers with no observed logon date and shows the selected filter", async () => {
   setLocale("ru");
   const declaration = adDefinitions["ad.computers.v6"].declaration;
   const raw = { ...declaration, filter_options: {} } as unknown as ReportDefinitionDto;
@@ -1897,11 +1896,12 @@ it("shows only the four non-overlapping Computers activity choices and sends the
   window.history.replaceState(null, "", "/app/report/ad.computers.v6?tab=computers");
   renderReport(raw.key);
   await userEvent.click(await screen.findByRole("button", { name: /Активность/ }));
-  const choices = await screen.findAllByRole("option");
-  expect(choices.filter((option) => option.dataset.key).map((option) => option.textContent))
-    .toEqual(["До 30 дней", "31–90 дней", "Более 90 дней", "Никогда"]);
-  await userEvent.click(screen.getByRole("option", { name: "Более 90 дней" }));
-  await waitFor(() => expect(requested.some((url) => url.includes("activity=over_90_days"))).toBe(true));
+  const noLogon = t("reports.computers.no_logon_date");
+  await userEvent.click(await screen.findByRole("option", { name: noLogon }));
+  await waitFor(() => expect(requested.some((url) => url.includes("activity=no_observed_logon"))).toBe(true));
+  const chip = screen.getByRole("button", { name: new RegExp(noLogon + " ×") });
+  await userEvent.click(chip);
+  expect(new URLSearchParams(window.location.search).has("activity")).toBe(false);
 });
 
 function mockDomainChangesAccess(allowed: boolean) {
@@ -1921,7 +1921,7 @@ it.each([
   ["en", true, "Changes", "Domain changes"],
   ["ru", true, "Изменения", "Изменения в домене"],
   ["en", false, "Changes", "Domain changes"],
-] as const)("replaces the computer Changes tab with a scoped card link (%s, allowed=%s)", async (locale, allowed, changesTab, link) => {
+] as const)("keeps snapshot Changes in the report and scopes the separate domain-changes card link (%s, allowed=%s)", async (locale, allowed, changesTab, link) => {
   setLocale(locale);
   mockDomainChangesAccess(allowed);
   const raw = { ...adDefinitions["ad.computers.v6"].declaration, filter_options: {} };
@@ -1935,7 +1935,8 @@ it.each([
   renderReport(raw.key);
   await userEvent.click(await screen.findByRole("button", { name: "PC-TEST" }));
   const card = within(await screen.findByRole("complementary", { name: "PC-TEST" }));
-  expect(screen.queryByRole("tab", { name: changesTab })).toBeNull();
+  expect(screen.getByRole("tab", { name: changesTab })).toBeTruthy();
+  expect(card.queryByRole("tab", { name: changesTab })).toBeNull();
   if (allowed) {
     const href = new URL(card.getByRole("link", { name: new RegExp(link) }).getAttribute("href")!, window.location.origin);
     expect(href.pathname).toBe("/app/report/security.events.chains");

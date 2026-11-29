@@ -122,7 +122,7 @@ public sealed class AccountDetectionPendingPostgresTests
         await using var indexes = new NpgsqlCommand("""
             select array_agg(ix.inhrelid order by ix.inhrelid)
             from pg_inherits ix join pg_index i on i.indexrelid=ix.inhrelid
-            where ix.inhparent in ('public.event_hot_detection_scope451'::regclass,'public.event_hot_detection_witness451'::regclass)
+            where ix.inhparent in ('public.event_hot_detection_scope451'::regclass,'public.event_hot_detection_witness468'::regclass)
               and i.indrelid=to_regclass(@partition)
             """, owner);
         indexes.Parameters.AddWithValue("partition", $"public.event_hot_d{at:yyyyMMdd}");

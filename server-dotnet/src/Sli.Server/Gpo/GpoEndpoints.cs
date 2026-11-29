@@ -63,7 +63,7 @@ internal sealed record GpoRequest(string View,string Query,string? Tab,string? S
         long? domainId=null;
         if(domain.Length>0)
         {
-            if(tab!="gpos"&&!(tab=="changes"&&policyId.Length>0)||!long.TryParse(domain,NumberStyles.None,CultureInfo.InvariantCulture,out long id)||id<=0) throw new ArgumentException("report_parameter_invalid:domain");
+            if(tab is not ("gpos" or "linked_scopes" or "changes")||!long.TryParse(domain,NumberStyles.None,CultureInfo.InvariantCulture,out long id)||id<=0) throw new ArgumentException("report_parameter_invalid:domain");
             domainId=id;
         }
         bool listSnapshots = query.ContainsKey("snapshots");

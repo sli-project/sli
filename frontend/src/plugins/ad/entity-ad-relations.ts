@@ -9,6 +9,7 @@ const record = (value: unknown): Record<string, unknown> => typeof value === "ob
 
 function membershipTypeLabel(value: unknown): string {
   const normalized = text(value, "unknown").toLocaleLowerCase("ru-RU");
+  if (normalized === "primary") return t("reports.ad.users.card.primary");
   if (normalized === "direct") return t("entities.adRelations.membershipDirect");
   if (normalized === "nested" || normalized === "indirect") return t("entities.adRelations.membershipNested");
   return t("entities.adRelations.membershipUnknown");

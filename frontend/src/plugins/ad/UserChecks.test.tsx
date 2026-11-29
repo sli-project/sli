@@ -17,7 +17,7 @@ it("keeps identical nonempty user workspace keys in Russian and English", () => 
   for (const key of keys(en)) expect(en[key as keyof typeof en]).not.toMatch(/[А-Яа-яЁё]/);
 });
 
-it("opens the account and its privilege paths from the corresponding cells", () => {
+it("links to the account and opens its privilege paths from the corresponding cells", () => {
   const columns: ReportColumnDto[] = [
     { key: "name", path: "display_name", label: "Account", kind: "text", link: "/app/entities/{entity_id}" },
     { key: "state", path: "enabled", label: "Enabled", kind: "boolean" },
@@ -25,10 +25,10 @@ it("opens the account and its privilege paths from the corresponding cells", () 
     { key: "privilege_basis", path: "privilege_basis", label: "Privileges", kind: "list" },
   ];
   const select = vi.fn();
-  const row = { id: 1, sam: "synthetic-account", display_name: "Synthetic Account", nested_privilege_groups: ["Synthetic Admins"] };
+  const row = { id: 1, entity_id: 7, sam: "synthetic-account", display_name: "Synthetic Account", nested_privilege_groups: ["Synthetic Admins"] };
   render(<DataTable caption="Accounts" columns={userTableColumns(columns, select)} rows={[row]} rowKey={(item) => String(item.id)}/>);
-  fireEvent.click(screen.getByRole("button", { name: "synthetic-account" }));
-  expect(select).toHaveBeenLastCalledWith(row);
+  const account = screen.getByRole("link", { name: "synthetic-account" });
+  expect(new URL(account.getAttribute("href")!, window.location.origin).pathname).toBe("/app/entities/7");
   fireEvent.click(screen.getByRole("button", { name: "Synthetic Admins" }));
   expect(select).toHaveBeenLastCalledWith(row, "rights");
 });
