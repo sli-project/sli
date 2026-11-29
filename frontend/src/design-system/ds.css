@@ -240,6 +240,8 @@ button.sli-ds-metric:hover { border-color: var(--sli-border-strong); }
 .sli-ds-drawer { position: fixed; inset: 0; z-index: 50; }
 .sli-ds-drawer__scrim { position: absolute; inset: 0; background: var(--sli-overlay); }
 .sli-ds-drawer__panel { position: absolute; top: 0; right: 0; bottom: 0; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; width: var(--sli-drawer-width); max-width: 100%; overflow-y: auto; background: var(--sli-surface-1); color: var(--sli-text); box-shadow: var(--sli-shadow-2); outline: none; }
+.sli-ds-drawer[data-size="wide"] > .sli-ds-drawer__panel { width: var(--sli-drawer-width-wide); }
+.sli-ds-drawer[data-size="wide"] .sli-ds-section-title { margin-block-end: var(--sli-space-2); }
 .sli-ds-report__side .sli-ds-drawer[data-inline], .sli-ds-report__side .sli-ds-report__split[data-layout="inline"] .sli-ds-drawer[data-inline] .sli-ds-drawer__panel { position: static; width: auto; }
 .sli-ds-report__side .sli-ds-drawer[data-inline] .sli-ds-drawer__panel { border: 1px solid var(--sli-border); border-radius: var(--sli-radius-lg); box-shadow: none; }
 .sli-ds-report__side .sli-ds-drawer[data-inline] .sli-ds-facts > div { border-bottom: 1px solid var(--sli-row-separator); padding-block-end: var(--sli-space-1); }
