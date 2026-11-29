@@ -10,7 +10,7 @@ import { t } from "../../i18n";
 import { formatNumber } from "../../shared/format";
 import { appliedFilters, closeStation, exactWindow, filterValues, fleetReturnHref, initialSearch, localHref, PAGE_SIZES, pageSize, paging,
   patchedSearch, requestParams, resetEvents, stationRows, WORKSTATIONS_KEY, type Station } from "./model";
-import { CollectionIndicator, StationName, WorkstationWorkspace } from "./WorkstationWorkspace";
+import { CollectionIndicator, WorkstationWorkspace } from "./WorkstationWorkspace";
 import { hardwareValue } from "./hardware-model";
 import "./workstations.css";
 
@@ -104,10 +104,18 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
     update({ station: row.station_id, selected_station: row.station_id, station_tab: "important", program: null, failed_logons: null, station_return: back, ...resetEvents });
   };
   const columns: TableColumn<Station>[] = [
-    { key: "station", label: t("workstations.overview.station"), width: "32%", minWidth: "20rem", render: row => <span className="sli-workstations__station-cell">{row.agent_key && <CollectionIndicator station={row}/>}<a className="sli-ds-table__link" title={row.host_name ?? row.display_name ?? undefined}
-      href={localHref(patchedSearch(activeSearch, { station: row.station_id, selected_station: row.station_id, station_tab: "important", program: null, failed_logons: null,
-        station_return: localHref(patchedSearch(activeSearch, { ...closeStation, selected_station: row.station_id })), ...resetEvents }))}
-      onClick={event => { event.stopPropagation(); if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return; event.preventDefault(); open(row); }}><StationName station={row}/></a></span> },
+    { key: "station", label: t("workstations.overview.station"), width: "32%", minWidth: "20rem", render: row => {
+      const name = row.display_name ?? row.host_name ?? t("workstations.overview.unnamed");
+      const subtitleId = `station-domain-${row.station_id}`;
+      return <span className="sli-workstations__station-cell">{row.agent_key && <CollectionIndicator station={row}/>}
+        <a className="sli-ds-table__link" title={row.host_name ?? row.display_name ?? undefined}
+          aria-label={name} aria-describedby={row.domain_name ? subtitleId : undefined}
+          href={localHref(patchedSearch(activeSearch, { station: row.station_id, selected_station: row.station_id, station_tab: "important", program: null, failed_logons: null,
+            station_return: localHref(patchedSearch(activeSearch, { ...closeStation, selected_station: row.station_id })), ...resetEvents }))}
+          onClick={event => { event.stopPropagation(); if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return; event.preventDefault(); open(row); }}>
+          <span className="sli-workstations__cell"><span>{name}</span><small id={subtitleId}>{row.domain_name ?? "—"}</small></span>
+        </a></span>;
+    } },
     { key: "os", label: t("workstations.overview.os"), render: row => <span className="sli-workstations__cell"><span>{row.operating_system ?? "—"}</span>
       {row.operating_system_version ? <small>{row.operating_system_version}</small> : null}</span>, hiddenByDefault: false },
     { key: "model", label: t("workstations.hardware.model"), value: row => hardwareValue(row.model, "model", "computer"), hiddenByDefault: true },

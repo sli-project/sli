@@ -14,11 +14,6 @@ import { ACTIVITY_TABS, appliedFilters, EVENT_VIEWS, eventHistory, eventPage, ev
   findingHref, journalHref, localHref, PAGE_SIZES, pageSize, patchedSearch, requestParams, resetEvents,
   stationRows, stationTab, WORKSTATIONS_KEY, type Station, type StationDetailResult, type StationEvent } from "./model";
 
-export function StationName({ station }: { station: Station }) {
-  const name = station.display_name ?? station.host_name ?? t("workstations.overview.unnamed");
-  return <span className="sli-workstations__cell"><span>{name}</span>{station.host_name && station.host_name !== name ? <small>{station.host_name}</small> : null}</span>;
-}
-
 export function CollectionIndicator({ station, decorative = false }: { station: Station; decorative?: boolean }) {
   const label = t(`workstations.workspace.collection_${station.collection_state}`);
   return <span className="sli-workstations__dot" data-state={station.collection_state} title={label}
