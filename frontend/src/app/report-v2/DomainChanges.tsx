@@ -7,7 +7,7 @@ import {
   periodBounds, type FilterValues, type PeriodValue, type TableColumn,
 } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
-import { browserTimeZone, formatClockWithOffset, formatDateTime, formatTableTime, isValidTimeZone, localDateTimeToUtc } from "../../shared/date-time";
+import { browserTimeZone, formatClockWithOffset, formatDateTime, isValidTimeZone, localDateTimeToUtc } from "../../shared/date-time";
 import { formatNumber } from "../../shared/format";
 import { useTimeZone } from "../../shared/time-zone";
 import { preserveNavigationView } from "../navigation";
@@ -42,6 +42,11 @@ type Change = {
   result: string;
   record: string;
   channel: string;
+  caller: string;
+  ip: string;
+  directoryNames: { label: string; value: string }[];
+  participantSids: { label: string; value: string }[];
+  sideEvents: { id: string; event: string; record: string; time: string }[];
   problemId: string;
   severity: string;
 };
@@ -63,8 +68,7 @@ function directoryName(value: string) {
   if (!parts || parts.length < 2 || parts.join(",") !== value || !/^(?:CN|OU)=/i.test(parts[0])
     || !parts.slice(1).every((part) => /^\s*(?:OU|CN|DC)=/i.test(part))) return value;
   const readable = (part: string) => part.trim().slice(3).replace(/\\([,=+<>#;"\\])/g, "$1");
-  const parent = parts.slice(1).find((part) => /^\s*(?:OU|CN)=/i.test(part));
-  return parent ? `${readable(parts[0])} (${readable(parent)})` : readable(parts[0]);
+  return readable(parts[0]);
 }
 
 const name = (value: Row) => directoryName(text(value.name) || identity(value));
@@ -93,7 +97,8 @@ function toChange(row: Row): Change {
   const host = text(object(row.source_host).hostname);
   const controller = host.split(".")[0];
   const actorName = name(actor);
-  const actorDisplay = controller && actorName.split("\\").at(-1)?.toLowerCase() === `${controller.toLowerCase()}$`
+  const actorDisplay = controller && (text(actor.sid) === "S-1-5-18"
+    || actorName.split("\\").at(-1)?.toLowerCase() === `${controller.toLowerCase()}$`)
     ? t(`${prefix}controller_account`, { name: controller }) : actorName;
   const problem = object(row.change_problem);
   const kind = text(change.kind);
@@ -108,7 +113,8 @@ function toChange(row: Row): Change {
     const after = directoryName(text(value));
     const before = directoryName(text(object(previous[key]).value));
     return label !== code && after ? [{
-      label, value: before ? `${before} → ${after}` : after, previousAt: text(object(previous[key]).observed_at_utc),
+      label, value: before ? `${before} → ${after}` : after,
+      previousAt: before ? text(object(previous[key]).observed_at_utc) : undefined,
     }] : [];
   });
   const compare = (before: unknown, after: unknown) => text(after)
@@ -138,6 +144,16 @@ function toChange(row: Row): Change {
     target: name(target), member: name(member), group: name(group), actor: actorDisplay,
     actorFilter: identity(actor), targetFilter: identity(member) || identity(target), groupFilter: identity(group),
     fields, host, result: text(row.outcome_code), record: text(row.event_record_id), channel: text(row.channel),
+    caller: text(object(row.caller_computer).hostname), ip: text(row.source_ip),
+    directoryNames: ([["member_dn", member], ["object_dn", target], ["group_dn", group]] as const)
+      .map(([label, value]) => ({ label: labels(label), value: text(value.name) }))
+      .filter(({ value }) => value !== directoryName(value)),
+    participantSids: ([["initiator", actor], ["member", member], ["object", target], ["group", group]] as const)
+      .map(([role, participant]) => ({ label: labels(`${role}_sid`), value: text(participant.sid) }))
+      .filter(({ value }) => /^S-1-(?:\d+-)*\d+$/i.test(value) && value !== "S-1-0-0"),
+    sideEvents: Array.isArray(row.side_events) ? row.side_events.map(object).map((item) => ({
+      id: text(item.event_db_id), event: text(item.event_id), record: text(item.event_record_id), time: text(item.time_created_utc),
+    })) : [],
     problemId: /^[1-9]\d*$/.test(text(problem.id)) ? text(problem.id) : "", severity: text(problem.severity),
   };
 }
@@ -146,9 +162,12 @@ function ErrorLine({ onRetry }: { onRetry: () => void }) {
   return <div role="alert">{t("reports.domain_events.load_failed")}{" "}<Button onClick={onRetry}>{t("state.retry")}</Button></div>;
 }
 
+const resultLabel = (value: string) => ["success", "failure", "unknown"].includes(value) ? labels(value) : "";
+
 function Result({ value }: { value: string }) {
-  return value === "failure" ? <span className="sli-ds-error"><span aria-hidden="true">✗ </span>{t(`${prefix}failure`)}</span>
-    : value === "success" ? <span aria-label={t(`${prefix}success`)} title={t(`${prefix}success`)}>✓</span> : dash();
+  const label = resultLabel(value);
+  return value === "failure" ? <span className="sli-ds-error"><span aria-hidden="true">✗ </span>{label}</span>
+    : value === "success" ? <span title={label}><span aria-hidden="true">✓</span><span className="sli-ds-sr-only">{label}</span></span> : show(label);
 }
 
 function ChangeDetails({ change, query, timeZone, close, pivot }: {
@@ -159,13 +178,17 @@ function ChangeDetails({ change, query, timeZone, close, pivot }: {
   const [wide, setWide] = useState(false);
   const tabs = ["change", "participants", "event"];
   const participants = [
-    { label: labels(change.member ? "member" : "object"), value: change.target || change.member || change.object },
+    ...(change.member ? [{ label: labels("member"), value: change.member }] : []),
+    ...(change.target || !change.member && !change.group ? [{ label: labels("object"), value: change.target || change.object }] : []),
     ...(change.group ? [{ label: labels("group"), value: change.group }] : []),
     { label: labels("initiator"), value: change.actor },
+    ...change.directoryNames,
   ];
   const eventFacts = [
     { label: labels("time"), value: formatDateTime(change.time, timeZone, { seconds: true }) },
     { label: labels("dc"), value: change.host },
+    ...(change.caller ? [{ label: labels("caller"), value: change.caller }] : []),
+    ...(change.ip ? [{ label: labels("ip"), value: change.ip }] : []),
     { label: labels("event_id"), value: change.event },
     ...(change.record ? [{ label: labels("record"), value: change.record }] : []),
     ...(change.channel ? [{ label: labels("channel"), value: change.channel }] : []),
@@ -177,7 +200,7 @@ function ChangeDetails({ change, query, timeZone, close, pivot }: {
     }))),
     ...participants,
     ...eventFacts,
-    { label: labels("result"), value: change.result === "success" || change.result === "failure" ? labels(change.result) : "" },
+    { label: labels("result"), value: resultLabel(change.result) },
   ];
   const pivots = [
     { key: "target", value: change.targetFilter, label: t(`${prefix}by_target`, { name: change.target || change.member }) },
@@ -190,15 +213,26 @@ function ChangeDetails({ change, query, timeZone, close, pivot }: {
     const value = search.get(from);
     if (value) eventSearch.set(to, value);
   }
+  const eventHref = (id: string) => `/app/events/${encodeURIComponent(id)}?${eventSearch}`;
   return <DetailDrawer open inline={!wide} inlineKeyboard={false} title={change.title} subtitle={change.group || change.object} onClose={close}
     headerActions={<Button variant="ghost" aria-label={labels(wide ? "dock_details" : "expand_details")} onClick={() => setWide(!wide)}>{wide ? "↙" : "↗"}</Button>}
     footer={<>
-      {change.id ? <a className="sli-ds-button" data-variant="primary" href={`/app/events/${encodeURIComponent(change.id)}?${eventSearch}`}>{labels("open_event")}</a> : null}
+      {change.id ? <a className="sli-ds-button" data-variant="primary" href={eventHref(change.id)}>{labels("open_event")}</a> : null}
       <CopyFactsButton text={facts.filter(({ value }) => value).map(({ label, value }) => `${label}: ${value}`).join("\n")}/>
     </>}>
     <Tabs items={tabs.map((key) => ({ key, label: labels(key) }))} active={tab} onChange={setTab}>
-      <TabList label={labels("details")}/>
-      <TabPanel><FactList facts={tab === "participants" ? participants : tab === "event" ? eventFacts : facts}/></TabPanel>
+      <div><TabList label={labels("details")}/></div>
+      <TabPanel>
+        <FactList facts={tab === "participants" ? [...participants, ...change.participantSids] : tab === "event" ? eventFacts : facts}/>
+        {tab === "change" && change.sideEvents.length > 0 ? <FactList facts={[{
+          label: labels("side_events"),
+          value: <ul className="sli-ds-list">{change.sideEvents.map((event) => <li key={event.id}>
+            <a href={eventHref(event.id)}>{t(`reports.v2.security.events.chains.actions.${event.event}` as MessageKey)}</a>
+            {" · "}{formatDateTime(event.time, timeZone, { seconds: true })}
+            {event.record ? ` · ${labels("record")} ${event.record}` : null}
+          </li>)}</ul>,
+        }]}/> : null}
+      </TabPanel>
     </Tabs>
     <div className="sli-ds-list">
       {pivots.filter(({ value }) => value).map(({ key, value, label }) =>
@@ -305,6 +339,14 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
   const page = data.data?.pages[pageIndex];
   const rows = page?.items.map(toChange) ?? [];
   const counts = page?.change_counts;
+  const visibleView = counts?.[active] === 0 ? "all" : active;
+  useEffect(() => {
+    if (active !== visibleView) {
+      setSelection(null);
+      setExpanded("");
+      setFilters((current) => ({ ...current, changes_view: visibleView }));
+    }
+  }, [active, visibleView]);
   const title = t("reports.v2.security.events.chains.title");
   const refresh = () => {
     setSelection(null);
@@ -324,10 +366,12 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
     setExpanded(expanded === id ? "" : id);
   };
   const rangeTime = (row: Change) => {
-    if (row.count <= 1 || !row.first || row.first === row.time) return formatTableTime(row.time, timeZone);
     const date = (value: string) => formatDateTime(value, timeZone, { withTime: false, withYear: false });
     const clock = (value: string) => formatDateTime(value, timeZone, { timeOnly: true, seconds: true });
-    const first = date(row.first), last = date(row.time);
+    const last = date(row.time);
+    if (row.count <= 1 || !row.first) return `${last} ${clock(row.time)}`;
+    const first = date(row.first);
+    if (Math.floor(Date.parse(row.first) / 60_000) === Math.floor(Date.parse(row.time) / 60_000)) return `${last} ${clock(row.time)}`;
     return `${first} ${clock(row.first)}–${first === last ? "" : `${last} `}${clock(row.time)}`;
   };
   const columns: TableColumn<Change>[] = [
@@ -341,12 +385,12 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
         <span>{summary}</span>
       </span>;
     } },
-    { key: "object", label: labels("object"), render: (row) => show(row.object) },
+    { key: "object", label: labels("object"), minWidth: "calc(3 * var(--sli-space-8))", render: (row) => show(row.object) },
     { key: "field", label: labels("field"), hiddenByDefault: false, render: (row) => row.fields.map(({ label }) => label).join(" · ") || dash() },
     { key: "value", label: labels("value"), hiddenByDefault: false, render: (row) => row.fields.map(({ value }) => show(value)).join(" · ") || dash() },
     { key: "initiator", label: labels("initiator"), hiddenByDefault: false, render: (row) => show(row.actor) },
     { key: "dc", label: labels("dc"), minWidth: "calc(4.5 * var(--sli-space-8))", hiddenByDefault: true, render: (row) => show(row.host) },
-    { key: "result", label: labels("result"), minWidth: "calc(2.5 * var(--sli-space-8))", hiddenByDefault: false, render: (row) => <Result value={row.result}/> },
+    { key: "result", label: labels("result"), minWidth: "calc(3.5 * var(--sli-space-8))", hiddenByDefault: false, render: (row) => <Result value={row.result}/> },
     { key: "problem", label: labels("problem"), minWidth: "calc(4 * var(--sli-space-8))", render: (row) => row.problemId ? <span>
       {row.severity ? <SeverityBadge severity={row.severity}/> : null}{" "}
       <span className="sli-ds-table__cell-line">
@@ -362,7 +406,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
   const populated: Record<string, boolean> = {
     field: rows.some((row) => row.fields.length > 0),
     value: rows.some((row) => row.fields.some(({ value }) => value)),
-    result: rows.some((row) => row.result === "success" || row.result === "failure"),
+    result: rows.some((row) => resultLabel(row.result)),
   };
   const available: Record<string, boolean> | undefined = page?.change_columns;
   const visibleColumns = columns.filter(({ key }) => key === "problem"
@@ -394,11 +438,11 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
     setExpanded("");
     setPosition({ query, page: to });
   };
-  return <Tabs items={views.filter((key) => key === "all" || key === active || counts?.[key] !== 0).map((key) => ({
+  return <Tabs items={views.filter((key) => key === "all" || counts?.[key] !== 0).map((key) => ({
     key, label: labels(key), count: counts && typeof counts[key] === "number" ? formatNumber(counts[key]) : undefined,
   }))}
-    active={active} onChange={(key) => set({ ...values, changes_view: key })}>
-    <ReportLayout title={title} tabbed state={state}
+    active={visibleView} onChange={(key) => set({ ...values, changes_view: key })}>
+    <ReportLayout title={title} tabbed={counts?.all !== 0} state={state}
       controls={{
         onRefresh: refresh, refreshing: data.isFetching,
         period: { value: period, precision: "datetime-local", applyPresets: false, showSelection: true, strictRange: true, showPrevious: false,
@@ -415,7 +459,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
         onChange={(domain) => set({ ...values, domain, scope: domain ? undefined : "all" })}/>}
       stateView={failed ? <ErrorLine onRetry={() => void data.refetch()}/> : state === "empty"
         ? <p role="status">{t("reports.domain_events.empty")}</p> : <></>} busy={data.isFetching && !data.isPending}
-      actions={definition.export ? <a className="sli-ds-button" href={exportHref} download>{t("reports.renderer.export_csv")}</a> : null}
+      actions={definition.export ? <a className="sli-ds-button" href={exportHref} download>{labels("export_csv")}</a> : null}
       filters={<div className="sli-ds-filters" data-layout="inline"><div className="sli-ds-filters__fields">
         <Badge>{zone}</Badge>
         <form className="sli-ds-field" onSubmit={submitSearch}>
@@ -436,7 +480,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
         </div>
       </div></div>}
       tabs={<div className="sli-ds-list-toolbar">
-        <TabList label={labels("views")}/>
+        {counts?.all !== 0 ? <TabList label={labels("views")}/> : null}
         {["actor", "target", "group"].some((key) => values[key]) ? <Button variant="ghost"
           onClick={() => set({ ...values, actor: undefined, target: undefined, group: undefined })}>
           {labels("clear_pivot")} · {text(values.actor || values.target || values.group)}
@@ -448,7 +492,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
             onChange={(value) => setDensity(value === "compact" ? "compact" : "comfortable")}/>
         </div>
       </div>}
-      side={chosen}>
+      side={chosen} sideSize="standard">
       <div className="sli-ds-report__views">
         {data.error && page ? <ErrorLine onRetry={() => void data.fetchNextPage()}/> : null}
         <DataTable caption={title} columns={visibleColumns} rows={rows} rowKey={(row) => row.id} wrapCells density={density}

@@ -226,6 +226,8 @@ async function measureStandard(page: Page) {
   return page.locator('main').evaluate(main => {
     const visible = (element: Element) => {
       if (!element.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true })) return false;
+      // Screen-reader-only text uses a clipped one-pixel box and is not painted.
+      if (element.closest('.sli-ds-sr-only')) return false;
       // Closed details may retain layout boxes for their unpainted children.
       for (let parent = element.parentElement; parent; parent = parent.parentElement) {
         if (parent.matches('details:not([open])') && !parent.querySelector(':scope > summary')?.contains(element)) return false;
@@ -362,17 +364,18 @@ for (const screen of screens) {
     if (isUsers) {
       const first = list.locator(rows).first();
       await expect(first.getByText(userDeviationLabel, { exact: true })).toBeVisible();
-      const account = first.getByRole('cell').first().getByRole('button', { name: 'Объект 1', exact: true });
+      const account = first.getByRole('link', { name: 'Объект 1', exact: true });
+      await expect(account).toHaveAttribute('href', /^\/app\/entities\/1\?return_to=/);
       await Promise.all([
         page.waitForResponse(response => new URL(response.url()).pathname === '/api/v2/reports/ad.users.v2/rows/1/detail' && response.ok()),
-        account.click(),
+        first.press('Enter'),
       ]);
       const panel = page.getByRole('dialog', { name: 'Объект 1' });
       await expect(panel.getByRole('listitem').filter({ hasText: userDeviationLabel })).toBeVisible();
       await expect(list).toBeVisible();
       await page.keyboard.press('Escape');
       await expect(panel).toHaveCount(0);
-      await expect(account).toBeFocused();
+      await expect(first).toBeFocused();
       const search = page.getByRole('searchbox', { name: 'Поиск', exact: true });
       await search.fill('Объект');
       await Promise.all([
@@ -382,12 +385,13 @@ for (const screen of screens) {
       await expect(page).toHaveURL(/q=/);
     }
     if (isAdState) {
-      await expect(page.getByRole('tab', { name: 'Изменения AD' })).toHaveCount(0);
+      await expect(page.getByRole('tab', { name: 'Изменения AD', exact: true })).toBeVisible();
       await expect(page.locator('main header').getByLabel(/^Период ·/)).toHaveCount(0);
-      const matches = list.getByRole('button', { name: 'Соответствует', exact: true });
-      await expect(matches).toHaveAttribute('aria-expanded', 'false');
-      await matches.click();
-      await expect(list.locator(rows)).toHaveCount(60);
+      const passed = page.getByRole('button', { name: 'Пройдено 10', exact: true });
+      await expect(passed).toHaveAttribute('aria-pressed', 'false');
+      await passed.click();
+      await expect(passed).toHaveAttribute('aria-pressed', 'true');
+      await expect(list.locator(rows)).toHaveCount(10);
     }
     expect(unexpected, 'all API traffic must be synthetic and handled').toEqual([]);
     expect(errors, 'screen must render without errors even in monitoring mode').toEqual([]);
@@ -621,8 +625,10 @@ for (const locale of ['ru', 'en']) {
       const parameter = page.getByRole('button', { name: title, exact: true });
       await parameter.press('Enter');
       await expect(parameter).toHaveAttribute('aria-expanded', 'true');
-      const details = parameter.locator('xpath=ancestor::tr[1]/following-sibling::tr[1]');
-      const history = details.getByRole('table', { name: new RegExp((russian ? 'История значения' : 'Value history') + ' · ' + title) });
+      const details = page.locator('tr[data-detail]');
+      const history = details.getByRole('table', {
+        name: (russian ? 'История значения' : 'Value history') + ' · ' + title + ' · example.test', exact: true,
+      });
       await expect(details.getByRole('link', { name: 'example.test' })).toHaveAttribute('href', /\/app\/entities\/17\?/);
       await expect(details.getByText(condition, { exact: true })).toBeVisible();
       await expect(history.getByRole('cell', { name: value })).toBeVisible();
@@ -637,8 +643,8 @@ for (const locale of ['ru', 'en']) {
       const historyBounds = (await history.boundingBox())!;
       expect(historyBounds.x).toBeGreaterThanOrEqual(listBounds.x);
       expect(historyBounds.x + historyBounds.width).toBeLessThanOrEqual(listBounds.x + listBounds.width + 1);
-      const areaName = russian ? 'Область' : 'Area';
-      const area = page.getByText(areaName, { exact: true });
+      const areaName = russian ? 'Тип объекта' : 'Object type';
+      const area = page.getByRole('group', { name: russian ? 'Результат' : 'Result' }).getByText(areaName, { exact: true });
       const control = (await page.getByRole('button', { name: new RegExp(areaName + '$') }).boundingBox())!;
       expect(control.x + control.width).toBeLessThanOrEqual(listBounds.x + listBounds.width + 1);
       expect(await area.evaluate(element => {
@@ -655,7 +661,7 @@ for (const locale of ['ru', 'en']) {
       await expect(history).toHaveCount(0);
 
       if (russian && width === 1920) {
-        await page.getByRole('button', { name: 'Коллизии SPN 1' }).click();
+        await page.getByRole('tab', { name: 'Коллизии SPN 2', exact: true }).click();
         const collision = page.getByRole('table', { name: 'Коллизии SPN', exact: true }).getByRole('row', { name: new RegExp(spn) });
         const links = collision.getByRole('link');
         await expect(links).toHaveText(['svc_demo_reports', 'svc_demo_archive']);
