@@ -35,13 +35,15 @@ public sealed class GpoHistoryTests
             return new JsonObject { ["record_id"]=Hash(new JsonArray(batch,payload.DeepClone())),
                 ["payload_json"]=payload.ToJsonString(),["before_value"]="900 seconds",["after_value"]=after };
         }
-        var records=new List<JsonObject> { Record("synthetic-policy","incorrect value"),Record("synthetic-policy-other","600 seconds") };
+        const string guid = "20000000-0000-0000-0000-000000000001";
+        var records=new List<JsonObject> { Record("synthetic-policy","incorrect value"),Record("{"+guid+"}","600 seconds"),
+            Record("synthetic-policy-other","600 seconds") };
         confirmation["record_count"]=records.Count;
         confirmation["records_sha256"]=Hash(new JsonArray(records.Select(row=>(JsonNode)new JsonArray(row.Text("record_id"),row.Text("payload_json"))).ToArray()));
         var result=await GpoChangeHistory.ReadAsync([confirmation],[1],Stamp("2026-10-01T00:00:00Z"),Stamp("2026-10-02T00:00:00Z"),
-            Stamp("2026-01-01T00:00:00Z"),365,"",(_,_,_,_,_)=>Task.FromResult(records),TestContext.Current.CancellationToken,"synthetic-policy");
-        var change=Assert.Single(result.Rows("items"));
-        Assert.Equal("900 seconds",change.Text("before_value"));
-        Assert.Null(change["after_value"]);
+            Stamp("2026-01-01T00:00:00Z"),365,"",(_,_,_,_,_)=>Task.FromResult(records),TestContext.Current.CancellationToken,"synthetic-policy",guid);
+        Assert.Collection(result.Rows("items"),
+            change => { Assert.Equal("900 seconds",change.Text("before_value")); Assert.Null(change["after_value"]); },
+            change => Assert.Equal("600 seconds",change.Text("after_value")));
     }
 }

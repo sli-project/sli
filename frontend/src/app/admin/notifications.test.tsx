@@ -485,7 +485,9 @@ it("shows the server's occurrence count and opens the original delivery records"
   }));
   mount();
   const table = await screen.findByRole("table", { name: t("notify.journal") });
-  expect(within(table).getByRole("cell", { name: "2" })).toBeTruthy();
+  expect(within(table).getByRole("cell", { name: "×2" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Доставлено 390" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Не отправлено 4" })).toBeTruthy();
   expect(within(table).getByRole("cell", { name: "18.10.2026, 05:00" })).toBeTruthy();
   fireEvent.click(within(table).getByRole("cell", { name: t("notify.testProblem") }).closest("tr")!);
   const dialog = screen.getByRole("dialog");
@@ -513,6 +515,41 @@ it("edits a rule through its row and confirms disabling it by name", async () =>
   expect(screen.getByRole("dialog", { name: "Отключить «Проблемы → Почта»?" })).toBeTruthy();
   expect(mock.save).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: t("notify.confirm") }));
+  await waitFor(() => expect(mock.save).toHaveBeenCalledWith("fixture-subscription", {
+    recipient_user_id: 2, channel: "smtp", enabled: false, revision: 4,
+  }));
+});
+
+it("saves the channel threshold with the rule and hides the recipient ID", async () => {
+  const data = fixture();
+  mock.list.mockResolvedValue({
+    ...data, channels: [{ ...data.channels[0], minimum_severity: "high" }],
+  });
+  mount();
+  fireEvent.click(await screen.findByRole("tab", { name: t("notify.rules") }));
+  const table = screen.getByRole("table", { name: t("notify.rules") });
+  expect(within(table).getByRole("switch")).toHaveProperty("checked", true);
+  fireEvent.click(within(table).getByRole("button", { name: t("notify.editRule") }));
+  const dialog = screen.getByRole("dialog");
+  const threshold = within(dialog).getByLabelText(t("notify.minimumSeverity"), { selector: "button" });
+  expect(threshold.textContent).toContain(t("shell.severity.high"));
+  expect(dialog.textContent).not.toContain("ID пользователя");
+  await chooseOption(threshold, "critical");
+  fireEvent.click(within(dialog).getByRole("button", { name: t("notify.save") }));
+  await waitFor(() => expect(mock.save).toHaveBeenCalledWith("fixture-subscription", {
+    recipient_user_id: 2, channel: "smtp", enabled: true, revision: 4,
+    minimum_severity: "critical", previous_minimum_severity: "high",
+  }));
+});
+
+it("requires confirmation for the rule switch and identifies the destination", async () => {
+  mount();
+  fireEvent.click(await screen.findByRole("tab", { name: t("notify.rules") }));
+  const table = screen.getByRole("table", { name: t("notify.rules") });
+  fireEvent.click(await within(table).findByRole("switch", { name: /recipient@example\.test/ }));
+  const dialog = screen.getByRole("dialog", { name: "Отключить «Проблемы → Почта · recipient@example.test»?" });
+  expect(mock.save).not.toHaveBeenCalled();
+  fireEvent.click(within(dialog).getByRole("button", { name: t("notify.confirm") }));
   await waitFor(() => expect(mock.save).toHaveBeenCalledWith("fixture-subscription", {
     recipient_user_id: 2, channel: "smtp", enabled: false, revision: 4,
   }));
