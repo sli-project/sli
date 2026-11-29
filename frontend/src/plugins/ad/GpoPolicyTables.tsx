@@ -1,17 +1,17 @@
 import type { ReactNode } from "react";
 import { DataTable, Select, useDateFormatters, type TableColumn } from "../../design-system";
-import { Icon } from "../../design-system/Icon";
 import { periodLabel } from "../../design-system/PeriodPicker";
 import { t } from "../../i18n";
+import { boundedGpoText, isDn, isSid } from "./gpo-settings";
 
 export const sides = ["computer", "user"] as const;
 export type Side = typeof sides[number];
 export const periods = ["24h", "7d", "30d", "90d"] as const;
 export type GpoPeriod = typeof periods[number];
 export type LinkRow = {
-  id: string; gpo_guid?: string; gpo_name?: string; scope_name?: string; scope_type?: string;
+  id: string; link_id?: string; gpo_guid?: string; gpo_name?: string; scope_name?: string; scope_type?: string;
   scope_dn?: string; path?: string; inherited?: boolean; inheritance_blocked?: boolean;
-  order?: number; enabled?: boolean; enforced?: boolean; wmi_filter_id?: string; wmi_name?: string;
+  order?: number; enabled?: boolean; enforced?: boolean; outcome?: string; wmi_filter_id?: string; wmi_name?: string;
   wmi_queries?: string[];
 };
 
@@ -19,7 +19,7 @@ export function PolicyParts({ policy }: {
   policy: { gpo_status?: string; computer_setting_count?: number | null; user_setting_count?: number | null };
 }) {
   const status = policy.gpo_status;
-  return <span className="sli-ds-cell-with-icon">{sides.map((side) => {
+  return <>{sides.map((side) => {
     const disabledStatus = side === "computer" ? "ComputerSettingsDisabled" : "UserSettingsDisabled";
     const otherDisabled = side === "computer" ? "UserSettingsDisabled" : "ComputerSettingsDisabled";
     const state = status === disabledStatus || status === "AllSettingsDisabled" ? "configured_disabled"
@@ -27,10 +27,8 @@ export function PolicyParts({ policy }: {
         ? policy[`${side}_setting_count`] === 0 ? "configured_empty" : "configured_enabled"
         : "not_observed";
     const label = t("reports.gpo.part_state", { part: t(`reports.gpo.${side}`), state: t(`reports.gpo.${state}`) });
-    return <span key={side} className={state === "configured_enabled" ? "sli-ds-text-success" : "sli-ds-text-muted"}
-      role="img" aria-label={label} title={label}><Icon name={side}/>
-      {state === "configured_disabled" ? <Icon name="close"/> : state === "not_observed" ? <Icon name="info"/> : null}</span>;
-  })}</span>;
+    return <div key={side} className={state === "configured_enabled" ? undefined : "sli-ds-text-muted"}>{label}</div>;
+  })}</>;
 }
 
 export function GpoChangePeriod({ value, onChange, window }: {
@@ -48,35 +46,101 @@ export function GpoChangePeriod({ value, onChange, window }: {
   </div>;
 }
 
+const prefix = "reports.v2.ad.gpo.v2.views.linked_scopes.columns";
+const types = ["domain", "ou", "site"] as const;
+function scopeName(row: LinkRow) {
+  const name = boundedGpoText(row.scope_name);
+  return name && !isDn(name) && !isSid(name) ? name : t("reports.gpo.unnamed_scope");
+}
+
+function wmiFilter(row: LinkRow) {
+  if (!row.wmi_filter_id && !row.wmi_name) return "—";
+  const summary = boundedGpoText(row.wmi_name) || t("reports.gpo.not_observed");
+  return <>{summary}{row.wmi_queries?.length ? <details><summary>{t("reports.gpo.raw_data")}</summary>
+    <ul>{row.wmi_queries.map((query, index) => <li key={index}>{boundedGpoText(query)}</li>)}</ul>
+  </details> : null}</>;
+}
+
 export function PolicyLinks({ rows, policy, unavailable, truncated }: {
-  rows: LinkRow[]; policy?: (row: LinkRow) => ReactNode; unavailable?: boolean; truncated?: boolean;
+  rows: LinkRow[]; policy: (row: LinkRow) => ReactNode; unavailable?: boolean; truncated?: boolean;
 }) {
-  const prefix = "reports.v2.ad.gpo.v2.views.linked_scopes.columns";
-  const types = ["domain", "ou", "site"] as const;
   const columns: TableColumn<LinkRow>[] = [
-    ...(policy ? [{ key: "gpo", label: t("reports.gpo.policy"), render: policy }] : []),
-    { key: "scope_name", label: t("reports.gpo.scope") },
+    { key: "gpo", label: t("reports.gpo.policy"), render: policy },
+    { key: "scope_name", label: t("reports.gpo.scope"), render: scopeName },
     { key: "scope_type", label: t(`${prefix}.type.label`), render: (row) => {
       const type = types.find((value) => value === row.scope_type);
       return type ? t(`${prefix}.type.labels.${type}`) : "—";
     } },
-    { key: "path", label: t("reports.gpo.path"), wrap: true, render: (row) => row.inherited && row.path
-      ? <span title={row.scope_dn}>{row.path}</span> : row.scope_dn || row.path || "—" },
+    { key: "path", label: t("reports.gpo.path"), wrap: true, render: (row) =>
+      row.path && !row.path.split(" → ").some(isDn) ? boundedGpoText(row.path) : "—" },
     { key: "inherited", label: t("reports.gpo.link_origin"), render: (row) => row.inherited == null ? "—"
       : t(row.inherited ? "reports.gpo.inherited" : "reports.gpo.direct") },
     { key: "inheritance_blocked", label: t(`${prefix}.blocked.label`), kind: "boolean" },
     { key: "enabled", label: t("reports.gpo.enabled"), kind: "boolean" },
     { key: "enforced", label: t("reports.gpo.enforced"), kind: "boolean" },
     { key: "order", label: t("reports.gpo.order"), kind: "number" },
-    { key: "wmi_name", label: t(`${prefix}.wmi.label`), wrap: true, render: (row) => {
-      if (!row.wmi_filter_id && !row.wmi_name) return "—";
-      const summary = row.wmi_name || t("reports.gpo.not_observed");
-      return row.wmi_queries?.length ? <details><summary>{summary}</summary>
-        <ul>{row.wmi_queries.map((query, index) => <li key={index}>{query}</li>)}</ul>
-      </details> : summary;
-    } },
+    { key: "wmi_name", label: t(`${prefix}.wmi.label`), wrap: true, render: wmiFilter },
   ];
-  return <DataTable caption={t(policy ? "reports.gpo.linked_scopes" : "reports.gpo.links")} rows={rows} columns={columns}
+  return <DataTable caption={t("reports.gpo.linked_scopes")} rows={rows} columns={columns}
     rowKey={(row) => row.id} localPagination emptyContent={t(unavailable ? "reports.gpo.links_not_collected" : "reports.gpo.links_empty")}
     footerControls={truncated ? <span>{t("reports.gpo.links_truncated")}</span> : undefined}/>;
+}
+
+type LinkGroup = { row: LinkRow; inherited: LinkRow[]; copies: number };
+
+export function groupPolicyLinks(rows: LinkRow[]) {
+  const direct = new Map(rows.filter((row) => !row.inherited).map((row) => [row.link_id || row.id, row]));
+  const groups = new Map<string, LinkGroup>();
+  const inheritance = (row: LinkRow) => row.outcome === "blocked" || row.outcome === "unknown"
+    ? row.outcome : row.inheritance_blocked && row.outcome !== "linked" ? "blocked" : undefined;
+  for (const row of rows) {
+    const source = direct.get(row.link_id ?? "");
+    const attached = row.inherited && source && row.enabled === true && !inheritance(row) && row.enabled === source.enabled
+      && row.enforced === source.enforced && row.order === source.order;
+    const root = attached ? source : row;
+    const scope = root.scope_dn || root.path || (root.scope_type === "domain" ? root.scope_name : root.id);
+    const key = JSON.stringify([scope, root.scope_type, root.inherited,
+      root.enabled, root.enforced, root.order, inheritance(root), root.wmi_filter_id, root.wmi_name, root.wmi_queries,
+      root.inherited ? root.link_id : undefined]);
+    const group = groups.get(key) ?? { row: root, inherited: [], copies: 0 };
+    if (attached) {
+      group.inherited.push(row);
+    } else {
+      group.copies++;
+    }
+    groups.set(key, group);
+  }
+  return [...groups.values()];
+}
+
+export function PolicyCardLinks({ groups, unavailable }: { groups: LinkGroup[]; unavailable: boolean }) {
+  const orders = new Set(groups.map(({ row }) => row.order));
+  return <DataTable caption={t("reports.gpo.links")} rows={groups} rowKey={({ row }) => row.id}
+    pageScroll showFooter={false} emptyContent={t(unavailable ? "reports.gpo.links_not_collected" : "reports.gpo.links_empty")}
+    columns={[
+      { key: "scope", label: t("reports.gpo.scope"), wrap: true, render: ({ row, inherited, copies }) => {
+        const type = types.find((value) => value === row.scope_type);
+        const scope = scopeName(row);
+        const descendants = [...new Map(inherited.map((child) => [child.scope_dn || child.id, child])).values()];
+        return <>{type === "domain" && !row.inherited ? t("reports.gpo.linked_domain", { scope }) : scope}
+          {copies > 1 && <> ×{copies}</>}
+          {descendants.length > 0 && <details><summary>{t("reports.gpo.inherited_ou_count", { count: descendants.length })}</summary>
+            <ul>{descendants.map((child) => <li key={child.id}>{scopeName(child)}</li>)}</ul></details>}
+          {row.scope_dn && <details><summary>{t("reports.gpo.raw_data")}</summary>{boundedGpoText(row.scope_dn)}</details>}
+        </>;
+      } },
+      { key: "state", label: t("reports.gpo.link_origin"), wrap: true, render: ({ row }) => {
+        const states = [
+          row.inherited && t("reports.gpo.inherited"),
+          row.enabled === false && t("reports.gpo.configured_disabled"),
+          row.enforced === true && t("reports.gpo.enforced"),
+          (row.outcome === "blocked" || row.inheritance_blocked && row.outcome !== "linked") && t(`${prefix}.blocked.label`),
+          (row.outcome === "unknown" || row.enabled == null) && t("reports.gpo.not_observed"),
+        ].filter(Boolean);
+        return states.length ? states.join(" · ") : "—";
+      } },
+      ...(orders.size > 1 ? [{ key: "order", label: t("reports.gpo.order"), kind: "number" as const,
+        value: ({ row }: LinkGroup) => row.order }] : []),
+      { key: "wmi", label: t(`${prefix}.wmi.label`), wrap: true, render: ({ row }) => wmiFilter(row) },
+    ]}/>;
 }

@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto } from "../../api/report-v2-types";
-import { Button, DataTable, FilterChip, ReportLayout, TabList, TabPanel, Tabs, type TableColumn } from "../../design-system";
+import { Button, DataTable, DetailDrawer, FilterChip, ReportLayout, TabList, TabPanel, Tabs, type TableColumn } from "../../design-system";
 import { Icon } from "../../design-system/Icon";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
 import "../../design-system/split-report.css";
@@ -10,9 +10,10 @@ import { t } from "../../i18n";
 import { withReturnTo } from "../../app/report-v2/legacy";
 import { ReportDenied } from "../../app/report-v2/ReportDenied";
 import { FirstAdSource, isEmptyFirstAdReportResult, useFirstAdSource } from "../../app/first-ad-source";
-import { GpoPolicyCard, PolicyChanges, type Change, type PolicyRow, type PolicyTab } from "./GpoPolicyCard";
+import { GpoPolicyCard, PolicyChanges, policyTabs, type Change, type PolicyRow, type PolicyTab } from "./GpoPolicyCard";
 import { hasMismatch } from "./GpoSnapshotComparison";
 import { GpoChangePeriod, PolicyLinks, PolicyParts, periods, sides, type GpoPeriod, type LinkRow } from "./GpoPolicyTables";
+import { boundedGpoText } from "./gpo-settings";
 
 const caption = () => t("reports.gpo.title");
 const reportPath = "/app/report/ad.gpo.v2";
@@ -64,7 +65,6 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
   const focusId = initial.get("focus");
   const [previewId, setPreviewId] = useState<string | null>(null);
   const restoreLink = useRef<HTMLAnchorElement>(null);
-  const detailsAction = useRef<HTMLSpanElement>(null);
   const restored = useRef(false);
   const list = useRef<HTMLDivElement>(null);
   const data = useQuery({
@@ -132,8 +132,7 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
     setTab(key);
     setPeriod(nextPeriod);
   };
-  const detailHref = (row: PolicyRow, target: PolicyTab, captureScroll = false, exactSnapshot?: string, setting?: string | null,
-    historyPeriod?: GpoPeriod, policyDomain = effectiveDomain) => {
+  const detailHref = (row: PolicyRow, target: PolicyTab, captureScroll = false, exactSnapshot?: string, policyDomain = effectiveDomain) => {
     const back = listAddress();
     back.set("focus", row.guid!);
     if (captureScroll) {
@@ -143,7 +142,7 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
     return withReturnTo(reportAddress(new URLSearchParams({
       domain: policyDomain, policy: row.guid!, detail_tab: target,
       ...(exactSnapshot ? { snapshot: exactSnapshot } : {}),
-      ...(setting ? { setting } : {}), ...(historyPeriod ? { period: historyPeriod } : {}),
+      ...(target === "changes" ? { period } : {}),
     })), reportAddress(back));
   };
   const canOpen = (row: PolicyRow) => Boolean(effectiveDomain && row.guid);
@@ -163,10 +162,11 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
       const label = reasons.map((reason) => reasonTitle(reason.code)).filter(Boolean).join(" · ");
       return <><span className="sli-ds-cell-with-icon"><Icon name="report"/>
         {canOpen(row) ? <a ref={row.guid === focusId || row.id === focusId ? restoreLink : undefined} href={detailHref(row, "settings")}
-          onClick={(event) => { event.stopPropagation(); event.currentTarget.href = detailHref(row, "settings", true); }}>{row.display_name ?? "—"}</a> : row.display_name ?? "—"}
+          onClick={(event) => { event.stopPropagation(); event.currentTarget.href = detailHref(row, "settings", true); }}>{boundedGpoText(row.display_name) ?? "—"}</a>
+          : boundedGpoText(row.display_name) ?? "—"}
       </span>{label && <div className="sli-ds-text-muted">{label}</div>}</>;
     } },
-    { key: "parts", label: t("reports.gpo.parts"), width: "7%", hiddenByDefault: false, render: (row) => <PolicyParts policy={row}/> },
+    { key: "parts", label: t("reports.gpo.parts"), width: "17%", wrap: true, hiddenByDefault: false, render: (row) => <PolicyParts policy={row}/> },
     { key: "link_count", label: t("reports.gpo.links"), width: "8%", sortable: true, hiddenByDefault: false,
       render: (row) => jump(row, "links", row.link_count) },
     { key: "setting_count", label: t("reports.gpo.setting_count"), width: "8%", kind: "number", hiddenByDefault: false,
@@ -187,7 +187,6 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
         return mismatch ? <strong className="sli-ds-value-mismatch">{link}</strong> : link;
       },
     })),
-    { key: "owner", label: t("reports.gpo.owner"), width: "14%", hiddenByDefault: false, wrap: true, render: (row) => <>{row.owner || "—"}</> },
     { key: "modification_time", label: t("reports.gpo.modified"), width: "15%", kind: "datetime", hiddenByDefault: false, sortable: true, render: (row) => {
       const modified = row.modification_time;
       const age = observedTime - Date.parse(modified ?? "");
@@ -234,14 +233,13 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
           truncated={activeCoverage?.truncated === true} policy={(row) => {
             const id = typeof linkedDomain === "number" ? String(linkedDomain) : domain;
             return row.gpo_guid && id ? <a href={detailHref({ id: row.id, guid: row.gpo_guid, display_name: row.gpo_name ?? "" },
-              "links", false, typeof linkedSnapshot === "string" ? linkedSnapshot : undefined, undefined, undefined, id)}>{row.gpo_name || "—"}</a>
-              : row.gpo_name || "—";
+              "links", false, typeof linkedSnapshot === "string" ? linkedSnapshot : undefined, id)}>{boundedGpoText(row.gpo_name) || "—"}</a>
+              : boundedGpoText(row.gpo_name) || "—";
           }}/>
         : tab === "changes" ? <PolicyChanges changes={(active.data?.collections?.changes ?? []) as Change[]}
-          policyNames={new Map(policies.flatMap((row) => [row.id, ...(row.guid ? [row.guid] : [])].map((id) => [id, row.display_name])))}
-          incomplete={active.data?.state === "not_collected" || active.data?.state === "partial"}/>
-        : <div className={selected ? "sli-ds-split-report" : undefined} data-open={Boolean(selected) || undefined}>
-          <div ref={list} className={selected ? "sli-ds-split-report__list" : undefined}>
+          policyNames={new Map(policies.flatMap((row) => [row.id, ...(row.guid ? [row.guid] : [])].map((id) => [id, row.display_name])))}/>
+        : <>
+          <div ref={list}>
             <DataTable columns={columns} rows={windowRows} columnSample={rows} rowKey={(row) => row.id} caption={caption()}
               toolbar={<>
                 <div className="sli-ds-split-report__toolbar"><label className="sli-ds-field" data-search=""><Icon name="search"/>
@@ -253,8 +251,8 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
               </>}
               toolbarEnd={<>
                 <Button aria-pressed={compact} onClick={() => setCompact(!compact)}>{t("reports.gpo.compact")}</Button>
-                <span ref={detailsAction}><Button icon="eye" aria-pressed={Boolean(selected)} disabled={!previewCandidate}
-                  onClick={() => setPreviewId(selected ? null : previewCandidate?.guid ?? null)}>{t("reports.gpo.details")}</Button></span>
+                <Button icon="eye" aria-pressed={Boolean(selected)} disabled={!previewCandidate}
+                  onClick={() => setPreviewId(selected ? null : previewCandidate?.guid ?? null)}>{t("reports.gpo.details")}</Button>
               </>}
               density={compact ? "compact" : "standard"} canActivateRow={canOpen}
               onRowClick={(row) => setPreviewId(row.guid ?? null)}
@@ -270,11 +268,17 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
                 onPrevious: currentPage > 1 ? () => setPage(currentPage - 1) : undefined,
                 onNext: start + pageSize < rows.length ? () => setPage(currentPage + 1) : undefined }}/>
           </div>
-          {selected ? <div className="sli-ds-split-report__body"><GpoPolicyCard key={`${selected.id}:${snapshotId ?? ""}`} definition={definition} domain={effectiveDomain} backHref=""
-            initial={new URLSearchParams({ policy: selected.guid!, ...(snapshotId ? { snapshot: snapshotId } : {}) })}
-            preview={{ onClose: () => { setPreviewId(null); detailsAction.current?.querySelector("button")?.focus(); },
-              fullPage: (target, item, historyPeriod, capture) => detailHref(selected, target, capture, snapshotId, item, historyPeriod) }}/></div> : null}
-        </div>}
+          {selected && <DetailDrawer open title={boundedGpoText(selected.display_name) ?? ""}
+            subtitle={typeof observed === "string" ? <time dateTime={observed}>{formatDateTime(observed)}</time> : undefined}
+            onClose={() => setPreviewId(null)}>
+            <nav className="sli-ds-list" aria-label={t("reports.gpo.details")}>{policyTabs.map((target) =>
+              <a key={target} className="sli-ds-button" href={detailHref(selected, target, false, snapshotId)}
+                onClick={(event) => { event.currentTarget.href = detailHref(selected, target, true, snapshotId); }}>
+                {t(`reports.gpo.${target}`)} <Icon name="chevron"/>
+              </a>
+            )}</nav>
+          </DetailDrawer>}
+        </>}
     </TabPanel>
   </ReportLayout></Tabs>;
 }
