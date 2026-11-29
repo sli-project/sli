@@ -275,8 +275,11 @@ it("expands a grouped interval across the table and links only to available targ
   await userEvent.click(group);
   expect(table.getByRole("link", { name: t("file-audit.screen.problem_number", { id: "12" }) }).getAttribute("href"))
     .toBe("/app/report/security.problems?id=12");
-  const sid = table.getByText(/S-1-5-21-100000001-200000002-300000003-1199/);
-  expect(sid.closest("td")?.colSpan).toBe(6);
+  expect(table.queryByText("S-1-5-21-100000001-200000002-300000003-1199")).toBeNull();
+  expect(table.queryByText("4670 · 41607")).toBeNull();
+  await userEvent.click(table.getByRole("button", { name: t("agents.technicalDetails") }));
+  const sid = table.getByText("S-1-5-21-100000001-200000002-300000003-1199");
+  expect(sid.closest("td")?.colSpan).toBe(5);
   expect(table.getByText("4670 · 41607")).toBeTruthy();
   expect((await table.findByRole("link", { name: t("file-audit.activity.saved_record") })).getAttribute("href")).toBe("/app/events/44");
   expect(table.queryByRole("link", { name: t("file-audit.activity.object_permissions") })).toBeNull();
@@ -303,6 +306,51 @@ it("opens a stored mass-operation window with its own condition, counts and publ
     .toBe("/app/report/security.problems?id=12");
   await userEvent.click(table.getByRole("button", { name: t("file-audit.activity.expand") }));
   expect(table.getByText("C:\\Finance\\report.csv")).toBeTruthy();
+});
+
+it("collapses the 14:16 burst to one Actions row and previews five paths in Mass operations", async () => {
+  const folder = "C:\\SLI-Lab-Files\\Обмен\\burst-20261128-101623";
+  const start = "2026-11-28T14:16:23Z", end = "2026-11-28T14:16:44Z";
+  const files = Array.from({ length: 110 }, (_, index) => {
+    const path = folder + "\\doc-" + String(index + 1).padStart(3, "0") + ".txt";
+    return { path: index === 109 ? path + ".locked" : path, old_path: index === 109 ? path : undefined,
+      operation: index === 109 ? "rename" : "write", first_seen_utc: start, last_seen_utc: end };
+  });
+  const burst = {
+    id: "burst:101623", record_unit: "file_burst", operation: "write", subject_name: "example.test\\Administrator",
+    source_name: "server.example.test", share_name: "LAB-Exchange",
+    path: folder, count: 110, observed_at: end, first_seen_utc: start, last_seen_utc: end,
+    details: { window_start: start, window_end: end, distinct_files: 110 },
+    burst: { folder, operation_counts: { write: 109, rename: 1 }, files },
+  };
+  mocks.data.mockImplementation(async (key, params) => ({ ...result(key, params), items: [burst],
+    filtered_count: 1, has_more: false, next_cursor: null }));
+  mount();
+  const actions = within(await screen.findByRole("table", { name: t("file-audit.screen.actions") }));
+  expect(actions.getAllByRole("row")).toHaveLength(2);
+  expect(actions.getByText(t("file-audit.activity.file_count_many", { count: 110 }))).toBeTruthy();
+  expect(actions.getByText(folder)).toBeTruthy();
+  expect(actions.getByText(/14:16:23.*14:16:44/)).toBeTruthy();
+  expect(screen.queryByRole("group", { name: t("file-audit.screen.actions") })).toBeNull();
+  await userEvent.click(actions.getByRole("button", { name: t("file-audit.activity.expand") }));
+  const filesTable = () => within(screen.getByRole("table", { name: t("file-audit.activity.paths") }));
+  expect(filesTable().getAllByRole("row")).toHaveLength(26);
+  for (let page = 0; page < 4; page++) {
+    const next = screen.getAllByRole("button", { name: t("table.next") }).find(button => !(button as HTMLButtonElement).disabled)!;
+    await userEvent.click(next);
+  }
+  expect(filesTable().getByText(/doc-110\.txt → .*doc-110\.txt\.locked/)).toBeTruthy();
+
+  await userEvent.click(screen.getByRole("tab", { name: t("file-audit.tabs.mass-operations") }));
+  const mass = within(await screen.findByRole("table", { name: t("file-audit.tabs.mass-operations") }));
+  await userEvent.click(mass.getByRole("button", { name: t("file-audit.activity.expand") }));
+  expect(mass.getByText(folder)).toBeTruthy();
+  expect(mass.getByText(/109.*1/)).toBeTruthy();
+  const paths = within(mass.getByRole("list", { name: t("file-audit.activity.paths") }));
+  expect(paths.getAllByRole("listitem")).toHaveLength(5);
+  expect(paths.getByText(files[0].path)).toBeTruthy();
+  await userEvent.click(mass.getByRole("button", { name: t("file-audit.activity.show_all_paths", { count: 110 }) }));
+  expect(filesTable().getAllByRole("row")).toHaveLength(26);
 });
 
 it("shows the missing schedule without a measured count or download", async () => {
