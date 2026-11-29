@@ -1,0 +1,141 @@
+using System.Text.Json.Nodes;
+using Sli.Gpo.SnapshotModel;
+using static Sli.Server.Gpo.GpoJson;
+using static Sli.Server.Gpo.GpoPolicyCard;
+
+namespace Sli.Server.Gpo;
+
+internal static class GpoSettings
+{
+    private const string Masked = "значение скрыто";
+    private static readonly Dictionary<string, Guid> AuditGuidsByName = Metadata["audit_subcategories"]!.AsObject().ToDictionary(
+        entry => entry.Value.Text("name"),
+        entry => Guid.Parse($"0cce{entry.Key}-69ae-11d9-bed3-505054503030"),
+        StringComparer.OrdinalIgnoreCase);
+
+    internal static IEnumerable<JsonObject> RowsFor(IEnumerable<JsonObject> settings)
+    {
+        foreach (var group in settings.Where(row => row.Text("side") is "computer" or "user")
+                     .GroupBy(row => (Side: row.Text("side"), Extension: row.Text("extension"))))
+        {
+            var rows = group.ToArray();
+            foreach (var row in AuditRows(rows.Where(IsAudit).ToArray()))
+                yield return row;
+            foreach (var legacy in rows.Where(IsRegistry).GroupBy(row => Parent(row, "RegistrySetting")))
+                foreach (var row in LegacyRegistry(legacy.ToArray()))
+                    yield return row;
+            foreach (var legacy in rows.Where(IsAccount).GroupBy(row => Parent(row, "Account")))
+                foreach (var row in LegacyAccounts(legacy.ToArray()))
+                    yield return row;
+            foreach (var row in rows.Where(row => !IsAudit(row) && !IsRegistry(row) && !IsAccount(row) && !MetadataRow(row)))
+                yield return Project(row);
+        }
+    }
+
+    private static bool MetadataRow(JsonObject row) => Leaf(row) is "blocked" or "admsetting" or "extension" || InPath(row, "Display");
+
+    private static bool InPath(JsonObject row, string segment) =>
+        row.Text("category").Equals(segment, StringComparison.OrdinalIgnoreCase)
+        || row.Text("path").Split('/').Contains(segment, StringComparer.OrdinalIgnoreCase);
+
+    private static string Parent(JsonObject row, string segment)
+    {
+        var parts = row.Text("path").Split('/');
+        var index = System.Array.FindIndex(parts, part => part.Equals(segment, StringComparison.OrdinalIgnoreCase));
+        return index < 0 ? segment : string.Join('/', parts.Take(index + 1));
+    }
+
+    private static bool IsAudit(JsonObject row) => InPath(row, "AuditSetting") || Leaf(row) is "subcategoryname" or "subcategoryguid";
+    private static bool IsRegistry(JsonObject row) => InPath(row, "RegistrySetting");
+    private static bool IsAccount(JsonObject row) => InPath(row, "Account");
+    private static string Leaf(JsonObject row) => row.Text("setting_name").ToLowerInvariant();
+    private static string Value(JsonObject row) => row.Text("value_display");
+    private static bool HasMode(JsonObject row) => row["audit_mode"] is JsonValue value
+        && value.TryGetValue<string>(out var mask) && mask is "0" or "1" or "2" or "3" or "4";
+
+    private static Guid? AuditIdentity(string value)
+    {
+        if (Guid.TryParse(value, out var guid)) return guid;
+        string name = value.Trim();
+        if (name.StartsWith("Audit ", StringComparison.OrdinalIgnoreCase)) name = name["Audit ".Length..];
+        return AuditGuidsByName.TryGetValue(name, out guid) ? guid : null;
+    }
+
+    private static IEnumerable<JsonObject> AuditRows(JsonObject[] rows)
+    {
+        var guids = rows.Where(row => Leaf(row) == "subcategoryguid").ToArray();
+        var names = rows.Where(row => Leaf(row) == "subcategoryname").ToArray();
+        var knownGuids = guids.Select(row => AuditIdentity(Value(row))).ToHashSet();
+        // Historical leaves have no parent IDs. Pair only names that resolve to a collected GUID.
+        var identities = guids.Concat(names.Where(row => AuditIdentity(Value(row)) is not Guid guid || !knownGuids.Contains(guid))).ToArray();
+        var modes = rows.Where(row => Leaf(row) is "settingvalue" or "inclusionsetting").ToArray();
+        foreach (var row in identities)
+        {
+            var result = Project(row);
+            result["category"] = "AuditSetting";
+            result["path"] = "AuditSetting";
+            result["setting_name"] = Leaf(row) == "subcategoryguid" && Guid.TryParse(Value(row), out var guid)
+                ? JsonValue.Create(guid.ToString("D")) : Bounded(row["value_display"]);
+            result["value_display"] = HasMode(row) ? row["audit_mode"]!.DeepClone()
+                : identities.Length == 1 && modes.Length == 1 ? Bounded(modes[0]["value_display"]) : null;
+            yield return result;
+        }
+    }
+
+    private static IEnumerable<JsonObject> LegacyRegistry(JsonObject[] rows)
+    {
+        var keys = rows.Where(row => Leaf(row) is "keypath" or "key").ToArray();
+        var names = rows.Where(row => Leaf(row) == "valuename" || Leaf(row) == "name"
+            && row.Text("path").EndsWith("/Value/Name", StringComparison.OrdinalIgnoreCase)).ToArray();
+        var values = rows.Where(row => Leaf(row) is "value" or "number" or "string" or "data" or "valuedata").ToArray();
+        var labels = rows.Where(row => Leaf(row) is "name" or "policyname" or "displayname").Except(names).ToArray();
+        if (keys.Length == 1 && names.Length <= 1 && labels.Length <= 1 && values.Length <= 1)
+        {
+            string key = Value(keys[0]);
+            string name = names.Length == 1 ? Value(names[0]) : "";
+            string label = labels.Length == 1 ? Value(labels[0]) : "";
+            string path = name.Length == 0 ? key : key.TrimEnd('\\') + "\\" + name;
+            JsonNode? value = values.Length == 1 ? Bounded(values[0]["value_display"]) : null;
+            if (key == Masked || name == Masked || label == Masked)
+            {
+                path = "";
+                label = "";
+                value = JsonValue.Create(Masked);
+            }
+            else if (GpoSnapshotDocument.IsSensitiveField(path) || GpoSnapshotDocument.IsSensitiveField(label))
+                value = JsonValue.Create(Masked);
+            var result = Project(keys[0]);
+            result["category"] = "Registry";
+            result["path"] = Bounded(JsonValue.Create(path));
+            result["setting_name"] = Bounded(JsonValue.Create(label));
+            result["value_display"] = value;
+            yield return result;
+            yield break;
+        }
+        // Retained paths have no indices. Keep fragments whose common parent is ambiguous.
+        foreach (var row in rows.Where(row => !MetadataRow(row)))
+            yield return Project(row);
+    }
+
+    private static IEnumerable<JsonObject> LegacyAccounts(JsonObject[] rows)
+    {
+        var names = rows.Where(row => Leaf(row) == "name").ToArray();
+        var values = rows.Where(row => Leaf(row) is "settingnumber" or "settingboolean" or "settingstring").ToArray();
+        if (names.Length == 1 && values.Length <= 1 && Value(names[0]) != Masked)
+        {
+            var result = Project(names[0]);
+            result["category"] = "Account Policy";
+            result["path"] = "";
+            result["setting_name"] = Bounded(names[0]["value_display"]);
+            result["value_display"] = values.Length != 1 ? null : GpoSnapshotDocument.IsSensitiveField(Value(names[0]))
+                ? JsonValue.Create(Masked) : Bounded(values[0]["value_display"]);
+            yield return result;
+            yield break;
+        }
+        foreach (var row in rows.Where(row => !MetadataRow(row)))
+            yield return Project(row);
+    }
+
+    private static JsonObject Project(JsonObject row) => new(new[] { "id", "side", "extension", "category", "path", "setting_name", "value_display" }
+        .Where(row.ContainsKey).Select(key => KeyValuePair.Create(key, Bounded(row[key]))));
+}
