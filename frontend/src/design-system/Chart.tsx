@@ -87,7 +87,7 @@ export function buildChartOption(spec: ChartSpec, colors: { text: string; muted:
   const days = spec.series[0]?.points.map((point) => point.x) ?? [];
   if (days.length && days.every((x) => /^\d{4}-\d{2}-\d{2}$/.test(x))) {
     const dual = spec.series.length === 2 && !spec.stacked && !spec.series.some((series) => series.style);
-    const valueAxis = { type: "value", ...axisStyle, ...(spec.unit ? { name: spec.unit, minInterval: 1, nameTextStyle: { color: colors.muted } } : {}) };
+    const valueAxis = { type: "value", ...axisStyle, ...(spec.unit ? { name: spec.unit, minInterval: 1, nameTextStyle: { color: colors.muted, align: "left" } } : {}) };
     return {
       ...base,
       legend: legend && spec.unit ? { ...legend, data: spec.series.map(({ name, style }) => ({

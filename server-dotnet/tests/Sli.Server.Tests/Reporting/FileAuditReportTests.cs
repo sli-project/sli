@@ -696,8 +696,18 @@ public sealed class FileAuditReportTests
         await using var h = await ReportFixture.Start(Facts("actions"),new ReportDefinitionRegistry().Get("file-audit.actions"),nativeReader:new FileAuditReportReader(db));
         string path = "/api/v2/reports/file-audit.actions/data?period=custom&from=2026-01-01T00:00:00Z&to=2026-01-02T00:00:00Z";
         using var r = await h.Client.GetAsync(path,TestContext.Current.CancellationToken); string cursor = (await ReportFixture.Body(r))["next_cursor"]!.GetValue<string>(); Assert.DoesNotContain("row-1",cursor);
-        using var next = await h.Client.GetAsync(path + "&cursor=" + Uri.EscapeDataString(cursor),TestContext.Current.CancellationToken); Assert.Equal(HttpStatusCode.OK,next.StatusCode); Assert.Equal("row-1",((JsonObject)db.Last![8]!)["id"]!.GetValue<string>());
-        using var altered = await h.Client.GetAsync(path + "&operation=write&cursor=" + Uri.EscapeDataString(cursor),TestContext.Current.CancellationToken); Assert.Equal(HttpStatusCode.BadRequest,altered.StatusCode); Assert.Equal(2,db.Pages);
+        int pagesBeforeNext = db.Pages;
+        using var next = await h.Client.GetAsync(path + "&cursor=" + Uri.EscapeDataString(cursor), TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, next.StatusCode);
+        Assert.Equal(pagesBeforeNext + 1, db.Pages);
+        Assert.Equal("row-1", ((JsonObject)db.Last![8]!)["id"]!.GetValue<string>());
+
+        int opensBeforeAltered = db.Opens;
+        using var altered = await h.Client.GetAsync(path + "&operation=write&cursor=" + Uri.EscapeDataString(cursor), TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.BadRequest, altered.StatusCode);
+        Assert.Equal("invalid_cursor", (await ReportFixture.Body(altered))["error"]!.GetValue<string>());
+        Assert.Equal(opensBeforeAltered, db.Opens);
+        Assert.Equal(pagesBeforeNext + 1, db.Pages);
     }
     [Fact] public void Permission_group_inventory_preserves_unknown_masks_and_employee_filter()
     {

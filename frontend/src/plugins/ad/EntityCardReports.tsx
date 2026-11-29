@@ -30,8 +30,8 @@ export function useEntityOpenProblems(scope: EntityScope | null, allowed: boolea
   };
 }
 
-export function EntityChangesLink({ scope, bounds, timeZone, returnTo }: {
-  scope: EntityScope; bounds: Bounds; timeZone: string; returnTo: string;
+export function EntityChangesLink({ scope, bounds, timeZone, returnTo, hideZero = false }: {
+  scope: EntityScope; bounds: Bounds; timeZone: string; returnTo: string; hideZero?: boolean;
 }) {
   const params = new URLSearchParams({ ...scope, ...bounds, period: "custom", changes_view: "all", repeat_mode: "collapsed", tz: timeZone });
   const query = useQuery({
@@ -41,6 +41,7 @@ export function EntityChangesLink({ scope, bounds, timeZone, returnTo }: {
     retry: false,
   });
   const count = query.isError || query.data?.state === "error" ? null : query.data?.filtered_count;
+  if (hideZero && (query.isPending || count === 0)) return null;
   return <a href={withReturnTo(`/app/report/security.events.chains?${params}`, returnTo)}>
     {count == null ? t("reports.ad.users.card.object_changes") : t("entities.card.changesCount", { count: formatNumber(count) })} →
   </a>;

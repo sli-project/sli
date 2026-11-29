@@ -66,6 +66,23 @@ public sealed class DomainChangesColdFactsTests
     }
 
     [Fact]
+    public void Domain_change_names_decode_escaped_text_and_preserve_directory_identifiers()
+    {
+        var member = new JsonObject { ["name"] = @"CN=\u0410\u043D\u043D\u0430\, Test,OU=Users,DC=example,DC=test" };
+        DomainChangeNames.AddDisplayName(member);
+        Assert.Equal("Анна, Test", AdJson.Text(member, "display_name"));
+        Assert.Equal(AdJson.Text(member, "name"), AdJson.Text(member, "distinguished_name"));
+        var account = new JsonObject { ["name"] = Actor, ["sid"] = Actor };
+        DomainChangeNames.AddDisplayName(account);
+        Assert.Null(account["display_name"]);
+        Assert.Equal(Actor, AdJson.Text(account, "sid"));
+        Assert.Equal(512, DomainChangeNames.DisplayText(new string('a', 900))!.Length);
+        Assert.Equal("version_number", DomainChangeNames.AttributeKey("versionNumber"));
+        var audit = AdSecurityHydration.Change(4719, new JsonObject { ["AuditPolicyChanges"] = "%%8449" });
+        Assert.Equal("%%8449", AdJson.Text(audit, "observed_value"));
+    }
+
+    [Fact]
     public async Task Compact_facts_survive_hot_and_legacy_removal_with_fields_filters_and_cursor()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -84,7 +101,8 @@ public sealed class DomainChangesColdFactsTests
             create table storage_v2_keywords(id bigint primary key,value text);
             create table events_v2_core(id bigint primary key,domain_id bigint,server_id bigint,channel_id bigint,provider_id bigint,keywords_id bigint,event_record_id bigint,event_id integer,time_created_utc timestamptz,subject_user_sid text,subject_user_name text,target_user_sid text,target_user_name text,source_core_sha256 bytea,ip_address text,workstation_name text);
             create table event_facts_v2(event_id bigint primary key,account_target_sid text,account_target_name text,membership_member_sid text,membership_member_name text,account_name_before text,account_name_after text,result_code text,source_facts_sha256 bytea);
-            create table entities_v2(id bigint primary key,domain_id bigint);
+            create table entities_v2(id bigint primary key,domain_id bigint,display_name text,entity_type_id bigint);
+            create table storage_v2_entity_type(id bigint primary key,value text);
             create table ad_context_entity_aliases(domain_id bigint,entity_id bigint,alias_type text,normalized_value text);
             create function entity_v2_is_active(bigint) returns boolean language sql immutable as $$select true$$;
             create table semantic_processing_outbox(source_event_id bigint,job_kind text,status text);
@@ -308,28 +326,51 @@ public sealed class DomainChangesColdFactsTests
         watch.Restart();
         var lab = await current.ReadAsync(labRequest with { ChangeProblemDomains = [7] }, false, ct);
         watch.Stop();
-        TestContext.Current.TestOutputHelper?.WriteLine($"Domain changes, 11 retained lockouts across 15 h 03 min: {watch.Elapsed.TotalMilliseconds:F1} ms");
+        TestContext.Current.TestOutputHelper?.WriteLine($"Domain changes, 12 retained lockouts across 15 h 03 min: {watch.Elapsed.TotalMilliseconds:F1} ms");
         var guest = Assert.Single(lab["items"]!.AsArray())!.AsObject();
         Assert.Equal(4740L, AdJson.Int(guest, "event_id"));
-        Assert.Equal(11L, AdJson.Int(guest, "repeat_count"));
+        Assert.Equal(12L, AdJson.Int(guest, "repeat_count"));
         Assert.Equal(lockoutsFrom, guest.Time("first_seen_utc"));
         Assert.Equal(lockoutsTo, guest.Time("time_created_utc"));
         Assert.Equal(1L, AdJson.Int(lab["change_counts"], "accounts"));
         Assert.Equal(1L, AdJson.Int(lab, "filtered_count"));
         Assert.Equal("client.example.test", AdJson.Text(guest["caller_computer"], "hostname"));
         Assert.Equal("192.0.2.24", AdJson.Text(guest, "source_ip"));
-        Assert.Equal(216010L, AdJson.Int(guest, "event_record_id"));
-        Assert.Equal(1689L, AdJson.Int(guest["change_problem"], "id"));
-        Assert.Equal("high", AdJson.Text(guest["change_problem"], "severity"));
+        Assert.Equal(216011L, AdJson.Int(guest, "event_record_id"));
+        Assert.Equal(1692L, AdJson.Int(guest["change_problem"], "id"));
+        Assert.Equal("critical", AdJson.Text(guest["change_problem"], "severity"));
         Assert.Null(Assert.Single((await current.ReadAsync(labRequest, false, ct))["items"]!.AsArray())!["change_problem"]);
         var labMembers = await current.ReadAsync(labRequest with
         {
             ChangeProblemDomains = [7],
-            Filters = new JsonObject { ["changes_view"] = "all", ["repeat_mode"] = "collapsed", ["batch"] = 6010L },
+            Filters = new JsonObject { ["changes_view"] = "all", ["repeat_mode"] = "collapsed", ["batch"] = 6011L },
         }, false, ct);
         var allLockouts = labMembers["items"]!.AsArray();
-        Assert.Equal(11, allLockouts.Count);
-        Assert.Equal(6000L, AdJson.Int(Assert.Single(allLockouts, item => item!["change_problem"] is not null), "event_db_id"));
+        Assert.Equal(12, allLockouts.Count);
+        Assert.Equal(new long[] { 6011, 6000 }, allLockouts.Where(item => item!["change_problem"] is not null)
+            .Select(item => AdJson.Int(item, "event_db_id")));
+
+        await AdJson.ReadAsync(db, """
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,event_record_id)
+            select 6150+n,$1::timestamptz+n*interval '1 second',4719,domain_id,actor,target,source,computer,method,outcome,
+                jsonb_build_object('AuditPolicyChanges',delta,'SubcategoryGuid',subcategory),216100+n
+            from event_cold_facts cross join (values (0,'%%8449','one'),(1,'%%8450','two'),(2,'%%8451','three'))
+                audit(n,delta,subcategory) where event_id=1;
+            """, ct, lockoutsTo.UtcDateTime.AddMinutes(3));
+        await PostCollectionPostgres.Sql(db, """
+            insert into findings_active values (1693,'fixture.audit','high',7,true);
+            insert into finding_event_details337 values (6150,1693),(6151,1693);
+            """, ct);
+        var auditFilters = new JsonObject { ["changes_view"] = "audit", ["repeat_mode"] = "collapsed" };
+        var auditRequest = Request(filters: auditFilters) with { Period = labWindow, ChangeProblemDomains = [7] };
+        var auditPage = await current.ReadAsync(auditRequest, false, ct);
+        Assert.Equal(2L, AdJson.Int(auditPage, "filtered_count"));
+        var auditBatch = Assert.Single(auditPage["items"]!.AsArray(), item => AdJson.Int(item, "repeat_count") == 2);
+        Assert.Equal(1693L, AdJson.Int(auditBatch!["change_problem"], "id"));
+        Assert.True(auditBatch["audit_problem_batch"]!.GetValue<bool>());
+        auditFilters["batch"] = AdJson.Int(auditBatch, "event_db_id");
+        var auditMembers = await current.ReadAsync(auditRequest, false, ct);
+        Assert.Equal(new[] { "%%8450", "%%8449" }, auditMembers["items"]!.AsArray().Select(item => AdJson.Text(item!["change"], "observed_value")));
 
         await AdJson.ReadAsync(db, """
             insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,event_record_id)
@@ -371,7 +412,7 @@ public sealed class DomainChangesColdFactsTests
             create table ad_snapshot_change_history(observed_at timestamptz, record_id text, batch_id text, manifest_id uuid,
                 domain_id bigint, family text, record_kind text, payload_json text, object_id text, attribute text,
                 before_value text, after_value text);
-            insert into entities_v2 values(15,7);
+            insert into entities_v2(id,domain_id) values(15,7);
             """, ct);
         await AdJson.ReadAsync(db, "insert into ad_context_entity_aliases values(7,15,'object_sid',$1),(7,15,'object_guid',$2)", ct, Target.ToLowerInvariant(), guid);
         string batchId = new('c', 64);
@@ -406,6 +447,30 @@ public sealed class DomainChangesColdFactsTests
         });
         Assert.Equal("description", AdJson.Text(directory, "attribute"));
         Assert.Equal("Directory service", AdJson.Text(directory, "observed_value"));
+
+        const string policyGuid = "55555555-1111-4222-9000-555555555559";
+        await PostCollectionPostgres.Sql(db, """
+            insert into storage_v2_entity_type values(20,'gpo');
+            insert into entities_v2 values(21,7,'Password policy',20),(22,8,'Other domain policy',20);
+            """, ct);
+        await AdJson.ReadAsync(db, "insert into ad_context_entity_aliases values(7,21,'object_guid',$1),(8,22,'object_guid',$1)", ct, policyGuid);
+        await SeedCompact(db, [directoryChange with
+        {
+            EventId = 5505, Target = policyGuid, Time = start.UtcDateTime.AddMinutes(12),
+            Fields = new Dictionary<string, string?>
+            {
+                ["ObjectDN"] = $"CN={{{policyGuid}}},CN=Policies,DC=example,DC=test",
+                ["AttributeLDAPDisplayName"] = "versionNumber", ["AttributeValue"] = "3"
+            }
+        }], ct);
+        var gpoRequest = Request(filters: new JsonObject { ["changes_view"] = "accounts", ["event_db_id"] = 5505 }) with { Period = window };
+        var gpo = await current.ReadAsync(gpoRequest, false, ct);
+        Assert.Null(Assert.Single(gpo["items"]!.AsArray())!["affected_account"]!["display_name"]);
+        var namedGpo = await current.ReadAsync(gpoRequest with { IncludeChangeGpoNames = true }, false, ct);
+        var policy = Assert.Single(namedGpo["items"]!.AsArray())!;
+        Assert.Equal("Password policy", AdJson.Text(policy["affected_account"], "display_name"));
+        Assert.Equal("version_number", AdJson.Text(policy["change"], "attribute_key"));
+        Assert.Equal("3", AdJson.Text(policy["change"], "observed_value"));
 
         await SeedCompact(db, [
             accountChange with { EventId = 5502, Target = Member },

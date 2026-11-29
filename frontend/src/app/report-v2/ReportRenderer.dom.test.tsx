@@ -727,7 +727,7 @@ it.each(["ru", "en"] as const)("routes File Servers views to their declared data
     ["permission-changes", "file-audit.tabs.permission-changes", "file-audit.screen.empty_permission_changes"],
     ["access-denials", "file-audit.tabs.access-denials", "file-audit.activity.no_denials"],
     ["out-of-hours", "file-audit.tabs.out-of-hours", "file-audit.activity.no_out_of_hours"],
-    ["permissions", "file-audit.screen.permissions", "file-audit.workspace.audit_missing"],
+    ["permissions", "file-audit.screen.permissions", "file-audit.screen.empty_permissions"],
     ["audit-state", "file-audit.tabs.audit-state"],
   ] as const;
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
