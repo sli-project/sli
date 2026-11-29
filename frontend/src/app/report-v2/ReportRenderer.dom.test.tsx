@@ -570,7 +570,9 @@ it.each(["ru", "en"] as const)("links a file action to Problems and opens its re
   expect(table.getByRole("link", { name: t("file-audit.screen.problem_number", { id: "7" }) }).getAttribute("href"))
     .toBe("/app/report/security.problems?id=7");
   expect(table.getByText(t("file-audit.workspace.interval"), { selector: "dt" }).closest("td")?.colSpan).toBeGreaterThan(1);
-  expect(table.getByText(/4663.*40123/)).toBeTruthy();
+  expect(table.queryByText("4663 · 40123")).toBeNull();
+  await userEvent.click(table.getByRole("button", { name: t("agents.technicalDetails") }));
+  expect(table.getByText("4663 · 40123")).toBeTruthy();
 });
 
 it.each([
@@ -1906,147 +1908,69 @@ it("shows only the four non-overlapping Computers activity choices and sends the
   await waitFor(() => expect(requested.some((url) => url.includes("activity=over_90_days"))).toBe(true));
 });
 
-it.each([
-  ["en", "The Active Directory comparison found no computer changes."],
-  ["ru", "Сравнение данных Active Directory не выявило изменений компьютеров."],
-] as const)("shows one empty state for computer changes (%s)", async (locale, message) => {
-  setLocale(locale);
-  const raw = { ...adDefinitions["ad.computers.v6"].declaration, filter_options: {} };
-  const body = page({ report_key: raw.key, state: "empty", items: [], filtered_count: 0 });
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
-    Response.json(String(input).includes("/data?") ? body : raw)));
-  window.history.replaceState(null, "", `/app/report/${raw.key}?tab=changes`);
-  renderReport(raw.key);
-  const empty = await screen.findByText(message);
-  expect(empty.closest('[data-state="empty"][role="status"]')?.textContent).toBe(message);
-  expect(screen.queryByRole("table")).toBeNull();
-});
-
-function mockDomainChangesAccess(allowed: boolean, platformOwner = true) {
+function mockDomainChangesAccess(allowed: boolean) {
   vi.spyOn(appContext, "useEffectiveAccess").mockReturnValue({
-    api_version: "v4", evaluated_at_utc: "2026-11-29T00:00:00Z", preview: false, platform_owner: platformOwner,
+    api_version: "v4", evaluated_at_utc: "2026-11-29T00:00:00Z", preview: false, platform_owner: true,
     subject: { type: "user", username: "report-test", coarse_role: "operator" },
     groups: [], packages: [], package_explain: [], capabilities: [], capability_explain: {},
     reports: [{ report_key: "security.events.chains", target_path: "/app/report/security.events.chains", allowed,
       version: 1, name: "Domain changes", owner: "", purpose: "", dataset_key: "security.events.chains", dataset_version: 1,
       sensitivity: "", status: "published", explanation: "", missing_capabilities: [], field_categories: [],
-      allowed_actions: allowed ? ["view"] : [], scopes: [platformOwner ? { kind: "all" } : { kind: "domain", ids: [3] }], sources: [], pinned: false }],
+      allowed_actions: allowed ? ["view"] : [], scopes: [{ kind: "all" }], sources: [], pinned: false }],
     allowed_report_count: allowed ? 1 : 0, navigation: [], explicit_denies: { packages: [], capabilities: [], reports: [] },
   });
 }
 
 it.each([
-  ["en", "Computer change history is unavailable until data from two Active Directory collections can be compared.", "Domain changes"],
-  ["ru", "История изменений компьютеров появится, когда можно будет сравнить данные двух сборов Active Directory.", "Изменения в домене"],
-] as const)("explains missing computer history and links to domain events in the selected domain (%s)", async (locale, message, link) => {
+  ["en", true, "Changes", "Domain changes"],
+  ["ru", true, "Изменения", "Изменения в домене"],
+  ["en", false, "Changes", "Domain changes"],
+] as const)("replaces the computer Changes tab with a scoped card link (%s, allowed=%s)", async (locale, allowed, changesTab, link) => {
   setLocale(locale);
-  mockDomainChangesAccess(true);
-  const raw = { ...adDefinitions["ad.computers.v6"].declaration, filter_options: { domain: [{ value: "2", label: "demo.example" }] } };
-  const body = page({ report_key: raw.key, state: "not_collected", items: [],
-    coverage: { domains: [{ domain_id: 2, domain_name: "demo.example", state: "partial" }],
-      comparison_missing_domains: ["demo.example"], history_mode: "latest_compatible_agent_pair" } });
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
-    Response.json(String(input).includes("/data?") ? body : raw)));
-  window.history.replaceState(null, "", `/app/report/${raw.key}?tab=changes&domain=2&q=hidden-by-search`);
-  renderReport(raw.key);
-  const status = (await screen.findByText(message)).closest('[role="status"]')!;
-  expect(within(status as HTMLElement).getByRole("link", { name: link }).getAttribute("href"))
-    .toBe("/app/report/security.events.chains?domain=2");
-  expect(screen.queryByRole("button", { name: /clear search|очистить поиск/i })).toBeNull();
-  expect(screen.queryByRole("table")).toBeNull();
-});
-
-it("opens domain changes in the report's accessible domains for a scoped operator", async () => {
-  setLocale("en");
-  mockDomainChangesAccess(true, false);
+  mockDomainChangesAccess(allowed);
   const raw = { ...adDefinitions["ad.computers.v6"].declaration, filter_options: {} };
-  const body = page({ report_key: raw.key, state: "not_collected", items: [] });
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
-    Response.json(String(input).includes("/data?") ? body : raw)));
-  window.history.replaceState(null, "", `/app/report/${raw.key}?tab=changes&domain=2`);
-  renderReport(raw.key);
-  expect((await screen.findByRole("link", { name: "Domain changes" })).getAttribute("href"))
-    .toBe("/app/report/security.events.chains?scope=all");
-});
-
-it("explains when there are no accessible domains to compare computer changes", async () => {
-  setLocale("en");
-  const raw = { ...adDefinitions["ad.computers.v6"].declaration, filter_options: {} };
-  const body = page({ report_key: raw.key, state: "empty", items: [], filtered_count: 0, domains: [] });
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
-    Response.json(String(input).includes("/data?") ? body : raw)));
-  window.history.replaceState(null, "", `/app/report/${raw.key}?tab=changes&scope=all`);
-  renderReport(raw.key);
-  expect(await screen.findByText("No domains are available for comparison. Check that the domain is connected and that you have access.")).toBeTruthy();
-  expect(screen.queryByText("The Active Directory comparison found no computer changes.")).toBeNull();
-});
-
-it("provides refresh guidance when domain changes are forbidden", async () => {
-  setLocale("en");
-  mockDomainChangesAccess(false);
-  const raw = { ...adDefinitions["ad.computers.v6"].declaration, filter_options: {} };
-  const body = page({ report_key: raw.key, state: "not_collected", items: [] });
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
-    Response.json(String(input).includes("/data?") ? body : raw)));
-  window.history.replaceState(null, "", `/app/report/${raw.key}?tab=changes&domain=2`);
-  renderReport(raw.key);
-  expect(await screen.findByText("Refresh the report when new data is available.")).toBeTruthy();
-  expect(screen.queryByRole("link", { name: "Domain changes" })).toBeNull();
-});
-
-it.each([[403, "link", "My access"], [500, "button", "Retry"]] as const)(
-  "reports computer change request failure %s through the normal error state", async (status, role, action) => {
-    setLocale("en");
-    const raw = { ...adDefinitions["ad.computers.v6"].declaration, filter_options: {} };
-    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input).includes("/data?")
-      ? Response.json({}, { status }) : Response.json(raw)));
-    window.history.replaceState(null, "", `/app/report/${raw.key}?tab=changes&domain=2`);
-    renderReport(raw.key);
-    expect(within(await screen.findByRole("alert")).getByRole(role, { name: action })).toBeTruthy();
-    expect(screen.queryByRole("status")).toBeNull();
-  });
-
-it("clears a computer change search with no matches while retaining the domain and tab", async () => {
-  setLocale("en");
-  const raw = { ...adDefinitions["ad.computers.v6"].declaration, filter_options: {} };
-  const body = page({ report_key: raw.key, state: "empty", items: [], filtered_count: 0 });
+  const body = page({ report_key: raw.key, items: [{ entity_id: 7, domain_id: 2, display_name: "PC-TEST" }] });
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     requested.push(url);
     return Response.json(url.includes("/data?") ? body : raw);
   }));
-  window.history.replaceState(null, "", `/app/report/${raw.key}?tab=changes&domain=2&q=absent-host`);
+  window.history.replaceState(null, "", "/app/report/ad.computers.v6?tab=computers&domain=2");
   renderReport(raw.key);
-  const status = (await screen.findByText("No computer changes match your search.")).closest('[role="status"]')!;
-  await userEvent.click(within(status as HTMLElement).getByRole("button", { name: "Clear search" }));
-  await screen.findByText("The Active Directory comparison found no computer changes.");
-  const searches = requested.filter((url) => url.includes("/data?")).map((url) => new URL(url, window.location.origin).searchParams);
-  expect(searches.map((search) => [search.get("tab"), search.get("domain"), search.get("q")]))
-    .toEqual([["changes", "2", "absent-host"], ["changes", "2", null]]);
+  await userEvent.click(await screen.findByRole("button", { name: "PC-TEST" }));
+  const card = within(await screen.findByRole("complementary", { name: "PC-TEST" }));
+  expect(screen.queryByRole("tab", { name: changesTab })).toBeNull();
+  if (allowed) {
+    const href = new URL(card.getByRole("link", { name: new RegExp(link) }).getAttribute("href")!, window.location.origin);
+    expect(href.pathname).toBe("/app/report/security.events.chains");
+    expect(href.searchParams.get("domain")).toBe("2");
+    expect(href.searchParams.get("entity_id")).toBe("7");
+  } else {
+    expect(card.queryByRole("link", { name: new RegExp(link) })).toBeNull();
+    expect(requested.some((url) => url.includes("/security.events.chains/"))).toBe(false);
+  }
 });
 
-it.each([
-  ["partial", "The Active Directory comparison covers only part of the selected data."],
-  ["stale", "The latest Active Directory data is out of date."],
-] as const)("does not report zero computer changes for a rowless %s result", async (state, message) => {
-  setLocale("en");
-  const raw = { ...adDefinitions["ad.computers.v6"].declaration, filter_options: {} };
-  const body = page({ report_key: raw.key, state, items: [], filtered_count: 0 });
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
-    Response.json(String(input).includes("/data?") ? body : raw)));
-  window.history.replaceState(null, "", `/app/report/${raw.key}?tab=changes&domain=2`);
-  renderReport(raw.key);
-  expect((await screen.findByText(message)).closest('[role="status"]')).toBeTruthy();
-  expect(screen.queryByText("The Active Directory comparison found no computer changes.")).toBeNull();
-});
+it.each([[403, "link", "My access"], [500, "button", "Retry"]] as const)(
+  "reports computer inventory request failure %s through the normal error state", async (status, role, action) => {
+    setLocale("en");
+    const raw = { ...adDefinitions["ad.computers.v6"].declaration, filter_options: {} };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input).includes("/data?")
+      ? Response.json({}, { status }) : Response.json(raw)));
+    window.history.replaceState(null, "", "/app/report/ad.computers.v6?tab=computers&domain=2");
+    renderReport(raw.key);
+    expect(within(await screen.findByRole("alert")).getByRole(role, { name: action })).toBeTruthy();
+    expect(screen.queryByRole("status")).toBeNull();
+  });
 
 it.each(["ru", "en"] as const)("keeps user and computer inventories free of source warnings and view notes (%s)", async (locale) => {
   setLocale(locale);
   for (const [key, tab] of [["ad.users.v2", "all"], ["ad.computers.v6", "computers"]]) {
+    const identity = key === "ad.computers.v6" ? "display_name" : "name";
     const raw: ReportDefinitionDto = { ...definition, key, params: [], presets: [],
-      columns: [{ key: "name", label: "Object", path: "name", kind: "text" }],
+      columns: [{ key: identity, label: "Object", path: identity, kind: "text" }],
       views: [{ key: tab, kind: "table", note: "Synthetic inventory note" }] };
-    const body = page({ report_key: key, state: "partial", items: [{ id: 1, name: "synthetic-object", sam: "synthetic-object" }],
+    const body = page({ report_key: key, state: "partial", items: [{ id: 1, [identity]: "synthetic-object", sam: "synthetic-object" }],
       coverage: { domains: [{ domain_name: "warning.example.test", observed_at_utc: null, state: "not_collected" }],
         truncated: true, events_truncated: true, computer_snapshot_observed_at_utc: "2020-01-01T00:00:00Z" } });
     window.history.replaceState(null, "", `/app/report/${key}?tab=${tab}`);

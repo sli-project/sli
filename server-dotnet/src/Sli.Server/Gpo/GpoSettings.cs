@@ -27,8 +27,14 @@ internal static class GpoSettings
             foreach (var legacy in rows.Where(IsAccount).GroupBy(row => Parent(row, "Account")))
                 foreach (var row in LegacyAccounts(legacy.ToArray()))
                     yield return row;
-            foreach (var row in rows.Where(row => !IsAudit(row) && !IsRegistry(row) && !IsAccount(row) && !MetadataRow(row)))
-                yield return Project(row);
+            foreach (var legacy in rows.Where(IsLegacyRight).GroupBy(row => Parent(row, "UserRightsAssignment")))
+                foreach (var row in Rights(legacy.ToArray()))
+                    yield return row;
+
+            foreach (var row in rows.Where(row => !IsAudit(row) && !IsRegistry(row) && !IsAccount(row) && !IsLegacyRight(row) && !MetadataRow(row)))
+                yield return row.Text("category") == "Registry"
+                    ? Registry(row, row.Text("path"), row.Text("setting_name"), row["value_display"])
+                    : Project(row);
         }
     }
 
@@ -60,6 +66,11 @@ internal static class GpoSettings
         if (name.StartsWith("Audit ", StringComparison.OrdinalIgnoreCase)) name = name["Audit ".Length..];
         return AuditGuidsByName.TryGetValue(name, out guid) ? guid : null;
     }
+
+    private static bool IsLegacyRight(JsonObject row) => row.Text("category") != "User Rights Assignment"
+        && InPath(row, "UserRightsAssignment");
+
+    private static bool Hidden(string value) => value == Masked;
 
     private static IEnumerable<JsonObject> AuditRows(JsonObject[] rows)
     {
@@ -104,17 +115,22 @@ internal static class GpoSettings
             }
             else if (GpoSnapshotDocument.IsSensitiveField(path) || GpoSnapshotDocument.IsSensitiveField(label))
                 value = JsonValue.Create(Masked);
-            var result = Project(keys[0]);
-            result["category"] = "Registry";
-            result["path"] = Bounded(JsonValue.Create(path));
-            result["setting_name"] = Bounded(JsonValue.Create(label));
-            result["value_display"] = value;
-            yield return result;
+            yield return Registry(keys[0], path, label, value);
             yield break;
         }
         // Retained paths have no indices. Keep fragments whose common parent is ambiguous.
         foreach (var row in rows.Where(row => !MetadataRow(row)))
             yield return Project(row);
+    }
+
+    private static JsonObject Registry(JsonObject row, string path, string name, JsonNode? value)
+    {
+        var result = Project(row);
+        result["category"] = "Registry";
+        result["path"] = Bounded(JsonValue.Create(path));
+        result["setting_name"] = Bounded(JsonValue.Create(name.Length > 0 && !Hidden(name) ? name : path.Split('\\').Last()));
+        result["value_display"] = Bounded(value);
+        return result;
     }
 
     private static IEnumerable<JsonObject> LegacyAccounts(JsonObject[] rows)
@@ -134,6 +150,44 @@ internal static class GpoSettings
         }
         foreach (var row in rows.Where(row => !MetadataRow(row)))
             yield return Project(row);
+    }
+
+    private static IEnumerable<JsonObject> Rights(JsonObject[] rows)
+    {
+        var rights = rows.Where(row => Leaf(row) == "name" && !InPath(row, "Member")).ToArray();
+        var members = rows.Where(row => Leaf(row) == "name" && InPath(row, "Member")).ToArray();
+        if (members.Length == 0)
+            members = rows.Where(row => Leaf(row) == "sid" && InPath(row, "Member")).ToArray();
+
+        foreach (var row in rights.Where(row => !Hidden(Value(row))))
+        {
+            var result = Project(row);
+            result["category"] = "User Rights Assignment";
+            result["path"] = Parent(row, "UserRightsAssignment");
+            result["setting_name"] = Bounded(row["value_display"]);
+            result["value_display"] = rights.Length == 1 ? Bounded(Combine(members)) : null;
+            yield return result;
+        }
+        if (rights.Length != 1 || rights.Any(row => Hidden(Value(row))))
+        {
+            // Historical leaf paths have no indices. Duplicate member values were discarded by the collector.
+            // Only associate members when the parent is unique.
+            if (members.FirstOrDefault() is { } member)
+            {
+                var result = Project(member);
+                result["category"] = "User Rights Assignment";
+                result["path"] = Parent(member, "UserRightsAssignment");
+                result["setting_name"] = "Members";
+                result["value_display"] = Bounded(Combine(members));
+                yield return result;
+            }
+        }
+    }
+
+    private static JsonNode? Combine(IEnumerable<JsonObject> rows)
+    {
+        var values = rows.Select(Value).Where(value => value.Length > 0).Distinct(StringComparer.Ordinal).ToArray();
+        return values.Length == 0 ? null : JsonValue.Create(values.Any(Hidden) ? Masked : string.Join('\n', values.Order(StringComparer.Ordinal)));
     }
 
     private static JsonObject Project(JsonObject row) => new(new[] { "id", "side", "extension", "category", "path", "setting_name", "value_display" }
