@@ -3,11 +3,20 @@ internal static class AdAgentRegistrySql
 {
     internal const string Bindings = """
             with bindings as (
-                select issued.target::uuid as agent_id,r.computer_entity_id,issued.occurred_at as bound_at
-                from sli_agent_audit issued
-                join sli_agent_group_approval_links c on issued.actor='enrollment:' || c.enrollment_token_id::text
+                select agent.id as agent_id,r.computer_entity_id,issued.occurred_at as bound_at
+                from sli_agents agent
+                cross join lateral (
+                    select occurred_at,actor from sli_agent_audit
+                    where target=agent.id::text and action='issue' offset 0
+                ) issued
+                cross join lateral (
+                    select c.request_id from sli_agent_group_approval_links c
+                    where c.enrollment_token_id=case when left(issued.actor,11)='enrollment:'
+                        and pg_input_is_valid(substr(issued.actor,12),'uuid') then substr(issued.actor,12)::uuid end
+                      and issued.actor='enrollment:' || c.enrollment_token_id::text
+                    offset 0
+                ) c
                 join sli_agent_group_requests r on r.id=c.request_id
-                where issued.action='issue'
                 union
                 select agent.id,a.target_entity_id,greatest(a.created_at_utc,r.observed_at_utc)
                 from sli_agents agent join core_entity_scope_resources r

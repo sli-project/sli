@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
 using Sli.Server.Access;
+using Sli.Server.Agents.Ingress;
 using Sli.Server.Entities;
 using Sli.Server.Problems;
 using Sli.Server.Reporting.V2;
@@ -71,7 +72,15 @@ internal static class JournalPage
             !(security && technical) && options.Result != "" ||
             (!canGroup && options.Expand.HasValue) || (!(identity && security && technical) && options.Before.HasValue))
             sql.Predicates.Add("false");
-        if (options.Domain is { } domain) sql.Add("event.domain_id=", domain);
+        if (options.Domain is { } domain)
+        {
+            if (options.ServerId is not null || options.Finding is not null) sql.Add("event.domain_id=", domain);
+            else sql.Predicates.Add($$"""
+                event.domain_id={{sql.Parameter(domain)}}
+                or (server.role='workstation' and event.method#>>'{$origin,plugin_id}'='sli.workstations'
+                    and event.domain_id in (select id from domains where is_archived and fqdn={{sql.Parameter(WorkstationJournalAdmission.InstallerDomain)}}))
+                """);
+        }
         if (options.ServerId is { } station) sql.Add("event.server_id=", station);
         if (options.EventCode is { } eventCode)
             sql.Predicates.Add(security ? "event.event_id=" + sql.Parameter(eventCode) : "false");
@@ -631,7 +640,14 @@ internal static class JournalPage
             return parameter;
         }
         var filters = new List<string>();
-        if (options.Domain is { } domain) filters.Add($"h.domain_id={Value(domain)}");
+        if (options.Domain is { } domain)
+        {
+            string selected = Value(domain);
+            filters.Add(options.ServerId is not null || options.Finding is not null ? $"h.domain_id={selected}" : $$"""
+                (h.domain_id={{selected}} or (h.method#>>'{$origin,plugin_id}'='sli.workstations'
+                    and h.domain_id in (select id from domains where is_archived and fqdn={{Value(WorkstationJournalAdmission.InstallerDomain)}})))
+                """);
+        }
         if (options.EventCode is { } eventCode) filters.Add($"h.event_kind={Value(eventCode)}");
         if (expand.HasValue) filters.Add($"h.event_id={Value(expand.Value)}");
         if (options.View == "service") filters.Add(ServiceFocus(Value(Views["authentication"])));

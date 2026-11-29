@@ -56,10 +56,10 @@ public sealed class AdComputersViewsTests(AdComputersViewsTests.Data data) : ICl
                 ('00000000-0000-4000-8000-000000000002',null,now(),now()-interval '2 days','active','SHORT-HOST','{}'),
                 ('00000000-0000-4000-8000-000000000003',null,now(),now(),'active','DNS-HOST.EXAMPLE.TEST.','{}'),
                 ('00000000-0000-4000-8000-000000000004',null,now(),now(),'active','ambiguous-host','{"agent_version":"4.5.6"}');
-            insert into sli_agent_group_approval_links values('fixture',1);
+            insert into sli_agent_group_approval_links values('00000000-0000-4000-8000-000000000101',1);
             insert into sli_agent_group_requests values(1,1);
             insert into sli_agent_audit values
-                (1,'00000000-0000-4000-8000-000000000001','enrollment:fixture','issue',now(),'{}'),
+                (1,'00000000-0000-4000-8000-000000000001','enrollment:00000000-0000-4000-8000-000000000101','issue',now(),'{}'),
                 (2,'00000000-0000-4000-8000-000000000002','enrollment:fixture-2','issue',now(),'{"agent_version":"2.3.4"}');
             insert into sli_agent_snapshot_bindings values('00000000-0000-4000-8000-000000000002','sli.ad-snapshot','S-1-5-21-100000001-200000002-300000003');
             insert into sli_agent_update_results values('00000000-0000-4000-8000-000000000003','3.4.5',now(),'fixture','updated');
@@ -364,7 +364,7 @@ public sealed class AdComputersViewsTests(AdComputersViewsTests.Data data) : ICl
                     create table servers(id bigint,domain_id bigint);
                     create table sli_agents(id uuid,host_id uuid,created_at timestamptz,last_seen timestamptz,status text,registration_host_name text,rights_probe jsonb);
                     create table sli_agent_audit(id bigint,target text,actor text,action text,occurred_at timestamptz,details jsonb);
-                    create table sli_agent_group_approval_links(enrollment_token_id text,request_id bigint);
+                    create table sli_agent_group_approval_links(enrollment_token_id uuid,request_id bigint);
                     create table sli_agent_group_requests(id bigint,computer_entity_id bigint);
                     create table sli_agent_removals(agent_id uuid,state text,reported_at timestamptz);
                     create table sli_agent_update_results(agent_id uuid,version text,observed_at timestamptz,package_sha256 text,status text);

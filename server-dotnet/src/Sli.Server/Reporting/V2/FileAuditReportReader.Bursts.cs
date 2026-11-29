@@ -12,21 +12,27 @@ public sealed partial class FileAuditReportReader
         "select sli_plugin_file_audit.report_rows($1::jsonb,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) as data";
 
     private static async Task<JsonObject> ReadBurstScreenAsync(ISemanticSession session, ReportQueryContext context,
-        string tab, JsonArray roots, DateTime from, DateTime to, JsonObject options, CancellationToken ct)
+        string tab, JsonArray roots, DateTime from, DateTime to, JsonObject options, bool accessChecks, CancellationToken ct)
     {
         var scan = options.Copy();
         scan.Remove("at");
         scan.Remove("id");
         scan.Remove("activity");
         scan.Remove("record_unit");
-        async Task<List<JsonObject>> Read(string sql, string sourceTab)
+        var operation = Text(context.Params, "operation");
+        bool changes = Text(context.Params, "activity") == "changes";
+        var pathSearch = Text(context.Params, "path_search");
+        var exactPath = Text(context.Params, "path");
+        bool nested = context.Params.Text("include_nested", "true") == "true";
+        async Task<List<JsonObject>> Read(string sql, string sourceTab, bool checks = false)
         {
             var rows = new List<JsonObject>();
             var cursor = scan.Copy();
+            if (checks && pathSearch is not null) cursor["path_search"] = pathSearch;
             while (true)
             {
-                var response = (await session.QueryAsync(sql, ct, roots, sourceTab, from, to, null, true,
-                    Text(context.Params, "employee"), null, cursor, 200))[0]!["data"]!.AsObject();
+                var response = (await session.QueryAsync(sql, ct, roots, sourceTab, from, to, checks ? exactPath : null, !checks || nested,
+                    Text(context.Params, "employee"), checks ? "access_check" : null, cursor, 200))[0]!["data"]!.AsObject();
                 if (response["service_filter_version"]?.GetValue<int>() != 1)
                     throw new InvalidDataException("file_audit_report_version_invalid");
                 rows.AddRange(Array(response["items"]).OfType<JsonObject>().Select(row => row.Copy()));
@@ -42,16 +48,21 @@ public sealed partial class FileAuditReportReader
         if (tab == "mass-operations")
             rows = MassRows(rows, await Read(MassRowsSql, tab), actions);
 
+        List<JsonObject> checks = [];
+        if (tab == "actions" && accessChecks && !changes && operation is null or "access_check")
+        {
+            const string sql = "select public.file_action_series488($1::jsonb,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) as data";
+            checks = (await Read(sql, tab, checks: true)).Where(row => Text(row, "outcome") == "success").ToList();
+        }
+
         var search = Text(context.Params, "account_search");
         if (search is not null)
-            foreach (var batch in rows.Chunk(200))
+            foreach (var batch in rows.Concat(checks).Chunk(200))
                 await ResolveSubjectsAsync(session, context, new JsonArray(batch), ct);
-        var operation = Text(context.Params, "operation");
-        bool changes = Text(context.Params, "activity") == "changes";
-        string? path = Text(context.Params, "path_search") ?? Text(context.Params, "path");
-        bool nested = context.Params.Text("include_nested", "true") == "true";
-        var filtered = rows.Where(row => (search is null || Contains(row, "subject_name", search) || Contains(row, "subject_sid", search))
-            && MatchesActivity(row, operation, changes, path, nested));
+        // Migration 466 omits successful access checks. Migration 488 supplies them
+        // separately, already filtered by path, without changing mass-operation grouping.
+        var filtered = rows.Where(row => MatchesActivity(row, operation, changes, pathSearch ?? exactPath, nested))
+            .Concat(checks).Where(row => search is null || Contains(row, "subject_name", search) || Contains(row, "subject_sid", search));
         var page = BurstPage(filtered, options, context.Paging.Limit);
         if (tab == "actions")
         {

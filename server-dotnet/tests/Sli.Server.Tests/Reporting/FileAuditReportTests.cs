@@ -53,7 +53,8 @@ public sealed class FileAuditReportTests
         var report = new FileAuditReportReader(new SemanticDatabase(new PostgresConnections(fixture)));
         var definition = new ReportDefinitionRegistry().Get("file-audit.audit-state");
         await using var app = await ReportFixture.Start(Facts("audit-state"), definition, nativeReader: report);
-        using var response = await app.Client.GetAsync("/api/v2/reports/file-audit.audit-state/data?source_kind=server", ct);
+        const string auditPath = "/api/v2/reports/file-audit.audit-state/data";
+        using var response = await app.Client.GetAsync(auditPath, ct);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var result = await ReportFixture.Body(response);
         var shares = result["items"]!.AsArray().OfType<JsonObject>().ToDictionary(row => row["share_name"]!.GetValue<string>());
@@ -63,6 +64,12 @@ public sealed class FileAuditReportTests
         Assert.Equal(6, result["coverage"]!["audit_resources"]!["shares"]!.GetValue<int>());
         Assert.Equal(1, result["coverage"]!["audit_resources"]!["servers"]!.GetValue<int>());
         Assert.Equal("server_file_activity", result["coverage"]!["supported_collection_mode"]!.GetValue<string>());
+
+        using var serverAudit = await app.Client.GetAsync(auditPath + "?source_kind=server", ct);
+        Assert.Equal(HttpStatusCode.OK, serverAudit.StatusCode);
+        var scoped = await ReportFixture.Body(serverAudit);
+        Assert.Equal(serverShares, scoped["items"]!.AsArray()
+            .Select(row => row!["share_name"]!.GetValue<string>()).Order());
 
         await using var db = await fixture.Pg.OpenAsync(ct, "adlog_user");
         var service = new FileAuditControlService(new AgentControlAudit());
@@ -401,7 +408,8 @@ public sealed class FileAuditReportTests
                     ["service_filter_version"] = 1, ["items"] = candidates.DeepClone(), ["has_more"] = false,
                 } }));
             }
-            if (sql.Contains("as r(root)") || sql.Contains("ad_context_entity_aliases")) return Task.FromResult(new JsonArray());
+            if (sql.Contains("as r(root)") || sql.Contains("ad_context_entity_aliases")
+                || sql.Contains("windows_product_type")) return Task.FromResult(new JsonArray());
             if (BurstActions is not null)
             {
                 var items = (string)values[1]! == "actions" ? BurstActions : PublishedMass;

@@ -683,6 +683,10 @@
     "config/postgres_migrations/467_problem_notification_freshness.sql": "623b0a676022479cfc00b8537a80ce15081896ddb771e3c182e99447e653ad4f",
     "config/postgres_migrations/468_compact_detection_witness.rollback.sql": "5b24699146912308a9b3ef385af96b450976c0cff875aa98f2d41d47900edd4d",
     "config/postgres_migrations/468_compact_detection_witness.sql": "5ccfcde98100aad3f81df519b24c879fa36373430e530fd2c4c089c1c9358a8e",
+    "config/postgres_migrations/488_file_server_report.rollback.sql": "6fa7c78cd292d10d3b39bfabb3735b85c5c20a3fdabe27adc9b998e03ae81918",
+    "config/postgres_migrations/488_file_server_report.sql": "71711856a145465a1b2f94d3740dc05e83ae15345532fe312dd02d721e6b8017",
+    "config/postgres_migrations/492_workstation_fleet_indexes.rollback.sql": "8e219f2a953f6ab04a3beae025b1e7c4c49c0ace48bb05f58c1879db7c569256",
+    "config/postgres_migrations/492_workstation_fleet_indexes.sql": "7235d5aa24fa59aabe64903f272717405c476846687c79d937273552a9109135",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   },
