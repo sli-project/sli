@@ -5,7 +5,7 @@ import { formatDateTime } from "../../shared/date-time";
 import { formatNumber } from "../../shared/format";
 import { hardwareChangeLabel, hardwareChangeValues, type HardwareChange } from "./hardware-model";
 import { localHref, patchedSearch, resetEvents, STATION_SEVERITIES, type ActivityInterval, type ActivityTab,
-  type StationActivity, type StationDevice, type StationLogon, type StationProgram, type StationSeverity } from "./model";
+  type StationActivity, type StationDevice, type StationFact, type StationLogon, type StationProgram, type StationSeverity } from "./model";
 
 type ChangeSearch = (patch: Record<string, string | null>) => void;
 type HardwareFact = ActivityInterval & { id: string; severity: StationSeverity; title: string; object: string; count: number };
@@ -70,6 +70,14 @@ export function deviceClassLabel(value: string | null) {
     ? t(`workstations.activity.device_${deviceClasses[key as keyof typeof deviceClasses]}`) : value ?? "—";
 }
 const logonTypes = ["2", "3", "4", "5", "7", "8", "9", "10", "11", "12", "13"] as const;
+const actionByReason = {
+  appdata_programs: "program", writable_program: "program", new_program: "program",
+  service_outside_system: "service", service_installed: "service",
+  local_admin_added: "administrator", audit_policy_changed: "audit",
+  security_log_cleared: "log", new_usb_storage: "device",
+  logon_failure_burst: "logons", remote_logon: "logons", local_account_created: "account",
+} as const satisfies Record<StationFact["fact"], string>;
+const executableName = (path: string) => path.split(/[\\/]/).at(-1) ?? path;
 
 export function ActivityTable({ tab, activity, hardware = [], search, timeZone, update }: {
   tab: ActivityTab; activity: StationActivity | null | undefined; hardware?: HardwareFact[]; search: URLSearchParams; timeZone: string; update: ChangeSearch;
@@ -86,17 +94,21 @@ export function ActivityTable({ tab, activity, hardware = [], search, timeZone, 
   switch (tab) {
     case "important": {
       const facts = (activity?.notable ?? []).map(row => ({ ...row, id: JSON.stringify([row.fact, row.object, row.first, row.last]),
-        title: t(`workstations.activity.fact_${row.fact}`), programs: row.programs ?? [] }));
-      const rows = [...facts, ...hardware.map(row => ({ ...row, programs: [] as string[] }))].sort((a, b) => STATION_SEVERITIES.indexOf(a.severity) - STATION_SEVERITIES.indexOf(b.severity)
+        title: t(`workstations.activity.fact_${row.fact}`),
+        name: row.object && actionByReason[row.fact] === "program" ? executableName(row.object) : row.object,
+        action: actionByReason[row.fact], programs: row.programs ?? [] }));
+      const rows = [...facts, ...hardware.map(row => ({ ...row, name: row.object, action: "hardware" as const, programs: [] as string[] }))].sort((a, b) => STATION_SEVERITIES.indexOf(a.severity) - STATION_SEVERITIES.indexOf(b.severity)
         || Date.parse(b.last) - Date.parse(a.last));
       return <DataTable {...common} rows={rows} rowKey={row => row.id} expandedContent={row => row.id === expanded
         ? <ul>{row.programs.map(path => <li key={path}>{path}</li>)}</ul> : null} columns={[
         { key: "importance", label: t("workstations.activity.importance"), width: "11%", render: row => <SeverityBadge severity={row.severity}/> },
-        { key: "fact", label: t("workstations.activity.fact"), width: "24%", value: row => row.title },
-        { key: "object", label: t("workstations.activity.object"), width: "27%", render: row => row.programs.length
+        { key: "fact", label: t("workstations.activity.fact"), value: row => row.title },
+        { key: "object", label: t("workstations.activity.object"), render: row => row.programs.length
           ? <Button variant="ghost" aria-expanded={expanded === row.id} onClick={() => setExpanded(expanded === row.id ? null : row.id)}>
-            {t("workstations.activity.programs_summary", { count: formatNumber(row.programs.length) })}</Button>
-          : row.object || "—" },
+            {row.programs.slice(0, 2).map(executableName).join(", ")}
+            {row.programs.length > 2 ? ` +${formatNumber(row.programs.length - 2)}` : ""}</Button>
+          : <span title={row.object ?? undefined}>{row.name || "—"}</span> },
+        { key: "action", label: t("workstations.activity.action"), value: row => t(`workstations.activity.action_${row.action}`) },
         ...interval,
         { key: "count", label: t("workstations.workspace.observations"), width: "10%", align: "end",
           render: row => row.count > 1 ? `×${formatNumber(row.count)}` : "1" },
@@ -128,6 +140,7 @@ export function ActivityTable({ tab, activity, hardware = [], search, timeZone, 
           const type = logonTypes.find(code => code === row.type);
           return type ? t(`reports.v2.events.journal.logon_type.${type}`) : t("workstations.activity.unknown_type");
         } },
+        { key: "first", label: t("workstations.activity.first"), render: row => row.first ? time(row.first) : "—" },
         { key: "last", label: t("workstations.activity.last"), render: row => time(row.last) },
         { key: "count", label: t("workstations.workspace.observations"), kind: "number", value: row => row.count },
         { key: "failures", label: t("workstations.activity.failures"), kind: "number", render: row => {
@@ -140,9 +153,11 @@ export function ActivityTable({ tab, activity, hardware = [], search, timeZone, 
       ]}/>;
     case "devices":
       return <DataTable<StationDevice> {...common} rows={activity?.devices ?? []} rowKey={row => JSON.stringify([row.class, row.name, row.first, row.last])} columns={[
+        { key: "importance", label: t("workstations.activity.importance"), render: row => <SeverityBadge severity={row.severity}/> },
         { key: "class", label: t("workstations.workspace.device_class"), value: row => deviceClassLabel(row.class) },
         { key: "name", label: t("workstations.workspace.device_name"), value: row => row.name ?? t("workstations.activity.unknown_device") },
         ...interval,
+        { key: "count", label: t("workstations.workspace.observations"), kind: "number", value: row => row.count },
       ]}/>;
   }
 }
