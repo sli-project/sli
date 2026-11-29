@@ -9,10 +9,12 @@ import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-t
 import definitions from "../../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
 import { OverlayProvider } from "../../design-system";
 import { localeRuntime, setLocale, t } from "../../i18n";
+import { WorkspacePeriodContext } from "../workspace-period";
 import { ReportRenderer } from "./ReportRenderer";
 
+const access = vi.hoisted(() => ({ canManage: true }));
 vi.mock("../App", () => ({
-  useEffectiveAccess: () => ({ capabilities: ["investigations.manage"] }),
+  useEffectiveAccess: () => ({ capabilities: access.canManage ? ["investigations.manage"] : [] }),
   useTimeZone: () => ({ timeZone: "UTC" }),
 }));
 
@@ -36,9 +38,13 @@ const problem = {
 };
 const second = { ...problem, id: 42, rule_code: "synthetic", problem_cohort: "", title_text: "Repeated sign-in failures", occurrence_count: 1, queue_attack: null };
 const third = { ...second, id: 43, status: "active", title_text: "Audit policy changed" };
-const evidence = { event_id: 4625, event_db_id: 712, evidence_id: 712, hostname: "example-dc", time_created_utc: "2026-11-22T11:52:43Z" };
+const evidence = { event_id: 4625, event_db_id: 712, event_record_id: 120519, evidence_id: 712, channel: "Security", hostname: "example-dc", time_created_utc: "2026-11-22T11:52:43Z" };
 
-beforeEach(() => { vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined); setLocale("en"); });
+async function problemPage(name?: string | RegExp) {
+  return (await screen.findByRole("heading", { level: 1, name })).closest("section")!;
+}
+
+beforeEach(() => { access.canManage = true; vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined); setLocale("en"); });
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); });
 
 function renderQueue(data = (params: URLSearchParams) => {
@@ -67,13 +73,17 @@ it("expands repeat rows in place and opens exact evidence", async () => {
   await user.click(screen.getByRole("button", { name: "Collapse repeats for #41" }));
   expect(screen.queryByRole("link", { name: /Repeated sign-in failures/ })).toBeNull();
   await user.click(attack);
-  const panel = await screen.findByRole("dialog", { name: "Password spray · 192.0.2.28 · 12 accounts · 64 attempts" });
-  expect(await within(panel).findByText("Failed logon")).toBeTruthy();
+  const panel = await problemPage("Password spray · 192.0.2.28 · 12 accounts · 64 attempts");
+  expect(await within(panel).findByText("Failed logon · 4625")).toBeTruthy();
+  expect(within(panel).getByText("Security")).toBeTruthy();
+  expect(within(panel).getByText("120519")).toBeTruthy();
+  await user.click(within(panel).getByRole("button", { name: "Failed logon · 4625" }));
+  expect(within(panel).getByRole("link", { name: t("problems.queue.original") }).getAttribute("href")).toBe("/app/events/712");
   expect(within(panel).getByRole("link", { name: "Open in event journal" }).getAttribute("href"))
     .toBe("/app/report/events.journal?finding=41&domain=7&hide_open_problem_evidence=off");
   await user.click(within(panel).getByRole("button", { name: "Next problem" }));
-  expect(await screen.findByRole("dialog", { name: "Audit policy changed" })).toBeTruthy();
-  await user.click(screen.getByRole("button", { name: "Close" }));
+  expect(await problemPage("Audit policy changed")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "Close problem" }));
 });
 
 it("shows the file episode response without an empty journal events section", async () => {
@@ -82,8 +92,8 @@ it("shows the file episode response without an empty journal events section", as
   const next = "Check the account and folder. Stop the process.";
   renderQueue(() => page([{ ...second, rule_code: "semantic.qw.file-ransom", title_text: title, next_text: next }]));
   await user.click(await screen.findByRole("link", { name: title }));
-  const panel = await screen.findByRole("dialog", { name: title });
-  expect(await within(panel).findByText(next)).toBeTruthy();
+  const panel = await problemPage(title);
+  expect(within(panel).queryByText(next)).toBeNull();
   expect(within(panel).queryByRole("heading", { name: "Events" })).toBeNull();
   expect(api.reportV2Detail).not.toHaveBeenCalled();
 });
@@ -110,8 +120,10 @@ it("shows a 14-account spray and a distinct brute-force problem with 38 sources"
   const addresses = Array.from({ length: 38 }, (_, index) => `198.51.100.${index + 10}`);
   const spray = { ...problem, id: 1694, rule_code: "semantic.qw.password-brute-force", occurrence_count: 15120,
     queue_attack: { source_attack: true, accounts, addresses: ["192.0.2.23"], address_count: 1, account_count: 14, event_count: 15120 } };
-  const brute = { ...problem, id: 1689, rule_code: "semantic.qw.password-brute-force", occurrence_count: 880435,
-    queue_attack: { accounts: ["Administrator", "ADMINISTRATOR", "administrator"], addresses, address_count: 38, event_count: 880435 } };
+  const brute = { ...problem, id: 1689, rule_code: "semantic.qw.password-brute-force", occurrence_count: 880435, severity: "medium",
+    first_seen_utc: "2026-11-22T09:50:00Z",
+    queue_attack: { accounts: ["Administrator", "ADMINISTRATOR", "administrator"], addresses, address_count: 38, event_count: 880435,
+      successful_sign_in: false, successful_sign_in_count: 0 } };
   renderQueue((params) => {
     const result = page(params.has("id") ? [params.get("id") === "1694" ? spray : brute] : [brute, spray]);
     return { ...result, series: { ...result.series, show_assignment: false } };
@@ -125,21 +137,22 @@ it("shows a 14-account spray and a distinct brute-force problem with 38 sources"
   const bruteRow = within(bruteLink.closest("tr")!);
   expect(bruteRow.getByText("+37").closest("td")?.textContent).toBe("198.51.100.10+37");
   expect(bruteRow.getAllByText("Administrator")).toHaveLength(1);
-  expect(bruteRow.getByRole("button", { name: "880,435 events" })).toBeTruthy();
+  expect(bruteRow.getByRole("button", { name: "Attempts: 880,435" })).toBeTruthy();
+  expect(bruteRow.getByText(/Successful sign-ins from these addresses: 0/)).toBeTruthy();
+  expect(screen.getByRole("columnheader", { name: "Sources" })).toBeTruthy();
   expect(screen.queryByRole("columnheader", { name: "Assignee" })).toBeNull();
   await user.click(bruteLink);
-  const panel = await screen.findByRole("dialog");
-  expect(within(panel).getByText("Block 198.51.100.10 and 37 other sources at the firewall and check account Administrator.")).toBeTruthy();
-  await user.click(within(panel).getByText("Show all (38)"));
-  expect(within(panel).getByText(addresses.at(-1)!)).toBeTruthy();
+  const panel = await problemPage();
+  expect(within(panel).queryByText(/Block .* at the firewall/)).toBeNull();
+  expect(within(panel).getByText((value) => value.includes(addresses.at(-1)!))).toBeTruthy();
   expect(within(panel).queryByRole("button", { name: "Assign" })).toBeNull();
   await within(panel).findByRole("table", { name: "Events" });
   expect(within(panel).queryByText("n7e0278")).toBeNull();
-  await user.click(screen.getByRole("button", { name: "Close" }));
+  await user.click(screen.getByRole("button", { name: "Close problem" }));
   const sprayLink = screen.getByRole("link", { name: "Password spray" });
   expect(sprayLink.getAttribute("href")).toContain("problem=1694");
   await user.click(sprayLink);
-  expect(await screen.findByRole("dialog", { name: "Password spray · 192.0.2.23 · 14 accounts · 15,120 attempts" })).toBeTruthy();
+  expect(await problemPage("Password spray · 192.0.2.23 · 14 accounts · 15,120 attempts")).toBeTruthy();
 });
 
 it("omits the evidence column if a password finding has only a retained sample count", async () => {
@@ -148,7 +161,7 @@ it("omits the evidence column if a password finding has only a retained sample c
   expect(screen.queryByRole("columnheader", { name: "Evidence" })).toBeNull();
 });
 
-it("opens the finding journal directly and links back to the same problem", async () => {
+it("opens the finding's evidence period and links back to the same problem", async () => {
   const journalKey = "events.journal";
   const journalDefinition = { ...definitions.find((item) => item.key === journalKey), filter_options: {} } as ReportDefinitionDto;
   vi.spyOn(api, "reportV2Definition").mockResolvedValue(journalDefinition);
@@ -157,7 +170,13 @@ it("opens the finding journal directly and links back to the same problem", asyn
     report_key: journalKey,
   });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-  render(<QueryClientProvider client={client}><ReportRenderer reportKey={journalKey} initialSearch="finding=41&domain=7"/></QueryClientProvider>);
+  render(<QueryClientProvider client={client}>
+    <WorkspacePeriodContext.Provider value={{
+      period: { preset: "custom", from: "2026-11-23T00:00:00Z", to: "2026-11-23T01:00:00Z" }, setPeriod: vi.fn(),
+    }}>
+      <ReportRenderer reportKey={journalKey} initialSearch="finding=41&domain=7"/>
+    </WorkspacePeriodContext.Provider>
+  </QueryClientProvider>);
 
   const eventLink = await screen.findByRole<HTMLAnchorElement>("link", { name: "4625" });
   expect(new URL(eventLink.href).pathname).toBe("/app/events/712");
@@ -165,6 +184,8 @@ it("opens the finding journal directly and links back to the same problem", asyn
   expect(screen.getByRole("link", { name: "Problem #41" }).getAttribute("href")).toBe("/app/report/security.problems?id=41&domain=7");
   expect(readJournal).toHaveBeenCalledWith(journalKey, expect.any(URLSearchParams), expect.any(AbortSignal));
   expect(Object.fromEntries(readJournal.mock.calls[0][1])).toMatchObject({ finding: "41", domain: "7" });
+  expect(readJournal.mock.calls[0][1].get("period")).not.toBe("custom");
+  expect(new URLSearchParams(window.location.search).has("period")).toBe(false);
 });
 
 it("submits a classified decision and shows who changed state", async () => {
@@ -178,7 +199,7 @@ it("submits a classified decision and shows who changed state", async () => {
     changed_at: "2026-11-22T11:55:00Z", changed_by: "reviewer", old_status: "new", new_status: "closed",
     note: 'sli.queue:{"classification":"fixed","comment":"Reset password"}' }] : [] }]) : page([{ ...problem, status }, third]));
   await user.click(await screen.findByRole("link", { name: /Password spray/ }));
-  const panel = screen.getByRole("dialog", { name: "Password spray · 192.0.2.28 · 12 accounts · 64 attempts" });
+  const panel = await problemPage("Password spray · 192.0.2.28 · 12 accounts · 64 attempts");
   await chooseOption(within(panel).getByLabelText("State", { selector: "button" }), "closed");
   const dialog = screen.getByRole("dialog", { name: "Change state" });
   await chooseOption(within(dialog).getByLabelText("Resolution reason", { selector: "button" }), "fixed");
@@ -201,4 +222,43 @@ it("assigns the selected findings to the chosen user", async () => {
   await user.click(await screen.findByRole("option", { name: "reviewer" }));
   await user.click(within(assignment).getByRole("button", { name: "Save decision" }));
   expect(decide).toHaveBeenLastCalledWith({ ids: [41, 43], assignee_id: 8 });
+});
+
+it("sends severity ordering and page size to the server and keeps the size in the address", async () => {
+  const user = userEvent.setup();
+  const reads = renderQueue();
+  await user.click(within(await screen.findByRole("table")).getByRole("button", { name: /^Severity/ }));
+  await waitFor(() => expect(Object.fromEntries(reads.mock.lastCall![1])).toMatchObject({ sort: "severity", direction: "asc" }));
+  await user.click(screen.getByText("100", { selector: "label" }));
+  expect(new URLSearchParams(window.location.search).get("limit")).toBe("100");
+  await waitFor(() => expect(reads.mock.lastCall?.[1].get("limit")).toBe("100"));
+});
+
+it("renders the retained ACL evidence alongside exact events", async () => {
+  const user = userEvent.setup();
+  renderQueue();
+  vi.mocked(api.reportV2Detail).mockResolvedValue(page([evidence, {
+    storage_kind: "file_audit_snapshot", evidence_key: "acl-1", observed_at_utc: evidence.time_created_utc,
+    availability: "available", grants: [{ path: "Shared/Finance", layer: "ntfs" }],
+  }, {
+    storage_kind: "file_audit_snapshot", evidence_key: "acl-2", observed_at_utc: evidence.time_created_utc,
+    availability: "unavailable", grants: [],
+  }]));
+  await user.click(await screen.findByRole("link", { name: "Password spray" }));
+  const panel = await problemPage();
+  expect(await within(panel).findByText("120519")).toBeTruthy();
+  expect(within(panel).getByText("Shared/Finance")).toBeTruthy();
+  expect(within(panel).getByText(t("evidence.acl.unavailable"))).toBeTruthy();
+});
+
+it("shows available evidence to a reader without offering workflow actions", async () => {
+  const user = userEvent.setup();
+  access.canManage = false;
+  renderQueue();
+  await user.click(await screen.findByRole("link", { name: "Password spray" }));
+  const panel = await problemPage();
+  expect(await within(panel).findByText("120519")).toBeTruthy();
+  expect(within(panel).queryByRole("button", { name: "Change state" })).toBeNull();
+  expect(within(panel).queryByRole("button", { name: "Defer" })).toBeNull();
+  expect(screen.queryByText("Export CSV")).toBeNull();
 });

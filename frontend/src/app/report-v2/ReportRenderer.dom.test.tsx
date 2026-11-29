@@ -299,7 +299,7 @@ it.each((["ru", "en"] as const).flatMap(locale =>
   },
 );
 
-it.each(["en", "ru"] as const)("shows the problem card's facts, action and expandable Windows events (%s)", async (locale) => {
+it.each(["en", "ru"] as const)("shows problem facts and expandable Windows events on the detail page (%s)", async (locale) => {
   setLocale(locale);
   const raw = {
     ...definition, key: "security.problems", params: [{ key: "queue_view", kind: "choice", label: "View" }],
@@ -318,7 +318,7 @@ it.each(["en", "ru"] as const)("shows the problem card's facts, action and expan
     status_history: [{ id: 1, changed_by: "semantic-worker", new_status: "new", note: "created from enabled semantic scenario" }],
   };
   const event = { event_db_id: 42, event_id: 4625, event_record_id: 25735126, time_created_utc: attack.last_seen_utc,
-    account: "bad�name<img>", source: "203.0.113.5", hostname: "dc01.example.test",
+    account: "bad�name<img>", source: "203.0.113.5", hostname: "dc01.example.test", channel: "Security",
     event_title_code: "Security:Microsoft-Windows-Security-Auditing:4625.title" };
   const publicAttack = { id: attack.id, title_text: attack.title_text, queue_attack: attack.queue_attack };
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
@@ -330,32 +330,32 @@ it.each(["en", "ru"] as const)("shows the problem card's facts, action and expan
   const client = new QueryClient();
   render(<QueryClientProvider client={client}><OverlayProvider><ProblemsQueue definition={raw}/></OverlayProvider></QueryClientProvider>);
 
-  const drawer = within(await screen.findByRole("dialog"));
-  await drawer.findByRole("heading", { name: locale === "en"
+  const heading = await screen.findByRole("heading", { level: 1, name: locale === "en"
     ? "Password spray · 203.0.113.5 · 4 accounts · 64 attempts"
     : "Перебор учётных записей · 203.0.113.5 · 4 учётные записи · 64 попытки" });
-  const what = drawer.getByText(locale === "en" ? "What happened" : "Что случилось");
-  const action = await drawer.findByText(locale === "en" ? "What to do" : "Что сделать");
-  expect(what.parentElement?.textContent).toContain("203.0.113.5");
-  expect(what.parentElement?.textContent).toContain("Tatiana, backup, Victoria, admins");
-  expect(what.parentElement?.textContent).not.toMatch(/TATIANA|bad�name|РўРµСЃС‚/);
-  expect(what.parentElement?.textContent).toContain("10:00:00");
-  expect(what.parentElement?.textContent).toContain("10:09:00");
-  expect(action.parentElement?.textContent).toContain(locale === "en" ? "block 203.0.113.5" : "заблокируйте адрес 203.0.113.5");
-  const events = within(await drawer.findByRole("table", { name: locale === "en" ? "Events" : "События" }));
+  const detail = within(heading.closest("section")!);
+  expect(await detail.findByText("Tatiana, backup, Victoria, admins")).toBeTruthy();
+  expect(detail.getByText("203.0.113.5", { selector: "dd" })).toBeTruthy();
+  expect(detail.getByText(/10:00:00/)).toBeTruthy();
+  expect(detail.getAllByText(/10:09:00/).length).toBeGreaterThan(0);
+  const journal = await detail.findByRole("link", { name: t("problems.queue.investigate") });
+  expect(journal.getAttribute("href")).toBe("/app/report/events.journal?finding=1700&hide_open_problem_evidence=off");
+  const events = within(await detail.findByRole("table", { name: t("problems.queue.events") }));
   expect(events.getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(
-    locale === "en" ? ["Time", "Event", "Account", "From"] : ["Время", "Событие", "Учётная запись", "Откуда"]);
+    (["time", "event", "account", "from", "log", "windowsRecord"] as const).map((key) => t(`problems.queue.${key}`)));
   expect(events.getByText("bad�name<img>")).toBeTruthy();
   expect(events.queryByRole("img")).toBeNull();
-  expect(drawer.queryByText(/semantic\.qw\.|EventRecordID|25735126|Опубликовано|Published|Участник|Participant/)).toBeNull();
-  expect(drawer.queryByText(/Сервис семантического анализа|Semantic analysis service|Создана по опубликованному/)).toBeNull();
-  const expand = events.getByRole("button", { name: locale === "en" ? "Failed logon" : "Неуспешный вход" });
-  fireEvent.click(expand);
-  expect(events.getByText(locale === "en" ? "Windows event record number" : "Номер записи в журнале Windows")).toBeTruthy();
+  expect(detail.queryByText(/semantic\.qw\.|EventRecordID|Опубликовано|Published|Участник|Participant/)).toBeNull();
+  expect(detail.queryByText(/Сервис семантического анализа|Semantic analysis service|Создана по опубликованному/)).toBeNull();
   expect(events.getByText("25735126")).toBeTruthy();
-  expect(events.getByRole("link", { name: /Open original event|Открыть исходное событие/ }).getAttribute("href")).toBe("/app/events/42");
+  const expand = events.getByRole("button", { name: /4625/ });
+  expect(expand.textContent).toContain(locale === "en" ? "Failed logon" : "Неуспешный вход");
+  expect(events.queryByRole("link", { name: t("problems.queue.original") })).toBeNull();
   fireEvent.click(expand);
-  expect(events.queryByText("25735126")).toBeNull();
+  expect(expand.getAttribute("aria-expanded")).toBe("true");
+  expect(events.getByRole("link", { name: t("problems.queue.original") }).getAttribute("href")).toBe("/app/events/42");
+  fireEvent.click(expand);
+  expect(events.queryByRole("link", { name: t("problems.queue.original") })).toBeNull();
 });
 
 it.each(["ru", "en"] as const)("shows the problem queue's default columns and three labelled paragraphs (%s)", async (locale) => {
