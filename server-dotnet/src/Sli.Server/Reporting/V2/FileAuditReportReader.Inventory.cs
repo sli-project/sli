@@ -67,6 +67,19 @@ public sealed partial class FileAuditReportReader
                 "select public.read_file_audit_snapshot416($1::jsonb,$2::uuid,$3::timestamptz,$4) as snapshot", ct,
                 root, id, WindowEnd(context), path))[0]!["snapshot"] as JsonObject;
             var current = await Read(snapshot) ?? throw new ReportRequestException("file_audit_snapshot_not_found", 404);
+            if (compared is null && Text(current, "object_state") == "not_observed"
+                && string.Equals(path, Text(root, "path"), StringComparison.OrdinalIgnoreCase)
+                && Text(current["snapshot"], "scan_id") is { Length: > 0 } scan
+                && current["snapshot"]?["page_number"]?.GetValue<int>() > 0)
+            {
+                // Continuation pages carry the share ACL, while the walk observes the root on its first page.
+                string? revision = Text(current["snapshot"], "policy_revision");
+                var firstPage = Array(current["snapshots"]).FirstOrDefault(page => Text(page, "scan_id") == scan
+                    && Text(page, "policy_revision") == revision && page?["page_number"]?.GetValue<int>() == 0);
+                if (Guid.TryParseExact(Text(firstPage, "id"), "D", out var firstSnapshot)
+                    && await Read(firstSnapshot) is { } rootPage && Text(rootPage, "object_state") == "observed")
+                    current = rootPage;
+            }
             var prior = compared is { } before ? await Read(before) : null;
             var detail = SnapshotDetail(current);
             detail["comparison"] = CompareSnapshots(current, prior, compared is not null);

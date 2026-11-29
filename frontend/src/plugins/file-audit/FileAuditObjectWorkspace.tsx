@@ -44,18 +44,23 @@ export function FileAuditObjectWorkspace({ snapshotId: initialSnapshot, objectPa
   const snapshots = result?.collections?.snapshots ?? [];
   const objects = result?.collections?.objects ?? [];
   const idOf = (row: Record<string, unknown>) => String(row.id ?? row.snapshot_id ?? "");
-  const options = snapshots.filter(row => idOf(row) !== snapshotId);
+  const observedSnapshot = detail?.snapshot.id ?? snapshotId;
+  const options = snapshots.filter(row => idOf(row) !== observedSnapshot
+    && (!detail?.snapshot.scan_id || row.scan_id !== detail.snapshot.scan_id));
   const updateAddress = (changes: Record<string, string | null>) => {
     const url = new URL(window.location.href);
     for (const [key, value] of Object.entries(changes)) value ? url.searchParams.set(key, value) : url.searchParams.delete(key);
     window.history.replaceState(window.history.state, "", url);
   };
-  const selectObject = (nextPath: string) => { setPath(nextPath); setCopied("idle"); updateAddress({ object_path: nextPath }); };
+  const selectObject = (nextPath: string) => {
+    setPath(nextPath); setSnapshotId(observedSnapshot); setCopied("idle");
+    updateAddress({ object_path: nextPath, snapshot_id: observedSnapshot });
+  };
   const openComparison = () => {
     if (comparing) { setComparing(false); updateAddress({ object_tab: null, compare_snapshot_id: null }); return; }
-    setComparing(true);
+    setComparing(true); setSnapshotId(observedSnapshot);
     const previous = compareId || (options[0] ? idOf(options[0]) : "");
-    setCompareId(previous); updateAddress({ object_tab: "comparison", compare_snapshot_id: previous });
+    setCompareId(previous); updateAddress({ object_tab: "comparison", compare_snapshot_id: previous, snapshot_id: observedSnapshot });
   };
   const state: ResultState = denied ? "denied" : failed ? "error" : query.isFetching || query.isPending ? "loading"
     : !detail ? "not_collected" : "ok";
@@ -105,7 +110,7 @@ export function FileAuditObjectWorkspace({ snapshotId: initialSnapshot, objectPa
       state={state} stateView={stateView} controls={{ showBreadcrumbs: true }}
       crumbs={[{ label: t("file-audit.title"), href: backHref }, ...[server, share].flatMap(label => label ? [{ label }] : [])]}
       meta={detail && object ? <>{detail.snapshot.observed_at ? <span>{t("file-audit.workspace.snapshot")} · {formatCell(detail.snapshot.observed_at, "datetime")}</span> : null}
-        <span>{params.get("tz")}</span><span>{t("file-audit.workspace.owner")} · {object.owner_sid ?? "—"}</span></> : null}
+        <span>{t("file-audit.workspace.owner")} · {object.owner_sid ?? "—"}</span></> : null}
       actions={<><a className="sli-ds-button" href={backHref} onClick={onBack ? event => { event.preventDefault(); onBack(); } : undefined}>{t("file-audit.workspace.back")}</a>
         {!denied && detail ? <Button aria-pressed={comparing} onClick={openComparison}>{t("file-audit.compare.title")}</Button> : null}
         {!denied && object && navigator.clipboard ? <Button onClick={() => void copy("path")}>{t(copied === "path" ? "file-audit.workspace.copied" : "file-audit.workspace.copy_path")}</Button> : null}

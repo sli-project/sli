@@ -21,7 +21,9 @@ public sealed partial class FileAuditReportReader
                     and coalesce(item#>>'{config,source_kind}','server')='server'
                 limit 1
             ) m on true
-            where a.status='active' and c.supported_until>clock_timestamp() and c.cached_at is not null
+            where a.status='active' and a.machine_role is distinct from 'workstation'
+                and a.rights_probe->>'windows_product_type' is distinct from 'WinNT'
+                and c.supported_until>clock_timestamp() and c.cached_at is not null
                 and jsonb_array_length(c.cached_shares)>0
             order by a.id limit 1001
             """, ct);
