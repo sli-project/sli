@@ -301,6 +301,7 @@ it.each((["ru", "en"] as const).flatMap(locale =>
 
 it.each(["en", "ru"] as const)("shows problem facts and expandable Windows events on the detail page (%s)", async (locale) => {
   setLocale(locale);
+  const unreadableAccount = locale === "en" ? "(unreadable account name)" : "(нечитаемое имя)";
   const raw = {
     ...definition, key: "security.problems", params: [{ key: "queue_view", kind: "choice", label: "View" }],
     detail: { columns: [], query_available: true },
@@ -308,8 +309,8 @@ it.each(["en", "ru"] as const)("shows problem facts and expandable Windows event
   const attack = {
     id: 1700, status: "new", severity: "high", title_text: "Failed sign-ins", rule_code: "semantic.qw.password-spray",
     first_seen_utc: "2026-11-26T03:00:00Z", last_seen_utc: "2026-11-26T03:09:00Z", evidence_total: 1,
-    queue_attack: { accounts: ["Tatiana", "backup", "TATIANA", "Victoria", "admins", "bad�name", "РўРµСЃС‚"],
-      addresses: ["203.0.113.5"], event_count: 64 },
+    queue_attack: { accounts: ["Tatiana", "backup", "Victoria", "admins", unreadableAccount],
+      account_count: 6, addresses: ["203.0.113.5"], event_count: 64 },
     what_happened: "Failed sign-ins were recorded.", next_text: "Check the affected accounts.",
     presentation_messages: {
       what_happened: { code: "security.problems.presentation.spray_threshold_what", rendered: true, text: "Failed sign-ins were recorded." },
@@ -318,7 +319,7 @@ it.each(["en", "ru"] as const)("shows problem facts and expandable Windows event
     status_history: [{ id: 1, changed_by: "semantic-worker", new_status: "new", note: "created from enabled semantic scenario" }],
   };
   const event = { event_db_id: 42, event_id: 4625, event_record_id: 25735126, time_created_utc: attack.last_seen_utc,
-    account: "bad�name<img>", source: "203.0.113.5", hostname: "dc01.example.test", channel: "Security",
+    account: unreadableAccount, account_raw: "bad�name<img>", source: "203.0.113.5", hostname: "dc01.example.test", channel: "Security",
     event_title_code: "Security:Microsoft-Windows-Security-Auditing:4625.title" };
   const publicAttack = { id: attack.id, title_text: attack.title_text, queue_attack: attack.queue_attack };
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
@@ -331,28 +332,31 @@ it.each(["en", "ru"] as const)("shows problem facts and expandable Windows event
   render(<QueryClientProvider client={client}><OverlayProvider><ProblemsQueue definition={raw}/></OverlayProvider></QueryClientProvider>);
 
   const heading = await screen.findByRole("heading", { level: 1, name: locale === "en"
-    ? "Password spray · 203.0.113.5 · 4 accounts · 64 attempts"
-    : "Перебор учётных записей · 203.0.113.5 · 4 учётные записи · 64 попытки" });
+    ? "Password spray · 203.0.113.5 · 6 accounts · 64 attempts"
+    : "Перебор учётных записей · 203.0.113.5 · 6 учётных записей · 64 попытки" });
   const detail = within(heading.closest("section")!);
-  expect(await detail.findByText("Tatiana, backup, Victoria, admins")).toBeTruthy();
-  expect(detail.getByText("203.0.113.5", { selector: "dd" })).toBeTruthy();
+  expect(await detail.findByText(`Tatiana, backup, Victoria, admins, ${unreadableAccount}`)).toBeTruthy();
+  expect(detail.getByText("203.0.113.5", { selector: "div" })).toBeTruthy();
   expect(detail.getByText(/10:00:00/)).toBeTruthy();
   expect(detail.getAllByText(/10:09:00/).length).toBeGreaterThan(0);
   const journal = await detail.findByRole("link", { name: t("problems.queue.investigate") });
   expect(journal.getAttribute("href")).toBe("/app/report/events.journal?finding=1700&hide_open_problem_evidence=off");
   const events = within(await detail.findByRole("table", { name: t("problems.queue.events") }));
   expect(events.getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(
-    (["time", "event", "account", "from", "log", "windowsRecord"] as const).map((key) => t(`problems.queue.${key}`)));
-  expect(events.getByText("bad�name<img>")).toBeTruthy();
-  expect(events.queryByRole("img")).toBeNull();
+    (["time", "event", "account", "from"] as const).map((key) => t(`problems.queue.${key}`)));
+  expect(events.getByText(unreadableAccount)).toBeTruthy();
+  expect(events.queryByText(event.account_raw)).toBeNull();
   expect(detail.queryByText(/semantic\.qw\.|EventRecordID|Опубликовано|Published|Участник|Participant/)).toBeNull();
   expect(detail.queryByText(/Сервис семантического анализа|Semantic analysis service|Создана по опубликованному/)).toBeNull();
-  expect(events.getByText("25735126")).toBeTruthy();
+  expect(events.queryByText("25735126")).toBeNull();
   const expand = events.getByRole("button", { name: /4625/ });
   expect(expand.textContent).toContain(locale === "en" ? "Failed logon" : "Неуспешный вход");
   expect(events.queryByRole("link", { name: t("problems.queue.original") })).toBeNull();
   fireEvent.click(expand);
   expect(expand.getAttribute("aria-expanded")).toBe("true");
+  expect(events.getByText("25735126")).toBeTruthy();
+  expect(events.getByText(event.account_raw)).toBeTruthy();
+  expect(events.queryByRole("img")).toBeNull();
   expect(events.getByRole("link", { name: t("problems.queue.original") }).getAttribute("href")).toBe("/app/events/42");
   fireEvent.click(expand);
   expect(events.queryByRole("link", { name: t("problems.queue.original") })).toBeNull();

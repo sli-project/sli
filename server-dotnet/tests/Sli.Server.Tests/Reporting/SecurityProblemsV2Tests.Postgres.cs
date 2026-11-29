@@ -46,7 +46,7 @@ public sealed partial class SecurityProblemsV2Tests
                     create table finding_entities(finding_id bigint,entity_id bigint,entity_type text,display_name text,entity_role text);
                     create table finding_evidence(id bigint,finding_id bigint,event_id bigint,created_at timestamptz default '2026-10-01T00:00:00Z',evidence_role text,note text);
                     create table storage_v2_channel(id bigint,value text);
-                    create table servers(id bigint,domain_id bigint,hostname text);
+                    create table servers(id bigint,domain_id bigint,hostname text,role text);
                     create table domains(id bigint,netbios_name text,fqdn text);
                     insert into domains values(7,'EXAMPLE','example.test');
                     create table ad_context_entity_aliases(domain_id bigint,entity_id bigint,alias_type text,normalized_value text);
@@ -55,7 +55,7 @@ public sealed partial class SecurityProblemsV2Tests
                     create table ad_context_runs(run_id uuid,domain_id bigint,status text,observed_at_utc timestamptz);
                     create table ad_context_sections(run_id uuid,section_name text,status text);
                     create table finding_event_details337(finding_id bigint,event_db_id bigint,event_id int,time_created_utc timestamptz,
-                        domain_id bigint,server_id bigint,target_user_sid text,membership_member_sid text,channel text,identity_provider text,
+                        domain_id bigint,server_id bigint,target_user_sid text,subject_user_sid text,membership_member_sid text,channel text,identity_provider text,
                         target_domain_name text,target_user_name text,subject_user_name text,ip_address text,workstation_name text,
                         event_record_id bigint,hostname text,evidence_role text,note text);
                     create table finding_status_history(id bigint,finding_id bigint,old_status text,new_status text,changed_at timestamptz,changed_by text,note text);
@@ -136,6 +136,10 @@ public sealed partial class SecurityProblemsV2Tests
         var queue = await pg.Repository.FindingsAsync(query, Access, Ct);
         var row = Assert.Single(queue["items"]!.AsArray());
         Assert.Equal(3, row!["occurrence_count"]!.GetValue<long>());
+        var group = await pg.Repository.FindingsAsync(query with { FindingId = row["id"]!.GetValue<long>() }, Access, Ct);
+        var exactGroup = Assert.Single(group["items"]!.AsArray())!;
+        Assert.Equal(row["id"]!.GetValue<long>(), exactGroup["id"]!.GetValue<long>());
+        Assert.Equal(3, exactGroup["occurrence_count"]!.GetValue<long>());
         Assert.Equal(DateTimeOffset.Parse("2026-11-13T08:00:00Z"), DateTimeOffset.Parse(row["last_seen_utc"]!.ToString()));
         foreach (bool identity in new[] { false, true }) {
             var home = Assert.Single(await pg.Rows(HomeDecisionSql.Groups(identity), ("ids", new long[] { 7 }), ("from", null), ("to", null), ("since", null)));
@@ -244,10 +248,11 @@ public sealed partial class SecurityProblemsV2Tests
             values (7,1,4625,'2026-10-01T00:00:00Z','primary',42,'bad�name','SYSTEM','203.0.113.5','client.example.test','dc.example.test','Security','Microsoft-Windows-Security-Auditing'),
                    (7,2,4728,'2026-10-01T00:00:01Z','primary',43,'Administrators','admin','-','client.example.test','dc.example.test',null,null);
             """);
-        var c = Context() with { FieldAccess = _ => true };
+        var c = Context() with { FieldAccess = _ => true, Language = "en" };
         var page = await pg.Evidence.PageAsync(c, 7, null, Ct);
         var events = page["items"]!.AsArray();
-        Assert.Equal("bad�name", events[0]!["account"]!.GetValue<string>());
+        Assert.Equal("(unreadable account name)", events[0]!["account"]!.GetValue<string>());
+        Assert.Equal("bad�name", events[0]!["account_raw"]!.GetValue<string>());
         Assert.Equal("203.0.113.5", events[0]!["source"]!.GetValue<string>());
         Assert.Equal("Security:Microsoft-Windows-Security-Auditing:4625.title", events[0]!["event_title_code"]!.GetValue<string>());
         Assert.Equal(42, events[0]!["event_record_id"]!.GetValue<long>());
@@ -256,10 +261,35 @@ public sealed partial class SecurityProblemsV2Tests
 
         var restricted = await pg.Evidence.PageAsync(c with { FieldAccess = fields => !fields.Contains("identity_basic") }, 7, null, Ct);
         Assert.Null(restricted["items"]![0]!["account"]);
+        Assert.Null(restricted["items"]![0]!["account_raw"]);
         Assert.Equal("203.0.113.5", restricted["items"]![0]!["source"]!.GetValue<string>());
         restricted = await pg.Evidence.PageAsync(c with { FieldAccess = fields => !fields.Contains("technical") }, 7, null, Ct);
         Assert.Null(restricted["items"]![0]!["source"]);
-        Assert.Equal("bad�name", restricted["items"]![0]!["account"]!.GetValue<string>());
+        Assert.Equal("(unreadable account name)", restricted["items"]![0]!["account"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Successful_logon_precedes_failed_attempts_across_evidence_pages()
+    {
+        await using var pg = await Pg.Start();
+        await pg.Sql("""
+            update findings_active set rule_code='semantic.qw.password-brute-force' where id=7;
+            insert into finding_event_details337(finding_id,event_db_id,event_id,time_created_utc,evidence_role,target_user_name,workstation_name)
+            values (7,10,4625,'2026-10-01T00:00:00Z','primary','fixture-admin',null),
+                   (7,11,4776,'2026-10-01T00:00:01Z','primary','fixture-admin','client.example.test'),
+                   (7,12,4624,'2026-10-01T00:00:02Z','primary','fixture-admin','client.example.test');
+            """);
+        var context = Context(limit: 1) with { FieldAccess = _ => true };
+        var reader = new SecurityProblemsReader(pg.Repository, pg.Evidence);
+        foreach (int id in new[] { 4624, 4625, 4776 })
+        {
+            var page = await reader.DetailAsync(context, "7", Ct);
+            var item = Assert.Single(page["items"]!.AsArray())!;
+            Assert.Equal(id, item["event_id"]!.GetValue<int>());
+            if (id == 4776) Assert.Equal("client.example.test", item["source"]!.GetValue<string>());
+            Assert.Equal(id != 4776, page["has_more"]!.GetValue<bool>());
+            context = context with { Paging = context.Paging with { Cursor = (string?)page["next_cursor"] } };
+        }
     }
 
     [Fact]
@@ -346,7 +376,7 @@ public sealed partial class SecurityProblemsV2Tests
         var unlinked = await pg.Repository.FindingsAsync(q with { FindingId=8 }, caseAccess, Ct); Assert.Null(unlinked["items"]![0]!["linked_case"]);
         var denied = await pg.Repository.FindingsAsync(q, Access, Ct); Assert.Null(denied["items"]![0]!["linked_case"]);
         await pg.Sql("""
-            insert into servers values(11,7,'dc.example.test');
+            insert into servers(id,domain_id,hostname) values(11,7,'dc.example.test');
             insert into investigation_events values(4,101);
             insert into event_hot values(101,now(),4728,7,null,null,null,'dc.example.test',
                 '{"$server_id":11,"$channel":"Security"}','{}','{}');

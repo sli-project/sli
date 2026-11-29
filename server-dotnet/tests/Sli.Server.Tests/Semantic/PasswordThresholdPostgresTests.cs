@@ -131,6 +131,49 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void Successful_logon_stays_in_the_bounded_detection_sample()
+    {
+        var scope = new PasswordScope("00000000-0000-0000-0000-000000000001", "sli.windows.ad-dc", "synthetic", "generation", "");
+        var start = DateTimeOffset.Parse("2026-11-13T08:00:00Z", CultureInfo.InvariantCulture);
+        const int successId = 21;
+        var rows = Enumerable.Range(1, 70).Select(id =>
+            new DetectionRow(new(scope, "core_event", id.ToString(CultureInfo.InvariantCulture), new('a', 64)),
+                start.AddMilliseconds(100 * id), id == successId ? 4624 : 4625, Fields: new JsonObject {
+                    ["TargetUserName"] = "fixture-user", ["IpAddress"] = "192.0.2.11",
+                    ["domain_id"] = 1, ["domain_netbios"] = "EXAMPLE", ["domain_fqdn"] = "example.test"
+                })).ToArray();
+        var signal = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Brute, new(), rows, 0,
+            new Dictionary<string, PasswordAttacks.Episode>(), start.AddMinutes(1)));
+        Assert.True(PasswordAttacks.Validate(signal)["password_success"]!.GetValue<bool>());
+        var evidence = signal["evidence_refs"]!.AsArray().Select(DetectionRef.Read).ToArray();
+        Assert.Equal(50, evidence.Length);
+        Assert.Contains(evidence, item => item.NativeId == successId.ToString(CultureInfo.InvariantCulture));
+    }
+
+    [Fact]
+    public async Task Previous_maximum_accepts_success_evidence_migration_and_restores_the_publication_function()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 492);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        async Task<string> Definition()
+        {
+            await using var command = new NpgsqlCommand(
+                "select pg_get_functiondef('public.publish_password_threshold_facts418(bigint,uuid)'::regprocedure)", owner);
+            return (string)(await command.ExecuteScalarAsync(ct))!;
+        }
+        var original = await Definition();
+        string path = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/502_password_success_evidence.sql");
+        await fixture.Pg.ApplyFileAsync(path, null, ct);
+        Assert.NotEqual(original, await Definition());
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(path, ".rollback.sql"), null, ct);
+        Assert.Equal(original, await Definition());
+        await fixture.Pg.ApplyFileAsync(path, null, ct);
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Fact]
     public async Task UpgradeMergesThresholdFindingsAndResolvesV2WithReversibleDecisions()
     {
         var ct = TestContext.Current.CancellationToken;

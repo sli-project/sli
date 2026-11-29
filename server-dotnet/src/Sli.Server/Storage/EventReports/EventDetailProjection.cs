@@ -39,7 +39,7 @@ internal static class EventDetailProjection
         if (value is "" or "-" or "—" || Regex.IsMatch(value,
             @"^(?:CN|OU|DC)=|^S-1-|%%\d{4}|^\{?[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}\}?$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
-            || ProblemPresentation.EscapePasswordAccount(value) != value) return null;
+            || ProblemPresentation.HasUnreadableAccountEncoding(value)) return null;
         return string.Concat(value.EnumerateRunes().Where(rune =>
             Rune.GetUnicodeCategory(rune) is not (UnicodeCategory.Control or UnicodeCategory.Format))
             .Take(256).Select(rune => rune.ToString())) is { Length: > 0 } name ? name : null;

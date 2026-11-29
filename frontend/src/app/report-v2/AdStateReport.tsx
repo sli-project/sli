@@ -43,8 +43,7 @@ const objectName = (row: Row) => {
   return name ? name.split(/\s*(?:→|->)\s*/).map(controllerName).join(" → ") : EMPTY_VALUE;
 };
 const expected = (row: Row) => row.authority === "not_defined" || group(row) === "policy_not_defined" ? copy("no_requirement")
-  : !observed(row) ? EMPTY_VALUE
-    : text(row.expected_condition)?.replace(/^(?:Правило отчёта|Report rule) v1:\s*/i, "") ?? EMPTY_VALUE;
+  : text(row.expected_condition)?.replace(/^(?:Правило отчёта|Report rule) v1:\s*/i, "") || undefined;
 const entityId = (entity: unknown) => /^[1-9]\d*$/.test(String(entity)) ? String(entity) : null;
 const source = (row: Row) => !observed(row) ? "" : typeof row.fact_source === "string" ? text(row.fact_source) ?? ""
   : row.authority === "collector_diagnostic" && row.entity_type === "domain_controller" ? copy("diagnostics")
@@ -161,6 +160,7 @@ function CheckFacts({ row, reportKey, params }: { row: Row; reportKey: string; p
   return <>
     <FactList facts={[
       { label: copy("observed"), value: observed(row) ? timestamp(row.observed_at_utc) : null },
+      { label: copy("expected"), value: expected(row) },
       ...(controller ? [
         { label: t("reports.ad.computers.role"), value: computerRole("domain_controller") },
         { label: copy("site"), value: text(context?.site_name) },
@@ -201,7 +201,7 @@ function Parameters({ rows, initialOpen, filters, setFilters, reportKey, params 
         {row.qualification === "failed" ? "✕" : row.qualification === "passed" ? "✓" : row.qualification === "policy_not_defined" ? "–" : "?"}</span>{label(row)}</button> },
     { key: "object", label: copy("object"), render: (row) => <span>{objectLink(row)}</span> },
     { key: "actual", label: copy("actual"), render: (row) => <span>{valueText(row)}</span> },
-    { key: "expected", label: copy("expected"), render: (row) => <span>{expected(row)}</span> },
+    { key: "expected", label: copy("expected"), render: (row) => <span>{expected(row) ?? EMPTY_VALUE}</span> },
     { key: "source", label: copy("source"), render: source },
   ];
   const page = Math.min(requestedPage, Math.max(0, Math.ceil(visible.length / pageSize) - 1));
