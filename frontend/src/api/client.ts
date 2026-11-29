@@ -1265,6 +1265,7 @@ export type StorageGrowth = {
 };
 
 export type StorageOverview = {
+  generated_at_utc?: string;
   storage: {
     agent_inbox_capacity?: "ok" | "full" | "unavailable" | null;
     disk_pressure?: { disk?: { used_bytes?: number; free_bytes?: number; used_human?: string; free_human?: string } };

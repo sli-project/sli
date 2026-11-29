@@ -116,6 +116,7 @@ button.sli-ds-metric:hover { border-color: var(--sli-border-strong); }
 .sli-ds-state__actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sli-space-3); margin-top: var(--sli-space-3); }
 .sli-ds-field { display: grid; gap: var(--sli-space-1); min-width: min(var(--sli-field-min-width), 100%); flex: 1 1 var(--sli-field-basis); max-width: min(var(--sli-field-max-width), 100%); }
 .sli-ds-field[data-layout="row"] { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); align-items: center; width: 100%; max-width: min(100%, calc(var(--sli-field-min-width) + var(--sli-field-max-width))); }
+.sli-ds-field[data-width="compact"] { width: min(var(--sli-field-min-width), 100%); min-width: 0; }
 .sli-ds-field__control { display: flex; gap: var(--sli-space-1); min-width: 0; }
 .sli-ds-field__help { display: block; grid-row: 3; min-width: 0; overflow-wrap: anywhere; font-size: var(--sli-text-xs); color: var(--sli-text-muted); }
 .sli-ds-field label, .sli-ds-period legend { font-size: var(--sli-text-sm); font-weight: var(--sli-weight-medium); color: var(--sli-text-muted); }
