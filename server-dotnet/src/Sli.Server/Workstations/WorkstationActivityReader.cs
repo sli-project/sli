@@ -5,7 +5,7 @@ using Sli.Server.Reporting.V2;
 
 namespace Sli.Server.Workstations;
 
-internal static class WorkstationActivityReader
+internal static partial class WorkstationActivityReader
 {
     internal static async Task<WorkstationActivity> ReadAsync(NpgsqlConnection db, ReportQueryContext context,
         JsonObject station, DateTimeOffset boundary, CancellationToken ct)
@@ -37,29 +37,38 @@ internal static class WorkstationActivityReader
             and {{alias}}.method#>>'{$origin,plugin_id}'='sli.workstations' and {{alias}}.method->>'$channel'=s.channel
             """;
         string SourceScope(string alias) => $"exists (select 1 from scopes s where {ScopeMatch(alias)})";
-        string historical = highOnly ? "4688" : "4688,6416";
-        string recent = highOnly ? "1102,4719,4732,7045" : "1102,4624,4625,4719,4720,4732,7045";
         string Selection = $"""
             h.time_created_utc<@p2 and
-            (h.event_kind in ({historical}) or h.time_created_utc>=@p1 and h.event_kind in ({recent})) and
+            (h.event_kind in (4688,6416) or h.time_created_utc>=@p1 and h.event_kind in (1102,4624,4625,4719,4720,4732,7045)) and
             {SourceScope("h")}
             """;
-        string source = EntityShortSql.Source("@p3", daily: from < boundary)
+        string source = highOnly ? FleetSource(from < boundary) : EntityShortSql.Source("@p3", daily: from < boundary)
             .Replace("from event_hot h where ", "from event_hot h where " + Selection + " and ", StringComparison.Ordinal)
             .Replace("from event_cold_facts h where ", "from event_cold_facts h where " + Selection + " and ", StringComparison.Ordinal)
             .Replace("from event_cold_daily d where ", $$"""
                 from event_cold_daily d where d.first_seen_utc>=@p1 and d.last_seen_utc<@p2
                     and d.day>=(@p1 at time zone 'UTC')::date and d.day<=(@p2 at time zone 'UTC')::date
-                    and d.event_kind in ({{(highOnly ? "1102,4719" : "1102,4624,4625,4719,4720")}}) and
+                    and d.event_kind in (1102,4624,4625,4719,4720) and
                 """ + " " + SourceScope("d") + " and ", StringComparison.Ordinal);
         string programKey = WorkstationActivity.ProgramKeySql("btrim(fields->>'NewProcessName')");
 
         static string Principal(string field) =>
             $"nullif(nullif(nullif(btrim(coalesce(event.method#>>'{{$principals,{field}}}',event.fields->>'{field}')),''),'-'),'—')";
+        var scopeJson = System.Text.Json.JsonSerializer.SerializeToNode(scope);
+        object?[] args = [scopeJson, from, to, boundary, WorkstationActivity.ProgramHistory];
+        if (highOnly)
+        {
+            // Older and signed launches still determine when a candidate program was first seen.
+            var recent = to - from > WorkstationActivity.HighProgramAge ? to - WorkstationActivity.HighProgramAge : from;
+            var candidates = await Ws.Rows(db, FleetCandidates, ct, scopeJson, recent, to, boundary);
+            var buckets = candidates.Where(row => Clean(row, "path") is { } path
+                    && WorkstationActivity.IsSuspiciousProgramLocation(path, Clean(row, "drive_type")))
+                .Select(row => (Station: row.Text("station_key")!, Bucket: row.Text("bucket")!)).Distinct();
+            args = [..args, new JsonArray(buckets.Select(row => (JsonNode)new JsonObject
+                { ["station_key"] = row.Station, ["bucket"] = row.Bucket }).ToArray())];
+        }
         var rows = await Ws.Rows(db, $$"""
-            with scopes as (
-                select * from jsonb_to_recordset(@p0) as scope(station_key text,domain_id bigint,server_id text,source_id text,channel text,identities boolean)
-            ), source as ({{source}}),
+            with {{ScopeRows}}, source as ({{source}}),
             observations as materialized (
                 select s.station_key,event.id,nullif(summary_key,'') as summary_key,event_id,event.channel,provider_name,first_seen_utc,last_seen_utc,event_count,
                        case event_id when 4688 then nullif(btrim(fields->>'NewProcessName'),'-')
@@ -139,7 +148,8 @@ internal static class WorkstationActivityReader
             union all select * from previous_programs
             union all select * from first_program_starts
             union all select * from previous_devices
-            """, ct, System.Text.Json.JsonSerializer.SerializeToNode(scope), from, to, boundary, WorkstationActivity.ProgramHistory);
+            {{(highOnly ? FleetPresence : "")}}
+            """, ct, args);
 
         var histories = rows.ToLookup(row => row.Text("station_key"));
         var readable = scope.Select(row => row.station_key).ToHashSet(StringComparer.Ordinal);

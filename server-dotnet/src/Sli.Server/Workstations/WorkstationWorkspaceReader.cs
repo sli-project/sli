@@ -130,6 +130,23 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         from page p left join latest_logons l on l.station_id=p.station_id order by p.station_id
         """;
 
+    private static string FleetProjection(bool hardware) => $$"""
+        select p.*,{{(hardware ? WorkstationHardwareInventory.ModelSql : "null")}} as model,greatest(
+            (select h.time_created_utc from event_hot h
+             where h.domain_id=p.domain_id and h.event_kind=4624 and h.method->>'$server_id'=p.server_id::text
+               and h.method#>>'{$origin,source_instance_id}'=p.source_instance_id and h.method#>>'{$origin,plugin_id}'='sli.workstations'
+               and h.method->>'$channel'='Security' and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
+               and coalesce(h.outcome->>'LogonType',h.method->>'LogonType',h.fields->>'LogonType') in ('2','10','11')
+             order by h.time_created_utc desc limit 1),
+            (select d.last_seen_utc from event_cold_daily d
+             where d.domain_id=p.domain_id and d.event_kind=4624 and d.method->>'$server_id'=p.server_id::text
+               and d.method#>>'{$origin,source_instance_id}'=p.source_instance_id and d.method#>>'{$origin,plugin_id}'='sli.workstations'
+               and d.method->>'$channel'='Security' and d.method->>'$provider'='Microsoft-Windows-Security-Auditing'
+               and coalesce(d.outcome->>'LogonType',d.method->>'LogonType') in ('2','10','11')
+             order by d.last_seen_utc desc limit 1)) as last_logon_utc
+        from page p order by p.station_id
+        """;
+
     public Task<JsonObject> QueryAsync(ReportQueryContext context, CancellationToken ct) => ReadAsync(context, null, ct);
     public Task<JsonObject> DetailAsync(ReportQueryContext context, string rowId, CancellationToken ct) => ReadAsync(context, rowId, ct);
 
@@ -171,7 +188,7 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
             string? previous = null;
             if (rowId is null)
             {
-                var page = (await Query(db, pageSql + StationLogons + ", station_rows as (" + StationProjection(hardwareAvailable) + ") " + $$"""
+                var page = (await Query(db, pageSql + ", station_rows as (" + FleetProjection(hardwareAvailable) + ") " + $$"""
                     select (select count(*) from selected) as total,
                            (select count(*) from selected where station_id<=@p0::text) as preceding,
                            (select station_id from selected where station_id<=@p0::text order by station_id desc offset (@p1-1) limit 1) as previous,

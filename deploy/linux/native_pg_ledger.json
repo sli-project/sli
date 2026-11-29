@@ -681,6 +681,8 @@
     "config/postgres_migrations/466_file_action_groups.sql": "adb716c7fdcaaf0027fbd8ff501c0d2e366aec8699be08d0e3dff82565b0213f",
     "config/postgres_migrations/467_problem_notification_freshness.rollback.sql": "b7d9de211320528723aa3437aff9feb5c0852d8a1a3c5c87ff808ff756d0da08",
     "config/postgres_migrations/467_problem_notification_freshness.sql": "623b0a676022479cfc00b8537a80ce15081896ddb771e3c182e99447e653ad4f",
+    "config/postgres_migrations/492_workstation_fleet_indexes.rollback.sql": "8e219f2a953f6ab04a3beae025b1e7c4c49c0ace48bb05f58c1879db7c569256",
+    "config/postgres_migrations/492_workstation_fleet_indexes.sql": "7235d5aa24fa59aabe64903f272717405c476846687c79d937273552a9109135",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   },
