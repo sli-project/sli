@@ -1,10 +1,11 @@
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import type { ReportColumnDto } from "../../api/report-v2-types";
 import { withDomain } from "../../app/domain-navigation";
 import { columnValue, readPath } from "../../app/report-v2/state";
-import { Button, FactList, type TableColumn } from "../../design-system";
-import { t } from "../../i18n";
+import { Button, DataTable, FactList, type TableColumn } from "../../design-system";
+import { plural, t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { formatNumber } from "../../shared/format";
 import { FileAuditInterval, evidenceRecordNumbers, fileAuditOperation, hostText, problemNumber } from "./FileAuditCells";
@@ -14,12 +15,28 @@ type Evidence = { path?: string; role?: string; reference?: string };
 
 const evidenceOf = (row: Row): Evidence[] =>
   Array.isArray(row.evidence) ? row.evidence.filter(item => item && typeof item === "object") : [];
-const account = (row: Row) => hostText(row.subject_name, 256) || hostText(row.subject_sid, 256);
+const account = (row: Row) => hostText(row.subject_name, 256);
 const resource = (row: Row) => [hostText(row.source_name, 256), hostText(row.share_name, 256)].filter(Boolean).join(" · ");
-const observedSource = (row: Row) => [hostText(row.journal, 64), typeof row.event_code === "number" ? String(row.event_code) : null]
-  .filter(Boolean).join(" · ");
+const observedSource = (row: Row) => row.journal === "Security" || typeof row.event_code === "number"
+  ? t("file-audit.activity.security_journal") : undefined;
 const object = (row: Row) => [row.operation === "rename" ? hostText(row.old_path) : undefined, hostText(row.path)].filter(Boolean).join(" → ");
 const unobserved = () => t("file-audit.activity.unobserved");
+const isBurst = (row: Row) => row.record_unit === "file_burst";
+
+function operationCounts(row: Row) {
+  const counts = readPath(row, "burst.operation_counts");
+  return counts && typeof counts === "object" ? Object.entries(counts).flatMap(([operation, count]) => {
+    const label = fileAuditOperation({ operation });
+    return label && typeof count === "number" && count > 0 ? [{ label, count }] : [];
+  }) : [];
+}
+
+function burstFiles(row: Row): Row[] {
+  const files = readPath(row, "burst.files");
+  if (Array.isArray(files)) return files.filter(file => file && typeof file === "object" && hostText(file.path));
+  const paths = [...new Set(evidenceOf(row).flatMap(item => hostText(item.path) || []))];
+  return paths.map(path => ({ path }));
+}
 
 function observations(row: Row) {
   const count = row.count ?? readPath(row, "aggregate.count");
@@ -50,7 +67,7 @@ export function fileActivityColumns(view: FileActivityView, declared: ReportColu
   const time: TableColumn<Row> = { key: "observed_at", label: t("file-audit.workspace.interval"), width: view === "mass-operations" ? "17%" : "21%", render: row => {
     const expanded = selected === String(row[rowKey]);
     return <span className="sli-file-audit__interval">
-      <Button variant="ghost" icon={expanded ? "chevron-down" : "chevron-right"} aria-expanded={expanded}
+      <Button icon={expanded ? "chevron-down" : "chevron-right"} aria-expanded={expanded}
         aria-label={t(expanded ? "file-audit.activity.collapse" : "file-audit.activity.expand")}
         onClick={event => { event.stopPropagation(); open(row); }}/>
       <FileAuditInterval row={intervalRow(view, row)}/>
@@ -58,17 +75,18 @@ export function fileActivityColumns(view: FileActivityView, declared: ReportColu
   } };
   const actor: TableColumn<Row> = { key: "employee", label: t("file-audit.activity.account"), value: account, wrap: true };
   const operation: TableColumn<Row> = { key: "operation", label: t("file-audit.activity.operation"), wrap: true,
-    value: row => fileAuditOperation(row, declared.find(column => column.key === "operation")) };
+    value: row => operationCounts(row).map(item => item.label).join(" / ")
+      || fileAuditOperation(row, declared.find(column => column.key === "operation")) };
   const path: TableColumn<Row> = { key: "path", label: t("file-audit.activity.object"), width: "34%", wrap: true,
     render: row => object(row) || unobserved() };
   const source: TableColumn<Row> = { key: "event_code", label: t("file-audit.activity.source"), render: row => observedSource(row) || unobserved() };
   const scope: TableColumn<Row> = { key: "resource", label: t("file-audit.activity.server_resource"), value: resource, wrap: true };
   if (view === "mass-operations") return [
-    time, scope, actor, operation,
-    { key: "distinct_files", kind: "number", label: t("file-audit.activity.distinct_paths"), value: row => readPath(row, "details.distinct_files") },
-    { key: "observation_count", kind: "number", label: t("file-audit.activity.observations") },
-    { key: "condition", label: t("file-audit.activity.condition"), value: condition },
-    { key: "problem", label: t("file-audit.screen.problem"), render: row => row.problem_id ? <ProblemLink row={row}/> : "—" },
+    time, { ...scope, width: "16%" }, { ...actor, width: "15%" }, { ...operation, width: "16%" },
+    { key: "distinct_files", kind: "number", width: "9%", label: t("file-audit.activity.distinct_paths"), value: row => readPath(row, "details.distinct_files") },
+    { key: "observation_count", kind: "number", width: "9%", label: t("file-audit.activity.observations") },
+    { key: "condition", width: "11%", label: t("file-audit.activity.condition"), value: row => isBurst(row) ? "—" : condition(row) },
+    { key: "problem", width: "7%", label: t("file-audit.screen.problem"), render: row => row.problem_id ? <ProblemLink row={row}/> : "—" },
   ];
   if (view === "access-denials") return [
     time, actor,
@@ -91,9 +109,12 @@ export function fileActivityColumns(view: FileActivityView, declared: ReportColu
     { key: "schedule", label: t("file-audit.activity.schedule"), value: schedule },
   ];
   return [
-    time, { ...actor, width: "18%" }, { ...operation, width: "15%" }, { ...path, width: "21%" },
-    { key: "count", kind: "number", label: t("file-audit.activity.observations"), width: "12%", render: observations },
-    { ...source, width: "13%" },
+    time, { ...actor, width: "18%" }, { ...operation, width: "18%" }, { ...path, width: "31%" },
+    { key: "count", label: t("file-audit.activity.count"), align: "end", width: "12%", render: row =>
+      isBurst(row) && typeof row.count === "number"
+        ? t(plural(row.count, {
+          one: "file-audit.activity.file_count_one", few: "file-audit.activity.file_count_few", many: "file-audit.activity.file_count_many",
+        }) as "file-audit.activity.file_count_one", { count: formatNumber(row.count) }) : observations(row) },
   ];
 }
 
@@ -155,32 +176,70 @@ export function FileAuditActivityDetails({ view, row, declared, params, session,
   session: string; canPermissions: boolean; back: string;
 }) {
   if (view === "mass-operations") {
-    const paths = [...new Set(evidenceOf(row).flatMap(item => hostText(item.path) || []))];
+    const folder = hostText(readPath(row, "burst.folder"));
+    const counts = operationCounts(row);
     return <div className="sli-file-audit__ace-details">
       <FactList facts={[
-        { label: t("file-audit.workspace.interval"), value: <FileAuditInterval row={intervalRow(view, row)}/> },
-        { label: t("file-audit.activity.condition"), value: condition(row) },
-        { label: t("file-audit.activity.observations"), value: typeof row.observation_count === "number" ? formatNumber(row.observation_count) : unobserved() },
-        { label: t("file-audit.activity.paths"), value: paths.length ? <ul>{paths.map(path => <li key={path}>{path}</li>)}</ul> : unobserved() },
+        ...(folder ? [{ label: t("file-audit.activity.folder"), value: folder }] : []),
+        ...(counts.length ? [{ label: t("file-audit.activity.operations"), value: counts.map(({ label, count }) =>
+          label + " · " + formatNumber(count)).join(", ") }] : []),
       ]}/>
+      <BurstFileList row={row} preview/>
     </div>;
   }
+  if (isBurst(row)) return <><ProblemLink row={row}/><BurstFileList row={row}/></>;
   const name = account(row), sid = hostText(row.subject_sid, 256);
   const [records] = evidenceRecordNumbers(row);
   const server = [hostText(row.source_name, 256), observedSource(row)].filter(Boolean).join(" · ");
   return <div className="sli-file-audit__ace-details" data-layout="columns">
     <FactList facts={[
+      { label: t("file-audit.activity.subject"), value: name || unobserved() },
       { label: t("file-audit.screen.path"), value: object(row) || unobserved() },
-      { label: t("file-audit.activity.subject"), value: name && sid && name !== sid ? `${name} · ${sid}` : name ?? unobserved() },
       { label: t("file-audit.workspace.interval"), value: <><FileAuditInterval row={row}/>
         {typeof (row.count ?? readPath(row, "aggregate.count")) === "number" ? <> · {t("file-audit.activity.observation_value", { count: observations(row) })}</> : null}</> },
-      { label: t("file-audit.workspace.server"), value: <>
-        {server || unobserved()}
-        {records ? <div title={records.label}>{records.value}</div> : null}
-      </> },
+      { label: t("file-audit.workspace.server"), value: server || unobserved() },
       ...declared.filter(column => view === "access-denials" && column.key === "denial_layer")
         .map(column => ({ label: column.label, value: String(columnValue(column, row) ?? unobserved()) })),
     ]}/>
+    <TechnicalDetails sid={sid} records={records}/>
     {params ? <FileAuditActionLinks row={row} params={params} session={session} canPermissions={canPermissions} back={back}/> : <ProblemLink row={row}/>}
+  </div>;
+}
+
+const filePageSize = 25;
+
+function BurstFileList({ row, preview = false }: { row: Row; preview?: boolean }) {
+  const [expanded, setExpanded] = useState(!preview);
+  const [page, setPage] = useState(0);
+  const files = burstFiles(row);
+  const start = page * filePageSize;
+  if (!files.length) return null;
+  if (!expanded) return <>
+    <ul aria-label={t("file-audit.activity.paths")}>{files.slice(0, 5).map(file => <li key={object(file)}>{object(file)}</li>)}</ul>
+    {files.length > 5 ? <div><Button aria-expanded={false} onClick={() => setExpanded(true)}>
+      {t("file-audit.activity.show_all_paths", { count: formatNumber(files.length) })}
+    </Button></div> : null}
+  </>;
+  return <DataTable caption={t("file-audit.activity.paths")} compact density="compact"
+    columns={[
+      { key: "path", label: t("file-audit.activity.object"), wrap: true, value: object },
+      { key: "operation", label: t("file-audit.activity.operation"), value: file => fileAuditOperation(file) },
+      ...(!preview ? [{ key: "interval", label: t("file-audit.workspace.interval"), render: (file: Row) => <FileAuditInterval row={file}/> }] : []),
+    ]}
+    rows={files.slice(start, start + filePageSize)} rowKey={file => object(file)} total={files.length}
+    showFooter={files.length > filePageSize}
+    pagination={{ start: start + 1, onPrevious: page > 0 ? () => setPage(page - 1) : undefined,
+      onNext: start + filePageSize < files.length ? () => setPage(page + 1) : undefined }}/>;
+}
+
+function TechnicalDetails({ sid, records }: { sid?: string; records?: { label: string; value: string } }) {
+  const [expanded, setExpanded] = useState(false);
+  if (!sid && !records) return null;
+  return <div>
+    <Button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{t("agents.technicalDetails")}</Button>
+    {expanded ? <FactList facts={[
+      ...(sid ? [{ label: t("file-audit.activity.sid"), value: sid }] : []),
+      ...(records ? [records] : []),
+    ]}/> : null}
   </div>;
 }
