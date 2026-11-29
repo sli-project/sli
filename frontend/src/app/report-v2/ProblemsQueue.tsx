@@ -1,21 +1,27 @@
 import { DateInput } from "../../design-system/PeriodPicker";
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useRouter } from "@tanstack/react-router";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
-import { Button, Checkbox, DataTable, DetailDrawer, FactList, FilterChips, Pager, ReportLayout, Select, SeverityBadge, StateView,
-  periodBounds, type PeriodValue, type TableColumn, useOverlays } from "../../design-system";
+import { Button, Checkbox, DataTable, FactList, FilterChips, Pager, Panel, ReportLayout, Select, SeverityBadge, StateView,
+  type PeriodValue, type SortState, type TableColumn, useOverlays } from "../../design-system";
 import { getLocale, t } from "../../i18n";
 import { eventSemanticText } from "../../i18n/event-metadata";
-import { browserTimeZone, formatDateTime, formatTableTime, localDateTimeToUtc } from "../../shared/date-time";
+import { browserTimeZone, formatDateTime, localDateTimeToUtc } from "../../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../../shared/format";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { ReportDenied } from "./ReportDenied";
 import { FirstAdSource, isEmptyFirstAdReportResult, useFirstAdSource } from "../first-ad-source";
 import { statusLabel } from "../problem-lifecycle";
+import { SecurityProblemAclEvidence } from "../security-problem-acl-evidence";
+import { passwordAttackSummary } from "../password-attack-facts";
+import { defaultWorkspacePeriod, readWorkspacePeriod, useWorkspacePeriod, workspacePeriodPresets, workspacePeriodSearch } from "../workspace-period";
 import "./ProblemsQueue.css";
 
 const views = ["all", "open", "active", "deferred", "resolved"] as const;
+const pageSizes = [25, 50, 100, 200];
+const queuePath = "/report/security.problems";
 const states = ["new", "active", "deferred", "closed", "false_positive"] as const;
 type View = typeof views[number];
 type State = typeof states[number];
@@ -108,33 +114,32 @@ function problemRow(row: RecordRow) {
     ? row.entity_messages.map((value) => typeof value === "string" ? value : record(value).text) : []);
   const what = record(messages.what_happened);
   const parameters = record(what.params);
-  const nextCode = record(messages.next_text).code;
-  const next = sourceAttack && sourceAddress ? t("problems.queue.sprayAction", { source: sourceAddress })
-    : brute && sourceAddress && accounts[0] ? t("problems.queue.bruteAction", { source: sourceAddress, account: accounts[0],
-      more: (addressCount ?? sources.length) > 1 ? t("problems.queue.otherSources", { count: formatNumber((addressCount ?? sources.length) - 1) }) : "" })
-    : nextCode === "security.problems.presentation.default_next" ? ""
-    : nextCode === "security.problems.presentation.password_next" && spray && sources.length === 1
-      ? t("problems.queue.sprayAction", { source: sources[0] }) : displayText(row.next_text, nextCode);
+  const first = asText(row.first_seen_utc), last = asText(row.last_seen_utc);
   return {
     id: Number(row.id), state: stateOf(asText(row.status)), severity: row.severity, title, cardTitle,
     objects: accounts.length ? accounts : entities.length ? entities : [entity].filter(Boolean),
     actors: sources.length ? sources : [sourceAddress].filter(Boolean),
-    objectCount: accounts.length ? readableCount : null, addressCount, sourceAttack,
+    objectCount: accounts.length ? readableCount : null, addressCount,
     assignee: asText(row.assigned_to), cohort: asText(row.problem_cohort), isAttack, fileEpisode: rule === "semantic.qw.file-ransom",
     evidence: asCount(isAttack ? attack.event_count : row.evidence_total), occurrences: asCount(row.occurrence_count) ?? 1,
-    first: asText(row.first_seen_utc), last: asText(row.last_seen_utc), until: asText(row.deferred_until),
+    first, last, until: asText(row.deferred_until),
     object: accounts.join(", ") || [entities.length > 1 ? entities.join(", ") : participant || entity, group].filter(Boolean).join(", "),
     source: (isAttack && (addressCount ?? sources.length) > 1 ? "" : isAttack ? sourceAddress : "") || hostText(parameters.source) || hostText(parameters.computer),
-    description: displayText(row.what_happened, what.code), whatCode: asText(what.code), next,
+    description: displayText(row.what_happened, what.code), rule: rawTitle,
+    attackSummary: isAttack ? passwordAttackSummary({
+      address_count: addressCount, event_count: attempts,
+      first: asText(attack.first) || null, last: asText(attack.last) || null,
+      successful_sign_in: attack.successful_sign_in === true,
+      successful_sign_in_count: asCount(attack.successful_sign_in_count),
+    }, first, last) : "",
     history: Array.isArray(row.status_history) ? row.status_history.map(record).filter((entry) =>
       !(entry.changed_by === "semantic-worker" && entry.note === "created from enabled semantic scenario")) : [],
   };
 }
 
-function timeLabel(value: string, zone: string, short = false) {
+function timeLabel(value: string, zone: string, compact = false) {
   if (!value || !Number.isFinite(Date.parse(value))) return EMPTY_VALUE;
-  if (short) return formatTableTime(value, zone);
-  return formatDateTime(value, zone, { withTime: true, seconds: true });
+  return formatDateTime(value, zone, { withTime: true, withYear: !compact, seconds: true });
 }
 
 function historyAction(entry: RecordRow, zone: string) {
@@ -169,6 +174,8 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
   const access = useEffectiveAccess();
   const canManage = Boolean(access?.capabilities.includes("investigations.manage"));
   const ownerAllowed = definition.params.some(({ key }) => key === "queue_assignee");
+  const router = useRouter({ warn: false });
+  const workspace = useWorkspacePeriod();
   const [initial] = useState(() => new URLSearchParams(initialSearch ?? window.location.search));
   const openEntity = initial.get("population") === "open" ? initial.get("entity_id") : null;
   const [view, setView] = useState<View>(() => {
@@ -181,21 +188,29 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
     if (initial.get("population") === "attention" || status === "new") return "open";
     return ["id", "entity_id", "cohort", "created_from", "created_to"].some((key) => initial.has(key)) ? "all" : "open";
   });
-  const [domain, setDomain] = useState(initial.get("domain") ?? String(definition.default_domain_id ?? ""));
+  const route = new URLSearchParams(initialSearch ?? window.location.search);
+  const [localDomain, setLocalDomain] = useState(initial.get("domain_id") ?? initial.get("domain") ?? "");
+  const domain = router
+    ? route.get("domain_id") ?? route.get("domain") ?? (route.get("scope") === "all" ? "" : String(definition.default_domain_id ?? ""))
+    : localDomain;
   const [severity, setSeverity] = useState(initial.get("severity") ?? "");
   const [owner, setOwner] = useState(initial.get("queue_assignee") ?? "");
   const [search, setSearch] = useState(initial.get("q") ?? "");
   const [draft, setDraft] = useState(search);
-  const [period, setPeriod] = useState<PeriodValue>(initial.has("time_from") ? { preset: "custom" } : { preset: "7d" });
-  const [bounds, setBounds] = useState(() => {
-    const from = initial.get("time_from"), to = initial.get("time_to");
-    return from && to ? { from, to } : (["id", "entity_id", "created_from", "created_to", "cohort", "time_from", "time_to"].some((key) => initial.has(key)) ? null : periodBounds(period));
-  });
+  const [localPeriod, setLocalPeriod] = useState<PeriodValue>(() =>
+    readWorkspacePeriod(queuePath, initial.toString(), timeZone) ?? defaultWorkspacePeriod);
+  const period = workspace?.period ?? localPeriod;
+  const [refreshAt, setRefreshAt] = useState(() => new Date());
+  const historicalLink = ["created_from", "created_to", "closed_from", "closed_to"].some((key) => initial.has(key));
+  const { preset, from, to } = period;
+  const periodFields = useMemo(() => historicalLink ? undefined
+    : workspacePeriodSearch(queuePath, { preset, from, to }, timeZone, refreshAt),
+  [historicalLink, preset, from, to, refreshAt, timeZone]);
   const [compact, setCompact] = useState(true);
   const [fold, setFold] = useState(initial.get("fold") !== "false");
   const [hidden, setHidden] = useState<string[]>([]);
-  const [size, setSize] = useState(50);
-  const [direction, setDirection] = useState<"asc" | "desc" | null>(null);
+  const [size, setSize] = useState(() => pageSizes.find((size) => String(size) === initial.get("limit")) ?? 50);
+  const [sort, setSort] = useState<SortState>({ field: "severity", direction: "desc" });
   const [page, setPage] = useState<{ key: string; cursors: string[] }>({ key: "", cursors: [] });
   const [expanded, setExpanded] = useState<number | null>(null);
   const [selected, setSelected] = useState<number | null>(() => {
@@ -204,39 +219,53 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
   });
   const [checked, setChecked] = useState<number[]>([]);
   const clearRows = () => { setPage({ key: "", cursors: [] }); setExpanded(null); setSelected(null); setChecked([]); };
+  const writeSearch = (params: URLSearchParams, push = false) => {
+    const url = `${router?.history.location.pathname ?? window.location.pathname}?${params}`;
+    if (router) {
+      if (push) router.history.push(url);
+      else router.history.replace(url);
+    } else if (push) window.history.pushState(window.history.state, "", url);
+    else window.history.replaceState(window.history.state, "", url);
+  };
+  useEffect(() => {
+    const params = new URLSearchParams(initialSearch ?? window.location.search);
+    const id = Number(params.get("problem") ?? params.get("id"));
+    setSelected(Number.isSafeInteger(id) && id > 0 ? id : null);
+  }, [initialSearch]);
   const changeView = (next: string) => {
     const chosen = views.find((item) => item === next);
     if (!chosen || chosen === view) return;
-    const url = new URL(window.location.href);
-    url.searchParams.set("queue_view", chosen);
-    window.history.replaceState(window.history.state, "", url);
+    route.set("queue_view", chosen);
+    writeSearch(route);
     setView(chosen);
     clearRows();
   };
-  const select = setSelected;
   const refresh = () => {
-    if (period.preset !== "custom" && bounds) {
-      setBounds(periodBounds(period));
+    if (period.preset !== "custom" && !historicalLink) {
+      setRefreshAt(new Date());
       setPage({ key: "", cursors: [] });
     } else void list.refetch();
   };
 
   const base = useMemo(() => {
-    const params = new URLSearchParams({ queue_view: view, tz: timeZone, limit: String(size), direction: direction ?? "desc" });
-    if (direction) params.set("sort", "last_seen_utc");
+    const params = new URLSearchParams({ queue_view: view, tz: timeZone, limit: String(size), direction: sort.direction });
+    if (sort.field !== "severity" || sort.direction !== "desc") params.set("sort", sort.field);
     if (domain) params.set("domain", domain);
     if (severity) params.set("severity", severity);
     if (owner && ownerAllowed) params.set("queue_assignee", owner);
     if (search && definition.params.some(({ key }) => key === "q")) params.set("q", search);
     if (!fold) params.set("fold", "false");
-    for (const key of ["id", "entity_id", "cohort", "rule_code", "created_from", "created_to", "show_suppressed", "risk", "time_from", "time_to"]) {
+    for (const key of ["entity_id", "cohort", "rule_code", "created_from", "created_to", "closed_from", "closed_to", "show_suppressed", "risk"]) {
       const value = initial.get(key);
       if (value && value !== "accepted" && definition.params.some((param) => param.key === key)) params.set(key, value);
     }
     setOpenEntityScope(params, openEntity);
-    if (bounds) { params.set("time_from", bounds.from); params.set("time_to", bounds.to); }
+    if (periodFields?.time_from && periodFields.time_to) {
+      params.set("time_from", periodFields.time_from);
+      params.set("time_to", periodFields.time_to);
+    }
     return params.toString();
-  }, [view, timeZone, size, direction, domain, severity, owner, ownerAllowed, search, definition.params, fold, initial, openEntity, bounds]);
+  }, [view, timeZone, size, sort, domain, severity, owner, ownerAllowed, search, definition.params, fold, initial, openEntity, periodFields]);
   const cursors = page.key === base ? page.cursors : [];
   const cursor = cursors.at(-1);
   const list = useQuery({ queryKey: ["report-v2", "data", definition.key, base, cursor], retry: false, queryFn: () => {
@@ -271,12 +300,12 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
   const expandedRows = members.data?.pages.flatMap((page) => page.items.map(problemRow)).filter((member) => member.id !== expanded && member.state === representative?.state) ?? [];
   const visibleRows = rows.flatMap((row) => row.id !== expanded ? [row] : [row, ...expandedRows]);
   const listed = visibleRows.find((row) => row.id === selected);
-  const active = listed?.sourceAttack && detailRow ? { ...listed, history: detailRow.history } : detailRow ?? listed;
+  const active = listed?.cohort && detailRow ? { ...listed, history: detailRow.history, description: detailRow.description } : detailRow ?? listed;
   const position = visibleRows.findIndex((row) => row.id === selected);
   const denied = list.error instanceof ApiResponseError && [401, 403].includes(list.error.status) || result?.state === "denied";
   const error = list.isError || result?.state === "error";
   const firstAdSource = useFirstAdSource(initial, initial.size === 0 && !cursor && !domain
-    && view === "open" && !severity && !owner && !search && period.preset === "7d"
+    && view === "open" && !severity && !owner && !search
     && definition.access?.allowed !== false && list.isSuccess && !list.isFetching && isEmptyFirstAdReportResult(result));
   const incomplete = (result?.state === "not_collected" || result?.state === "partial" || result?.state === "stale" || result?.state === "processing") && rows.length === 0;
   const counts = incomplete ? {} : record(result?.series?.queue_counts);
@@ -294,38 +323,49 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
     openModal({ title: t(`problems.queue.action.${kind}`), bodyOwnsForm: true, body: <DecisionForm kind={kind} choose={choose} ids={ids}
       current={ids.length === 1 && ids[0] === active?.id ? active?.assignee : undefined} zone={timeZone} onSave={save}/> });
   };
-  const problemHref = (row: Problem) => {
-    const params = row.sourceAttack ? new URLSearchParams(base) : new URLSearchParams();
-    for (const key of ["limit", "direction", "sort"]) params.delete(key);
-    if (domain) params.set("domain", domain);
-    params.set(row.sourceAttack ? "problem" : "id", String(row.id));
-    return "/app/report/security.problems?" + params;
+  const listSearch = new URLSearchParams(route);
+  listSearch.delete("id");
+  listSearch.delete("problem");
+  const detailSearch = (id: number) => {
+    const params = new URLSearchParams(listSearch);
+    params.set("problem", String(id));
+    return params;
   };
+  const select = (id: number | null) => {
+    setSelected(id);
+    if (id !== null) writeSearch(detailSearch(id), selected === null);
+    else if (selected !== null) writeSearch(listSearch);
+  };
+  const problemHref = (id: number) => "/app" + queuePath + "?" + detailSearch(id);
   const columns: TableColumn<Problem>[] = [
     ...(canManage ? [{ key: "select", label: "", width: "var(--sli-space-10)", render: (row: Problem) => <Checkbox aria-label={t("problems.queue.selectNumber", { id: row.id })} checked={checked.includes(row.id)} disabled={checked.length >= 200 && !checked.includes(row.id)} onClick={(event) => event.stopPropagation()} onChange={(event) => setChecked((old) => event.target.checked ? [...old, row.id] : old.filter((id) => id !== row.id))}/> }] : []),
-    { key: "severity", label: t("problems.queue.severity"), width: "calc(var(--sli-space-10) * 2 + var(--sli-space-6))", render: (row) => <SeverityBadge severity={row.severity}/> },
-    { key: "title", label: t("problems.queue.title"), render: (row) => <div data-problems-queue-title>
+    { key: "severity", label: t("problems.queue.severity"), sortable: true, width: "calc(var(--sli-space-10) * 2 + var(--sli-space-6))", render: (row) => <SeverityBadge severity={row.severity}/> },
+    { key: "title", label: t("problems.queue.title"), wrap: true, render: (row) => <div>
+      <div data-problems-queue-title>
       {fold && row.cohort && row.occurrences > 1 ? <Button variant="ghost" aria-expanded={expanded === row.id} aria-label={t(expanded === row.id ? "problems.queue.collapse" : "problems.queue.expand", { id: row.id })} onClick={(event) => { event.stopPropagation(); setExpanded(expanded === row.id ? null : row.id); }}>{expanded === row.id ? "⌄" : "›"}</Button> : null}
-      <a title={row.title} href={problemHref(row)} onClick={(event) => {
+      <a title={row.title} href={problemHref(row.id)} onClick={(event) => {
         event.stopPropagation();
         if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
         event.preventDefault(); select(row.id);
       }}>{row.title}</a>
       {fold && row.cohort && row.occurrences > 1 && (!row.isAttack || row.occurrences !== row.evidence) ? <span>×{formatNumber(row.occurrences)}</span> : null}
+      </div>
+      {row.attackSummary && <span>{row.attackSummary}</span>}
     </div> },
     { key: "entities", label: t("problems.queue.object"), width: "11.5%", render: (row) => queueValues(row.objects, row.objectCount) },
-    { key: "actor", label: t("problems.queue.actor"), width: "calc(var(--sli-space-10) * 4)", render: (row) => queueValues(row.actors, row.addressCount, 1) },
-    { key: "last_seen_utc", label: t("problems.queue.latest"), width: "9.5%", sortable: true, render: (row) => timeLabel(row.last, timeZone, true) },
-    { key: "evidence", align: "end", label: t("problems.queue.evidence"), width: "8.2%", render: (row) => {
-      if (!row.evidence) return EMPTY_VALUE;
-      const label = eventQuantity(row.evidence);
+    { key: "actor", label: t(rows.some((row) => row.isAttack) ? "problems.queue.sources" : "problems.queue.actor"), width: "calc(var(--sli-space-10) * 4)", render: (row) => queueValues(row.actors, row.addressCount, 1) },
+    { key: "last_seen_utc", label: t("problems.queue.latest"), width: "11%", sortable: true, wrap: true, render: (row) => timeLabel(row.last, timeZone, true) },
+    { key: "evidence", align: "end", label: t(rows.some((row) => row.isAttack) ? "problems.queue.evidenceOrAttempts" : "problems.queue.evidence"), width: "11%", wrap: true, render: (row) => {
+      if (row.evidence === null) return EMPTY_VALUE;
+      const label = row.isAttack ? t("problems.queue.attemptTotal", { count: formatNumber(row.evidence) }) : eventQuantity(row.evidence);
       return <button className="sli-ds-link" type="button" aria-label={label} title={label}
         onClick={(event) => { event.stopPropagation(); select(row.id); }}>{formatNumber(row.evidence)}</button>;
     } },
     { key: "state", label: t("problems.queue.status"), width: "8%", render: (row) => stateName(row.state) },
     { key: "owner", label: t("problems.queue.owner"), width: "10.5%", value: (row) => row.assignee },
   ];
-  const availableColumns = columns.filter(({ key }) => key !== "owner" || showAssignment);
+  const availableColumns = columns.filter(({ key }) =>
+    (key !== "owner" || showAssignment) && (key !== "evidence" || rows.some((row) => row.evidence !== null)));
   const count = incomplete ? null : result?.filtered_count;
   const totalPages = typeof count === "number" ? Math.max(1, Math.ceil(count / size)) : null;
   const controls = !denied ? <>
@@ -343,6 +383,7 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
         items={views.map((item) => ({ key: item, label: t(`problems.queue.view.${item}`),
           count: asCount(counts[item]) === null ? undefined : formatNumber(Number(counts[item])) }))}
         onChange={changeView}/>
+      <span>{t(fold ? "problems.queue.groupUnit" : "problems.queue.findingUnit")}</span>
       <details className="sli-ds-table__columns">
         <summary className="sli-ds-button">{t("problems.queue.tableSettings")}</summary>
         <div>
@@ -366,38 +407,55 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
       </div>
     </div> : null}
   </> : null;
-  const footer = <Pager pageSize={{ value: size, options: [25, 50, 100, 200], onChange: (value) => { setSize(value); clearRows(); } }}
+  const footer = <Pager pageSize={{ value: size, options: pageSizes, onChange: (value) => {
+    route.set("limit", String(value)); writeSearch(route); setSize(value); clearRows();
+  } }}
     label={t("table.page", { page: cursors.length + 1, total: totalPages ?? EMPTY_VALUE })} busy={list.isFetching}
     onPrevious={cursors.length ? () => { setExpanded(null); setChecked([]); select(null); setPage({ key: base, cursors: cursors.slice(0, -1) }); } : undefined}
     onNext={result?.next_cursor ? () => { setExpanded(null); setChecked([]); select(null); setPage({ key: base, cursors: [...cursors, result.next_cursor!] }); } : undefined}/>;
 
   const domainPicker = !denied ? <Select label={t("problems.queue.domain")} value={domain}
-    onChange={(value) => { setDomain(value); clearRows(); }}
+    onChange={(value) => {
+      route.delete("domain_id");
+      if (value) { route.set("domain", value); route.delete("scope"); }
+      else { route.delete("domain"); route.set("scope", "all"); }
+      writeSearch(route); setLocalDomain(value); clearRows();
+    }}
     options={[{ value: "", label: t("reports.filters.all_domains") }, ...(definition.filter_options.domain ?? [])]}/> : undefined;
 
-  return <ReportLayout title={definition.title} split showDomain={false} domainPicker={domainPicker}
+  if (selected !== null) {
+    if (!active) return <ReportLayout title={definition.title} showDomain={false}
+      actions={<Button onClick={() => select(null)}>{t("problems.queue.closeDetails")}</Button>}>
+      {details.isPending ? <StateView state="loading"/> : details.isError
+        ? <StateView state="error" detail={t("problems.queue.detailsFailed")} onRetry={() => void details.refetch()}/>
+        : <StateView state="unavailable" detail={t("problems.queue.detailsFailed")}/>}
+    </ReportLayout>;
+    return <ProblemPanel key={active.id} publicRow={active} detail={details.data ? active : null} detailError={details.isError}
+      retryDetails={() => void details.refetch()} domain={domain} zone={timeZone} openEntity={openEntity} canManage={canManage}
+      canAssign={showAssignment} canEvidence={!active.fileEpisode && typeof definition.detail === "object" && definition.detail.query_available !== false}
+      canHistory={!definition.access?.hidden_categories?.some((category) => category === "raw_evidence" || category === "identity_basic")}
+      onClose={() => select(null)} previous={position > 0 ? () => select(visibleRows[position - 1].id) : undefined}
+      next={position >= 0 && position < visibleRows.length - 1 ? () => select(visibleRows[position + 1].id) : undefined}
+      onChange={(kind, choose) => decide(kind, [active.id], choose)}/>;
+  }
+
+  return <ReportLayout title={definition.title} showDomain={false} domainPicker={domainPicker}
       controls={denied ? {} : { refreshing: list.isFetching, onRefresh: refresh, period: {
-        value: period.preset === "custom" && !period.from && bounds ? { preset: "custom", ...bounds } : period,
+        value: period, presets: workspacePeriodPresets, strictRange: true,
         precision: "datetime-local", showPrevious: false, onChange: (value) => {
-          const window = value.preset === "custom" && value.from && value.to ? {
-            from: localDateTimeToUtc(value.from, timeZone), to: localDateTimeToUtc(value.to, timeZone),
-          } : periodBounds(value);
-          if (window?.from && window.to) { setPeriod(value); setBounds({ from: window.from, to: window.to }); clearRows(); }
+          if (value.preset === "custom" && (!value.from || !value.to)) return;
+          (workspace?.setPeriod ?? setLocalPeriod)(value); clearRows();
         },
       }}}
       state={denied ? "denied" : list.isLoading ? "loading" : error ? "error" : "ok"}
       busy={list.isFetching && !list.isLoading} stateView={denied ? <ReportDenied reportKey={definition.key}/> : error ? <StateView state="error" detail={t("problems.queue.loadFailed")} onRetry={() => void list.refetch()}/> : undefined}
-      tabs={controls} drawer={active && selected !== null ? <div data-problems-queue-drawer>
-        <ProblemPanel key={active.id} publicRow={active} detail={details.data ? detailRow : null} detailError={details.isError}
-          retryDetails={() => void details.refetch()} domain={domain} zone={timeZone} openEntity={openEntity} canManage={canManage}
-          canAssign={showAssignment} canEvidence={!active.fileEpisode && typeof definition.detail === "object" && definition.detail.query_available !== false}
-          onClose={() => select(null)} previous={position > 0 ? () => select(visibleRows[position - 1].id) : undefined}
-          next={position >= 0 && position < visibleRows.length - 1 ? () => select(visibleRows[position + 1].id) : undefined}
-          onChange={(kind, choose) => decide(kind, [active.id], choose)}/>
-      </div> : undefined}>
+      tabs={controls}>
       <div data-problems-queue-table><DataTable caption={definition.title} columns={availableColumns.filter(({ key }) => !hidden.includes(key))} rows={visibleRows} rowKey={(row) => String(row.id)}
         onRowClick={(row) => select(row.id)} selectedKey={selected === null ? null : String(selected)} density={compact ? "compact" : "standard"} showFooter={false}
-        sort={direction ? { field: "last_seen_utc", direction } : undefined} onSort={() => { setDirection((current) => current === "asc" ? "desc" : "asc"); clearRows(); }}
+        sort={sort} onSort={(field) => {
+          setSort((current) => ({ field, direction: current.field === field && current.direction === "desc" ? "asc" : "desc" }));
+          clearRows();
+        }}
         afterRow={representative ? (row) => {
           if (row.id === representative.id && !expandedRows.length && !members.hasNextPage)
             return <ExpandedEvidence id={row.id} domain={domain} zone={timeZone} openEntity={openEntity} members={members.data?.pages[0]} failed={members.isError} retry={() => void members.refetch()}/>;
@@ -482,23 +540,26 @@ function EvidenceTable({ evidence, zone, card = false, password = false }: {
   const [expandedEvent, setExpandedEvent] = useState<string | null>(null);
   const key = (row: RecordRow) => `${row.evidence_id ?? row.evidence_key ?? row.event_db_id}:${row.time_created_utc ?? ""}:${row.evidence_role ?? ""}`;
   const rows = evidence.data?.pages.flatMap((page) => page.items) ?? [];
-  const timeColumn: TableColumn<RecordRow> = { key: "time", label: t("problems.queue.time"), width: card ? "16%" : undefined, wrap: card,
+  const snapshots = rows.filter((row) => row.storage_kind === "file_audit_snapshot");
+  const events = rows.filter((row) => row.storage_kind !== "file_audit_snapshot");
+  const timeColumn: TableColumn<RecordRow> = { key: "time", label: t("problems.queue.time"), wrap: card,
     render: (row) => timeLabel(asText(row.time_created_utc ?? row.observed_at_utc), zone, true) };
   const columns: TableColumn<RecordRow>[] = card ? [
     timeColumn,
-    { key: "event", label: t("problems.queue.event"), width: "36%", render: (row) => {
-      if (row.storage_kind === "file_audit_snapshot") return t("evidence.acl.snapshot");
+    { key: "event", label: t("problems.queue.event"), render: (row) => {
       if (row.event_id == null) return EMPTY_VALUE;
       const code = String(row.event_id);
       const title = eventSemanticText(asText(row.event_title_code), "");
-      const label = title || (code === "4625" ? t("home.event.4625") : code);
+      const label = [title || (code === "4625" ? t("home.event.4625") : ""), code].filter(Boolean).join(" · ");
       if (row.event_record_id == null && !eventHref(row.event_db_id)) return label;
       const id = key(row);
       return <Button variant="ghost" aria-expanded={id === expandedEvent}
         onClick={() => setExpandedEvent(id === expandedEvent ? null : id)}>{label}</Button>;
     } },
-    { key: "account", label: t("problems.queue.account"), width: "24%", wrap: true, value: (row) => typeof row.account === "string" ? row.account.slice(0, 256) : "" },
-    { key: "from", label: t("problems.queue.from"), width: "24%", wrap: true, value: (row) => password && Number(row.event_id) === 4776 ? "" : hostText(row.source) || hostText(row.hostname) },
+    { key: "account", label: t("problems.queue.account"), wrap: true, value: (row) => typeof row.account === "string" ? row.account.slice(0, 256) : "" },
+    { key: "from", label: t("problems.queue.from"), wrap: true, value: (row) => password && Number(row.event_id) === 4776 ? "" : hostText(row.source) || hostText(row.hostname) },
+    { key: "channel", label: t("problems.queue.log"), value: (row) => asText(row.channel) },
+    { key: "event_record_id", label: t("problems.queue.windowsRecord"), render: (row) => row.event_record_id == null ? EMPTY_VALUE : String(row.event_record_id) },
   ] : [
     timeColumn,
     { key: "code", label: t("problems.queue.code"), render: (row) => row.event_id == null ? EMPTY_VALUE : eventHref(row.event_db_id)
@@ -506,15 +567,20 @@ function EvidenceTable({ evidence, zone, card = false, password = false }: {
     { key: "source", label: t("problems.queue.source"), value: (row) => asText(row.hostname) || asText(row.channel) },
   ];
   const loadFailed = t(card ? "problems.queue.eventsFailed" : "problems.queue.evidenceFailed");
+  const forbidden = evidence.error instanceof ApiResponseError && [401, 403].includes(evidence.error.status);
+  if (forbidden && !rows.length) return <StateView state="denied"/>;
   if (evidence.isError && !rows.length) return <StateView state="error" detail={loadFailed} onRetry={() => void evidence.refetch()}/>;
   if (evidence.isPending) return <StateView state="loading"/>;
+  if (!rows.length && evidence.data?.pages.some((page) => Number(page.coverage?.evidence_missing_sources) > 0))
+    return <p role="status">{t("problems.queue.evidenceSourceMissing")}</p>;
   if (!rows.length) return card ? <p role="status">{t("security.problems.evidence.empty")}</p> : <span>{EMPTY_VALUE}</span>;
-  return <><DataTable caption={t(card ? "problems.queue.events" : "problems.queue.proof")} rows={rows} columns={columns} density="compact" stickyHeader={false} wrapCells={card ? "all" : false}
+  return <>{events.length > 0 && <DataTable caption={t(card ? "problems.queue.events" : "problems.queue.proof")} rows={events} columns={columns} density="compact" stickyHeader={false} wrapCells={card ? "all" : false}
     rowKey={key} expandedContent={card ? (row) => expandedEvent === key(row) ? <>
-      {row.event_record_id != null ? <FactList facts={[{ label: t("problems.queue.windowsRecord"), value: String(row.event_record_id) }]}/> : null}
       {eventHref(row.event_db_id) ? <a href={eventHref(row.event_db_id)}>{t("problems.queue.original")}</a> : null}
     </> : null : undefined}
-    hasMore={Boolean(evidence.hasNextPage)} showFooter={Boolean(evidence.hasNextPage)} loadingMore={evidence.isFetchingNextPage} onLoadMore={() => void evidence.fetchNextPage()}/>
+    showFooter={false}/>}
+    {snapshots.map((row) => <SecurityProblemAclEvidence key={key(row)} row={row}/>)}
+    {evidence.hasNextPage && <Button disabled={evidence.isFetchingNextPage} onClick={() => void evidence.fetchNextPage()}>{t("table.loadMore")}</Button>}
     {evidence.isFetchNextPageError ? <StateView state="error" detail={loadFailed} onRetry={() => void evidence.fetchNextPage()}/> : null}</>;
 }
 
@@ -537,9 +603,9 @@ export function ProblemJournal({ definition, finding, domain }: { definition: Re
   </ReportLayout>;
 }
 
-function ProblemPanel({ publicRow, detail, detailError, retryDetails, domain, zone, openEntity, canManage, canAssign, canEvidence, onClose, previous, next, onChange }: {
+function ProblemPanel({ publicRow, detail, detailError, retryDetails, domain, zone, openEntity, canManage, canAssign, canEvidence, canHistory, onClose, previous, next, onChange }: {
   publicRow: Problem; detail: Problem | null; detailError: boolean; retryDetails: () => void; domain: string; zone: string; openEntity: string | null;
-  canManage: boolean; canAssign: boolean; canEvidence: boolean; onClose: () => void;
+  canManage: boolean; canAssign: boolean; canEvidence: boolean; canHistory: boolean; onClose: () => void;
   previous?: () => void; next?: () => void; onChange: (kind: "state" | "assign" | "defer", state?: State) => void;
 }) {
   const row = detail ?? publicRow;
@@ -548,26 +614,10 @@ function ProblemPanel({ publicRow, detail, detailError, retryDetails, domain, zo
   const event = evidence.data?.pages.flatMap((page) => page.items).find((item) => eventHref(item.event_db_id));
   const first = timeLabel(row.first, zone);
   const last = timeLabel(row.last, zone);
-  const time = last !== EMPTY_VALUE ? last : first;
-  const observedTime = first !== EMPTY_VALUE && last !== EMPTY_VALUE && first !== last
-    ? t("problems.queue.observedRange", { first, last })
-    : time !== EMPTY_VALUE ? t("problems.queue.observedTime", { time }) : "";
-  const facts = [
-    !row.sourceAttack && row.object && t("problems.queue.observedObject", { object: row.object }),
-    row.source && t("problems.queue.observedSource", { source: row.source }),
-    observedTime,
-  ].filter(Boolean).join(" ");
-  const description = row.description && (facts
-    ? new Intl.Segmenter(getLocale(), { granularity: "sentence" }).segment(row.description).containing(0)?.segment.trim()
-    : row.description);
-  const spray = row.whatCode === "security.problems.presentation.spray_threshold_what" ||
-    row.whatCode === "security.problems.presentation.spray_what";
-  const summary = row.sourceAttack ? observedTime : spray && facts ? t("problems.queue.sprayObservation", { facts })
-    : [description, facts && t("problems.queue.observation", { facts })].filter(Boolean).join(" ");
-  return <DetailDrawer responsive open title={row.cardTitle} onClose={onClose}
-    headerActions={<><Button variant="ghost" aria-label={t("problems.queue.previous")} disabled={!previous} onClick={previous}>↑</Button>
-      <Button variant="ghost" aria-label={t("problems.queue.next")} disabled={!next} onClick={next}>↓</Button></>}
-    footer={<>
+  return <ReportLayout title={row.cardTitle} showDomain={false} actions={<>
+      <Button onClick={onClose}>{t("problems.queue.closeDetails")}</Button>
+      <Button variant="ghost" aria-label={t("problems.queue.previous")} disabled={!previous} onClick={previous}>↑</Button>
+      <Button variant="ghost" aria-label={t("problems.queue.next")} disabled={!next} onClick={next}>↓</Button>
       {event ? <a className="sli-ds-button" data-variant="primary" href={`/app/report/events.journal?${options}`}>{t("problems.queue.investigate")}</a> : null}
       {canManage ? <><Button onClick={() => onChange("state", row.state)}>{t("problems.queue.action.state")}</Button>
         <Button onClick={() => onChange("defer")}>{t("problems.queue.action.defer")}</Button></> : null}
@@ -581,26 +631,24 @@ function ProblemPanel({ publicRow, detail, detailError, retryDetails, domain, zo
     {canAssign ? <div className="sli-ds-header__actions"><span>{t("problems.queue.owner")}</span><span>{row.assignee || EMPTY_VALUE}</span>
       {canManage ? <Button variant="ghost" onClick={() => onChange("assign")}>{t("problems.queue.action.assign")}</Button> : null}</div> : null}
     {detailError ? <StateView state="error" detail={t("problems.queue.detailsFailed")} onRetry={retryDetails}/> : null}
-    {summary ? <section>
-      <h3>{t("reports.v2.security.problems.columns.what.label")}</h3>
-      <p>{summary}</p>
-      {row.isAttack && row.actors.length > 1 ? <details>
-        <summary>{t(row.actors.length < (row.addressCount ?? 0) ? "problems.queue.showKnownSources" : "problems.queue.showSources", { count: formatNumber(row.actors.length) })}</summary>
-        <ul>{row.actors.map((address) => <li key={address}>{address}</li>)}</ul>
-      </details> : null}
-    </section> : null}
-    {row.next && row.next !== EMPTY_VALUE ? <section>
-      <h3>{t("reports.v2.security.problems.columns.next.label")}</h3>
-      <p>{row.next}</p>
-    </section> : null}
-    {canEvidence ? <section><h3>{t("problems.queue.events")}</h3><EvidenceTable evidence={evidence} zone={zone} card password={row.isAttack}/></section> : null}
-    {row.history.length ? <section>
-      <h3>{t("problems.queue.history")}</h3>
-      <ul className="sli-ds-decision-list">{row.history.map((entry) => <li key={String(entry.id)}>
-        <time>{timeLabel(asText(entry.changed_at), zone, true)}</time>
+    <Panel title={t("problems.queue.proof")}>
+      <FactList facts={[
+        { label: t("problems.queue.object"), value: row.object || EMPTY_VALUE },
+        { label: t(row.isAttack ? "problems.queue.sources" : "problems.queue.actor"), value: row.actors.join(", ") || row.source || EMPTY_VALUE },
+        { label: t("problems.queue.first"), value: first },
+        { label: t("problems.queue.latest"), value: last },
+        ...(row.attackSummary ? [{ label: t("problems.queue.observations"), value: row.attackSummary }] : []),
+      ]}/>
+      {row.description && !row.isAttack ? <p>{row.description}</p> : null}
+      {canEvidence ? <EvidenceTable evidence={evidence} zone={zone} card password={row.isAttack}/> : null}
+    </Panel>
+    <Panel title={t("problems.queue.history")}>
+      {row.history.length ? <ul className="sli-ds-decision-list">{row.history.map((entry) => <li key={String(entry.id)}>
+        <time>{timeLabel(asText(entry.changed_at), zone)}</time>
         <span>{entry.changed_by === "semantic-worker" || entry.changed_by === "system" ? t("reports.problemLifecycle.system") : text(entry.changed_by)}</span>
         <span>{historyAction(entry, zone)}</span>
-      </li>)}</ul>
-    </section> : null}
-  </DetailDrawer>;
+      </li>)}</ul> : <p>{t(canHistory ? "problems.queue.noHistory" : "state.denied.title")}</p>}
+    </Panel>
+    <Panel title={t("problems.queue.rule")}>{row.rule}</Panel>
+  </ReportLayout>;
 }

@@ -12,6 +12,7 @@ import { formatNumber } from "../../shared/format";
 import { useTimeZone } from "../../shared/time-zone";
 import { preserveNavigationView } from "../navigation";
 import { readWorkspacePeriod, useWorkspacePeriod, workspacePeriodPresets, workspacePeriodSearch } from "../workspace-period";
+import { useRouter } from "@tanstack/react-router";
 import { CopyFactsButton } from "./DetailSection";
 import { ReportDenied } from "./ReportDenied";
 import { apiParams, paramOptions, searchFromValues, valuesFromSearch } from "./state";
@@ -238,11 +239,14 @@ function BatchRows({ id, domain, params, report, columns, colSpan, select }: {
 
 export function DomainChanges({ definition, initialSearch }: { definition: ReportDefinitionDto; initialSearch?: string }) {
   const workspace = useWorkspacePeriod();
+  const router = useRouter({ warn: false });
   const { timeZone: preferredZone } = useTimeZone();
   const timeZone = preferredZone === "browser" || isValidTimeZone(preferredZone) ? preferredZone : "UTC";
   const [filters, setFilters] = useState(() => {
     const routeSearch = initialSearch ?? window.location.search;
-    const values = valuesFromSearch(definition, new URLSearchParams(routeSearch));
+    const params = new URLSearchParams(routeSearch);
+    if (params.has("domain_id") && !params.has("domain")) params.set("domain", params.get("domain_id")!);
+    const values = valuesFromSearch(definition, params);
     values.period = readWorkspacePeriod("/report/security.events.chains", routeSearch, timeZone)
       ?? workspace?.period ?? { preset: "7d" };
     return values;
@@ -301,6 +305,11 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
     setExpanded("");
     setPosition({ query: "", page: 0 });
     setFilters(next);
+    if (router && next.domain !== filters.domain) {
+      const search = searchFromValues(definition, next);
+      preserveNavigationView(search, router.history.location.search);
+      router.history.replace(`${router.history.location.pathname}?${search}`);
+    }
   };
   const page = data.data?.pages[pageIndex];
   const rows = page?.items.map(toChange) ?? [];
@@ -406,6 +415,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
           onChange: (next) => {
             if (next.preset === "custom" && (!localDateTimeToUtc(next.from!, timeZone) || !localDateTimeToUtc(next.to!, timeZone))) return;
             setAnchor(new Date());
+            workspace?.setPeriod(next);
             set({ ...values, period: next });
           },
         },

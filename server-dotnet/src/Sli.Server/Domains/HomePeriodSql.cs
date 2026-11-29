@@ -206,7 +206,7 @@ internal static class HomePeriodSql
         """;
 
     internal const string PasswordPolicyChanges = """
-        select e.display_name as name, v.valid_from_utc as at, prior.valid_from_utc as before_at, field.key as field,
+        select e.display_name as name, current_run.observed_at_utc as at, prior_run.observed_at_utc as before_at, field.key as field,
                prior.attributes_json->'attributes'->field.key as before, field.value as after
         from ad_context_entity_versions v
         join lateral (
@@ -217,12 +217,14 @@ internal static class HomePeriodSql
         ) e on true
         join ad_context_entity_versions prior on prior.entity_id=v.entity_id and prior.source_section=v.source_section
           and prior.valid_to_utc=v.valid_from_utc
+        join ad_context_runs current_run on current_run.run_id=v.source_run_id and current_run.status='completed'
+        join ad_context_runs prior_run on prior_run.run_id=prior.source_run_id and prior_run.status='completed'
         join ad_context_sections current_section on current_section.run_id=v.source_run_id
           and current_section.section_name=v.source_section and current_section.status='complete'
         join ad_context_sections prior_section on prior_section.run_id=prior.source_run_id
           and prior_section.section_name=prior.source_section and prior_section.status='complete'
         cross join lateral jsonb_each(v.attributes_json->'attributes') field
-        where v.source_section='domain_posture' and v.valid_from_utc>=@from and v.valid_from_utc<@to
+        where v.source_section='domain_posture' and current_run.observed_at_utc>=@from and current_run.observed_at_utc<@to
           and field.key in ('password_min_length','password_history_length','password_min_age','password_max_age',
                             'lockout_threshold','lockout_duration','lockout_observation_window')
           and prior.attributes_json->'attributes'->field.key is distinct from field.value
@@ -244,7 +246,7 @@ internal static class HomePeriodSql
             cross join lateral (values(c.manifest_id),(c.previous_manifest_id)) manifest(id)
             where manifest.id is not null
         ), snapshots as materialized (
-            select m.id,m.domain_id,s.payload_json
+            select m.id,m.domain_id,s.payload_json,s.source_observed_at_utc
             from manifests m
             left join ad_snapshot_manifest_sources ms on ms.manifest_id=m.id and ms.family='gpo_v2'
             left join sli_agent_snapshot_cycles cycle on cycle.cycle_id=m.id
@@ -259,8 +261,11 @@ internal static class HomePeriodSql
             from snapshots s cross join lateral jsonb_array_elements(s.payload_json->'settings') setting
         )
         select c.record_id,c.before_value,c.after_value,coalesce(current_name.name,previous_name.name) as name,
+               current_snapshot.source_observed_at_utc as at, prior_snapshot.source_observed_at_utc as before_at,
                coalesce(current_setting.label,previous_setting.label) as label
         from changes c
+        left join snapshots current_snapshot on current_snapshot.id=c.manifest_id and current_snapshot.domain_id=c.domain_id
+        left join snapshots prior_snapshot on prior_snapshot.id=c.previous_manifest_id and prior_snapshot.domain_id=c.domain_id
         left join names current_name on current_name.id=c.manifest_id and current_name.domain_id=c.domain_id
           and current_name.object_id=coalesce(nullif(c.diff->>'related_object_id',''),c.diff->>'object_id')
         left join names previous_name on previous_name.id=c.previous_manifest_id and previous_name.domain_id=c.domain_id

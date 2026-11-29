@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { readWorkspacePeriod, useWorkspacePeriod, workspacePeriodPresets } from "../workspace-period";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
@@ -261,7 +262,13 @@ function journalRouteValues(definition: ReportDefinitionDto, routeSearch: string
 
 export function EventJournal({ definition, initialSearch }: { definition: ReportDefinitionDto; initialSearch?: string }) {
   const { timeZone } = useTimeZone();
-  const [values, setValues] = useState(() => journalRouteValues(definition, initialSearch ?? window.location.search));
+  const workspace = useWorkspacePeriod();
+  const routeValues = (search: string) => {
+    const values = journalRouteValues(definition, search);
+    values.period = readWorkspacePeriod("/report/events.journal", search, timeZone) ?? workspace?.period ?? values.period;
+    return values;
+  };
+  const [values, setValues] = useState(() => routeValues(initialSearch ?? window.location.search));
   const [routeSearch, setRouteSearch] = useState(initialSearch);
   const [entrySearch] = useState(() => new URLSearchParams(initialSearch ?? window.location.search));
   const returnValues = new URLSearchParams(initialSearch ?? window.location.search).getAll("return_to");
@@ -276,7 +283,7 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   if (initialSearch !== routeSearch) {
     setRouteSearch(initialSearch);
     if (initialSearch !== undefined) {
-      const next = journalRouteValues(definition, initialSearch);
+      const next = routeValues(initialSearch);
       // The router also sees the journal's own URL normalization.
       if (searchFromValues(definition, next).toString() !== searchFromValues(definition, values).toString()) {
         setValues(next);
@@ -448,10 +455,14 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
       controls={{
         period: finding ? undefined : {
           value: values.period as PeriodValue,
-          presets: definition.params.find((param) => param.key === "period")?.presets,
+          presets: workspace ? workspacePeriodPresets : definition.params.find((param) => param.key === "period")?.presets,
+          precision: "datetime-local",
           bounds: windowBounds,
           showBounds: true,
-          onChange: (period) => change({ ...values, period }),
+          onChange: (period) => {
+            workspace?.setPeriod(period);
+            change({ ...values, period });
+          },
         },
         updatedAt: first?.window.generated_at_utc ?? (first ? data.dataUpdatedAt : undefined),
         refreshing: data.isFetching,

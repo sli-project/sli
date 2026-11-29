@@ -23,6 +23,16 @@ export type ReportOption = { value: string; label: string; count?: number; impor
 /** Optional additive access metadata; older report servers omit it. */
 export type ReportAccessDto = { allowed: boolean; reason?: string | null; hidden_categories?: string[] };
 
+export type PasswordAttackFactsDto = {
+  addresses?: string[] | null;
+  address_count?: number | null;
+  event_count?: number | null;
+  first?: string | null;
+  last?: string | null;
+  successful_sign_in?: boolean | null;
+  successful_sign_in_count?: number | null;
+};
+
 export type ReportParamDto = {
   key: string;
   label: string;

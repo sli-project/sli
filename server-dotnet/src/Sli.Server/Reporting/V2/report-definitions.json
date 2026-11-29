@@ -5253,6 +5253,18 @@
         "max_length": 256
       },
       {
+        "key": "closed_from",
+        "label": "Closed from (UTC)",
+        "kind": "text",
+        "field_categories": []
+      },
+      {
+        "key": "closed_to",
+        "label": "Closed to (UTC)",
+        "kind": "text",
+        "field_categories": []
+      },
+      {
         "key": "created_from",
         "label": "Создано с (UTC)",
         "kind": "text",
@@ -5275,6 +5287,7 @@
         "label": "Важность",
         "kind": "state",
         "path": "severity",
+        "sortable": true,
         "labels": {
           "critical": "Критическая",
           "high": "Высокая",

@@ -177,7 +177,8 @@ public sealed partial class ProblemRepository
     private static bool SourceCohort(FindingQuery query) =>
         query.Cohort is {} value && ProblemCohorts.Parse(value)[0]?.ToString() == "password-source";
     private static bool IsQueueList(FindingQuery query) =>
-        query.QueueList && query.QueueView is not null && (query.Cohort is null || SourceCohort(query));
+        query.QueueList && query.QueueView is not null && query.ClosedFrom is null && query.ClosedTo is null
+            && (query.Cohort is null || SourceCohort(query));
     // Keep the Home caller signature without selecting a retired event source.
     internal static (string Page, string Summary, Dictionary<string, object?> Arguments) FindingsQueries(FindingQuery query, bool populationOnly = false, bool shortEvents = true, bool usePasswordProjection = false, bool useQueueRead = false)
     {
@@ -227,8 +228,12 @@ public sealed partial class ProblemRepository
             args["assignee_filter"] = assignee;
             clauses.Add("coalesce(findings.assigned_to,'')=@assignee_filter");
         }
-        if (!string.IsNullOrEmpty(query.From)) { args["from"] = query.From; clauses.Add("findings.last_seen_utc::timestamptz>=@from::timestamptz"); }
-        if (!string.IsNullOrEmpty(query.To)) { args["to"] = query.To; clauses.Add("findings.last_seen_utc::timestamptz<@to::timestamptz"); }
+        var period = new List<string>();
+        if (!string.IsNullOrEmpty(query.From)) { args["from"] = query.From; period.Add("findings.last_seen_utc::timestamptz>=@from::timestamptz"); }
+        if (!string.IsNullOrEmpty(query.To)) { args["to"] = query.To; period.Add("findings.last_seen_utc::timestamptz<@to::timestamptz"); }
+        if (query.KeepOpenOutsidePeriod && period.Count > 0)
+            clauses.Add($"(({queueState}) in ('open','active') or ({string.Join(" and ", period)}))");
+        else clauses.AddRange(period);
         if (!string.IsNullOrEmpty(query.Search)) {
             args["q"] = "%" + query.Search + "%";
             const string search = "(findings.title ilike @q or findings.actor ilike @q or findings.target ilike @q or findings.summary ilike @q or findings.rule_code ilike @q)";
@@ -239,6 +244,8 @@ public sealed partial class ProblemRepository
         if (query.RuleCode is {} rule) { args["rule"] = rule; clauses.Add("findings.rule_code=@rule"); }
         if (query.CreatedFrom is {} createdFrom) { args["created_from"] = createdFrom; clauses.Add("findings.created_at>=@created_from::timestamptz"); }
         if (query.CreatedTo is {} createdTo) { args["created_to"] = createdTo; clauses.Add("findings.created_at<@created_to::timestamptz"); }
+        if (query.ClosedFrom is {} closedFrom) { args["closed_from"] = closedFrom; clauses.Add("findings.closed_at::timestamptz>=@closed_from::timestamptz"); }
+        if (query.ClosedTo is {} closedTo) { args["closed_to"] = closedTo; clauses.Add("findings.closed_at::timestamptz<@closed_to::timestamptz"); }
         if (query.Population == "attention") clauses.Add($"({EffectiveStatus}) in ('new','confirmed','repeated')");
         if (query.Population == "open" && (query.QueueView is not null && query.EntityId is not null
             || string.IsNullOrEmpty(query.Status) && string.IsNullOrEmpty(query.Risk)))
@@ -302,12 +309,17 @@ public sealed partial class ProblemRepository
                     _ => ""
                 };
         }
+        if (query.GroupQueue && query.QueueUnassignedOnly && query.QueueAssigneesVisible)
+            pageWhere += " and coalesce(queue_groups.queue_assignee,'')=''";
         string seen = query.GroupQueue ? "queue_groups.last_seen_utc" : "coalesce(findings.last_seen_utc,findings.updated_at::text)::timestamptz";
         string cursorId = query.GroupQueue ? "queue_groups.queue_cursor_id" : "findings.id";
         string candidateSeen = useQueueRead && !query.GroupQueue ? "coalesce(findings.last_seen_utc,findings.updated_at)" : seen;
         string Rank(string severity) => $"case {severity} when 'critical' then 1 when 'high' then 2 when 'medium' then 3 when 'low' then 4 else 5 end";
         string sortRank = Rank(query.GroupQueue ? "queue_groups.severity" : "findings.severity");
-        string rankOrder = query.SeverityFirst ? sortRank + "," : "";
+        string rankDirection = query.LowestSeverityFirst ? "desc" : "asc";
+        string rankOrder = query.SeverityFirst ? $"{sortRank} {rankDirection}," : "";
+        string offset = query.QueueOffset > 0 ? " offset @queue_offset" : "";
+        if (query.QueueOffset > 0) args["queue_offset"] = query.QueueOffset;
         if (query.BeforeId is {} before) {
             args["before"] = before;
             if (query.BeforeSeen is {} stamp) {
@@ -316,7 +328,7 @@ public sealed partial class ProblemRepository
                 if (query.BeforeSeverity is {} rank && query.SeverityFirst)
                 {
                     args["before_severity"] = rank;
-                    timeComparison = $"({sortRank}>@before_severity or ({sortRank}=@before_severity and {timeComparison}))";
+                    timeComparison = $"({sortRank}{(query.LowestSeverityFirst ? "<" : ">")}@before_severity or ({sortRank}=@before_severity and {timeComparison}))";
                 }
                 pageWhere += $" and {timeComparison}";
             } else pageWhere += $" and {cursorId}<@before";
@@ -332,12 +344,13 @@ public sealed partial class ProblemRepository
                     "and f.superseded_by_finding_id is not distinct from queue_groups.superseded_by_finding_id limit 1";
                 population = $"""
                     from (select {columns} {candidates}{pageWhere}
-                        order by {rankOrder}{candidateSeen} {direction},{cursorId} {direction} limit @limit) queue_groups
+                        order by {rankOrder}{candidateSeen} {direction},{cursorId} {direction} limit @limit{offset}) queue_groups
                     join lateral (select * from findings_active f where f.id=queue_groups.id {representative}) findings on true
                     {PageRisk}{deferral}
                     """;
-                if (!query.GroupQueue && query.SeverityFirst) order = $"{Rank("findings.severity")},{seen} {direction},{cursorId} {direction},";
+                if (!query.GroupQueue && query.SeverityFirst) order = $"{Rank("findings.severity")} {rankDirection},{seen} {direction},{cursorId} {direction},";
                 pageWhere = "";
+                offset = "";
             }
         }
         string riskAudit = query.QueueList ? "null::jsonb" : """
@@ -362,7 +375,7 @@ public sealed partial class ProblemRepository
             {population}{pageWhere}
             order by {order}
               case findings.severity when 'critical' then 1 when 'high' then 2 when 'medium' then 3 when 'low' then 4 else 5 end,
-              coalesce(findings.last_seen_utc,findings.updated_at::text)::timestamptz desc,findings.id desc limit @limit
+              coalesce(findings.last_seen_utc,findings.updated_at::text)::timestamptz desc,findings.id desc limit @limit{offset}
             """;
         string groupedOwner = query.QueueAssigneesVisible ? ", queue_assignee" : "";
         string rawOwner = query.QueueAssigneesVisible ? ", findings.assigned_to" : "";

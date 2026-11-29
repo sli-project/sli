@@ -37,7 +37,8 @@ public sealed partial class ProblemQueuePagingTests
                     'addresses',case when id=15 then (select jsonb_agg('198.51.100.'||n order by n) from generate_series(1,38) n)
                         else jsonb_build_array('192.0.2.23') end)
             where id<=16;
-            update findings set first_seen_utc=(now()-interval '3 hours')::text,last_seen_utc=(now()-interval '2 hours')::text where id=16;
+            update findings set first_seen_utc=(now()-interval '9 days 1 hour')::text,last_seen_utc=(now()-interval '9 days')::text where id=16;
+            update findings set closed_at=now()-interval '1 minute' where id=20;
             update findings set rule_code='semantic.security.dc_scheduled_task_created',target=case when id=17
                 then chr(92)||'Microsoft'||chr(92)||'Windows'||chr(92)||'UpdateOrchestrator'||chr(92)||'AC Power Download'
                 else chr(92)||'Example task' end where id in (17,18);
@@ -71,6 +72,7 @@ public sealed partial class ProblemQueuePagingTests
         Assert.Equal(5, queue["filtered_count"]!.GetValue<long>());
         Assert.False(queue["series"]!["show_assignment"]!.GetValue<bool>());
         Assert.Equal(15, rows[0]["id"]!.GetValue<long>());
+        Assert.Contains(rows, row => row["id"]!.GetValue<long>() == 16);
         Assert.Equal("Administrator", Assert.Single(rows[0]["queue_attack"]!["accounts"]!.AsArray())!.ToString());
         Assert.Equal(880435, rows[0]["queue_attack"]!["event_count"]!.GetValue<long>());
         Assert.Equal(38, rows[0]["queue_attack"]!["addresses"]!.AsArray().Count);
@@ -86,6 +88,12 @@ public sealed partial class ProblemQueuePagingTests
         var next = await reader.QueryAsync(context with { Paging = context.Paging with { Limit = 2, Cursor = first["next_cursor"]!.ToString() } }, ct);
         Assert.Equal(rows.Take(4).Select(row => row["id"]!.ToString()),
             first["items"]!.AsArray().Concat(next["items"]!.AsArray()).Select(row => row!["id"]!.ToString()));
+        var lowestFirst = await reader.QueryAsync(context with { Paging = context.Paging with { Sort = "severity", Direction = "asc" } }, ct);
+        Assert.Equal(15, lowestFirst["items"]!.AsArray()[^1]!["id"]!.GetValue<long>());
+        var resolved = await reader.QueryAsync(context with { Params = new() {
+            ["queue_view"] = "resolved", ["fold"] = "false", ["closed_from"] = from, ["closed_to"] = to
+        } }, ct);
+        Assert.Equal(20, Assert.Single(resolved["items"]!.AsArray())!["id"]!.GetValue<long>());
 
         var report = new HomeReport(new("security.problems", "security.queue", "domain", new HashSet<string> { "security" },
             new HashSet<string>(), null, false), scope.Decision.Reports.Single(), default, default) { Capabilities = scope.Decision.Capabilities };
@@ -113,8 +121,10 @@ public sealed partial class ProblemQueuePagingTests
         Assert.Equal(new AdPeriod(now.AddDays(-7), now), changes.Request.Period);
         Assert.Equal("all", changes.Request.Filters["changes_view"]!.ToString());
         Assert.Equal("collapsed", changes.Request.Filters["repeat_mode"]!.ToString());
+        Assert.True(changes.Request.ExcludeAccountLockouts);
         var latest = Assert.Single(home["changes"]!["items"]!.AsArray())!;
         Assert.Equal("Example user", latest["name"]!.ToString());
+        Assert.Equal("Example operator", latest["initiator"]!.ToString());
         Assert.Equal(4720, latest["event_id"]!.GetValue<long>());
     }
 
