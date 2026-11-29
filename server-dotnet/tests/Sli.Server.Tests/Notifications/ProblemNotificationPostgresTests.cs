@@ -5,6 +5,8 @@ using Sli.Server.Auth;
 using Sli.Server.Infrastructure;
 using Sli.Server.Notifications;
 using Sli.Server.Problems;
+using Sli.Server.Semantic;
+using Sli.Server.Semantic.Detections;
 using Sli.Server.Semantic.Password;
 using Sli.Server.Semantic.Risk;
 using Sli.Server.Tests.Agents;
@@ -17,6 +19,91 @@ namespace Sli.Server.Tests.Notifications;
 public sealed class ProblemNotificationPostgresTests(ITestOutputHelper output)
 {
     private const string Migration = "config/postgres_migrations/423_problem_notification_transitions.sql";
+    private const string FreshnessMigration = "config/postgres_migrations/467_problem_notification_freshness.sql";
+
+    [Theory]
+    [InlineData(2, "pending", "pipeline_delay")]
+    [InlineData(30, "cancelled", "historical_replay")]
+    public async Task Upgrade_admits_ordinary_catchup_by_evidence_age(int ageHours, string state, string reason)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 466);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var now = DateTimeOffset.UtcNow;
+        var at = DateTimeOffset.FromUnixTimeSeconds(now.AddHours(-ageHours).ToUnixTimeSeconds());
+        var initial = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: at.AddMinutes(-2), eventKinds: [4625],
+            nativeAccounts: ["synthetic-marker"]);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, initial, ct);
+        await PostCollectionPostgres.Sql(owner, """
+            update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc';
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
+                values(gen_random_uuid(),1,1,'telegram',true);
+            """, ct);
+        await using var runtime = PasswordProducerRuntime.Create(
+            name => name == "ADLOG_SEMANTIC_WORKER_DSN" ? fixture.Dsn("sli_semantic_login") : null,
+            _ => throw new InvalidOperationException());
+        await using var worker = await runtime.OpenAsync(ct);
+        await using var source = new NpgsqlCommand("select source::text from public.default_detection_sources() where source#>>'{scope,plugin_id}'='sli.windows.ad-dc'", worker);
+        var scope = PasswordScope.Read(JsonNode.Parse((string)(await source.ExecuteScalarAsync(ct))!)!["scope"]);
+        // A legacy checkpoint can remain installed after switching producers.
+        await using (var plan = new NpgsqlCommand("select public.password_plan388(@scope::jsonb,'qw.password-brute-force')", worker))
+        {
+            plan.Parameters.AddWithValue("scope", scope.Document.ToJsonString());
+            Assert.IsType<string>(await plan.ExecuteScalarAsync(ct));
+        }
+        await using (var oldClassification = new NpgsqlCommand("select public.password_is_catchup388(@execution::jsonb)", worker))
+        {
+            oldClassification.Parameters.AddWithValue("execution", PasswordAttacks.Execution(scope, PasswordAttacks.Brute, new()).ToJsonString());
+            Assert.Equal(true, await oldClassification.ExecuteScalarAsync(ct));
+        }
+        Assert.Equal(0, await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Brute, at.AddMinutes(-1), ct));
+
+        var path = Path.Combine(PostCollectionPostgres.Repository(), FreshnessMigration);
+        await fixture.Pg.ApplyFileAsync(path, null, ct);
+        var agent = ShortEventAdmissionPostgresTests.Agent;
+        var timestamps = Enumerable.Range(0, 20).Select(i => PasswordJson.Stamp(at.AddSeconds(i))).ToArray();
+        var evidence = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: timestamps.Select(_ => 4625).ToArray(),
+            nativeTimestamps: timestamps, registered: (agent, agent, 900001, 1), packetId: Guid.NewGuid(), sequence: 2, firstRecordId: 2);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, evidence, ct);
+        Assert.Equal(1, await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Brute, now, ct));
+        var production = new SemanticProduction(runtime, new(true, true, false, true, true, true), SemanticRuntimeSettings.FindingsMode, 16);
+        Assert.Equal(1, (await production.ProcessRisk(worker, ct)).Number("published"));
+
+        await using (var query = new NpgsqlCommand("""
+            select state,delivery_reason,evidence_at from notification_outbox where channel='telegram'
+            """, owner))
+        await using (var rows = await query.ExecuteReaderAsync(ct))
+        {
+            Assert.True(await rows.ReadAsync(ct));
+            Assert.Equal(state, rows.GetString(0));
+            Assert.Equal(reason, rows.GetString(1));
+            Assert.Equal(at.AddSeconds(19), rows.GetFieldValue<DateTimeOffset>(2));
+            Assert.False(await rows.ReadAsync(ct));
+        }
+        await using (var retry = new NpgsqlCommand("""
+            select public.enqueue_problem_notification423(scenario_id,first_job_id)
+            from semantic_finding_publications
+            """, worker))
+            Assert.Equal(0, await retry.ExecuteScalarAsync(ct));
+
+        // Exercise both explicit historical admission reasons independently of age.
+        await PostCollectionPostgres.Sql(owner, """
+            select public.insert_problem_notification423(scenario_id,'problem:'||gen_random_uuid(),'high',reason,now()-interval '2 hours')
+            from semantic_finding_publications
+            cross join (values ('historical_replay'),('history_import')) as replay(reason)
+            """, ct);
+        await using (var check = new NpgsqlCommand("""
+            select array_agg(delivery_reason order by delivery_reason)
+            from notification_outbox where state='cancelled' and channel='telegram'
+              and evidence_at>=now()-interval '24 hours'
+            """, owner))
+            Assert.Equal(new[] { "historical_replay", "history_import" }, Assert.IsType<string[]>(await check.ExecuteScalarAsync(ct)));
+
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(path, ".rollback.sql"), null, ct);
+        await fixture.Pg.ApplyFileAsync(path, null, ct);
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
 
     [Fact]
     public async Task Database_at_migration_422_accepts_423()

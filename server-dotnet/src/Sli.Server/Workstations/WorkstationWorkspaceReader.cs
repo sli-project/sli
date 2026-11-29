@@ -113,22 +113,27 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         )
         """;
 
-    private static string StationLogon(bool hardware) => $$"""
-        select p.*,{{(hardware ? WorkstationHardwareInventory.ModelSql : "null")}} as model,greatest(
-            (select h.time_created_utc from event_hot h
-             where h.event_kind=4624 and h.domain_id=p.domain_id and h.method->>'$server_id'=p.server_id::text
-               and h.method#>>'{$origin,source_instance_id}'=p.source_instance_id
-               and h.method#>>'{$origin,plugin_id}'='sli.workstations'
-               and h.method->>'$channel'='Security' and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
-               and coalesce(h.outcome->>'LogonType',h.method->>'LogonType',h.fields->>'LogonType') in ('2','10','11')
-             order by h.time_created_utc desc limit 1),
-            (select max(d.last_seen_utc) from event_cold_daily d
-             where d.event_kind=4624 and d.domain_id=p.domain_id and d.method->>'$server_id'=p.server_id::text
-               and d.method#>>'{$origin,source_instance_id}'=p.source_instance_id
-               and d.method#>>'{$origin,plugin_id}'='sli.workstations'
-               and d.method->>'$channel'='Security' and d.method->>'$provider'='Microsoft-Windows-Security-Auditing'
-               and coalesce(d.outcome->>'LogonType',d.method->>'LogonType') in ('2','10','11'))
-        ) as last_logon_utc from page p order by p.station_id
+    private const string StationLogons = """
+        , logons as (
+            select p.station_id,h.time_created_utc as logon_at
+            from event_hot h join page p on h.domain_id=p.domain_id and h.method->>'$server_id'=p.server_id::text
+                and h.method#>>'{$origin,source_instance_id}'=p.source_instance_id
+            where h.event_kind=4624 and h.method#>>'{$origin,plugin_id}'='sli.workstations'
+                and h.method->>'$channel'='Security' and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
+                and coalesce(h.outcome->>'LogonType',h.method->>'LogonType',h.fields->>'LogonType') in ('2','10','11')
+            union all
+            select p.station_id,d.last_seen_utc
+            from event_cold_daily d join page p on d.domain_id=p.domain_id and d.method->>'$server_id'=p.server_id::text
+                and d.method#>>'{$origin,source_instance_id}'=p.source_instance_id
+            where d.event_kind=4624 and d.method#>>'{$origin,plugin_id}'='sli.workstations'
+                and d.method->>'$channel'='Security' and d.method->>'$provider'='Microsoft-Windows-Security-Auditing'
+                and coalesce(d.outcome->>'LogonType',d.method->>'LogonType') in ('2','10','11')
+        ), latest_logons as (select station_id,max(logon_at) as last_logon_utc from logons group by station_id)
+        """;
+
+    private static string StationProjection(bool hardware) => $$"""
+        select p.*,{{(hardware ? WorkstationHardwareInventory.ModelSql : "null")}} as model,l.last_logon_utc
+        from page p left join latest_logons l on l.station_id=p.station_id order by p.station_id
         """;
 
     public Task<JsonObject> QueryAsync(ReportQueryContext context, CancellationToken ct) => ReadAsync(context, null, ct);
@@ -153,6 +158,7 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
             ? ReportCursor.Decode(c.Paging.Cursor, Binding(c, "stations")) : null;
         if (cursor is not null && !StationId(cursor)) throw new ReportRequestException("invalid_cursor");
         var selected = Selection(c, scope, rowId);
+        string? part = Ws.Text(c.Params, "detail_part");
         JsonObject result;
         JsonObject? station = null;
         JsonObject? hardware = null;
@@ -164,17 +170,48 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
             await Ws.Exec(db, "set transaction read only; set local statement_timeout='5000ms'; set local jit=off", ct);
             bool hardwareAvailable = await WorkstationHardwareInventory.AvailableAsync(db, tx, ct);
             string basis = Population + ", selected as materialized (select a.* from bound a where " + selected.Sql + ") ";
-            var total = (await Query(db, basis + "select count(*) as total,count(*) filter(where station_id<=@p0::text) as preceding from selected", selected, ct, cursor)).Single();
-            var rows = await Query(db, basis + ", page as materialized (select * from selected where @p0::text is null or station_id>@p0 order by station_id limit @p1) "
-                + StationLogon(hardwareAvailable), selected, ct, cursor, rowId is null ? c.Paging.Limit + 1 : 2);
-            if (rowId is not null && rows.Count != 1) throw new ReportRequestException("workstation_not_found", 404);
+            string pageSql = basis + ", page as materialized (select * from selected where @p0::text is null or station_id>@p0 order by station_id limit @p1) ";
+            List<JsonObject> rows;
+            JsonObject total;
+            JsonArray domains = [];
+            string? previous = null;
+            if (rowId is null)
+            {
+                var page = (await Query(db, pageSql + StationLogons + ", station_rows as (" + StationProjection(hardwareAvailable) + ") " + $$"""
+                    select (select count(*) from selected) as total,
+                           (select count(*) from selected where station_id<=@p0::text) as preceding,
+                           (select station_id from selected where station_id<=@p0::text order by station_id desc offset (@p1-1) limit 1) as previous,
+                           coalesce((select jsonb_agg(r order by r.station_id) from station_rows r),'[]') as rows,
+                           coalesce((select jsonb_agg(d order by d.label,d.value) from (
+                               select distinct a.ad_domain_id as value,a.domain_name as label from bound a
+                               where {{scope.Sql}} and a.ad_domain_id is not null and not a.outside_ad order by label,value limit 100
+                           ) d),'[]') as domains
+                    """, selected, ct, cursor, c.Paging.Limit + 1)).Single();
+                total = page;
+                rows = page["rows"]!.AsArray().OfType<JsonObject>().ToList();
+                domains = page["domains"]!.AsArray();
+                if (page.Text("previous") is { } previousId) previous = ReportCursor.Encode(Binding(c, "stations"), previousId);
+            }
+            else
+            {
+                rows = await Query(db, pageSql + (part is null ? StationLogons + StationProjection(hardwareAvailable) : "select * from page"),
+                    selected, ct, null, 2);
+                if (rows.Count != 1) throw new ReportRequestException("workstation_not_found", 404);
+                total = new() { ["total"] = 1, ["preceding"] = 0 };
+            }
             bool more = rowId is null && rows.Count > c.Paging.Limit;
             rows = rows.Take(c.Paging.Limit).Select(row => Present(row, access)).ToList();
-            string? previous = null;
-            if (cursor is not null)
+            if (rowId is null)
             {
-                var before = await Query(db, basis + "select station_id from selected where station_id<=@p0 order by station_id desc limit @p1", selected, ct, cursor, c.Paging.Limit + 1);
-                if (before.Count > c.Paging.Limit) previous = ReportCursor.Encode(Binding(c, "stations"), Ws.Text(before[^1], "station_id")!);
+                var reporting = rows.Where(row => row["journal_available"]!.GetValue<bool>()).ToList();
+                if (reporting.Count > 0)
+                {
+                    var ranking = await WorkstationActivityReader.ReadPageAsync(db, c, reporting, journal.ShortRetentionBoundary, ct, highOnly: true);
+                    foreach (var row in reporting)
+                        if (ranking.TryGetValue(row.Text("station_id")!, out var ranked) && ranked.HasObservations)
+                            row["high_count"] = ranked.Notable.Count(fact => fact.Severity == "high");
+                }
+                if (hardwareAvailable) await WorkstationHardwareInventory.AddChangeFlagsAsync(db, tx, c, rows, ct);
             }
             result = ReportResult.Create(Key, rows.Count > 0 ? "ok" : "empty", Ws.Array(rows),
                 coverage: new() { ["source"] = "ad_workstation_inventory", ["scope_unresolved"] = scope.UnresolvedScope },
@@ -189,15 +226,11 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
             result["window"] = c.Params["period"]!.DeepClone();
             result["window"]!["timezone"] = c.Paging.Timezone;
             result["window"]!["generated_at_utc"] = c.RequestTime.ToString("O", CultureInfo.InvariantCulture);
-            if (rowId is null)
-            {
-                var domains = await Query(db, Population + "select distinct a.ad_domain_id as value,a.domain_name as label from bound a where " + scope.Sql + " and a.ad_domain_id is not null and not a.outside_ad order by a.domain_name,a.ad_domain_id limit 101", scope, ct);
-                result["filter_options"]!["domain"] = Ws.Array(domains.Take(100));
-            }
+            if (rowId is null) result["filter_options"]!["domain"] = domains.DeepClone();
             else
             {
                 station = rows.Single();
-                if (hardwareAvailable) hardware = await WorkstationHardwareInventory.ReadAsync(db, tx, c, station, ct);
+                if (hardwareAvailable && part != "events") hardware = await WorkstationHardwareInventory.ReadAsync(db, tx, c, station, ct);
                 if (station["journal_available"]!.GetValue<bool>())
                     activity = await WorkstationActivityReader.ReadAsync(db, c, station, journal.ShortRetentionBoundary, ct);
             }
@@ -210,11 +243,13 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         catch (NpgsqlException)
         { return ReportResult.Create(Key, "error", coverage: new() { ["reason"] = "source_unavailable", ["source"] = "ad_workstation_inventory" }); }
         if (station is null) return result;
-        var events = await EventsAsync(c, station, activity, ct);
+        var events = part == "activity" && station["journal_available"]!.GetValue<bool>()
+            ? ReportResult.Create("events.journal", activity is null ? "not_collected" : "empty")
+            : await EventsAsync(c, station, activity, ct);
         result["detail"] = new JsonObject
         {
             ["station"] = station.DeepClone(), ["events"] = events, ["hardware"] = hardware,
-            ["activity"] = Ws.Text(events, "state") is "ok" or "empty" ? activity?.ToJson() : null,
+            ["activity"] = part != "events" && Ws.Text(events, "state") is "ok" or "empty" ? activity?.ToJson() : null,
             ["related"] = new JsonObject
             {
                 ["journal"] = new JsonObject
@@ -242,6 +277,10 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
                 throw new ReportRequestException("report_parameter_invalid:" + key);
         if (c.Params["domain"] is { } domain && c.Params["domain_id"] is { } alias && !JsonNode.DeepEquals(domain, alias))
             throw new ReportRequestException("domain_scope_invalid");
+        if (c.Params["failed_logons"] is { } filter && (rowId is null || !Ws.IsHash(filter.ToString())))
+            throw new ReportRequestException("report_parameter_invalid:failed_logons");
+        if (c.Params["detail_part"] is not null && rowId is null)
+            throw new ReportRequestException("report_parameter_invalid:detail_part");
         if (c.Params["event_limit"] is { } limit && (!int.TryParse(limit.ToString(), out int size) || size is < 1 or > 200))
             throw new ReportRequestException("report_limit_invalid");
         if (c.Paging.Limit is < 1 or > 200) throw new ReportRequestException("report_limit_invalid");
@@ -367,6 +406,8 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         {
             RequestTime = c.RequestTime, Language = c.Language, WorkstationServerId = Ws.Number(station, "server_id"),
             StationActivity = activity, WorkstationProgram = Ws.Text(c.Params, "program"),
+            WorkstationFailures = Ws.Text(c.Params, "failed_logons") is { } failureKey
+                ? activity?.Failures(failureKey) ?? new([], []) : null,
         };
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
@@ -390,7 +431,7 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
     internal static JsonObject Binding(ReportQueryContext c, string kind, JsonObject? station = null)
     {
         var selection = new JsonObject();
-        foreach (string key in kind == "events" ? new[] { "period", "view", "event_limit", "program" } : new[] { "period", "domain", "domain_id", "search", "source_instance_id", "collection" })
+        foreach (string key in kind == "events" ? new[] { "period", "view", "event_limit", "program", "failed_logons" } : new[] { "period", "domain", "domain_id", "search", "source_instance_id", "collection" })
             selection[key] = c.Params[key]?.DeepClone();
         return new JsonObject
         {

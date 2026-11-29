@@ -168,12 +168,14 @@ public sealed class NativeWorkstationsReportPostgresTests
             var reporting = Assert.Single(fleet, row => row.Text("station_id") == sample.Text("station_id"));
             Assert.Equal("Windows 11 Pro", reporting.Text("operating_system"));
             Assert.Equal("10.0.26100", reporting.Text("operating_system_version"));
+            Assert.Equal(0, reporting!["high_count"]!.GetValue<int>());
             Assert.Equal(DateTimeOffset.Parse(sample.Text("group_last_seen_utc")!), DateTimeOffset.Parse(reporting.Text("last_logon_utc")!));
             Assert.All(fleet.Where(row => row.Text("station_id") != sample.Text("station_id")), row => Assert.Null(row!["last_logon_utc"]));
             if (limit == 200) twoHundred = page;
         }
         var last = await Get("/api/v2/reports/workstations.overview/data?" + filter + "&limit=200&cursor="
             + Uri.EscapeDataString(twoHundred!["next_cursor"]!.ToString()));
+        Assert.True(last.Text("state") == "ok", last.ToJsonString());
         Assert.Equal(5, last["items"]!.AsArray().Count);
         Assert.Equal(201, last["collections"]!["paging"]![0]!["start"]!.GetValue<int>());
         Assert.True(last["collections"]!["paging"]![0]!["has_previous"]!.GetValue<bool>());
@@ -232,6 +234,12 @@ public sealed class NativeWorkstationsReportPostgresTests
         Assert.All(rows, row => Assert.Null(row!["journal_finding_id"])); // No security.queue grant is borrowed.
 
         var activity = body["detail"]!["activity"]!;
+        var firstPaint = (await Get(detailPath + "&detail_part=activity"))["detail"]!;
+        Assert.True(JsonNode.DeepEquals(activity, firstPaint["activity"]));
+        Assert.Empty(firstPaint["events"]!["items"]!.AsArray());
+        var allEvents = (await Get(detailPath + "&detail_part=events&event_limit=200"))["detail"]!;
+        Assert.Null(allEvents["activity"]);
+        Assert.Equal(46L, allEvents["events"]!["journal_event_count"]!.GetValue<long>());
         var program = Assert.Single(activity["programs"]!.AsArray())!;
         Assert.Equal(@"C:\Users\example\AppData\Local\Editor\bin\987654fa\editor.exe", program.Text("path"));
         Assert.Equal("low", program.Text("severity"));
@@ -241,6 +249,8 @@ public sealed class NativeWorkstationsReportPostgresTests
         var remote = Assert.Single(logons, logon => logon.Text("type") == "10")!;
         var failed = Assert.Single(logons, logon => logon.Text("type") == "3")!;
         Assert.Equal(37L, remote["count"]!.GetValue<long>());
+        Assert.Equal(@"EXAMPLE\user", remote.Text("account"));
+        Assert.Equal("192.0.2.41", Assert.Single(failed["sources"]!.AsArray())!.GetValue<string>());
         Assert.Equal(2L, failed["failures"]!.GetValue<long>());
         Assert.Equal("Example USB drive", Assert.Single(activity["devices"]!.AsArray()).Text("name"));
         Assert.Equal(new[] { "new_usb_storage", "remote_logon", "service_installed" },
@@ -273,7 +283,11 @@ public sealed class NativeWorkstationsReportPostgresTests
             var linked = await ReportFixture.Body(response);
             Assert.Equal(46L, linked["journal_event_count"]!.GetValue<long>());
             Assert.DoesNotContain("OTHER-SOURCE", linked.ToJsonString());
+
         }
+        var failures = await Get(detailPath + "&detail_part=events&view=authentication&failed_logons=" + failed.Text("failure_key"));
+        Assert.Equal(2L, failures["detail"]!["events"]!["journal_event_count"]!.GetValue<long>());
+        Assert.All(failures["detail"]!["events"]!["items"]!.AsArray(), row => Assert.Equal(4625, row!["event_id"]!.GetValue<int>()));
         var authentication = await Get(detailPath + "&view=authentication");
         Assert.Equal(39L, authentication["detail"]!["events"]!["journal_event_count"]!.GetValue<long>());
         Assert.All(authentication["detail"]!["events"]!["items"]!.AsArray(), row => Assert.Contains(row!["event_id"]!.GetValue<int>(), new[] { 4624, 4625 }));

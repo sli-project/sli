@@ -35,14 +35,14 @@ public sealed class FileAuditReportTests
         var agent = Guid.Parse("11111111-1111-4111-8111-111111111111");
         var source = Guid.Parse("22222222-2222-4222-8222-222222222222").ToString("D");
         await PostCollectionPostgres.Sql(owner, """
-            insert into public.sli_agents(id,host_id,key_fingerprint,registration_host_name,machine_role,policy_revision,collection_policy)
+            insert into public.sli_agents(id,host_id,key_fingerprint,registration_host_name,machine_role,policy_revision,collection_policy,rights_probe)
             values('11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222',
-                repeat('a',64),'LAB-DC01','domain_controller',1,'{"manage_windows_audit":true}'),
+                repeat('a',64),'fs.example.test','domain_controller',1,'{"manage_windows_audit":true}','{"windows_product_type":"LanmanNT"}'),
                 ('33333333-3333-4333-8333-333333333333','44444444-4444-4444-8444-444444444444',
-                repeat('b',64),'USER-ПК','workstation',1,'{}');
+                repeat('b',64),'workstation.example.test','workstation',1,'{}','{"windows_product_type":"WinNT"}');
             insert into public.sli_file_audit_smb_catalog(agent_id,source_id,supported_until,request_id,expires_at,cached_at,cached_shares)
             select id,host_id::text,now()+interval '15 minutes',id,now()-interval '1 minute',now()-interval '6 minutes',
-                case when machine_role='workstation' then '[{"Name":"Users","Path":"C:\\Users"}]'::jsonb else
+                case when machine_role='workstation' then '[{"Name":"WorkstationShare","Path":"C:\\Users"}]'::jsonb else
                 '[{"Name":"LAB-Exchange","Path":"C:\\SLI-Lab-Files\\Обмен"},{"Name":"Projects","Path":"C:\\Projects"},
                   {"Name":"NETLOGON","Path":"C:\\Netlogon"},{"Name":"SYSVOL","Path":"C:\\Sysvol"},
                   {"Name":"SLIFileAuditPilot20261124$","Path":"C:\\Pilot"},
@@ -57,9 +57,11 @@ public sealed class FileAuditReportTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var result = await ReportFixture.Body(response);
         var shares = result["items"]!.AsArray().OfType<JsonObject>().ToDictionary(row => row["share_name"]!.GetValue<string>());
-        Assert.Equal(new[] { "LAB-Exchange", "NETLOGON", "Projects", "SLIFileAuditPilot20261124$", "SYSVOL" }, shares.Keys.Order());
+        string[] serverShares = ["LAB-Exchange", "NETLOGON", "Projects", "SLIFileAuditPilot20261124$", "SYSVOL"];
+        Assert.Equal(serverShares.Append("WorkstationShare"), shares.Keys.Order());
         Assert.All(shares.Values, row => Assert.Equal("disabled", row["audit_state"]!.GetValue<string>()));
-        Assert.Equal(5, result["coverage"]!["audit_resources"]!["shares"]!.GetValue<int>());
+        Assert.Equal(6, result["coverage"]!["audit_resources"]!["shares"]!.GetValue<int>());
+        Assert.Equal(1, result["coverage"]!["audit_resources"]!["servers"]!.GetValue<int>());
         Assert.Equal("server_file_activity", result["coverage"]!["supported_collection_mode"]!.GetValue<string>());
 
         await using var db = await fixture.Pg.OpenAsync(ct, "adlog_user");
@@ -134,7 +136,7 @@ public sealed class FileAuditReportTests
         using var allOverview = await overview.Client.GetAsync(overviewPath + "&show_all_resources=true", ct);
         Assert.Equal(HttpStatusCode.OK, allOverview.StatusCode);
         var all = await ReportFixture.Body(allOverview);
-        Assert.Equal(shares.Keys.Order(), all["items"]!.AsArray().Select(row => row!["share_name"]!.GetValue<string>()).Order());
+        Assert.Equal(serverShares, all["items"]!.AsArray().Select(row => row!["share_name"]!.GetValue<string>()).Order());
         Assert.All(all["items"]!.AsArray().Where(row => row!["share_name"]!.GetValue<string>() != "LAB-Exchange"),
             row => Assert.Null(row!["top_fact"]));
 

@@ -23,13 +23,21 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
     public Task<ReportExport> ExportAsync(ReportQueryContext c, CancellationToken ct) => exports.ExportAsync(c, ct);
     public async Task<JsonObject> QueryAsync(ReportQueryContext c, CancellationToken ct)
     {
+        var journal = await AuthorizeFindingAsync(database, c, Options(c), ct);
         var subject = await facts.LoadAsync(c.Principal, ct);
         var projection = JsonSerializer.SerializeToNode(AccessReadProjection.Compose(c.Principal, subject, c.Access.Capabilities, c.Access, false))!.AsObject();
         var filters = new Dictionary<string, string> { ["time_from"] = c.Params["period"]!["from_utc"]!.ToString(), ["time_to"] = c.Params["period"]!["to_utc"]!.ToString() };
         foreach (string key in new[] { "view", "q", "server" }) if (c.Params[key]?.ToString() is { Length: > 0 } value && (key != "view" || value != "all")) filters[key] = value;
         if (!string.IsNullOrEmpty(c.Paging.Cursor)) filters["cursor"] = c.Paging.Cursor;
         JsonObject raw;
-        var journal = Options(c);
+        if (journal?.Finding is { } finding && c.Params["period"]!["preset"]?.ToString() != "custom")
+        {
+            filters["time_from"] = finding.From.ToString("O", CultureInfo.InvariantCulture);
+            filters["time_to"] = finding.To.ToString("O", CultureInfo.InvariantCulture);
+            var parameters = c.Params.Copy();
+            parameters["period"] = new JsonObject { ["from_utc"] = filters["time_from"], ["to_utc"] = filters["time_to"] };
+            c = c with { Params = parameters };
+        }
         try { raw = await runner.ExecuteAsync(new(c.Principal, subject, c.Access.Capabilities, projection), "events.explorer", Math.Min(c.Paging.Limit, 200), null, "view", filters, ct, journal); }
         catch (ReportException e) { throw new ReportRequestException(e.Message, e.Status); }
         var rows = raw.Objects("items");
@@ -117,7 +125,8 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
                         if (member.Count == 2 && Integer(member[0], out long memberId) && memberId > 0
                             && Integer(member[1], out long memberServer) && CanReadExact(domain, memberServer, identity.Channel))
                             ids.Add(memberId);
-                if (ids.Count > 0) evidence.Add(row, ids);
+                if (exact && journal.Finding is { } linkedFinding) row["journal_finding_id"] = linkedFinding.Id;
+                else if (ids.Count > 0) evidence.Add(row, ids);
             }
             if (workstationAccounts.Count > 0 && journal.Domain is { } workstationDomain)
                 await ResolveWorkstationAccountsAsync(workstationAccounts.ToArray(), workstationDomain, c.Access.Capabilities, ct);
@@ -232,7 +241,7 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
     {
         long? Id(string key) => c.Params[key] is null ? null : long.TryParse(c.Params[key]!.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out long id) && id > 0
             ? id : throw new ReportRequestException("report_parameter_invalid:" + key);
-        long? expand = Id("expand"), before = Id("before"), domain = Id("domain");
+        long? expand = Id("expand"), before = Id("before"), domain = Id("domain"), finding = Id("finding");
         if (c.Action == "export" && (expand.HasValue || before.HasValue)) throw new ReportRequestException("report_parameter_invalid:expand");
         string view = c.Params.Text("view", "all"), result = c.Params.Text("result"), pivot = c.Params.Text("pivot");
         if (expand.HasValue && before.HasValue) throw new ReportRequestException("report_parameter_invalid:before");
@@ -252,18 +261,64 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
         if (part != JournalPart.Full && (c.Action != "view" || expand.HasValue || before.HasValue ||
             c.WorkstationServerId.HasValue || source is not null || c.Paging.Cursor is not null))
             throw new ReportRequestException("report_parameter_invalid:journal_part");
-        bool interactive = c.Params["hide_open_problem_evidence"] is not null || part != JournalPart.Full;
+        if (finding.HasValue && (c.WorkstationServerId.HasValue || source is not null))
+            throw new ReportRequestException("report_parameter_invalid:finding");
+        bool interactive = finding.HasValue || c.Params["hide_open_problem_evidence"] is not null || part != JournalPart.Full;
         bool useJournal = interactive || source is not null || c.WorkstationServerId.HasValue || c.Params["collapse"] is not null || expand.HasValue || before.HasValue || result.Length > 0 ||
             pivot.Length > 0 || view is "groups" or "audit" or "failures" or "service";
         return useJournal || domain.HasValue
             ? new(useJournal && c.Action == "view" && c.Params.Text("collapse") != "off", expand, before, view, result, pivot, domain)
                 {
                     ServerId = c.WorkstationServerId, SourceInstanceId = source, SourcePlugin = plugin, StationProgram = c.WorkstationProgram,
+                    WorkstationFailures = c.WorkstationFailures,
                     IncludePeriodMetadata = interactive, Part = part,
-                    HideOpenEvidenceFor = c.Params.Text("hide_open_problem_evidence") == "on" ? c.Access : null,
+                    HideOpenEvidenceFor = !finding.HasValue && c.Params.Text("hide_open_problem_evidence") == "on" ? c.Access : null,
                     PageOnly = c.Action == "view" && c.WorkstationServerId is null && source is null && before is null
                         && (!interactive || expand.HasValue || c.Paging.Cursor is not null || part == JournalPart.Rows),
                 } : null;
+    }
+
+    internal static async Task<JournalOptions?> AuthorizeFindingAsync(ISemanticDatabase database, ReportQueryContext c,
+        JournalOptions? options, CancellationToken ct)
+    {
+        if (options is null || c.Params["finding"] is null) return options;
+        long id = long.Parse(c.Params["finding"]!.ToString(), CultureInfo.InvariantCulture);
+        long[]? domains;
+        try { domains = new ProblemAccess(c.Access).Scope("security.queue").Domains(); }
+        catch (ProblemException e) { throw new ReportRequestException(e.Code, e.Status); }
+        if (options.Domain is { } domain && domains is not null && !domains.Contains(domain))
+            throw new ReportRequestException("report_row_not_found", 404);
+
+        await using var db = await database.OpenAsync(false, ct);
+        var membership = await db.QueryAsync($"""
+            select id from findings_active findings where id=$1 and {ProblemLinkVisibility("$2")}
+            """, ct, id, domains);
+        if (membership.Count == 0) throw new ReportRequestException("report_row_not_found", 404);
+
+        var origins = (await db.QueryAsync("""
+            select server.id as server_id,server.domain_id,channel.value as channel
+            from servers server cross join storage_v2_channel channel
+            where ($1::bigint[] is null or server.domain_id=any($1))
+              and ($2::bigint is null or server.domain_id=$2)
+            """, ct, domains, options.Domain)).OfType<JsonObject>()
+            .Where(row => CanReadExact(c.Access, row.Number("domain_id"), row.Number("server_id"), row.Text("channel")))
+            .Select(row => FormattableString.Invariant($"{row.Number("server_id")}:{row.Text("channel")}")).ToArray();
+        // The primary key leads with finding and time. Take the bookends
+        // without counting or returning the intervening evidence records.
+        var bounds = (await db.QueryAsync($"""
+            select
+                (select h.time_created_utc from finding_event_copies337 h
+                 where h.finding_id=$1 and {JournalPage.FindingOrigin("$2")}
+                 order by h.time_created_utc limit 1) as first_at,
+                (select h.time_created_utc from finding_event_copies337 h
+                 where h.finding_id=$1 and {JournalPage.FindingOrigin("$2")}
+                 order by h.time_created_utc desc limit 1) as last_at
+            """, ct, id, origins)).Single()!;
+        var from = DateTimeOffset.TryParse(bounds["first_at"]?.ToString(), CultureInfo.InvariantCulture, out var first)
+            ? first.ToUniversalTime() : c.RequestTime;
+        var to = DateTimeOffset.TryParse(bounds["last_at"]?.ToString(), CultureInfo.InvariantCulture, out var last)
+            ? last.ToUniversalTime().AddTicks(10) : from.AddSeconds(1);
+        return options with { Finding = new(id, origins, from, to) };
     }
 
     private async Task LinkProblemsAsync(ReportQueryContext c, Dictionary<JsonObject, HashSet<long>> evidence, CancellationToken ct)

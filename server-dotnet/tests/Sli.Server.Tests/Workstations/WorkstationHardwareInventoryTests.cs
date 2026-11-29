@@ -88,6 +88,24 @@ public sealed class WorkstationHardwareInventoryTests
         Assert.DoesNotContain(partial, row => row.Text("section") == "disk" || row.Text("field") == "secure_boot");
     }
 
+    [Theory]
+    [InlineData("IDE", "SATA", false)]
+    [InlineData("SCSI", "NVMe", false)]
+    [InlineData("USB", "SATA", true)]
+    public void InventoryCorrectionsOnlyRecordChangesBetweenEstablishedDiskBuses(string oldBus, string newBus, bool changed)
+    {
+        var before = Snapshot(false);
+        before["disk"]![0]!["interface"] = oldBus;
+        before["computer"]![0]!["model"] = "Default string";
+        before["computer"]![0]!["serial"] = "Default string";
+        var after = Snapshot(false);
+        after["disk"]![0]!["interface"] = newBus;
+        after["computer"]![0]!["serial"] = "TEST-001";
+        var results = WorkstationHardwareInventory.Diff(before, after);
+        if (changed) Assert.Equal("interface", Assert.Single(results).Text("field"));
+        else Assert.Empty(results);
+    }
+
     [Fact]
     public async Task SignedInventoryReplacesTheSnapshotAndStoresOnlyScopedChangeRows()
     {
@@ -165,7 +183,10 @@ public sealed class WorkstationHardwareInventoryTests
             return await ReportFixture.Body(response);
         }
         var fleet = await Read("/data?period=7d");
-        Assert.Equal("Example Workstation", Assert.Single(fleet["items"]!.AsArray()).Text("model"));
+        Assert.True(fleet.Text("state") == "ok", fleet.ToJsonString());
+        var fleetRow = Assert.Single(fleet["items"]!.AsArray())!;
+        Assert.Equal("Example Workstation", fleetRow.Text("model"));
+        Assert.True(fleetRow["hardware_changed"]!.GetValue<bool>());
         var detail = (await Read("/rows/" + Agent.ToString("D") + "/detail?period=7d"))["detail"]!;
         Assert.Equal("denied", detail["events"].Text("state"));
         Assert.Equal("1.15", detail["hardware"]!["inventory"]!["bios"]![0].Text("version"));
