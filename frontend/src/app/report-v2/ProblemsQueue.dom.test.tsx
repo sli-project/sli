@@ -6,6 +6,7 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
+import definitions from "../../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
 import { OverlayProvider } from "../../design-system";
 import { localeRuntime, setLocale } from "../../i18n";
 import { ReportRenderer } from "./ReportRenderer";
@@ -147,14 +148,21 @@ it("omits the evidence column if a password finding has only a retained sample c
 
 it("opens the finding journal directly and links back to the same problem", async () => {
   const journalKey = "events.journal";
-  vi.spyOn(api, "reportV2Definition").mockResolvedValue({ ...definition, key: journalKey, title: "Events journal" });
-  const readEvidence = vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([evidence]));
+  const journalDefinition = { ...definitions.find((item) => item.key === journalKey), filter_options: {} } as ReportDefinitionDto;
+  vi.spyOn(api, "reportV2Definition").mockResolvedValue(journalDefinition);
+  const readJournal = vi.spyOn(api, "reportV2Data").mockResolvedValue({
+    ...page([{ id: 712, event_id: 4625, title_text: "Logon failed", time_created_utc: evidence.time_created_utc }]),
+    report_key: journalKey,
+  });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   render(<QueryClientProvider client={client}><ReportRenderer reportKey={journalKey} initialSearch="finding=41&domain=7"/></QueryClientProvider>);
 
-  expect((await screen.findByRole("link", { name: "4625" })).getAttribute("href")).toBe("/app/events/712");
+  const eventLink = await screen.findByRole<HTMLAnchorElement>("link", { name: "4625" });
+  expect(new URL(eventLink.href).pathname).toBe("/app/events/712");
+  expect(within(eventLink.closest("td")!).getByText("Logon failed")).toBeTruthy();
   expect(screen.getByRole("link", { name: "Problem #41" }).getAttribute("href")).toBe("/app/report/security.problems?id=41&domain=7");
-  expect(readEvidence).toHaveBeenCalledWith(key, "41", new URLSearchParams({ queue_view: "all", tz: "UTC", domain: "7" }));
+  expect(readJournal).toHaveBeenCalledWith(journalKey, expect.any(URLSearchParams), expect.any(AbortSignal));
+  expect(Object.fromEntries(readJournal.mock.calls[0][1])).toMatchObject({ finding: "41", domain: "7" });
 });
 
 it("submits a classified decision and shows who changed state", async () => {

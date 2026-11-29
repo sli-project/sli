@@ -26,7 +26,12 @@ public sealed partial class BuiltinReportExports(ReportRunner runner, IAccessFac
         var projection = JsonSerializer.SerializeToNode(AccessReadProjection.Compose(c.Principal, subject, c.Access.Capabilities, c.Access, false))!.AsObject();
         var filters = new Dictionary<string, string> { ["time_from"] = c.Params["period"]!["from_utc"]!.ToString(), ["time_to"] = c.Params["period"]!["to_utc"]!.ToString() };
         foreach (string key in new[] { "view", "q", "server" }) if (c.Params[key]?.ToString() is { Length: > 0 } value && (key != "view" || value != "all")) filters[key] = value;
-        var journal = EventsJournalReader.Options(c);
+        var journal = await EventsJournalReader.AuthorizeFindingAsync(database, c, EventsJournalReader.Options(c), ct);
+        if (journal?.Finding is { } finding && c.Params["period"]!["preset"]?.ToString() != "custom")
+        {
+            filters["time_from"] = finding.From.ToString("O", CultureInfo.InvariantCulture);
+            filters["time_to"] = finding.To.ToString("O", CultureInfo.InvariantCulture);
+        }
         var raw = await runner.ExecuteAsync(new(c.Principal, subject, c.Access.Capabilities, projection), "events.explorer", 200, null, "export", filters, ct, journal);
         var rows = (raw["items"] as JsonArray ?? []).OfType<JsonObject>().ToArray();
         var columns = (raw["fields"] as JsonArray ?? []).OfType<JsonObject>().Select(f => new JsonObject { ["key"] = f["key"]!.DeepClone(), ["label"] = f["label"]?.DeepClone() ?? f["key"]!.DeepClone() });

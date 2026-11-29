@@ -138,6 +138,9 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
         })),
       };
     }
+    else if (pathname === '/api/v1/events/1' && firstProblemEvidence > 1 && route.request().method() === 'GET') {
+      body = { item: { event_db_id: 1, event_id: 4625, time_created_utc: observed } };
+    }
     else if (userDetail && route.request().method() === 'GET') {
       const definition = definitions.get('ad.users.v2')!;
       body = { ...resultFor(definition, 0), items: [
@@ -159,6 +162,13 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
       if (definition) {
         if (match![2]) {
           const result = resultFor(definition, count);
+          if (definition.key === 'events.journal' && searchParams.get('finding') === '1' && searchParams.get('domain') === '1') {
+            result.items = Array.from({ length: firstProblemEvidence }, (_, index) => ({
+              id: index + 1, event_id: 4625, time_created_utc: observed,
+              journal_action: 'failed_logon', journal_result: 'failure', journal_finding_id: 1,
+            }));
+            result.filtered_count = result.items.length;
+          }
           if (definition.key === 'ad.users.v2' && searchParams.get('tab') === 'checks' && searchParams.get('account_rows') === 'yes') {
             const start = Number(searchParams.get('cursor') ?? '0');
             const end = start + Number(searchParams.get('limit') ?? '50');
@@ -450,8 +460,11 @@ for (const width of [1920, 2560]) {
     expect(await page.evaluate(() => scrollY)).toBe(0);
     await page.keyboard.press('Enter');
     await expect(page).toHaveURL(/\/app\/report\/events\.journal\?finding=1&domain=1&hide_open_problem_evidence=off$/);
-    await expect(page.getByRole('link', { name: '4625', exact: true })).toHaveCount(25);
+    const eventLinks = page.getByRole('link', { name: '4625', exact: true });
+    await expect(eventLinks).toHaveCount(25);
+    await expect(eventLinks.first()).toHaveAttribute('href', /^\/app\/events\/1\?/);
     await expect(page.getByRole('link', { name: 'Проблема №1' })).toHaveAttribute('href', '/app/report/security.problems?id=1&domain=1');
+    await page.screenshot({ path: testInfo.outputPath('synthetic-journal.png') });
 
     await page.goBack();
     await finding(1).press('Enter');
