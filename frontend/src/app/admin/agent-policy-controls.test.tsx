@@ -14,7 +14,7 @@ const agent: AgentItem = {
 function mount(module_id = "sli.ad-snapshot", config: Record<string, unknown> = {}, enabled = true, busy = false, status: AgentItem["status"] = "active") {
   const change = vi.fn();
   render(<AgentModuleControls agent={{ ...agent, status }} module={{ module_id, enabled, config }} busy={busy} change={change}/>);
-  fireEvent.click(screen.getByText(t("agents.snapshotSchedule")));
+  fireEvent.click(screen.getByRole("button", { name: new RegExp(t(module_id === "sli.ad-snapshot" ? "agents.moduleAdSnapshot" : "agents.moduleGpoSnapshot")) }));
   return change;
 }
 const submit = () => fireEvent.submit(screen.getByRole("button", { name: t("agents.saveSchedule") }).closest("form")!);

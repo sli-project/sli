@@ -56,7 +56,7 @@ export function DataTable<Row>({
   canActivateRow?: (row: Row) => boolean;
   selectedKey?: string | null;
   expandedContent?: (row: Row) => ReactNode;
-  rowGroup?: (row: Row) => { key: string; heading: ReactNode; collapsed: boolean };
+  rowGroup?: (row: Row) => { key: string; heading: ReactNode; collapsed: boolean } | undefined;
   rowDetail?: (row: Row) => ReactNode;
   emptyContent?: ReactNode;
   hasMore?: boolean;
@@ -177,7 +177,7 @@ export function DataTable<Row>({
         })}</tr>)}</thead>
         <tbody>{visibleRows.map((row, index) => {
           const group = rowGroup?.(row.original);
-          const groupStart = group && (index === 0 || rowGroup?.(visibleRows[index - 1].original).key !== group.key);
+          const groupStart = group && (index === 0 || rowGroup?.(visibleRows[index - 1].original)?.key !== group.key);
           const detail = group?.collapsed ? null : rowDetail?.(row.original);
           const inlineContent = group?.collapsed ? null : expandedContent?.(row.original);
           const selected = selectedKey === row.id;

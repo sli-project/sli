@@ -2,7 +2,7 @@ import { Checkbox } from "../../design-system/Checkbox";
 import { useState } from "react";
 import { Button, Dialog, Heading, Modal, ModalOverlay } from "react-aria-components";
 import type { AgentItem, AgentWindowsAudit } from "../../api/client";
-import { DataTable, type TableColumn } from "../../design-system";
+import { Button as ControlButton, DataTable, type TableColumn } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
 import { isValidTimeZone, zonedParts } from "../../shared/date-time";
 import { agentHasDcAudit } from "./agent-actions";
@@ -49,14 +49,23 @@ const detectionKeys: Record<number, MessageKey> = {
 export function auditDetectionName(number: number) {
   return detectionKeys[number] ? `${number}. ${t(detectionKeys[number])}` : "—";
 }
-export function auditPurpose(row: AuditRow) {
-  return [row.detections?.map(auditDetectionName).join("; ") ?? "",
+function auditPurposes(row: AuditRow) {
+  return [...(row.detections ?? []).flatMap((number) => detectionKeys[number] ? [t(detectionKeys[number])] : []),
     ["directory_service_access", "other_account_management", "authentication_policy_change", "authorization_policy_change"].includes(row.subcategory) ? t("shell.nav.events") : "",
-    row.domain_changes ? t("agents.auditDomainChanges") : ""].filter(Boolean).join(" · ") || "—";
+    row.domain_changes ? t("agents.auditDomainChanges") : ""].filter(Boolean);
 }
-export function auditMaskLabel(success: boolean | null, failure: boolean | null) {
+function auditMaskLabel(success: boolean | null, failure: boolean | null) {
   return t(success === null || failure === null ? "agents.auditMask.unknown" : success && failure ? "agents.auditMask.both"
     : success ? "agents.auditMask.success" : failure ? "agents.auditMask.failure" : "agents.auditMask.none");
+}
+
+function auditMatch(row: AuditRow) {
+  if (row.subcategory === "domain_root_sacl") {
+    if (row.state === "ok") return true;
+    if (row.state === "missing" || row.state === "restored") return false;
+  }
+  return row.actual_success == null || row.actual_failure == null ? null
+    : row.actual_success === row.success && row.actual_failure === row.failure;
 }
 
 export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone = "browser", savedAt }: {
@@ -65,44 +74,70 @@ export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone 
   const [confirmRestore, setConfirmRestore] = useState(false);
   const [confirmDomain, setConfirmDomain] = useState(false);
   const [copyError, setCopyError] = useState(false);
+  const [expandedRow, setExpandedRow] = useState<string | null>(null);
+  const [showMatches, setShowMatches] = useState(false);
   const report = agent.windows_audit?.policy_revision === agent.policy_revision ? agent.windows_audit as AgentWindowsAudit : null;
   const dc = agentHasDcAudit(agent);
   const managed = agent.collection_policy?.manage_windows_audit === true;
   const [auditEnabled, setAuditEnabled] = useState(managed);
-  const rows = [...new Map(Object.values(report?.families ?? {}).flatMap((family) => family?.required ?? []).map((row) => [row.guid, row])).values()];
+  const families = Object.values(report?.families ?? {});
+  const rows = [...new Map(families.flatMap((family) => family?.required ?? []).map((row) => [row.guid, row])).values()];
+  const mismatches = rows.filter((row) => auditMatch(row) === false);
+  const unknown = rows.filter((row) => auditMatch(row) === null);
+  const matches = rows.filter((row) => auditMatch(row) === true);
+  const policyNames = [...new Set(families.flatMap((family) => family?.required ?? [])
+    .filter((row) => row.state === "managed_by_gpo" && row.policy_name).map((row) => row.policy_name))];
+  const policyManaged = rows.some((row) => row.state === "managed_by_gpo") || families.some((family) => family?.state === "managed_by_gpo");
   const hasDomainRoot = rows.some((row) => row.subcategory === "domain_root_sacl");
   const hasDomainConsent = agent.collection_policy?.manage_domain_root_sacl === true;
   const send = (enable: boolean, domainConsent = false) => change?.("policy", { agent_id: agent.id, expected_revision: agent.policy_revision,
     collection_policy: { manage_windows_audit: enable,
       ...(domainConsent || dc || hasDomainConsent ? { manage_domain_root_sacl: domainConsent } : {}),
       ...(!domainConsent && (dc || !enable) ? { audit_process_command_line: false } : {}) } });
-  const name = (row: AuditRow) => subcategoryKeys[row.subcategory] ? t(subcategoryKeys[row.subcategory]) : "—";
+  const subcategoryKey = (row: AuditRow) => Object.hasOwn(subcategoryKeys, row.subcategory) ? subcategoryKeys[row.subcategory] : undefined;
+  const name = (row: AuditRow) => t(subcategoryKey(row) ?? "agents.auditUnknownSubcategory");
   const auditTime = (value: string) => {
     if (!Number.isFinite(Date.parse(value)) || !(timeZone === "browser" || isValidTimeZone(timeZone))) return "—";
     const parts = zonedParts(new Date(value), timeZone);
     return `${parts.hour}:${parts.minute}`;
   };
   const columns: TableColumn<AuditRow>[] = [
-    { key: "subcategory", label: t("agents.auditWhat"), render: (row) => <>{name(row)}{row.subcategory === "domain_root_sacl" ? <><br/>{t("agents.auditAdChange")}</> : null}</> },
-    { key: "why", label: t("agents.auditWhy"), render: auditPurpose },
-    { key: "actual", label: t("agents.auditNow"), render: (row) => {
-      if (row.subcategory === "domain_root_sacl") return <>{t(row.state === "ok" ? "agents.auditRoot.ok" : row.state === "restored" ? "agents.auditRoot.restored"
-        : row.state === "missing" ? "agents.auditRoot.missing" : "agents.auditMask.unknown")}
-        {row.enabled_at ? <><br/>{t("agents.auditEnabledAt", { time: auditTime(row.enabled_at) })}</> : null}</>;
-      const managed = row.state === "managed_by_gpo" || !row.state && report?.families && Object.values(report.families).some((family) => family?.state === "managed_by_gpo");
-      const command = `auditpol /set /subcategory:"${name(row)}"${row.success ? " /success:enable" : ""}${row.failure ? " /failure:enable" : ""}`;
-      return <>{auditMaskLabel(row.actual_success, row.actual_failure)}
-        {managed ? <><br/><span>{t(row.policy_name ? "agents.auditPolicyNamed" : "agents.auditPolicyOwner", row.policy_name ? { name: row.policy_name } : {})}</span>
-          <br/><code>{command}</code> <button type="button" className="sli-ds-button" onClick={() => {
-            void (async () => {
-              try { await navigator.clipboard.writeText(command); setCopyError(false); }
-              catch { setCopyError(true); }
-            })();
-          }}>{t("agents.copy")}</button></> : row.enabled_at ? <><br/><span>{t("agents.auditEnabledAt", { time: auditTime(row.enabled_at) })}</span></> : null}
-      </>;
+    { key: "subcategory", label: t("agents.auditWhat"), width: "50%", render: (row) => {
+      const expanded = expandedRow === row.guid;
+      return <ControlButton variant="ghost" aria-expanded={expanded} onClick={() => {
+        setExpandedRow(expanded ? null : row.guid);
+        setCopyError(false);
+      }}><span aria-hidden="true">{expanded ? "▾" : "▸"}</span>{name(row)}</ControlButton>;
     } },
-    { key: "required", label: t("agents.auditNeeded"), render: (row) => auditMaskLabel(row.success, row.failure) },
+    { key: "actual", label: t("agents.auditNow"), render: (row) => {
+      const match = auditMatch(row);
+      const current = row.subcategory === "domain_root_sacl"
+        ? t(row.state === "ok" ? "agents.auditRoot.ok" : row.state === "restored" ? "agents.auditRoot.restored"
+          : row.state === "missing" ? "agents.auditRoot.missing" : "agents.auditCurrentUnknown")
+        : match === null ? t("agents.auditCurrentUnknown") : auditMaskLabel(row.actual_success, row.actual_failure);
+      return <>{match !== null ? <><span role="img" aria-label={t(match ? "agents.auditMatch" : "agents.auditMismatch")}>{match ? "✓" : "✕"}</span>{" "}</> : null}
+        {current}{row.enabled_at ? <> · {t("agents.auditEnabledAt", { time: auditTime(row.enabled_at) })}</> : null}</>;
+    } },
+    { key: "required", label: t("agents.auditNeeded"), render: (row) => row.subcategory === "domain_root_sacl"
+      ? t("agents.auditRoot.ok") : auditMaskLabel(row.success, row.failure) },
   ];
+  const expandedContent = (row: AuditRow) => {
+    if (expandedRow !== row.guid) return null;
+    const purposes = auditPurposes(row);
+    const domainRoot = row.subcategory === "domain_root_sacl";
+    const command = !domainRoot && subcategoryKey(row)
+      ? `auditpol /set /subcategory:"${name(row)}"${row.success ? " /success:enable" : ""}${row.failure ? " /failure:enable" : ""}` : null;
+    return <>
+      {domainRoot ? <p>{t("agents.auditAdChange")}</p> : null}
+      {purposes.length ? <ul>{[...new Set(purposes)].map((purpose) => <li key={purpose}>{purpose}</li>)}</ul> : null}
+      {command ? <div className="sli-ds-header__actions"><code className="sli-ds-list__copy">{command}</code>
+        <ControlButton onClick={async () => {
+          try { await navigator.clipboard.writeText(command); setCopyError(false); }
+          catch { setCopyError(true); }
+        }}>{t("agents.copy")}</ControlButton></div> : null}
+      {copyError ? <p role="alert">{t("agents.auditCopyError")}</p> : null}
+    </>;
+  };
   const disabled = busy || agent.status !== "active" || !change;
   return <>
     {dc ? <form className="sli-ds-header__actions" onSubmit={(event) => {
@@ -119,9 +154,14 @@ export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone 
       <button className="sli-ds-button" type="button" disabled={disabled} onClick={() => setConfirmRestore(true)}>{t("agents.auditRestore")}</button>
     </div>}
     {dc && savedAt && !busy ? <p role="status">{t("agents.auditSavedAt", { time: auditTime(savedAt) })}</p> : null}
-    {rows.length ? <DataTable columns={columns} rows={rows} rowKey={(row) => row.subcategory} caption={t("agents.windowsAudit")} showFooter={false} stickyHeader={false}/> : null}
+    {policyManaged ? <p>{policyNames.length ? t("agents.auditPolicyNamed", { name: policyNames.join(", ") }) : t("agents.auditPolicyOwner")}</p> : null}
+    {rows.length ? <DataTable columns={columns} rows={[...mismatches, ...unknown, ...matches]} rowKey={(row) => row.guid}
+      caption={t("agents.windowsAudit")} showFooter={false} stickyHeader={false} expandedContent={expandedContent}
+      rowGroup={(row) => auditMatch(row) === true ? { key: "matches", collapsed: !showMatches,
+        heading: <ControlButton variant="ghost" aria-expanded={showMatches} onClick={() => setShowMatches(!showMatches)}>
+          <span aria-hidden="true">{showMatches ? "▾" : "▸"}</span>{t("agents.auditMatches", { count: matches.length })}
+        </ControlButton> } : undefined}/> : null}
     {report?.management_state === "restored" ? <p role="status">{t("agents.auditManagement.restored")}</p> : null}
-    {copyError ? <p role="alert">{t("agents.auditCopyError")}</p> : null}
     {report?.powershell_logging ? <section>
       <p>{t("agents.auditPowerShellChannel")}: {t(report.powershell_logging.channel_enabled === true ? "agents.on" : report.powershell_logging.channel_enabled === false ? "agents.off" : "agents.auditMask.unknown")}</p>
       <p>{t("agents.auditPowerShellScriptBlock")}: {t(report.powershell_logging.script_block_logging_enabled === true ? "agents.on" : report.powershell_logging.script_block_logging_enabled === false ? "agents.off" : "agents.auditMask.unknown")}</p>

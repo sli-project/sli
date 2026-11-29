@@ -3,10 +3,11 @@ import { useId, useRef, useState } from "react";
 import { Button, Dialog, Header, Heading, Menu, MenuItem, MenuSection, MenuTrigger, Modal, ModalOverlay, Popover, Separator } from "react-aria-components";
 import type { AgentItem } from "../../api/client";
 import { t, type MessageKey } from "../../i18n";
+import { formatDateTime } from "../../shared/date-time";
 import "./agent-actions.css";
 
 type ActionKind = "modules" | "policy" | "disable" | "revoke" | "rights-probe" | "remove";
-type Confirmation = { title: string; message: MessageKey; kind: ActionKind; body: Record<string, unknown>; serial?: string; auditEnable?: boolean };
+type Confirmation = { title: string; message: MessageKey; kind: ActionKind; body: Record<string, unknown>; certificate?: string; auditEnable?: boolean };
 
 export const agentHostName = (agent: AgentItem) => [agent.host_name, agent.hostname]
   .map((name) => name?.trim())
@@ -18,7 +19,7 @@ export const agentModuleName = (module: string) => module === "sli.workstations"
 export const agentHasDcAudit = (agent: AgentItem) => agent.assigned_modules.some((module) =>
   typeof module === "string" ? module === "sli.windows.ad-dc" : module.module_id === "sli.windows.ad-dc" && module.enabled);
 
-export function AgentActions({ agent, busy, change, canRemove = false }: { agent: AgentItem; busy: boolean; canRemove?: boolean; change: (kind: ActionKind, body: Record<string, unknown>) => void }) {
+export function AgentActions({ agent, busy, change, canRemove = false, timeZone = "browser" }: { agent: AgentItem; busy: boolean; canRemove?: boolean; timeZone?: string; change: (kind: ActionKind, body: Record<string, unknown>) => void }) {
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [commandLine, setCommandLine] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -29,6 +30,7 @@ export function AgentActions({ agent, busy, change, canRemove = false }: { agent
   const modules = agent.assigned_modules.filter((module) => typeof module !== "string");
   const workstation = modules.find((module) => module.module_id === "sli.workstations");
   const dc = modules.find((module) => module.module_id === "sli.windows.ad-dc");
+  const certificates = agent.certificates.filter((cert) => !cert.revoked_at);
   const closeConfirmation = () => {
     setConfirmation(null);
     requestAnimationFrame(() => trigger.current?.focus());
@@ -40,7 +42,7 @@ export function AgentActions({ agent, busy, change, canRemove = false }: { agent
   });
   return <>
     <MenuTrigger>
-      <Button ref={trigger} className="sli-ds-button" aria-label={t("agents.actionsFor", { host })}>{t("agents.actions")}</Button>
+      <Button ref={trigger} className="sli-ds-button" aria-label={t("agents.actionsFor", { host })}>{t("agents.chooseAction")}</Button>
       <Popover className="agent-actions-popover" placement="bottom end">
         <Menu className="agent-actions-menu" aria-label={t("agents.actionsFor", { host })}>
           <MenuSection>
@@ -65,7 +67,17 @@ export function AgentActions({ agent, busy, change, canRemove = false }: { agent
           <Separator/>
           <MenuSection>
             <Header>{t("agents.destructiveActions")}</Header>
-            {agent.certificates.filter((cert) => !cert.revoked_at).map((cert) => <MenuItem key={cert.serial} id={`revoke:${cert.serial}`} className="agent-actions-danger" isDisabled={busy} onAction={() => setConfirmation({ title: t("agents.revoke"), message: "agents.confirmRevoke", kind: "revoke", body: { agent_id: agent.id, serial: cert.serial }, serial: cert.serial })}>{t("agents.revokeSerial", { serial: cert.serial })}</MenuItem>)}
+            {certificates.map((cert) => {
+              const date = formatDateTime(cert.not_after, timeZone);
+              const certificate = agent.certificates.length > 1 ? t("agents.certificateNumber", {
+                number: agent.certificates.indexOf(cert) + 1, date,
+              }) : t("agents.certificateExpires", { date });
+              return <MenuItem key={cert.serial} id={`revoke:${cert.serial}`} className="agent-actions-danger" isDisabled={busy}
+                onAction={() => setConfirmation({ title: t("agents.revoke"), message: "agents.confirmRevoke", kind: "revoke",
+                  body: { agent_id: agent.id, serial: cert.serial }, certificate })}>
+                {t("agents.revoke")} · {certificate}
+              </MenuItem>;
+            })}
             <MenuItem id="disable" className="agent-actions-danger" isDisabled={!active || busy} onAction={() => setConfirmation({ title: t("agents.disable"), message: "agents.confirmDisable", kind: "disable", body: { agent_id: agent.id } })}>{t("agents.disable")}</MenuItem>
             {canRemove ? <MenuItem id="remove" className="agent-actions-danger" isDisabled={busy || Boolean(agent.removal)} onAction={() => setConfirmation({ title: t("agents.remove"), message: "agents.confirmRemove", kind: "remove", body: { operation_id: crypto.randomUUID(), agent_ids: [agent.id] } })}>{t("agents.remove")}</MenuItem> : null}
           </MenuSection>
@@ -77,8 +89,7 @@ export function AgentActions({ agent, busy, change, canRemove = false }: { agent
         <Dialog className="agent-confirmation" aria-describedby={descriptionId}>
           {confirmation ? <>
             <Heading slot="title" level={2}>{t("agents.confirmTitle", { action: confirmation.title, host })}</Heading>
-            <p>{t("agents.confirmTarget", { agent: agent.instance_name ? `${agent.instance_name} (${agent.id})` : agent.id, host: agent.host_id })}</p>
-            {confirmation.serial ? <p>{t("agents.certificateSerial", { serial: confirmation.serial })}</p> : null}
+            {confirmation.certificate ? <p>{confirmation.certificate}</p> : null}
             <p id={descriptionId}>{t(confirmation.message)}</p>
             {confirmation.auditEnable ? <Checkbox checked={commandLine} disabled={busy} onChange={(event) => setCommandLine(event.target.checked)}>{t("agents.auditCommandLineConsent")}</Checkbox> : null}
             <div className="agent-confirmation-actions">

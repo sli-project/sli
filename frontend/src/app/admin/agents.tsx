@@ -12,6 +12,7 @@ import { useEffectiveAccess, useTimeZone } from "../App";
 import { Note } from "./gate";
 import { AgentCollectionControls, AgentModuleControls } from "./agent-policy-controls";
 import { AgentActions, agentHasDcAudit, agentHostName, agentModuleName } from "./agent-actions";
+import { AgentHistory, AgentTechnicalDetails } from "./agent-card-details";
 import { AgentWindowsAuditStatus, auditGroupPolicyStatus } from "./agent-windows-audit";
 import { AgentRemovalStatus, OldAgentsTable } from "./agent-removal-status";
 import { AgentDeploymentPanel } from "./agent-deployment";
@@ -267,7 +268,8 @@ function AgentsContent() {
   ];
   const quickFilters = ["all", "silent", "auditOff", "disabled"] as const;
   const addButton = <Button onClick={() => { showInstaller(); setConsoleSession(sessionKey); }}>{t("agents.addComputer")}</Button>;
-  const modules = selected?.assigned_modules.filter((module) => ["sli.windows.ad-dc", "sli.windows.ad-dc-history", "sli.ad-snapshot", "sli.gpo-snapshot", "sli.workstations"].includes(moduleId(module))) ?? [];
+  const modules = selected?.assigned_modules.filter((module) => ["sli.windows.ad-dc", "sli.windows.ad-dc-history", "sli.workstations"].includes(moduleId(module))) ?? [];
+  const snapshots = selected?.assigned_modules.filter((module) => ["sli.ad-snapshot", "sli.gpo-snapshot"].includes(moduleId(module))) ?? [];
   const selectedState = selected && collectionState(selected);
   const more = inventory.hasNextPage ? <Button disabled={inventory.isFetchingNextPage}
     onClick={() => { void inventory.fetchNextPage(); }}>{t(inventory.isFetchingNextPage ? "table.loadingMore" : "table.loadMore")}</Button> : null;
@@ -291,21 +293,31 @@ function AgentsContent() {
         setRegistrationView("settings");
       }}/>}
     {registrationOpen && registrationView === "keys" && <AgentConsoleKeys sessionKey={sessionKey} timeZone={timeZone} onClose={showInstaller}/>}
-    {selected ? <DetailDrawer open title={agentHostName(selected)} onClose={() => setSelectedId(null)}>
-      {selectedState ? <p>{selectedState.state}{selectedState.action === EMPTY_VALUE ? null : <>. {collectionAction(selectedState)}</>}</p> : null}
-      {selected.windows_product_type ? <FactList facts={[{ label: t("agents.computerRole"), value: roleLabel(selected) }]}/> : <div className="sli-ds-field">
-        <label htmlFor="agent-machine-role">{t("agents.computerRole")}</label>
-        <Select id="agent-machine-role" label={t("agents.computerRole")} value={computerRole(selected)}
-          options={Object.entries(machineRoles).map(([value, label]) => ({ value, label: t(label) }))}
-          disabled={selected.status !== "active" || action.isPending}
-          onChange={(role) => { if (role && role !== computerRole(selected)) action.mutate({ kind: "role", body: { agent_id: selected.id, machine_role: role } }); }}/>
-      </div>}
-      {computerRole(selected) === "file_server" ? <a href="/app/report/file-audit.overview?tab=overview">{t("file-audit.screen.overview")}</a> : null}
+    {selected ? <DetailDrawer open size="wide" title={agentHostName(selected)} onClose={() => setSelectedId(null)}>
+      <section>
+        <h3 className="sli-ds-section-title">{t("agents.status")}</h3>
+        <FactList facts={[
+          { label: t("agents.connection"), value: t(selected.status !== "active" ? "agents.disabled" :
+            agentAvailability(selected).state === "online" ? "agents.online" : selected.last_seen ? "agents.offline" : "agents.notConnected") },
+          { label: t("agents.version"), value: [selected.agent_version, selected.update && agentUpdateState(selected.update)]
+            .filter(Boolean).join(" · ") || t("agents.notReported") },
+          { label: t("agents.lastData"), value: selected.last_seen ? date(selected.last_seen) : t("agents.notConnected") },
+          { label: t("agents.computerRole"), value: selected.windows_product_type ? roleLabel(selected) :
+            <Select id="agent-machine-role" label={t("agents.computerRole")} value={computerRole(selected)}
+              options={Object.entries(machineRoles).map(([value, label]) => ({ value, label: t(label) }))}
+              disabled={selected.status !== "active" || action.isPending}
+              onChange={(role) => { if (role && role !== computerRole(selected)) action.mutate({ kind: "role", body: { agent_id: selected.id, machine_role: role } }); }}/> },
+        ]}/>
+        {selectedState && selectedState.action !== EMPTY_VALUE ? <p>{selectedState.state}. {collectionAction(selectedState)}</p> : null}
+        {computerRole(selected) === "file_server" ? <a href="/app/report/file-audit.overview?tab=overview">{t("file-audit.screen.overview")}</a> : null}
+      </section>
       {selected.collection_policy || modules.length || selected.eventlog_diagnostics?.items.length || selected.delivery_diagnostics ? <section>
-        <h3>{t("agents.collection")}</h3>
+        <h3 className="sli-ds-section-title">{t("agents.collection")}</h3>
         {selected.collection_policy ? <AgentCollectionControls key={`${selected.id}:${selected.policy_revision}`} agent={selected} busy={action.isPending} change={changePolicy}/> : null}
         {modules.map((module) => typeof module === "string" ? null : <section key={module.module_id}>
-          <Checkbox checked={module.enabled} disabled={selected.status !== "active" || action.isPending || !["sli.workstations", "sli.windows.ad-dc", "sli.windows.ad-dc-history"].includes(module.module_id)} onChange={() => action.mutate({ kind: "modules", body: { agent_id: selected.id, module_id: module.module_id, enabled: !module.enabled, config: module.module_id === "sli.workstations" && !module.enabled ? {} : module.config, expected_revision: selected.policy_revision } })}>{agentModuleName(module.module_id)}</Checkbox>
+          <Checkbox checked={module.enabled} disabled={selected.status !== "active" || action.isPending} onChange={() => action.mutate({ kind: "modules", body: { agent_id: selected.id, module_id: module.module_id, enabled: !module.enabled, config: module.module_id === "sli.workstations" && !module.enabled ? {} : module.config, expected_revision: selected.policy_revision } })}>
+            {module.module_id === "sli.windows.ad-dc" ? t("agents.dcEventCollection") : agentModuleName(module.module_id)}
+          </Checkbox>
           <AgentModuleControls key={`${selected.id}:${module.module_id}:${selected.policy_revision}`} agent={selected}
             module={module} busy={action.isPending} change={changePolicy} openPasswordDomain={selected.id === agentId && openPasswordDomain}/>
         </section>)}
@@ -314,16 +326,18 @@ function AgentsContent() {
         {access?.platform_owner && selected.delivery_diagnostics?.items.some((item) => !item.resolved_at_utc && ["agent_sequence_gap", "agent_cursor_mismatch"].includes(item.error_code)) ? <AgentSequenceRecovery agentId={selected.id} hostName={agentHostName(selected)} canRecover active={selected.status === "active"} timeZone={timeZone}/> : null}
       </section> : null}
       {agentHasDcAudit(selected) || selected.windows_audit?.policy_revision !== undefined ? <section>
-        <h3>{t("agents.windowsAudit")}</h3>
+        <h3 className="sli-ds-section-title">{t("agents.windowsAudit")}</h3>
         <AgentWindowsAuditStatus key={`${selected.id}:${selected.policy_revision}`} agent={selected} change={changePolicy}
           busy={action.isPending} timeZone={timeZone} savedAt={auditSaved?.id === selected.id && !action.isError ? auditSaved.at : undefined}/>
       </section> : null}
-      {selected.certificates.length ? <section><h3>{t("agents.certificate")}</h3><ul>{selected.certificates.map((cert) => <li key={cert.serial}>{date(cert.not_after)} · {t("agents.certificateSerial", { serial: cert.serial })}{cert.revoked_at ? ` · ${t("agents.revoked")}` : ""}</li>)}</ul></section> : null}
-      {selected.policy_audit?.length ? <section><h3>{t("agents.audit")}</h3><ul>{selected.policy_audit.map((entry) => <li key={entry.id}>
-        {t(entry.action === "module_assign" ? "agents.auditModule" : entry.action === "policy_ack" ? "agents.auditAck" : "agents.auditPolicy")} · {entry.actor} · {date(entry.occurred_at)}
-        <PolicyAuditDetails details={entry.details}/>
-      </li>)}</ul></section> : null}
-      <section><h3>{t("agents.actions")}</h3><AgentActions key={selected.id} agent={selected} busy={action.isPending} canRemove={Boolean(access?.platform_owner)} change={(kind, body) => action.mutate({ kind, body })}/>
+      {snapshots.length ? <section>
+        <h3 className="sli-ds-section-title">{t("agents.snapshots")}</h3>
+        {snapshots.map((module) => typeof module === "string" ? <p key={module}>{agentModuleName(module)} · {t("agents.notReported")}</p> :
+          <AgentModuleControls key={`${selected.id}:${module.module_id}:${selected.policy_revision}`} agent={selected}
+            module={module} busy={action.isPending} change={changePolicy}/>)}
+      </section> : null}
+      <AgentHistory key={`history:${selected.id}`} agent={selected} timeZone={timeZone}/>
+      <section><h3 className="sli-ds-section-title">{t("agents.actions")}</h3><AgentActions key={selected.id} agent={selected} busy={action.isPending} canRemove={Boolean(access?.platform_owner)} timeZone={timeZone} change={(kind, body) => action.mutate({ kind, body })}/>
         <AgentRemovalStatus removal={selected.removal}/>
         {selected.rights_probe.pending ? <p role="status">{t("agents.probePending")}</p> : null}
         {selected.rights_probe.last_result ? <p>{t(selected.rights_probe.last_result.status === "allowed" ? "agents.probeAllowed" : selected.rights_probe.last_result.status === "denied" ? "agents.probeDenied" : "agents.probeUnavailable")} · {date(selected.rights_probe.last_result.reported_at)}</p> : null}
@@ -332,7 +346,7 @@ function AgentsContent() {
           {allowedIdsText ? <> {t("agents.allowIds")}: {allowedIdsText}.</> : null}
         </p> : null}
       </section>
-      <FactList facts={[{ label: t("agents.host"), value: selected.host_id }, { label: t("agents.agentId"), value: selected.id }]}/>
+      <AgentTechnicalDetails key={`technical:${selected.id}`} agent={selected} timeZone={timeZone}/>
     </DetailDrawer> : null}
     {registrationOpen && registrationView === "settings" ? <DetailDrawer open title={t("agents.registrationSettings")} onClose={showInstaller}>
       <div role="tablist" aria-label={t("agents.registrationSettings")}>
@@ -406,28 +420,5 @@ function ManualEnrollment({ timeZone }: { timeZone: string }) {
       <button className="sli-ds-button" onClick={() => { setToken(null); setCopied(false); setCopyError(false); }}>{t("agents.dismiss")}</button>
       {copied ? <p role="status">{t("agents.copied")}</p> : null}{copyError ? <p role="alert">{t("agents.copyError")}</p> : null}
     </Note> : null}
-  </>;
-}
-
-function PolicyAuditDetails({ details }: { details: Record<string, unknown> }) {
-  const families = ["logons", "processes", "usb", "local_admins", "protection"] as const;
-  const fields = { state: "agents.collection", interval_seconds: "agents.interval", batch_size: "agents.batch",
-    rate_limit_per_minute: "agents.rate", spool_max_bytes: "agents.spool", families: "agents.familySettings",
-    channels: "agents.channelSettings", family_filters: "agents.filters", allow_event_ids: "agents.allowIds",
-    deny_event_ids: "agents.denyIds", allow_process_paths: "agents.allowPaths", deny_process_paths: "agents.denyPaths",
-    rate_limits: "agents.eventRates", rate_window_seconds: "agents.rateWindow", channel_generations: "agents.channelSettings",
-    manage_windows_audit: "agents.auditEnable", audit_process_command_line: "agents.auditCommandLine" } as const;
-  return <>
-    {details.module_id === "sli.workstations" || details.module_id === "sli.windows.ad-dc" ? <p>{agentModuleName(details.module_id)} · {t(details.enabled === true ? "agents.on" : "agents.off")}</p> : null}
-    {details.state === "active" || details.state === "paused" || details.state === "drain" ? <p>{t(details.state === "active" ? "agents.active" : details.state === "paused" ? "agents.paused" : "agents.draining")}</p> : null}
-    {details.families && typeof details.families === "object" ? <ul>{families.map((family) => {
-      const enabled = (details.families as Record<string, unknown>)[family];
-      return typeof enabled === "boolean" ? <li key={family}>{t(`agents.family.${family}`)}: {t(enabled ? "agents.on" : "agents.off")}</li> : null;
-    })}</ul> : null}
-    {details.channels && typeof details.channels === "object" ? <ul>{["Security", "System", "Directory Service"].map((channel) => {
-      const enabled = (details.channels as Record<string, unknown>)[channel];
-      return typeof enabled === "boolean" ? <li key={channel}>{channel}: {t(enabled ? "agents.on" : "agents.off")}</li> : null;
-    })}</ul> : null}
-    {Array.isArray(details.changed_fields) ? <ul>{details.changed_fields.filter((key): key is keyof typeof fields => typeof key === "string" && Object.hasOwn(fields, key)).map((key) => <li key={key}>{t(fields[key])}{typeof details[key] === "number" ? `: ${details[key]}` : typeof details[key] === "boolean" ? `: ${t(details[key] ? "agents.on" : "agents.off")}` : ""}</li>)}</ul> : null}
   </>;
 }
