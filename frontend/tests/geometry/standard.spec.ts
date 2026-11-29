@@ -226,6 +226,8 @@ async function measureStandard(page: Page) {
   return page.locator('main').evaluate(main => {
     const visible = (element: Element) => {
       if (!element.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true })) return false;
+      // Screen-reader-only text uses a clipped one-pixel box and is not painted.
+      if (element.closest('.sli-ds-sr-only')) return false;
       // Closed details may retain layout boxes for their unpainted children.
       for (let parent = element.parentElement; parent; parent = parent.parentElement) {
         if (parent.matches('details:not([open])') && !parent.querySelector(':scope > summary')?.contains(element)) return false;

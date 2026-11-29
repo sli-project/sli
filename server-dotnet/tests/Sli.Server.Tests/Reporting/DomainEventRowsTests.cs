@@ -43,9 +43,9 @@ public sealed class DomainEventRowsTests(ITestOutputHelper output)
         var first = await AdSecurity.ReadAsync(db, request, Ct, null!);
         Assert.Equal(4, first["filtered_count"]!.GetValue<long>());
         Assert.Equal(5, Assert.Single(first["items"]!.AsArray())!["event_db_id"]!.GetValue<long>());
-        Assert.Equal(6, first["change_counts"]!["all"]!.GetValue<long>());
+        Assert.Equal(4, first["change_counts"]!["all"]!.GetValue<long>());
         Assert.True(first["change_columns"]!["field"]!.GetValue<bool>());
-        Assert.False(first["change_columns"]!["result"]!.GetValue<bool>());
+        Assert.True(first["change_columns"]!["result"]!.GetValue<bool>());
         var all = await AdSecurity.ReadAsync(db, request with { Limit = 50 }, Ct, null!);
         Assert.Equal(new long[] { 5, 4, 3, 1 }, all["items"]!.AsArray().Select(row => row!["event_db_id"]!.GetValue<long>()));
         var series = all["items"]![0]!;
