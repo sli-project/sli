@@ -10,7 +10,7 @@ import { auditLeaf, auditLeafLabel, auditLeafValue } from "./gpo-audit-setting";
 import { displaySetting, displaySettings, gpoSettingLabel, gpoSettingMetadata, maskedValue, type Setting } from "./gpo-settings";
 import { GpoSnapshotComparison, hasMismatch, type Versions } from "./GpoSnapshotComparison";
 import { ReportDenied } from "../../app/report-v2/ReportDenied";
-import { GpoChangePeriod, PolicyLinks, PolicyParts, periods, sides, sourceStatus, type GpoPeriod, type LinkRow, type Side } from "./GpoPolicyTables";
+import { GpoChangePeriod, PolicyLinks, PolicyParts, periods, sides, type GpoPeriod, type LinkRow, type Side } from "./GpoPolicyTables";
 
 export type PolicyRow = Versions & {
   id: string;
@@ -157,7 +157,7 @@ export function GpoPolicyCard({ definition, domain, initial, backHref, preview }
     {policy.guid ? <><span className="sli-ds-mono">{policy.guid}</span>
       <CopyValue key={policy.guid} value={policy.guid} label={t("reports.gpo.copy_guid")}/></> : null}
     {typeof observed === "string" ? <span>{t("reports.gpo.observed")} <time dateTime={observed} title={observed}>{formatDateTime(observed)}</time></span> : null}
-    <PolicyParts status={policy.gpo_status}/>
+    <PolicyParts policy={policy}/>
     {policy.owner || policy.owner_sid ? <span>{t("reports.gpo.owner")} · {policy.owner || policy.owner_sid}
       {policy.owner && policy.owner_sid && policy.owner !== policy.owner_sid ? <> ({policy.owner_sid})</> : null}</span> : null}
   </>;
@@ -283,7 +283,6 @@ function PolicySettings({ settings, settingRows, changes, item, policy, selectIt
               ? <span className="sli-ds-text-muted"> · {t("reports.gpo.previous", { value: before, time: formatDateTime(change.observed_at) })}</span> : null}</dd>
             {row.path ? <><dt>{t("reports.gpo.path")}</dt><dd>{row.path}</dd></> : null}
             {row.source_xml_path ? <><dt>{t("reports.gpo.source")}</dt><dd>{row.source_xml_path}</dd></> : null}
-            {row.source_status ? <><dt>{t("reports.gpo.source_status")}</dt><dd>{sourceStatus(row.source_status)}</dd></> : null}
             {row.masked ? <><dt>{t("reports.gpo.masking")}</dt><dd>{t("reports.gpo.value_hidden_reason")}</dd></> : null}
             {row.description ? <><dt>{t("reports.gpo.purpose")}</dt><dd>{row.description}</dd></> : null}
           </dl>
@@ -311,7 +310,7 @@ function PolicyVersions({ current }: { current?: Versions }) {
       })),
       { key: "basis", label: t("reports.gpo.basis"), render: ({ id, row }) => hasMismatch(row, id)
         ? t("reports.gpo.component_mismatch", { component: t(`reports.gpo.${id}`) })
-        : row[`${id}_sysvol_version`] == null && row.sysvol_status ? sourceStatus(row.sysvol_status) : "—" },
+        : "—" },
     ]}/>;
 }
 

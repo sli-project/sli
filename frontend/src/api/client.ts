@@ -1245,6 +1245,8 @@ export type AgentCollectionHealth = {
       historical_error_at?: string | null;
       import_failure_reason?: string | null;
       import_failure_at?: string | null;
+      gpo_failed_sources?: string[];
+      gpo_observed_at?: string;
       last_packet_at: string | null; last_import_at: string | null; import_lag_seconds: number | null; budget_seconds: number;
     }> }>;
   }>;

@@ -107,6 +107,14 @@ function Search([string]$Base, [string]$Filter, [string[]]$Names, [bool]$BaseOnl
     }
 }
 
+function Resolve-SidName([Security.Principal.SecurityIdentifier]$Sid) {
+    if (-not $sidNames.ContainsKey($Sid.Value)) {
+        try { $sidNames[$Sid.Value] = $Sid.Translate([Security.Principal.NTAccount]).Value }
+        catch { $sidNames[$Sid.Value] = $null }
+    }
+    $sidNames[$Sid.Value]
+}
+
 function Within-Budget($Value) {
     # Account normalized rows as they arrive, before retaining more source data.
     $bytes = [Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject $Value -Depth 100 -Compress)) + 1
@@ -201,6 +209,7 @@ try {
 }
 
 $byDn = @{}
+$sidNames = @{}
 $reportsOk = $gptOk = $permissionsOk = 0
 foreach ($gpc in $gpcRows) {
     if ($overflow) { break }
@@ -252,11 +261,15 @@ foreach ($gpc in $gpcRows) {
             }
             $row[$side].settings_count = @($normalized.rows).Count
             $row[$side].extensions = @($normalized.rows | Select-Object -ExpandProperty extension -Unique)
-            $row[$side].source_state = State $normalized.source_status 'Get-GPOReport XML'
-            if ($normalized.truncated) { $partial = $true }
+            $sideStatus = $normalized.source_status
+            if ($sideStatus -eq 'missing_in_source' -and $row[$side].enabled -eq $false) { $sideStatus = 'not_applicable' }
+            $row[$side].source_state = State $sideStatus 'Get-GPOReport XML'
         }
-        $reportStatus=if ($row.computer.source_state.status -eq 'partial' -or $row.user.source_state.status -eq 'partial') {'partial'} elseif (
-            $row.computer.source_state.status -eq 'missing_in_source' -and $row.user.source_state.status -eq 'missing_in_source') {'missing_in_source'} else {'observed'}
+        $sideStatuses = @($row.computer.source_state.status, $row.user.source_state.status)
+        $reportStatus = if ($sideStatuses -contains 'partial') { 'partial' }
+            elseif ($sideStatuses -contains 'missing_in_source') {
+                if ($sideStatuses -contains 'observed') { 'partial' } else { 'missing_in_source' }
+            } else { 'observed' }
         $sourceStates.report = State $reportStatus 'Get-GPOReport XML'
         if ($reportStatus -ne 'observed') { $partial=$true }
         $reportsOk++
@@ -277,7 +290,7 @@ foreach ($gpc in $gpcRows) {
             $raw = [Security.AccessControl.RawSecurityDescriptor]::new($descriptor.GetSecurityDescriptorBinaryForm(), 0)
             if ($null -eq $raw.DiscretionaryAcl -or $null -eq $raw.Owner) { throw 'agent_gpo_acl_missing' }
             $row.owner.sid = $raw.Owner.Value
-            try { $row.owner.name = $raw.Owner.Translate([Security.Principal.NTAccount]).Value } catch { }
+            $row.owner.name = Resolve-SidName $raw.Owner
             $aclPartial = $false
             for ($index=0; $index -lt $raw.DiscretionaryAcl.Count; $index++) {
                 if ($acl.Count -ge 100000) { $aclPartial = $true; break }
@@ -286,13 +299,12 @@ foreach ($gpc in $gpcRows) {
                     [string]$ace.AceQualifier -notin @('AccessAllowed','AccessDenied')) { $aclPartial = $true; continue }
                 $objectType = [Guid]::Empty
                 if ($ace -is [Security.AccessControl.ObjectAce] -and
-                    ($ace.ObjectAceFlags -band [Security.AccessControl.ObjectAceFlags]::ObjectAceTypePresent)) { $objectType=$ace.ObjectAceType }
-                $propagation = 0
-                if ($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) { $propagation = $propagation -bor 2 }
-                if ($ace.AceFlags -band [Security.AccessControl.AceFlags]::NoPropagateInherit) { $propagation = $propagation -bor 1 }
+                    $ace.ObjectAceFlags.HasFlag([Security.AccessControl.ObjectAceFlags]::ObjectAceTypePresent)) { $objectType=$ace.ObjectAceType }
+                # Windows PowerShell 5.1 cannot apply -band directly to the byte-backed AceFlags enum.
                 $aceRow=@{id=(Stable-Id 'ace' ($id + '|' + $index)); gpo_id=$id; ace_index=$index; trustee_sid=$ace.SecurityIdentifier.Value;
+                    trustee_name=(Resolve-SidName $ace.SecurityIdentifier);
                     access_mask=[long]$ace.AccessMask; access_control_type=if ([string]$ace.AceQualifier -eq 'AccessAllowed') {'Allow'} else {'Deny'};
-                    object_type=[string]$objectType; inherited=[bool]($ace.AceFlags -band [Security.AccessControl.AceFlags]::Inherited); propagation_flags=$propagation}
+                    object_type=[string]$objectType; inherited=$ace.IsInherited; propagation_flags=[int]$ace.PropagationFlags}
                 if (-not (Within-Budget $aceRow)) { break }
                 $acl.Add($aceRow)
             }
