@@ -14,6 +14,17 @@
 .sli-file-audit__acl-content, .sli-file-audit__acl, .sli-file-audit__comparison { display: grid; min-width: 0; gap: var(--sli-space-3); }
 .sli-file-audit__acl-content { gap: var(--sli-space-5); }
 .sli-file-audit__acl > h2 { margin: 0; font-size: var(--sli-text-lg); }
+.sli-file-audit__acl .sli-ds-table__toolbar > .sli-ds-filters {
+  flex: 1 1 auto;
+  margin-inline-end: 0;
+}
+.sli-file-audit--object .sli-ds-filters[data-layout="inline"][data-compact] > .sli-ds-filters__fields {
+  flex: 1 1 100%;
+  align-items: center;
+}
+.sli-file-audit--object .sli-ds-filters[data-layout="inline"] > .sli-ds-filters__fields > .sli-ds-field {
+  flex: 0 1 var(--sli-field-min-width);
+}
 .sli-file-audit__segments { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sli-space-3); min-width: 0; }
 .sli-file-audit .sli-ds-table__toolbar[data-align="start"] { display: grid; justify-content: stretch; }
 .sli-file-audit .sli-ds-table__toolbar[data-align="start"] > .sli-ds-filters[data-compact] { margin-inline-end: 0; }
