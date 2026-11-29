@@ -18,6 +18,7 @@ internal sealed record JournalOptions(bool Collapse, long? Expand, long? Before,
     internal string? SourceInstanceId { get; init; }
     internal string? SourcePlugin { get; init; }
     internal string? StationProgram { get; init; }
+    internal StationFailureRows? WorkstationFailures { get; init; }
     internal bool PageOnly { get; init; }
     internal JournalPart Part { get; init; }
     internal bool IncludePeriodMetadata { get; init; }
@@ -81,6 +82,11 @@ internal static class JournalPage
                 ? "event.event_id=4688 and event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing' and "
                   + Fold(WorkstationActivity.ProgramKeySql("btrim(event.fields->>'NewProcessName')")) + "="
                   + Fold(WorkstationActivity.ProgramKeySql(sql.Parameter(program) + "::text"))
+                : "false");
+        if (options.WorkstationFailures is { } failures)
+            sql.Predicates.Add(workstation && security && options.ServerId is not null
+                ? "event.event_id=4625 and event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing'"
+                  + $" and (event.id=any({sql.Parameter(failures.EventIds)}) or event.summary_key=any({sql.Parameter(failures.SummaryKeys)}))"
                 : "false");
         string searchMatch = "true";
         if (search.Length > 0)
