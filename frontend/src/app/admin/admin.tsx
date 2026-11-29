@@ -101,17 +101,21 @@ export function AdminPage() {
   ];
 
   return <section className="sli-ds-report">
-    <PageHeader title={title} subtitle={t("access.admin.subtitle")}/>
+    <PageHeader title={title}/>
 
     <h2 className="sli-ds-section-title">{t("access.admin.section.roles")}</h2>
-    <ul className="sli-ds-link-list">{roles.map((item) => <li key={item.id}><Badge tone="accent">{item.label}</Badge> {item.description}</li>)}</ul>
+    <DataTable rows={roles} rowKey={(item) => item.id} caption={t("access.admin.section.roles")} showFooter={false} wrapCells="all" columns={[
+      { key: "label", label: t("access.admin.field.role") },
+      { key: "description", label: t("access.admin.roles.canDo") },
+    ]}/>
 
-    <form className="sli-ds-filters" aria-label={t("access.admin.section.newUser")} onSubmit={submitUser}>
+    <form className="sli-ds-report__views" aria-label={t("access.admin.section.newUser")} onSubmit={submitUser}>
       <h2 className="sli-ds-section-title">{t("access.admin.section.newUser")}</h2>
-      <div className="sli-ds-filters__fields">
+      <div className="sli-ds-filters__fields" data-align="start">
         <div className="sli-ds-field"><label htmlFor="new-username">{t("access.admin.field.username")}</label><input id="new-username" required minLength={1} value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="username"/></div>
-        <div className="sli-ds-field"><label htmlFor="new-password">{t("access.admin.field.password")}</label><input id="new-password" required minLength={12} type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="new-password"/></div>
-        <div className="sli-ds-field"><label htmlFor="new-role">{t("access.admin.field.role")}</label><Select label={t("access.admin.field.role")} id="new-role" value={role} onChange={(selectedValue) => setRole(selectedValue)}
+        <div className="sli-ds-field"><label htmlFor="new-password">{t("access.admin.field.password")}</label><input id="new-password" required minLength={12} type="password" aria-describedby="new-password-rule" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="new-password"/>
+          <span id="new-password-rule" className="sli-ds-field__help">{t("access.people.passwordRule")}</span></div>
+        <div className="sli-ds-field" data-width="compact"><label htmlFor="new-role">{t("access.admin.field.role")}</label><Select label={t("access.admin.field.role")} id="new-role" value={role} onChange={(selectedValue) => setRole(selectedValue)}
           options={roleOptions}/></div>
       </div>
       {createUser.isError ? <p className="sli-ds-field__error" role="alert">{t("access.admin.error.createUser")}</p> : null}
@@ -125,7 +129,7 @@ export function AdminPage() {
     {visibleUsers.length ? <DataTable key={accountFilter} localPagination columns={userColumns} rows={visibleUsers} rowKey={(user) => String(user.id)} caption={t("access.admin.section.users")}/> : <StateView state="empty" detail={t(accountFilter === "service" ? "access.accountFilter.emptyService" : "access.admin.users.empty")}/>}
     {updateUser.isError ? <p className="sli-ds-field__error" role="alert">{t("access.admin.error.updateUser")}</p> : null}
 
-    {resetUser ? <form className="sli-ds-filters" aria-label={t("access.admin.section.resetPassword", { username: resetUser.username })} onSubmit={submitReset}>
+    {resetUser ? <form className="sli-ds-report__views" aria-label={t("access.admin.section.resetPassword", { username: resetUser.username })} onSubmit={submitReset}>
       <h2 className="sli-ds-section-title">{t("access.admin.section.resetPassword", { username: resetUser.username })}</h2>
       <Note title={t("access.admin.reset.warning.title")}>{t("access.admin.reset.warning.text")}</Note>
       <div className="sli-ds-field"><label htmlFor="reset-password">{t("access.admin.reset.newPassword")}</label><input id="reset-password" required minLength={12} type="password" value={resetPassword} onChange={(event) => setResetPassword(event.target.value)} autoComplete="new-password"/></div>
@@ -136,12 +140,11 @@ export function AdminPage() {
       </div>
     </form> : null}
 
-    <h2 className="sli-ds-section-title">{t("access.admin.section.keys")}</h2>
-    <p className="sli-ds-header__subtitle">{t("access.admin.keys.subtitle")}</p>
-    <form className="sli-ds-filters" aria-label={t("access.admin.button.createKey")} onSubmit={submitKey}>
-      <div className="sli-ds-filters__fields">
+    {apiKeys.data?.items.length ? <h2 className="sli-ds-section-title">{t("access.admin.section.keys")}</h2> : null}
+    <form className="sli-ds-report__views" aria-label={t("access.admin.button.createKey")} onSubmit={submitKey}>
+      <div className="sli-ds-filters__fields" data-align="start">
         <div className="sli-ds-field"><label htmlFor="key-label">{t("access.admin.keys.field.label")}</label><input id="key-label" required maxLength={120} value={keyLabel} onChange={(event) => setKeyLabel(event.target.value)} placeholder={t("access.admin.keys.field.label.placeholder")} autoComplete="off"/></div>
-        <div className="sli-ds-field"><label htmlFor="key-role">{t("access.admin.keys.field.role")}</label><Select label={t("access.admin.keys.field.role")} id="key-role" value={keyRole} onChange={(selectedValue) => setKeyRole(selectedValue)}
+        <div className="sli-ds-field" data-width="compact"><label htmlFor="key-role">{t("access.admin.keys.field.role")}</label><Select label={t("access.admin.keys.field.role")} id="key-role" value={keyRole} onChange={(selectedValue) => setKeyRole(selectedValue)}
           options={roleOptions}/></div>
       </div>
       {createApiKey.isError ? <p className="sli-ds-field__error" role="alert">{t("access.admin.error.createKey")}</p> : null}
@@ -154,7 +157,8 @@ export function AdminPage() {
     </Note> : null}
     {apiKeys.isLoading ? <StateView state="loading"/>
       : apiKeys.isError ? <StateView state="unavailable" detail={t("access.admin.error.keysUnavailable")} onRetry={() => void apiKeys.refetch()}/>
-        : apiKeys.data?.items.length ? <DataTable localPagination columns={keyColumns} rows={apiKeys.data.items} rowKey={(key) => String(key.id)} caption={t("access.admin.section.keys")}/> : <StateView state="empty" detail={t("access.admin.keys.empty")}/>}
+        : <DataTable localPagination={!!apiKeys.data?.items.length} showFooter={!!apiKeys.data?.items.length} columns={keyColumns} rows={apiKeys.data?.items ?? []}
+          rowKey={(key) => String(key.id)} caption={t("access.admin.section.keys")}/>}
     <FieldError error={revokeApiKey.isError ? new Error(t("access.admin.error.revokeKey")) : null}/>
   </section>;
 }

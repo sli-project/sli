@@ -78,7 +78,7 @@ public static class NotificationMessage
     {
         ApplySeverity(finding, severity);
         return Headline(finding, ProblemPresentation.Finding(finding, access, language, queue: true, includeDescription: true),
-            ProblemPresentation.RuleParameters(finding, access, language), language);
+            ProblemPresentation.RuleParameters(finding, access, language), language, forJournal: true);
     }
 
     private static void ApplySeverity(JsonObject finding, string? severity)
@@ -88,7 +88,7 @@ public static class NotificationMessage
         if (severity != "critical" && finding["presentation_facts"] is JsonObject facts) facts.Remove("password_success");
     }
 
-    private static string Headline(JsonObject finding, JsonObject row, JsonObject parameters, string language)
+    private static string Headline(JsonObject finding, JsonObject row, JsonObject parameters, string language, bool forJournal = false)
     {
         string rule = ProblemJson.Text(finding["rule_code"]);
         string title = ProblemPresentation.HasRuleMessage(rule, "title", language) ? ProblemJson.Text(row["title_text"]) : "";
@@ -96,7 +96,9 @@ public static class NotificationMessage
         string label = ProblemJson.Text(row["severity_message"]?["text"]);
         if (label.Length == 0) label = ProblemJson.Text(ProblemPresentation.Message("notifications.message.info", language)["text"]);
 
-        var subjects = new[] { row["entity_text"], parameters["account"], parameters["target"], parameters["member"], parameters["source"], parameters["computer"], parameters["actor"] }
+        // The spray entity repeats the source and account count already in its journal title.
+        var entity = forJournal && rule == "semantic.qw.password-spray" ? null : row["entity_text"];
+        var subjects = new[] { entity, parameters["account"], parameters["target"], parameters["member"], parameters["source"], parameters["computer"], parameters["actor"] }
             .Select(value => Line(ProblemJson.Text(value), 120)).Where(value => value.Length > 0)
             .Distinct(StringComparer.OrdinalIgnoreCase).Where(value => !title.Contains(value, StringComparison.OrdinalIgnoreCase)).Take(2);
         return Line(string.Join(" · ", new[] { label, title }.Concat(subjects)), 384);

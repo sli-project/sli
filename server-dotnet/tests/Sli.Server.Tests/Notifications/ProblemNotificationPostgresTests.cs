@@ -20,6 +20,64 @@ public sealed class ProblemNotificationPostgresTests(ITestOutputHelper output)
 {
     private const string Migration = "config/postgres_migrations/423_problem_notification_transitions.sql";
     private const string FreshnessMigration = "config/postgres_migrations/467_problem_notification_freshness.sql";
+    private const string ThresholdMigration = "config/postgres_migrations/496_notification_channel_thresholds.sql";
+
+    [Fact]
+    public async Task Database_at_migration_492_accepts_496_and_applies_channel_thresholds_to_new_deliveries()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 492);
+        var job = await TelegramUpdatePostgresTests.SeedAlertAsync(fixture, new(
+            Guid.NewGuid(), Guid.NewGuid(), 1, "test_problem", Guid.NewGuid(), 1, 1, Guid.NewGuid(), DateTime.UtcNow, null, "live", 0), ct);
+        var path = Path.Combine(PostCollectionPostgres.Repository(), ThresholdMigration);
+        await fixture.Pg.ApplyFileAsync(path, null, ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(owner, """
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
+                values(gen_random_uuid(),1,1,'smtp',true);
+            """, ct);
+        var repository = new NotificationAdministrationRepository(new Factory(fixture), new NotificationRecipientsStub());
+        var principal = new Principal("session", 1, "admin", "platform-owner");
+        var previous = (await repository.ChannelsAsync(ct)).AsArray();
+        Assert.All(previous, row => Assert.Equal("low", row!["minimum_severity"]!.GetValue<string>()));
+        var body = JsonNode.Parse("""
+            {"recipient_user_id":1,"channel":"telegram","enabled":true,"revision":1,
+             "minimum_severity":"critical","previous_minimum_severity":"low"}
+            """)!.AsObject();
+        string id = job.Subscription.ToString();
+        var subscription = await repository.SaveSubscriptionAsync(principal, id, body, ct);
+        Assert.Equal(1, subscription["revision"]!.GetValue<long>());
+        body["enabled"] = false;
+        var stale = await Assert.ThrowsAsync<NotificationException>(() => repository.SaveSubscriptionAsync(principal, id, body, ct));
+        Assert.Equal(409, stale.Status);
+
+        await using var read = new NpgsqlCommand("select state from notification_outbox where id=@id", owner);
+        read.Parameters.AddWithValue("id", job.Id);
+        Assert.Equal("sending", await read.ExecuteScalarAsync(ct));
+        var channels = (await repository.ChannelsAsync(ct)).AsArray();
+        Assert.Equal(new[] { "low", "critical" }, channels.Select(row => row!["minimum_severity"]!.GetValue<string>()));
+        Assert.Equal(previous.Select(row => row!["revision"]!.GetValue<long>()), channels.Select(row => row!["revision"]!.GetValue<long>()));
+        await PostCollectionPostgres.Sql(owner, "set role adlog_storage_owner", ct);
+        async Task<int> Admit(Guid key, string severity)
+        {
+            await using var insert = new NpgsqlCommand("select public.insert_problem_notification423(@object,@key,@severity,'live',now())", owner);
+            insert.Parameters.AddWithValue("object", job.ObjectId);
+            insert.Parameters.AddWithValue("key", $"problem:{key:D}");
+            insert.Parameters.AddWithValue("severity", severity);
+            return Assert.IsType<int>(await insert.ExecuteScalarAsync(ct));
+        }
+        var medium = Guid.NewGuid();
+        var critical = Guid.NewGuid();
+        Assert.Equal(1, await Admit(medium, "medium"));
+        await using var recipient = new NpgsqlCommand("select channel from notification_outbox where change_key=@key", owner);
+        recipient.Parameters.AddWithValue("key", $"problem:{medium:D}");
+        Assert.Equal("smtp", await recipient.ExecuteScalarAsync(ct));
+        Assert.Equal(2, await Admit(critical, "critical"));
+        Assert.Equal(0, await Admit(critical, "critical"));
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(path, ".rollback.sql"), null, ct);
+        Assert.Equal(2, await Admit(Guid.NewGuid(), "medium"));
+    }
 
     [Theory]
     [InlineData(2, "pending", "pipeline_delay")]
@@ -255,12 +313,11 @@ public sealed class ProblemNotificationPostgresTests(ITestOutputHelper output)
         Assert.DoesNotContain("192.0.2.1", redacted);
 
         var grouped = (await journal.WorkspaceAsync(principal, workspace with { Collapse = true }, access, true, "en", ct))["items"]!;
-        Assert.Equal(new long[] { 2, 1 }, grouped.AsArray().Select(item => item!["occurrence_count"]!.GetValue<long>()));
+        Assert.Equal(3, Assert.Single(grouped.AsArray())!["occurrence_count"]!.GetValue<long>());
         Assert.NotEqual(grouped[0]!["created_at"]!.GetValue<string>(), grouped[0]!["first_at"]!.GetValue<string>());
         var groupId = Guid.Parse(grouped[0]!["id"]!.GetValue<string>());
         var originals = (await journal.WorkspaceAsync(principal, workspace with { GroupId = groupId }, access, true, "en", ct))["items"]!.AsArray();
-        Assert.Equal(2, originals.Count);
-        Assert.All(originals, item => Assert.Equal("critical", item!["object_severity"]!.GetValue<string>()));
+        Assert.Equal(new[] { "critical", "critical", "medium" }, originals.Select(item => item!["object_severity"]!.GetValue<string>()));
 
         await PostCollectionPostgres.Sql(owner, """
             update notification_outbox set state='accepted',result_code='accepted';
