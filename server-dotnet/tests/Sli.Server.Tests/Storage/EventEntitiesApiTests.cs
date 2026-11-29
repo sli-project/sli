@@ -107,18 +107,17 @@ public sealed class EventEntitiesApiTests
         Assert.Equal(30, body["limit"]!.GetValue<int>());
     }
     [Theory]
-    [InlineData(1, false)] [InlineData(2, false)]
-    [InlineData(1, true)] [InlineData(2, true)]
-    public async Task Either_query_timeout_is_unknown_evidence_and_next_request_recovers(int query, bool postgres)
+    [InlineData(false)] [InlineData(true)]
+    public async Task Entity_query_timeout_is_unknown_evidence_and_next_request_recovers(bool postgres)
     {
         await using var fixture = new Fixture(); await fixture.Start();
-        // Resource authorization opens one connection before the two entity queries.
-        fixture.Connections.FailAt = query + 1;
+        // Resource authorization opens the first connection.
+        fixture.Connections.FailAt = 2;
         fixture.Connections.Error = postgres
             ? new PostgresException("synthetic-query-detail", "ERROR", "ERROR", "57014")
             : new TimeoutException("synthetic-query-detail");
         var unavailable = await fixture.Get();
-        Assert.Equal(query + 1, fixture.Connections.Calls);
+        Assert.Equal(2, fixture.Connections.Calls);
         Envelope(unavailable);
         Assert.True(unavailable.ContainsKey("event_found")); Assert.Null(unavailable["event_found"]);
         Assert.Equal("timeout", unavailable["evidence_status"]!.GetValue<string>());
@@ -127,7 +126,7 @@ public sealed class EventEntitiesApiTests
         Assert.DoesNotContain("synthetic-query-detail", unavailable.ToJsonString());
 
         var recovered = await fixture.Get();
-        Assert.Equal(query + 4, fixture.Connections.Calls);
+        Assert.Equal(4, fixture.Connections.Calls);
         Envelope(recovered);
         Assert.True(recovered["event_found"]!.GetValue<bool>());
         Assert.Equal("present", recovered["evidence_status"]!.GetValue<string>());
@@ -151,7 +150,7 @@ public sealed class EventEntitiesApiTests
         Assert.Equal(found, body["event_found"]!.GetValue<bool>());
         Assert.Equal(found ? "zero_extracted" : "event_not_found", body["evidence_status"]!.GetValue<string>());
         Assert.Empty(body["items"]!.AsArray()); Assert.Null(body["warning"]);
-        Assert.Equal(found ? 3 : 2, fixture.Connections.Calls);
+        Assert.Equal(2, fixture.Connections.Calls);
     }
     [Fact]
     public async Task Unexpected_failure_propagates_from_reader_and_is_http_500()

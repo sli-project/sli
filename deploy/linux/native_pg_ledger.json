@@ -691,6 +691,8 @@
     "config/postgres_migrations/496_notification_channel_thresholds.sql": "a7486c6ebfeb83b311c1bd758fb96dc2718476c9f6455dec9d3327dc3f888fd0",
     "config/postgres_migrations/502_password_success_evidence.rollback.sql": "37308723f69f79e59bb841babe839a0b9614bd9c9b95e23a8b18ecfea66d212e",
     "config/postgres_migrations/502_password_success_evidence.sql": "5be57fcf550e852d9319f77b1ff7a4ae3b0afc1b3c0f31caaee24c22349af12b",
+    "config/postgres_migrations/506_event_related_entities.rollback.sql": "283bc60717ade44bb8eff453d27981aa163aeb753d566085ee1f8c9059e7d65c",
+    "config/postgres_migrations/506_event_related_entities.sql": "12e2dc91ccdcba3adf366ad8e1b634e99d5d90257bb96292f0fca67269dcc992",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   },
