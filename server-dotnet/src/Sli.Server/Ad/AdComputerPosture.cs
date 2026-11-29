@@ -10,14 +10,34 @@ internal static class AdComputerPosture
 {
     internal sealed class AgentIndex
     {
-        internal bool Unavailable,Unbound;
+        internal bool Unavailable;
+        readonly List<JsonObject> unbound = [];
         readonly Dictionary<(long,string),List<JsonObject>> guids=[];
         readonly Dictionary<(long,long),List<JsonObject>> entities=[];
         internal AgentIndex(List<JsonObject>? rows)
         {
             Unavailable=rows is null||rows.Count>10000;if(Unavailable)return;
             foreach(var row in rows!)
-            {long domain=row.Int("domain_id"),entity=row.Int("entity_id");string guid=(row.Text("object_guid")??"").Trim('{','}').ToLowerInvariant();Unbound|=entity<=0||guid.Length==0;if(guid.Length>0){var key=(domain,guid);if(!guids.TryGetValue(key,out var values))guids[key]=values=[];values.Add(row);}if(entity>0){var key=(domain,entity);if(!entities.TryGetValue(key,out var values))entities[key]=values=[];values.Add(row);}}
+            {long domain=row.Int("domain_id"),entity=row.Int("entity_id");string guid=(row.Text("object_guid")??"").Trim('{','}').ToLowerInvariant();if(entity<=0&&guid.Length==0)unbound.Add(row);if(guid.Length>0){var key=(domain,guid);if(!guids.TryGetValue(key,out var values))guids[key]=values=[];values.Add(row);}if(entity>0){var key=(domain,entity);if(!entities.TryGetValue(key,out var values))entities[key]=values=[];values.Add(row);}}
+        }
+        internal bool PossiblyUnbound(JsonObject computer, long domain, DateTimeOffset? historical)
+        {
+            string Normalize(string? host) => (host ?? "").Trim().TrimEnd('.', '$').ToLowerInvariant();
+            string name = Normalize(computer.Text("display_name")), dns = Normalize(computer.Text("dns_host_name"));
+            string domainName = Normalize(computer.Text("domain_name"));
+            return unbound.Any(agent =>
+            {
+                long registeredDomain = agent.Int("registration_domain_id");
+                if (registeredDomain > 0 && registeredDomain != domain) return false;
+                if (agent.Text("removal_state") == "state_cleaned" && AdInventoryRows.Date(agent["removed_at"]) is {} removed
+                    && removed <= (historical ?? DateTimeOffset.UtcNow)) return false;
+                if (agent["candidate_entity_ids"] is JsonArray { Count: > 0 } candidates)
+                    return candidates.Any(candidate => candidate?.GetValue<long>() == computer.Int("entity_id"));
+                string host = Normalize(agent.Text("registration_host"));
+                return host.Length == 0 || host == name || host == dns
+                    || (!host.Contains('.') && host == dns.Split('.')[0])
+                    || (name.Length > 0 && domainName.Length > 0 && host == name + "." + domainName);
+            });
         }
         internal JsonObject[] Candidates(long domain,string? guid,long entity)=>guids.GetValueOrDefault((domain,(guid??"").Trim('{','}').ToLowerInvariant()),[]).Concat(entities.GetValueOrDefault((domain,entity),[])).Distinct(ReferenceEqualityComparer.Instance).Cast<JsonObject>().ToArray();
     }
@@ -52,7 +72,8 @@ internal static class AdComputerPosture
     internal static JsonObject Dns(JsonObject raw)
     {
         var source=raw["sources"]?["dns"];var at=AdInventoryRows.Date(source?["observed_at"]);
-        return new JsonObject{["state"]=source.Text("status")??source.Text("state")??"not_collected",["addresses"]=source.Text("status")=="observed"&&at is not null?Array((raw["ipv4s"] as JsonArray??[]).Concat(raw["ipv6s"] as JsonArray??[])):new JsonArray(),["observed_at_utc"]=at is null?null:source?["observed_at"]?.DeepClone()};
+        string status = source.Text("status") ?? source.Text("state") ?? "not_collected";
+        return new JsonObject{["state"]=status,["addresses"]=status=="observed"&&at is not null?Array((raw["ipv4s"] as JsonArray??[]).Concat(raw["ipv6s"] as JsonArray??[])):new JsonArray(),["observed_at_utc"]=at is null?null:source?["observed_at"]?.DeepClone()};
     }
     public static DateTimeOffset? SupportEnd(string? os,string? version)
     {
@@ -79,8 +100,12 @@ internal static class AdComputerPosture
         if(matches.Select(a=>a.Int("entity_id")).Distinct().Count()>1)return Unknown("ambiguous_binding");
         if(matches.Length==0)
         {
-            bool unbound=agents.Unbound;
-            var result=Unknown(unbound?"unbound_registry":"no_registry_match");result["state"]=unbound||guid is null?"unknown":"absent";return result;
+            if (entity <= 0 || guid is null) return Unknown("computer_identity_unresolved");
+            if (agents.PossiblyUnbound(obj, domain, historical)) return Unknown("ambiguous_binding");
+            if (historical is not null) return Unknown("historical_registry_unknown");
+            var result = Unknown("no_registry_match");
+            result["state"] = "absent";
+            return result;
         }
         var now=historical??DateTimeOffset.UtcNow;var eligible=matches.Where(a=>historical is null||AdInventoryRows.Date(a["created_at"]) is {} created&&created<=now&&AdInventoryRows.Date(a["bound_at"]) is {} bound&&bound<=now).ToArray();
         if(eligible.Length==0)return Unknown("historical_registry_unknown");
