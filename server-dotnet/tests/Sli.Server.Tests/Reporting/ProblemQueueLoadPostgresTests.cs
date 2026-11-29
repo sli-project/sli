@@ -47,7 +47,7 @@ public sealed class ProblemQueueLoadPostgresTests(ITestOutputHelper output)
         var after = ProblemRepository.FindingsQueries(query, usePasswordProjection: true, useQueueRead: true);
         var page = await Measure(reader, "After page", after.Page, after.Arguments, ct);
         var counts = await Measure(reader, "After counts", after.Summary, after.Arguments, ct);
-        await VerifyEndpoint(fixture, before, reader, ct);
+        await VerifyEndpoint(fixture, query, reader, ct);
 
         foreach (var variant in new[] {
             query, query with { GroupQueue = false }, query with { QueueView = "active", GroupQueue = false },
@@ -91,9 +91,7 @@ public sealed class ProblemQueueLoadPostgresTests(ITestOutputHelper output)
         Assert.InRange(counts.Milliseconds, 0, 200);
     }
 
-    private async Task VerifyEndpoint(SqlPostgresFixture fixture,
-        (string Page, string Summary, Dictionary<string, object?> Arguments) before,
-        NpgsqlConnection db, CancellationToken ct)
+    private async Task VerifyEndpoint(SqlPostgresFixture fixture, FindingQuery query, NpgsqlConnection db, CancellationToken ct)
     {
         var config = new ConfigurationBuilder().AddInMemoryCollection(
             new Dictionary<string, string?> { ["ConnectionStrings:Sli"] = fixture.Dsn("adlog_user") }).Build();
@@ -103,9 +101,12 @@ public sealed class ProblemQueueLoadPostgresTests(ITestOutputHelper output)
             nativeReader: new SecurityProblemsReader(new ProblemRepository(connections, TimeProvider.System),
                 new SecurityProblemEvidence(new SemanticDatabase(connections))));
 
+        // The fixture has one interactive operator, so the UI groups across assignees.
+        var before = ProblemRepository.FindingsQueries(query with { QueueAssigneesVisible = false, SeverityFirst = true },
+            usePasswordProjection: true);
         var watch = Stopwatch.StartNew();
         byte[] response = await host.Client.GetByteArrayAsync(
-            "/api/v2/reports/security.problems/data?queue_view=all&domain=1&limit=50&direction=desc&sort=last_seen_utc", ct);
+            "/api/v2/reports/security.problems/data?queue_view=all&domain=1&limit=50&direction=desc", ct);
         watch.Stop();
         output.WriteLine($"First report request: {watch.Elapsed.TotalMilliseconds:F3} ms");
         var body = JsonNode.Parse(response)!;
@@ -117,6 +118,7 @@ public sealed class ProblemQueueLoadPostgresTests(ITestOutputHelper output)
             .Where(r => statuses.Length == 0 || statuses.Contains(r["status"]!.ToString()))
             .Sum(r => r["count"]!.GetValue<long>());
         var tabs = body["series"]!["queue_counts"]!;
+        Assert.False(body["series"]!["show_assignment"]!.GetValue<bool>());
         Assert.Equal(Count(), tabs["all"]!.GetValue<long>());
         Assert.Equal(Count("new", "confirmed", "repeated"), tabs["open"]!.GetValue<long>());
         Assert.Equal(Count("active", "review"), tabs["active"]!.GetValue<long>());

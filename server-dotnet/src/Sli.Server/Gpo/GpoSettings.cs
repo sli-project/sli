@@ -21,7 +21,7 @@ internal static class GpoSettings
             var rows = group.ToArray();
             foreach (var row in AuditRows(rows.Where(IsAudit).ToArray()))
                 yield return row;
-            foreach (var legacy in rows.Where(IsRegistry).GroupBy(row => Parent(row, "RegistrySetting")))
+            foreach (var legacy in rows.Where(IsRegistry).GroupBy(row => Parent(row, InPath(row, "RegistrySetting") ? "RegistrySetting" : "SecurityOptions")))
                 foreach (var row in LegacyRegistry(legacy.ToArray()))
                     yield return row;
             foreach (var legacy in rows.Where(IsAccount).GroupBy(row => Parent(row, "Account")))
@@ -52,7 +52,8 @@ internal static class GpoSettings
     }
 
     private static bool IsAudit(JsonObject row) => InPath(row, "AuditSetting") || Leaf(row) is "subcategoryname" or "subcategoryguid";
-    private static bool IsRegistry(JsonObject row) => InPath(row, "RegistrySetting");
+    private static bool IsRegistry(JsonObject row) => InPath(row, "RegistrySetting") ||
+        InPath(row, "SecurityOptions") && Leaf(row) is "keyname" or "settingnumber" or "settingboolean" or "settingstring";
     private static bool IsAccount(JsonObject row) => InPath(row, "Account");
     private static string Leaf(JsonObject row) => row.Text("setting_name").ToLowerInvariant();
     private static string Value(JsonObject row) => row.Text("value_display");
@@ -95,10 +96,11 @@ internal static class GpoSettings
 
     private static IEnumerable<JsonObject> LegacyRegistry(JsonObject[] rows)
     {
-        var keys = rows.Where(row => Leaf(row) is "keypath" or "key").ToArray();
+        var keys = rows.Where(row => Leaf(row) is "keypath" or "key" or "keyname").ToArray();
         var names = rows.Where(row => Leaf(row) == "valuename" || Leaf(row) == "name"
             && row.Text("path").EndsWith("/Value/Name", StringComparison.OrdinalIgnoreCase)).ToArray();
-        var values = rows.Where(row => Leaf(row) is "value" or "number" or "string" or "data" or "valuedata").ToArray();
+        var values = rows.Where(row => Leaf(row) is "value" or "number" or "string" or "data" or "valuedata"
+            or "settingnumber" or "settingboolean" or "settingstring").ToArray();
         var labels = rows.Where(row => Leaf(row) is "name" or "policyname" or "displayname").Except(names).ToArray();
         if (keys.Length == 1 && names.Length <= 1 && labels.Length <= 1 && values.Length <= 1)
         {
@@ -190,6 +192,11 @@ internal static class GpoSettings
         return values.Length == 0 ? null : JsonValue.Create(values.Any(Hidden) ? Masked : string.Join('\n', values.Order(StringComparer.Ordinal)));
     }
 
-    private static JsonObject Project(JsonObject row) => new(new[] { "id", "side", "extension", "category", "path", "setting_name", "value_display" }
-        .Where(row.ContainsKey).Select(key => KeyValuePair.Create(key, Bounded(row[key]))));
+    internal static JsonObject Project(JsonObject row, params string[] extra)
+    {
+        string[] keys = ["id", "side", "extension", "category", "path", "setting_name", "value_display", "source_xml_path", .. extra];
+        var setting = new JsonObject(keys.Where(row.ContainsKey).Select(key => KeyValuePair.Create(key, Bounded(row[key]))));
+        if (row["source_state"]?["status"] is { } status) setting["source_status"] = Bounded(status);
+        return setting;
+    }
 }

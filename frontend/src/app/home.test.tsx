@@ -64,17 +64,14 @@ function show(respond: (url: string) => HomePeriod | Response = () => example) {
   return request;
 }
 
-it("shows the open queue, repeats, review links and only failed checks", async () => {
+it("shows the open queue, observation links and only failed checks", async () => {
   const request = show();
   const problems = await screen.findByRole("table", { name: t("home.problems") });
-  expect(screen.getByRole("tab", { name: /131/, selected: true })).toBeTruthy();
-  expect(screen.getByRole("tab", { name: /85/ })).toBeTruthy();
-  expect(screen.getByRole("tab", { name: /46/ })).toBeTruthy();
+  expect(screen.getByText(t("home.filter.all", { count: "131" }))).toBeTruthy();
   expect(within(problems).getByText("High").textContent).toContain("◆");
-  expect(within(problems).getByText("×3")).toBeTruthy();
   expect(within(problems).getByText("analyst-example")).toBeTruthy();
   expect(within(problems).getByText(formatTableTime(example.problems.items[0].at, "UTC"))).toBeTruthy();
-  expect(within(problems).getByRole("link", { name: t("home.status.active") }).getAttribute("href")).toContain("id=12");
+  expect(within(problems).getByRole("link", { name: example.problems.items[0].fact }).getAttribute("href")).toContain("id=12");
   fireEvent.keyDown(within(problems).getByText(example.problems.items[0].fact).closest("tr")!, { key: "Enter" });
   const observations = within(problems).getByRole("table", { name: t("home.observations") });
   expect(within(observations).getByRole("link").getAttribute("href")).toBe("/app/events/37");
@@ -121,22 +118,14 @@ it("shows the selected period only once while choosing another period", async ()
   await waitFor(() => expect(request.mock.calls.some(([url]) => url.includes("period=7d"))).toBe(true));
 });
 
-it("requests server pages and keeps whole-population totals on filtered pages", async () => {
-  const request = show((url) => url.includes("queue=unassigned") ? {
-    ...example, problems: { ...example.problems, items: [{ ...example.problems.items[0], name: "unassigned-example",
-      assignee: null, assignee_state: "unassigned" }] },
-  } : example);
-  await screen.findByRole("table", { name: t("home.problems") });
-  fireEvent.click(screen.getByRole("tab", { name: /85/ }));
-  await screen.findByText("unassigned-example");
-  const query = (index: number) => new URL(request.mock.calls[index][0], "http://localhost").searchParams;
-  expect(query(1).get("queue")).toBe("unassigned");
-  expect(screen.getByRole("tab", { name: /131/ })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: t("table.next") }));
-  await waitFor(() => expect(query(2).get("page")).toBe("2"));
-  fireEvent.click(screen.getByRole("radio", { name: "100" }));
-  await waitFor(() => expect(query(3).get("limit")).toBe("100"));
-  expect(query(3).get("page")).toBe("1");
+it("shows ten open problems with one link to the queue and no paging", async () => {
+  show(() => ({ ...example, problems: { ...example.problems, items: Array.from({ length: 12 }, (_, index) => ({
+    ...example.problems.items[0], id: index + 1, fact: `Finding ${index + 1}`,
+  })) } }));
+  const problems = await screen.findByRole("table", { name: t("home.problems") });
+  expect(within(problems).getAllByRole("row")).toHaveLength(11);
+  expect(screen.queryByRole("button", { name: t("table.next") })).toBeNull();
+  expect(screen.getByRole("link", { name: t("home.openQueue") }).getAttribute("href")).toBe(example.problems.href);
 });
 
 it("updates the previous window without losing the current open queue", async () => {
@@ -162,17 +151,16 @@ it("hides assignment controls for a single operator with a saved unassigned filt
   sessionStorage.setItem("sli.home.queue:7", JSON.stringify({ filter: "unassigned", limit: 25, page: 2 }));
   show(() => ({ ...example, active_operator_count: 1 }));
   const problems = await screen.findByRole("table", { name: t("home.problems") });
-  expect(screen.getByRole("tab", { name: /131/, selected: true })).toBeTruthy();
-  expect(screen.queryByRole("tab", { name: /85/ })).toBeNull();
+  expect(screen.getByText(t("home.filter.all", { count: "131" }))).toBeTruthy();
   expect(within(problems).queryByRole("columnheader", { name: t("home.assignee") })).toBeNull();
   expect(within(problems).queryByText("analyst-example")).toBeNull();
 });
 
 it("shows the sign-in delta and links new problems to the server's time bounds", async () => {
   show();
-  const link = await screen.findByRole("link", { name: "+3 new" });
+  const link = await screen.findByRole("link", { name: "+3 new problems" });
   expect(link.getAttribute("href")).toBe(example.since_previous_login.new_href);
-  expect(link.closest("header")?.textContent).toContain("Since previous sign-in: +3 new · −2 closed");
+  expect(link.closest("header")?.textContent).toContain("Since previous sign-in: +3 new problems · −2 closed");
 });
 
 it("omits the sign-in delta when there is no previous sign-in", async () => {

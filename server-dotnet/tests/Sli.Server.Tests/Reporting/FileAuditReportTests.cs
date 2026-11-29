@@ -408,7 +408,8 @@ public sealed class FileAuditReportTests
                     ["service_filter_version"] = 1, ["items"] = candidates.DeepClone(), ["has_more"] = false,
                 } }));
             }
-            if (sql.Contains("as r(root)") || sql.Contains("ad_context_entity_aliases")) return Task.FromResult(new JsonArray());
+            if (sql.Contains("as r(root)") || sql.Contains("ad_context_entity_aliases")
+                || sql.Contains("windows_product_type")) return Task.FromResult(new JsonArray());
             if (BurstActions is not null)
             {
                 var items = (string)values[1]! == "actions" ? BurstActions : PublishedMass;

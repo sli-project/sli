@@ -61,8 +61,8 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                     to_regprocedure('public.file_action_problems462(jsonb)') is not null as action_episodes,
                     to_regprocedure('public.file_action_group_page466(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as action_groups,
                     to_regprocedure('public.file_action_series488(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as action_series,
-                    (select coalesce(jsonb_agg(id),'[]'::jsonb) from public.sli_agents
-                        where machine_role='workstation' or rights_probe->>'windows_product_type'='WinNT') as workstation_agents
+                    exists (select 1 from pg_attribute where attrelid='public.sli_agents'::regclass
+                        and attname='machine_role' and not attisdropped) as agent_machine_role
                 """, ct))[0]!.AsObject();
             fileActivity = discovery.Flag("file_activity");
             var discovered = Array(discovery["roots"]);
@@ -76,9 +76,15 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                     .Where(root => !root.Flag("workstation") && Text(root, "source_kind") != "workstation")
                     .Select(root => root.DeepClone()).ToArray());
             roots = new JsonArray(discovered.Where(r => Admitted(context, r!) && (context.Params["source_kind"] is null || (Text(r, "source_kind") ?? "server") == context.Params.Text("source_kind"))).Select(r => r!.DeepClone()).ToArray());
-            if (context.Params.Text("source_kind") == "server")
+            if (context.Params.Text("source_kind") == "server" && roots.Count > 0)
             {
-                var workstations = Array(discovery["workstation_agents"]).Select(id => id?.ToString()).ToHashSet(StringComparer.Ordinal);
+                // Older agent schemas record the Windows product type in the rights probe only.
+                var workstationRole = discovery.Flag("agent_machine_role") ? "or machine_role='workstation'" : "";
+                var workstationRows = await session.QueryAsync($"""
+                    select id from public.sli_agents where id=any($1::uuid[])
+                        and (rights_probe->>'windows_product_type'='WinNT' {workstationRole})
+                    """, ct, roots.Select(root => Guid.Parse(Text(root, "agent_id")!)).Distinct().ToArray());
+                var workstations = workstationRows.Select(row => Text(row, "id")).ToHashSet(StringComparer.Ordinal);
                 roots = new JsonArray(roots.Where(root => !workstations.Contains(Text(root, "agent_id")))
                     .Select(root => root!.DeepClone()).ToArray());
             }

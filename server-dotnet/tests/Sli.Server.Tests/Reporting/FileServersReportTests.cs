@@ -8,6 +8,8 @@ namespace Sli.Server.Tests.Reporting;
 
 public sealed class FileServersReportTests
 {
+    private const string OwnerSid = "S-1-5-21-100000001-200000002-300000003-1001";
+
     private static JsonObject Raw(string id = "41600000-0000-4000-8000-000000000004", int revision = 2) => new()
     {
         ["root"] = FileAuditReportTests.Root(),
@@ -16,7 +18,7 @@ public sealed class FileServersReportTests
             ["policy_revision"] = revision.ToString(), ["completeness"] = "partial", ["page_number"] = 1, ["has_more"] = false },
         ["object_state"] = "observed",
         ["object"] = new JsonObject { ["path"] = @"C:\share", ["object_type"] = "directory", ["object_id"] = "volume:42",
-            ["owner_sid"] = "S-1-5-21-1-2-3-1001", ["dacl"] = "D:(D;;FW;;;WD)(A;CIIO;FR;;;BA)(A;ID;0x021f01ff;;;S-1-5-21-1-2-3-9999)", ["sacl"] = "S:" },
+            ["owner_sid"] = OwnerSid, ["dacl"] = "D:(D;;FW;;;WD)(A;CIIO;FR;;;BA)(A;ID;0x021f01ff;;;S-1-5-21-1-2-3-9999)", ["sacl"] = "S:" },
         ["share"] = new JsonObject { ["name"] = "share", ["path"] = @"C:\share", ["complete"] = true, ["dacl"] = "D:(A;;FR;;;AU)" },
         ["snapshots"] = new JsonArray(new JsonObject { ["id"] = id }),
         ["objects"] = new JsonArray(new JsonObject { ["id"] = "object", ["path"] = @"C:\share", ["snapshot_id"] = id }),
@@ -76,6 +78,15 @@ public sealed class FileServersReportTests
         public Task<JsonArray> QueryAsync(string sql, CancellationToken ct, params object?[] values)
         {
             if (sql.Contains("report_roots")) return Task.FromResult(new JsonArray(new JsonObject { ["roots"] = Roots.DeepClone() }));
+            if (sql.Contains("jsonb_to_recordset"))
+            {
+                var candidates = Assert.IsType<JsonArray>(Assert.Single(values));
+                var owner = candidates.First(candidate => candidate?["sid"]?.ToString() == OwnerSid);
+                return Task.FromResult(new JsonArray(new JsonObject
+                {
+                    ["id"] = owner!["id"]!.DeepClone(), ["account"] = @"EXAMPLE\owner"
+                }));
+            }
             SnapshotReads++;
             Assert.Equal(FileAuditReportReader.ShareKey(FileAuditReportTests.Root()), FileAuditReportReader.ShareKey((JsonNode)values[0]!));
             Assert.Equal(@"C:\share", values[3]);
@@ -104,6 +115,7 @@ public sealed class FileServersReportTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var body = await ReportFixture.Body(response);
         Assert.Equal("complete", body["detail"]!["object"]!["dacl"]!["state"]!.ToString());
+        Assert.Equal(@"EXAMPLE\owner", body["detail"]!["object"]!["owner_name"]!.ToString());
         Assert.Equal("complete", body["detail"]!["share"]!["dacl"]!["state"]!.ToString());
         Assert.Equal("partial", body["detail"]!["snapshot"]!["completeness"]!.ToString());
         Assert.Equal("not_proven", body["coverage"]!["completeness"]!.ToString());
