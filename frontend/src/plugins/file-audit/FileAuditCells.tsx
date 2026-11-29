@@ -80,14 +80,12 @@ export function fileServerColumns(view: Extract<FileServerView, "overview" | "pe
   if (view === "audit-state") return [
     { key: "source_name", label: t("file-audit.workspace.server"), value: row => hostText(row.source_name, 256) },
     { key: "resource", label: t("file-audit.workspace.resource_path"), width: "18%", wrap: true, render: resourceName },
-    { key: "audit_state", label: t("file-audit.screen.audit"), value: auditStatus },
-    { key: "audit_condition", label: t("file-audit.audit.condition"), width: "21%", value: row => fileAuditShare(row)
-      ? t("file-audit.audit.windows_condition") : t("file-audit.audit.not_collected") },
-    { key: "audit_observed", label: t("file-audit.audit.observed"), width: "22%", wrap: true, render: row =>
+    { key: "audit_state", label: t("file-audit.screen.audit"), width: "22%", wrap: true, render: row =>
       <div className="sli-file-audit__resource">
-        <span><FileAuditReceipt row={row}/></span>
-        {row.audit_state === "enabled" ? <ResourceBatch receivedAt={row.audit_received_at}/> : null}
+        <span>{auditStatus(row)}</span>
+        <FileAuditReceipt row={row}/>
       </div> },
+    { ...when("audit_received_at"), label: t("file-audit.audit.last_batch") },
     { ...when("audit_checked_at"), label: t("file-audit.audit.checked"),
       value: row => readPath(row, "check_receipt.observed_at") ?? row.audit_checked_at ?? readPath(row, "audit_receipt.observed_at") },
     { key: "check", label: t("file-audit.screen.check"), render: row =>
@@ -117,9 +115,13 @@ export function fileServerColumns(view: Extract<FileServerView, "overview" | "pe
           && typeof row.latest_change_path === "string" ? hrefFor("permission-changes", row, {
             detail_row: row.latest_change_id, path: row.latest_change_path, include_nested: "false",
           }) : undefined}/> },
-    { ...when("observed_at"), label: t("file-audit.overview.snapshot"), render: row =>
-      <ResourceDate value={row.snapshot_id ? row.observed_at : undefined}
-        href={canPermissions && row.snapshot_id && fileAuditShare(row) ? hrefFor("permissions", row) : undefined}/> },
+    { ...when("observed_at"), label: t("file-audit.overview.snapshot"), render: row => {
+      const path = hostText(row.path);
+      const hasSnapshot = canPermissions && row.snapshot_id && row.observed_at && path && fileAuditShare(row);
+      return <ResourceDate value={row.snapshot_id ? row.observed_at : undefined}
+        href={hasSnapshot ? hrefFor("permissions", row, { object_path: path }) : undefined}
+        open={hasSnapshot ? () => open(row) : undefined}/>;
+    } },
   ];
 }
 
@@ -156,9 +158,9 @@ function OverviewFact({ row, hrefFor, allowed }: {
   let text: string;
   let tab: FileAuditTab;
   let extra: Record<string, string | null> = {};
-  if (fact.kind === "audit_disabled" || fact.kind === "audit_error") {
+  if (fact.kind === "audit_error") {
     tab = "audit-state";
-    text = t(fact.kind === "audit_disabled" ? "file-audit.overview.audit_disabled" : "file-audit.screen.audit_failed");
+    text = t("file-audit.screen.audit_failed");
   } else if (fact.kind === "mass" && fact.rule && Object.hasOwn(massLabels, fact.rule) && typeof fact.paths === "number") {
     tab = "mass-operations";
     text = t(massLabels[fact.rule as keyof typeof massLabels], { count: fact.paths });
@@ -181,19 +183,17 @@ function auditStatus(row: FileAuditRow) {
   const state = row.audit_state;
   if (state === "applying" || state === "restoring" || state === "enabled" || state === "disabled") return t(`file-audit.resources.${state}`);
   if (state === "error") return t("file-audit.screen.audit_failed");
-  return t("file-audit.audit.not_collected");
+  return "—";
 }
 
-function ResourceBatch({ receivedAt }: { receivedAt: FileAuditRow["audit_received_at"] }) {
-  const { formatCell } = useDateFormatters();
-  return <small>{receivedAt ? t("file-audit.screen.last_batch", { time: formatCell(receivedAt, "datetime") })
-    : t("file-audit.screen.no_batch")}</small>;
-}
-
-function ResourceDate({ value, href }: { value: unknown; href?: string }) {
+function ResourceDate({ value, href, open }: { value: unknown; href?: string; open?: () => void }) {
   const { formatCell } = useDateFormatters();
   const date = formatCell(value, "datetime");
-  return href ? <a href={href}>{date}</a> : <span>{date}</span>;
+  return href ? <a href={href} onClick={open ? event => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    open();
+  } : undefined}>{date}</a> : <span>{date}</span>;
 }
 
 const resourceAuditReasons: Record<string, MessageKey> = {
@@ -220,15 +220,13 @@ const resourceAuditReasons: Record<string, MessageKey> = {
 };
 
 function FileAuditReceipt({ row }: { row: FileAuditRow }) {
-  const { formatCell } = useDateFormatters();
   const receipt = (row.check_receipt ?? row.audit_receipt) as { action?: string; state?: string; reason_code?: string; observed_at?: string;
     check_agent_requirement?: { agent_version: string; minimum_version: string } } | undefined;
-  if (row.audit_state === "enabled") return <>{t("file-audit.audit.entries_verified")}</>;
-  if (row.check_pending === true) return <>{t("file-audit.screen.check_pending")}</>;
+  if (row.audit_state === "enabled") return null;
+  if (row.check_pending === true) return <small>{t("file-audit.screen.check_pending")}</small>;
   if (row.audit_state === "error") {
     const code = typeof row.audit_reason === "string" ? row.audit_reason.split(":")[0] : "";
-    const reason = Object.hasOwn(resourceAuditReasons, code) ? resourceAuditReasons[code] : "file-audit.screen.audit_failed";
-    return <>{t("file-audit.resources.error", { reason: t(reason) })}</>;
+    return Object.hasOwn(resourceAuditReasons, code) ? <small>{t(resourceAuditReasons[code])}</small> : null;
   }
   const checkResult = row.check_receipt != null || receipt?.action === "check";
   const failure = receipt?.state === "failed" || receipt?.state === "blocked" || receipt?.state === "partial";
@@ -241,10 +239,10 @@ function FileAuditReceipt({ row }: { row: FileAuditRow }) {
       : receipt.state === "verified" ? "file-audit.screen.check_verified"
       : receipt.state === "partial" ? "file-audit.screen.check_partial" : "file-audit.screen.audit_failed";
     const requirement = receipt.check_agent_requirement;
-    return <>{requirement ? t("file-audit.screen.update_agent", { version: requirement.agent_version, minimum: requirement.minimum_version })
-      : t(reason)}</>;
+    return <small>{requirement ? t("file-audit.screen.update_agent", { version: requirement.agent_version, minimum: requirement.minimum_version })
+      : t(reason)}</small>;
   }
-  return <>{row.audit_received_at ? formatCell(row.audit_received_at, "datetime") : t("file-audit.audit.not_collected")}</>;
+  return null;
 }
 
 function FileAuditCheck({ row, refresh }: { row: FileAuditRow; refresh: () => void }) {
