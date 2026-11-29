@@ -256,6 +256,7 @@ function journalRouteValues(definition: ReportDefinitionDto, routeSearch: string
   const legacyDomain = search.get("domain_id");
   if (legacyDomain && !search.has("domain")) search.set("domain", legacyDomain);
   if (!categories.some((category) => category === search.get("view"))) search.delete("view");
+  search.delete("journal_part");
   return { collapse: "on", hide_open_problem_evidence: "on", ...valuesFromSearch(definition, search) };
 }
 
@@ -309,13 +310,19 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   const active = categories.find((category) => category === values.view) ?? "all";
   const valid = valuesReady(definition, values);
   const params = apiParams(definition, { ...values, view: active, collapse: collapse ? "on" : "off" }, { timeZone, limit: size });
+  const loadRowsFirst = (active === "all" || active === "authentication" || active === "failures")
+    && !["source_instance_id", "expand", "before"].some((key) => params.has(key));
   const requestKey = `${params}:${refresh}`;
   const currentRequest = useRef(requestKey);
   currentRequest.current = requestKey;
   const data = useInfiniteQuery({
     queryKey: ["journal", definition.key, params.toString(), refresh],
     initialPageParam: {} as { cursor?: string; window?: { from: string; to: string } },
-    queryFn: ({ pageParam, signal }) => api.reportV2Data(definition.key, followup(params, pageParam.window, pageParam.cursor), signal),
+    queryFn: ({ pageParam, signal }) => {
+      const request = followup(params, pageParam.window, pageParam.cursor);
+      if (loadRowsFirst && !pageParam.cursor) request.set("journal_part", "rows");
+      return api.reportV2Data(definition.key, request, signal);
+    },
     getNextPageParam: (last, all) => last.next_cursor ? { cursor: last.next_cursor, window: pageWindow(all[0]) } : undefined,
     enabled: valid,
     retry: false,
@@ -325,6 +332,18 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   const rows = result?.items.map(decode) ?? [];
   const windowBounds = pageWindow(first);
   const fixedParams = followup(params, windowBounds);
+  const summaryParams = new URLSearchParams(fixedParams);
+  summaryParams.set("journal_part", "summary");
+  summaryParams.set("limit", "1");
+  const needsSummary = !!windowBounds && first?.journal_summary_pending === true;
+  const summary = useQuery({
+    queryKey: ["journal-summary", definition.key, summaryParams.toString(), refresh],
+    queryFn: ({ signal }) => api.reportV2Data(definition.key, summaryParams, signal),
+    enabled: valid && needsSummary,
+    retry: false,
+  });
+  const summaryFailed = needsSummary && (summary.isError || summary.data?.state === "error" || summary.data?.state === "denied");
+  const periodSummary = needsSummary && !summaryFailed ? summary.data ?? first : first;
   const auto = wide && typeof window.matchMedia === "function" && window.matchMedia("(min-width: 2200px)").matches;
   const selected = selection ?? (auto && !dismissed ? rows[0] : undefined);
   const change = (next: FilterValues) => {
@@ -335,7 +354,7 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   const link = (type: Pivot, value: string) => `?${searchFromValues(definition, pivotValues(type, value))}`;
   const pivot = (type: Pivot, value: string) => change(pivotValues(type, value));
   const pickPage = (index: number) => { setPage(index); setExpanded(null); setSelection(null); };
-  const counts = first?.journal_counts;
+  const counts = periodSummary?.journal_counts;
   const tabs = categories.map((key) => ({
     key, label: <>{journalText(`view.${key}`)}{typeof counts?.[key] === "number" ? ` ${formatNumber(counts[key])}` : null}</>,
   }));
@@ -382,7 +401,7 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
       href={`/app/report/security.problems?id=${row.findingId}`} onClick={(event) => event.stopPropagation()}>
       {journalText("problem_number", { id: row.findingId })}</a> : null },
   ];
-  const varying = first && "journal_varying_columns" in first && Array.isArray(first.journal_varying_columns) ? first.journal_varying_columns : undefined;
+  const varying = periodSummary && Array.isArray(periodSummary.journal_varying_columns) ? periodSummary.journal_varying_columns : undefined;
   const visibleColumns = columns.filter(({ key }) => key === "title" || key === "problem" || !varying
     ? distinguishes(rows, key)
     : varying.includes(key));
@@ -391,12 +410,12 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   const drawer = selected ? <JournalDetail row={selected} params={fixedParams} zone={timeZone}
     inline={wide} onClose={() => { setSelection(null); setDismissed(true); }} onSelect={select}
     link={link} pivot={pivot} onExpand={selected.expandable ? () => setExpanded(selected.key) : undefined}/> : undefined;
-  const total = first?.filtered_count;
+  const total = periodSummary?.filtered_count;
   const footer = <><div className="sli-ds-header__meta" role="group" aria-label={journalText("page_size")}>
     {journalText("page_size")}{sizes.map((value) => <button type="button" className="sli-ds-chip" key={value} aria-pressed={size === value}
       onClick={() => { pickPage(0); setSize(value); }}>{value}</button>)}
     </div>
-    {typeof first?.journal_event_count === "number" ? <span>{journalText("event_count", { count: formatNumber(first.journal_event_count) })}</span> : null}</>;
+    {typeof periodSummary?.journal_event_count === "number" ? <span>{journalText("event_count", { count: formatNumber(periodSummary.journal_event_count) })}</span> : null}</>;
   let content: ReactNode;
   if (!rows.length) content = firstAdSource ? <FirstAdSource/>
     : <p role="status">{journalText(first?.state === "not_collected" ? "not_loaded" : "empty")}</p>;
@@ -439,7 +458,9 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
       state={data.isLoading ? "loading" : failed ? "error" : "ok"}
       stateView={failed ? <div role="alert">{journalText("load_failed")} <Button onClick={() => void data.refetch()}>{t("state.retry")}</Button></div> : undefined}
       busy={data.isFetching && !data.isLoading} drawer={!wide ? drawer : undefined} inlineDrawer={wide ? drawer : undefined}>
-      <TabPanel>{content}{data.isFetchNextPageError ? <div role="alert">{journalText("load_failed")}</div> : null}</TabPanel>
+      <TabPanel>{content}{data.isFetchNextPageError ? <div role="alert">{journalText("load_failed")}</div> : null}
+        {summaryFailed ? <div role="status">{journalText("summary_failed")} <Button onClick={() => void summary.refetch()}>{t("state.retry")}</Button></div> : null}
+      </TabPanel>
     </ReportLayout>
   </Tabs>;
 }

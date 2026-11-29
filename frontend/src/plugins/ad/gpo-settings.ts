@@ -25,7 +25,6 @@ const leaf = (row: Setting) => row.setting_name?.toLowerCase();
 const audit = (row: Setting) => ["subcategoryguid", "subcategoryname"].includes(leaf(row) ?? "")
   || /(?:^|\/)AuditSetting(?:\/|$)/i.test(row.path ?? "") || row.category === "AuditSetting";
 const legacyRegistry = (row: Setting) => /(?:^|\/)RegistrySetting(?:\/|$)/i.test(row.path ?? "") || row.category === "RegistrySetting";
-const registry = (row: Setting) => row.category === "Registry" || legacyRegistry(row);
 export const gpoSettingLabel = (value?: string) => value?.replace(/([a-z\d])([A-Z])/g, "$1 $2");
 export const gpoSettingMetadata = (name?: string) => ["blocked", "admsetting", "extension"].includes(name?.toLowerCase() ?? "");
 const account = (row: Setting) => row.category === "Account Policy" || row.category === "Account" || /(?:^|\/)Account\//i.test(row.path ?? "");
@@ -47,6 +46,17 @@ function registryRow(row: Setting, path: string, value: string | undefined, name
   }
   return { ...row, category: t("reports.gpo.registry"), setting_name: message ? t(message) : name || t("reports.gpo.registry_setting"),
     path, value_display: value, registry_path: message || name ? undefined : path };
+}
+
+export function displaySetting(row: Setting): Setting {
+  if (row.category === "AuditSetting") return { ...row, category: t("reports.gpo.audit.category"), path: auditPath(row.side),
+    setting_name: auditSubcategory(row.setting_name, true), value_display: auditMode(row.value_display) };
+  if (row.category === "Account Policy") return accountRow(row, row.setting_name, row.value_display);
+  if (row.category === "Registry") return registryRow(row, row.path ?? "", row.value_display, row.setting_name);
+  return { ...row, setting_name: gpoSettingLabel(row.setting_name),
+    category: gpoSettingMetadata(row.category) ? t("reports.gpo.settings") : gpoSettingLabel(row.category),
+    path: row.path?.split("/").filter((part) => !gpoSettingMetadata(part)).map(gpoSettingLabel).join("/"),
+  };
 }
 
 export function displaySettings(settings: Setting[]): Setting[] {
@@ -88,11 +98,7 @@ export function displaySettings(settings: Setting[]): Setting[] {
         if (row.category === "Account Policy") result.push(accountRow(row, row.setting_name, row.value_display));
         continue;
       }
-      result.push(registry(row) ? registryRow(row, row.path ?? "", row.value_display, row.setting_name) : {
-        ...row, setting_name: gpoSettingLabel(row.setting_name),
-        category: gpoSettingMetadata(row.category) ? t("reports.gpo.settings") : gpoSettingLabel(row.category),
-        path: row.path?.split("/").filter((part) => !gpoSettingMetadata(part)).map(gpoSettingLabel).join("/"),
-      });
+      result.push(displaySetting(row));
     }
   }
   return result;
