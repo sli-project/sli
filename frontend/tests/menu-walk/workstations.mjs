@@ -12,9 +12,10 @@ const requestKeys = new Set([
   'limit', 'cursor', 'view', 'event_cursor', 'event_limit', 'program',
 ]);
 
-function assertRequest(params) {
+function assertRequest(params, path) {
   for (const key of params.keys())
-    assert.ok(requestKeys.has(key), `Workstation API received an undeclared or UI-only parameter: ${key}`);
+    assert.ok(requestKeys.has(key) || (path.endsWith('/detail') && (key === 'detail_part' || key === 'failed_logons')),
+      `Workstation API received an undeclared or UI-only parameter: ${key}`);
 }
 
 async function failureBody(response) {
@@ -59,7 +60,7 @@ async function readResponse(page, step, path, action, accepts = () => true) {
       throw new Error(`Expected HTTP 200, received ${response.status()}: ${JSON.stringify(errorBody)}`);
     }
     const params = new URL(response.url()).searchParams;
-    if (path.startsWith(reportPath)) assertRequest(params);
+    if (path.startsWith(reportPath)) assertRequest(params, path);
     console.log(`menu-walk: Workstations ${step}; received HTTP 200`);
     return { body: await response.json(), params };
   } catch (cause) {
