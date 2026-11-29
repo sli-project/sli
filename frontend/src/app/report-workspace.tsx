@@ -39,12 +39,14 @@ export function ReportWorkspacePage({ reportKey, journalSearch }: { reportKey: s
       void navigate({ to: entry.path, search: search as never });
       return;
     }
-    const computerTab = active.report_key === "ad.computer-logons" && ["checks", "computers"].includes(id);
-    const domain = current.get("domain") ?? current.get("domain_id");
+    const computerTab = active.report_key === "ad.computer-logons" && ["checks", "changes", "computers"].includes(id);
+    const shownDomain = current.get("domain") ?? current.get("domain_id");
+    const inventoryDomain = computerTab ? current.get("inventory_domain") : shownDomain;
+    const domain = computerTab ? inventoryDomain ?? shownDomain : shownDomain;
     const domainId = domain && /^[1-9][0-9]*$/.test(domain) && Number.isSafeInteger(Number(domain)) ? Number(domain) : domain;
     const scopeAndPeriod = ["scope", "period", "from", "to"].flatMap((key) => current.has(key) ? [[key, current.get(key)!]] : []);
     const search = { ...Object.fromEntries(scopeAndPeriod), ...(domain ? { domain: domainId } : {}), nav_view: computerTab ? "computers" : id,
-      ...(computerTab ? { tab: id } : {}) };
+      ...(computerTab ? { tab: id } : inventoryDomain ? { inventory_domain: domainId } : {}) };
     void navigate({ to: entry.path, search: search as never });
   };
   if (active.report_key === "ad.computers.v6") return <ReportRenderer key={location.state.__TSR_key} reportKey={active.report_key} initialSearch={location.searchStr}
@@ -53,6 +55,7 @@ export function ReportWorkspacePage({ reportKey, journalSearch }: { reportKey: s
   if (active.report_key === "ad.computer-logons") return <ReportRenderer key={location.state.__TSR_key} reportKey={active.report_key} initialSearch={location.searchStr}
     additionalTabs={views.some((view) => view.id === "computers") ? [
       { key: "checks", label: t("reports.computers.review") },
+      { key: "changes", label: t("reports.v2.ad.computers.v6.views.changes.title") },
       { key: "computers", label: t("reports.computers.all") },
     ] : []} onAdditionalTab={select}/>;
   return <Tabs items={views.map((view) => ({ key: view.id, label: t(view.label as MessageKey) }))} active={active.id} onChange={select}>

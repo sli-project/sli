@@ -29,7 +29,7 @@ internal static class AdReviewChecks
         var expiration=AdInventoryRows.Date(raw["lapsPasswordExpiration"])??AdInventoryRows.Date(raw["legacyLapsPasswordExpiration"]);
         computer ??= AdComputerPosture.ReviewObject(raw, at);
         bool? delegation = AdComputerPosture.UnconstrainedDelegationRisk(computer);
-        var support=AdComputerPosture.SupportEnd(raw.Text("osName"),raw.Text("osVersion"));
+        var support=AdComputerPosture.SupportEnd(computer.Text("operating_system"),computer.Text("operating_system_version"));
         string? agentState = computer["sli_agent"]?.Text("state") ?? raw["sli_agent"]?.Text("state");
         bool? enabledComputer = AdInventoryRows.Bool(computer["enabled"]);
         return new(){["unconstrained_delegation"]=delegation,["unsupported_os"]=support is null?null:at.Date>support.Value.Date,["new_computer"]=Age(raw["whenCreated"],at) is {} created?created<1:null,["laps"]=expiration is null?null:expiration<at,["rbcd"]=AdInventoryRows.Bool(raw["resourceBasedDelegationPresent"]),["no_sli_agent"]=And(enabledComputer,agentState=="absent"?true:agentState is "installed" or "silent"?false:null),["inactive_enabled"]=And(AdInventoryRows.Bool(raw["enabled"]),Over(Age(raw["lastLogonTimestamp"],at),90)),["old_machine_password"]=Over(Age(raw["passwordLastSet"],at),60)};

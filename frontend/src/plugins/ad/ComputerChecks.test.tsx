@@ -78,7 +78,7 @@ afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); vi.unstubAll
 it("opens check deep links, preserves unknown counts and shows no warning for a fresh complete source", async () => {
   const { container } = show();
   await screen.findByText(check.title, { selector: "strong" });
-  expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Требуют проверки", "Все компьютеры"]);
+  expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Требуют проверки", "Изменения", "Все компьютеры"]);
   expect(screen.getByRole("tab", { name: "Требуют проверки" }).getAttribute("aria-selected")).toBe("true");
   expect(container.querySelector(".sli-ds-review-list__item")?.hasAttribute("open")).toBe(false);
   expect(container.querySelector(".sli-ds-review-list__new")?.textContent).toBe("—");
@@ -117,30 +117,32 @@ it("keeps workspace navigation in the report tab strip", async () => {
   await screen.findByText(check.title, { selector: "strong" });
   expect(screen.getAllByRole("tablist")).toHaveLength(1);
   expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
-    "Требуют проверки", "Все компьютеры", "Входы на компьютеры",
+    "Требуют проверки", "Изменения", "Все компьютеры", "Входы на компьютеры",
   ]);
   fireEvent.click(screen.getByRole("tab", { name: "Входы на компьютеры" }));
   expect(onAdditionalTab).toHaveBeenCalledExactlyOnceWith("logons", expect.any(URLSearchParams));
 });
 
-it("opens the right panel, expands it on demand, and returns to the split view on Escape", async () => {
+it("opens the exact entity from its name and from the preview with the report filters in the return link", async () => {
+  effective.capabilities = ["objects.computers"];
   show();
   await screen.findByText(check.title, { selector: "strong" });
   fireEvent.click(screen.getByText(check.title, { selector: "strong" }).closest("summary")!);
   fireEvent.click(screen.getByRole("button", { name: "synthetic-preview" }));
   expect(screen.getByRole("complementary", { name: "synthetic-preview" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: t("reports.computers.expand") }));
-  expect(screen.getByRole("dialog", { name: "synthetic-preview" })).toBeTruthy();
-  expect(screen.getByRole("tab", { name: "Требуют проверки" })).toBeTruthy();
-  fireEvent.keyDown(document, { key: "Escape" });
-  expect(screen.queryByRole("dialog")).toBeNull();
   fireEvent.click(screen.getByRole("tab", { name: "Все компьютеры" }));
-  fireEvent.click(await screen.findByRole("button", { name: "synthetic-host" }));
+  const name = await screen.findByRole("link", { name: "synthetic-host" });
+  const entity = new URL(name.getAttribute("href")!, "http://example.test");
+  expect(entity.pathname).toBe("/app/entities/1");
+  const returnUrl = new URL(entity.searchParams.get("return_to")!, "http://example.test");
+  expect(returnUrl.pathname).toBe("/app/report/ad.computers.v6");
+  expect(returnUrl.searchParams.get("tab")).toBe("computers");
+  expect(returnUrl.searchParams.get("domain_id")).toBe("8");
+  fireEvent.click(screen.getByRole("row", { name: /synthetic-host/ }));
   const drawer = screen.getByRole("complementary", { name: "synthetic-host" });
+  expect(within(drawer).getByRole("link", { name: t("reports.computers.expand") }).getAttribute("href")).toBe(name.getAttribute("href"));
   fireEvent.click(within(drawer).getByRole("tab", { name: t("reports.computers.details") }));
   expect(within(drawer).getByText("Контроллер домена")).toBeTruthy();
-  expect(screen.getByRole("table", { name: "Все компьютеры" })).toBeTruthy();
-  expect(screen.queryByRole("link", { name: "synthetic-host" })).toBeNull();
 });
 
 it("opens inventory in the same domain without a preselected computer and searches while typing", async () => {
@@ -189,13 +191,19 @@ it("keeps checks selected after URL persistence and restores tabs through browse
   await waitFor(() => expect(screen.getByRole("tab", { name: "Требуют проверки" }).getAttribute("aria-selected")).toBe("true"));
 });
 
-it("opens Checks for legacy Changes URLs without querying the former tab", async () => {
+it("shows observed snapshot changes and the empty state without the explanatory paragraph", async () => {
   window.history.replaceState(null, "", "/app/report/ad.computers.v6?tab=changes&domain_id=8");
+  const screenWithChanges = show();
+  expect(await screen.findByRole("cell", { name: "Synthetic discovery" })).toBeTruthy();
+  expect(screen.getByRole("tab", { name: "Изменения", selected: true })).toBeTruthy();
+  expect(screen.queryByText("Synthetic computer changes note")).toBeNull();
+  expect(requests.map((params) => params.get("tab"))).toEqual(["changes"]);
+
+  screenWithChanges.unmount();
+  respond = () => page({ state: "not_collected", items: [] });
   show();
-  await screen.findByText(check.title, { selector: "strong" });
-  expect(screen.getByRole("tab", { name: "Требуют проверки", selected: true })).toBeTruthy();
-  expect(screen.queryByRole("tab", { name: "Изменения" })).toBeNull();
-  expect(requests.map((params) => params.get("tab"))).toEqual(["checks"]);
+  expect(await screen.findByText(t("reports.states.empty.text"))).toBeTruthy();
+  expect(screen.queryByText("Synthetic computer changes note")).toBeNull();
 });
 
 it("opens the server-filtered computer list for the count instead of the full inventory", async () => {
@@ -317,81 +325,75 @@ const logons: ReportDefinitionDto = { ...definition, key: "ad.computer-logons", 
   row_key: "computer_key",
   columns: [{ key: "name", label: "Компьютер", kind: "text", path: "display_name" },
     { key: "count", label: "Входов за период", kind: "number", path: "login_count" },
-    { key: "last", label: "Последний вход", kind: "datetime", path: "last_observed_logon_at_utc" }],
+    { key: "last", label: "Последний вход", kind: "datetime", path: "last_observed_logon_at_utc" },
+    { key: "observation_state", label: "Наблюдения", kind: "state", path: "observation_state" }],
 };
 
-it("keeps the logon window and filters when paging and opening the next computer", async () => {
+it("pins the first logon window and restores the station after a source event", async () => {
   const key = logons.key;
-  const detail: URLSearchParams[] = [];
-  const interactiveAt = "2026-11-21T12:00:00Z";
-  const serviceAt = "2026-11-21T11:59:00Z";
-  const interactiveTime = formatDateTime(interactiveAt, DEFAULT_TIME_ZONE, { seconds: true });
-  const serviceTime = formatDateTime(serviceAt, DEFAULT_TIME_ZONE, { seconds: true });
+  const details: URLSearchParams[] = [];
+  const from = "2026-11-01T00:00:00.123456Z";
+  const to = "2026-12-01T00:00:00.123456Z";
+  const at = "2026-11-21T12:00:00Z";
   respondTo = (url) => {
     if (url.pathname.endsWith(key)) return logons;
-    const includesService = url.searchParams.get("service_logons") === "yes";
     if (url.pathname.endsWith("/detail")) {
-      detail.push(url.searchParams);
+      details.push(url.searchParams);
       return page({ report_key: key, state: "ok", items: [
-        { row_id: "20", source_event_id: 20, observed_at_utc: interactiveAt, user_name: "synthetic-user", logon_type: "10", repeat_count: 1 },
-        ...(includesService ? [{ row_id: "21", source_event_id: 21, observed_at_utc: serviceAt, user_name: "SYSTEM", logon_type: "5", repeat_count: 2 }] : []),
+        { row_id: "observation-20", source_event_id: 20, observed_at_utc: at, user_name: "EXAMPLE\\alice", user_display_name: "Alice Morgan" },
+        { row_id: "observation-21", observed_at_utc: at, user_name: "EXAMPLE\\admin" },
       ] });
     }
     if (url.pathname.endsWith("/data")) {
       const next = url.searchParams.has("cursor");
-      return page({ report_key: key, state: "ok", items: [{ computer_key: next ? "host-8-bmV4dA" : "host-8-aG9zdA",
-        computer_type: next ? "server" : "domain_controller", login_count: includesService ? 3 : 1,
-        display_name: next ? "synthetic-next" : "synthetic-host" }], has_more: !next, next_cursor: next ? null : "opaque" });
+      const workstation = { computer_key: next ? "12" : "11", computer_type: "workstation", login_count: 2,
+        display_name: next ? "LAB-WS02" : "LAB-WS01", observation_state: "observed" };
+      const items = url.searchParams.get("with_logons") === "yes" || next ? [workstation] : [workstation,
+        { computer_key: "13", login_count: 0, display_name: "LAB-WS03", observation_state: "empty_unverified" },
+        { computer_key: "14", login_count: 0, display_name: "LAB-WS04", observation_state: "not_collected" }];
+      return page({ report_key: key, state: "ok", items, has_more: !next, next_cursor: next ? null : "opaque",
+        window: { from_utc: from, to_utc_exclusive: to } });
     }
   };
-  window.history.replaceState(null, "", "/app/report/ad.computers.v6?nav_view=logons&domain_id=8&period=7d&user=synthetic-user");
+  window.history.replaceState(null, "", "/app/report/ad.computers.v6?nav_view=logons&domain_id=8&period=30d");
+  const screenWithLogons = show({ reportKey: key });
+  const station = await screen.findByRole("row", { name: /LAB-WS01/ });
+  expect(requests[0].get("period")).toBe("30d");
+  expect(window.location.search).toContain("period=custom");
+  const empty = within(screen.getByRole("row", { name: /LAB-WS03/ }));
+  expect(empty.getByRole("cell", { name: "0" })).toBeTruthy();
+  const uncollected = within(screen.getByRole("row", { name: /LAB-WS04/ }));
+  expect(uncollected.queryByRole("cell", { name: "0" })).toBeNull();
+  const onlyObserved = screen.getByRole("checkbox", { name: t("reports.computers.only_with_logons") });
+  expect(screen.queryByRole("checkbox", { name: /Сетевые/ })).toBeNull();
+  fireEvent.click(onlyObserved);
+  await waitFor(() => expect(screen.queryByRole("row", { name: /LAB-WS03/ })).toBeNull());
+  expect(requests.at(-1)?.get("with_logons")).toBe("yes");
+
+  fireEvent.click(await screen.findByRole("row", { name: /LAB-WS01/ }));
+  const eventLink = await screen.findByRole("link", { name: "#20" });
+  const event = new URL(eventLink.getAttribute("href")!, "http://example.test");
+  expect(event.pathname).toBe("/app/events/20");
+  const returnTo = event.searchParams.get("return_to")!;
+  expect(new URL(returnTo, "http://example.test").searchParams.get("station")).toBe("11");
+  expect(within(screen.getByRole("row", { name: /EXAMPLE\\admin/ })).queryByRole("link")).toBeNull();
+  expect(screen.getByRole("cell", { name: "Alice Morgan" })).toBeTruthy();
+
+  screenWithLogons.unmount();
+  window.history.replaceState(null, "", returnTo);
   show({ reportKey: key });
-  const firstComputer = await screen.findByRole("row", { name: /synthetic-host/ });
-  expect(screen.getByRole("heading", { name: "Компьютеры", level: 1 })).toBeTruthy();
-  expect(screen.queryByRole("complementary")).toBeNull();
-  fireEvent.click(firstComputer);
-  const interactiveEvent = await screen.findByRole("link", { name: `Открыть событие · ${interactiveTime}` });
-  expect(interactiveEvent.textContent).toBe(interactiveTime);
-  expect(interactiveEvent.getAttribute("href")).toContain("/app/events/20?");
-  const observations = () => within(screen.getByRole("table", { name: "Входы на компьютер" }));
-  expect(observations().getByRole("cell", { name: "Удалённый интерактивный" })).toBeTruthy();
-  expect(observations().queryByRole("columnheader", { name: "Исходное событие" })).toBeNull();
-  const serviceLogons = screen.getByRole<HTMLInputElement>("checkbox", { name: "Сетевые и служебные входы" });
-  const computers = () => within(screen.getByRole("table", { name: "Входы на компьютеры" }));
-  expect(computers().getByRole("img", { name: "Контроллер домена" })).toBeTruthy();
-  expect(computers().getByRole("cell", { name: "1" })).toBeTruthy();
-  expect(observations().queryByRole("cell", { name: "Служба" })).toBeNull();
-  expect(serviceLogons.checked).toBe(false);
-  expect(requests[0].get("service_logons")).not.toBe("yes");
-  fireEvent.click(serviceLogons);
-  fireEvent.click(await screen.findByRole("row", { name: /synthetic-host/ }));
-  const serviceEvent = await screen.findByRole("link", { name: `Открыть событие · ${serviceTime}` });
-  expect(serviceEvent.textContent).toBe(serviceTime);
-  expect(serviceEvent.getAttribute("href")).toContain("/app/events/21?");
-  expect(observations().getByRole("cell", { name: "Служба" })).toBeTruthy();
-  expect(computers().getByRole("cell", { name: "3" })).toBeTruthy();
-  expect(detail.at(-1)?.get("service_logons")).toBe("yes");
-  const detailCountBeforePaging = detail.length;
-  const nextComputerPage = screen.getAllByRole<HTMLButtonElement>("button", { name: t("table.next") }).find((button) => !button.disabled)!;
-  fireEvent.click(nextComputerPage);
-  fireEvent.click(await screen.findByRole("row", { name: /synthetic-next/ }));
-  await screen.findByRole("complementary", { name: "synthetic-next" });
-  expect(computers().getByRole("img", { name: "Сервер" })).toBeTruthy();
+  expect(await screen.findByRole("complementary", { name: "LAB-WS01" })).toBeTruthy();
+  const nextPage = screen.getAllByRole<HTMLButtonElement>("button", { name: t("table.next") }).find((button) => !button.disabled)!;
+  fireEvent.click(nextPage);
+  await screen.findByRole("row", { name: /LAB-WS02/ });
   expect(requests.at(-1)?.get("cursor")).toBe("opaque");
-  expect(requests.at(-1)?.get("service_logons")).toBe("yes");
-  await waitFor(() => expect(detail.length).toBeGreaterThan(detailCountBeforePaging));
-  expect(detail.at(-1)?.get("service_logons")).toBe("yes");
-  for (const params of [...requests, ...detail]) {
+  for (const params of [...requests.slice(1), ...details]) {
     expect(params.get("period")).toBe("custom");
-    expect(params.get("from")).toBe(requests[0].get("from"));
-    expect(params.get("to")).toBe(requests[0].get("to"));
-    expect(params.get("user")).toBe("synthetic-user");
+    expect(params.get("from")).toBe(from);
+    expect(params.get("to")).toBe(to);
     expect(params.get("domain")).toBe("8");
-    expect(params.has("domain_id")).toBe(false);
   }
-  fireEvent.click(serviceLogons);
-  await waitFor(() => expect(computers().getByRole("cell", { name: "1" })).toBeTruthy());
-  expect(screen.queryByRole("complementary")).toBeNull();
+  expect(station.textContent).toContain("LAB-WS01");
 });
 
 it("shows an empty logon table without requesting computer details", async () => {
@@ -407,6 +409,6 @@ it("shows an empty logon table without requesting computer details", async () =>
   show({ reportKey: logons.key });
   const table = await screen.findByRole("table", { name: "Входы на компьютеры" });
   expect(within(table).getByText("За выбранный период записей нет.")).toBeTruthy();
-  expect(screen.queryByRole("checkbox", { name: "Только ПК со входами" })).toBeNull();
+  expect(screen.getByRole<HTMLInputElement>("checkbox", { name: t("reports.computers.only_with_logons") }).checked).toBe(true);
   expect(details).not.toHaveBeenCalled();
 });

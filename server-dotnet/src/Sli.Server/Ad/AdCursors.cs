@@ -8,14 +8,37 @@ namespace Sli.Server.Ad;
 
 internal static class AdCursors
 {
-    internal static string ComputerEncode(string sort,string direction,long entity)
+    internal static string ComputerEncode(string sort, string direction, string anchor)
     {
-        byte[] payload=Encoding.UTF8.GetBytes(new JsonArray("v1",sort,direction,entity).ToJsonString());byte[] signature=SHA256.HashData([..Encoding.UTF8.GetBytes("sli.computers-report.v6\0"),..payload])[..12];return Convert.ToBase64String([..signature,..payload]).TrimEnd('=').Replace('+','-').Replace('/','_');
+        byte[] payload = Encoding.UTF8.GetBytes(new JsonArray("v2", sort, direction, anchor).ToJsonString());
+        byte[] signature = SHA256.HashData([..Encoding.UTF8.GetBytes("sli.computers-report.v6\0"), ..payload])[..12];
+        return Convert.ToBase64String([..signature, ..payload]).TrimEnd('=').Replace('+', '-').Replace('/', '_');
     }
-    internal static long ComputerDecode(string token,string sort,string direction)
+
+    internal static string ComputerDecode(string token, string sort, string direction)
     {
-        try{if(token.Length>2048)throw new FormatException();string b64=token.Replace('-','+').Replace('_','/');byte[] raw=Convert.FromBase64String(b64.PadRight((b64.Length+3)/4*4,'='));if(raw.Length<=12||!CryptographicOperations.FixedTimeEquals(raw[..12],SHA256.HashData([..Encoding.UTF8.GetBytes("sli.computers-report.v6\0"),..raw[12..]])[..12]))throw new FormatException();var value=JsonNode.Parse(raw[12..])!.AsArray();if(value.Count!=4||value[0]!.ToString()!="v1"||value[1]!.ToString()!=sort||value[2]!.ToString()!=direction||value[3]!.GetValue<long>()<=0)throw new FormatException();return value[3]!.GetValue<long>();}
-        catch(Exception e)when(e is FormatException or System.Text.Json.JsonException or InvalidOperationException or NullReferenceException){throw new AdInputException("invalid_computers_v6_cursor");}
+        try
+        {
+            if (token.Length is 0 or >2048) throw new FormatException();
+            string b64 = token.Replace('-', '+').Replace('_', '/');
+            byte[] raw = Convert.FromBase64String(b64.PadRight((b64.Length + 3) / 4 * 4, '='));
+            if (raw.Length <= 12 || !CryptographicOperations.FixedTimeEquals(raw[..12],
+                SHA256.HashData([..Encoding.UTF8.GetBytes("sli.computers-report.v6\0"), ..raw[12..]])[..12]))
+                throw new FormatException();
+            var value = JsonNode.Parse(raw[12..])!.AsArray();
+            if (value.Count != 4 || value[1]?.ToString() != sort || value[2]?.ToString() != direction)
+                throw new FormatException();
+            return value[0]?.ToString() switch
+            {
+                "v1" when value[3]?.GetValue<long>() is > 0 and var entity => "entity:" + entity,
+                "v2" when value[3]?.GetValue<string>() is { Length: > 0 } anchor => anchor,
+                _ => throw new FormatException()
+            };
+        }
+        catch (Exception error) when (error is FormatException or System.Text.Json.JsonException or InvalidOperationException or NullReferenceException)
+        {
+            throw new AdInputException("invalid_computers_v6_cursor");
+        }
     }
     static string Hash(string text)=>Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
     static string Token(JsonNode value)=>Convert.ToBase64String(CanonicalJson.ToBytes(value)).TrimEnd('=').Replace('+','-').Replace('/','_');

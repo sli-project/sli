@@ -2662,6 +2662,10 @@
             {
               "value": "never",
               "label": "Никогда"
+            },
+            {
+              "value": "no_observed_logon",
+              "label": "No logon date"
             }
           ]
         },
@@ -2812,8 +2816,9 @@
           "key": "sli_agent",
           "label": "Агент SLI",
           "kind": "text",
-          "path": "sli_agent",
-          "component": "ad.agent"
+          "path": "sli_agent.state",
+          "component": "ad.agent",
+          "sortable": true
         },
         {
           "key": "ou_path",
@@ -3420,16 +3425,16 @@
         "provenance": "Destination computer, target account, client workstation and address, source event ID, domain and observation time.",
         "primary_archetype": "timeline",
         "product_archetype": "investigation-evidence",
-        "deterministic_policy": "Count retained 4624 events by destination. Within the selected window, group logons by target account, type and client source, and link the latest event in each group.",
+        "deterministic_policy": "Count retained 4624 events by uniquely matched AD workstation destination. Each observation identifies its original event.",
         "result_limits": "Server-resolved report domain and declared period/page bounds apply.",
         "fallback": "A successful query with no matching events returns an empty result.",
         "acceptance_lanes": {
           "product_user": "Observed logons answer the selected computer/window question without estimating work duration.",
           "authorization": "computer_logon_observation grants resolve to the configured report domain and constrain detail.",
           "deterministic_interpretation": "Counts refer to destination computers; client workstations and addresses describe the source.",
-          "api_view_model": "Computer and grouped logon pages preserve filters, cursors and the UTC window.",
+          "api_view_model": "Workstation and observation pages preserve filters, cursors and the UTC window.",
           "ui_honest_states": "The report distinguishes an empty query from a read failure or denied access.",
-          "evidence_audit": "Every group identifies its latest original event."
+          "evidence_audit": "Every observation identifies its original event."
         },
         "qualification": {
           "status": "not_applicable",
@@ -3474,7 +3479,6 @@
           "key": "with_logons",
           "label": "Computers with logons only",
           "kind": "choice",
-          "hidden": true,
           "options": [
             { "value": "yes", "label": "Yes" },
             { "value": "no", "label": "No" }
@@ -3484,6 +3488,7 @@
           "key": "service_logons",
           "label": "Служебные входы",
           "kind": "choice",
+          "hidden": true,
           "options": [
             { "value": "yes", "label": "Yes" },
             { "value": "no", "label": "No" }
@@ -3509,6 +3514,12 @@
           "label": "Последний наблюдаемый вход",
           "kind": "datetime",
           "path": "last_observed_logon_at_utc"
+        },
+        {
+          "key": "observation_state",
+          "label": "Observations",
+          "kind": "state",
+          "path": "observation_state"
         }
       ],
       "views": [
@@ -3591,7 +3602,8 @@
     "column_fields": {
       "name": [],
       "count": [],
-      "last": []
+      "last": [],
+      "observation_state": []
     },
     "row_categories": {},
     "view_fields": {
