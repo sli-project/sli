@@ -212,6 +212,7 @@ internal static class AdInventoryRows
         row["entity_id"] = source["entity_ids"]?[raw.Text("objectGuid")?.ToLowerInvariant() ?? ""]?.DeepClone(); row["domain_id"] = source["domain_id"]!.DeepClone(); row["domain_name"] = source["fqdn"]?.DeepClone();
         row["identity"] = Obj(new { object_guid = raw.Text("objectGuid"), object_sid = raw.Text("sid") }); row["observed_at_utc"] = observed;
         var directory = source["computer_directory_attributes"]?[raw.Text("objectGuid")?.ToLowerInvariant() ?? ""];
+        row["object_class"] = directory.Text("object_class") ?? "computer";
         row["dns_host_name"] = raw.Text("dnsHostName") ?? raw.Text("dNSHostName") ?? directory.Text("dns_host_name");
         var osSource = ComputerSourceValue(raw, "os");
         string? os = ComputerOs(raw["osName"]) ?? ComputerOs(raw["operatingSystem"]) ?? ComputerOs(osSource is JsonObject osInfo ? osInfo["name"] : osSource)

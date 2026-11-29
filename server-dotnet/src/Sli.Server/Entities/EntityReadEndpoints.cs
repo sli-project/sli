@@ -78,6 +78,14 @@ public static class EntityReadEndpoints
             var entity = await reader.Preflight(id, ct);
             if (entity is null || !EntityReader.Allows(caps, "objects.view", entity) || vpn && entity["server_id"] is null && entity["domain_id"] is null)
             { await Missing(context, id, objects, ct); return; }
+            if (!objects && !vpn && EntityReadInput.First(query, "summary") == "computer"
+                && EntityReader.Text(entity, "entity_type") == "ad_computer")
+            {
+                var summary = await reader.ComputerSummary(entity, options!, ct);
+                if (summary is null) { await Missing(context, id, objects, ct); return; }
+                await DomainHttp.WriteAsync(context, summary, 200, ct);
+                return;
+            }
             var access = new ReportEligibility().Compose(facts, caps);
             var payload = objects ? await reader.Object(entity, type!, eventLimit, caps, ct)
                 : vpn ? await reader.Vpn(entity, options!, caps, access, ct)

@@ -147,6 +147,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         var facts = await AdJson.ReadAsync(db, """
             select distinct on (v.entity_id) v.attributes_json#>>'{identity,object_guid}' as object_guid,
                    jsonb_build_object('operating_system',v.attributes_json#>'{attributes,operating_system}',
+                       'object_class',v.attributes_json#>'{attributes,object_class}',
                        'dns_host_name',v.attributes_json#>'{attributes,dns_host_name}',
                        'operating_system_version',v.attributes_json#>'{attributes,operating_system_version}',
                        'operating_system_service_pack',v.attributes_json#>'{attributes,operating_system_service_pack}',

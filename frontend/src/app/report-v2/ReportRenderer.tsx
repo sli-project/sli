@@ -46,7 +46,7 @@ import { UserCheckFilters, userAccountCount, userAccountLink, userTableColumns }
 import { UserCard } from "../../plugins/ad/UserCard";
 import { gpoReportDefinition } from "../../plugins/ad/gpo-report";
 import { GpoPolicyReport } from "../../plugins/ad/GpoPolicyReport";
-import { ComputerLogonsEmpty, ComputerPanel, computerEntityHref, computerInventoryColumns, LogonComputerName, logonObservationState } from "./ComputersPanel";
+import { ComputerLogonsEmpty, ComputerPanel, computerEntityHref, computerInventoryColumns, LogonComputerName } from "./ComputersPanel";
 import { AdStateReport } from "./AdStateReport";
 
 type Row = Record<string, unknown>;
@@ -225,6 +225,11 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     if (independentUsers && initial.domain_id && !initial.domain) { initial.domain = initial.domain_id; delete initial.domain_id; }
     if (independentUsers && initial.account_state === "unknown") delete initial.account_state;
     if (computerReport && initial.view === "changes") initial.view = "all";
+    if (computerLogons) {
+      const period = initial.period as PeriodValue | undefined;
+      if (!period || period.preset === "custom" && (!period.from || !period.to)) initial.period = { preset: "30d" };
+      if (initial.with_logons === undefined) initial.with_logons = "yes";
+    }
     return initial;
   });
   const [sort, setSort] = useState<SortState | null>(() => {
@@ -471,7 +476,9 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   const computerSearchText = computerSearch.toString();
   const computerReturn = window.location.pathname + (computerSearchText ? "?" + computerSearchText : "");
   useEffect(() => {
-    if (computersScreen) replaceUrl(new URLSearchParams(computerSearchText));
+    // The router can commit the entity URL while this report is still mounted.
+    if (computersScreen && /\/reports?\/(?:v2\/)?ad\.(?:computers\.v6|computer-logons)\/?$/.test(window.location.pathname))
+      replaceUrl(new URLSearchParams(computerSearchText));
   }, [computersScreen, computerSearchText]);
   const coverageDomain = new URLSearchParams(baseParams).get("domain");
   const passwordCoverage = useQuery({
@@ -501,7 +508,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       || (row.actual_text != null && String(row.actual_text).trim() !== "" && row.actual_text !== "—"));
   }, [data.data, data.isPlaceholderData, independentUsers, userReview, infrastructure, view.key, view.source, userPage, computersScreen]);
   const rowKey = (row: Row) => String(row[definition.row_key] ?? JSON.stringify(row));
-  const fullWidthComputerDetail = !wideComputers && (computerLogons || computerReport && view.key === "computers");
+  const fullWidthComputerDetail = computerLogons && !wideComputers;
   const activeComputer = computersScreen && selected
     ? view.key === "checks" ? selected : rows.find((row) => rowKey(row) === rowKey(selected)) : undefined;
   const chooseComputer = (row: Row) => setSelected(row);
@@ -738,21 +745,21 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   const computerTable = computerReport ? view.key === "changes"
     ? tableColumns(view.columns ?? [], timeZone)
     : computerInventoryColumns(definition.columns, timeZone, chooseComputer, String(values.q ?? ""), canOpenComputer, computerReturn)
-    : columns.map((column) => column.key === "name"
+    : columns.filter((column) => column.key !== "observation_state").map((column) => column.key === "name"
       ? { ...column, hiddenByDefault: undefined, minWidth: "calc(var(--sli-field-min-width) * .6)",
         render: (row: Row) => <LogonComputerName row={row}/> }
-      : column.key === "observation_state"
-        ? { ...column, hiddenByDefault: false, render: logonObservationState }
-        : column.key === "last" ? { ...column, hiddenByDefault: false, render: (row: Row) =>
+      : column.key === "last" ? { ...column, hiddenByDefault: false, render: (row: Row) =>
           formatZonedDateTime(typeof row.last_observed_logon_at_utc === "string" ? row.last_observed_logon_at_utc : undefined,
             timeZone, { withYear: false }) }
         : column.key === "count" ? { ...column, hiddenByDefault: false, value: (row: Row) =>
           row.observation_state === "not_collected" || row.observation_state === "partial" && row.login_count === 0 ? null : row.login_count }
         : { ...column, hiddenByDefault: false });
-  const computerEmptyView = computersScreen && ready && (first?.state === "empty" || computerReport && view.key === "changes"
+  const logonsEmpty = computerLogons && ready && first && rows.length === 0
+    && ["ok", "empty", "partial", "stale"].includes(first.state) ? <ComputerLogonsEmpty state="empty"/> : null;
+  const computerEmptyView = logonsEmpty ?? (computerReport && ready && (first?.state === "empty" || view.key === "changes"
     && ["not_collected", "partial", "stale"].includes(first?.state ?? "") && !rows.length) ?
     <DataTable caption={definition.title} columns={computerTable} rows={[]} rowKey={rowKey} compact
-      emptyContent={t("reports.states.empty.text")} showFooter={false}/> : null;
+      emptyContent={t("reports.states.empty.text")} showFooter={false}/> : null);
   const detailParams = new URLSearchParams(baseParams);
   for (const key of ["limit", "sort", "direction"]) detailParams.delete(key);
   if (first?.window.from_utc && first.window.to_utc_exclusive) {
@@ -761,7 +768,8 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     detailParams.set("to", first.window.to_utc_exclusive);
   }
   const logonParams = detailParams.toString();
-  const computerPanel = activeComputer && !["denied", "loading", "error", "unavailable", "not_collected", "empty"].includes(state)
+  const computerPanel = activeComputer && (!computerLogons || Number(activeComputer.login_count) > 0)
+    && !["denied", "loading", "error", "unavailable", "not_collected", "empty"].includes(state)
     ? <ComputerPanel key={`${rowKey(activeComputer)}:${computerLogons ? logonParams : baseParams}:${refreshWindow}`}
       row={activeComputer} logons={computerLogons} logonParams={computerLogons ? logonParams : cardLogonParams.toString()}
       period={cardPeriod} onClose={() => setSelected(null)} timeZone={timeZone} returnTo={computerReturn}/>
@@ -906,9 +914,9 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     onRetry={() => void data.refetch()}
     busy={ready && data.isFetching && !data.isFetchingNextPage && !data.isLoading}
     sideSize={computerLogons ? "wide" : "standard"}
-    side={fullWidthComputerDetail ? undefined : computerPanel}
+    side={computerLogons && !fullWidthComputerDetail ? computerPanel : undefined}
     split={independentUsers}
-    drawer={computersScreen ? undefined : independentUsers ? selected && !userHistory ? <UserCard key={`${selected.domain_id}:${selected.entity_id ?? selected.id}:${userDetailTab}`} selected={selected} columns={definition.columns} timeZone={timeZone}
+    drawer={computersScreen ? computerReport ? computerPanel : undefined : independentUsers ? selected && !userHistory ? <UserCard key={`${selected.domain_id}:${selected.entity_id ?? selected.id}:${userDetailTab}`} selected={selected} columns={definition.columns} timeZone={timeZone}
       initialTab={userDetailTab} historical={view.key === "privileged" && Boolean(values.as_of)}
       allowJournal={canLinkReport("events.journal")} allowProblems={canLinkReport("security.problems")}
       allowChanges={canLinkReport("security.events.chains")} onClose={() => setSelected(null)}/> : undefined
@@ -951,7 +959,9 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       ? rows.length ? <DataTable key={view.key} caption={view.title ?? definition.title}
         columns={computerTable}
         rows={rows} rowKey={view.key === "changes" ? (row) => String(row.row_id) : rowKey}
-        onRowClick={view.key === "changes" ? undefined : chooseComputer} total={first?.filtered_count} selectedKey={activeComputer ? rowKey(activeComputer) : null}
+        onRowClick={view.key === "changes" ? undefined : (row) => {
+          if (!computerLogons || Number(row.login_count) > 0) chooseComputer(row);
+        }} total={first?.filtered_count} selectedKey={computerPanel && activeComputer ? rowKey(activeComputer) : null}
         compact={compact} density={compact ? undefined : "comfortable"} wrapCells={view.key === "changes" ? "all" : false}
         pagination={listPagination} sort={activeSort}
         onSort={toggleSort} columnsControlTarget={columnsTarget}
