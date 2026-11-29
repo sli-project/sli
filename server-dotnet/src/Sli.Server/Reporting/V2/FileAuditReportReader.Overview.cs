@@ -5,6 +5,57 @@ namespace Sli.Server.Reporting.V2;
 
 public sealed partial class FileAuditReportReader
 {
+    private static bool AuditedResource(JsonNode root)
+    {
+        string name = Text(root, "share_name") ?? "";
+        if (name.Equals("NETLOGON", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("SYSVOL", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("SLIFileAuditPilot", StringComparison.OrdinalIgnoreCase) && name.EndsWith('$')) return false;
+        // Retained configurations remain readable when no live catalog entry is available.
+        return Text(root, "audit_state") == "enabled" || root["catalog_configured"] is null;
+    }
+
+    private static async Task<JsonObject> PrioritizedOverviewAsync(JsonArray roots, Dictionary<string, JsonObject> facts,
+        JsonObject options, int limit, Func<JsonArray, JsonObject, int, Task<JsonObject>> read)
+    {
+        var (priority, other) = (new JsonArray(), new JsonArray());
+        foreach (var root in roots.OfType<JsonObject>())
+            (facts.ContainsKey(ShareKey(root)) ? priority : other).Add(root.DeepClone());
+        if (priority.Count == 0 || other.Count == 0) return await read(roots, options, limit);
+
+        // The existing root IDs make the two keyset ranges disjoint without changing the cursor schema.
+        string? afterId = Text(options, "id");
+        bool afterPriority = afterId is null || priority.Any(root =>
+            afterId == $"{Text(root, "agent_id")}:{Text(root, "source_instance_id")}:{Text(root, "collection_scope_id")}");
+        var start = options.Copy();
+        start.Remove("at");
+        start.Remove("id");
+        var first = await read(priority, afterPriority ? options : start, afterPriority ? limit : 1);
+        var leading = afterPriority ? Array(first["items"]) : [];
+        int remaining = limit - leading.Count;
+        var second = await read(other, afterPriority ? start : options, Math.Max(remaining, 1));
+        if (first["service_filter_version"]?.GetValue<int>() != 1 || second["service_filter_version"]?.GetValue<int>() != 1)
+            return new JsonObject();
+
+        var tail = Array(second["items"]).Take(remaining).ToArray();
+        var summary = new JsonObject();
+        foreach (string key in new[] { "read", "write", "delete", "denials" })
+            if (first["summary"]?[key] is { } a && second["summary"]?[key] is { } b)
+                summary[key] = a.GetValue<long>() + b.GetValue<long>();
+        return new JsonObject
+        {
+            ["service_filter_version"] = 1,
+            ["items"] = new JsonArray(leading.Concat(tail).Select(row => row?.DeepClone()).ToArray()),
+            ["filtered_count"] = first["filtered_count"]!.GetValue<long>() + second["filtered_count"]!.GetValue<long>(),
+            ["has_more"] = afterPriority && first.Flag("has_more") || second.Flag("has_more") || (remaining == 0 && Array(second["items"]).Count > 0),
+            ["after"] = (tail.Length > 0 ? second["after"] : first["after"])?.DeepClone(),
+            ["summary"] = summary,
+            ["timeline"] = new JsonArray(Array(first["timeline"]).Concat(Array(second["timeline"]))
+                .GroupBy(row => Text(row, "at")).OrderBy(g => g.Key, StringComparer.Ordinal)
+                .Select(g => (JsonNode)new JsonObject { ["at"] = g.Key, ["actions"] = g.Sum(r => r!["actions"]!.GetValue<long>()) }).ToArray()),
+        };
+    }
+
     internal static bool ResourceMatches(JsonNode root, string? search, bool nested)
     {
         if (string.IsNullOrWhiteSpace(search)) return true;
@@ -56,8 +107,8 @@ public sealed partial class FileAuditReportReader
         foreach (var root in roots.OfType<JsonObject>())
         {
             string? state = Text(root, "audit_state");
-            if (state is "disabled" or "error")
-                facts.TryAdd(ShareKey(root), new JsonObject { ["kind"] = state == "disabled" ? "audit_disabled" : "audit_error" });
+            if (state == "error")
+                facts.TryAdd(ShareKey(root), new JsonObject { ["kind"] = "audit_error" });
         }
         return facts;
     }
