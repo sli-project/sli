@@ -325,11 +325,14 @@ jobs:
         shell: bash
         run: |
           if command -v msibuild >/dev/null && command -v msiinfo >/dev/null; then exit 0; fi
-          # Sixteen PR shards hit the Ubuntu mirrors at once; retry dropped connections.
           ubuntu_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
-            -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          sudo apt-get "${ubuntu_sources[@]}" -o APT::Update::Error-Mode=any update
-          sudo apt-get "${ubuntu_sources[@]}" install -y --no-install-recommends msitools
+            -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
+          # Only AgentInstallPackageTests use these tools, and with -failSkips they
+          # fail without them. An Ubuntu mirror outage must not stop the other shards.
+          if ! { sudo apt-get "${ubuntu_sources[@]}" -o APT::Update::Error-Mode=any update &&
+                 sudo apt-get "${ubuntu_sources[@]}" install -y --no-install-recommends msitools; }; then
+            echo "::warning::msitools could not be installed; AgentInstallPackageTests fail on this shard if selected."
+          fi
       - name: Run and verify server test shard
         shell: bash
         env:
