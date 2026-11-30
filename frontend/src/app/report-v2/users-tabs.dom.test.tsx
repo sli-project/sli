@@ -382,3 +382,19 @@ it("counts disabled-account observations as records and names the empty period",
   expect(screen.getByText(t("reports.ad.users.list.period_empty"))).toBeTruthy();
   expect(screen.queryByRole("button", { name: t("reports.ad.users.list.details") })).toBeNull();
 });
+
+it("opens the account panel beside the table and leaves out the facts the panel shows", async () => {
+  window.history.replaceState(null, "", "/app/report/ad.users.v2?tab=privileged");
+  mock(() => Response.json(page("privileged", { items: [{ ...account(1), department: "Ops", last_workplace: { computer: "WS-1", at_utc: "2026-11-30T09:00:00Z" } }] })));
+  const { container } = show();
+  const table = await screen.findByRole("table", { name: titles.privileged });
+  expect(within(table).getByRole("columnheader", { name: /Подразделение/ })).toBeTruthy();
+  fireEvent.click(within(table).getByRole("row", { name: /synthetic-1/ }));
+  await screen.findByRole("dialog");
+  expect(container.querySelector(".sli-ds-report__split[data-open] > .sli-ds-drawer[data-inline]")).toBeTruthy();
+  expect(container.querySelector(".sli-ds-drawer__scrim")).toBeNull();
+  expect(within(table).queryByRole("columnheader", { name: /Подразделение/ })).toBeNull();
+  expect(within(table).queryByRole("columnheader", { name: t("reports.ad.users.list.computer") })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: t("drawer.close") }));
+  expect(within(table).getByRole("columnheader", { name: /Подразделение/ })).toBeTruthy();
+});
