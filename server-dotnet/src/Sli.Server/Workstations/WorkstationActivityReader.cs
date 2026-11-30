@@ -56,6 +56,7 @@ internal static partial class WorkstationActivityReader
         string kinds = logonsOnly ? "4624,4625" : groupLaunches ? "1102,4624,4625,4719,4720,4732,6416,7045"
             : "1102,4624,4625,4688,4719,4720,4732,6416,7045";
         string periodSelection = $"{period} and h.event_kind in ({kinds})";
+        string dailyKinds = logonsOnly ? "4624,4625" : "1102,4624,4625,4719,4720";
         const string historySelection = """
             h.time_created_utc<@p1 and h.time_created_utc<@p2 and h.event_kind in (4688,6416)
                 and h.method->>'$channel'='Security' and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
@@ -82,7 +83,7 @@ internal static partial class WorkstationActivityReader
                 from event_cold_daily d {{BoundScope("d")}}
                 d.first_seen_utc>=@p1 and d.last_seen_utc<@p2
                     and d.day>=(@p1 at time zone 'UTC')::date and d.day<=(@p2 at time zone 'UTC')::date
-                    and d.event_kind in (1102,4624,4625,4719,4720) and
+                    and d.event_kind in ({{dailyKinds}}) and
                 """ + " ", StringComparison.Ordinal);
         JsonObject DetailScope() => singleStation
             ? new JsonObject
@@ -111,7 +112,9 @@ internal static partial class WorkstationActivityReader
         }
 
         string sourceSql = highOnly ? FleetSource(from < boundary) : Source(periodSelection, daily: from < boundary);
-        if (!highOnly && !logonsOnly) sourceSql += "\nunion all\n" + Source(historySelection, daily: false, history: true);
+        if (!highOnly && !logonsOnly)
+            sourceSql += "\nunion all\n" + Source(groupLaunches ? historySelection + " and h.event_kind=6416" : historySelection,
+                daily: false, history: true);
         string programKey = WorkstationActivity.ProgramKeySql("btrim(fields->>'NewProcessName')");
         string currentProgramKey = WorkstationActivity.ProgramKeySql("path");
         // The activity view needs the first and last launch and the total for
@@ -149,16 +152,58 @@ internal static partial class WorkstationActivityReader
                 target_name,target_domain,target_sid,subject_name,subject_domain,subject_sid
             """ : "select * from source";
 
+        const string activityColumns = """
+            station_key,identities,id,event_id,channel,provider_name,first_seen_utc,last_seen_utc,event_count,summary_key,
+            actor,target,source,method,outcome,fields
+            """;
+        const string validPath = "nullif(nullif(btrim(h.fields->>'NewProcessName'),'-'),'') is not null";
+        string FirstLaunch(string match)
+        {
+            // LIMIT goes inside each storage branch so its ordered index
+            // scan can stop on the first matching launch. A copied row has
+            // the same timestamp in both stores and history adds no counts.
+            string Seek(string table, string retention) => $$"""
+                (select {{ScopeColumns("h")}}h.event_id as id,4688 as event_id,'Security'::text as channel,
+                        'Microsoft-Windows-Security-Auditing'::text as provider_name,h.time_created_utc as first_seen_utc,
+                        h.time_created_utc as last_seen_utc,1::bigint as event_count,''::text as summary_key,
+                        h.actor,h.target,h.source,h.method,h.outcome,h.fields
+                 from {{table}} h {{BoundScope("h")}} {{process}} and h.time_created_utc<@p1 {{retention}} and {{match}}
+                 order by h.time_created_utc limit 1)
+                """;
+            return $$"""
+                {{Seek("event_hot", "and h.time_created_utc>=@p3")}}
+                union all {{Seek("event_cold_facts", "")}}
+                order by first_seen_utc,id limit 1
+                """;
+        }
+        string programHistory = groupLaunches ? $$"""
+            , first_launch as materialized (
+                {{FirstLaunch(validPath)}}
+            ), wanted as (
+                select distinct public.workstation_program_bucket492(fields->>'NewProcessName') as bucket,
+                    lower({{programKey}}) as program_key
+                from activity_source where event_id=4688 and nullif(nullif(btrim(fields->>'NewProcessName'),'-'),'') is not null
+                    and exists (select 1 from first_launch)
+            ), launch_history as (
+                select * from first_launch
+                union all
+                select previous.* from wanted cross join lateral (
+                    {{FirstLaunch(Bucket + "=wanted.bucket and lower(" +
+                        WorkstationActivity.ProgramKeySql("btrim(h.fields->>'NewProcessName')") + ")=wanted.program_key")}}
+                ) previous
+            )
+            """ : "";
+
+        static string Present(string value) => $"nullif(nullif(nullif(btrim({value}),''),'-'),'—')";
         static string Principal(string field) =>
-            $"coalesce(nullif(nullif(nullif(btrim(event.method#>>'{{$principals,{field}}}'),''),'-'),'—')," +
-            $"nullif(nullif(nullif(btrim(event.fields->>'{field}'),''),'-'),'—'))";
+            $"coalesce({Present($"event.method#>>'{{$principals,{field}}}'")},{Present($"event.fields->>'{field}'")}," +
+            $"{Present($"event.method->>'{field}'")})";
         string sql = $$"""
             with {{(highOnly ? ScopeRows + "," : "")}} source as not materialized (
-                select station_key,identities,id,event_id,channel,provider_name,first_seen_utc,last_seen_utc,event_count,summary_key,
-                    actor,target,source,method,outcome,fields
+                select {{activityColumns}}
                 from ({{sourceSql}}) scoped
             ),
-            activity_source as ({{activitySource}}),
+            activity_source as ({{activitySource}}){{programHistory}},
             observations as materialized (
                 select event.station_key,event.id,nullif(summary_key,'') as summary_key,event_id,event.channel,provider_name,first_seen_utc,last_seen_utc,event_count,
                        case event_id when 4688 then nullif(btrim(fields->>'NewProcessName'),'-')
@@ -186,22 +231,23 @@ internal static partial class WorkstationActivityReader
                        fields->>'DeviceId' as device_id,coalesce(fields->>'ClassName',fields->>'ClassId') as device_class,
                        coalesce(method#>>'{$principals,TargetSid}',method#>>'{$principals,TargetUserSid}') as group_sid,
                        method#>>'{$principals,TargetDomainName}' as target_domain
-                from activity_source event
+                from (select * from activity_source{{(groupLaunches ? " union all select * from launch_history" : "")}}) event
                 cross join lateral (
                     select {{Principal("TargetUserName")}} as target_name, {{Principal("SubjectUserName")}} as subject_name,
                         {{Principal("SubjectDomainName")}} as subject_domain,
                         {{Principal("TargetDomainName")}} as account_target_domain,
                         nullif({{Principal("TargetUserSid")}},'S-1-0-0') as target_sid,
                         nullif({{Principal("SubjectUserSid")}},'S-1-0-0') as subject_sid,
-                        nullif(nullif(nullif(btrim(event.actor),''),'-'),'S-1-0-0') as reported_actor,
+                        nullif({{Present("event.actor")}},'S-1-0-0') as reported_actor,
                         case when strpos(event.target,chr(92))>0 or strpos(event.target,'@')>0
-                            then btrim(event.target) end as reported_target
+                            then btrim(event.target) end as legacy_account_target
                     offset 0
                 ) principal
                 cross join lateral (
                     select case when event_id=4688 and target_name is null and target_sid is null
                                 then coalesce(subject_name,case when reported_actor !~* '^S-1-' then reported_actor end)
-                                when event_id in (4624,4625) then coalesce(target_name,reported_target,case when reported_actor !~* '^S-1-' then reported_actor end)
+                                when event_id in (4624,4625) then coalesce(target_name,legacy_account_target,
+                                    case when reported_actor !~* '^S-1-' then reported_actor end)
                                 else target_name end as account_name,
                            case when event_id=4688 and target_name is null and target_sid is null
                                 then subject_domain else account_target_domain end as account_domain,

@@ -3,10 +3,10 @@ using System.Text.Json.Nodes;
 using Npgsql;
 using Sli.Server.Ad;
 using Sli.Server.Problems;
-using Sli.Server.Semantic;
 using Sli.Server.Storage.Direct;
 using Sli.Server.Tests.Agents;
 using Sli.Server.Tests.Reporting;
+using Sli.Server.Tests.Semantic;
 using Xunit;
 
 namespace Sli.Server.Tests.Storage;
@@ -81,8 +81,8 @@ public sealed class DbLoadIndexesPostgresTests(ITestOutputHelper output)
         const string pending = "select exists(select 1 from semantic_processing_outbox where job_kind='normalize_event' and status in ('queued','leased'))";
         await Measure(db,"before pending",pending,[],ct);
         await Measure(db,"before problems",bundle,args,ct);
-        await Measure(db,"before decisions",SemanticProducerBackfill.SelectionSql,DecisionArgs(),ct);
-        var decisionsBefore=await JsonRows(db,SemanticProducerBackfill.SelectionSql,DecisionArgs(),ct);
+        await Measure(db,"before decisions",SemanticBackfillLowerBoundTests.LegacySelectionSql,DecisionArgs(),ct);
+        var decisionsBefore=await JsonRows(db,SemanticBackfillLowerBoundTests.LegacySelectionSql,DecisionArgs(),ct);
         // Only the three real importer-attested fixture rows are candidates.
         // Bulk SQL rows without packet proof must stay outside semantic reads.
         Assert.Equal(rows.Select(r=>r.EventId).Order(),decisionsBefore.Select(n=>n!["id"]!.GetValue<long>()));
@@ -99,8 +99,8 @@ public sealed class DbLoadIndexesPostgresTests(ITestOutputHelper output)
         await Measure(db,"after pending",pending,[],ct);
         await Measure(db,"after problems",bundle,args,ct);
         await Measure(db,"after problems warm",bundle,args,ct);
-        await Measure(db,"after decisions",SemanticProducerBackfill.SelectionSql,DecisionArgs(),ct);
-        Assert.True(JsonNode.DeepEquals(decisionsBefore,await JsonRows(db,SemanticProducerBackfill.SelectionSql,DecisionArgs(),ct)));
+        await Measure(db,"after decisions",SemanticBackfillLowerBoundTests.LegacySelectionSql,DecisionArgs(),ct);
+        Assert.True(JsonNode.DeepEquals(decisionsBefore,await JsonRows(db,SemanticBackfillLowerBoundTests.LegacySelectionSql,DecisionArgs(),ct)));
         Assert.True(JsonNode.DeepEquals(before,await JsonRows(db,bundle,args,ct)));
         Assert.True(JsonNode.DeepEquals(reviewBefore,await JsonRows(db,"select id,semantic_finding_review_v160(id) as hint from findings where id<=4 order by id",[],ct)));
         // Rollback preserves every source/job/decision and removes only the new capability.

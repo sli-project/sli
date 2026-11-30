@@ -65,12 +65,27 @@ it("keeps the selected scan in the URL and shows resource descendants in Actions
   expect(screen.queryByRole("table")).toBeNull();
 });
 
-it("renders an equal snapshot comparison as a single status", () => {
+it("shows only the result for equal retained snapshots with no collected SMB descriptor", async () => {
+  const previous = "00000000-0000-4000-8000-000000000002";
   const before = observation(), after = observation();
-  render(<FileAuditComparison comparison={{ state: "available", reason: null, identity_basis: "path", before, after }} pageSize={50}/>);
-  expect(screen.getByRole("status").textContent).toBe(t("file-audit.compare.no_differences"));
+  before.snapshot = { ...before.snapshot, id: previous, scan_id: "prior-scan", observed_at: "2026-11-23T10:00:00Z" };
+  before.share.dacl = after.share.dacl = { state: "missing", raw: null, aces: [] };
+  state.detail.mockImplementation(async (_key: string, _id: string, params: URLSearchParams) => {
+    const result = response();
+    result.collections!.snapshots = [before.snapshot, after.snapshot];
+    if (params.has("compare_snapshot_id"))
+      result.detail!.comparison = { state: "available", reason: null, identity_basis: "file_id", before, after };
+    return result;
+  });
+  window.history.replaceState({}, "", window.location.href + "&object_tab=comparison");
+  mount();
+  await screen.findByText(t("file-audit.compare.no_differences"));
   expect(screen.queryByRole("table")).toBeNull();
+  expect(screen.queryByRole("combobox")).toBeNull();
+  expect(screen.queryByRole("button", { name: t("file-audit.compare.before") })).toBeNull();
   expect(screen.queryByRole("checkbox")).toBeNull();
+  expect(screen.queryByText(t("file-audit.acl.descriptor"))).toBeNull();
+  expect(screen.queryByRole("link", { name: t("file-audit.compare.path_events") })).toBeNull();
 });
 
 it("opens populated folders on demand and displays a single decoded audit entry", async () => {
@@ -78,8 +93,10 @@ it("opens populated folders on demand and displays a single decoded audit entry"
   state.detail.mockImplementation(async () => {
     const result = response();
     const audit = { ...result.detail!.object!.dacl.aces[0], type: "audit" as const, sid: "S-1-1-0",
-      ace_type: "AU", mask: null, mask_raw: "CCDCLCDTSDWDWO" };
-    result.detail!.object!.sacl = { state: "complete", raw: "S:", aces: [audit, { ...audit, ordinal: 2 }] };
+      ace_type: "AU", mask: 0xd0047, mask_raw: "CCDCLCDTSDWDWO",
+      flags: ["SA", "CI"], flags_raw: "SACI", raw: "(AU;SACI;CCDCLCDTSDWDWO;;;WD)" };
+    result.detail!.object!.sacl = { state: "complete", raw: "S:", aces: [audit,
+      { ...audit, ordinal: 2, mask_raw: "0x000d0047", flags: ["CI", "SA"], flags_raw: "CISA", raw: "(AU;CISA;0x000d0047;;;S-1-1-0)" }] };
     result.collections!.objects = [
       { path, object_type: "directory" }, { path: `${path}\\example.txt`, object_type: "file" }, { path: folder, object_type: "directory" },
       ...Array.from({ length: 11 }, (_, i) => ({ path: `${folder}\\example-${i + 1}.txt`, object_type: "file" })),
@@ -176,6 +193,7 @@ it("opens comparison on the prior scan when entered directly and excludes contin
       before.snapshot = { ...before.snapshot, id: previous, observed_at: "2026-11-24T09:40:15Z" };
       before.object!.dacl.aces[0].mask = 0x1301bf;
       before.object!.dacl.aces[0].raw = "changed-ace";
+      before.object!.dacl.raw = "changed-descriptor";
       result.detail!.comparison = { state: "available", reason: null, identity_basis: "file_id", before, after: observation() };
     }
     return result;

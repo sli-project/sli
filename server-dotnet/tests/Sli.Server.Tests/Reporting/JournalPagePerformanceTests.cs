@@ -119,7 +119,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.InstallAsync(ct, throughVersion: 507);
+        await fixture.InstallAsync(ct, throughVersion: 516);
         var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
         await SeedAsync(fixture, end, ct);
         await using (var db = await fixture.Pg.OpenAsync(ct))
@@ -142,7 +142,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
             await PostCollectionPostgres.Sql(db, "alter role adlog_storage_migrator login", ct);
         }
 
-        string migration = MigrationDirectory.Read(515).Single(item => item.Version == 515).Path;
+        string migration = MigrationDirectory.Read(518).Single(item => item.Version == 518).Path;
         await fixture.Pg.ApplyFileAsync(migration, "adlog_storage_migrator", ct);
 
         // The installed application reuses pooled connections across report reads.

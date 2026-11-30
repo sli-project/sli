@@ -96,7 +96,9 @@ public sealed class PasswordThroughputPostgresTests(ITestOutputHelper output)
 
         await RunWorker();
         await Ingest(2, eventsPerHour);
-        await PostCollectionPostgres.Sql(owner, "analyze event_hot", ct);
+        // Refresh the detector inputs without evaluating journal search index expressions.
+        await PostCollectionPostgres.Sql(owner,
+            "analyze event_hot (time_created_utc, event_id, event_kind, domain_id, source_sha256, method)", ct);
         await using (var volumes = new NpgsqlCommand("""
             select count(*) filter (where event_kind=4625),count(*) filter (where event_kind=4776),
                    count(distinct method#>>'{$principals,IpAddress}') filter (where event_kind=4625),

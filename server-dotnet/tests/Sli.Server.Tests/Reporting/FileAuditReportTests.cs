@@ -255,8 +255,8 @@ public sealed class FileAuditReportTests
             Assert.Equal("server_file_activity",body["coverage"]!["supported_collection_mode"]!.GetValue<string>());
             if (tab == "actions")
             {
-                Assert.Equal(115,body["filtered_count"]!.GetValue<int>());
                 var items = body["items"]!.AsArray().OfType<JsonObject>().ToArray();
+                Assert.Equal(items.Length,body["filtered_count"]!.GetValue<int>());
                 var rename = Assert.Single(items, r => r["operation"]?.ToString()=="rename");
                 Assert.Equal(root + @"\item-1.txt",rename["old_path"]?.GetValue<string>());
                 Assert.Equal(root + @"\item-1.txt.moved",rename["path"]?.GetValue<string>());
@@ -265,12 +265,14 @@ public sealed class FileAuditReportTests
                 var checks = items.Where(r => r["operation"]?.ToString()=="access_check").ToArray();
                 Assert.Equal(2,checks.Length);
                 Assert.All(checks, denied => Assert.Equal("failure",denied["outcome"]?.GetValue<string>()));
-                var writes = items.Where(r => r["operation"]?.ToString()=="write").ToArray();
-                Assert.Equal(110,writes.Length);
-                Assert.All(writes, r => {
-                    Assert.Equal(problem,r["problem_id"]?.GetValue<long>());
-                    Assert.Equal(@"example.test\FixtureAdmin",r["subject_name"]?.GetValue<string>());
-                });
+                var burst = Assert.Single(items,r => r["record_unit"]?.GetValue<string>()=="file_burst");
+                Assert.Equal(problem,burst["problem_id"]?.GetValue<long>());
+                Assert.Equal(@"example.test\FixtureAdmin",burst["subject_name"]?.GetValue<string>());
+                Assert.Equal(110,burst["count"]!.GetValue<int>());
+                var paths = burst["burst"]!["files"]!.AsArray().OfType<JsonObject>()
+                    .Select(row => row["path"]!.GetValue<string>());
+                var expected = Enumerable.Range(0,110).Select(index => $@"{root}\{(index < 70 ? "item" : "new")}-{index}.txt");
+                Assert.Equal(expected.Order(StringComparer.Ordinal),paths.Order(StringComparer.Ordinal));
                 Assert.Null(rename["problem_id"]);
                 var oldPath = Uri.EscapeDataString(root + @"\item-1.txt");
                 using var oldName = await host.Client.GetAsync($"/api/v2/reports/{key}/data?{filter}&operation=rename&path={oldPath}",ct);
@@ -322,10 +324,12 @@ public sealed class FileAuditReportTests
         using var result = await host.Client.GetAsync($"/api/v2/reports/file-audit.actions/data?period=custom&from={from}&to={to}&source_kind=server&path={Uri.EscapeDataString(path)}",ct);
         Assert.Equal(HttpStatusCode.OK,result.StatusCode);
         var rows = (await ReportFixture.Body(result))["items"]!.AsArray();
-        var rename = Assert.Single(rows,row => row!["operation"]?.ToString()=="rename")!;
-        Assert.Equal(path,rename["old_path"]!.ToString());
+        var burst = Assert.IsType<JsonObject>(Assert.Single(rows));
+        Assert.Equal("file_burst",burst["record_unit"]?.GetValue<string>());
+        var files = burst["burst"]!["files"]!.AsArray();
+        var rename = Assert.Single(files,row => row!["operation"]?.ToString()=="rename" && row["old_path"]?.ToString()==path)!;
         Assert.Equal(path+".locked",rename["path"]!.ToString());
-        Assert.DoesNotContain(rows,row => row!["operation"]?.ToString() is "delete_right" or "access_check");
+        Assert.DoesNotContain(files,row => row!["operation"]?.ToString() is "delete_right" or "access_check");
     }
 
     internal static async Task CheckNativePermissionChanges(SqlPostgresFixture fixture, NpgsqlConnection owner,

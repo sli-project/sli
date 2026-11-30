@@ -693,29 +693,9 @@ public class FileAuditConsumerDatabaseTests
               and result#>>'{details,distinct_files}'='110' and result#>>'{details,threshold}'='100'
               and result#>>'{details,window_seconds}'='300' and finding_id is not null
             """,ct));
-        // Real attested AD inputs exercise both outbox lanes. The file detector
-        // consumes the native file results in the same cycle as the live claim.
-        var fresh = DateTimeOffset.UtcNow.AddSeconds(-30);
-        var adEvents = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [1102, 1102, 1102],
-            nativeTimestamps: [SemanticJson.Stamp(fresh.AddMinutes(-30)), SemanticJson.Stamp(fresh.AddMinutes(-29)), SemanticJson.Stamp(fresh)]);
-        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, adEvents, ct);
         await using var worker = new NpgsqlConnection(fixture.Dsn("sli_semantic_login"));
         await worker.OpenAsync(ct);
         await PostCollectionPostgres.Sql(worker,"set role adlog_semantic_worker",ct);
-        var produced = await SemanticProducerBackfill.RunAsync(worker, SemanticRuntimeSettings.FindingsMode, 3, ct);
-        Assert.Equal(1, produced.Number("live_queued"));
-        Assert.Equal(2, produced.Number("backfill_queued"));
-        Assert.Equal(150_001, await Number(owner, "select count(*) from semantic_processing_outbox where status='queued'", ct));
-        // At the head of the historical lane, these rows have real source proof.
-        await PostCollectionPostgres.Sql(owner, """
-            update semantic_processing_outbox set available_at='1999-01-01 00:00:00+00'::timestamptz
-                + source_event_id*interval '1 millisecond'
-            where source_event_id>=900001
-            """, ct);
-        var production = new SemanticProduction(null!, new(true, true, false, true, true, true), SemanticRuntimeSettings.FindingsMode, 1);
-        Assert.Equal(1, (await production.ProcessOutbox(worker, ct, prioritizeLive: true)).Number("completed"));
-        Assert.Equal(adEvents[2].EventId, await Number(owner, "select source_event_id from semantic_processing_outbox where status='completed'", ct));
-
         await using (var tx = await worker.BeginTransactionAsync(ct))
         {
             var sourceBinding = (await new SemanticSession(worker,tx).QueryAsync("""
@@ -746,6 +726,28 @@ public class FileAuditConsumerDatabaseTests
         }
         await fixture.Pg.ApplyFileAsync(episodes, null, ct);
         Assert.Equal(1, await Number(owner,"select count(*) from semantic_file_ransom_episodes where incomplete and sealed",ct));
+        foreach (var migration in MigrationDirectory.Read(465))
+            await fixture.Pg.ApplyFileAsync(migration.Path, null, ct);
+
+        // Real attested AD inputs exercise both outbox lanes. The file detector
+        // uses the same outbox worker that claims the live event.
+        var fresh = DateTimeOffset.UtcNow.AddSeconds(-30);
+        var adEvents = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [1102, 1102, 1102],
+            nativeTimestamps: [SemanticJson.Stamp(fresh.AddMinutes(-30)), SemanticJson.Stamp(fresh.AddMinutes(-29)), SemanticJson.Stamp(fresh)]);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, adEvents, ct);
+        var produced = await SemanticProducerBackfill.RunAsync(worker, SemanticRuntimeSettings.FindingsMode, 3, ct);
+        Assert.Equal(1, produced.Number("live_queued"));
+        Assert.Equal(2, produced.Number("backfill_queued"));
+        Assert.Equal(150_001, await Number(owner, "select count(*) from semantic_processing_outbox where status='queued'", ct));
+        // At the head of the historical lane, these rows have real source proof.
+        await PostCollectionPostgres.Sql(owner, """
+            update semantic_processing_outbox set available_at='1999-01-01 00:00:00+00'::timestamptz
+                + source_event_id*interval '1 millisecond'
+            where source_event_id>=900001
+            """, ct);
+        var production = new SemanticProduction(null!, new(true, true, false, true, true, true), SemanticRuntimeSettings.FindingsMode, 1);
+        Assert.Equal(1, (await production.ProcessOutbox(worker, ct, prioritizeLive: true)).Number("completed"));
+        Assert.Equal(adEvents[2].EventId, await Number(owner, "select source_event_id from semantic_processing_outbox where status='completed'", ct));
         await using (var tx = await worker.BeginTransactionAsync(ct))
         {
             var diagnostics = new DetectionDiagnostics();

@@ -47,8 +47,9 @@ public sealed class NativeWorkstationsReportPostgresTests
             select 9270000+n,@at-n*interval '30 seconds',case when n<=42 then 4625 else 4624 end,domain_id,hostname,
                 jsonb_build_object('$server_id',id,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
                     '$origin',jsonb_build_object('plugin_id','sli.workstations','source_instance_id',@source),
-                    '$principals',jsonb_build_object('TargetUserName','-')),
-                '{}'::jsonb,jsonb_build_object('TargetUserName',case when n%3=0 then 'sam' else 'alex' end,
+                    '$principals',jsonb_build_object('TargetUserName','-'))
+                    || case when n=1 then '{"TargetUserName":"alex"}'::jsonb else '{}'::jsonb end,
+                '{}'::jsonb,jsonb_build_object('TargetUserName',case when n=1 then null when n%3=0 then 'sam' else 'alex' end,
                     'TargetDomainName','WS-WORKSPACE-001','LogonType','2')
             from servers cross join generate_series(1,2406) n where hostname=@host;
             insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
@@ -99,6 +100,9 @@ public sealed class NativeWorkstationsReportPostgresTests
         Assert.Equal(63000L, card["detail"]!["activity"]!["programs"]!.AsArray()
             .Where(row => row.Text("name")!.StartsWith("app-", StringComparison.Ordinal))
             .Sum(row => row!["count"]!.GetValue<long>()));
+        var program = Assert.Single(card["detail"]!["activity"]!["programs"]!.AsArray(), row => row.Text("name") == "app-0.exe")!;
+        Assert.Equal(2, program["paths"]!.AsArray().Count);
+        Assert.Null(program.Text("severity"));
         var logons = card["detail"]!["activity"]!["logons"]!.AsArray().Where(row => row.Text("type") == "2").ToArray();
         Assert.Equal(new[] { @"WS-WORKSPACE-001\alex", @"WS-WORKSPACE-001\sam" }, logons.Select(row => row.Text("account")).Order());
         Assert.Equal(2406L, logons.Sum(row => row!["count"]!.GetValue<long>()));
@@ -338,7 +342,8 @@ public sealed class NativeWorkstationsReportPostgresTests
         Assert.Equal(46L, allEvents["events"]!["items"]!.AsArray().Sum(row => row!.Number("event_count")));
         var program = Assert.Single(activity["programs"]!.AsArray())!;
         Assert.Equal(@"C:\Users\example\AppData\Local\Editor\bin\987654fa\editor.exe", program.Text("path"));
-        Assert.Equal("low", program.Text("severity"));
+        Assert.Null(program.Text("severity"));
+        Assert.Equal(2, program["paths"]!.AsArray().Count);
         Assert.Equal(5L, program["count"]!.GetValue<long>());
         Assert.Contains(@"WS-WORKSPACE-001\user", program["users"]!.AsArray().Select(user => user!.ToString()));
         var logons = activity["logons"]!.AsArray();
