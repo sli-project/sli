@@ -43,10 +43,42 @@ public sealed class EventReportBoundaryTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_lockout_card_names_the_caller_computer_windows_records_as_target_domain(bool mappedByWriter)
+    {
+        // 4740 has no CallerComputerName item: Windows puts the caller in TargetDomainName.
+        var fields = new JsonObject();
+        if (mappedByWriter) fields["CallerComputerName"] = "WS-ПРИМЕР";
+        var row = EventReadService.ShortRow(new JsonObject
+        {
+            ["event_id"] = 4740,
+            ["channel"] = "Security",
+            ["provider_name"] = "Microsoft-Windows-Security-Auditing",
+            ["actor"] = "S-1-5-18",
+            ["target"] = "S-1-5-21-100000001-200000002-300000003-1105",
+            ["fields"] = fields.ToJsonString(),
+            ["method"] = new JsonObject
+            {
+                ["$principals"] = new JsonObject
+                {
+                    ["SubjectUserSid"] = "S-1-5-18", ["SubjectUserName"] = "DC01$", ["SubjectDomainName"] = "EXAMPLE",
+                    ["TargetSid"] = "S-1-5-21-100000001-200000002-300000003-1105",
+                    ["TargetUserName"] = "analyst", ["TargetDomainName"] = "WS-ПРИМЕР",
+                },
+            }.ToJsonString(),
+        });
+
+        var facts = EventDetailProjection.Normalize(row, [])["card_facts"]!;
+        Assert.Equal(@"EXAMPLE\analyst", facts["account"]?.GetValue<string>());
+        Assert.Equal("WS-ПРИМЕР", facts["workstation"]?.GetValue<string>());
+        Assert.Equal("WS-ПРИМЕР", row["event_data"]?["CallerComputerName"]?.GetValue<string>());
+    }
+
+    [Theory]
     [InlineData(4624, "EXAMPLE", "EXAMPLE\\Аnalyst", "WS-EXAMPLE")]
     [InlineData(4625, "EXAMPLE", "EXAMPLE\\Аnalyst", "WS-EXAMPLE")]
     [InlineData(4776, null, "Аnalyst", "WS-CREDENTIAL")]
-    [InlineData(4740, "EXAMPLE", "EXAMPLE\\Аnalyst", "WS-EXAMPLE")]
     public void Card_facts_read_target_names_from_postgres_short_rows(
         int eventId, string? domain, string account, string workstation)
     {

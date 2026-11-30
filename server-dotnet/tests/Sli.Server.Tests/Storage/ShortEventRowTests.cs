@@ -49,6 +49,18 @@ public sealed class ShortEventRowTests
         Assert.DoesNotContain("<synthetic>", JsonSerializer.Serialize(row));
     }
 
+    [Fact]
+    public void Lockout_keeps_the_caller_computer_windows_records_as_target_domain()
+    {
+        var row = Assert.IsType<ShortEventRow>(Project(Native(4740, new()
+        {
+            ["TargetUserName"] = "analyst", ["TargetDomainName"] = "WS-ПРИМЕР", ["TargetSid"] = TargetSid,
+            ["SubjectUserSid"] = "S-1-5-18", ["SubjectUserName"] = "DC01$", ["SubjectDomainName"] = "EXAMPLE",
+        })));
+        Assert.Equal("WS-ПРИМЕР", row.Fields["CallerComputerName"]);
+        Assert.Equal(TargetSid, row.Target);
+    }
+
     [Theory]
     [InlineData(4648)]
     [InlineData(4769)]
