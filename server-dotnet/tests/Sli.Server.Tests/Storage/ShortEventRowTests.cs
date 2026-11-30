@@ -54,10 +54,10 @@ public sealed class ShortEventRowTests
     {
         var row = Assert.IsType<ShortEventRow>(Project(Native(4740, new()
         {
-            ["TargetUserName"] = "analyst", ["TargetDomainName"] = "USER-ПК", ["TargetSid"] = TargetSid,
+            ["TargetUserName"] = "analyst", ["TargetDomainName"] = "WS-ПРИМЕР", ["TargetSid"] = TargetSid,
             ["SubjectUserSid"] = "S-1-5-18", ["SubjectUserName"] = "DC01$", ["SubjectDomainName"] = "EXAMPLE",
         })));
-        Assert.Equal("USER-ПК", row.Fields["CallerComputerName"]);
+        Assert.Equal("WS-ПРИМЕР", row.Fields["CallerComputerName"]);
         Assert.Equal(TargetSid, row.Target);
     }
 

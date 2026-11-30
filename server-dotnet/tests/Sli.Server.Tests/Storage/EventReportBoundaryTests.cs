@@ -49,7 +49,7 @@ public sealed class EventReportBoundaryTests
     {
         // 4740 has no CallerComputerName item: Windows puts the caller in TargetDomainName.
         var fields = new JsonObject();
-        if (mappedByWriter) fields["CallerComputerName"] = "USER-ПК";
+        if (mappedByWriter) fields["CallerComputerName"] = "WS-ПРИМЕР";
         var row = EventReadService.ShortRow(new JsonObject
         {
             ["event_id"] = 4740,
@@ -62,17 +62,17 @@ public sealed class EventReportBoundaryTests
             {
                 ["$principals"] = new JsonObject
                 {
-                    ["SubjectUserSid"] = "S-1-5-18", ["SubjectUserName"] = "LAB-DC01$", ["SubjectDomainName"] = "LAB",
+                    ["SubjectUserSid"] = "S-1-5-18", ["SubjectUserName"] = "DC01$", ["SubjectDomainName"] = "EXAMPLE",
                     ["TargetSid"] = "S-1-5-21-100000001-200000002-300000003-1105",
-                    ["TargetUserName"] = "analyst", ["TargetDomainName"] = "USER-ПК",
+                    ["TargetUserName"] = "analyst", ["TargetDomainName"] = "WS-ПРИМЕР",
                 },
             }.ToJsonString(),
         });
 
         var facts = EventDetailProjection.Normalize(row, [])["card_facts"]!;
-        Assert.Equal(@"LAB\analyst", facts["account"]?.GetValue<string>());
-        Assert.Equal("USER-ПК", facts["workstation"]?.GetValue<string>());
-        Assert.Equal("USER-ПК", row["event_data"]?["CallerComputerName"]?.GetValue<string>());
+        Assert.Equal(@"EXAMPLE\analyst", facts["account"]?.GetValue<string>());
+        Assert.Equal("WS-ПРИМЕР", facts["workstation"]?.GetValue<string>());
+        Assert.Equal("WS-ПРИМЕР", row["event_data"]?["CallerComputerName"]?.GetValue<string>());
     }
 
     [Theory]
