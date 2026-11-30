@@ -104,9 +104,14 @@ left join lateral (
             union all
             select state.key,state.value from jsonb_array_elements(snapshot.payload_json->'gpos') as policy
             cross join lateral jsonb_each(policy->'source_states') as state
+            union all
+            select 'acl', '{"status":"not_collected"}'::jsonb
+            where not (snapshot.payload_json ? 'acl')
+              and jsonb_array_length(snapshot.payload_json->'gpos') > 0
         ) states
         where value->>'status' in ('failed','access_denied','parse_error','missing_in_source','partial')
            or (value->>'status'='no_record' and key in ('gpt','sysvol_gpt'))
+           or (key='acl' and value->>'status' in ('not_collected','not_evaluated','no_record'))
     ) missing
     where source in ('gpc_directory','gpo_reports','sysvol_gpt','wmi_filters','acl','links','permissions')
 ) failures on true

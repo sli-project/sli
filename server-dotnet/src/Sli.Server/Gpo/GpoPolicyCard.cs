@@ -133,18 +133,29 @@ internal static class GpoPolicyCard
 
     static JsonArray Aces(JsonObject snapshot, string policyId, JsonArray permissions)
     {
-        var names = permissions.OfType<JsonObject>().Where(row => row.Text("trustee_name").Length > 0)
+        var names = permissions.OfType<JsonObject>()
+            .Where(row => row.Text("trustee_sid").Length > 0 && IsName(row.Text("trustee_name")))
             .ToLookup(row => row.Text("trustee_sid"), row => row.Text("trustee_name"), StringComparer.OrdinalIgnoreCase);
         return Array(snapshot.Rows("acl").Where(row => row.Text("gpo_id") == policyId)
             .OrderBy(row => row.Number("ace_index")).Select(ace =>
             {
                 var row = Project(ace, "id", "ace_index", "trustee_sid", "inherited", "access_mask", "object_type", "propagation_flags");
-                row["trustee_name"] = Bounded(ace.Text("trustee_name").Length > 0
-                    ? ace["trustee_name"] : JsonValue.Create(names[ace.Text("trustee_sid")].FirstOrDefault()));
+                var observedName = ace.Text("trustee_name");
+                var matches = names[ace.Text("trustee_sid")].Distinct(StringComparer.OrdinalIgnoreCase).Take(2).ToArray();
+                row["trustee_name"] = Bounded(JsonValue.Create(IsName(observedName) ? observedName
+                    : matches.Length == 1 ? matches[0] : null));
                 row["denied"] = ace.Text("access_control_type") switch { "Allow" => false, "Deny" => true, _ => (bool?)null };
                 row["rights"] = Array(GpoEffectiveAccess.Rights(ace).Select(right => (JsonNode)JsonValue.Create(right)!));
                 return row;
             }));
+        static bool IsName(string value)
+        {
+            var name = value.Trim();
+            return name.Length > 0 && !name.StartsWith("S-1-", StringComparison.OrdinalIgnoreCase)
+                && !name.StartsWith("CN=", StringComparison.OrdinalIgnoreCase)
+                && !name.StartsWith("OU=", StringComparison.OrdinalIgnoreCase)
+                && !name.StartsWith("DC=", StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     static bool Displayable(JsonObject change) => (change.Text("object_type"), change.Text("field")) switch

@@ -146,7 +146,8 @@ it("keeps source failures off policy rows and labels each part's status icon", a
   const row = await screen.findByRole("row", { name: /Linked policy/ });
   expect(row.textContent).not.toMatch(/Required source could not be read|GPT unavailable|Enabled side without settings/);
   expect(within(row).getByRole("img", { name: "User: Enabled, no settings" }).title).toBe("User: Enabled, no settings");
-  expect(within(row).getByRole("img", { name: "Computer: Enabled" })).toBeTruthy();
+  expect(within(row).getByRole("img", { name: "Computer: Enabled" }).textContent).toContain("Computer");
+  expect(within(row).getByRole("img", { name: "User: Enabled, no settings" }).textContent).toContain("User");
   const updated = await screen.findByRole("row", { name: /Updated policy/ });
   expect(within(updated).getByRole("img", { name: "User: Enabled" })).toBeTruthy();
 });
@@ -574,18 +575,46 @@ it("counts grouped links, retains inheritance exceptions and marks exact repeats
   cardLinks = [
     direct, { ...direct, id: "repeat:root", link_id: "repeat" },
     { ...direct, id: "link:work", scope_name: "Workstations", scope_type: "ou", inherited: true },
-    { ...direct, id: "link:dev", scope_name: "Development", scope_type: "ou", inherited: true },
+    { ...direct, id: "link:dev", scope_name: "Development", scope_type: "ou", inherited: true, outcome: "unknown" },
     { ...direct, id: "link:blocked", scope_name: "Isolated", scope_type: "ou", inherited: true, outcome: "blocked" },
   ];
   openDetails("linked", "links");
   expect(await screen.findByRole("tab", { name: "Links 2" })).toBeTruthy();
   const links = within(screen.getByRole("table", { name: "Links" }));
   const linked = links.getByRole("row", { name: /Linked to domain example.test ×2/ });
-  const descendants = within(linked).getByText("Inheriting organizational units (2)");
+  const descendants = within(linked).getByText("Inherited links ×2");
+  expect(links.queryByText("Not collected")).toBeNull();
   expect(descendants.closest("details")?.open).toBe(false);
   expect(within(linked).getByText("Development")).toBeTruthy();
   expect(links.getByRole("row", { name: /Isolated.*Inheritance blocked/ })).toBeTruthy();
   expect(links.queryByRole("columnheader", { name: "Order" })).toBeNull();
+});
+
+it("uses a dash for an unavailable right while keeping the named subject", async () => {
+  aces = [{ id: "unavailable-right", trustee_name: "Example Operators", denied: null }];
+  openDetails("linked", "rights");
+  const table = within(await screen.findByRole("table", { name: "Permissions" }));
+  const row = table.getByRole("row", { name: /Example Operators/ });
+  expect(within(row).getByRole("cell", { name: "—" })).toBeTruthy();
+  expect(table.queryByText(/not collected/i)).toBeNull();
+});
+
+it("uses Windows parameter labels and the same count for known group lists", async () => {
+  setLocale("ru");
+  const names = ["Expiration Date", "Issued To", "Options", "Allow New CAs", "Require UPNNaming Constraints", "Trust Third Party CAs"];
+  projectedSettings = [
+    ...names.map((setting_name, index) => ({ id: String(index), side: "computer", category: "EFSRecovery Agent", setting_name })),
+    { id: "group-right", side: "computer", category: "User Rights Assignment", setting_name: "SeBackupPrivilege",
+      value_display: "BUILTIN\\Backup Operators\nNT AUTHORITY\\Authenticated Users\nEveryone" },
+  ];
+  openDetails();
+  const table = within(await screen.findByRole("table", { name: "Настройки" }));
+  for (const name of names) expect(table.queryByRole("button", { name })).toBeNull();
+  for (const name of ["Срок действия", "Кому выдан", "Параметры сертификата", "Разрешить новые центры сертификации",
+    "Требовать ограничения имён участников-пользователей (UPN)", "Доверять сторонним центрам сертификации"]) {
+    expect(table.getByRole("button", { name })).toBeTruthy();
+  }
+  expect(table.getByText("3 группы")).toBeTruthy();
 });
 
 it("displays named security settings and omits certificate blobs, masked values and duplicate rows", async () => {

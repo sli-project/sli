@@ -36,7 +36,7 @@ export function PolicyParts({ policy }: {
     const label = t("reports.gpo.part_state", { part: t(`reports.gpo.${side}`), state: t(`reports.gpo.${state}`) });
     return <span key={side} role="img" aria-label={label} title={label}
       className={`sli-ds-cell-with-icon${state === "configured_enabled" ? " sli-ds-text-success" : ""}`}>
-      <Icon name={side}/><Icon name={partStateIcons[state]}/>
+      <Icon name={side}/>{t(`reports.gpo.${side}`)}<Icon name={partStateIcons[state]}/>
     </span>;
   })}</span>;
 }
@@ -65,7 +65,7 @@ function scopeName(row: LinkRow) {
 
 function wmiFilter(row: LinkRow) {
   if (!row.wmi_filter_id && !row.wmi_name) return "—";
-  const summary = boundedGpoText(row.wmi_name) || t("reports.gpo.not_observed");
+  const summary = boundedGpoText(row.wmi_name) || "—";
   return <>{summary}{row.wmi_queries?.length ? <details><summary>{t("reports.gpo.raw_data")}</summary>
     <ul>{row.wmi_queries.map((query, index) => <li key={index}>{boundedGpoText(query)}</li>)}</ul>
   </details> : null}</>;
@@ -98,19 +98,22 @@ export function PolicyLinks({ rows, policy, unavailable, truncated }: {
 
 type LinkGroup = { row: LinkRow; inherited: LinkRow[]; copies: number };
 
+function isBlockedLink(row: LinkRow) {
+  return row.inherited === true && (row.outcome === "blocked"
+    || row.inheritance_blocked === true && row.enforced !== true && row.outcome !== "linked");
+}
+
 export function groupPolicyLinks(rows: LinkRow[]) {
   const direct = new Map(rows.filter((row) => !row.inherited).map((row) => [row.link_id || row.id, row]));
   const groups = new Map<string, LinkGroup>();
-  const inheritance = (row: LinkRow) => row.outcome === "blocked" || row.outcome === "unknown"
-    ? row.outcome : row.inheritance_blocked && row.outcome !== "linked" ? "blocked" : undefined;
   for (const row of rows) {
     const source = direct.get(row.link_id ?? "");
-    const attached = row.inherited && source && row.enabled === true && !inheritance(row) && row.enabled === source.enabled
+    const attached = row.inherited && source && !isBlockedLink(row) && row.enabled === source.enabled
       && row.enforced === source.enforced && row.order === source.order;
     const root = attached ? source : row;
     const scope = root.scope_dn || root.path || (root.scope_type === "domain" ? root.scope_name : root.id);
     const key = JSON.stringify([scope, root.scope_type, root.inherited,
-      root.enabled, root.enforced, root.order, inheritance(root), root.wmi_filter_id, root.wmi_name, root.wmi_queries,
+      root.enabled, root.enforced, root.order, isBlockedLink(root), root.wmi_filter_id, root.wmi_name, root.wmi_queries,
       root.inherited ? root.link_id : undefined]);
     const group = groups.get(key) ?? { row: root, inherited: [], copies: 0 };
     if (attached) {
@@ -134,18 +137,17 @@ export function PolicyCardLinks({ groups, unavailable }: { groups: LinkGroup[]; 
         const descendants = [...new Map(inherited.map((child) => [child.scope_dn || child.id, child])).values()];
         return <>{type === "domain" && !row.inherited ? t("reports.gpo.linked_domain", { scope }) : scope}
           {copies > 1 && <> ×{copies}</>}
-          {descendants.length > 0 && <details><summary>{t("reports.gpo.inherited_ou_count", { count: descendants.length })}</summary>
+          {descendants.length > 0 && <details><summary>{t("reports.gpo.inherited_scopes")}{descendants.length > 1 && <> ×{descendants.length}</>}</summary>
             <ul>{descendants.map((child) => <li key={child.id}>{scopeName(child)}</li>)}</ul></details>}
           {row.scope_dn && <details><summary>{t("reports.gpo.raw_data")}</summary>{boundedGpoText(row.scope_dn)}</details>}
         </>;
       } },
       { key: "state", label: t("reports.gpo.link_origin"), wrap: true, render: ({ row }) => {
         const states = [
-          row.inherited && t("reports.gpo.inherited"),
+          row.inherited == null ? undefined : t(row.inherited ? "reports.gpo.inherited" : "reports.gpo.direct"),
           row.enabled === false && t("reports.gpo.configured_disabled"),
           row.enforced === true && t("reports.gpo.enforced"),
-          (row.outcome === "blocked" || row.inheritance_blocked && row.outcome !== "linked") && t(`${prefix}.blocked.label`),
-          (row.outcome === "unknown" || row.enabled == null) && t("reports.gpo.not_observed"),
+          isBlockedLink(row) && t(`${prefix}.blocked.label`),
         ].filter(Boolean);
         return states.length ? states.join(" · ") : "—";
       } },

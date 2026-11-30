@@ -199,11 +199,11 @@ export function GpoPolicyCard({ definition, domain, initial, backHref }: {
   </ReportLayout>;
 }
 
-function CardTable<Row extends { id: string }>({ caption, rows, columns, emptyContent }: {
-  caption: string; rows: Row[]; columns: TableColumn<Row>[]; emptyContent?: string;
+function CardTable<Row extends { id: string }>({ caption, rows, columns, emptyContent, showEmptyColumns }: {
+  caption: string; rows: Row[]; columns: TableColumn<Row>[]; emptyContent?: string; showEmptyColumns?: boolean;
 }) {
   return <DataTable caption={caption} rows={rows} columns={columns} rowKey={(row) => row.id} pageScroll showFooter={false}
-    emptyContent={emptyContent ?? t("reports.gpo.not_observed")}/>;
+    showEmptyColumns={showEmptyColumns} emptyContent={emptyContent ?? t("reports.gpo.not_observed")}/>;
 }
 
 function aceRights(row: Ace) {
@@ -229,8 +229,8 @@ function PolicyPermissions({ aces, permissions, sources, domainSid }: {
   const aclObserved = aces.length > 0 || sources?.acl === "observed";
   const rows: Ace[] = aclObserved ? aces : permissions;
   const source = aclObserved ? sources?.acl : sources?.permissions;
-  const table = <CardTable caption={t("reports.gpo.rights")} rows={rows}
-    emptyContent={t(source === "observed" ? "reports.gpo.permissions_empty" : "reports.gpo.not_observed")} columns={[
+  const table = <CardTable caption={t("reports.gpo.rights")} rows={rows} showEmptyColumns
+    emptyContent={source === "observed" ? t("reports.gpo.permissions_empty") : "—"} columns={[
     { key: "trustee_name", label: t("reports.gpo.trustee"), wrap: true, render: (row) =>
       <>{trusteeName(row.trustee_name, row.trustee_sid)}
         {row.trustee_sid && <details><summary>{t("reports.gpo.raw_data")}</summary>
@@ -242,7 +242,7 @@ function PolicyPermissions({ aces, permissions, sources, domainSid }: {
     { key: "permission", label: t("reports.gpo.allowed"), wrap: true, render: (row) => {
       const label = row.permission && Object.hasOwn(permissionLabels, row.permission) ? permissionLabels[row.permission] : undefined;
       const permission = aclObserved ? aceRights(row) : label && label !== "reports.gpo.permission_custom" ? t(label) : undefined;
-      if (!permission || aclObserved && row.denied == null) return t("reports.gpo.permission_details_unavailable");
+      if (!permission || aclObserved && row.denied == null) return "—";
       return <>{row.denied ? t("reports.gpo.permission_denied", { permission }) : permission}
         {!aclObserved && delegatedEdit(row) && <> <Badge tone="warning">{t("reports.gpo.can_edit")}</Badge></>}
         {row.inherited && <div className="sli-ds-text-muted">{t("reports.gpo.inherited")}</div>}
@@ -251,6 +251,15 @@ function PolicyPermissions({ aces, permissions, sources, domainSid }: {
   ]}/>;
   return source === "observed" && usesDefaultPermissions(rows, aclObserved, domainSid)
     ? <details><summary>{t("reports.gpo.default_permissions")}</summary>{table}</details> : table;
+}
+
+function principalCount(principals: string[]) {
+  const groups = principals.every((principal) => /^BUILTIN\\/i.test(principal)
+    || /^S-1-5-32-\d+$/i.test(principal) || /^(?:S-1-1-0|S-1-5-(?:9|11))$/i.test(principal)
+    || /^S-1-5-21-(?:\d+-){3}(?:51[2-9]|52[015-7]|553|57[12])$/i.test(principal)
+    || /^(?:Everyone|Authenticated Users|Enterprise Domain Controllers|Domain Admins|Enterprise Admins|Domain Users|Domain Computers|Domain Controllers|Все|Прошедшие проверку|Контроллеры домена предприятия|Администраторы домена|Администраторы предприятия|Пользователи домена|Компьютеры домена|Контроллеры домена)$/i
+      .test(principal.split("\\").at(-1) ?? ""));
+  return groups ? counted(principals.length, "groups") : t("reports.gpo.principal_count", { count: principals.length });
 }
 
 function PolicySettings({ settings, display, changes, item, policy, selectItem }: {
@@ -291,8 +300,7 @@ function PolicySettings({ settings, display, changes, item, policy, selectItem }
     </button> },
     { key: "category", label: t("reports.gpo.category"), width: "17%", wrap: true },
     { key: "value_display", label: t("reports.gpo.value"), width: "39%", wrap: true, render: (row) =>
-      row.principals.length ? row.principals.every((principal) => /^BUILTIN\\/i.test(principal))
-        ? counted(row.principals.length, "groups") : t("reports.gpo.principal_count", { count: row.principals.length })
+      row.principals.length ? principalCount(row.principals)
         : row.value_display ? <span className="sli-ds-table__value-preview">{row.value_display}</span> : t("reports.gpo.not_received") },
     ...(!side && sideCounts.every(({ count }) => count) ? [{
       key: "side", label: t("reports.gpo.component"), render: (row: Setting) => t(`reports.gpo.${row.side}`),
@@ -367,7 +375,7 @@ export function PolicyChanges({ changes, settings = [], policyNames }: {
         if (!text || text === maskedValue || isBinarySetting(change.name, text, setting?.category) || isSid(text) || isDn(text)) return undefined;
         if (change.object_type === "gpo_setting" && change.field === "value_display" && setting) {
           const formatted = displaySetting({ ...setting, value_display: text });
-          return formatted.principals.length ? t("reports.gpo.principal_count", { count: formatted.principals.length }) : formatted.value_display;
+          return formatted.principals.length ? principalCount(formatted.principals) : formatted.value_display;
         }
         return change.object_type === "gpo_setting" && /^(?:path|category|setting_name)$/.test(change.field) ? undefined : text;
       };

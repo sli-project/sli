@@ -118,6 +118,58 @@ public sealed class GpoSnapshotPostgresTests
         Assert.DoesNotContain("Second scope", await expired.Content.ReadAsStringAsync(ct));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Latest_pair_reads_bounded_buffers_with_retained_snapshots(bool restrictDomain)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await using var domainQuery = new NpgsqlCommand("select id from domains where fqdn='example.test'", db);
+        long domain = (long)(await domainQuery.ExecuteScalarAsync(ct))!;
+        await PublishVersionAsync(db, domain, 2, "600", ct);
+        Guid latest = await PublishVersionAsync(db, domain, 3, "900", ct);
+        await PostCollectionPostgres.Sql(db, """
+            insert into gpo_report_v2_source_snapshots(domain_id,source_run_id,schema_version,collector_version,
+                collection_status,source_started_at_utc,source_completed_at_utc,source_observed_at_utc,
+                gpo_count,scope_count,link_count,setting_count,permission_count,wmi_filter_count,payload_json,payload_sha256)
+            select domain_id,md5('retained-gpo-' || n)::uuid,schema_version,collector_version,collection_status,
+                source_started_at_utc-n*interval '3 minutes',source_completed_at_utc-n*interval '3 minutes',
+                source_observed_at_utc-n*interval '3 minutes',gpo_count,scope_count,link_count,setting_count,
+                permission_count,wmi_filter_count,payload_json,payload_sha256
+            from (select * from gpo_report_v2_source_snapshots order by snapshot_id limit 1) seed
+            cross join generate_series(1,6000) n;
+            analyze gpo_report_v2_source_snapshots;
+            """, ct);
+
+        long[]? domainFilter = restrictDomain ? [domain] : null;
+        await using var reader = await fixture.Pg.OpenAsync(ct, "adlog_user");
+        await using var explain = new NpgsqlCommand("explain (analyze,buffers,format json) " + GpoReadStore.PairSql, reader);
+        GpoReadStore.BindDomains(explain, domainFilter);
+        var plan = JsonNode.Parse((string)(await explain.ExecuteScalarAsync(ct))!)![0]!["Plan"]!;
+        Assert.Equal(2d, plan["Actual Rows"]!.GetValue<double>());
+        long buffers = plan["Shared Hit Blocks"]!.GetValue<long>() + plan["Shared Read Blocks"]!.GetValue<long>();
+        Assert.InRange(buffers, 1, 128);
+
+        await using var exact = new NpgsqlCommand("explain (analyze,buffers,format json) " + GpoReadStore.ExactSnapshotSql, reader);
+        exact.Parameters.AddWithValue("domain", domain);
+        exact.Parameters.AddWithValue("snapshot", latest);
+        exact.Parameters.AddWithValue("include_previous", true);
+        var exactPlan = JsonNode.Parse((string)(await exact.ExecuteScalarAsync(ct))!)![0]!["Plan"]!;
+        Assert.Equal(1d, exactPlan["Actual Rows"]!.GetValue<double>());
+        long exactBuffers = exactPlan["Shared Hit Blocks"]!.GetValue<long>() + exactPlan["Shared Read Blocks"]!.GetValue<long>();
+        Assert.InRange(exactBuffers, 1, 128);
+
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Sli"] = fixture.Dsn("adlog_user"),
+        }).Build();
+        var pair = await new GpoReadStore(new PostgresConnectionFactory(config), config).PairAsync(domainFilter, ct);
+        Assert.Equal(latest.ToString("D"), pair.Text("snapshot_id"));
+    }
+
     private static async Task<Guid> PublishVersionAsync(NpgsqlConnection db, long target, int day, string value, CancellationToken ct,
         string collection = "complete", string report = "observed", string policy = "synthetic-policy",
         int version = 1, string? scopeName = null, int size = 230)
