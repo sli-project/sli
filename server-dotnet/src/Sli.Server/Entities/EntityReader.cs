@@ -116,7 +116,8 @@ public sealed partial class EntityReader(IEntityReadStore store, EntityDirectory
         var item = EntityItem(entity);
         if (Text(item, "type") is "ad_user" or "ad_computer" && preflight["domain_id"] is { } domain)
             item["domain_id"] = domain.DeepClone();
-        var view = !objectFacade && Text(item, "type") == "ad_user" ? options.View : null;
+        var view = !objectFacade && Text(item, "type") is "ad_user" or "ad_computer" ? options.View : null;
+        bool computerEvents = view == "events" && Text(item, "type") == "ad_computer";
         bool security = Allows(caps, "field.security", preflight), technical = Allows(caps, "field.technical", preflight);
         var current = new JsonArray(); string currentState = "available", contextState = "available";
         JsonObject context = new() { ["entity_id"] = id, ["resolution"] = "not_observed", ["items"] = new JsonArray(), ["returned_count"] = 0, ["bounded"] = true };
@@ -143,7 +144,9 @@ public sealed partial class EntityReader(IEntityReadStore store, EntityDirectory
         {
             try
             {
-                var candidates = await EvidenceCandidates(id, options, limit + 1, ct);
+                var candidates = computerEvents
+                    ? await ShortEvidenceCandidates(id, options, limit + 1, ct, computerEvents: true)
+                    : await EvidenceCandidates(id, options, limit + 1, ct);
                 truncated = candidates.Count > limit;
                 var permitted = new List<(long Id, string Group, bool Technical, bool Security)>();
                 foreach (var candidate in candidates.OfType<JsonObject>())
@@ -157,7 +160,7 @@ public sealed partial class EntityReader(IEntityReadStore store, EntityDirectory
                 var byId = new Dictionary<(long,string), JsonObject>();
                 foreach (var projection in permitted.GroupBy(p => (p.Technical, p.Security)))
                 {
-                    var hydrated = await ShortEvidence(id,projection.Where(p=>p.Id>0).Select(p=>p.Id).ToArray(),projection.Where(p=>p.Group.Length>0).Select(p=>p.Group).ToArray(),projection.Key.Technical,projection.Key.Security,limit+1,objectFacade,ct);
+                    var hydrated = await ShortEvidence(id,projection.Where(p=>p.Id>0).Select(p=>p.Id).ToArray(),projection.Where(p=>p.Group.Length>0).Select(p=>p.Group).ToArray(),projection.Key.Technical,projection.Key.Security,limit+1,objectFacade,ct,computerEvents);
                     foreach (var ev in hydrated.OfType<JsonObject>()) {
                         var key = (ev["event_db_id"] is null ? 0 : Number(ev,"event_db_id"),Text(ev,"summary_key"));
                         if(!projection.Any(p=>p.Id==key.Item1 && p.Group==key.Item2)) throw new InvalidDataException("entity_evidence_identity_mismatch");

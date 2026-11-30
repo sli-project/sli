@@ -261,7 +261,13 @@ internal sealed partial class SemanticProduction
         if (job.Text("job_kind") == "semantic_replay") await RecordIdentityReplay(session, ev, job, version, ct);
         mark?.Invoke(SemanticProcessingStep.Assemble); var assembled = settings.Assembly ? SemanticAssembly.Assemble([ev]) : [];
         mark?.Invoke(SemanticProcessingStep.PersistAction);
-        foreach (var action in assembled) await PersistAction(session, action, version, ct);
+        foreach (var action in assembled)
+        {
+            await PersistAction(session, action, version, ct);
+            if (mode == SemanticRuntimeSettings.FindingsMode && job["payload_json"].Text("queue_lane") == "live"
+                && action.Kind is "scheduled_task.created" or "audit.policy.changed" or "eventlog.cleared")
+                await EnqueueRiskSource(session, "canonical_action", action.Id.ToString(), ct);
+        }
         mark?.Invoke(SemanticProcessingStep.EnqueueDispatch);
         if (settings.Correlation && repairDigest is null) await EnqueueDispatch(session, ev, version, ct);
         if (finish) { mark?.Invoke(SemanticProcessingStep.Complete); await Complete(session, "semantic_processing_outbox", "status", job, ct); }

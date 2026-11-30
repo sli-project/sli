@@ -198,28 +198,30 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
             step = "expire_semantic_suppressions_v160";
             await using (var tx = await db.BeginTransactionAsync(ct))
             { await new SemanticSession(db, tx).QueryAsync("select expire_semantic_suppressions_v160()", ct); await tx.CommitAsync(ct); }
-            // Native password thresholds read the short event store directly.
-            // Give them a turn before the account detector drains pending work.
-            step = "password_producer";
-            var passwordBatch = await work.Run("password_producer", async () => {
+            async Task<Detections.DetectionBatch?> Detect(bool live, JsonArray? sources = null) {
                 if (Stopping) return null;
                 await using var detectorDb = await runtime.OpenAsync(ct);
                 return await new Detections.DetectionProducer(new(), new()) { Work = work, Runtime = runtime }
-                    .RunOnceAsync(detectorDb, ct, refreshImport: false);
-            }, ct);
+                    .RunOnceAsync(detectorDb, ct, discovered: sources, refreshImport: false, live: live);
+            }
+            step = "live_detections";
+            var liveBatch = await work.Run(step, () => Detect(live: true), ct);
+            var discovered = independent ? null : liveBatch?.DefaultSources;
+            step = "default_detections"; result["detections"] = await Stage(step, db, async connection =>
+                (await ProcessDefaultDetections(connection, ct, drainAccounts: false, discovered: discovered)).Result, ct);
+            step = "fresh_detection_risk";
+            var freshRisk = await Stage(step, db, connection => ProcessRisk(connection, ct, freshDetectionsOnly: true), ct);
+            step = "password_producer";
+            var passwordBatch = await work.Run(step, () => Detect(live: false, discovered), ct);
             result["password_producer"] = passwordBatch is null ? EmptyStage() : new JsonObject {
                 ["sources"] = passwordBatch.Sources, ["completed"] = passwordBatch.Completed, ["failed"] = passwordBatch.Failed,
                 ["jobs"] = passwordBatch.Jobs, ["skipped"] = 0, ["failure_reasons"] = passwordBatch.FailureReasons,
                 ["import_summary"] = passwordBatch.ImportSummary
             };
-            step = "fresh_password_risk";
-            var freshPasswordRisk = await Stage(step, db, connection => ProcessRisk(connection, ct, freshPasswordsOnly: true), ct);
+            result["live_detections"] = new JsonObject { ["jobs"] = liveBatch?.Jobs ?? 0, ["failed"] = liveBatch?.Failed ?? 0,
+                ["failure_reasons"] = liveBatch?.FailureReasons.Copy() };
             step = "password_threshold_history_risk";
             var passwordHistoryRisk = await Stage(step, db, connection => ProcessRisk(connection, ct, passwordHistoryOnly: true), ct);
-            // Continuous stages can finish on a later poll and discover sources independently.
-            var discovered = independent ? null : passwordBatch?.DefaultSources;
-            step = "default_detections"; result["detections"] = await Stage(step, db, async connection =>
-                (await ProcessDefaultDetections(connection, ct, drainAccounts: false, discovered: discovered)).Result, ct);
             step = "file_ransom_risk";
             var fileRisk = await Stage(step, db, connection => ProcessRisk(connection, ct, fileEpisodesOnly: true), ct);
             step = "password_risk"; var passwordRisk = await work.Run("password_risk", async () => {
@@ -228,11 +230,11 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
                 return new JsonObject { ["claimed"] = batch.Claimed, ["completed"] = batch.Completed, ["failed"] = batch.Failed, ["published"] = batch.Published };
             }, ct) ?? EmptyStage(); result["password_risk"] = passwordRisk;
             step = "sigma"; result["sigma"] = await Stage("sigma", db, connection => ProcessSigma(connection,ct), ct);
-            step = "risk"; var risk = await Stage("risk", db, connection => ProcessRisk(connection, ct, excludePasswordThresholds: true), ct);
+            step = "risk"; var risk = await Stage("risk", db, connection => ProcessRisk(connection, ct, backlogOnly: true), ct);
             foreach (string counter in new[] { "claimed", "completed", "failed", "published" })
-                risk[counter] = risk.Number(counter) + fileRisk.Number(counter) + freshPasswordRisk.Number(counter) + passwordHistoryRisk.Number(counter);
+                risk[counter] = risk.Number(counter) + fileRisk.Number(counter) + freshRisk.Number(counter) + passwordHistoryRisk.Number(counter);
             if (risk["modes"] is JsonObject modes)
-                modes["enabled"] = modes.Number("enabled") + fileRisk["modes"].Number("enabled") + freshPasswordRisk["modes"].Number("enabled") + passwordHistoryRisk["modes"].Number("enabled");
+                modes["enabled"] = modes.Number("enabled") + fileRisk["modes"].Number("enabled") + freshRisk["modes"].Number("enabled") + passwordHistoryRisk["modes"].Number("enabled");
             result["risk"] = risk; result["risk_queued"] = risk["queued"].Copy(); result["findings_created"] = risk.Number("published") + passwordRisk.Number("published");
             if (result["password_producer"].Number("completed") > 0 && result["password_producer"].Number("failed") == 0)
             {
@@ -250,7 +252,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
             await policyRead.CommitAsync(ct);
         }
         step = "processing_outbox"; var processing = keepPump ? await pump.ProgressAsync() : await pump.StopAsync(); result["processing"] = processing;
-        long failed = quarantine.Number("failed") + (importSummary.Flag("refresh_failed") || importSummary.Flag("tail_refresh_failed") ? 1 : 0) + processing.Number("failed") + dispatch.Number("failed") + result["risk"].Number("failed") + result["sigma"].Number("failed") + result["detections"].Number("failed") + result["password_risk"].Number("failed") + result["password_producer"].Number("failed");
+        long failed = quarantine.Number("failed") + (importSummary.Flag("refresh_failed") || importSummary.Flag("tail_refresh_failed") ? 1 : 0) + processing.Number("failed") + dispatch.Number("failed") + result["risk"].Number("failed") + result["sigma"].Number("failed") + result["detections"].Number("failed") + result["password_risk"].Number("failed") + result["password_producer"].Number("failed") + result["live_detections"].Number("failed");
 
         result["completed"] = quarantine.Number("replayed") + processing.Number("completed") + dispatch.Number("completed") + result["risk"].Number("completed");
         result["modes"] = result["risk"]?["modes"].Copy() ?? new JsonObject { ["shadow"] = 0, ["enabled"] = 0 };
@@ -386,7 +388,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
         : result["error"] is not null || !CycleHasWork(result) ? "production_sleep" : "production_drain";
     internal static bool CycleHasWork(JsonNode? result) => result.Number("completed") > 0 || result.Number("failed") > 0
         || result?["processing"].Number("claimed") > 0 || result?["dispatch"].Number("claimed") > 0 || result?["risk"].Number("claimed") > 0
-        || result?["password_producer"].Number("jobs") > 0 || result?["password_risk"].Number("claimed") > 0
+        || result?["password_producer"].Number("jobs") > 0 || result?["live_detections"].Number("jobs") > 0 || result?["password_risk"].Number("claimed") > 0
         || result?["detections"].Flag("account_work_remaining") == true
         || result.Number("risk_queued") > 0 || result?["producer_backfill"].Number("scanned") > 0;
 

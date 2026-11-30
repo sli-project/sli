@@ -17,6 +17,134 @@ namespace Sli.Server.Tests.Semantic;
 public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
 {
     [Fact]
+    public async Task Fresh_success_after_twenty_failures_publishes_before_six_hour_backlog_finishes()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 517);
+        string migration = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/519_password_threshold_live.sql");
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var start = DateTimeOffset.UtcNow.AddHours(-6).AddMinutes(-10);
+        var initial = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: start, eventKinds: [4625]);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, initial, ct);
+        await PostCollectionPostgres.Sql(owner, "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var scope = await Scope(worker, ct);
+        foreach (var rule in PasswordAttacks.Rules)
+            Assert.Equal(0, await DetectionProducer.RunPasswordThreshold(worker, scope, rule, start.AddSeconds(1), ct));
+
+        const int backlog = 9000;
+        await PasswordFirstBatchPostgresTests.SeedBacklog(owner, ct, total: backlog, spacing: 21600.0 / (backlog - 1), noise: true);
+        var fresh = DateTimeOffset.UtcNow.AddSeconds(-30);
+        var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            eventKinds: [..Enumerable.Repeat(4625, 20), 4624],
+            nativeTimestamps: Enumerable.Range(0, 21).Select(i => D.Stamp(fresh.AddSeconds(i))).ToArray(),
+            nativeAccounts: Enumerable.Repeat("fresh-login", 21).ToArray(),
+            nativeAddresses: Enumerable.Repeat("192.0.2.240", 21).ToArray(),
+            allocatedAt: Enumerable.Repeat(fresh.AddMinutes(-6), 21).ToArray(),
+            registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
+            packetId: Guid.NewGuid(), sequence: 1000, firstRecordId: backlog + 1);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+
+        var production = new SemanticProduction(runtime, new(true, true, false, true, true, true), SemanticRuntimeSettings.FindingsMode, 16);
+        var watch = Stopwatch.StartNew();
+        var first = await production.RunOnceAsync(worker, ct);
+        output.WriteLine($"First cycle with {backlog} historical events took {watch.Elapsed.TotalSeconds:F2}s");
+        Assert.Equal(0, first.Number("failed"));
+        // The success remains journal context and is read directly as threshold evidence.
+        Assert.Equal(20, first["producer_backfill"].Number("live_queued"));
+        Assert.True(watch.Elapsed < TimeSpan.FromMinutes(5));
+        Assert.Equal(2L, await Count("""
+            select count(*) from semantic_identity_attack_episodes_v301
+            where entity_key=repeat('0',64) and (password_state418->>'cursor')::bigint=908193
+            """));
+        const string freshFindings = """
+            select count(*) from findings f
+            join public.home_published_findings424(array(select id from findings)) h on h.finding_id=f.id
+            where f.rule_code='semantic.qw.password-brute-force'
+              and f.password_threshold_facts418->>'account'='fresh-login'
+              and f.severity='critical' and (f.password_threshold_facts418->>'password_success')::boolean
+              and (f.password_threshold_facts418->>'attempts')::integer=20
+              and exists(select 1 from finding_event_copies337 c where c.finding_id=f.id and c.event_kind=4624)
+            """;
+        Assert.Equal(1L, await Count(freshFindings));
+        Assert.Equal(0, (await production.RunOnceAsync(worker, ct)).Number("failed"));
+        Assert.Equal(2L, await Count("""
+            select count(*) from semantic_identity_attack_episodes_v301
+            where entity_key=repeat('0',64) and (password_state418->>'cursor')::bigint=(select max(event_id) from event_hot)
+            """));
+        Assert.Equal(1L, await Count(freshFindings));
+        Assert.Equal(1L, await Count("""
+            select count(*) from findings where password_threshold_facts418->>'account'='fresh-login'
+            """));
+        await fixture.AssertNoSqlErrorsAsync(ct);
+
+        async Task<long> Count(string sql)
+        {
+            await using var command = new NpgsqlCommand(sql, owner);
+            return (long)(await command.ExecuteScalarAsync(ct))!;
+        }
+    }
+
+    [Fact]
+    public async Task Fresh_attack_is_queued_while_a_history_pass_holds_its_transaction()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 519);
+        string migration = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/521_password_live_lane_locks.sql");
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var start = DateTimeOffset.UtcNow.AddHours(-1);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture,
+            await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: start, eventKinds: [4625]), ct);
+        await PostCollectionPostgres.Sql(owner, "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var scope = await Scope(worker, ct);
+        foreach (var rule in PasswordAttacks.Rules)
+            Assert.Equal(0, await DetectionProducer.RunPasswordThreshold(worker, scope, rule, start.AddSeconds(1), ct));
+
+        var fresh = DateTimeOffset.UtcNow.AddSeconds(-30);
+        var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            eventKinds: [..Enumerable.Repeat(4625, 20), 4624],
+            nativeTimestamps: Enumerable.Range(0, 21).Select(i => D.Stamp(fresh.AddSeconds(i))).ToArray(),
+            nativeAccounts: Enumerable.Repeat("live-login", 21).ToArray(),
+            nativeAddresses: Enumerable.Repeat("192.0.2.241", 21).ToArray(),
+            allocatedAt: Enumerable.Repeat(fresh.AddMinutes(-6), 21).ToArray(),
+            registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
+            packetId: Guid.NewGuid(), sequence: 1000, firstRecordId: 100);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+
+        // A history pass on a backlog keeps its transaction open for minutes.
+        await using var history = await runtime.OpenAsync(ct);
+        await using var held = await history.BeginTransactionAsync(ct);
+        await using (var pass = new NpgsqlCommand(
+            "select * from public.password_threshold_pass519(@scope::jsonb,@rule,now(),false)", history, held))
+        {
+            pass.Parameters.AddWithValue("scope", scope.Document.ToJsonString());
+            pass.Parameters.AddWithValue("rule", PasswordAttacks.Brute);
+            await pass.ExecuteNonQueryAsync(ct);
+        }
+
+        var watch = Stopwatch.StartNew();
+        int jobs = await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Brute, DateTimeOffset.UtcNow, ct, live: true);
+        output.WriteLine($"Live lane beside an open history pass took {watch.Elapsed.TotalSeconds:F2}s");
+        Assert.True(jobs > 0);
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10));
+        await held.RollbackAsync(ct);
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Fact]
     public async Task Catchup_publishes_fresh_password_findings_before_draining_account_and_risk_backlogs()
     {
         var ct = TestContext.Current.CancellationToken;

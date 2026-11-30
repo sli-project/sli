@@ -52,6 +52,7 @@ internal sealed partial class EventReadService
             DateTimeStyles.RoundtripKind).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
         JsonObject Object(string key) => row[key] is JsonObject obj ? obj :
             JsonNode.Parse(row[key]?.ToString() ?? "{}")!.AsObject();
+        if (LockoutCaller(row) is { } method) row["method"] = method.ToJsonString();
         var data = new JsonObject();
         foreach (string key in new[] { "fields", "method", "outcome" })
             foreach (var (name, value) in Object(key))
@@ -83,6 +84,31 @@ internal sealed partial class EventReadService
         row["event_data"] = data.DeepClone(); row["event_data_json"] = data;
         row["keywords"] = Object("outcome")["keywords"]?.DeepClone();
         return row;
+    }
+
+    // Windows 4740 has no CallerComputerName data item: the caller computer is
+    // recorded in TargetDomainName, and the locked account belongs to the
+    // controller's own domain (SubjectDomainName). Rows written before the
+    // storage meaning mapped it keep the caller only among the principals.
+    static JsonObject? LockoutCaller(JsonObject row)
+    {
+        if (row["event_id"]?.ToString() != "4740" || row["channel"]?.ToString() != "Security"
+            || row["provider_name"]?.ToString() != "Microsoft-Windows-Security-Auditing") return null;
+        JsonObject Parse(string key) => row[key] switch {
+            JsonObject obj => (JsonObject)obj.DeepClone(),
+            JsonValue value => JsonNode.Parse(value.ToString()) as JsonObject ?? [],
+            _ => [] };
+        var method = Parse("method");
+        if (method["$principals"] is not JsonObject principals) return null;
+        string? caller = principals["TargetDomainName"]?.ToString();
+        principals.Remove("TargetDomainName");
+        if (principals["SubjectDomainName"]?.DeepClone() is { } domain) principals["TargetDomainName"] = domain;
+        var fields = Parse("fields");
+        if (string.IsNullOrWhiteSpace(fields["CallerComputerName"]?.ToString()) && !string.IsNullOrWhiteSpace(caller)) {
+            fields["CallerComputerName"] = caller;
+            row["fields"] = fields.ToJsonString();
+        }
+        return method;
     }
 
     async Task<List<JsonObject>> ShortRowsAsync(string sql, IReadOnlyDictionary<string,object> parameters, CancellationToken ct) =>

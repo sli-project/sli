@@ -138,6 +138,20 @@ it("loads the user event page independently of the account detail and keeps the 
   }));
 });
 
+it("opens computer event history with a 50-row request and hides empty attention links", async () => {
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(report([], { state: "empty", filtered_count: 0 }));
+  const events = vi.spyOn(api, "entityWorkspace").mockResolvedValue({
+    ...workspace("ad_computer"), events_state: "available", events: [{ event_db_id: 12, event_id: 4624, time_utc: eventTime }],
+  });
+  const view = mount("ad_computer");
+  await waitFor(() => expect(screen.queryByRole("tab", { name: t("entities.card.important") })).toBeNull());
+  expect(screen.queryByText(t("entities.card.failedChecksCount", { count: "0" }))).toBeNull();
+  expect(screen.queryByRole("link", { name: /0 →/ })).toBeNull();
+  view.open("events");
+  expect(await screen.findByRole("link", { name: t("reports.ad.users.event.success") })).toBeTruthy();
+  expect(Object.fromEntries(events.mock.calls[0][1]!)).toMatchObject({ view: "events", limit: "50" });
+});
+
 it("shows observed computer DNS and LAPS expiry metadata in the full properties view", async () => {
   const data = vi.spyOn(api, "reportV2Data").mockImplementation(async (_key, params) => params.get("tab") === "computers"
     ? report([{ entity_id: 7, enabled: true, computer_type: "workstation", operating_system: "Windows 11 Pro",

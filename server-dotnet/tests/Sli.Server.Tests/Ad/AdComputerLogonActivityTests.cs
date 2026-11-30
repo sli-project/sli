@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Http;
+using Npgsql;
 using Sli.Server.Ad;
 using Sli.Server.Tests.Agents;
 using Xunit;
@@ -7,7 +8,7 @@ using static Sli.Server.Ad.AdJson;
 
 namespace Sli.Server.Tests.Ad;
 
-public sealed class AdComputerLogonActivityTests
+public sealed class AdComputerLogonActivityTests(ITestOutputHelper output)
 {
     [Fact]
     public void Logons_accept_the_computers_domain_and_keep_the_exact_period_and_scope()
@@ -148,5 +149,43 @@ public sealed class AdComputerLogonActivityTests
         Assert.Null(noEvidence!["source_event_id"]);
         Assert.Null(noEvidence["source_event_ids"]);
         Assert.Equal(grouped.Text("row_id"), noEvidence.Text("row_id"));
+
+        await PostCollectionPostgres.Sql(db, """
+            insert into servers values(13, 1, 'TEST-ПК', 'test-pc.example.test', 'workstation');
+            insert into event_hot
+            select 10000+n,time_created_utc,event_kind,domain_id,'TEST-ПК',
+                jsonb_set(method,'{$server_id}','13'),fields,outcome,source_sha256
+            from event_hot cross join generate_series(1,3000) n where event_id=102;
+            insert into event_hot
+            select 50000+n,time_created_utc,4625,domain_id,computer,method,fields,outcome,source_sha256
+            from event_hot cross join generate_series(1,100000) n where event_id=102;
+            create index event_hot_fixture_report_coverage on event_hot(domain_id,event_kind,time_created_utc)
+                where source_sha256 is not null;
+            analyze event_hot_fixture;
+            """, ct);
+        var stationParams = request.Params.DeepClone().AsObject();
+        stationParams["q"] = "TEST-ПК";
+        stationParams["with_logons"] = "yes";
+        var standalone = Assert.Single((await Read(request with { Params = stationParams }))["items"]!.AsArray());
+        Assert.Equal("server:13", standalone.Text("computer_key"));
+        Assert.Null(standalone!["entity_id"]);
+        Assert.Equal(3000, standalone.Int("login_count"));
+        var standaloneDetail = await Read(detail with { Row = "server:13", Params = stationParams });
+        Assert.Single(standaloneDetail["items"]!.AsArray());
+        Assert.True(standaloneDetail["has_more"]!.GetValue<bool>());
+
+        await using var plan = new NpgsqlCommand("explain (analyze, buffers, format json) " + AdLogonReports.StoredScope
+            + " select count(*) from matching", db);
+        foreach (object parameter in new object[] { new long[] { 1 }, request.Params["period"]!.Time("from_utc"),
+            request.Params["period"]!.Time("to_utc"),
+            """[{"entity_id":-13,"domain_id":1,"display_name":"TEST-ПК","aliases":["test-пк","test-pc.example.test"]}]""",
+            "[]", "", false })
+            plan.Parameters.Add(new NpgsqlParameter { Value = parameter });
+        var explain = (string)(await plan.ExecuteScalarAsync(ct))!;
+        var summary = JsonNode.Parse(explain)![0]!;
+        var root = summary["Plan"]!;
+        long buffers = root.Int("Shared Hit Blocks") + root.Int("Shared Read Blocks");
+        output.WriteLine($"Computer logon lookup visited {buffers} PostgreSQL buffers in {summary["Execution Time"]} ms.");
+        Assert.True(buffers is >= 1 and <= 2000, explain);
     }
 }

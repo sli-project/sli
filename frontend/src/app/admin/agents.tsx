@@ -240,7 +240,7 @@ function AgentsContent() {
     disabled: items.filter((item) => item.status !== "active"),
   };
   const columns: TableColumn<InventoryRow>[] = [
-    { key: "host_name", label: t("agents.hostName"), render: (row) => "reason" in row ? row.reported_hostname || t("agents.enrollmentReason.unknownComputer") : agentHostName(row) },
+    { key: "host_name", label: t("agents.hostName"), render: (row) => "reason" in row ? row.reported_hostname || EMPTY_VALUE : agentHostName(row) },
     { key: "agent_version", label: t("agents.version"), render: (row) => "reason" in row ? EMPTY_VALUE : row.agent_version || EMPTY_VALUE },
     ...(groups[filter].some((row) => !("reason" in row) && row.update) ? [{
       key: "update", label: t("agents.updateState"), render: (row: InventoryRow) => "reason" in row || !row.update ? EMPTY_VALUE : agentUpdateState(row.update),

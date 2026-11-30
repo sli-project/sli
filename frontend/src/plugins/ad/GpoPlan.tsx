@@ -2,7 +2,7 @@ import { Checkbox } from "../../design-system/Checkbox";
 import { Select } from "../../design-system/Select";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
 import { useEffect, useRef, useState } from "react";
-import { Dialog, Heading, Modal, ModalOverlay } from "react-aria-components";
+import { Dialog, Heading, Link, Modal, ModalOverlay } from "react-aria-components";
 import { api, type GpoCredential, type GpoPlan, type GpoPlanSelection } from "../../api/client";
 import { t } from "../../i18n";
 
@@ -65,8 +65,8 @@ export function GpoPlanButton({ selection }: { selection: GpoPlanSelection }) {
           <div className="sli-ds-modal__head"><div><Heading slot="title" level={2}>{t("reports.ad.gpo.title")}</Heading>
             {plan ? <p>{t("reports.ad.gpo.selection", { domain: plan.domain_name, count: plan.targets.length })}</p> : null}</div></div>
           <div className="sli-ds-modal__body">
-            <div role="radiogroup" aria-label={t("reports.ad.gpo.method")}>
-              {(["gpo", "share", "manual"] as const).map((value) => <label className="sli-ds-field" key={value}>
+            <div className="sli-ds-choices" data-layout="stack" role="radiogroup" aria-label={t("reports.ad.gpo.method")}>
+              {(["gpo", "share", "manual"] as const).map((value) => <label key={value}>
                 <input type="radio" name={`install-method-${selection.domain_id}`} checked={method === value} disabled={busy}
                   onChange={() => void execute(async () => {
                     setMethod(value); await discard();
@@ -89,7 +89,7 @@ export function GpoPlanButton({ selection }: { selection: GpoPlanSelection }) {
                 options={[{ value: "", label: t("reports.ad.gpo.credential.choose") }, ...(items.map((item) => ({ value: item.credential_id, label: String(item.label) + String(" · ") + String(item.username) + String(" · ") + String(t(item.eligible ? "reports.ad.gpo.credential.unverified" : "reports.ad.gpo.credential.unavailable")) + String(item.credential_id === lastCredentialId ? ` · ${t("reports.ad.gpo.credential.lastUsed")}` : ""), disabled: !item.eligible || method !== "gpo" })) ?? [])]}/>
               <span className="sli-ds-field__help"><a href="/app/ad-accounts">{t("reports.ad.gpo.credential.manage")}</a></span>
             </div> : null}
-            <p role="status">{t("reports.ad.gpo.readOnly")}</p>
+            {method !== "manual" ? <p role="status">{t("reports.ad.gpo.readOnly")}</p> : null}
             {method === "gpo" && plan ? <>
             <details><summary>{t("reports.ad.gpo.targets", { count: plan.targets.length })}</summary>
               <ul>{plan.targets.map((target) => <li key={target.entity_id}>{target.name}</li>)}</ul></details>
@@ -107,17 +107,18 @@ export function GpoPlanButton({ selection }: { selection: GpoPlanSelection }) {
             <Checkbox checked={acknowledged} disabled={busy || expired} onChange={(event) => setAcknowledged(event.target.checked)}>{t("reports.ad.gpo.acknowledge")}</Checkbox>
             {expired ? <p role="alert">{t("reports.ad.gpo.expired")}</p> : null}
             </> : null}
-            {method === "manual" ? <p>{t("reports.ad.gpo.packageUnknown")}</p> : null}
             {error ? <p role="alert">{t("reports.ad.gpo.error")}</p> : null}
           </div>
           <div className="sli-ds-modal__footer">
             <button type="button" className="sli-ds-button" disabled={busy} onClick={() => void cancel()}>{t("reports.ad.gpo.cancel")}</button>
-            <button type="button" className="sli-ds-button" data-variant="primary" disabled={busy || method !== "gpo" || !plan || expired || !acknowledged} onClick={() => void execute(async () => {
+            {method === "manual" ? <Link className="sli-ds-button" data-variant="primary" href="/app/agents?register=1" isDisabled={busy}>
+              {t("agents.addComputer")}
+            </Link> : <button type="button" className="sli-ds-button" data-variant="primary" disabled={busy || method !== "gpo" || !plan || expired || !acknowledged} onClick={() => void execute(async () => {
               if (!plan || method !== "gpo") return;
               await api.confirmGpoPlan({ plan_id: plan.plan_id, plan_sha256: plan.plan_sha256, acknowledged: true,
                 credential_id: plan.credential_binding.credential_id, credential_revision: plan.credential_binding.credential_revision });
               setPlan(undefined); setOpened(false); setConfirmed(true);
-            })}>{t("reports.ad.gpo.confirm")}</button>
+            })}>{t("reports.ad.gpo.confirm")}</button>}
           </div>
       </Dialog></Modal>
     </ModalOverlay>

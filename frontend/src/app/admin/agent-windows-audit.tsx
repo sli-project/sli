@@ -145,7 +145,6 @@ export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone 
     </div>}
     {dc && savedAt && !busy ? <p role="status">{t("agents.auditSavedAt", { time: auditTime(savedAt) })}</p> : null}
     {policyManaged ? <p>{policyNames.length ? t("agents.auditPolicyNamed", { name: policyNames.join(", ") }) : t("agents.auditPolicyOwner")}</p> : null}
-    {unknown.length ? <p>{t("agents.auditCurrentUnknown")}</p> : null}
     {rows.length ? <DataTable columns={columns} rows={[...mismatches, ...unknown, ...matches]} rowKey={(row) => row.guid}
       caption={t("agents.windowsAudit")} showFooter={false} stickyHeader={false} showEmptyColumns expandedContent={expandedContent}
       rowGroup={(row) => auditMatch(row) === true ? { key: "matches", collapsed: !showMatches,

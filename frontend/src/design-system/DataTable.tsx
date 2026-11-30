@@ -191,7 +191,7 @@ export function DataTable<Row>({
             tabIndex={activate ? 0 : undefined}
             onClick={activate ? () => activate(row.original) : undefined}
             onKeyDown={activate ? (event) => { if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); activate(row.original); } } : undefined}
-            aria-expanded={renderExpandedRow ? selected : undefined}
+            aria-expanded={renderExpandedRow && canActivateRow?.(row.original) !== false ? selected : undefined}
             aria-selected={activate && !renderExpandedRow ? selected : undefined}>
             {visibleCells.map((cell) => {
               const column = cell.column.columnDef.meta as TableColumn<Row>;

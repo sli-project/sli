@@ -73,6 +73,19 @@ public class CoreJobWorkerTests
         Assert.Equal(2, schedules);
     }
 
+    [Fact]
+    public async Task Concurrent_heartbeats_of_one_profile_never_fail_or_leave_partial_files()
+    {
+        // Parallel workers of the same profile share the heartbeat path.
+        string profile = "light";
+        string path = Path.Combine(Environment.GetEnvironmentVariable("SLI_EXECUTOR_STATUS_DIR") ?? Path.GetTempPath(), $"sli-executor-{profile}.json");
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+        {
+            for (int i = 0; i < 200; i++) CoreJobWorker.WriteHeartbeat(profile, i % 2 == 0);
+        }, TestContext.Current.CancellationToken)));
+        Assert.Equal(profile, JsonNode.Parse(File.ReadAllText(path))!["profile"]!.GetValue<string>());
+    }
+
     private static CoreJobPluginCatalog Catalog()
     {
         var catalog = new CoreJobPluginCatalog();

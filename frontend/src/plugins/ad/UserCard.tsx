@@ -199,7 +199,7 @@ export function UserCard({ selected, columns, timeZone, initialTab, historical, 
   ].filter((fact) => canSee(fact.key) && fact.value !== null && fact.value !== EMPTY_VALUE);
   const copiedColumns = columns.filter((column) => values.some((fact) => fact.key === column.key));
   const copiedRow = { ...row, ou: values.find((fact) => fact.key === "ou")?.value };
-  return <DetailDrawer open title={name} subtitle={account !== name ? account : undefined} onClose={onClose}
+  return <DetailDrawer open inline inlineDialog title={name} subtitle={account !== name ? account : undefined} onClose={onClose}
     headerActions={id ? <a className="sli-ds-button" href={withReturnTo(`/app/entities/${id}`, returnTo)}>{cardText("open_account")}</a> : undefined} footer={<>
     {allowJournal && sam ? <a className="sli-ds-button" data-variant="primary" href={withReturnTo(`/app/report/events.journal?${journalParams}`, returnTo)}>{cardText("journal")}</a> : null}
     <CopyFactsButton text={rowFactsText(name, copiedColumns, copiedRow, timeZone)}/>

@@ -96,6 +96,17 @@ it("shows the open queue, observation links and only failed checks", async () =>
   expect(request).toHaveBeenCalledTimes(1);
 });
 
+it("does not expand a problem that has no observed events", async () => {
+  const quiet = { ...example.problems.items[0], id: 13, fact: "Kerberos pre-authentication disabled", observations: [] };
+  show(() => ({ ...example, problems: { ...example.problems, items: [quiet] } }));
+  const problems = await screen.findByRole("table", { name: t("home.problems") });
+  const row = within(problems).getByText(quiet.fact).closest("tr")!;
+  expect(row.getAttribute("aria-expanded")).toBeNull();
+  expect(row.getAttribute("tabindex")).toBeNull();
+  fireEvent.click(row);
+  expect(within(problems).queryByRole("link", { name: t("home.openProblem") })).toBeNull();
+});
+
 it("shows the password problem totals alongside the event sample size", async () => {
   const finding = {
     ...example.problems.items[0], name: "Accounts: 18", fact: "Password guessing",

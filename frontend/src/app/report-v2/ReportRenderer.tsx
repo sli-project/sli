@@ -158,6 +158,9 @@ export function ReportRenderer({ reportKey, initialSearch, ...tabs }: { reportKe
   return isFileAuditReport(reportKey) ? <FileAuditReport key={reportKey} definition={definition.data}/> : <ReportBody key={reportKey} definition={definition.data} initialSearch={initialSearch} {...tabs}/>;
 }
 
+// The open user panel shows these facts, so the table beside it leaves them out.
+const userPanelFacts = ["department", "ou", "last_workplace", "password_last_set"];
+
 function ReportBody({ definition: sourceDefinition, initialSearch, additionalTabs = [], onAdditionalTab }: { definition: ReportDefinitionDto; initialSearch?: string } & AdditionalTabs) {
   const definition = useMemo<ReportDefinitionDto>(() => {
     if (sourceDefinition.key === "ad.gpo.v2") return gpoReportDefinition(sourceDefinition);
@@ -559,12 +562,19 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       }
       if (computerReport && field.kind === "select" && ["type", "enabled", "activity"].includes(field.key)) {
         const counts = liveOptions?.[field.key];
-        return { ...field, options: field.options.map((option) => ({ ...option,
+        const options = field.options.filter((option) => {
+          if (field.key === "type" && option.value === "unknown") return false;
+          if (field.key !== "activity" || !["no_observed_logon", "not_evaluated"].includes(option.value)) return true;
+          const count = counts?.find((bucket) => bucket.value === option.value)?.count;
+          const population = Number(first?.coverage.population ?? first?.filtered_count ?? 0);
+          return option.value === values[field.key] || typeof count === "number" && count > 0 && count < population;
+        });
+        return { ...field, options: options.map((option) => ({ ...option,
           label: option.value === "no_observed_logon" ? t("reports.computers.no_logon_date") : option.label,
           count: counts ? counts.find((bucket) => bucket.value === option.value)?.count ?? (first?.state === "ok" ? 0 : undefined) : undefined })) };
       }
       return field;
-    }), [definition, liveOptions, activeView, computerReport, computerLogons, computersScreen, independentUsers, userHistory, view.key, first?.state, values]);
+    }), [definition, liveOptions, activeView, computerReport, computerLogons, computersScreen, independentUsers, userHistory, view.key, first?.state, first?.coverage.population, first?.filtered_count, values]);
   const headerPeriodField = fields.find((field) => field.kind === "period");
   const computerDomainField = computersScreen ? fields.find((field) => field.kind === "select" && field.key === "domain") : undefined;
   const bodyFields = fields.filter((field) => field !== computerDomainField && field !== headerPeriodField)
@@ -915,7 +925,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     busy={ready && data.isFetching && !data.isFetchingNextPage && !data.isLoading}
     sideSize={computerLogons ? "wide" : "standard"}
     side={computerLogons && !fullWidthComputerDetail ? computerPanel : undefined}
-    split={independentUsers}
+    split={independentUsers ? "inline" : undefined}
     drawer={computersScreen ? computerReport ? computerPanel : undefined : independentUsers ? selected && !userHistory ? <UserCard key={`${selected.domain_id}:${selected.entity_id ?? selected.id}:${userDetailTab}`} selected={selected} columns={definition.columns} timeZone={timeZone}
       initialTab={userDetailTab} historical={view.key === "privileged" && Boolean(values.as_of)}
       allowJournal={canLinkReport("events.journal")} allowProblems={canLinkReport("security.problems")}
@@ -947,7 +957,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
           !["quality", "note", "evidence", "source_id"].includes(column.key)), timeZone).map((column) => column.key === "name"
             ? { ...column, render: (row: Row) => userAccountLink(row, String(column.value?.(row) ?? t("table.noValue"))) } : column)
           : userTableColumns(definition.columns, selectUser, timeZone, userReview, userReview ? String(values.check ?? "") : undefined,
-            view.key === "privileged")}
+            view.key === "privileged").filter((column) => !selected || !userPanelFacts.includes(column.key))}
         rows={rows} rowKey={rowKey} sort={sort} onSort={toggleSort} onRowClick={userHistory || data.isPlaceholderData ? undefined : selectUser}
         selectedKey={selected ? String(selected[definition.row_key]) : null} columnsControlTarget={userColumnsTarget} wrapCells="words" {...userTablePaging}/>
         : <p>{t(state === "not_collected" ? "reports.state.not_collected" : usersEmpty)}</p>

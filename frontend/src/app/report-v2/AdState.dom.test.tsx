@@ -46,6 +46,20 @@ function renderReport() {
   return render(<QueryClientProvider client={new QueryClient()}><ReportRenderer reportKey={definition.key}/></QueryClientProvider>);
 }
 
+it("translates LDAP and replication facts and omits checks without a fact or requirement", async () => {
+  vi.mocked(api.reportV2Data).mockResolvedValue(result([
+    { row_id: "7:ldap", control_id: "domain.ldap_signing", label: "LDAP signing", actual_value: "not_required", actual_text: "not_required", qualification: "failed" },
+    { row_id: "8:replication", control_id: "dc.replication", label: "Replication", actual_value: "single_controller", actual_text: "single_controller", qualification: "passed" },
+    { row_id: "7:binding", control_id: "domain.ldap_channel_binding", label: "LDAP channel binding", actual_value: null, qualification: "not_evaluated" },
+    { row_id: "7:quota", control_id: "domain.machine_account_quota", label: "Computer account quota", actual_value: 10, qualification: "policy_not_defined" },
+  ]));
+  renderReport();
+  expect(await screen.findByText("Not required", {}, { timeout: 8000 })).toBeTruthy();
+  expect(screen.getByText("One domain controller")).toBeTruthy();
+  expect(screen.queryByText("LDAP channel binding")).toBeNull();
+  expect(screen.queryByText("Computer account quota")).toBeNull();
+});
+
 it("opens with deviations first, hides snapshot period controls and retains the OS version observation", async () => {
   vi.mocked(api.reportV2Data).mockResolvedValue({ ...result([...controls,
     { row_id: "8:dc.operating_system_version", entity_type: "domain_controller", control_id: "dc.operating_system_version", label: "OS version", actual_value: "10.0", actual_text: "10.0" },
@@ -229,7 +243,8 @@ it("opens check details by keyboard without moving history out of its row", asyn
   await userEvent.keyboard("{Enter}");
   const history = await screen.findByRole("table", { name: /Value history · Lockout threshold/ });
   const details = within(history.closest("tr[data-detail]")!);
-  expect(details.getByText("5–10")).toBeTruthy();
+  expect(details.queryByText("5–10")).toBeNull();
+  expect(screen.getByText("5–10")).toBeTruthy();
   expect(screen.getByRole("link", { name: "example.test" }).getAttribute("href")).toContain("/app/entities/42");
   expect(screen.queryByRole("complementary")).toBeNull();
   expect(details.queryByText("Report rule")).toBeNull();

@@ -36,15 +36,19 @@ public static class WorkstationHardwareReader
         $physical = Read-List { Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_PhysicalDisk | Select-Object -First 33 }
         $diskNumbers = Read-List { Get-Disk | Select-Object -First 33 }
         $partitions = Read-List { Get-Partition | Select-Object -First 65 }
-        $tpm = try { Get-CimInstance -Namespace root\CIMV2\Security\MicrosoftTpm -ClassName Win32_Tpm | Select-Object -First 1 } catch { $null }
+        # A successful query without an instance means the machine has no TPM;
+        # a failed query (missing namespace, access) leaves the value unknown.
+        $tpmQueried = $false
+        $tpm = try { Get-CimInstance -Namespace root\CIMV2\Security\MicrosoftTpm -ClassName Win32_Tpm | Select-Object -First 1; $tpmQueried = $true } catch { $null }
         $tpmEnabled = if ($tpm) {
             $enabled = try { $result = Invoke-CimMethod -InputObject $tpm -MethodName IsEnabled; if ($result.ReturnValue -eq 0) { $result.IsEnabled } } catch { $null }
             if ($enabled -is [bool]) { $enabled } else { $tpm.IsEnabled_InitialValue }
-        }
-        $secureBoot = try { Confirm-SecureBootUEFI } catch {
+        } elseif ($tpmQueried) { $false }
+        # Legacy BIOS firmware has no Secure Boot at all, so it is off rather than unknown.
+        $secureBoot = if ($env:firmware_type -eq 'Legacy') { $false } else { try { Confirm-SecureBootUEFI } catch {
             $flag = try { Get-ItemPropertyValue -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -Name UEFISecureBootEnabled } catch { $null }
             if ($flag -is [int] -and $flag -in 0,1) { $flag -eq 1 }
-        }
+        } }
         $system = $null
         $firmware = $null
         $serial = $null

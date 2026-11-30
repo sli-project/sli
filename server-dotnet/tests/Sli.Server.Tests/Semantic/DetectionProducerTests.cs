@@ -105,7 +105,8 @@ public class DetectionProducerTests
             else if(query.Contains("read_identity_attack_",StringComparison.Ordinal)){var ids=(long[]?)p["refs"];rows=Native.Where(r=>ids==null||ids.Contains(r["source_event_id"]!.GetValue<long>())).ToList();}
             else if(query.Contains("identity_attack_episode_known",StringComparison.Ordinal))rows=[new(){["known"]=true}];
             else if(query.Contains("identity_attack_episode_v301",StringComparison.Ordinal))rows=[new(){["episode"]=(string)p["seed"]!}];
-            else if(query.Contains("resolve_finding_evidence_ref",StringComparison.Ordinal))rows=[new(){["resolved"]=Resolve}];
+            else if(query.Contains("resolve_finding_evidence_ref",StringComparison.Ordinal)
+                || query.Contains("qw_signal_evidence_allowed_v228",StringComparison.Ordinal))rows=[new(){["resolved"]=Resolve}];
             else if(query.Contains("from public.semantic_qw_signals",StringComparison.Ordinal)){if(Signals.TryGetValue((string)p["id"]!,out var doc))rows=[new(){["evaluation_mode"]="enabled",["document_json"]=doc.DeepClone()}];}
             else if(query.Contains("from public.semantic_risk_policy_subscriptions",StringComparison.Ordinal)){rows=Policies.Where(k=>JsonNode.DeepEquals(k.Value["source_selector"]!["execution"],p["execution"] as JsonNode)).Select(k=>new JsonObject{["policy_id"]=k.Key,["policy_version"]=1,["policy_sha256"]=new string('b',64)}).ToList();}
             else if(query.Contains("select job_id",StringComparison.Ordinal)){if(Jobs.TryGetValue(Convert.ToHexString((byte[])p["identity"]!),out var job))rows=[new(){["job_id"]=job.ToString()}];}

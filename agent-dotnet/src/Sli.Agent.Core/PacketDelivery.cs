@@ -20,6 +20,7 @@ public sealed record DeliveryResult(bool Success, int Attempted, int Acknowledge
 {
     public IReadOnlySet<string> DisabledModules { get; init; } = new HashSet<string>();
     public TransportException? TransportFailure { get; init; }
+    public bool FileAuditGapOnly { get; init; }
 }
 
 /// <summary>
@@ -29,12 +30,14 @@ public sealed record DeliveryResult(bool Success, int Attempted, int Acknowledge
 /// </summary>
 public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transport, IPacketSigner? signer = null)
 {
-    public async Task<DeliveryResult> DeliverOnceAsync(int batchSize = 16, int? limit = null, ISet<string>? batchedModules = null, CancellationToken cancellationToken = default)
+    public async Task<DeliveryResult> DeliverOnceAsync(int batchSize = 16, int? limit = null,
+        ISet<string>? batchedModules = null, CancellationToken cancellationToken = default, bool deferFileAudit = false)
     {
         var blocked = new HashSet<string>();
         var disabled = new HashSet<string>();
         var counts = new Dictionary<string, int>();
         var success = true;
+        var fileAuditGap = false;
         var attempts = 0;
         var acknowledged = 0;
         TransportException? transportFailure = null;
@@ -43,17 +46,21 @@ public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transpor
         foreach (var packet in pending)
         {
             var module = packet.Envelope.ModuleId;
-            if (module == FilePacketQueue.HistoryModuleId && (!success || limit is { } cap && attempts >= cap - 1)) continue;
+            if (deferFileAudit && module == FileAuditPolicy.ModuleId) continue;
+            if (module == FilePacketQueue.HistoryModuleId
+                && (!success || fileAuditGap || deferFileAudit || limit is { } cap && attempts >= cap - 1)) continue;
             counts[module] = counts.GetValueOrDefault(module) + 1;
             if (blocked.Contains(module) || batchedModules?.Contains(module) == true && counts[module] > batchSize) continue;
             if (limit is { } max && attempts >= max) break;
             attempts++;
             var accepted = false;
+            var sequenceGap = false;
             try
             {
                 var prepared = queue.PrepareDelivery(packet, signer);
                 var receipt=await transport.PostPacketAsync(prepared, cancellationToken).ConfigureAwait(false);
                 accepted = queue.Acknowledge(prepared,receipt);
+                sequenceGap = !accepted && Receipt.IsFileAuditSequenceGap(prepared.Envelope, receipt);
                 if (accepted && Receipt.IsFinalFileAuditRejection(prepared.Envelope,receipt)) continue;
                 if(accepted && Receipt.IsModuleDisabled(prepared.Envelope,receipt)) {
                     disabled.Add(module); blocked.Add(module);
@@ -77,8 +84,12 @@ public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transpor
                 continue;
             }
             blocked.Add(module);
-            if (module != FilePacketQueue.HistoryModuleId) success = false;
+            if (sequenceGap) fileAuditGap = true;
+            else if (module != FilePacketQueue.HistoryModuleId) success = false;
         }
-        return new DeliveryResult(success, attempts, acknowledged) { DisabledModules = disabled, TransportFailure = transportFailure };
+        return new DeliveryResult(success && !fileAuditGap, attempts, acknowledged)
+        {
+            DisabledModules = disabled, TransportFailure = transportFailure, FileAuditGapOnly = success && fileAuditGap
+        };
     }
 }

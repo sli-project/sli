@@ -21,6 +21,7 @@ internal sealed record SemanticProposal(SemanticPolicy Policy, string SourceId, 
 internal sealed partial class SemanticProduction
 {
     internal static int RiskBatchSize(int processingLimit) => Math.Min(processingLimit, 16);
+    private readonly Dictionary<string, string?> riskRecoveryCursors = new(StringComparer.Ordinal);
     private const string PasswordThresholdSignal = """
         select 1 from public.semantic_qw_signals signal
         where signal.signal_id=job.qw_signal_id
@@ -31,20 +32,47 @@ internal sealed partial class SemanticProduction
         coalesce(signal.document_json->>'processing_mode','live')='live'
         and (signal.document_json->>'occurred_at_utc')::timestamptz >= now()-interval '5 minutes'
         """;
+    private const string FreshBetaDetection = """
+        job.evaluation_mode='enabled' and job.evaluation_status in ('queued','failed','leased')
+        and job.created_at >= now()-interval '5 minutes' and (
+            job.source_kind='qw_signal' and exists (
+                select 1 from public.semantic_qw_signals signal where signal.signal_id=job.qw_signal_id
+                and signal.document_json->>'rule_id' in ('qw.password-brute-force','qw.password-spray',
+                    'qw.disabled-account-logon','qw.privileged-group-addition','qw.kerberoasting',
+                    'qw.audit-disabled','qw.security-log-cleared')
+                and (signal.document_json->>'occurred_at_utc')::timestamptz >= now()-interval '5 minutes'
+            )
+            or job.source_kind='canonical_action' and exists (
+                select 1 from public.canonical_actions action where action.canonical_action_id=job.canonical_action_id
+                and action.action_kind in ('scheduled_task.created','audit.policy.changed','eventlog.cleared')
+                and action.occurred_at_utc >= now()-interval '5 minutes'
+            )
+        )
+        """;
 
     internal async Task<JsonObject> ProcessRisk(NpgsqlConnection db, CancellationToken ct, bool fileEpisodesOnly = false,
-        bool freshPasswordsOnly = false, bool passwordHistoryOnly = false, bool excludePasswordThresholds = false)
+        bool freshPasswordsOnly = false, bool passwordHistoryOnly = false, bool backlogOnly = false, bool freshDetectionsOnly = false)
     {
         int queued = 0, claimed = 0, completed = 0, failed = 0, published = 0;
         var modes = development ? new JsonObject { ["test"] = 0, ["shadow"] = 0 } : new JsonObject { ["shadow"] = 0, ["enabled"] = 0 };
-        if (!fileEpisodesOnly && !freshPasswordsOnly && !passwordHistoryOnly)
+        if (!fileEpisodesOnly && !freshPasswordsOnly && !passwordHistoryOnly && !freshDetectionsOnly)
         {
             await using var tx = await db.BeginTransactionAsync(ct);
             var session = new SemanticSession(db, tx); int count = development ? limit : RiskBatchSize(limit);
             string[] executable = development ? ["test", "shadow"] : ["test", "shadow", "enabled"];
-            var sources = await session.QueryAsync(SemanticProductionSql.Backlog0, ct, count, executable, executable, executable, count);
-            foreach (var source in sources) queued += await EnqueueRiskSource(session, source.Text("source_kind")!, source.Text("source_id")!, ct, development);
+            var sources = await session.QueryAsync(SemanticProductionSql.Backlog0, ct, count, executable, executable, executable, count,
+                riskRecoveryCursors.GetValueOrDefault("canonical_action"),
+                riskRecoveryCursors.GetValueOrDefault("correlation_candidate"),
+                riskRecoveryCursors.GetValueOrDefault("control_health"),
+                riskRecoveryCursors.GetValueOrDefault("detection_match") ?? "",
+                riskRecoveryCursors.GetValueOrDefault("qw_signal") ?? "");
+            foreach (var source in sources)
+                if (source.Text("source_id") is { } id)
+                    queued += await EnqueueRiskSource(session, source.Text("source_kind")!, id, ct, development);
             await tx.CommitAsync(ct);
+            foreach (var source in sources)
+                if (source.Text("source_id") is null)
+                    riskRecoveryCursors[source.Text("source_kind")!] = source.Text("next_id");
         }
         int maxJobs = development ? limit : passwordHistoryOnly ? Math.Min(limit, 128) : RiskBatchSize(limit);
         // Managed password v2 is leased exclusively by the existing exact-proof consumer.
@@ -58,23 +86,25 @@ internal sealed partial class SemanticProduction
                       and file.source_kind='qw_signal' and file.definition_json#>>'{source_selector,rule_id}'='qw.file-ransom')
                 """;
         JsonArray? candidates = null;
-        if (freshPasswordsOnly || passwordHistoryOnly || excludePasswordThresholds)
+        if (freshPasswordsOnly || passwordHistoryOnly || backlogOnly || freshDetectionsOnly)
         {
             string freshness = freshPasswordsOnly ? $" and ({FreshPasswordThreshold}) is true"
                 : passwordHistoryOnly ? $" and ({FreshPasswordThreshold}) is not true" : "";
             string threshold = $"job.source_kind='qw_signal' and job.evaluation_mode='enabled' and exists({PasswordThresholdSignal}{freshness})";
-            filter += $" and {(excludePasswordThresholds ? "not " : "")}({threshold})";
+            filter += freshDetectionsOnly ? $" and ({FreshBetaDetection})" : $" and {(backlogOnly ? "not " : "")}({threshold})";
+            // Both consumers use the same jobs and publication fingerprint. Keep fresh jobs
+            // in their own batch until they age into backlog eligibility.
+            if (backlogOnly) filter += $" and ({FreshBetaDetection}) is not true";
             // A shortlist pays the signal's RLS check once per candidate. A
             // job is still individually leased and rechecked before evaluation.
             string shortlist = SemanticProductionSql.RiskCandidates0.Replace("where attempt_count < max_attempts",
                 $"where {filter} and attempt_count < max_attempts");
             await using var tx = await db.BeginTransactionAsync(ct);
-            candidates = await new SemanticSession(db, tx).QueryAsync(shortlist + " limit $1", ct, maxJobs);
+            candidates = await new SemanticSession(db, tx).QueryAsync(shortlist, ct, maxJobs);
             await tx.CommitAsync(ct);
-            filter = "job.job_id=$4 and " + filter;
         }
-        string claim = SemanticProductionSql.RiskClaim0.Replace("where attempt_count < max_attempts",
-            $"where {filter} and attempt_count < max_attempts");
+        string claim = (candidates is null ? SemanticProductionSql.RiskClaim0 : SemanticProductionSql.RiskClaimById)
+            .Replace("attempt_count < max_attempts", $"({filter}) and attempt_count < max_attempts", StringComparison.Ordinal);
         for (int i = 0; i < (candidates?.Count ?? maxJobs); i++)
         {
             if (Stopping) break;
@@ -362,12 +392,10 @@ internal sealed partial class SemanticProduction
     }
     internal static async Task VerifyNative(ISemanticSession session, JsonArray refs, CancellationToken ct)
     {
-        foreach (var reference in refs)
-        {
-            var scope = reference!["scope"]!; var result = await session.QueryAsync("select public.resolve_finding_evidence_ref($1,$2,$3,$4,$5,$6,$7,$8) as verified", ct,
-                Guid.Parse(scope.Text("installation_id")!), scope.Text("plugin_id"), scope.Text("source_instance_id"), scope.Text("source_generation"), scope.Text("collection_scope_id"), reference.Text("storage_kind"), reference.Text("native_id"), reference.Text("sha256"));
-            if (result.Count != 1 || !result[0].Flag("verified")) throw new InvalidDataException("evidence_unavailable_or_denied");
-        }
+        if (refs.Count == 0) return;
+        var result = await session.QueryAsync(
+            "select public.qw_signal_evidence_allowed_v228(jsonb_build_object('evidence_refs',$1::jsonb),true) as verified", ct, refs);
+        if (result.Count != 1 || !result[0].Flag("verified")) throw new InvalidDataException("evidence_unavailable_or_denied");
     }
     internal static string CoverageStatus(JsonArray rows)
     {

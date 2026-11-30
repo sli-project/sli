@@ -15,7 +15,7 @@ from email.utils import format_datetime
 from pathlib import Path
 
 from deploy.linux import n03_runtime_control
-from deploy.linux.build_beta_kit import N03_RUNTIME_DELIVERY, input_pins, sha256
+from deploy.linux.build_beta_kit import N03_RUNTIME_DELIVERY, N03_RUNTIME_DELIVERY_V1, N03_RUNTIME_DELIVERY_V2, input_pins, sha256
 
 
 MAX_FILE_SIZE = 100 * 1024**2
@@ -235,7 +235,8 @@ def repository_pins(pins):
     delivery = pins['runtime_delivery']
     package = n03_runtime_control.PACKAGE
     original = f'{package}_{n03_runtime_control.ORIGINAL_VERSION}_amd64.deb'
-    if (delivery != N03_RUNTIME_DELIVERY or input_runtime != original
+    if (delivery not in (N03_RUNTIME_DELIVERY_V1, N03_RUNTIME_DELIVERY_V2, N03_RUNTIME_DELIVERY)
+            or input_runtime != original
             or pinned[original] != n03_runtime_control.ORIGINAL_SHA256):
         raise ValueError('Unexpected runtime compatibility input or pin')
 

@@ -270,11 +270,16 @@ def test_repository_file_limit_accepts_100_mib_and_rejects_one_more_byte(tmp_pat
     assert not (rejected / 'pool' / package.name).exists()
 
 
-def test_repository_pins_select_only_the_qualified_delivery_runtime():
+@pytest.mark.parametrize('previous_delivery', [None, build_beta_kit.N03_RUNTIME_DELIVERY_V1,
+                                               build_beta_kit.N03_RUNTIME_DELIVERY_V2])
+def test_repository_pins_select_only_the_qualified_delivery_runtime(previous_delivery):
     pin_path = WORKFLOWS.parents[1] / 'deploy/linux/native_pins.json'
     pins = json.loads(pin_path.read_text(encoding='utf-8'))
     _, original_runtime, original_pins = build_beta_kit.input_pins(pins)
-    delivery = build_beta_kit.N03_RUNTIME_DELIVERY
+    delivery = previous_delivery or build_beta_kit.N03_RUNTIME_DELIVERY
+    if previous_delivery:
+        pins['runtime_delivery'] = delivery
+    assert pins['runtime_delivery'] == delivery
     delivered_runtime = f"{n03_runtime_control.PACKAGE}_{delivery['version']}_amd64.deb"
 
     assert apt_repo.repository_pins(pins) == {

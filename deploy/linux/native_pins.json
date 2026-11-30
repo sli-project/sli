@@ -3305,9 +3305,9 @@
     "python_sha256": "91bfcab33152d5afbaf5fd6bd50fb82a90f3b0ae7adfc06edc2ecce30dbc40f8"
   },
   "runtime_delivery": {
-    "policy": "n03-debian13-libssl-libc-zlib-v1",
-    "version": "3.14.6-3~deb13",
-    "sha256": "47c73edaaa05e8c429db44cb7d88a77f6224b1a9b1bd1aff3679a1de0dafb10f",
+    "policy": "n03-debian13-retained-releases-v3",
+    "version": "3.14.6-5~deb13",
+    "sha256": "8cf61b491fad5bb34f0219d7f9379ec999524a6be0affc4b19df6f03be84bdcd",
     "data_tar_gz_sha256": "6510d97a1a18f7c0f18e5182627fe8bf3d56b00d2f4cd4232a7fd43d1f0adad2"
   },
   "runtime_build": {

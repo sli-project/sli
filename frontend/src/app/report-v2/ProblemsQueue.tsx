@@ -711,7 +711,7 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
         { label: t("problems.queue.latest"), value: last },
         ...(observations ? [{ label: t("problems.queue.observations"), value: observations }] : []),
       ]}/>
-      {row.description && !row.isAttack ? <p>{row.description.replace(
+      {row.description && row.description !== row.title && !row.isAttack ? <p>{row.description.replace(
         /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b/gu,
         (stamp) => timeLabel(stamp, zone))}</p> : null}
       {canHistory && row.originalIdentities && <details>
@@ -731,6 +731,6 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
         ? <StateView state="error" detail={t("problems.queue.historyFailed")} onRetry={retryDetails}/>
         : <p>{t(canHistory ? "problems.queue.noHistory" : "state.denied.title")}</p>}
     </Panel>
-    <Panel title={t("problems.queue.rule")}>{row.rule}</Panel>
+    {row.rule !== row.title ? <Panel title={t("problems.queue.rule")}>{row.rule}</Panel> : null}
   </ReportLayout></div>;
 }

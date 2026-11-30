@@ -110,6 +110,7 @@ public sealed class ComputersV6SourceContractTests
         item["lastLogonTimestamp"] = null;
         item["exactLastLogon"] = null;
         item["eventLastSeen"] = null;
+        SetStatus(snapshot, "not_collected", "exact_last_logon", requested: false);
         var stamp = DateTimeOffset.Parse("2026-08-29T12:00:00Z");
         State(snapshot, "os")["value"] = new JsonObject { ["name"] = "Windows 11 Pro", ["version"] = "10.0 (26100)" };
         State(snapshot, "last_logon_timestamp")["value"] = stamp.ToFileTime();
@@ -136,6 +137,7 @@ public sealed class ComputersV6SourceContractTests
         item["lastLogonTimestamp"] = item["exactLastLogon"] = item["eventLastSeen"] = null;
         SetStatus(snapshot, "missing_in_source", "os");
         SetStatus(snapshot, "missing_in_source", "last_logon_timestamp");
+        SetStatus(snapshot, "not_collected", "exact_last_logon", requested: false);
         var attrs = new JsonObject { ["operating_system"] = os, ["user_account_control"] = 4096,
             ["last_logon_timestamp_utc"] = "2026-08-29T12:00:00Z" };
         var source = new JsonObject { ["domain_id"] = 7, ["fqdn"] = "example.test", ["snapshot"] = snapshot,
@@ -166,7 +168,8 @@ public sealed class ComputersV6SourceContractTests
         item["eventLastSeen"] = null;
         SetStatus(snapshot, "missing_in_source", "last_logon_timestamp");
         var observed = DateTimeOffset.Parse(snapshot["metadata"]!["completed_at"]!.ToString());
-        item["exactLastLogon"] = observed.AddDays(-days).ToString("O");
+        item["exactLastLogon"] = null;
+        State(snapshot, "exact_last_logon")["value"] = observed.AddDays(-days).ToString("O");
         var row = Report(snapshot);
         string[] buckets = ["within_30_days", "days_31_to_90", "over_90_days", "never"];
         Assert.Equal(new[] { expected }, buckets.Where(bucket => AdInventoryRows.MatchesComputerActivity(row, bucket, 60)));
@@ -180,6 +183,7 @@ public sealed class ComputersV6SourceContractTests
         var observed = DateTimeOffset.Parse(snapshot["metadata"]!["completed_at"]!.ToString());
         item["eventLastSeen"] = observed.AddDays(-91).ToString("O");
         item["exactLastLogon"] = observed.AddDays(-2).ToString("O");
+        State(snapshot, "exact_last_logon")["value"] = observed.AddDays(-3).ToString("O");
         item["lastLogonTimestamp"] = observed.AddDays(-40).ToString("O");
         var row = Report(snapshot);
         Assert.Equal(observed.AddDays(-2), AdInventoryRows.Date(row["last_logon_utc"]));
@@ -325,6 +329,7 @@ public sealed class ComputersV6SourceContractTests
         item["eventLastSeen"] = null; item["exactLastLogon"] = null; item["lastLogonTimestamp"] = null;
         SetStatus(snapshot, "missing_in_source", "os");
         SetStatus(snapshot, "missing_in_source", "last_logon_timestamp");
+        SetStatus(snapshot, "not_collected", "exact_last_logon", requested: false);
         IEnumerable<string> MissingFields() => Assert.Single(Report(snapshot)["quality_issues"]!.AsArray(),
             issue => issue!["code"]!.ToString() == "missing_field")!["fields"]!.AsArray().Select(f => f!.ToString());
         Assert.Equal(new[] { "osName", "dnsHostName", "lastObserved", "distinguishedName" },
