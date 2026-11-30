@@ -742,12 +742,21 @@ public sealed class SemanticRuntimePostgresTests(ITestOutputHelper output)
         Assert.Equal(0L,result["detections"].Number("failed"));Assert.Equal(0L,result["password_producer"].Number("failed"));
         Assert.Empty(result["detections"]!["failure_reasons"]!.AsObject());
         Assert.Empty(result["password_producer"]!["failure_reasons"]!.AsObject());
-        // The existing risk consumer publishes at most 16 jobs per cycle.
+        // The backlog consumer cannot take the remaining fresh jobs after the live batch fills.
         Assert.Equal(16L,result.Number("findings_created"));
         Assert.Equal(16L,result["modes"].Number("enabled")); Assert.Equal(0L,result["modes"].Number("shadow"));
         var remainder=await RunNative(fixture,true,true,ct);
         Assert.Equal(0L,remainder.Number("failed"));
         Assert.Equal(18L,result.Number("findings_created")+remainder.Number("findings_created"));
+        await using var findings = new NpgsqlCommand("""
+            select count(*)=18 and count(distinct f.fingerprint)=18 and count(distinct e.source_instance_id)=18
+            from findings f join finding_evidence_refs e on e.finding_id=f.id
+            where f.rule_code='semantic.qw.security-log-cleared'
+            """, db);
+        Assert.Equal(true, await findings.ExecuteScalarAsync(ct));
+        var replay=await RunNative(fixture,true,true,ct);
+        Assert.Equal(0L,replay.Number("failed"));
+        Assert.Equal(0L,replay.Number("findings_created"));
         await fixture.AssertNoSqlErrorsAsync(ct);
     }
 

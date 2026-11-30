@@ -50,7 +50,7 @@ internal sealed partial class SemanticProduction
         """;
 
     internal async Task<JsonObject> ProcessRisk(NpgsqlConnection db, CancellationToken ct, bool fileEpisodesOnly = false,
-        bool freshPasswordsOnly = false, bool passwordHistoryOnly = false, bool excludePasswordThresholds = false, bool freshDetectionsOnly = false)
+        bool freshPasswordsOnly = false, bool passwordHistoryOnly = false, bool backlogOnly = false, bool freshDetectionsOnly = false)
     {
         int queued = 0, claimed = 0, completed = 0, failed = 0, published = 0;
         var modes = development ? new JsonObject { ["test"] = 0, ["shadow"] = 0 } : new JsonObject { ["shadow"] = 0, ["enabled"] = 0 };
@@ -75,12 +75,15 @@ internal sealed partial class SemanticProduction
                       and file.source_kind='qw_signal' and file.definition_json#>>'{source_selector,rule_id}'='qw.file-ransom')
                 """;
         JsonArray? candidates = null;
-        if (freshPasswordsOnly || passwordHistoryOnly || excludePasswordThresholds || freshDetectionsOnly)
+        if (freshPasswordsOnly || passwordHistoryOnly || backlogOnly || freshDetectionsOnly)
         {
             string freshness = freshPasswordsOnly ? $" and ({FreshPasswordThreshold}) is true"
                 : passwordHistoryOnly ? $" and ({FreshPasswordThreshold}) is not true" : "";
             string threshold = $"job.source_kind='qw_signal' and job.evaluation_mode='enabled' and exists({PasswordThresholdSignal}{freshness})";
-            filter += freshDetectionsOnly ? $" and ({FreshBetaDetection})" : $" and {(excludePasswordThresholds ? "not " : "")}({threshold})";
+            filter += freshDetectionsOnly ? $" and ({FreshBetaDetection})" : $" and {(backlogOnly ? "not " : "")}({threshold})";
+            // Both consumers use the same jobs and publication fingerprint. Keep fresh jobs
+            // in their own batch until they age into backlog eligibility.
+            if (backlogOnly) filter += $" and ({FreshBetaDetection}) is not true";
             // A shortlist pays the signal's RLS check once per candidate. A
             // job is still individually leased and rechecked before evaluation.
             string shortlist = SemanticProductionSql.RiskCandidates0.Replace("where attempt_count < max_attempts",

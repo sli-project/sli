@@ -158,10 +158,10 @@ public sealed class DcTaskServicePublicationTests
         var freshRisk = await production.ProcessRisk(worker, ct, freshDetectionsOnly: true);
         Assert.Equal(0, freshRisk.Number("failed"));
         Assert.Equal(1, freshRisk.Number("published"));
-        var risk = await production.ProcessRisk(worker, ct);
+        var risk = await production.ProcessRisk(worker, ct, backlogOnly: true);
         Assert.Equal(0, risk.Number("failed"));
         Assert.Equal(1, risk.Number("published"));
-        Assert.Equal(0, (await production.ProcessRisk(worker, ct)).Number("published"));
+        Assert.Equal(0, (await production.ProcessRisk(worker, ct, backlogOnly: true)).Number("published"));
 
         await using var verify = new NpgsqlCommand("""
             select (select count(*) from public.findings where rule_code='semantic.security.dc_scheduled_task_created')=2

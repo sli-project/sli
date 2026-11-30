@@ -230,7 +230,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
                 return new JsonObject { ["claimed"] = batch.Claimed, ["completed"] = batch.Completed, ["failed"] = batch.Failed, ["published"] = batch.Published };
             }, ct) ?? EmptyStage(); result["password_risk"] = passwordRisk;
             step = "sigma"; result["sigma"] = await Stage("sigma", db, connection => ProcessSigma(connection,ct), ct);
-            step = "risk"; var risk = await Stage("risk", db, connection => ProcessRisk(connection, ct, excludePasswordThresholds: true), ct);
+            step = "risk"; var risk = await Stage("risk", db, connection => ProcessRisk(connection, ct, backlogOnly: true), ct);
             foreach (string counter in new[] { "claimed", "completed", "failed", "published" })
                 risk[counter] = risk.Number(counter) + fileRisk.Number(counter) + freshRisk.Number(counter) + passwordHistoryRisk.Number(counter);
             if (risk["modes"] is JsonObject modes)
