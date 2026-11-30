@@ -491,6 +491,49 @@ public sealed class AdReviewChecksTests : IClassFixture<AdReviewChecksTests.Data
         await Seed(db, false, [computer]); result = await Read(db, false); Assert.False(result["coverage"]!["events_truncated"]!.GetValue<bool>());
         Number(Row(result,"unconstrained_delegation")["change"]!.AsObject(),"event_db_id",5136);
     }
+    [Fact]
+    public async Task Prior_checks_keep_logons_when_current_accounts_are_regular_and_enabled()
+    {
+        await using var db = await Open();
+        var currentService = User(1);
+        currentService["objectClasses"] = new JsonArray("user");
+        var priorService = (JsonObject)currentService.DeepClone();
+        priorService["objectClasses"] = new JsonArray("msDS-GroupManagedServiceAccount");
+        var currentDisabled = User(2);
+        currentDisabled["objectClasses"] = new JsonArray("user");
+        var priorDisabled = (JsonObject)currentDisabled.DeepClone();
+        priorDisabled["enabled"] = false;
+        await Seed(db, true, [priorService, priorDisabled], 1);
+        await Seed(db, true, [currentService, currentDisabled]);
+
+        var serviceSignIn = Event(4624);
+        serviceSignIn["logon_type"] = 10;
+        await AddEvent(db, serviceSignIn);
+        var stopped = Event(4725);
+        stopped["target_user_sid"] = priorDisabled["sid"]!.DeepClone();
+        await AddEvent(db, stopped);
+        var disabledSignIn = Event(4624);
+        disabledSignIn["id"] = 4624001;
+        disabledSignIn["target_user_sid"] = priorDisabled["sid"]!.DeepClone();
+        await AddEvent(db, disabledSignIn);
+        await using var times = new NpgsqlCommand("""
+            update event_hot set time_created_utc = case when event_kind=4725 then @at-interval '1 day' else @at end;
+            insert into event_cold_facts select * from event_hot where time_created_utc<@boundary;
+            delete from event_hot where time_created_utc<@boundary;
+            """, db);
+        times.Parameters.AddWithValue("at", Now.AddDays(-2));
+        times.Parameters.AddWithValue("boundary", Sli.Server.Storage.EventReports.EventReadService.ShortBoundary(Legacy));
+        await times.ExecuteNonQueryAsync(Ct);
+
+        var result = await Read(db);
+        foreach (string check in new[] { "service_interactive_logon", "disabled_logon" })
+        {
+            var row = Row(result, check);
+            Number(row, "total", 0);
+            Number(row, "previous_total", 1);
+        }
+    }
+
     [Fact] public async Task Historical_sources_require_same_scope_and_verified_source_checksum()
     {
         await using var db = await Open(); await Seed(db, false, [Computer()], 1, scope: "{\"different\":true}"); await Seed(db, false, [Computer()]);
