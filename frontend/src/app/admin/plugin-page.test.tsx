@@ -82,8 +82,11 @@ beforeEach(() => {
     });
     if (path === "/api/v1/platform-settings") return json({ items: [{ key: "security.working_time",
       value: JSON.stringify({ weekdays: [0, 1, 2, 3, 4], start: "09:00", end: "18:00", timezone: "UTC" }) }] });
-    if (path.startsWith("/api/v2/reports/file-audit.overview/data?")) return json({
-      coverage: { audit_resources: { servers: 1, audited: 1, shares: 6 } }, items: [], metrics: [], limitations: [], series: {}, filter_options: {},
+    if (path.startsWith("/api/v2/reports/file-audit.audit-state/data?")) return json({
+      state: "ok", coverage: { audit_resources: { servers: 1, audited: 1, shares: 6 } },
+      items: [{ id: "fixture-share", source_name: "fixture-server", share_label: "Finance", audit_state: "enabled",
+        agent_id: "fixture-agent", source_instance_id: "fixture-source", collection_scope_id: "fixture-scope" }],
+      metrics: [], limitations: [], series: {}, filter_options: {},
     });
     if (path === "/api/v1/admin/agents/file-audit/accounts") return json({
       items: [{ sid: "S-1-5-21-100000001-200000002-300000003-1201", name: "EXAMPLE\\Backup Operators" }],
@@ -116,10 +119,9 @@ async function openSettings() {
 }
 const writes = () => requests.filter((request) => request.method === "PUT");
 
-it("opens Sigma on Connection and shows what each rule detects", async () => {
+it("opens Sigma rules directly and shows what each rule detects", async () => {
   mount("sli.sigma");
-  expect(await screen.findByRole("tab", { name: "Подключение", selected: true })).toBeTruthy();
-  fireEvent.click(screen.getByRole("tab", { name: "Правила" }));
+  expect(await screen.findByRole("tab", { name: "Правила", selected: true })).toBeTruthy();
   const row = await screen.findByRole("row", { name: /Создание скрытого локального пользователя/ });
   expect(screen.queryByRole("tab", { name: "Обзор" })).toBeNull();
   expect(within(row).getByText("4")).toBeTruthy();
@@ -147,7 +149,7 @@ it("hides the Sigma matches column while all counts are zero", async () => {
   expect(screen.queryByRole("columnheader", { name: t("security.sigma.live.matches") })).toBeNull();
 });
 
-it("uses one Sigma source table and omits the workstation installation namespace", async () => {
+it("keeps the directory source inventory on the AD Overview tab", async () => {
   setupSources = [
     { pack_id: "sli.windows.ad-dc", enabled: true, data_state: "fresh", instances: [
       { source_instance_id: "DC-01", data_state: "fresh", last_data_utc: "2026-11-28T09:30:00Z" },
@@ -157,29 +159,28 @@ it("uses one Sigma source table and omits the workstation installation namespace
       { source_instance_id: "workstations.invalid", data_state: "never", last_data_utc: null },
     ] },
   ];
-  mount("sli.sigma");
-  fireEvent.click(await screen.findByRole("tab", { name: "Подключение" }));
+  mount("sli.ad");
+  expect(await screen.findByRole("tab", { name: "Обзор", selected: true })).toBeTruthy();
+  expect(screen.queryByRole("tab", { name: "Подключение" })).toBeNull();
   const table = await screen.findByRole("table");
   expect(within(table).getAllByRole("columnheader").map(cell => cell.textContent)).toEqual(["Источник", "Что поступает", "Последние данные"]);
   expect(within(table).getByRole("row", { name: /DC-01.+09:30/ })).toBeTruthy();
   expect(within(table).getByRole("row", { name: /example.test.+Не собрано/ })).toBeTruthy();
-  expect(within(table).getByText(t("pluginPage.directoryData"))).toBeTruthy();
+  expect(within(within(table).getByRole("row", { name: /example.test.+Не собрано/ }))
+    .getByText(t("pluginPage.directoryData"))).toBeTruthy();
   expect(screen.queryByText("workstations.invalid")).toBeNull();
 });
 
-it.each(["sli.ad", "sli.gpo"])("retains domain setup in Connection for %s", async (id) => {
+it("retains domain setup in the Group Policy Connection tab", async () => {
+  const id = "sli.gpo";
   mount(id);
   expect(await screen.findByRole("switch", { name: t("plugins.toggle"), checked: true })).toHaveProperty("disabled", false);
   fireEvent.click(screen.getByRole("tab", { name: "Подключение" }));
   expect(await screen.findByRole("link", { name: /Домены и контроллеры/ })).toBeTruthy();
-  if (id === "sli.gpo") {
-    await waitFor(() => expect(client.getQueryState(["plugin-settings", id])?.status).toBe("success"));
-    expect(screen.queryByRole("tab", { name: "Настройки" })).toBeNull();
-    expect(screen.queryByRole("tab", { name: "Правила" })).toBeNull();
-    expect(await screen.findByRole("tab", { name: "Отчёты" })).toBeTruthy();
-  } else {
-    expect(within(screen.getByRole("tabpanel")).queryByRole("table")).toBeNull();
-  }
+  await waitFor(() => expect(client.getQueryState(["plugin-settings", id])?.status).toBe("success"));
+  expect(screen.queryByRole("tab", { name: "Настройки" })).toBeNull();
+  expect(screen.queryByRole("tab", { name: "Правила" })).toBeNull();
+  expect(await screen.findByRole("tab", { name: "Отчёты" })).toBeTruthy();
 });
 
 it("names the silent file-server agent and links straight to the shared-folder audit", async () => {
@@ -200,6 +201,10 @@ it("names the silent file-server agent and links straight to the shared-folder a
   expect(await screen.findByText(t("plugins.status.checkAgent", { name: "fixture-server" }), { selector: "header p" })).toBeTruthy();
   expect(screen.getByRole("tab", { name: "Ресурсы", selected: true })).toBeTruthy();
   expect(await within(screen.getByRole("tabpanel")).findByText(resources)).toBeTruthy();
+  const row = within(screen.getByRole("tabpanel")).getByRole("row", { name: /fixture-server.*Finance/ });
+  const share = within(row).getByRole("link", { name: "Finance" });
+  expect(new URL(share.getAttribute("href")!, "https://example.test").searchParams.get("share"))
+    .toBe(JSON.stringify(["fixture-agent", "fixture-source", "fixture-scope"]));
   expect(within(screen.getByRole("tabpanel")).getByRole("link", { name: "Открыть аудит общих папок" }).getAttribute("href"))
     .toBe("/app/report/file-audit.overview?tab=audit-state");
   expect(screen.queryByRole("tab", { name: t("pluginPage.tab.connection") })).toBeNull();
@@ -496,7 +501,8 @@ it("reads rule declarations and uses registry ownership for reports in the same 
 it("renders translated schema and tabs in English", async () => {
   setLocale("en"); mount();
   expect(await openSettings()).toBeTruthy();
-  expect(screen.getByRole("tab", { name: "Connection" })).toBeTruthy();
+  expect(screen.getByRole("tab", { name: "Overview" })).toBeTruthy();
+  expect(screen.queryByRole("tab", { name: "Connection" })).toBeNull();
   expect(screen.getByText("Advanced")).toBeTruthy();
   expect(document.body.textContent).not.toMatch(/plugins\.sli\./);
 });

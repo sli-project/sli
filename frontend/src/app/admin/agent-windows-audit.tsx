@@ -49,10 +49,10 @@ const detectionKeys: Record<number, MessageKey> = {
 export function auditDetectionName(number: number) {
   return detectionKeys[number] ? `${number}. ${t(detectionKeys[number])}` : "—";
 }
+
 function auditPurposes(row: AuditRow) {
   return [...(row.detections ?? []).flatMap((number) => detectionKeys[number] ? [t(detectionKeys[number])] : []),
-    ["directory_service_access", "other_account_management", "authentication_policy_change", "authorization_policy_change"].includes(row.subcategory) ? t("shell.nav.events") : "",
-    row.domain_changes ? t("agents.auditDomainChanges") : ""].filter(Boolean);
+    row.domain_changes || row.subcategory === "domain_root_sacl" ? t("agents.auditAdChange") : ""].filter(Boolean);
 }
 function auditMaskLabel(success: boolean | null, failure: boolean | null) {
   return t(success === null || failure === null ? "agents.auditMask.unknown" : success && failure ? "agents.auditMask.both"
@@ -103,18 +103,18 @@ export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone 
   };
   const columns: TableColumn<AuditRow>[] = [
     { key: "subcategory", label: t("agents.auditWhat"), width: "50%", render: (row) => {
+      if (!auditPurposes(row).length) return name(row);
       const expanded = expandedRow === row.guid;
       return <ControlButton variant="ghost" aria-expanded={expanded} onClick={() => {
         setExpandedRow(expanded ? null : row.guid);
-        setCopyError(false);
       }}><span aria-hidden="true">{expanded ? "▾" : "▸"}</span>{name(row)}</ControlButton>;
     } },
     { key: "actual", label: t("agents.auditNow"), render: (row) => {
       const match = auditMatch(row);
       const current = row.subcategory === "domain_root_sacl"
         ? t(row.state === "ok" ? "agents.auditRoot.ok" : row.state === "restored" ? "agents.auditRoot.restored"
-          : row.state === "missing" ? "agents.auditRoot.missing" : "agents.auditCurrentUnknown")
-        : match === null ? t("agents.auditCurrentUnknown") : auditMaskLabel(row.actual_success, row.actual_failure);
+          : row.state === "missing" ? "agents.auditRoot.missing" : "table.noValue")
+        : match === null ? t("table.noValue") : auditMaskLabel(row.actual_success, row.actual_failure);
       return <>{match !== null ? <><span role="img" aria-label={t(match ? "agents.auditMatch" : "agents.auditMismatch")}>{match ? "✓" : "✕"}</span>{" "}</> : null}
         {current}{row.enabled_at ? <> · {t("agents.auditEnabledAt", { time: auditTime(row.enabled_at) })}</> : null}</>;
     } },
@@ -124,20 +124,10 @@ export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone 
   const expandedContent = (row: AuditRow) => {
     if (expandedRow !== row.guid) return null;
     const purposes = auditPurposes(row);
-    const domainRoot = row.subcategory === "domain_root_sacl";
-    const command = !domainRoot && subcategoryKey(row)
-      ? `auditpol /set /subcategory:"${name(row)}"${row.success ? " /success:enable" : ""}${row.failure ? " /failure:enable" : ""}` : null;
-    return <>
-      {domainRoot ? <p>{t("agents.auditAdChange")}</p> : null}
-      {purposes.length ? <ul>{[...new Set(purposes)].map((purpose) => <li key={purpose}>{purpose}</li>)}</ul> : null}
-      {command ? <div className="sli-ds-header__actions"><code className="sli-ds-list__copy">{command}</code>
-        <ControlButton onClick={async () => {
-          try { await navigator.clipboard.writeText(command); setCopyError(false); }
-          catch { setCopyError(true); }
-        }}>{t("agents.copy")}</ControlButton></div> : null}
-      {copyError ? <p role="alert">{t("agents.auditCopyError")}</p> : null}
-    </>;
+    return purposes.length ? <ul>{[...new Set(purposes)].map((purpose) => <li key={purpose}>{purpose}</li>)}</ul> : null;
   };
+  const commands = mismatches.filter((row) => row.subcategory !== "domain_root_sacl" && subcategoryKey(row))
+    .map((row) => `auditpol /set /subcategory:"${name(row)}"${row.success ? " /success:enable" : ""}${row.failure ? " /failure:enable" : ""}`);
   const disabled = busy || agent.status !== "active" || !change;
   return <>
     {dc ? <form className="sli-ds-header__actions" onSubmit={(event) => {
@@ -150,17 +140,26 @@ export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone 
       {hasDomainRoot && managed && !hasDomainConsent ? <button className="sli-ds-button" type="button" disabled={disabled}
         onClick={() => setConfirmDomain(true)}>{t("agents.auditSubcategory.domain_root_sacl")}</button> : null}
     </form> : <div className="sli-ds-header__actions">
-      <button className="sli-ds-button" type="button" disabled={disabled} onClick={() => hasDomainConsent ? setConfirmDomain(true) : send(true)}>{t("agents.auditApply")}</button>
-      <button className="sli-ds-button" type="button" disabled={disabled} onClick={() => setConfirmRestore(true)}>{t("agents.auditRestore")}</button>
+      <ControlButton disabled={disabled} onClick={() => hasDomainConsent ? setConfirmDomain(true) : send(true)}>{t("agents.auditEnableComputer")}</ControlButton>
+      <ControlButton disabled={disabled} onClick={() => setConfirmRestore(true)}>{t("agents.auditRestoreSettings")}</ControlButton>
     </div>}
     {dc && savedAt && !busy ? <p role="status">{t("agents.auditSavedAt", { time: auditTime(savedAt) })}</p> : null}
     {policyManaged ? <p>{policyNames.length ? t("agents.auditPolicyNamed", { name: policyNames.join(", ") }) : t("agents.auditPolicyOwner")}</p> : null}
+    {unknown.length ? <p>{t("agents.auditCurrentUnknown")}</p> : null}
     {rows.length ? <DataTable columns={columns} rows={[...mismatches, ...unknown, ...matches]} rowKey={(row) => row.guid}
-      caption={t("agents.windowsAudit")} showFooter={false} stickyHeader={false} expandedContent={expandedContent}
+      caption={t("agents.windowsAudit")} showFooter={false} stickyHeader={false} showEmptyColumns expandedContent={expandedContent}
       rowGroup={(row) => auditMatch(row) === true ? { key: "matches", collapsed: !showMatches,
         heading: <ControlButton variant="ghost" aria-expanded={showMatches} onClick={() => setShowMatches(!showMatches)}>
           <span aria-hidden="true">{showMatches ? "▾" : "▸"}</span>{t("agents.auditMatches", { count: matches.length })}
         </ControlButton> } : undefined}/> : null}
+    {commands.length ? <details className="sli-ds-filters__additional">
+      <summary>{t("agents.auditCommands")}</summary>
+      <ControlButton onClick={async () => {
+        try { await navigator.clipboard.writeText(commands.join("\n")); setCopyError(false); }
+        catch { setCopyError(true); }
+      }}>{t("agents.auditCopyCommands")}</ControlButton>
+      {copyError ? <p role="alert">{t("agents.auditCopyError")}</p> : null}
+    </details> : null}
     {report?.management_state === "restored" ? <p role="status">{t("agents.auditManagement.restored")}</p> : null}
     {report?.powershell_logging ? <section>
       <p>{t("agents.auditPowerShellChannel")}: {t(report.powershell_logging.channel_enabled === true ? "agents.on" : report.powershell_logging.channel_enabled === false ? "agents.off" : "agents.auditMask.unknown")}</p>

@@ -9,6 +9,16 @@ import "./agent-actions.css";
 type ActionKind = "modules" | "policy" | "disable" | "revoke" | "rights-probe" | "remove";
 type Confirmation = { title: string; message: MessageKey; kind: ActionKind; body: Record<string, unknown>; certificate?: string; auditEnable?: boolean };
 
+const legacyDcChannels = ["Security", "System", "Directory Service"] as const;
+const currentDcChannels = [...legacyDcChannels, "Microsoft-Windows-PowerShell/Operational",
+  "Microsoft-Windows-TaskScheduler/Operational", "DNS Server"] as const;
+
+export function dcPolicyChannels(configured: unknown) {
+  if (configured && typeof configured === "object" && Object.keys(configured).length === legacyDcChannels.length
+      && legacyDcChannels.every((channel) => Object.hasOwn(configured, channel))) return legacyDcChannels;
+  return currentDcChannels;
+}
+
 export const agentHostName = (agent: AgentItem) => [agent.host_name, agent.hostname]
   .map((name) => name?.trim())
   .find((name) => name && !/^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(name)
@@ -27,9 +37,10 @@ export function AgentActions({ agent, busy, change, canRemove = false, timeZone 
   const host = agentHostName(agent);
   const active = agent.status === "active";
   const collecting = (agent.collection_policy?.state ?? "active") === "active";
-  const modules = agent.assigned_modules.filter((module) => typeof module !== "string");
-  const workstation = modules.find((module) => module.module_id === "sli.workstations");
-  const dc = modules.find((module) => module.module_id === "sli.windows.ad-dc");
+  const workstation = agent.assigned_modules.find((module) => typeof module === "string" ? module === "sli.workstations" : module.module_id === "sli.workstations");
+  const dc = agent.assigned_modules.find((module) => typeof module === "string" ? module === "sli.windows.ad-dc" : module.module_id === "sli.windows.ad-dc");
+  const canAssignWorkstations = !workstation && !agentHasDcAudit(agent);
+  const canAssignDc = !dc && !(typeof workstation === "string" || workstation?.enabled);
   const certificates = agent.certificates.filter((cert) => !cert.revoked_at);
   const closeConfirmation = () => {
     setConfirmation(null);
@@ -42,7 +53,7 @@ export function AgentActions({ agent, busy, change, canRemove = false, timeZone 
   });
   return <>
     <MenuTrigger>
-      <Button ref={trigger} className="sli-ds-button" aria-label={t("agents.actionsFor", { host })}>{t("agents.chooseAction")}</Button>
+      <Button ref={trigger} className="sli-ds-button" aria-label={t("agents.actionsFor", { host })}>{t("agents.actions")}</Button>
       <Popover className="agent-actions-popover" placement="bottom end">
         <Menu className="agent-actions-menu" aria-label={t("agents.actionsFor", { host })}>
           <MenuSection>
@@ -50,6 +61,12 @@ export function AgentActions({ agent, busy, change, canRemove = false, timeZone 
             <MenuItem id="collection" isDisabled={!active || busy} onAction={() => confirmPolicy(collecting ? "paused" : "active")}>{t(collecting ? "agents.pause" : "agents.resume")}</MenuItem>
             {collecting ? <MenuItem id="drain" isDisabled={!active || busy} onAction={() => confirmPolicy("drain")}>{t("agents.drain")}</MenuItem> : null}
             <MenuItem id="probe" isDisabled={!active || busy || Boolean(agent.rights_probe.pending)} onAction={() => change("rights-probe", { agent_id: agent.id })}>{t("agents.checkAccess")}</MenuItem>
+            {typeof dc === "object" && dc.enabled ? <MenuItem id="backfill-dc" isDisabled={!active || busy} onAction={() => {
+              const generation = crypto.randomUUID();
+              change("modules", { agent_id: agent.id, module_id: "sli.windows.ad-dc-history", enabled: true, expected_revision: agent.policy_revision,
+                config: { ...dc.config, initial_read_hours: "all", batch_size: 4, history_before_utc: new Date().toISOString(),
+                  channel_generations: Object.fromEntries(dcPolicyChannels(dc.config.channels).map((channel) => [channel, generation])) } });
+            }}>{t("agents.backfillDc")}</MenuItem> : null}
             {!agentHasDcAudit(agent) ? <MenuItem id="windows-audit" isDisabled={!active || busy} onAction={() => {
               const enable = !agent.collection_policy?.manage_windows_audit;
               setCommandLine(Boolean(agent.collection_policy?.audit_process_command_line));
@@ -59,10 +76,10 @@ export function AgentActions({ agent, busy, change, canRemove = false, timeZone 
                   collection_policy: { manage_windows_audit: enable } } });
             }}>{t(agent.collection_policy?.manage_windows_audit ? "agents.auditDisable" : "agents.auditEnable")}</MenuItem> : null}
           </MenuSection>
-          {!workstation || !dc ? <MenuSection>
+          {canAssignWorkstations || canAssignDc ? <MenuSection>
             <Header>{t("agents.modules")}</Header>
-            {!workstation ? <MenuItem id="assign-workstations" isDisabled={!active || busy || Boolean(dc?.enabled)} onAction={() => change("modules", { agent_id: agent.id, module_id: "sli.workstations", enabled: true, config: {}, expected_revision: agent.policy_revision })}>{t("agents.assignWorkstations")}</MenuItem> : null}
-            {!dc ? <MenuItem id="assign-dc" isDisabled={!active || busy || Boolean(workstation?.enabled)} onAction={() => change("modules", { agent_id: agent.id, module_id: "sli.windows.ad-dc", enabled: true, config: { source_name: agent.host_id, connect_address: "localhost" }, expected_revision: agent.policy_revision })}>{t("agents.assignDc")}</MenuItem> : null}
+            {canAssignWorkstations ? <MenuItem id="assign-workstations" isDisabled={!active || busy} onAction={() => change("modules", { agent_id: agent.id, module_id: "sli.workstations", enabled: true, config: {}, expected_revision: agent.policy_revision })}>{t("agents.assignWorkstations")}</MenuItem> : null}
+            {canAssignDc ? <MenuItem id="assign-dc" isDisabled={!active || busy} onAction={() => change("modules", { agent_id: agent.id, module_id: "sli.windows.ad-dc", enabled: true, config: { source_name: agent.host_id, connect_address: "localhost" }, expected_revision: agent.policy_revision })}>{t("agents.assignDc")}</MenuItem> : null}
           </MenuSection> : null}
           <Separator/>
           <MenuSection>

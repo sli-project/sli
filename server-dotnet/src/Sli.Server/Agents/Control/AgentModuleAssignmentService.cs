@@ -14,6 +14,64 @@ namespace Sli.Server.Agents.Control;
 // Source policies.assign_module; transaction is owned by caller.
 internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
 {
+    internal async Task<JsonElement> UpdateCollectionAsync(NpgsqlConnection db, NpgsqlTransaction tx, IAgentPolicyService policy,
+        JsonElement body, string actor, CancellationToken ct)
+    {
+        var settings = body.GetProperty("collection_editor");
+        if (!body.EnumerateObject().Select(field => field.Name).ToHashSet().SetEquals(["agent_id", "expected_revision", "collection_editor"])
+            || body.GetProperty("expected_revision").ValueKind != JsonValueKind.Number
+            || !body.GetProperty("expected_revision").TryGetInt64(out long revision) || revision < 1
+            || settings.ValueKind != JsonValueKind.Object
+            || settings.EnumerateObject().Any(field => field.Name is not ("limits" or "modules" or "password_detection_domain")))
+            throw new AgentControlException("invalid_agent_collection_policy");
+        var id = AgentControlJson.Id(body.GetProperty("agent_id"));
+        var limits = AgentControlJson.Get(settings, "limits");
+        var modules = AgentControlJson.Get(settings, "modules");
+        var domain = AgentControlJson.Get(settings, "password_detection_domain");
+        if (limits.ValueKind != JsonValueKind.Undefined && (limits.ValueKind != JsonValueKind.Object
+            || limits.EnumerateObject().Any(field => field.Name is not ("interval_seconds" or "batch_size" or "rate_limit_per_minute" or "spool_max_bytes"))))
+            throw new AgentControlException("invalid_agent_collection_policy");
+        if (modules.ValueKind != JsonValueKind.Undefined && (modules.ValueKind != JsonValueKind.Array || modules.GetArrayLength() > 5))
+            throw new AgentControlException("invalid_agent_collection_policy");
+        var moduleIds = new HashSet<string>(StringComparer.Ordinal);
+        var assignments = modules.ValueKind == JsonValueKind.Array ? modules.EnumerateArray().ToArray() : [];
+        foreach (var assignment in assignments)
+        {
+            if (assignment.ValueKind != JsonValueKind.Object
+                || !assignment.EnumerateObject().Select(field => field.Name).ToHashSet().SetEquals(["module_id", "enabled", "config"])
+                || AgentControlJson.String(assignment.GetProperty("module_id")) is not (SnapshotPolicy.Ad or SnapshotPolicy.Gpo or "sli.workstations" or "sli.windows.ad-dc" or "sli.windows.ad-dc-history")
+                || !moduleIds.Add(assignment.GetProperty("module_id").GetString()!))
+                throw new AgentControlException("invalid_agent_module_assignment");
+        }
+        if (limits.ValueKind == JsonValueKind.Undefined && assignments.Length == 0 && domain.ValueKind == JsonValueKind.Undefined)
+            throw new AgentControlException("invalid_agent_collection_policy");
+
+        if (limits.ValueKind == JsonValueKind.Object)
+        {
+            var result = await policy.UpdateControlAsync(db, tx, JsonSerializer.SerializeToElement(new
+                { agent_id = id, expected_revision = revision, collection_policy = limits }), actor, ct);
+            revision = result.GetProperty("policy_revision").GetInt64();
+        }
+        foreach (var assignment in assignments)
+        {
+            var result = await AssignAsync(db, tx, JsonSerializer.SerializeToElement(new
+            {
+                agent_id = id, expected_revision = revision, module_id = assignment.GetProperty("module_id"),
+                enabled = assignment.GetProperty("enabled"), config = assignment.GetProperty("config")
+            }), actor, ct);
+            revision = result.GetProperty("policy_revision").GetInt64();
+        }
+        if (domain.ValueKind != JsonValueKind.Undefined)
+        {
+            var result = await PasswordDomainAsync(db, tx, JsonSerializer.SerializeToElement(new
+                { agent_id = id, expected_revision = revision, module_id = "sli.windows.ad-dc", password_detection_domain = domain }), actor, ct);
+            if (AgentControlJson.String(AgentControlJson.Get(result.GetProperty("password_detection_domain"), "status")) is not ("configured" or "unchanged"))
+                throw new AgentControlException("password_detection_domain_unavailable", 503);
+            revision = result.GetProperty("policy_revision").GetInt64();
+        }
+        return JsonSerializer.SerializeToElement(new { agent_id = id, policy_revision = revision });
+    }
+
     internal async Task<JsonElement> AssignAsync(NpgsqlConnection db,NpgsqlTransaction tx,JsonElement body,string actor,CancellationToken ct)
     {
         if (body.ValueKind==JsonValueKind.Object && body.TryGetProperty("password_detection_domain",out _)) return await PasswordDomainAsync(db,tx,body,actor,ct);
