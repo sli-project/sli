@@ -131,6 +131,20 @@ it("gives the next action for empty Actions and Permissions tabs", async () => {
   expect(screen.queryByRole("columnheader")).toBeNull();
 });
 
+it("shows empty permission changes from a resource link without activity filters", async () => {
+  const path = "C:\\Shares\\Finance";
+  const query = new URLSearchParams({ share: JSON.stringify(["fixture-agent", "fixture-source", "fixture-root"]),
+    path, operation: "permissions", record_unit: "saved_event_group", period: "30d" });
+  window.history.replaceState({}, "", "/app/report/file-audit.permission-changes?" + query);
+  mocks.data.mockImplementation(async (key, params) => ({ ...result(key, params),
+    state: "partial", items: [], has_more: false, next_cursor: null, filtered_count: 0 }));
+  mount(declaration("file-audit.permission-changes"));
+  await screen.findByText(t("file-audit.screen.empty_permission_changes"));
+  expect(screen.queryByRole("table")).toBeNull();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect((mocks.data.mock.calls[0][1] as URLSearchParams).get("path")).toBe(path);
+});
+
 it("scopes Audit to servers and expands the grouped resources on demand", async () => {
   mocks.data.mockImplementation(async (key, params: URLSearchParams) => ({ ...result(key, params), items: [
     { id: "server", source_name: "fs.example.test", share_name: "Server share", source_kind: "server" },
@@ -326,6 +340,20 @@ it("opens a stored mass-operation window with its own condition, counts and publ
   expect(table.getByText(t("file-audit.activity.condition_value", { count: "100", seconds: "300" }))).toBeTruthy();
   await userEvent.click(table.getByRole("button", { name: t("file-audit.activity.show_all_paths", { count: 1 }) }));
   expect(screen.getByRole("dialog").textContent).toContain("C:\\Finance\\report.csv");
+});
+
+it("labels linked problems and uses a dash for a mass operation without a problem", async () => {
+  const row = { operation: "write", source_name: "dc.example.test", share_name: "Finance",
+    observed_at: "2026-11-24T08:12:01Z", details: { distinct_files: 110 } };
+  mocks.data.mockImplementation(async (key, params) => ({ ...result(key, params), has_more: false, next_cursor: null,
+    filtered_count: 2, items: [{ ...row, id: "linked", problem_id: 12911 }, { ...row, id: "unlinked" }] }));
+  window.history.replaceState({}, "", "/app/report/file-audit.mass-operations");
+  mount(declaration("file-audit.mass-operations"));
+  const table = within(await screen.findByRole("table", { name: t("file-audit.tabs.mass-operations") }));
+  const link = table.getByRole("link", { name: t("file-audit.screen.problem_number", { id: "12911" }) });
+  expect(link.getAttribute("href")).toBe("/app/report/security.problems?id=12911");
+  const secondRow = table.getAllByRole("row").at(-1)!;
+  expect(within(secondRow).getAllByRole("cell").at(-1)?.textContent).toBe("—");
 });
 
 it("collapses the 14:16 burst and puts the mass-operation paths in a drawer", async () => {

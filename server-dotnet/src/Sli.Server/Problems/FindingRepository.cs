@@ -125,7 +125,7 @@ public sealed partial class ProblemRepository
               and active_rule.expires_at>statement_timestamp() and active_rule.semantic_type=findings.rule_code)
         then semantic_finding_suppressed_v160(findings.id,findings.rule_code) else false end
         """;
-    private const string QueueSuppressed = """
+    internal const string QueueSuppressed = """
         case when (findings.id,findings.rule_code) in (
             select copy.finding_id,rule.semantic_type from semantic_suppressions rule
             join finding_event_copies337 copy on copy.domain_id=rule.domain_id
@@ -197,7 +197,8 @@ public sealed partial class ProblemRepository
             admission.Add("(findings.rule_code<>'semantic.qw.file-acl-broad-write' or semantic_finding_in_domains_v265(findings.id,null))");
         var clauses = new List<string>();
         if (query.Risk == "accepted") clauses.Add(Accepted); else if (query.Risk != "all") clauses.Add("not " + Accepted);
-        if (!query.Suppressed && query.Risk != "accepted")
+        bool excludeSuppressed = !query.Suppressed && query.Risk != "accepted";
+        if (excludeSuppressed)
             admission.Add("not (" + (useQueueRead ? QueueSuppressed : Suppressed) + ")");
         if (query.Domains is not null) {
             args["domains"] = query.Domains;
@@ -380,6 +381,8 @@ public sealed partial class ProblemRepository
         string reviewHint = query.QueueList
             ? $"case when findings.rule_code not in ('semantic.qw.password-brute-force','semantic.qw.password-spray') then {(useQueueRead ? ProblemCohorts.Sql("queue-review") : review)} end"
             : review;
+        // The admitted queue candidates already passed the suppression gate in this statement.
+        string suppressed = useQueueRead && excludeSuppressed ? "false" : Suppressed;
         string page = $"""
             {prefix}
             select findings.*,({effectiveStatus}) as status{groupFields},
@@ -388,7 +391,7 @@ public sealed partial class ProblemRepository
               case when risk.id is not null then to_jsonb(risk)||jsonb_build_object('state',case when risk.state='active' and risk.expires_at<=statement_timestamp() then 'expired' else risk.state end) else null end as risk_acceptance,
               {riskAudit} as risk_audit,
               {reviewHint} as review_hint,
-              ({Suppressed}) as suppressed,
+              ({suppressed}) as suppressed,
               case when findings.rule_code in ('semantic.qw.account-decoy','semantic.qw.file-decoy') then public.finding_decoy_context(findings.id) end as decoy_label
             {population}{pageWhere}
             order by {order}

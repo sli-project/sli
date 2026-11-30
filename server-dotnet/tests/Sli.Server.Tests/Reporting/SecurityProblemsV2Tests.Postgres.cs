@@ -39,7 +39,7 @@ public sealed partial class SecurityProblemsV2Tests
                     create table auth_users(id bigint,username text); insert into auth_users values(1,'fixture-user');
                     create table semantic_security_scenarios(scenario_key bytea,scenario_kind text,partition_key text,strict_keys_json jsonb);
                     create table semantic_suppressions(id bigint,finding_id bigint,kind text,responsible_user_id bigint,
-                      state text,expires_at timestamptz,semantic_type text not null);
+                      state text,expires_at timestamptz,semantic_type text not null,domain_id bigint,scope_kind text,scope_value text);
                     create table semantic_control_audit(id bigint,action text,actor text,occurred_at timestamptz,details jsonb);
                     create table runtime_worker_heartbeats(worker_name text,status text,phase text,heartbeat_at timestamptz,expected_interval_seconds int,details_json jsonb);
                     create table findings_refresh_state(pipeline_name text,last_status text,last_error text);
@@ -59,7 +59,7 @@ public sealed partial class SecurityProblemsV2Tests
                         target_domain_name text,target_user_name text,subject_user_name text,ip_address text,workstation_name text,
                         event_record_id bigint,hostname text,evidence_role text,note text);
                     create table finding_event_copies337(finding_id bigint,event_id bigint,time_created_utc timestamptz,
-                        evidence_role text, method jsonb, fields jsonb, source text,
+                        event_kind int,domain_id bigint,evidence_role text,method jsonb,fields jsonb,source text,
                         primary key(finding_id,time_created_utc,event_id,evidence_role));
                     create table finding_status_history(id bigint,finding_id bigint,old_status text,new_status text,changed_at timestamptz,changed_by text,note text);
                     create function is_semantic_finding_published_v1(bigint) returns boolean language sql as $$select published from findings_active where id=$1$$;
@@ -78,7 +78,7 @@ public sealed partial class SecurityProblemsV2Tests
                     insert into findings_active(id) values(93),(92),(91);
                     update findings_active set rule_code='other.rule' where id=92;
                     update findings_active set created_at='2026-10-07T00:00:00Z' where id=91;
-                    insert into semantic_suppressions values
+                    insert into semantic_suppressions(id,finding_id,kind,responsible_user_id,state,expires_at,semantic_type) values
                       (1,98,'risk_acceptance',1,'active',now()+interval '1 day','semantic.synthetic'),
                       (2,97,'risk_acceptance',1,'active',now()-interval '1 day','semantic.synthetic'),
                       (3,null,'suppression',null,'active',now()+interval '1 day','semantic.synthetic');
@@ -123,7 +123,7 @@ public sealed partial class SecurityProblemsV2Tests
             update findings_active set published=false where id=4;
             update findings_active set suppressed_until=now()+interval '1 day' where id=5;
             update findings_active set domain_id=8 where id=6;
-            insert into semantic_suppressions values
+            insert into semantic_suppressions(id,finding_id,kind,responsible_user_id,state,expires_at,semantic_type) values
                 (4,7,'risk_acceptance',1,'active',now()+interval '1 day','semantic.qw.agent-tamper'),
                 (5,null,'suppression',null,'active',now()+interval '1 day','semantic.qw.agent-tamper');
             """);
@@ -209,14 +209,26 @@ public sealed partial class SecurityProblemsV2Tests
     {
         await using var pg = await Pg.Start();
         await pg.Sql("delete from findings_active where id between 91 and 98");
-        async Task<JsonArray> Rows(string sql) => await pg.Rows(sql, ("ids", new long[] { 7 }), ("from", "2026-10-01T00:00:00Z"), ("to", "2026-10-02T00:00:00Z"), ("all_statuses", false));
-        var before = await Rows(HomeSummarySql.Problems); Assert.Equal(6, before.Count); Assert.DoesNotContain(before, r => r!["id"]!.GetValue<long>() == 99);
-        Assert.Equal(30, (await Rows(HomeSummarySql.Counts)).Sum(r => r!["count"]!.GetValue<long>()));
+        await pg.Sql("""
+            update semantic_suppressions
+            set domain_id=7,scope_kind='subject_sid',scope_value='S-1-5-21-100000001-200000002-300000003-1001'
+            where kind='suppression';
+            insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,evidence_role,method)
+            values (99,1,'2026-10-01T00:00:00Z',4625,7,'primary',
+                '{"$principals":{"SubjectUserSid":"S-1-5-21-100000001-200000002-300000003-1001"}}');
+            """);
+        async Task<JsonArray> Rows(long domain) => await pg.Rows(HomeSummarySql.Problems, ("ids", new[] { domain }),
+            ("from", "2026-10-01T00:00:00Z"), ("to", "2026-10-02T00:00:00Z"), ("all_statuses", false));
+        var before = await Rows(7); Assert.Equal(6, before.Count); Assert.DoesNotContain(before, r => r!["id"]!.GetValue<long>() == 99);
+        Assert.Equal(30, before[0]!["finding_counts"]!.AsArray().Sum(r => r!["count"]!.GetValue<long>()));
         await pg.Sql("update findings_active set suppressed_until=now()-interval '1 second' where id=99");
-        var after = await Rows(HomeSummarySql.Problems); Assert.Equal(99, after[0]!["id"]!.GetValue<long>()); Assert.Equal(6, after.Count);
-        Assert.Equal(31, (await Rows(HomeSummarySql.Counts)).Sum(r => r!["count"]!.GetValue<long>()));
+        var after = await Rows(7); Assert.Equal(99, after[0]!["id"]!.GetValue<long>()); Assert.Equal(6, after.Count);
+        Assert.Equal(31, after[0]!["finding_counts"]!.AsArray().Sum(r => r!["count"]!.GetValue<long>()));
         await pg.Sql("insert into findings_active(id,severity,status,repeat_count,last_seen_utc) values(101,'critical','repeated',5,'2026-10-01T11:00:00Z'),(102,'critical','repeated',5,'2026-10-01T11:00:00Z'),(103,'critical','repeated',4,'2026-10-01T13:00:00Z'),(104,'critical','repeated',100,'2026-10-02T00:00:00Z')");
-        Assert.Equal(new long[] { 102, 101, 103, 99 }, (await Rows(HomeSummarySql.Problems)).Take(4).Select(r => r!["id"]!.GetValue<long>()));
+        Assert.Equal(new long[] { 102, 101, 103, 99 }, (await Rows(7)).Take(4).Select(r => r!["id"]!.GetValue<long>()));
+        var empty = Assert.Single(await Rows(9))!;
+        Assert.Null(empty["id"]);
+        Assert.Empty(empty["finding_counts"]!.AsArray());
     }
 
     [Fact]

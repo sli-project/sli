@@ -171,14 +171,14 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
         var reader = new WorkstationWorkspaceReader(connections, facts, journal, definitions);
         await using var host = await ReportFixture.Start(facts.Value, definitions.Get("workstations.overview"),
             nativeReader: reader, workstationRoutes: true);
-        string detail = $"/api/v2/reports/workstations.overview/rows/{sample.Text("station_id")}/detail?period=custom&from="
-            + Uri.EscapeDataString(from.ToString("O")) + "&to=" + Uri.EscapeDataString(to.ToString("O"));
+        string detail = $"/api/v2/reports/workstations.overview/rows/{sample.Text("station_id")}/detail?period=custom";
 
-        async Task<JsonNode> Read(string label, string query, long bufferBudget, double rowBudget)
+        async Task<JsonNode> Read(string label, string query, long bufferBudget, double rowBudget, DateTimeOffset? start = null)
         {
             plans.Clear();
             var watch = Stopwatch.StartNew();
-            using var response = await host.Client.GetAsync(detail + query, ct);
+            using var response = await host.Client.GetAsync(detail + "&from=" + Uri.EscapeDataString((start ?? from).ToString("O"))
+                + "&to=" + Uri.EscapeDataString(to.ToString("O")) + query, ct);
             var result = await ReportFixture.Body(response);
             Assert.True(response.StatusCode == HttpStatusCode.OK && result.Text("state") == "ok", result.ToJsonString());
             var detailResult = result["detail"]!;
@@ -195,6 +195,29 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
             return detailResult;
         }
 
+        var grouped = (await Read("Grouped program events", "&detail_part=events&event_limit=25&program=repeat.exe", 2500, 600))["events"]!;
+        var paths = grouped["items"]!.AsArray().Select(row => row!["workstation_event"].Text("image_path")).ToArray();
+        Assert.Equal(3, paths.Length);
+        Assert.Contains(@"D:\Tools\repeat.exe", paths);
+        Assert.Contains(@"D:\Temp\repeat.exe", paths);
+
+        var activity = await Read("Station activity", "&detail_part=activity", 65000, 300000);
+        Assert.Equal(270000L, activity["activity"]!["programs"]!.AsArray().Sum(row => row!.Number("count")));
+        Assert.Equal(1, activity["station"]!.Number("high_count"));
+        var recent = await Read("Seven days of activity with 23 prior days", "&detail_part=activity", 22000, 75000, to.AddDays(-7));
+        var repeat = Assert.Single(recent["activity"]!["programs"]!.AsArray(), row => row.Text("name") == "repeat.exe")!;
+        Assert.Equal(2, repeat["paths"]!.AsArray().Count);
+        Assert.Equal(2, repeat.Number("count"));
+        Assert.Equal(from.AddSeconds(8), Ws.Time(repeat.Text("first")));
+
+        string byProgram = "&detail_part=events&event_limit=1&program=" + Uri.EscapeDataString(@"D:\Temp\repeat.exe");
+        var filtered = (await Read("First program event page", byProgram, 2500, 600))["events"]!;
+        Assert.Equal(@"D:\Temp\repeat.exe", Assert.Single(filtered["items"]!.AsArray())!["workstation_event"].Text("image_path"));
+        Assert.True(filtered["has_more"]!.GetValue<bool>());
+        var last = (await Read("Next program event page", byProgram + "&event_cursor=" + Uri.EscapeDataString(filtered.Text("next_cursor")!), 2500, 600))["events"]!;
+        Assert.Single(last["items"]!.AsArray());
+        Assert.False(last["has_more"]!.GetValue<bool>());
+
         // The initial seek may scan one daily partition. A cursor near a
         // date boundary may touch two while retaining the same buffer budget.
         var first = (await Read("First event page", "&detail_part=events&event_limit=25", 2500, 10000))["events"]!;
@@ -208,18 +231,6 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
         var secondIds = second["items"]!.AsArray().Select(row => row.Number("id")).ToArray();
         Assert.All(firstIds.Concat(secondIds), id => Assert.True(id > 0));
         Assert.Empty(firstIds.Intersect(secondIds));
-
-        string byProgram = "&detail_part=events&event_limit=1&program=" + Uri.EscapeDataString(@"D:\Temp\repeat.exe");
-        var filtered = (await Read("First program event page", byProgram, 2500, 600))["events"]!;
-        Assert.Equal(@"D:\Temp\repeat.exe", Assert.Single(filtered["items"]!.AsArray())!["workstation_event"].Text("image_path"));
-        Assert.True(filtered["has_more"]!.GetValue<bool>());
-        var last = (await Read("Next program event page", byProgram + "&event_cursor=" + Uri.EscapeDataString(filtered.Text("next_cursor")!), 2500, 600))["events"]!;
-        Assert.Single(last["items"]!.AsArray());
-        Assert.False(last["has_more"]!.GetValue<bool>());
-
-        var activity = await Read("Station activity", "&detail_part=activity", 65000, 300000);
-        Assert.Equal(270000L, activity["activity"]!["programs"]!.AsArray().Sum(row => row!.Number("count")));
-        Assert.Equal(1, activity["station"]!.Number("high_count"));
     }
 
     private static async Task SeedHistory(NpgsqlConnection db, JsonObject sample, DateTimeOffset from, CancellationToken ct, int days = 7)
@@ -240,6 +251,7 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
                 select 20000000+@p0*10000+n,@p1+n*interval '8 seconds',4688,@p2,@p3,@p4,'{}',
                     jsonb_build_object('NewProcessName',case when @p0=@p5 and n=1 then 'D:\Temp\new.exe'
                         when @p0=0 and n=1 or @p0=@p5 and n=2 then 'D:\Temp\repeat.exe'
+                        when @p5=29 and @p0=@p5 and n=3 then 'D:\Tools\repeat.exe'
                         else 'C:\Program Files\Example\ordinary.exe' end,
                         'ProcessSignatureStatus',case when @p0=@p5 and n in (1,2) or n%10=0 then 'unsigned' else 'signed' end,
                         'TargetUserName',case when @p5=29 then 'example-'||(n%40) end)

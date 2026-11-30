@@ -102,7 +102,7 @@ export function fileActivityColumns(view: FileActivityView, declared: ReportColu
     time, { ...scope, width: "16%" }, { ...actor, width: "15%" }, { ...operation, width: "16%" },
     { key: "distinct_files", kind: "number", width: "9%", label: t("file-audit.activity.distinct_paths"), value: row => readPath(row, "details.distinct_files") },
     { key: "observation_count", kind: "number", width: "9%", label: t("file-audit.activity.observations") },
-    { key: "problem", width: "7%", label: t("file-audit.screen.problem"), render: row => <ProblemLink row={row}/> },
+    { key: "problem", label: t("file-audit.screen.problem"), render: row => problemNumber(row) ? <ProblemLink row={row}/> : "—" },
   ];
   if (view === "access-denials") return [
     time, actor,

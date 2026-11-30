@@ -227,7 +227,7 @@ public sealed partial class HomeSummaryEndpointTests
         var metrics = body["metrics"]!.AsArray().Single(m => (string?)m!["report_key"] == "security.problems")!["items"]!.AsArray();
         long Value(string key) => metrics.Single(m => (string?)m!["key"] == key)!["value"]!.GetValue<long>();
         Assert.Equal(2, Value("attention")); Assert.Equal(9, Value("open")); Assert.Equal(7, Value("progress")); Assert.Equal(11, Value("closed"));
-        var countQuery = rows.Calls.Single(c => c.Sql.Contains("findings.severity") && c.Sql.Contains("group by"));
+        var countQuery = rows.Calls.Single(c => c.Sql == HomeSummarySql.Problems);
         Assert.Contains("@all_statuses", countQuery.Sql); Assert.Equal(true, countQuery.Parameters["all_statuses"]);
         Assert.Contains("semantic_finding_in_domains_v265", countQuery.Sql); Assert.Contains("is_semantic_finding_published_v1", countQuery.Sql);
     }
@@ -342,10 +342,16 @@ public sealed partial class HomeSummaryEndpointTests
                 : [Row(new { label="fixture-one" })];
             else if (sql.Contains("read_password_detection_coverage")) result = [Row(new { coverage = new { availability = "observed", has_more = false,
                 rows = new[] { new { policy_state = "enabled", frozen_episode_count = "0", status = "healthy" } } } })];
-            else if (sql.Contains("findings.severity") && sql.Contains("group by")) result = ProblemCounts ?? [Row(new { severity = "high", status = "new", count = 11 })];
-            else if (sql.Contains("select findings.id")) result = [ProblemRow ?? Row(new { id = 41, rule_code = "synthetic-rule", title = "Synthetic problem", summary = "Observed synthetic activity",
-                why_it_matters = "Synthetic reason", recommended_action = "Review synthetic object", severity = "high", status = "new", repeat_count = 2,
-                last_seen_utc = Stamp(Now), published_at_utc = Stamp(Now), target = "synthetic-target", assigned_to = "synthetic-owner" })];
+            else if (sql == HomeSummarySql.Problems)
+            {
+                var problem = ProblemRow?.DeepClone().AsObject() ?? Row(new { id = 41, rule_code = "synthetic-rule",
+                    title = "Synthetic problem", summary = "Observed synthetic activity",
+                    why_it_matters = "Synthetic reason", recommended_action = "Review synthetic object", severity = "high",
+                    status = "new", repeat_count = 2, last_seen_utc = Stamp(Now), published_at_utc = Stamp(Now),
+                    target = "synthetic-target", assigned_to = "synthetic-owner" });
+                problem["finding_counts"] = JsonSerializer.SerializeToNode(ProblemCounts ?? [Row(new { severity = "high", status = "new", count = 11 })]);
+                result = [problem];
+            }
             else if (sql.Contains("required_sections")) result = ((string)parameters["sections"]!).Split(',').Select(section => Row(new {
                 domain_id = 7, domain_name = "synthetic.example", section_name = section, run_status = "completed", section_status = "complete", observed_at_utc = Stamp(Now) })).ToArray();
             else if (sql.Contains("from entities_v2_active"))
@@ -622,7 +628,6 @@ public sealed partial class HomeSummaryEndpointTests
         Assert.All(rows.Calls.Where(c => c.Parameters.ContainsKey("ids")), c => Assert.Equal(new long[] { 7 }, (long[])c.Parameters["ids"]!));
         var sql = rows.Calls.First(c => c.Sql.Contains("select findings.id")).Sql;
         Assert.Contains("is_semantic_finding_published_v1", sql);
-        Assert.Contains($"and not ({ProblemRepository.Suppressed})", sql);
         Assert.Contains("then semantic_finding_suppressed_v160(findings.id,findings.rule_code)", sql);
         Assert.Contains("not coalesce(risk.state='active'", sql); Assert.Contains("semantic_finding_in_domains_v265", sql);
     }

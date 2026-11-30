@@ -24,9 +24,13 @@ internal sealed record StationObservation(long? Id, string? SummaryKey, int Code
 
 internal sealed record StationFact(string Fact, string Severity, string? Object, DateTimeOffset First, DateTimeOffset Last, long Count)
 {
+    public string? Key { get; init; }
     public string[]? Programs { get; init; }
 }
-internal sealed record StationProgram(string Name, string Path, bool Writable, DateTimeOffset First, DateTimeOffset Last, long Count, string[] Users, string? Severity);
+internal sealed record StationProgram(string Name, string Path, bool Writable, DateTimeOffset First, DateTimeOffset Last, long Count, string[] Users, string? Severity)
+{
+    public string[] Paths { get; init; } = [];
+}
 internal sealed record StationLogon(string? Account, string? Type, DateTimeOffset First, DateTimeOffset Last, long Count, long Failures, string[] Sources, string? FailureKey);
 internal sealed record StationFailureRows(long[] EventIds, string[] SummaryKeys);
 internal sealed record StationDevice(string? Class, string? Name, DateTimeOffset First, DateTimeOffset Last, long Count, string? Severity, int DeviceCount);
@@ -59,17 +63,18 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
     {
         var ordered = observations.Where(row => row.Last < to).OrderBy(row => row.First).ThenBy(row => row.Id).ToArray();
         var namesBySid = ordered.Where(row => IsSecurity(row, 4624) || IsSecurity(row, 4625))
-            .Where(row => row.AccountSid is not null && row.Account?.Contains('\\') == true)
+            .Where(row => row.AccountSid is not null && row.Account is not null && !row.Account.StartsWith("S-1-", StringComparison.OrdinalIgnoreCase))
             .GroupBy(row => row.AccountSid!, Names)
-            .Select(group => (group.Key, Names: group.Select(row => row.Account!).Distinct(Names).ToArray()))
-            .Where(pair => pair.Names.Length == 1).ToDictionary(pair => pair.Key, pair => pair.Names[0], Names);
+            .Select(group => (group.Key, Name: UnambiguousAccount(group.Select(row => row.Account!))))
+            .Where(pair => pair.Name is not null).ToDictionary(pair => pair.Key, pair => pair.Name!, Names);
         ordered = ordered.Select(row => row.AccountSid is { } sid && namesBySid.TryGetValue(sid, out var account)
-            && (row.Account is null || Names.Equals(row.Account, sid) || Names.Equals(row.Account, account[(account.IndexOf('\\') + 1)..]))
+            && (row.Account is null || Names.Equals(row.Account, sid) || Names.Equals(row.Account, UnqualifiedAccount(account)))
             ? row with { Account = account } : row).ToArray();
         var current = ordered.Where(row => row.First >= from).ToArray();
         var facts = new Dictionary<(string Fact, int Priority, string? Key), StationFact>();
+        var evidencePaths = new Dictionary<(string Fact, int Priority, string? Key), HashSet<string>>();
         var importance = new Dictionary<(long?, string?), int>();
-        void Flag(StationObservation row, string fact, int priority, string? value, string? key = null)
+        void Flag(StationObservation row, string fact, int priority, string? value, string? key = null, string? path = null)
         {
             var identity = (fact, priority, (key ?? value)?.ToUpperInvariant());
             if (facts.TryGetValue(identity, out var old))
@@ -77,6 +82,11 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
                     Last = row.Last > old.Last ? row.Last : old.Last, Count = old.Count + row.Count };
             else
                 facts.Add(identity, new(fact, Severity(priority)!, value, row.First, row.Last, row.Count));
+            if (path is not null)
+            {
+                if (!evidencePaths.TryGetValue(identity, out var paths)) evidencePaths.Add(identity, paths = new(Names));
+                paths.Add(path);
+            }
             var source = (row.Id, row.SummaryKey);
             importance[source] = Math.Max(importance.GetValueOrDefault(source), priority);
         }
@@ -93,7 +103,7 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
         var firstProgramStart = processRows.GroupBy(process => process.Key, Names)
             .ToDictionary(group => group.Key, group => group.First().Row, Names);
         var writablePrograms = new Dictionary<string, (int Priority, StationFact Fact)>(Names);
-        var appDataPrograms = new Dictionary<string, string>(Names);
+        var writablePaths = new Dictionary<string, HashSet<string>>(Names);
         DateTimeOffset? firstProcess = null;
         foreach (var (row, key, location) in processRows)
         {
@@ -108,10 +118,7 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
                     if (priority >= Medium)
                     {
                         if (location == ProgramLocation.AppData)
-                        {
-                            appDataPrograms[key] = row.Path!;
-                            Flag(row, "appdata_programs", priority, null);
-                        }
+                            Flag(row, "appdata_programs", priority, null, path: row.Path);
                         else if (writablePrograms.TryGetValue(key, out var previous))
                         {
                             int maximum = Math.Max(priority, previous.Priority);
@@ -123,6 +130,11 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
                         }
                         else writablePrograms[key] = (priority,
                             new("writable_program", Severity(priority)!, row.Path, row.First, row.Last, row.Count));
+                        if (location != ProgramLocation.AppData)
+                        {
+                            if (!writablePaths.TryGetValue(key, out var paths)) writablePaths.Add(key, paths = new(Names));
+                            paths.Add(row.Path!);
+                        }
                     }
                     importance[(row.Id, row.SummaryKey)] = priority;
                 }
@@ -131,18 +143,16 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
                     Flag(row with { Last = row.First, Count = 1 }, "new_program", Medium, row.Path, key);
             }
         }
-        var mediumLaunches = writablePrograms.Values.Where(item => item.Priority == Medium).Select(item => item.Fact).ToArray();
+        var mediumLaunches = writablePrograms.Where(item => item.Value.Priority == Medium).ToArray();
         foreach (var (key, (priority, fact)) in writablePrograms)
-            if (priority != Medium || mediumLaunches.Length == 1) facts.Add((fact.Fact, priority, key), fact);
+            if (priority != Medium || mediumLaunches.Length == 1)
+                facts.Add((fact.Fact, priority, key), fact with { Programs = writablePaths[key].Order(Names).ToArray() });
         if (mediumLaunches.Length > 1)
             facts.Add(("writable_program", Medium, null), new("writable_program", "medium", null,
-                mediumLaunches.Min(fact => fact.First), mediumLaunches.Max(fact => fact.Last), mediumLaunches.Sum(fact => fact.Count))
+                mediumLaunches.Min(item => item.Value.Fact.First), mediumLaunches.Max(item => item.Value.Fact.Last), mediumLaunches.Sum(item => item.Value.Fact.Count))
             {
-                Programs = mediumLaunches.Select(fact => fact.Object!).Order(Names).ToArray()
+                Programs = mediumLaunches.SelectMany(item => writablePaths[item.Key]).Distinct(Names).Order(Names).ToArray()
             });
-        var appDataFact = ("appdata_programs", Medium, (string?)null);
-        if (facts.TryGetValue(appDataFact, out var appData))
-            facts[appDataFact] = appData with { Programs = appDataPrograms.Values.Order(Names).ToArray() };
 
         var devicesSeen = new HashSet<string>(Names);
         foreach (var row in ordered.Where(row => IsSecurity(row, 6416) && row.DeviceId is not null))
@@ -156,7 +166,7 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
                 string binary = ServiceBinary(row.Path);
                 bool trustedLocation = SystemDirectory(binary);
                 Flag(row, trustedLocation ? "service_installed" : "service_outside_system", trustedLocation ? Low : High,
-                    row.Name, (row.Name ?? "") + "\n" + binary);
+                    row.Name, (row.Name ?? "") + "\n" + binary, binary);
             }
             else if (IsSecurity(row, 4732) && row.GroupSid == "S-1-5-32-544")
                 Flag(row, "local_admin_added", High, row.Name);
@@ -185,14 +195,19 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
             }
         }
 
-        var programs = processRows.Where(process => process.Row.First >= from).GroupBy(process => process.Key, Names).Select(group =>
+        var programs = processRows.Where(process => process.Row.First >= from)
+            .GroupBy(process => process.Key[(process.Key.LastIndexOf('/') + 1)..], Names).Select(group =>
             {
-                return new StationProgram(group.Key.Split('/')[^1], group.MaxBy(process => process.Row.Last).Row.Path!,
-                    group.Any(process => process.Location != ProgramLocation.Other), firstProgramStart[group.Key].First,
+                return new StationProgram(group.Key, group.MaxBy(process => process.Row.Last).Row.Path!,
+                    group.Any(process => process.Location != ProgramLocation.Other), group.Min(process => firstProgramStart[process.Key].First),
                     group.Max(process => process.Row.Last), group.Sum(process => process.Row.Count),
                     group.Select(process => process.Row.ProcessUser ?? process.Row.Account).OfType<string>()
                         .Distinct(Names).Order(Names).ToArray(),
-                    Severity(group.Max(process => importance.GetValueOrDefault((process.Row.Id, process.Row.SummaryKey)))));
+                    Severity(group.Where(process => process.Location == ProgramLocation.Suspicious && process.Row.Signed == false)
+                        .Select(process => importance.GetValueOrDefault((process.Row.Id, process.Row.SummaryKey))).DefaultIfEmpty().Max()))
+                {
+                    Paths = group.Select(process => process.Row.Path!).Distinct(Names).Order(Names).ToArray()
+                };
             })
             .OrderBy(row => row.Severity switch { "high" => 0, "medium" => 1, "low" => 2, _ => 3 })
             .ThenByDescending(row => row.First).ThenBy(row => row.Path, Names).ToArray();
@@ -240,12 +255,27 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
             .OrderByDescending(row => row.Severity is not null).ThenByDescending(row => row.Last).ThenBy(row => row.Name, Names).ToArray();
         var ranked = facts.OrderByDescending(entry => entry.Key.Priority).ThenByDescending(entry => entry.Value.Last)
             .ThenBy(entry => entry.Key.Fact, StringComparer.Ordinal).ThenBy(entry => entry.Key.Key, StringComparer.Ordinal)
-            .Select(entry => entry.Value).ToArray();
+            .Select(entry => entry.Value with
+            {
+                Key = Ws.Hash(new JsonArray(entry.Key.Fact, entry.Key.Priority, entry.Key.Key)),
+                Programs = evidencePaths.TryGetValue(entry.Key, out var paths) ? paths.Order(Names).ToArray() : entry.Value.Programs
+            }).ToArray();
         return new(ranked, programs, logons, devices, importance, failuresByKey) { HasObservations = current.Length > 0 };
     }
 
     private static bool IsSecurity(StationObservation row, int code) =>
         row.Code == code && row.Channel == "Security" && row.Provider == AuditProvider;
+
+    private static string? UnambiguousAccount(IEnumerable<string> values)
+    {
+        var names = values.Distinct(Names).ToArray();
+        if (names.Length == 1) return names[0];
+        var qualified = names.Where(name => !Names.Equals(name, UnqualifiedAccount(name))).ToArray();
+        return qualified.Length == 1 && names.All(name => Names.Equals(name, qualified[0])
+            || Names.Equals(name, UnqualifiedAccount(qualified[0]))) ? qualified[0] : null;
+    }
+
+    private static string UnqualifiedAccount(string name) => name[(name.LastIndexOf('\\') + 1)..].Split('@', 2)[0];
 
     private static bool UsbStorage(StationObservation row) =>
         row.DeviceId!.StartsWith("USBSTOR\\", StringComparison.OrdinalIgnoreCase)

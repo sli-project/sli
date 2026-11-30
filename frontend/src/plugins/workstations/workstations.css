@@ -44,6 +44,7 @@
 .sli-workstations__technical summary { cursor: pointer; }
 .sli-workstations__technical .sli-ds-facts { margin-top: var(--sli-space-3); }
 @media (max-width: 1200px) {
+  .sli-workstations--station .sli-ds-report__side { grid-template-columns: minmax(0, 1fr); }
   .sli-workstations__collection[data-hardware] { grid-template-columns: minmax(0, 1fr); }
   .sli-workstations .sli-ds-filters__fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .sli-workstations:not(.sli-workstations--station) .sli-ds-period { grid-column: 1 / -1; }

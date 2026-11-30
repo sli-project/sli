@@ -112,16 +112,18 @@ public sealed class HomeSummaryReaders(IHomeSummaryRepository repository, Sli.Se
     internal async Task<JsonObject> Problems(long[] ids, HomeSummaryQuery query, CancellationToken ct, bool identity = true, bool technical = true)
     {
         var parameters = new Dictionary<string, object?> { ["ids"] = ids, ["from"] = query.Period?.From, ["to"] = query.Period?.To, ["all_statuses"] = query.Contract == "v1" };
-        IReadOnlyList<JsonObject> rows = (await repository.ReadAsync(HomeSummarySql.Problems, parameters, ct)).Select(row => row.DeepClone().AsObject()).ToArray();
+        var read = await repository.ReadAsync(HomeSummarySql.Problems, parameters, ct);
+        var counts = read.FirstOrDefault()?["finding_counts"] as JsonArray ?? new();
+        var rows = read.Where(row => row["id"] is not null).Select(row => row.DeepClone().AsObject()).ToArray();
         foreach (var row in rows) {
+            row.Remove("finding_counts");
             var view = HomePresentation.Finding(row, query.Language, identity, technical);
             foreach (var (field, presentation) in new[] { ("title", "title"), ("summary", "what"), ("why_it_matters", "why"), ("recommended_action", "next_step") })
                 row[field] = view[presentation].Copy();
         }
-        var counts = await repository.ReadAsync(HomeSummarySql.Counts, parameters, ct);
         var heartbeat = (await Read(HomeSummarySql.Heartbeat, ct)).FirstOrDefault();
         var runtime = Runtime(heartbeat, query.Now);
-        var state = runtime == "stale" ? "stale" : runtime != "active" ? "partial" : rows.Count > 0 ? "ok" : "empty";
+        var state = runtime == "stale" ? "stale" : runtime != "active" ? "partial" : rows.Length > 0 ? "ok" : "empty";
         if (ids.Length > 0)
         {
             var password = (await Read(HomeSummarySql.PasswordCoverage, ct, ("ids", ids))).FirstOrDefault()?["coverage"];
@@ -141,7 +143,7 @@ public sealed class HomeSummaryReaders(IHomeSummaryRepository repository, Sli.Se
             new() { ["state"] = runtime, ["event_at_utc"] = rows.Select(r => r.Text("last_seen_utc")).Where(t => t is not null).OrderDescending().FirstOrDefault(),
                 ["published_at_utc"] = rows.Select(r => r.Text("published_at_utc")).Where(t => t is not null).OrderDescending().FirstOrDefault(),
                 ["worker_checked_at_utc"] = heartbeat?["heartbeat_at"].Copy() });
-        result["has_more"] = rows.Count > 5;
+        result["has_more"] = rows.Length > 5;
         if (runtime == "stale") Limitations(result, ("problems_0", "Нет свежего подтверждения работы проверки; проблемы показаны по сохранённым данным, а полнота текущего состояния не подтверждена."));
         else if (runtime is "inactive" or "unknown") Limitations(result, ("problems_0", "Работа проверки сейчас не подтверждена; отсутствие новых результатов нельзя считать отсутствием проблем."));
         return result;
