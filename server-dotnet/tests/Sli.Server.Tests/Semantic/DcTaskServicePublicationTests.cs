@@ -48,7 +48,7 @@ public sealed class DcTaskServicePublicationTests
         await using var reassignment = await owner.BeginTransactionAsync(ct);
         await using (var disable = new NpgsqlCommand("update public.servers set is_active=false where id=900001", owner, reassignment))
             Assert.Equal(1, await disable.ExecuteNonQueryAsync(ct));
-        var attempt = production.ProcessRisk(worker, ct);
+        var attempt = production.ProcessRisk(worker, ct, freshDetectionsOnly: true);
         bool waitedForServer = false;
         var deadline = DateTimeOffset.UtcNow.AddSeconds(8);
         await using (var blocked = new NpgsqlCommand("select pg_backend_pid()=any(pg_blocking_pids(@worker))", owner, reassignment))
@@ -121,7 +121,8 @@ public sealed class DcTaskServicePublicationTests
             "dc-901.example.test", "Security", ct, history: true);
         var history = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [4698],
             registered: (secondHost, secondHost, 900901, 901), packetId: Guid.NewGuid(), firstRecordId: 4,
-            hostName: "dc-901.example.test", nativeFields: nativeTask, history: true);
+            hostName: "dc-901.example.test", nativeFields: nativeTask, history: true,
+            occurredAt: DateTimeOffset.UtcNow.AddHours(-1));
         var disabled = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [4697],
             registered: (secondHost, secondHost, 900901, 901), packetId: Guid.NewGuid(), firstRecordId: 5,
             hostName: "dc-901.example.test", nativeFields: new Dictionary<string, string> {
@@ -130,7 +131,14 @@ public sealed class DcTaskServicePublicationTests
         var unverified = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [4698],
             registered: (secondHost, secondHost, 900901, 901), packetId: Guid.NewGuid(), sequence: 2,
             firstRecordId: 6, hostName: "dc-901.example.test");
-        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, live.Concat(history).Concat(disabled).Concat(unverified).ToArray(), ct);
+        var inactiveHost = Guid.NewGuid();
+        await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, inactiveHost, inactiveHost, 900902, 901,
+            "dc-902.example.test", "Security", ct);
+        var inactive = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [4698],
+            registered: (inactiveHost, inactiveHost, 900902, 901), packetId: Guid.NewGuid(), firstRecordId: 7,
+            hostName: "dc-902.example.test", nativeFields: nativeTask);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture,
+            live.Concat(history).Concat(disabled).Concat(unverified).Concat(inactive).ToArray(), ct);
 
         await using var runtime = PasswordProducerRuntime.Create(name => name == "ADLOG_SEMANTIC_WORKER_DSN"
             ? fixture.Dsn("sli_semantic_login") : null, _ => throw new InvalidOperationException());
@@ -138,16 +146,22 @@ public sealed class DcTaskServicePublicationTests
         var production = new SemanticProduction(runtime, SemanticRuntimeSettings.Read(Environment.GetEnvironmentVariable),
             SemanticRuntimeSettings.FindingsMode, 16);
         var backfill = await SemanticProducerBackfill.RunAsync(worker, SemanticRuntimeSettings.FindingsMode, 16, ct);
-        Assert.Equal(5, backfill.Number("scanned"));
-        // 4624 remains journal context. The four task and service observations
-        // have their own normalization jobs in the normal findings mode.
-        Assert.Equal(4, backfill.Number("queued"));
+        Assert.Equal(6, backfill.Number("scanned"));
+        // 4624 remains journal context even when it is fresh.
+        Assert.Equal(4, backfill.Number("live_queued"));
+        Assert.Equal(1, backfill.Number("backfill_queued"));
         var processed = await production.ProcessOutbox(worker, ct);
-        Assert.Equal(4, processed.Number("completed"));
+        Assert.Equal(5, processed.Number("completed"));
         Assert.Equal(0, processed.Number("failed"));
-        var risk = await production.ProcessRisk(worker, ct);
+        await PostCollectionPostgres.Sql(owner, "update servers set is_active=false where id=900902", ct);
+
+        var freshRisk = await production.ProcessRisk(worker, ct, freshDetectionsOnly: true);
+        Assert.Equal(0, freshRisk.Number("failed"));
+        Assert.Equal(1, freshRisk.Number("published"));
+        var risk = await production.ProcessRisk(worker, ct, backlogOnly: true);
         Assert.Equal(0, risk.Number("failed"));
-        Assert.Equal(2, risk.Number("published"));
+        Assert.Equal(1, risk.Number("published"));
+        Assert.Equal(0, (await production.ProcessRisk(worker, ct, backlogOnly: true)).Number("published"));
 
         await using var verify = new NpgsqlCommand("""
             select (select count(*) from public.findings where rule_code='semantic.security.dc_scheduled_task_created')=2

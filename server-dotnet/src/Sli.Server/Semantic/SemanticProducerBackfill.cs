@@ -6,12 +6,11 @@ namespace Sli.Server.Semantic;
 internal static class SemanticProducerBackfill
 {
     internal const int WindowSize=65536;
-    // A recent allocation alone can be a historical import. Use both the
-    // allocation and occurrence times to find fresh, attested short events.
+    // Allocation can precede publication. Freshness belongs to the attested
+    // event, and decisions already cover IDs committed before this pass.
     internal const string LiveSelectionSql="""
         select e.id from public.semantic_event_source355 e
         where e.time_created_utc between now()-interval '5 minutes' and now()
-          and e.migrated_at>=now()-interval '5 minutes'
           and not (coalesce((select c.decided_ids from public.semantic_producer_coverage c
              where c.runtime_mode=$1 and c.processor_version=$2),'{}'::int8multirange) @> e.id)
         order by e.time_created_utc,e.id limit $3
