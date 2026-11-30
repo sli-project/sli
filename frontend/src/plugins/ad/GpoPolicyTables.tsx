@@ -36,7 +36,7 @@ export function PolicyParts({ policy }: {
     const label = t("reports.gpo.part_state", { part: t(`reports.gpo.${side}`), state: t(`reports.gpo.${state}`) });
     return <span key={side} role="img" aria-label={label} title={label}
       className={`sli-ds-cell-with-icon${state === "configured_enabled" ? " sli-ds-text-success" : ""}`}>
-      <Icon name={side}/>{t(`reports.gpo.${side}`)}<Icon name={partStateIcons[state]}/>
+      <Icon name={side}/><Icon name={partStateIcons[state]}/>
     </span>;
   })}</span>;
 }

@@ -146,8 +146,7 @@ it("keeps source failures off policy rows and labels each part's status icon", a
   const row = await screen.findByRole("row", { name: /Linked policy/ });
   expect(row.textContent).not.toMatch(/Required source could not be read|GPT unavailable|Enabled side without settings/);
   expect(within(row).getByRole("img", { name: "User: Enabled, no settings" }).title).toBe("User: Enabled, no settings");
-  expect(within(row).getByRole("img", { name: "Computer: Enabled" }).textContent).toContain("Computer");
-  expect(within(row).getByRole("img", { name: "User: Enabled, no settings" }).textContent).toContain("User");
+  expect(within(row).getByRole("img", { name: "Computer: Enabled" }).title).toBe("Computer: Enabled");
   const updated = await screen.findByRole("row", { name: /Updated policy/ });
   expect(within(updated).getByRole("img", { name: "User: Enabled" })).toBeTruthy();
 });
