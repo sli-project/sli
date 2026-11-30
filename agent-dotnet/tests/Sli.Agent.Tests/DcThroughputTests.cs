@@ -187,11 +187,11 @@ public sealed class DcThroughputTests : IDisposable
         Assert.Equal("agent_delivery_pending", deferred.ErrorCode);
         Assert.True(runtime.ContinueImmediately);
         Assert.False(deferred.DeliveryFailed);
-        Assert.Equal(fileAudit.ToCanonical(), Assert.Single(_sent.Where(p => p.Envelope.ModuleId == FileAuditPolicy.ModuleId)).ToCanonical());
+        Assert.Equal(fileAudit.ToCanonical(), Assert.Single(_sent, p => p.Envelope.ModuleId == FileAuditPolicy.ModuleId).ToCanonical());
 
         await runtime.RunCycleAsync(CancellationToken.None);
         Assert.True(runtime.ContinueImmediately);
-        Assert.Single(_sent.Where(p => p.Envelope.ModuleId == FileAuditPolicy.ModuleId));
+        Assert.Single(_sent, p => p.Envelope.ModuleId == FileAuditPolicy.ModuleId);
 
         _clock.Now = _clock.Now.AddMinutes(1);
         await runtime.RunCycleAsync(CancellationToken.None);
