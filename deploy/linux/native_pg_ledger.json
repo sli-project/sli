@@ -701,6 +701,8 @@
     "config/postgres_migrations/516_semantic_pending_source.sql": "a602fb3ac588d9c5cbf807bf25211e85f526e0b764d41db837799ded79747aaa",
     "config/postgres_migrations/517_password_threshold_catchup.rollback.sql": "098b1ce29ab14c57b95985b8ad78f79db986c4e236147ce7956acecb96d5eebf",
     "config/postgres_migrations/517_password_threshold_catchup.sql": "9d4eac6bda48e4cd8620e30b7360a5775462a40aa09532f69f7d274ddf1ea542",
+    "config/postgres_migrations/519_password_threshold_live.rollback.sql": "01d19c7d87f3e0c418aa28e22e094a74fac4a2efc438d31185c91db5194a07ff",
+    "config/postgres_migrations/519_password_threshold_live.sql": "0345c432d083dee6500939f13d512eecc2ce1f4cd4534aab72710f64002059a0",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   },

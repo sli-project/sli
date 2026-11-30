@@ -48,7 +48,7 @@ public sealed class DcTaskServicePublicationTests
         await using var reassignment = await owner.BeginTransactionAsync(ct);
         await using (var disable = new NpgsqlCommand("update public.servers set is_active=false where id=900001", owner, reassignment))
             Assert.Equal(1, await disable.ExecuteNonQueryAsync(ct));
-        var attempt = production.ProcessRisk(worker, ct);
+        var attempt = production.ProcessRisk(worker, ct, freshDetectionsOnly: true);
         bool waitedForServer = false;
         var deadline = DateTimeOffset.UtcNow.AddSeconds(8);
         await using (var blocked = new NpgsqlCommand("select pg_backend_pid()=any(pg_blocking_pids(@worker))", owner, reassignment))

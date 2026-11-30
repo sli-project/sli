@@ -31,13 +31,30 @@ internal sealed partial class SemanticProduction
         coalesce(signal.document_json->>'processing_mode','live')='live'
         and (signal.document_json->>'occurred_at_utc')::timestamptz >= now()-interval '5 minutes'
         """;
+    private const string FreshBetaDetection = """
+        job.evaluation_mode='enabled' and job.evaluation_status in ('queued','failed','leased')
+        and job.created_at >= now()-interval '5 minutes' and (
+            job.source_kind='qw_signal' and exists (
+                select 1 from public.semantic_qw_signals signal where signal.signal_id=job.qw_signal_id
+                and signal.document_json->>'rule_id' in ('qw.password-brute-force','qw.password-spray',
+                    'qw.disabled-account-logon','qw.privileged-group-addition','qw.kerberoasting',
+                    'qw.audit-disabled','qw.security-log-cleared')
+                and (signal.document_json->>'occurred_at_utc')::timestamptz >= now()-interval '5 minutes'
+            )
+            or job.source_kind='canonical_action' and exists (
+                select 1 from public.canonical_actions action where action.canonical_action_id=job.canonical_action_id
+                and action.action_kind in ('scheduled_task.created','audit.policy.changed','eventlog.cleared')
+                and action.occurred_at_utc >= now()-interval '5 minutes'
+            )
+        )
+        """;
 
     internal async Task<JsonObject> ProcessRisk(NpgsqlConnection db, CancellationToken ct, bool fileEpisodesOnly = false,
-        bool freshPasswordsOnly = false, bool passwordHistoryOnly = false, bool excludePasswordThresholds = false)
+        bool freshPasswordsOnly = false, bool passwordHistoryOnly = false, bool excludePasswordThresholds = false, bool freshDetectionsOnly = false)
     {
         int queued = 0, claimed = 0, completed = 0, failed = 0, published = 0;
         var modes = development ? new JsonObject { ["test"] = 0, ["shadow"] = 0 } : new JsonObject { ["shadow"] = 0, ["enabled"] = 0 };
-        if (!fileEpisodesOnly && !freshPasswordsOnly && !passwordHistoryOnly)
+        if (!fileEpisodesOnly && !freshPasswordsOnly && !passwordHistoryOnly && !freshDetectionsOnly)
         {
             await using var tx = await db.BeginTransactionAsync(ct);
             var session = new SemanticSession(db, tx); int count = development ? limit : RiskBatchSize(limit);
@@ -58,12 +75,12 @@ internal sealed partial class SemanticProduction
                       and file.source_kind='qw_signal' and file.definition_json#>>'{source_selector,rule_id}'='qw.file-ransom')
                 """;
         JsonArray? candidates = null;
-        if (freshPasswordsOnly || passwordHistoryOnly || excludePasswordThresholds)
+        if (freshPasswordsOnly || passwordHistoryOnly || excludePasswordThresholds || freshDetectionsOnly)
         {
             string freshness = freshPasswordsOnly ? $" and ({FreshPasswordThreshold}) is true"
                 : passwordHistoryOnly ? $" and ({FreshPasswordThreshold}) is not true" : "";
             string threshold = $"job.source_kind='qw_signal' and job.evaluation_mode='enabled' and exists({PasswordThresholdSignal}{freshness})";
-            filter += $" and {(excludePasswordThresholds ? "not " : "")}({threshold})";
+            filter += freshDetectionsOnly ? $" and ({FreshBetaDetection})" : $" and {(excludePasswordThresholds ? "not " : "")}({threshold})";
             // A shortlist pays the signal's RLS check once per candidate. A
             // job is still individually leased and rechecked before evaluation.
             string shortlist = SemanticProductionSql.RiskCandidates0.Replace("where attempt_count < max_attempts",

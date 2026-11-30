@@ -25,7 +25,7 @@ public sealed class PasswordCatchupPostgresTests(ITestOutputHelper output)
         async Task<string[]> RunThresholds(bool upgrade)
         {
             await using var fixture = new SqlPostgresFixture();
-            await fixture.StartAsync(ct);
+            await fixture.StartAsync(ct, throughVersion: 517);
             string migration = Assert.Single(await fixture.RollbackAfterAsync(516, ct));
             if (upgrade)
                 await fixture.Pg.ApplyFileAsync(Path.Combine(Path.GetDirectoryName(migration)!, "517_password_threshold_catchup.sql"), null, ct);
@@ -93,7 +93,7 @@ public sealed class PasswordCatchupPostgresTests(ITestOutputHelper output)
         const int total = failures + failures / 4;
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct);
+        await fixture.StartAsync(ct, throughVersion: 517);
         await using (var configure = await fixture.Pg.OpenAsync(ct))
             await PostCollectionPostgres.Sql(configure, "alter system set shared_preload_libraries='pg_stat_statements'", ct);
         await fixture.Pg.RestartExistingAsync(ct);

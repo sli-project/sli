@@ -103,7 +103,7 @@ internal static class SemanticProducer
         return new(jobs,new JsonObject { ["scanned"]=rows.Count,["queued"]=jobs.Length,["signal_queued"]=signals.Count,
             ["unknown_queued"]=selected.Length,["unknown_suppressed"]=unknown.Count-selected.Length,["context_skipped"]=contextSkipped,["noise_skipped"]=noiseSkipped });
     }
-    internal static async Task<Selection> ReadSelection(ISemanticSession session,long[] ids,string mode,CancellationToken ct)
+    internal static async Task<Selection> ReadSelection(ISemanticSession session,long[] ids,string mode,CancellationToken ct,bool live=false)
     {
         if(ids.Length>MaxBatch) throw new ArgumentOutOfRangeException(nameof(ids));
         if(ids.Length==0) return Select([]);
@@ -113,7 +113,14 @@ internal static class SemanticProducer
             """,ct,ids);
         if(rows.Count!=ids.Length) throw new InvalidDataException("semantic_producer_source_rows_missing");
         if(mode!=SemanticRuntimeSettings.InvestigationMode)
-            return Select(rows.Select(r=>new Source(r.Number("id"),r.Text("event_key")!,r.Text("stream")!,r.Text("provider_name")!)).ToArray(),mode==SemanticRuntimeSettings.FactsMode);
+        {
+            var sources=rows.Select(r=>new Source(r.Number("id"),r.Text("event_key")!,r.Text("stream")!,r.Text("provider_name")!)).ToArray();
+            var liveContext=live && mode==SemanticRuntimeSettings.FindingsMode
+                ? sources.Where(r=>r.Stream=="Security" && r.Provider=="Microsoft-Windows-Security-Auditing"
+                    && r.EventKey is "4624" or "4768" or "4769" or "4771" or "4776").Select(r=>r.Id).ToHashSet()
+                : null;
+            return Select(sources,mode==SemanticRuntimeSettings.FactsMode,liveContext);
+        }
         var jobs=rows.Where(r=>r.Text("stream")=="Security" && int.TryParse(r.Text("event_key"),out int key) && ReportIds.Contains(key) &&
             r.Text("provider_name")== (key==1102?"Microsoft-Windows-Eventlog":"Microsoft-Windows-Security-Auditing"))
             .Select(r=>new Candidate(r.Number("id"),"signal")).ToList();
