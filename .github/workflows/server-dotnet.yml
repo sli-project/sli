@@ -325,7 +325,9 @@ jobs:
         shell: bash
         run: |
           if command -v msibuild >/dev/null && command -v msiinfo >/dev/null; then exit 0; fi
-          ubuntu_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          # Sixteen PR shards hit the Ubuntu mirrors at once; retry dropped connections.
+          ubuntu_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
+            -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
           sudo apt-get "${ubuntu_sources[@]}" -o APT::Update::Error-Mode=any update
           sudo apt-get "${ubuntu_sources[@]}" install -y --no-install-recommends msitools
       - name: Run and verify server test shard
