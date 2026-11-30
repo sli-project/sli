@@ -9,6 +9,40 @@ namespace Sli.Server.Tests.Reporting;
 
 public sealed class PasswordQueueProjectionTests(ITestOutputHelper output)
 {
+    [Fact]
+    public async Task Background_refresh_keeps_recent_priority_and_refreshes_older_closed_findings()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await ProblemQueuePagingTests.SeedPopulation(owner, ct);
+        await PostCollectionPostgres.Sql(owner, """
+            update public.findings set rule_code='semantic.qw.password-spray' where id between 1 and 6 or id=210;
+            update public.findings set status='closed',last_seen_utc=(now()-interval '8 days')::text
+            where id in (1,210);
+            """, ct);
+
+        await using var writer = new NpgsqlConnection(fixture.Dsn("sli_semantic_login"));
+        await writer.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(writer, "set role adlog_semantic_worker", ct);
+
+        await RefreshAsync();
+        Assert.Equal(new long[] { 2, 3, 4, 5 }, await ProjectedAsync());
+        await RefreshAsync();
+        Assert.Equal(new long[] { 1, 2, 3, 4, 5, 6 }, await ProjectedAsync());
+
+        Task RefreshAsync() =>
+            PostCollectionPostgres.Sql(writer, "select public.refresh_stale_password_queue399()", ct);
+
+        async Task<long[]> ProjectedAsync()
+        {
+            await using var command = new NpgsqlCommand(
+                "select array_agg(finding_id order by finding_id) from public.password_queue_projection399 where valid", owner);
+            return (long[])(await command.ExecuteScalarAsync(ct))!;
+        }
+    }
+
     [Theory]
     [InlineData("truncate public.ad_context_entity_aliases")]
     [InlineData("truncate public.finding_event_copies337")]
