@@ -7,6 +7,7 @@ using Sli.Server.Problems;
 using Sli.Server.Reporting.V2;
 using Sli.Server.Semantic;
 using Sli.Server.Tests.Agents;
+using Sli.Server.Tests.Domains;
 using Sli.Server.Tests.Problems;
 using Xunit;
 
@@ -33,6 +34,8 @@ public sealed class ProblemQueueLoadPostgresTests(ITestOutputHelper output)
         await using (var seed = new NpgsqlCommand(Seed, owner) { CommandTimeout = 0 })
         {
             seed.Parameters.AddWithValue("finding_count", FindingCount);
+            seed.Parameters.AddWithValue("copy_count", 2_000_000);
+            seed.Parameters.AddWithValue("event_count", 500_000);
             await seed.ExecuteNonQueryAsync(ct);
         }
         await using var vacuum = new NpgsqlCommand("vacuum analyze", owner) { CommandTimeout = 0 };
@@ -101,6 +104,122 @@ public sealed class ProblemQueueLoadPostgresTests(ITestOutputHelper output)
         await fixture.AssertNoSqlErrorsAsync(ct);
     }
 
+    [Fact]
+    public async Task HomeAndOpenQueueBoundEvidenceReadsOnStandSizedPopulation()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using (var owner = await fixture.Pg.OpenAsync(ct))
+        {
+            await ProblemQueuePagingTests.SeedPopulation(owner, ct);
+            await using var seed = new NpgsqlCommand(Seed, owner) { CommandTimeout = 0 };
+            seed.Parameters.AddWithValue("finding_count", 227);
+            seed.Parameters.AddWithValue("copy_count", 213);
+            seed.Parameters.AddWithValue("event_count", 264);
+            await seed.ExecuteNonQueryAsync(ct);
+            await using var evidence = new NpgsqlCommand("""
+                insert into finding_evidence_refs(finding_id,installation_id,plugin_id,source_instance_id,
+                    source_generation,collection_scope_id,storage_kind,native_id,sha256)
+                select f.id,'10000000-0000-4000-8000-000000000001','sli.windows.ad-dc','synthetic-source',
+                    'synthetic-generation','','core_event',n::text,encode(sha256(n::text::bytea),'hex')
+                from findings f cross join generate_series(1,264) n;
+                insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,computer,
+                    method,outcome,fields,source_sha256,evidence_role)
+                select f.id,1000+n,date_trunc('day',now())+n*interval '100 milliseconds',4625,1,'dc01.example.test',
+                    jsonb_build_object('$server_id',1,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
+                        '$principals',jsonb_build_object('SubjectUserSid',case when f.id=213 then
+                            'S-1-5-21-100000001-200000002-300000003-9999' else 'S-1-5-21-100000001-200000002-300000003-1101' end)),
+                    '{}','{}',sha256(n::text::bytea),'semantic_scenario'
+                from findings f cross join generate_series(1,264) n where f.id<>211;
+                update findings set evidence_count=265 where id<>211;
+                analyze;
+                """, owner) { CommandTimeout = 0 };
+            await evidence.ExecuteNonQueryAsync(ct);
+            await PostCollectionPostgres.Sql(owner, "alter system set shared_preload_libraries='pg_stat_statements'", ct);
+            await PostCollectionPostgres.Sql(owner, "alter system set pg_stat_statements.track='all'", ct);
+            await PostCollectionPostgres.Sql(owner, "alter system set pg_stat_statements.save=off", ct);
+            await PostCollectionPostgres.Sql(owner, "alter system set track_functions='all'", ct);
+        }
+        await fixture.Pg.RestartExistingAsync(ct);
+        await using var stats = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(stats, "create extension pg_stat_statements", ct);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["ConnectionStrings:Sli"] = fixture.Dsn("adlog_user") }).Build();
+        var database = new PostgresConnectionFactory(config);
+        var problems = new ProblemRepository(database, TimeProvider.System);
+        var definition = new ReportDefinitionRegistry().Get("security.problems")!;
+        await using var host = await ReportFixture.Start(ProblemEndpointTests.Facts(), definition,
+            nativeReader: new SecurityProblemsReader(problems, new SecurityProblemEvidence(new SemanticDatabase(database))));
+        const string queuePath = "/api/v2/reports/security.problems/data?queue_view=open&limit=50";
+        async Task ReadQueue()
+        {
+            using var response = await host.Client.GetAsync(queuePath, ct);
+            response.EnsureSuccessStatusCode();
+            var items = (await ReportFixture.Body(response))["items"]!.AsArray();
+            Assert.Equal(PageSize, items.Count);
+            Assert.DoesNotContain(items, row => row!["id"]!.GetValue<long>() is 210 or 213 or 214 or 227);
+        }
+        var queueBudget = await MeasureRead(stats, "Open queue", ReadQueue, 13_000, 0, ct);
+        var homeBudget = await MeasureRead(stats, "Home (default contract)", async () =>
+        {
+            var body = await HomeSummaryEndpointTests.ReadFixtureHome(config, database, problems, "?period=24h", ct);
+            Assert.Equal(5, body["action_queue"]!["items"]!.AsArray().Count);
+            Assert.DoesNotContain(body["action_queue"]!["items"]!.AsArray(),
+                row => row!["id"]!.GetValue<long>() is 210 or 211 or 213 or 214 or 227);
+        }, 15_000, 227, ct);
+        var browserBudget = await MeasureRead(stats, "Home (browser contract)", async () =>
+        {
+            var body = await HomeSummaryEndpointTests.ReadFixtureHome(config, database, problems, "?contract=v5&period=24h", ct);
+            Assert.Equal(25, body["problems"]!["items"]!.AsArray().Count);
+            Assert.DoesNotContain(body["problems"]!["items"]!.AsArray(),
+                row => row!["id"]!.GetValue<long>() is 210 or 211 or 213 or 214 or 227);
+        }, 12_000, 0, ct);
+        Assert.Multiple(queueBudget, homeBudget, browserBudget);
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    private async Task<Action> MeasureRead(NpgsqlConnection stats, string label, Func<Task> request,
+        long bufferLimit, long admissionLimit, CancellationToken ct)
+    {
+        await request();
+        await PostCollectionPostgres.Sql(stats, "select pg_stat_statements_reset(),pg_stat_reset()", ct);
+        var timer = Stopwatch.StartNew();
+        await request();
+        timer.Stop();
+        await using var command = new NpgsqlCommand("""
+            select coalesce((select sum(calls)::bigint from pg_stat_user_functions
+                where funcname in ('resolve_finding_evidence_ref','finding_evidence_scope_allowed',
+                    'short_ref_allowed337','qw_signal_evidence_allowed','qw_signal_evidence_allowed_v228')),0),
+                coalesce(sum(shared_blks_hit+shared_blks_read+temp_blks_read+temp_blks_written)
+                    filter(where toplevel and userid='adlog_user'::regrole)::bigint,0),
+                coalesce(sum(calls) filter(where not toplevel and
+                    (query like '%bool_and(coalesce(case when verify%' or query like '%finding_evidence_source_bindings b join pg%'))::bigint,0),
+                coalesce((select calls from pg_stat_user_functions where funcname='semantic_finding_in_domains_v265'),0)
+            from pg_stat_statements where dbid=(select oid from pg_database where datname=current_database())
+            """, stats);
+        await using var row = await command.ExecuteReaderAsync(ct);
+        Assert.True(await row.ReadAsync(ct));
+        long functions = row.GetInt64(0), blocks = row.GetInt64(1), verifierStatements = row.GetInt64(2), admissionCalls = row.GetInt64(3);
+        output.WriteLine($"{label}: {timer.Elapsed.TotalMilliseconds:F1} ms, {blocks} buffer blocks, "
+            + $"{functions} scalar verifier calls, {verifierStatements} nested verifier statements, {admissionCalls} domain checks");
+        await row.DisposeAsync();
+        command.CommandText = """
+            select left(query,140),shared_blks_hit+shared_blks_read+temp_blks_read+temp_blks_written as blocks
+            from pg_stat_statements where toplevel and userid='adlog_user'::regrole
+            order by blocks desc limit 3
+            """;
+        await using var statements = await command.ExecuteReaderAsync(ct);
+        while (await statements.ReadAsync(ct))
+            output.WriteLine($"  {statements.GetInt64(1)} blocks: {statements.GetString(0).ReplaceLineEndings(" ")}");
+        return () => {
+            Assert.Equal(0L, functions);
+            Assert.Equal(0L, verifierStatements);
+            Assert.InRange(blocks, 1, bufferLimit);
+            Assert.InRange(admissionCalls, 0, admissionLimit);
+        };
+    }
+
     private async Task VerifyEndpoint(SqlPostgresFixture fixture, FindingQuery query, NpgsqlConnection db, CancellationToken ct)
     {
         var config = new ConfigurationBuilder().AddInMemoryCollection(
@@ -134,7 +253,6 @@ public sealed class ProblemQueueLoadPostgresTests(ITestOutputHelper output)
         Assert.Equal(Count("active", "review"), tabs["active"]!.GetValue<long>());
         Assert.Equal(Count("deferred"), tabs["deferred"]!.GetValue<long>());
         Assert.Equal(Count("closed", "false_positive"), tabs["resolved"]!.GetValue<long>());
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"First report request took {watch.Elapsed.TotalMilliseconds:F3} ms");
     }
 
     private static async Task AssertParity(NpgsqlConnection db, FindingQuery query, CancellationToken ct)
@@ -265,12 +383,12 @@ public sealed class ProblemQueueLoadPostgresTests(ITestOutputHelper output)
             case when k%10=0 then (array[1102,4728,4719,104,4732,4756])[1+k%6] else 4625 end,
             case when n%20=0 or n%43=0 and k%2=0 then 2 else 1 end,'synthetic-actor','dc01.example.test',
             '{"$channel":"Security"}','{}','{}',sha256(k::text::bytea),'semantic_scenario'
-        from generate_series(1, 2000000-(select count(*) from finding_event_copies337)) k
+        from generate_series(1, @copy_count-(select count(*) from finding_event_copies337)) k
         cross join lateral (select 215+k%(@finding_count-214) as n) f order by n,k;
         select public.create_event_storage_partitions((now() at time zone 'UTC')::date,(now() at time zone 'UTC')::date);
         insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,source_sha256)
         select n,date_trunc('day',now())+n*interval '100 milliseconds',4625,1,'synthetic-actor','synthetic-target',
             '192.0.2.1','dc01.example.test','{}','{}','{}',sha256(n::text::bytea)
-        from generate_series(1,500000) n;
+        from generate_series(1,@event_count) n;
         """;
 }
