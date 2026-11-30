@@ -35,7 +35,7 @@ export function HeaderSearch({ currentSearch, journalQuery, onHome, canSearchObj
   const readObjects = showResults && canSearchObjects && term === debounced;
   const results = useQueries({ queries: objectTypes.map(({ type }) => ({
     queryKey: ["shell", "object-search", type, debounced],
-    queryFn: ({ signal }: { signal: AbortSignal }) => api.v4Objects(new URLSearchParams({ q: debounced, type, limit: "5" }), signal),
+    queryFn: ({ signal }: { signal: AbortSignal }) => api.v4Objects(new URLSearchParams({ q: debounced, type, limit: "5", search_scope: "directory" }), signal),
     enabled: readObjects,
     staleTime: 30_000,
     retry: false,

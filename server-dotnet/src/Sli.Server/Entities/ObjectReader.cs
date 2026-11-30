@@ -18,10 +18,13 @@ public sealed partial class EntityReader
         int limit = Math.Clamp(EntityReadInput.Limit(raw, 30, $"invalid literal for int() with base 10: '{raw}'", emptyDefault: false), 1, 100);
         bool scoped = caps.Policies.Any(p => p.CapabilityKey == "objects.view") || caps.ResourceCapabilities.Contains("objects.view");
         bool computers = type == "computer";
+        bool directorySearch = EntityReadInput.First(query, "search_scope") == "directory";
         int scan = scoped ? 500 : computers ? Math.Min(500, (limit + 1) * 5) : limit + 1;
         var args = new Dictionary<string, object> { ["limit"] = scan }; var conditions = new List<string>();
         if (q.Length > 0) { conditions.Add("(lower(entity.display_name) like lower(@q) or lower(entity.natural_key) like lower(@q))"); args["q"] = "%" + q + "%"; }
         if (type.Length > 0) { conditions.Add("entity_type.value=any(@types)"); args["types"] = Aliases.GetValueOrDefault(type, []).Append(type).Distinct().Order(StringComparer.Ordinal).ToArray(); }
+        if (directorySearch && type == "user")
+            conditions.Add("entity_type.value='ad_user' and right(coalesce(entity.display_name,''),1)<>'$'");
         string where = conditions.Count == 0 ? "" : "where " + string.Join(" and ", conditions);
         string preferred = computers ? "case when entity_type.value='ad_computer' then 0 else 1 end," : "";
         var rows = await Read($"""
@@ -32,7 +35,7 @@ public sealed partial class EntityReader
             order by {preferred}entity.last_seen_utc desc nulls last,entity.id desc limit @limit
             """, args, ct, 5);
         var allowed = rows.OfType<JsonObject>().Where(r => Allows(caps, "objects.view", r)).ToArray();
-        var distinct = computers ? DistinctComputers(allowed) : allowed;
+        var distinct = computers ? DistinctComputers(allowed, directorySearch) : allowed;
         var items = new JsonArray();
         foreach (var row in distinct.Take(limit))
         {
@@ -45,7 +48,7 @@ public sealed partial class EntityReader
             ["has_more"] = distinct.Length > limit || (scoped || computers) && rows.Count == scan, ["scope_filtered"] = allowed.Length != rows.Count,
             ["limits"] = new JsonObject { ["items"] = limit, ["scanned"] = rows.Count, ["scope_scan_max"] = scan, ["scope_truncated"] = scoped && rows.Count == scan, ["total_count"] = "not_calculated" } };
     }
-    static JsonObject[] DistinctComputers(JsonObject[] rows)
+    static JsonObject[] DistinctComputers(JsonObject[] rows, bool directorySearch)
     {
         static string Host(JsonObject row)
         {
@@ -56,11 +59,14 @@ public sealed partial class EntityReader
                 name = name[..^suffix.Length];
             return name.ToUpperInvariant();
         }
-        var canonical = rows.Where(row => Text(row, "object_type") == "ad_computer" && row["domain_id"] is not null)
+        static bool MachineAlias(JsonObject row) => Text(row, "display_name").EndsWith('$');
+        var canonical = rows.Where(row => Text(row, "object_type") == "ad_computer" && row["domain_id"] is not null
+                && (!directorySearch || !MachineAlias(row)))
             .GroupBy(row => (Domain: Text(row, "domain_id"), Host: Host(row)))
             .Where(group => group.Key.Host.Length > 0 && group.Count() == 1).Select(group => group.Key).ToHashSet();
-        return rows.Where(row => Text(row, "object_type") is not ("computer" or "server" or "domain_controller" or "asset")
-            || row["domain_id"] is null || !canonical.Contains((Text(row, "domain_id"), Host(row)))).ToArray();
+        return rows.Where(row => (!directorySearch || !MachineAlias(row))
+            && (Text(row, "object_type") is not ("computer" or "server" or "domain_controller" or "asset")
+                || row["domain_id"] is null || !canonical.Contains((Text(row, "domain_id"), Host(row))))).ToArray();
     }
     public static void ValidateObjectType(string type)
     {

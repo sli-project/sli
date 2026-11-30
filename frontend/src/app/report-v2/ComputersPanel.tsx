@@ -140,7 +140,7 @@ function computerLastLogon(row: Row, formatDateTime: (stamp: string) => string, 
   if (stamp) {
     const source = row.last_logon_source;
     const date = formatDateTime(stamp);
-    return withSource && (source === "windows_event" || source === "domain_controllers" || source === "active_directory")
+    return withSource && (source === "windows_event" || source === "domain_controllers" || source === "active_directory" || source === "agent_heartbeat")
       ? `${date} · ${t(`reports.computers.last_logon_source.${source}`)}` : date;
   }
   return row.last_logon_state === "never" ? t("reports.v2.ad.computers.v6.params.activity.options.never") : dash();

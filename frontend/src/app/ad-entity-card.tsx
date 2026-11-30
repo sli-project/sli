@@ -39,12 +39,10 @@ function EntityEvents({ data, bounds, zone, returnTo }: {
   data: EntityWorkspaceDetail; bounds: { from: string; to: string }; zone: string; returnTo: string;
 }) {
   const id = String(data.entity.id);
-  const user = data.entity.type === "ad_user";
   const query = useInfiniteQuery({
     queryKey: ["entity-card-events", id, bounds, zone],
     queryFn: ({ pageParam, signal }) => {
-      const params = new URLSearchParams({ time_from: bounds.from, time_to: bounds.to, timezone: zone, limit: "50" });
-      if (user) params.set("view", "events");
+      const params = new URLSearchParams({ time_from: bounds.from, time_to: bounds.to, timezone: zone, limit: "50", view: "events" });
       if (pageParam?.time_utc) {
         params.set("before_time_utc", pageParam.time_utc);
         params.set("before_event_db_id", String(pageParam.event_db_id));
@@ -128,18 +126,9 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
   const open = useEntityOpenProblems(scope, allowProblems, 50);
   const facts = allowInventory ? computer.data?.items[0] : undefined;
   const privileges = user && (userObjects(card.data?.privilege_paths).length > 0 || userObjects(card.data?.direct_memberships).length > 0);
-  const items = [
-    { key: "important", label: t("entities.card.important") },
-    { key: "properties", label: t("entities.card.properties") },
-    ...(scope && user && allowInventory ? [{ key: "activity", label: t("reports.ad.users.card.activity") }] : []),
-    ...((privileges || object?.tabs.some((tab) => tab.id === "groups" && tab.available))
-      ? [{ key: "groups", label: t("entities.card.groups") }] : []),
-    { key: "events", label: t("entities.tab.events") },
-  ];
   const showChecks = requestedTab === "checks";
   const wanted = requestedTab === "overview" ? "properties"
     : requestedTab === "findings" || showChecks ? "important" : requestedTab;
-  const active = items.some((item) => item.key === wanted) ? wanted : "important";
   const login = userDisplayText(card.data?.sam) ?? userDisplayText(fields.get("sam_account_name")?.value)
     ?? userDisplayText(fields.get("login")?.value) ?? userDisplayText(fields.get("user_principal_name")?.value);
   const name = user ? userDisplayText(entity.display_name) ?? login ?? t("entities.unnamedEntity")
@@ -167,8 +156,20 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
   });
   const checksAvailable = allowInventory && !!checks.data && ["ok", "empty", "partial", "stale"].includes(checks.data.state);
   const hasCheckResult = checkRows.length > 0 || Number(checks.data?.coverage.population) > 0;
-  const checksCount = checksAvailable && hasCheckResult && !checks.isError ? checkRows.length : null;
+  const checksCount = checksAvailable && (hasCheckResult || !user && checks.data?.state === "empty") && !checks.isError ? checkRows.length : null;
   const attention = showChecks ? checkRows : [...problemRows, ...checkRows];
+  const showImportant = user || attention.length > 0
+    || allowInventory && (checks.isLoading || checks.isError || checks.data?.state === "error" || checks.data?.state === "denied")
+    || allowProblems && (open.query.isLoading || open.query.isError || open.query.data?.state === "error");
+  const items = [
+    ...(showImportant ? [{ key: "important", label: t("entities.card.important") }] : []),
+    { key: "properties", label: t("entities.card.properties") },
+    ...(scope && user && allowInventory ? [{ key: "activity", label: t("reports.ad.users.card.activity") }] : []),
+    ...((privileges || object?.tabs.some((tab) => tab.id === "groups" && tab.available))
+      ? [{ key: "groups", label: t("entities.card.groups") }] : []),
+    { key: "events", label: t("entities.tab.events") },
+  ];
+  const active = items.some((item) => item.key === wanted) ? wanted : items[0].key;
   const groups = groupMembershipRowsView((object?.directory_context.items ?? []).filter((row) => row.current !== false), format);
   const groupCount = groups.length || (Array.isArray(card.data?.direct_memberships) ? card.data.direct_memberships.length : null);
   const profile = shortEntityProfile(entity.type, fields, name).selected
@@ -190,9 +191,9 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
     {scope ? <div className="sli-ds-list__actions">
       {allowProblems && (user || open.count !== 0) ? <a href={problemsHref}>{open.count === null ? t("reports.ad.users.card.problems")
         : t("reports.ad.users.card.open_problems", { count: formatNumber(open.count) })} →</a> : null}
-      {checksCount !== null && (!user || checksCount > 0) ? <Button aria-pressed={showChecks} onClick={() => selectTab(showChecks ? "important" : "checks")}>
+      {checksCount !== null && checksCount > 0 ? <Button aria-pressed={showChecks} onClick={() => selectTab(showChecks ? "important" : "checks")}>
         {t("entities.card.failedChecksCount", { count: formatNumber(checksCount) })}</Button> : null}
-      {allowChanges ? <EntityChangesLink scope={scope} bounds={bounds} timeZone={zone} returnTo={location} hideZero={user}/> : null}
+      {allowChanges ? <EntityChangesLink scope={scope} bounds={bounds} timeZone={zone} returnTo={location} hideZero/> : null}
       {!user && allowComputerLogons && facts?.computer_type === "workstation"
         ? <a href={withReturnTo(computerLogonsLink(facts, new URLSearchParams({ ...bounds, period: "custom" })), location)}>
           {t("reports.computers.logons_link")} →</a> : null}
@@ -205,11 +206,7 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
         {checks.data?.state === "denied" || checks.error instanceof ApiResponseError && checks.error.status === 403 ? <StateView state="denied"/>
           : checks.isError || checks.data?.state === "error" ? <div role="alert">{t("entities.card.checksError")}{" "}
           <Button onClick={() => void checks.refetch()}>{t("state.retry")}</Button></div> : null}
-        {attention.length ? <AttentionTable rows={attention} format={format}/>
-          : user ? null : checksCount === 0 && (showChecks || open.count === 0)
-            ? <p>{t(showChecks ? "entities.card.checksEmpty" : "entities.card.importantEmpty")}</p>
-            : !open.query.isFetching && !checks.isFetching && !open.query.isError && !checks.isError
-              && open.query.data?.state !== "error" && checks.data?.state !== "error" ? <p>{EMPTY_VALUE}</p> : null}
+        {attention.length ? <AttentionTable rows={attention} format={format}/> : null}
       </> : null}
       {active === "properties" ? <>
         {user && card.isError || !user && (computer.isError || computer.data?.state === "error") ? <StateView state="error" detail={t("entities.card.propertiesError")}

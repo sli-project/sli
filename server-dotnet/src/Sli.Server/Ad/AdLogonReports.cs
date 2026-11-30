@@ -10,17 +10,22 @@ internal static class AdLogonReports
 {
     // A workstation journal record belongs to its registered destination. The
     // workstation field in a DC record is a client hint and never a logon destination.
-    private const string StoredScope = """
+    internal const string StoredScope = """
 
         with stations as (
             select * from jsonb_to_recordset($4::jsonb)
                 as station(entity_id bigint, domain_id bigint, display_name text, dns_host_name text, aliases text[])
-        ), destinations as (
-            select entity_id, domain_id, aliases, unnest(aliases) as name from stations
+        ), destinations as materialized (
+            select station.entity_id, station.domain_id, station.aliases, server.id as source_server_id,
+                   server.id::text as source_key, host.name
+            from stations station join public.servers server on server.domain_id=station.domain_id and server.role='workstation'
+            cross join lateral unnest(station.aliases) host(name)
+            where host.name in (lower(rtrim(server.hostname,'.') collate pg_catalog.pg_unicode_fast),
+                                lower(rtrim(server.fqdn,'.') collate pg_catalog.pg_unicode_fast))
         ), names as (
             select * from jsonb_to_recordset($5::jsonb) as principal(domain_id bigint, sid text, display_name text)
         ), logons as (
-            select e.event_id, e.time_created_utc, destination.entity_id, s.id as source_server_id,
+            select e.event_id, e.time_created_utc, destination.entity_id, destination.source_server_id,
                    e.domain_id, e.method->>'$channel' as channel,
                    e.source_sha256,
                    names.display_name as user_display_name,
@@ -28,12 +33,12 @@ internal static class AdLogonReports
                         then principal.account else principal.account_domain || chr(92) || principal.account end as user_name,
                    coalesce(e.outcome->>'LogonType', e.fields->>'LogonType', e.method->>'LogonType') as logon_type,
                    nullif(concat_ws(' / ',
-                       case when lower(rtrim(principal.workstation,'.')) = any(destination.aliases)
+                       case when lower(rtrim(principal.workstation,'.') collate pg_catalog.pg_unicode_fast) = any(destination.aliases)
                             then null else principal.workstation end, principal.address), '') as source
             from public.event_hot e
-            join public.servers s on s.id=(e.method->>'$server_id')::bigint and s.domain_id=e.domain_id
             join destinations destination on destination.domain_id=e.domain_id
-                and lower(rtrim(e.computer,'.'))=destination.name
+                and destination.source_key=e.method->>'$server_id'
+                and lower(rtrim(e.computer,'.') collate pg_catalog.pg_unicode_fast)=destination.name
             cross join lateral (select
                 nullif(nullif(e.method#>>'{$principals,TargetUserName}', '-'), '') as account,
                 nullif(nullif(e.method#>>'{$principals,TargetDomainName}', '-'), '') as account_domain,
@@ -46,8 +51,6 @@ internal static class AdLogonReports
               and e.event_kind=4624 and e.source_sha256 is not null
               and lower(e.method->>'$channel')='security'
               and lower(e.method->>'$provider')='microsoft-windows-security-auditing'
-              and s.role='workstation'
-              and lower(rtrim(e.computer,'.')) in (lower(rtrim(s.hostname,'.')),lower(rtrim(s.fqdn,'.')))
         ), matching as (
             select * from logons
             where ($6='' or strpos(lower(user_name), lower($6))>0 or strpos(lower(user_display_name), lower($6))>0)
@@ -80,20 +83,43 @@ internal static class AdLogonReports
             result["window"] = new AdPeriod(start, end).Bounds;
             return result;
         }
-        if (inventoryState is "not_collected" or "processing" or "error")
-            return BuildResult(inventoryState, []);
-
         long entity = 0;
-        if (detail && (!long.TryParse(request.Row, NumberStyles.None, CultureInfo.InvariantCulture, out entity) || entity <= 0))
-            throw new KeyNotFoundException();
+        if (request.Row is {} keyText)
+        {
+            bool registered = keyText.StartsWith("server:", StringComparison.Ordinal);
+            if (!long.TryParse(registered ? keyText[7..] : keyText, NumberStyles.None, CultureInfo.InvariantCulture, out entity) || entity <= 0)
+                throw new KeyNotFoundException();
+            if (registered) entity = -entity;
+        }
 
         var inventory = Inventory(sources);
         static IEnumerable<string> Aliases(JsonObject row) => new[] { row.Text("display_name"), row.Text("dns_host_name") }
             .Where(value => !string.IsNullOrWhiteSpace(value))
             .Select(value => value!.Trim().TrimEnd('.').ToLowerInvariant()).Where(value => value.Length > 0).Distinct();
+        var registeredStations = await ReadAsync(db, """
+            select id as server_id,domain_id,hostname as display_name,fqdn as dns_host_name
+            from servers where domain_id=any($1) and role='workstation' order by id
+            """, ct, request.Domains);
+        var byAlias = inventory.SelectMany(row => Aliases(row).Select(alias => (row, alias)))
+            .ToLookup(pair => (pair.row.Int("domain_id"), pair.alias), pair => pair.row);
+        var stationsById = inventory.Where(IsWorkstation).GroupBy(row => row.Int("entity_id"))
+            .Where(group => group.Count() == 1).ToDictionary(group => group.Key, group => group.Single());
+        foreach (var registered in registeredStations)
+        {
+            var matches = Aliases(registered).SelectMany(alias => byAlias[(registered.Int("domain_id"), alias)]).Distinct().ToArray();
+            if (matches is [var directory] && directory.Int("entity_id") > 0 && directory.Text("computer_type") is "workstation" or "unknown")
+                stationsById[directory.Int("entity_id")] = directory;
+            else if (matches.Length == 0)
+            {
+                long id = -registered.Int("server_id");
+                registered["entity_id"] = id;
+                stationsById[id] = registered;
+                inventory.Add(registered);
+            }
+        }
         var aliases = inventory.SelectMany(row => Aliases(row).Select(alias => (row.Int("domain_id"), alias)))
             .GroupBy(key => key).Where(group => group.Count() == 1).Select(group => group.Key).ToHashSet();
-        var stations = inventory.Where(IsWorkstation).Where(row => detail ? row.Int("entity_id") == entity
+        var stations = stationsById.Values.Where(row => detail ? row.Int("entity_id") == entity
             : search.Length == 0 || Aliases(row).Any(alias => alias.Contains(search, StringComparison.OrdinalIgnoreCase)))
             .Select(row => new
             {
@@ -102,6 +128,8 @@ internal static class AdLogonReports
                 aliases = Aliases(row).Where(alias => aliases.Contains((row.Int("domain_id"), alias))).ToArray()
             }).ToArray();
         if (detail && stations.Length != 1) throw new KeyNotFoundException();
+        if (stations.Length == 0 && inventoryState is "not_collected" or "processing" or "error")
+            return BuildResult(inventoryState, []);
 
         var names = users.SelectMany(source => ((JsonArray?)source["snapshot"]?["users"] ?? []).OfType<JsonObject>()
             .Where(row => row.Text("sid") is not null && row.Text("displayName") is not null)
@@ -157,7 +185,8 @@ internal static class AdLogonReports
                 ), received as (
                     select distinct entity_id from logons
                 ), workstations as (
-                    select s.entity_id, s.entity_id::text as computer_key, s.domain_id, s.display_name, s.dns_host_name,
+                    select s.entity_id, case when s.entity_id>0 then s.entity_id::text else 'server:'||(-s.entity_id)::text end as computer_key,
+                           s.domain_id, s.display_name, s.dns_host_name,
                            'workstation' as computer_type, lower(coalesce(s.display_name, '')) collate "C" as sort_name,
                            case when received.entity_id is not null then coalesce(c.login_count,0) end as login_count,
                            c.last_observed_logon_at_utc,
@@ -172,7 +201,7 @@ internal static class AdLogonReports
             args = [..args, onlyObserved];
             if (after is not null)
             {
-                if (after.Int("entity_id") <= 0 || after["sort_name"] is null) throw new AdInputException("invalid_cursor");
+                if (after.Int("entity_id") == 0 || after["sort_name"] is null) throw new AdInputException("invalid_cursor");
                 sql += request.Descending ? " where (sort_name, entity_id)<($9,$10)" : " where (sort_name, entity_id)>($9,$10)";
                 args = [..args, after["sort_name"]!.GetValue<string>(), after.Int("entity_id")];
             }
@@ -204,7 +233,11 @@ internal static class AdLogonReports
         {
             row.Remove("total");
             row.Remove("sort_name");
-            if (!detail) continue;
+            if (!detail)
+            {
+                if (row.Int("entity_id") < 0) row["entity_id"] = null;
+                continue;
+            }
             if (!CanReadSourceEvent(request, row))
             {
                 row["source_event_id"] = null;
