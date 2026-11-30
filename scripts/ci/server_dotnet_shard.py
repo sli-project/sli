@@ -78,6 +78,41 @@ def plan_profiles(
     }
 
 
+def measured_groups(
+    groups: dict[str, set[str]], durations: dict[str, float], count: int,
+) -> tuple[dict[str, set[str]], dict[str, float]]:
+    """Weigh classes by measured seconds and split long classes by method.
+
+    Durations name either a whole class or, for long classes, each method.
+    A class longer than an even share of the run cannot fit one runner, so
+    its measured methods are scheduled separately.
+    """
+    totals: dict[str, float] = {}
+    method_seconds: dict[str, float] = {}
+    for group, members in groups.items():
+        measured = {method: durations[method] for method in members if method in durations}
+        if measured:
+            method_seconds.update(measured)
+            totals[group] = sum(measured.values())
+        elif group in durations:
+            totals[group] = durations[group]
+    weights = estimated_weights(groups, totals)
+    limit = sum(weights.values()) / count
+    split: dict[str, set[str]] = {}
+    split_weights: dict[str, float] = {}
+    for group, members in groups.items():
+        known = [method for method in members if method in method_seconds]
+        if weights[group] > limit and len(members) > 1 and known:
+            fallback = weights[group] / len(members)
+            for method in members:
+                split[method] = {method}
+                split_weights[method] = max(method_seconds.get(method, fallback), 0.000001)
+        else:
+            split[group] = members
+            split_weights[group] = weights[group]
+    return split, split_weights
+
+
 def shard_methods(
     methods: Counter, shard: int, count: int, *,
     keep_classes: bool = True, durations: dict[str, float] | None = None,
@@ -93,7 +128,7 @@ def shard_methods(
     if not 1 <= shard <= count:
         raise ValueError("invalid shard count")
     if keep_classes and durations:
-        weights = estimated_weights(groups, durations)
+        groups, weights = measured_groups(groups, durations, count)
     selected_groups = balance(weights, count)[shard - 1]
     return {method for group in selected_groups for method in groups[group]}
 
@@ -158,8 +193,8 @@ def main() -> None:
         methods = methods - profiles[label]
     # Keep tests from the same xUnit class together unless explicitly split.
     keep_classes = not args.split_classes
-    durations = read_durations(directory / "server_test_durations.json") if args.profile == "pr" else {}
-    if args.profile == "pr" and keep_classes and not durations:
+    durations = read_durations(directory / "server_test_durations.json")
+    if keep_classes and not durations:
         print("No historical server durations available; using discovery weights", flush=True)
     selected = shard_methods(methods, args.shard, args.count, keep_classes=keep_classes, durations=durations)
     if args.describe:

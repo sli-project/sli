@@ -478,8 +478,11 @@ def test_msi_tools_use_only_ubuntu_apt_sources(update_status):
     """ + step["run"]
     result = subprocess.run([bash, "-eo", "pipefail", "-c", script], capture_output=True, text=True, check=False,
                             env=os.environ | {"UPDATE_STATUS": str(update_status)})
-    assert result.returncode == update_status, result.stderr
-    assert result.stdout.splitlines() == (["update"] if update_status else ["update", "install"])
+    # A mirror outage only warns: the tests that need msitools fail on their own shard.
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[:2] == (["update", "::warning::msitools could not be installed; AgentInstallPackageTests fail on "
+                          "this shard if selected."] if update_status else ["update", "install"])
 
 
 def test_disposable_postgres_jobs_keep_shared_gates() -> None:
