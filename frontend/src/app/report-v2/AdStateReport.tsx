@@ -37,7 +37,8 @@ const group = (row: Row) => row.qualification === "failed" || row.qualification 
   ? row.qualification : "not_evaluated";
 const outcome = (row: Row) => row.qualification === "failed" ? copy("deviation") : row.qualification === "passed" ? copy("passed")
   : row.qualification === "policy_not_defined" ? copy("no_requirement") : copy("filter.not_evaluated");
-const label = (row: Row) => text(row.label) ?? EMPTY_VALUE;
+const label = (row: Row) => row.control_id === "dc.sysvol" || row.control_id === "dc.netlogon"
+  ? t(`reports.v2.ad.infrastructure.controls.${row.control_id}.label`) : text(row.label) ?? EMPTY_VALUE;
 const objectName = (row: Row) => {
   const name = text(row.entity_type === "password_policy" ? row.domain_name : row.entity_name);
   return name ? name.split(/\s*(?:→|->)\s*/).map(controllerName).join(" → ") : EMPTY_VALUE;
@@ -115,6 +116,8 @@ function quantity(unit: "characters" | "passwords" | "attempts" | "days" | "minu
 function valueText(item: Row, parameter = item): string {
   const value = item.actual_value;
   if (!observed(item)) return copy("not_collected");
+  if (value === "not_required") return copy("not_required");
+  if (value === "single_controller") return copy("single_controller");
   const number = typeof value === "number" ? value : typeof value === "string" && /^\d+$/.test(value) ? Number(value) : null;
   switch (parameter.control_id) {
     case "dc.advertising": if (value === "passed") return copy("advertised"); break;
@@ -160,7 +163,6 @@ function CheckFacts({ row, reportKey, params }: { row: Row; reportKey: string; p
   return <>
     <FactList facts={[
       { label: copy("observed"), value: observed(row) ? timestamp(row.observed_at_utc) : null },
-      { label: copy("expected"), value: expected(row) },
       ...(controller ? [
         { label: t("reports.ad.computers.role"), value: computerRole("domain_controller") },
         { label: copy("site"), value: text(context?.site_name) },
@@ -294,7 +296,9 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
     retry: false, staleTime: 60_000, refetchOnWindowFocus: false,
   });
   const current = history ? { ...changeHistory, data: changeHistory.data?.pages[0] } : ordinary;
-  const controls = byTab.controls?.data?.items ?? [];
+  const controls = (byTab.controls?.data?.items ?? []).filter((row) =>
+    !(row.control_id === "domain.ldap_channel_binding" && !observed(row))
+    && !(row.control_id === "domain.machine_account_quota" && group(row) === "policy_not_defined"));
   const spns = [...new Map((byTab.spn_collisions?.data?.collections?.spn_collisions ?? []).flatMap((row) => {
     const entity = entityId(row.entity_id);
     const name = row.normalized_spn ?? row.spn;

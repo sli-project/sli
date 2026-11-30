@@ -59,6 +59,60 @@ public sealed class EntityShortReadsPostgresTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Computer_history_finds_recorded_events_using_the_entity_index_and_keeps_the_domain_boundary()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 339);
+        await using var db = new NpgsqlConnection(fixture.Pg.ConnectionString);
+        await db.OpenAsync(ct);
+        await using var seed = new NpgsqlCommand("""
+            select create_event_storage_partitions(current_date, current_date);
+            insert into servers(id,domain_id,hostname,role,is_active) values(900001,1,'dc.example.test','domain_controller',true);
+            insert into storage_v2_entity_type(value) values('ad_computer') on conflict do nothing;
+            insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+                select 10001,id,'guid:00000000-0000-4000-8000-000000000001','dc.example.test',1,sha256('computer1'::bytea)
+                from storage_v2_entity_type where value='ad_computer';
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                select n,date_trunc('day',now(),'UTC')+interval '1 hour',4624,
+                    case when n>80 and n<=160 then 2 else 1 end,
+                    case when n<=160 then 'dc.example.test' else 'other.example.test' end,
+                    '{"$server_id":"900001","$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}', '{}', '{}'
+                from generate_series(1,50160) n;
+            """, db) { CommandTimeout = 0 };
+        await seed.ExecuteNonQueryAsync(ct);
+        await PostCollectionPostgres.Sql(db, "vacuum analyze event_hot", ct);
+        await PostCollectionPostgres.Sql(db, "set role adlog_user", ct);
+        string sql = EntityShortSql.Cte("@boundary", "@id", computerEvents: true, exactFilter: " and h.time_created_utc>=@start") + """
+            select e.id from short_events e join servers s on s.id=e.server_id and s.domain_id=e.domain_id
+            where e.channel is not null and e.provider_name is not null
+            order by e.time_created_utc desc,coalesce(e.id,0) desc,e.summary_key desc limit 51
+            """;
+        NpgsqlCommand Read(string query)
+        {
+            var cmd = new NpgsqlCommand(query, db);
+            cmd.Parameters.AddWithValue("boundary", Now.Date.AddDays(-14));
+            cmd.Parameters.AddWithValue("start", Now.Date);
+            cmd.Parameters.AddWithValue("id", 10001);
+            return cmd;
+        }
+        await using (var selected = Read(sql))
+        await using (var rows = await selected.ExecuteReaderAsync(ct))
+        {
+            List<long> ids = [];
+            while (await rows.ReadAsync(ct)) ids.Add(rows.GetInt64(0));
+            Assert.Equal(Enumerable.Range(30, 51).Reverse().Select(id => (long)id), ids);
+        }
+        await using var explain = Read("explain (analyze, buffers, format json) " + sql);
+        var plan = (string)(await explain.ExecuteScalarAsync(ct))!;
+        var summary = JsonNode.Parse(plan)![0]!;
+        var root = summary["Plan"]!.AsObject();
+        long blocks = EntityReader.Number(root, "Shared Hit Blocks") + EntityReader.Number(root, "Shared Read Blocks");
+        output.WriteLine($"Computer history candidate lookup visited {blocks} PostgreSQL buffers in {summary["Execution Time"]} ms.");
+        Assert.True(blocks is >= 1 and <= 400, plan);
+    }
+
+    [Fact]
     public async Task Database_with_migration_338_accepts_339()
     {
         var ct = TestContext.Current.CancellationToken;

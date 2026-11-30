@@ -174,6 +174,8 @@ public sealed class AdComputersViewsTests(AdComputersViewsTests.Data data) : ICl
         var missing = Assert.Single(rows, item => item!["object_guid"]!.ToString() == "synthetic-guid-1")!;
         Assert.Null(missing["operating_system"]);
         Assert.Null(missing["last_logon_utc"]);
+        Assert.Equal("workstation", Assert.Single(result["filter_options"]!["type"]!.AsArray()).Text("value"));
+        Assert.Equal("Windows 11 Pro", Assert.Single(result["filter_options"]!["os"]!.AsArray()).Text("value"));
     }
 
     [Fact]

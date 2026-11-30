@@ -68,7 +68,7 @@ public sealed class EntityReadEndpointTests
             else if (sql.Contains("state.status as latest_state_status", StringComparison.Ordinal)) result = EntityRows is null ? Rows("""[{"id":1,"entity_type":"account","domain_id":1,"server_id":2,"natural_key":"secret-key","display_name":"Account","first_seen_utc":null,"last_seen_utc":"2026-01-01T00:00:00Z","latest_state_status":"locked","latest_state_summary":"Observed lock","latest_state_event_db_id":10,"latest_state_observed_at_utc":"2026-01-01T00:00:00Z"}]""") : (JsonArray)EntityRows.DeepClone();
             else if (sql.Contains("from entity_state_current", StringComparison.Ordinal))
             { if (TimeoutSupplemental) throw new TimeoutException(); result = Rows("""[{"state_type":"account_lock","status":"locked","projection_status":"normal","observed_at_utc":"2026-01-01T00:00:00Z","evidence_event_db_id":10,"rule_id":"rule","rule_version":"1","summary":"Observed lock"}]"""); }
-            else if (sql.Contains("from ad_context_entity_versions", StringComparison.Ordinal))
+            else if (sql.Contains("as context_evidence_id", StringComparison.Ordinal))
             { if (TimeoutSupplemental) throw new TimeoutException(); result = DirectoryRows is not null ? (JsonArray)DirectoryRows.DeepClone() : Rows("""[{"context_evidence_id":4,"evidence_type":"entity_observation","source_pack_id":"sli.ad","source_run_id":"private-run","observed_at_utc":"2026-01-01T00:00:00Z","integrity_sha256":"private-hash","context_kind":"entity","subject_entity_id":1,"subject_display_name":"Account","related_entity_id":null,"related_display_name":null,"valid_from_utc":"2026-01-01T00:00:00Z","valid_to_utc":null,"source_section":"directory_accounts","attributes_json":{"identity":{"display_name":"Account","object_sid":"private-sid"},"attributes":{"enabled":true,"email":"private-mail","unknown_secret":"private-extra"}}}]"""); }
             else if (sql.Contains("select e.id as event_db_id,s.id as server_id", StringComparison.Ordinal))
             {
@@ -153,12 +153,13 @@ public sealed class EntityReadEndpointTests
               {"id":2,"object_type":"computer","domain_id":1,"domain_fqdn":"example.test","display_name":"dc-01.example.test"},
               {"id":3,"object_type":"computer","domain_id":1,"domain_fqdn":"example.test","display_name":"EXAMPLE\\DC-01$"},
               {"id":4,"object_type":"computer","domain_id":2,"domain_fqdn":"other.example.test","display_name":"DC-01"},
-              {"id":5,"object_type":"computer","domain_id":1,"domain_fqdn":"example.test","display_name":"dc-01.other.example.test"}
+              {"id":5,"object_type":"computer","domain_id":1,"domain_fqdn":"example.test","display_name":"dc-01.other.example.test"},
+              {"id":6,"object_type":"ad_computer","domain_id":1,"domain_fqdn":"example.test","display_name":"EXAMPLE.TEST\\DC-01$"}
             ]
             """) };
         using var host = await Host(store);
         using var client = host.GetTestClient();
-        var search = JsonNode.Parse(await client.GetStringAsync("/api/v1/objects?type=computer&q=DC-01", TestContext.Current.CancellationToken))!;
+        var search = JsonNode.Parse(await client.GetStringAsync("/api/v1/objects?type=computer&q=DC-01&search_scope=directory", TestContext.Current.CancellationToken))!;
         Assert.Equal(new[] { "1", "4", "5" }, search["items"]!.AsArray().Select(item => item!["object_id"]!.ToString()));
         var card = JsonNode.Parse(await client.GetStringAsync("/api/v1/entities/1?summary=computer", TestContext.Current.CancellationToken))!;
         Assert.Equal("DC-01", card["entity"]!["display_name"]!.ToString());
@@ -541,11 +542,13 @@ public sealed class EntityReadEndpointTests
         Assert.Equal(DateTimeOffset.Parse("2026-09-11T12:00:00.654321Z").UtcDateTime, candidate.Args["end"]);
         Assert.Equal(4740, body["events"]![0]!["event_id"]!.GetValue<int>()); Assert.Equal("Учетная запись заблокирована", body["events"]![0]!["label"]!.ToString());
     }
-    [Fact]
-    public async Task UserCardViewsLoadEventsOnlyWhenRequested()
+    [Theory]
+    [InlineData("ad_user")]
+    [InlineData("ad_computer")]
+    public async Task AdCardViewsLoadEventsOnlyWhenRequested(string entityType)
     {
         var store = new Store {
-            EntityRows = Rows("""[{"id":1,"entity_type":"ad_user","domain_id":1,"display_name":"Example User"}]""")
+            EntityRows = Rows($$"""[{"id":1,"entity_type":"{{entityType}}","domain_id":1,"display_name":"Example object"}]""")
         };
         using var host = await Host(store);
         using var client = host.GetTestClient();
@@ -554,7 +557,7 @@ public sealed class EntityReadEndpointTests
         using var card = await client.GetAsync("https://localhost/api/v1/entities/1?view=card", ct);
         Assert.Equal(HttpStatusCode.OK, card.StatusCode);
         var cardBody = JsonNode.Parse(await card.Content.ReadAsStringAsync(ct))!;
-        Assert.Equal("Example User", cardBody["entity"]!["display_name"]!.ToString());
+        Assert.Equal("Example object", cardBody["entity"]!["display_name"]!.ToString());
         Assert.Empty(cardBody["events"]!.AsArray());
         Assert.Equal(0, store.EvidenceReads);
 

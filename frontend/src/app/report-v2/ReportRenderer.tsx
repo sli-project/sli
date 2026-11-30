@@ -559,12 +559,19 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       }
       if (computerReport && field.kind === "select" && ["type", "enabled", "activity"].includes(field.key)) {
         const counts = liveOptions?.[field.key];
-        return { ...field, options: field.options.map((option) => ({ ...option,
+        const options = field.options.filter((option) => {
+          if (field.key === "type" && option.value === "unknown") return false;
+          if (field.key !== "activity" || !["no_observed_logon", "not_evaluated"].includes(option.value)) return true;
+          const count = counts?.find((bucket) => bucket.value === option.value)?.count;
+          const population = Number(first?.coverage.population ?? first?.filtered_count ?? 0);
+          return option.value === values[field.key] || typeof count === "number" && count > 0 && count < population;
+        });
+        return { ...field, options: options.map((option) => ({ ...option,
           label: option.value === "no_observed_logon" ? t("reports.computers.no_logon_date") : option.label,
           count: counts ? counts.find((bucket) => bucket.value === option.value)?.count ?? (first?.state === "ok" ? 0 : undefined) : undefined })) };
       }
       return field;
-    }), [definition, liveOptions, activeView, computerReport, computerLogons, computersScreen, independentUsers, userHistory, view.key, first?.state, values]);
+    }), [definition, liveOptions, activeView, computerReport, computerLogons, computersScreen, independentUsers, userHistory, view.key, first?.state, first?.coverage.population, first?.filtered_count, values]);
   const headerPeriodField = fields.find((field) => field.kind === "period");
   const computerDomainField = computersScreen ? fields.find((field) => field.kind === "select" && field.key === "domain") : undefined;
   const bodyFields = fields.filter((field) => field !== computerDomainField && field !== headerPeriodField)

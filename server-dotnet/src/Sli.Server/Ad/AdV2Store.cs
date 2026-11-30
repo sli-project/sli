@@ -152,6 +152,8 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
                        'operating_system_version',v.attributes_json#>'{attributes,operating_system_version}',
                        'operating_system_service_pack',v.attributes_json#>'{attributes,operating_system_service_pack}',
                        'user_account_control',v.attributes_json#>'{attributes,user_account_control}',
+                       'primary_group_id',v.attributes_json#>'{attributes,primary_group_id}',
+                       'exact_last_logon_utc',v.attributes_json#>'{attributes,exact_last_logon_utc}',
                        'last_logon_timestamp_utc',v.attributes_json#>'{attributes,last_logon_timestamp_utc}',
                        'last_logon_utc',v.attributes_json#>'{attributes,last_logon_utc}')::text as facts
             from ad_snapshot_manifest_sources member
@@ -308,7 +310,18 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
                     continue;
                 var raw = (JsonObject)node!.DeepClone();
                 var row = AdInventoryRows.Computer(raw, source, observed, request.Params);
-                row["dns_ip"]=AdComputerPosture.Dns(raw);row["sli_agent"]=AdComputerPosture.Agent(row,source.Int("domain_id"),agents);row["semantic_findings"]=Array(semanticIndex.GetValueOrDefault(row.Int("entity_id"),[]));if(request.QualifyNames)row["display_name"]=source.Text("fqdn")+"\\"+row.Text("display_name");
+                row["dns_ip"] = AdComputerPosture.Dns(raw);
+                row["sli_agent"] = AdComputerPosture.Agent(row, source.Int("domain_id"), agents);
+                if (row.Text("computer_type") == "domain_controller"
+                    && AdInventoryRows.Date(row["sli_agent"]?["last_seen_utc"]) is {} heartbeat
+                    && (AdInventoryRows.Date(row["last_logon_utc"]) is not {} last || heartbeat > last))
+                {
+                    row["last_logon_utc"] = AdInventoryRows.PythonIso(heartbeat);
+                    row["last_logon_source"] = "agent_heartbeat";
+                    row["last_logon_age_days"] = Math.Max(0, (int)Math.Floor((DateTimeOffset.UtcNow - heartbeat).TotalDays));
+                    row["last_logon_state"] = "observed";
+                }
+                row["semantic_findings"]=Array(semanticIndex.GetValueOrDefault(row.Int("entity_id"),[]));if(request.QualifyNames)row["display_name"]=source.Text("fqdn")+"\\"+row.Text("display_name");
                 allRows.Add(row);if (AdInventoryRows.Matches(request, raw, row, false)) rows.Add(row);
             }
         }
@@ -316,10 +329,11 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         if(inputTruncated&&state is "ok" or "empty")state="partial";
         var result = Result(request.Key, state, rows, Coverage(sources));
         result["coverage"]!["truncated"]=inputTruncated;
+        result["coverage"]!["population"]=allRows.Count;
         result["summary"] = Obj(new { total_computers = allRows.Count });
         result["metrics"]=ComputerMetrics(allRows);
         foreach (var (key, field) in new[] { ("type", "computer_type"), ("enabled", "account_state") })
-            result["filter_options"]![key] = Array(allRows.GroupBy(row => row.Text(field)).Where(group => group.Key is not null)
+            result["filter_options"]![key] = Array(allRows.GroupBy(row => row.Text(field)).Where(group => group.Key is not null && (key != "type" || group.Key != "unknown"))
                 .Select(group => new { value = group.Key, label = group.Key, count = group.Count() }));
         var activityParameter = AdV2Endpoints.Definitions[request.Key]!["declaration"]!["params"]!.AsArray()
             .OfType<JsonObject>().Single(parameter => parameter.Text("key") == "activity");
@@ -329,7 +343,15 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
             string? value = option.Text("value");
             return new { value, label = value, count = allRows.Count(row => AdInventoryRows.MatchesComputerActivity(row, value, threshold)) };
         }));
-        foreach(var(key,field)in new[]{("os","operating_system"),("os_version","operating_system_version"),("os_family","operating_system_family"),("ou","ou_path"),("ad_site","site_text")})result["filter_options"]![key]=Array(allRows.Select(r=>r.Text(field)??"__missing__").Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).Select(value=>new{value,label=value=="__missing__"?"Нет данных":value}));
+        foreach (var (key, field) in new[] { ("os", "operating_system"), ("os_version", "operating_system_version"),
+            ("os_family", "operating_system_family"), ("ou", "ou_path"), ("ad_site", "site_text") })
+        {
+            bool os = key is "os" or "os_version" or "os_family";
+            result["filter_options"]![key] = Array(allRows.Select(row => row.Text(field) ?? "__missing__")
+                .Where(value => !os || value != "__missing__" && !value.Equals("unknown", StringComparison.OrdinalIgnoreCase))
+                .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase)
+                .Select(value => new { value, label = value == "__missing__" ? "Нет данных" : value }));
+        }
         result["filter_options"]!["reason_code"] = Array(allRows.SelectMany(row => ((JsonArray)row["reasons"]!).OfType<JsonObject>())
             .GroupBy(reason => reason.Text("code")).Select(group => new { value = group.Key, label = group.First().Text("label"), count = group.Count() }));
         if (request.Params["period"] is {} period) result["window"] = period.DeepClone();
