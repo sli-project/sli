@@ -42,6 +42,7 @@ public sealed class DcThroughputTests : IDisposable
         },
     };
     private bool _loseReceipt;
+    private bool _fileAuditSequenceGap;
     private AgentRuntime? _runtime;
 
     public DcThroughputTests(ITestOutputHelper output)
@@ -96,7 +97,13 @@ public sealed class DcThroughputTests : IDisposable
                 PacketVerifier.Verify(packet.ToJson(), publicKey);
                 _sent.Add(packet);
                 if (_loseReceipt) throw new HttpRequestException("synthetic lost receipt");
-                result = Helpers.Receipt(packet);
+                if (_fileAuditSequenceGap && packet.Envelope.ModuleId == FileAuditPolicy.ModuleId)
+                {
+                    result = Helpers.ExpiredReceipt(packet);
+                    result["status"] = "retry_later";
+                    result["error_code"] = "agent_sequence_gap";
+                }
+                else result = Helpers.Receipt(packet);
             }
             else result = new JsonObject();
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(result.ToJsonString(), Encoding.UTF8, "application/json") };
@@ -159,6 +166,38 @@ public sealed class DcThroughputTests : IDisposable
             Assert.NotEmpty(_sent);
         }
         finally { await worker.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task AnExactFileAuditSequenceGapKeepsItsPacketAndLetsDcCatchUp()
+    {
+        var source = new Backlog(10000, 0);
+        await Runtime(source).RunCycleAsync(CancellationToken.None);
+        _runtime!.Dispose();
+        _runtime = null;
+        SignedPacket fileAudit;
+        using (var identity = AgentRuntime.CreateIdentityStore(_options).Load()!)
+        using (var queue = Helpers.Queue(Path.Combine(_options.StateDir, "queue"), AgentRuntime.CreateFiles()))
+            fileAudit = queue.Capture(identity.Signer, identity.AgentId,
+                Helpers.Sample("", "1", FileAuditPolicy.ModuleId), _clock.Now);
+
+        _fileAuditSequenceGap = true;
+        var runtime = Runtime(source);
+        var deferred = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Equal("agent_delivery_pending", deferred.ErrorCode);
+        Assert.True(runtime.ContinueImmediately);
+        Assert.False(deferred.DeliveryFailed);
+        Assert.Equal(fileAudit.ToCanonical(), Assert.Single(_sent.Where(p => p.Envelope.ModuleId == FileAuditPolicy.ModuleId)).ToCanonical());
+
+        await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.True(runtime.ContinueImmediately);
+        Assert.Single(_sent.Where(p => p.Envelope.ModuleId == FileAuditPolicy.ModuleId));
+
+        _clock.Now = _clock.Now.AddMinutes(1);
+        await runtime.RunCycleAsync(CancellationToken.None);
+        var attempts = _sent.Where(p => p.Envelope.ModuleId == FileAuditPolicy.ModuleId).ToArray();
+        Assert.Equal(2, attempts.Length);
+        Assert.All(attempts, packet => Assert.Equal(fileAudit.ToCanonical(), packet.ToCanonical()));
     }
 
     [Fact]

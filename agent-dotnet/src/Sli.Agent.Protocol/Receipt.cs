@@ -36,10 +36,13 @@ public static class Receipt
 
     public static bool IsModuleDisabled(Envelope envelope, JsonNode? node) => IsRefusal(envelope,node,"module_disabled");
 
-    private static bool IsRefusal(Envelope envelope, JsonNode? node,string code) =>
+    public static bool IsFileAuditSequenceGap(Envelope envelope, JsonNode? node) =>
+        envelope.ModuleId == "sli.file-audit" && IsRefusal(envelope, node, "agent_sequence_gap", "retry_later");
+
+    private static bool IsRefusal(Envelope envelope, JsonNode? node, string code, string status = "rejected") =>
         node is JsonObject receipt
         && JsonRead.TryString(receipt["contract_id"], out var contract) && contract == ContractId
-        && Status(receipt) == "rejected" && ErrorCode(receipt) == code
+        && Status(receipt) == status && ErrorCode(receipt) == code
         && JsonRead.TryString(receipt["packet_id"], out var id) && id == envelope.PacketId
         && JsonRead.TryString(receipt["payload_sha256"], out var sha) && sha == envelope.PayloadSha256
         && receipt.ContainsKey("committed_cursor") && JsonRead.IsNull(receipt["committed_cursor"])
