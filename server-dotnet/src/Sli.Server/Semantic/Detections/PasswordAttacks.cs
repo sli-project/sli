@@ -28,6 +28,7 @@ internal static class PasswordAttacks
 {
     internal const string Brute = "qw.password-brute-force", Spray = "qw.password-spray";
     internal const int QuietSeconds = 1800;
+    internal static readonly TimeSpan LiveWindow = TimeSpan.FromMinutes(5);
     internal static bool IsRule(string? rule) => rule is Brute or Spray;
     internal static readonly string[] Rules = [Brute, Spray];
 
@@ -94,13 +95,18 @@ internal static class PasswordAttacks
     }
 
     internal static IEnumerable<JsonObject> Evaluate(PasswordScope scope, string rule, PasswordThresholdPolicy policy,
-        IReadOnlyList<DetectionRow> rows, long cursor, IReadOnlyDictionary<string, Episode> active, DateTimeOffset now)
+        IReadOnlyList<DetectionRow> rows, long cursor, IReadOnlyDictionary<string, Episode> active, DateTimeOffset now,
+        bool prioritizeLive = false)
     {
         bool spray = rule == Spray;
         var events = rows.Select(row => Normalize(row, cursor)).OfType<Event>();
         if (spray) events = events.Where(e => e.Address is not null && e.Row.EventId is 4624 or 4625);
         else events = BruteEvents(events.Where(e => e.DomainId > 0 && !e.Name.EndsWith('$')), policy.WindowSeconds);
-        foreach (var group in events.GroupBy(e => spray ? e.Address! : e.Account))
+        IEnumerable<IGrouping<string, Event>> groups = events.GroupBy(e => spray ? e.Address! : e.Account);
+        // Warm a live entity with its own history. Processing its late window
+        // separately would split episodes or count the overlap twice.
+        if (prioritizeLive) groups = groups.OrderByDescending(group => group.Any(e => e.New && e.Row.At >= now - LiveWindow));
+        foreach (var group in groups)
         {
             if (!group.Any(e => e.New)) continue;
             string entity = spray ? D.Hash(JsonValue.Create(group.Key)) :

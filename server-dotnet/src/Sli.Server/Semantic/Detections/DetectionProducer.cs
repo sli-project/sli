@@ -155,11 +155,14 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
             var pass = (await sql.Rows("select * from public.password_threshold_pass418(@scope,@rule,@now)", ct,
                 ("scope", scope.Document), ("rule", rule), ("now", now))).Single();
             long cursor = pass["cursor_id"]!.GetValue<long>(), end = pass["end_id"]!.GetValue<long>();
+            bool batched = (await sql.Rows("select to_regprocedure('public.write_password_threshold_pass517(jsonb,text,bigint,text,jsonb)') is not null as available", ct))
+                .Single().Flag("available");
             int jobs = 0;
             var states = new JsonArray();
             if (pass["first_at"] is { } first)
             {
-                var from = (cursor == 0 ? now : D.Time(first)).AddSeconds(-policy.WindowSeconds);
+                var firstAt = D.Time(first);
+                var from = (cursor == 0 ? now : firstAt).AddSeconds(-policy.WindowSeconds);
                 var active = (await sql.Rows("select * from public.read_password_threshold_episodes418(@scope,@rule,@from)", ct,
                     ("scope", scope.Document), ("rule", rule), ("from", from.AddSeconds(-PasswordAttacks.QuietSeconds))))
                     .ToDictionary(row => D.Text(row["entity_key"]), row => PasswordAttacks.Episode.Read(D.Text(row["episode_key"]), row["facts"]!.AsObject()) with
@@ -167,10 +170,13 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                 var rows = new List<DetectionRow>();
                 var after = from;
                 long id = 0;
+                int pageSize = batched && firstAt < now - PasswordAttacks.LiveWindow ? 8192 : 4000;
                 while (true)
                 {
-                    var page = await sql.Rows("select * from public.read_password_threshold_events418(@scope,@rule,@from,@after,@id,@now,@end)", ct,
-                        ("scope", scope.Document), ("rule", rule), ("from", from), ("after", after), ("id", id), ("now", now), ("end", end));
+                    (string, object?)[] args = [("scope", scope.Document), ("rule", rule), ("from", from), ("after", after), ("id", id), ("now", now), ("end", end)];
+                    var page = batched
+                        ? await sql.Rows("select * from public.read_password_threshold_events517(@scope,@rule,@from,@after,@id,@now,@end,@limit)", ct, [..args, ("limit", pageSize)])
+                        : await sql.Rows("select * from public.read_password_threshold_events418(@scope,@rule,@from,@after,@id,@now,@end)", ct, args);
                     foreach (var row in page)
                     {
                         id = row["native_id"]!.GetValue<long>();
@@ -178,17 +184,25 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                         rows.Add(new(new(scope, "core_event", id.ToString(System.Globalization.CultureInfo.InvariantCulture), D.Text(row["sha256"])),
                             after, row["event_id"]!.GetValue<int>(), Fields: row["fields"]!.AsObject()));
                     }
-                    if (page.Count < 4000) break;
+                    SemanticWork.Progress(new JsonObject { ["cursor"] = new JsonObject { ["rule"] = rule, ["scanned"] = rows.Count,
+                        ["occurred_at_utc"] = D.Stamp(after) }, ["heartbeat"] = D.Stamp(DateTimeOffset.UtcNow) });
+                    if (page.Count < pageSize) break;
                 }
-                foreach (var signal in PasswordAttacks.Evaluate(scope, rule, policy, rows, cursor, active, now))
+                var signals = PasswordAttacks.Evaluate(scope, rule, policy, rows, cursor, active, now, prioritizeLive: batched);
+                foreach (var batch in signals.Chunk(batched ? 64 : 1))
                 {
-                    var facts = PasswordAttacks.Validate(signal);
-                    jobs += await Enqueue(sql, signal, ct);
-                    states.Add(new JsonObject { ["entity_key"] = signal["entity_key"]!.DeepClone(),
-                        ["episode_key"] = signal["episode_key"]!.DeepClone(), ["facts"] = facts.DeepClone() });
+                    foreach (var signal in batch)
+                    {
+                        var facts = PasswordAttacks.Validate(signal);
+                        states.Add(new JsonObject { ["entity_key"] = signal["entity_key"]!.DeepClone(),
+                            ["episode_key"] = signal["episode_key"]!.DeepClone(), ["facts"] = facts.DeepClone() });
+                    }
+                    if (batched) await ResolveThresholdBatch(sql, batch, ct);
+                    foreach (var signal in batch)
+                        jobs += batched ? await EnqueueResolved(sql, signal, ct) : await Enqueue(sql, signal, ct);
                 }
             }
-            await RecordPasswordPass(sql, scope, rule, end, "current", states, ct);
+            await RecordPasswordPass(sql, scope, rule, end, "current", states, ct, batched);
             await tx.CommitAsync(ct);
             return jobs;
         }
@@ -207,8 +221,9 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
         }
     }
 
-    private static Task RecordPasswordPass(IDetectionSql sql, PasswordScope scope, string rule, long cursor, string state, JsonArray episodes, CancellationToken ct) =>
-        sql.Execute("select public.write_password_threshold_pass418(@scope,@rule,@cursor,@state,@episodes)", ct,
+    private static Task RecordPasswordPass(IDetectionSql sql, PasswordScope scope, string rule, long cursor, string state, JsonArray episodes, CancellationToken ct, bool batched = false) =>
+        sql.Execute(batched ? "select public.write_password_threshold_pass517(@scope,@rule,@cursor,@state,@episodes)"
+            : "select public.write_password_threshold_pass418(@scope,@rule,@cursor,@state,@episodes)", ct,
             ("scope", scope.Document), ("rule", rule), ("cursor", cursor), ("state", state), ("episodes", episodes));
     internal static async Task<IReadOnlyList<DetectionRow>> ReadIdentity(IDetectionSql sql,PasswordScope scope,CancellationToken ct,long[]? refs=null)
     {
@@ -291,9 +306,28 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
             var scope=r.Scope;var resolved=await sql.Rows("select public.resolve_finding_evidence_ref(@installation,@plugin,@source,@generation,@collection,@kind,@native,@sha) as resolved",ct,("installation",Guid.Parse(scope.InstallationId)),("plugin",scope.PluginId),("source",scope.SourceInstanceId),("generation",scope.SourceGeneration),("collection",scope.CollectionScopeId),("kind",r.Kind),("native",r.NativeId),("sha",r.Sha256));D.Require(resolved.Count==1&&resolved[0]["resolved"]?.GetValue<bool>()==true,"detection_evidence_unavailable");
         }
     }
+    private static async Task ResolveThresholdBatch(IDetectionSql sql, IReadOnlyList<JsonObject> signals, CancellationToken ct)
+    {
+        var refs = signals.SelectMany(signal => signal["evidence_refs"]!.AsArray()).Select(DetectionRef.Read).Distinct();
+        var result = await sql.Rows("""
+            select not exists (
+                select 1 from jsonb_array_elements(@refs) as evidence(ref)
+                where public.resolve_finding_evidence_ref((ref#>>'{scope,installation_id}')::uuid,
+                    ref#>>'{scope,plugin_id}',ref#>>'{scope,source_instance_id}',ref#>>'{scope,source_generation}',
+                    ref#>>'{scope,collection_scope_id}',ref->>'storage_kind',ref->>'native_id',ref->>'sha256') is distinct from true
+            ) as resolved
+            """, ct, ("refs", D.Array(refs, reference => reference.Document)));
+        D.Require(result.Single().Flag("resolved"), "detection_evidence_unavailable");
+    }
     internal static async Task<int> Enqueue(IDetectionSql sql,JsonObject signal,CancellationToken ct)
     {
-        DetectionSignal.ValidateEnvelope(signal);await Resolve(sql,signal,ct);string id=DetectionSignal.Id(signal);var execution=DetectionSignal.Execution(signal);
+        DetectionSignal.ValidateEnvelope(signal);
+        await Resolve(sql, signal, ct);
+        return await EnqueueResolved(sql, signal, ct);
+    }
+    private static async Task<int> EnqueueResolved(IDetectionSql sql,JsonObject signal,CancellationToken ct)
+    {
+        string id=DetectionSignal.Id(signal);var execution=DetectionSignal.Execution(signal);
         await sql.Execute("insert into public.semantic_qw_signals(signal_id,evaluation_mode,document_json) values(@id,'enabled',@document::jsonb) on conflict(signal_id) do nothing",ct,("id",id),("document",signal));
         var persisted=await sql.Rows("select evaluation_mode,document_json from public.semantic_qw_signals where signal_id=@id",ct,("id",id));D.Require(persisted.Count==1&&D.Text(persisted[0]["evaluation_mode"])=="enabled"&&DetectionSignal.Id(persisted[0]["document_json"]!.AsObject())==id,"detection_signal_conflict");
         var policies=await sql.Rows("""

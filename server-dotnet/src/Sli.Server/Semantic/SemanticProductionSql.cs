@@ -255,8 +255,7 @@ internal static class SemanticProductionSql
                 ) source
                 order by source_time,source_kind,source_id limit $5
         """;
-    internal const string RiskClaim0 = """
-        with candidates as (
+    internal const string RiskCandidates0 = """
                     select job_id from semantic_risk_evaluation_jobs job
                     where attempt_count < max_attempts and available_at <= now()
                       and exists(select 1 from semantic_risk_policies policy
@@ -273,6 +272,8 @@ internal static class SemanticProductionSql
                             select signal.document_json#>>'{password_threshold_context,facts,first}'
                             from public.semantic_qw_signals signal where signal.signal_id=job.qw_signal_id
                         ) end,job_id
+        """;
+    internal const string RiskClaim0 = "with candidates as (" + RiskCandidates0 + " " + """
                     for update skip locked limit $1
                 )
                 update semantic_risk_evaluation_jobs job
