@@ -128,6 +128,9 @@ button.sli-ds-metric:hover { border-color: var(--sli-border-strong); }
 .sli-ds-choices { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sli-space-2) var(--sli-space-3); margin: 0; padding: 0; border: 0; min-width: 0; font-size: var(--sli-text-sm); }
 .sli-ds-choices legend { padding: 0; margin-bottom: var(--sli-space-1); font-weight: var(--sli-weight-medium); color: var(--sli-text-muted); }
 .sli-ds-choices label { display: inline-flex; align-items: center; gap: var(--sli-space-2); }
+.sli-ds-choices[data-layout="stack"] { flex-direction: column; align-items: stretch; }
+.sli-ds-choices[data-layout="stack"] label { align-items: start; }
+.sli-ds-choices[data-layout="stack"] input[type="radio"] { flex: none; accent-color: var(--sli-accent); }
 .sli-ds-section-title { margin: 0; font-size: var(--sli-text-lg); font-weight: var(--sli-weight-bold); color: var(--sli-text); }
 .sli-ds-period { display: grid; gap: var(--sli-space-2); margin: 0; padding: 0; border: 0; min-width: 0; }
 .sli-ds-period__presets, .sli-ds-period__custom { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sli-space-2); }

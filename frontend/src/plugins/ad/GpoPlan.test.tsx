@@ -146,12 +146,14 @@ it("replaces the preview and clears acknowledgment when the account changes", as
     acknowledged: true, credential_id: other.credential_id, credential_revision: 1 }));
 });
 
-it("shows the three approved methods and never issues an AD credential for a manual package", async () => {
+it("directs manual installation to agent registration without enabling plan confirmation", async () => {
   await open();
   expect(screen.getAllByRole("radio")).toHaveLength(3);
   fireEvent.click(screen.getByRole("radio", { name: new RegExp(t("reports.ad.gpo.method.manual")) }));
   await waitFor(() => expect(screen.queryByLabelText(t("reports.ad.gpo.credential"), { selector: "button" })).toBeNull());
-  expect((screen.getByRole("button", { name: t("reports.ad.gpo.confirm") }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByRole("link", { name: t("agents.addComputer") }).getAttribute("href")).toBe("/app/agents?register=1");
+  expect(screen.queryByRole("button", { name: t("reports.ad.gpo.confirm") })).toBeNull();
+  expect(screen.queryByText(t("reports.ad.gpo.packageUnknown"))).toBeNull();
   expect(api.previewGpoPlan).toHaveBeenCalledTimes(1);
   expect(api.cancelGpoPlan).toHaveBeenCalledTimes(1);
   expect(api.confirmGpoPlan).not.toHaveBeenCalled();
