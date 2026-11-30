@@ -4584,7 +4584,7 @@ export const en: Record<MessageKey, string> = {
   "reports.ad.gpo.method.share": "Copy through ADMIN$",
   "reports.ad.gpo.method.share.description": "Copy the package to the computer's ADMIN$ share and run a silent installation",
   "reports.ad.gpo.method.manual": "Silent installation with your own tools",
-  "reports.ad.gpo.method.manual.description": "A package link and msiexec command for your deployment tools",
+  "reports.ad.gpo.method.manual.description": "Download the MSI from Agents to install it with your own tools",
   "reports.ad.gpo.credential": "Account to use for this operation",
   "reports.ad.gpo.credential.choose": "Select a saved account",
   "reports.ad.gpo.credential.unverified": "AD permissions have not been verified",

@@ -4580,7 +4580,7 @@ export const ru = {
   "reports.ad.gpo.method.share": "Копированием через ADMIN$",
   "reports.ad.gpo.method.share.description": "Пакет копируется на административную шару компьютера и запускается тихая установка",
   "reports.ad.gpo.method.manual": "Тихая установка своими средствами",
-  "reports.ad.gpo.method.manual.description": "Ссылка на пакет и готовая команда msiexec для ваших средств развёртывания",
+  "reports.ad.gpo.method.manual.description": "Скачайте MSI в разделе «Агенты» для установки своими средствами",
   "reports.ad.gpo.credential": "От какой учётной записи выполнить",
   "reports.ad.gpo.credential.choose": "Выберите сохранённую учётку",
   "reports.ad.gpo.credential.unverified": "Права в AD не проверены",
