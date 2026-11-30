@@ -185,9 +185,13 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
   const values = useMemo(() => filterValues(search, timeZone), [search.toString(), timeZone]);
   const eventFilters = useMemo<FilterValues>(() => ({ view: values.view }), [values.view]);
   const apply = (draft: FilterValues) => update({ ...appliedFilters(draft, search, timeZone), ...resetEvents, cursor: null });
-  const bounds = exactWindow(search, timeZone);
   const size = pageSize(search.get("event_limit") ?? search.get("limit"), definition.limits.max);
   const page = eventPage(search), trail = eventHistory(search);
+  const eventTotal = eventDetail?.events.filtered_count;
+  const eventCursor = search.get("event_cursor");
+  const showEventPager = Boolean(eventCursor || eventDetail?.events.has_more) || (eventTotal ?? 0) > size;
+  const unknownPageLabel = eventCursor && page === 0 ? t("table.shown", { count: rows.length })
+    : t("workstations.workspace.page_number", { page: formatNumber(page + 1) });
   const nextPage = () => {
     const cursor = eventDetail?.events.next_cursor;
     if (!cursor) return;
@@ -281,7 +285,7 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
       </div> : tab === "collection" ? <CollectionDetails station={station}/>
         : tab === "hardware" ? <StationHardware hardware={hardware} timeZone={timeZone}/>
         : <>
-          {tab === "events" ? <div className="sli-workstations__context"><span>{t("workstations.workspace.event_period")}: {format(bounds?.from)} — {format(bounds?.to)} · {timeZone}</span>
+          {tab === "events" && !selected && (journal || program || failures) ? <div className="sli-workstations__context">
             {journal && !selected ? <a href={journal}>{t("workstations.workspace.open_journal")}</a> : null}
             {program && !selected ? <Button onClick={() => update({ program: null, ...resetEvents })}>
               {t("workstations.activity.clear_program", { program: shortPath(program) })}</Button> : null}
@@ -302,11 +306,12 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
             : selected ? row ? <EventFacts row={row} station={station} detail={eventDetail ?? detail} search={search} timeZone={timeZone}/>
               : <p role="status" className="sli-workstations__local-state">{t("workstations.workspace.event_missing")}</p>
             : <div ref={eventList}><DataTable caption={t("workstations.workspace.station_events")} rows={rows} columns={columns} rowKey={event => event.key}
-              onRowClick={select} compact density="compact" total={eventDetail?.events.filtered_count}
+              onRowClick={select} compact density="compact" total={eventTotal} showFooter={showEventPager}
               emptyContent={<p>{t("workstations.workspace.events_empty")}</p>}
               pageSize={{ value: size, options: PAGE_SIZES.filter(value => value <= definition.limits.max), onChange: value => update({ event_limit: String(value), ...resetEvents }) }}
               pagination={{ start: page * size + 1, busy: eventsQuery.isFetching,
-                onPrevious: trail.length || search.get("event_cursor") ? previousPage : undefined,
+                pageLabel: eventTotal == null ? unknownPageLabel : undefined,
+                onPrevious: trail.length || eventCursor ? previousPage : undefined,
                 onNext: eventDetail?.events.has_more && eventDetail.events.next_cursor ? nextPage : undefined }}/></div>}
         </> : null}
     </ReportLayout>

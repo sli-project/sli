@@ -104,8 +104,7 @@ internal static class JournalPage
         if (options.StationProgram is { Length: > 0 } program)
             sql.Predicates.Add(workstation && security && options.ServerId is not null
                 ? "event.event_id=4688 and event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing' and "
-                  + Fold(WorkstationActivity.ProgramKeySql("btrim(event.fields->>'NewProcessName')")) + "="
-                  + Fold(WorkstationActivity.ProgramKeySql(sql.Parameter(program) + "::text"))
+                  + StationProgramMatch("event", program, sql.Parameter(program) + "::text")
                 : "false");
         if (options.WorkstationFailures is { } failures)
             sql.Predicates.Add(workstation && security && options.ServerId is not null
@@ -258,8 +257,10 @@ internal static class JournalPage
                     'device_class',left(coalesce(event.fields->>'ClassName',event.fields->>'ClassId'),512))) end
             end
             """ : "null::jsonb";
+        // The station source already applies the binding, channel and time
+        // window. Plan that read before joining the journal projections.
         string statement = $"""
-            with short_events as ({source}),
+            with short_events as {(stationPage ? "materialized " : "")}({source}),
             scoped as (
                 select event.id,event.time_created_utc,event.event_id,event.domain_id,event.server_id,
                        event.actor,event.target,nullif(nullif(nullif(btrim(event.source),''),'-'),'—') as source,event.channel,event.provider_name,
@@ -734,7 +735,8 @@ internal static class JournalPage
                 """);
         }
         string eligibility = filters.Count > 0 ? "and " + string.Join(" and ", filters) : "";
-        string dailySeek = stationPage && start < boundary ? $"""
+        bool programPage = stationPage && options.StationProgram is { Length: > 0 } && expand is null;
+        string dailySeek = stationPage && !programPage && start < boundary ? $"""
             ,(select d.day::timestamp at time zone 'UTC' from event_cold_daily d
                 where d.day>=(@p0 at time zone 'UTC')::date and d.day<=(@p1 at time zone 'UTC')::date
                     and d.day::timestamp at time zone 'UTC'>=@p0 and d.day::timestamp at time zone 'UTC'<@p1
@@ -755,6 +757,22 @@ internal static class JournalPage
                     and time_created_utc>=@p0 and time_created_utc<@p1 {eligibility}
                     order by time_created_utc desc limit 1) as window_event
             """;
+        if (programPage)
+        {
+            // Look ahead by one raw page of indexed program events. Sparse
+            // program histories may span many empty repeat windows.
+            string seekLimit = Value(take);
+            string ProgramTimes(string table) => $"""
+                (select time_created_utc from {table} h where time_created_utc>=@p0 and time_created_utc<@p1
+                    {eligibility} order by time_created_utc desc limit {seekLimit})
+                """;
+            seek = $"""
+                select max(time_created_utc) as window_event,min(time_created_utc) as oldest_event,count(*) as candidates from (
+                    select time_created_utc from ({ProgramTimes("event_hot")} union all {ProgramTimes("event_cold_facts")}) matches
+                    order by time_created_utc desc limit {seekLimit}
+                ) slice
+                """;
+        }
         string sparseSeek = seekText && !recorderMatch && findingTable is null ? Seek(true) : seek;
         while (rows.Count < take && upper > start)
         {
@@ -764,13 +782,13 @@ internal static class JournalPage
             seekValues[0] = stationPage && options.StationProgram is null && upper - start > TimeSpan.FromDays(1)
                 ? upper.AddDays(-1) : start;
             string seekStatement = rows.Count > 0 ? sparseSeek : seek;
-            var newest = (await db.QueryAsync(seekStatement, seekValues, ct)).Single()["window_event"];
-            if (newest is null && (DateTimeOffset)seekValues[0]! > start)
+            var bounds = (await db.QueryAsync(seekStatement, seekValues, ct)).Single();
+            if (bounds["window_event"] is null && (DateTimeOffset)seekValues[0]! > start)
             {
                 seekValues[0] = start;
-                newest = (await db.QueryAsync(seekStatement, seekValues, ct)).Single()["window_event"];
+                bounds = (await db.QueryAsync(seekStatement, seekValues, ct)).Single();
             }
-            if (newest is null) break;
+            if (bounds["window_event"] is not { } newest) break;
             var stamp = DateTimeOffset.Parse(newest.ToString(), CultureInfo.InvariantCulture).ToUniversalTime();
             var newestBucket = new DateTimeOffset(stamp.Ticks - stamp.Ticks % bucket.Ticks, TimeSpan.Zero);
             // Process repeats can leave only a few rows per window. Read adjacent
@@ -779,6 +797,12 @@ internal static class JournalPage
                 : search.Length > 0 && !seekText && searchKinds is null ? newestBucket.AddMinutes(-50)
                 : stationPage || options.View == "service" ? newestBucket.AddMinutes(-20)
                 : recorderMatch ? newestBucket.AddMinutes(-10) : newestBucket;
+            if (bounds["oldest_event"] is { } oldest)
+            {
+                var time = DateTimeOffset.Parse(oldest.ToString(), CultureInfo.InvariantCulture).ToUniversalTime();
+                var oldestBucket = new DateTimeOffset(time.Ticks - time.Ticks % bucket.Ticks, TimeSpan.Zero);
+                if (oldestBucket < bucketStart) bucketStart = oldestBucket;
+            }
             var bucketEnd = newestBucket.Add(bucket);
             if (seekText && stamp.Add(pairingMargin) >= bucketEnd && upper > bucketEnd)
                 bucketEnd = bucketEnd.Add(bucket);
@@ -794,7 +818,7 @@ internal static class JournalPage
             values[limitIndex] = take - rows.Count;
             var page = (await db.QueryAsync(statement, values, ct)).Single();
             rows.AddRange(page.Array("items").OfType<JsonObject>());
-            if (expand.HasValue) break;
+            if (expand.HasValue || programPage && bounds.Number("candidates") < take) break;
             upper = bucketStart;
         }
         return rows.ToArray();
@@ -816,13 +840,20 @@ internal static class JournalPage
                  and h.event_kind=4688 and h.method->>'$channel'='Security'
                  and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
                  and public.workstation_program_bucket492(h.fields->>'NewProcessName')=public.workstation_program_bucket492({{value(program)}}::text)
-                 and {{Fold(WorkstationActivity.ProgramKeySql("btrim(h.fields->>'NewProcessName')"))}}
-                      ={{Fold(WorkstationActivity.ProgramKeySql(value(program) + "::text"))}}
+                 and {{StationProgramMatch("h", program, value(program) + "::text")}}
                 """;
         if (options.WorkstationFailures is { } failures)
             return daily ? filter + $" and {alias}.event_kind=4625"
                 : filter + $" and h.event_kind=4625 and h.event_id=any({value(failures.EventIds)})";
         return kinds is null ? filter : filter + $" and {alias}.event_kind=any({value(kinds)})";
+    }
+
+    private static string StationProgramMatch(string alias, string program, string parameter)
+    {
+        string path = $"btrim({alias}.fields->>'NewProcessName')";
+        if (!program.Contains('\\') && !program.Contains('/'))
+            return Fold($"reverse(split_part(reverse(replace({path},chr(92),'/')),'/',1))") + "=" + Fold(parameter);
+        return Fold(WorkstationActivity.ProgramKeySql(path)) + "=" + Fold(WorkstationActivity.ProgramKeySql(parameter));
     }
 
     internal static string FindingOrigin(string origins) => $"""

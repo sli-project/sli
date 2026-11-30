@@ -63,7 +63,8 @@ const activity = (): StationActivity => ({
   ],
   programs: developerPrograms ? [
     { name: "example.exe", path: "C:\\Users\\example\\AppData\\Local\\Programs\\example.exe",
-      severity: "low", writable: true, first: from, last: to, count: 548, users: ["alex"] },
+      paths: ["C:\\Users\\example\\AppData\\Local\\Programs\\example.exe", "D:\\Tools\\example.exe"],
+      severity: null, writable: true, first: from, last: to, count: 548, users: ["alex"] },
   ] : [{ name: "notepad.exe", path: "C:\\Tools\\notepad.exe", writable: false, first: from, last: to, count: 3, users: ["alex"] }],
   logons: [], devices: [],
 });
@@ -93,7 +94,7 @@ const detailResult = (program: string | null, failedLogons: string | null): Stat
   } } : hardwareFixture : null,
   events: { state: detailMode === "events_denied" ? "denied" : detailMode === "events_error" ? "error" : "ok",
     items: failedLogons ? [{ id: 106, event_id: 4625, channel: "Security", journal_result: "failure",
-      participant: "USER-ПК\\user", event_count: 35, time_created_utc: "2026-11-29T09:10:27+07:00" }] : program ? events.filter(row => row.workstation_event?.image_path === program) : events, filtered_count: program ? 1 : 5, journal_event_count: 45, has_more: !program,
+      participant: "USER-ПК\\user", event_count: 35, time_created_utc: "2026-11-29T09:10:27+07:00" }] : program ? events.filter(row => row.workstation_event?.image_path === program) : events, filtered_count: program ? null : 5, journal_event_count: 45, has_more: !program,
     next_cursor: "bound-next-event-page", window: { from_utc: from, to_utc_exclusive: to } },
   related: { journal: { allowed: detailMode !== "events_denied", params: { domain: 11, server: "WS-WORKSPACE-001", source_instance_id: source,
     source_plugin: "sli.workstations", period: "custom", from, to, tz: "UTC", collapse: "on" } }, problems: { allowed: true } },
@@ -198,8 +199,16 @@ it("opens ranked activity by default, with high importance first and latest fact
   fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
   const table = await screen.findByRole("table", { name: "Important" });
   expect(screen.getByRole("tab", { name: "Important 2 high" }).getAttribute("aria-selected")).toBe("true");
-  expect(within(table).getAllByRole("row").slice(1).map(row => within(row).getAllByRole("cell")[2].textContent))
+  const rows = within(table).getAllByRole("row").slice(1);
+  expect(rows.map(row => within(row).getAllByRole("cell")[2].textContent))
     .toEqual(["Example later", "Example earlier", "Example newest"]);
+  for (const row of rows) {
+    const detail = within(row).getByRole("button");
+    expect(detail.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(row);
+    expect(detail.getAttribute("aria-expanded")).toBe("true");
+    expect(within(screen.getByRole("dialog")).getByText("What to do")).toBeTruthy();
+  }
 });
 
 it("shows the period-specific empty state when there are no notable facts", async () => {
@@ -208,15 +217,21 @@ it("shows the period-specific empty state when there are no notable facts", asyn
   expect(await screen.findByText("No important events in the selected period.")).toBeTruthy();
 });
 
-it("counts low-priority developer tools in Programs and excludes their launches from Important", async () => {
+it("shows ordinary developer tools without severity and lists every executable path", async () => {
   setLocale("en"); developerPrograms = true; mount();
   fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
   expect(await screen.findByRole("tab", { name: "Important 0 high" })).toBeTruthy();
   fireEvent.click(await screen.findByRole("tab", { name: "Programs 1" }));
   const programs = await screen.findByRole("table", { name: "Programs" });
   const program = within(programs).getByRole("row", { name: /example\.exe/ });
-  expect(within(program).getByText("Low")).toBeTruthy();
+  expect(within(programs).queryByRole("columnheader", { name: "Importance" })).toBeNull();
   expect(within(program).getByText("548")).toBeTruthy();
+  fireEvent.click(program);
+  const drawer = within(screen.getByRole("dialog", { name: "example.exe" }));
+  expect(drawer.getByText("C:\\Users\\example\\AppData\\Local\\Programs\\example.exe")).toBeTruthy();
+  expect(drawer.getByText("D:\\Tools\\example.exe")).toBeTruthy();
+  const href = new URL(drawer.getByRole("link", { name: "All events" }).getAttribute("href")!, window.location.origin);
+  expect(href.searchParams.get("program")).toBe("example.exe");
 });
 
 it("shows the hardware tab and history independently of journal access, with a model column the operator can enable", async () => {
@@ -235,6 +250,7 @@ it("shows the hardware tab and history independently of journal access, with a m
   expect(screen.getAllByRole("tab").map(tab => tab.textContent).slice(-3)).toEqual(["Devices", "Hardware", "All events"]);
   fireEvent.click(screen.getByRole("tab", { name: "Hardware" }));
   const history = await screen.findByRole("table", { name: "Hardware changes" });
+  expect(screen.getAllByText("Hardware changes")).toHaveLength(1);
   expect(within(history).getByText("16 GB → 32 GB")).toBeTruthy();
   expect(within(history).getByText("1.12 → 1.15")).toBeTruthy();
   expect(within(screen.getByRole("table", { name: "BitLocker volumes" })).getByText("C:")).toBeTruthy();
@@ -266,6 +282,8 @@ it("opens program details and requests the selected program's events from there"
   const table = await screen.findByRole("table", { name: t("workstations.workspace.station_events") });
   expect(within(table).getAllByRole("row")).toHaveLength(2);
   expect(within(table).queryByRole("columnheader", { name: "Importance" })).toBeNull();
+  expect(screen.queryByText(/Page 1 of/)).toBeNull();
+  expect(screen.queryByText(/Event window| · UTC/)).toBeNull();
   const request = requests.filter(url => url.pathname.endsWith("/detail")).at(-1)!;
   expect(request.searchParams.get("program")).toBe("C:\\Tools\\notepad.exe");
   expect(request.searchParams.has("event_cursor")).toBe(false);
@@ -316,17 +334,20 @@ it("shows the workgroup station with an empty domain subtitle under a selected A
 
 it.each(["ru", "en"] as const)("uses the real registry for fleet → full station → grouped fact → permitted evidence → collection → exact return (%s)", async locale => {
   setLocale(locale); mount();
-  await screen.findByRole("table", { name: t("workstations.overview.stations") });
+  const tableName = t("workstations.overview.stations");
+  const fleetRows = () => (screen.getByRole("table", { name: tableName }) as HTMLTableElement).tBodies[0].rows;
+  await screen.findByRole("table", { name: tableName });
   fireEvent.click(screen.getByRole("radio", { name: "200" }));
-  await waitFor(() => expect(within(screen.getByRole("table", { name: t("workstations.overview.stations") })).getAllByRole("row")).toHaveLength(201));
+  await waitFor(() => expect(fleetRows()).toHaveLength(200));
   expect(requests.filter(url => url.pathname.endsWith("/data")).at(-1)?.searchParams.get("limit")).toBe("200");
   expect(screen.queryByRole("region", { name: t("reports.summaryAria") })).toBeNull();
   expect(screen.queryByText(t("state.partial.title"))).toBeNull();
   expect(screen.queryByRole("columnheader", { name: t("workstations.workspace.collection") })).toBeNull();
-  expect(screen.getAllByRole("img", { name: t("workstations.workspace.collection_enabled") })[0].getAttribute("title")).toBe(t("workstations.workspace.collection_enabled"));
+  expect(within(fleetRows()[0]).getByRole("img", { name: t("workstations.workspace.collection_enabled") }).getAttribute("title"))
+    .toBe(t("workstations.workspace.collection_enabled"));
   const fleet = new URLSearchParams(window.location.search); fleet.set("source_instance_id", source);
   window.history.pushState(null, "", `${window.location.pathname}?${fleet}`); window.dispatchEvent(new PopStateEvent("popstate"));
-  await waitFor(() => expect(within(screen.getByRole("table", { name: t("workstations.overview.stations") })).getAllByRole("row")).toHaveLength(2));
+  await waitFor(() => expect(fleetRows()).toHaveLength(1));
   fireEvent.click(screen.getByRole("link", { name: "WS-WORKSPACE-001" }));
   await openAllEvents();
   expect(screen.queryByRole("dialog")).toBeNull();
@@ -475,7 +496,7 @@ it("shows the grouped AppData launches, named interactive logons, and a scoped f
   const important = await screen.findByRole("table", { name: "Важное" });
   expect(within(important).queryByText(/ms-playwright/)).toBeNull();
   fireEvent.click(within(important).getByRole("button", { name: /Telegram Desktop.*Telegram.exe.*\+1/ }));
-  expect(within(important).getByText(/ms-playwright/)).toBeTruthy();
+  expect(within(screen.getByRole("dialog")).getByText(/ms-playwright/)).toBeTruthy();
   expect(within(important).getByText("27 наблюдений")).toBeTruthy();
   expect(within(important).queryByText("Высокая")).toBeNull();
   fireEvent.click(screen.getByRole("tab", { name: /^Программы/ }));
