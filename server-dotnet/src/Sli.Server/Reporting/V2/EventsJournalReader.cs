@@ -24,18 +24,6 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
     public Task<ReportExport> ExportAsync(ReportQueryContext c, CancellationToken ct) => exports.ExportAsync(c, ct);
     public async Task<JsonObject> QueryAsync(ReportQueryContext c, CancellationToken ct)
     {
-        if (c.Params.Text("q").Trim().Length == 0) return await ReadAsync(c, ct);
-        // Interactive search has a response budget. Cancel the SQL work as well
-        // as the HTTP wait, and return the existing report timeout response.
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(TimeSpan.FromMilliseconds(1800));
-        try { return await ReadAsync(c, deadline.Token); }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested && deadline.IsCancellationRequested)
-        { throw new TimeoutException("journal_search_timeout"); }
-    }
-
-    private async Task<JsonObject> ReadAsync(ReportQueryContext c, CancellationToken ct)
-    {
         var journal = await AuthorizeFindingAsync(database, c, Options(c), ct);
         var subject = await facts.LoadAsync(c.Principal, ct);
         var projection = JsonSerializer.SerializeToNode(AccessReadProjection.Compose(c.Principal, subject, c.Access.Capabilities, c.Access, false))!.AsObject();

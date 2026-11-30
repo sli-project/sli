@@ -119,7 +119,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.InstallAsync(ct, throughVersion: 425);
+        await fixture.InstallAsync(ct, throughVersion: 507);
         var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
         await SeedAsync(fixture, end, ct);
         await using (var db = await fixture.Pg.OpenAsync(ct))
@@ -130,11 +130,19 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
                 '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing",
                   "$principals":{"SubjectUserName":"Administrator","SubjectDomainName":"EXAMPLE"}}',
                 '{}','{"NewProcessName":"example.exe"}');
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select 611000+n,@end-interval '2 minutes'+n*interval '500 milliseconds',7036,1,'LAB-DC01',
+                '{"$server_id":900001,"$channel":"System","$provider":"Service Control Manager"}','{}',
+                jsonb_build_object('param1','Example Service '||n,'param2','running')
+            from generate_series(1,60) n;
             """, db))
         {
             seed.Parameters.AddWithValue("end", end);
             await seed.ExecuteNonQueryAsync(ct);
         }
+
+        string migration = MigrationDirectory.Read(515).Single(item => item.Version == 515).Path;
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
 
         // The installed application reuses pooled connections across report reads.
         var settings = new NpgsqlConnectionStringBuilder(fixture.Dsn("adlog_user")) { Pooling = true };
@@ -165,6 +173,46 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
             if (clock.Elapsed >= TimeSpan.FromSeconds(2)) failures.Add($"{term} took {clock.Elapsed.TotalMilliseconds:F1} ms");
         }
         Assert.Empty(failures);
+
+        var planned = new PlannedConnections(fixture);
+        var measured = new ReportDatabase(planned);
+        await using (var report = await measured.OpenAsync(false, ct))
+        {
+            var page = await ReadAsync(report, Options with { PageOnly = true, Part = JournalPart.Rows },
+                end.AddHours(-24), end, end.AddDays(-14), ct, search: "Administrator");
+            Assert.Contains(page["items"]!.AsArray(), item => item!["id"]!.GetValue<long>() == 610000);
+        }
+        var seeks = planned.Statements.Where(statement => statement["Query Text"]!.ToString()
+            .StartsWith("select greatest", StringComparison.Ordinal)).ToArray();
+        Assert.NotEmpty(seeks);
+        Assert.Contains(seeks.SelectMany(statement => PlanNodes(statement["Plan"]!)), node =>
+            node["Node Type"]?.ToString() == "Bitmap Index Scan" &&
+            node["Index Cond"]?.ToString().Contains("casefold(", StringComparison.Ordinal) == true);
+        double seekBlocks = seeks.Sum(statement => BlocksAccessed(statement["Plan"]!));
+        output.WriteLine(FormattableString.Invariant($"Administrator seek: {seekBlocks:F0} blocks"));
+        Assert.InRange(seekBlocks, 1, 1024);
+
+        foreach (string view in new[] { "all", "authentication", "failures", "service" })
+        {
+            var clock = Stopwatch.StartNew();
+            using var response = await host.Client.GetAsync(request + "&limit=50&hide_open_problem_evidence=on&view=" + view, ct);
+            var body = await ReportFixture.Body(response);
+            clock.Stop();
+            Assert.True(response.IsSuccessStatusCode, body.ToJsonString());
+            Assert.Equal(50, body["items"]!.AsArray().Count);
+            output.WriteLine(FormattableString.Invariant($"24 h {view}: {clock.Elapsed.TotalMilliseconds:F1} ms"));
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), $"24 h {view} took {clock.Elapsed.TotalMilliseconds:F1} ms");
+
+            planned.Statements.Clear();
+            await using var report = await measured.OpenAsync(false, ct);
+            var page = await ReadAsync(report, Options with { View = view, PageOnly = true, Part = JournalPart.Rows },
+                end.AddHours(-24), end, end.AddDays(-14), ct);
+            Assert.Equal(50, page["items"]!.AsArray().Count);
+            Assert.NotNull(page["next_cursor"]);
+            AssertJournalBudget($"24 h {view} first page", planned.Statements, 10_000);
+        }
+
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
     }
 
     [Fact]
@@ -768,7 +816,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
     }
 
     private static Task<JsonObject> ReadAsync(IReportSession db, JournalOptions options, DateTimeOffset start,
-        DateTimeOffset end, DateTimeOffset boundary, CancellationToken ct, string? cursor = null)
+        DateTimeOffset end, DateTimeOffset boundary, CancellationToken ct, string? cursor = null, string? search = null)
     {
         var query = new Dictionary<string, string>
         {
@@ -776,6 +824,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
             ["time_to"] = end.ToString("O", CultureInfo.InvariantCulture),
         };
         if (cursor is not null) query["cursor"] = cursor;
+        if (search is not null) query["q"] = search;
         return JournalPage.ReadAsync(db, new ReportQuery(), "", new JsonObject(),
             ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"], query, options, 50, boundary, ct);
     }

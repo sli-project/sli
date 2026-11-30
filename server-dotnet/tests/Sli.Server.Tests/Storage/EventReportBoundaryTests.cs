@@ -79,6 +79,20 @@ public sealed class EventReportBoundaryTests
     }
 
     [Fact]
+    public void A_group_membership_card_displays_the_member_and_group_separately()
+    {
+        var row = JsonNode.Parse("""
+            {"event_id":4728,"channel":"Security","provider_name":"Microsoft-Windows-Security-Auditing",
+             "event_data_json":{"MemberName":"CN=Example User,OU=Users,DC=example,DC=test",
+                "TargetUserName":"Operators","TargetDomainName":"EXAMPLE","SubjectUserSid":"S-1-5-18"}}
+            """)!.AsObject();
+        var facts = EventDetailProjection.Normalize(row, [])["card_facts"]!;
+        Assert.Equal("Example User", facts["account"]?.GetValue<string>());
+        Assert.Equal(@"EXAMPLE\Operators", facts["group"]?.GetValue<string>());
+        Assert.Equal("SYSTEM", facts["initiator"]?.GetValue<string>());
+    }
+
+    [Fact]
     public void UiEventFiltersDefaultMalformedPagingAndForwardSemanticFields()
     {
         var context = new Microsoft.AspNetCore.Http.DefaultHttpContext();

@@ -210,6 +210,7 @@ export function EventCardPage() {
     : item.source_payload_state === "archive_unavailable" ? "events.card.recordUnavailable" : null;
   const fields = item.card_facts;
   const nativeAuth = item.channel === "Security" && item.provider_name === "Microsoft-Windows-Security-Auditing";
+  const membership = nativeAuth && [4728, 4729, 4732, 4733, 4756, 4757].includes(item.event_id);
   const check = nativeAuth ? ({
     4624: "events.card.check4624", 4625: "events.card.check4625",
     4740: "events.card.check4740", 4776: "events.card.check4776",
@@ -223,6 +224,7 @@ export function EventCardPage() {
     contextLink.set("view", "all");
     contextLink.set("collapse", "off");
     contextLink.set("hide_open_problem_evidence", "off");
+    contextLink.set("event_context", "1");
     if (fields?.computer) contextLink.set("computer", fields.computer);
   }
   const principal = (value?: string | null) => value === "SYSTEM" ? t("reports.v2.events.journal.service_account") : value;
@@ -231,9 +233,10 @@ export function EventCardPage() {
   const typeKey = knownLogonType === undefined ? "" : t(`events.card.logon.${knownLogonType}`);
   const pairs: Array<[string, string | null | undefined]> = [
     [t("reports.v2.events.journal.account"), principal(fields?.account) || (check ? t("events.card.notRecorded") : "")],
+    [t("reports.domain_changes.group"), displayFact(fields?.group)],
     [t("reports.v2.events.journal.initiator"), principal(fields?.initiator)],
     [t("reports.v2.events.journal.address"), fields?.address],
-    [t("reports.v2.events.journal.workstation"), displayFact(fields?.workstation)],
+    [t("reports.domain_changes.caller"), displayFact(fields?.workstation)],
     [t("reports.v2.events.journal.computer"), displayFact(fields?.computer ?? item.server)],
     [t("reports.v2.events.journal.logon_type"), typeKey || (logonType != null ? String(logonType) : "")],
     [t("reports.v2.events.journal.service_name"), displayFact(fields?.service)],
@@ -242,7 +245,8 @@ export function EventCardPage() {
   ];
   const facts = pairs.filter(([, value]) => Boolean(value)).map(([label, value]) => ({ label, value }));
   function factsLabelIsDuplicate(label: string) {
-    return [t("events.presentation.factServer"), t("reports.v2.events.journal.account")].includes(label);
+    return [t("events.presentation.factServer"), t("reports.v2.events.journal.account"),
+      t("reports.domain_changes.group")].includes(label);
   }
   const watchPriority = semantic?.watch_priority;
   if (watchPriority?.reason === "watch") facts.push({
@@ -275,7 +279,7 @@ export function EventCardPage() {
         {check ? <Section title={t("events.card.checksTitle")}><p>{t(check)}</p></Section> : null}
         {earlier.data?.items.length ? <EarlierJournalEvents items={earlier.data.items} zone={timeZone}
           href={(id) => navigationHrefWithReturnTo(`/app/events/${id}`, returnTo)}/> : null}
-        {earlier.isError || earlier.data?.state === "error" ? <div role="alert">{t("reports.v2.events.journal.before_failed")}{" "}
+        {!membership && (earlier.isError || earlier.data?.state === "error") ? <div role="alert">{t("reports.v2.events.journal.before_failed")}{" "}
           <Button onClick={() => void earlier.refetch()}>{t("state.retry")}</Button></div> : null}
       </> : view === "related" ? <>
         <RelationsSection query={relations} search={routeSearch} format={format}/>

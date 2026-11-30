@@ -44,7 +44,7 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
         await using var fixture = new SqlPostgresFixture();
         await fixture.StartAsync(ct);
         await using (var seed = await fixture.Pg.OpenAsync(ct))
-            await PostCollectionPostgres.Sql(seed, """
+        await using (var seedCommand = new Npgsql.NpgsqlCommand("""
                 insert into servers(id,domain_id,hostname,fqdn,role)
                     select 900001,id,'dc01','dc01.example.test','domain_controller' from domains where fqdn='example.test';
                 insert into servers(id,domain_id,hostname,fqdn,role)
@@ -109,7 +109,8 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
                     9223372036854775807::bigint,((current_date-20)::timestamp at time zone 'UTC')+interval '1 hour',
                     ((current_date-20)::timestamp at time zone 'UTC')+interval '2 hours'
                 from (values (4624),(4720)) v(kind);
-                """, ct);
+                """, seed) { CommandTimeout = 0 })
+            await seedCommand.ExecuteNonQueryAsync(ct);
 
         DateTimeOffset to = new(DateTime.UtcNow.Date.AddDays(-1).AddHours(12), TimeSpan.Zero);
         DateTimeOffset from = to.AddHours(-2);
@@ -268,6 +269,33 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
             start: start, end: end, limit: 200, includePeriodMetadata: true);
         Assert.Equal(ids, lastSources["items"]!.AsArray().Concat(firstSources["items"]!.AsArray()).Select(row => row!["id"]!.GetValue<long>()));
         Assert.Equal(ids, export["items"]!.AsArray().Select(row => row!["id"]!.GetValue<long>()));
+
+        await using (var seed = await fixture.Pg.OpenAsync(ct))
+            await PostCollectionPostgres.Sql(seed, """
+                insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                select id,((current_date-1)::timestamp at time zone 'UTC')+interval '12 hours'+seconds*interval '1 second',
+                    code,1,'dc01.example.test',
+                    '{"$server_id":900001,"$channel":"System","$provider":"Service Control Manager"}','{}',fields
+                from (values
+                    (24100,0,7036,'{"param1":"Example Service","param2":"running"}'::jsonb),
+                    (24101,1,7036,'{"param1":"Example Service","param2":"running"}'::jsonb),
+                    (24102,2,7036,'{"param1":"Example Service","param2":"stopped"}'::jsonb),
+                    (24103,3,7036,'{"param1":"Example Service","param2":"running"}'::jsonb),
+                    (24104,4,7040,'{"param1":"Example Service","param2":"manual","param3":"automatic"}'::jsonb),
+                    (24105,5,7045,'{"ServiceName":"Example Service","AccountName":"example-service"}'::jsonb)
+                ) service(id,seconds,code,fields)
+                """, ct);
+        var serviceOptions = options with { View = "service" };
+        var serviceRows = (await Read(serviceOptions, start: to, end: to.AddMinutes(1)))["items"]!.AsArray();
+        Assert.Equal(new long[] { 24105, 24104, 24103, 24102, 24101 }, serviceRows.Select(row => row!["id"]!.GetValue<long>()));
+        Assert.Equal("example-service", serviceRows[0]!["journal_account"]!.GetValue<string>());
+        Assert.Null(serviceRows[1]!["journal_account"]);
+        Assert.Equal(2, serviceRows[^1]!["journal_source_count"]!.GetValue<long>());
+        Assert.Equal(new long[] { 24101, 24100 },
+            (await Read(serviceOptions with { Expand = 24101 }, start: to, end: to.AddMinutes(1)))["items"]!.AsArray()
+                .Select(row => row!["id"]!.GetValue<long>()));
+        var serviceSearch = await Read(serviceOptions, start: to, end: to.AddMinutes(1), search: "example-service");
+        Assert.Equal(24105L, Assert.Single(serviceSearch["items"]!.AsArray())!["id"]!.GetValue<long>());
 
         async Task<JsonObject> CheckView(string view)
         {

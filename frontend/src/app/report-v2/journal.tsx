@@ -78,6 +78,8 @@ function decode(row: Record<string, unknown>): JournalRow {
   const logonType = logonTypeCodes.find((type) => type === rawLogonType);
   const count = typeof row.event_count === "number" ? row.event_count : 1;
   let title = messages?.title_text?.code === "events.unknown_type" ? "" : value("title_text");
+  if (/^\d+$/.test(code))
+    title = title.replace(new RegExp(`(?:\\s*[·–—:#]\\s*|\\s+)${code}$|\\s*\\(${code}\\)$`), "").trimEnd();
   if (action === "failed_logon" || action === "privileged_logon") title = journalText(`action.${action}`);
   else if (kerberos && title) title = journalText(`event.${kerberos}`);
   return {
@@ -139,15 +141,18 @@ export function EarlierJournalEvents({ items, zone, onSelect, href }: {
   items: Record<string, unknown>[]; zone: string; onSelect?: (row: JournalRow) => void; href?: (id: string) => string;
 }) {
   const headingId = useId();
+  const rows = items.map(decode);
   return <section className="sli-ds-report__views">
     <h3 id={headingId}>{journalText("before")}</h3>
-    <DataTable compact labelledBy={headingId} rows={items.map(decode)} rowKey={(item) => item.key} onRowClick={onSelect}
+    <DataTable compact labelledBy={headingId} rows={rows} rowKey={(item) => item.key} onRowClick={onSelect}
       stickyHeader={false} showFooter={false} columns={[
         { key: "time", label: journalText("columns.time.label"), kind: "datetime", render: (item) => eventTime(item, zone) },
         { key: "title", label: journalText("columns.event.label"), render: (item) => onSelect
           ? <button type="button" className="sli-ds-link" onClick={(event) => { event.stopPropagation(); onSelect(item); }}>{eventTitle(item)}</button>
           : item.id && href && item.count === 1 ? <a href={href(item.id)}>{eventTitle(item)}</a> : eventTitle(item) },
-        { key: "result", label: journalText("result"), render: (item) => <Result value={item.result}/> },
+        ...(rows.some((item) => item.account) ? [{ key: "account", label: journalText("account"), render: (item: JournalRow) => item.account }] : []),
+        ...(rows.some((item) => item.address || item.workstation) ? [{ key: "address", label: journalText("address"), render: (item: JournalRow) => item.address || item.workstation }] : []),
+        ...(rows.some((item) => item.result) ? [{ key: "result", label: journalText("result"), render: (item: JournalRow) => <Result value={item.result}/> }] : []),
       ]}/>
   </section>;
 }
@@ -348,7 +353,6 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   const [page, setPage] = useState(0);
   const [refresh, setRefresh] = useState(0);
   const [selection, setSelection] = useState<JournalRow | null>(null);
-  const [dismissed, setDismissed] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [wide, setWide] = useState(false);
   if (initialSearch !== routeSearch) {
@@ -362,7 +366,6 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
         setExpanded(null);
         setSelection(null);
         setRestored(undefined);
-        setDismissed(false);
       }
     }
   }
@@ -380,6 +383,8 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
     if (values.finding && !new URLSearchParams(initialSearch ?? window.location.search).has("period")) search.delete("period");
     preserveNavigationView(search, window.location.search);
     if (returnTo) search.set("return_to", returnTo);
+    if (new URLSearchParams(initialSearch ?? window.location.search).get("event_context") === "1")
+      search.set("event_context", "1");
     const query = search.toString();
     const next = query ? `?${query}` : "";
     if (next !== window.location.search)
@@ -395,9 +400,7 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   const valid = valuesReady(definition, values);
   const params = apiParams(definition, { ...values, view: active, collapse: collapse ? "on" : "off" }, { timeZone, limit: size });
   const period = values.period as PeriodValue;
-  const longPeriod = period?.preset === "custom" ? Date.parse(period.to ?? "") - Date.parse(period.from ?? "") > 86_400_000
-    : ["7d", "30d", "90d"].includes(period?.preset ?? "");
-  const loadRowsFirst = (longPeriod || Boolean(finding) || Boolean(values.q)) && !["source_instance_id", "expand", "before"].some((key) => params.has(key));
+  const loadRowsFirst = !["source_instance_id", "expand", "before"].some((key) => params.has(key));
   const requestKey = `${params}:${refresh}:${restored?.from ?? ""}:${restored?.to ?? ""}`;
   const currentRequest = useRef(requestKey);
   currentRequest.current = requestKey;
@@ -455,12 +458,11 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     return { truncated, input: input.toString() };
   } });
-  const auto = wide && typeof window.matchMedia === "function" && window.matchMedia("(min-width: 2200px)").matches;
-  const selected = selection ?? (auto && !restored && !dismissed ? rows[0] : undefined);
+  const selected = selection;
   const change = (next: FilterValues) => {
     setPage(0); setExpanded(null); setSelection(null); setRestored(undefined); setValues(next);
   };
-  const select = (row: JournalRow) => { setSelection(row); setDismissed(false); };
+  const select = (row: JournalRow) => setSelection(row);
   const pivotValues = (type: Pivot, value: string) => ({ ...values, q: value, pivot: type, view: finding ? active : "all",
     server: undefined, result: undefined, source_ip: undefined, computer: undefined, event_code: undefined });
   const link = (type: Pivot, value: string) => `?${searchFromValues(definition, pivotValues(type, value))}`;
@@ -531,13 +533,20 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
     { key: "computer", label: journalText("computer"),
       render: (row) => row.multipleComputers ? journalText("multiple_computers") : pivotLink(row.computer, "computer", link, pivot) },
     { key: "result", label: journalText("result"), render: (row) => <Result value={row.result}/> },
-  ] satisfies TableColumn<JournalRow>[]).filter((column) => active !== "service"
-    || !["account", "initiator", "result"].includes(column.key)
-    || rows.some((row) => column.key === "account" ? row.account : column.key === "initiator" ? row.initiator : row.result));
+  ] satisfies TableColumn<JournalRow>[]).filter((column) => {
+    if (active !== "service" && !(rows.length && rows.every((row) => row.service))) return true;
+    switch (column.key) {
+      case "account": return rows.some((row) => row.account);
+      case "initiator": return rows.some((row) => row.initiator);
+      case "address": return rows.some((row) => row.address || row.workstation);
+      case "result": return rows.some((row) => row.result);
+      default: return true;
+    }
+  });
   const denied = first?.state === "denied" || data.error instanceof ApiResponseError && data.error.status === 403;
   if (denied) return <ReportDenied reportKey={definition.key} page/>;
   const drawer = selected ? <JournalDetail row={selected} params={fixedParams} zone={timeZone}
-    inline={wide} onClose={() => { setSelection(null); setDismissed(true); }} onSelect={select}
+    inline={wide} onClose={() => setSelection(null)} onSelect={select}
     link={link} pivot={pivot} eventHref={eventHref} onExpand={selected.expandable ? () => setExpanded(selected.key) : undefined}/> : undefined;
   const total = periodSummary?.filtered_count;
   const footer = <><div className="sli-ds-header__meta" role="group" aria-label={journalText("page_size")}>

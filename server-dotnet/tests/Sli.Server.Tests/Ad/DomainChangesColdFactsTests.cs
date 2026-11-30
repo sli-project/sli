@@ -272,10 +272,26 @@ public sealed class DomainChangesColdFactsTests
             """, ct);
         var start = Period.Start.AddDays(80);
         var window = new AdPeriod(start, start.AddHours(2));
+        var collapsedRequest = Request(limit: 50, filters: changes) with { Period = window };
         var watch = System.Diagnostics.Stopwatch.StartNew();
-        var collapsed = await current.ReadAsync(Request(limit: 50, filters: changes) with { Period = window }, false, ct);
+        var collapsed = await current.ReadAsync(collapsedRequest, false, ct);
         watch.Stop();
         TestContext.Current.TestOutputHelper?.WriteLine($"Domain changes, 5,000 events in two hours: {watch.Elapsed.TotalMilliseconds:F1} ms");
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"Domain changes took {watch.Elapsed.TotalMilliseconds:F1} ms");
+        var diagnostic = AdSecurityQuery.Create(collapsedRequest);
+        var explanation = await AdJson.ReadAsync(db, "explain (analyze, buffers, timing off, format json) " + diagnostic.SelectSql, ct,
+            diagnostic.Args.ToArray());
+        var plan = JsonNode.Parse(explanation.Single().Text("QUERY PLAN")!)![0]!["Plan"]!;
+        double examined = RowsExamined(plan);
+        TestContext.Current.TestOutputHelper?.WriteLine($"Domain change scan rows: {examined:F0}");
+        Assert.InRange(examined, 1, 120_000);
+
+        static double RowsExamined(JsonNode node)
+        {
+            double Metric(string key) => node[key]?.GetValue<double>() ?? 0;
+            double scanned = Metric("Actual Loops") * (Metric("Actual Rows") + Metric("Rows Removed by Filter") + Metric("Rows Removed by Join Filter"));
+            return scanned + (node["Plans"] is JsonArray children ? children.Sum(child => RowsExamined(child!)) : 0);
+        }
         var batch = Assert.Single(collapsed["items"]!.AsArray());
         Assert.Equal(5000L, AdJson.Int(batch, "repeat_count"));
         Assert.Equal(5098L, AdJson.Int(batch, "event_db_id"));
@@ -368,6 +384,8 @@ public sealed class DomainChangesColdFactsTests
         var auditBatch = Assert.Single(auditPage["items"]!.AsArray(), item => AdJson.Int(item, "repeat_count") == 2);
         Assert.Equal(1693L, AdJson.Int(auditBatch!["change_problem"], "id"));
         Assert.True(auditBatch["audit_problem_batch"]!.GetValue<bool>());
+        Assert.Equal(new[] { "%%8449", "%%8450" }, auditBatch["change"]!["observed_values"]!.AsArray()
+            .Select(value => value!.GetValue<string>()).Order(StringComparer.Ordinal));
         auditFilters["batch"] = AdJson.Int(auditBatch, "event_db_id");
         var auditMembers = await current.ReadAsync(auditRequest, false, ct);
         Assert.Equal(new[] { "%%8450", "%%8449" }, auditMembers["items"]!.AsArray().Select(item => AdJson.Text(item!["change"], "observed_value")));
@@ -390,6 +408,29 @@ public sealed class DomainChangesColdFactsTests
         Assert.Equal(6201L, AdJson.Int(Assert.Single(disable!["side_events"]!.AsArray()), "event_db_id"));
         var reset = Assert.Single(latest["items"]!.AsArray(), item => AdJson.Int(item, "event_id") == 4724);
         Assert.Equal("unknown", AdJson.Text(reset!["outcome"], "state"));
+
+        await AdJson.ReadAsync(db, """
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,event_record_id)
+            select 6300+n,$1::timestamptz,5136,domain_id,actor,'55555555-1111-4222-9000-555555555555',
+                source,computer,method,outcome,jsonb_build_object(
+                    'AttributeLDAPDisplayName','versionNumber','AttributeValue',version,
+                    'OperationType',operation,'OpCorrelationID',correlation),218000+n
+            from event_cold_facts cross join (values
+                (0,'2','%%14675','55555555-1111-4222-9000-555555555556'),
+                (1,'3','%%14674','55555555-1111-4222-9000-555555555556'),
+                (2,'4','%%14674','55555555-1111-4222-9000-555555555557')
+            ) modifications(n,version,operation,correlation) where event_id=1
+            """, ct, lockoutsTo.UtcDateTime.AddMinutes(2));
+        var pairedAttribute = await current.ReadAsync(Request(filters: changes) with
+        {
+            Period = new AdPeriod(lockoutsTo.AddMinutes(2), lockoutsTo.AddMinutes(3))
+        }, false, ct);
+        var attributeRows = pairedAttribute["items"]!.AsArray();
+        Assert.Equal(2, attributeRows.Count);
+        var replacement = Assert.Single(attributeRows, item => AdJson.Int(item, "event_db_id") == 6301)!;
+        Assert.Equal("2", AdJson.Text(replacement["change"], "observed_before"));
+        Assert.Equal("3", AdJson.Text(replacement["change"], "observed_value"));
+        Assert.Equal(6300L, AdJson.Int(Assert.Single(replacement["side_events"]!.AsArray()), "event_db_id"));
 
         const string before = "previous@example.test", after = "current@example.test";
         const string guid = "55555555-1111-4222-9000-555555555555";

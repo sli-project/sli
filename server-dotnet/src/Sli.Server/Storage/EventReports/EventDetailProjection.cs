@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Sli.Server.Ad;
 using Sli.Server.Problems;
 using Sli.Server.Storage.History;
 
@@ -54,26 +55,47 @@ internal static class EventDetailProjection
         }
         bool security = Value(row["channel"]) == "Security"
             && Value(row["provider_name"]) == "Microsoft-Windows-Security-Auditing";
+        bool service = Value(row["channel"]) == "System" && Value(row["provider_name"]) == "Service Control Manager";
         string code = Value(row["event_id"]);
         string? target = Account("target", "Target");
         string? actor = Account("subject", "Subject");
+        bool membership = security && code is ("4728" or "4729" or "4732" or "4733" or "4756" or "4757");
         string? account = security && code is ("4624" or "4625" or "4740" or "4776") ? target : target ?? actor;
-        string? ip = Get(data["IpAddress"], principals["IpAddress"], principals["ClientAddress"],
-            principals["SourceNetworkAddress"], row["ip_address"], retained["ip_address"]);
+        if (service && code is ("7035" or "7036" or "7040" or "7045"))
+            account = Get(data["AccountName"], code == "7045" ? data["param5"] : null, retained["AccountName"]);
+        if (membership)
+        {
+            string? reportedMember = new[] { data["MemberName"], retained["MemberName"], principals["MemberName"] }
+                .Select(Value).FirstOrDefault(value => value.Trim() is not ("" or "-" or "—"));
+            var member = new JsonObject
+            {
+                ["name"] = reportedMember,
+            };
+            DomainChangeNames.AddDisplayName(member);
+            account = Get(member["display_name"]);
+        }
+        var ipValues = new[] { data["IpAddress"], data["ClientAddress"], data["SourceNetworkAddress"],
+            principals["IpAddress"], principals["ClientAddress"], principals["SourceNetworkAddress"],
+            row["ip_address"], retained["ip_address"] };
+        string? ip = ipValues.Select(value => Value(value).Trim())
+            .Where(value => value.Contains('.') || value.Contains(':'))
+            .Select(value => System.Net.IPAddress.TryParse(value, out var address) ? address.ToString() : null)
+            .FirstOrDefault(value => value is not null);
         string? credentialWorkstation = security && code == "4776" ? Get(data["Workstation"], principals["Workstation"]) : null;
         return new JsonObject
         {
             ["account"] = account,
+            ["group"] = membership ? target ?? Get(data["GroupName"], retained["GroupName"]) : null,
             ["initiator"] = actor == account ? null : actor,
-            ["workstation"] = credentialWorkstation ?? Get(data["CallerComputerName"], data["WorkstationName"], data["Workstation"],
-                principals["CallerComputerName"], principals["WorkstationName"], principals["Workstation"],
+            ["workstation"] = credentialWorkstation ?? Get(data["CallerComputerName"], data["CallerComputer"], data["WorkstationName"], data["Workstation"],
+                principals["CallerComputerName"], principals["CallerComputer"], principals["WorkstationName"], principals["Workstation"],
+                retained["CallerComputerName"], retained["caller_computer"], retained["Workstation"],
                 row["workstation_name"], retained["workstation_name"]),
-            ["address"] = System.Net.IPAddress.TryParse(ip, out var address) ? address.ToString() : null,
+            ["address"] = ip,
             ["computer"] = Get(row["computer"], row["server"]),
             ["logon_type"] = security && code is ("4624" or "4625")
                 && int.TryParse(Get(data["LogonType"], row["logon_type"], retained["logon_type"]), out int type) ? type : null,
-            ["service"] = Value(row["channel"]) == "System" && Value(row["provider_name"]) == "Service Control Manager"
-                ? Get(data["ServiceName"], data["param1"], row["service_name"]) : null,
+            ["service"] = service ? Get(data["ServiceName"], data["param1"], row["service_name"]) : null,
         };
     }
 

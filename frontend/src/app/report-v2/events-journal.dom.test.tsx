@@ -22,6 +22,12 @@ const group = event(3, "Logon failed", {
 const exact = event(4, "Logon succeeded", { journal_finding_id: 42 });
 const preceding = event(2, "Previous logon failure", { event_id: 4625, journal_result: "failure" });
 
+it("renders a code supplied in the event title exactly once", async () => {
+  journal({ items: [event(1, "Successful logon · 4624", { event_id: 4624, event_count: 4 })] });
+  const row = await screen.findByRole("row", { name: /Successful logon/ });
+  expect(row.textContent?.match(/4624/g)).toHaveLength(1);
+});
+
 beforeEach(() => {
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
   setLocale("en");

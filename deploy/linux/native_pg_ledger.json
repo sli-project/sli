@@ -695,6 +695,8 @@
     "config/postgres_migrations/506_event_related_entities.sql": "12e2dc91ccdcba3adf366ad8e1b634e99d5d90257bb96292f0fca67269dcc992",
     "config/postgres_migrations/507_file_audit_report_reads.rollback.sql": "473ee182c2e48713b43213f6ed2b3eeb94c53b68003c50379585d0b2665a7c6c",
     "config/postgres_migrations/507_file_audit_report_reads.sql": "583f2f4cb84fcce28ba25928a34753f35450c5b6392fb0f5d0acbd586cee1b18",
+    "config/postgres_migrations/515_journal_search.rollback.sql": "22bb067db5c6cc8b599356f742ef4ba07a988a3aa30f67fbe3359d81f50c316e",
+    "config/postgres_migrations/515_journal_search.sql": "7d30b7749f119e7836a922e9e806693e19c1c990fc253123555788c61f395868",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   },

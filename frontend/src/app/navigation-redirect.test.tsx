@@ -83,6 +83,8 @@ describe("registry compatibility redirects", () => {
       to: "/report/events.journal", search: { period: "custom", from: "2026-11-26", to: "2026-11-28", tz: "UTC" },
     });
     expect(globalSearchTarget(" ")).toEqual({ to: "/report/events.journal", search: {} });
+    expect(globalSearchTarget(" Administrator ", "event_context=1&period=custom&from=2026-11-26&to=2026-11-27"))
+      .toEqual({ to: "/report/events.journal", search: { period: "24h", q: "Administrator" } });
   });
 
   it("keeps the workspace selection independent of the report's internal tabs", () => {

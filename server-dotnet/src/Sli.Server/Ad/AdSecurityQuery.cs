@@ -253,6 +253,22 @@ internal sealed class AdSecurityQuery
             )
             group by side.event_db_id having count(*)=1
             """;
+        string directoryPairs = request.Export || request.Filters.Text("repeat_mode") != "collapsed" || !selected.Contains(5136)
+            ? "select null::bigint as side_id,null::bigint as main_id where false"
+            : """
+            select side_id,main_id from (
+                select removed.event_db_id as side_id,added.event_db_id as main_id,
+                    count(*) over (partition by removed.event_db_id) as old_matches,
+                    count(*) over (partition by added.event_db_id) as new_matches
+                from candidates removed join candidates added
+                    on added.server_id=removed.server_id and added.domain_id=removed.domain_id
+                    and added.object_key=removed.object_key and added.object_field=removed.object_field
+                    and added.initiator_key=removed.initiator_key
+                    and added.op_correlation=removed.op_correlation
+                    and added.time_created_utc between removed.time_created_utc and removed.time_created_utc+interval '2 seconds'
+                where removed.op_type='%%14675' and added.op_type='%%14674'
+            ) pairs where old_matches=1 and new_matches=1
+            """;
         string problemColumns = "", problemJoin = "", auditJoin = "";
         string auditProblem = "null::bigint";
         if (request.ChangeProblemDomains is not { Length: 0 })
@@ -302,7 +318,10 @@ internal sealed class AdSecurityQuery
                     {targetSid} as target_user_sid,{targetName} as target_user_name,
                     facts.membership_member_sid,facts.membership_member_name,facts.account_name_before,facts.account_name_after,
                     facts.result_code,event.source_core_sha256,facts.source_facts_sha256,event.fields::text as compact_fields,
-                    coalesce(event.fields->>'CallerComputerName',event.fields->>'CallerComputer') as caller_computer,
+                    coalesce(nullif(nullif(nullif(btrim(event.fields->>'CallerComputerName'),''),'-'),'—'),
+                        nullif(nullif(nullif(btrim(event.fields->>'CallerComputer'),''),'-'),'—'),
+                        nullif(nullif(nullif(btrim(event.method->'$principals'->>'CallerComputerName'),''),'-'),'—'),
+                        nullif(nullif(nullif(btrim(event.method->'$principals'->>'CallerComputer'),''),'-'),'—')) as caller_computer,
                     coalesce(event.method->'$principals'->>'IpAddress', event.method->'$principals'->>'ClientAddress',
                              event.method->'$principals'->>'SourceNetworkAddress',event.source) as source_ip,
                     {selection} as matches_filter,
@@ -327,9 +346,16 @@ internal sealed class AdSecurityQuery
                          when event.event_id=4719 then lower(nullif(btrim(event.fields->>'SubcategoryGuid'),''))
                     end as object_field,
                     case when event.event_id not in ({stableOperation},4728,4729,4732,4733,4756,4757)
-                         then event.fields end as operation_values
+                         then event.fields end as operation_values,
+                    case when event.event_id=5136 and pg_input_is_valid(event.fields->>'OpCorrelationID','uuid')
+                        then nullif((event.fields->>'OpCorrelationID')::uuid,'00000000-0000-0000-0000-000000000000'::uuid) end as op_correlation,
+                    case when event.event_id=5136 then event.fields->>'OperationType' end as op_type
                 {joins} {auditJoin} {scope} and {sourceFilter} and event.day is null and event.id>0
-            ), side_links as materialized ({sideEvents}
+            ), directory_pairs as materialized ({directoryPairs}
+            ), side_links as materialized ({sideEvents} union all select * from directory_pairs
+            ), hidden_sides as materialized (
+                select side_id from side_links
+                where main_id in (select event_db_id from candidates where matches_filter)
             ), grouped as materialized (
                 select candidates.*,tabs.tab,first_value(event_db_id) over batch as group_anchor,
                     count(*) over batch as repeat_count,min(time_created_utc) over batch as first_seen_utc,
@@ -339,8 +365,7 @@ internal sealed class AdSecurityQuery
                         and min(initiator_key) over batch=max(initiator_key) over batch as audit_batch_same_actor
                 from candidates cross join lateral (values ('all'),(change_view)) tabs(tab)
                 where matches_filter and not exists(
-                    select 1 from side_links join candidates main on main.event_db_id=main_id
-                    where side_id=candidates.event_db_id and main.matches_filter
+                    select 1 from hidden_sides where side_id=candidates.event_db_id
                 )
                 window batch as (partition by tab,audit_problem_id,event_id,
                     case when audit_problem_id is null then server_id end,
@@ -365,8 +390,7 @@ internal sealed class AdSecurityQuery
                         when 4755 then {groupAttributes}
                         when 4764 then {NativeValue("coalesce(fields->>'NewGroupType',fields->>'new_group_type')")}
                         when 4781 then {NativeValue("account_name_after")}
-                        when 4719 then not (audit_problem_id is not null and repeat_count>1 and group_anchor=event_db_id and {Param(request.Filters["batch"] is null)})
-                            and {NativeValue("coalesce(fields->>'AuditPolicyChanges',fields->>'audit_policy_changes')")}
+                        when 4719 then {NativeValue("coalesce(fields->>'AuditPolicyChanges',fields->>'audit_policy_changes')")}
                         when 4739 then {NativeValue("fields->>'MinPasswordLength'")} or {NativeValue("fields->>'PasswordHistoryLength'")} or {NativeValue("fields->>'LockoutThreshold'")}
                         when 5136 then lower(fields->>'AttributeLDAPDisplayName') in ('description','displayname','userprincipalname','versionnumber')
                             and {NativeValue("fields->>'AttributeValue'")}
@@ -387,6 +411,13 @@ internal sealed class AdSecurityQuery
                 select * from selected_rows {seek} order by time_created_utc {order},event_db_id {order} limit {limit}
             )
             select page.*,counts.*,columns.*{problemColumns},
+                (select old.operation_values->>'AttributeValue' from directory_pairs
+                    join candidates old on old.event_db_id=side_id where main_id=page.event_db_id) as directory_previous_value,
+                (select jsonb_agg(distinct coalesce(member.operation_values->>'AuditPolicyChanges',
+                    member.operation_values->>'audit_policy_changes'))
+                 from grouped member where page.audit_problem_id is not null and page.repeat_count>1
+                    and page.group_anchor=page.event_db_id and member.tab=page.tab
+                    and member.group_anchor=page.event_db_id) as audit_delta_values,
                 (select jsonb_agg(jsonb_build_object('event_db_id',side_id,'event_id',side.event_id,
                     'event_record_id',side.event_record_id,'time_created_utc',side.time_created_utc) order by side.time_created_utc,side_id)
                  from side_links join candidates side on side.event_db_id=side_id where main_id=page.event_db_id) as side_events

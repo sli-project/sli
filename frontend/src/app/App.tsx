@@ -73,7 +73,8 @@ function ShellContent() {
   const [rememberedPeriod, rememberPeriod] = useState(() =>
     readWorkspacePeriod("/", sessionStorage.getItem("sli.workspacePeriod") ?? "", periodZone) ?? defaultWorkspacePeriod);
   const routePeriod = readWorkspacePeriod(location.pathname, location.searchStr, periodZone);
-  const period = routePeriod ?? rememberedPeriod;
+  const eventContext = isActivePath(journalSearchPath, location.pathname) && search.get("event_context") === "1";
+  const period = (eventContext ? undefined : routePeriod) ?? rememberedPeriod;
   const periodSearch = new URLSearchParams(workspacePeriodSearch("/", period, periodZone)).toString();
   useEffect(() => {
     sessionStorage.setItem("sli.workspacePeriod", periodSearch);
@@ -179,7 +180,8 @@ function ShellContent() {
               {inAdminZone && group.title ? <div className="sli-ds-shell__group-title">{group.title}</div> : null}
               {group.items.map((item) => {
                 const active = isActivePath(item.path, navigationPath);
-                return <Link key={item.id} to={item.path} search={workspacePeriodSearch(item.path, period, periodZone)} data-route={item.path.replace(/^\//, "") || "workspace"}
+                return <Link key={item.id} to={item.path} search={workspacePeriodSearch(item.path,
+                  eventContext && item.path === journalSearchPath ? defaultWorkspacePeriod : period, periodZone)} data-route={item.path.replace(/^\//, "") || "workspace"}
                   className="sli-ds-shell__item" data-active={active || undefined} aria-current={active ? "page" : undefined}
                   onClick={() => setMobileMenuOpen(false)}><Icon name={item.icon}/><span>{item.label}</span></Link>;
               })}

@@ -152,6 +152,32 @@ it.each(["ru", "en"] as const)("omits absent source fields and shows retained fa
   }
 });
 
+it("keeps the member and group visible when a membership event has no preceding set", async () => {
+  vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
+  const earlier = vi.spyOn(api, "reportV2Data").mockRejectedValue(new Error("Earlier events unavailable"));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  client.setQueryData(["event", "517548"], { item: {
+    event_db_id: 517548, event_id: 4728, time_created_utc: "2026-09-10T12:00:00Z",
+    channel: "Security", provider_name: "Microsoft-Windows-Security-Auditing",
+    card_facts: { account: "Example Analyst", group: "Example Operators", initiator: "SYSTEM" },
+  } });
+  const root = createRootRoute();
+  const event = createRoute({ getParentRoute: () => root, path: "/events/$eventId", component: EventCardPage });
+  const router = createRouter({ routeTree: root.addChildren([event]), basepath: "/app", history: createMemoryHistory({ initialEntries: [EVENT_PATH] }) });
+  try {
+    await router.load();
+    renderDom(<QueryClientProvider client={client}><RouterProvider router={router}/></QueryClientProvider>);
+    expect(await screen.findByText("Example Analyst")).toBeTruthy();
+    expect(screen.getByText("Example Operators")).toBeTruthy();
+    await waitFor(() => expect(earlier).toHaveBeenCalled());
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("heading", { name: t("reports.v2.events.journal.before") })).toBeNull();
+  } finally {
+    cleanup(); client.clear(); vi.restoreAllMocks();
+  }
+});
+
 it("requests optional semantic context only after an explicit action and resets it for another event", async () => {
   vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
   const actions = vi.spyOn(api, "semanticActions").mockResolvedValue({ state: "available", items: [{ canonical_action_id: "synthetic-action", status: "observed" }] } as Awaited<ReturnType<typeof api.semanticActions>>);

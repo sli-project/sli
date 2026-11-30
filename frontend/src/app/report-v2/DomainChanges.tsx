@@ -156,9 +156,12 @@ function toChange(row: Row, timeZone: string): Change {
   const attributeKey = `attribute.${text(change.attribute_key)}`;
   const attributeLabel = labels(attributeKey);
   const observedValue = text(change.observed_value);
-  const auditValue = event === "4719" ? auditChange(observedValue) : "";
-  if (attributeLabel !== `${prefix}${attributeKey}`) fields.push({ label: attributeLabel, value: displayValue(observedValue, timeZone) || labels("not_recorded") });
-  if (auditValue && !auditBatch) fields.push({ label: labels("audit"), value: auditValue });
+  const auditCodes = Array.isArray(change.observed_values) ? change.observed_values.map(text) : auditBatch ? [] : [observedValue];
+  const auditValue = event === "4719" ? [...new Set(auditCodes.map(auditChange).filter(Boolean))].join(" · ") : "";
+  if (attributeLabel !== `${prefix}${attributeKey}`) fields.push({
+    label: attributeLabel, value: compare(change.observed_before, observedValue),
+  });
+  if (auditValue) fields.push({ label: labels("audit"), value: auditValue });
   const flags = accountFlags(attributes.old_user_account_control, attributes.new_user_account_control, attributes.user_account_control);
   if (flags) fields.push({ label: labels("attribute.user_account_control"), value: flags });
   if (memberName && groupName && membership) fields.push({ label: groupName, value: `${added ? "+" : "−"} ${memberName}` });
@@ -167,8 +170,6 @@ function toChange(row: Row, timeZone: string): Change {
     fields.push({ label: labels(field), value: labels(lifecycleLabels[kind]) });
   }
   if (!fields.length && kind.startsWith("password_")) fields.push({ label: labels("password"), value: labels("password_operation") });
-  if (!fields.length && !attribute && ["attributes_changed", "group_changed"].includes(kind))
-    fields.push({ label: labels("field"), value: labels("not_recorded") });
   const sourceFacts = ([["initiator", actor], ["member", member], ["object", target], ["group", group]] as const)
     .flatMap(([role, participant]) => {
       const raw = text(participant.name);
@@ -477,8 +478,8 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
       </span>;
     } },
     { key: "object", label: labels("object"), minWidth: "calc(3 * var(--sli-space-8))", render: (row) => show(row.object) },
-    { key: "field", label: labels("field"), hiddenByDefault: false, render: (row) => row.fields.map(({ label }) => label).join(" · ") || dash() },
-    { key: "value", label: labels("value"), hiddenByDefault: false, render: (row) => row.fields.map(({ value }) => show(value)).join(" · ") || dash() },
+    { key: "field", label: labels("field"), hiddenByDefault: false, render: (row) => row.fields.map(({ label }) => label).join(" · ") },
+    { key: "value", label: labels("value"), hiddenByDefault: false, render: (row) => row.fields.map(({ value }) => value).filter(Boolean).join(" · ") },
     { key: "initiator", label: labels("initiator"), hiddenByDefault: false, render: (row) => show(row.actor) },
     { key: "dc", label: labels("dc"), minWidth: "calc(4.5 * var(--sli-space-8))", hiddenByDefault: true, render: (row) => show(row.host) },
     { key: "result", label: labels("result"), minWidth: "calc(3.5 * var(--sli-space-8))", hiddenByDefault: false, render: (row) =>

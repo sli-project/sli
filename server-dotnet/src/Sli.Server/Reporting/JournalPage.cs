@@ -36,6 +36,19 @@ internal sealed record JournalOptions(bool Collapse, long? Expand, long? Before,
 internal static class JournalPage
 {
     private const string NativeSecurity = "channel='Security' and provider_name='Microsoft-Windows-Security-Auditing'";
+    private const string ServiceManagerEvent = """
+        event.channel='System' and event.provider_name='Service Control Manager' and event.event_id in (7035,7036,7040,7045)
+        """;
+    private const string ServiceManagerAccount = """
+        coalesce(nullif(nullif(btrim(event.fields->>'AccountName'),''),'-'),
+            case when event.event_id=7045 then nullif(nullif(btrim(event.fields->>'param5'),''),'-') end)
+        """;
+    private const string NonServiceSource = """
+        not coalesce(
+            (h.event_kind=4688 and h.method->>'$channel'='Security' and h.method->>'$provider'='Microsoft-Windows-Security-Auditing')
+            or (h.method->>'$channel'='System' and h.method->>'$provider'='Service Control Manager' and h.event_kind in (7035,7036,7040,7045))
+            or lower(h.method->>'$channel') like '%taskscheduler%',false)
+        """;
     private static readonly long[] GroupChanges = [4727, 4728, 4729, 4730, 4731, 4732, 4733, 4734, 4735, 4737, 4754, 4755, 4756, 4757, 4758, 4764, 4704, 4705];
     private static readonly long[] Audit = [1100, 1102, 4616, 4719, 4902, 4904, 4905, 4906, 4907, 4912];
 
@@ -155,7 +168,7 @@ internal static class JournalPage
             "authentication" => Views["authentication"],
             "failures" => Views["authentication"].Union([4740L]).ToArray(),
             "tasks" when stationPage => ReportQuery.EventViews["tasks"],
-            _ when stationPage && Views.TryGetValue(options.View, out var kinds) => kinds,
+            _ when Views.TryGetValue(options.View, out var kinds) => kinds,
             _ => null,
         } : null;
         var hideAccess = identity && security && technical ? options.HideOpenEvidenceFor : null;
@@ -168,6 +181,9 @@ internal static class JournalPage
         // Both sides of every logon pairing are in the authentication category.
         string focus = servicePage ? ServiceFocus(sql.Parameter(Views["authentication"])) + " and "
             : pageLogonKinds is null ? "" : $"h.event_kind=any({sql.Parameter(pageLogonKinds)}) and ";
+        bool skipServiceSource = pageOnly && technical && security && !workstation && options.View == "all"
+            && options.Finding is null && options.Expand is null && search.Length == 0;
+        if (skipServiceSource) focus += NonServiceSource + " and ";
         if (searchKinds is not null && start >= boundary)
             focus += "h.event_kind=any(" + sql.Parameter(searchKinds) + ") and ";
         if (security && options.EventCode is { } exactCode) focus += "h.event_kind=" + sql.Parameter(exactCode) + " and ";
@@ -244,7 +260,7 @@ internal static class JournalPage
                      or lower(journal_account) in ('nt authority'||chr(92)||'system','nt authority'||chr(92)||'система')
                      or (event_id in (4624,4625) and journal_logon_type='5')))
                 {(workstation ? "" : $"or ({NativeSecurity} and event_id=4688)")}
-                or (channel='System' and provider_name='Service Control Manager' and event_id in (7035,7036))
+                or (channel='System' and provider_name='Service Control Manager' and event_id in (7035,7036,7040,7045))
                 or lower(channel) like '%taskscheduler%',false)
             """ : "false";
         string workstationFields = workstation && security ? """
@@ -265,17 +281,15 @@ internal static class JournalPage
                        event.actor,event.target,nullif(nullif(nullif(btrim(event.source),''),'-'),'—') as source,event.channel,event.provider_name,
                        event.day,event.event_count,event.first_seen_utc,event.last_seen_utc,event.summary_key,
                        origin.computer as journal_computer,server.role as journal_server_role,
-                       case when event.channel='System' and event.provider_name='Service Control Manager'
-                           and event.event_id in (7035,7036,7040,7045)
+                       case when {ServiceManagerEvent}
                            then left(nullif(btrim(coalesce(event.fields->>'ServiceName',event.fields->>'param1')),'-'),256)
                        end as journal_service_name,
-                       case when event.channel='System' and event.provider_name='Service Control Manager'
-                           and event.event_id in (7035,7036,7040,7045) then
+                       case when {ServiceManagerEvent} then
                            jsonb_strip_nulls(jsonb_build_object(
                                'state',coalesce(event.fields->>'State',event.fields->>'OldStartType',event.fields->>'param2'),
                                'start_type',coalesce(event.fields->>'NewStartType',event.fields->>'StartType',event.fields->>'param3'),
                                'image',event.fields->>'ImagePath',
-                               'account',event.fields->>'AccountName'))::text
+                               'account',{ServiceManagerAccount}))::text
                        end as journal_service_change,
                        coalesce(local_account.display_name,subjects.account) as journal_account,
                        subjects.account as journal_reported_account,subjects.initiator as journal_initiator,
@@ -306,7 +320,7 @@ internal static class JournalPage
             )
             """;
         const string Failure = "(journal_category='authentication' or event_id=4740) and journal_result='failure'";
-        if (pairActions) statement += searchKinds?.Length == 1 ? NoPairs : PairMatches(servicePage);
+        if (pairActions) statement += searchKinds?.Length == 1 ? NoPairs : PairMatches(servicePage, search.Length > 0);
         string population = "candidates";
         bool haveProblemCandidates = false;
         if (hideAccess is not null)
@@ -404,8 +418,9 @@ internal static class JournalPage
                       and peer.time_created_utc<anchor.time_created_utc
                       and ({computerMatch} or {accountMatch} or {addressMatch})
                     window repeats as (partition by peer.server_id,peer.channel,peer.provider_name,peer.event_id,
-                               lower(peer.journal_account),peer.journal_account_sid,lower(peer.journal_initiator),peer.target,peer.journal_address,
-                               peer.journal_workstation,peer.journal_process,peer.journal_parent_process,peer.journal_status,peer.journal_substatus,
+                               lower(peer.journal_account),peer.journal_account_sid,lower(peer.journal_initiator),
+                               case when peer.event_id<>4688 or peer.journal_account is null then peer.target end,peer.journal_address,
+                               lower(peer.journal_workstation),lower(peer.journal_process),lower(peer.journal_parent_process),peer.journal_status,peer.journal_substatus,
                                peer.journal_logon_type,peer.journal_result,peer.summary_key,floor(extract(epoch from peer.time_created_utc)/600)
                                order by peer.time_created_utc desc,peer.id desc rows between unbounded preceding and unbounded following)
                 ),
@@ -578,7 +593,7 @@ internal static class JournalPage
         // Workstation subjects can fall back to raw fields outside the text seek.
         if (pageOnly)
             rows = await ReadWindowsAsync(db, statement, sql.Values, start, end, boundary, cursorTime, options, stationPage, pairActions,
-                pageLogonKinds, scanStartIndex, windowIndex, limitIndex, limit + 1, searchKinds,
+                pageLogonKinds, scanStartIndex, windowIndex, limitIndex, limit + 1, searchKinds, skipServiceSource,
                 !workstation && options.Pivot.Length == 0 ? search : "", ct);
         else
         {
@@ -637,14 +652,9 @@ internal static class JournalPage
             }
             if (accounts)
             {
-                bool serviceChange = storedRow.Text("channel") == "System"
-                    && storedRow.Text("provider_name") == "Service Control Manager"
-                    && storedRow.Number("event_id") is 7035 or 7036 or 7040 or 7045;
-                if (!serviceChange)
-                {
-                    item["journal_account"] = JsonValue.Create(EventDetailProjection.DisplayName(storedRow.Text("journal_account")));
-                    if (!grouped) item["journal_reported_account"] = JsonValue.Create(EventDetailProjection.DisplayName(storedRow.Text("journal_reported_account")));
-                }
+                item["journal_account"] = JsonValue.Create(EventDetailProjection.DisplayName(storedRow.Text("journal_account")));
+                if (!grouped && storedRow.Text("journal_service_name").Length == 0)
+                    item["journal_reported_account"] = JsonValue.Create(EventDetailProjection.DisplayName(storedRow.Text("journal_reported_account")));
                 item["journal_initiator"] = JsonValue.Create(EventDetailProjection.DisplayName(row.Text("journal_initiator")));
                 item["journal_address"] = row[pairedRows ? "action_address" : "journal_address"]?.DeepClone();
                 item["journal_workstation"] = JsonValue.Create(EventDetailProjection.DisplayName(row.Text(pairedRows ? "action_workstation" : "journal_workstation")));
@@ -670,7 +680,7 @@ internal static class JournalPage
     private static async Task<JsonObject[]> ReadWindowsAsync(IReportSession db, string statement, List<object?> values,
         DateTimeOffset start, DateTimeOffset end, DateTimeOffset boundary, DateTimeOffset? cursor, JournalOptions options,
         bool stationPage, bool grouped, long[]? logonKinds, int scanStartIndex, int windowIndex, int limitIndex, int take,
-        long[]? searchKinds, string search, CancellationToken ct)
+        long[]? searchKinds, bool skipServiceSource, string search, CancellationToken ct)
     {
         // Windows align with repeat_key. A pair can span two seconds. Its
         // mutual ranking can depend on a competing event two seconds farther.
@@ -700,6 +710,7 @@ internal static class JournalPage
         if (options.EventCode is { } eventCode) filters.Add($"h.event_kind={Value(eventCode)}");
         if (searchKinds is not null) filters.Add($"h.event_kind=any({Value(searchKinds)})");
         if (expand.HasValue) filters.Add($"h.event_id={Value(expand.Value)}");
+        if (skipServiceSource) filters.Add(NonServiceSource);
         if (options.View == "service") filters.Add(ServiceFocus(Value(Views["authentication"])));
         if (logonKinds is not null)
         {
@@ -726,12 +737,13 @@ internal static class JournalPage
                 """, seekValues, ct);
             string[] matchingRecorders = recorders.Single().Array("ids").Select(id => id!.ToString()).ToArray();
             recorderMatch = matchingRecorders.Length > 0;
-            string recorderIds = Value(matchingRecorders);
-            filters.Add($"""
-                (h.method->>'$server_id'=any({recorderIds}) or strpos(
-                  {Fold("concat_ws(' ',h.actor,h.target,h.computer,h.source,h.method->>'$principals',h.fields->>'Workstation')")},
-                  {term})>0)
-                """);
+            string witness = Fold("coalesce(h.actor,'')||' '||coalesce(h.target,'')||' '||coalesce(h.computer,'')"
+                + "||' '||coalesce(h.source,'')||' '||coalesce(h.method->>'$principals','')||' '||coalesce(h.fields->>'Workstation','')"
+                + "||' '||coalesce(h.fields->>'AccountName','')||' '||coalesce(h.fields->>'param5','')");
+            string textMatch = $"{witness} like ('%'||replace({term},'_',chr(92)||'_')||'%')";
+            filters.Add(recorderMatch
+                ? $"(h.method->>'$server_id'=any({Value(matchingRecorders)}) or {textMatch})"
+                : textMatch);
         }
         string eligibility = filters.Count > 0 ? "and " + string.Join(" and ", filters) : "";
         string dailySeek = stationPage && start < boundary ? $"""
@@ -750,12 +762,11 @@ internal static class JournalPage
             : $"(select time_created_utc from {table} where time_created_utc>=@p0 and time_created_utc<@p1 {eligibility} order by time_created_utc desc limit 1)";
         string? findingTable = options.Finding is { } finding ? FindingSource(Value(finding.Id), Value(finding.Origins)) : null;
         string Seek(bool scanPeriod) => $"select greatest({Newest("event_hot h", scanPeriod)},{Newest("event_cold_facts h", scanPeriod)}{dailySeek}) as window_event";
-        string seek = findingTable is null ? Seek(false) : $"""
+        string seek = findingTable is null ? Seek(seekText && !recorderMatch) : $"""
             select (select time_created_utc from {findingTable}
                     and time_created_utc>=@p0 and time_created_utc<@p1 {eligibility}
                     order by time_created_utc desc limit 1) as window_event
             """;
-        string sparseSeek = seekText && !recorderMatch && findingTable is null ? Seek(true) : seek;
         while (rows.Count < take && upper > start)
         {
             seekValues[1] = upper;
@@ -763,12 +774,11 @@ internal static class JournalPage
             // for a single day and retry the full range only for a sparse feed.
             seekValues[0] = stationPage && options.StationProgram is null && upper - start > TimeSpan.FromDays(1)
                 ? upper.AddDays(-1) : start;
-            string seekStatement = rows.Count > 0 ? sparseSeek : seek;
-            var newest = (await db.QueryAsync(seekStatement, seekValues, ct)).Single()["window_event"];
+            var newest = (await db.QueryAsync(seek, seekValues, ct)).Single()["window_event"];
             if (newest is null && (DateTimeOffset)seekValues[0]! > start)
             {
                 seekValues[0] = start;
-                newest = (await db.QueryAsync(seekStatement, seekValues, ct)).Single()["window_event"];
+                newest = (await db.QueryAsync(seek, seekValues, ct)).Single()["window_event"];
             }
             if (newest is null) break;
             var stamp = DateTimeOffset.Parse(newest.ToString(), CultureInfo.InvariantCulture).ToUniversalTime();
@@ -852,7 +862,7 @@ internal static class JournalPage
                             or lower(btrim(value)) in ('system','система','nt authority'||chr(92)||'system','nt authority'||chr(92)||'система')
                     )
                 ))))
-         or (h.method->>'$channel'='System' and h.method->>'$provider'='Service Control Manager' and h.event_kind in (7035,7036))
+         or (h.method->>'$channel'='System' and h.method->>'$provider'='Service Control Manager' and h.event_kind in (7035,7036,7040,7045))
          or lower(h.method->>'$channel') like '%taskscheduler%')
         """;
 
@@ -883,8 +893,8 @@ internal static class JournalPage
 
     // Logon IDs are local to the recording computer. NTLM validation does not
     // have that ID, so only pair mutually closest witnesses in a short window.
-    private static string PairMatches(bool servicePage) => $"""
-        , {(servicePage ? "pair_candidates" : "pairable")} as materialized (
+    private static string PairMatches(bool servicePage, bool search) => $"""
+        , {(servicePage || search ? "pair_candidates" : "pairable")} as materialized (
             select id,event_id,domain_id,server_id,time_created_utc,journal_address,journal_workstation,journal_service,journal_search_match,
                    case when event_id in (4624,4672) then 'session:'||logon_session
                         when journal_server_role='domain_controller' and journal_result='failure'
@@ -895,9 +905,10 @@ internal static class JournalPage
                 and ((event_id in (4624,4672) and logon_session is not null)
                      or (event_id in (4625,4776) and local_account_key is not null and journal_result='failure'))
         ),
-        {(servicePage ? """
-        service_keys as (select distinct domain_id,server_id,match_key from pair_candidates where journal_service and match_key is not null),
-        pairable as materialized (select candidate.* from pair_candidates candidate join service_keys using (domain_id,server_id,match_key)),
+        {(servicePage || search ? $"""
+        relevant_keys as (select distinct domain_id,server_id,match_key from pair_candidates
+            where {(search ? "journal_search_match" : "journal_service")} and match_key is not null),
+        pairable as materialized (select candidate.* from pair_candidates candidate join relevant_keys using (domain_id,server_id,match_key)),
         """ : "")}
         matches as (
             select primary_event.id as primary_id,companion.id as companion_id,companion.time_created_utc as companion_time,
@@ -952,16 +963,16 @@ internal static class JournalPage
             """;
         string actions = service && groupRepeats ? """
             , service_boundaries as (
-                select *,case when action_key[1]='service' and lag(action_key) over recorder is distinct from action_key
+                select *,case when action_key[1] in ('service','scm') and lag(action_key) over recorder is distinct from action_key
                     then 1 else 0 end as service_boundary
                 from bucketed
-                window recorder as (partition by domain_id,server_id,channel,bucket order by time_created_utc,id)
+                window recorder as (partition by domain_id,server_id,channel,journal_service_name,bucket order by time_created_utc,id)
             ), actions as materialized (
-                select *,case when action_key[1]='service'
+                select *,case when action_key[1] in ('service','scm')
                     then action_key || array[(sum(service_boundary) over recorder)::text,bucket::text]
                     else action_key end as repeat_key
                 from service_boundaries
-                window recorder as (partition by domain_id,server_id,channel,bucket order by time_created_utc,id rows unbounded preceding)
+                window recorder as (partition by domain_id,server_id,channel,journal_service_name,bucket order by time_created_utc,id rows unbounded preceding)
             )
             """ : ", actions as materialized (select *,action_key as repeat_key from bucketed)";
         return $"""
@@ -996,7 +1007,7 @@ internal static class JournalPage
                              coalesce(journal_address,pairs.companion_address),journal_logon_type,journal_result,journal_status,journal_substatus]
                        when id is not null and nullif(journal_service_name,'') is not null
                         and journal_service_change<>jsonb_build_object()::text
-                   then array[(floor(extract(epoch from time_created_utc)/600))::text,domain_id::text,
+                   then array['scm',(floor(extract(epoch from time_created_utc)/600))::text,domain_id::text,
                        server_id::text,event_id::text,journal_service_name,journal_service_change]
                     {processRepeat}
                    end
@@ -1036,6 +1047,8 @@ internal static class JournalPage
         ) local_account
         cross join lateral (
             select left(coalesce(
+                nullif(nullif(nullif(btrim(event.fields->>'CallerComputerName'),''),'-'),'—'),
+                nullif(nullif(nullif(btrim(event.method#>>'{$principals,CallerComputerName}'),''),'-'),'—'),
                 nullif(nullif(nullif(btrim(event.method#>>'{$principals,WorkstationName}'),''),'-'),'—'),
                 nullif(nullif(nullif(btrim(event.method#>>'{$principals,Workstation}'),''),'-'),'—'),
                 nullif(nullif(nullif(btrim(event.fields->>'Workstation'),''),'-'),'—')),256) as workstation
@@ -1098,7 +1111,7 @@ internal static class JournalPage
                 select case when event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing' then event.event_id end as native_code
             ) native
             cross join lateral (
-                select case native.native_code
+                select case when {ServiceManagerEvent} then left({ServiceManagerAccount},256) else case native.native_code
                     when 4624 then coalesce(principals.target_name,principals.actor,principals.target_sid)
                     when 4625 then coalesce(principals.target_name,principals.actor)
                     when 4672 then coalesce(principals.subject_name,principals.target_name,principals.actor)
@@ -1106,7 +1119,7 @@ internal static class JournalPage
                         then coalesce(principals.target_name,principals.actor) else principals.actor end
                     {processAccount}
                     else coalesce(principals.target_name,principals.target,principals.subject_name,principals.actor)
-                    end as account,
+                    end end as account,
                     case when native.native_code in (4672,4776) then null
                          when native.native_code in (4624,4625) then principals.subject_name
                          else coalesce(principals.subject_name,principals.actor) end as initiator,
