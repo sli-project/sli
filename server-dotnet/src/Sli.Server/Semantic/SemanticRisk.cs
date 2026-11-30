@@ -21,6 +21,7 @@ internal sealed record SemanticProposal(SemanticPolicy Policy, string SourceId, 
 internal sealed partial class SemanticProduction
 {
     internal static int RiskBatchSize(int processingLimit) => Math.Min(processingLimit, 16);
+    private readonly Dictionary<string, string?> riskRecoveryCursors = new(StringComparer.Ordinal);
     private const string PasswordThresholdSignal = """
         select 1 from public.semantic_qw_signals signal
         where signal.signal_id=job.qw_signal_id
@@ -59,9 +60,19 @@ internal sealed partial class SemanticProduction
             await using var tx = await db.BeginTransactionAsync(ct);
             var session = new SemanticSession(db, tx); int count = development ? limit : RiskBatchSize(limit);
             string[] executable = development ? ["test", "shadow"] : ["test", "shadow", "enabled"];
-            var sources = await session.QueryAsync(SemanticProductionSql.Backlog0, ct, count, executable, executable, executable, count);
-            foreach (var source in sources) queued += await EnqueueRiskSource(session, source.Text("source_kind")!, source.Text("source_id")!, ct, development);
+            var sources = await session.QueryAsync(SemanticProductionSql.Backlog0, ct, count, executable, executable, executable, count,
+                riskRecoveryCursors.GetValueOrDefault("canonical_action"),
+                riskRecoveryCursors.GetValueOrDefault("correlation_candidate"),
+                riskRecoveryCursors.GetValueOrDefault("control_health"),
+                riskRecoveryCursors.GetValueOrDefault("detection_match") ?? "",
+                riskRecoveryCursors.GetValueOrDefault("qw_signal") ?? "");
+            foreach (var source in sources)
+                if (source.Text("source_id") is { } id)
+                    queued += await EnqueueRiskSource(session, source.Text("source_kind")!, id, ct, development);
             await tx.CommitAsync(ct);
+            foreach (var source in sources)
+                if (source.Text("source_id") is null)
+                    riskRecoveryCursors[source.Text("source_kind")!] = source.Text("next_id");
         }
         int maxJobs = development ? limit : passwordHistoryOnly ? Math.Min(limit, 128) : RiskBatchSize(limit);
         // Managed password v2 is leased exclusively by the existing exact-proof consumer.
@@ -89,12 +100,11 @@ internal sealed partial class SemanticProduction
             string shortlist = SemanticProductionSql.RiskCandidates0.Replace("where attempt_count < max_attempts",
                 $"where {filter} and attempt_count < max_attempts");
             await using var tx = await db.BeginTransactionAsync(ct);
-            candidates = await new SemanticSession(db, tx).QueryAsync(shortlist + " limit $1", ct, maxJobs);
+            candidates = await new SemanticSession(db, tx).QueryAsync(shortlist, ct, maxJobs);
             await tx.CommitAsync(ct);
-            filter = "job.job_id=$4 and " + filter;
         }
-        string claim = SemanticProductionSql.RiskClaim0.Replace("where attempt_count < max_attempts",
-            $"where {filter} and attempt_count < max_attempts");
+        string claim = (candidates is null ? SemanticProductionSql.RiskClaim0 : SemanticProductionSql.RiskClaimById)
+            .Replace("attempt_count < max_attempts", $"({filter}) and attempt_count < max_attempts", StringComparison.Ordinal);
         for (int i = 0; i < (candidates?.Count ?? maxJobs); i++)
         {
             if (Stopping) break;
@@ -382,12 +392,10 @@ internal sealed partial class SemanticProduction
     }
     internal static async Task VerifyNative(ISemanticSession session, JsonArray refs, CancellationToken ct)
     {
-        foreach (var reference in refs)
-        {
-            var scope = reference!["scope"]!; var result = await session.QueryAsync("select public.resolve_finding_evidence_ref($1,$2,$3,$4,$5,$6,$7,$8) as verified", ct,
-                Guid.Parse(scope.Text("installation_id")!), scope.Text("plugin_id"), scope.Text("source_instance_id"), scope.Text("source_generation"), scope.Text("collection_scope_id"), reference.Text("storage_kind"), reference.Text("native_id"), reference.Text("sha256"));
-            if (result.Count != 1 || !result[0].Flag("verified")) throw new InvalidDataException("evidence_unavailable_or_denied");
-        }
+        if (refs.Count == 0) return;
+        var result = await session.QueryAsync(
+            "select public.qw_signal_evidence_allowed_v228(jsonb_build_object('evidence_refs',$1::jsonb),true) as verified", ct, refs);
+        if (result.Count != 1 || !result[0].Flag("verified")) throw new InvalidDataException("evidence_unavailable_or_denied");
     }
     internal static string CoverageStatus(JsonArray rows)
     {

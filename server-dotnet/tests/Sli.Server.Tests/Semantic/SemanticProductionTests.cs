@@ -256,7 +256,7 @@ public sealed class SemanticProductionTests
             {
                 if (proposal.Policy.Source == "detection_match") rows = Rows(new() { ["source_kind"] = "detection_match", ["detection"] = new JsonObject { ["evidence"] = proposal.Native[0]!.DeepClone() } });
             }
-            else if (sql.Contains("resolve_finding_evidence_ref(")) rows = Rows(new() { ["verified"] = true });
+            else if (sql.Contains("qw_signal_evidence_allowed_v228(")) rows = Rows(new() { ["verified"] = true });
             else if (sql.Contains("link_finding_evidence_ref(")) rows = Rows(new() { ["added"] = true });
             else if (sql == SemanticRiskSql.publish_enabled_scenario_finding7) { if (created) rows = Rows(new() { ["id"] = FindingId }); }
             else if (sql == SemanticRiskSql.publish_enabled_scenario_finding8) rows = Rows(new() { ["id"] = FindingId, ["rule_code"] = "semantic.synthetic" });

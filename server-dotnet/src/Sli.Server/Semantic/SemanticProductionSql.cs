@@ -93,6 +93,9 @@ internal static class SemanticProductionSql
                                  current_user, 'storage_v2_keywords', 'SELECT'
                                ) as investigation_context_capability_ready
         """;
+    // Producers enqueue in the transaction that writes a source. Recovery
+    // walks a page per source kind for late subscriptions and missing jobs.
+    // Even a one-job run can look past sources that already have jobs.
     internal const string Backlog0 = """
         with effective_policy as materialized (
                     select policy.policy_id,policy.policy_version,policy.definition_sha256,
@@ -105,8 +108,33 @@ internal static class SemanticProductionSql
                           and subscription.policy_version=policy.policy_version
                           and subscription.definition_sha256=policy.definition_sha256
                     )
-                )
-                select source_kind,source_id from (
+                ),
+                canonical_action_page as materialized (
+                    select canonical_action_id,occurred_at_utc,action_kind,action_status from canonical_actions
+                    where canonical_action_id>=coalesce($6::uuid,'00000000-0000-0000-0000-000000000000') and canonical_action_id is distinct from $6::uuid
+                    order by canonical_action_id limit greatest($5,32)
+                ),
+                correlation_candidate_page as materialized (
+                    select candidate_id,first_matched_at,relation_kind,candidate_status from semantic_correlation_candidates
+                    where candidate_id>=coalesce($7::uuid,'00000000-0000-0000-0000-000000000000') and candidate_id is distinct from $7::uuid
+                    order by candidate_id limit greatest($5,32)
+                ),
+                control_health_page as materialized (
+                    select observation_id,observed_at_utc,control_id from semantic_control_health_observations
+                    where observation_id>=coalesce($8::uuid,'00000000-0000-0000-0000-000000000000') and observation_id is distinct from $8::uuid
+                    order by observation_id limit greatest($5,32)
+                ),
+                detection_match_page as materialized (
+                    select match_id,occurred_at_utc,rule_id,evaluation_mode,document_json from semantic_detection_matches
+                    where match_id>=$9 and match_id<>$9
+                    order by match_id limit greatest($5,32)
+                ),
+                qw_signal_page as materialized (
+                    select signal_id,created_at,evaluation_mode,document_json from semantic_qw_signals
+                    where signal_id>=$10 and signal_id<>$10
+                    order by signal_id limit greatest($5,32)
+                ),
+                eligible as materialized (
                     select distinct 'canonical_action' as source_kind,
                            canonical_action_id::text as source_id,
                            occurred_at_utc as source_time
@@ -117,7 +145,7 @@ internal static class SemanticProductionSql
                      and policy.definition_sha256=subscription.definition_sha256
                     cross join lateral (
                         select action.canonical_action_id,action.occurred_at_utc
-                        from canonical_actions action
+                        from canonical_action_page action
                         where subscription.selector_value=action.action_kind
                           and action_status not in ('contradicted','superseded','quarantined')
                           and not exists (
@@ -140,7 +168,7 @@ internal static class SemanticProductionSql
                     union all
                     select 'correlation_candidate' as source_kind,candidate_id::text as source_id,
                            first_matched_at as source_time
-                    from semantic_correlation_candidates candidate
+                    from correlation_candidate_page candidate
                     where candidate_status='matched' and exists (
                         select 1 from semantic_risk_policy_subscriptions subscription
                         join effective_policy policy
@@ -165,7 +193,7 @@ internal static class SemanticProductionSql
                     )
                     union all
                     select 'control_health',observation_id::text,observed_at_utc
-                    from semantic_control_health_observations health
+                    from control_health_page health
                     where exists (
                         select 1 from semantic_risk_policy_subscriptions subscription
                         join effective_policy policy
@@ -190,7 +218,7 @@ internal static class SemanticProductionSql
                     )
                     union all
                     select 'detection_match',detection.match_id,detection.occurred_at_utc
-                    from semantic_detection_matches detection
+                    from detection_match_page detection
                     where exists (
                         select 1 from semantic_risk_policy_subscriptions subscription
                         join effective_policy policy
@@ -221,7 +249,7 @@ internal static class SemanticProductionSql
                     )
                     union all
                     select 'qw_signal',signal.signal_id,signal.created_at
-                    from semantic_qw_signals signal
+                    from qw_signal_page signal
                     where exists (
                         select 1 from semantic_risk_policy_subscriptions subscription
                         join effective_policy policy
@@ -252,36 +280,91 @@ internal static class SemanticProductionSql
                                 and job.evaluation_mode=signal.evaluation_mode
                           )
                     )
-                ) source
-                order by source_time,source_kind,source_id limit $5
-        """;
-    internal const string RiskCandidates0 = """
-                    select job_id from semantic_risk_evaluation_jobs job
-                    where attempt_count < max_attempts and available_at <= now()
-                      and exists(select 1 from semantic_risk_policies policy
-                          where policy.policy_id=job.policy_id and policy.policy_version=job.policy_version
-                          and semantic_policy_mode_v160(policy.policy_id,policy.policy_version,policy.lifecycle_status)=job.evaluation_mode
-                          and (job.evaluation_mode<>'enabled' or exists(
-                              select 1 from semantic_policy_admission admission
-                              where admission.policy_id=policy.policy_id and admission.policy_version=policy.policy_version
-                                and admission.enabled is true)))
-                      and (evaluation_status in ('queued','failed')
-                           or (evaluation_status='leased' and lease_until < now()))
-                    order by available_at,created_at,
-                        case when job.policy_id like 'default:qw.password-spray:%' then (
-                            select signal.document_json#>>'{password_threshold_context,facts,first}'
-                            from public.semantic_qw_signals signal where signal.signal_id=job.qw_signal_id
-                        ) end,job_id
-        """;
-    internal const string RiskClaim0 = "with candidates as (" + RiskCandidates0 + " " + """
-                    for update skip locked limit $1
+                ), chosen as materialized (
+                    select * from eligible order by source_time,source_kind,source_id limit $5
+                ), cursors(source_kind,next_id) as (
+                    select 'canonical_action',case when (select count(*) from canonical_action_page)=greatest($5,32) then (select canonical_action_id::text from canonical_action_page order by canonical_action_id desc limit 1) end
+                    union all
+                    select 'correlation_candidate',case when (select count(*) from correlation_candidate_page)=greatest($5,32) then (select candidate_id::text from correlation_candidate_page order by candidate_id desc limit 1) end
+                    union all
+                    select 'control_health',case when (select count(*) from control_health_page)=greatest($5,32) then (select observation_id::text from control_health_page order by observation_id desc limit 1) end
+                    union all
+                    select 'detection_match',case when (select count(*) from detection_match_page)=greatest($5,32) then (select match_id::text from detection_match_page order by match_id desc limit 1) end
+                    union all
+                    select 'qw_signal',case when (select count(*) from qw_signal_page)=greatest($5,32) then (select signal_id::text from qw_signal_page order by signal_id desc limit 1) end
                 )
-                update semantic_risk_evaluation_jobs job
-                set evaluation_status='leased',attempt_count=attempt_count+1,
-                    lease_token=$2,lease_until=now()+($3 * interval '1 second'),
-                    heartbeat_at=now(),updated_at=now(),
-                    last_error_code=null,last_error_detail=null
-                from candidates where job.job_id=candidates.job_id
-                returning job.*
+                select source_kind,source_id,null::text as next_id,source_time from chosen
+                union all
+                select cursor.source_kind,null,cursor.next_id,null from cursors cursor
+                where not exists (
+                    select 1 from eligible e where e.source_kind=cursor.source_kind and not exists (
+                        select 1 from chosen c where c.source_kind=e.source_kind and c.source_id=e.source_id
+                    )
+                )
+                order by source_time,source_kind,source_id
         """;
+    private const string RiskPolicyModes = """
+        effective_policy as materialized (
+            select policy.policy_id,policy.policy_version,
+                   semantic_policy_mode_v160(policy.policy_id,policy.policy_version,policy.lifecycle_status) as mode,
+                   admission.enabled is true as admitted
+            from semantic_risk_policies policy
+            left join semantic_policy_admission admission using(policy_id,policy_version)
+        """;
+    private const string RiskPolicyForJob = """
+        where (policy.policy_id,policy.policy_version) = (
+            select policy_id,policy_version from semantic_risk_evaluation_jobs where job_id=$4
+        )
+        """;
+    private const string RiskCandidatePage = """
+        select job.job_id,job.available_at,job.created_at,
+               case when job.policy_id like 'default:qw.password-spray:%' then (
+                   select signal.document_json#>>'{password_threshold_context,facts,first}'
+                   from public.semantic_qw_signals signal where signal.signal_id=job.qw_signal_id
+               ) end as spray_first
+        from semantic_risk_evaluation_jobs job
+        where attempt_count < max_attempts and available_at<=now()
+          and job.evaluation_status in ('queued','failed','leased')
+          and (job.evaluation_status<>'leased' or job.lease_until<now())
+          and exists (
+              select 1 from effective_policy policy
+              where policy.policy_id=job.policy_id and policy.policy_version=job.policy_version
+                and policy.mode=job.evaluation_mode and (policy.mode<>'enabled' or policy.admitted)
+          )
+        """;
+    private const string RiskOrder = " order by available_at,created_at,spray_first,job_id ";
+    private const string RiskCandidateStart = """
+        select candidate.job_id
+        from (values ('queued'),('failed'),('leased')) state(status)
+        cross join lateral (
+        """;
+    private const string RiskCandidateEnd = """
+        limit $1) candidate
+        order by candidate.available_at,candidate.created_at,candidate.spray_first,candidate.job_id
+        limit $1
+        """;
+    internal const string RiskCandidates0 = "with " + RiskPolicyModes + ") " + RiskCandidateStart + " "
+        + RiskCandidatePage + " and job.evaluation_status=state.status " + RiskOrder + RiskCandidateEnd;
+    private const string RiskLease = """
+        )
+        update semantic_risk_evaluation_jobs job
+        set evaluation_status='leased',attempt_count=attempt_count+1,
+            lease_token=$2,lease_until=now()+($3 * interval '1 second'),
+            heartbeat_at=now(),updated_at=now(),
+            last_error_code=null,last_error_detail=null
+        from candidates where job.job_id=candidates.job_id
+        returning job.*
+        """;
+    internal const string RiskClaim0 = "with " + RiskPolicyModes + "), candidates as ("
+        + RiskCandidatePage + RiskOrder + " for update of job skip locked limit $1" + RiskLease;
+    internal const string RiskClaimById = "with " + RiskPolicyModes + " " + RiskPolicyForJob + "), candidates as ("
+        + """
+        select job.job_id from semantic_risk_evaluation_jobs job
+        where job.job_id=$4 and attempt_count < max_attempts and available_at<=now()
+          and (evaluation_status in ('queued','failed') or (evaluation_status='leased' and lease_until<now()))
+          and exists (select 1 from effective_policy policy
+              where (policy.policy_id,policy.policy_version)=(job.policy_id,job.policy_version)
+                and policy.mode=job.evaluation_mode and (policy.mode<>'enabled' or policy.admitted))
+        for update of job skip locked limit $1
+        """ + RiskLease;
 }
