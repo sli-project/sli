@@ -149,25 +149,45 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
     {
         try
         {
+            var policy = new PasswordThresholdPolicy();
+            var definition = PasswordAttacks.PolicyDefinition(scope, rule, policy);
+            var policyId = DetectionSignal.PolicyId(definition["source_selector"]!["execution"]!.AsObject());
+            // Admission locks the policy row and its family. A history pass commits after
+            // minutes on a backlog, and live job inserts would wait on that row lock, so
+            // admission commits on its own. The live lane only reads the admitted policy;
+            // risk evaluation rechecks the policy for every job.
+            if (!live)
+            {
+                bool admitted;
+                await using (var admission = await db.BeginTransactionAsync(ct))
+                {
+                    var admit = new DetectionSql(db, admission);
+                    await admit.Execute("set local lock_timeout='1s'", ct);
+                    admitted = (await admit.Rows("select public.admit_password_threshold418(@id,@definition) as enabled", ct,
+                        ("id", policyId), ("definition", CanonicalJson.Serialize(definition, ensureAscii: false)))).Single().Flag("enabled");
+                    if (!admitted) await RecordPasswordPass(admit, scope, rule, 0, "disabled", [], ct);
+                    await admission.CommitAsync(ct);
+                }
+                if (!admitted) return 0;
+            }
             await using var tx = await db.BeginTransactionAsync(ct);
             var sql = new DetectionSql(db, tx);
-            await sql.Execute(live ? "set local lock_timeout=0" : "set local lock_timeout='1s'", ct);
+            // The live lane never shares a lock with a history pass. Its waits are short;
+            // a long one is a defect and fails this poll instead of hiding it.
+            await sql.Execute(live ? "set local lock_timeout='20s'" : "set local lock_timeout='1s'", ct);
             var schema = (await sql.Rows("""
                 select to_regprocedure('public.write_password_threshold_pass517(jsonb,text,bigint,text,jsonb)') is not null as batched,
                        to_regprocedure('public.password_threshold_pass519(jsonb,text,timestamptz,boolean)') is not null as lanes
                 """, ct)).Single();
             bool batched = schema.Flag("batched"), lanes = schema.Flag("lanes");
             if (live && !lanes) return 0;
-            var policy = new PasswordThresholdPolicy();
-            var definition = PasswordAttacks.PolicyDefinition(scope, rule, policy);
-            var policyId = DetectionSignal.PolicyId(definition["source_selector"]!["execution"]!.AsObject());
-            var admission = (await sql.Rows("select public.admit_password_threshold418(@id,@definition) as enabled", ct,
-                ("id", policyId), ("definition", CanonicalJson.Serialize(definition, ensureAscii: false)))).Single();
-            if (admission["enabled"]?.GetValue<bool>() != true)
+            if (live)
             {
-                if (!live) await RecordPasswordPass(sql, scope, rule, 0, "disabled", [], ct);
-                await tx.CommitAsync(ct);
-                return 0;
+                if ((await sql.Rows(LiveAdmission, ct, ("id", policyId))).Single().Flag("enabled") != true)
+                {
+                    await tx.CommitAsync(ct);
+                    return 0;
+                }
             }
             (string, object?)[] passArgs = [("scope", scope.Document), ("rule", rule), ("now", now)];
             var pass = (lanes
@@ -208,6 +228,9 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                 }
                 var signals = PasswordAttacks.Evaluate(scope, rule, policy, rows, cursor, active, now, prioritizeLive: batched);
                 if (live) signals = signals.Where(signal => D.Time(signal["occurred_at_utc"]) >= now - PasswordAttacks.LiveWindow);
+                // The episode locks are shared with the live lane only for its short commit.
+                // Losing a whole history pass to a one-second wait would cost far more.
+                else if (lanes) await sql.Execute("set local lock_timeout='30s'", ct);
                 foreach (var batch in signals.Chunk(batched ? 64 : 1))
                 {
                     var episodes = new JsonArray();
@@ -417,6 +440,14 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
             var existing=await sql.Rows("select job_id::text as job_id from public.semantic_risk_evaluation_jobs where idempotency_key=@identity",ct,("identity",Convert.FromHexString(hash)));D.Require(existing.Count==1&&D.Text(existing[0]["job_id"])==job.ToString(),"detection_queue_identity_conflict");
         }return policies.Count;
     }
+    private const string LiveAdmission = """
+        select exists (
+            select 1 from public.semantic_risk_policies p
+            join public.semantic_policy_admission a on a.policy_id=p.policy_id and a.policy_version=p.policy_version
+            where p.policy_id=@id and p.policy_version=1 and p.source_kind='qw_signal' and a.enabled is true
+              and public.semantic_policy_mode_v160(p.policy_id,p.policy_version,p.lifecycle_status)='enabled'
+        ) as enabled
+        """;
     private static Task<List<JsonObject>> EnabledPolicies(IDetectionSql sql, JsonObject signal, CancellationToken ct) =>
         sql.Rows("""
             select p.policy_id,p.policy_version,encode(p.definition_sha256,'hex') as policy_sha256
