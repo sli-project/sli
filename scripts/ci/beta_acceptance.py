@@ -37,6 +37,12 @@ NOTES = {
     "port_check": "The documented PostgreSQL port check failed.",
     "archive_check": "The documented checksum or extraction command failed.",
     "installer": "The documented installer command failed.",
+    "installer_kit": "The installer rejected the kit files or package metadata.",
+    "installer_apt_source": "APT could not fetch or verify a package source.",
+    "installer_apt_lock": "APT or dpkg was already locked.",
+    "installer_apt_dependencies": "APT could not resolve the requested packages.",
+    "installer_dpkg": "dpkg could not unpack or configure a package.",
+    "installer_apt": "APT reported an installation error.",
     "readiness": "The .NET service did not confirm PostgreSQL readiness.",
     "runtime_identity": "The installed .NET service did not confirm the selected commit.",
     "install_limits": "Installation exceeded three commands or 30 minutes.",
@@ -49,6 +55,15 @@ NOTES = {
     "queue_count_mismatch": "Could not reconcile the Home count with the open Problems report.",
     "quiet_limits": "Expected at most 10 hygiene problems and zero other problems.",
 }
+
+INSTALL_FAILURES = (
+    ("installer_kit", r"^SLI beta kit:"),
+    ("installer_apt_source", r"^E: (?:Failed to fetch |The repository .* (?:is not signed|does not have a Release file)|Release file )"),
+    ("installer_apt_lock", r"^E: (?:Could not (?:get|open) lock|Unable to acquire the dpkg frontend lock)"),
+    ("installer_apt_dependencies", r"^E: (?:Unable to correct problems|.*has no installation candidate|Unmet dependencies)"),
+    ("installer_dpkg", r"^(?:dpkg(?:-deb)?: error|E: Sub-process /usr/bin/dpkg returned an error code)"),
+    ("installer_apt", r"^E: "),
+)
 
 
 class CheckFailed(Exception):
@@ -237,10 +252,19 @@ def check_quiet_home(home, read_problems, quiet):
         pass
 
 
+def installer_failure(install_log):
+    try:
+        output = install_log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "installer"
+    return next((reason for reason, pattern in INSTALL_FAILURES if re.search(pattern, output, re.MULTILINE)), "installer")
+
+
 def probe(commit, install_log, phase, commands, started):
     checks = blank_results("not_reached")
     install, login, quiet = (checks[key] for key in METRICS)
-    install.update(reason=phase, commands=commands, elapsed_ms=elapsed_ms(started))
+    reason = installer_failure(install_log) if phase == "installer" else phase
+    install.update(reason=reason, commands=commands, elapsed_ms=elapsed_ms(started))
     if phase != "readiness":
         return checks
     try:

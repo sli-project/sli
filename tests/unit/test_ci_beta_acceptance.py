@@ -1,8 +1,31 @@
 import json
+import time
 
 import pytest
 
 from scripts.ci import beta_acceptance
+
+
+@pytest.mark.parametrize(("line", "reason"), [
+    ("SLI beta kit: SHA-256 verification failed", "installer_kit"),
+    ("E: Failed to fetch https://example.invalid/private-path", "installer_apt_source"),
+    ("E: Unable to correct problems, you have held broken packages.", "installer_apt_dependencies"),
+    ("dpkg: error processing package sli-host (--configure):", "installer_dpkg"),
+    ("unexpected diagnostic", "installer"),
+])
+def test_installer_failure_reports_only_a_known_reason(tmp_path, line, reason):
+    log = tmp_path / "install.log"
+    log.write_text(line + "\n", encoding="utf-8")
+
+    result = beta_acceptance.probe("a" * 40, log, "installer", 3, time.monotonic())
+    guest = tmp_path / "guest.json"
+    guest.write_text(json.dumps(result), encoding="utf-8")
+    normalized = beta_acceptance.read_guest_results(guest)
+
+    assert normalized["install"]["status"] == "fail"
+    assert normalized["install"]["reason"] == reason
+    assert normalized["login"]["reason"] == normalized["quiet"]["reason"] == "not_reached"
+    assert line not in json.dumps(normalized)
 
 
 def test_quiet_home_requires_an_observed_count():
