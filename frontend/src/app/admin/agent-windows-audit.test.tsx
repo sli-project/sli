@@ -129,7 +129,7 @@ it("does not show stale observations as confirmed results", () => {
   render(<AgentWindowsAuditStatus agent={{ ...agent, windows_audit: { ...observation, policy_revision: 2 } }}/>);
   expect(screen.queryByText(/Включено в|Настроен/)).toBeNull();
 });
-it("marks unassessed audit once and leaves the current column distinct from required settings", () => {
+it("shows unassessed audit as dashes without a separate note", () => {
   const required = ["logon", "domain_root_sacl"].map((subcategory) => ({
     ...observation.families.domain_controller!.required[0]!, guid: subcategory, subcategory,
     actual_success: null, actual_failure: null, state: "unknown" as const,
@@ -137,10 +137,9 @@ it("marks unassessed audit once and leaves the current column distinct from requ
   render(<AgentWindowsAuditStatus agent={{ ...agent, windows_audit: { ...observation, families: {
     domain_controller: { state: "unknown", required, non_security_channels: [] },
   } } }}/>);
-  expect(screen.getAllByText(t("agents.auditCurrentUnknown"))).toHaveLength(1);
   const table = screen.getByRole("table");
   expect(within(table).getAllByRole("cell", { name: "—" })).toHaveLength(2);
-  expect(within(table).queryByText(t("agents.auditCurrentUnknown"))).toBeNull();
+  expect(screen.queryByText(/Не оценено|Not assessed/)).toBeNull();
 });
 it.each(["ru", "en"] as const)("requires separate AD consent before enabling domain-root audit in %s", (locale) => {
   setLocale(locale);
