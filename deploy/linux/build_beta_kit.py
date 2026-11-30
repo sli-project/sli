@@ -31,10 +31,16 @@ RETIRED_LINUX_PATHS = frozenset({
 })
 POSTGRES_ROLES = """SELECT rolname, rolsuper, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls, rolinherit
 FROM pg_roles WHERE rolname ~ '^(sli_|adlog_)' ORDER BY rolname"""
-N03_RUNTIME_DELIVERY = {
+N03_RUNTIME_DELIVERY_V1 = {
     'policy': 'n03-debian13-libssl-libc-zlib-v1',
     'version': '3.14.6-3~deb13',
     'sha256': '47c73edaaa05e8c429db44cb7d88a77f6224b1a9b1bd1aff3679a1de0dafb10f',
+    'data_tar_gz_sha256': '6510d97a1a18f7c0f18e5182627fe8bf3d56b00d2f4cd4232a7fd43d1f0adad2',
+}
+N03_RUNTIME_DELIVERY = {
+    'policy': 'n03-debian13-libssl-libc-zlib-zstd-v2',
+    'version': '3.14.6-4~deb13',
+    'sha256': 'fdd49799c2b7b7d549bd603eb12db659f18e7e09953f5af11c20bc6ef3553f77',
     'data_tar_gz_sha256': '6510d97a1a18f7c0f18e5182627fe8bf3d56b00d2f4cd4232a7fd43d1f0adad2',
 }
 
@@ -175,7 +181,7 @@ def stage_runtime_delivery(packages, artifact, runtime_filename, delivery):
 
     # The standard fetch/provision path still consumes the original artifact
     # and its exact dependencies. This replacement affects only the kit.
-    if (delivery != N03_RUNTIME_DELIVERY or artifact['sha256'] != control.ORIGINAL_SHA256
+    if (delivery not in (N03_RUNTIME_DELIVERY_V1, N03_RUNTIME_DELIVERY) or artifact['sha256'] != control.ORIGINAL_SHA256
             or runtime_filename != f'{control.PACKAGE}_{control.ORIGINAL_VERSION}_amd64.deb'):
         raise ValueError('Unexpected runtime compatibility input or pin')
     source = packages / runtime_filename
@@ -184,15 +190,17 @@ def stage_runtime_delivery(packages, artifact, runtime_filename, delivery):
     if len(original) != control.ORIGINAL_SIZE:
         raise ValueError('Incorrect runtime compatibility input size')
     wrapper, checked = control.repack_runtime(
-        original, original_sha256=control.ORIGINAL_SHA256, libssl_floor='3.5.7-1~deb13u3')
+        original, original_sha256=control.ORIGINAL_SHA256, libssl_floor='3.5.7-1~deb13u3',
+        allow_libzstd_security_update=delivery == N03_RUNTIME_DELIVERY)
     if any(checked[key] != delivery[key] for key in ('version', 'sha256', 'data_tar_gz_sha256')):
         raise ValueError('Runtime compatibility package differs from the qualified binary')
     filename = f"{control.PACKAGE}_{delivery['version']}_amd64.deb"
     with (packages / filename).open('xb') as stream:
         stream.write(wrapper)
     source.unlink()  # This is the private staging copy. The verified cache remains intact.
-    provenance = {'source': 'release_commit_control_only', 'original_sha256': artifact['sha256'],
-                  'delivery': delivery, 'apt_qualification_job': 137809451537}
+    provenance = {'source': 'release_commit_control_only', 'original_sha256': artifact['sha256'], 'delivery': delivery}
+    if delivery == N03_RUNTIME_DELIVERY_V1:
+        provenance['apt_qualification_job'] = 137809451537
     return {**artifact, 'version': delivery['version'], 'sha256': delivery['sha256'],
             'pin_source': provenance}, filename
 
@@ -201,7 +209,7 @@ def verify_runtime_delivery(manifest):
     from deploy.linux.n03_runtime_control import PACKAGE
 
     delivery = manifest['runtime_delivery']
-    if delivery != N03_RUNTIME_DELIVERY:
+    if delivery not in (N03_RUNTIME_DELIVERY_V1, N03_RUNTIME_DELIVERY):
         raise ValueError('Unknown runtime compatibility declaration')
     version = delivery['version']
     expected = {'filename': f'{PACKAGE}_{version}_amd64.deb', 'package': PACKAGE,
