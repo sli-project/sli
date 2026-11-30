@@ -1887,11 +1887,15 @@ it.each((["ru", "en"] as const).flatMap(locale => ["ok", "empty", "partial", "no
 });
 
 
-it("filters Computers with no observed logon date and shows the selected filter", async () => {
+it("filters Computers when only some have no observed logon date and shows the selected filter", async () => {
   setLocale("ru");
   const declaration = adDefinitions["ad.computers.v6"].declaration;
   const raw = { ...declaration, filter_options: {} } as unknown as ReportDefinitionDto;
-  const data = page({ report_key: raw.key, items: [{ id: 1, display_name: "PC-TEST" }] });
+  const data = page({
+    report_key: raw.key, items: [{ id: 1, display_name: "PC-TEST" }],
+    coverage: { population: 2 }, filtered_count: 2,
+    filter_options: { activity: [{ value: "no_observed_logon", label: "Нет данных о входе", count: 1 }] },
+  });
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     requested.push(url);
@@ -1901,7 +1905,7 @@ it("filters Computers with no observed logon date and shows the selected filter"
   renderReport(raw.key);
   await userEvent.click(await screen.findByRole("button", { name: /Активность/ }));
   const noLogon = t("reports.computers.no_logon_date");
-  await userEvent.click(await screen.findByRole("option", { name: noLogon }));
+  await userEvent.click(await screen.findByRole("option", { name: `${noLogon} (1)` }));
   await waitFor(() => expect(requested.some((url) => url.includes("activity=no_observed_logon"))).toBe(true));
   const chip = screen.getByRole("button", { name: new RegExp(noLogon + " ×") });
   await userEvent.click(chip);

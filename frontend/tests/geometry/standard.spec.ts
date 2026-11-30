@@ -615,8 +615,10 @@ for (const locale of ['ru', 'en']) {
       const history = details.getByRole('table', {
         name: (russian ? 'История значения' : 'Value history') + ' · ' + title + ' · example.test', exact: true,
       });
-      await expect(parameter.locator('xpath=ancestor::tr').getByRole('link', { name: 'example.test' })).toHaveAttribute('href', /\/app\/entities\/17\?/);
-      await expect(details.getByText(condition, { exact: true })).toBeVisible();
+      const parameterRow = parameter.locator('xpath=ancestor::tr');
+      await expect(parameterRow.getByRole('link', { name: 'example.test' })).toHaveAttribute('href', /\/app\/entities\/17\?/);
+      await expect(parameterRow.getByRole('cell', { name: condition, exact: true })).toBeVisible();
+      await expect(details.getByText(condition, { exact: true })).toHaveCount(0);
       await expect(history.getByRole('cell', { name: value })).toBeVisible();
       const more = details.getByRole('button', { name: russian ? 'Показать ещё' : 'Show more' });
       await more.click();
@@ -647,11 +649,13 @@ for (const locale of ['ru', 'en']) {
       await expect(history).toHaveCount(0);
 
       const ldapCheck = page.getByRole('button', { name: russian ? ldap.label : 'LDAP signing requirement', exact: true });
-      await expect(ldapCheck.locator('xpath=ancestor::tr').getByRole('cell', {
-        name: russian ? ldap.expected_condition : 'LDAP signing must be required', exact: true,
-      })).toBeVisible();
+      const ldapCondition = russian ? ldap.expected_condition : 'LDAP signing must be required';
+      const ldapRow = ldapCheck.locator('xpath=ancestor::tr');
+      await expect(ldapRow.getByRole('cell', { name: ldapCondition, exact: true })).toBeVisible();
+      await expect(ldapRow.getByRole('cell', { name: russian ? 'Не собрано' : 'Not collected', exact: true })).toBeVisible();
       await ldapCheck.press('Enter');
-      await expect(details.getByText(russian ? ldap.expected_condition : 'LDAP signing must be required', { exact: true })).toBeVisible();
+      await expect(ldapCheck).toHaveAttribute('aria-expanded', 'true');
+      await expect(details.getByText(ldapCondition, { exact: true })).toHaveCount(0);
       await expect(details.getByRole('table')).toHaveCount(0);
 
       if (russian && width === 1920) {

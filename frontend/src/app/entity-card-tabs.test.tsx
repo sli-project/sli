@@ -46,10 +46,11 @@ async function render(tab: string, data: EntityWorkspaceDetail, object: V4Object
 
 const tabLabels = (html: string) => [...html.matchAll(/role="tab"[^>]*>([^<]+)</g)].map((match) => match[1]);
 
-it("opens AD computers on Important and hides collection internals", async () => {
+it("opens AD computers on Properties when there is nothing to review and hides collection internals", async () => {
   const html = await render("", workspace({ entity: { ...workspace().entity, type: "ad_computer" } }),
     v4([], { limitations: ["synthetic limitation"] }, "ad_computer"));
-  expect(tabLabels(html)[0]).toBe("Важное");
+  expect(tabLabels(html)[0]).toBe("Свойства");
+  expect(tabLabels(html)).not.toContain("Важное");
   expect(html).not.toContain("synthetic limitation");
   expect(html).not.toContain("технические");
   expect(tabLabels(html).at(-1)).toBe("События");

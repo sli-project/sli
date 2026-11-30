@@ -8,7 +8,7 @@ import { DataTable, FilterBar, ReportLayout, StateView, type FilterField, type F
 import { useDateFormatters } from "../../design-system/useDateFormatters";
 import { plural, t } from "../../i18n";
 import { formatNumber } from "../../shared/format";
-import { appliedFilters, closeStation, exactWindow, filterValues, fleetReturnHref, initialSearch, localHref, PAGE_SIZES, pageSize, paging,
+import { appliedFilters, closeStation, filterValues, fleetReturnHref, initialSearch, localHref, PAGE_SIZES, pageSize, paging,
   patchedSearch, requestParams, resetEvents, stationOS, stationRows, WORKSTATIONS_KEY, type Station } from "./model";
 import { CollectionIndicator, WorkstationWorkspace } from "./WorkstationWorkspace";
 import { hardwareValue } from "./hardware-model";
@@ -91,7 +91,6 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
 
   const values = useMemo(() => filterValues(activeSearch, timeZone), [activeSearch.toString(), timeZone]);
   const fleetValues = useMemo(() => ({ ...values, collection: values.collection === "all" ? "" : values.collection }), [values]);
-  const windowBounds = exactWindow(activeSearch, timeZone);
   const apply = (draft: FilterValues) => update({ ...appliedFilters(draft, activeSearch, timeZone), cursor: null, ...closeStation, selected_station: null }, true);
   const size = pageSize(activeSearch.get("limit"), definition.limits.max);
   const sizes = PAGE_SIZES.filter(value => value <= definition.limits.max);
@@ -168,13 +167,12 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
     : "workstations.workspace.fleet_empty";
   return <div className="sli-workstations"><ReportLayout title={t("workstations.overview.title")} state={state} metrics={<></>}
     periodPicker={!denied ? <div ref={setPeriodTarget}/> : undefined}
-    meta={windowBounds && !denied ? <span>{t("workstations.workspace.event_period")}: {formatDateTime(windowBounds.from)} — {formatDateTime(windowBounds.to)}</span> : null}
     actions={!denied ? <button type="button" className="sli-ds-button" disabled={query.isFetching} onClick={refresh}>{t("workstations.workspace.refresh")}</button> : null}
     filters={!denied ? <FilterBar periodTarget={periodTarget} align="start" layout="inline" applyInline compact primaryKeys={["search", "collection", "period"]}
       fields={[{ key: "search", label: t("workstations.workspace.search"), kind: "text", immediate: true, placeholder: t("workstations.workspace.search_placeholder") },
         { key: "collection", label: t("workstations.overview.collection_status"), kind: "select", options: [
-          { value: "", label: t("filters.any") }, { value: "enabled", label: t("workstations.workspace.collection_enabled") },
-          { value: "disabled", label: t("workstations.workspace.collection_disabled") }, { value: "unbound", label: t("workstations.workspace.collection_unbound") },
+          { value: "", label: t("filters.any") }, { value: "enabled", label: t("workstations.workspace.filter_collection_enabled") },
+          { value: "disabled", label: t("workstations.workspace.filter_collection_disabled") }, { value: "unbound", label: t("workstations.workspace.filter_collection_unbound") },
         ] }, periodField()]} values={fleetValues} defaults={{ search: "", collection: "", period: { preset: "7d" } }} onApply={apply}/> : null}
     stateView={state === "denied" ? <ReportDenied reportKey={WORKSTATIONS_KEY}/>
       : state === "partial" || state === "stale" || state === "processing" ? <></>

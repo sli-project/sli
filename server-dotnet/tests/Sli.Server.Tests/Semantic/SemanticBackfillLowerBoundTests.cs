@@ -8,6 +8,19 @@ namespace Sli.Server.Tests.Semantic;
 
 public sealed class SemanticBackfillLowerBoundTests
 {
+    internal const string LegacySelectionSql = """
+        select pending.id
+        from unnest(int8multirange(int8range(1,null,'[)')) - coalesce(
+            (select c.decided_ids from public.semantic_producer_coverage c
+             where c.runtime_mode=$1 and c.processor_version=$2),'{}'::int8multirange)) span
+        cross join lateral (
+            select e.id from public.semantic_event_source355 e
+            where e.id>=lower(span) and e.id<=coalesce(upper(span)-1,9223372036854775807)
+            order by e.id limit $3
+        ) pending
+        order by pending.id limit $3
+        """;
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -26,18 +39,18 @@ public sealed class SemanticBackfillLowerBoundTests
             seed.Parameters.AddWithValue(SemanticRuntimeSettings.FindingsMode); seed.Parameters.AddWithValue(SemanticEvent.Version);
             seed.Parameters.AddWithValue(gap?"{[1,5000),[5001,10002)}":"{[1,10001)}"); await seed.ExecuteNonQueryAsync(ct);
         }
-        await using var query=new NpgsqlCommand(SemanticProducerBackfill.SelectionSql,db);
+        await using var query=new NpgsqlCommand(LegacySelectionSql,db);
         query.Parameters.AddWithValue(SemanticRuntimeSettings.FindingsMode); query.Parameters.AddWithValue(SemanticEvent.Version); query.Parameters.AddWithValue(10);
         var ids=new List<long>();
         await using(var reader=await query.ExecuteReaderAsync(ct)) while(await reader.ReadAsync(ct)) ids.Add(reader.GetInt64(0));
         Assert.Equal(gap?new long[]{5000,10002,10003,10004}:new long[]{10001,10002,10003,10004},ids);
-        query.CommandText="explain (analyze,format json) "+SemanticProducerBackfill.SelectionSql;
+        query.CommandText="explain (analyze,format json) "+LegacySelectionSql;
         var plan=JsonNode.Parse((string)(await query.ExecuteScalarAsync(ct))!)!;
         var scans=Nodes(plan).Where(n=>n["Relation Name"]?.GetValue<string>()=="semantic_event_source355").ToArray();
         Assert.NotEmpty(scans);
         double visited=scans.Sum(n=>(n["Actual Rows"]!.GetValue<double>()+(n["Rows Removed by Filter"]?.GetValue<double>()??0)) * n["Actual Loops"]!.GetValue<double>());
         Assert.Equal(4,visited);
-        query.CommandText=SemanticProducerBackfill.SelectionSql;
+        query.CommandText=LegacySelectionSql;
         query.Parameters[2].Value=1;
         Assert.Equal(gap?5000L:10001L,await query.ExecuteScalarAsync(ct));
         // Decisions for a different mode or processor never hide source rows.

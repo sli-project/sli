@@ -18,8 +18,11 @@ public sealed class SetupSourcesPostgresTests(ITestOutputHelper output)
         }
     }
 
-    [Fact]
-    public async Task Latest_published_gpo_cycle_reports_each_failed_source_once_and_clears_it_after_recovery()
+    [Theory]
+    [InlineData("failed")]
+    [InlineData("not_collected")]
+    [InlineData("absent")]
+    public async Task Latest_published_gpo_cycle_reports_each_failed_source_once_and_clears_it_after_recovery(string aclStatus)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -50,10 +53,12 @@ public sealed class SetupSourcesPostgresTests(ITestOutputHelper output)
                 select domain_id,run_id,'sli.ad-gpo.snapshot/1.0','fixture',@collection,@observed,@observed,@observed,
                     2,0,0,0,0,0,jsonb_build_object('schema_version','sli.ad-gpo.snapshot/1.0','source_states','{}'::jsonb,
                     'gpos',jsonb_build_array(policy,policy),'scopes','[]'::jsonb,'links','[]'::jsonb,
-                    'settings','[]'::jsonb,'permissions','[]'::jsonb,'wmi_filters','[]'::jsonb),bundle_sha256
+                    'settings','[]'::jsonb,'permissions','[]'::jsonb,'wmi_filters','[]'::jsonb)
+                    || case when @acl='absent' then '{}'::jsonb else '{"acl":[]}'::jsonb end,bundle_sha256
                 from ad_context_runs
                 cross join lateral (select jsonb_build_object('source_states',
-                    jsonb_build_object('acl',jsonb_build_object('status',@acl::text))) as policy) fixture
+                    case when @acl='absent' then '{}'::jsonb
+                         else jsonb_build_object('acl',jsonb_build_object('status',@acl::text)) end) as policy) fixture
                 where run_id=@run;
                 insert into sli_agent_snapshot_cycles(cycle_id,agent_id,module_id,slot_start_utc,domain_sid,policy,
                     transport_state,created_at,completed_at,publication_state,published_at,gpo_source_run_id)
@@ -74,7 +79,7 @@ public sealed class SetupSourcesPostgresTests(ITestOutputHelper output)
             return Assert.Single(agent["modules"]![0]!["channels"]!.AsArray())!;
         }
 
-        var failed = await PublishAndReadAsync(observed, "failed", "partial");
+        var failed = await PublishAndReadAsync(observed, aclStatus, "partial");
         Assert.Equal("acl", Assert.Single(failed["gpo_failed_sources"]!.AsArray())!.ToString());
         Assert.Equal(observed.ToUnixTimeMilliseconds(), DateTimeOffset.Parse(failed["gpo_observed_at"]!.ToString()).ToUnixTimeMilliseconds());
         var recovered = await PublishAndReadAsync(observed.AddMinutes(5), "observed", "complete");
