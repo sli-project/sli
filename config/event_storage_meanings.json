@@ -3283,11 +3283,13 @@
         {
           "name": "CallerComputerName",
           "sources": [
-            "CallerComputerName"
+            "CallerComputerName",
+            "TargetDomainName"
           ],
           "max_length": 256
         }
-      ]
+      ],
+      "target_domain_fields": []
     },
     {
       "event_id": 4741,
