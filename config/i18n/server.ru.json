@@ -752,6 +752,7 @@
   "reports.v2.security.problems.params.queue_assignee.label": "Ответственный",
   "reports.v2.security.problems.params.fold.label": "Свернуть повторы",
   "reports.v2.security.problems.params.fold.options.false": "Нет",
+  "reports.v2.security.problems.params.fold.options.true": "Да",
   "reports.v2.security.problems.params.population.options.attention": "Требуют решения",
   "reports.v2.security.problems.presets.{\"population\":\"attention\"}": "Требуют решения",
   "decoys.id": "Идентификатор метки",

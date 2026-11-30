@@ -318,7 +318,7 @@ it.each(["en", "ru"] as const)("shows problem facts and expandable Windows event
     },
     status_history: [{ id: 1, changed_by: "semantic-worker", new_status: "new", note: "created from enabled semantic scenario" }],
   };
-  const event = { event_db_id: 42, event_id: 4625, event_record_id: 25735126, time_created_utc: attack.last_seen_utc,
+  const event = { event_db_id: 42, event_id: 4625, event_record_id: 25735126, time_created_utc: "2026-11-26T03:03:00Z",
     account: unreadableAccount, account_raw: "bad�name<img>", source: "203.0.113.5", hostname: "dc01.example.test", channel: "Security",
     event_title_code: "Security:Microsoft-Windows-Security-Auditing:4625.title" };
   const publicAttack = { id: attack.id, title_text: attack.title_text, queue_attack: attack.queue_attack };
@@ -337,8 +337,8 @@ it.each(["en", "ru"] as const)("shows problem facts and expandable Windows event
   const detail = within(heading.closest("section")!);
   expect(await detail.findByText(`Tatiana, backup, Victoria, admins, ${unreadableAccount}`)).toBeTruthy();
   expect(detail.getByText("203.0.113.5", { selector: "div" })).toBeTruthy();
-  expect(detail.getByText(/10:00:00/)).toBeTruthy();
-  expect(detail.getAllByText(/10:09:00/).length).toBeGreaterThan(0);
+  expect(detail.getByText(t("problems.queue.first"), { selector: "dt" }).nextElementSibling?.textContent).toContain("10:03:00");
+  expect(detail.getByText(t("problems.queue.latest"), { selector: "dt" }).nextElementSibling?.textContent).toContain("10:09:00");
   const journal = await detail.findByRole("link", { name: t("problems.queue.investigate") });
   expect(journal.getAttribute("href")).toBe("/app/report/events.journal?finding=1700&hide_open_problem_evidence=off");
   const events = within(await detail.findByRole("table", { name: t("problems.queue.events") }));

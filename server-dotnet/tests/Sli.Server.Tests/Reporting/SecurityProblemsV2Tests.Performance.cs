@@ -2,7 +2,9 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.Configuration;
 using Npgsql;
+using Sli.Server.Infrastructure;
 using Sli.Server.Problems;
 using Sli.Server.Reporting.V2;
 using Sli.Server.Semantic;
@@ -14,6 +16,56 @@ namespace Sli.Server.Tests.Reporting;
 
 public sealed partial class SecurityProblemsV2Tests
 {
+    [Fact]
+    public async Task ProblemCardEvidenceUsesBoundedReadsAndShowsTheRetainedSuccess()
+    {
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(Ct);
+        await using var owner = await fixture.Pg.OpenAsync(Ct);
+        await ProblemQueuePagingTests.SeedPopulation(owner, Ct);
+        await PostCollectionPostgres.Sql(owner, """
+            update findings set rule_code='semantic.qw.password-brute-force',severity='critical' where id=1;
+            delete from finding_event_copies337 where finding_id=1;
+            insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,computer,
+                method,outcome,fields,source_sha256,evidence_role)
+            select 1,100000+n,'2026-11-22T10:00:00Z'::timestamptz+n*interval '1 second',
+                case n when 1 then 4776 when 59999 then 4624 else 4625 end,d.id,'dc01',
+                '{"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","$server_id":1,
+                  "$principals":{"TargetUserName":"fixture-user","WorkstationName":"-"}}','{}',
+                case n when 1 then '{"Workstation":"client.example.test"}'::jsonb else '{}'::jsonb end,
+                sha256(n::text::bytea),'semantic_scenario'
+            from generate_series(1,60000) n cross join domains d where d.fqdn='example.test';
+            analyze finding_event_copies337;
+            """, Ct);
+        await using var db = await fixture.Pg.OpenAsync(Ct, "adlog_user");
+        await PostCollectionPostgres.Sql(db, "set jit=off", Ct);
+        foreach (bool nextPage in new[] { false, true })
+        {
+            await using var query = new NpgsqlCommand(
+                "explain (analyze, buffers, format json) " + SecurityProblemEvidence.CorePageSql, db);
+            SemanticSession.Parameters(query, [1L, nextPage ? 150000L : 0L, 21,
+                nextPage ? DateTimeOffset.Parse("2026-11-22T10:00:00Z").AddSeconds(50000) : null,
+                nextPage ? "semantic_scenario" : null, true, true, nextPage ? 4 : -2]);
+            var plan = JsonNode.Parse((string)(await query.ExecuteScalarAsync(Ct))!)![0]!["Plan"]!.AsObject();
+            long buffers = plan["Shared Hit Blocks"]!.GetValue<long>() + plan["Shared Read Blocks"]!.GetValue<long>();
+            TestContext.Current.TestOutputHelper!.WriteLine($"Evidence page, next={nextPage}: {buffers} buffers");
+            Assert.InRange(buffers, 1, 256);
+        }
+        var connections = new PostgresConnectionFactory(new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["ConnectionStrings:Sli"] = fixture.Dsn("adlog_user") }).Build());
+        var reader = new SecurityProblemsReader(new ProblemRepository(connections, TimeProvider.System),
+            new SecurityProblemEvidence(new SemanticDatabase(connections)));
+        var timer = Stopwatch.StartNew();
+        var result = await reader.DetailAsync(Context(limit: 20), "1", Ct);
+        TestContext.Current.TestOutputHelper!.WriteLine($"Evidence detail: {timer.Elapsed.TotalMilliseconds:F1} ms");
+        var items = result["items"]!.AsArray();
+        Assert.Equal(20, items.Count);
+        Assert.Equal(100001, items[0]!["event_db_id"]!.GetValue<long>());
+        Assert.Equal("client.example.test", items[0]!["source"]!.ToString());
+        Assert.Equal(4624, items[1]!["event_id"]!.GetValue<int>());
+        Assert.True(result["has_more"]!.GetValue<bool>());
+    }
+
     [Theory]
     [InlineData(50)]
     [InlineData(73)]

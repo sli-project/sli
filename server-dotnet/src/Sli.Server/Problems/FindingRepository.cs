@@ -175,11 +175,11 @@ public sealed partial class ProblemRepository
     private const string QueueExternal = " left join problem_queue_external443 external_evidence on external_evidence.finding_id=findings.id";
     private static string QueueState(string status) =>
         $"case ({status}) when 'deferred' then 'deferred' when 'active' then 'active' when 'review' then 'active' when 'closed' then 'resolved' when 'false_positive' then 'resolved' else 'open' end";
-    private static bool SourceCohort(FindingQuery query) =>
-        query.Cohort is {} value && ProblemCohorts.Parse(value)[0]?.ToString() == "password-source";
+    private static bool StoredPasswordCohort(FindingQuery query) =>
+        query.Cohort is {} value && ProblemCohorts.Parse(value)[0]?.ToString() is "password-source" or "password-account-minute";
     private static bool IsQueueList(FindingQuery query) =>
         query.QueueList && query.QueueView is not null && query.ClosedFrom is null && query.ClosedTo is null
-            && (query.Cohort is null || SourceCohort(query));
+            && (query.Cohort is null || StoredPasswordCohort(query));
     // Keep the Home caller signature without selecting a retired event source.
     internal static (string Page, string Summary, Dictionary<string, object?> Arguments) FindingsQueries(FindingQuery query, bool populationOnly = false, bool shortEvents = true, bool usePasswordProjection = false, bool useQueueRead = false)
     {
@@ -187,8 +187,8 @@ public sealed partial class ProblemRepository
         var args = new Dictionary<string, object?>();
         string effectiveStatus = query.QueueView is null ? EffectiveStatus : $"case when d.until_at>statement_timestamp() and findings.status in ('new','confirmed','repeated') then 'deferred' else ({EffectiveStatus}) end";
         string queueState = QueueState(effectiveStatus);
-        bool sourceMembers = SourceCohort(query);
-        bool joinExternalEvidence = query.Domains is not null && !query.GroupQueue && !sourceMembers;
+        bool passwordMembers = StoredPasswordCohort(query);
+        bool joinExternalEvidence = query.Domains is not null && !query.GroupQueue && !passwordMembers;
         var admission = new List<string>();
         if (query.QueueView is not null)
             admission.Add("not (" + BuiltInWindowsTask + ")");
@@ -278,10 +278,10 @@ public sealed partial class ProblemRepository
         string deferral = query.QueueView is null ? "" : " left join finding_queue_deferrals d on d.finding_id=findings.id";
         string population = useQueueRead
             ? "from problem_queue_visible443 findings" + QueueRisk + deferral +
-                (query.GroupQueue || sourceMembers || query.Domains is not null ? QueueEvidence : "") + (joinExternalEvidence ? QueueExternal : "")
+                (query.GroupQueue || passwordMembers || query.Domains is not null ? QueueEvidence : "") + (joinExternalEvidence ? QueueExternal : "")
             : Population + PageRisk + deferral;
         string prefix = "", groupFields = "", summaryPopulation = population, summaryWhere = where;
-        if (query.GroupQueue || sourceMembers && useQueueRead) {
+        if (query.GroupQueue || passwordMembers && useQueueRead) {
             args["cohort_zone"] = query.Timezone;
             if (!useQueueRead)
                 population = population.Replace("from findings_active findings", "from queue_findings findings", StringComparison.Ordinal);
@@ -291,10 +291,10 @@ public sealed partial class ProblemRepository
                 query.QueueAssigneesVisible, usePasswordProjection, useQueueRead);
             if (!useQueueRead)
                 prefix = "with queue_findings as materialized (select * from findings_active)," + prefix[5..];
-            if (sourceMembers)
+            if (passwordMembers)
             {
-                args["source_cohort"] = ProblemCohorts.Parse(query.Cohort!).ToJsonString();
-                where = " where findings.id in (select id from queue_source_members where cohort::jsonb=@source_cohort::jsonb)";
+                args["password_cohort"] = ProblemCohorts.Parse(query.Cohort!).ToJsonString();
+                where = " where findings.id in (select id from queue_group_members where problem_cohort::jsonb=@password_cohort::jsonb)";
                 summaryWhere = where;
             }
             else
@@ -310,7 +310,7 @@ public sealed partial class ProblemRepository
         }
         else if (query.Cohort is {} cohort) {
             var key = ProblemCohorts.Parse(cohort);
-            if (sourceMembers) where += " and false";
+            if (passwordMembers) where += " and false";
             else if (key[0]!.ToString() == "finding") { args["cohort_id"] = key[1]!.GetValue<long>(); where += " and findings.id=@cohort_id"; }
             else { args["cohort_zone"] = query.Timezone; args["cohort"] = key.ToJsonString(); population += ProblemCohorts.Sql(key[0]!.ToString() == "queue" ? "legacy-queue-cohort" : key[0]!.ToString() is "rule-object" or "rule-source" or "rule-entity" or "password" ? "queue-cohort" : "cohort"); where += " and cohort.key=@cohort::jsonb"; }
             summaryPopulation = population; summaryWhere = where;
@@ -425,11 +425,11 @@ public sealed partial class ProblemRepository
             (await One(tx, "select active_operator_count>=2 as visible from (" + Domains.HomePeriodSql.OperatorContext + ") operators",
                 new() { ["session"] = false, ["user"] = 0L }, ct))?["visible"]?.GetValue<bool>() == true;
         query = query with { QueueAssigneesVisible = showAssignment };
-        bool usePasswordProjection = (query.GroupQueue || SourceCohort(query)) && query.QueueList &&
+        bool usePasswordProjection = (query.GroupQueue || StoredPasswordCohort(query)) && query.QueueList &&
             (await One(tx, "select to_regprocedure('public.password_queue_presentation399(bigint,text)') is not null as enabled", null, ct))?["enabled"]?.GetValue<bool>() == true;
         bool useQueueRead = IsQueueList(query) &&
             (await One(tx, "select to_regclass('public.problem_queue_visible443') is not null as enabled", null, ct))?["enabled"]?.GetValue<bool>() == true;
-        if (useQueueRead && (query.GroupQueue || SourceCohort(query))) await Execute(tx, "set local " + QueueWorkMem, new(), ct);
+        if (useQueueRead && (query.GroupQueue || StoredPasswordCohort(query))) await Execute(tx, "set local " + QueueWorkMem, new(), ct);
         var (page, summarySql, args) = FindingsQueries(query, usePasswordProjection: usePasswordProjection, useQueueRead: useQueueRead);
         JsonArray rows, summary;
         if (query.GroupQueue) {

@@ -1,3 +1,4 @@
+using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Npgsql;
 using Sli.Server.Ad;
@@ -13,6 +14,54 @@ namespace Sli.Server.Tests.Reporting;
 
 public sealed partial class ProblemQueuePagingTests
 {
+    [Fact]
+    public async Task MediumPasswordRowsForTheSameAccountAndMinuteShareAGroupAndCard()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var admin = await fixture.Pg.OpenAsync(ct);
+        await SeedPopulation(admin, ct);
+        await PostCollectionPostgres.Sql(admin, """
+            update findings f set rule_code='semantic.qw.password-brute-force',severity='medium',target=p.account,
+                first_seen_utc='2026-11-26T03:00:00Z',last_seen_utc=p.last_seen,
+                password_threshold_facts418=jsonb_strip_nulls(jsonb_build_object('version',1,'account',p.account,'account_count',1,
+                    'attempts',32,'address_count',case when p.address is not null then 1 end,'source',p.address,
+                    'password_success',false))
+            from (values (1,'Operator.One','2026-11-26T03:31:02Z','192.0.2.10'),
+                         (2,'OPERATOR.ONE','2026-11-26T03:31:04Z',null),
+                         (3,'operator.one','2026-11-26T03:32:02Z',null),
+                         (4,'operator.two','2026-11-26T03:31:04Z',null)) p(id,account,last_seen,address)
+            where f.id=p.id;
+            insert into finding_status_history(finding_id,old_status,new_status,changed_by,note)
+            values(1,'new','confirmed','fixture-operator','Verified account');
+            """, ct);
+        var access = ProblemLifecycleTests.Access("security.queue", fields: ["security", "raw_evidence", "identity_basic", "technical"]);
+        var context = Context(new() { ["queue_view"] = "all", ["severity"] = "medium" }) with
+        {
+            Access = access.Decision, DomainIds = [1], FieldAccess = fields => access.Fields(fields.ToArray())
+        };
+        var reader = new SecurityProblemsReader(new ProblemRepository(new ReaderConnections(fixture), TimeProvider.System), new NoEvidence());
+        var rows = (await reader.QueryAsync(context, ct))["items"]!.AsArray();
+        Assert.Equal(new long[] { 1, 3, 4 }, rows.Select(row => row!["id"]!.GetValue<long>()).Order());
+        var representative = Assert.Single(rows, row => row!["id"]!.GetValue<long>() == 1)!;
+        Assert.Equal("192.0.2.10", Assert.Single(representative["queue_attack"]!["addresses"]!.AsArray())!.ToString());
+
+        var members = context.Params.DeepClone().AsObject();
+        members["cohort"] = representative["problem_cohort"]!.ToString();
+        var grouped = (await reader.QueryAsync(context with { Params = members }, ct))["items"]!.AsArray();
+        Assert.Equal(new long[] { 1, 2 }, grouped.Select(row => row!["id"]!.GetValue<long>()).Order());
+
+        await using var host = await ReportFixture.Start(ProblemEndpointTests.Facts(), new ReportDefinitionRegistry().Get("security.problems")!,
+            nativeReader: reader);
+        var detail = await host.Client.GetFromJsonAsync<JsonObject>(
+            "/api/v2/reports/security.problems/data?queue_view=all&severity=medium&fold=true&id=1&limit=1", ct);
+        var card = Assert.Single(detail!["items"]!.AsArray())!;
+        Assert.Equal(1, card["id"]!.GetValue<long>());
+        Assert.Equal(representative["problem_cohort"]!.ToString(), card["problem_cohort"]!.ToString());
+        Assert.Contains(card["status_history"]!.AsArray(), entry => entry!["note"]?.ToString() == "Verified account");
+    }
+
     [Fact]
     public async Task LabShapedQueueSharesHomeCountAndKeepsAttackMembershipAcrossSeverityPages()
     {
