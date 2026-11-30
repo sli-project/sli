@@ -39,6 +39,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     private DateTimeOffset? _lastCapture;
     private string? _lastCapturePolicy;
     private string? _dcCatchUpChannel;
+    private DateTimeOffset _fileAuditRetryAfter;
     private Task<JsonObject?>? _hardwareRead;
     private CancellationTokenSource? _hardwareCancellation;
     private DateTimeOffset? _nextHardwareRead;
@@ -69,6 +70,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         var captured = 0;
         var failed = false;
         var active = false;
+        var fileAuditDeferred = false;
         try
         {
             if (!Path.IsPathFullyQualified(_options.StateDir)) return new("agent_state_path_invalid", false, 0, 0, true);
@@ -221,9 +223,19 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             {
                 var now = clock.GetUtcNow();
                 while (_attempts.TryPeek(out var attempted) && now - attempted >= TimeSpan.FromMinutes(1)) _attempts.Dequeue();
-                var result = await new PacketDelivery(_queue, http, _identity.Signer).DeliverOnceAsync(limit: Math.Max(0, policy.Control.RateLimitPerMinute - _attempts.Count), cancellationToken: cancellationToken).ConfigureAwait(false);
+                bool isolateFileAudit = state == "active" && policy.AdDc is not null;
+                fileAuditDeferred = isolateFileAudit && now < _fileAuditRetryAfter;
+                var result = await new PacketDelivery(_queue, http, _identity.Signer).DeliverOnceAsync(
+                    limit: Math.Max(0, policy.Control.RateLimitPerMinute - _attempts.Count),
+                    cancellationToken: cancellationToken, deferFileAudit: fileAuditDeferred).ConfigureAwait(false);
                 for (var i = 0; i < result.Attempted; i++) _attempts.Enqueue(now);
-                failed = !result.Success;
+                if (isolateFileAudit && result.FileAuditGapOnly)
+                {
+                    // Retry the same File Audit packet on its own interval while AD drains.
+                    _fileAuditRetryAfter = clock.GetUtcNow().AddMinutes(1);
+                    fileAuditDeferred = true;
+                }
+                failed = !result.Success && !(isolateFileAudit && result.FileAuditGapOnly);
                 if (result.TransportFailure is { } deliveryError)
                 {
                     transportError = deliveryError;
@@ -383,7 +395,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 && _attempts.Count < policy.Control.RateLimitPerMinute
                 && (capturedHardware || policy.AdDc is not null && _dcCatchUpChannel is not null
                     || _queue.Pending().Any(packet => policy.AdDc is not null && packet.Envelope.ModuleId == AdDcModule.ModuleId
-                        || policy.FileAuditActivity && packet.Envelope.ModuleId == FileAuditModule.ModuleId));
+                        || policy.FileAuditActivity && !fileAuditDeferred && packet.Envelope.ModuleId == FileAuditModule.ModuleId));
         }
         catch (Exception exception) when (exception is AgentException or ProtocolException)
         {
@@ -399,7 +411,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         if (transportError is not null && (error is null || error == transportError.Code || transportError.Code == "agent_bootstrap_rejected"))
             return Finish(error ?? transportError.Code, active, captured, failed, transportError.Detail);
         return Finish(error ?? (failed ? "agent_delivery_pending" : null), active, captured, failed,
-            snapshotFailure?.Code == error ? snapshotFailure?.Detail : null);
+            snapshotFailure?.Code == error ? snapshotFailure?.Detail : null, fileAuditDeferred);
     }
 
     private async Task<bool> CaptureHardwareAsync(string host, WorkstationPolicy policy, CapturedPosition? position, CancellationToken ct)
@@ -582,8 +594,10 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         _http = next;
     }
 
-    private CycleStatus Finish(string? error, bool active, int captured, bool failed, string? detail = null)
+    private CycleStatus Finish(string? error, bool active, int captured, bool failed, string? detail = null,
+        bool fileAuditDeferred = false)
     {
+        var reportedError = error ?? (fileAuditDeferred ? "agent_delivery_pending" : null);
         var pending = _queue?.Pending().Count ?? 0;
         var quarantine = _queue?.FileAuditQuarantine();
         var observed = Iso8601.Format(clock.GetUtcNow());
@@ -594,7 +608,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             try
             {
                 var status = new JsonObject
-                { ["observed_at_utc"] = observed, ["collection_active"] = active, ["error_code"] = error, ["pending_packets"] = pending };
+                { ["observed_at_utc"] = observed, ["collection_active"] = active, ["error_code"] = error ?? reportedError, ["pending_packets"] = pending };
                 if (name == "status.json" && detail is not null) status["error_detail"] = detail;
                 if (_fileAuditReport.Error is { } fileReportError) status["file_audit_report_error"] = fileReportError;
                 if (quarantine is { Count: > 0 } rejected)
@@ -615,7 +629,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             { error ??= "agent_cycle_status_write_failed"; failed = true; }
         }
         if (error is not null || failed) ContinueImmediately = false;
-        return new(error, active, captured, pending, failed)
+        return new(error ?? reportedError, active, captured, pending, failed)
         { ErrorDetail = detail, SnapshotFailures = snapshotFailures, FileAuditCatalog = catalogDiagnostic };
     }
 
