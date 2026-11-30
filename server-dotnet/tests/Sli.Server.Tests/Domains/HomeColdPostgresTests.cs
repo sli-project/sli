@@ -11,6 +11,7 @@ using Sli.Server.Auth;
 using Sli.Server.Domains;
 using Sli.Server.Gpo;
 using Sli.Server.Infrastructure;
+using Sli.Server.Problems;
 using Sli.Server.Storage.Lifecycle;
 using Sli.Server.Tests.Agents;
 using Xunit;
@@ -19,6 +20,27 @@ namespace Sli.Server.Tests.Domains;
 
 public sealed partial class HomeSummaryEndpointTests
 {
+    internal static async Task<JsonObject> ReadFixtureHome(IConfiguration config, IPostgresConnectionFactory database,
+        IProblemRepository problems, string query, CancellationToken ct)
+    {
+        var access = new Reports(Report("security.problems", ids: [1]));
+        var home = new HomeSummaryService(access, new DomainRepository(database),
+            new HomeSummaryReaders(new HomeSummaryRepository(database)), configuration: config, problems: problems);
+        using var services = new ServiceCollection().AddLogging().AddSingleton(new TransportGate(config))
+            .AddSingleton<IPrincipalAuthenticator>(new Authentication()).AddSingleton<IDomainAccessService>(new Access(true))
+            .AddSingleton(home).BuildServiceProvider();
+        using var body = new MemoryStream();
+        var context = new DefaultHttpContext { RequestServices = services, RequestAborted = ct };
+        context.Request.Path = "/api/v1/home/summary";
+        context.Request.QueryString = new QueryString(query);
+        context.Response.Body = body;
+        await HomeSummaryEndpoints.HandleAsync(context);
+        body.Position = 0;
+        var payload = (await JsonNode.ParseAsync(body, cancellationToken: ct))!.AsObject();
+        Assert.True(context.Response.StatusCode == 200, payload.ToJsonString());
+        return payload;
+    }
+
     [Fact]
     public async Task Cold_home_reads_stand_size_event_and_evidence_tables_within_budget()
     {

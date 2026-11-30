@@ -14,31 +14,41 @@ internal static class HomeSummarySql
             where s.finding_id=findings.id and s.kind='risk_acceptance'
             order by s.id desc limit 1) risk on true
         """;
-    internal static string ScopeWhere => $"""
+    private static string ScopeWhere => $"""
         where is_semantic_finding_published_v1(findings.id)
           and (findings.rule_code<>'semantic.qw.file-acl-broad-write' or semantic_finding_in_domains_v265(findings.id,null))
           and not coalesce(risk.state='active' and risk.expires_at>statement_timestamp(),false)
-          and not ({Sli.Server.Problems.ProblemRepository.Suppressed})
+          and not ({Sli.Server.Problems.ProblemRepository.QueueSuppressed})
           and semantic_finding_in_domains_v265(findings.id,cast(@ids as bigint[]))
           and (cast(@from as timestamptz) is null or findings.last_seen_utc::timestamptz>=cast(@from as timestamptz))
           and (cast(@to as timestamptz) is null or findings.last_seen_utc::timestamptz<cast(@to as timestamptz))
         """;
-    internal static string Where => ScopeWhere + $" and ({EffectiveStatus}) in ('new','confirmed','repeated')";
-    internal static string Problems => $"""
-        select findings.id,findings.rule_code,findings.title,findings.summary,findings.why_it_matters,findings.recommended_action,
-               findings.severity,({EffectiveStatus}) as status,findings.repeat_count,findings.last_seen_utc,
-               findings.actor,findings.target,findings.assigned_to,{Sli.Server.Problems.ProblemCohorts.PasswordFacts("findings")} as presentation_facts
-        {Population} {Where}
-        order by case when findings.severity in ('critical','high') then 0 else 2 end,
-                 case findings.severity when 'critical' then 1 when 'high' then 2 when 'medium' then 3 when 'low' then 4 else 5 end,
-                 (({EffectiveStatus})='repeated' or coalesce(findings.repeat_count,0)>0) desc,
-                 coalesce(findings.repeat_count,0) desc,
-                 coalesce(findings.last_seen_utc,findings.updated_at::text)::timestamptz desc,findings.id desc limit 6
+    private const string ProblemOrder = """
+        case when findings.severity in ('critical','high') then 0 else 2 end,
+        case findings.severity when 'critical' then 1 when 'high' then 2 when 'medium' then 3 when 'low' then 4 else 5 end,
+        (findings.status='repeated' or coalesce(findings.repeat_count,0)>0) desc,
+        coalesce(findings.repeat_count,0) desc,
+        coalesce(findings.last_seen_utc,findings.updated_at::text)::timestamptz desc,findings.id desc
         """;
-    internal static string Counts => $"""
-        select findings.severity,({EffectiveStatus}) as status,count(*) as count
-        {Population} {ScopeWhere} and (@all_statuses or ({EffectiveStatus}) in ('new','confirmed','repeated'))
-        group by findings.severity,({EffectiveStatus})
+    internal static string Problems => $"""
+        with home_admitted as materialized (
+            select findings.id,findings.rule_code,findings.title,findings.summary,findings.why_it_matters,
+                findings.recommended_action,findings.severity,({EffectiveStatus}) as status,findings.repeat_count,
+                findings.last_seen_utc,findings.updated_at,findings.actor,findings.target,findings.assigned_to
+            {Population} {ScopeWhere}
+        ), page as (
+            select * from home_admitted findings where status in ('new','confirmed','repeated')
+            order by {ProblemOrder} limit 6
+        ), summary as (
+            select coalesce(jsonb_agg(to_jsonb(counts)),'[]'::jsonb) as finding_counts
+            from (select severity,status,count(*) as count from home_admitted
+                where @all_statuses or status in ('new','confirmed','repeated') group by severity,status) counts
+        )
+        select findings.id,findings.rule_code,findings.title,findings.summary,findings.why_it_matters,findings.recommended_action,
+            findings.severity,findings.status,findings.repeat_count,findings.last_seen_utc,findings.actor,findings.target,findings.assigned_to,
+            {Sli.Server.Problems.ProblemCohorts.PasswordFacts("findings")} as presentation_facts,summary.finding_counts
+        from summary left join page findings on true
+        order by {ProblemOrder}
         """;
     internal const string Heartbeat = "select status,phase,heartbeat_at,expected_interval_seconds,details_json from runtime_worker_heartbeats where worker_name='semantic' limit 1";
     internal const string PreviousLogin = "select previous_login_at from auth_users where id=@user";
