@@ -45,6 +45,15 @@ it.each([
 });
 
 it.each([
+  ["Microsoft-Windows-PowerShell/Operational:Microsoft-Windows-PowerShell:4103", "Зафиксирован вызов команды модуля PowerShell"],
+  ["Microsoft-Windows-PowerShell/Operational:Microsoft-Windows-PowerShell:4104", "Зафиксирован блок скрипта PowerShell"],
+  ["Security:Microsoft-Windows-Security-Auditing:4772", "Зарезервированный код ошибки запроса билета Kerberos TGT"],
+])("preserves the scope of the Windows observation in the Russian title for %s", (code, russian) => {
+  setLocale("ru");
+  expect(eventSemanticText(`${code}.title`, "Server title")).toBe(russian);
+});
+
+it.each([
   ["title", "Directory object attribute changed"],
   ["summary", "The source records a single fragment of an AD attribute change, including GPO objects."],
 ])("translates directory attribute change %s and preserves Russian server text", (field, expected) => {
