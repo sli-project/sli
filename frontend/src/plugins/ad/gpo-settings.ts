@@ -49,6 +49,11 @@ const securitySettings: Record<string, KnownSetting> = {
 const certificateSettings: Record<string, MessageKey> = {
   purpose: "reports.gpo.security.certificate_purpose",
   issuedby: "reports.gpo.security.certificate_issuer",
+  issuedto: "reports.gpo.security.certificate_subject",
+  expirationdate: "reports.gpo.security.certificate_expiration",
+  allownewcas: "reports.gpo.security.allow_new_cas",
+  requireupnnamingconstraints: "reports.gpo.security.require_upn_constraints",
+  trustthirdpartycas: "reports.gpo.security.trust_third_party_cas",
   keylen: "reports.gpo.security.key_length",
   cachetimeout: "reports.gpo.security.cache_timeout",
 };
@@ -157,7 +162,10 @@ export function displaySetting(row: Setting) {
   let settingName = gpoSettingLabel(name);
   const key = settingKey(name);
   let known = Object.hasOwn(securitySettings, key) ? securitySettings[key] : undefined;
-  const certificate = Object.hasOwn(certificateSettings, key) ? certificateSettings[key] : undefined;
+  const certificateContext = settingKey(row.category) + settingKey(row.path);
+  const certificate = Object.hasOwn(certificateSettings, key) ? certificateSettings[key]
+    : key === "options" && /efs|certificat|publickey/i.test(certificateContext)
+      ? "reports.gpo.security.certificate_options" : undefined;
   const encryption = /efs|encryptingfilesystem/i.test(settingKey(row.category) + settingKey(row.path));
   const kerberos = /kerberos/i.test(row.category ?? "") || /^(max(clockskew|renewage|serviceage|ticketage)|ticketvalidateclient)$/.test(key);
   const securityOption = /^security\s*options$/i.test(row.category ?? "");

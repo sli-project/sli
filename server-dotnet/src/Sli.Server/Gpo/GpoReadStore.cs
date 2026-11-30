@@ -12,23 +12,41 @@ namespace Sli.Server.Gpo;
 
 internal sealed class GpoReadStore(IPostgresConnectionFactory connections,IConfiguration config) : IGpoReadStore, IGpoSnapshotReadStore
 {
+    internal const string PairSql = """
+        with newest as (
+            select latest.domain_id
+            from domains domain
+            cross join lateral (
+                select snapshot.domain_id, snapshot.source_completed_at_utc, snapshot.source_run_id
+                from gpo_report_v2_source_snapshots snapshot
+                where snapshot.domain_id = domain.id and snapshot.import_status = 'completed'
+                  and snapshot.schema_version = 'sli.ad-gpo.snapshot/1.0'
+                order by snapshot.source_completed_at_utc desc, snapshot.source_run_id desc limit 1
+            ) latest
+            where @domains::bigint[] is null or domain.id = any(@domains)
+            order by latest.source_completed_at_utc desc, latest.source_run_id desc limit 1
+        )
+        select snapshot.payload_json, snapshot.payload_sha256, snapshot.domain_id,
+            snapshot.source_run_id, snapshot.source_observed_at_utc
+        from newest cross join lateral (
+            select snapshot.payload_json, snapshot.payload_sha256, snapshot.domain_id,
+                snapshot.source_run_id, snapshot.source_observed_at_utc, snapshot.source_completed_at_utc
+            from gpo_report_v2_source_snapshots snapshot
+            where snapshot.domain_id = newest.domain_id and snapshot.import_status = 'completed'
+              and snapshot.schema_version = 'sli.ad-gpo.snapshot/1.0'
+            order by snapshot.source_completed_at_utc desc, snapshot.source_run_id desc limit 2
+        ) snapshot
+        order by snapshot.source_completed_at_utc desc, snapshot.source_run_id desc
+        """;
+
     public async Task<JsonObject> PairAsync(long[]? domains,CancellationToken ct)
     {
         await using var db=await connections.OpenAsync(ct);await using var tx=await db.BeginTransactionAsync(ct);
         await using(var limits=new NpgsqlCommand("set transaction read only",db,tx) { CommandTimeout = 0 }) await limits.ExecuteNonQueryAsync(ct);
-        await using var cmd=new NpgsqlCommand("""
-            with newest as (
-                select domain_id from gpo_report_v2_source_snapshots
-                where (@domains::bigint[] is null or domain_id=any(@domains)) and import_status='completed'
-                  and schema_version='sli.ad-gpo.snapshot/1.0'
-                order by source_completed_at_utc desc, source_run_id desc limit 1
-            )
-            select snapshot.payload_json,snapshot.payload_sha256,snapshot.domain_id,snapshot.source_run_id,snapshot.source_observed_at_utc
-            from gpo_report_v2_source_snapshots snapshot
-            join newest on newest.domain_id=snapshot.domain_id
-            where snapshot.import_status='completed' and snapshot.schema_version='sli.ad-gpo.snapshot/1.0'
-            order by snapshot.source_completed_at_utc desc, snapshot.source_run_id desc limit 2
-            """,db,tx) { CommandTimeout = 0 };BindDomains(cmd,domains);var snapshots=new List<JsonObject>();long? domain=null,previousDomain=null;
+        await using var cmd = new NpgsqlCommand(PairSql, db, tx) { CommandTimeout = 0 };
+        BindDomains(cmd, domains);
+        var snapshots = new List<JsonObject>();
+        long? domain = null, previousDomain = null;
         string? snapshotId = null, observedAt = null;
         await using(var reader=await cmd.ExecuteReaderAsync(ct)) while(await reader.ReadAsync(ct))
         {
@@ -55,30 +73,33 @@ internal sealed class GpoReadStore(IPostgresConnectionFactory connections,IConfi
     }
     internal static void BindDomains(NpgsqlCommand cmd,long[]? domains)=>cmd.Parameters.AddWithValue("domains",NpgsqlDbType.Array|NpgsqlDbType.Bigint,domains is null?DBNull.Value:domains);
 
+    internal const string ExactSnapshotSql = """
+        select requested.source_observed_at_utc, requested.payload_json, requested.payload_sha256,
+            previous.payload_json, previous.payload_sha256
+        from gpo_report_v2_source_snapshots requested
+        left join lateral (
+            select candidate.payload_json, candidate.payload_sha256
+            from gpo_report_v2_source_snapshots candidate
+            where @include_previous and candidate.domain_id = requested.domain_id
+              and candidate.import_status = 'completed' and candidate.schema_version = requested.schema_version
+              and candidate.source_completed_at_utc <= requested.source_completed_at_utc
+              and (candidate.source_completed_at_utc, candidate.source_run_id)
+                < (requested.source_completed_at_utc, requested.source_run_id)
+            order by candidate.source_completed_at_utc desc, candidate.source_run_id desc
+            limit 1
+        ) previous on true
+        where requested.domain_id = @domain and requested.source_run_id = @snapshot and requested.import_status = 'completed'
+          and requested.collection_status <> 'failed'
+          and requested.schema_version = 'sli.ad-gpo.snapshot/1.0'
+          and requested.payload_json->>'collection_status' = requested.collection_status
+          and jsonb_array_length(requested.payload_json->'settings') = requested.setting_count
+        """;
+
     public async Task<GpoPolicySnapshot?> ExactSnapshotAsync(long domain, Guid snapshot, bool includePrevious, CancellationToken ct)
     {
         await using var db = await connections.OpenAsync(ct);
         // Use the same publication ordering as PairAsync for the pinned snapshot's predecessor.
-        await using var cmd = new NpgsqlCommand("""
-            select requested.source_observed_at_utc, requested.payload_json, requested.payload_sha256,
-                previous.payload_json, previous.payload_sha256
-            from gpo_report_v2_source_snapshots requested
-            left join lateral (
-                select candidate.payload_json, candidate.payload_sha256
-                from gpo_report_v2_source_snapshots candidate
-                where @include_previous and candidate.domain_id = requested.domain_id
-                  and candidate.import_status = 'completed' and candidate.schema_version = requested.schema_version
-                  and (candidate.source_completed_at_utc, candidate.source_run_id)
-                    < (requested.source_completed_at_utc, requested.source_run_id)
-                order by candidate.source_completed_at_utc desc, candidate.source_run_id desc
-                limit 1
-            ) previous on true
-            where requested.domain_id = @domain and requested.source_run_id = @snapshot and requested.import_status = 'completed'
-              and requested.collection_status <> 'failed'
-              and requested.schema_version = 'sli.ad-gpo.snapshot/1.0'
-              and requested.payload_json->>'collection_status' = requested.collection_status
-              and jsonb_array_length(requested.payload_json->'settings') = requested.setting_count
-            """, db) { CommandTimeout = 0 };
+        await using var cmd = new NpgsqlCommand(ExactSnapshotSql, db) { CommandTimeout = 0 };
         cmd.Parameters.AddWithValue("domain", domain);
         cmd.Parameters.AddWithValue("snapshot", snapshot);
         cmd.Parameters.AddWithValue("include_previous", includePrevious);
