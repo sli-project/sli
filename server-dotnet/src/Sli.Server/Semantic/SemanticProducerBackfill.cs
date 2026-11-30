@@ -16,19 +16,10 @@ internal static class SemanticProducerBackfill
              where c.runtime_mode=$1 and c.processor_version=$2),'{}'::int8multirange) @> e.id)
         order by e.time_created_utc,e.id limit $3
         """;
-    // Coverage is already durable per mode/version. Its complement supplies a
-    // lower bound for each unresolved interval, without assuming commit order
-    // or treating sequence gaps / reserved-but-unpublished IDs as decisions.
     internal const string SelectionSql="""
-        select pending.id
-        from unnest(int8multirange(int8range(1,null,'[)')) - coalesce(
-            (select c.decided_ids from public.semantic_producer_coverage c
-             where c.runtime_mode=$1 and c.processor_version=$2),'{}'::int8multirange)) span
-        cross join lateral (
-            select e.id from public.semantic_event_source355 e
-            where e.id>=lower(span) and e.id<=coalesce(upper(span)-1,9223372036854775807)
-            order by e.id limit $3
-        ) pending
+        select pending.id from public.semantic_pending_ids516(coalesce(
+            (select c.undecided_ids516 from public.semantic_producer_coverage c
+             where c.runtime_mode=$1 and c.processor_version=$2),'{[1,)}'::int8multirange),$3) pending(id)
         order by pending.id limit $3
         """;
     internal static async Task<JsonObject> RunAsync(NpgsqlConnection db,string mode,int batch,CancellationToken ct)
