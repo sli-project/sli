@@ -1,0 +1,262 @@
+import { useState, type FormEvent } from "react";
+import type { AgentItem } from "../../api/client";
+import { Button, FactList } from "../../design-system";
+import { Checkbox } from "../../design-system/Checkbox";
+import { t, type MessageKey } from "../../i18n";
+import { formatDateTime, isValidTimeZone } from "../../shared/date-time";
+import { EMPTY_VALUE, formatNumber } from "../../shared/format";
+import { agentModuleName, dcPolicyChannels } from "./agent-actions";
+
+type AgentModule = Exclude<AgentItem["assigned_modules"][number], string>;
+type Config = Record<string, unknown>;
+type Draft = Record<string, string>;
+const families = ["logons", "processes", "usb", "local_admins", "protection"] as const;
+const editableModules = ["sli.windows.ad-dc", "sli.windows.ad-dc-history", "sli.workstations", "sli.ad-snapshot", "sli.gpo-snapshot"];
+const limits = [
+  { key: "interval_seconds", label: "agents.interval", initial: 60, min: 1, max: 86400 },
+  { key: "batch_size", label: "agents.batch", initial: 32, min: 1, max: 128 },
+  { key: "rate_limit_per_minute", label: "agents.rate", initial: 120, min: 1, max: 10000 },
+  { key: "spool_max_bytes", label: "agents.spool", initial: 67108864, min: 65536, max: 1073741824 },
+] as const;
+const object = (value: unknown): Config => value && typeof value === "object" && !Array.isArray(value) ? value as Config : {};
+const list = (value: unknown, separator = ", ") => Array.isArray(value) ? value.join(separator) : "";
+const paths = (value: string) => value.split("\n").map((part) => part.trim()).filter(Boolean);
+const flag = (value: boolean) => value ? "true" : "false";
+const moduleKey = (module: AgentModule, key: string) => module.module_id + "." + key;
+const isSnapshot = (module: AgentModule) => module.module_id === "sli.ad-snapshot" || module.module_id === "sli.gpo-snapshot";
+
+function ids(value: string, max = 65535) {
+  const parts = value.trim() ? value.split(",").map((part) => part.trim()) : [];
+  if (parts.some((part) => !/^\d+$/.test(part) || Number(part) > max)) throw new Error("invalid");
+  return [...new Set(parts.map(Number))];
+}
+
+function moduleDraft(module: AgentModule) {
+  const config = module.config;
+  const draft: Draft = { enabled: flag(module.enabled) };
+  if (module.module_id === "sli.windows.ad-dc") {
+    const channels = object(config.channels);
+    for (const channel of dcPolicyChannels(channels)) draft[channel] = flag(channels[channel] !== false);
+    draft.all = flag(config.initial_read_hours === "all");
+    draft.hours = String(config.initial_read_hours === "all" ? 24 : config.initial_read_hours ?? 24);
+    draft.allow = list(config.allow_event_ids);
+  } else if (module.module_id === "sli.workstations") {
+    const enabled = object(config.families);
+    const filters = object(config.family_filters);
+    for (const family of families) {
+      const filter = object(filters[family]);
+      draft[family] = flag(enabled[family] !== false);
+      draft[family + ".allow"] = list(filter.allow_event_ids);
+      draft[family + ".deny"] = list(filter.deny_event_ids);
+    }
+    const processes = object(filters.processes);
+    draft.allowPaths = list(processes.allow_process_paths, "\n");
+    draft.denyPaths = list(processes.deny_process_paths, "\n");
+    draft.rates = Object.entries(object(config.rate_limits)).map(([id, n]) => id + "=" + n).join(", ");
+    draft.window = String(config.rate_window_seconds ?? 60);
+  } else if (isSnapshot(module)) {
+    const schedule = object(config.schedule);
+    draft.timezone = String(schedule.timezone ?? "Asia/Novosibirsk");
+    draft.hours = list(schedule.hours ?? [6, 18]);
+  }
+  return draft;
+}
+
+function moduleChanges(module: AgentModule, draft: Draft) {
+  const initial = moduleDraft(module);
+  const value = (name: string) => draft[moduleKey(module, name)];
+  const changed = (name: string) => value(name) !== initial[name];
+  if (!Object.keys(initial).some(changed)) return null;
+
+  const config = { ...module.config };
+  if (module.module_id === "sli.workstations" && !module.enabled && value("enabled") === "true" &&
+      !Object.keys(initial).some((key) => key !== "enabled" && changed(key))) {
+    return { module_id: module.module_id, enabled: true, config: {} };
+  }
+  if (module.module_id === "sli.windows.ad-dc") {
+    const dcChannels = dcPolicyChannels(config.channels);
+    if (dcChannels.some(changed)) config.channels = { ...object(config.channels),
+      ...Object.fromEntries(dcChannels.map((channel) => [channel, value(channel) === "true"])) };
+    if (changed("all") || changed("hours")) config.initial_read_hours = value("all") === "true" ? "all" : Number(value("hours"));
+    if (changed("allow")) config.allow_event_ids = value("allow").trim() ? ids(value("allow")) : null;
+  } else if (module.module_id === "sli.workstations") {
+    if (families.some(changed)) config.families = { ...object(config.families),
+      ...Object.fromEntries(families.map((family) => [family, value(family) === "true"])) };
+    const filters = { ...object(config.family_filters) };
+    for (const family of families) {
+      const allow = family + ".allow";
+      const deny = family + ".deny";
+      const process = family === "processes";
+      if (changed(allow) || changed(deny) || process && (changed("allowPaths") || changed("denyPaths"))) {
+        filters[family] = { ...object(filters[family]),
+          ...(changed(allow) ? { allow_event_ids: value(allow).trim() ? ids(value(allow)) : null } : {}),
+          ...(changed(deny) ? { deny_event_ids: ids(value(deny)) } : {}),
+          ...(process && changed("allowPaths") ? { allow_process_paths: paths(value("allowPaths")) } : {}),
+          ...(process && changed("denyPaths") ? { deny_process_paths: paths(value("denyPaths")) } : {}),
+        };
+      }
+    }
+    if (Object.keys(filters).length) config.family_filters = filters;
+    if (changed("rates")) {
+      const rates: Record<string, number> = {};
+      for (const part of value("rates").trim() ? value("rates").split(",") : []) {
+        const match = /^(\d+)\s*=\s*(\d+)$/.exec(part.trim());
+        if (!match || Number(match[1]) > 65535 || Number(match[2]) > 1000000) throw new Error("invalid");
+        rates[String(Number(match[1]))] = Number(match[2]);
+      }
+      config.rate_limits = rates;
+    }
+    if (changed("window")) config.rate_window_seconds = Number(value("window"));
+  } else if (isSnapshot(module) && (changed("timezone") || changed("hours"))) {
+    const timezone = value("timezone").trim();
+    const hours = value("hours").split(",").map((hour) => hour.trim());
+    if (!isValidTimeZone(timezone) || hours.some((hour) => !/^\d+$/.test(hour) || Number(hour) > 23))
+      throw new Error("invalidSchedule");
+    config.schedule = { timezone, hours: [...new Set(hours.map(Number))].sort((a, b) => a - b) };
+  }
+  return { module_id: module.module_id, enabled: value("enabled") === "true", config };
+}
+
+function collectionDraft(agent: AgentItem, modules: AgentModule[]): Draft {
+  return {
+    ...Object.fromEntries(limits.map(({ key, initial }) => [key, String(agent.collection_policy?.[key] ?? initial)])),
+    ...Object.fromEntries(modules.flatMap((module) => Object.entries(moduleDraft(module))
+      .map(([key, value]) => [moduleKey(module, key), value]))),
+    domain: "",
+  };
+}
+
+export function AgentCollectionControls({ agent, busy, save, openPasswordDomain = false, timeZone }: {
+  agent: AgentItem; busy: boolean; save: (body: Record<string, unknown>) => Promise<unknown>; openPasswordDomain?: boolean; timeZone: string;
+}) {
+  const modules = agent.assigned_modules.filter((module): module is AgentModule => typeof module !== "string" && editableModules.includes(module.module_id));
+  const dc = modules.find((module) => module.module_id === "sli.windows.ad-dc" && module.enabled);
+  const workstation = modules.find((module) => module.module_id === "sli.workstations");
+  const reported = [...new Set(agent.eventlog_diagnostics?.items
+    .filter((item) => item.policy_revision === agent.applied_policy_revision).map((item) => item.channel.trim().slice(0, 128)).filter(Boolean) ?? [])];
+  const canBind = Boolean(dc && agent.password_detection_domain?.status === "unconfigured"
+    && agent.password_detection_domain.domain_id === null && agent.password_detection_domain.domain_fqdn === null);
+  const initial = collectionDraft(agent, modules);
+  const [editing, setEditing] = useState(() => openPasswordDomain ? { revision: agent.policy_revision, draft: initial } : undefined);
+  const [error, setError] = useState<MessageKey>();
+  const [saved, setSaved] = useState<Date>();
+  const draft = editing?.draft ?? initial;
+  const requested = dc ? dcPolicyChannels(dc.config.channels).filter((channel) => object(dc.config.channels)[channel] !== false) : [];
+  const activeFamilies = workstation?.enabled ? families.filter((family) => object(workstation.config.families)[family] !== false) : [];
+  const summaryFilters = modules.some((module) => module.enabled && [module.config, ...Object.values(object(module.config.family_filters))]
+    .some((data) => ["allow_event_ids", "deny_event_ids", "allow_process_paths", "deny_process_paths"]
+      .some((key) => list(object(data)[key]).length > 0)));
+  const disabled = busy || agent.status !== "active";
+  const stale = !!editing && editing.revision !== agent.policy_revision;
+  const dirty = Object.keys(draft).some((key) => (key !== "domain" || canBind) && draft[key] !== initial[key]);
+  const set = (key: string, value: string) => setEditing((current) => current && ({ ...current, draft: { ...current.draft, [key]: value } }));
+  const cancel = () => { setEditing(undefined); setError(undefined); };
+  const text = (key: string, label: MessageKey, options: { multiline?: boolean; min?: number; max?: number; required?: boolean; placeholder?: string } = {}) =>
+    <label className="sli-ds-field">{t(label)}
+      {options.multiline ? <textarea value={draft[key]} onChange={(event) => set(key, event.target.value)}/>
+        : <input type={options.min === undefined ? "text" : "number"} min={options.min} max={options.max} required={options.required} placeholder={options.placeholder}
+          value={draft[key]} onChange={(event) => set(key, event.target.value)}/>}
+    </label>;
+  const check = (key: string, label: string) => <Checkbox checked={draft[key] === "true"}
+    onChange={(event) => set(key, flag(event.target.checked))}>{label}</Checkbox>;
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!editing || disabled || stale || !dirty || !event.currentTarget.checkValidity()) return;
+    let changes;
+    try {
+      const changedLimits = limits.filter(({ key }) => draft[key] !== initial[key]);
+      const assignment = modules.map((module) => moduleChanges(module, draft)).filter((module) => module !== null);
+      const order = (module: (typeof assignment)[number]) => module.enabled
+        ? module.module_id === "sli.windows.ad-dc-history" ? 3 : 2
+        : module.module_id === "sli.windows.ad-dc-history" ? 0 : 1;
+      assignment.sort((left, right) => order(left) - order(right));
+      changes = {
+        ...(changedLimits.length ? { limits: Object.fromEntries(changedLimits.map(({ key }) => [key, Number(draft[key])])) } : {}),
+        ...(assignment.length ? { modules: assignment } : {}),
+        ...(canBind && dc && draft[moduleKey(dc, "enabled")] === "true" && draft.domain.trim()
+          ? { password_detection_domain: { fqdn: draft.domain.trim(), expected_domain_id: null } } : {}),
+      };
+      setError(undefined);
+    } catch (failure) {
+      setError(failure instanceof Error && failure.message === "invalidSchedule" ? "agents.invalidSchedule" : "agents.invalidPolicy");
+      return;
+    }
+    if (!Object.keys(changes).length) return;
+    try {
+      await save({ agent_id: agent.id, expected_revision: editing.revision, collection_editor: changes });
+      cancel();
+      setSaved(new Date());
+    } catch {
+      // The card displays the server's validation or revision error.
+    }
+  }
+
+  return <>
+    {!editing ? <FactList facts={[
+      { label: t("agents.channels"), value: reported.join(", ") || EMPTY_VALUE },
+      ...(dc ? [{ label: t("agents.configuredChannels"), value: requested.join(", ") || t("agents.noChannels") }] : []),
+      ...(workstation ? [{ label: t("agents.familySettings"), value: activeFamilies.map((family) => t("agents.family." + family as MessageKey)).join(", ") || t("agents.off") }] : []),
+      ...(dc || workstation ? [{ label: t("agents.eventFilters"), value: t(summaryFilters ? "agents.filtersConfigured" : "agents.filtersDefault") }] : []),
+      ...(dc && agent.password_detection_domain?.domain_fqdn ? [{ label: t("agents.passwordDomain.fqdn"), value: agent.password_detection_domain.domain_fqdn }] : []),
+      ...limits.map(({ key, label }) => ({ label: t(label), value: agent.collection_policy?.[key] == null ? EMPTY_VALUE : formatNumber(agent.collection_policy[key]) })),
+      ...modules.filter(isSnapshot).map((module) => {
+        const schedule = moduleDraft(module);
+        return { label: agentModuleName(module.module_id), value: module.enabled ? schedule.hours + " · " + schedule.timezone : t("agents.off") };
+      }),
+    ]}/> : null}
+    {editing ? <form className="sli-ds-form" onSubmit={(event) => void submit(event)}>
+      <fieldset className="sli-ds-form sli-ds-form__fields" aria-label={t("agents.collection")} disabled={disabled || stale}>
+        <div className="sli-ds-form__grid" data-columns="2">
+          {limits.map(({ key, label, min, max }) => <div key={key}>{text(key, label, { min, max, required: true })}</div>)}
+        </div>
+        {modules.map((module) => {
+          const field = (name: string) => moduleKey(module, name);
+          const enabled = draft[field("enabled")] === "true";
+          return <fieldset className="sli-ds-form sli-ds-form__fields" key={module.module_id}>
+            <legend className="sli-ds-section-title">{agentModuleName(module.module_id)}</legend>
+            {check(field("enabled"), t("agents.collectionEnabled"))}
+            {module.module_id === "sli.windows.ad-dc" && enabled ? <>
+              {dcPolicyChannels(module.config.channels).map((channel) => <div key={channel}>{check(field(channel), channel)}</div>)}
+              {canBind ? <label className="sli-ds-field">{t("agents.passwordDomain.fqdn")}
+                <input maxLength={253} value={draft.domain} onChange={(event) => set("domain", event.target.value)}/>
+              </label> : null}
+              {check(field("all"), t("agents.initialReadAll"))}
+              {draft[field("all")] !== "true" ? text(field("hours"), "agents.initialReadHours", { min: 0, max: 876000, required: true }) : null}
+              {text(field("allow"), "agents.allowIds", { placeholder: "4624, 4625" })}
+            </> : null}
+            {module.module_id === "sli.workstations" && enabled ? <>
+              {families.map((family) => <div key={family}>{check(field(family), t("agents.family." + family as MessageKey))}</div>)}
+              <details className="sli-ds-filters__additional"><summary>{t("pluginPage.advanced")}</summary>
+              {families.map((family) => <fieldset className="sli-ds-form__fields" key={family}>
+                <legend>{t("agents.family." + family as MessageKey)}</legend>
+                {text(field(family + ".allow"), "agents.allowIds", { placeholder: "4624, 4625" })}
+                {text(field(family + ".deny"), "agents.denyIds", { placeholder: "4624, 4625" })}
+                {family === "processes" ? <>
+                  {text(field("allowPaths"), "agents.allowPaths", { multiline: true })}
+                  {text(field("denyPaths"), "agents.denyPaths", { multiline: true })}
+                </> : null}
+              </fieldset>)}
+              {text(field("rates"), "agents.eventRates", { placeholder: "4624=10" })}
+              {text(field("window"), "agents.rateWindow", { min: 1, max: 86400, required: true })}
+              </details>
+            </> : null}
+            {isSnapshot(module) ? <>
+              {text(field("timezone"), "agents.scheduleTimezone", { required: true })}
+              {text(field("hours"), "agents.scheduleHours", { required: true })}
+            </> : null}
+          </fieldset>;
+        })}
+      </fieldset>
+      {error ? <p role="alert">{t(error)}</p> : null}
+      {stale ? <p role="alert">{t("agents.collectionChanged")}</p> : null}
+      <div className="sli-ds-form__actions">
+        <Button type="submit" variant="primary" disabled={disabled || stale || !dirty}>{t("agents.saveAudit")}</Button>
+        <Button disabled={busy} onClick={cancel}>{t("agents.cancel")}</Button>
+      </div>
+    </form> : <div className="sli-ds-form__actions">
+      <Button disabled={disabled} onClick={() => { setSaved(undefined); setEditing({ revision: agent.policy_revision, draft: initial }); }}>{t("agents.editCollection")}</Button>
+      {saved ? <span role="status">{t("agents.auditSavedAt", { time: formatDateTime(saved.toISOString(), timeZone, { timeOnly: true }) })}</span> : null}
+    </div>}
+  </>;
+}

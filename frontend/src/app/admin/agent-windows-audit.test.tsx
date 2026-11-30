@@ -46,7 +46,7 @@ it.each([
       .toBe(matches[index] ? "✓" : "✕");
   });
 });
-it.each(["ru", "en"] as const)("names rare-event audit requirements and their journal screen in %s", (locale) => {
+it.each(["ru", "en"] as const)("names rare-event audit requirements without empty expanders in %s", (locale) => {
   setLocale(locale);
   const names = ["directory_service_access", "other_account_management", "authentication_policy_change", "authorization_policy_change"];
   const required = names.map((subcategory) => ({ ...observation.families.domain_controller!.required[0]!, subcategory,
@@ -58,10 +58,8 @@ it.each(["ru", "en"] as const)("names rare-event audit requirements and their jo
     "Изменение политики проверки подлинности", "Изменение политики авторизации"]
     : ["Directory Service Access", "Other Account Management Events", "Authentication Policy Change", "Authorization Policy Change"];
   for (const label of labels) {
-    const row = screen.getByRole("button", { name: label });
-    fireEvent.click(row);
-    expect(screen.getByText(t("shell.nav.events"))).toBeTruthy();
-    fireEvent.click(row);
+    expect(screen.getByRole("cell", { name: label })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: label })).toBeNull();
   }
 });
 it.each(["ru", "en"] as const)("shows DC requirements and dependencies without GUID or old GPO instructions in %s", (locale) => {
@@ -98,9 +96,11 @@ it("names the policy and copies a command without exposing GUIDs", async () => {
     domain_controller: { state: "managed_by_gpo", required: [row], non_security_channels: [] },
   } } }}/>);
   expect(screen.getByText("Задаёт групповая политика LAB Audit")).toBeTruthy();
-  expect(screen.queryByRole("button", { name: t("agents.copy") })).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: t("agents.auditSubcategory.kerberos_authentication_service") }));
-  fireEvent.click(screen.getByRole("button", { name: t("agents.copy") }));
+  const table = screen.getByRole("table");
+  fireEvent.click(within(table).getByRole("button", { name: t("agents.auditSubcategory.kerberos_authentication_service") }));
+  expect(within(table).queryByText(/auditpol/)).toBeNull();
+  fireEvent.click(screen.getByText(t("agents.auditCommands")));
+  fireEvent.click(screen.getByRole("button", { name: t("agents.auditCopyCommands") }));
   expect(writeText).toHaveBeenCalledWith(expect.stringContaining("/success:enable /failure:enable"));
   expect(container.innerHTML).not.toMatch(/0cce9242|69ae-11d9|Примените GPO|gpupdate/);
 });
@@ -121,13 +121,26 @@ it("names the audit command when clipboard access is unavailable", async () => {
   render(<AgentWindowsAuditStatus agent={{ ...agent, windows_audit: { ...observation, management_state: "blocked", families: {
     domain_controller: { state: "managed_by_gpo", required: [row], non_security_channels: [] },
   } } }}/>);
-  fireEvent.click(screen.getByRole("button", { name: t("agents.auditSubcategory.kerberos_authentication_service") }));
-  fireEvent.click(screen.getByRole("button", { name: t("agents.copy") }));
-  expect((await screen.findByRole("alert")).textContent).toBe("Не удалось скопировать команду аудита");
+  fireEvent.click(screen.getByText(t("agents.auditCommands")));
+  fireEvent.click(screen.getByRole("button", { name: t("agents.auditCopyCommands") }));
+  expect((await screen.findByRole("alert")).textContent).toBe(t("agents.auditCopyError"));
 });
 it("does not show stale observations as confirmed results", () => {
   render(<AgentWindowsAuditStatus agent={{ ...agent, windows_audit: { ...observation, policy_revision: 2 } }}/>);
   expect(screen.queryByText(/Включено в|Настроен/)).toBeNull();
+});
+it("marks unassessed audit once and leaves the current column distinct from required settings", () => {
+  const required = ["logon", "domain_root_sacl"].map((subcategory) => ({
+    ...observation.families.domain_controller!.required[0]!, guid: subcategory, subcategory,
+    actual_success: null, actual_failure: null, state: "unknown" as const,
+  }));
+  render(<AgentWindowsAuditStatus agent={{ ...agent, windows_audit: { ...observation, families: {
+    domain_controller: { state: "unknown", required, non_security_channels: [] },
+  } } }}/>);
+  expect(screen.getAllByText(t("agents.auditCurrentUnknown"))).toHaveLength(1);
+  const table = screen.getByRole("table");
+  expect(within(table).getAllByRole("cell", { name: "—" })).toHaveLength(2);
+  expect(within(table).queryByText(t("agents.auditCurrentUnknown"))).toBeNull();
 });
 it.each(["ru", "en"] as const)("requires separate AD consent before enabling domain-root audit in %s", (locale) => {
   setLocale(locale);

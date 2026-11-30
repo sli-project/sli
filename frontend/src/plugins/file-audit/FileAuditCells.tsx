@@ -178,7 +178,7 @@ function OverviewFact({ row, hrefFor, allowed }: {
   return allowed.has("file-audit." + tab) && fileAuditShare(row) ? <a href={hrefFor(tab, row, extra)}>{label}</a> : <>{label}</>;
 }
 
-function auditStatus(row: FileAuditRow) {
+export function auditStatus(row: FileAuditRow) {
   const state = row.audit_state;
   if (state === "applying" || state === "restoring" || state === "enabled" || state === "disabled") return t(`file-audit.resources.${state}`);
   if (state === "verified") return t("file-audit.resources.enabled");

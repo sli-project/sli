@@ -51,6 +51,29 @@ it("omits uninstall without owner scope", async () => {
   expect(within(await openMenu()).queryByRole("menuitem", { name: t("agents.remove") })).toBeNull();
 });
 
+it("omits incompatible controller actions on a workstation", async () => {
+  render(<AgentActions agent={{ ...agent, assigned_modules: [{ module_id: "sli.workstations", enabled: true, config: {} }] }}
+    busy={false} change={change}/>);
+  const menu = within(await openMenu());
+  expect(menu.queryByRole("menuitem", { name: t("agents.assignDc") })).toBeNull();
+  expect(menu.queryByRole("menuitem", { name: t("agents.backfillDc") })).toBeNull();
+});
+
+it("starts history collection separately with the current DC settings and a frozen boundary", async () => {
+  const config = { source_name: "fixture-source", allow_event_ids: [4624], channels: { Security: true, System: false, "Directory Service": true } };
+  render(<AgentActions agent={{ ...agent, assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config }] }}
+    busy={false} change={change}/>);
+  const menu = within(await openMenu());
+  await userEvent.click(menu.getByRole("menuitem", { name: t("agents.backfillDc") }));
+  expect(change).toHaveBeenCalledExactlyOnceWith("modules", { agent_id: agent.id, module_id: "sli.windows.ad-dc-history",
+    enabled: true, expected_revision: agent.policy_revision,
+    config: { ...config, initial_read_hours: "all", batch_size: 4, history_before_utc: expect.any(String),
+      channel_generations: { Security: expect.any(String), System: expect.any(String), "Directory Service": expect.any(String) } } });
+  const sent = change.mock.calls[0][1].config;
+  expect(Number.isFinite(Date.parse(sent.history_before_utc))).toBe(true);
+  expect(new Set(Object.values(sent.channel_generations)).size).toBe(1);
+});
+
 it.each(["ru", "en"] as const)("groups destructive actions separately in %s and omits revoked certificates", async (locale) => {
   setLocale(locale);
   render(<AgentActions agent={agent} busy={false} change={change}/>);
@@ -126,9 +149,7 @@ it("assigns a DC module with the revision and blocks a conflicting workstation a
     config: { source_name: agent.host_id, connect_address: "localhost" }, expected_revision: 2 });
   rerender(<AgentActions agent={{ ...agent, assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }] }} busy={false} change={change}/>);
   menu = await openMenu();
-  const workstation = within(menu).getByRole("menuitem", { name: t("agents.assignWorkstations") });
-  expect(workstation.getAttribute("aria-disabled")).toBe("true");
-  await userEvent.click(workstation);
+  expect(within(menu).queryByRole("menuitem", { name: t("agents.assignWorkstations") })).toBeNull();
   expect(change).toHaveBeenCalledTimes(1);
 });
 

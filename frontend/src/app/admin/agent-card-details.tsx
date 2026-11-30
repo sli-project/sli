@@ -19,7 +19,6 @@ function historyActor(actor: string) {
 }
 
 export function AgentHistory({ agent, timeZone }: { agent: AgentItem; timeZone: string }) {
-  const [open, setOpen] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const cursor = agent.policy_audit_next_cursor;
   const earlier = useInfiniteQuery({
@@ -27,31 +26,27 @@ export function AgentHistory({ agent, timeZone }: { agent: AgentItem; timeZone: 
     initialPageParam: cursor ?? "",
     queryFn: ({ pageParam }) => api.agentPolicyHistory(agent.id, pageParam),
     getNextPageParam: (page) => page.policy_audit_next_cursor ?? undefined,
-    enabled: open && showAll && Boolean(cursor),
+    enabled: showAll && Boolean(cursor),
     retry: false,
   });
   const entries = [...(agent.policy_audit ?? []), ...(earlier.data?.pages.flatMap((page) => page.policy_audit) ?? [])];
   const groups: Array<{ entry: AgentPolicyAuditEntry; details: string; count: number }> = [];
   for (const entry of entries) {
     const previous = groups.at(-1);
-    const details = JSON.stringify(entry.details);
+    const details = JSON.stringify(entry.action === "policy_ack"
+      ? entry.details.applied_collection_state : entry.details) ?? "";
     if (previous && previous.entry.action === entry.action && previous.entry.actor === entry.actor && previous.details === details) {
       previous.count++;
     } else {
       groups.push({ entry, details, count: 1 });
     }
   }
-  if (!groups.length) return null;
   return <section>
-    <Button variant="ghost" aria-expanded={open} onClick={() => setOpen(!open)}>
-      <span aria-hidden="true">{open ? "▾" : "▸"}</span>{t("agents.audit")}
-    </Button>
-    {open ? <>
-      <ul>{(showAll ? groups : groups.slice(0, 5)).map(({ entry, count }) => <li key={entry.id}>
+      {groups.length ? <ul>{(showAll ? groups : groups.slice(0, 5)).map(({ entry, count }) => <li key={entry.id}>
         {t(actionNames[entry.action])} · {formatDateTime(entry.occurred_at, timeZone, { withYear: false })}
         {entry.action === "policy_ack" && entry.actor.startsWith("agent:") ? null : <> · {historyActor(entry.actor)}</>}
         {count > 1 ? ` · ×${count}` : null}
-      </li>)}</ul>
+      </li>)}</ul> : null}
       {!showAll && (groups.length > 5 || cursor) ? <Button onClick={() => setShowAll(true)}>{t("agents.history.showAll")}</Button> : null}
       {showAll && earlier.isFetching ? <p role="status">{t("agents.history.loading")}</p> : null}
       {showAll && earlier.isError ? <p role="alert">{t("agents.history.loadError")}</p> : null}
@@ -59,7 +54,6 @@ export function AgentHistory({ agent, timeZone }: { agent: AgentItem; timeZone: 
       {showAll && earlier.hasNextPage ? <Button disabled={earlier.isFetching} onClick={() => void earlier.fetchNextPage()}>
         {t(earlier.isFetchNextPageError ? "agents.history.retry" : "agents.history.showEarlier")}
       </Button> : null}
-    </> : null}
   </section>;
 }
 
@@ -80,10 +74,6 @@ export function AgentTechnicalDetails({ agent, timeZone }: { agent: AgentItem; t
       <span aria-hidden="true">{open ? "▾" : "▸"}</span>{t("agents.technicalDetails")}
     </Button>
     {open ? <>
-      <FactList facts={[
-        { label: t("agents.host"), value: copyable("agents.host", agent.host_id) },
-        { label: t("agents.agentId"), value: copyable("agents.agentId", agent.id) },
-      ]}/>
       {agent.certificates.map((cert, index) => {
         const date = formatDateTime(cert.not_after, timeZone);
         return <div key={cert.serial}>

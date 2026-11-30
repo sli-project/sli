@@ -97,6 +97,7 @@ function FileAuditAccounts({ values, onChange, disabled }: {
         setLabels(Object.fromEntries(next.flatMap(sid => options.has(sid) ? [[sid, options.get(sid)!]] : [])));
         onChange(next);
       }}/>
+    {!values.length ? <span>{t("file-audit.settings.noExcludedAccounts")}</span> : null}
     <small className="sli-ds-muted">{t("plugins.sli.file-audit.settings.excluded_accounts.help")}</small>
     {accounts.isError ? <p role="alert">{t("file-audit.settings.accountsFailed")} <Button onClick={() => void accounts.refetch()}>{t("state.retry")}</Button></p> : null}
   </>;
@@ -277,9 +278,9 @@ export function FileAuditWorkingHours() {
     catch { return <p role="alert">{t("pluginPage.hoursFailed")}</p>; }
   }
   return <div className="sli-ds-field">
-    <a href="/app/platform-settings#platform-setting-security.working_time-calendar">{t("platformSettings.working_time.title")}</a>
-    <span>{schedule
-      ? `${schedule.weekdays.map(day => t(`platformSettings.day.${weekdays[day]}`)).join(", ")} · ${schedule.start}–${schedule.end} · ${schedule.timezone}`
-      : t("pluginPage.hoursNotSet")}</span>
+    <a href="/app/platform-settings#platform-setting-security.working_time-calendar">
+      {t(schedule ? "platformSettings.working_time.title" : "pluginPage.setHours")}
+    </a>
+    {schedule ? <span>{schedule.weekdays.map(day => t(`platformSettings.day.${weekdays[day]}`)).join(", ")} · {schedule.start}–{schedule.end} · {schedule.timezone}</span> : null}
   </div>;
 }

@@ -12082,6 +12082,16 @@
     "key": "file-audit.audit-state",
     "params": [
       {
+        "key": "inventory_only",
+        "label": "Share inventory",
+        "kind": "choice",
+        "hidden": true,
+        "options": [
+          { "value": "true", "label": "Share inventory" }
+        ],
+        "field_categories": []
+      },
+      {
         "key": "file_server_domain",
         "label": "Domain",
         "kind": "domain",

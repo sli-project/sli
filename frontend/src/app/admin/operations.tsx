@@ -4,7 +4,7 @@ import { Dialog, Heading, Modal, ModalOverlay } from "react-aria-components";
 import { api, type PlatformSetting, type StorageOverview } from "../../api/client";
 import { Button, DataTable, PageHeader, StateView, type TableColumn } from "../../design-system";
 import { plural, t } from "../../i18n";
-import { formatNumber } from "../../shared/format";
+import { EMPTY_VALUE, formatNumber } from "../../shared/format";
 import { formatByteSize, localizeByteSize } from "../../shared/byte-size";
 import { formatDateTime } from "../../shared/date-time";
 import { useEffectiveAccess, useTimeZone } from "../App";
@@ -44,8 +44,8 @@ function DiskTable({ data }: { data: StorageOverview }) {
     <h2 id="storage-disk-title" className="sli-ds-section-title">{t("operations.disk.title")}</h2>
     {used != null || free != null || size !== undefined ? <DataTable columns={columns}
       rows={[{ used: used ?? t("operations.disk.notMeasured"), free: free ?? t("operations.disk.notMeasured"),
-        forecast: forecast ?? t("operations.disk.noForecast"), size }]}
-      rowKey={() => "disk"} labelledBy="storage-disk-title" showFooter={false} stickyHeader={false}/>
+        forecast: forecast ?? EMPTY_VALUE, size }]}
+      rowKey={() => "disk"} labelledBy="storage-disk-title" showFooter={false} stickyHeader={false} showEmptyColumns/>
       : <p>{t("operations.disk.unmeasured")}</p>}
   </section>;
 }
