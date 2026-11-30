@@ -83,7 +83,9 @@ it("expands repeat rows in place and opens exact evidence", async () => {
   expect(within(panel).getByRole("link", { name: "Open in event journal" }).getAttribute("href"))
     .toBe("/app/report/events.journal?finding=41&domain=7&hide_open_problem_evidence=off");
   await user.click(within(panel).getByRole("button", { name: "Next problem" }));
-  expect(await problemPage("Audit policy changed")).toBeTruthy();
+  const audit = await problemPage("Audit policy changed");
+  expect(within(audit).getAllByText("Audit policy changed")).toHaveLength(1);
+  expect(within(audit).queryByRole("heading", { name: t("problems.queue.rule") })).toBeNull();
   await user.click(screen.getByRole("button", { name: "Close problem" }));
 });
 
