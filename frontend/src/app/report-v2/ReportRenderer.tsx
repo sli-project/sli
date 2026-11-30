@@ -158,6 +158,9 @@ export function ReportRenderer({ reportKey, initialSearch, ...tabs }: { reportKe
   return isFileAuditReport(reportKey) ? <FileAuditReport key={reportKey} definition={definition.data}/> : <ReportBody key={reportKey} definition={definition.data} initialSearch={initialSearch} {...tabs}/>;
 }
 
+// The open user panel shows these facts, so the table beside it leaves them out.
+const userPanelFacts = ["department", "ou", "last_workplace", "password_last_set"];
+
 function ReportBody({ definition: sourceDefinition, initialSearch, additionalTabs = [], onAdditionalTab }: { definition: ReportDefinitionDto; initialSearch?: string } & AdditionalTabs) {
   const definition = useMemo<ReportDefinitionDto>(() => {
     if (sourceDefinition.key === "ad.gpo.v2") return gpoReportDefinition(sourceDefinition);
@@ -915,7 +918,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     busy={ready && data.isFetching && !data.isFetchingNextPage && !data.isLoading}
     sideSize={computerLogons ? "wide" : "standard"}
     side={computerLogons && !fullWidthComputerDetail ? computerPanel : undefined}
-    split={independentUsers}
+    split={independentUsers ? "inline" : undefined}
     drawer={computersScreen ? computerReport ? computerPanel : undefined : independentUsers ? selected && !userHistory ? <UserCard key={`${selected.domain_id}:${selected.entity_id ?? selected.id}:${userDetailTab}`} selected={selected} columns={definition.columns} timeZone={timeZone}
       initialTab={userDetailTab} historical={view.key === "privileged" && Boolean(values.as_of)}
       allowJournal={canLinkReport("events.journal")} allowProblems={canLinkReport("security.problems")}
@@ -947,7 +950,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
           !["quality", "note", "evidence", "source_id"].includes(column.key)), timeZone).map((column) => column.key === "name"
             ? { ...column, render: (row: Row) => userAccountLink(row, String(column.value?.(row) ?? t("table.noValue"))) } : column)
           : userTableColumns(definition.columns, selectUser, timeZone, userReview, userReview ? String(values.check ?? "") : undefined,
-            view.key === "privileged")}
+            view.key === "privileged").filter((column) => !selected || !userPanelFacts.includes(column.key))}
         rows={rows} rowKey={rowKey} sort={sort} onSort={toggleSort} onRowClick={userHistory || data.isPlaceholderData ? undefined : selectUser}
         selectedKey={selected ? String(selected[definition.row_key]) : null} columnsControlTarget={userColumnsTarget} wrapCells="words" {...userTablePaging}/>
         : <p>{t(state === "not_collected" ? "reports.state.not_collected" : usersEmpty)}</p>
