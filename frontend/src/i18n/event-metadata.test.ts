@@ -27,6 +27,7 @@ it("translates DC catalog title/summary codes, including contextual assessments"
       expect(en[key], key).toBeTypeOf("string");
       expect(eventSemanticText(`${code}.${field}`, "Changed server wording"), key).toBe(en[key]);
       expect(en[key], key).not.toMatch(/[А-Яа-яЁё]/);
+      if (field === "title") expect(ru[key], key).toMatch(/[А-Яа-яЁё]/);
     }
   }
   expect(eventSemanticText("uncatalogued.title", "fallback")).toBe("Event not yet interpreted by the catalog");
