@@ -99,7 +99,25 @@ internal static class AdReviewChecks
             var login=await AdJson.ReadAsync(db,"select previous_login_at from auth_users where id=$1",ct,principal.Id);
             if(login.Count>0)since=AdInventoryRows.Date(login[0]["previous_login_at"]);
         }
-        var eventRead=await EventsAsync(db,request.Domains,users,ct,config,accountRows ? sources : null,entityFilter);var events=eventRead.Rows;
+        string family = users ? "users_v2" : "computers_v6";
+        var comparisons = new List<(JsonObject Source, JsonObject? Previous, JsonObject? Baseline)>(sources.Count);
+        foreach (var source in sources)
+        {
+            var previous = await AdV2Store.PreviousSnapshot(db, source, family, ct);
+            var baseline = since.HasValue ? await AdV2Store.PreviousSnapshot(db, source, family, ct, since) : null;
+            comparisons.Add((source, previous, baseline));
+        }
+
+        // Only disabled and service accounts can use sign-ins in these checks.
+        // A prior snapshot can still use them after the current account changes.
+        string[]? reviewLogonSids = users && !accountRows
+            ? comparisons.SelectMany(c => new[] { c.Source, c.Previous, c.Baseline }).OfType<JsonObject>()
+                .SelectMany(s => (s["snapshot"]?["users"] as JsonArray ?? []).OfType<JsonObject>())
+                .Where(u => AdInventoryRows.Bool(u["enabled"]) == false || AdInventoryRows.ServiceAccountType(u) is not null)
+                .Select(u => u.Text("sid")).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+            : null;
+        var eventRead = await EventsAsync(db, request.Domains, users, ct, config, accountRows ? sources : null, entityFilter, reviewLogonSids);
+        var events = eventRead.Rows;
         var eventIndex=new EventIndex(events);
         var exceptions=new JsonObject();if(users)
         {
@@ -112,13 +130,11 @@ internal static class AdReviewChecks
         bool allComplete=true;
         int remainingComputerRows = AdV2Store.ComputerInventoryLimit;
         bool computerInventoryTruncated = !users && AdV2Store.ComputerInventoryTruncated(sources);
-        foreach(var source in sources)
+        foreach (var (source, previous, baseline) in comparisons)
         {
-            string family=users?"users_v2":"computers_v6",collection=users?"users":"objects";
+            string collection = users ? "users" : "objects";
             bool complete=Complete(source,users);allComplete&=complete;
             domainCoverage.Add(Obj(new{domain_id=source.Int("domain_id"),domain_name=source.Text("fqdn"),state=complete?"complete":source.Text("source_state")??"not_collected",snapshot_state=source.Text("source_state")??"not_collected",observed_at_utc=source.Text("observed_at_utc")}));
-            var previous=await AdV2Store.PreviousSnapshot(db,source,family,ct);
-            var baseline=since.HasValue?await AdV2Store.PreviousSnapshot(db,source,family,ct,since):null;
             var predecessor=accountRows||previous is null?null:await AdV2Store.PreviousSnapshot(db,previous,family,ct);
             var baselinePredecessor=baseline is null?null:await AdV2Store.PreviousSnapshot(db,baseline,family,ct);
             string Identity(JsonObject r)=>(r.Text("objectGuid")??r.Text("sid")??r.Text("entityId")??"").ToLowerInvariant();
@@ -304,7 +320,7 @@ internal static class AdReviewChecks
         string? sid=raw.Text(users?"sid":"sid"),guid=raw.Text("objectGuid");
         return events.Related(raw,domain);
     }
-    internal static async Task<(List<JsonObject>? Rows,bool Truncated)> EventsAsync(NpgsqlConnection db,long[] domains,bool users,CancellationToken ct,IConfiguration? config=null,List<JsonObject>? accountSources=null,long entityFilter=0)
+    internal static async Task<(List<JsonObject>? Rows,bool Truncated)> EventsAsync(NpgsqlConnection db,long[] domains,bool users,CancellationToken ct,IConfiguration? config=null,List<JsonObject>? accountSources=null,long entityFilter=0, string[]? reviewLogonSids=null)
     {
         var lifecycleSids = accountSources is not null && entityFilter > 0
             ? accountSources.SelectMany(source => (source["snapshot"]?["users"] as JsonArray ?? []))
@@ -316,7 +332,7 @@ internal static class AdReviewChecks
         try
         {
             int[] codes = accountSources is not null ? [4722, 4725]
-                : users ? [4720,4722,4723,4724,4725,4728,4732,4738,4741,4742,4756,5136,4624]
+                : users && reviewLogonSids is null ? [4720,4722,4723,4724,4725,4728,4732,4738,4741,4742,4756,5136,4624]
                 : [4720,4722,4723,4724,4725,4728,4732,4738,4741,4742,4756,5136];
             var now = DateTimeOffset.UtcNow;
             var period = new AdPeriod(now.AddDays(-365), now);
@@ -325,14 +341,14 @@ internal static class AdReviewChecks
             {
                 var lifecycle = events.Where(e => e.Int("event_id") == 4725 && e.Text("target_user_sid") is not null)
                     .Select(e => (e.Int("domain_id"), e.Text("target_user_sid")!.ToLowerInvariant())).ToHashSet();
-                var sids = accountSources.SelectMany(source => (source["snapshot"]?["users"] as JsonArray ?? [])
+                reviewLogonSids = accountSources.SelectMany(source => (source["snapshot"]?["users"] as JsonArray ?? [])
                     .Where(user => (entityFilter == 0 || user.Int("entityId") == entityFilter)
                         && user.Text("sid") is {} sid && (user.Text("serviceAccountType") is not null
                         || AdInventoryRows.Bool(user!["enabled"]) == false && lifecycle.Contains((source.Int("domain_id"), sid.ToLowerInvariant()))))
                     .Select(user => user.Text("sid")!)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-                if (sids.Length > 0)
-                    events.AddRange(await AdAccountEvents.ReadUserLogonsAsync(db, domains, sids, period, ct, config, ignoreCase: true));
             }
+            if (reviewLogonSids is { Length: > 0 })
+                events.AddRange(await AdAccountEvents.ReadUserLogonsAsync(db, domains, reviewLogonSids, period, ct, config, ignoreCase: true));
             return (events, false);
         }
         catch(PostgresException error) when(error.SqlState==PostgresErrorCodes.InsufficientPrivilege){throw;}
