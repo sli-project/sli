@@ -75,7 +75,11 @@ export function FileAuditAclTable({ acl, title, initialPageSize = 50, onPageSize
     if (!auditLevel) return entries;
     const seen = new Set<string>();
     return entries.filter(ace => {
-      const key = JSON.stringify([ace.raw, ace.sid, ace.inherited_from]);
+      // For basic audit ACEs the parsed SID, mask and flags preserve the rule.
+      // Keep the exact encoding for ACEs that may contain GUIDs or conditions.
+      const rule = ace.ace_type === "AU" && ace.mask !== null && /^\(AU;[^;]*;[^;]*;;;[^;()]+\)$/.test(ace.raw)
+        ? [ace.mask, [...new Set(ace.flags)].sort()] : ace.raw;
+      const key = JSON.stringify([rule, ace.sid, ace.inherited_from ?? null]);
       if (seen.has(key)) return false;
       seen.add(key);
       return true;

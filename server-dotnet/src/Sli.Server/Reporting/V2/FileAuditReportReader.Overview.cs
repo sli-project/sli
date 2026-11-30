@@ -95,7 +95,7 @@ public sealed partial class FileAuditReportReader
     }
 
     private static async Task<Dictionary<string, JsonObject>> OverviewFactsAsync(ISemanticSession session,
-        JsonArray roots, DateTime from, DateTime to, CancellationToken ct)
+        JsonArray roots, DateTime from, DateTime to, bool scopedMassRows, CancellationToken ct)
     {
         var facts = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
         var configured = roots.OfType<JsonObject>().Where(r => r["catalog_configured"]?.GetValue<bool>() != false).ToArray();
@@ -104,13 +104,16 @@ public sealed partial class FileAuditReportReader
             // Newest-first cursors let us stop reading a root once its newest
             // critical finding is known, since no later page can outrank it.
             var remaining = configured.ToDictionary(ShareKey, StringComparer.Ordinal);
-            JsonNode? after = null;
+            var options = new JsonObject { ["omit_evidence"] = true };
             while (remaining.Count > 0)
             {
-                var result = (await session.QueryAsync("""
-                    select sli_plugin_file_audit.report_rows($1::jsonb,$2,$3,$4,null,true,null,null,$5::jsonb,200) as data
-                    """, ct, new JsonArray(remaining.Values.Select(r => r.DeepClone()).ToArray()),
-                    tab, from, to, after ?? new JsonObject()))[0]!["data"]!.AsObject();
+                var candidates = new JsonArray(remaining.Values.Select(r => r.DeepClone()).ToArray());
+                var response = tab == "mass-operations" && scopedMassRows
+                    ? await session.QueryAsync(ScopedMassRowsSql, ct, candidates, tab, from, to, null, true, null, null, options, 200)
+                    : await session.QueryAsync("""
+                        select sli_plugin_file_audit.report_rows($1::jsonb,$2,$3,$4,null,true,null,null,$5::jsonb,200) as data
+                        """, ct, candidates, tab, from, to, options);
+                var result = response[0]!["data"]!.AsObject();
                 if (result["service_filter_version"]?.GetValue<int>() != 1)
                     throw new ReportRequestException("file_audit_source_unreadable");
                 var items = Array(result["items"]).OfType<JsonObject>().ToArray();
@@ -124,8 +127,10 @@ public sealed partial class FileAuditReportReader
                         facts[key] = fact;
                     if (Text(row, "severity") == "critical") remaining.Remove(key);
                 }
-                if (!result.Flag("has_more") || result["after"] is not { } next || JsonNode.DeepEquals(after, next)) break;
-                after = next;
+                if (!result.Flag("has_more") || result["after"] is not JsonObject next
+                    || JsonNode.DeepEquals(options["at"], next["at"]) && JsonNode.DeepEquals(options["id"], next["id"])) break;
+                options["at"] = next["at"]?.DeepClone();
+                options["id"] = next["id"]?.DeepClone();
             }
         }
         foreach (var root in roots.OfType<JsonObject>())

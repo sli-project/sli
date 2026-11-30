@@ -8435,7 +8435,7 @@ export const en: Record<MessageKey, string> = {
   "file-audit.screen.local_service": "Local Service",
   "file-audit.screen.network_service": "Network Service",
   "file-audit.screen.problem": "Problem",
-  "file-audit.screen.problem_number": "#{id}",
+  "file-audit.screen.problem_number": "Problem #{id}",
   "file-audit.screen.audit": "Audit",
   "file-audit.resources.enabled": "Enabled",
   "file-audit.resources.disabled": "Not enabled",

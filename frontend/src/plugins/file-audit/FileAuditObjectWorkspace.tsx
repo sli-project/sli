@@ -8,7 +8,7 @@ import { t, type MessageKey } from "../../i18n";
 import { useEffectiveAccess } from "../../app/App";
 import { ReportDenied } from "../../app/report-v2/ReportDenied";
 import { FileAuditAclTable } from "./FileAuditAclTable";
-import { FileAuditComparison } from "./FileAuditComparison";
+import { equalObservations, FileAuditComparison } from "./FileAuditComparison";
 import { FileAuditObjectActivity } from "./FileAuditActivity";
 import { hostText } from "./FileAuditCells";
 import { fileAuditHref } from "./report";
@@ -99,6 +99,7 @@ export function FileAuditObjectWorkspace({ snapshotId: initialSnapshot, objectPa
   const comparisonDenied = comparisonQuery.data?.access?.allowed === false || comparisonQuery.data?.state === "denied"
     || comparisonQuery.error instanceof ApiResponseError && [401, 403].includes(comparisonQuery.error.status);
   const comparison = !comparisonDenied && comparisonQuery.data?.state !== "error" ? comparisonQuery.data?.detail?.comparison : undefined;
+  const unchanged = comparison?.state === "available" && equalObservations(comparison.before, comparison.after);
   const failure = comparisonQuery.isError || comparisonQuery.data?.state === "error";
   const missingObject = t("file-audit.workspace.object_missing", { path, time: stamp(detail?.snapshot.observed_at) });
   const events = new URLSearchParams(params);
@@ -194,7 +195,7 @@ export function FileAuditObjectWorkspace({ snapshotId: initialSnapshot, objectPa
         <Button aria-pressed={comparing} onClick={() => changeTab("changes", true)}>{t("file-audit.compare.title")}</Button>
       </div> : null}
       {detail && active === "changes" && !comparing ? <FileAuditObjectActivity key={path} tab="permission-changes" params={paramsKey} session={session} pageSize={pageSize}/> : null}
-      {detail && active === "changes" && comparing ? <>
+      {detail && active === "changes" && comparing ? unchanged ? <p role="status">{t("file-audit.compare.no_differences")}</p> : <>
         <FilterBar layout="inline" applyInline compact primaryKeys={["before", "after"]}
           fields={[
             { key: "before", kind: "select", label: t("file-audit.compare.before"), options: options.map(row =>

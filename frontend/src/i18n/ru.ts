@@ -8429,7 +8429,7 @@ export const ru = {
   "file-audit.screen.local_service": "Локальная служба",
   "file-audit.screen.network_service": "Сетевая служба",
   "file-audit.screen.problem": "Проблема",
-  "file-audit.screen.problem_number": "№{id}",
+  "file-audit.screen.problem_number": "Проблема №{id}",
   "file-audit.screen.audit": "Аудит",
   "file-audit.resources.enabled": "Включён",
   "file-audit.resources.disabled": "Не включён",

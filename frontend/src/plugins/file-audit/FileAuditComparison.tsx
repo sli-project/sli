@@ -12,11 +12,10 @@ const aclAt = (item: FileAuditObservation | undefined, layer: Layer) => layer ==
 export function equalObservations(before?: FileAuditObservation, after?: FileAuditObservation) {
   if (!before?.object || !after?.object || before.object.owner_sid !== after.object.owner_sid
       || before.object.sacl_protected !== after.object.sacl_protected) return false;
+  if (before.object.dacl.raw === null || after.object.dacl.raw === null) return false;
   return (["smb", "ntfs", "sacl"] as const).every(layer => {
     const oldAcl = aclAt(before, layer), newAcl = aclAt(after, layer);
-    if (layer === "sacl" && oldAcl?.state === "missing" && newAcl?.state === "missing") return true;
-    return oldAcl?.state === "complete" && newAcl?.state === "complete" && oldAcl.raw === newAcl.raw
-      && oldAcl.flags_raw === newAcl.flags_raw && aclDifferences(oldAcl, newAcl)?.every(row => row.change === "unchanged");
+    return oldAcl?.state === newAcl?.state && oldAcl?.raw === newAcl?.raw && oldAcl?.flags_raw === newAcl?.flags_raw;
   });
 }
 
@@ -36,7 +35,6 @@ export function FileAuditComparison({ comparison, pageSize: initialSize, eventsH
   const rows = useMemo(() => changes?.filter(row => (!onlyChanges || row.change !== "unchanged")
     && (!search || [row.before, row.after].flatMap(ace => ace ? [aceSubject(ace), ace.sid, ace.raw, aceRights(ace)] : [])
       .some(value => value?.toLocaleLowerCase().includes(search.toLocaleLowerCase())))) ?? [], [changes, onlyChanges, search]);
-  if (equalObservations(before, after)) return <p role="status">{t("file-audit.compare.no_differences")}</p>;
   const reset = () => { setPage(0); setSelected(null); };
   const labels = { ntfs: t("file-audit.acl.ntfs"), smb: t("file-audit.acl.smb"), owner: t("file-audit.workspace.owner"), sacl: t("file-audit.acl.sacl") };
   const rights = (ace?: AclDifference["before"]) => ace
