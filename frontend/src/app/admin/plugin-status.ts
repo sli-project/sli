@@ -37,9 +37,9 @@ export function useFileAuditResourceCounts(enabled: boolean, accessRevision: str
     queryKey: ["report-v2", "file-audit", "resource-counts", accessRevision, domain, timeZone],
     enabled, staleTime: 5_000, refetchInterval: 30_000, retry: false,
     queryFn: ({ signal }) => {
-      const params = new URLSearchParams({ period: "24h", source_kind: "server", limit: "1", tz: timeZone });
+      const params = new URLSearchParams({ period: "24h", source_kind: "server", inventory_only: "true", limit: "1", tz: timeZone });
       if (domain) params.set("file_server_domain", domain);
-      return api.reportV2Data("file-audit.overview", params, signal);
+      return api.reportV2Data("file-audit.audit-state", params, signal);
     },
   });
   if (!enabled || query.isError || query.data?.state === "denied" || query.data?.state === "error") return undefined;
@@ -73,7 +73,7 @@ export function moduleStatusText(item: PluginState, timeZone: string, serverCoun
         .filter((stamp): stamp is string => !!stamp && Number.isFinite(Date.parse(stamp)))
         .sort((left, right) => Date.parse(right) - Date.parse(left))[0] : undefined;
     const hours = lastData ? Math.floor((Date.now() - Date.parse(lastData)) / 3_600_000) : 0;
-    if (name) return hours > 0 ? t("plugins.status.checkAgentSince", { hours: formatNumber(hours), name })
+    if (name) return hours > 0 ? t("plugins.status.checkAgentSince", { hours: formatNumber(hours, { style: "unit", unit: "hour", unitDisplay: "long" }), name })
       : t("plugins.status.checkAgent", { name });
     return silentAgents.length ? t("plugins.silentAgents", { count: silentAgents.length }) : t("plugins.status.deliveryDelayed");
   }

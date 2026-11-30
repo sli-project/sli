@@ -56,7 +56,8 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
         var first = await production.RunOnceAsync(worker, ct);
         output.WriteLine($"First cycle with {backlog} historical events took {watch.Elapsed.TotalSeconds:F2}s");
         Assert.Equal(0, first.Number("failed"));
-        Assert.Equal(21, first["producer_backfill"].Number("live_queued"));
+        // The success remains journal context and is read directly as threshold evidence.
+        Assert.Equal(20, first["producer_backfill"].Number("live_queued"));
         Assert.True(watch.Elapsed < TimeSpan.FromMinutes(5));
         Assert.Equal(2L, await Count("""
             select count(*) from semantic_identity_attack_episodes_v301

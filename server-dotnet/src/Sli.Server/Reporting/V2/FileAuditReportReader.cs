@@ -103,6 +103,13 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                 && (context.Params["device_id"] is null || Text(r, "agent_id") == Text(context.Params, "device_id"))
                 && (selected.Count == 0 || selected.Any(x => x!.GetValue<string>() == ShareKey(r!))))
                 .Select(r => r!.DeepClone()).ToArray());
+            if (tab == "audit-state" && context.Action == "view" && serversOnly && context.Params.Text("inventory_only") == "true"
+                && context.Params["path"] is null && context.Params["employee"] is null && context.Params["operation"] is null)
+            {
+                var inventory = CatalogInventory(context, readRoots, after);
+                await session.CommitAsync(ct);
+                return Present(context, roots, inventory, tab, fileActivity);
+            }
             var from = DateTimeOffset.Parse(context.Params["period"]!["from_utc"]!.GetValue<string>(), CultureInfo.InvariantCulture).UtcDateTime;
             var to = WindowEnd(context);
             var overviewFacts = new Dictionary<string, JsonObject>();

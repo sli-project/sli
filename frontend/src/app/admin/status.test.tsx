@@ -110,6 +110,7 @@ it.each(["en", "ru"] as const)("shows the failed GPO source and observation time
   renderPage();
   const message = t("systemStatus.gpoSourceFailure", { source: t("systemStatus.gpoSource.acl") });
   const row = (await screen.findByText(message)).closest("tr")!;
+  expect(within(row).getByText(t("systemStatus.gpoAction"))).toBeTruthy();
   expect(within(row).getByText(agent.name)).toBeTruthy();
   expect(within(row).getByText(formatDateTime(observed, "UTC"))).toBeTruthy();
   expect(screen.getAllByText(message)).toHaveLength(1);

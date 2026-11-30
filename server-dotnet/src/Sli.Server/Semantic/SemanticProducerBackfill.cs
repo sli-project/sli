@@ -33,7 +33,7 @@ internal static class SemanticProducerBackfill
             var rows=await session.QueryAsync(sql,ct,mode,SemanticEvent.Version,take);
             var ids=rows.Select(x=>x.Number("id")).ToArray();
             if(ids.Length==0) return (0,0);
-            var selection=await SemanticProducer.ReadSelection(session,ids,mode,ct,live);
+            var selection=await SemanticProducer.ReadSelection(session,ids,mode,ct);
             int queued=await SemanticProducer.Enqueue(session,selection.Jobs,ct,live);
             await SemanticProducer.RecordDecisions(session,ids,mode,ct);
             return (ids.Length,queued);

@@ -125,7 +125,7 @@ public static class AgentControlEndpoints
                 ("POST", ConsoleTokens + "/revoke") => await management.RevokeConsoleTokenAsync(db, tx, body!.RootElement, actor, durable),
                 ("POST", "/api/v1/admin/agent-tokens") => await management.CreateTokenAsync(db, tx, body!.RootElement, actor, durable),
                 ("POST", "/api/v1/admin/agent-tokens/revoke") => await management.RevokeTokenAsync(db, tx, body!.RootElement, actor, durable),
-                ("POST", "/api/v1/admin/agents/policy") => await services.GetRequiredService<IAgentPolicyService>().UpdateControlAsync(db, tx, body!.RootElement, actor, durable),
+                ("POST", "/api/v1/admin/agents/policy") => await UpdatePolicyAsync(services, db, tx, body!.RootElement, actor, durable),
                 ("POST", "/api/v1/admin/agents/modules") => await services.GetRequiredService<AgentModuleAssignmentService>().AssignAsync(db, tx, body!.RootElement, actor, durable),
                 ("POST", "/api/v1/admin/agents/role") => await management.SetMachineRoleAsync(db, tx, body!.RootElement, actor, durable),
                 _ => await management.RevokeAsync(db, tx, body!.RootElement, actor, route.EndsWith("/disable", StringComparison.Ordinal), durable)
@@ -151,6 +151,15 @@ public static class AgentControlEndpoints
             else await DomainHttp.WriteUnexpectedAsync(context, context.RequestServices.GetRequiredService<ILogger<AgentManagementService>>(), error, ct, route);
         }
     }
+    private static Task<JsonElement> UpdatePolicyAsync(IServiceProvider services, NpgsqlConnection db, NpgsqlTransaction tx,
+        JsonElement body, string actor, CancellationToken ct)
+    {
+        var policy = services.GetRequiredService<IAgentPolicyService>();
+        return body.ValueKind == JsonValueKind.Object && body.TryGetProperty("collection_editor", out _)
+            ? services.GetRequiredService<AgentModuleAssignmentService>().UpdateCollectionAsync(db, tx, policy, body, actor, ct)
+            : policy.UpdateControlAsync(db, tx, body, actor, ct);
+    }
+
     private static string[] Values(HttpContext context, string key) => (context.Request.QueryString.Value is { Length: > 0 } query ? query[1..] : "")
         .Split('&').Select(pair => pair.Split('=', 2)).Where(pair => pair.Length == 2 && WebUtility.UrlDecode(pair[0]) == key)
         .Select(pair => WebUtility.UrlDecode(pair[1])).Where(value => value.Length > 0).ToArray();

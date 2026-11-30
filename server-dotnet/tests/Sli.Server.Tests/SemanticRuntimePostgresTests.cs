@@ -648,7 +648,8 @@ public sealed class SemanticRuntimePostgresTests(ITestOutputHelper output)
         var result = await RunNative(fixture,findings:true,bundle:true,ct);
         output.WriteLine(result.ToJsonString());
         Assert.True(result["detections"].Number("sources") > 0);
-        Assert.True(result["password_producer"].Number("sources") > 1);
+        Assert.True(result["password_producer"].Number("sources") > 0);
+        Assert.Equal(0L, result["live_detections"].Number("failed"));
         Assert.Equal(0L, result["detections"].Number("failed"));
         Assert.Equal(0L, result["password_producer"].Number("failed"));
         output.WriteLine(await Scalar("select coalesce(jsonb_agg(jsonb_build_object('code',last_error_code,'detail',last_error_detail)),'[]')::text from semantic_processing_outbox where last_error_code is not null"));

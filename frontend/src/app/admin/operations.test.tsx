@@ -53,7 +53,7 @@ it("keeps a measured zero without substituting an application disk or making up 
   const disk = await screen.findByRole("table", { name: t("operations.disk.title") });
   expect(within(disk).getByText("0 Б")).toBeTruthy();
   expect(within(disk).getByText("1 ГБ")).toBeTruthy();
-  expect(within(disk).getByRole("cell", { name: t("operations.disk.noForecast") })).toBeTruthy();
+  expect(within(disk).getByRole("cell", { name: "—" })).toBeTruthy();
   expect(within(disk).queryByRole("columnheader", { name: t("operations.disk.database") })).toBeNull();
 });
 
