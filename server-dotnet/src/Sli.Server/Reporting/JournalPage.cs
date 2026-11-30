@@ -260,7 +260,8 @@ internal static class JournalPage
                      or lower(journal_account) in ('nt authority'||chr(92)||'system','nt authority'||chr(92)||'система')
                      or (event_id in (4624,4625) and journal_logon_type='5')))
                 {(workstation ? "" : $"or ({NativeSecurity} and event_id=4688)")}
-                or (channel='System' and provider_name='Service Control Manager' and event_id in (7035,7036,7040,7045))
+                or (channel='System' and provider_name='Service Control Manager'
+                    and event_id in ({(workstation ? "7035,7036" : "7035,7036,7040,7045")}))
                 or lower(channel) like '%taskscheduler%',false)
             """ : "false";
         string workstationFields = workstation && security ? """
@@ -739,10 +740,14 @@ internal static class JournalPage
             recorderMatch = matchingRecorders.Length > 0;
             string witness = Fold("coalesce(h.actor,'')||' '||coalesce(h.target,'')||' '||coalesce(h.computer,'')"
                 + "||' '||coalesce(h.source,'')||' '||coalesce(h.method->>'$principals','')||' '||coalesce(h.fields->>'Workstation','')"
-                + "||' '||coalesce(h.fields->>'AccountName','')||' '||coalesce(h.fields->>'param5','')");
-            string textMatch = $"{witness} like ('%'||replace({term},'_',chr(92)||'_')||'%')";
+                + "||' '||coalesce(h.fields->>'CallerComputerName','')||' '||coalesce(h.fields->>'AccountName','')||' '||coalesce(h.fields->>'param5','')");
+            string textMatch = $"""
+                to_tsvector('pg_catalog.simple',public.journal_search_lexemes515({witness}))
+                    @@ plainto_tsquery('pg_catalog.simple',public.journal_search_lexemes515({term}))
+                and strpos({witness},{term})>0
+                """;
             filters.Add(recorderMatch
-                ? $"(h.method->>'$server_id'=any({Value(matchingRecorders)}) or {textMatch})"
+                ? $"(h.method->>'$server_id'=any({Value(matchingRecorders)}) or ({textMatch}))"
                 : textMatch);
         }
         string eligibility = filters.Count > 0 ? "and " + string.Join(" and ", filters) : "";

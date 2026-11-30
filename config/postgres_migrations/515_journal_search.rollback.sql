@@ -11,5 +11,6 @@ set local role adlog_storage_owner;
 
 drop index public.journal_cold_search515;
 drop index public.journal_hot_search515;
+drop function public.journal_search_lexemes515(text);
 delete from public.schema_migrations where version=515 and name='journal_search';
 commit;

@@ -139,10 +139,11 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
         {
             seed.Parameters.AddWithValue("end", end);
             await seed.ExecuteNonQueryAsync(ct);
+            await PostCollectionPostgres.Sql(db, "alter role adlog_storage_migrator login", ct);
         }
 
         string migration = MigrationDirectory.Read(515).Single(item => item.Version == 515).Path;
-        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await fixture.Pg.ApplyFileAsync(migration, "adlog_storage_migrator", ct);
 
         // The installed application reuses pooled connections across report reads.
         var settings = new NpgsqlConnectionStringBuilder(fixture.Dsn("adlog_user")) { Pooling = true };
@@ -159,7 +160,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
         using (var initialPage = await host.Client.GetAsync(request + "&limit=1", ct))
             Assert.True(initialPage.IsSuccessStatusCode, (await ReportFixture.Body(initialPage)).ToJsonString());
         var failures = new List<string>();
-        foreach (string term in new[] { "4688", "Administrator", "LAB-DC01" })
+        foreach (string term in new[] { "4688", "Administrator", "ministrat", "LAB-DC01" })
         {
             var clock = Stopwatch.StartNew();
             using var response = await host.Client.GetAsync(
@@ -187,7 +188,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
         Assert.NotEmpty(seeks);
         Assert.Contains(seeks.SelectMany(statement => PlanNodes(statement["Plan"]!)), node =>
             node["Node Type"]?.ToString() == "Bitmap Index Scan" &&
-            node["Index Cond"]?.ToString().Contains("casefold(", StringComparison.Ordinal) == true);
+            node["Index Cond"]?.ToString().Contains("@@", StringComparison.Ordinal) == true);
         double seekBlocks = seeks.Sum(statement => BlocksAccessed(statement["Plan"]!));
         output.WriteLine(FormattableString.Invariant($"Administrator seek: {seekBlocks:F0} blocks"));
         Assert.InRange(seekBlocks, 1, 1024);
