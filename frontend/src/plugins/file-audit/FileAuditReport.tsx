@@ -36,6 +36,7 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
     legacyFilter === "permission-changes" || legacyFilter === "access-denials" || legacyFilter === "out-of-hours" ? legacyFilter : requested));
   const [objectList, setObjectList] = useState(entrySearch.get("view") === "objects");
   const [compareMode, setCompareMode] = useState(entrySearch.get("mode") === "comparison");
+  const [permissionFiltersUsed, setPermissionFiltersUsed] = useState(false);
   const comparingList = view === "permission-changes" && compareMode;
   const tab = comparingList ? "permissions" : view;
   const activity = isFileActivityView(tab);
@@ -215,8 +216,9 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
   const reason = result?.coverage.reason;
   const scheduleMissing = reason === "schedule_not_configured";
   const canSetSchedule = access?.platform_owner || access?.capabilities.includes("access.manage");
-  const filtered = Boolean(values.path_search || values.path || values.account_search || values.source_instance_id
-    || values.operation || values.activity || selectedShares.length);
+  const filtered = Boolean(values.path_search || values.account_search || (tab === "permission-changes"
+    ? permissionFiltersUsed
+    : values.path || values.source_instance_id || values.operation || values.activity || selectedShares.length));
   const latest = typeof result?.coverage.latest_activity_at === "string"
     ? formatDateTime(result.coverage.latest_activity_at, timeZone, { seconds: true }) : null;
   const emptyMessage = scheduleMissing ? "file-audit.activity.no_schedule"
@@ -295,6 +297,7 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
             <FilterBar layout="inline" applyInline compact primaryKeys={activityFields.map(field => field.key)}
               fields={activityFields} values={filterValues}
               onApply={next => {
+                if (tab === "permission-changes") setPermissionFiltersUsed(true);
                 if (next.source_instance_id !== values.source_instance_id) {
                   selectServer(String(next.source_instance_id ?? ""));
                   return;
