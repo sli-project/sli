@@ -95,6 +95,7 @@ function Problems({ data, zone, showAssignment, queue, limit, page, fetching, ch
       <DataTable caption={title} columns={columns} rows={data.items} rowKey={(row) => String(row.id)}
         density="compact" showFooter={false} selectedKey={expanded}
         emptyContent={t("home.queue.empty")}
+        canActivateRow={(row) => row.observations.length > 0}
         onRowClick={(row) => setExpanded((current) => current === String(row.id) ? null : String(row.id))}
         renderExpandedRow={(row) => <div className="sli-ds-home-observations">
           {row.observations.length > 0 && <DataTable caption={row.observations_are_sample
