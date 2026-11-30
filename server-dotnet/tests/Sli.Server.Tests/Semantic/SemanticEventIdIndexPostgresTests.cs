@@ -78,11 +78,11 @@ public sealed class SemanticEventIdIndexPostgresTests(ITestOutputHelper output)
     private static async Task<(long[] Ids, long Buffers, long RowsRead, double Milliseconds)> Measure(NpgsqlConnection worker, CancellationToken ct)
     {
         await using var tx = await worker.BeginTransactionAsync(ct);
-        await using var query = new NpgsqlCommand(SemanticProducerBackfill.SelectionSql, worker, tx) { CommandTimeout = 0 };
+        await using var query = new NpgsqlCommand(SemanticBackfillLowerBoundTests.LegacySelectionSql, worker, tx) { CommandTimeout = 0 };
         query.Parameters.AddWithValue(SemanticRuntimeSettings.FindingsMode); query.Parameters.AddWithValue(SemanticEvent.Version); query.Parameters.AddWithValue(1000);
         var ids = new List<long>();
         await using (var reader = await query.ExecuteReaderAsync(ct)) while (await reader.ReadAsync(ct)) ids.Add(reader.GetInt64(0));
-        query.CommandText = "explain (analyze,buffers,format json) " + SemanticProducerBackfill.SelectionSql;
+        query.CommandText = "explain (analyze,buffers,format json) " + SemanticBackfillLowerBoundTests.LegacySelectionSql;
         var explained = JsonNode.Parse((string)(await query.ExecuteScalarAsync(ct))!)![0]!;
         var plan = explained["Plan"]!;
         long buffers = plan["Shared Hit Blocks"]!.GetValue<long>() + plan["Shared Read Blocks"]!.GetValue<long>();

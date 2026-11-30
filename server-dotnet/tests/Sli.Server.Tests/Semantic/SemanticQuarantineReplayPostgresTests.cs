@@ -81,7 +81,12 @@ public sealed class SemanticQuarantineReplayPostgresTests
         }
         else {
             await using var worker = await runtime.OpenAsync(ct);
-            Assert.Equal(1, (await SemanticProducerBackfill.RunAsync(worker, SemanticRuntimeSettings.FindingsMode, 10, ct)).Number("queued"));
+            // Use the attested source to create the job on the schema this test rolls back.
+            await using var tx = await worker.BeginTransactionAsync(ct);
+            var session = new SemanticSession(worker, tx);
+            var selection = await SemanticProducer.ReadSelection(session, [rows[0].EventId], SemanticRuntimeSettings.FindingsMode, ct);
+            Assert.Equal(1, await SemanticProducer.Enqueue(session, selection.Jobs, ct));
+            await tx.CommitAsync(ct);
         }
         await PostCollectionPostgres.Sql(owner, """
             update semantic_processing_outbox set status='quarantined',attempt_count=max_attempts,

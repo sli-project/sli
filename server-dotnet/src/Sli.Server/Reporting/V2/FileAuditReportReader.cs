@@ -62,6 +62,7 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                     to_regprocedure('public.file_action_group_page466(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as action_groups,
                     to_regprocedure('public.file_action_series488(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as action_series,
                     exists (select 1 from public.schema_migrations where version=507 and name='file_audit_report_reads') as action_batches,
+                    to_regprocedure('public.file_mass_rows508(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as scoped_mass_rows,
                     exists (select 1 from public.platform_settings where key='security.working_time' and value<>'' and value<>'null') as schedule_configured,
                     exists (select 1 from pg_attribute where attrelid='public.sli_agents'::regclass
                         and attname='machine_role' and not attisdropped) as agent_machine_role
@@ -129,7 +130,7 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                     if (context.Params.Text("show_all_resources") != "true")
                         readRoots = new JsonArray(audited.Select(root => root!.DeepClone()).ToArray());
                 }
-                overviewFacts = await OverviewFactsAsync(session, readRoots, from, to, ct);
+                overviewFacts = await OverviewFactsAsync(session, readRoots, from, to, discovery.Flag("scoped_mass_rows"), ct);
                 if (context.Params.Text("deviations_only") == "true")
                     readRoots = new JsonArray(readRoots.Where(root => overviewFacts.ContainsKey(ShareKey(root!))).Select(root => root!.DeepClone()).ToArray());
             }
@@ -157,7 +158,8 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                 var sql = tab == "overview" ? PermissionOverviewSql : actionGroups ? FileActionGroupsSql
                     : actionEpisodes || scheduled ? FileActionsSql
                     : tab is "actions" or "permission-changes" or "access-denials" ? PermissionChangesSql
-                    : MassRowsSql;
+                    : tab == "mass-operations" && discovery.Flag("scoped_mass_rows") && context.Params["path"] is null && operation is null
+                        ? ScopedMassRowsSql : MassRowsSql;
                 if (context.Params["activity"] is { } activity) options["activity"] = activity.DeepClone();
                 if (scheduled) options["record_unit"] = "normalized_action";
                 Task<JsonArray> ReadRows(JsonArray scopedRoots, JsonObject paging, int size, DateTime? since = null) => session.QueryAsync(sql, ct, scopedRoots, scheduled ? "actions" : tab, since ?? from, to,
@@ -165,7 +167,7 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                     Text(context.Params, "employee"), operation, paging, size);
                 data = objectView ? await ObjectRows(session, context, readRoots, after, discovery.Flag("action_series"), ct)
                     : burstScreen ? await ReadBurstScreenAsync(session, context, tab, readRoots, from, to, options,
-                        discovery.Flag("action_series"), discovery.Flag("action_batches"), ct)
+                        discovery.Flag("action_series"), discovery.Flag("action_batches"), discovery.Flag("scoped_mass_rows"), ct)
                     : screenRows ? await ReadScreenActions(session, context, tab, options, (paging, size) => ReadRows(readRoots, paging, size), calendar, ct)
                     : tab == "overview" && overviewFacts.Count > 0
                     ? await PrioritizedOverviewAsync(readRoots, overviewFacts, options, context.Paging.Limit,

@@ -10,13 +10,16 @@ public sealed partial class FileAuditReportReader
     private const string FileBurstUnit = "file_burst";
     internal const string MassRowsSql =
         "select sli_plugin_file_audit.report_rows($1::jsonb,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) as data";
+    internal const string ScopedMassRowsSql =
+        "select public.file_mass_rows508($1::jsonb,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) as data";
     internal const string LegacyActionGroupsSql =
         "select public.file_action_group_page466($1::jsonb,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) as data";
     internal const string ActionSeriesSql =
         "select public.file_action_series488($1::jsonb,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) as data";
 
     private static async Task<JsonObject> ReadBurstScreenAsync(ISemanticSession session, ReportQueryContext context,
-        string tab, JsonArray roots, DateTime from, DateTime to, JsonObject options, bool accessChecks, bool actionBatches, CancellationToken ct)
+        string tab, JsonArray roots, DateTime from, DateTime to, JsonObject options, bool accessChecks, bool actionBatches,
+        bool scopedMassRows, CancellationToken ct)
     {
         var scan = options.Copy();
         scan.Remove("at");
@@ -51,13 +54,10 @@ public sealed partial class FileAuditReportReader
             if (actionBatches && bulk) cursor["internal_batch"] = true;
             if (candidates) cursor["burst_partition"] = "candidates";
             if (checks && pathSearch is not null) cursor["path_search"] = pathSearch;
-            if (checks && pagedActions) cursor["checks_and_totals"] = true;
             while (true)
             {
                 var response = await Query(sql, sourceTab, checks ? exactPath : null, !checks || nested,
-                    checks ? pagedActions ? operation : "access_check" : null, cursor, actionBatches && bulk ? 4096 : 200);
-                if (checks && pagedActions)
-                    projectedTotal ??= Array(response["action_totals"]).Sum(row => row!["count"]!.GetValue<long>());
+                    checks ? "access_check" : null, cursor, actionBatches && bulk ? 4096 : 200);
                 rows.AddRange(Array(response["items"]).OfType<JsonObject>().Select(row => row.Copy()));
                 if (!response.Flag("has_more") || response["after"] is not JsonObject next) return rows;
                 cursor["at"] = next["at"]?.DeepClone();
@@ -69,12 +69,22 @@ public sealed partial class FileAuditReportReader
             bulk: true, candidates: pagedActions || actionBatches && tab == "mass-operations");
         var rows = BuildBurstRows(actions, rootPaths);
         if (tab == "mass-operations")
-            rows = MassRows(rows, await Read(MassRowsSql, tab), actions);
+            rows = MassRows(rows, await Read(scopedMassRows ? ScopedMassRowsSql : MassRowsSql, tab), actions);
 
         List<JsonObject> checks = [];
+        JsonObject? checksPage = null;
+        var limit = context.Paging.Limit;
         if (tab == "actions" && accessChecks && !changes && operation is null or "access_check")
         {
-            checks = (await Read(ActionSeriesSql, tab, checks: true, bulk: true)).Where(row => Text(row, "outcome") == "success").ToList();
+            if (pagedActions)
+            {
+                var checkOptions = options.Copy();
+                checkOptions["checks_and_totals"] = true;
+                checksPage = await Query(ActionSeriesSql, tab, exactPath, nested, operation, checkOptions, limit);
+                projectedTotal = Array(checksPage["action_totals"]).Sum(row => row!["count"]!.GetValue<long>());
+            }
+            else
+                checks = (await Read(ActionSeriesSql, tab, checks: true, bulk: true)).Where(row => Text(row, "outcome") == "success").ToList();
         }
 
         if (search is not null)
@@ -84,15 +94,16 @@ public sealed partial class FileAuditReportReader
         // separately, already filtered by path, without changing mass-operation grouping.
         var filtered = rows.Where(row => MatchesActivity(row, operation, changes, pathSearch ?? exactPath, nested))
             .Concat(checks).Where(row => search is null || Contains(row, "subject_name", search) || Contains(row, "subject_sid", search)).ToArray();
-        var limit = context.Paging.Limit;
         var regularOptions = options.Copy();
         regularOptions["burst_partition"] = "regular";
         var regular = pagedActions ? await Query(FileActionGroupsSql, "actions", exactPath, nested, operation, regularOptions, limit) : null;
-        var page = BurstPage(filtered.Concat(Array(regular?["items"]).OfType<JsonObject>()), options, limit);
+        var page = BurstPage(filtered.Concat(Array(regular?["items"]).OfType<JsonObject>())
+            .Concat(Array(checksPage?["items"]).OfType<JsonObject>()), options, limit);
         if (regular is not null)
         {
-            page["filtered_count"] = filtered.LongLength + regular["filtered_count"]!.GetValue<long>();
-            page["has_more"] = page.Flag("has_more") || regular.Flag("has_more");
+            page["filtered_count"] = filtered.LongLength + regular["filtered_count"]!.GetValue<long>()
+                + (checksPage?["filtered_count"]?.GetValue<long>() ?? 0);
+            page["has_more"] = page.Flag("has_more") || regular.Flag("has_more") || checksPage?.Flag("has_more") == true;
         }
         if (tab == "actions")
         {

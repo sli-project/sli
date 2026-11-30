@@ -8,7 +8,7 @@ import { localHref, patchedSearch, resetEvents, shortPath, sourceText, STATION_S
   type StationActivity, type StationDevice, type StationLogon, type StationProgram, type StationSeverity } from "./model";
 
 type ChangeSearch = (patch: Record<string, string | null>) => void;
-type HardwareFact = ActivityInterval & { id: string; severity: StationSeverity; title: string; object: string; count: number };
+type HardwareFact = ActivityInterval & { id: string; severity: StationSeverity; title: string; object: string; count: number; changes: HardwareChange[] };
 
 export function notableHardware(changes: HardwareChange[]): HardwareFact[] {
   const grouped = new Map<string, HardwareFact>();
@@ -17,10 +17,12 @@ export function notableHardware(changes: HardwareChange[]): HardwareFact[] {
     const id = JSON.stringify([change.section, change.component_id, change.field, change.kind, change.severity]);
     const previous = grouped.get(id);
     if (!previous) grouped.set(id, { id, title: hardwareChangeLabel(change), severity: change.severity, first: change.time, last: change.time,
-      count: 1, object: [change.component, change.field ? hardwareChangeValues(change) : null].filter(Boolean).join(" · ") });
+      count: 1, changes: [change], object: [change.component, change.field ? hardwareChangeValues(change) : null].filter(Boolean).join(" · ") });
     else {
       previous.count++;
+      previous.changes.push(change);
       if (Date.parse(change.time) < Date.parse(previous.first)) previous.first = change.time;
+      if (Date.parse(change.time) > Date.parse(previous.last)) previous.last = change.time;
     }
   }
   return [...grouped.values()];
@@ -66,46 +68,66 @@ export function ActivityTable({ tab, activity, hardware = [], search, timeZone, 
   switch (tab) {
     case "important": {
       const facts = (activity?.notable ?? []).map(row => {
-        const path = row.fact === "writable_program" || row.fact === "new_program";
-        const paths = (row.programs ?? (path && row.object ? [row.object] : [])).flatMap(value => sourceText(value) ?? []);
-        return { ...row, id: JSON.stringify([row.fact, row.object, row.first, row.last]), title: t(`workstations.activity.fact_${row.fact}`),
-          name: sourceText(row.object), action: row.fact, paths };
+        const executable = row.fact === "writable_program" || row.fact === "new_program" || row.fact === "appdata_programs";
+        const paths = (row.programs ?? (executable && row.object ? [row.object] : [])).flatMap(value => sourceText(value) ?? []);
+        const title = t(`workstations.activity.fact_${row.fact}`);
+        return { ...row, id: row.key ?? JSON.stringify([row.fact, row.object, row.first, row.last]), title,
+          name: executable && paths.length ? `${shortPath(paths[0])}${paths.length > 1 ? ` +${formatNumber(paths.length - 1)}` : ""}` : sourceText(row.object),
+          action: row.fact, paths, changes: [] as HardwareChange[] };
       });
       const rows = [...facts, ...hardware.map(row => ({ ...row, name: row.object, action: "hardware" as const, paths: [] as string[] }))].sort((a, b) => STATION_SEVERITIES.indexOf(a.severity) - STATION_SEVERITIES.indexOf(b.severity)
         || Date.parse(b.last) - Date.parse(a.last));
-      return <DataTable {...common} rows={rows} rowKey={row => row.id} expandedContent={row => row.id === expanded
-        ? <ul>{[...new Set(row.paths)].map(path => <li key={path} className="sli-workstations__path">{path}</li>)}</ul> : null} columns={[
+      const selected = rows.find(row => row.id === expanded);
+      const action = selected?.action === "service_installed"
+        ? selected.name && t("workstations.activity.action_service_installed", { service: selected.name, time: time(selected.last) })
+        : selected && t(`workstations.activity.action_${selected.action}`);
+      const toggle = (id: string) => setExpanded(current => current === id ? null : id);
+      const expand = (id: string, label: string) => <Button variant="ghost" aria-expanded={expanded === id}
+        onClick={event => { event.stopPropagation(); toggle(id); }}>{label}</Button>;
+      return <div className={selected ? "sli-ds-report__side" : undefined} data-size={selected ? "standard" : undefined}>
+        <div className="sli-ds-report__list"><DataTable {...common} rows={rows} rowKey={row => row.id}
+          selectedKey={expanded} onRowClick={row => toggle(row.id)} columns={[
         { key: "importance", label: t("workstations.activity.importance"), width: "11%", render: row => <SeverityBadge severity={row.severity}/> },
-        { key: "fact", label: t("workstations.activity.fact"), value: row => row.title },
-        { key: "object", label: t("workstations.activity.object"), render: row => row.paths.length
-          ? <Button variant="ghost" aria-expanded={expanded === row.id} onClick={() => setExpanded(expanded === row.id ? null : row.id)}>
-            {shortPath(row.paths[0])}{row.paths.length > 1 ? ` +${formatNumber(row.paths.length - 1)}` : ""}</Button>
-          : row.name },
-        { key: "action", label: t("workstations.activity.action"), width: "24%", value: row => t(`workstations.activity.action_${row.action}`) },
+        { key: "fact", label: t("workstations.activity.fact"), render: row => row.name ? row.title : expand(row.id, row.title) },
+        { key: "object", label: t("workstations.activity.object"), render: row => row.name ? expand(row.id, row.name) : null },
         ...interval,
         { key: "count", label: t("workstations.workspace.observations"), width: "10%", align: "end",
           render: row => labelledCount(row.count, "observations") },
-      ]}/>;
+      ]}/></div>
+        {selected ? <DetailDrawer open inline inlineDialog title={selected.title} subtitle={selected.name}
+          onClose={() => setExpanded(null)}>
+          <FactList facts={[
+            ...(selected.paths.length ? [{ label: t("workstations.activity.paths"), value:
+              <ul>{[...new Set(selected.paths)].map(path => <li key={path} className="sli-workstations__path">{path}</li>)}</ul> }] : []),
+            ...(selected.changes.length ? [{ label: t("workstations.hardware.history"), value:
+              <ul>{selected.changes.map(change => <li key={change.id}>{time(change.time)} · {hardwareChangeValues(change)}</li>)}</ul> }] : []),
+            ...(action ? [{ label: t("workstations.activity.action"), value: action }] : []),
+          ]}/>
+        </DetailDrawer> : null}</div>;
     }
     case "programs": {
       const programs = activity?.programs ?? [];
-      const selected = programs.find(row => row.path === selectedProgram);
-      const patch = { ...resetEvents, station_tab: "events", view: "all", program: selected?.path ?? null, failed_logons: null };
+      const selected = programs.find(row => row.name === selectedProgram);
+      const paths = selected?.paths?.length ? selected.paths : selected ? [selected.path] : [];
+      const patch = { ...resetEvents, station_tab: "events", view: "all",
+        program: selected ? paths.length > 1 ? selected.name : selected.path : null, failed_logons: null };
       const programImportance: TableColumn<StationProgram>[] = activity?.programs.some(row => row.severity) ? [
-        { key: "importance", label: t("workstations.activity.importance"), width: "11%",
+        { key: "importance", label: t("workstations.activity.importance"), width: "8rem",
           render: row => row.severity ? <SeverityBadge severity={row.severity}/> : null },
       ] : [];
-      return <><DataTable<StationProgram> {...common} rows={programs} rowKey={row => row.path} onRowClick={row => setSelectedProgram(row.path)} columns={[
+      return <div className={selected ? "sli-ds-report__side" : undefined} data-size={selected ? "standard" : undefined}>
+        <div className="sli-ds-report__list"><DataTable<StationProgram> {...common} rows={programs} rowKey={row => row.name}
+          onRowClick={row => setSelectedProgram(row.name)} selectedKey={selectedProgram} columns={[
         ...programImportance,
-        { key: "name", label: t("workstations.activity.program"), width: "23%", render: row =>
-          <Button variant="ghost" onClick={() => setSelectedProgram(row.path)}>{sourceText(row.name)}</Button> },
+        { key: "name", label: t("workstations.activity.program"), width: "16rem", render: row =>
+          <Button variant="ghost" onClick={() => setSelectedProgram(row.name)}>{sourceText(row.name)}</Button> },
         { key: "path", label: t("workstations.workspace.process_path"), value: row => shortPath(sourceText(row.path) ?? ""),
           width: "24%", hiddenByDefault: true },
-        ...interval,
-        { key: "starts", label: t("workstations.activity.starts"), kind: "number", width: "9%", value: row => row.count },
-        { key: "users", label: t("workstations.activity.users"), value: row => sourceText(row.users.join(", ")) },
-      ]}/>
-        {selected ? <DetailDrawer open title={sourceText(selected.name) ?? t("workstations.activity.program")} onClose={() => setSelectedProgram(null)}
+        ...interval.map(column => ({ ...column, width: "12rem" })),
+        { key: "starts", label: t("workstations.activity.starts"), kind: "number", width: "7rem", value: row => row.count },
+        { key: "users", label: t("workstations.activity.users"), wrap: true, value: row => sourceText(row.users.join(", ")) },
+      ]}/></div>
+        {selected ? <DetailDrawer open inline inlineDialog title={sourceText(selected.name) ?? t("workstations.activity.program")} onClose={() => setSelectedProgram(null)}
           footer={<a className="sli-ds-button" href={localHref(patchedSearch(search, patch))}
             onClick={event => followStationLink(event, () => update(patch))}>{t("workstations.workspace.events")}</a>}>
           <FactList facts={[
@@ -113,13 +135,17 @@ export function ActivityTable({ tab, activity, hardware = [], search, timeZone, 
             { label: t("workstations.activity.last"), value: time(selected.last) },
             { label: t("workstations.activity.computers"), value: stationName },
             { label: t("workstations.activity.starts"), value: formatNumber(selected.count) },
-            { label: t("workstations.workspace.process_path"), value: <span className="sli-workstations__path">{sourceText(selected.path)}</span> },
+            { label: t("workstations.activity.paths"), value: <ul>{paths.map(path =>
+              <li key={path} className="sli-workstations__path">{sourceText(path)}</li>)}</ul> },
           ]}/>
-        </DetailDrawer> : null}</>;
+        </DetailDrawer> : null}</div>;
     }
     case "logons":
       return <DataTable<StationLogon> {...common} rows={activity?.logons ?? []} rowKey={row => JSON.stringify([row.account, row.type])} columns={[
-        { key: "account", label: t("workstations.workspace.account"), value: row => sourceText(row.account) },
+        { key: "account", label: t("workstations.workspace.account"), value: row => {
+          const name = sourceText(row.account);
+          return name && !/^S-1-(?:\d+-)*\d+$/i.test(name.trim()) ? name : t("workstations.activity.account_unavailable");
+        } },
         { key: "type", label: t("workstations.workspace.logon_type"), value: row => {
           const type = logonTypes.find(code => code === row.type);
           return type ? t(`reports.v2.events.journal.logon_type.${type}`) : t("workstations.activity.unknown_type");
