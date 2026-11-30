@@ -229,6 +229,7 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
                 if (ids.Length == 0) return [];
                 var raw = await problemStore!.FindingsAsync(new(null, null, null, null,
                     null, null, null, ids, query.QueueLimit, false) {
+                    Population = "open",
                     QueueView = query.QueueFilter == "in_work" ? "active" : "open",
                     PageQueue = true, QueueList = true, GroupQueue = true,
                     QueueAssigneesVisible = queueIdentity, SeverityFirst = true, Timezone = query.TimeZone,

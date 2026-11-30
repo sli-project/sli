@@ -330,6 +330,11 @@ internal sealed class AdSecurityQuery
                          then event.fields end as operation_values
                 {joins} {auditJoin} {scope} and {sourceFilter} and event.day is null and event.id>0
             ), side_links as materialized ({sideEvents}
+            ), matched_side_ids as materialized (
+                select side_links.side_id
+                from side_links
+                join candidates main on main.event_db_id=side_links.main_id
+                where main.matches_filter
             ), grouped as materialized (
                 select candidates.*,tabs.tab,first_value(event_db_id) over batch as group_anchor,
                     count(*) over batch as repeat_count,min(time_created_utc) over batch as first_seen_utc,
@@ -339,8 +344,7 @@ internal sealed class AdSecurityQuery
                         and min(initiator_key) over batch=max(initiator_key) over batch as audit_batch_same_actor
                 from candidates cross join lateral (values ('all'),(change_view)) tabs(tab)
                 where matches_filter and not exists(
-                    select 1 from side_links join candidates main on main.event_db_id=main_id
-                    where side_id=candidates.event_db_id and main.matches_filter
+                    select 1 from matched_side_ids excluded where excluded.side_id=candidates.event_db_id
                 )
                 window batch as (partition by tab,audit_problem_id,event_id,
                     case when audit_problem_id is null then server_id end,
