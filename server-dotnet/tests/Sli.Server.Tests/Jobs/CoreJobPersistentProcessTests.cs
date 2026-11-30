@@ -61,8 +61,10 @@ public class CoreJobPersistentProcessTests
         var pids = new HashSet<int>();
         await using var children = new CoreJobProcess.Persistent((_, purpose) => Probe(purpose));
         var job = CoreJobTests.Job();
+        // Only a changed budget matters here; a loaded runner's child must not trip the memory cap.
+        job["budget"]!["memory_bytes"] = 1L << 40;
         pids.Add((await children.RunAsync(job, "handler", TimeSpan.Zero, null, TestContext.Current.CancellationToken))["pid"]!.GetValue<int>());
-        job["budget"]!["memory_bytes"] = 268435455L;
+        job["budget"]!["memory_bytes"] = (1L << 40) - 1;
         pids.Add((await children.RunAsync(job, "handler", TimeSpan.Zero, null, TestContext.Current.CancellationToken))["pid"]!.GetValue<int>());
         job["handler_id"] = "radius-acquisition";
         pids.Add((await children.RunAsync(job, "handler", TimeSpan.Zero, null, TestContext.Current.CancellationToken))["pid"]!.GetValue<int>());
