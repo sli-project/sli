@@ -702,7 +702,7 @@
     "config/postgres_migrations/517_password_threshold_catchup.rollback.sql": "098b1ce29ab14c57b95985b8ad78f79db986c4e236147ce7956acecb96d5eebf",
     "config/postgres_migrations/517_password_threshold_catchup.sql": "9d4eac6bda48e4cd8620e30b7360a5775462a40aa09532f69f7d274ddf1ea542",
     "config/postgres_migrations/518_journal_search.rollback.sql": "769bc735c52dee22943db2bf8828a7ef4d807353dbe3ad8799a0372f7f1b8b3a",
-    "config/postgres_migrations/518_journal_search.sql": "8179addd98f1df67ed0164a329becb96cc77529707a28a09ff75c52947748130",
+    "config/postgres_migrations/518_journal_search.sql": "ec2780e301cd2da396c673827db8a73ce44a743a2c4bb763882b89fcbe7fad19",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   },

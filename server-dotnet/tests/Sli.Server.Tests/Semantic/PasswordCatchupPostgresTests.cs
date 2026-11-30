@@ -26,9 +26,10 @@ public sealed class PasswordCatchupPostgresTests(ITestOutputHelper output)
         {
             await using var fixture = new SqlPostgresFixture();
             await fixture.StartAsync(ct);
-            string migration = Assert.Single(await fixture.RollbackAfterAsync(516, ct));
+            string[] rolledBack = await fixture.RollbackAfterAsync(516, ct);
+            string migration = Assert.Single(rolledBack, file => Path.GetFileName(file) == "517_password_threshold_catchup.sql");
             if (upgrade)
-                await fixture.Pg.ApplyFileAsync(Path.Combine(Path.GetDirectoryName(migration)!, "517_password_threshold_catchup.sql"), null, ct);
+                await fixture.Pg.ApplyFileAsync(migration, null, ct);
 
             await using var owner = await fixture.Pg.OpenAsync(ct);
             var first = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: start, eventKinds: [4625]);

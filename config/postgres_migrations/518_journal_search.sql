@@ -35,5 +35,10 @@ create index journal_cold_search518 on public.event_cold_facts using gin
         ||' '||coalesce(fields->>'CallerComputerName','')||' '||coalesce(fields->>'AccountName','')||' '||coalesce(fields->>'param5',''))
         collate pg_catalog.pg_unicode_fast))));
 
+-- ANALYZE would build trigrams for every sampled row; the planner's default
+-- text-match selectivity already prefers these indexes.
+alter index public.journal_hot_search518 alter column 1 set statistics 0;
+alter index public.journal_cold_search518 alter column 1 set statistics 0;
+
 insert into public.schema_migrations(version,name) values (518,'journal_search');
 commit;
