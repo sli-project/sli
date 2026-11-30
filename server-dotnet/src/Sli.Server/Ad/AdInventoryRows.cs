@@ -60,10 +60,22 @@ internal static class AdInventoryRows
         foreach (var (field, bit) in new[] { ("passwordNotRequired", 0x20L), ("allowReversiblePasswordEncryption", 0x80L), ("passwordNeverExpires", 0x10000L), ("smartcardLogonRequired", 0x40000L), ("accountNotDelegated", 0x100000L), ("doesNotRequirePreAuth", 0x400000L) })
             if (user["userAccountControl"]?.ToString() is {} text && text.Length>0 && text.All(c=>c is >= '0' and <= '9') && long.TryParse(text, out long uac)) user[field] = (uac & bit) != 0;
             else user[field]=Bool(user[field]);
-        var classes = (user["objectClasses"] as JsonArray ?? []).Select(n => n!.ToString().ToLowerInvariant()).ToHashSet();
-        user["servicePrincipalNames"]=Array((user["servicePrincipalNames"] is JsonArray spns?spns:new JsonArray(user["servicePrincipalNames"]?.DeepClone())).Where(s=>s?.GetValueKind()==System.Text.Json.JsonValueKind.String&&!string.IsNullOrWhiteSpace(s.ToString())).Select(s=>s!.ToString()));
-        user["serviceAccountType"] = classes.Contains("msds-groupmanagedserviceaccount") ? "gmsa" : classes.Contains("msds-managedserviceaccount") ? "msa" : user["servicePrincipalNames"] is JsonArray { Count: > 0 } ? "spn" : null;
+        user["servicePrincipalNames"] = Array(ServicePrincipalNames(user));
+        user["serviceAccountType"] = ServiceAccountType(user);
     }
+
+    internal static string? ServiceAccountType(JsonObject user)
+    {
+        var classes = (user["objectClasses"] as JsonArray ?? []).Select(n => n!.ToString().ToLowerInvariant()).ToHashSet();
+        if (classes.Contains("msds-groupmanagedserviceaccount")) return "gmsa";
+        if (classes.Contains("msds-managedserviceaccount")) return "msa";
+        return ServicePrincipalNames(user).Any() ? "spn" : null;
+    }
+
+    private static IEnumerable<string> ServicePrincipalNames(JsonObject user) =>
+        (user["servicePrincipalNames"] is JsonArray spns ? spns : new JsonArray(user["servicePrincipalNames"]?.DeepClone()))
+        .Where(s => s?.GetValueKind() == System.Text.Json.JsonValueKind.String && !string.IsNullOrWhiteSpace(s.ToString()))
+        .Select(s => s!.ToString());
     internal static (JsonNode? Value, string? Source) Activity(JsonObject user)
     {
         string? state = user["sourceStates"]?["exact_last_logon"]?.Text("status"); DateTimeOffset? exact = Date(user["exactLastLogon"]), stamp = Date(user["lastLogonTimestamp"]);
