@@ -28,6 +28,30 @@ def test_installer_failure_reports_only_a_known_reason(tmp_path, line, reason):
     assert line not in json.dumps(normalized)
 
 
+def test_installer_dependency_report_retains_only_bounded_package_fields(tmp_path):
+    log = tmp_path / "install.log"
+    log.write_text(
+        " python3-psycopg:amd64 : Depends: libpq5 (>= 17.0) but 16.4-1 is to be installed\n"
+        " sli : Depends: postgresql-18 but it is not going to be installed\n"
+        "E: Unmet dependencies.\n"
+        "unrelated installer message\n",
+        encoding="utf-8",
+    )
+    checks = beta_acceptance.probe("a" * 40, log, "installer", 3, time.monotonic())
+    checks["install"]["dependencies"].append({"package": "https://example.invalid/private-path", "dependency": "libpq5",
+                                              "relation": None, "required": None, "selected": None})
+    guest = tmp_path / "guest.json"
+    guest.write_text(json.dumps(checks), encoding="utf-8")
+
+    actual = beta_acceptance.read_guest_results(guest)["install"]
+    assert actual["dependencies"] == [
+        {"package": "python3-psycopg:amd64", "dependency": "libpq5", "relation": ">=", "required": "17.0", "selected": "16.4-1"},
+        {"package": "sli", "dependency": "postgresql-18", "relation": None, "required": None, "selected": None},
+    ]
+    assert "unrelated installer message" not in json.dumps(actual)
+    assert "private-path" not in json.dumps(actual)
+
+
 def test_quiet_home_requires_an_observed_count():
     with pytest.raises(beta_acceptance.CheckFailed):
         beta_acceptance.quiet_counts({"problems": {"open_count": None}}, None)

@@ -12,6 +12,7 @@ import ssl
 import time
 from dataclasses import dataclass
 from http.cookies import CookieError, SimpleCookie
+from itertools import islice
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
@@ -63,6 +64,17 @@ INSTALL_FAILURES = (
     ("installer_apt_dependencies", r"^E: (?:Unable to correct problems|.*has no installation candidate|Unmet dependencies)"),
     ("installer_dpkg", r"^(?:dpkg(?:-deb)?: error|E: Sub-process /usr/bin/dpkg returned an error code)"),
     ("installer_apt", r"^E: "),
+)
+
+APT_PACKAGE = r"[a-z0-9][a-z0-9+.-]{0,63}(?::[a-z0-9-]{1,12})?"
+APT_VERSION = r"[0-9][A-Za-z0-9.+:~_-]{0,63}"
+APT_RELATION = r"<<|<=|=|>=|>>"
+APT_DEPENDENCY_LIMIT = 8
+APT_DEPENDENCY_LINE = re.compile(
+    rf"^[ \t]*(?P<package>{APT_PACKAGE})[ \t]*:[ \t]*(?:Pre-)?Depends: (?P<dependency>{APT_PACKAGE})"
+    rf"(?: \((?P<relation>{APT_RELATION}) (?P<required>{APT_VERSION})\))?"
+    rf"(?: but (?P<selected>{APT_VERSION}) is (?:to be installed|installed))?",
+    re.MULTILINE,
 )
 
 
@@ -256,15 +268,22 @@ def installer_failure(install_log):
     try:
         output = install_log.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return "installer"
-    return next((reason for reason, pattern in INSTALL_FAILURES if re.search(pattern, output, re.MULTILINE)), "installer")
+        return {"reason": "installer"}
+    reason = next((reason for reason, pattern in INSTALL_FAILURES if re.search(pattern, output, re.MULTILINE)), "installer")
+    result = {"reason": reason}
+    if reason == "installer_apt_dependencies":
+        dependencies = [match.groupdict() for match in islice(APT_DEPENDENCY_LINE.finditer(output), APT_DEPENDENCY_LIMIT)]
+        if dependencies:
+            result["dependencies"] = dependencies
+    return result
 
 
 def probe(commit, install_log, phase, commands, started):
     checks = blank_results("not_reached")
     install, login, quiet = (checks[key] for key in METRICS)
-    reason = installer_failure(install_log) if phase == "installer" else phase
-    install.update(reason=reason, commands=commands, elapsed_ms=elapsed_ms(started))
+    install.update(reason=phase, commands=commands, elapsed_ms=elapsed_ms(started))
+    if phase == "installer":
+        install.update(installer_failure(install_log))
     if phase != "readiness":
         return checks
     try:
@@ -302,8 +321,25 @@ def probe(commit, install_log, phase, commands, started):
     return checks
 
 
+def validated_dependencies(items):
+    if not isinstance(items, list) or len(items) > APT_DEPENDENCY_LIMIT:
+        return []
+    patterns = {"package": APT_PACKAGE, "dependency": APT_PACKAGE, "relation": APT_RELATION,
+                "required": APT_VERSION, "selected": APT_VERSION}
+    valid = []
+    for item in items:
+        if not isinstance(item, dict) or set(item) != set(patterns):
+            continue
+        if item["package"] is None or item["dependency"] is None:
+            continue
+        if all(value is None or isinstance(value, str) and re.fullmatch(patterns[key], value)
+               for key, value in item.items()):
+            valid.append(item)
+    return valid
+
+
 def read_guest_results(path):
-    # The virtio channel is guest-controlled. Publish only known statuses, reason codes and numbers.
+    # The virtio channel is guest-controlled. Publish only known codes, numbers and bounded package fields.
     with path.open("rb") as stream:
         guest = json.loads(stream.read(8192))
     checks = {}
@@ -313,6 +349,10 @@ def read_guest_results(path):
         require((status == "pass" and reason is None) or (status == "fail" and reason in NOTES))
         require(all(row[key] is None or natural(row[key]) for key in metrics))
         checks[name] = {"status": status, "reason": reason, **{key: row[key] for key in metrics}}
+        if name == "install" and status == "fail" and reason == "installer_apt_dependencies":
+            dependencies = validated_dependencies(row.get("dependencies"))
+            if dependencies:
+                checks[name]["dependencies"] = dependencies
     return checks
 
 
