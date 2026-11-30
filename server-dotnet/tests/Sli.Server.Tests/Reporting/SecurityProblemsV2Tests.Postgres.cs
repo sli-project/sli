@@ -58,6 +58,9 @@ public sealed partial class SecurityProblemsV2Tests
                         domain_id bigint,server_id bigint,target_user_sid text,subject_user_sid text,membership_member_sid text,channel text,identity_provider text,
                         target_domain_name text,target_user_name text,subject_user_name text,ip_address text,workstation_name text,
                         event_record_id bigint,hostname text,evidence_role text,note text);
+                    create table finding_event_copies337(finding_id bigint,event_id bigint,time_created_utc timestamptz,
+                        evidence_role text, method jsonb, fields jsonb, source text,
+                        primary key(finding_id,time_created_utc,event_id,evidence_role));
                     create table finding_status_history(id bigint,finding_id bigint,old_status text,new_status text,changed_at timestamptz,changed_by text,note text);
                     create function is_semantic_finding_published_v1(bigint) returns boolean language sql as $$select published from findings_active where id=$1$$;
                     create function semantic_finding_in_domains_v265(bigint,bigint[]) returns boolean language sql as $$select $2 is null or domain_id=any($2) from findings_active where id=$1$$;
@@ -269,19 +272,21 @@ public sealed partial class SecurityProblemsV2Tests
     }
 
     [Fact]
-    public async Task Successful_logon_precedes_failed_attempts_across_evidence_pages()
+    public async Task Evidence_starts_with_the_first_event_and_keeps_the_successful_logon_visible()
     {
         await using var pg = await Pg.Start();
         await pg.Sql("""
             update findings_active set rule_code='semantic.qw.password-brute-force' where id=7;
             insert into finding_event_details337(finding_id,event_db_id,event_id,time_created_utc,evidence_role,target_user_name,workstation_name)
-            values (7,10,4625,'2026-10-01T00:00:00Z','primary','fixture-admin',null),
-                   (7,11,4776,'2026-10-01T00:00:01Z','primary','fixture-admin','client.example.test'),
+            values (7,15,4625,'2026-10-01T00:00:00Z','primary','fixture-admin',null),
+                   (7,11,4776,'2026-10-01T00:00:01Z','primary','fixture-admin','-'),
                    (7,12,4624,'2026-10-01T00:00:02Z','primary','fixture-admin','client.example.test');
+            insert into finding_event_copies337(finding_id,event_id,time_created_utc,evidence_role,fields)
+            values(7,11,'2026-10-01T00:00:01Z','primary','{"Workstation":"client.example.test"}');
             """);
         var context = Context(limit: 1) with { FieldAccess = _ => true };
         var reader = new SecurityProblemsReader(pg.Repository, pg.Evidence);
-        foreach (int id in new[] { 4624, 4625, 4776 })
+        foreach (int id in new[] { 4625, 4624, 4776 })
         {
             var page = await reader.DetailAsync(context, "7", Ct);
             var item = Assert.Single(page["items"]!.AsArray())!;
@@ -332,7 +337,7 @@ public sealed partial class SecurityProblemsV2Tests
             cursor=new() { ["version"]=2,["position"]=page["next_position"]!.DeepClone(),["watermark"]=page["watermark"]!.DeepClone() };
             Assert.True(seen.Count<5);
         } while(true);
-        Assert.Equal(new[]{"1:primary:1","1:secondary:1","1:primary:2","2:primary:1"},seen);
+        Assert.Equal(new[]{"1:primary:1","1:secondary:1","2:primary:1","1:primary:2"},seen);
     }
 
     [Fact]

@@ -5080,6 +5080,10 @@
         "hidden": true,
         "options": [
           {
+            "value": "true",
+            "label": "Да"
+          },
+          {
             "value": "false",
             "label": "Нет"
           }

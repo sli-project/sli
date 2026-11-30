@@ -94,7 +94,8 @@ public static class ProblemPresentation
     {
         var present = ProblemJson.Array(facts?["address_members"] ?? facts?["addresses"] ?? aliases?["addresses"])
             .Select(ProblemJson.Text).Append(ProblemJson.Text(facts?["source"]));
-        var observed = ProblemJson.Array(finding["queue_attack_addresses"]).Select(ProblemJson.Text);
+        var observed = ProblemJson.Bool(facts?["source_attack"]) ? Enumerable.Empty<string>()
+            : ProblemJson.Array(finding["queue_attack_addresses"]).Select(ProblemJson.Text);
         var addresses = observed.Concat(present)
             .Select(value => System.Net.IPAddress.TryParse(value, out var ip)
                 && !System.Net.IPAddress.IsLoopback(ip) && !ip.Equals(System.Net.IPAddress.Any) && !ip.Equals(System.Net.IPAddress.IPv6Any)
