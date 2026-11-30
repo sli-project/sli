@@ -80,7 +80,7 @@ public sealed class WorkstationActivityTests
     {
         var report = Read(Event(4688) with { Path = path, Signed = signed, DriveType = drive });
         Assert.Equal(severity, report.Importance(1, null));
-        Assert.Equal(severity, Assert.Single(report.Programs).Severity);
+        Assert.Equal(severity == "high" ? severity : null, Assert.Single(report.Programs).Severity);
         if (severity is null or "low") Assert.Empty(report.Notable);
         else Assert.Equal(severity, Assert.Single(report.Notable).Severity);
     }
@@ -99,6 +99,7 @@ public sealed class WorkstationActivityTests
         var program = Assert.Single(report.Programs);
         Assert.Equal("example.exe", program.Name);
         Assert.Equal(2, program.Count);
+        Assert.Equal([current, old], program.Paths);
     }
 
     [Theory]
@@ -134,8 +135,9 @@ public sealed class WorkstationActivityTests
         Assert.DoesNotContain(report.Notable, row => row.Severity == "high");
         var appData = Assert.Single(report.Notable);
         Assert.Equal("appdata_programs", appData.Fact);
-        Assert.Equal(5, appData.Programs!.Length);
+        Assert.Equal(6, appData.Programs!.Length);
         Assert.Equal(31, appData.Count);
+        Assert.All(report.Programs, program => Assert.Null(program.Severity));
         Assert.Equal(9, report.Programs.Length);
         Assert.Equal(2, Assert.Single(report.Programs, row => row.Name == "claude.exe").Count);
         Assert.Equal(55, Assert.Single(report.Programs, row => row.Name == "bash.exe").Count);
@@ -166,6 +168,20 @@ public sealed class WorkstationActivityTests
         Assert.Empty(failures.EventIds);
         Assert.Equal(["retained-group"], failures.SummaryKeys);
         Assert.Equal([user], Assert.Single(report.Programs).Users);
+    }
+
+    [Fact]
+    public void Resolves_a_retained_sid_to_the_unique_bare_name_in_the_same_station_history()
+    {
+        const string sid = "S-1-5-21-100000001-200000002-300000003-1001";
+        var success = Event(4624, 1, 1) with { Account = "alex", AccountSid = sid, LogonType = "2" };
+        var failure = Event(4625, 2, 2) with { Account = sid, AccountSid = sid, LogonType = "2", Count = 3 };
+        var logon = Assert.Single(Read(success, failure).Logons);
+        Assert.Equal("alex", logon.Account);
+        Assert.Equal(4, logon.Count);
+        Assert.Equal([2L], Read(success, failure).Failures(logon.FailureKey!)!.EventIds);
+        var conflict = Event(4624, 3, 3) with { Account = "EXAMPLE\\sam", AccountSid = sid, LogonType = "2" };
+        Assert.Equal(3, Read(success, failure, conflict).Logons.Length);
     }
 
     [Fact]
@@ -254,7 +270,7 @@ public sealed class WorkstationActivityTests
     {
         var report = Read(Event(4688, 1, 2) with { Path = @"C:\Tools\editor.exe", Account = "alex" },
             Event(4688, 3, 3) with { Path = @"c:\tools\EDITOR.exe", Account = "ALEX" },
-            Event(4688, 4, 4) with { Path = @"C:\Tools\editor.exe", Account = "sam" },
+            Event(4688, 4, 4) with { Path = @"D:\Other\editor.exe", Account = "sam" },
             Event(4688, 2, 5) with { Path = @"C:\Temp\example.exe" });
 
         Assert.True(report.Programs[0].Writable);
@@ -264,6 +280,7 @@ public sealed class WorkstationActivityTests
         Assert.Equal(Start.AddMinutes(4), editor.Last);
         Assert.Equal(3, editor.Count);
         Assert.Equal(["alex", "sam"], editor.Users);
+        Assert.Equal([@"C:\Tools\editor.exe", @"D:\Other\editor.exe"], editor.Paths);
     }
 
     [Fact]

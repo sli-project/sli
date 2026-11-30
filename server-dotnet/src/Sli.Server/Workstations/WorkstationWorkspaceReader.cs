@@ -269,9 +269,9 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
                 if (station["journal_available"]!.GetValue<bool>() && (part != "events" || c.Params["failed_logons"] is not null))
                     activity = await WorkstationActivityReader.ReadAsync(db, c, station, journal.ShortRetentionBoundary, ct,
                         aggregateLaunches: part == "activity", logonsOnly: part == "events");
-                if (part == "activity" && station["journal_available"]!.GetValue<bool>()
-                    && (await HighCountsAsync(db, c, [station], ct)).TryGetValue(station.Text("station_id")!, out int highCount))
+                if (part == "activity" && activity is { HasObservations: true })
                 {
+                    int highCount = activity.Notable.Count(fact => fact.Severity == "high");
                     station["high_count"] = highCount;
                     result["items"]![0]!["high_count"] = highCount;
                 }
