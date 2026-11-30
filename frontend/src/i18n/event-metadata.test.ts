@@ -27,6 +27,7 @@ it("translates DC catalog title/summary codes, including contextual assessments"
       expect(en[key], key).toBeTypeOf("string");
       expect(eventSemanticText(`${code}.${field}`, "Changed server wording"), key).toBe(en[key]);
       expect(en[key], key).not.toMatch(/[А-Яа-яЁё]/);
+      if (field === "title") expect(ru[key], key).toMatch(/[А-Яа-яЁё]/);
     }
   }
   expect(eventSemanticText("uncatalogued.title", "fallback")).toBe("Event not yet interpreted by the catalog");
@@ -41,6 +42,15 @@ it.each([
   expect(eventSemanticText(code, "Server title")).toBe(english);
   setLocale("ru");
   expect(eventSemanticText(code, "Server title")).toBe(russian);
+});
+
+it.each([
+  ["Microsoft-Windows-PowerShell/Operational:Microsoft-Windows-PowerShell:4103", "Зафиксирован вызов команды модуля PowerShell"],
+  ["Microsoft-Windows-PowerShell/Operational:Microsoft-Windows-PowerShell:4104", "Зафиксирован блок скрипта PowerShell"],
+  ["Security:Microsoft-Windows-Security-Auditing:4772", "Зарезервированный код ошибки запроса билета Kerberos TGT"],
+])("preserves the scope of the Windows observation in the Russian title for %s", (code, russian) => {
+  setLocale("ru");
+  expect(eventSemanticText(`${code}.title`, "Server title")).toBe(russian);
 });
 
 it.each([
