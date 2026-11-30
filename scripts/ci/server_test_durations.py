@@ -3,6 +3,8 @@
 Pass one directory per successful main push for .NET, containing all of its
 shard XMLs. Use --kind postgres for successful Python PostgreSQL matrix runs.
 The resulting JSON maps .NET class names (or Python test paths) to seconds.
+With --split-over, .NET classes longer than that many seconds are listed
+per method instead, so one long class can be spread over several runners.
 """
 from __future__ import annotations
 
@@ -15,7 +17,7 @@ from statistics import median
 import xml.etree.ElementTree as ET
 
 
-def run_durations(reports: list[Path], kind: str) -> Counter:
+def run_durations(reports: list[Path], kind: str, *, methods: bool = False) -> Counter:
     totals: Counter = Counter()
     for report in reports:
         root = ET.parse(report).getroot()
@@ -45,6 +47,8 @@ def run_durations(reports: list[Path], kind: str) -> Counter:
                 if case.find("skipped") is not None:
                     continue
             name = case.get(key)
+            if methods and name:
+                name = f"{name}.{case.get('method')}"
             seconds = float(case.attrib["time"])
             if not name or not math.isfinite(seconds) or seconds < 0:
                 raise ValueError(f"Invalid case duration or missing {key} in {report}")
@@ -55,11 +59,14 @@ def run_durations(reports: list[Path], kind: str) -> Counter:
     return totals
 
 
-def build_durations(runs: list[Path], kind: str, *, expected_shards: int | None = None) -> dict[str, float]:
+def build_durations(
+    runs: list[Path], kind: str, *, expected_shards: int | None = None, split_over: float | None = None,
+) -> dict[str, float]:
     distinct_runs = {run.resolve() for run in runs}
     if len(distinct_runs) < 3 or len(distinct_runs) != len(runs):
         raise ValueError("Supply at least three distinct run directories")
     samples: dict[str, list[float]] = defaultdict(list)
+    method_samples: dict[str, list[float]] = defaultdict(list)
     seen_reports = set()
     for run in runs:
         reports = sorted(run.rglob("*.xml"))
@@ -71,18 +78,35 @@ def build_durations(runs: list[Path], kind: str, *, expected_shards: int | None 
         seen_reports.update(paths)
         for name, seconds in run_durations(reports, kind).items():
             samples[name].append(seconds)
-    return {name: round(median(seconds), 6) for name, seconds in sorted(samples.items())}
+        if split_over is not None and kind == "dotnet":
+            for name, seconds in run_durations(reports, kind, methods=True).items():
+                method_samples[name].append(seconds)
+    durations = {name: round(median(seconds), 6) for name, seconds in samples.items()}
+    if split_over is not None:
+        # The shard planner can spread a long class across runners only when
+        # it knows the seconds of each method.
+        for name, seconds in method_samples.items():
+            owner = name.rsplit(".", 1)[0]
+            if samples.get(owner) and median(samples[owner]) > split_over:
+                durations[name] = round(median(seconds), 6)
+        for owner in {name.rsplit(".", 1)[0] for name in method_samples}:
+            if owner in durations and median(samples[owner]) > split_over:
+                del durations[owner]
+    return dict(sorted(durations.items()))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kind", choices=("dotnet", "postgres"), default="dotnet")
     parser.add_argument("--expected-shards", type=int, help="Require this many XML reports per run")
+    parser.add_argument("--split-over", type=float, help="List each method of .NET classes longer than these seconds")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("runs", nargs="+", type=Path)
     args = parser.parse_args()
     try:
-        durations = build_durations(args.runs, args.kind, expected_shards=args.expected_shards)
+        durations = build_durations(
+            args.runs, args.kind, expected_shards=args.expected_shards, split_over=args.split_over,
+        )
     except (OSError, ValueError, KeyError, ET.ParseError) as error:
         parser.error(str(error))
     args.output.write_text(json.dumps(durations, indent=2) + "\n", encoding="utf-8")

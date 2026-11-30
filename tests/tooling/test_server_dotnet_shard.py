@@ -42,6 +42,38 @@ def test_measured_shards_cover_every_class_once_and_balance_by_seconds():
     assert max(seconds) - min(seconds) <= max(durations.values())
 
 
+def test_measured_long_class_is_spread_by_method_and_short_classes_stay_together():
+    methods = Counter({"Slow.A": 1, "Slow.B": 1, "Slow.C": 1, "Fast.One": 1, "Fast.Two": 1, "Mid.Run": 1})
+    durations = {"Slow.A": 50.0, "Slow.B": 40.0, "Slow.C": 30.0, "Fast": 10.0, "Mid": 20.0}
+    shards = [shard_methods(methods, shard, 3, durations=durations) for shard in range(1, 4)]
+
+    assert Counter(name for shard in shards for name in shard) == Counter(methods.keys())
+    assert any({"Fast.One", "Fast.Two"} <= shard for shard in shards)
+    assert all(len({"Slow.A", "Slow.B", "Slow.C"} & shard) == 1 for shard in shards)
+    seconds = {"Slow.A": 50, "Slow.B": 40, "Slow.C": 30, "Fast.One": 5, "Fast.Two": 5, "Mid.Run": 20}
+    assert max(sum(seconds[name] for name in shard) for shard in shards) == 50
+
+
+def test_duration_builder_lists_methods_of_long_classes(tmp_path):
+    runs = []
+    for index in range(3):
+        run = tmp_path / str(index)
+        run.mkdir()
+        runs.append(run)
+        (run / "1.xml").write_text(
+            '<assemblies><assembly><collection>'
+            '<test type="Slow" method="A" result="Pass" time="70"/>'
+            '<test type="Slow" method="A" result="Pass" time="10"/>'
+            '<test type="Slow" method="B" result="Pass" time="40"/>'
+            '<test type="Fast" method="Run" result="Pass" time="5"/>'
+            '</collection></assembly></assemblies>',
+            encoding="utf-8",
+        )
+
+    assert build_durations(runs, "dotnet", split_over=100) == {"Fast": 5.0, "Slow.A": 80.0, "Slow.B": 40.0}
+    assert build_durations(runs, "dotnet") == {"Fast": 5.0, "Slow": 120.0}
+
+
 def test_duration_builder_sums_cases_and_shards_before_taking_run_median(tmp_path):
     runs = []
     for index, seconds in enumerate((3, 10, 100)):

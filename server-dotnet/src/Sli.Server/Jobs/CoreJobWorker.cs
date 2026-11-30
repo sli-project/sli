@@ -158,9 +158,12 @@ public sealed class CoreJobWorker(CoreJobPluginCatalog catalog) : IAsyncDisposab
     internal static void WriteHeartbeat(string profile, bool enabled, string? failure = null)
     {
         string path = Path.Combine(Env("SLI_EXECUTOR_STATUS_DIR") ?? Path.GetTempPath(), $"sli-executor-{profile}.json");
-        string temporary = path + ".tmp";
+        // Several workers or test runs in one process may write the same profile
+        // heartbeat; a shared temporary name lets one rename the other's file away.
+        string temporary = $"{path}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
         File.WriteAllText(temporary, CanonicalJson.Serialize(new JsonObject { ["profile"] = profile, ["pid"] = Environment.ProcessId, ["enabled"] = enabled, ["error_code"] = failure, ["at_utc"] = DateTimeOffset.UtcNow.ToString("O") }));
-        File.Move(temporary, path, true);
+        try { File.Move(temporary, path, true); }
+        catch { File.Delete(temporary); throw; }
     }
     public async Task<JsonObject> ChildAsync(string profile, string purpose, JsonObject job, CancellationToken ct)
     {

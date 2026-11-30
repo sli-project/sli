@@ -299,6 +299,14 @@ internal sealed class PostCollectionPostgres(bool canonicalSchema = false, strin
         await StopAsync("immediate", CancellationToken.None);
         // Only remove this fixture's unique directory after its own server has stopped.
         string resolved = Path.GetFullPath(root), parent = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar);
-        if (Directory.Exists(resolved) && Path.GetDirectoryName(resolved) == parent && Path.GetFileName(resolved).StartsWith("sli-p04-", StringComparison.Ordinal)) Directory.Delete(resolved, true);
+        if (!Directory.Exists(resolved) || Path.GetDirectoryName(resolved) != parent || !Path.GetFileName(resolved).StartsWith("sli-p04-", StringComparison.Ordinal)) return;
+        // After an immediate stop the logging collector can still append to data/log
+        // for a moment, so the first recursive delete may race with a new file.
+        for (int attempt = 1; ; attempt++)
+        {
+            try { Directory.Delete(resolved, true); return; }
+            catch (DirectoryNotFoundException) { return; }
+            catch (IOException) when (attempt < 20 && Directory.Exists(resolved)) { await Task.Delay(250); }
+        }
     }
 }
