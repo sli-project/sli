@@ -83,6 +83,13 @@ internal sealed partial class SemanticProduction
                     int accountJobs = 0, evaluated = 0, batches = 0;
                     if (source["scope"].Text("plugin_id") == "sli.windows.ad-dc")
                     {
+                        await using (var live = await connection.BeginTransactionAsync(ct))
+                        {
+                            var liveSession = new SemanticSession(connection, live, diagnostics: sourceDiagnostics);
+                            await liveSession.ExecuteAsync("set local statement_timeout=0;set local lock_timeout=0", ct);
+                            accountJobs += await DisabledAccount(sourceSession?.Invoke(liveSession) ?? liveSession, source["scope"]!.AsObject(), ct);
+                            await live.CommitAsync(ct);
+                        }
                         bool more;
                         do
                         {
@@ -147,8 +154,11 @@ internal sealed partial class SemanticProduction
         int added = 0;
                 if (scope.Text("plugin_id") == "sli.windows.ad-dc")
                 {
-                    if (!accountsAlreadyRun) added += (await RunDefaultAccounts(session, scope, ct)).Jobs;
-                    added += await DisabledAccount(session, scope, ct);
+                    if (!accountsAlreadyRun)
+                    {
+                        added += await DisabledAccount(session, scope, ct);
+                        added += (await RunDefaultAccounts(session, scope, ct)).Jobs;
+                    }
                 }
                 if (scope.Text("plugin_id") is "sli.windows.ad-dc" or "sli.vpn-nps") added += await ProcessNpsThreshold(session, scope, ct);
                 if (scope.Text("plugin_id") == "sli.file-audit")

@@ -743,8 +743,8 @@ internal static class JournalPage
                 + "||' '||coalesce(h.source,'')||' '||coalesce(h.method->>'$principals','')||' '||coalesce(h.fields->>'Workstation','')"
                 + "||' '||coalesce(h.fields->>'CallerComputerName','')||' '||coalesce(h.fields->>'AccountName','')||' '||coalesce(h.fields->>'param5','')");
             string textMatch = $"""
-                to_tsvector('pg_catalog.simple',public.journal_search_lexemes518({witness}))
-                    @@ plainto_tsquery('pg_catalog.simple',public.journal_search_lexemes518({term}))
+                to_tsvector('pg_catalog.simple',public.journal_search_lexemes520({witness}))
+                    @@ plainto_tsquery('pg_catalog.simple',public.journal_search_lexemes520({term}))
                 and strpos({witness},{term})>0
                 """;
             filters.Add(recorderMatch
