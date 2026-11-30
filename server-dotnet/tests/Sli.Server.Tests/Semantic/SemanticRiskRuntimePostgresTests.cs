@@ -8,10 +8,96 @@ using Xunit;
 namespace Sli.Server.Tests.Semantic;
 
 // Parity: tests/semantic/test_semantic_risk_runtime_postgres_integration.py.
-public sealed class SemanticRiskRuntimePostgresTests
+public sealed class SemanticRiskRuntimePostgresTests(ITestOutputHelper output)
 {
     private const string Candidate = "00000000-0000-4000-8000-000000950001";
     private static readonly DateTimeOffset Occurred = new(2026, 7, 19, 9, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public async Task Due_claim_skips_locked_jobs_and_bounds_buffers()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await SeedPolicy(owner, true, ct);
+        await PostCollectionPostgres.Sql(owner, """
+            insert into semantic_control_health_observations(observation_id,observation_key,control_id,
+                partition_key,coverage_status,reason,observed_at_utc,source_reference)
+            select md5('observation-'||n)::uuid,sha256(('observation-'||n)::bytea),'security-audit-logon',
+                'synthetic','unavailable','Synthetic control gap',now(),'observation-'||n
+            from generate_series(1,22505) n;
+            insert into semantic_risk_evaluation_jobs(job_id,policy_id,policy_version,source_kind,
+                control_health_id,source_reference,evaluation_mode,idempotency_key,
+                evaluation_status,available_at,completed_at,attempt_count,lease_token,lease_until,last_error_code)
+            select md5('claim-'||n)::uuid,'runtime-audit-gap',1,'control_health',
+                md5('observation-'||n)::uuid,md5('observation-'||n)::uuid::text,'shadow',sha256(('claim-'||n)::bytea),
+                case when n<=10000 then 'completed' when n in (22502,22504) then 'leased'
+                     when n=22503 then 'failed' else 'queued' end,
+                now()+case when n between 10001 and 22500 then interval '1 hour'
+                    else (n-22510)*interval '1 second' end,
+                case when n<=10000 then now() end,
+                case when n=22505 then 5 when n in (22502,22503,22504) then 1 else 0 end,
+                case when n in (22502,22504) then md5('lease-'||n)::uuid end,
+                case n when 22502 then now()-interval '1 second' when 22504 then now()+interval '1 hour' end,
+                case when n=22503 then 'synthetic_failure' end
+            from generate_series(1,22505) n;
+            analyze semantic_risk_evaluation_jobs;
+            analyze semantic_control_health_observations;
+            """, ct);
+        await using var runtime = Sli.Server.Semantic.Password.PasswordProducerRuntime.Create(
+            name => name == "ADLOG_SEMANTIC_WORKER_DSN" ? fixture.Dsn("sli_semantic_login") : null,
+            _ => throw new InvalidOperationException());
+        await using var worker = await runtime.OpenAsync(ct);
+        string[] modes = ["shadow", "enabled"];
+        await using (var tx = await worker.BeginTransactionAsync(ct))
+        {
+            var session = new SemanticSession(worker, tx);
+            var result = await session.QueryAsync(
+                "explain (analyze,buffers,format json) " + SemanticProductionSql.Backlog0, ct,
+                16, modes, modes, modes, 16, null, null, null, "", "");
+            var plan = Assert.IsType<JsonArray>(Assert.Single(result)!["QUERY PLAN"]);
+            var root = Assert.IsType<JsonObject>(plan[0]!["Plan"]);
+            long buffers = root.Number("Shared Hit Blocks") + root.Number("Shared Read Blocks");
+            output.WriteLine($"Recovery used {buffers} shared blocks. {string.Join(", ", Nodes(root).Distinct())}");
+            Assert.InRange(buffers, 1, 1000);
+        }
+        await using (var tx = await worker.BeginTransactionAsync(ct))
+        {
+            var session = new SemanticSession(worker, tx);
+            var args = new object[] { 1, Guid.NewGuid(), 300 };
+            var plan = Assert.IsType<JsonArray>(Assert.Single(await session.QueryAsync(
+                "explain (analyze,buffers,format json) " + SemanticProductionSql.RiskClaim0, ct, args))!["QUERY PLAN"]);
+            var root = Assert.IsType<JsonObject>(plan[0]!["Plan"]);
+            long buffers = root.Number("Shared Hit Blocks") + root.Number("Shared Read Blocks");
+            output.WriteLine($"Claim used {buffers} shared blocks. {string.Join(", ", Nodes(root))}");
+            Assert.InRange(buffers, 1, 1000);
+
+            // EXPLAIN ANALYZE has leased the oldest job in this transaction.
+            // Another worker must skip it, reclaim the expired job and retry
+            // the due failure, while leaving the active and exhausted jobs alone.
+            await using var other = await runtime.OpenAsync(ct);
+            await using var otherTx = await other.BeginTransactionAsync(ct);
+            var otherSession = new SemanticSession(other, otherTx);
+            var reclaimed = Assert.IsType<JsonObject>(Assert.Single(await otherSession.QueryAsync(SemanticProductionSql.RiskClaim0, ct, args)));
+            Assert.Equal(2L, reclaimed.Number("attempt_count"));
+            Assert.NotNull(reclaimed["lease_until"]);
+            var retry = Assert.Single(await otherSession.QueryAsync(SemanticProductionSql.RiskClaim0, ct, args));
+            Assert.Equal(2L, retry.Number("attempt_count"));
+            Assert.NotEqual(reclaimed.Text("job_id"), retry.Text("job_id"));
+            Assert.Empty(await otherSession.QueryAsync(SemanticProductionSql.RiskClaim0, ct, args));
+            await otherTx.RollbackAsync(ct);
+            await tx.RollbackAsync(ct);
+        }
+
+        static IEnumerable<string> Nodes(JsonNode node)
+        {
+            yield return node.Text("Node Type") + (node.Text("Index Name") is { } name ? $" ({name})" : "");
+            foreach (var child in node["Plans"] as JsonArray ?? [])
+                foreach (string item in Nodes(child!))
+                    yield return item;
+        }
+    }
 
     [Fact]
     public async Task Test_and_shadow_risk_are_leased_idempotent_and_findings_free()

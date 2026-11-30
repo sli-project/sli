@@ -38,7 +38,7 @@ public sealed class RemainingDetectorTests
             if (sql.Contains("read_file_acl_portion_v265")) return Task.FromResult(One("portion",AclPortion));
             if (sql.Contains("read_file_acl_result_by_id")) return Task.FromResult(One("bundle",AclBundle));
             if (sql.Contains("advance_file_acl_checkpoint")) { Advances++; return Task.FromResult(One("advanced",JsonValue.Create(true))); }
-            if (sql.Contains("resolve_finding_evidence_ref")) return Task.FromResult(One("verified", JsonValue.Create(!DenyEvidence)));
+            if (sql.Contains("qw_signal_evidence_allowed_v228")) return Task.FromResult(One("verified", JsonValue.Create(!DenyEvidence)));
             if (sql.Contains("read_file_decoy_observations")) return Task.FromResult(new JsonArray(vector["row"]!.DeepClone()));
             if (sql.Contains("read_account_decoy_events") || sql.Contains("read_account_watch_events")) return Task.FromResult(new JsonArray(vector["row"]!.DeepClone()));
             if (sql.Contains("read_file_ransom_results")) { if (RansomFailure is not null) throw RansomFailure; return Task.FromResult(new JsonArray(vector["row"]!.DeepClone())); }

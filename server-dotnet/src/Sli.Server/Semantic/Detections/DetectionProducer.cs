@@ -372,12 +372,7 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
     {
         var refs = signals.SelectMany(signal => signal["evidence_refs"]!.AsArray()).Select(DetectionRef.Read).Distinct();
         var result = await sql.Rows("""
-            select not exists (
-                select 1 from jsonb_array_elements(@refs) as evidence(ref)
-                where public.resolve_finding_evidence_ref((ref#>>'{scope,installation_id}')::uuid,
-                    ref#>>'{scope,plugin_id}',ref#>>'{scope,source_instance_id}',ref#>>'{scope,source_generation}',
-                    ref#>>'{scope,collection_scope_id}',ref->>'storage_kind',ref->>'native_id',ref->>'sha256') is distinct from true
-            ) as resolved
+            select public.qw_signal_evidence_allowed_v228(jsonb_build_object('evidence_refs',@refs::jsonb),true) as resolved
             """, ct, ("refs", D.Array(refs, reference => reference.Document)));
         D.Require(result.Single().Flag("resolved"), "detection_evidence_unavailable");
     }

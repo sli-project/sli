@@ -84,7 +84,7 @@ public sealed class AgentStopDetectionTests
         public Task<JsonArray> QueryAsync(string sql, CancellationToken ct, params object?[] values) => Task.FromResult(sql switch {
             "select * from semantic_qw_signals where signal_id=$1" => new JsonArray(new JsonObject { ["document_json"] = signal.DeepClone() }),
             "select public.qw_signal_evidence_allowed($1,true) as verified" => new JsonArray(new JsonObject { ["verified"] = true }),
-            "select public.resolve_finding_evidence_ref($1,$2,$3,$4,$5,$6,$7,$8) as verified" => new JsonArray(new JsonObject { ["verified"] = true }),
+            "select public.qw_signal_evidence_allowed_v228(jsonb_build_object('evidence_refs',$1::jsonb),true) as verified" => new JsonArray(new JsonObject { ["verified"] = true }),
             _ => throw new InvalidOperationException(sql)
         });
     }
