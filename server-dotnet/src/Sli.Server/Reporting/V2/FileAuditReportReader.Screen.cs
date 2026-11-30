@@ -9,17 +9,42 @@ namespace Sli.Server.Reporting.V2;
 
 public sealed partial class FileAuditReportReader
 {
-    private static async Task<JsonArray> CatalogRootsAsync(ISemanticSession session, JsonArray configured, CancellationToken ct)
+    private static JsonObject CatalogInventory(ReportQueryContext context, JsonArray roots, JsonObject? cursor)
     {
-        var agents = await session.QueryAsync("""
-            select a.id::text as agent_id,c.source_id as source_instance_id,a.registration_host_name as source_name,
-                a.policy_revision as audit_policy_revision,a.file_audit as audit, m.config as assigned,c.cached_shares,
-                case a.rights_probe->>'windows_product_type'
-                    when 'WinNT' then true when 'ServerNT' then false when 'LanmanNT' then false
-                    else coalesce(a.machine_role='workstation',false)
-                end as workstation
-            from public.sli_agents a
-            left join (
+        // All roots have already passed the report scope and per-resource access checks.
+        // The administration table only needs the current share and audit assignment.
+        var previous = Text(cursor, "id");
+        var limit = context.Paging.Limit;
+        var page = roots.OfType<JsonObject>()
+            .Select(root => (Id: ShareKey(root), Root: root))
+            .Where(row => previous is null || StringComparer.Ordinal.Compare(row.Id, previous) > 0)
+            .OrderBy(row => row.Id, StringComparer.Ordinal)
+            .Take(limit + 1).ToArray();
+        var items = new JsonArray();
+        foreach (var (id, root) in page.Take(limit))
+        {
+            var item = new JsonObject { ["id"] = id };
+            foreach (var field in new[] { "agent_id", "source_instance_id", "collection_scope_id", "path", "audit_state" })
+                if (root[field] is { } value) item[field] = value.DeepClone();
+            items.Add(item);
+        }
+        return new JsonObject
+        {
+            ["items"] = items,
+            ["filtered_count"] = roots.Count,
+            ["has_more"] = page.Length > limit,
+            ["after"] = page.Length > limit ? new JsonObject { ["at"] = "1970-01-01T00:00:00Z", ["id"] = page[limit - 1].Id } : null,
+            ["audit_resources"] = new JsonObject
+            {
+                ["servers"] = roots.Select(root => Text(root, "agent_id")).Distinct(StringComparer.Ordinal).Count(),
+                ["audited"] = roots.Count(root => Text(root, "audit_state") is "enabled" or "verified"),
+                ["shares"] = roots.Count,
+            },
+        };
+    }
+
+    internal const string CatalogAgentsSql = """
+            with cached as materialized (
                 select c.agent_id,c.source_id,c.cached_shares
                 from public.sli_file_audit_smb_catalog c join public.sli_agents registered on registered.id=c.agent_id
                     and c.source_id=coalesce(registered.source_host_id,registered.host_id)::text
@@ -27,16 +52,31 @@ public sealed partial class FileAuditReportReader
                     and c.cached_at is not null and jsonb_array_length(c.cached_shares)>0
                 order by c.agent_id
                 limit 1001
-            ) c on a.id=c.agent_id
+            ), selected as (
+                select agent_id from cached
+                union
+                select agent_id from jsonb_to_recordset($1::jsonb) r(agent_id uuid)
+            )
+            select a.id::text as agent_id,c.source_id as source_instance_id,a.registration_host_name as source_name,
+                a.policy_revision as audit_policy_revision,a.file_audit as audit, m.config as assigned,c.cached_shares,
+                case a.rights_probe->>'windows_product_type'
+                    when 'WinNT' then true when 'ServerNT' then false when 'LanmanNT' then false
+                    else coalesce(a.machine_role='workstation',false)
+                end as workstation
+            from selected join public.sli_agents a on a.id=selected.agent_id
+            left join cached c on a.id=c.agent_id
             left join lateral (
                 select item->'config' as config from jsonb_array_elements(a.assigned_modules) item
                 where item->>'module_id'='sli.file-audit' and item->'enabled'='true'::jsonb
                     and coalesce(item#>>'{config,source_kind}','server')='server'
                 limit 1
             ) m on true
-            where c.agent_id is not null or a.id in (select agent_id from jsonb_to_recordset($1::jsonb) r(agent_id uuid))
             order by c.agent_id nulls last, a.id
-            """, ct, configured);
+            """;
+
+    private static async Task<JsonArray> CatalogRootsAsync(ISemanticSession session, JsonArray configured, CancellationToken ct)
+    {
+        var agents = await session.QueryAsync(CatalogAgentsSql, ct, configured);
         var workstations = agents.OfType<JsonObject>().Where(row => row.Flag("workstation"))
             .Select(row => Text(row, "agent_id")).ToHashSet(StringComparer.Ordinal);
         var byAgent = configured.OfType<JsonObject>().ToLookup(row => (Text(row, "agent_id"), Text(row, "source_instance_id")));

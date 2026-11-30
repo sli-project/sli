@@ -117,7 +117,8 @@ it.each([
     update: { status, version: "26.0.185", reason } }] });
   mount();
   const row = (await screen.findByText("fixture-host")).closest("tr")!;
-  expect(within(row).getByRole("cell", { name: `${version} · ${label}` })).toBeTruthy();
+  expect(within(row).getByRole("cell", { name: version })).toBeTruthy();
+  expect(within(row).getByRole("cell", { name: label })).toBeTruthy();
 });
 
 it.each([
@@ -226,7 +227,7 @@ it.each(["ru", "en"] as const)("keeps the list compact and opens existing contro
     windows_audit: { policy_revision: 2, reported_at: "2026-11-13T00:00:00Z", management_state: "applied", command_line_enabled: true, families: {
       logons: { state: "ok", required: [{ guid: "fixture-logon", subcategory: "logon", success: true, failure: true, actual_success: true, actual_failure: true }], non_security_channels: [] } } },
     policy_audit: Array.from({ length: 5 }, (_, index) => ({
-      id: 5 - index, action: "policy_ack", actor: `agent:${agent.id}`, occurred_at: "2026-11-13T00:00:00Z", details: { revision: 2 },
+      id: 5 - index, action: "policy_ack", actor: `agent:${agent.id}`, occurred_at: "2026-11-13T00:00:00Z", details: { revision: 5 - index },
     })),
   }] });
   mount();
@@ -237,23 +238,22 @@ it.each(["ru", "en"] as const)("keeps the list compact and opens existing contro
   expect(within(table).queryByText(agent.host_id)).toBeNull();
   expect(screen.queryByRole("dialog")).toBeNull();
   const drawer = await openCard();
-  for (const key of ["agents.status", "agents.collection", "agents.windowsAudit", "agents.actions"] as const)
-    expect(within(drawer).getByRole("heading", { name: t(key) })).toBeTruthy();
+  for (const key of ["agents.status", "agents.collection", "agents.windowsAudit"] as const)
+    expect(within(drawer).getByRole("tab", { name: t(key) })).toBeTruthy();
+  expect(within(drawer).getByRole("button", { name: t("agents.actionsFor", { host: agent.host_name! }) })).toBeTruthy();
   expect(within(drawer).queryByText(agent.host_id)).toBeNull();
   expect(within(drawer).queryByText(agent.id)).toBeNull();
-  const history = within(drawer).getByRole("button", { name: locale === "ru" ? "История" : "History" });
-  expect(history.getAttribute("aria-expanded")).toBe("false");
+  const history = within(drawer).getByRole("tab", { name: t("agents.audit"), selected: false });
   fireEvent.click(history);
   const acknowledgment = within(drawer).getByText(/(?:Агент применил настройки|Agent applied settings).*×5/);
   expect(acknowledgment.textContent).not.toContain(agent.id);
-  const technical = within(drawer).getByRole("button", { name: locale === "ru" ? "Технические сведения" : "Technical details" });
+  fireEvent.click(within(drawer).getByRole("tab", { name: t("agents.status") }));
+  const technical = within(drawer).getByRole("button", { name: t("agents.technicalDetails") });
   expect(technical.getAttribute("aria-expanded")).toBe("false");
   fireEvent.click(technical);
-  const writeText = vi.fn().mockResolvedValue(undefined);
-  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
-  fireEvent.click(within(drawer).getByRole("button", { name: locale === "ru" ? "Скопировать: Идентификатор агента" : "Copy: Agent ID" }));
-  expect(writeText).toHaveBeenCalledWith(agent.id);
-  await within(drawer).findByRole("status");
+  expect(within(drawer).queryByText(agent.id)).toBeNull();
+  expect(within(drawer).queryByText(agent.host_id)).toBeNull();
+  expect(within(drawer).queryByRole("button", { name: t("agents.technicalCopy", { label: t("agents.agentId") }) })).toBeNull();
   fireEvent.keyDown(document, { key: "Escape" }); expect(screen.queryByRole("dialog")).toBeNull();
 });
 
@@ -269,7 +269,7 @@ it("previews five history entries and fetches older changes only after Show all"
   ] });
   mount();
   const card = within(await openCard());
-  fireEvent.click(card.getByRole("button", { name: "История" }));
+  fireEvent.click(card.getByRole("tab", { name: t("agents.audit") }));
   expect(card.getAllByRole("listitem")).toHaveLength(5);
   expect(state.policyHistory).not.toHaveBeenCalled();
   fireEvent.click(card.getByRole("button", { name: "Показать все" }));
@@ -376,6 +376,7 @@ it("reads back the saved DC audit setting in the card", async () => {
   });
   mount();
   const card = within(await openCard());
+  fireEvent.click(card.getByRole("tab", { name: t("agents.windowsAudit") }));
   const audit = () => card.getByRole("checkbox", { name: t("agents.manageWindowsAudit") });
   expect(audit()).toHaveProperty("checked", false);
   fireEvent.click(audit());
@@ -406,9 +407,9 @@ it("opens the domain form for the linked domain controller", async () => {
   mount();
   const card = within(await screen.findByRole("dialog", { name: agent.host_name! }));
   const domain = card.getByRole("textbox", { name: t("agents.passwordDomain.fqdn") });
-  expect(domain.closest("details")).toHaveProperty("open", true);
+  expect(card.getByRole("tab", { name: t("agents.collection"), selected: true })).toBeTruthy();
   await userEvent.setup().type(domain, "example.test");
-  await waitFor(() => expect(card.getByRole("button", { name: t("agents.passwordDomain.save") })).toHaveProperty("disabled", false));
+  await waitFor(() => expect(card.getByRole("button", { name: t("agents.saveAudit") })).toHaveProperty("disabled", false));
 });
 
 it("offers registration in the add panel and hides file audit", async () => {
@@ -563,10 +564,15 @@ it("names an inventory loading failure without exposing server details", async (
 });
 
 it("preserves module changes and their revision from the card", async () => {
-  mount(); const drawer = await openCard();
-  fireEvent.click(within(drawer).getByRole("checkbox", { name: t("agents.moduleWorkstations") }));
-  await waitFor(() => expect(state.action).toHaveBeenCalledWith("modules", { agent_id: agent.id,
-    module_id: "sli.workstations", enabled: false, config: { policy_revision: "2" }, expected_revision: 2 }));
+  mount(); const card = within(await openCard());
+  fireEvent.click(card.getByRole("tab", { name: t("agents.collection") }));
+  fireEvent.click(card.getByRole("button", { name: t("agents.editCollection") }));
+  const module = within(card.getByRole("group", { name: t("agents.moduleWorkstations") }));
+  fireEvent.click(module.getByRole("checkbox", { name: t("agents.collectionEnabled") }));
+  expect(state.action).not.toHaveBeenCalled();
+  fireEvent.click(card.getByRole("button", { name: t("agents.saveAudit") }));
+  await waitFor(() => expect(state.action).toHaveBeenCalledWith("policy", { agent_id: agent.id, expected_revision: 2,
+    collection_editor: { modules: [{ module_id: "sli.workstations", enabled: false, config: { policy_revision: "2" } }] } }));
 });
 
 it("shows the allowed workstation event IDs and keeps the saved module setting visible after refusal", async () => {
@@ -576,15 +582,21 @@ it("shows the allowed workstation event IDs and keeps the saved module setting v
   }] });
   state.action.mockRejectedValueOnce(new ApiResponseError(400, "workstation_journal_profile_unsupported", undefined,
     { allowed_event_ids: [1102, 4624, 4625, 4698, 4732, 4733, 5001, 5010, 5012, 7036, 7040, 7045] }));
-  mount(); const drawer = await openCard();
-  const checkbox = within(drawer).getByRole("checkbox", { name: t("agents.moduleWorkstations") });
+  mount(); const card = within(await openCard());
+  fireEvent.click(card.getByRole("tab", { name: t("agents.collection") }));
+  fireEvent.click(card.getByRole("button", { name: t("agents.editCollection") }));
+  const module = within(card.getByRole("group", { name: t("agents.moduleWorkstations") }));
+  const checkbox = module.getByRole("checkbox", { name: t("agents.collectionEnabled") });
   fireEvent.click(checkbox);
-  const alert = await within(drawer).findByRole("alert");
+  fireEvent.click(card.getByRole("button", { name: t("agents.saveAudit") }));
+  const alert = await card.findByRole("alert");
   expect(alert.textContent).toContain(t("agents.invalidPolicy"));
   expect(alert.textContent).toContain(t("agents.allowIds") + ": 1102, 4624, 4625");
-  expect(checkbox).toHaveProperty("checked", false);
-  expect(state.action).toHaveBeenCalledWith("modules", { agent_id: agent.id,
-    module_id: "sli.workstations", enabled: true, config: {}, expected_revision: agent.policy_revision });
+  expect(checkbox).toHaveProperty("checked", true);
+  fireEvent.click(card.getByRole("button", { name: t("agents.cancel") }));
+  expect(card.getByText(t("agents.off"))).toBeTruthy();
+  expect(state.action).toHaveBeenCalledWith("policy", { agent_id: agent.id, expected_revision: agent.policy_revision,
+    collection_editor: { modules: [{ module_id: "sli.workstations", enabled: true, config: {} }] } });
 });
 
 it("keeps manual registration secrets out of caches and clears them when closing the panel", async () => {

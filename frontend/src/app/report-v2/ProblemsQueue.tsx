@@ -1,5 +1,5 @@
 import { DateInput } from "../../design-system/PeriodPicker";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { api, ApiResponseError } from "../../api/client";
@@ -316,13 +316,20 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
         const groupParams = new URLSearchParams(detailScope);
         params.forEach((value, key) => groupParams.set(key, value));
         groupParams.set("fold", "true");
-        const group = await find(groupParams);
-        if (group) return group;
+        try {
+          const group = await find(groupParams);
+          if (group) return { item: group, grouped: true };
+        } catch (error) {
+          if (error instanceof ApiResponseError && [401, 403].includes(error.status)) throw error;
+        }
       }
-      return (await find(params)) ?? null;
+      const item = await find(params);
+      return item ? { item, grouped: false } : null;
     } });
-  const detailRow = details.data ? problemRow(details.data) : null;
-  const active = detailRow ?? listed;
+  const detailRow = details.data ? problemRow(details.data.item) : null;
+  const active = detailRow && listed && groupedDetails && !details.data?.grouped
+    ? { ...listed, history: detailRow.history, originalIdentities: detailRow.originalIdentities }
+    : detailRow ?? listed;
   const position = visibleRows.findIndex((row) => row.id === selected);
   const denied = list.error instanceof ApiResponseError && [401, 403].includes(list.error.status) || result?.state === "denied";
   const error = list.isError || result?.state === "error";
@@ -383,7 +390,7 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
       }}>{row.title}</a>
       {fold && row.cohort && row.occurrences > 1 && (!row.isAttack || row.occurrences !== row.evidence) ? <span>×{formatNumber(row.occurrences)}</span> : null}
       </div>
-      {row.attack && <span>{passwordAttackSummary(row.attack, row.first, row.last)}</span>}
+      {row.attack && passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true })}
     </div> },
     { key: "entities", label: t("problems.queue.object"), width: "11.5%", render: (row) => queueValues(row.objects, row.objectCount) },
     { key: "actor", label: t(rows.some((row) => row.isAttack) ? "problems.queue.sources" : "problems.queue.actor"), width: "calc(var(--sli-space-10) * 4)", render: (row) => queueValues(row.actors, row.addressCount, 1) },
@@ -568,9 +575,10 @@ function eventHref(value: unknown) {
   return id && id > 0 ? `/app/events/${id}` : undefined;
 }
 
-function EvidenceTable({ evidence, zone, card = false }: {
-  evidence: ReturnType<typeof useProblemEvidence>; zone: string; card?: boolean;
+function EvidenceTable({ evidence, zone, headingId }: {
+  evidence: ReturnType<typeof useProblemEvidence>; zone: string; headingId?: string;
 }) {
+  const card = headingId !== undefined;
   const [expandedEvent, setExpandedEvent] = useState<string | null>(null);
   const key = (row: RecordRow) => `${row.evidence_id ?? row.evidence_key ?? row.event_db_id}:${row.time_created_utc ?? ""}:${row.evidence_role ?? ""}`;
   const rows = evidence.data?.pages.flatMap((page) => page.items) ?? [];
@@ -609,7 +617,8 @@ function EvidenceTable({ evidence, zone, card = false }: {
   if (!rows.length && evidence.data?.pages.some((page) => Number(page.coverage?.evidence_missing_sources) > 0))
     return <p role="status">{t("problems.queue.evidenceSourceMissing")}</p>;
   if (!rows.length) return card ? <p role="status">{t("security.problems.evidence.empty")}</p> : <span>{EMPTY_VALUE}</span>;
-  return <>{events.length > 0 && <DataTable caption={t(card ? "problems.queue.events" : "problems.queue.proof")} rows={events} columns={columns} density="compact" stickyHeader={false}
+  const tableLabel = headingId ? { labelledBy: headingId } : { caption: t("problems.queue.proof") };
+  return <>{events.length > 0 && <DataTable {...tableLabel} rows={events} columns={columns} density="compact" stickyHeader={false}
     rowKey={key} expandedContent={card ? (row) => expandedEvent === key(row) ? <>
       <FactList facts={[
         { label: t("problems.queue.log"), value: text(row.channel) },
@@ -648,22 +657,29 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
   canManage: boolean; canAssign: boolean; canEvidence: boolean; canHistory: boolean; showEvents: boolean; onClose: () => void;
   previous?: () => void; next?: () => void; onChange: (kind: "state" | "assign" | "defer", state?: State) => void;
 }) {
+  const eventsHeadingId = useId();
   const eventsHeading = useRef<HTMLSpanElement>(null);
   useEffect(() => {
     if (showEvents) eventsHeading.current?.focus();
   }, [showEvents]);
   const evidence = useProblemEvidence(row.id, domain, zone, canEvidence, openEntity);
   const options = new URLSearchParams({ finding: String(row.id), ...(domain ? { domain } : {}), hide_open_problem_evidence: "off" });
-  const event = evidence.data?.pages.flatMap((page) => page.items).find((item) => eventHref(item.event_db_id));
-  const first = timeLabel(row.attack?.first || row.first, zone, true);
+  const eventRows = evidence.data?.pages[0]?.items.filter((item) => item.storage_kind !== "file_audit_snapshot");
+  const event = eventRows?.find((item) => eventHref(item.event_db_id));
+  const firstAt = asText(eventRows?.[0]?.time_created_utc) || row.attack?.first || row.first;
+  const first = timeLabel(firstAt, zone, true);
   const last = timeLabel(row.attack?.last || row.last, zone, true);
+  const observations = row.attack && passwordAttackSummary({ ...row.attack, first: firstAt }, firstAt, row.last,
+    { showAddressCount: false, omitUnknown: true });
   const sourceLabel = (address: string) => {
     const count = row.sourceCounts.get(address);
     return count == null ? address : t("problems.queue.sourceCount", { address, count: formatNumber(count) });
   };
   const remaining = row.actors.slice(3);
   const attackSources = <>
-    {row.addressCount != null && <div>{t("problems.queue.addressTotal", { count: formatNumber(row.addressCount) })}</div>}
+    {row.addressCount != null && row.addressCount >= row.actors.length && <div>{row.actors.length > 0 && row.actors.length < row.addressCount
+      ? t("problems.queue.addressSample", { shown: formatNumber(row.actors.length), total: formatNumber(row.addressCount) })
+      : t("problems.queue.addressTotal", { count: formatNumber(row.addressCount) })}</div>}
     {row.actors.slice(0, 3).map((address) => <div key={address}>{sourceLabel(address)}</div>)}
     {remaining.length > 0 && <details>
       <summary>{t("problems.queue.moreSources", { count: formatNumber(remaining.length) })}</summary>
@@ -686,7 +702,6 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
     </div>
     {canAssign ? <div className="sli-ds-header__actions"><span>{t("problems.queue.owner")}</span><span>{row.assignee || EMPTY_VALUE}</span>
       {canManage ? <Button variant="ghost" onClick={() => onChange("assign")}>{t("problems.queue.action.assign")}</Button> : null}</div> : null}
-    {detailError ? <StateView state="error" detail={t("problems.queue.detailsFailed")} onRetry={retryDetails}/> : null}
     <Panel title={t("problems.queue.grounds")}>
       <FactList facts={[
         { label: t("problems.queue.object"), value: row.object || EMPTY_VALUE },
@@ -694,7 +709,7 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
           value: row.isAttack && (row.actors.length > 0 || row.addressCount != null) ? attackSources : row.actors.join(", ") || row.source || EMPTY_VALUE },
         { label: t("problems.queue.first"), value: first },
         { label: t("problems.queue.latest"), value: last },
-        ...(row.attack ? [{ label: t("problems.queue.observations"), value: passwordAttackSummary(row.attack, row.first, row.last, false) }] : []),
+        ...(observations ? [{ label: t("problems.queue.observations"), value: observations }] : []),
       ]}/>
       {row.description && !row.isAttack ? <p>{row.description.replace(
         /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b/gu,
@@ -704,15 +719,17 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
         <div>{row.originalIdentities}</div>
       </details>}
     </Panel>
-    {canEvidence && <Panel title={<span ref={eventsHeading} tabIndex={-1}>{t("problems.queue.events")}</span>}>
-      <EvidenceTable evidence={evidence} zone={zone} card/>
+    {canEvidence && <Panel title={<span ref={eventsHeading} id={eventsHeadingId} tabIndex={-1}>{t("problems.queue.events")}</span>}>
+      <EvidenceTable evidence={evidence} zone={zone} headingId={eventsHeadingId}/>
     </Panel>}
     <Panel title={t("problems.queue.history")}>
       {row.history.length ? <ul className="sli-ds-decision-list">{row.history.map((entry) => <li key={String(entry.id)}>
         <time>{timeLabel(asText(entry.changed_at), zone)}</time>
         <span>{entry.changed_by === "semantic-worker" || entry.changed_by === "system" ? t("reports.problemLifecycle.system") : text(entry.changed_by)}</span>
         <span>{historyAction(entry, zone)}</span>
-      </li>)}</ul> : <p>{t(canHistory ? "problems.queue.noHistory" : "state.denied.title")}</p>}
+      </li>)}</ul> : canHistory && detailError
+        ? <StateView state="error" detail={t("problems.queue.historyFailed")} onRetry={retryDetails}/>
+        : <p>{t(canHistory ? "problems.queue.noHistory" : "state.denied.title")}</p>}
     </Panel>
     <Panel title={t("problems.queue.rule")}>{row.rule}</Panel>
   </ReportLayout></div>;

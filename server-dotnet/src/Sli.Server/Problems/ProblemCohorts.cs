@@ -34,7 +34,8 @@ internal static class ProblemCohorts
             valid |= a.Count == 3 && a[0]?.ToString() is "rule-object" or "rule-source" && Text(a[1], 512) && Text(a[2]);
             valid |= a.Count == 3 && a[0]?.ToString() == "password" && ProblemPresentation.IsPasswordFinding(a[1]?.ToString() ?? "") &&
                 a[2]?.ToString() is { } hash && Regex.IsMatch(hash, @"\A[a-f0-9]{64}\z");
-            valid |= a.Count == 2 && a[0]?.ToString() == "password-source" && Text(a[1], 64) && Regex.IsMatch(a[1]!.ToString(), @"\A[a-f0-9]{64}\z");
+            valid |= a.Count == 2 && a[0]?.ToString() is "password-source" or "password-account-minute" &&
+                Text(a[1], 64) && Regex.IsMatch(a[1]!.ToString(), @"\A[a-f0-9]{64}\z");
             valid |= a.Count == 4 && a[0]?.ToString() == "rule-entity" && Text(a[1], 512) && Text(a[2]) && Text(a[3]);
             bool membership = a.Count == 7 && a[0]?.ToString() == "membership";
             valid |= (membership || a.Count == 6 && a[0]?.ToString() == "object") && Text(a[1], 512) && Id(a[2]) && Id(a[3]) && a.Skip(4).SkipLast(1).All(n => Text(n) && (!membership || Regex.IsMatch(n!.ToString(), @"\AS-1-(?:\d+-)*\d+\z"))) && Day(a[^1]);

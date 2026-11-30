@@ -200,7 +200,7 @@ it.each([
   ["sli.file-audit", "working", null, 2, "Включён · 1 сервер подключён"],
   ["sli.file-audit", "error", null, 1, "Включён · FS01 подключён, агент устарел · Агент 26.0.136 не может проверить файловый аудит. Обновите его до версии 26.0.154 или новее."],
   ["sli.workstations", "no_sources", "install_workstation_agent", 0, "Включён · Нет подключённых источников · Установите агент SLI на рабочую станцию"],
-  ["sli.remote-access", "disabled", null, 0, "VPN / NPS недоступен в этой бета-версии."],
+  ["sli.remote-access", "disabled", null, 0, "Модуль не входит в бету"],
   ["sli.sigma", "no_sources", "connect_sigma_events", 0, "Включён · Нет подключённых источников · Подключите контроллер домена для сбора событий Windows"],
   ["sli.sigma", "error", "check_collection", 0, "Включён"],
 ] as const)("shows the server state for %s on the administration screens", async (pluginId, state, action, sourceCount, expected) => {

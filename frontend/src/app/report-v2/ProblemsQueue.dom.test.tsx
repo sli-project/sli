@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { api } from "../../api/client";
+import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import definitions from "../../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
 import { OverlayProvider } from "../../design-system";
@@ -190,6 +190,36 @@ it("focuses Events when the count opens a card and hides an entirely missing sou
   await screen.findByRole("table", { name: "Events" });
   expect(document.activeElement?.textContent).toBe("Events");
   expect(screen.queryByRole("columnheader", { name: t("problems.queue.from") })).toBeNull();
+});
+
+it("keeps a loaded card usable when the grouped detail request fails", async () => {
+  const user = userEvent.setup();
+  const reads = renderQueue(() => page([problem]));
+  reads.mockImplementation(async (_, params) => {
+    if (params.get("id") && params.get("fold") === "true") throw new ApiResponseError(500);
+    return page([problem]);
+  });
+  await user.click(await screen.findByRole("link", { name: "Password spray" }));
+  await screen.findByRole("table", { name: "Events" });
+  await waitFor(() => expect(reads.mock.calls.some(([, params]) => params.has("id") && !params.has("fold"))).toBe(true));
+  expect(screen.queryByText(t("problems.queue.detailsFailed"))).toBeNull();
+  expect(screen.getAllByText("Events", { exact: true })).toHaveLength(1);
+});
+
+it("uses the first event time and distinguishes listed sources from the total", async () => {
+  const user = userEvent.setup();
+  renderQueue(() => page([{ ...problem, first_seen_utc: "2026-11-22T11:53:59Z",
+    queue_attack: { accounts: ["Operator.One", "operator.one"], address_count: 67,
+      addresses: ["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"] } }]));
+  const link = await screen.findByRole("link", { name: "Password spray" });
+  expect(screen.queryByText(/Attempts: —|Successful sign-ins from these addresses: —/)).toBeNull();
+  await user.click(link);
+  const table = await screen.findByRole("table", { name: "Events" });
+  const firstTime = within(within(table).getAllByRole("row")[1]).getAllByRole("cell")[0].textContent!;
+  expect(screen.getByText(t("problems.queue.first")).nextElementSibling?.textContent).toBe(firstTime);
+  expect(screen.getByText("Showing 4 of 67 addresses")).toBeTruthy();
+  expect(screen.queryByText(/Attempts: —|Successful sign-ins from these addresses: —/)).toBeNull();
+  expect(screen.queryByText("operator.one", { exact: true })).toBeNull();
 });
 
 it("opens the finding's evidence period and links back to the same problem", async () => {

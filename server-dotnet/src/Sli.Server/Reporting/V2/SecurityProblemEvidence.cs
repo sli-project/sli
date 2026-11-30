@@ -15,11 +15,97 @@ public interface ISecurityProblemEvidence
 }
 public sealed class SecurityProblemEvidence(ISemanticDatabase database) : ISecurityProblemEvidence
 {
+    // Keep the first event and one successful logon visible ahead of the
+    // remaining sample. Each lookup can stop on its own index.
+    internal const string CorePageSql = """
+        with finding as (
+            select rule_code in ('semantic.qw.password-brute-force','semantic.qw.password-spray') as password
+            from findings_active where id=$1
+        ), first_event as materialized (
+            select e.*,2 as priority from finding_event_details337 e where finding_id=$1
+            order by time_created_utc,event_db_id,evidence_role limit 1
+        ), first_success as materialized (
+            select e.*,3 as priority from finding_event_details337 e
+            where finding_id=$1 and event_id=4624 and (select password from finding)
+            order by event_db_id,time_created_utc,evidence_role limit 1
+        ), featured as materialized (
+            select * from first_event
+            union all
+            select * from first_success s where not exists (
+                select 1 from first_event f where (f.time_created_utc,f.event_db_id,f.evidence_role)
+                    =(s.time_created_utc,s.event_db_id,s.evidence_role))
+        ), page as materialized (
+            select * from featured where priority>$8
+            union all
+            (select e.*,4 as priority from finding_event_details337 e where finding_id=$1
+             and (e.time_created_utc,e.event_db_id,e.evidence_role)>
+                 (coalesce($4::timestamptz,'-infinity'::timestamptz),$2,$5::text)
+             and not exists (select 1 from featured f where (f.time_created_utc,f.event_db_id,f.evidence_role)
+                 =(e.time_created_utc,e.event_db_id,e.evidence_role))
+             order by time_created_utc,event_db_id,evidence_role limit $3)
+        )
+        """ + CoreProjection + """
+
+        order by e.priority,e.time_created_utc,e.event_db_id,e.evidence_role limit $3
+        """;
+
+    private const string LegacyCorePageSql = """
+        with finding as (
+            select rule_code in ('semantic.qw.password-brute-force','semantic.qw.password-spray') as password
+            from findings_active where id=$1
+        ), page as materialized (
+            select e.*,ordering.priority from finding_event_details337 e cross join finding
+            cross join lateral (select case when $8::int>=0 and finding.password and e.event_id=4624 then 0
+                when $8::int>=0 then 1 else -1 end as priority) ordering
+            where e.finding_id=$1
+              and (ordering.priority>$8 or ordering.priority=$8 and (e.event_db_id>$2 or e.event_db_id=$2 and $4::timestamptz is not null
+                and (e.time_created_utc,e.evidence_role collate "C")>($4::timestamptz,$5::text collate "C")))
+            order by ordering.priority,e.event_db_id,e.time_created_utc,e.evidence_role collate "C" limit $3
+        )
+        """ + CoreProjection + """
+
+        order by e.priority,e.event_db_id,e.time_created_utc,e.evidence_role collate "C" limit $3
+        """;
+
+    private const string CoreProjection = """
+
+        select e.event_db_id as evidence_id,e.event_db_id,e.event_id,e.channel,e.time_created_utc,
+               e.event_record_id,e.hostname,e.evidence_role,e.note,e.priority,
+               case when $6::boolean then e.domain_id end as account_domain,
+               case when $6::boolean then case when e.event_id in (4728,4729,4732,4733,4756,4757)
+                   then e.subject_user_sid else e.target_user_sid end end as account_sid,
+               case when $6::boolean and e.event_id=4776 and e.channel='Security'
+                   and e.identity_provider='Microsoft-Windows-Security-Auditing'
+                   and exists(select 1 from servers s where s.id=e.server_id and s.domain_id=e.domain_id and s.role='domain_controller')
+                   then left(nullif(nullif(btrim(e.target_user_name),''),'-'),256)
+               end as account_sam,
+               case when e.channel is not null and e.identity_provider is not null and e.event_id is not null
+                   then concat(left(e.channel,128),':',left(e.identity_provider,128),':',e.event_id,'.title')
+               end as event_title_code,
+               case when $6::boolean then left(case when e.event_id in (4728,4729,4732,4733,4756,4757)
+                   then e.subject_user_name
+                   when finding.password then nullif(nullif(e.target_user_name,''),'-')
+                   else coalesce(nullif(nullif(e.target_user_name,''),'-'),e.subject_user_name)
+               end,256) end as account,
+               case when $7::boolean then left(coalesce(
+                   (select btrim(value) from unnest(array[
+                       e.ip_address,copy.fields->>'IpAddress',copy.fields->>'ClientAddress',e.workstation_name,
+                       copy.method#>>'{$principals,Workstation}',copy.method#>>'{$principals,WorkstationName}',
+                       copy.fields->>'Workstation',copy.fields->>'WorkstationName',copy.source
+                   ]) with ordinality as source(value,ordinal)
+                   where btrim(value) not in ('','-','—') order by ordinal limit 1),
+                   case when not finding.password then e.hostname end),256) end as source
+        from page e cross join finding
+        left join finding_event_copies337 copy on $7::boolean and e.event_id in (4624,4625,4776)
+            and (copy.finding_id,copy.time_created_utc,copy.event_id,copy.evidence_role)
+                =(e.finding_id,e.time_created_utc,e.event_db_id,e.evidence_role)
+        """;
+
     public async Task<JsonObject> PageAsync(ReportQueryContext c, long finding, JsonObject? cursor, CancellationToken ct) {
         int limit = Math.Clamp(c.Paging.Limit, 1, 200);
         string? watermark = null; JsonObject? position = null; long after = 0;
         DateTimeOffset? afterTime=null; string? afterRole=null;
-        int afterPriority = 0;
+        int afterPriority = -2;
         if (cursor is not null) {
             if (cursor["version"]?.ToString() == "2") {
                 if (cursor.Count != 3 || cursor["position"] is not JsonObject p || p.Count != 2 || !p.ContainsKey("native_key") || p["storage_kind"]?.ToString() is not ("core_event" or "file_audit_snapshot")) throw new ReportRequestException("invalid_cursor");
@@ -30,7 +116,7 @@ public sealed class SecurityProblemEvidence(ISemanticDatabase database) : ISecur
                         if(parts.Count is not (3 or 4)||parts[0]!.GetValue<long>()<=0||!DateTimeOffset.TryParse(parts[1]!.GetValue<string>(),CultureInfo.InvariantCulture,DateTimeStyles.None,out var time)) throw new FormatException();
                         after=parts[0]!.GetValue<long>();afterTime=time;afterRole=parts[2]!.GetValue<string>();
                         afterPriority = parts.Count == 3 ? -1 : parts[3]!.GetValue<int>();
-                        if (afterPriority is < -1 or > 1) throw new FormatException();
+                        if (afterPriority is < -1 or > 4) throw new FormatException();
                     }
                     catch(Exception e) when(e is System.Text.Json.JsonException or InvalidOperationException or FormatException or NullReferenceException) { throw new ReportRequestException("invalid_cursor"); }
                 }
@@ -60,41 +146,10 @@ public sealed class SecurityProblemEvidence(ISemanticDatabase database) : ISecur
         // because the source clock was ahead of the server clock.
         long coreCount = (await Rows("select count(*) as total from (select 1 from finding_event_details337 where finding_id=$1 limit 10001) counted", finding))[0]!["total"]!.GetValue<long>();
         var core = new JsonArray();
-        if (position is null || position.Text("storage_kind") == "core_event") core = await Rows("""
-            with finding as (select rule_code in ('semantic.qw.password-brute-force','semantic.qw.password-spray') as password
-                from findings_active where id=$1)
-            select e.event_db_id as evidence_id,e.event_db_id,e.event_id,e.channel,e.time_created_utc,
-                   e.event_record_id,e.hostname,e.evidence_role,e.note,
-                   ordering.priority,
-                   case when $6::boolean then e.domain_id end as account_domain,
-                   case when $6::boolean then case when e.event_id in (4728,4729,4732,4733,4756,4757)
-                       then e.subject_user_sid
-                       else e.target_user_sid
-                   end end as account_sid,
-                   case when $6::boolean and e.event_id=4776 and e.channel='Security'
-                       and e.identity_provider='Microsoft-Windows-Security-Auditing'
-                       and exists(select 1 from servers s where s.id=e.server_id and s.domain_id=e.domain_id and s.role='domain_controller')
-                       then left(nullif(nullif(btrim(e.target_user_name),''),'-'),256)
-                   end as account_sam,
-                   case when e.channel is not null and e.identity_provider is not null and e.event_id is not null
-                       then concat(left(e.channel,128),':',left(e.identity_provider,128),':',e.event_id,'.title')
-                   end as event_title_code,
-                   case when $6::boolean then left(case when e.event_id in (4728,4729,4732,4733,4756,4757)
-                       then e.subject_user_name
-                       when finding.password then nullif(nullif(e.target_user_name,''),'-')
-                       else coalesce(nullif(nullif(e.target_user_name,''),'-'),e.subject_user_name)
-                   end,256) end as account,
-                   case when $7::boolean then left(coalesce(nullif(nullif(e.ip_address,''),'-'),
-                       nullif(nullif(e.workstation_name,''),'-'),case when not finding.password then e.hostname end),256) end as source
-            from finding_event_details337 e
-            cross join finding
-            cross join lateral (select case when $8::int>=0 and finding.password and e.event_id=4624 then 0
-                when $8::int>=0 then 1 else -1 end as priority) ordering
-            where e.finding_id=$1
-              and (ordering.priority>$8 or ordering.priority=$8 and (e.event_db_id>$2 or e.event_db_id=$2 and $4::timestamptz is not null
-                and (e.time_created_utc,e.evidence_role collate "C")>($4::timestamptz,$5::text collate "C")))
-            order by ordering.priority,e.event_db_id,e.time_created_utc,e.evidence_role collate "C" limit $3
-            """, finding, after, limit + 1, afterTime, afterRole,
+        bool legacyOrder = afterPriority is >= -1 and <= 1;
+        if (position is null || position.Text("storage_kind") == "core_event") core = await Rows(
+            legacyOrder ? LegacyCorePageSql : CorePageSql,
+            finding, after, limit + 1, legacyOrder || afterPriority == 4 ? afterTime : null, afterRole,
             c.FieldAccess(["security", "raw_evidence", "identity_basic"]),
             c.FieldAccess(["security", "raw_evidence", "technical"]), afterPriority);
         var native = new JsonObject { ["items"] = new JsonArray(), ["total"] = 0, ["has_more"] = false };

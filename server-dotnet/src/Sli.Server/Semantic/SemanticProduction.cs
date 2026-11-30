@@ -214,6 +214,8 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
             };
             step = "fresh_password_risk";
             var freshPasswordRisk = await Stage(step, db, connection => ProcessRisk(connection, ct, freshPasswordsOnly: true), ct);
+            step = "password_threshold_history_risk";
+            var passwordHistoryRisk = await Stage(step, db, connection => ProcessRisk(connection, ct, passwordHistoryOnly: true), ct);
             // Continuous stages can finish on a later poll and discover sources independently.
             var discovered = independent ? null : passwordBatch?.DefaultSources;
             step = "default_detections"; result["detections"] = await Stage(step, db, async connection =>
@@ -226,11 +228,11 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
                 return new JsonObject { ["claimed"] = batch.Claimed, ["completed"] = batch.Completed, ["failed"] = batch.Failed, ["published"] = batch.Published };
             }, ct) ?? EmptyStage(); result["password_risk"] = passwordRisk;
             step = "sigma"; result["sigma"] = await Stage("sigma", db, connection => ProcessSigma(connection,ct), ct);
-            step = "risk"; var risk = await Stage("risk", db, connection => ProcessRisk(connection,ct), ct);
+            step = "risk"; var risk = await Stage("risk", db, connection => ProcessRisk(connection, ct, excludePasswordThresholds: true), ct);
             foreach (string counter in new[] { "claimed", "completed", "failed", "published" })
-                risk[counter] = risk.Number(counter) + fileRisk.Number(counter) + freshPasswordRisk.Number(counter);
+                risk[counter] = risk.Number(counter) + fileRisk.Number(counter) + freshPasswordRisk.Number(counter) + passwordHistoryRisk.Number(counter);
             if (risk["modes"] is JsonObject modes)
-                modes["enabled"] = modes.Number("enabled") + fileRisk["modes"].Number("enabled") + freshPasswordRisk["modes"].Number("enabled");
+                modes["enabled"] = modes.Number("enabled") + fileRisk["modes"].Number("enabled") + freshPasswordRisk["modes"].Number("enabled") + passwordHistoryRisk["modes"].Number("enabled");
             result["risk"] = risk; result["risk_queued"] = risk["queued"].Copy(); result["findings_created"] = risk.Number("published") + passwordRisk.Number("published");
             if (result["password_producer"].Number("completed") > 0 && result["password_producer"].Number("failed") == 0)
             {

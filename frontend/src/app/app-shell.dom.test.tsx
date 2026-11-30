@@ -251,7 +251,7 @@ describe("AppShell", () => {
     expect(await main.findByRole("heading", { name: title })).toBeTruthy();
     if (firstTab === null) {
       expect(main.queryByRole("tablist")).toBeNull();
-      expect(await main.findByText("VPN / NPS недоступен в этой бета-версии.")).toBeTruthy();
+      expect(await main.findByText("Модуль не входит в бету")).toBeTruthy();
     } else {
       expect(await main.findByRole("tab", { name: firstTab, selected: true })).toBeTruthy();
       expect(main.getAllByRole("tab")[0]).toBe(main.getByRole("tab", { name: firstTab }));

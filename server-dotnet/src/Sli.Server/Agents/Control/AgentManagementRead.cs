@@ -184,15 +184,18 @@ public sealed partial class AgentManagementService
         return JsonSerializer.SerializeToElement(new { items = agents, rejected_enrollments = failed, next_cursor = nextCursor });
     }
 
+    internal const string PolicyHistorySql = """
+        select id,action,actor,occurred_at,details from sli_agent_audit
+        where target=@id and action in ('module_assign','policy_update','policy_ack') and id<@before
+        order by id desc limit @limit
+        """;
+
     private static async Task<(JsonObject[] History, string? Cursor)> ReadPolicyHistoryAsync(NpgsqlConnection db, NpgsqlTransaction tx,
         Guid id, CancellationToken ct, long before = long.MaxValue)
     {
         const int size = 20;
-        var rows = await RowsAsync(db, tx, """
-            select id,action,actor,occurred_at,details from sli_agent_audit
-            where target=@id and action in ('module_assign','policy_update','policy_ack') and id<@before
-            order by id desc limit @limit
-            """, ct, new NpgsqlParameter("id", id.ToString("D")), new NpgsqlParameter("before", before), new NpgsqlParameter("limit", size + 1));
+        var rows = await RowsAsync(db, tx, PolicyHistorySql, ct, new NpgsqlParameter("id", id.ToString("D")),
+            new NpgsqlParameter("before", before), new NpgsqlParameter("limit", size + 1));
         return rows.Length > size
             ? (rows[..size], rows[size - 1]["id"]!.GetValue<long>().ToString(CultureInfo.InvariantCulture))
             : (rows, null);

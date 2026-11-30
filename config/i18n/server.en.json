@@ -751,6 +751,7 @@
   "reports.v2.security.problems.params.queue_view.options.resolved": "Resolved",
   "reports.v2.security.problems.params.queue_assignee.label": "Assignee",
   "reports.v2.security.problems.params.fold.label": "Collapse repeats",
+  "reports.v2.security.problems.params.fold.options.true": "Yes",
   "reports.v2.security.problems.params.fold.options.false": "No",
   "reports.v2.security.problems.params.population.options.attention": "Require a decision",
   "reports.v2.security.problems.presets.{\"population\":\"attention\"}": "Require a decision",

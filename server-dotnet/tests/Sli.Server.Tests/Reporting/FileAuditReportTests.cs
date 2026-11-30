@@ -91,6 +91,31 @@ public sealed class FileAuditReportTests
         Assert.Equal(1, result["coverage"]!["audit_resources"]!["servers"]!.GetValue<int>());
         Assert.Equal("server_file_activity", result["coverage"]!["supported_collection_mode"]!.GetValue<string>());
 
+        string inventoryPath = auditPath + "?source_kind=server&inventory_only=true&limit=2";
+        var inventoryShares = new List<string>();
+        string? cursor = null;
+        do
+        {
+            using var inventoryResponse = await app.Client.GetAsync(cursor is null ? inventoryPath
+                : inventoryPath + "&cursor=" + Uri.EscapeDataString(cursor), ct);
+            Assert.Equal(HttpStatusCode.OK, inventoryResponse.StatusCode);
+            var inventory = await ReportFixture.Body(inventoryResponse);
+            Assert.Equal(5, inventory["coverage"]!["audit_resources"]!["shares"]!.GetValue<int>());
+            Assert.Equal(0, inventory["coverage"]!["audit_resources"]!["audited"]!.GetValue<int>());
+            var items = inventory["items"]!.AsArray().OfType<JsonObject>().ToArray();
+            Assert.InRange(items.Length, 1, 2);
+            foreach (var row in items)
+            {
+                Assert.Equal("disabled", row["audit_state"]!.GetValue<string>());
+                Assert.Null(row["delivery_received_at"]);
+                inventoryShares.Add(row["share_name"]!.GetValue<string>());
+            }
+            var next = inventory["next_cursor"]?.GetValue<string>();
+            if (next is not null) Assert.NotEqual(cursor, next);
+            cursor = next;
+        } while (cursor is not null && inventoryShares.Count <= serverShares.Length);
+        Assert.Equal(serverShares, inventoryShares.Order());
+
         using var serverAudit = await app.Client.GetAsync(auditPath + "?source_kind=server", ct);
         Assert.Equal(HttpStatusCode.OK, serverAudit.StatusCode);
         var scoped = await ReportFixture.Body(serverAudit);

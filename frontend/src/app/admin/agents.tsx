@@ -1,17 +1,16 @@
 import { FilterChips } from "../../design-system/FilterChips";
-import { Checkbox } from "../../design-system/Checkbox";
 import { AccessRequestStateView, useAccessRequest } from "../access-request-state";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiResponseError, PASSWORD_DETECTION_DOMAIN_UNAVAILABLE, type AgentItem, type AgentEnrollmentToken, type AgentEnrollmentRejection, type AgentMachineRole } from "../../api/client";
-import { Button, DataTable, DetailDrawer, FactList, PageHeader, Select, StateView, type TableColumn } from "../../design-system";
+import { Button, DataTable, DetailDrawer, FactList, PageHeader, Select, StateView, Tabs, TabList, TabPanel, type TableColumn } from "../../design-system";
 import { t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { EMPTY_VALUE } from "../../shared/format";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { Note } from "./gate";
-import { AgentCollectionControls, AgentModuleControls } from "./agent-policy-controls";
-import { AgentActions, agentHasDcAudit, agentHostName, agentModuleName } from "./agent-actions";
+import { AgentCollectionControls } from "./agent-collection-controls";
+import { AgentActions, agentHasDcAudit, agentHostName } from "./agent-actions";
 import { AgentHistory, AgentTechnicalDetails } from "./agent-card-details";
 import { AgentWindowsAuditStatus, auditGroupPolicyStatus } from "./agent-windows-audit";
 import { AgentRemovalStatus, OldAgentsTable } from "./agent-removal-status";
@@ -183,6 +182,7 @@ function AgentsContent() {
   };
   const counts = agentCounts(health);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [cardTab, setCardTab] = useState(() => openPasswordDomain ? "collection" : "status");
   const linkedAgentFocused = useRef(false);
   useEffect(() => {
     const id = agentId ?? (window.location.hash.startsWith("#agent-") ? window.location.hash.slice(7) : undefined);
@@ -210,13 +210,13 @@ function AgentsContent() {
     window.history.replaceState(window.history.state, "", url);
   };
   const action = useMutation({ mutationFn: ({ kind, body }: { kind: "modules" | "disable" | "revoke" | "rights-probe" | "policy" | "remove" | "role"; body: Record<string, unknown> }) => api.agentAction(kind, body),
-    onSuccess: (_, { kind, body }) => {
+    onSuccess: async (_, { kind, body }) => {
       const policy = body.collection_policy;
       if (kind === "policy" && typeof body.agent_id === "string" && policy && typeof policy === "object" && "manage_windows_audit" in policy) {
         setAuditSaved({ id: body.agent_id, at: new Date().toISOString() });
       }
-      void client.invalidateQueries({ queryKey: ["admin-agents"] });
       void client.invalidateQueries({ queryKey: ["setup-status"] });
+      await client.invalidateQueries({ queryKey: ["admin-agents"] });
     } });
   const changePolicy = (kind: "modules" | "policy", body: Record<string, unknown>) => action.mutate({ kind, body });
   const actionError = action.error;
@@ -225,7 +225,8 @@ function AgentsContent() {
   const allowedIds = workstationProfileError ? actionError.payload?.allowed_event_ids : undefined;
   const allowedIdsText = Array.isArray(allowedIds) ? allowedIds.filter(Number.isSafeInteger).join(", ") : "";
   const actionErrorKey = workstationProfileError ? "agents.invalidPolicy"
-    : actionErrorMessage === PASSWORD_DETECTION_DOMAIN_UNAVAILABLE ? "agents.passwordDomain.unavailable" : "agents.actionError";
+    : actionErrorMessage === PASSWORD_DETECTION_DOMAIN_UNAVAILABLE || actionError instanceof ApiResponseError &&
+        actionError.code === "password_detection_domain_unavailable" ? "agents.passwordDomain.unavailable" : "agents.actionError";
   const date = (value?: string | null) => formatDateTime(value, timeZone);
   const inventoryItems = inventory.data?.pages.flatMap((page) => page.items) ?? [];
   const items = computers(inventoryItems.filter((agent) => agent.status !== "replaced"), observations);
@@ -240,11 +241,10 @@ function AgentsContent() {
   };
   const columns: TableColumn<InventoryRow>[] = [
     { key: "host_name", label: t("agents.hostName"), render: (row) => "reason" in row ? row.reported_hostname || t("agents.enrollmentReason.unknownComputer") : agentHostName(row) },
-    { key: "agent_version", label: t("agents.version"), render: (row) => {
-      if ("reason" in row) return EMPTY_VALUE;
-      const version = row.agent_version || EMPTY_VALUE;
-      return row.update ? `${version} · ${agentUpdateState(row.update)}` : version;
-    } },
+    { key: "agent_version", label: t("agents.version"), render: (row) => "reason" in row ? EMPTY_VALUE : row.agent_version || EMPTY_VALUE },
+    ...(groups[filter].some((row) => !("reason" in row) && row.update) ? [{
+      key: "update", label: t("agents.updateState"), render: (row: InventoryRow) => "reason" in row || !row.update ? EMPTY_VALUE : agentUpdateState(row.update),
+    }] : []),
     { key: "role", label: t("agents.computerRole"), render: (row) => {
       return "reason" in row ? EMPTY_VALUE : roleLabel(row);
     } },
@@ -268,9 +268,15 @@ function AgentsContent() {
   ];
   const quickFilters = ["all", "silent", "auditOff", "disabled"] as const;
   const addButton = <Button onClick={() => { showInstaller(); setConsoleSession(sessionKey); }}>{t("agents.addComputer")}</Button>;
-  const modules = selected?.assigned_modules.filter((module) => ["sli.windows.ad-dc", "sli.windows.ad-dc-history", "sli.workstations"].includes(moduleId(module))) ?? [];
-  const snapshots = selected?.assigned_modules.filter((module) => ["sli.ad-snapshot", "sli.gpo-snapshot"].includes(moduleId(module))) ?? [];
   const selectedState = selected && collectionState(selected);
+  const showAudit = selected && (agentHasDcAudit(selected) || selected.windows_audit?.policy_revision !== undefined);
+  const tabs = [
+    { key: "status", label: t("agents.status") },
+    { key: "collection", label: t("agents.collection") },
+    ...(showAudit ? [{ key: "audit", label: t("agents.windowsAudit") }] : []),
+    ...(selected?.policy_audit?.length || selected?.policy_audit_next_cursor ? [{ key: "history", label: t("agents.audit") }] : []),
+  ];
+  const activeCardTab = tabs.some(({ key }) => key === cardTab) ? cardTab : "status";
   const more = inventory.hasNextPage ? <Button disabled={inventory.isFetchingNextPage}
     onClick={() => { void inventory.fetchNextPage(); }}>{t(inventory.isFetchingNextPage ? "table.loadingMore" : "table.loadMore")}</Button> : null;
   return <section className="sli-ds-report">
@@ -282,7 +288,7 @@ function AgentsContent() {
     {inventory.isLoading ? <StateView state="loading"/> : inventory.isLoadingError ? <div><p role="alert">{t("agents.loadError")}</p><button className="sli-ds-button" onClick={() => void inventory.refetch()}>{t("state.retry")}</button></div>
       : groups[filter].length ? <div className="sli-ds-report__views"><DataTable key={filter} localPagination columns={columns} rows={groups[filter]}
         rowKey={(row) => "reason" in row ? `enrollment-${row.id}` : row.id} canActivateRow={(row) => !("reason" in row)}
-        onRowClick={(row) => setSelectedId(row.id)} selectedKey={selectedId} caption={t("agents.title")} footerControls={more}/></div>
+        onRowClick={(row) => { action.reset(); setCardTab("status"); setSelectedId(row.id); }} selectedKey={selectedId} caption={t("agents.title")} footerControls={more}/></div>
       : more ?? (items.length || rejections.length ? <p>{t("agents.noMatches")}</p>
       : <div><p>{t("agents.emptyComputers")}</p>{addButton}</div>)}
     {inventory.isFetchNextPageError && <p role="alert">{t("agents.loadError")}</p>}
@@ -293,14 +299,16 @@ function AgentsContent() {
         setRegistrationView("settings");
       }}/>}
     {registrationOpen && registrationView === "keys" && <AgentConsoleKeys sessionKey={sessionKey} timeZone={timeZone} onClose={showInstaller}/>}
-    {selected ? <DetailDrawer open size="wide" title={agentHostName(selected)} onClose={() => setSelectedId(null)}>
-      <section>
-        <h3 className="sli-ds-section-title">{t("agents.status")}</h3>
+    {selected ? <DetailDrawer open size="wide" title={agentHostName(selected)} onClose={() => setSelectedId(null)}
+      headerActions={<AgentActions key={selected.id} agent={selected} busy={action.isPending} canRemove={Boolean(access?.platform_owner)}
+        timeZone={timeZone} change={(kind, body) => action.mutate({ kind, body })}/>}>
+      <Tabs items={tabs} active={activeCardTab} onChange={setCardTab}><TabList label={agentHostName(selected)}/><TabPanel>
+      {activeCardTab === "status" ? <section>
         <FactList facts={[
           { label: t("agents.connection"), value: t(selected.status !== "active" ? "agents.disabled" :
             agentAvailability(selected).state === "online" ? "agents.online" : selected.last_seen ? "agents.offline" : "agents.notConnected") },
-          { label: t("agents.version"), value: [selected.agent_version, selected.update && agentUpdateState(selected.update)]
-            .filter(Boolean).join(" · ") || t("agents.notReported") },
+          { label: t("agents.version"), value: selected.agent_version || EMPTY_VALUE },
+          ...(selected.update ? [{ label: t("agents.updateState"), value: agentUpdateState(selected.update) }] : []),
           { label: t("agents.lastData"), value: selected.last_seen ? date(selected.last_seen) : t("agents.notConnected") },
           { label: t("agents.computerRole"), value: selected.windows_product_type ? roleLabel(selected) :
             <Select id="agent-machine-role" label={t("agents.computerRole")} value={computerRole(selected)}
@@ -310,43 +318,28 @@ function AgentsContent() {
         ]}/>
         {selectedState && selectedState.action !== EMPTY_VALUE ? <p>{selectedState.state}. {collectionAction(selectedState)}</p> : null}
         {computerRole(selected) === "file_server" ? <a href="/app/report/file-audit.overview?tab=overview">{t("file-audit.screen.overview")}</a> : null}
-      </section>
-      {selected.collection_policy || modules.length || selected.eventlog_diagnostics?.items.length || selected.delivery_diagnostics ? <section>
-        <h3 className="sli-ds-section-title">{t("agents.collection")}</h3>
-        {selected.collection_policy ? <AgentCollectionControls key={`${selected.id}:${selected.policy_revision}`} agent={selected} busy={action.isPending} change={changePolicy}/> : null}
-        {modules.map((module) => typeof module === "string" ? null : <section key={module.module_id}>
-          <Checkbox checked={module.enabled} disabled={selected.status !== "active" || action.isPending} onChange={() => action.mutate({ kind: "modules", body: { agent_id: selected.id, module_id: module.module_id, enabled: !module.enabled, config: module.module_id === "sli.workstations" && !module.enabled ? {} : module.config, expected_revision: selected.policy_revision } })}>
-            {module.module_id === "sli.windows.ad-dc" ? t("agents.dcEventCollection") : agentModuleName(module.module_id)}
-          </Checkbox>
-          <AgentModuleControls key={`${selected.id}:${module.module_id}:${selected.policy_revision}`} agent={selected}
-            module={module} busy={action.isPending} change={changePolicy} openPasswordDomain={selected.id === agentId && openPasswordDomain}/>
-        </section>)}
+        <AgentRemovalStatus removal={selected.removal}/>
+        {selected.rights_probe.pending ? <p role="status">{t("agents.probePending")}</p> : null}
+        {selected.rights_probe.last_result ? <p>{t(selected.rights_probe.last_result.status === "allowed" ? "agents.probeAllowed" : selected.rights_probe.last_result.status === "denied" ? "agents.probeDenied" : "agents.probeUnavailable")} · {date(selected.rights_probe.last_result.reported_at)}</p> : null}
+        {selected.certificates.length ? <AgentTechnicalDetails key={`technical:${selected.id}`} agent={selected} timeZone={timeZone}/> : null}
+      </section> : null}
+      {activeCardTab === "collection" ? <section>
+        <AgentCollectionControls key={selected.id} agent={selected} busy={action.isPending} timeZone={timeZone}
+          save={(body) => action.mutateAsync({ kind: "policy", body })} openPasswordDomain={selected.id === agentId && openPasswordDomain}/>
         {selected.eventlog_diagnostics?.items.length ? <AgentEventlogDiagnostics agent={selected} timeZone={timeZone}/> : null}
         {selected.delivery_diagnostics ? <AgentDeliveryDiagnostics agent={selected} timeZone={timeZone} recoveryAvailable={Boolean(access?.platform_owner)}/> : null}
         {access?.platform_owner && selected.delivery_diagnostics?.items.some((item) => !item.resolved_at_utc && ["agent_sequence_gap", "agent_cursor_mismatch"].includes(item.error_code)) ? <AgentSequenceRecovery agentId={selected.id} hostName={agentHostName(selected)} canRecover active={selected.status === "active"} timeZone={timeZone}/> : null}
       </section> : null}
-      {agentHasDcAudit(selected) || selected.windows_audit?.policy_revision !== undefined ? <section>
-        <h3 className="sli-ds-section-title">{t("agents.windowsAudit")}</h3>
+      {activeCardTab === "audit" ? <section>
         <AgentWindowsAuditStatus key={`${selected.id}:${selected.policy_revision}`} agent={selected} change={changePolicy}
           busy={action.isPending} timeZone={timeZone} savedAt={auditSaved?.id === selected.id && !action.isError ? auditSaved.at : undefined}/>
       </section> : null}
-      {snapshots.length ? <section>
-        <h3 className="sli-ds-section-title">{t("agents.snapshots")}</h3>
-        {snapshots.map((module) => typeof module === "string" ? <p key={module}>{agentModuleName(module)} · {t("agents.notReported")}</p> :
-          <AgentModuleControls key={`${selected.id}:${module.module_id}:${selected.policy_revision}`} agent={selected}
-            module={module} busy={action.isPending} change={changePolicy}/>)}
-      </section> : null}
-      <AgentHistory key={`history:${selected.id}`} agent={selected} timeZone={timeZone}/>
-      <section><h3 className="sli-ds-section-title">{t("agents.actions")}</h3><AgentActions key={selected.id} agent={selected} busy={action.isPending} canRemove={Boolean(access?.platform_owner)} timeZone={timeZone} change={(kind, body) => action.mutate({ kind, body })}/>
-        <AgentRemovalStatus removal={selected.removal}/>
-        {selected.rights_probe.pending ? <p role="status">{t("agents.probePending")}</p> : null}
-        {selected.rights_probe.last_result ? <p>{t(selected.rights_probe.last_result.status === "allowed" ? "agents.probeAllowed" : selected.rights_probe.last_result.status === "denied" ? "agents.probeDenied" : "agents.probeUnavailable")} · {date(selected.rights_probe.last_result.reported_at)}</p> : null}
-        {action.isError ? <p role="alert">
-          {t(actionErrorKey)}
-          {allowedIdsText ? <> {t("agents.allowIds")}: {allowedIdsText}.</> : null}
-        </p> : null}
-      </section>
-      <AgentTechnicalDetails key={`technical:${selected.id}`} agent={selected} timeZone={timeZone}/>
+      {activeCardTab === "history" ? <AgentHistory key={selected.id} agent={selected} timeZone={timeZone}/> : null}
+      </TabPanel></Tabs>
+      {action.isError ? <p role="alert">
+        {t(actionErrorKey)}
+        {allowedIdsText ? <> {t("agents.allowIds")}: {allowedIdsText}.</> : null}
+      </p> : null}
     </DetailDrawer> : null}
     {registrationOpen && registrationView === "settings" ? <DetailDrawer open title={t("agents.registrationSettings")} onClose={showInstaller}>
       <div role="tablist" aria-label={t("agents.registrationSettings")}>

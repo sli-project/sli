@@ -22,9 +22,9 @@ type StatusRow = {
   action?: ReactNode;
 };
 
-function StatusArea({ id, title, rows, pending, retry, empty, nameLabel, timeLabel }: {
+function StatusArea({ id, title, rows, pending, retry, empty, nameLabel, timeLabel, showActions }: {
   id: string; title: string; rows: StatusRow[]; pending?: boolean; retry?: () => unknown;
-  empty?: string; nameLabel?: string; timeLabel?: string;
+  empty?: string; nameLabel?: string; timeLabel?: string; showActions?: boolean;
 }) {
   const [selectedId, setSelectedId] = useState<string>();
   const selected = rows.find((row) => row.id === selectedId);
@@ -37,6 +37,8 @@ function StatusArea({ id, title, rows, pending, retry, empty, nameLabel, timeLab
     { key: "name", label: nameLabel ?? t("systemStatus.component"), wrap: true },
     { key: "state", label: t("systemStatus.state"), wrap: true },
     { key: "checked", label: checkedLabel, render: (row) => row.checked || missingCheck },
+    ...(showActions ? [{ key: "action", label: t("systemStatus.action"), wrap: true,
+      render: (row: StatusRow) => row.facts?.find((fact) => fact.label === t("systemStatus.action"))?.value ?? row.action }] : []),
   ];
   return <section className="sli-ds-home-section" aria-labelledby={id}>
     <h2 id={id} className="sli-ds-section-title">{title}</h2>
@@ -224,7 +226,7 @@ export function SystemStatusPage() {
         state: t("systemStatus.gap.summary", { type: gap.type, duration: gap.duration }), checked: gap.to,
         facts: [{ label: t("systemStatus.gap.start"), value: gap.from }],
       }))}/> : null}
-    {gpoFailures.length ? <StatusArea id="status-gpo" title={t("systemStatus.gpoChecks")} nameLabel={t("systemStatus.computer")}
+    {gpoFailures.length ? <StatusArea id="status-gpo" title={t("systemStatus.gpoChecks")} nameLabel={t("systemStatus.computer")} showActions
       rows={gpoFailures.map((failure) => ({
         id: failure.id, name: failure.name, state: failure.reason, checked: failure.time,
         facts: [{ label: t("systemStatus.action"), value: t("systemStatus.gpoAction") }],
