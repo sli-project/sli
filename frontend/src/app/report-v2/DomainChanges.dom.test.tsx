@@ -249,12 +249,22 @@ it("localizes audit deltas and directory attributes and opens the lockout's acco
       name: "CN={55555555-1111-4222-9000-555555555555},CN=Policies,DC=example,DC=test",
       display_name: "Password policy",
     },
-    change: { kind: "directory_attribute", attribute: "versionNumber", attribute_key: "version_number", observed_value: "3" },
+    change: { kind: "directory_attribute", attribute: "versionNumber", attribute_key: "version_number", observed_before: "2", observed_value: "3" },
+  };
+  const hiddenDescription = {
+    ...directory, event_db_id: 49,
+    affected_account: { display_name: "Example object" },
+    change: { kind: "directory_attribute", attribute_key: "description", observed_before: "Прежнее описание",
+      observed_value: "58915618-ba2b-4984-b2cb-2f1bfceca52e" },
   };
   const audit = (id: number, value: string) => ({
     ...attributeChange, event_db_id: id, event_id: 4719, change_text: "Изменение политики аудита",
     change: { kind: "audit_policy_changed", observed_value: value },
   });
+  const auditBatch = {
+    ...audit(48, "%%8449"), audit_problem_batch: true,
+    change: { kind: "audit_policy_changed", observed_values: ["%%8449", "%%8450"] },
+  };
   const lockout = {
     ...attributeChange, event_db_id: 46, event_id: 4740, change_text: "Блокировка учётной записи",
     change: { kind: "locked" }, outcome_code: "unknown", caller_computer: { hostname: "client.example.test" },
@@ -263,7 +273,8 @@ it("localizes audit deltas and directory attributes and opens the lockout's acco
   const enabled = {
     ...attributeChange, event_db_id: 47, event_id: 4722, change_text: "Включение учётной записи", change: { kind: "enabled" },
   };
-  const items = [directory, audit(42, "%%8449"), audit(43, "%%8451"), audit(44, "%%8451, %%8449"), audit(45, "%%8448 %%8450"), lockout, enabled];
+  const items = [directory, hiddenDescription, audit(42, "%%8449"), audit(43, "%%8451"), audit(44, "%%8451, %%8449"),
+    audit(45, "%%8448 %%8450"), auditBatch, lockout, enabled];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => new Response(
     JSON.stringify(String(input).includes("/data?") ? {
       contract_id: "sli.report-result.v2", report_key: key, state: "ok", items, has_more: false, window: windowBounds,
@@ -273,6 +284,10 @@ it("localizes audit deltas and directory attributes and opens the lockout's acco
   const table = within(await screen.findByRole("table", { name: "Изменения в домене" }));
   expect(table.getByText("Password policy")).toBeTruthy();
   expect(table.getByText("Номер версии")).toBeTruthy();
+  expect(table.getByText("2 → 3")).toBeTruthy();
+  expect(table.getByText("Прежнее описание → —")).toBeTruthy();
+  expect(table.queryByText(hiddenDescription.change.observed_value)).toBeNull();
+  expect(table.getByText("Успех · Аудит отказа отключён")).toBeTruthy();
   expect(table.getByText("Успех и отказ")).toBeTruthy();
   expect(table.getByText("Нет аудита")).toBeTruthy();
   expect(table.queryByText(/%%|versionNumber|CN=/)).toBeNull();

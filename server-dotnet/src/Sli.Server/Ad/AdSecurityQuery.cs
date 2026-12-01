@@ -253,6 +253,29 @@ internal sealed class AdSecurityQuery
             )
             group by side.event_db_id having count(*)=1
             """;
+        const string attributeWhitespace = """U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'""";
+        string directoryPairs = request.Export || request.Filters.Text("repeat_mode") != "collapsed" || !selected.Contains(5136)
+            ? "select null::bigint as side_id,null::bigint as main_id,null::text as old_value where false"
+            : $"""
+            select side_id,main_id,old_value from (
+                select removed.event_db_id as side_id,added.event_db_id as main_id,
+                    removed.matches_filter and added.matches_filter as both_match,
+                    btrim(removed.operation_values->>'AttributeValue',{attributeWhitespace}) as old_value,
+                    btrim(added.operation_values->>'AttributeValue',{attributeWhitespace}) as new_value,
+                    count(*) over (partition by removed.event_db_id) as old_matches,
+                    count(*) over (partition by added.event_db_id) as new_matches
+                from candidates removed join candidates added
+                    on added.server_id=removed.server_id and added.domain_id=removed.domain_id
+                    and added.op_object_guid=removed.op_object_guid and added.object_field=removed.object_field
+                    and added.initiator_key=removed.initiator_key
+                    and added.op_correlation=removed.op_correlation
+                    and added.time_created_utc between removed.time_created_utc and removed.time_created_utc+interval '2 seconds'
+                where removed.op_type='%%14675' and added.op_type='%%14674'
+                    and removed.object_field in ('description','displayname','userprincipalname','versionnumber')
+            ) pairs where old_matches=1 and new_matches=1
+                and both_match and {NativeValue("old_value")} and {NativeValue("new_value")}
+                and old_value !~ '^%%[0-9]+$' and new_value !~ '^%%[0-9]+$'
+            """;
         string problemColumns = "", problemJoin = "", auditJoin = "";
         string auditProblem = "null::bigint";
         if (request.ChangeProblemDomains is not { Length: 0 })
@@ -327,9 +350,15 @@ internal sealed class AdSecurityQuery
                          when event.event_id=4719 then lower(nullif(btrim(event.fields->>'SubcategoryGuid'),''))
                     end as object_field,
                     case when event.event_id not in ({stableOperation},4728,4729,4732,4733,4756,4757)
-                         then event.fields end as operation_values
+                         then event.fields end as operation_values,
+                    case when event.event_id=5136 and pg_input_is_valid(event.target,'uuid')
+                        then nullif(event.target::uuid,'00000000-0000-0000-0000-000000000000'::uuid) end as op_object_guid,
+                    case when event.event_id=5136 and pg_input_is_valid(event.fields->>'OpCorrelationID','uuid')
+                        then nullif((event.fields->>'OpCorrelationID')::uuid,'00000000-0000-0000-0000-000000000000'::uuid) end as op_correlation,
+                    case when event.event_id=5136 then event.fields->>'OperationType' end as op_type
                 {joins} {auditJoin} {scope} and {sourceFilter} and event.day is null and event.id>0
-            ), side_links as materialized ({sideEvents}
+            ), directory_pairs as materialized ({directoryPairs}
+            ), side_links as materialized ({sideEvents} union all select side_id,main_id from directory_pairs
             ), matched_side_ids as materialized (
                 select side_links.side_id
                 from side_links
@@ -338,6 +367,8 @@ internal sealed class AdSecurityQuery
             ), grouped as materialized (
                 select candidates.*,tabs.tab,first_value(event_db_id) over batch as group_anchor,
                     count(*) over batch as repeat_count,min(time_created_utc) over batch as first_seen_utc,
+                    bool_or(event_id=4719 and {NativeValue("coalesce(operation_values->>'AuditPolicyChanges',operation_values->>'audit_policy_changes')")})
+                        over batch as audit_has_value,
                     audit_problem_id is not null
                         and min(coalesce(source_host,'')) over batch=max(coalesce(source_host,'')) over batch as audit_batch_same_host,
                     audit_problem_id is not null and count(initiator_key) over batch=count(*) over batch
@@ -369,8 +400,7 @@ internal sealed class AdSecurityQuery
                         when 4755 then {groupAttributes}
                         when 4764 then {NativeValue("coalesce(fields->>'NewGroupType',fields->>'new_group_type')")}
                         when 4781 then {NativeValue("account_name_after")}
-                        when 4719 then not (audit_problem_id is not null and repeat_count>1 and group_anchor=event_db_id and {Param(request.Filters["batch"] is null)})
-                            and {NativeValue("coalesce(fields->>'AuditPolicyChanges',fields->>'audit_policy_changes')")}
+                        when 4719 then audit_has_value
                         when 4739 then {NativeValue("fields->>'MinPasswordLength'")} or {NativeValue("fields->>'PasswordHistoryLength'")} or {NativeValue("fields->>'LockoutThreshold'")}
                         when 5136 then lower(fields->>'AttributeLDAPDisplayName') in ('description','displayname','userprincipalname','versionnumber')
                             and {NativeValue("fields->>'AttributeValue'")}
@@ -389,12 +419,25 @@ internal sealed class AdSecurityQuery
                 select {counts},(select count(*) from selected_rows) as display_count from grouped
             ), page as (
                 select * from selected_rows {seek} order by time_created_utc {order},event_db_id {order} limit {limit}
+            ), audit_deltas as (
+                select member.tab,member.group_anchor,jsonb_agg(distinct delta.value order by delta.value) as observed_values
+                from grouped member
+                join page anchor on anchor.tab=member.tab and anchor.event_db_id=member.group_anchor
+                cross join lateral (values (coalesce(member.operation_values->>'AuditPolicyChanges',
+                    member.operation_values->>'audit_policy_changes'))) delta(value)
+                where {Param(request.Filters["batch"] is null)} and anchor.audit_problem_id is not null
+                    and anchor.repeat_count>1 and anchor.group_anchor=anchor.event_db_id
+                    and {NativeValue("delta.value")}
+                group by member.tab,member.group_anchor
             )
-            select page.*,counts.*,columns.*{problemColumns},
+            select page.*,counts.*,columns.*{problemColumns},previous.old_value as directory_previous_value,
+                audit_deltas.observed_values as audit_delta_values,
                 (select jsonb_agg(jsonb_build_object('event_db_id',side_id,'event_id',side.event_id,
                     'event_record_id',side.event_record_id,'time_created_utc',side.time_created_utc) order by side.time_created_utc,side_id)
                  from side_links join candidates side on side.event_db_id=side_id where main_id=page.event_db_id) as side_events
             from counts cross join columns left join page on true
+            left join directory_pairs previous on previous.main_id=page.event_db_id
+            left join audit_deltas on audit_deltas.tab=page.tab and audit_deltas.group_anchor=page.event_db_id
             {problemJoin}
                 order by page.time_created_utc {order},page.event_db_id {order}
             """;

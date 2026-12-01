@@ -370,9 +370,13 @@ public sealed class DomainChangesColdFactsTests
         var auditBatch = Assert.Single(auditPage["items"]!.AsArray(), item => AdJson.Int(item, "repeat_count") == 2);
         Assert.Equal(1693L, AdJson.Int(auditBatch!["change_problem"], "id"));
         Assert.True(auditBatch["audit_problem_batch"]!.GetValue<bool>());
+        var auditValues = Assert.IsType<JsonArray>(auditBatch["change"]?["observed_values"]);
+        Assert.Equal(new[] { "%%8449", "%%8450" },
+            auditValues.Select(value => value!.GetValue<string>()).Order(StringComparer.Ordinal));
         auditFilters["batch"] = AdJson.Int(auditBatch, "event_db_id");
         var auditMembers = await current.ReadAsync(auditRequest, false, ct);
         Assert.Equal(new[] { "%%8450", "%%8449" }, auditMembers["items"]!.AsArray().Select(item => AdJson.Text(item!["change"], "observed_value")));
+        Assert.All(auditMembers["items"]!.AsArray(), item => Assert.Null(item!["change"]?["observed_values"]));
 
         await AdJson.ReadAsync(db, """
             insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,event_record_id)
@@ -392,6 +396,52 @@ public sealed class DomainChangesColdFactsTests
         Assert.Equal(6201L, AdJson.Int(Assert.Single(disable!["side_events"]!.AsArray()), "event_db_id"));
         var reset = Assert.Single(latest["items"]!.AsArray(), item => AdJson.Int(item, "event_id") == 4724);
         Assert.Equal("unknown", AdJson.Text(reset!["outcome"], "state"));
+
+        await AdJson.ReadAsync(db, """
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,event_record_id)
+            select 6300+n,$1::timestamptz,5136,domain_id,actor,
+                case when n in (8,9) then 'CN=Example policy,DC=example,DC=test'
+                     when n in (10,11) then '00000000-0000-0000-0000-000000000000'
+                     else '55555555-1111-4222-9000-555555555555' end,
+                source,computer,method,outcome,jsonb_build_object(
+                    'AttributeLDAPDisplayName','versionNumber','AttributeValue',version,
+                    'OperationType',operation,'OpCorrelationID',correlation),218000+n
+            from event_cold_facts cross join (values
+                (0,'2','%%14675','55555555-1111-4222-9000-555555555556'),
+                (1,'3','%%14674','55555555-1111-4222-9000-555555555556'),
+                (2,'4','%%14674','55555555-1111-4222-9000-555555555557'),
+                (3,'5','%%14675','55555555-1111-4222-9000-555555555558'),
+                (4,'6','%%14674','55555555-1111-4222-9000-555555555558'),
+                (5,'-','%%14674','55555555-1111-4222-9000-555555555558'),
+                (6,' %%8449 ','%%14675','55555555-1111-4222-9000-555555555559'),
+                (7,'8','%%14674','55555555-1111-4222-9000-555555555559'),
+                (8,'9','%%14675','55555555-1111-4222-9000-555555555560'),
+                (9,'10','%%14674','55555555-1111-4222-9000-555555555560'),
+                (10,'11','%%14675','55555555-1111-4222-9000-555555555561'),
+                (11,'12','%%14674','55555555-1111-4222-9000-555555555561')
+            ) modifications(n,version,operation,correlation) where event_id=1
+            """, ct, lockoutsTo.UtcDateTime.AddMinutes(2));
+        var pairedAttribute = await current.ReadAsync(Request(filters: changes) with
+        {
+            Period = new AdPeriod(lockoutsTo.AddMinutes(2), lockoutsTo.AddMinutes(3))
+        }, false, ct);
+        var attributeRows = pairedAttribute["items"]!.AsArray();
+        Assert.Equal(11, attributeRows.Count);
+        var replacement = Assert.Single(attributeRows, item => AdJson.Int(item, "event_db_id") == 6301)!;
+        Assert.Equal("2", AdJson.Text(replacement["change"], "observed_before"));
+        Assert.Equal("3", AdJson.Text(replacement["change"], "observed_value"));
+        Assert.Equal(6300L, AdJson.Int(Assert.Single(replacement["side_events"]!.AsArray()), "event_db_id"));
+        Assert.All(attributeRows.Where(item => AdJson.Int(item, "event_db_id") != 6301),
+            item => Assert.Null(item!["change"]?["observed_before"]));
+        var exactAttributeFilters = changes.DeepClone().AsObject();
+        exactAttributeFilters["event_db_id"] = 6301;
+        var exactAttribute = await current.ReadAsync(Request(filters: exactAttributeFilters) with
+        {
+            Period = new AdPeriod(lockoutsTo.AddMinutes(2), lockoutsTo.AddMinutes(3))
+        }, false, ct);
+        var exactAttributeRow = Assert.Single(exactAttribute["items"]!.AsArray())!;
+        Assert.Null(exactAttributeRow["change"]?["observed_before"]);
+        Assert.Null(exactAttributeRow["side_events"]);
 
         const string before = "previous@example.test", after = "current@example.test";
         const string guid = "55555555-1111-4222-9000-555555555555";
