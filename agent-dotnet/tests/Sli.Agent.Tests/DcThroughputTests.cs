@@ -150,6 +150,56 @@ public sealed class DcThroughputTests : IDisposable
         Assert.Equal(reads, source.Reads);
     }
 
+    [Theory]
+    [InlineData(8, 8, 8)]
+    [InlineData(32, 16, 24)]
+    public async Task CatchupCapturesMorePerCheckInAndHonorsThePolicyCap(int policyBatch, int initialBatch, int catchupBatch)
+    {
+        _assignment["collection_policy"]!["batch_size"] = policyBatch;
+        var runtime = Runtime(new Backlog(2048, 0));
+
+        var initial = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(initial.ErrorCode);
+        Assert.Equal(initialBatch, initial.Captured);
+        Assert.True(runtime.ContinueImmediately);
+
+        var catchup = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(catchup.ErrorCode);
+        Assert.Equal(catchupBatch, catchup.Captured);
+        Assert.True(runtime.ContinueImmediately);
+
+        var delivery = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(delivery.ErrorCode);
+        Assert.Equal(initialBatch + catchupBatch, _sent.Count);
+        Assert.Equal(Enumerable.Range(1, _sent.Count).Select(sequence => (long)sequence),
+            _sent.Select(packet => packet.Envelope.Sequence));
+        for (var i = 1; i < _sent.Count; i++)
+            Assert.Equal(_sent[i - 1].Envelope.CursorAfter, _sent[i].Envelope.CursorBefore);
+    }
+
+    [Fact]
+    public async Task AFullSpoolAfterTheOrdinaryBurstDoesNotDelayDurableDelivery()
+    {
+        var runtime = Runtime(new Backlog(2048, 500));
+        var initial = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(initial.ErrorCode);
+        Assert.Equal(16, initial.Captured);
+        var queueDirectory = Path.Combine(_options.StateDir, "queue");
+        long initialBytes = Directory.EnumerateFiles(queueDirectory, "*.packet").Sum(path => new FileInfo(path).Length);
+        _assignment["collection_policy"]!["spool_max_bytes"] = initialBytes * 9 / 8;
+
+        var limited = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.InRange(limited.Captured, 17, 23);
+        Assert.Null(limited.ErrorCode);
+        Assert.True(runtime.ContinueImmediately);
+
+        var next = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(next.ErrorCode);
+        Assert.Equal(16 + limited.Captured, _sent.Count);
+        Assert.Equal(Enumerable.Range(1, _sent.Count).Select(sequence => (long)sequence),
+            _sent.Select(packet => packet.Envelope.Sequence));
+    }
+
     [Fact]
     public async Task WorkerStartsTheNextBacklogCycleWithoutTheHealthyPollDelay()
     {
@@ -210,6 +260,7 @@ public sealed class DcThroughputTests : IDisposable
         _loseReceipt = true;
         var failed = await runtime.RunCycleAsync(CancellationToken.None);
         Assert.True(failed.DeliveryFailed);
+        Assert.Equal(0, failed.Captured);
         Assert.False(runtime.ContinueImmediately);
         var unacknowledged = Assert.Single(_sent).ToCanonical();
         runtime.Dispose(); _runtime = null; _loseReceipt = false;
@@ -239,6 +290,12 @@ public sealed class DcThroughputTests : IDisposable
         Assert.Equal(0, status.Captured);
         Assert.False(runtime.ContinueImmediately);
         Assert.Equal(reads, source.Reads);
+        if (state == "disabled") return;
+
+        _assignment["collection_policy"]!["state"] = "active";
+        var resumed = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(resumed.ErrorCode);
+        Assert.Equal(16, resumed.Captured);
     }
 
     [Theory]
@@ -270,7 +327,9 @@ public sealed class DcThroughputTests : IDisposable
         _assignment["collection_policy"]!["rate_limit_per_minute"] = 2;
         var runtime = Runtime(source);
         await runtime.RunCycleAsync(CancellationToken.None);
-        await runtime.RunCycleAsync(CancellationToken.None);
+        var limited = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Equal(2, limited.Captured);
+        Assert.Equal(16, limited.Pending);
         Assert.Equal(2, _sent.Count);
         Assert.False(runtime.ContinueImmediately);
         await runtime.RunCycleAsync(CancellationToken.None);
