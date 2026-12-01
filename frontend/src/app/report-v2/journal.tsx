@@ -408,7 +408,8 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   const period = values.period as PeriodValue;
   const longPeriod = period?.preset === "custom" ? Date.parse(period.to ?? "") - Date.parse(period.from ?? "") > 86_400_000
     : ["7d", "30d", "90d"].includes(period?.preset ?? "");
-  const loadRowsFirst = (longPeriod || Boolean(finding) || Boolean(values.q)) && !["source_instance_id", "expand", "before"].some((key) => params.has(key));
+  const loadRowsFirst = (period?.preset === "24h" || longPeriod || Boolean(finding) || Boolean(values.q))
+    && !["source_instance_id", "expand", "before"].some((key) => params.has(key));
   const requestKey = `${params}:${refresh}:${restored?.from ?? ""}:${restored?.to ?? ""}`;
   const currentRequest = useRef(requestKey);
   currentRequest.current = requestKey;
