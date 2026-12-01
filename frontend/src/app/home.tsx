@@ -11,7 +11,7 @@ import { EMPTY_VALUE, formatNumber } from "../shared/format";
 import { useAccessStatus, useEffectiveAccess, useTimeZone } from "./App";
 import { firstAdAgentHref } from "./first-ad-source";
 import { homeOccurrences } from "./home-view";
-import { passwordAttackSummary } from "./password-attack-facts";
+import { passwordAttackDetails } from "./password-attack-facts";
 import { defaultWorkspacePeriod, useWorkspacePeriod, workspacePeriodPresets } from "./workspace-period";
 import "./home.css";
 
@@ -46,6 +46,25 @@ const queueViews = ["all", "unassigned", "in_work"] as const;
 type QueueView = typeof queueViews[number];
 const sizes = [25, 50, 100, 200];
 
+function problemFact(row: HomeProblem) {
+  const details = row.attack && passwordAttackDetails(row.attack, row.first_at, row.at, {
+    omitUnknown: true, showSignInPresence: true,
+  });
+  const repeatIsAttemptCount = row.repeats_href && row.attack?.event_count != null && row.occurrence_count === row.attack.event_count;
+  const facts = [
+    row.attack?.addresses?.slice(0, 2).join(", "),
+    details?.addressCount,
+    repeatIsAttemptCount ? link(row.repeats_href, details?.attemptCount) : details?.attemptCount,
+    details?.duration,
+    details?.signIns,
+    row.repeats_href && !repeatIsAttemptCount ? link(row.repeats_href, homeOccurrences(row.occurrence_count)) : undefined,
+  ];
+  return <>
+    {row.fact ? link(row.href, row.fact) : EMPTY_VALUE}
+    {facts.filter(Boolean).map((fact, index) => <span key={index}> · {fact}</span>)}
+  </>;
+}
+
 function Problems({ data, zone, showAssignment, queue, limit, page, fetching, changeQueue }: {
   data: NonNullable<HomePeriod["problems"]>;
   zone: string;
@@ -63,11 +82,7 @@ function Problems({ data, zone, showAssignment, queue, limit, page, fetching, ch
       <SeverityBadge severity={severity} label={t(`home.severity.${severity}`)}/> },
     { key: "name", label: t("home.object"), width: "16%", wrap: true,
       render: (row) => row.name ? link(row.object_href ?? row.href, row.name) : EMPTY_VALUE },
-    { key: "fact", label: t("home.fact"), wrap: true, render: (row) => <>
-      {row.fact ? link(row.href, row.fact) : EMPTY_VALUE}
-      {row.attack && <> · {row.attack.addresses?.slice(0, 2).join(", ") || EMPTY_VALUE} · {passwordAttackSummary(row.attack, row.first_at, row.at)}</>}
-      {row.repeats_href && <> · {link(row.repeats_href, homeOccurrences(row.occurrence_count))}</>}
-    </> },
+    { key: "fact", label: t("home.fact"), wrap: true, render: problemFact },
     { key: "at", label: t("home.lastSeen"), width: "10rem",
       render: ({ at }) => at ? <time dateTime={at}>{formatDateTime(at, zone, { withYear: false, seconds: true })}</time> : EMPTY_VALUE },
     { key: "status", label: t("problems.queue.status"), width: "calc(var(--sli-space-10) * 3)", render: ({ status }) =>

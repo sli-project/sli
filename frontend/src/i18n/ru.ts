@@ -7375,6 +7375,8 @@ export const ru = {
   "problems.queue.evidenceOrAttempts": "Основания / попытки",
   "problems.queue.successTotal": "Успешных входов с этих адресов: {count}",
   "problems.queue.successObserved": "зафиксированы",
+  "problems.queue.signInsPresent": "Успешных входов: есть",
+  "problems.queue.signInsAbsent": "Успешных входов: нет",
   "home.expected": "Ожидается",
   "home.observed": "Наблюдалось",
   "home.snapshotTime": "Время снимка",

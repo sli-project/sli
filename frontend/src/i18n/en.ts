@@ -7379,6 +7379,8 @@ export const en: Record<MessageKey, string> = {
   "problems.queue.evidenceOrAttempts": "Evidence / attempts",
   "problems.queue.successTotal": "Successful sign-ins from these addresses: {count}",
   "problems.queue.successObserved": "observed",
+  "problems.queue.signInsPresent": "Successful sign-ins: yes",
+  "problems.queue.signInsAbsent": "Successful sign-ins: no",
   "home.expected": "Expected",
   "home.observed": "Observed",
   "home.snapshotTime": "Snapshot time",
