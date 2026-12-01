@@ -111,6 +111,8 @@ it("shows the password problem totals alongside the event sample size", async ()
   const finding = {
     ...example.problems.items[0], name: "Accounts: 18", fact: "Password guessing",
     first_at: "2026-11-21T23:20:00Z",
+    occurrence_count: 2002,
+    repeats_href: "/app/report/security.problems?domain=7&fold=false&cohort=example",
     attack: { addresses: ["192.0.2.28", "198.51.100.30"], address_count: 2, event_count: 2002, successful_sign_in_count: 0 },
     observations_are_sample: true,
   };
@@ -118,13 +120,27 @@ it("shows the password problem totals alongside the event sample size", async ()
 
   const accounts = await screen.findByRole("link", { name: "Accounts: 18" });
   const row = accounts.closest("tr")!;
-  expect(within(row).getAllByRole("cell")[2].textContent).toContain("192.0.2.28, 198.51.100.30 · Addresses: 2 · Attempts: 2,002");
-  expect(within(row).getAllByRole("cell")[2].textContent).toContain("Successful sign-ins from these addresses: 0");
+  const fact = within(row).getAllByRole("cell")[2];
+  expect(fact.textContent).toContain("192.0.2.28, 198.51.100.30 · Addresses: 2 · Attempts: 2,002");
+  expect(fact.textContent).toContain("Successful sign-ins: no");
+  expect(fact.textContent?.match(/2,?002/g)).toHaveLength(1);
+  expect(within(fact).getByRole("link", { name: "Attempts: 2,002" }).getAttribute("href")).toBe(finding.repeats_href);
   expect(within(row).getAllByRole("cell")[3].textContent).toBe(
     formatDateTime(finding.at, "UTC", { withYear: false, seconds: true }),
   );
   fireEvent.keyDown(row, { key: "Enter" });
   expect(screen.getByRole("table", { name: "Event sample (1)" })).toBeTruthy();
+});
+
+it.each([true, undefined])("omits unknown password facts with successful sign-in %s", async successfulSignIn => {
+  const finding = {
+    ...example.problems.items[0], fact: "Password guessing",
+    attack: { successful_sign_in: successfulSignIn },
+  };
+  show(() => ({ ...example, problems: { ...example.problems, items: [finding] } }));
+  const title = await screen.findByRole("link", { name: finding.fact });
+  const fact = title.closest("td")!;
+  expect(fact.textContent).toBe(successfulSignIn ? "Password guessing · Successful sign-ins: yes" : "Password guessing");
 });
 
 it("shows the selected period only once while choosing another period", async () => {
