@@ -45,23 +45,36 @@ internal static partial class DirectEventIdentityStore
             Wanted(insert);await insert.ExecuteNonQueryAsync(ct);
         }
         var result=new DirectEventReservation[inputs.Count];
-        await using(var lookup=new NpgsqlCommand("""
+        var retiredEvent = authorization.SupportsShortEventRetirement
+            ? """
+                hot.event_id is null and exists(
+                    select 1 from public.short_event_retirement524 published
+                    join public.short_event_generation524 g using(generation)
+                    where g.day=(w.time_created_utc at time zone 'UTC')::date and g.retired
+                      and published.event_ids @> allocation.id
+                )
+                """
+            : "false";
+        await using(var lookup=new NpgsqlCommand($$"""
             select w.ordinal,allocation.id,allocation.normalized_hash,allocation.normalized_hash,
-                exists(select 1 from public.event_hot h where h.event_id=allocation.id and h.time_created_utc=w.time_created_utc and h.event_record_id is not null),
-                allocation.normalized_hash
+                hot.event_record_id is not null,
+                allocation.normalized_hash,
+                {{retiredEvent}}
             from unnest(@channels,@records,@times,@hashes) with ordinality w(channel_id,event_record_id,time_created_utc,normalized_hash,ordinal)
             left join storage_v2_event_identity_allocations allocation on allocation.server_id=@server and allocation.channel_id=w.channel_id
                 and allocation.event_record_id=w.event_record_id and allocation.time_created_utc=w.time_created_utc
+            left join public.event_hot hot on hot.event_id=allocation.id and hot.time_created_utc=w.time_created_utc
             order by w.ordinal
             """,db,tx)) {
             Wanted(lookup);await using var reader=await lookup.ExecuteReaderAsync(ct);
             while(await reader.ReadAsync(ct)) {
                 int ordinal=checked((int)reader.GetInt64(0)-1);
                 if(reader.IsDBNull(1))throw new InvalidOperationException("storage_v2_identity_unresolved");
-                byte[] retained=reader.GetFieldValue<byte[]>(2);bool published=reader.GetBoolean(4);
+                byte[] retained=reader.GetFieldValue<byte[]>(2);
+                bool retired=reader.GetBoolean(6), published=reader.GetBoolean(4) || retired;
                 if((!reader.IsDBNull(3) && !reader.GetFieldValue<byte[]>(3).AsSpan().SequenceEqual(retained)) ||
                     (published && !reader.GetFieldValue<byte[]>(5).AsSpan().SequenceEqual(retained)))throw new DirectSourceConflict(published,ordinal);
-                result[ordinal]=new(reader.GetInt64(1),retained,published);
+                result[ordinal]=new(reader.GetInt64(1),retained,published,retired);
             }
         }
         if(result.Any(x=>x is null))throw new InvalidOperationException("storage_v2_identity_unresolved");

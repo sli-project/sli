@@ -184,7 +184,10 @@ internal static class DirectAdDcPacket
         reportStep?.Invoke(AdDcProjectionStep.EventReservation);
         var reservations=await DirectEventIdentityStore.ReserveBatchAsync(capability,worker,serverId,
             inputs.Select(input=>new DirectEventRequest(dictionaries[("channel",input.Projection.Channel)],input.Row["record_id"]!.GetValue<long>(),input.Time,input.Row,input.Projection.IdentityHash)).ToArray(),ct,localSourceAliases:envelope.ModuleId is AgentAdDcValidator.Live or AgentAdDcValidator.History);
-        foreach(var input in inputs) {
+        // Reservation validates the native representation for retired identities
+        // too. These rows have already contributed to the stored facts and totals.
+        var activeInputs=inputs.Where(input=>!reservations[input.Ordinal].Retired).ToArray();
+        foreach(var input in activeInputs) {
             var reservation=reservations[input.Ordinal];
             var prior=reserved.FirstOrDefault(x=>x.Reservation.Id==reservation.Id);
             if(prior.Row is not null) {
@@ -196,7 +199,7 @@ internal static class DirectAdDcPacket
         // The source importer merges one entity cache across the complete batch,
         // keeping the last details and the earliest/latest observation times.
         var merged=new Dictionary<(string Type,string Key),(DirectEntity Entity,DateTime First,DateTime Last)>();
-        foreach(var input in inputs) foreach(var entity in input.Projection.Entities) {
+        foreach(var input in activeInputs) foreach(var entity in input.Projection.Entities) {
             var key=(entity.Type,entity.NaturalKey);
             if(merged.TryGetValue(key,out var previous))
                 merged[key]=(entity,input.Time<previous.First?input.Time:previous.First,input.Time>previous.Last?input.Time:previous.Last);
@@ -215,7 +218,7 @@ internal static class DirectAdDcPacket
         }
         var batch=reserved.Select(input=>new DirectBatchProjection(input.Reservation,input.Row,input.Projection,
             input.Projection.Entities.Select(entity=>prepared[(entity.Type,entity.NaturalKey)]).ToArray())).ToArray();
-        var roles=inputs.SelectMany(input=>input.Projection.Entities).Select(e=>e.Role).Distinct(StringComparer.Ordinal)
+        var roles=activeInputs.SelectMany(input=>input.Projection.Entities).Select(e=>e.Role).Distinct(StringComparer.Ordinal)
             .ToDictionary(role=>role,role=>checked((short)dictionaries[("role",role)]),StringComparer.Ordinal);
         return new(capability,worker,batch,serverId,domainId,roles,reportStep,Guid.Parse(envelope.PacketId),
             reserved.Select(input => input.Ordinal).ToArray(),envelope.ModuleId==DirectWindowsEventLogPacket.Module);

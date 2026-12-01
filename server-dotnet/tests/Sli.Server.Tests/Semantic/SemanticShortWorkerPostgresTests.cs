@@ -43,7 +43,12 @@ public sealed class SemanticShortWorkerPostgresTests
         await using var tx=await first.BeginTransactionAsync(ct);
         await PostCollectionPostgres.Sql(first,"set local role adlog_storage_worker",ct);
         await ShortEventWriter.WriteAsync(first,tx,[rows[0]],ct);
-        await ShortEventAdmissionPostgresTests.WriteAsync(fixture,[rows[2]],ct);
+        // The higher ID must publish while the lower transaction is still open.
+        using (var higher = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            higher.CancelAfter(TimeSpan.FromSeconds(15));
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture,[rows[2]],higher.Token);
+        }
         await using var worker=new NpgsqlConnection(fixture.Dsn("sli_semantic_login")); await worker.OpenAsync(ct);
         await PostCollectionPostgres.Sql(worker,"set role adlog_semantic_worker",ct);
         var earlier=await SemanticProducerBackfill.RunAsync(worker,SemanticRuntimeSettings.FindingsMode,10,ct);
