@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Sli.Server.Ad;
 using Sli.Server.Problems;
 using Sli.Server.Storage.History;
 
@@ -58,12 +59,25 @@ internal static class EventDetailProjection
         string? target = Account("target", "Target");
         string? actor = Account("subject", "Subject");
         string? account = security && code is ("4624" or "4625" or "4740" or "4776") ? target : target ?? actor;
+        bool membership = security && code is ("4728" or "4729" or "4732" or "4733" or "4756" or "4757");
+        if (membership)
+        {
+            account = null;
+            foreach (var value in new[] { data["MemberName"], retained["MemberName"], retained["membership_member_name"], row["membership_member_name"], principals["MemberName"] })
+            {
+                var member = new JsonObject { ["name"] = Value(value) };
+                DomainChangeNames.AddDisplayName(member);
+                account = Get(member["display_name"]);
+                if (account is not null) break;
+            }
+        }
         string? ip = Get(data["IpAddress"], principals["IpAddress"], principals["ClientAddress"],
             principals["SourceNetworkAddress"], row["ip_address"], retained["ip_address"]);
         string? credentialWorkstation = security && code == "4776" ? Get(data["Workstation"], principals["Workstation"]) : null;
         return new JsonObject
         {
             ["account"] = account,
+            ["group"] = membership ? target ?? Get(data["GroupName"], retained["GroupName"]) : null,
             ["initiator"] = actor == account ? null : actor,
             ["workstation"] = credentialWorkstation ?? Get(data["CallerComputerName"], data["WorkstationName"], data["Workstation"],
                 principals["CallerComputerName"], principals["WorkstationName"], principals["Workstation"],
