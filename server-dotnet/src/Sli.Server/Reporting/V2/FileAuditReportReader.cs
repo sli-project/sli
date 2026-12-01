@@ -22,6 +22,10 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
     internal static readonly string[] Tabs = ["overview", "actions", "mass-operations", "permission-changes", "access-denials", "out-of-hours", "permissions", "audit-state"];
     public string OwnerId => "sli.file-audit";
     public bool Handles(string key) => Tabs.Any(t => key == "file-audit." + t);
+    internal static bool IsCatalogInventory(string key, JsonObject parameters) =>
+        key == "file-audit.audit-state" && parameters.Text("source_kind") == "server"
+        && parameters.Text("inventory_only") == "true"
+        && parameters["path"] is null && parameters["employee"] is null && parameters["operation"] is null;
     private static string? Text(JsonNode? node, string key) => node?[key]?.GetValue<string>();
     private static JsonArray Array(JsonNode? node) => node as JsonArray ?? [];
     internal static string ShareKey(JsonNode root) => CanonicalJson.Serialize(new JsonArray(root["agent_id"]?.DeepClone(), root["source_instance_id"]?.DeepClone(), root["collection_scope_id"]?.DeepClone()));
@@ -103,8 +107,7 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                 && (context.Params["device_id"] is null || Text(r, "agent_id") == Text(context.Params, "device_id"))
                 && (selected.Count == 0 || selected.Any(x => x!.GetValue<string>() == ShareKey(r!))))
                 .Select(r => r!.DeepClone()).ToArray());
-            if (tab == "audit-state" && context.Action == "view" && serversOnly && context.Params.Text("inventory_only") == "true"
-                && context.Params["path"] is null && context.Params["employee"] is null && context.Params["operation"] is null)
+            if (context.Action == "view" && IsCatalogInventory(context.Definition.Key, context.Params))
             {
                 var inventory = CatalogInventory(context, readRoots, after);
                 await session.CommitAsync(ct);
