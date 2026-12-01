@@ -360,8 +360,11 @@ internal static class JournalPage
                             select id from open_problem_evidence
                             {(pairActions ? """
                             union all
-                            select case when evidence.id=pairs.primary_id then pairs.companion_id else pairs.primary_id end
-                            from pairs join open_problem_evidence evidence on evidence.id in (pairs.primary_id,pairs.companion_id)
+                            select pairs.companion_id
+                            from pairs join open_problem_evidence evidence on evidence.id=pairs.primary_id
+                            union all
+                            select pairs.primary_id
+                            from pairs join open_problem_evidence evidence on evidence.id=pairs.companion_id
                             """ : "")}
                         ),
                         admitted as materialized (
