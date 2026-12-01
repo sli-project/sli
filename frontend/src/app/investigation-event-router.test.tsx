@@ -52,7 +52,7 @@ it("event detail Link keeps the exact numeric evidence ID unquoted", async () =>
     expect(journalUrl.pathname).toBe("/app/report/events.journal");
     expect(Object.fromEntries(journalUrl.searchParams)).toEqual({
       period: "custom", from: "2026-09-10T11:50:00.000Z", to: "2026-09-10T12:10:00.000Z",
-      tz: "Asia/Novosibirsk", view: "all", collapse: "off", hide_open_problem_evidence: "off",
+      tz: "Asia/Novosibirsk", view: "all", collapse: "off", hide_open_problem_evidence: "off", event_context: "1",
     });
 
     fireEvent.click(screen.getByRole("tab", { name: t("events.card.tabRelated") }));

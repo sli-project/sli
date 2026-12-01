@@ -68,7 +68,8 @@ export function globalSearchTarget(rawValue: string, currentSearch = "", onHome 
   const period = source.get("period");
   const from = source.get("from");
   const to = source.get("to");
-  if (period === "custom" && from && to) {
+  if (source.get("event_context") === "1") search.period = "24h";
+  else if (period === "custom" && from && to) {
     Object.assign(search, { period, from, to });
     const timeZone = source.get("tz");
     if (timeZone) search.tz = timeZone;

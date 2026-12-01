@@ -223,6 +223,7 @@ export function EventCardPage() {
     contextLink.set("view", "all");
     contextLink.set("collapse", "off");
     contextLink.set("hide_open_problem_evidence", "off");
+    contextLink.set("event_context", "1");
     if (fields?.computer) contextLink.set("computer", fields.computer);
   }
   const principal = (value?: string | null) => value === "SYSTEM" ? t("reports.v2.events.journal.service_account") : value;

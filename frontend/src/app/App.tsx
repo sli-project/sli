@@ -72,7 +72,9 @@ function ShellContent() {
   const periodZone = timeZone === "browser" || isValidTimeZone(timeZone) ? timeZone : "UTC";
   const [rememberedPeriod, rememberPeriod] = useState(() =>
     readWorkspacePeriod("/", sessionStorage.getItem("sli.workspacePeriod") ?? "", periodZone) ?? defaultWorkspacePeriod);
-  const routePeriod = readWorkspacePeriod(location.pathname, location.searchStr, periodZone);
+  const eventContext = isActivePath(journalSearchPath, location.pathname)
+    && new URLSearchParams(location.searchStr).get("event_context") === "1";
+  const routePeriod = eventContext ? undefined : readWorkspacePeriod(location.pathname, location.searchStr, periodZone);
   const period = routePeriod ?? rememberedPeriod;
   const periodSearch = new URLSearchParams(workspacePeriodSearch("/", period, periodZone)).toString();
   useEffect(() => {
@@ -85,6 +87,7 @@ function ShellContent() {
     if (!fields) return;
     const params = new URLSearchParams(history.location.search);
     for (const key of ["period", "from", "to", "time_from", "time_to"]) params.delete(key);
+    if (eventContext) params.delete("event_context");
     for (const [key, value] of Object.entries(fields)) params.set(key, value);
     history.replace(`${history.location.pathname}?${params}${history.location.hash}`, history.location.state);
   };
@@ -179,7 +182,8 @@ function ShellContent() {
               {inAdminZone && group.title ? <div className="sli-ds-shell__group-title">{group.title}</div> : null}
               {group.items.map((item) => {
                 const active = isActivePath(item.path, navigationPath);
-                return <Link key={item.id} to={item.path} search={workspacePeriodSearch(item.path, period, periodZone)} data-route={item.path.replace(/^\//, "") || "workspace"}
+                  const destinationPeriod = eventContext && item.path === journalSearchPath ? defaultWorkspacePeriod : period;
+                  return <Link key={item.id} to={item.path} search={workspacePeriodSearch(item.path, destinationPeriod, periodZone)} data-route={item.path.replace(/^\//, "") || "workspace"}
                   className="sli-ds-shell__item" data-active={active || undefined} aria-current={active ? "page" : undefined}
                   onClick={() => setMobileMenuOpen(false)}><Icon name={item.icon}/><span>{item.label}</span></Link>;
               })}
