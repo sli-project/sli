@@ -111,11 +111,13 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
         }
     }
 
-    private void Recover()
+    private List<(string Path, SignedPacket Packet)> Recover()
     {
         var state = LoadState();
         var changed = false;
-        foreach (var (path, packet) in Entries())
+        var entries = Entries();
+        var pending = new List<(string Path, SignedPacket Packet)>(entries.Count);
+        foreach (var (path, packet) in entries)
         {
             var envelope = packet.Envelope;
             if (!state.TryGetValue(envelope.ModuleId, out var module)) state[envelope.ModuleId] = module = new ModuleState();
@@ -125,6 +127,7 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
                 _files.Delete(path);
                 continue;
             }
+            pending.Add((path, packet));
             if (module.Captured is null || envelope.Sequence > module.Captured.Sequence)
             {
                 module.Captured = envelope;
@@ -133,6 +136,7 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
         }
         if (changed) SaveState(state);
         _state = state;
+        return pending;
     }
 
     private Dictionary<string, ModuleState> LoadState()
@@ -202,8 +206,7 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
         lock (_gate)
         {
             // Disk usage, not packet age, limits capture.
-            Recover();
-            return Entries().Select(item => item.Packet).ToList();
+            return Recover().Select(item => item.Packet).ToList();
         }
     }
 
@@ -229,7 +232,7 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
     {
         lock (_gate)
         {
-            Recover();
+            var entries = Recover();
             // An interrupted atomic write was never a captured packet.
             foreach (var temporary in _files.List(_root, ".*.tmp")) _files.Delete(temporary);
             var state = _state.ToDictionary(pair => pair.Key, pair => pair.Value.Clone());
@@ -243,7 +246,6 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
             }
             if (module.GapPending && (previous?.Sequence ?? 0) == module.Committed) sample = sample with { ContinuityState = "gap" };
             var packet = Packets.Make(signer, agentId, previous is null ? 1 : previous.Sequence + 1, sample, now);
-            var entries = Entries();
             var raw = Encoding.ASCII.GetBytes(packet.ToCanonical());
             if (entries.Sum(item => _files.Length(item.Path)) + raw.Length > MaxBytes) throw new QueueFullException("agent_spool_size_limit");
             _files.WriteAtomic(PacketPath(packet.Envelope.PacketId), raw);
@@ -277,8 +279,7 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
         if (!expired && !disabled && !rejected && !Receipt.IsDeliveryProof(envelope, receipt)) return false;
         lock (_gate)
         {
-            Recover();
-            var entries = Entries().Where(item => item.Packet.Envelope.ModuleId == envelope.ModuleId).ToList();
+            var entries = Recover().Where(item => item.Packet.Envelope.ModuleId == envelope.ModuleId).ToList();
             if (entries.Count == 0 || entries[0].Packet.ToCanonical() != packet.ToCanonical()) return false;
             var state = _state.ToDictionary(pair => pair.Key, pair => pair.Value.Clone());
             var module = state[envelope.ModuleId];
