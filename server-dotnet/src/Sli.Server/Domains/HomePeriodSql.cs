@@ -8,21 +8,43 @@ internal static class HomePeriodSql
         select (select count(*) from auth_users u
                 where u.is_active and not u.is_service and u.role in ('admin','operator')
                   and not exists (select 1 from auth_api_keys k where k.report_subject_id=u.id)) as active_operator_count,
-               (select previous_login_at from auth_users where @session and id=@user) as previous_login_at
+               (select previous_login_at from auth_users where @session and id=@user) as previous_login_at,
+               (to_regclass('public.problem_queue_evidence443') is not null
+                and to_regclass('public.problem_queue_external443') is not null) as has_domain_projection
         """;
 
-    internal static readonly string SincePreviousLogin = $$"""
+    internal static readonly string SincePreviousLogin = SignInDelta(useProjection: false);
+    internal static readonly string SincePreviousLoginProjected = SignInDelta(useProjection: true);
+
+    private static string SignInDelta(bool useProjection)
+    {
+        var joins = useProjection ? """
+            left join problem_queue_evidence443 witnesses on witnesses.finding_id=findings.id
+            left join problem_queue_external443 external_evidence on external_evidence.finding_id=findings.id
+            """ : "";
+        const string exactDomainCheck = "semantic_finding_in_domains_v265(findings.id,@ids)";
+        // The queue projection contains the same core event-copy domains as the exact check.
+        // External references still require their owner-specific evidence validation.
+        var domainCheck = useProjection ? $"""
+            case when external_evidence.finding_id is not null or findings.rule_code='semantic.qw.file-acl-broad-write'
+                 then {exactDomainCheck}
+                 else coalesce(cardinality(witnesses.domain_ids)>0 and witnesses.domain_ids <@ @ids::bigint[],false)
+            end
+            """ : exactDomainCheck;
+        return $$"""
         select count(*) filter (where findings.created_at>=@since and findings.created_at<@now) as new_count,
                count(*) filter (where findings.closed_at::timestamptz>=@since and findings.closed_at::timestamptz<@now) as closed_count
         {{HomeSummarySql.Population}}
+        {{joins}}
         where ((findings.created_at>=@since and findings.created_at<@now)
                 or (findings.closed_at::timestamptz>=@since and findings.closed_at::timestamptz<@now))
           and is_semantic_finding_published_v1(findings.id)
           and (findings.rule_code<>'semantic.qw.file-acl-broad-write' or semantic_finding_in_domains_v265(findings.id,null))
           and not ({{ProblemRepository.Accepted}})
           and not ({{ProblemRepository.Suppressed}})
-          and semantic_finding_in_domains_v265(findings.id,@ids)
+          and ({{domainCheck}})
         """;
+    }
 
     // A single admitted population serves both the period totals and the current queue count.
     internal static readonly string Problems = $$"""
