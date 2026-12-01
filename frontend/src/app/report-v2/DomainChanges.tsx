@@ -156,9 +156,14 @@ function toChange(row: Row, timeZone: string): Change {
   const attributeKey = `attribute.${text(change.attribute_key)}`;
   const attributeLabel = labels(attributeKey);
   const observedValue = text(change.observed_value);
-  const auditValue = event === "4719" ? auditChange(observedValue) : "";
-  if (attributeLabel !== `${prefix}${attributeKey}`) fields.push({ label: attributeLabel, value: displayValue(observedValue, timeZone) || labels("not_recorded") });
-  if (auditValue && !auditBatch) fields.push({ label: labels("audit"), value: auditValue });
+  const auditCodes = Array.isArray(change.observed_values) ? change.observed_values.map(text) : auditBatch ? [] : [observedValue];
+  const auditValue = event === "4719" ? [...new Set(auditCodes.map(auditChange).filter(Boolean))].join(" · ") : "";
+  if (attributeLabel !== `${prefix}${attributeKey}`) {
+    const before = displayValue(change.observed_before, timeZone);
+    const after = displayValue(observedValue, timeZone);
+    fields.push({ label: attributeLabel, value: before ? `${before} → ${show(after)}` : after || labels("not_recorded") });
+  }
+  if (auditValue) fields.push({ label: labels("audit"), value: auditValue });
   const flags = accountFlags(attributes.old_user_account_control, attributes.new_user_account_control, attributes.user_account_control);
   if (flags) fields.push({ label: labels("attribute.user_account_control"), value: flags });
   if (memberName && groupName && membership) fields.push({ label: groupName, value: `${added ? "+" : "−"} ${memberName}` });

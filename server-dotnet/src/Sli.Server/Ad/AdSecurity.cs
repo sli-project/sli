@@ -222,7 +222,11 @@ public static class AdSecurity
                 string? key = DomainChangeNames.AttributeKey(attribute);
                 directoryChange["attribute_key"] = key;
                 if (key is "description" or "display_name" or "user_principal_name" or "version_number")
+                {
                     directoryChange["observed_value"] = DomainChangeNames.DisplayText(fields.WindowsText("AttributeValue"));
+                    if (row.WindowsText("directory_previous_value") is {} previous)
+                        directoryChange["observed_before"] = DomainChangeNames.DisplayText(previous);
+                }
                 row["source_native_change"] = directoryChange;
             }
             else if (query.ChangeCounts && row.Int("event_id") == 4739)
@@ -235,6 +239,9 @@ public static class AdSecurity
                     if (fields.WindowsText(source) is {} value) attributes[key] = value;
                 row["source_native_change"] = Obj(new { state = "observed", kind = "domain_policy_changed", attributes });
             }
+            else if (query.ChangeCounts && row.Int("event_id") == 4719 && row["source_native_change"] is JsonObject audit
+                && row.Text("audit_delta_values") is {} deltas)
+                audit["observed_values"] = JsonNode.Parse(deltas);
         }
         var result = Compose(request, rows.Where(r=>r["day"] is null).ToArray(), history, more, categories);
         if (counts is not null)
