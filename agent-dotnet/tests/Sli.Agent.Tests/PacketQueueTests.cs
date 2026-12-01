@@ -69,19 +69,46 @@ public sealed class PacketQueueTests : IDisposable
     }
 
     [Fact]
-    public void ACrashAfterTheCheckpointButBeforeTheDeleteLosesNothingAndSendsNothingTwice()
+    public void EachQueueOperationReadsEachPendingPacketOnce()
+    {
+        var files = new FaultyFiles(new PhysicalDurableFiles());
+        var queue = Open(files);
+        var first = Capture(queue, "", "1");
+
+        var reads = files.PacketReads;
+        var second = Capture(queue, "1", "2");
+        Assert.Equal(1, files.PacketReads - reads);
+
+        reads = files.PacketReads;
+        Assert.Equal([first.ToCanonical(), second.ToCanonical()], queue.Pending().Select(packet => packet.ToCanonical()));
+        Assert.Equal(2, files.PacketReads - reads);
+
+        reads = files.PacketReads;
+        Assert.True(queue.Acknowledge(first, Helpers.Receipt(first)));
+        Assert.Equal(2, files.PacketReads - reads);
+        Assert.Equal(second.ToCanonical(), Assert.Single(queue.Pending()).ToCanonical());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ACrashAfterTheCheckpointButBeforeTheDeleteLosesNothingAndSendsNothingTwice(bool restart)
     {
         var faulty = new FaultyFiles(new PhysicalDurableFiles());
         var queue = Open(faulty);
         var first = Capture(queue, "", "1");
         faulty.FailDelete = path => path.EndsWith(".packet", StringComparison.Ordinal);
         Assert.Throws<IOException>(() => queue.Acknowledge(first, Helpers.Receipt(first)));
-        Close(queue);
-        var restarted = Open();
+        if (restart)
+        {
+            Close(queue);
+            queue = Open();
+        }
+        else faulty.FailDelete = null;
         // The receipt checkpoint was durable, so the leftover file is removed and the stream continues at sequence 2.
-        Assert.Empty(restarted.Pending());
-        Assert.Equal(1, restarted.Captured("sli.test") is { } ? 1 : 0);
-        Assert.Equal(2, Capture(restarted, "1", "2").Envelope.Sequence);
+        Assert.Empty(queue.Pending());
+        Assert.NotNull(queue.Captured("sli.test"));
+        Assert.Equal(2, Capture(queue, "1", "2").Envelope.Sequence);
     }
 
     [Fact]

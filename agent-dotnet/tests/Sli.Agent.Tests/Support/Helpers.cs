@@ -58,6 +58,8 @@ public sealed class FaultyFiles(IDurableFiles inner) : IDurableFiles
 
     public Func<string, bool>? FailDelete { get; set; }
 
+    public int PacketReads { get; private set; }
+
     public void WriteAtomic(string path, ReadOnlySpan<byte> data)
     {
         if (FailWrite?.Invoke(path) == true) throw new IOException("injected");
@@ -70,7 +72,11 @@ public sealed class FaultyFiles(IDurableFiles inner) : IDurableFiles
         inner.Delete(path);
     }
 
-    public byte[]? ReadAll(string path) => inner.ReadAll(path);
+    public byte[]? ReadAll(string path)
+    {
+        if (path.EndsWith(".packet", StringComparison.Ordinal)) PacketReads++;
+        return inner.ReadAll(path);
+    }
 
     public long Length(string path) => inner.Length(path);
 
