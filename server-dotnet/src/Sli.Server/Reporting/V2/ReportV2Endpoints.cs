@@ -197,7 +197,16 @@ public static class ReportV2Endpoints
             projection.Validate(query, paging.Tab, paging.Sort, row is not null);
             var scope = projection.Restrict(parameters);
             if (domains is null && definition.ScopeKind == "domain") domainIds = scope.DomainIds();
-            var binding = new JsonObject { ["scope"] = scope.Fingerprint, ["report"] = key, ["params"] = parameters.DeepClone(),
+            var cursorParameters = parameters.DeepClone().AsObject();
+            if (row is null && !export && reader is FileAuditReportReader
+                && FileAuditReportReader.IsCatalogInventory(key, parameters)
+                && cursorParameters["period"] is JsonObject period && period.Text("preset") != "custom")
+            {
+                // Current share inventory does not use the rolling window to select rows.
+                period.Remove("from_utc");
+                period.Remove("to_utc");
+            }
+            var binding = new JsonObject { ["scope"] = scope.Fingerprint, ["report"] = key, ["params"] = cursorParameters,
                 ["sort"] = paging.Sort, ["direction"] = paging.Direction, ["tab"] = paging.Tab,
                 ["principal"] = JsonSerializer.SerializeToNode(principal), ["policy"] = JsonSerializer.SerializeToNode(access) };
             if (row is not null) binding["row"] = row;
