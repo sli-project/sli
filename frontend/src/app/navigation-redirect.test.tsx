@@ -85,6 +85,12 @@ describe("registry compatibility redirects", () => {
     expect(globalSearchTarget(" ")).toEqual({ to: "/report/events.journal", search: {} });
   });
 
+  it("starts a normal journal search after an event context", () => {
+    expect(globalSearchTarget(" synthetic ", "event_context=1&period=custom&from=2026-11-26&to=2026-11-27")).toEqual({
+      to: "/report/events.journal", search: { period: "24h", q: "synthetic" },
+    });
+  });
+
   it("keeps the workspace selection independent of the report's internal tabs", () => {
     const params = preserveNavigationView(new URLSearchParams({ tab: "daily", domain: "7" }), "?nav_view=accounts&tab=table");
     expect(params.get("nav_view")).toBe("accounts");

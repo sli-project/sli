@@ -7,9 +7,10 @@ import { createMemoryHistory, createRootRoute, createRoute, createRouter, Router
 import fixture from "../../../config/navigation_v3.json";
 import workstationSettings from "../../../config/plugin_settings_schema/sli.workstations.settings.json";
 import workspaceDeclarations from "../../../server-dotnet/src/Sli.Server/Workspace/declarations.json";
+import reportDefinitions from "../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
 import type { AgentCollectionHealth } from "../api/client";
 import type { SettingsSchema } from "../api/plugin-settings-types";
-import type { NavigationEntryDto } from "../api/report-v2-types";
+import type { NavigationEntryDto, ReportDefinitionDto } from "../api/report-v2-types";
 
 const registryState = vi.hoisted(() => ({ disabled: [] as string[], preview: false }));
 
@@ -52,6 +53,7 @@ import { api } from "../api/client";
 import { AppShell, useTimeZone } from "./App";
 import { useDateFormatters } from "../design-system/useDateFormatters";
 import { navigationBeforeLoad, parseShellSearch, stringifyShellSearch } from "./navigation";
+import { EventJournal } from "./report-v2/journal";
 import { createAdminPlaceholderRoutes } from "./admin/navigation-pages";
 import { PluginsRoute } from "./admin/plugins";
 import { localeRuntime, setLocale } from "../i18n";
@@ -62,11 +64,15 @@ function TimeZoneProbe() {
   return <output aria-label="Display time zone">{timeZone} · {formatDateTime("2026-11-14T00:00:00Z")}</output>;
 }
 
-async function renderShell(initialPath = "/", showTimeZone = false, waitForHeading = true) {
+async function renderShell(initialPath = "/", showTimeZone = false, waitForHeading = true, realJournal = false) {
   const root = createRootRoute({ component: AppShell, beforeLoad: ({ location }) => navigationBeforeLoad(location) });
   const page = (path: string) => createRoute({ getParentRoute: () => root, path, component: () => <><h1 data-page-heading tabIndex={-1}>Главная страница</h1>{showTimeZone ? <TimeZoneProbe/> : null}</> });
   const search = createRoute({ getParentRoute: () => root, path: "/report/events.journal", component: () => {
     const { searchStr } = useLocation();
+    if (realJournal) {
+      const definition = reportDefinitions.find((report) => report.key === "events.journal") as unknown as ReportDefinitionDto;
+      return <EventJournal definition={definition} initialSearch={stringifyShellSearch(search.useSearch())}/>;
+    }
     return <><h1 data-page-heading>Журнал событий</h1><output aria-label="Journal query">{new URLSearchParams(searchStr).get("q")}</output></>;
   } });
   const plugins = createRoute({ getParentRoute: () => root, path: "/plugins", component: PluginsRoute });
@@ -75,7 +81,10 @@ async function renderShell(initialPath = "/", showTimeZone = false, waitForHeadi
     return <h1 data-page-heading>Object {entityId}</h1>;
   } });
   const routes = [page("/"), plugins, page("/access"), page("/access/$id"), page("/access-requests"), page("/admin"), page("/agents"), page("/settings"), page("/setup"), page("/project-readiness"), page("/platform-settings"), page("/report-studio"), page("/notifications"), page("/operations"), page("/reports"), page("/report/$reportKey"), page("/objects"), page("/search"), ...createAdminPlaceholderRoutes(root), search, entity];
-  const router = createRouter({ routeTree: root.addChildren(routes), history: createMemoryHistory({ initialEntries: [initialPath] }), parseSearch: parseShellSearch, stringifySearch: stringifyShellSearch });
+  if (realJournal) window.history.replaceState(null, "", initialPath);
+  const history = realJournal ? undefined : createMemoryHistory({ initialEntries: [initialPath] });
+  const router = createRouter({ routeTree: root.addChildren(routes), history, basepath: realJournal ? "/app" : undefined,
+    parseSearch: parseShellSearch, stringifySearch: stringifyShellSearch });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(<QueryClientProvider client={client}><RouterProvider router={router}/></QueryClientProvider>);
   if (waitForHeading) await waitFor(() => expect(document.querySelector("[data-page-heading]")).not.toBeNull());
@@ -419,6 +428,47 @@ describe("AppShell", () => {
     expect(screen.getByRole("main")).toBeTruthy();
     expect(screen.getByRole("search")).toBeTruthy();
     expect(screen.getByRole("searchbox", { name: "Глобальный поиск" })).toBeTruthy();
+  });
+
+  it("keeps an event context out of the workspace period and opens a normal journal from the menu", async () => {
+    state.access = { ...userAccess, capabilities: ["problem.view", "events.view"],
+      reports: [{ report_key: "events.journal", allowed: true }] };
+    sessionStorage.setItem("sli.workspacePeriod", "period=7d");
+    await renderShell("/report/events.journal?event_context=1&period=custom&from=2026-11-26T12%3A00%3A00Z&to=2026-11-26T12%3A20%3A00Z");
+    const nav = screen.getByRole("navigation", { name: "Разделы" });
+    const journal = await within(nav).findByRole<HTMLAnchorElement>("link", { name: "Журнал событий" });
+    const target = new URL(journal.href);
+    expect(Object.fromEntries(target.searchParams)).toEqual({ period: "24h" });
+    const home = new URL(within(nav).getByRole<HTMLAnchorElement>("link", { name: "Главная" }).href);
+    expect(home.searchParams.get("period")).toBe("7d");
+    expect(sessionStorage.getItem("sli.workspacePeriod")).toBe("period=7d");
+  });
+
+  it("uses a period picked in the event context for normal journal navigation", async () => {
+    state.access = { ...userAccess, capabilities: ["problem.view", "events.view"],
+      reports: [{ report_key: "events.journal", allowed: true }] };
+    vi.mocked(api.reportV2Data).mockResolvedValue({
+      contract_id: "sli.report-result.v2", report_key: "events.journal", state: "ok", items: [],
+      has_more: false, next_cursor: null, filtered_count: 0, metrics: [], series: {}, filter_options: {},
+      state_details: { reason: "query_completed" }, limitations: [], coverage: { domain_id: 7 }, window: {},
+      journal_counts: { all: 19, authentication: 19, failures: 18, service: 0 },
+    });
+    const previousUrl = window.location.href;
+    try {
+      await renderShell("/app/report/events.journal?domain=7&event_context=1&period=custom&from=2026-11-26T12%3A00%3A00Z&to=2026-11-26T12%3A20%3A00Z", false, true, true);
+      await screen.findByRole("tab", { name: "Все 19" });
+      await userEvent.click(await screen.findByLabelText(/Период · Свой период/));
+      await userEvent.click(await screen.findByRole("radio", { name: "Последние 2 часа" }));
+      const nav = screen.getByRole("navigation", { name: "Разделы" });
+      const journal = within(nav).getByRole<HTMLAnchorElement>("link", { name: "Журнал событий" });
+      await waitFor(() => {
+        expect(sessionStorage.getItem("sli.workspacePeriod")).toBe("period=2h");
+        expect(new URLSearchParams(window.location.search).has("event_context")).toBe(false);
+        expect(new URL(journal.href).searchParams.get("period")).toBe("2h");
+      });
+    } finally {
+      window.history.replaceState(null, "", previousUrl);
+    }
   });
 
   it.each(["Enter", "submit"])("shows grouped global results after %s", async (method) => {

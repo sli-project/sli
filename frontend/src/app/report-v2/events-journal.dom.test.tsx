@@ -80,6 +80,21 @@ it("keeps the default problem split without offering the old checkbox", async ()
   expect(requests.at(-1)?.searchParams.get("hide_open_problem_evidence")).toBe("on");
 });
 
+it("keeps the event context in the URL during normal filter changes", async () => {
+  window.history.replaceState(null, "", "/app/report/events.journal?domain=7&event_context=1&period=custom&from=2026-11-22T01%3A10%3A00Z&to=2026-11-22T01%3A30%3A00Z");
+  const requests = journal();
+  await screen.findByRole("tab", { name: "All 19" });
+  expect(new URLSearchParams(window.location.search).get("event_context")).toBe("1");
+  const account = screen.getAllByRole<HTMLAnchorElement>("link", { name: "EXAMPLE\\synthetic.user" })[0];
+  expect(new URL(account.href).searchParams.get("event_context")).toBe("1");
+  fireEvent.click(screen.getByRole("tab", { name: "Logon failures 18" }));
+  await waitFor(() => expect(new URLSearchParams(window.location.search).get("view")).toBe("failures"));
+  expect(new URLSearchParams(window.location.search).get("event_context")).toBe("1");
+  expect(Object.fromEntries(requests.find((url) => url.searchParams.get("view") === "failures")!.searchParams)).toMatchObject({
+    from: "2026-11-22T01:10:00.000Z", to: "2026-11-22T01:30:00.000Z",
+  });
+});
+
 it("opens problem evidence with the same fact columns and exact source count", async () => {
   window.history.replaceState(null, "", "/app/report/events.journal?finding=1689&domain=7");
   const requests = journal({ items: [event(8, "Logon failed", {

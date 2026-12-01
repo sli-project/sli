@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
+import { useRouter } from "@tanstack/react-router";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import {
@@ -314,6 +315,12 @@ function journalRouteValues(definition: ReportDefinitionDto, routeSearch: string
   return { collapse: "on", hide_open_problem_evidence: "on", ...valuesFromSearch(definition, search) };
 }
 
+function journalFilterSearch(definition: ReportDefinitionDto, values: FilterValues, source: URLSearchParams) {
+  const search = searchFromValues(definition, values);
+  if (source.get("event_context") === "1") search.set("event_context", "1");
+  return search;
+}
+
 function journalReturnSelection(search: URLSearchParams) {
   const row = search.get("journal_row");
   const group = search.get("journal_group");
@@ -331,6 +338,7 @@ function journalReturnSelection(search: URLSearchParams) {
 export function EventJournal({ definition, initialSearch }: { definition: ReportDefinitionDto; initialSearch?: string }) {
   const { timeZone } = useTimeZone();
   const workspace = useWorkspacePeriod();
+  const history = useRouter({ warn: false })?.history;
   const routeValues = (search: string) => {
     const values = journalRouteValues(definition, search);
     const explicitPeriod = readWorkspacePeriod("/report/events.journal", search, timeZone);
@@ -375,16 +383,19 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
     return () => media.removeEventListener("change", update);
   }, []);
   useEffect(() => {
-    const search = searchFromValues(definition, values);
+    const sourceSearch = new URLSearchParams(initialSearch ?? window.location.search);
+    // The period picker can replace the URL before the route props update.
+    const contextSearch = new URLSearchParams(history?.location.search ?? sourceSearch);
+    const search = journalFilterSearch(definition, values, contextSearch);
     // Let finding links use the evidence window without changing the workspace period.
-    if (values.finding && !new URLSearchParams(initialSearch ?? window.location.search).has("period")) search.delete("period");
+    if (values.finding && !sourceSearch.has("period")) search.delete("period");
     preserveNavigationView(search, window.location.search);
     if (returnTo) search.set("return_to", returnTo);
     const query = search.toString();
     const next = query ? `?${query}` : "";
     if (next !== window.location.search)
       window.history.replaceState(window.history.state, "", `${window.location.pathname}${next}${window.location.hash}`);
-  }, [definition, initialSearch, values, returnTo]);
+  }, [definition, history, initialSearch, values, returnTo]);
 
   const collapse = values.collapse !== "off";
   const finding = typeof values.finding === "string" ? values.finding : "";
@@ -463,7 +474,9 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   const select = (row: JournalRow) => { setSelection(row); setDismissed(false); };
   const pivotValues = (type: Pivot, value: string) => ({ ...values, q: value, pivot: type, view: finding ? active : "all",
     server: undefined, result: undefined, source_ip: undefined, computer: undefined, event_code: undefined });
-  const link = (type: Pivot, value: string) => `?${searchFromValues(definition, pivotValues(type, value))}`;
+  const currentSearch = new URLSearchParams(initialSearch ?? window.location.search);
+  const link = (type: Pivot, value: string) =>
+    `?${journalFilterSearch(definition, pivotValues(type, value), new URLSearchParams(history?.location.search ?? currentSearch))}`;
   const pivot = (type: Pivot, value: string) => change(pivotValues(type, value));
   const pickPage = (index: number) => { setPage(index); setExpanded(null); setSelection(null); };
   const eventHref = (row: JournalRow) => {
@@ -490,7 +503,6 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
     key, label: <>{journalText(`view.${key}`)}{typeof counts?.[key] === "number" ? ` ${formatNumber(counts[key])}` : null}</>,
   }));
   const defaults = { ...defaultValues(definition), collapse: "on", hide_open_problem_evidence: "on" };
-  const currentSearch = new URLSearchParams(initialSearch ?? window.location.search);
   const hasExplicitScope = ["domain", "domain_id", "scope"].some(key => entrySearch.has(key) || currentSearch.has(key));
   const firstAdSource = useFirstAdSource(currentSearch, !finding && !hasExplicitScope && page === 0 && active === "all"
     && searchFromValues(definition, values).toString() === searchFromValues(definition, defaults).toString()
