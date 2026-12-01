@@ -709,6 +709,8 @@
     "config/postgres_migrations/522_risk_claim_evidence.sql": "2e7d9fed8dfd4b1a5c45be366ff40d78beb79498a0dd70db348043dc2bf21c3b",
     "config/postgres_migrations/523_password_queue_historical_projection.rollback.sql": "378f4883aee674f7b066670b5747c58ae53fb866262fcf951d8f31d5a3db3646",
     "config/postgres_migrations/523_password_queue_historical_projection.sql": "ff0529ba0065da7338d090e16be16e7a2c65f9d8ba96919df253ce1a48f45f02",
+    "config/postgres_migrations/524_short_event_retirement.rollback.sql": "d92714c7f0255e729c2bbb30af9523819abede2b3430f4e479d92191873e87fa",
+    "config/postgres_migrations/524_short_event_retirement.sql": "734bff8546770f131b11e258fcea5b3944c10b72eadba9815164fbbf1f086910",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   },

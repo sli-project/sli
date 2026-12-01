@@ -78,9 +78,19 @@ internal static class WorkstationJournalInbox
             if (status is "signed" or "unsigned") fields["ProcessSignatureStatus"] = status;
             return result with { Fields = fields };
         }).ToArray();
+        var payload = ShortEventWriter.Encode(events);
+        var retired = reservations.Where(reservation => reservation.Retired).Select(reservation => reservation.Id).ToHashSet();
+        if (retired.Count > 0)
+        {
+            foreach (var item in payload.OfType<JsonObject>())
+            {
+                if (retired.Contains(item["event_id"]!.GetValue<long>()))
+                    item["retired_candidate"] = true;
+            }
+        }
         await using var publish = new NpgsqlCommand("select public.write_workstation_journal412(@packet,@events)", db, tx);
         publish.Parameters.AddWithValue("packet", row.PacketId);
-        publish.Parameters.AddWithValue("events", NpgsqlDbType.Jsonb, ShortEventWriter.Encode(events).ToJsonString());
+        publish.Parameters.AddWithValue("events", NpgsqlDbType.Jsonb, payload.ToJsonString());
         try { await publish.ExecuteNonQueryAsync(ct); }
         catch (PostgresException error) when (error.MessageText == "module_disabled")
         { throw new WorkstationPendingException("module_disabled"); }

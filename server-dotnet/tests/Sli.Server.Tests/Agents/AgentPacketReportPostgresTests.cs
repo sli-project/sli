@@ -23,6 +23,7 @@ using Sli.Server.Agents.Control;
 using Sli.Server.Agents.Ingress;
 using Sli.Server.Agents.Registry;
 using Sli.Server.Infrastructure;
+using Sli.Server.Storage.Lifecycle;
 using Sli.Server.Tests.Semantic;
 using Xunit;
 
@@ -38,13 +39,19 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
 
     [Fact]
     public Task Signed_AD_packet_reaches_the_journal_once_and_disabled_modules_leave_no_receipt()
-        => VerifySignedPacketsAsync(workstationLoad: false);
+        => VerifySignedPacketsAsync(WorkstationScenario.Reports);
 
     [Fact]
     public Task Signed_200_workstations_keep_exact_journal_accounting_on_413()
-        => VerifySignedPacketsAsync(workstationLoad: true);
+        => VerifySignedPacketsAsync(WorkstationScenario.LoadOn413);
 
-    private async Task VerifySignedPacketsAsync(bool workstationLoad)
+    [Fact]
+    public Task Signed_workstation_replay_keeps_original_ordinals_across_partial_and_full_retirement()
+        => VerifySignedPacketsAsync(WorkstationScenario.Retirement);
+
+    private enum WorkstationScenario { Reports, LoadOn413, Retirement }
+
+    private async Task VerifySignedPacketsAsync(WorkstationScenario scenario)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -197,7 +204,7 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
 
         await fixture.Pg.ApplyFileAsync(upgrade, null, ct);
         Assert.True(JsonNode.DeepEquals(publishedBefore, await SnapshotPublishedDcAsync(owner, hostId, ct)));
-        if (workstationLoad)
+        if (scenario == WorkstationScenario.LoadOn413)
         {
             await ExerciseWorkstationLoadAsync(fixture, owner, connections, consumer, certificates.Ca,
                 (certificate, address) => Client(certificate, address), Guid.Parse(packet.Envelope.PacketId), now, output, ct);
@@ -207,6 +214,12 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         // The current workstation report reads the AD inventory added after 413.
         foreach (var migration in MigrationDirectory.Read(414))
             await fixture.Pg.ApplyFileAsync(migration.Path, null, ct);
+        if (scenario == WorkstationScenario.Retirement)
+        {
+            await ExercisePackagedWorkstationAsync(fixture, owner, consumer, certificates.Ca, certificate => Client(certificate),
+                analyst, now, ct, retire: true);
+            return;
+        }
         await ExerciseWorkstationAsync(fixture, owner, connections, consumer, certificates.Ca, certificate => Client(certificate), analyst, now, ct);
         await ExercisePackagedWorkstationAsync(fixture, owner, consumer, certificates.Ca, certificate => Client(certificate), analyst, now, ct);
         await fixture.RollbackAfterAsync(413, ct);
@@ -752,7 +765,7 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
 
     private static async Task ExercisePackagedWorkstationAsync(SqlPostgresFixture fixture, NpgsqlConnection owner,
         AgentWorkstationInboxConsumer consumer, Sli.Server.Agents.Certificates.AgentIssuingCa ca,
-        Func<X509Certificate2, HttpClient> client, HttpClient analyst, DateTimeOffset now, CancellationToken ct)
+        Func<X509Certificate2, HttpClient> client, HttpClient analyst, DateTimeOffset now, CancellationToken ct, bool retire = false)
     {
         const string hostName = "WS-ENROLLED-ПК";
         const string security = "Security";
@@ -803,15 +816,17 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         using var stationCertificate = certificate;
         using var station = client(stationCertificate);
         var at = now.AddMinutes(-2);
+        if (retire) at = at.AddDays(-1);
         string prefix = "arg<&";
         string command = prefix + new string('x', WorkstationsModule.ProcessCommandLineMaxBytes * 2);
-        EventRow Native(int kind, int record, string fields) => new($"""
+        EventRow Native(int kind, int record, string fields, DateTimeOffset? time = null) => new($"""
             <Event xmlns="{EventXml.Namespace}"><System><Provider Name="{provider}"/><EventID>{kind}</EventID>
-            <EventRecordID>{record}</EventRecordID><TimeCreated SystemTime="{Iso8601.Format(at)}"/>
+            <EventRecordID>{record}</EventRecordID><TimeCreated SystemTime="{Iso8601.Format(time ?? at)}"/>
             <Channel>{security}</Channel><Computer>{hostName.ToLowerInvariant()}.example.test</Computer></System><EventData>{fields}</EventData></Event>
             """, $"bookmark-{record}");
         var collector = new WorkstationsModule(host.ToString("D"), policy, new PackagedWorkstationLog([
-            Native(4624, 1, """<Data Name="TargetUserName">fixture-user</Data><Data Name="LogonType">2</Data>"""),
+            Native(4624, 1, """<Data Name="TargetUserName">fixture-user</Data><Data Name="LogonType">2</Data>""",
+                retire ? at.AddDays(-1) : null),
             Native(4688, 2, $"""<Data Name="NewProcessName">fixture.exe</Data><Data Name="CommandLine">{System.Security.SecurityElement.Escape(command)}</Data>"""),
             Native(6416, 3, """<Data Name="DeviceId">USBSTOR\Fixture</Data><Data Name="DeviceDescription">Fixture USB drive</Data>"""),
         ]), includeProcessCommandLine: true);
@@ -820,6 +835,20 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         Assert.Equal("committed", (await PostAsync(station, packet, ct))["status"]!.GetValue<string>());
         var run = await consumer.RunOnceAsync(10, ct);
         Assert.True(run.Imported == 1, string.Join(", ", run.PendingReasons));
+        if (retire)
+        {
+            await VerifyWorkstationRetirementAsync(fixture, owner, consumer, host,
+                Guid.Parse(packet.Envelope.PacketId), at.UtcDateTime.Date, ct);
+            var late = new WorkstationsModule(host.ToString("D"), policy, new PackagedWorkstationLog([
+                Native(4624, 4, """<Data Name="TargetUserName">fixture-user</Data><Data Name="LogonType">2</Data>""",
+                    at.AddDays(-3))
+            ]));
+            var delayed = Assert.IsType<Sample>(late.Collect(new CapturedPosition(sample.Generation, sample.CursorAfter), now, security).Sample);
+            var delayedPacket = Packets.Make(new EcdsaPacketSigner(key), agent.ToString("D"), 2, delayed, now);
+            Assert.Equal("committed", (await PostAsync(station, delayedPacket, ct))["status"]!.GetValue<string>());
+            await VerifyWorkstationPartitionLockOrderAsync(fixture, owner, consumer, ct);
+            return;
+        }
 
         string period = $"period=custom&from={at.AddMinutes(-1).UtcDateTime:O}&to={at.AddMinutes(1).UtcDateTime:O}";
         const string joinedStation = "ws-domain.example.test";
@@ -878,6 +907,96 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         await using var clearRegistration = new NpgsqlCommand("update sli_agents set registration_host_name=null where id=@agent", owner);
         clearRegistration.Parameters.AddWithValue("agent", agent);
         Assert.Equal(1, await clearRegistration.ExecuteNonQueryAsync(ct));
+    }
+
+    private static async Task VerifyWorkstationRetirementAsync(SqlPostgresFixture fixture, NpgsqlConnection owner,
+        AgentWorkstationInboxConsumer consumer, Guid host, Guid packet, DateTime day, CancellationToken ct)
+    {
+        await using var lifecycle = new LifecycleRuntime(name => name switch
+        {
+            "ADLOG_PG_DSN" => fixture.Dsn("sli_storage_lifecycle_login"),
+            "ADLOG_STORAGE_LIFECYCLE_DELETE_DSN" => fixture.Dsn("sli_storage_lifecycle_delete_login"),
+            _ => null
+        }, new LifecycleFiles(fixture.Pg.Root));
+        Assert.True(await lifecycle.TryLockAsync(StorageLifecycleWorker.LockName, ct));
+        await VerifyCounts([1L, 2L, 3L]);
+
+        await lifecycle.ExpirePartitionsAsync(day.AddDays(14), 1000, ct);
+        await Replay();
+        await VerifyCounts([2L, 3L]);
+
+        await lifecycle.ExpirePartitionsAsync(day.AddDays(15), 1000, ct);
+        await Replay();
+        await VerifyCounts([]);
+
+        async Task Replay()
+        {
+            await using var requeue = new NpgsqlCommand("update sli_agent_packet_inbox set imported_at=null where packet_id=@packet", owner);
+            requeue.Parameters.AddWithValue("packet", packet);
+            Assert.Equal(1, await requeue.ExecuteNonQueryAsync(ct));
+            var run = await consumer.RunOnceAsync(10, ct);
+            Assert.True(run.Imported == 1, string.Join(", ", run.PendingReasons));
+        }
+
+        async Task VerifyCounts(long[] hotRecords)
+        {
+            await using var verify = new NpgsqlCommand("""
+                select array(select event_record_id from event_hot
+                             where method#>>'{$origin,source_instance_id}'=@host order by event_record_id),
+                       (select coalesce(sum(event_count),0)::bigint from event_cold_daily
+                        where method#>>'{$origin,source_instance_id}'=@host),
+                       (select count(*) from event_cold_facts where method#>>'{$origin,source_instance_id}'=@host),
+                       (select imported_at is not null from sli_agent_packet_inbox where packet_id=@packet)
+                """, owner);
+            verify.Parameters.AddWithValue("host", host.ToString("D"));
+            verify.Parameters.AddWithValue("packet", packet);
+            await using var result = await verify.ExecuteReaderAsync(ct);
+            Assert.True(await result.ReadAsync(ct));
+            Assert.Equal(hotRecords, result.GetFieldValue<long[]>(0));
+            Assert.Equal(1L, result.GetInt64(1));
+            Assert.Equal(2L, result.GetInt64(2));
+            Assert.True(result.GetBoolean(3));
+        }
+    }
+
+    private static async Task VerifyWorkstationPartitionLockOrderAsync(SqlPostgresFixture fixture,
+        NpgsqlConnection observer, AgentWorkstationInboxConsumer consumer, CancellationToken ct)
+    {
+        await using var holder = await fixture.Pg.OpenAsync(ct);
+        await using var held = await holder.BeginTransactionAsync(ct);
+        await using (var acquire = new NpgsqlCommand("select pg_advisory_xact_lock(hashtext('sli_event_storage_partitions_v335'))", holder, held))
+            await acquire.ExecuteNonQueryAsync(ct);
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(30));
+        var importing = consumer.RunOnceAsync(10, deadline.Token);
+        bool? holdsHotLock = null;
+        try
+        {
+            await using var waiting = new NpgsqlCommand("""
+                select exists(select 1 from pg_locks h where h.pid=w.pid and h.granted
+                              and h.locktype='relation' and h.relation='public.event_hot'::regclass)
+                from pg_locks w where not w.granted and w.locktype='advisory' and @holder=any(pg_blocking_pids(w.pid))
+                """, observer);
+            waiting.Parameters.AddWithValue("holder", holder.ProcessID);
+            while (!importing.IsCompleted)
+            {
+                if (await waiting.ExecuteScalarAsync(deadline.Token) is bool hotLocked)
+                {
+                    holdsHotLock = hotLocked;
+                    break;
+                }
+                await Task.Delay(TimeSpan.FromMilliseconds(25), deadline.Token);
+            }
+        }
+        finally
+        {
+            await held.RollbackAsync(ct);
+        }
+
+        var imported = await importing;
+        Assert.True(imported.Imported == 1, string.Join(", ", imported.PendingReasons));
+        Assert.Equal(false, holdsHotLock);
     }
 
     private sealed class PackagedWorkstationLog(EventRow[] rows) : IEventLogSource
