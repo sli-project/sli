@@ -131,10 +131,11 @@ it("starts Service with the rows-only request and labels Windows principals", as
 });
 
 it.each([
-  ["all", "All", exact],
-  ["authentication", "Logons", exact],
-  ["failures", "Logon failures", group],
-] as const)("opens %s rows while the exact period counts are pending", async (category, tab, row) => {
+  ["7d", "all", "All", exact],
+  ["7d", "authentication", "Logons", exact],
+  ["7d", "failures", "Logon failures", group],
+  ["24h", "all", "All", exact],
+] as const)("opens %s %s rows while the exact period counts are pending", async (period, category, tab, row) => {
   const requests: URLSearchParams[] = [];
   let resolveSummary: (response: Response) => void = () => {};
   const pendingSummary = new Promise<Response>((resolve) => { resolveSummary = resolve; });
@@ -144,7 +145,8 @@ it.each([
     metrics: [], series: {}, filter_options: {}, coverage: {}, limitations: [],
   };
   const result = category === "failures" ? "failure" : "success";
-  const params = new URLSearchParams({ period: "7d", domain: "7", q: "synthetic", result });
+  const filters: Record<string, string> = period === "7d" ? { q: "synthetic", result } : {};
+  const params = new URLSearchParams({ period, domain: "7", ...filters });
   if (category !== "all") params.set("view", category);
   window.history.replaceState(null, "", `/app/report/events.journal?${params}`);
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
@@ -159,13 +161,14 @@ it.each([
     <ReportRenderer reportKey="events.journal"/>
   </QueryClientProvider>);
 
+  await waitFor(() => expect(requests[0]?.get("journal_part")).toBe("rows"));
   await screen.findByText(row.title_text);
   expect(screen.getByRole("tab", { name: tab }).getAttribute("aria-selected")).toBe("true");
   await waitFor(() => expect(requests).toHaveLength(2));
   expect(Object.fromEntries(requests[1])).toMatchObject({
     journal_part: "summary", view: category, domain: "7", period: "custom",
     from: windowBounds.from_utc, to: windowBounds.to_utc_exclusive,
-    q: "synthetic", result, collapse: "on", hide_open_problem_evidence: "on",
+    ...filters, collapse: "on", hide_open_problem_evidence: "on",
   });
   resolveSummary(Response.json({
     ...response, state: "empty", items: [], filtered_count: 3, journal_event_count: 17, journal_counts: { [category]: 17 },
