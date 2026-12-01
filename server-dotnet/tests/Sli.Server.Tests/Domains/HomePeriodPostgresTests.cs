@@ -401,6 +401,20 @@ public sealed partial class HomeSummaryEndpointTests
         Assert.Equal(end.AddDays(-1), delta.Stamp("from"));
         Assert.Contains("created_from=", delta.Text("new_href"));
         Assert.Contains("created_to=", delta.Text("new_href"));
+        await PostCollectionPostgres.Sql(db, """
+            create table problem_queue_evidence443(finding_id bigint primary key, domain_ids bigint[] not null);
+            create table problem_queue_external443(finding_id bigint primary key);
+            insert into problem_queue_evidence443
+                select id, array[domain_id] from findings_active where id <> 1;
+            insert into problem_queue_external443 values (1);
+            """, ct);
+        queries.Clear();
+        var projectedDelta = (await Read(7, openQueue: true))["since_previous_login"]!;
+        Assert.Equal(delta.Number("new_count"), projectedDelta.Number("new_count"));
+        Assert.Equal(delta.Number("closed_count"), projectedDelta.Number("closed_count"));
+        Assert.Equal(delta.Stamp("from"), projectedDelta.Stamp("from"));
+        Assert.Contains(queries, item => item.Sql.Contains("as new_count", StringComparison.Ordinal)
+            && item.Sql.Contains("problem_queue_evidence443 witnesses", StringComparison.Ordinal));
         var firstPage = open["problems"]!["items"]!.AsArray();
         Assert.Equal(25, firstPage.Count);
         Assert.DoesNotContain(firstPage, row => row.Number("id") is 2 or 5 or 9);

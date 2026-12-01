@@ -254,9 +254,12 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
 
         async Task<JsonObject?> ReadSignInDelta()
         {
-            var since = (await operatorTask)?.SingleOrDefault().Stamp("previous_login_at");
+            var operators = (await operatorTask)?.SingleOrDefault();
+            var since = operators.Stamp("previous_login_at");
             if (since is null || since >= query.Now) return null;
-            var rows = await ReadBlock("sign-in", reads.Read(HomePeriodSql.SincePreviousLogin, ct, ("ids", queueIds),
+            var signInSql = operators.Boolean("has_domain_projection") == true
+                ? HomePeriodSql.SincePreviousLoginProjected : HomePeriodSql.SincePreviousLogin;
+            var rows = await ReadBlock("sign-in", reads.Read(signInSql, ct, ("ids", queueIds),
                 ("since", since.Value), ("now", query.Now)));
             if (rows?.SingleOrDefault() is not { } row) return null;
             return Object(new {
