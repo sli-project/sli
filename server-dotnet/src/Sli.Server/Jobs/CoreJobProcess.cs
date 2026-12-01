@@ -172,6 +172,10 @@ public static class CoreJobProcess
         start.Environment["DOTNET_GCgen0size"] = "100000"; // 1 MiB, hexadecimal
         start.Environment["DOTNET_GCHeapCount"] = "1";
         start.Environment["DOTNET_EnableDiagnostics"] = "0";
+        // The Linux workstation publisher drains many pages in one process.
+        // Keep thread stack reservations within the existing writable-data budget.
+        if (OperatingSystem.IsLinux() && purpose == "publisher" && Workstations.WorkstationJobPlugin.Drains(job))
+            start.Environment["DOTNET_Thread_DefaultStackSize"] = "200000"; // 2 MiB, hexadecimal
         // glibc's per-thread malloc arenas reserve writable address space too;
         // avoid exhausting RLIMIT_DATA on unused arena capacity.
         start.Environment["MALLOC_ARENA_MAX"] = "1";
