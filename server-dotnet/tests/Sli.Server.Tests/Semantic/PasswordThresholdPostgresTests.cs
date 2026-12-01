@@ -16,6 +16,201 @@ namespace Sli.Server.Tests.Semantic;
 
 public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Future_failures_survive_the_unrelated_higher_id(bool liveFirst)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: liveFirst ? 526 : null);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var now = DateTimeOffset.UtcNow.AddMinutes(-2);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture,
+            await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: now.AddSeconds(-5),
+                firstRecordId: 100, eventKinds: [4625]), ct);
+        await PostCollectionPostgres.Sql(owner, "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var scope = await Scope(worker, ct);
+        Task<int> Run(DateTimeOffset at, bool live = false) =>
+            DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Brute, at, ct, live);
+        Assert.Equal(0, await Run(now.AddSeconds(-1)));
+
+        var input = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
+            packetId: Guid.NewGuid(), sequence: 2, firstRecordId: 101,
+            eventKinds: Enumerable.Repeat(4625, 21).ToArray(),
+            nativeAccounts: [..Enumerable.Repeat("clock-a", 20), "clock-b"],
+            nativeTimestamps: [..Enumerable.Repeat(D.Stamp(now.AddSeconds(30)), 20), D.Stamp(now)]);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, input, ct);
+        Assert.Equal(0, await Run(now, liveFirst));
+        Assert.Equal(0, await Run(now, !liveFirst));
+        var mature = now.AddSeconds(31);
+        if (liveFirst)
+        {
+            string path = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/526_password_threshold_windows.sql");
+            await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(path, ".rollback.sql"), null, ct);
+            await fixture.Pg.ApplyFileAsync(path, null, ct);
+            await using var abandoned = await worker.BeginTransactionAsync(ct);
+            await using var pass = new NpgsqlCommand("select * from public.password_threshold_pass526(@scope::jsonb,@rule,@now,true)", worker, abandoned);
+            pass.Parameters.AddWithValue("scope", scope.Document.ToJsonString());
+            pass.Parameters.AddWithValue("rule", PasswordAttacks.Brute);
+            pass.Parameters.AddWithValue("now", mature);
+            await pass.ExecuteNonQueryAsync(ct);
+            await abandoned.RollbackAsync(ct);
+        }
+        Assert.True(await Run(mature, liveFirst) > 0);
+        await Publish(runtime, worker, 1, ct);
+        await Run(mature, !liveFirst);
+        Assert.Equal(0, await Run(mature, liveFirst));
+        Assert.Equal(0, await Run(mature, !liveFirst));
+        var finding = Assert.Single(await Findings(owner, PasswordAttacks.Brute, ct));
+        Assert.Equal("clock-a", finding.Facts.Text("account"));
+        Assert.Equal(20, finding.Facts.Number("attempts"));
+        await using var jobs = new NpgsqlCommand("select count(*) from semantic_risk_evaluation_jobs", owner);
+        Assert.Equal(1L, await jobs.ExecuteScalarAsync(ct));
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(20, false)]
+    [InlineData(0, true)]
+    public async Task Live_uses_one_history_snapshot_when_history_commits_during_a_deferred_claim(int olderFailures, bool otherSource)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var now = DateTimeOffset.UtcNow.AddMinutes(-2);
+        var mature = now.AddSeconds(31);
+        var initial = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, firstRecordId: 101,
+            eventKinds: [4625, 4625], nativeAccounts: ["deferred", "unrelated"],
+            nativeTimestamps: [D.Stamp(now.AddSeconds(30)), D.Stamp(now)]);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, initial, ct);
+        await PostCollectionPostgres.Sql(owner, "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        await using var runtime = Runtime(fixture);
+        await using var history = await runtime.OpenAsync(ct);
+        await using var live = await runtime.OpenAsync(ct);
+        var scope = await Scope(history, ct);
+        Assert.Equal(0, await DetectionProducer.RunPasswordThreshold(history, scope, PasswordAttacks.Brute, now, ct));
+        // Live must see a current event above the history checkpoint to cross its own future gap.
+        var liveTrigger = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, firstRecordId: 103,
+            registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
+            packetId: Guid.NewGuid(), sequence: 2, eventKinds: [4625], nativeAccounts: ["unrelated"], occurredAt: now);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, liveTrigger, ct);
+        Assert.Equal(0, await DetectionProducer.RunPasswordThreshold(live, scope, PasswordAttacks.Brute, now, ct, live: true));
+        var attack = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, firstRecordId: 104,
+            registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
+            packetId: Guid.NewGuid(), sequence: 3, eventKinds: Enumerable.Repeat(4625, olderFailures + 20).ToArray(),
+            nativeAccounts: Enumerable.Repeat("racing-account", olderFailures + 20).ToArray(),
+            nativeTimestamps: [..Enumerable.Repeat(D.Stamp(now.AddHours(-1)), olderFailures), ..Enumerable.Repeat(D.Stamp(mature), 20)]);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, attack, ct);
+
+        var historyScope = scope;
+        if (otherSource)
+        {
+            var dc = Guid.NewGuid();
+            const string host = "dc2.example.invalid";
+            await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, dc, dc, 900002, 1, host, "Security", ct);
+            var secondAttack = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+                registered: (dc, dc, 900002, 1), packetId: Guid.NewGuid(), hostName: host, firstRecordId: 201,
+                eventKinds: Enumerable.Repeat(4625, 20).ToArray(), nativeAccounts: Enumerable.Repeat("racing-account", 20).ToArray(),
+                occurredAt: mature.AddSeconds(-1));
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, secondAttack, ct);
+            historyScope = await Scope(history, ct, dc.ToString());
+        }
+
+        // Pause only live's claim. History can now commit a different proposed
+        // key, anchored to an older burst or to another DC in the same domain.
+        await using var barrier = await owner.BeginTransactionAsync(ct);
+        await using (var marker = new NpgsqlCommand("""
+            select native_id from password_threshold_deferred526
+            where live and rule_id='qw.password-brute-force' and native_id=900101 for update
+            """, owner, barrier))
+            Assert.Equal(900101L, await marker.ExecuteScalarAsync(ct));
+        var livePass = DetectionProducer.RunPasswordThreshold(live, scope, PasswordAttacks.Brute, mature, ct, live: true);
+        try
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(10));
+            await using var waiting = new NpgsqlCommand("select pg_backend_pid()=any(pg_blocking_pids(@pid))", owner, barrier);
+            waiting.Parameters.AddWithValue("pid", live.ProcessID);
+            while (await waiting.ExecuteScalarAsync(deadline.Token) is not true)
+                await Task.Delay(20, deadline.Token);
+            Assert.Equal(olderFailures == 0 ? 1 : 2,
+                await DetectionProducer.RunPasswordThreshold(history, historyScope, PasswordAttacks.Brute, mature, ct));
+        }
+        finally { await barrier.RollbackAsync(ct); }
+
+        int liveJobs = await livePass;
+        await using (var keys = new NpgsqlCommand("""
+            select count(distinct document_json->>'episode_key') from semantic_qw_signals
+            where document_json->>'rule_id'='qw.password-brute-force'
+            """, owner))
+            Assert.Equal(1L, await keys.ExecuteScalarAsync(ct));
+        long expectedAttempts = 20 + olderFailures + (otherSource ? 20 : 0);
+        await using (var attempts = new NpgsqlCommand("""
+            select max((document_json#>>'{password_threshold_context,facts,attempts}')::bigint)
+            from semantic_qw_signals where document_json->>'rule_id'='qw.password-brute-force'
+            """, owner))
+            Assert.Equal(expectedAttempts, await attempts.ExecuteScalarAsync(ct));
+        Assert.Equal(otherSource ? 1 : 0, liveJobs);
+        await Publish(runtime, history, (olderFailures == 0 ? 1 : 2) + liveJobs, ct);
+        var finding = Assert.Single(await Findings(owner, PasswordAttacks.Brute, ct));
+        Assert.Equal(expectedAttempts, finding.Facts.Number("attempts"));
+        Assert.Equal(0, await DetectionProducer.RunPasswordThreshold(live, scope, PasswordAttacks.Brute, mature, ct, live: true));
+    }
+
+    [Fact]
+    public async Task History_reads_only_the_threshold_windows_around_separated_new_events()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var early = DateTimeOffset.UtcNow.AddHours(-3);
+        var late = early.AddHours(2);
+        var initial = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: early.AddSeconds(-3),
+            firstRecordId: 1, eventKinds: [4625], nativeAccounts: ["bootstrap"]);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, initial, ct);
+        await PostCollectionPostgres.Sql(owner, "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var scope = await Scope(worker, ct);
+        Task<int> Run(DateTimeOffset at) => DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Brute, at, ct);
+        Assert.Equal(0, await Run(early));
+
+        async Task Write((DateTimeOffset At, string Account)[] events, int sequence, int record)
+        {
+            var input = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+                registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
+                packetId: Guid.NewGuid(), sequence: sequence, firstRecordId: record,
+                eventKinds: events.Select(_ => 4625).ToArray(), nativeAccounts: events.Select(e => e.Account).ToArray(),
+                nativeTimestamps: events.Select(e => D.Stamp(e.At)).ToArray());
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, input, ct);
+        }
+        var history = Enumerable.Repeat((early.AddSeconds(1), "early"), 19)
+            .Concat(Enumerable.Range(0, 512).Select(i => (early.AddHours(1), $"gap-{i}")))
+            .Concat(Enumerable.Repeat((late.AddSeconds(-1), "late"), 19)).ToArray();
+        await Write(history, 2, 2);
+        Assert.Equal(0, await Run(late));
+        await Write([(early, "early"), (late, "late")], 3, 2 + history.Length);
+
+        var work = new SemanticWork();
+        int scanned = await work.Run("history", async () =>
+        {
+            int jobs = await Run(late.AddSeconds(2));
+            Assert.Equal(2, jobs);
+            return work.Snapshot()[0]!["cursor"]!["scanned"]!.GetValue<int>();
+        }, ct);
+        Assert.Equal(41, scanned); // Two seeds, their 38 neighbors and the bootstrap event.
+        await Publish(runtime, worker, 2, ct);
+        var findings = await Findings(owner, PasswordAttacks.Brute, ct);
+        Assert.Equal(new[] { "early", "late" }, findings.Select(f => f.Facts.Text("account")).Order());
+        Assert.All(findings, f => Assert.Equal(20, f.Facts.Number("attempts")));
+    }
+
     [Fact]
     public async Task Fresh_success_after_twenty_failures_publishes_before_six_hour_backlog_finishes()
     {
@@ -91,16 +286,21 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
         }
     }
 
-    [Fact]
-    public async Task Fresh_attack_is_queued_while_a_history_pass_holds_its_transaction()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Fresh_attack_is_queued_while_a_history_pass_holds_its_transaction(bool windowed)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 519);
-        string migration = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/521_password_live_lane_locks.sql");
-        await fixture.Pg.ApplyFileAsync(migration, null, ct);
-        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
-        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await fixture.StartAsync(ct, throughVersion: windowed ? null : 519);
+        if (!windowed)
+        {
+            string migration = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/521_password_live_lane_locks.sql");
+            await fixture.Pg.ApplyFileAsync(migration, null, ct);
+            await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+            await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        }
 
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var start = DateTimeOffset.UtcNow.AddHours(-1);
@@ -127,8 +327,9 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
         // A history pass on a backlog keeps its transaction open for minutes.
         await using var history = await runtime.OpenAsync(ct);
         await using var held = await history.BeginTransactionAsync(ct);
-        await using (var pass = new NpgsqlCommand(
-            "select * from public.password_threshold_pass519(@scope::jsonb,@rule,now(),false)", history, held))
+        string query = windowed ? "select * from public.password_threshold_pass526(@scope::jsonb,@rule,now(),false)"
+            : "select * from public.password_threshold_pass519(@scope::jsonb,@rule,now(),false)";
+        await using (var pass = new NpgsqlCommand(query, history, held))
         {
             pass.Parameters.AddWithValue("scope", scope.Document.ToJsonString());
             pass.Parameters.AddWithValue("rule", PasswordAttacks.Brute);

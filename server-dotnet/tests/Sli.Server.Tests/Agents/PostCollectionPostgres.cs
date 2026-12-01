@@ -44,7 +44,9 @@ internal sealed class PostCollectionPostgres(bool canonicalSchema = false, strin
 
     internal async Task StartAsync(CancellationToken ct, string? templateData = null)
     {
-        var candidates = OperatingSystem.IsWindows() ? new[] { "D:/PostgreSQL/18/bin", "C:/Program Files/PostgreSQL/18/bin", "C:/Program Files/PostgreSQL/17/bin" }
+        string? configuredBin = Environment.GetEnvironmentVariable("SLI_TEST_POSTGRES_BIN");
+        var candidates = !string.IsNullOrWhiteSpace(configuredBin) ? [configuredBin]
+            : OperatingSystem.IsWindows() ? new[] { "D:/PostgreSQL/18/bin", "C:/Program Files/PostgreSQL/18/bin", "C:/Program Files/PostgreSQL/17/bin" }
             : Directory.Exists("/usr/lib/postgresql") ? Directory.GetDirectories("/usr/lib/postgresql").OrderDescending().Select(d => Path.Combine(d, "bin")).ToArray() : ["/usr/local/pgsql/bin"];
         bin = candidates.FirstOrDefault(d => File.Exists(Path.Combine(d, "initdb" + (OperatingSystem.IsWindows() ? ".exe" : "")))) ?? throw new InvalidOperationException("PostgreSQL test binaries required");
         Directory.CreateDirectory(root);
@@ -118,8 +120,8 @@ internal sealed class PostCollectionPostgres(bool canonicalSchema = false, strin
             }
             started = true;
         } else {
-            // PostgreSQL resolves the socket path relative to this cluster's data directory.
-            await ProcessAsync("pg_ctl", ct, "-D", Path.Combine(root, "data"), "-l", Path.Combine(root, "postgres.log"), "-o", $"-h {host} -p {port} -k . -c timezone=UTC -c logging_collector=on -c log_directory=log -c log_filename=p04.log", "-t", "10", "-w", "start");
+            // All fixture clients use loopback TCP; no Unix socket is needed.
+            await ProcessAsync("pg_ctl", ct, "-D", Path.Combine(root, "data"), "-l", Path.Combine(root, "postgres.log"), "-o", $"-h {host} -p {port} -k '' -c timezone=UTC -c logging_collector=on -c log_directory=log -c log_filename=p04.log", "-t", "10", "-w", "start");
             started = true;
         }
     }

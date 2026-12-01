@@ -14,6 +14,7 @@ from deploy.linux import native_pg_migrate
 
 TX = 'a' * 32
 REAL_FENCE = upgrade.fence
+REAL_INSTALL_COMMAND = install.command
 REAL_STOP_APPLICATION = upgrade.stop_application
 
 pytestmark = pytest.mark.skipif(os.name == 'nt', reason='POSIX durable transactions, fcntl and package recovery; Linux CI')
@@ -802,24 +803,141 @@ def test_recovery_failure_stays_fenced_and_reports_failure(activation, monkeypat
     assert result['status'] == 'failed' and result['writers_fenced'] is True
 
 
-def test_reconcile_is_explicit_exact_version_apt_outside_maintainer_script(activation, monkeypatch):
-    import subprocess
+@pytest.fixture
+def reconciliation_lock(operation, monkeypatch):
+    from deploy.linux import native_setup
 
-    a = activation
-    a.journal.value.update(status='rolled_back', step='after')
-    a.journal.write()
-    monkeypatch.setattr(subprocess, 'run', lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout='install ok installed\t1.0-1~deb13'))
-    upgrade.reconcile('2.0-1~deb13')
-    argv = a.operation.events[0]
-    assert argv == ['apt-get', '-y', '--allow-downgrades', 'install', 'sli=1.0-1~deb13',
-                    'sli-host=1.0-1~deb13', 'sli-rollback-hold=1.0-1~deb13']
-    result = json.loads((a.operation.path / 'result.json').read_text())
-    assert result['package_reconciliation_required'] is False
-    assert result['services_restored'] is True
+    # Use an independent flock in the temporary root instead of /run/sli-setup.lock.
+    operator = native.ROOT / 'operator'
+    operator.mkdir()
+    monkeypatch.setattr(native_setup, 'setup_lock', lambda: upgrade.operation_lock(operator))
+    return operator
+
+
+@pytest.fixture
+def reconciliation(reconciliation_lock, operation, monkeypatch, tmp_path):
+    state = tmp_path / 'state'
+    releases = tmp_path / 'releases'
+    current = tmp_path / 'current'
+    runtimes = tmp_path / 'runtimes'
+    accepted = releases / 'beta1-bbbbbbbbbbbb'
+    previous = '1.0-1~deb13'
+    rejected = '2.0-1~deb13'
+    python = runtimes / 'fixture' / 'bin' / 'python3.14'
+    python.parent.mkdir(parents=True)
+    python.write_bytes(b'synthetic executable')
+    python.chmod(0o755)
+    manifest = {'schema_version': 1, 'python': str(python), 'python_sha256': upgrade.digest(python),
+                'migration_ledger': [1], 'plugins': {'synthetic': 1}, 'roles': ['synthetic']}
+    write(accepted / 'native-runtime.json', manifest)
+    write(accepted / 'native-package.json', {'schema_version': 1, 'release': accepted.name, 'version': previous})
+    current.symlink_to(accepted)
+    write(state / 'installed.json', dict(manifest, release=str(accepted)))
+    write(state / 'package-install.json', {'schema_version': 1, 'status': 'configured', 'release': accepted.name})
+    for owner in (install, runtime):
+        monkeypatch.setattr(owner, 'RELEASES', releases)
+        monkeypatch.setattr(owner, 'RUNTIMES', runtimes)
+        monkeypatch.setattr(owner, 'CURRENT', current)
+        monkeypatch.setattr(owner, 'STATE', state)
+    monkeypatch.setattr(upgrade, 'VOLATILE_UNITS', tmp_path / 'units')
+
+    committed = operation.transactions / ('b' * 32)
+    stamp = '2026-11-29T12:00:00+00:00'
+    write(committed / 'journal.json', dict(schema_version=1, transaction=committed.name, status='committed',
+          step='after', target_version=previous, previous_version='0.9-1~deb13', previous='beta1-aaaaaaaaaaaa',
+          candidate=accepted.name, accepted_release=accepted.name, services_restored=True, created_at_utc=stamp,
+          events=[{'phase': 'committed', 'step': 'after', 'utc': stamp}]))
+    upgrade.publish(upgrade.Journal(committed), 'committed', accepted_release=accepted.name, services_restored=True)
+    write(operation.path / 'journal.json', dict(schema_version=1, transaction=operation.path.name,
+          status='rolled_back', step='after', target_version=rejected, previous_version=previous,
+          previous=accepted.name, accepted_release=accepted.name, candidate='beta1-cccccccccccc',
+          services_restored=True, backup_schedule='disabled', created_at_utc='2026-12-01T12:00:00+00:00'))
+    upgrade.publish(upgrade.Journal(operation.path), 'rolled_back', accepted_release=accepted.name,
+                    package_reconciliation_required=True, services_restored=True)
+    return SimpleNamespace(accepted=accepted, previous=previous, rejected=rejected, committed=committed,
+                           failed=operation.path, events=operation.events, operator=reconciliation_lock)
+
+
+@pytest.mark.parametrize('failure', [None, 'apt', 'dotnet', 'journal', 'receipt', 'runtime'])
+def test_reconcile_reenters_previous_committed_package_and_validates_handoff(reconciliation, monkeypatch, failure):
+    a = reconciliation
+    selected = {'sli=1.0-1~deb13', 'sli-host=1.0-1~deb13', 'sli-rollback-hold=1.0-1~deb13',
+                'sli-server-dotnet=1.0-1~deb13'}
+    expected_rejected = (a.failed / 'result.json').read_bytes()
+    prior_commit = upgrade.Journal(a.committed).value
+    checked = set()
+
+    def run(argv, **kwargs):
+        if argv[0] == 'dpkg':
+            assert argv == ['dpkg', '--configure', 'sli']
+            with upgrade.operation_lock(native.ROOT):
+                with pytest.raises(RuntimeError, match='reconciliation_required'):
+                    upgrade.configure_package('beta1-cccccccccccc', a.rejected)
+            return SimpleNamespace(returncode=1)
+        if argv[0] == 'apt-get':
+            upgrade.configure_package(a.accepted.name, a.previous)
+            with pytest.raises(RuntimeError, match='operation_busy'):
+                with upgrade.operation_lock(a.operator):
+                    pytest.fail('operator lock must span the package callbacks')
+            assert argv[:5] == ['apt-get', '-y', '--allow-downgrades', '--no-remove', 'install']
+            assert sorted(argv[5:]) == sorted(selected)
+            if failure == 'journal':
+                with upgrade.operation_lock(native.ROOT):
+                    journal = upgrade.Journal(a.failed)
+                    journal.value['backup_schedule'] = 'enabled'
+                    journal.write()
+            elif failure == 'receipt':
+                with upgrade.operation_lock(native.ROOT):
+                    upgrade.publish(upgrade.Journal(a.failed), 'rolled_back', accepted_release=a.accepted.name,
+                                    terminal=False, package_reconciliation_required=True)
+            elif failure == 'runtime':
+                with upgrade.operation_lock(native.ROOT):
+                    updated = runtime.release()[1]
+                    write(a.accepted / 'native-runtime.json', dict(updated, synthetic_change=True))
+            return SimpleNamespace(returncode=(100 if failure == 'apt' else 0), stderr=b'')
+        if argv[0] == 'dpkg-query':
+            with pytest.raises(RuntimeError, match='operation_busy'):
+                with upgrade.operation_lock(native.ROOT):
+                    pytest.fail('reconcile must hold the operation lock for readback')
+            checked.add(argv[-1])
+            version = a.rejected if failure == 'dotnet' and argv[-1] == 'sli-server-dotnet' else a.previous
+            return SimpleNamespace(stdout='install ok installed\t' + version)
+        assert argv[0] == 'systemctl'
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(upgrade.subprocess, 'run', run)
+    monkeypatch.setattr(install, 'command', REAL_INSTALL_COMMAND)
+    monkeypatch.setattr(install, 'wait_health', lambda: a.events.append('readback-health'))
+
+    if failure is None:
+        upgrade.reconcile(a.rejected)
+        assert checked == {package.split('=')[0] for package in selected}
+        assert a.events == ['restart-old', 'readback-health']
+        result = json.loads((a.failed / 'result.json').read_bytes())
+        assert result['package_reconciliation_required'] is False
+        assert result['services_restored'] is True
+    else:
+        code = {'apt': 'native_install_command_failed', 'dotnet': 'native_upgrade_package_mismatch',
+                'journal': 'native_upgrade_reconciliation_required',
+                'receipt': 'native_upgrade_reconciliation_required', 'runtime': 'native_upgrade_registry_mismatch'}[failure]
+        with pytest.raises(RuntimeError, match=code):
+            upgrade.reconcile(a.rejected)
+        assert 'readback-health' not in a.events
+        assert upgrade.Journal(a.failed).value['status'] == 'rolled_back'
+        if failure == 'receipt':
+            assert json.loads((a.failed / 'result.json').read_bytes())['terminal'] is False
+        else:
+            assert (a.failed / 'result.json').read_bytes() == expected_rejected
+
+    committed = upgrade.Journal(a.committed).value
+    assert committed['events'][:len(prior_commit['events'])] == prior_commit['events']
+    assert {event['phase'] for event in committed['events']} == {'committed'}
+    assert committed['status'] == 'committed' and committed['services_restored'] is True
+    assert runtime.release()[0] == a.accepted
 
 
 @pytest.mark.parametrize('configure_exit', [0, 1])
-def test_reconcile_finalizes_interrupted_dpkg_before_apt(activation, monkeypatch, configure_exit):
+def test_reconcile_finalizes_interrupted_dpkg_before_apt(activation, reconciliation_lock, monkeypatch, configure_exit):
     import subprocess
 
     a = activation
@@ -845,7 +963,7 @@ def test_reconcile_finalizes_interrupted_dpkg_before_apt(activation, monkeypatch
     assert len(list(a.operation.transactions.iterdir())) == 1
 
 
-def test_reconcile_dpkg_fatal_error_never_runs_apt(activation, monkeypatch):
+def test_reconcile_dpkg_fatal_error_never_runs_apt(activation, reconciliation_lock, monkeypatch):
     import subprocess
 
     a = activation
@@ -1111,7 +1229,7 @@ def test_same_version_package_prepare_does_not_fence(operation, monkeypatch):
     assert not operation.events and not operation.path.exists()
 
 
-def test_reconcile_refuses_wrong_dpkg_state_and_never_claims_success(activation, monkeypatch):
+def test_reconcile_refuses_wrong_dpkg_state_and_never_claims_success(activation, reconciliation_lock, monkeypatch):
     import subprocess
 
     activation.journal.value.update(status='rolled_back', step='after')

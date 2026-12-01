@@ -311,8 +311,9 @@ public sealed partial class AdDcImportPerformanceTests(ITestOutputHelper output)
     {
         await using var query = new NpgsqlCommand("""
             insert into sli_agent_receipts(agent_id,module_id,sequence,packet_id,envelope_sha256,envelope,receipt)
-            values(@agent,'sli.windows.ad-dc',@sequence,@packet,@hash,@envelope,'{"status":"committed"}')
+            values(@agent,@module,@sequence,@packet,@hash,@envelope,'{"status":"committed"}')
             """, db);
+        query.Parameters.AddWithValue("module", sample.Envelope["module_id"]!.GetValue<string>());
         query.Parameters.AddWithValue("agent", Agent); query.Parameters.AddWithValue("sequence", sample.Envelope["sequence"]!.GetValue<long>());
         query.Parameters.AddWithValue("packet", Guid.Parse(sample.Envelope["packet_id"]!.GetValue<string>())); query.Parameters.AddWithValue("hash", Packets.Digest(sample.Envelope));
         query.Parameters.AddWithValue("envelope", NpgsqlDbType.Jsonb, sample.Envelope.ToJsonString()); await query.ExecuteNonQueryAsync(ct);

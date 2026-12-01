@@ -13,8 +13,10 @@ public sealed class PasswordLockedEpisodeProofPostgresTests
     private const string Combined = "public.read_locked_password_episode402";
     private const string ExistingLock = "public.lock_password_publication_v2";
 
-    [Fact]
-    public async Task Frozen_spray_job_completes_once_without_publication()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Frozen_spray_job_completes_once_without_publication(bool recoverFinalLease)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -73,6 +75,11 @@ public sealed class PasswordLockedEpisodeProofPostgresTests
             where evaluation_status='queued' and evaluation_mode='enabled' and attempt_count=0
             """, owner);
         var job = Assert.IsType<Guid>(await queued.ExecuteScalarAsync(ct));
+        if (recoverFinalLease)
+            await PostCollectionPostgres.Sql(owner, """
+                update public.semantic_risk_evaluation_jobs set evaluation_status='leased',attempt_count=max_attempts,
+                    lease_token=md5('synthetic-lost-final-lease')::uuid,lease_until=now()-interval '1 second',heartbeat_at=now()
+                """, ct);
         var batch = await new PasswordRiskConsumer(runtime, new(MaxJobs: 1)).RunOnceAsync(ct);
         const string terminalViolation = "violates check constraint \"semantic_risk_evaluation_terminal\"";
         var logs = await fixture.Pg.DiagnosticsAsync(ct);
@@ -85,7 +92,7 @@ public sealed class PasswordLockedEpisodeProofPostgresTests
         await using var completed = new NpgsqlCommand("""
             select (select count(*) from public.semantic_risk_evaluation_jobs)=1
                 and exists(select 1 from public.semantic_risk_evaluation_jobs
-                    where job_id=@job and evaluation_status='completed' and attempt_count=1 and completed_at is not null
+                    where job_id=@job and evaluation_status='completed' and attempt_count=@attempt and completed_at is not null
                       and lease_token is null and lease_until is null and last_error_code is null and last_error_detail is null)
                 and exists(select 1 from pg_constraint where conrelid='public.semantic_risk_evaluation_jobs'::regclass
                     and conname='semantic_risk_evaluation_terminal' and convalidated)
@@ -96,6 +103,7 @@ public sealed class PasswordLockedEpisodeProofPostgresTests
                 and not exists(select 1 from public.finding_evidence_refs)
             """, owner);
         completed.Parameters.AddWithValue("job", job);
+        completed.Parameters.AddWithValue("attempt", recoverFinalLease ? 5 : 1);
         Assert.Equal(true, await completed.ExecuteScalarAsync(ct));
         Assert.Equal(before, await durableFreeze.ExecuteScalarAsync(ct));
     }

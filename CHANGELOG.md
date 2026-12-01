@@ -93,6 +93,25 @@
 
 ### Fixed
 
+- Brute/Spray сохраняют события с будущим временем до их обработки и читают
+  отдельные окна вокруг новых событий без загрузки промежуточной истории.
+- Brute/Spray defer future-dated events until they are due and read separate
+  windows around new events without loading unrelated intervening history.
+- Risk-обработчики восстанавливают истёкшую lease на последней попытке;
+  исчерпавшие попытки ошибки сохраняют терминальное состояние.
+- Risk workers reclaim expired final-attempt leases while keeping exhausted
+  failures terminal and preserving lease-token fencing.
+- Восстановление Debian согласует точную предыдущую версию всех четырёх
+  пакетов SLI и допускает повторный вход из пакетных обработчиков.
+- Debian reconciliation restores all four SLI packages to the exact previous
+  version and permits package maintainer callbacks to reacquire their lock.
+- Миграция 527 восстанавливает доказанные публикации после истечения hot-хранения
+  до появления ledger 524. История без сохранившегося доказательства публикации
+  остаётся неоднозначной и автоматически не исправляется.
+- Migration 527 recovers proven publications retired before ledger 524 existed.
+  Histories without surviving publication evidence remain ambiguous and are
+  not repaired automatically.
+
 - Brute продолжает обработку сохранённого эпизода, когда история и новое окно
   укладываются в лимиты доказательств по отдельности, но не вместе. Spray
   продвигается через меньшую порцию перед уже сохранённой границей замороженного

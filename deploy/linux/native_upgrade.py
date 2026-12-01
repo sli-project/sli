@@ -7,7 +7,7 @@ recovery after the previous release's checkpoint has been restored.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
@@ -1830,32 +1830,48 @@ def _configure_package(journal, release):
 def reconcile(version):
     """Operator command after APT exits; never called by maintainer scripts."""
     from deploy.linux import native_install as install, native_runtime as runtime, native_backup as native
-    import subprocess
+    from deploy.linux.native_restore import rollback_packages
+    from deploy.linux.native_setup import setup_lock
 
-    with operation_lock(native.ROOT):
+    with setup_lock(), ExitStack() as operation:
+        operation.enter_context(operation_lock(native.ROOT))
         journal = package_transaction(version)
         require(journal.value['status'] == 'rolled_back' and journal.value['step'] == 'after',
                 'native_upgrade_reconciliation_required')
         previous = journal.value['previous_version']
-        require(runtime.release()[0].name == journal.value['previous'], 'native_upgrade_registry_mismatch')
+        accepted, _, manifest_digest = runtime.release()
+        require(accepted.name == journal.value['previous'], 'native_upgrade_registry_mismatch')
+        require(package_metadata(accepted)['version'] == previous, 'native_upgrade_package_mismatch')
+        packages = rollback_packages(previous, None)
         schedule = remember_backup_schedule(journal)
+        result_path = journal.path / 'result.json'
+        result = install.trusted(result_path)
+
+        # Serialize operator actions with the setup lock. dpkg and APT's
+        # maintainer scripts need to take the canonical operation lock themselves.
+        operation.close()
         # dpkg must merge its interrupted write journal before APT will run.
         # The rejected candidate's postinst deliberately returns 1 at rolled_back;
         # it cannot replay SQL. Fatal dpkg errors must stop before starting APT.
         repaired = subprocess.run(['dpkg', '--configure', 'sli'], capture_output=True, check=False, timeout=1200)
         require(repaired.returncode in {0, 1}, 'native_upgrade_package_recovery_failed')
-        # APT obtains its own locks and refuses another active package manager.
         try:
-            install.command(['apt-get', '-y', '--allow-downgrades', 'install',
-                             *[name + '=' + previous for name in ('sli', 'sli-host', 'sli-rollback-hold')]], timeout=1200)
+            install.command(['apt-get', '-y', '--allow-downgrades', '--no-remove', 'install',
+                             *packages.values()], timeout=1200)
         finally:
+            operation.enter_context(operation_lock(native.ROOT))
+            current = package_transaction(version)
+            require(current.path == journal.path and current.value == journal.value
+                    and install.trusted(result_path) == result, 'native_upgrade_reconciliation_required')
+            root, _, current_digest = runtime.release()
+            require(root == accepted and current_digest == manifest_digest, 'native_upgrade_registry_mismatch')
             install.undo_legacy_backup_enable(schedule)
-        for name in ('sli', 'sli-host', 'sli-rollback-hold'):
+        for name in packages:
             value = subprocess.run(['dpkg-query', '-W', '-f=${Status}\t${Version}', name],
                                    capture_output=True, text=True, check=True, timeout=10).stdout
             require(value == 'install ok installed\t' + previous, 'native_upgrade_package_mismatch')
         install.wait_health()
-        publish(journal, 'rolled_back', accepted_release=journal.value['previous'],
+        publish(current, 'rolled_back', accepted_release=accepted.name,
                 package_reconciliation_required=False, services_restored=True)
 
 def launch(candidate, transaction, *, action='prepare', arguments=None):

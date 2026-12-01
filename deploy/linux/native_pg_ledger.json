@@ -711,6 +711,12 @@
     "config/postgres_migrations/523_password_queue_historical_projection.sql": "ff0529ba0065da7338d090e16be16e7a2c65f9d8ba96919df253ce1a48f45f02",
     "config/postgres_migrations/524_short_event_retirement.rollback.sql": "d92714c7f0255e729c2bbb30af9523819abede2b3430f4e479d92191873e87fa",
     "config/postgres_migrations/524_short_event_retirement.sql": "734bff8546770f131b11e258fcea5b3944c10b72eadba9815164fbbf1f086910",
+    "config/postgres_migrations/525_risk_lease_recovery.rollback.sql": "970ef111c919ef655c635e0b8a163fdf08bef97dcb549c39ab73e3225dd94354",
+    "config/postgres_migrations/525_risk_lease_recovery.sql": "721a6187f0d91a5da9f1978c1c853e5a9ec2465f87f6904037f5da57fb215edc",
+    "config/postgres_migrations/526_password_threshold_windows.rollback.sql": "6339011a2d0e366fe1eb7b3a9b9373d054d23ac763ef425e516a8358fdd965bf",
+    "config/postgres_migrations/526_password_threshold_windows.sql": "d8f8ab7af82e46c58af87ad21d640ef219db09deb7385ea5eb590649fc8ee6b2",
+    "config/postgres_migrations/527_short_event_publication_recovery.rollback.sql": "ede343192e1a7f44aa44a818a191451802e09b450a398efe8e056b0e832b46c5",
+    "config/postgres_migrations/527_short_event_publication_recovery.sql": "3eaee0e387cfe1d88ae2ba579a350be95c8d49af8b9d9951e2f0f83091f55c2f",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   },
