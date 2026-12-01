@@ -98,8 +98,9 @@ public sealed class FileAuditReportTests
         {
             using var inventoryResponse = await app.Client.GetAsync(cursor is null ? inventoryPath
                 : inventoryPath + "&cursor=" + Uri.EscapeDataString(cursor), ct);
-            Assert.Equal(HttpStatusCode.OK, inventoryResponse.StatusCode);
             var inventory = await ReportFixture.Body(inventoryResponse);
+            Assert.True(inventoryResponse.StatusCode == HttpStatusCode.OK,
+                $"Inventory request returned {inventoryResponse.StatusCode} ({inventory["error"]}).");
             Assert.Equal(5, inventory["coverage"]!["audit_resources"]!["shares"]!.GetValue<int>());
             Assert.Equal(0, inventory["coverage"]!["audit_resources"]!["audited"]!.GetValue<int>());
             var items = inventory["items"]!.AsArray().OfType<JsonObject>().ToArray();
@@ -112,6 +113,8 @@ public sealed class FileAuditReportTests
             }
             var next = inventory["next_cursor"]?.GetValue<string>();
             if (next is not null) Assert.NotEqual(cursor, next);
+            if (cursor is null && next is not null)
+                await Task.Delay(TimeSpan.FromMilliseconds(1100), ct);
             cursor = next;
         } while (cursor is not null && inventoryShares.Count <= serverShares.Length);
         Assert.Equal(serverShares, inventoryShares.Order());
