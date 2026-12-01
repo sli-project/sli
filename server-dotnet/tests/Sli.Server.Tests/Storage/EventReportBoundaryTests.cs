@@ -110,6 +110,27 @@ public sealed class EventReportBoundaryTests
         Assert.Equal(eventId == 4625 ? null : "operator", facts["initiator"]?.GetValue<string>());
     }
 
+    [Theory]
+    [InlineData("CN=Example User,OU=Users,DC=example,DC=test", "Example User")]
+    [InlineData("-", null)]
+    public void Membership_cards_do_not_use_the_group_as_the_member(string member, string? expectedAccount)
+    {
+        var row = EventReadService.ShortRow(new JsonObject
+        {
+            ["event_id"] = 4728,
+            ["channel"] = "Security",
+            ["provider_name"] = "Microsoft-Windows-Security-Auditing",
+            ["actor"] = "S-1-5-18",
+            ["target"] = @"EXAMPLE\Operators",
+            ["fields"] = new JsonObject { ["MemberName"] = member },
+        });
+
+        var facts = EventDetailProjection.Normalize(row, [])["card_facts"]!;
+        Assert.Equal(expectedAccount, facts["account"]?.GetValue<string>());
+        Assert.Equal(@"EXAMPLE\Operators", facts["group"]?.GetValue<string>());
+        Assert.Equal("SYSTEM", facts["initiator"]?.GetValue<string>());
+    }
+
     [Fact]
     public void UiEventFiltersDefaultMalformedPagingAndForwardSemanticFields()
     {

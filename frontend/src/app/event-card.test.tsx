@@ -8,10 +8,11 @@ import { expect, it, vi } from "vitest";
 import { localeRuntime, setLocale, t } from "../i18n";
 import { api, type EventDetail } from "../api/client";
 import { EventCardPage, RawSections } from "./event-card";
+import { earlierEventParams } from "./report-v2/journal";
 
 const EVENT_PATH = "/app/events/517548?time_from=2026-09-10T00%3A00%3A00Z&time_to=2026-09-11T00%3A00%3A00Z&timezone=UTC";
 
-async function render(options: { role?: string; relations?: unknown; entities?: unknown; semantics?: Record<string, unknown>; sourceState?: EventDetail["source_payload_state"]; returnTo?: string; item?: Partial<EventDetail> } = {}) {
+async function render(options: { role?: string; relations?: unknown; entities?: unknown; semantics?: Record<string, unknown>; sourceState?: EventDetail["source_payload_state"]; returnTo?: string; item?: Partial<EventDetail>; earlierUnavailable?: boolean } = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   client.setQueryData(["bootstrap"], { effective_role: options.role ?? "viewer" });
   const fromJournal = options.returnTo?.startsWith("/app/report/events.journal?");
@@ -24,6 +25,11 @@ async function render(options: { role?: string; relations?: unknown; entities?: 
     ...options.item,
   } });
   if (options.relations !== null) client.setQueryData(["event-relations", "517548"], options.relations ?? { items: [] });
+  if (options.earlierUnavailable) {
+    const source = new URL(options.returnTo ?? "/app/report/events.journal", "http://localhost");
+    const prior = earlierEventParams("517548", options.item?.time_created_utc ?? "2026-09-10T12:00:00Z", source.searchParams, "UTC");
+    client.setQueryData(["journal", "before", prior?.toString()], { state: "error", items: [] });
+  }
   client.setQueryData(["event-entities", "517548"], options.entities ?? { items: [] });
   client.setQueryData(["semantic-event-actions", "event_db_id=517548&time_from=2026-09-10T00%3A00%3A00Z&time_to=2026-09-11T00%3A00%3A00Z&timezone=UTC"], {
     state: "available", items: [{ canonical_action_id: "synthetic-action", status: "observed" }], limits: { synthetic_limit: 50 },
@@ -70,6 +76,26 @@ it("opens contextual journal rows and keeps record details out of the overview",
   });
   expect(document.querySelector("dl")?.textContent).not.toContain("21354");
   expect(document.body.textContent).not.toContain("DB 517548");
+});
+
+it("renders the member and group under their own labels", async () => {
+  const cardFacts = { account: "Example User", group: String.raw`EXAMPLE\Operators` };
+  const document = new DOMParser().parseFromString(await render({ item: {
+    event_id: 4728, channel: "Security", provider_name: "Microsoft-Windows-Security-Auditing", card_facts: cardFacts,
+  } }), "text/html");
+  const facts = [...document.querySelectorAll("dt")];
+  expect(facts.find((label) => label.textContent === t("reports.v2.events.journal.account"))?.nextElementSibling?.textContent)
+    .toBe("Example User");
+  expect(facts.find((label) => label.textContent === t("reports.domain_changes.group"))?.nextElementSibling?.textContent)
+    .toBe(String.raw`EXAMPLE\Operators`);
+});
+
+it.each([[4728, false], [4625, true]] as const)("handles unavailable previous events on event %s", async (eventId, showFailure) => {
+  const html = await render({
+    earlierUnavailable: true,
+    item: { event_id: eventId, channel: "Security", provider_name: "Microsoft-Windows-Security-Auditing" },
+  });
+  expect(html.includes(t("reports.v2.events.journal.before_failed"))).toBe(showFailure);
 });
 
 it.each(["EXAMPLE\\Аnalyst", "EXAMPLE\\u1234"])("shows the decoded sign-in target %s with origin and logon type", async (account) => {

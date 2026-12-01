@@ -1095,6 +1095,7 @@ export type EventDetail = EventItem & {
   journal_finding_id?: number;
   card_facts?: {
     account?: string | null;
+    group?: string | null;
     initiator?: string | null;
     workstation?: string | null;
     address?: string | null;
