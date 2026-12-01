@@ -39,6 +39,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     private DateTimeOffset? _lastCapture;
     private string? _lastCapturePolicy;
     private string? _dcCatchUpChannel;
+    private bool _continueDcCatchUp;
     private DateTimeOffset _fileAuditRetryAfter;
     private Task<JsonObject?>? _hardwareRead;
     private CancellationTokenSource? _hardwareCancellation;
@@ -63,6 +64,8 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
 
     public async Task<CycleStatus> RunCycleAsync(CancellationToken cancellationToken)
     {
+        var wasContinuingDc = _continueDcCatchUp;
+        _continueDcCatchUp = false;
         ContinueImmediately = false;
         string? error = null;
         SnapshotFailure? snapshotFailure = null;
@@ -255,6 +258,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             var eventActive = state == "active" && source is not null && (policy.AdDc is not null || policy.Workstations is not null);
             active = eventActive || state == "active" && (policy.Snapshots.Count > 0 || policy.FileAudit is not null || policy.NpsModules.Count > 0);
             var capturePolicy = CanonicalJson.Serialize(new JsonObject { ["dc"] = policy.AdDc?.DeepClone(), ["ws"] = policy.Workstations?.DeepClone() });
+            Action? captureMoreDc = null;
             if (eventActive && (_lastCapture is null || _lastCapturePolicy != capturePolicy || policy.AdDc is not null && _dcCatchUpChannel is not null
                 || clock.GetUtcNow() - _lastCapture >= TimeSpan.FromSeconds(IntervalSeconds)))
             {
@@ -267,27 +271,46 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 var deadline = Stopwatch.StartNew();
                 if (_lastCapturePolicy != capturePolicy) _dcCatchUpChannel = null;
                 var channel = dc is not null && _lastCapturePolicy == capturePolicy ? _dcCatchUpChannel : null;
-                var budget = Math.Min(16, policy.Control.BatchSize) - _queue.Pending().Count(packet => packet.Envelope.ModuleId == moduleId);
-                try
+                var extendDc = dc is not null && channel is not null && _lastCapture is not null && wasContinuingDc && !failed && error is null;
+                var regularLimit = Math.Min(16, policy.Control.BatchSize);
+                var pendingPackets = _queue.Pending().Count(packet => packet.Envelope.ModuleId == moduleId);
+                CapturedPosition? dcPosition = null;
+
+                void CaptureEventPackets(int budget)
                 {
                     // DC catch-up yields for check-in after a bounded number of packets, never after elapsed time.
                     for (var step = 0; step < budget && (dc is not null || deadline.Elapsed < CaptureRunner.WallBudget); step++)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        var result = dc?.Collect(Position(moduleId), clock.GetUtcNow(), channel) ?? ws!.Collect(Position(moduleId), clock.GetUtcNow(), channel);
+                        var result = dc?.Collect(dcPosition ?? Position(moduleId), clock.GetUtcNow(), channel)
+                            ?? ws!.Collect(Position(moduleId), clock.GetUtcNow(), channel);
                         if (result.Sample is null)
                         {
                             if (dc is not null) _dcCatchUpChannel = null;
+                            channel = null;
                             break;
                         }
-                        _queue.Capture(_identity.Signer, _identity.AgentId, result.Sample, clock.GetUtcNow());
+                        var packet = _queue.Capture(_identity.Signer, _identity.AgentId, result.Sample, clock.GetUtcNow());
                         captured++;
                         channel = result.CatchUpChannel;
-                        if (dc is not null) _dcCatchUpChannel = channel;
+                        if (dc is not null)
+                        {
+                            dcPosition = new CapturedPosition(packet.Envelope.Generation, packet.Envelope.CursorAfter);
+                            _dcCatchUpChannel = channel;
+                        }
                         if (channel is null) break;
                     }
                 }
+
+                try { CaptureEventPackets(regularLimit - pendingPackets); }
                 catch (QueueFullException exception) { error = exception.Code; }
+                if (extendDc && channel is not null && error is null)
+                {
+                    var remainingRate = policy.Control.RateLimitPerMinute - _attempts.Count;
+                    var extendedLimit = Math.Min(24, Math.Min(policy.Control.BatchSize, remainingRate));
+                    var extraBudget = extendedLimit - Math.Max(pendingPackets, regularLimit);
+                    if (extraBudget > 0) captureMoreDc = () => CaptureEventPackets(extraBudget);
+                }
                 _lastCapture = clock.GetUtcNow();
                 _lastCapturePolicy = capturePolicy;
             }
@@ -387,6 +410,15 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 catch (QueueFullException exception) { error = exception.Code; }
             }
             else StopHardwareRead();
+            // Give the ordinary capture of every module first use of the shared durable queue.
+            if (captureMoreDc is not null && error is null)
+            {
+                try { captureMoreDc(); }
+                catch (QueueFullException)
+                {
+                    // The ordinary burst is already durable. Deliver it in the next cycle.
+                }
+            }
             // A new check-in still authorizes every burst. Failed delivery and the owner's rate limit
             // retain normal backoff; a healthy DC backlog or newly captured packet needs no idle poll.
             if (_hardwareRead is { IsCompleted: false }) IntervalSeconds = Math.Min(IntervalSeconds, 1);
@@ -396,6 +428,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 && (capturedHardware || policy.AdDc is not null && _dcCatchUpChannel is not null
                     || _queue.Pending().Any(packet => policy.AdDc is not null && packet.Envelope.ModuleId == AdDcModule.ModuleId
                         || policy.FileAuditActivity && !fileAuditDeferred && packet.Envelope.ModuleId == FileAuditModule.ModuleId));
+            _continueDcCatchUp = ContinueImmediately && eventActive && policy.AdDc is not null && _dcCatchUpChannel is not null;
         }
         catch (Exception exception) when (exception is AgentException or ProtocolException)
         {
