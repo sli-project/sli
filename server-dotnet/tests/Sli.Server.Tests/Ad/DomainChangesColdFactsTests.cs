@@ -302,6 +302,8 @@ public sealed class DomainChangesColdFactsTests
         var lockoutsFrom = DateTimeOffset.Parse("2026-11-27T08:04:00+07:00");
         var lockoutsTo = DateTimeOffset.Parse("2026-11-27T23:07:00+07:00");
         var labWindow = new AdPeriod(lockoutsFrom, lockoutsTo.AddHours(1));
+        await CreateEventPartitionsAsync(db, DateOnly.FromDateTime(labWindow.Start.UtcDateTime),
+            DateOnly.FromDateTime(labWindow.End.UtcDateTime), ct);
         await PostCollectionPostgres.Sql(db, "update servers set hostname='LAB-DC01' where id=1", ct);
         await AdJson.ReadAsync(db, """
             insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,event_record_id)
@@ -499,12 +501,20 @@ public sealed class DomainChangesColdFactsTests
             await tx.RollbackAsync(ct);
         }
     }
+
+    private static async Task CreateEventPartitionsAsync(NpgsqlConnection db, DateOnly firstDay, DateOnly lastDay, CancellationToken ct)
+    {
+        await using var command = new NpgsqlCommand("select public.create_event_storage_partitions($1::date,$2::date)", db);
+        command.Parameters.AddWithValue(firstDay);
+        command.Parameters.AddWithValue(lastDay);
+        await command.ExecuteNonQueryAsync(ct);
+    }
+
     static async Task SeedCompact(NpgsqlConnection db,IEnumerable<ShortEventRow> rows,CancellationToken ct)
     {
         foreach(var row in rows) {
-            await using(var partition=new NpgsqlCommand("select public.create_event_storage_partitions($1::date,$1::date)",db)) {
-                partition.Parameters.AddWithValue(DateOnly.FromDateTime(row.Time));await partition.ExecuteNonQueryAsync(ct);
-            }
+            var day = DateOnly.FromDateTime(row.Time);
+            await CreateEventPartitionsAsync(db, day, day, ct);
             await using var insert=new NpgsqlCommand("""
                 insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
                 values($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11::jsonb);
