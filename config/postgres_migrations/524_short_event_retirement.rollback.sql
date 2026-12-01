@@ -16,8 +16,7 @@ declare
 begin
     select pg_get_functiondef('public.create_event_storage_partitions(date,date)'::regprocedure)
     into strict definition;
-    addition:=$added$        insert into public.short_event_generation524(day) values(d)
-        on conflict(day) where not retired do nothing;
+    addition:=$added$            perform public.register_short_event_partition524(d,format('public.%I',child)::regclass);
 $added$;
     if length(definition)-length(replace(definition,addition,''))<>length(addition) then
         raise exception 'short_event_retirement524_rollback_partition_creation_shape' using errcode='55000';
@@ -88,6 +87,7 @@ $added$;
 end $patch$;
 
 drop function public.verify_short_event_retirement524(jsonb,boolean);
+drop function public.register_short_event_partition524(date,regclass);
 revoke all on public.short_event_generation524,public.short_event_retirement524 from public,adlog_user,adlog_storage_worker;
 alter table public.short_event_retirement524 rename to short_event_retirement_rollback524;
 alter table public.short_event_generation524 rename to short_event_generation_rollback524;

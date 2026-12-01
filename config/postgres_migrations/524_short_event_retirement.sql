@@ -34,24 +34,51 @@ create index if not exists short_event_publication_membership524
 revoke all on public.short_event_generation524,public.short_event_retirement524 from public,adlog_user,adlog_storage_worker;
 grant select on public.short_event_generation524,public.short_event_retirement524 to adlog_storage_worker;
 
--- Rebuild active membership from the current hot window on upgrade. Retired
--- generations survive a SQL downgrade and do not need to be rebuilt.
+create function public.register_short_event_partition524(p_day date,p_child regclass) returns void
+language plpgsql set search_path=pg_catalog,pg_temp as $$
+declare new_generation bigint; marker text;
+begin
+    insert into public.short_event_generation524(day) values(p_day)
+    on conflict(day) where not retired do nothing
+    returning generation into new_generation;
+    if not found then return; end if;
+    marker:='SLI short-event generation 524: '||new_generation;
+    execute format('comment on table %s is %L',p_child,
+        concat_ws(chr(10),obj_description(p_child,'pg_class'),marker));
+end $$;
+revoke all on function public.register_short_event_partition524(date,regclass) from public;
+
+-- A SQL downgrade restores the old writer and expiry functions, but leaves
+-- the partition markers and publication history dormant. The marker is
+-- included in logical backups and disappears if the partition is dropped.
 select pg_advisory_xact_lock(hashtext('sli_event_storage_partitions_v335'));
 lock table only public.event_hot in share row exclusive mode;
-delete from public.short_event_generation524 where not retired;
-insert into public.short_event_generation524(day)
-select to_date(right(child.relname,8),'YYYYMMDD')
+update public.short_event_generation524 g set retired=true
+where not g.retired and not exists(
+    select 1 from pg_inherits inheritance
+    join pg_class child on child.oid=inheritance.inhrelid
+    where inheritance.inhparent='public.event_hot'::regclass
+      and child.relnamespace='public'::regnamespace
+      and child.relname='event_hot_d'||to_char(g.day,'YYYYMMDD')
+      and strpos(chr(10)||coalesce(obj_description(child.oid,'pg_class'),'')||chr(10),
+                 chr(10)||'SLI short-event generation 524: '||g.generation||chr(10))>0
+);
+select public.register_short_event_partition524(to_date(right(child.relname,8),'YYYYMMDD'),child.oid::regclass)
 from pg_inherits inheritance
 join pg_class child on child.oid=inheritance.inhrelid
 where inheritance.inhparent='public.event_hot'::regclass
   and child.relnamespace='public'::regnamespace and child.relname~'^event_hot_d[0-9]{8}$'
 order by child.relname;
+
+-- Include events published before the upgrade or while the old writer was active.
 insert into public.short_event_retirement524(generation,event_ids)
 select g.generation,
        range_agg(int8range(h.event_id,nullif(h.event_id,9223372036854775807)+1,'[)'))
 from public.event_hot h
 join public.storage_v2_event_identity_allocations a on a.id=h.event_id and a.time_created_utc=h.time_created_utc
 left join public.short_event_generation524 g on g.day=(h.time_created_utc at time zone 'UTC')::date and not g.retired
+where not exists(select 1 from public.short_event_retirement524 published
+                 where published.generation=g.generation and published.event_ids @> h.event_id)
 group by g.generation,h.event_id>>12;
 
 create function public.verify_short_event_retirement524(p_rows jsonb,p_expected_retired boolean) returns void
@@ -85,12 +112,15 @@ declare
 begin
     select pg_get_functiondef('public.create_event_storage_partitions(date,date)'::regprocedure)
     into strict definition;
-    anchor:=$anchor$        exit when d=last_day;$anchor$;
+    anchor:=$anchor$            execute format('revoke all on public.%I from public,adlog_user',child);
+        end if;
+        exit when d=last_day;$anchor$;
     if length(definition)-length(replace(definition,anchor,''))<>length(anchor) then
         raise exception 'short_event_retirement524_partition_creation_shape' using errcode='55000';
     end if;
-    execute replace(definition,anchor,$addition$        insert into public.short_event_generation524(day) values(d)
-        on conflict(day) where not retired do nothing;
+    execute replace(definition,anchor,$addition$            execute format('revoke all on public.%I from public,adlog_user',child);
+            perform public.register_short_event_partition524(d,format('public.%I',child)::regclass);
+        end if;
         exit when d=last_day;$addition$);
 
     select pg_get_functiondef('public.expire_short_storage_partitions342(timestamptz,timestamptz,timestamptz)'::regprocedure)

@@ -10,8 +10,12 @@ namespace Sli.Server.Tests.Agents;
 
 public sealed partial class AdDcImportPerformanceTests
 {
-    [Fact]
-    public async Task Short_event_retirement_upgrades_rolls_back_and_reapplies_without_application_grants()
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task Short_event_retirement_upgrades_rolls_back_and_reapplies_without_application_grants(
+        bool expireBeforeRollback, bool expireWhileRolledBack)
     {
         var ct = TestContext.Current.CancellationToken;
         using var environment = new SemanticProducerPostgresTests.Admission();
@@ -35,21 +39,13 @@ public sealed partial class AdDcImportPerformanceTests
             select pg_get_functiondef('public.write_short_events349(jsonb)'::regprocedure)
                  || chr(10) || pg_get_functiondef('public.write_workstation_journal412(uuid,jsonb)'::regprocedure)
                  || chr(10) || pg_get_functiondef('public.expire_short_storage_partitions342(timestamptz,timestamptz,timestamptz)'::regprocedure)
+                 || chr(10) || pg_get_functiondef('public.create_event_storage_partitions(date,date)'::regprocedure)
             """, owner);
         string previousWriters = Assert.IsType<string>(await definitions.ExecuteScalarAsync(ct));
 
         await fixture.Pg.ApplyFileAsync(source, null, ct);
         await VerifyInstalled();
-        await using (var lifecycle = new LifecycleRuntime(name => name switch
-        {
-            "ADLOG_PG_DSN" => fixture.Dsn("sli_storage_lifecycle_login"),
-            "ADLOG_STORAGE_LIFECYCLE_DELETE_DSN" => fixture.Dsn("sli_storage_lifecycle_delete_login"),
-            _ => null
-        }, new LifecycleFiles(fixture.Pg.Root)))
-        {
-            Assert.True(await lifecycle.TryLockAsync(StorageLifecycleWorker.LockName, ct));
-            await lifecycle.ExpirePartitionsAsync(new DateTime(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc), 1000, ct);
-        }
+        if (expireBeforeRollback) await Expire();
 
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(source, ".rollback.sql"), null, ct);
         Assert.Equal(previousWriters, await definitions.ExecuteScalarAsync(ct));
@@ -64,18 +60,40 @@ public sealed partial class AdDcImportPerformanceTests
             Assert.Equal(true, await query.ExecuteScalarAsync(ct));
         }
 
+        if (expireWhileRolledBack)
+        {
+            await Expire();
+            // The old binary can reopen the same UTC day without assigning a generation.
+            await using var reopen = new NpgsqlCommand("""
+                select public.create_event_storage_partitions(date '2026-10-07',date '2026-10-07')
+                """, owner);
+            await reopen.ExecuteNonQueryAsync(ct);
+        }
         await fixture.Pg.ApplyFileAsync(source, null, ct);
         await VerifyInstalled();
         var repeated = Sample(1);
         repeated.Envelope["sequence"] = 2L;
         await Import(repeated);
         await using (var query = new NpgsqlCommand("""
-            select not exists(select 1 from public.event_hot where event_kind=4624)
+            select (not exists(select 1 from public.event_hot where event_kind=4624))=@expired
                    and (select sum(event_count) from public.event_cold_daily where event_kind=4624)=1
                    and (select count(*) from public.sli_agent_packet_inbox where imported_at is not null)=2
             """, owner))
         {
+            query.Parameters.AddWithValue("expired", expireBeforeRollback || expireWhileRolledBack);
             Assert.Equal(true, await query.ExecuteScalarAsync(ct));
+        }
+
+        async Task Expire()
+        {
+            await using var lifecycle = new LifecycleRuntime(name => name switch
+            {
+                "ADLOG_PG_DSN" => fixture.Dsn("sli_storage_lifecycle_login"),
+                "ADLOG_STORAGE_LIFECYCLE_DELETE_DSN" => fixture.Dsn("sli_storage_lifecycle_delete_login"),
+                _ => null
+            }, new LifecycleFiles(fixture.Pg.Root));
+            Assert.True(await lifecycle.TryLockAsync(StorageLifecycleWorker.LockName, ct));
+            await lifecycle.ExpirePartitionsAsync(new DateTime(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc), 1000, ct);
         }
 
         async Task Import(Packet packet)
