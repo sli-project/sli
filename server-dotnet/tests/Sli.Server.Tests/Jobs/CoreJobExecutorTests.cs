@@ -7,6 +7,23 @@ namespace Sli.Server.Tests.Jobs;
 
 public class CoreJobExecutorTests
 {
+    [Theory]
+    [InlineData("workstations:projection", "publisher", true)]
+    [InlineData("workstations:projection", "handler", false)]
+    [InlineData("workstations:inventory:fixture", "publisher", false)]
+    public void OnlyTheLinuxWorkstationDrainPublisherUsesASmallerThreadStack(
+        string source, string purpose, bool isDrainPublisher)
+    {
+        var job = CoreJobTests.Job("workstations.overview-project");
+        job["source_instance_id"] = source;
+        var start = CoreJobProcess.StartInfo(job, purpose,
+            key => key.EndsWith("_PASSWORD_FILE", StringComparison.Ordinal) ? "synthetic-unused" : null,
+            "dotnet", false);
+
+        start.Environment.TryGetValue("DOTNET_Thread_DefaultStackSize", out var stackSize);
+        Assert.Equal(OperatingSystem.IsLinux() && isDrainPublisher ? "200000" : null, stackSize);
+    }
+
     [Fact]
     public async Task Child_runtime_collects_within_budget_and_rejects_managed_and_native_overallocation()
     {
