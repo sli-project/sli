@@ -1235,7 +1235,7 @@ export type AgentCollectionHealth = {
   state: "current" | "partial" | "error" | "unknown" | "unavailable";
   checked_at_utc: string; active_agents: number; current_agents: number;
   items: Array<{
-    id: string; host_id: string; name: string; domains: string[];
+    id: string; host_id: string; server_id?: number | string | null; name: string; domains: string[];
     duplicate_agents?: number; identity_conflict?: boolean; password_domain_required?: boolean; agent_version?: string | null; replacement_version?: string | null;
     delivery_fallback?: { agent_id: string; last_packet_at: string; since: string | null; can_restore: boolean } | null;
     windows_audit?: AgentWindowsAudit | null;

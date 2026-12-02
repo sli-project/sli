@@ -1,13 +1,13 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
-import { Button, DataTable, DetailDrawer, FactList, LoadingRegion, PageHeader, TableSkeleton, type TableColumn } from "../../design-system";
+import { Badge, Button, DataTable, DetailDrawer, FactList, LoadingRegion, PageHeader, TableSkeleton, type TableColumn } from "../../design-system";
 import { t } from "../../i18n";
 import { EMPTY_VALUE } from "../../shared/format";
 import { formatDate, formatDateTime } from "../../shared/date-time";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { downloadOperationsExport } from "../operations-actions";
-import { statusAdDcImportIssue, statusAuditChecks, statusGpoSourceFailures, statusPasswordRules, statusServices, statusSourceGaps, statusSources } from "./status-view";
+import { statusAdDcImportIssue, statusAuditChecks, statusPasswordRules, statusServices, statusSourceHosts, statusSources } from "./status-view";
 import { RestoreAgentAction } from "./agent-restore-action";
 import { useAgentSetup } from "./agent-state";
 
@@ -16,15 +16,18 @@ const updateCommand = "sudo apt update && sudo apt upgrade";
 type StatusRow = {
   id: string;
   name: string;
+  nameDetails?: ReactNode;
   state: string;
+  stateDetails?: ReactNode;
+  highlightState?: boolean;
   checked?: string;
   facts?: Array<{ label: string; value: ReactNode }>;
   action?: ReactNode;
 };
 
-function StatusArea({ id, title, rows, pending, retry, empty, nameLabel, timeLabel, showActions }: {
+function StatusArea({ id, title, rows, pending, retry, empty, nameLabel, timeLabel, showDetails }: {
   id: string; title: string; rows: StatusRow[]; pending?: boolean; retry?: () => unknown;
-  empty?: string; nameLabel?: string; timeLabel?: string; showActions?: boolean;
+  empty?: string; nameLabel?: string; timeLabel?: string; showDetails?: boolean;
 }) {
   const [selectedId, setSelectedId] = useState<string>();
   const selected = rows.find((row) => row.id === selectedId);
@@ -34,12 +37,22 @@ function StatusArea({ id, title, rows, pending, retry, empty, nameLabel, timeLab
   const checkedLabel = timeLabel ?? t("systemStatus.lastCheck");
   const missingCheck = t("systemStatus.unchecked");
   const columns: TableColumn<StatusRow>[] = [
-    { key: "name", label: nameLabel ?? t("systemStatus.component"), wrap: true },
-    { key: "state", label: t("systemStatus.state"), wrap: true },
+    { key: "name", label: nameLabel ?? t("systemStatus.component"), wrap: true,
+      render: (row) => row.nameDetails ? <><span>{row.name}</span>{row.nameDetails}</> : row.name },
+    { key: "state", label: t("systemStatus.state"), wrap: true,
+      render: (row) => row.highlightState || row.stateDetails ? <>
+        {row.highlightState ? <Badge tone="warning">{row.state}</Badge> : <strong>{row.state}</strong>}
+        {row.stateDetails}
+      </> : row.state },
     { key: "checked", label: checkedLabel, render: (row) => row.checked || missingCheck },
-    ...(showActions ? [{ key: "action", label: t("systemStatus.action"), wrap: true,
-      render: (row: StatusRow) => row.facts?.find((fact) => fact.label === t("systemStatus.action"))?.value ?? row.action }] : []),
   ];
+  if (showDetails) columns.push({
+    key: "details", label: t("systemStatus.details"),
+    renderHeader: () => <span className="sli-ds-sr-only">{t("systemStatus.details")}</span>,
+    align: "end",
+    render: (row) => <Button variant="ghost" aria-haspopup="dialog" aria-label={t("systemStatus.detailsFor", { name: row.name })}
+      onClick={(event) => { event.stopPropagation(); setSelectedId(row.id); }}>{t("systemStatus.details")}</Button>,
+  });
   return <section className="sli-ds-home-section" aria-labelledby={id}>
     <h2 id={id} className="sli-ds-section-title">{title}</h2>
     {pending ? <LoadingRegion><TableSkeleton columns={columns.length}/></LoadingRegion>
@@ -102,8 +115,9 @@ export function SystemStatusPage() {
   const domains = setup.data?.domains ?? [];
   const lastCheck = checkedAt(health?.checked_at_utc, timeZone);
   const sources = statusSources(health, domains, timeZone);
-  const gaps = statusSourceGaps(health, timeZone);
-  const gpoFailures = statusGpoSourceFailures(health, timeZone);
+  const hosts = statusSourceHosts(health, domains, sources, timeZone);
+  const hostNameCounts = new Map<string, number>();
+  for (const host of hosts) hostNameCounts.set(host.name.toLowerCase(), (hostNameCounts.get(host.name.toLowerCase()) ?? 0) + 1);
   const auditChecks = statusAuditChecks(health, domains);
   const agentIssues: StatusRow[] = (health?.items ?? []).flatMap((agent) => {
     const name = agent.name || t("agents.enrollmentReason.unknownComputer");
@@ -208,30 +222,42 @@ export function SystemStatusPage() {
         { id: "received", name: t("systemStatus.firstData"), state: t(latest ? "systemStatus.done" : "systemStatus.step.waiting"),
           checked: checkedAt(latest, timeZone) },
       ]}/> : null}
-    <StatusArea id="status-sources" title={t("systemStatus.sources")} nameLabel={t("systemStatus.computer")}
+    <StatusArea id="status-sources" title={t("systemStatus.sources")} nameLabel={t("systemStatus.computer")} timeLabel={t("systemStatus.lastData")} showDetails
       pending={setup.isPending} retry={sourcesReady ? undefined : setup.refetch} empty={t("systemStatus.noSources")}
-      rows={sources.map((source) => ({
-        ...source, checked: lastCheck,
+      rows={hosts.map((host) => ({
+        ...host, checked: host.deliveryShort ?? t("systemStatus.notCollected"),
+        nameDetails: host.domains.length && (hostNameCounts.get(host.name.toLowerCase()) ?? 0) > 1 ? <div>{host.domains.join(", ")}</div> : null,
+        highlightState: Boolean(host.gpo),
+        stateDetails: host.gpo && host.gpo.reason !== host.state
+          ? <div><span>{host.gpo.reason}</span> · <span className="sli-ds-text-muted">{host.gpo.shortTime}</span></div>
+          : host.issues.find((issue) => issue.state !== host.state)?.state,
         facts: [
-          { label: t("systemStatus.collection"), value: source.collection === EMPTY_VALUE ? t("systemStatus.notCollected") : source.collection },
-          { label: t("systemStatus.lastData"), value: source.lastData ? source.time : t("systemStatus.notCollected") },
-          ...(source.action === EMPTY_VALUE ? [] : [{ label: t("systemStatus.action"), value: source.action }]),
+          ...(lastCheck ? [{ label: t("systemStatus.lastCheck"), value: lastCheck }] : []),
+          { label: t("systemStatus.collection"), value: host.collections.join(", ") || t("systemStatus.notCollected") },
+          ...(host.gpo ? host.currentModules.map((module) => ({
+            label: module.label, value: <div>{t("systemStatus.source.receiving")} · <span>{module.time}</span></div>,
+          })) : []),
+          ...host.issues.flatMap((issue) => [
+            ...(issue.state === host.state ? [] : [{ label: t("systemStatus.state"), value: issue.state }]),
+            ...(issue.action === EMPTY_VALUE ? [] : [{ label: t("systemStatus.action"), value: issue.action }]),
+          ]),
+          ...(host.gpo ? [{ label: t("systemStatus.gpoChecks"), value: <div>
+            <div>{host.gpo.reason}</div><div>{host.gpo.time}</div><div>{t("systemStatus.gpoAction")}</div>
+          </div> }] : []),
+          ...(host.history.length ? [{ label: t("systemStatus.gap.title"), value: <ul>
+            {host.history.map((gap) => <li key={gap.id}>
+              <strong>{gap.recovered}</strong>
+              <div>{t("systemStatus.gap.summary", { type: gap.type, duration: gap.duration })}</div>
+              <div>{t("systemStatus.gap.start")} <span>{gap.from}</span></div>
+              <div>{t("systemStatus.gap.end")} <span>{gap.to}</span></div>
+            </li>)}
+          </ul> }] : []),
         ],
-        action: source.fallback && access?.platform_owner ? <RestoreAgentAction agentId={source.fallback.agent_id}
-          currentAgentId={source.currentAgent} name={source.name} canRestore={source.fallback.can_restore}/>
-          : canViewAgents ? agentLink(source.href ?? `/app/agents?agent_id=${encodeURIComponent(source.id)}`) : null,
+        action: host.primary?.fallback && access?.platform_owner ? <RestoreAgentAction agentId={host.primary.fallback.agent_id}
+          currentAgentId={host.primary.currentAgent} name={host.name} canRestore={host.primary.fallback.can_restore}/>
+          : canViewAgents ? agentLink(host.gpo ? `/app/agents?agent_id=${encodeURIComponent(host.gpo.agentId)}`
+            : host.primary?.href ?? `/app/agents?agent_id=${encodeURIComponent(host.agentId)}`) : null,
       }))}/>
-    {gaps.length ? <StatusArea id="status-gaps" title={t("systemStatus.gap.title")} nameLabel={t("systemStatus.computer")} timeLabel={t("systemStatus.gap.end")}
-      rows={gaps.map((gap) => ({ id: gap.id, name: gap.name || t("agents.enrollmentReason.unknownComputer"),
-        state: t("systemStatus.gap.summary", { type: gap.type, duration: gap.duration }), checked: gap.to,
-        facts: [{ label: t("systemStatus.gap.start"), value: gap.from }],
-      }))}/> : null}
-    {gpoFailures.length ? <StatusArea id="status-gpo" title={t("systemStatus.gpoChecks")} nameLabel={t("systemStatus.computer")} showActions
-      rows={gpoFailures.map((failure) => ({
-        id: failure.id, name: failure.name, state: failure.reason, checked: failure.time,
-        facts: [{ label: t("systemStatus.action"), value: t("systemStatus.gpoAction") }],
-        action: canViewAgents ? agentLink(`/app/agents?agent_id=${encodeURIComponent(failure.id)}`) : null,
-      }))}/> : null}
     {canViewOperations && (securityLogFull.isError || !!securityLogFull.data?.items.length) ? <StatusArea id="status-security-log"
       title={t("systemStatus.securityLogEvents")} nameLabel={t("systemStatus.computer")} retry={securityLogFull.isError ? securityLogFull.refetch : undefined}
       rows={(securityLogFull.data?.items ?? []).map((event) => ({

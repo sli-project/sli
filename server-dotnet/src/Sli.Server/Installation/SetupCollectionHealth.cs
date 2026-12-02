@@ -183,12 +183,11 @@ public static class SetupCollectionHealth
                     if (diagnosticsAvailable) {
                         check["historical_unimported_packets"] = N(stream["historical_unimported_packets"]); check["historical_error_at"] = Iso(Time(stream["historical_error_at"]));
                         check["import_failure_reason"] = stream["import_failure_reason"]?.DeepClone(); check["import_failure_at"] = Iso(Time(stream["import_failure_at"]));
-                        if (moduleEnabled && module == "sli.gpo-snapshot"
-                            && stream["gpo_failed_sources"] is JsonArray { Count: > 0 } sources
-                            && Time(stream["gpo_observed_at"]) is { } observation)
+                        if (moduleEnabled && module == "sli.gpo-snapshot" && Time(stream["gpo_observed_at"]) is { } observation)
                         {
-                            check["gpo_failed_sources"] = sources.DeepClone();
                             check["gpo_observed_at"] = Iso(observation);
+                            if (stream["gpo_failed_sources"] is JsonArray { Count: > 0 } sources)
+                                check["gpo_failed_sources"] = sources.DeepClone();
                         }
                     }
                     checks.Add(check);
