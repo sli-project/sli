@@ -152,12 +152,14 @@ export function EarlierJournalEvents({ items, zone, onSelect, href }: {
         { key: "title", label: journalText("columns.event.label"), render: (item) => onSelect
           ? <button type="button" className="sli-ds-link" onClick={(event) => { event.stopPropagation(); onSelect(item); }}>{eventTitle(item)}</button>
           : item.id && href && item.count === 1 ? <a href={href(item.id)}>{eventTitle(item)}</a> : eventTitle(item) },
-        { key: "result", label: journalText("result"), render: (item) => <Result value={item.result}/> },
+        { key: "account", label: journalText("account"), render: (item) => principalLabel(item.account) || EMPTY_VALUE },
+        { key: "source", label: journalText("address"), render: (item) => item.address || item.workstation || EMPTY_VALUE },
+        { key: "result", label: journalText("result"), render: (item) => resultLabel(item.result) },
       ]}/>
   </section>;
 }
 
-function Result({ value }: { value: string }) {
+function resultLabel(value: string) {
   return value === "success" || value === "failure" ? journalText(`result.${value}`) : EMPTY_VALUE;
 }
 
@@ -543,7 +545,7 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
       render: (row) => row.address ? pivotLink(row.address, "address", link, pivot) : row.workstation || EMPTY_VALUE },
     { key: "computer", label: journalText("computer"),
       render: (row) => row.multipleComputers ? journalText("multiple_computers") : pivotLink(row.computer, "computer", link, pivot) },
-    { key: "result", label: journalText("result"), render: (row) => <Result value={row.result}/> },
+    { key: "result", label: journalText("result"), render: (row) => resultLabel(row.result) },
   ] satisfies TableColumn<JournalRow>[]).filter((column) => {
     if (!serviceOnly) return true;
     switch (column.key) {

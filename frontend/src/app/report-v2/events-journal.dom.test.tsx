@@ -409,7 +409,11 @@ it("opens authorized pivots, earlier events and the exact event from the same pa
   expect(context.queryByRole("tab", { name: "Source event" })).toBeNull();
   expect(context.getByRole("heading", { name: "Before this event" })).toBeTruthy();
   expect(context.getAllByText("Before this event")).toHaveLength(1);
-  expect(context.getByRole("table", { name: "Before this event" })).toBeTruthy();
+  const earlier = within(context.getByRole("table", { name: "Before this event" }));
+  expect(earlier.getByRole("columnheader", { name: "Account" })).toBeTruthy();
+  expect(earlier.getByRole("cell", { name: "EXAMPLE\\synthetic.user" })).toBeTruthy();
+  expect(earlier.getByRole("columnheader", { name: "Source" })).toBeTruthy();
+  expect(earlier.getByRole("cell", { name: "192.0.2.10" })).toBeTruthy();
   fireEvent.click(context.getByRole("button", { name: "Previous logon failure" }));
   expect(await context.findByRole("heading", { name: "Previous logon failure" })).toBeTruthy();
   fireEvent.click(context.getByRole("link", { name: "By address" }));
