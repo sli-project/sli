@@ -246,6 +246,30 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void SprayRequiresDistinctNamesWithinThePolicyWindow()
+    {
+        var scope = new PasswordScope("00000000-0000-0000-0000-000000000001", "sli.windows.ad-dc", "synthetic", "generation", "");
+        var hour = DateTimeOffset.Parse("2026-11-13T08:00:00Z", CultureInfo.InvariantCulture);
+        var spread = Enumerable.Range(0, 12).Select(index => new DetectionRow(
+            new(scope, "core_event", (index + 1).ToString(CultureInfo.InvariantCulture), new('a', 64)),
+            hour.AddMinutes(index == 11 ? 59 : 5 * index), 4625, Fields: new JsonObject {
+                ["TargetUserName"] = $"fixture-user-{index}", ["IpAddress"] = "192.0.2.11",
+                ["Status"] = "0xc0000064", ["domain_id"] = 1
+            })).ToArray();
+        // Keep the same counts, names and hourly bounds while moving the middle ten attempts into one window.
+        var burst = spread.Select((row, index) => index is 0 or 11 ? row :
+            row with { At = hour.AddMinutes(24).AddSeconds(index) }).ToArray();
+        var episodes = new Dictionary<string, PasswordAttacks.Episode>();
+        var now = hour.AddHours(1);
+
+        Assert.Empty(PasswordAttacks.Evaluate(scope, PasswordAttacks.Spray, new(), spread, 0, episodes, now));
+        var signal = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Spray, new(), burst, 0, episodes, now));
+        var facts = PasswordAttacks.Validate(signal);
+        Assert.Equal(10L, facts.Number("attempts"));
+        Assert.Equal(10L, facts.Number("account_count"));
+    }
+
+    [Fact]
     public async Task Previous_maximum_accepts_the_threshold_migration_and_rollback()
     {
         var ct = TestContext.Current.CancellationToken;
