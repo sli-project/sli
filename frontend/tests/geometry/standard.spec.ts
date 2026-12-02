@@ -674,3 +674,25 @@ for (const locale of ['ru', 'en']) {
     });
   }
 }
+
+test('Earlier journal events show the account and source reported by Windows', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  const { unexpected } = await installStandardFixtures(page, 1, 2);
+  await page.route(url => url.pathname === '/api/v2/reports/events.journal/data', async route => {
+    const earlier = new URL(route.request().url()).searchParams.has('before');
+    const result = resultFor(definitions.get('events.journal')!, 1);
+    result.window = { from_utc: '2026-11-10T11:00:00Z', to_utc_exclusive: '2026-11-10T13:00:00Z' };
+    result.items = [earlier
+      ? { id: 42, event_id: 4625, time_created_utc: '2026-11-10T11:59:00Z', title_text: 'Отказ входа',
+          journal_account: 'test.operator', journal_workstation: 'ws.example.test', journal_result: 'failure' }
+      : { id: 1, event_id: 4624, time_created_utc: observed, title_text: 'Вход пользователя' }];
+    await route.fulfill({ json: result });
+  });
+  await page.goto('/app/report/events.journal?domain=1');
+  await page.getByText('Вход пользователя', { exact: true }).click();
+  const table = page.getByRole('table', { name: 'Перед этим событием' });
+  await expect(table.getByRole('cell', { name: 'test.operator' })).toBeVisible();
+  await expect(table.getByRole('cell', { name: 'ws.example.test' })).toBeVisible();
+  await testInfo.attach('earlier-event-context.png', { body: await page.screenshot(), contentType: 'image/png' });
+  expect(unexpected).toEqual([]);
+});

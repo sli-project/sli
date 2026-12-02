@@ -12,7 +12,7 @@ import { earlierEventParams } from "./report-v2/journal";
 
 const EVENT_PATH = "/app/events/517548?time_from=2026-09-10T00%3A00%3A00Z&time_to=2026-09-11T00%3A00%3A00Z&timezone=UTC";
 
-async function render(options: { role?: string; relations?: unknown; entities?: unknown; semantics?: Record<string, unknown>; sourceState?: EventDetail["source_payload_state"]; returnTo?: string; item?: Partial<EventDetail>; earlierUnavailable?: boolean } = {}) {
+async function render(options: { role?: string; relations?: unknown; entities?: unknown; semantics?: Record<string, unknown>; sourceState?: EventDetail["source_payload_state"]; returnTo?: string; item?: Partial<EventDetail>; earlierUnavailable?: boolean; earlierItems?: Record<string, unknown>[] } = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   client.setQueryData(["bootstrap"], { effective_role: options.role ?? "viewer" });
   const fromJournal = options.returnTo?.startsWith("/app/report/events.journal?");
@@ -25,10 +25,12 @@ async function render(options: { role?: string; relations?: unknown; entities?: 
     ...options.item,
   } });
   if (options.relations !== null) client.setQueryData(["event-relations", "517548"], options.relations ?? { items: [] });
-  if (options.earlierUnavailable) {
+  if (options.earlierUnavailable || options.earlierItems) {
     const source = new URL(options.returnTo ?? "/app/report/events.journal", "http://localhost");
     const prior = earlierEventParams("517548", options.item?.time_created_utc ?? "2026-09-10T12:00:00Z", source.searchParams, "UTC");
-    client.setQueryData(["journal", "before", prior?.toString()], { state: "error", items: [] });
+    client.setQueryData(["journal", "before", prior?.toString()], {
+      state: options.earlierUnavailable ? "error" : "available", items: options.earlierItems ?? [],
+    });
   }
   client.setQueryData(["event-entities", "517548"], options.entities ?? { items: [] });
   client.setQueryData(["semantic-event-actions", "event_db_id=517548&time_from=2026-09-10T00%3A00%3A00Z&time_to=2026-09-11T00%3A00%3A00Z&timezone=UTC"], {
@@ -61,6 +63,20 @@ it("renders the exact event facts from the api response", async () => {
   expect(html).toContain("Пароль");
   expect(html).toContain("dc01.example.test");
   expect(html).toContain("12:00:00");
+});
+
+it("shows the recorded source workstation in earlier events when the source address is missing", async () => {
+  const html = await render({ earlierItems: [{ id: 42, title_text: "Вход", journal_workstation: "ws.example.test",
+    journal_computer: "recorder.example.test", journal_account: "S-1-0-0", journal_result: "—" }] });
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const table = [...doc.querySelectorAll("table")].find((node) => node.textContent?.includes("Вход"));
+  expect(table).toBeTruthy();
+  const headers = [...table!.querySelectorAll("th")].map((cell) => cell.textContent);
+  expect(headers).toContain(t("reports.v2.events.journal.address"));
+  expect(headers).not.toContain(t("reports.v2.events.journal.account"));
+  expect(headers).not.toContain(t("reports.v2.events.journal.result"));
+  expect(table!.textContent).toContain("ws.example.test");
+  expect(table!.textContent).not.toContain("recorder.example.test");
 });
 
 it("opens contextual journal rows and keeps record details out of the overview", async () => {
