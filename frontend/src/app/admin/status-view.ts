@@ -20,16 +20,18 @@ const gapMessages: Record<string, MessageKey> = {
   "sli.gpo-snapshot": "systemStatus.dataGap.gpo",
 };
 
-export function statusSourceGaps(health: AgentCollectionHealth | null | undefined, timeZone: string) {
-  const gaps = (health?.items ?? []).flatMap((agent) => (agent.data_gaps ?? []).flatMap((gap) => {
+type SourceAgent = AgentCollectionHealth["items"][number];
+
+function sourceGaps(agents: SourceAgent[], timeZone: string) {
+  const gaps = agents.flatMap((agent) => (agent.data_gaps ?? []).flatMap((gap) => {
     const start = Date.parse(gap.from_utc), end = Date.parse(gap.to_utc);
     if (!(end - start >= 5 * 60_000)) return [];
     const message = gap.module_id && Object.hasOwn(gapMessages, gap.module_id) ? gapMessages[gap.module_id] : "systemStatus.dataGap";
-    const name = agent.name.trim().slice(0, 200);
     const minutes = Math.round((end - start) / 60_000);
     return [{
-      id: [agent.host_id || agent.id, message, start, end].join(":"),
-      name, type: t(message), end,
+      id: [message, start, end].join(":"),
+      type: t(message), end,
+      recovered: t(message === "systemStatus.dataGap.heartbeat" ? "systemStatus.gap.contactRestored" : "systemStatus.gap.collectionRestored"),
       from: formatDateTime(gap.from_utc, timeZone),
       to: formatDateTime(gap.to_utc, timeZone),
       duration: minutes >= 60
@@ -37,11 +39,7 @@ export function statusSourceGaps(health: AgentCollectionHealth | null | undefine
         : t("systemStatus.gap.minutes", { minutes }),
     }];
   }));
-  const unique = new Map<string, (typeof gaps)[number]>();
-  for (const gap of gaps) {
-    if (!unique.get(gap.id)?.name) unique.set(gap.id, gap);
-  }
-  return [...unique.values()].sort((left, right) => right.end - left.end);
+  return [...new Map(gaps.map((gap) => [gap.id, gap])).values()].sort((left, right) => right.end - left.end);
 }
 
 const gpoSources: Record<string, MessageKey> = {
@@ -54,17 +52,21 @@ const gpoSources: Record<string, MessageKey> = {
   wmi_filters: "systemStatus.gpoSource.wmi",
 };
 
-export function statusGpoSourceFailures(health: AgentCollectionHealth | null | undefined, timeZone: string) {
-  return (health?.items ?? []).flatMap((agent) => {
-    const gpo = agent.modules.find((module) => module.module_id === "sli.gpo-snapshot")?.channels[0];
-    if (!gpo?.gpo_observed_at) return [];
-    const time = formatDateTime(gpo.gpo_observed_at, timeZone);
-    const name = agent.name.trim().slice(0, 200) || t("agents.enrollmentReason.unknownComputer");
-    const checks = [...new Set(gpo.gpo_failed_sources)].filter((source) => Object.hasOwn(gpoSources, source));
-    return checks.length ? [{ id: agent.id, name, time,
-      reason: t("systemStatus.gpoSourceFailure", { source: checks.map((check) => t(gpoSources[check])).join(", ") }),
-    }] : [];
-  });
+function gpoSourceFailure(agents: SourceAgent[], timeZone: string) {
+  const snapshots = agents.flatMap((agent) => agent.modules.filter((module) => module.module_id === "sli.gpo-snapshot")
+    .flatMap((module) => module.channels.flatMap((channel) => {
+      if (["paused", "disabled"].includes(channel.state)) return [];
+      const failures = [...new Set(channel.gpo_failed_sources)];
+      const observed = channel.gpo_observed_at ?? (!failures.length && channel.state === "current" ? channel.last_import_at : null);
+      const stamp = Date.parse(observed ?? "");
+      return Number.isFinite(stamp) ? [{ failures, observed, stamp, agentId: agent.id }] : [];
+    })));
+  const latest = snapshots.sort((left, right) => right.stamp - left.stamp || right.failures.length - left.failures.length)[0];
+  if (!latest?.failures.length) return null;
+  const checks = latest.failures.filter((source) => Object.hasOwn(gpoSources, source));
+  return { agentId: latest.agentId, time: formatDateTime(latest.observed, timeZone),
+    reason: checks.length ? t("systemStatus.gpoSourceFailure", { source: checks.map((check) => t(gpoSources[check])).join(", ") })
+      : t("systemStatus.gpoIncomplete") };
 }
 
 const services: Record<string, MessageKey> = {
@@ -111,9 +113,13 @@ export function statusAuditChecks(health: AgentCollectionHealth | null | undefin
     });
 }
 
-export function statusSources(health: AgentCollectionHealth | null | undefined, domains: SetupDomain[], timeZone: string) {
+function activeSourceAgents(health: AgentCollectionHealth | null | undefined, domains: SetupDomain[]) {
   const archived = new Set(domains.filter((domain) => domain.is_archived).map((domain) => domain.fqdn.toLowerCase()));
-  return (health?.items ?? []).filter((agent) => !agent.domains.length || !agent.domains.every((domain) => archived.has(domain.toLowerCase())))
+  return (health?.items ?? []).filter((agent) => !agent.domains.length || !agent.domains.every((domain) => archived.has(domain.toLowerCase())));
+}
+
+export function statusSources(health: AgentCollectionHealth | null | undefined, domains: SetupDomain[], timeZone: string) {
+  return activeSourceAgents(health, domains)
     .flatMap((agent) => {
       const collected = agent.modules.filter((module) => Object.hasOwn(modules, module.module_id));
       // Agents assigned only to hidden modules do not belong to this page.
@@ -163,6 +169,7 @@ export function statusSources(health: AgentCollectionHealth | null | undefined, 
       const observation = observedAt
         ? ` · ${formatDateTime(observedAt, timeZone, { withYear: false })}` : "";
       return [{ id: agent.id, name, lastData, time, connected: availability.state === "online",
+        receiving: state === "systemStatus.source.receiving" && !direct && !agent.delivery_fallback,
         domainController: agent.modules.some((module) => ["sli.windows.ad-dc", "sli.windows.ad-dc-history"].includes(module.module_id)),
         href: state !== "systemStatus.source.receiving" || direct || agent.delivery_fallback ? `/app/agents?agent_id=${encodeURIComponent(agent.id)}` : null,
         collection: collected.map((module) => t(modules[module.module_id])).join(", ") || EMPTY_VALUE,
@@ -174,6 +181,74 @@ export function statusSources(health: AgentCollectionHealth | null | undefined, 
         action: direct?.action ?? (action ? t(action, { name }) : EMPTY_VALUE),
       }];
     });
+}
+
+export function statusSourceHosts(health: AgentCollectionHealth | null | undefined, domains: SetupDomain[],
+  sources: ReturnType<typeof statusSources>, timeZone: string) {
+  const scope = (agent: SourceAgent) => [...new Set(agent.domains.map((domain) => domain.trim().toLowerCase()).filter(Boolean))].sort();
+  const entries = activeSourceAgents(health, domains).map((agent) => {
+    const domain = scope(agent);
+    const host = agent.host_id?.trim().toLowerCase();
+    const server = agent.server_id == null ? "" : String(agent.server_id).trim();
+    return { agent,
+      id: JSON.stringify(["agent", agent.id, domain]),
+      host: host ? JSON.stringify(["host", host, domain]) : null,
+      server: server ? JSON.stringify(["server", server, domain]) : null };
+  });
+  const serversByHost = new Map<string, Set<string>>();
+  for (const { agent, server, host } of entries) {
+    if (!agent.identity_conflict && server && host) {
+      const matches = serversByHost.get(host) ?? new Set<string>();
+      matches.add(server);
+      serversByHost.set(host, matches);
+    }
+  }
+  const groups = new Map<string, SourceAgent[]>();
+  for (const { agent, id, host, server } of entries) {
+    const servers = host ? serversByHost.get(host) : undefined;
+    const key = agent.identity_conflict ? id : server ?? (servers?.size === 1 ? [...servers][0] : host) ?? id;
+    const agents = groups.get(key) ?? [];
+    agents.push(agent);
+    groups.set(key, agents);
+  }
+  const byAgent = new Map(sources.map((source) => [source.id, source]));
+  return [...groups].flatMap(([id, agents]) => {
+    const observations = agents.flatMap((agent) => byAgent.get(agent.id) ?? []);
+    const gpo = gpoSourceFailure(agents, timeZone);
+    const history = sourceGaps(agents, timeZone);
+    if (!observations.length && !gpo && !history.length) return [];
+
+    const primary = observations.find((source) => source.fallback) ?? observations.find((source) => source.receiving) ?? observations[0];
+    const currentModules = new Map<string, string>();
+    for (const agent of agents) {
+      if (agent.connection !== "online" || ["disabled", "paused"].includes(agent.state)) continue;
+      for (const module of agent.modules) {
+        const moduleId = module.module_id;
+        if (moduleId === "sli.gpo-snapshot" || !Object.hasOwn(modules, moduleId)) continue;
+        const packet = newestAgentTime([currentModules.get(moduleId),
+          ...module.channels.filter((channel) => channel.state === "current").map((channel) => channel.last_packet_at)]);
+        if (packet) currentModules.set(moduleId, packet);
+      }
+    }
+    const independentPacket = newestAgentTime([...currentModules.values()]);
+    const delivery = gpo && independentPacket ? independentPacket : newestAgentTime(observations.map((source) => source.lastData));
+    const issues = observations.filter((source) => !source.receiving);
+    const partial = (gpo && independentPacket) || (issues.length && observations.some((source) => source.receiving));
+    const state = partial ? t("systemStatus.source.partial") : primary && (!primary.receiving || !gpo) ? primary.state
+      : t(gpo ? "systemStatus.gpoIncomplete" : "systemStatus.unchecked");
+    return [{ id,
+      name: agents.find((agent) => agent.id === primary?.id && agent.name.trim())?.name.trim().slice(0, 200)
+        ?? agents.find((agent) => agent.name.trim())?.name.trim().slice(0, 200) ?? t("agents.enrollmentReason.unknownComputer"),
+      domains: scope(agents[0]), primary, agentId: primary?.id ?? gpo?.agentId ?? agents[0].id, state, gpo, history, issues,
+      delivery: delivery ? formatDateTime(delivery, timeZone) : undefined,
+      deliveryShort: delivery ? formatDateTime(delivery, timeZone, { withYear: false }) : undefined,
+      currentModules: [...currentModules].map(([moduleId, time]) => ({
+        moduleId, label: t(modules[moduleId]), time: formatDateTime(time, timeZone),
+      })),
+      collections: [...new Set(agents.flatMap((agent) => agent.modules.filter((module) => Object.hasOwn(modules, module.module_id))
+        .map((module) => t(modules[module.module_id]))))],
+    }];
+  });
 }
 
 const passwordRules: Record<PasswordDetectionStatus["items"][number]["rule_id"], MessageKey> = {

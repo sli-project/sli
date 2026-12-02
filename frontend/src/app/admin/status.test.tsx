@@ -183,15 +183,17 @@ it.each(["ru", "en"] as const)("resolves names by agent ID and lists each logged
     host_name: "dc.example.test", status: "active", last_seen: null, policy_revision: 1, applied_policy_revision: 1,
     assigned_modules: [], certificates: [], rights_probe: {} }] });
   renderPage();
-  const table = within(await screen.findByRole("table", { name: t("systemStatus.gap.title") }));
+  const table = within(await screen.findByRole("table", { name: t("systemStatus.sources") }));
   const name = await table.findByRole("cell", { name: "dc.example.test" });
   expect(lookup).toHaveBeenCalledWith(agent.id);
   expect(table.getAllByRole("row")).toHaveLength(2);
-  expect(table.getByText(t("systemStatus.gap.summary", {
+  const detail = openRow(name);
+  expect(detail.getByText(t("systemStatus.gap.summary", {
     type: t("systemStatus.dataGap.events"), duration: t("systemStatus.gap.hours", { hours: 1, minutes: 24 }),
   }))).toBeTruthy();
-  expect(table.getByText(formatDateTime(to_utc, "UTC"))).toBeTruthy();
-  expect(openRow(name).getByText(formatDateTime(from_utc, "UTC"))).toBeTruthy();
+  const interval = within(detail.getByRole("list"));
+  expect(interval.getByText(formatDateTime(to_utc, "UTC"))).toBeTruthy();
+  expect(interval.getByText(formatDateTime(from_utc, "UTC"))).toBeTruthy();
   expect(screen.queryByText(agent.id)).toBeNull();
 });
 
@@ -200,6 +202,70 @@ function renderPage() {
   clients.push(client);
   return render(<QueryClientProvider client={client}><SystemStatusPage/></QueryClientProvider>);
 }
+
+it("shows partial collection once for a host and keeps a recovered gap in its history", async () => {
+  setLocale("ru");
+  const lastPacket = "2026-12-02T21:04:00Z";
+  const observation = "2026-12-02T18:00:00Z";
+  const from_utc = "2026-11-28T04:10:00Z";
+  const to_utc = "2026-11-28T07:27:00Z";
+  const name = "FIXTURE-DC01";
+  const [events] = agent.modules;
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent, name, last_seen: lastPacket, last_packet_at: lastPacket,
+    modules: [
+      { ...events, channels: [{ ...events.channels[0], last_packet_at: lastPacket, last_import_at: lastPacket }] },
+      { module_id: "sli.gpo-snapshot", channels: [{ ...events.channels[0], channel: null, last_packet_at: observation,
+        last_import_at: observation, gpo_failed_sources: ["acl"], gpo_observed_at: observation }] },
+    ], data_gaps: [{ module_id: "sli.heartbeat", from_utc, to_utc }],
+  }]));
+  renderPage();
+
+  const table = within(await screen.findByRole("table", { name: t("systemStatus.sources") }));
+  const host = await table.findByRole("cell", { name });
+  const row = within(host.closest("tr")!);
+  expect(screen.getAllByText(name)).toHaveLength(1);
+  expect(row.getByText("Данные поступают частично")).toBeTruthy();
+  expect(row.getByText(t("systemStatus.gpoSourceFailure", { source: t("systemStatus.gpoSource.acl") }))).toBeTruthy();
+  expect(row.getByText(formatDateTime(lastPacket, "UTC"))).toBeTruthy();
+  expect(row.getByText(formatDateTime(observation, "UTC"))).toBeTruthy();
+  expect(row.getByText(t("systemStatus.gpoAction"))).toBeTruthy();
+  expect(screen.queryByText(formatDateTime(to_utc, "UTC"))).toBeNull();
+  const drawer = openRow(host);
+  expect(drawer.getByText("Связь восстановлена")).toBeTruthy();
+  expect(drawer.getByText(formatDateTime(from_utc, "UTC"))).toBeTruthy();
+  expect(drawer.getByText(formatDateTime(to_utc, "UTC"))).toBeTruthy();
+});
+
+it("joins source registrations by stable identity without merging equal host names in other domains", async () => {
+  setLocale("en");
+  const failed = { ...agent.modules[0].channels[0], channel: null, gpo_failed_sources: ["acl"],
+    gpo_observed_at: "2026-11-14T01:05:00Z" };
+  const gpo = { ...agent, id: "gpo-registration", host_id: agent.host_id,
+    modules: [{ module_id: "sli.gpo-snapshot", channels: [failed] }] };
+  const events = { ...agent, server_id: 7 };
+  const otherDomain = { ...gpo, id: "other-domain", domains: ["other.test"], server_id: 7 };
+  const otherHost = { ...agent, id: "other-host", host_id: "other-host", server_id: 8, name: "OTHER-DC" };
+  const onlyAgent = { ...agent, id: "registration-only", host_id: "", name: "REGISTERED-ONLY", modules: [],
+    domains: [], connection: "unknown", last_packet_at: null } satisfies typeof agent;
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([events, gpo, otherDomain, otherHost, onlyAgent]));
+  renderPage();
+  const table = within(await screen.findByRole("table", { name: t("systemStatus.sources") }));
+  expect(table.getAllByRole("row")).toHaveLength(5);
+  const first = within(table.getByText("example.test").closest("tr")!);
+  const second = within(table.getByText("other.test").closest("tr")!);
+  expect(first.getByText(t("systemStatus.source.partial"))).toBeTruthy();
+  expect(second.getByText(t("systemStatus.gpoIncomplete"))).toBeTruthy();
+  expect(table.getByText(t("systemStatus.source.waiting", { name: "REGISTERED-ONLY" }))).toBeTruthy();
+
+  const recovered = { ...gpo, id: "new-gpo-registration",
+    modules: [{ module_id: "sli.gpo-snapshot", channels: [{ ...failed, gpo_failed_sources: [],
+      gpo_observed_at: undefined, last_import_at: "2026-11-14T01:16:00Z" }] }] };
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([events, gpo, recovered, otherDomain, otherHost, onlyAgent]));
+  await clients[clients.length - 1].invalidateQueries({ queryKey: ["setup-status"] });
+  await waitFor(() => expect(first.queryByText(t("systemStatus.source.partial"))).toBeNull());
+  expect(first.getByText(t("systemStatus.source.receiving"))).toBeTruthy();
+  expect(second.getByText(t("systemStatus.gpoIncomplete"))).toBeTruthy();
+});
 
 it.each([["ru", "Консоль сервера"], ["en", "Server console"]] as const)("opens the administrator's Cockpit terminal in a new tab (%s)", async (locale, label) => {
   setLocale(locale);
