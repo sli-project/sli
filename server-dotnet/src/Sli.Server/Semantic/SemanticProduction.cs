@@ -389,6 +389,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
     internal static bool CycleHasWork(JsonNode? result) => result.Number("completed") > 0 || result.Number("failed") > 0
         || result?["processing"].Number("claimed") > 0 || result?["dispatch"].Number("claimed") > 0 || result?["risk"].Number("claimed") > 0
         || result?["password_producer"].Number("jobs") > 0 || result?["live_detections"].Number("jobs") > 0 || result?["password_risk"].Number("claimed") > 0
+        || result?["sigma"].Number("events") > 0 || result?["sigma"].Number("jobs") > 0
         || result?["detections"].Flag("account_work_remaining") == true
         || result.Number("risk_queued") > 0 || result?["producer_backfill"].Number("scanned") > 0;
 

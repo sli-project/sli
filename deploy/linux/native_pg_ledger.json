@@ -717,6 +717,8 @@
     "config/postgres_migrations/526_password_threshold_windows.sql": "d8f8ab7af82e46c58af87ad21d640ef219db09deb7385ea5eb590649fc8ee6b2",
     "config/postgres_migrations/527_short_event_publication_recovery.rollback.sql": "ede343192e1a7f44aa44a818a191451802e09b450a398efe8e056b0e832b46c5",
     "config/postgres_migrations/527_short_event_publication_recovery.sql": "3eaee0e387cfe1d88ae2ba579a350be95c8d49af8b9d9951e2f0f83091f55c2f",
+    "config/postgres_migrations/528_sigma_process_live.rollback.sql": "1892f3dd714fa51cc000fd8355253f0054d943c283203cad4a9b76ae1b70b01d",
+    "config/postgres_migrations/528_sigma_process_live.sql": "a023a89183d793b78e469636e19bea49d675f7fc189c4e327267a5c4c4182e65",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   },

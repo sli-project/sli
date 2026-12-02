@@ -86,6 +86,7 @@ internal sealed partial class SemanticProduction
     {
         "security" => observed.Channel == "Security",
         "system" => observed.Channel == "System",
+        "process_creation" => observed.Channel == "Security" && observed.Id == 4688,
         "ps_script" => observed.Channel == "Microsoft-Windows-PowerShell/Operational" && observed.Id == 4104,
         _ => false
     };
@@ -126,6 +127,7 @@ internal sealed partial class SemanticProduction
             4732 => SigmaLabel(observed.Fields.Text("MemberName")) ?? SigmaLabel(observed.Fields.Text("MemberSid")),
             7045 => SigmaLabel(observed.Fields.Text("AccountName")),
             4104 => SigmaLabel(observed.Fields.Text("UserID")),
+            4688 => SigmaLabel(observed.Fields.Text("User")) ?? SigmaLabel(observed.Fields.Text("UserSid")),
             _ => SigmaAccount(observed.Fields, "Subject")
         };
         string entity = Password.PasswordJson.Hash(new JsonArray("sigma-starter", scopeKey,

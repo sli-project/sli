@@ -17,6 +17,18 @@
 
 ### Added
 
+- Sigma: два live-правила для команд с признаками возможного дампа LSASS
+  и создания/изменения задания через schtasks.exe от имени SYSTEM. Используются
+  только допущенные события Windows Security 4688 с контроллеров домена;
+  для проверки требуется заполненная командная строка. Карточки RU/EN поясняют
+  эти условия и сохраняют существующие переключатели правил. Совпадение
+  по команде не подтверждает успешное выполнение действия.
+- Sigma: two live rules for possible LSASS dump commands and schtasks.exe
+  task creation/modification as SYSTEM, using only admitted domain-controller
+  Windows Security 4688 events with a populated command line. RU/EN rule cards
+  explain these prerequisites and keep the existing controls. A command match
+  does not establish that the action succeeded.
+
 - Рабочие станции: нативный обзор зарегистрированных агентов и полноширинная
   страница событий из действующего журнала, с фильтрами, точным источником,
   сохранением контекста возврата и страницами по 25/50/100/200 строк. Сведения

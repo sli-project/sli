@@ -20,6 +20,8 @@ const ruleTitleKeys: Record<string, MessageKey> = {
   "3a734d25-df5c-4b99-8034-af1ddb5883a4": "security.sigma.live.title.scheduledTask",
   "1d61f71d-59d2-479e-9562-4ff5f4ead16b": "security.sigma.live.title.serviceInstall",
   "42c575ea-e41e-41f1-b248-8093c3e82a28": "security.sigma.live.title.psExec",
+  "ffa6861c-4461-4f59-8a41-578c39f3f23e": "security.sigma.live.title.lsassDumpCommand",
+  "89ca78fd-b37c-4310-b3d3-81a023f83936": "security.sigma.live.title.schtasksSystem",
 };
 const ruleTitle = (row: SigmaLiveRule) => Object.hasOwn(ruleTitleKeys, row.rule_id) ? t(ruleTitleKeys[row.rule_id]) : row.title;
 
