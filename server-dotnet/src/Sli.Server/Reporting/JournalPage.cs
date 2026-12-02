@@ -805,7 +805,12 @@ internal static class JournalPage
                     order by window_event desc
                     """, seekValues, ct));
             }
-            return remainingTextWindows.TryDequeue(out var next) ? next : new JsonObject();
+            // A service page can consume several repeat windows together.
+            // Discard cached witnesses in windows the page has already read.
+            while (remainingTextWindows.TryDequeue(out var next))
+                if (DateTimeOffset.Parse(next["window_event"]!.ToString(), CultureInfo.InvariantCulture) < upper)
+                    return next;
+            return new JsonObject();
         }
 
         while (rows.Count < take && upper > start)

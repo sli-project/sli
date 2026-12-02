@@ -136,8 +136,10 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
     private static readonly (string Label, int Hours)[] Periods = [("2 h", 2), ("24 h", 24), ("7 d", 168)];
     private static readonly JournalOptions Options = new(true, null, null, "all", "", "", 1);
 
-    [Fact]
-    public async Task Text_search_pages_across_recent_windows_without_repeated_period_seeks()
+    [Theory]
+    [InlineData("all")]
+    [InlineData("service")]
+    public async Task Text_search_pages_across_recent_windows_without_repeated_period_seeks(string view)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -147,17 +149,23 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
         await using (var seed = await fixture.Pg.OpenAsync(ct))
         await using (var command = new NpgsqlCommand("""
             insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
-            select 700000+n,@end-interval '1 minute'-n*interval '12 minutes'
-                -case when n>10 then interval '9 hours' else interval '0 hours' end,4688,1,'EXAMPLE\Administrator',null,null,
+            select 700000+n,@end
+                -case when @service then interval '10 minutes'+n*interval '10 minutes'
+                    else interval '1 minute'+n*interval '12 minutes' end
+                -case when n>10 then interval '9 hours' else interval '0 hours' end,
+                case when @service then 4624 else 4688 end,1,'EXAMPLE\Administrator',null,null,
                 'dc01.example.test',
                 '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing",
-                  "$principals":{"SubjectUserName":"Administrator","SubjectDomainName":"EXAMPLE"}}',
-                '{}',jsonb_build_object('NewProcessName','example-'||n||'.exe')
+                  "$principals":{"SubjectUserName":"Administrator","SubjectDomainName":"EXAMPLE",
+                                 "TargetUserName":"Administrator","TargetDomainName":"EXAMPLE"}}',
+                '{}',case when @service then jsonb_build_object('LogonType','5','TargetLogonId','0x'||to_hex(n))
+                    else jsonb_build_object('NewProcessName','example-'||n||'.exe') end
             from generate_series(1,16) n;
             analyze event_hot;
             """, seed))
         {
             command.Parameters.AddWithValue("end", end);
+            command.Parameters.AddWithValue("service", view == "service");
             await command.ExecuteNonQueryAsync(ct);
         }
 
@@ -168,7 +176,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
             ["time_to"] = end.ToString("O", CultureInfo.InvariantCulture),
             ["q"] = "Administrator",
         };
-        var options = Options with { PageOnly = true, Part = JournalPart.Rows };
+        var options = Options with { View = view, PageOnly = true, Part = JournalPart.Rows };
         for (int index = 0; index < 2; index++)
         {
             var sql = new ReportQuery();
@@ -182,7 +190,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
             if (page["next_cursor"] is { } cursor)
                 query["cursor"] = cursor.GetValue<string>();
         }
-        output.WriteLine($"Two pages: {db.SeekRanges.Count} bounded seeks, {db.RemainingPeriodReads} remaining-period scans, {db.WindowReads} row windows.");
+        output.WriteLine($"{view}, two pages: {db.SeekRanges.Count} bounded seeks, {db.RemainingPeriodReads} remaining-period scans, {db.WindowReads} row windows.");
         Assert.InRange(db.SeekRanges.Count, 1, 20);
         Assert.InRange(db.WindowReads, 2, 20);
         Assert.Equal(1, db.RemainingPeriodReads);
