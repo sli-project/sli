@@ -101,6 +101,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
                 {
                     string stage = sql.StartsWith("with short_events", StringComparison.Ordinal) ? "window rows"
                         : sql.StartsWith("select greatest", StringComparison.Ordinal) ? "seek"
+                        : sql.StartsWith("select max(time_created_utc) as window_event", StringComparison.Ordinal) ? "remaining text windows"
                         : sql.StartsWith("set local", StringComparison.Ordinal) ? "setup" : "recorder lookup";
                     output.WriteLine(FormattableString.Invariant($"  journal {stage}: {clock.Elapsed.TotalMilliseconds:F1} ms"));
                 }
@@ -110,9 +111,91 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
         }
     }
 
+    private sealed class TrackedSearchSession(IReportSession session) : IReportSession
+    {
+        internal List<TimeSpan> SeekRanges { get; } = [];
+        internal int WindowReads { get; private set; }
+        internal int RemainingPeriodReads { get; private set; }
+
+        public Task<IReadOnlyList<JsonObject>> QueryAsync(string sql, IReadOnlyList<object?> values, CancellationToken ct)
+        {
+            if (sql.StartsWith("select greatest(", StringComparison.Ordinal))
+                SeekRanges.Add((DateTimeOffset)values[1]! - (DateTimeOffset)values[0]!);
+            if (sql.StartsWith("with short_events", StringComparison.Ordinal))
+                WindowReads++;
+            if (sql.StartsWith("select max(time_created_utc) as window_event", StringComparison.Ordinal))
+                RemainingPeriodReads++;
+            return session.QueryAsync(sql, values, ct);
+        }
+
+        public Task CommitAsync(CancellationToken ct) => session.CommitAsync(ct);
+        public ValueTask DisposeAsync() => session.DisposeAsync();
+    }
+
     private const string Explain = "explain (analyze, buffers, timing off, serialize text, format json) ";
     private static readonly (string Label, int Hours)[] Periods = [("2 h", 2), ("24 h", 24), ("7 d", 168)];
     private static readonly JournalOptions Options = new(true, null, null, "all", "", "", 1);
+
+    [Theory]
+    [InlineData("all")]
+    [InlineData("service")]
+    public async Task Text_search_pages_across_recent_windows_without_repeated_period_seeks(string view)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await SeedAsync(fixture, end, ct, bulkEvents: 120000);
+        await using (var seed = await fixture.Pg.OpenAsync(ct))
+        await using (var command = new NpgsqlCommand("""
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+            select 700000+n,@end
+                -case when @service then interval '10 minutes'+n*interval '10 minutes'
+                    else interval '1 minute'+n*interval '12 minutes' end
+                -case when n>10 then interval '9 hours' else interval '0 hours' end,
+                case when @service then 4624 else 4688 end,1,'EXAMPLE\Administrator',null,null,
+                'dc01.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing",
+                  "$principals":{"SubjectUserName":"Administrator","SubjectDomainName":"EXAMPLE",
+                                 "TargetUserName":"Administrator","TargetDomainName":"EXAMPLE"}}',
+                '{}',case when @service then jsonb_build_object('LogonType','5','TargetLogonId','0x'||to_hex(n))
+                    else jsonb_build_object('NewProcessName','example-'||n||'.exe') end
+            from generate_series(1,16) n;
+            analyze event_hot;
+            """, seed))
+        {
+            command.Parameters.AddWithValue("end", end);
+            command.Parameters.AddWithValue("service", view == "service");
+            await command.ExecuteNonQueryAsync(ct);
+        }
+
+        await using var db = new TrackedSearchSession(await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct));
+        var query = new Dictionary<string, string>
+        {
+            ["time_from"] = end.AddDays(-1).ToString("O", CultureInfo.InvariantCulture),
+            ["time_to"] = end.ToString("O", CultureInfo.InvariantCulture),
+            ["q"] = "Administrator",
+        };
+        var options = Options with { View = view, PageOnly = true, Part = JournalPart.Rows };
+        for (int index = 0; index < 2; index++)
+        {
+            var sql = new ReportQuery();
+            string scope = " where event.domain_id=" + sql.Parameter(1L);
+            var page = await JournalPage.ReadAsync(db, sql, scope, new JsonObject(),
+                ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"],
+                query, options, 8, end.AddDays(-14), ct);
+            Assert.Equal(Enumerable.Range(700001 + index * 8, 8).Select(id => (long)id),
+                page["items"]!.AsArray().Select(row => row!["id"]!.GetValue<long>()));
+            Assert.Equal(index == 0, page["has_more"]!.GetValue<bool>());
+            if (page["next_cursor"] is { } cursor)
+                query["cursor"] = cursor.GetValue<string>();
+        }
+        output.WriteLine($"{view}, two pages: {db.SeekRanges.Count} bounded seeks, {db.RemainingPeriodReads} remaining-period scans, {db.WindowReads} row windows.");
+        Assert.InRange(db.SeekRanges.Count, 1, 20);
+        Assert.InRange(db.WindowReads, 2, 20);
+        Assert.Equal(1, db.RemainingPeriodReads);
+        Assert.All(db.SeekRanges, range => Assert.InRange(range, TimeSpan.Zero, TimeSpan.FromMinutes(30)));
+    }
 
     [Fact]
     public async Task Search_returns_exact_codes_accounts_and_recorders_under_two_seconds()

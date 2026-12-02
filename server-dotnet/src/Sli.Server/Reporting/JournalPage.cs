@@ -777,6 +777,42 @@ internal static class JournalPage
                 """;
         }
         string sparseSeek = seekText && !recorderMatch && findingTable is null ? Seek(true) : seek;
+        bool textWindowSeek = seekText && !recorderMatch && findingTable is null && !stationPage;
+        Queue<JsonObject>? remainingTextWindows = null;
+        string TextWitnesses(string table) =>
+            $"select time_created_utc from {table} h where time_created_utc>=@p0 and time_created_utc<@p1 {eligibility}";
+
+        async Task<JsonObject> ReadTextWindowAsync()
+        {
+            if (remainingTextWindows is null)
+            {
+                var lookback = bucket * 3;
+                var probeStart = upper - start > lookback ? upper - lookback : start;
+                seekValues[0] = probeStart;
+                var recent = (await db.QueryAsync(seek, seekValues, ct)).Single();
+                if (recent["window_event"] is not null || probeStart == start)
+                    return recent;
+
+                // A gap can leave many older repeat windows. Scan that remainder
+                // once and carry only the newest witness of each populated window.
+                // The main page query still applies visibility, matching and grouping.
+                seekValues[0] = start;
+                seekValues[1] = probeStart;
+                remainingTextWindows = new(await db.QueryAsync($"""
+                    select max(time_created_utc) as window_event
+                    from ({TextWitnesses("event_hot")} union all {TextWitnesses("event_cold_facts")}) witness
+                    group by date_bin(interval '10 minutes',time_created_utc,timestamptz '2000-01-01 00:00:00+00')
+                    order by window_event desc
+                    """, seekValues, ct));
+            }
+            // A service page can consume several repeat windows together.
+            // Discard cached witnesses in windows the page has already read.
+            while (remainingTextWindows.TryDequeue(out var next))
+                if (DateTimeOffset.Parse(next["window_event"]!.ToString(), CultureInfo.InvariantCulture) < upper)
+                    return next;
+            return new JsonObject();
+        }
+
         while (rows.Count < take && upper > start)
         {
             seekValues[1] = upper;
@@ -785,7 +821,8 @@ internal static class JournalPage
             seekValues[0] = stationPage && options.StationProgram is null && upper - start > TimeSpan.FromDays(1)
                 ? upper.AddDays(-1) : start;
             string seekStatement = rows.Count > 0 ? sparseSeek : seek;
-            var bounds = (await db.QueryAsync(seekStatement, seekValues, ct)).Single();
+            var bounds = textWindowSeek ? await ReadTextWindowAsync()
+                : (await db.QueryAsync(seekStatement, seekValues, ct)).Single();
             if (bounds["window_event"] is null && (DateTimeOffset)seekValues[0]! > start)
             {
                 seekValues[0] = start;
