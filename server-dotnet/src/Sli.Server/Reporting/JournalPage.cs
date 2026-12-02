@@ -257,6 +257,16 @@ internal static class JournalPage
                     'device_class',left(coalesce(event.fields->>'ClassName',event.fields->>'ClassId'),512))) end
             end
             """ : "null::jsonb";
+        // Keep recorded execution details in the group key without returning them to the card.
+        string earlierProcessContext = accounts && options.Before.HasValue ? """
+            case when event.event_id=4688 and event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing'
+                 then jsonb_build_array(origin.computer,event.actor,
+                     coalesce(event.method#>>'{$principals,SubjectUserSid}',event.fields->>'SubjectUserSid'),
+                     coalesce(event.fields->>'CommandLine',event.method->>'CommandLine'),
+                     case when coalesce(event.fields->>'ParentProcessName',event.method->>'ParentProcessName') is null
+                          then coalesce(event.fields->>'CreatorProcessId',event.fields->>'ProcessId') end)
+            end
+            """ : "null::jsonb";
         // The station source already applies the binding, channel and time
         // window. Plan that read before joining the journal projections.
         string statement = $"""
@@ -294,6 +304,7 @@ internal static class JournalPage
                            when 4672 then event.fields->>'SubjectLogonId'
                            end from '^0[xX]([0-9a-fA-F]+)$')),'0'),'') as logon_session,
                        {category} as journal_category,{outcome} as journal_result,{workstationFields} as workstation_event,
+                       {earlierProcessContext} as journal_process_context,
                        ({(pairActions ? searchMatch : "true")}) is true as journal_search_match
                 {ScopedSource}
                 cross join lateral (select coalesce(nullif(event.computer,''),server.hostname) as computer) origin
@@ -408,7 +419,9 @@ internal static class JournalPage
                       and peer.time_created_utc<anchor.time_created_utc
                       and ({computerMatch} or {accountMatch} or {addressMatch})
                     window repeats as (partition by peer.server_id,peer.channel,peer.provider_name,peer.event_id,
-                               lower(peer.journal_account),peer.journal_account_sid,lower(peer.journal_initiator),peer.target,peer.journal_address,
+                               lower(peer.journal_account),peer.journal_account_sid,lower(peer.journal_initiator),
+                               case when peer.journal_process_context is not null then nullif(peer.target,'S-1-0-0') else peer.target end,
+                               peer.journal_process_context,peer.journal_address,
                                peer.journal_workstation,peer.journal_process,peer.journal_parent_process,peer.journal_status,peer.journal_substatus,
                                peer.journal_logon_type,peer.journal_result,peer.summary_key,floor(extract(epoch from peer.time_created_utc)/600)
                                order by peer.time_created_utc desc,peer.id desc rows between unbounded preceding and unbounded following)
@@ -571,7 +584,7 @@ internal static class JournalPage
         statement += "\n" + (summaryOnly ? "select meta.* from meta" : $"""
             select meta.*,(
                 select coalesce(jsonb_agg(
-                    (to_jsonb(page)-array['repeat_key','group_anchor','journal_account_sid','journal_account_match','journal_service','action_service','journal_search_match','journal_process','journal_parent_process','journal_service_change','journal_status','journal_substatus','companion_time','previous_rank','action_key','bucket','service_boundary'])
+                    (to_jsonb(page)-array['repeat_key','group_anchor','journal_account_sid','journal_account_match','journal_service','action_service','journal_search_match','journal_process','journal_parent_process','journal_process_context','journal_service_change','journal_status','journal_substatus','companion_time','previous_rank','action_key','bucket','service_boundary'])
                     {(includeMembers ? "||jsonb_build_object('_journal_members',page_members.members)" : "")}
                     order by {priority}page.time_created_utc desc,coalesce(page.id,0) desc,page.summary_key desc
                 ),'[]'::jsonb) from page {(includeMembers ? "left join page_members on page_members.anchor_id=page.id" : "")}

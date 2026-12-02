@@ -38,6 +38,58 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Earlier_process_rows_collapse_missing_targets_without_merging_distinct_executions()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using (var seed = await fixture.Pg.OpenAsync(ct))
+            await PostCollectionPostgres.Sql(seed, """
+                insert into servers(id,domain_id,hostname,fqdn,role) values
+                    (900001,1,'dc01','dc01.example.test','domain_controller'),
+                    (900002,1,'private','private.example.test','domain_controller');
+                select create_event_storage_partitions(current_date-1,current_date);
+                insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+                select id,((current_date-1)::timestamp at time zone 'UTC')+interval '11 hours'+id*interval '1 second',
+                    code,1,'EXAMPLE\operator',target,'192.0.2.10',computer,
+                    jsonb_build_object('$server_id',recorder,'$channel','Security',
+                        '$provider','Microsoft-Windows-Security-Auditing',
+                        '$principals',jsonb_build_object('SubjectUserName',account,'SubjectDomainName','EXAMPLE',
+                            'SubjectUserSid',sid,'TargetUserSid',target,
+                            'TargetUserName',case when code=4624 then account when id=9 then 'run-as' end,'TargetDomainName','EXAMPLE')),
+                    '{}',jsonb_strip_nulls(jsonb_build_object('NewProcessName',image,'ParentProcessName',parent,'CommandLine',arguments))
+                from (values
+                    (1,4688,900001,'dc01.example.test',null,'operator','S-1-5-21-1-2-3-1001','worker.exe','shell.exe','worker.exe --read'),
+                    (2,4688,900001,'dc01.example.test','S-1-0-0','operator','S-1-5-21-1-2-3-1001','worker.exe','shell.exe','worker.exe --read'),
+                    (3,4688,900001,'dc01.example.test',null,'operator','S-1-5-21-1-2-3-1001','worker.exe','shell.exe','worker.exe --read'),
+                    (4,4688,900001,'dc01.example.test',null,'operator','S-1-5-21-1-2-3-1001','worker.exe','shell.exe','worker.exe --READ'),
+                    (5,4688,900001,'dc01.example.test',null,'operator','S-1-5-21-1-2-3-1001','other.exe','shell.exe','worker.exe --read'),
+                    (6,4688,900001,'dc01.example.test',null,'other-user','S-1-5-21-1-2-3-1002','worker.exe','shell.exe','worker.exe --read'),
+                    (7,4688,900001,'other.example.test',null,'operator','S-1-5-21-1-2-3-1001','worker.exe','shell.exe','worker.exe --read'),
+                    (8,4688,900001,'dc01.example.test',null,'operator','S-1-5-21-1-2-3-1001','worker.exe','other-shell.exe','worker.exe --read'),
+                    (9,4688,900001,'dc01.example.test','S-1-5-21-1-2-3-1004','operator','S-1-5-21-1-2-3-1001','worker.exe','shell.exe','worker.exe --read'),
+                    (10,4688,900002,'private.example.test',null,'operator','S-1-5-21-1-2-3-1001','worker.exe','shell.exe','worker.exe --read'),
+                    (11,4688,900001,'dc01.example.test',null,'operator','S-1-5-21-1-2-3-1003','worker.exe','shell.exe','worker.exe --read'),
+                    (12,4624,900001,'dc01.example.test',null,'operator','S-1-5-21-1-2-3-1001',null,null,null)
+                ) samples(id,code,recorder,computer,target,account,sid,image,parent,arguments);
+                """, ct);
+
+        var day = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1), TimeSpan.Zero);
+        await using var db = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+        var sql = new ReportQuery();
+        var page = await JournalPage.ReadAsync(db, sql, $" where event.domain_id={sql.Parameter(1L)} and event.server_id={sql.Parameter(900001L)}",
+            new JsonObject(), ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"],
+            new Dictionary<string, string> {
+                ["time_from"] = day.AddHours(11).ToString("O", CultureInfo.InvariantCulture),
+                ["time_to"] = day.AddHours(12).ToString("O", CultureInfo.InvariantCulture)
+            }, new JournalOptions(true, null, 12, "all", "", "", null), 30, day.AddDays(-13), ct);
+        var rows = page["items"]!.AsArray().OfType<JsonObject>().ToDictionary(row => row["id"]!.GetValue<long>());
+        Assert.Equal(new long[] { 3, 4, 5, 6, 7, 8, 9, 11 }, rows.Keys.Order());
+        Assert.Equal(3L, rows[3]["event_count"]!.GetValue<long>());
+        Assert.All(rows.Where(row => row.Key != 3), row => Assert.Equal(1L, row.Value["event_count"]!.GetValue<long>()));
+    }
+
+    [Fact]
     public async Task Counts_groups_pages_and_finds_earlier_events_in_the_granted_slice()
     {
         var ct = TestContext.Current.CancellationToken;
