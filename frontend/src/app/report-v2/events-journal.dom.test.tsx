@@ -130,6 +130,44 @@ it("starts Service with the rows-only request and labels Windows principals", as
   expect(requests.find((url) => url.searchParams.get("view") === "service")?.searchParams.get("journal_part")).toBe("rows");
 });
 
+it("opens a detail panel on a wide screen only after selecting an event", async () => {
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query === "(min-width: 1376px)" || query === "(min-width: 2200px)",
+    addEventListener: vi.fn(), removeEventListener: vi.fn(),
+  }));
+  journal();
+  const eventTitle = await screen.findByText("Logon succeeded");
+  const close = { name: t("drawer.close") };
+  expect(screen.queryByRole("button", close)).toBeNull();
+
+  fireEvent.click(eventTitle);
+  fireEvent.click(await screen.findByRole("button", close));
+  expect(screen.queryByRole("button", close)).toBeNull();
+});
+
+it("hides empty fact columns when a search returns only service events", async () => {
+  window.history.replaceState(null, "", "/app/report/events.journal?domain=7&q=fixture");
+  journal({ items: [event(27, "Service stopped", {
+    event_id: 7036, channel: "System", journal_service_name: "Fixture Worker",
+    journal_account: null, journal_initiator: null, journal_address: null, journal_result: null,
+  })] });
+
+  await screen.findByText("Service stopped · Fixture Worker");
+  for (const name of ["Account", "Initiator / on behalf of", "Source", "Result"]) {
+    expect(screen.queryByRole("columnheader", { name })).toBeNull();
+  }
+  expect(screen.getByRole("columnheader", { name: "Computer" })).toBeTruthy();
+});
+
+it.each(["Logon succeeded 4624", "Logon succeeded (4624)", "Logon succeeded · 4624"])(
+  "shows one event code when the title is %s", async (title) => {
+    journal({ items: [event(27, title, { event_count: 4 })] });
+    const row = (await screen.findByText("×4")).closest("tr")!;
+    const eventCell = within(row).getByText("Logon succeeded").closest("td")!;
+    expect(eventCell.textContent?.match(/4624/g)).toHaveLength(1);
+  },
+);
+
 it.each([
   ["7d", "all", "All", exact],
   ["7d", "authentication", "Logons", exact],

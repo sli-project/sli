@@ -81,6 +81,10 @@ function decode(row: Record<string, unknown>): JournalRow {
   let title = messages?.title_text?.code === "events.unknown_type" ? "" : value("title_text");
   if (action === "failed_logon" || action === "privileged_logon") title = journalText(`action.${action}`);
   else if (kerberos && title) title = journalText(`event.${kerberos}`);
+  if (/^\d+$/.test(code)) {
+    const codeSuffix = new RegExp(`(?:\\s*\\(${code}\\)|\\s*[·–—:#]\\s*${code}|\\s+${code})$`);
+    title = title.replace(codeSuffix, "").trimEnd();
+  }
   return {
     key: id || `${value("day")}:${value("summary_key") || [value("time_created_utc"), value("event_id"), account, value("journal_computer")].join(":")}`,
     id: /^[1-9][0-9]*$/.test(id) ? id : undefined,
@@ -356,7 +360,6 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   const [page, setPage] = useState(0);
   const [refresh, setRefresh] = useState(0);
   const [selection, setSelection] = useState<JournalRow | null>(null);
-  const [dismissed, setDismissed] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [wide, setWide] = useState(false);
   if (initialSearch !== routeSearch) {
@@ -370,7 +373,6 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
         setExpanded(null);
         setSelection(null);
         setRestored(undefined);
-        setDismissed(false);
       }
     }
   }
@@ -467,12 +469,9 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     return { truncated, input: input.toString() };
   } });
-  const auto = wide && typeof window.matchMedia === "function" && window.matchMedia("(min-width: 2200px)").matches;
-  const selected = selection ?? (auto && !restored && !dismissed ? rows[0] : undefined);
   const change = (next: FilterValues) => {
     setPage(0); setExpanded(null); setSelection(null); setRestored(undefined); setValues(next);
   };
-  const select = (row: JournalRow) => { setSelection(row); setDismissed(false); };
   const pivotValues = (type: Pivot, value: string) => ({ ...values, q: value, pivot: type, view: finding ? active : "all",
     server: undefined, result: undefined, source_ip: undefined, computer: undefined, event_code: undefined });
   const currentSearch = new URLSearchParams(initialSearch ?? window.location.search);
@@ -520,6 +519,7 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   filterDefinitions.push(
     { key: "collapse", kind: "checkbox", label: journalText("collapse"), onValue: "on", offValue: "off" },
   );
+  const serviceOnly = active === "service" || (rows.length > 0 && rows.every((row) => row.service));
   const columns = ([
     { key: "time", label: journalText("columns.time.label"), kind: "datetime", render: (row) => eventTime(row, timeZone, false, multiDay) },
     { key: "title", label: journalText("columns.event.label"), render: (row) => <span className="sli-ds-table__cell-line">
@@ -544,14 +544,21 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
     { key: "computer", label: journalText("computer"),
       render: (row) => row.multipleComputers ? journalText("multiple_computers") : pivotLink(row.computer, "computer", link, pivot) },
     { key: "result", label: journalText("result"), render: (row) => <Result value={row.result}/> },
-  ] satisfies TableColumn<JournalRow>[]).filter((column) => active !== "service"
-    || !["account", "initiator", "result"].includes(column.key)
-    || rows.some((row) => column.key === "account" ? row.account : column.key === "initiator" ? row.initiator : row.result));
+  ] satisfies TableColumn<JournalRow>[]).filter((column) => {
+    if (!serviceOnly) return true;
+    switch (column.key) {
+      case "account": return rows.some((row) => row.account);
+      case "initiator": return rows.some((row) => row.initiator);
+      case "address": return rows.some((row) => row.address || row.workstation);
+      case "result": return rows.some((row) => row.result);
+      default: return true;
+    }
+  });
   const denied = first?.state === "denied" || data.error instanceof ApiResponseError && data.error.status === 403;
   if (denied) return <ReportDenied reportKey={definition.key} page/>;
-  const drawer = selected ? <JournalDetail row={selected} params={fixedParams} zone={timeZone}
-    inline={wide} onClose={() => { setSelection(null); setDismissed(true); }} onSelect={select}
-    link={link} pivot={pivot} eventHref={eventHref} onExpand={selected.expandable ? () => setExpanded(selected.key) : undefined}/> : undefined;
+  const drawer = selection ? <JournalDetail row={selection} params={fixedParams} zone={timeZone}
+    inline={wide} onClose={() => setSelection(null)} onSelect={setSelection}
+    link={link} pivot={pivot} eventHref={eventHref} onExpand={selection.expandable ? () => setExpanded(selection.key) : undefined}/> : undefined;
   const total = periodSummary?.filtered_count;
   const footer = <><div className="sli-ds-header__meta" role="group" aria-label={journalText("page_size")}>
     {journalText("page_size")}{sizes.map((value) => <button type="button" className="sli-ds-chip" key={value} aria-pressed={size === value}
@@ -562,8 +569,8 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   if (!rows.length) content = firstAdSource ? <FirstAdSource/>
     : <p role="status">{journalText(first?.state === "not_collected" ? "not_loaded" : "empty")}</p>;
   else content = <DataTable compact showEmptyColumns caption={definition.title} rows={rows} rowKey={(row) => row.key} columns={columns}
-    sort={{ field: "time", direction: "desc" }} selectedKey={selected?.key ?? (restored?.page === page ? restored.group ?? restored.row : undefined)} onRowClick={select} total={total} footerControls={footer}
-    expanded={(row) => expanded === row.key && row.id ? <RepeatRows params={fixedParams} row={row} columns={columns} onSelect={select}
+    sort={{ field: "time", direction: "desc" }} selectedKey={selection?.key ?? (restored?.page === page ? restored.group ?? restored.row : undefined)} onRowClick={setSelection} total={total} footerControls={footer}
+    expanded={(row) => expanded === row.key && row.id ? <RepeatRows params={fixedParams} row={row} columns={columns} onSelect={setSelection}
       restoredMember={restored?.group === row.key ? restored.row : undefined}
       restoredPage={restored?.group === row.key ? restored.memberPage : undefined}/> : null}
     pagination={{ start: page * size + 1, busy: data.isFetchingNextPage,
