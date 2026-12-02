@@ -2,7 +2,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from "@tanstack/react-router";
-import { cleanup, fireEvent, render as renderDom, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render as renderDom, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 
 import { localeRuntime, setLocale, t } from "../i18n";
@@ -207,8 +207,12 @@ it("requests optional semantic context only after an explicit action and resets 
     expect(actions.mock.calls[0][0]?.get("time_from")).toBe("2026-09-10T00:00:00Z");
     await router.navigate({ to: "/events/$eventId", params: { eventId: "517549" } });
     fireEvent.click(await screen.findByRole("tab", { name: t("events.card.tabRelated") }));
-    await waitFor(() => expect(screen.getByRole("button", { name: t("events.card.semanticLoad") })).toBeTruthy());
+    const nextLoad = await screen.findByRole("button", { name: t("events.card.semanticLoad") });
     expect(actions).toHaveBeenCalledTimes(1); expect(scenarios).toHaveBeenCalledTimes(1);
+    actions.mockResolvedValueOnce({ state: "empty", items: [] } as unknown as Awaited<ReturnType<typeof api.semanticActions>>);
+    fireEvent.click(nextLoad);
+    expect((await screen.findByText("Связанных действий и сценариев нет.")).getAttribute("role")).toBe("status");
+    expect(actions).toHaveBeenCalledTimes(2); expect(scenarios).toHaveBeenCalledTimes(2);
   } finally {
     cleanup(); client.clear(); vi.restoreAllMocks(); window.history.replaceState(null, "", original);
   }

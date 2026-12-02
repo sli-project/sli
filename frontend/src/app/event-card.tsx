@@ -107,7 +107,7 @@ function EventSemanticLookupResult({ eventDbId, href }: { eventDbId: number; hre
     return <Section title={title}><p role="status">{t("events.card.semanticError")}</p></Section>;
   }
   if (presentation === "unavailable") return <Section title={title}><p role="status">{t("events.card.semanticDenied")}</p></Section>;
-  if (presentation === "no_results") return null;
+  if (presentation === "no_results") return <p role="status">{t("events.card.semanticEmpty")}</p>;
   const rows: Row[] = [
     ...(actions.data?.items ?? []).map((action) => ({ key: `action:${action.canonical_action_id}`, kind: t("events.card.semanticActionKind"), status: actionStatusLabel(action.status) })),
     ...(scenarios.data?.items ?? []).map((scenario) => ({ key: `scenario:${scenario.scenario_id}`, kind: t("events.card.semanticScenarioKind"), status: statusLabel(scenario.status) })),
