@@ -75,10 +75,11 @@ where not wanted.snapshot
 union all
 select stream.agent_id::text,stream.module_id,stream.revision,null,
        stream.last_packet_at,stream.last_import_at,stream.pending_since,false,0,null::timestamptz,null::text,null::text,
-       failures.sources,snapshot.source_observed_at_utc
+       failures.sources,
+       case when failures.sources is not null or snapshot.collection_status='complete' then snapshot.source_observed_at_utc end
 from snapshot_streams stream
 left join lateral (
-    select s.payload_json,s.source_observed_at_utc
+    select s.payload_json,s.source_observed_at_utc,s.collection_status
     from sli_agent_snapshot_cycles c
     join ad_context_runs r on r.run_id=c.gpo_source_run_id
     join gpo_report_v2_source_snapshots s on s.domain_id=r.domain_id and s.source_run_id=r.run_id

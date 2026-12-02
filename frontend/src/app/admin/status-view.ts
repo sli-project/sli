@@ -57,7 +57,7 @@ function gpoSourceFailure(agents: SourceAgent[], timeZone: string) {
     .flatMap((module) => module.channels.flatMap((channel) => {
       if (["paused", "disabled"].includes(channel.state)) return [];
       const failures = [...new Set(channel.gpo_failed_sources)];
-      const observed = channel.gpo_observed_at ?? (!failures.length && channel.state === "current" ? channel.last_import_at : null);
+      const observed = channel.gpo_observed_at;
       const stamp = Date.parse(observed ?? "");
       return Number.isFinite(stamp) ? [{ failures, observed, stamp, agentId: agent.id }] : [];
     })));
@@ -65,6 +65,7 @@ function gpoSourceFailure(agents: SourceAgent[], timeZone: string) {
   if (!latest?.failures.length) return null;
   const checks = latest.failures.filter((source) => Object.hasOwn(gpoSources, source));
   return { agentId: latest.agentId, time: formatDateTime(latest.observed, timeZone),
+    shortTime: formatDateTime(latest.observed, timeZone, { withYear: false }),
     reason: checks.length ? t("systemStatus.gpoSourceFailure", { source: checks.map((check) => t(gpoSources[check])).join(", ") })
       : t("systemStatus.gpoIncomplete") };
 }
@@ -206,7 +207,7 @@ export function statusSourceHosts(health: AgentCollectionHealth | null | undefin
   const groups = new Map<string, SourceAgent[]>();
   for (const { agent, id, host, server } of entries) {
     const servers = host ? serversByHost.get(host) : undefined;
-    const key = agent.identity_conflict ? id : server ?? (servers?.size === 1 ? [...servers][0] : host) ?? id;
+    const key = agent.identity_conflict ? id : server ?? (servers?.size === 1 ? [...servers][0] : servers?.size ? id : host) ?? id;
     const agents = groups.get(key) ?? [];
     agents.push(agent);
     groups.set(key, agents);
@@ -240,7 +241,6 @@ export function statusSourceHosts(health: AgentCollectionHealth | null | undefin
       name: agents.find((agent) => agent.id === primary?.id && agent.name.trim())?.name.trim().slice(0, 200)
         ?? agents.find((agent) => agent.name.trim())?.name.trim().slice(0, 200) ?? t("agents.enrollmentReason.unknownComputer"),
       domains: scope(agents[0]), primary, agentId: primary?.id ?? gpo?.agentId ?? agents[0].id, state, gpo, history, issues,
-      delivery: delivery ? formatDateTime(delivery, timeZone) : undefined,
       deliveryShort: delivery ? formatDateTime(delivery, timeZone, { withYear: false }) : undefined,
       currentModules: [...currentModules].map(([moduleId, time]) => ({
         moduleId, label: t(modules[moduleId]), time: formatDateTime(time, timeZone),

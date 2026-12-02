@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
-import { Button, DataTable, DetailDrawer, FactList, LoadingRegion, PageHeader, TableSkeleton, type TableColumn } from "../../design-system";
+import { Badge, Button, DataTable, DetailDrawer, FactList, LoadingRegion, PageHeader, TableSkeleton, type TableColumn } from "../../design-system";
 import { t } from "../../i18n";
 import { EMPTY_VALUE } from "../../shared/format";
 import { formatDate, formatDateTime } from "../../shared/date-time";
@@ -19,29 +19,40 @@ type StatusRow = {
   nameDetails?: ReactNode;
   state: string;
   stateDetails?: ReactNode;
+  highlightState?: boolean;
   checked?: string;
   facts?: Array<{ label: string; value: ReactNode }>;
   action?: ReactNode;
 };
 
-function StatusArea({ id, title, rows, pending, retry, empty, nameLabel }: {
+function StatusArea({ id, title, rows, pending, retry, empty, nameLabel, timeLabel, showDetails }: {
   id: string; title: string; rows: StatusRow[]; pending?: boolean; retry?: () => unknown;
-  empty?: string; nameLabel?: string;
+  empty?: string; nameLabel?: string; timeLabel?: string; showDetails?: boolean;
 }) {
   const [selectedId, setSelectedId] = useState<string>();
   const selected = rows.find((row) => row.id === selectedId);
   useEffect(() => {
     if (selectedId && (!selected || retry)) setSelectedId(undefined);
   }, [selectedId, selected, retry]);
-  const checkedLabel = t("systemStatus.lastCheck");
+  const checkedLabel = timeLabel ?? t("systemStatus.lastCheck");
   const missingCheck = t("systemStatus.unchecked");
   const columns: TableColumn<StatusRow>[] = [
     { key: "name", label: nameLabel ?? t("systemStatus.component"), wrap: true,
       render: (row) => row.nameDetails ? <><span>{row.name}</span>{row.nameDetails}</> : row.name },
     { key: "state", label: t("systemStatus.state"), wrap: true,
-      render: (row) => row.stateDetails ? <><strong>{row.state}</strong>{row.stateDetails}</> : row.state },
+      render: (row) => row.highlightState || row.stateDetails ? <>
+        {row.highlightState ? <Badge tone="warning">{row.state}</Badge> : <strong>{row.state}</strong>}
+        {row.stateDetails}
+      </> : row.state },
     { key: "checked", label: checkedLabel, render: (row) => row.checked || missingCheck },
   ];
+  if (showDetails) columns.push({
+    key: "details", label: t("systemStatus.details"),
+    renderHeader: () => <span className="sli-ds-sr-only">{t("systemStatus.details")}</span>,
+    align: "end",
+    render: (row) => <Button variant="ghost" aria-haspopup="dialog" aria-label={t("systemStatus.detailsFor", { name: row.name })}
+      onClick={(event) => { event.stopPropagation(); setSelectedId(row.id); }}>{t("systemStatus.details")}</Button>,
+  });
   return <section className="sli-ds-home-section" aria-labelledby={id}>
     <h2 id={id} className="sli-ds-section-title">{title}</h2>
     {pending ? <LoadingRegion><TableSkeleton columns={columns.length}/></LoadingRegion>
@@ -211,27 +222,21 @@ export function SystemStatusPage() {
         { id: "received", name: t("systemStatus.firstData"), state: t(latest ? "systemStatus.done" : "systemStatus.step.waiting"),
           checked: checkedAt(latest, timeZone) },
       ]}/> : null}
-    <StatusArea id="status-sources" title={t("systemStatus.sources")} nameLabel={t("systemStatus.computer")}
+    <StatusArea id="status-sources" title={t("systemStatus.sources")} nameLabel={t("systemStatus.computer")} timeLabel={t("systemStatus.lastData")} showDetails
       pending={setup.isPending} retry={sourcesReady ? undefined : setup.refetch} empty={t("systemStatus.noSources")}
       rows={hosts.map((host) => ({
-        ...host, checked: lastCheck,
+        ...host, checked: host.deliveryShort ?? t("systemStatus.notCollected"),
         nameDetails: host.domains.length && (hostNameCounts.get(host.name.toLowerCase()) ?? 0) > 1 ? <div>{host.domains.join(", ")}</div> : null,
-        stateDetails: <div>
-          {host.gpo && host.currentModules.length ? host.currentModules.map((module) =>
-            <div key={module.moduleId}>{module.label} · {t("systemStatus.source.receiving")} · <span>{module.time}</span></div>)
-            : host.delivery ? <div>{t("systemStatus.lastData")} · <span>{host.delivery}</span></div> : null}
-          {host.issues.map((issue) => <div key={issue.id}>
-            {issue.state !== host.state ? <div>{issue.state}</div> : null}
-            {issue.action !== EMPTY_VALUE ? <div>{issue.action}</div> : null}
-          </div>)}
-          {host.gpo ? <div>
-            <div>{t("systemStatus.gpoChecks")} · <span>{host.gpo.time}</span></div>
-            <div>{host.gpo.reason}</div><div>{t("systemStatus.gpoAction")}</div>
-          </div> : null}
-        </div>,
+        highlightState: Boolean(host.gpo),
+        stateDetails: host.gpo && host.gpo.reason !== host.state
+          ? <div><span>{host.gpo.reason}</span> · <span className="sli-ds-text-muted">{host.gpo.shortTime}</span></div>
+          : host.issues.find((issue) => issue.state !== host.state)?.state,
         facts: [
+          ...(lastCheck ? [{ label: t("systemStatus.lastCheck"), value: lastCheck }] : []),
           { label: t("systemStatus.collection"), value: host.collections.join(", ") || t("systemStatus.notCollected") },
-          { label: t("systemStatus.lastData"), value: host.deliveryShort ?? t("systemStatus.notCollected") },
+          ...(host.gpo ? host.currentModules.map((module) => ({
+            label: module.label, value: <div>{t("systemStatus.source.receiving")} · <span>{module.time}</span></div>,
+          })) : []),
           ...host.issues.flatMap((issue) => [
             ...(issue.state === host.state ? [] : [{ label: t("systemStatus.state"), value: issue.state }]),
             ...(issue.action === EMPTY_VALUE ? [] : [{ label: t("systemStatus.action"), value: issue.action }]),

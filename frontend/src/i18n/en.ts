@@ -424,6 +424,8 @@ export const en: Record<MessageKey, string> = {
   "systemStatus.adDcImport.authorizationInvalid": "The server cannot process domain controller events because the event storage authorization is invalid.",
   "systemStatus.adDcImport.accessDenied": "The server cannot process domain controller events because PostgreSQL denied access to event storage.",
   "systemStatus.computer": "Computer",
+  "systemStatus.details": "Details",
+  "systemStatus.detailsFor": "Details for computer {name}",
   "systemStatus.collection": "Collected data",
   "systemStatus.lastData": "Latest data",
   "systemStatus.state": "State",

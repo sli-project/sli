@@ -41,7 +41,7 @@ public sealed class SetupSourcesPostgresTests(ITestOutputHelper output)
         var database = new InstallationDatabase(new Connections(fixture.Dsn("adlog_user")));
         var observed = DateTimeOffset.UtcNow.AddMinutes(-10);
 
-        async Task<JsonNode> PublishAndReadAsync(DateTimeOffset time, string aclStatus, string collectionStatus)
+        async Task<JsonNode> PublishAndReadAsync(DateTimeOffset time, string aclStatus, string collectionStatus, bool linked = true)
         {
             await using var seed = new NpgsqlCommand("""
                 insert into ad_context_runs(run_id,source_pack_id,source_pack_version,domain_id,mode,observed_at_utc,bundle_sha256,status)
@@ -59,7 +59,7 @@ public sealed class SetupSourcesPostgresTests(ITestOutputHelper output)
                 cross join lateral (select jsonb_build_object('source_states',
                     case when @acl='absent' then '{}'::jsonb
                          else jsonb_build_object('acl',jsonb_build_object('status',@acl::text)) end) as policy) fixture
-                where run_id=@run;
+                where run_id=@run and @linked;
                 insert into sli_agent_snapshot_cycles(cycle_id,agent_id,module_id,slot_start_utc,domain_sid,policy,
                     transport_state,created_at,completed_at,publication_state,published_at,gpo_source_run_id)
                 values(@run,'00000000-0000-4000-8000-000000000001','sli.gpo-snapshot',@slot,
@@ -72,6 +72,7 @@ public sealed class SetupSourcesPostgresTests(ITestOutputHelper output)
             seed.Parameters.AddWithValue("slot", time.ToString("o"));
             seed.Parameters.AddWithValue("acl", aclStatus);
             seed.Parameters.AddWithValue("collection", collectionStatus);
+            seed.Parameters.AddWithValue("linked", linked);
             await seed.ExecuteNonQueryAsync(ct);
             var health = await SetupCollectionHealth.ReadAsync(database, ct);
             Assert.Null(health["diagnostics"]);
@@ -82,8 +83,16 @@ public sealed class SetupSourcesPostgresTests(ITestOutputHelper output)
         var failed = await PublishAndReadAsync(observed, aclStatus, "partial");
         Assert.Equal("acl", Assert.Single(failed["gpo_failed_sources"]!.AsArray())!.ToString());
         Assert.Equal(observed.ToUnixTimeMilliseconds(), DateTimeOffset.Parse(failed["gpo_observed_at"]!.ToString()).ToUnixTimeMilliseconds());
+        var unconfirmed = await PublishAndReadAsync(observed.AddMinutes(2), "observed", "complete", linked: false);
+        Assert.NotNull(unconfirmed["last_import_at"]);
+        Assert.Null(unconfirmed["gpo_observed_at"]);
+        var incomplete = await PublishAndReadAsync(observed.AddMinutes(3), "observed", "partial");
+        Assert.Null(incomplete["gpo_observed_at"]);
         var recovered = await PublishAndReadAsync(observed.AddMinutes(5), "observed", "complete");
         Assert.Null(recovered["gpo_failed_sources"]);
+        var recoveredAt = recovered["gpo_observed_at"];
+        Assert.NotNull(recoveredAt);
+        Assert.Equal(observed.AddMinutes(5).ToUnixTimeMilliseconds(), DateTimeOffset.Parse(recoveredAt.ToString()).ToUnixTimeMilliseconds());
     }
 
     [Fact]

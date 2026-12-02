@@ -110,14 +110,15 @@ it.each(["en", "ru"] as const)("shows the failed GPO source and observation time
   renderPage();
   const message = t("systemStatus.gpoSourceFailure", { source: t("systemStatus.gpoSource.acl") });
   const row = (await screen.findByText(message)).closest("tr")!;
-  expect(within(row).getByText(t("systemStatus.gpoAction"))).toBeTruthy();
+  expect(within(row).queryByText(t("systemStatus.gpoAction"))).toBeNull();
   expect(within(row).getByText(agent.name)).toBeTruthy();
-  expect(within(row).getByText(formatDateTime(observed, "UTC"))).toBeTruthy();
+  expect(within(row).getByText(formatDateTime(observed, "UTC", { withYear: false }))).toBeTruthy();
   expect(screen.getAllByText(message)).toHaveLength(1);
   fireEvent.keyDown(row, { key: "Enter" });
   expect(within(screen.getByRole("dialog")).getByText(t("systemStatus.gpoAction"))).toBeTruthy();
   vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent, modules: [...agent.modules, {
-    ...failedModule, channels: [{ ...failedModule.channels[0], gpo_failed_sources: [] }],
+    ...failedModule, channels: [{ ...failedModule.channels[0], gpo_failed_sources: [],
+      gpo_observed_at: "2026-11-14T01:10:00Z" }],
   }] }]));
   await clients[clients.length - 1].invalidateQueries({ queryKey: ["setup-status"] });
   await waitFor(() => expect(screen.queryByText(message)).toBeNull());
@@ -226,11 +227,16 @@ it("shows partial collection once for a host and keeps a recovered gap in its hi
   expect(screen.getAllByText(name)).toHaveLength(1);
   expect(row.getByText("Данные поступают частично")).toBeTruthy();
   expect(row.getByText(t("systemStatus.gpoSourceFailure", { source: t("systemStatus.gpoSource.acl") }))).toBeTruthy();
-  expect(row.getByText(formatDateTime(lastPacket, "UTC"))).toBeTruthy();
-  expect(row.getByText(formatDateTime(observation, "UTC"))).toBeTruthy();
-  expect(row.getByText(t("systemStatus.gpoAction"))).toBeTruthy();
+  expect(row.getByText(formatDateTime(lastPacket, "UTC", { withYear: false }))).toBeTruthy();
+  expect(row.getByText(formatDateTime(observation, "UTC", { withYear: false }))).toBeTruthy();
+  expect(row.queryByText(t("systemStatus.source.receiving"))).toBeNull();
+  expect(row.queryByText(t("systemStatus.gpoAction"))).toBeNull();
   expect(screen.queryByText(formatDateTime(to_utc, "UTC"))).toBeNull();
-  const drawer = openRow(host);
+  fireEvent.click(row.getByRole("button", { name: `Подробнее о компьютере ${name}` }));
+  const drawer = within(screen.getByRole("dialog"));
+  expect(drawer.getByText(t("systemStatus.gpoAction"))).toBeTruthy();
+  expect(drawer.getByText(formatDateTime(lastPacket, "UTC"))).toBeTruthy();
+  expect(drawer.getByText(formatDateTime(observation, "UTC"))).toBeTruthy();
   expect(drawer.getByText("Связь восстановлена")).toBeTruthy();
   expect(drawer.getByText(formatDateTime(from_utc, "UTC"))).toBeTruthy();
   expect(drawer.getByText(formatDateTime(to_utc, "UTC"))).toBeTruthy();
@@ -257,14 +263,41 @@ it("joins source registrations by stable identity without merging equal host nam
   expect(second.getByText(t("systemStatus.gpoIncomplete"))).toBeTruthy();
   expect(table.getByText(t("systemStatus.source.waiting", { name: "REGISTERED-ONLY" }))).toBeTruthy();
 
-  const recovered = { ...gpo, id: "new-gpo-registration",
+  const unconfirmed = { ...gpo, id: "new-gpo-registration",
     modules: [{ module_id: "sli.gpo-snapshot", channels: [{ ...failed, gpo_failed_sources: [],
       gpo_observed_at: undefined, last_import_at: "2026-11-14T01:16:00Z" }] }] };
-  vi.mocked(api.setupStatus).mockResolvedValue(setup([events, gpo, recovered, otherDomain, otherHost, onlyAgent]));
+  const newPacket = "2026-11-14T01:19:00Z";
+  const updatedEvents = { ...events, modules: [{ ...events.modules[0], channels: [{
+    ...events.modules[0].channels[0], last_packet_at: newPacket,
+  }] }] };
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([updatedEvents, gpo, unconfirmed, otherDomain, otherHost, onlyAgent]));
+  await clients[clients.length - 1].invalidateQueries({ queryKey: ["setup-status"] });
+  await waitFor(() => expect(first.getByText(formatDateTime(newPacket, "UTC", { withYear: false }))).toBeTruthy());
+  expect(first.getByText(t("systemStatus.source.partial"))).toBeTruthy();
+
+  const recovered = { ...unconfirmed, modules: [{ ...unconfirmed.modules[0], channels: [{
+    ...unconfirmed.modules[0].channels[0], gpo_observed_at: "2026-11-14T01:15:30Z",
+  }] }] };
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([updatedEvents, gpo, recovered, otherDomain, otherHost, onlyAgent]));
   await clients[clients.length - 1].invalidateQueries({ queryKey: ["setup-status"] });
   await waitFor(() => expect(first.queryByText(t("systemStatus.source.partial"))).toBeNull());
   expect(first.getByText(t("systemStatus.source.receiving"))).toBeTruthy();
   expect(second.getByText(t("systemStatus.gpoIncomplete"))).toBeTruthy();
+});
+
+it("keeps separately registered hosts distinct when a host ID maps to multiple servers", async () => {
+  setLocale("en");
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([
+    { ...agent, id: "registered-one", server_id: 1, name: "SERVER-ONE" },
+    { ...agent, id: "registered-two", server_id: 2, name: "SERVER-TWO" },
+    { ...agent, id: "unresolved-one", name: "UNRESOLVED-ONE" },
+    { ...agent, id: "unresolved-two", name: "UNRESOLVED-TWO" },
+  ]));
+  renderPage();
+  const table = within(await screen.findByRole("table", { name: t("systemStatus.sources") }));
+  expect(table.getAllByRole("row")).toHaveLength(5);
+  expect(table.getByText("UNRESOLVED-ONE")).toBeTruthy();
+  expect(table.getByText("UNRESOLVED-TWO")).toBeTruthy();
 });
 
 it.each([["ru", "Консоль сервера"], ["en", "Server console"]] as const)("opens the administrator's Cockpit terminal in a new tab (%s)", async (locale, label) => {
