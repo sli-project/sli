@@ -509,6 +509,31 @@ test('computer checks: a short list fits without data commentary', async ({ page
   await testInfo.attach('computers-after.png', { path: screenshot, contentType: 'image/png' });
 });
 
+test('expanded domain change details fit their facts and scroll on a short screen', async ({ page }, testInfo) => {
+  const { unexpected } = await installStandardFixtures(page, 3);
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await page.goto('/app/report/security.events.chains');
+  await page.locator('main tbody tr').first().click();
+  await page.getByRole('button', { name: 'Развернуть детали' }).click();
+  const panel = page.getByRole('dialog');
+  const body = panel.locator('.sli-ds-drawer__body');
+  const footer = panel.locator('.sli-ds-drawer__footer');
+  await expect(footer).toBeInViewport({ ratio: 1 });
+  await page.screenshot({ path: testInfo.outputPath('expanded-domain-change.png') });
+  const unusedHeight = await body.evaluate(element => {
+    const lastFact = element.lastElementChild!.getBoundingClientRect();
+    return element.getBoundingClientRect().bottom - lastFact.bottom - parseFloat(getComputedStyle(element).paddingBottom);
+  });
+  expect(unusedHeight).toBeLessThanOrEqual(1);
+
+  await page.setViewportSize({ width: 1920, height: 260 });
+  await expect(footer).toBeInViewport({ ratio: 1 });
+  expect(await body.evaluate(element => element.scrollHeight > element.clientHeight)).toBe(true);
+  await panel.getByRole('button', { name: 'Вернуть детали в панель' }).click();
+  await expect(page.getByRole('button', { name: 'Развернуть детали' })).toBeVisible();
+  expect(unexpected).toEqual([]);
+});
+
 test('computer inventory drawer fits at 1920 and 2560', async ({ page }, testInfo) => {
   const { unexpected } = await installStandardFixtures(page, 16, 1, { locale: 'ru', theme: 'light', computerObjects: true });
   for (const width of [1920, 2560]) {
