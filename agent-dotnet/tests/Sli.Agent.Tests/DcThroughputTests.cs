@@ -177,6 +177,86 @@ public sealed class DcThroughputTests : IDisposable
             Assert.Equal(_sent[i - 1].Envelope.CursorAfter, _sent[i].Envelope.CursorBefore);
     }
 
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(32, false)]
+    [InlineData(1, true)]
+    [InlineData(32, true)]
+    public async Task FullSystemBacklogDoesNotStarveOtherEnabledChannels(int policyBatch, bool readDirectoryService)
+    {
+        _assignment["assigned_modules"]![0]!["config"]!["channels"]!["System"] = true;
+        _assignment["assigned_modules"]![0]!["config"]!["channels"]!["Directory Service"] = readDirectoryService;
+        _assignment["collection_policy"]!["batch_size"] = policyBatch;
+        var source = new MultiChannelBacklog();
+        var runtime = Runtime(source);
+
+        for (var cycle = 0; cycle < 3; cycle++)
+            Assert.Null((await runtime.RunCycleAsync(CancellationToken.None)).ErrorCode);
+        _clock.Now = _clock.Now.AddSeconds(121);
+        for (var cycle = 0; cycle < 2; cycle++)
+            Assert.Null((await runtime.RunCycleAsync(CancellationToken.None)).ErrorCode);
+        var observationTime = _clock.Now;
+        var readsBefore = source.SystemReads;
+        Assert.True(readsBefore > 0);
+        source.SecurityEnd = 2;
+
+        for (var cycle = 0; cycle < 6; cycle++)
+            Assert.Null((await runtime.RunCycleAsync(CancellationToken.None)).ErrorCode);
+
+        Assert.Equal(observationTime, _clock.Now);
+        Assert.True(source.SystemReads > readsBefore);
+        Assert.Equal(new long[] { 1, 2 }, _sent
+            .Where(packet => packet.Payload["header"]!["channel"]!.GetValue<string>() == "Security")
+            .SelectMany(packet => packet.Payload["records"]!.AsArray())
+            .Select(record => record!["record_id"]!.GetValue<long>()));
+        Assert.Equal(readDirectoryService, _sent.Any(packet => packet.Envelope.RecordCount > 0
+            && packet.Payload["header"]!["channel"]!.GetValue<string>() == "Directory Service"));
+        var systemRecords = _sent
+            .Where(packet => packet.Payload["header"]!["channel"]!.GetValue<string>() == "System")
+            .SelectMany(packet => packet.Payload["records"]!.AsArray()).Select(record => record!["record_id"]!.GetValue<long>()).ToArray();
+        Assert.NotEmpty(systemRecords);
+        Assert.Equal(Enumerable.Range(1, systemRecords.Length).Select(id => (long)id), systemRecords);
+        Assert.Equal(Enumerable.Range(1, _sent.Count).Select(id => (long)id), _sent.Select(packet => packet.Envelope.Sequence));
+        var enabled = _assignment["assigned_modules"]![0]!["config"]!["channels"]!.AsObject();
+        foreach (var packet in _sent)
+        {
+            var before = DcCursor.Parse(packet.Envelope.CursorBefore);
+            var count = DcCursor.Channels.Count;
+            var next = Enumerable.Range(0, count).Select(offset => DcCursor.Channels[(before.Next + offset) % count])
+                .First(channel => enabled[channel]!.GetValue<bool>());
+            var repeat = DcCursor.Channels[(before.Next + count - 1) % count];
+            var actual = packet.Payload["header"]!["channel"]!.GetValue<string>();
+            Assert.True(actual == next || actual == repeat && before.Progress.ContainsKey(repeat),
+                $"Channel {actual} must follow the signed cursor ({next} or {repeat}).");
+        }
+        for (var i = 1; i < _sent.Count; i++)
+            Assert.Equal(_sent[i - 1].Envelope.CursorAfter, _sent[i].Envelope.CursorBefore);
+    }
+
+    private sealed class MultiChannelBacklog : IEventLogSource
+    {
+        public int SecurityEnd { get; set; } = 1;
+        public int SystemReads { get; private set; }
+
+        public SourceBatch Read(string channel, ChannelProgress progress, int limit)
+        {
+            var start = (int)(progress.RecordId ?? 0);
+            if (channel == "System") SystemReads++;
+            var count = channel == "System" ? limit : Math.Min(limit, (channel == "Security" ? SecurityEnd : 1) - start);
+            return new SourceBatch(Enumerable.Range(start + 1, count).Select(id =>
+            {
+                var xml = AdDcModuleTests.Xml(id, channel);
+                if (channel == "System")
+                    xml = xml.Replace("Microsoft-Windows-Security-Auditing", "Service Control Manager")
+                        .Replace("<EventID>4624</EventID>", "<EventID>7036</EventID>");
+                else if (channel == "Directory Service")
+                    xml = xml.Replace("Microsoft-Windows-Security-Auditing", "Microsoft-Windows-ActiveDirectory_DomainService")
+                        .Replace("<EventID>4624</EventID>", "<EventID>2887</EventID>");
+                return new EventRow(xml, channel + "-bm-" + id);
+            }).ToList());
+        }
+    }
+
     [Fact]
     public async Task AFullSpoolAfterTheOrdinaryBurstDoesNotDelayDurableDelivery()
     {

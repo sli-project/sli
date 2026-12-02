@@ -40,6 +40,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     private string? _lastCapturePolicy;
     private string? _dcCatchUpChannel;
     private bool _continueDcCatchUp;
+    private int _dcRotationRemaining;
     private DateTimeOffset _fileAuditRetryAfter;
     private Task<JsonObject?>? _hardwareRead;
     private CancellationTokenSource? _hardwareCancellation;
@@ -259,7 +260,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             active = eventActive || state == "active" && (policy.Snapshots.Count > 0 || policy.FileAudit is not null || policy.NpsModules.Count > 0);
             var capturePolicy = CanonicalJson.Serialize(new JsonObject { ["dc"] = policy.AdDc?.DeepClone(), ["ws"] = policy.Workstations?.DeepClone() });
             Action? captureMoreDc = null;
-            if (eventActive && (_lastCapture is null || _lastCapturePolicy != capturePolicy || policy.AdDc is not null && _dcCatchUpChannel is not null
+            if (eventActive && (_lastCapture is null || _lastCapturePolicy != capturePolicy || policy.AdDc is not null && DcCatchUpPending
                 || clock.GetUtcNow() - _lastCapture >= TimeSpan.FromSeconds(IntervalSeconds)))
             {
                 var hostId = sourceHostId;
@@ -269,11 +270,25 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     protectionReader ?? (OperatingSystem.IsWindows() ? DefenderProtectionReader.Read : null),
                     policy.Control.AuditProcessCommandLine, collectExecutableEvidence: OperatingSystem.IsWindows()) : null;
                 var deadline = Stopwatch.StartNew();
-                if (_lastCapturePolicy != capturePolicy) _dcCatchUpChannel = null;
+                if (_lastCapturePolicy != capturePolicy)
+                {
+                    _dcCatchUpChannel = null;
+                    _dcRotationRemaining = 0;
+                }
                 var channel = dc is not null && _lastCapturePolicy == capturePolicy ? _dcCatchUpChannel : null;
                 var extendDc = dc is not null && channel is not null && _lastCapture is not null && wasContinuingDc && !failed && error is null;
                 var regularLimit = Math.Min(16, policy.Control.BatchSize);
                 var pendingPackets = _queue.Pending().Count(packet => packet.Envelope.ModuleId == moduleId);
+                var regularBudget = regularLimit - pendingPackets;
+                var enabledChannels = dc?.Config.Channels.Values.Count(enabled => enabled) ?? 0;
+                if (channel is not null && enabledChannels > 1 && regularBudget > 0)
+                {
+                    // Yield to the next enabled channel using the signed cursor's normal rotation.
+                    // Continue a partial sweep after check-in when the ordinary packet budget is small.
+                    _dcRotationRemaining = enabledChannels;
+                    channel = null;
+                    _dcCatchUpChannel = null;
+                }
                 CapturedPosition? dcPosition = null;
 
                 void CaptureEventPackets(int budget)
@@ -286,7 +301,11 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                             ?? ws!.Collect(Position(moduleId), clock.GetUtcNow(), channel);
                         if (result.Sample is null)
                         {
-                            if (dc is not null) _dcCatchUpChannel = null;
+                            if (dc is not null)
+                            {
+                                _dcCatchUpChannel = null;
+                                _dcRotationRemaining = 0;
+                            }
                             channel = null;
                             break;
                         }
@@ -297,12 +316,13 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                         {
                             dcPosition = new CapturedPosition(packet.Envelope.Generation, packet.Envelope.CursorAfter);
                             _dcCatchUpChannel = channel;
+                            _dcRotationRemaining = channel is null ? Math.Max(0, _dcRotationRemaining - 1) : 0;
                         }
-                        if (channel is null) break;
+                        if (channel is null && _dcRotationRemaining == 0) break;
                     }
                 }
 
-                try { CaptureEventPackets(regularLimit - pendingPackets); }
+                try { CaptureEventPackets(regularBudget); }
                 catch (QueueFullException exception) { error = exception.Code; }
                 if (extendDc && channel is not null && error is null)
                 {
@@ -425,10 +445,10 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             ContinueImmediately = state == "active" && (policy.AdDc is not null || policy.FileAuditActivity || capturedHardware)
                 && error is null && !failed
                 && _attempts.Count < policy.Control.RateLimitPerMinute
-                && (capturedHardware || policy.AdDc is not null && _dcCatchUpChannel is not null
+                && (capturedHardware || policy.AdDc is not null && DcCatchUpPending
                     || _queue.Pending().Any(packet => policy.AdDc is not null && packet.Envelope.ModuleId == AdDcModule.ModuleId
                         || policy.FileAuditActivity && !fileAuditDeferred && packet.Envelope.ModuleId == FileAuditModule.ModuleId));
-            _continueDcCatchUp = ContinueImmediately && eventActive && policy.AdDc is not null && _dcCatchUpChannel is not null;
+            _continueDcCatchUp = ContinueImmediately && eventActive && policy.AdDc is not null && DcCatchUpPending;
         }
         catch (Exception exception) when (exception is AgentException or ProtocolException)
         {
@@ -446,6 +466,8 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         return Finish(error ?? (failed ? "agent_delivery_pending" : null), active, captured, failed,
             snapshotFailure?.Code == error ? snapshotFailure?.Detail : null, fileAuditDeferred);
     }
+
+    private bool DcCatchUpPending => _dcCatchUpChannel is not null || _dcRotationRemaining > 0;
 
     private async Task<bool> CaptureHardwareAsync(string host, WorkstationPolicy policy, CapturedPosition? position, CancellationToken ct)
     {
