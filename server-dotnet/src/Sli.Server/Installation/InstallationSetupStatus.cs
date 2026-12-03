@@ -38,7 +38,7 @@ public sealed partial class InstallationService
         });
         var domains = await Safe(() => DomainsAsync(ct));
         var controllers = await Safe(() => ControllersAsync(ct));
-        var health = await SetupCollectionHealth.ReadAsync(database, ct);
+        var health = await SystemStatusAgentsAsync(domains, ct);
         var bindings = health["_setup_bindings"]?.DeepClone().AsArray() ?? new(); health.Remove("_setup_bindings");
         var sources = new JsonArray();
         foreach (string file in new[] { "ad_context", "dc", "file_audit", "radius", "workstations" })
@@ -106,6 +106,12 @@ public sealed partial class InstallationService
             ["domain_controller_source"] = controllers?["source"]?.DeepClone(), ["sources"] = sources, ["next_step"] = next,
             ["collection"] = new JsonObject { ["collection_enabled"] = Text(health["state"]) == "unavailable" ? null : JsonValue.Create(Number(health["active_agents"]) > 0), ["block_reason"] = null,
                 ["channels"] = checks.Length, ["last_success_utc"] = lastSuccess }, ["agent_collection"] = health };
+    }
+    private async Task<JsonObject> SystemStatusAgentsAsync(JsonArray? domains, CancellationToken ct)
+    {
+        var health = await SetupCollectionHealth.ReadAsync(database, ct);
+        health["status_problems"] = Operations.SystemStatusProblems.Agents(domains, health);
+        return health;
     }
     internal async Task<string?> SuggestedDomainAsync(string configured, CancellationToken ct, double? freshnessSeconds = 86430)
     {

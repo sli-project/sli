@@ -67,9 +67,9 @@ it("keeps only actionable rules named after their content and destination", asyn
   const table = await screen.findByRole("table", { name: "Правила" });
   expect(await within(table).findByRole("cell", { name: "Telegram" })).toBeTruthy();
   expect(await within(table).findByRole("cell", { name: "Fixture chat" })).toBeTruthy();
-  fireEvent.click(within(table).getByRole("button", { name: "Изменить" }));
-  expect(screen.getByRole("dialog", { name: "Проблемы → Telegram" })).toBeTruthy();
-  expect(within(table).getByRole("columnheader", { name: "Что отправляется" })).toBeTruthy();
+  fireEvent.click(within(table).getByRole("cell", { name: "Проблемы безопасности" }).closest("tr")!);
+  expect(screen.getByRole("dialog", { name: "Проблемы безопасности → Telegram" })).toBeTruthy();
+  expect(within(table).getByRole("columnheader", { name: "Что" })).toBeTruthy();
   expect(screen.getByRole("button", { name: "Добавить правило" })).toBeTruthy();
   expect(screen.getByRole("tabpanel").textContent).not.toMatch(/Нет данных|недоступн|Политика по важности|Тихие часы|Подписки на отчёты|получателю №|Появятся позже/);
 });
