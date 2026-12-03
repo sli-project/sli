@@ -100,7 +100,9 @@ public sealed class AgentRecoveryDatabaseTests
             foreach(string module in new[]{"sli.heartbeat","sli.windows-eventlog"})
             {
                 var e=new Envelope(Guid.NewGuid().ToString("D"),agent.ToString("D"),agent.ToString("D"),module,"1.0.0","1","Security",agent.ToString("D"),5,Cursor.Start("record_id"),Cursor.Start("record_id"),"sli.collection-packet.v1",new string('b',64),0,2,Iso8601.Format(now),"not_proven",0,null);
-                Assert.Null(await observer.ObserveAsync(new AgentIdentity(agent,agent,new string('a',64),"active"),e,null,now,ct));
+                var observed = await observer.ObserveAsync(new AgentIdentity(agent,agent,new string('a',64),"active"),e,null,now,false,ct);
+                Assert.False(observed.Authorized);
+                Assert.False(observed.ResendDue);
             }
             var view=await recovery.ListAsync(db,tx,agent.ToString("D"),ct);var preview=view.GetProperty("recovery_preview");Assert.Equal(2,preview.GetProperty("observation_ids").GetArrayLength());
             var body=Json(new{agent_id=agent,observation_ids=preview.GetProperty("observation_ids"),preview_token=preview.GetProperty("preview_token").GetString(),confirm_loss=true});

@@ -33,6 +33,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     private readonly Queue<DateTimeOffset> _attempts = new();
     private FileStream? _stateLock;
     private FilePacketQueue? _queue;
+    private PacketDelivery? _delivery;
     private AgentHttpClient? _http;
     private AgentIdentity? _identity;
     private MsiAgentUpdate? _updates;
@@ -229,14 +230,15 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 while (_attempts.TryPeek(out var attempted) && now - attempted >= TimeSpan.FromMinutes(1)) _attempts.Dequeue();
                 bool isolateFileAudit = state == "active" && policy.AdDc is not null;
                 fileAuditDeferred = isolateFileAudit && now < _fileAuditRetryAfter;
-                var result = await new PacketDelivery(_queue, http, _identity.Signer).DeliverOnceAsync(
+                _delivery ??= new PacketDelivery(_queue, http, _identity.Signer);
+                var result = await _delivery.DeliverOnceAsync(
                     limit: Math.Max(0, policy.Control.RateLimitPerMinute - _attempts.Count),
                     cancellationToken: cancellationToken, deferFileAudit: fileAuditDeferred).ConfigureAwait(false);
                 for (var i = 0; i < result.Attempted; i++) _attempts.Enqueue(now);
                 if (isolateFileAudit && result.FileAuditGapOnly)
                 {
                     // Retry the same File Audit packet on its own interval while AD drains.
-                    _fileAuditRetryAfter = clock.GetUtcNow().AddMinutes(1);
+                    _fileAuditRetryAfter = clock.GetUtcNow() + Receipt.FileAuditRetryInterval;
                     fileAuditDeferred = true;
                 }
                 failed = !result.Success && !(isolateFileAudit && result.FileAuditGapOnly);
@@ -553,6 +555,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         _files.EnsureDirectory(stage);
         _queue?.Dispose();
         _queue = null;
+        _delivery = null;
         _snapshots?.Cancel(clearFailures: true);
         StopHardwareRead();
         _lastCapture = null;
@@ -647,6 +650,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         _identity?.Dispose();
         _identity = identity;
         _http = next;
+        _delivery = null;
     }
 
     private CycleStatus Finish(string? error, bool active, int captured, bool failed, string? detail = null,
