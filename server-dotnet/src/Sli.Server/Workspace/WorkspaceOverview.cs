@@ -43,10 +43,8 @@ public sealed class WorkspaceOverview(IWorkspaceRows rows, DashboardSnapshotRead
             where r.server=c.server_hostname and r.channel=c.channel order by coalesce(r.finished_utc,r.created_at::text) desc,r.id desc limit 1) latest on true
         order by c.server_hostname,c.channel
         """;
-    internal static readonly string SummarySql = "with short_events as (" + EntityShortSql.Source("@p0") + ") " + """
-        select (select coalesce(sum(e.event_count),0) from short_events e
-                   join servers s on s.id=e.server_id and s.domain_id=e.domain_id)::bigint as events_total,
-               greatest(0,coalesce(max(estimate) filter(where relname='entities_v2'),0)
+    internal const string EntityEstimateSql = """
+        select greatest(0,coalesce(max(estimate) filter(where relname='entities_v2'),0)
                  -coalesce(max(estimate) filter(where relname='entity_identity_merges_v2'),0))::bigint as entities_total
         from (select pc.relname,greatest(coalesce(st.n_live_tup,0),coalesce(pc.reltuples,0)) as estimate
               from pg_class pc join pg_namespace pn on pn.oid=pc.relnamespace
@@ -73,6 +71,7 @@ public sealed class WorkspaceOverview(IWorkspaceRows rows, DashboardSnapshotRead
         if (end <= start || end - start > TimeSpan.FromDays(8)) start = end.AddHours(-24);
         string? selected = query["server"].FirstOrDefault()?.Trim();
         if (string.IsNullOrEmpty(selected)) selected = null;
+        bool activityRequested = selected is not null || query.ContainsKey("time_from") || query.ContainsKey("time_to");
         var failures = new List<string>();
         async Task<IReadOnlyList<JsonElement>> Read(string sql, string section, params NpgsqlParameter[] parameters)
         {
@@ -82,53 +81,59 @@ public sealed class WorkspaceOverview(IWorkspaceRows rows, DashboardSnapshotRead
         }
         // DashboardSnapshotReader owns cache freshness and background refresh. A page
         // refresh adapts that snapshot; it never forces the dashboard to rebuild.
-        var snapshot = JsonSerializer.SerializeToElement(await snapshots.ReadAsync(false, ct));
+        var snapshot = JsonSerializer.SerializeToElement(await snapshots.ReadAsync(false, ct, loadWarmingRuntime: false));
         var diagnostics = snapshot.Get("diagnostics");
         bool warming = diagnostics.Text("request_model") == "startup_warming_response";
         IReadOnlyList<JsonElement> sources = snapshot.Get("sources").Get("items").Items().ToArray();
         if (sources.Count == 0 && warming || sources.Any(s => new[] { "fqdn", "os_name", "os_version", "ip_addresses" }.Any(key => s.Get(key).ValueKind == JsonValueKind.Undefined)))
             sources = MergeInventory(sources, await Read(SourcesSql, "sources"));
         IReadOnlyList<JsonElement> channels = snapshot.Get("collector_health").Get("items").Items().ToArray();
-        if (channels.Count == 0 && warming) channels = await Read(CollectorSql, "collector_health");
+        var progressChannels = await Read(CollectorSql, "collection_progress");
+        if (channels.Count == 0 && warming) channels = progressChannels;
         var events = snapshot.Get("events_summary");
         var entities = snapshot.Get("entity_summary");
-        var summary = JsonSerializer.SerializeToElement(new { events_total = Number(events, "total_events"), entities_total = Number(entities, "total_entities"),
+        var summary = JsonSerializer.SerializeToElement(new { entities_total = Number(entities, "total_entities"),
             important_recent = Number(events.Get("security_24h_summary"), "important_total") });
         var findings = snapshot.Get("role_views").Get("findings");
         if (findings.ValueKind != JsonValueKind.Object || !findings.EnumerateObject().Any()) findings = snapshot.Get("findings");
         var alerts = findings.Get("items").Items().Take(12).ToArray();
-        var progressChannels = await Read(CollectorSql, "collection_progress");
         var worker = (await Read(WorkerSql, "workers")).FirstOrDefault();
-        int buckets = end - start > TimeSpan.FromDays(2) ? 7 : 24;
-        var risk = RiskProjection.Get();
-        var parameters = new List<NpgsqlParameter> { new("start", start), new("end", end), new("buckets", buckets),
-            new("seconds", (end - start).TotalSeconds / buckets), new("server", NpgsqlDbType.Text) { Value = (object?)selected ?? DBNull.Value },
-            new("boundary", EventReadService.ShortBoundary(config)) };
-        int index = 0;
-        foreach (var parameter in risk.Parameters)
-            parameters.Add(new("risk" + index++, parameter));
-        string activitySql = "with short_events as (" + EntityShortSql.Source("@boundary", daily:false) + ") " + """
-            select bucket,final_security_severity,sum(event_count)::bigint as count from (
-                select least(@buckets-1,greatest(0,floor(extract(epoch from(e.time_created_utc-@start::timestamptz))/@seconds)::int)) as bucket,
-                e.event_count,
-            """ + risk.Sql + """
-                as final_security_severity from (
-                    select core.*,jsonb_build_object('TaskName',native.data->'TaskName','Action',native.data->'Action',
-                        'Author',native.data->'Author','RunAs',native.data->'RunAs',
-                        'ProcessName',native.data->'ProcessName','Message',native.data->'Message')::text as event_data_json
-                    from short_events core cross join lateral (select core.fields || core.method || core.outcome as data) native
-                ) e join servers s on s.id=e.server_id and s.domain_id=e.domain_id
-                where e.time_created_utc>=@start::timestamptz and e.time_created_utc<@end::timestamptz
-                  and (@server::text is null or lower(s.hostname)=lower(@server))
-            ) semantic_events group by bucket,final_security_severity order by bucket,final_security_severity
-            """;
-        var activity = await Read(activitySql, "activity", parameters.ToArray());
-        var result = JsonSerializer.SerializeToNode(Compose(sources, channels, summary, alerts, worker, activity, start, end, selected, now, failures, risk.Exact, progressChannels))!.AsObject();
+        IReadOnlyList<JsonElement> activity = [];
+        bool activityExact = false;
+        if (activityRequested)
+        {
+            int buckets = end - start > TimeSpan.FromDays(2) ? 7 : 24;
+            var risk = RiskProjection.Get();
+            var parameters = new List<NpgsqlParameter> { new("start", start), new("end", end), new("buckets", buckets),
+                new("seconds", (end - start).TotalSeconds / buckets), new("server", NpgsqlDbType.Text) { Value = (object?)selected ?? DBNull.Value },
+                new("boundary", EventReadService.ShortBoundary(config)) };
+            int index = 0;
+            foreach (var parameter in risk.Parameters)
+                parameters.Add(new("risk" + index++, parameter));
+            string activitySql = "with short_events as (" + EntityShortSql.Source("@boundary", daily:false) + ") " + """
+                select bucket,final_security_severity,sum(event_count)::bigint as count from (
+                    select least(@buckets-1,greatest(0,floor(extract(epoch from(e.time_created_utc-@start::timestamptz))/@seconds)::int)) as bucket,
+                    e.event_count,
+                """ + risk.Sql + """
+                    as final_security_severity from (
+                        select core.*,jsonb_build_object('TaskName',native.data->'TaskName','Action',native.data->'Action',
+                            'Author',native.data->'Author','RunAs',native.data->'RunAs',
+                            'ProcessName',native.data->'ProcessName','Message',native.data->'Message')::text as event_data_json
+                        from short_events core cross join lateral (select core.fields || core.method || core.outcome as data) native
+                    ) e join servers s on s.id=e.server_id and s.domain_id=e.domain_id
+                    where e.time_created_utc>=@start::timestamptz and e.time_created_utc<@end::timestamptz
+                      and (@server::text is null or lower(s.hostname)=lower(@server))
+                ) semantic_events group by bucket,final_security_severity order by bucket,final_security_severity
+                """;
+            activity = await Read(activitySql, "activity", parameters.ToArray());
+            activityExact = risk.Exact;
+        }
+        var result = JsonSerializer.SerializeToNode(Compose(sources, channels, summary, alerts, worker, activity,
+            start, end, selected, now, failures, activityExact, progressChannels, activityRequested))!.AsObject();
         result["generated_at_utc"] = snapshot.Get("generated_at_utc").ValueKind is JsonValueKind.Null or JsonValueKind.Undefined ? null : JsonNode.Parse(snapshot.Get("generated_at_utc").GetRawText());
         result["status"] = snapshot.Text("status", "warming");
         result["data_state"] = new JsonObject { ["cache"] = diagnostics.Text("response_model", "warming"), ["stale"] = Flag(diagnostics, "stale"),
             ["failures"] = JsonSerializer.SerializeToNode(diagnostics.Get("failures").Items().ToArray()) };
-        result["metrics"]!["events_estimated"] = Flag(events, "estimated");
         result["metrics"]!["entities_estimated"] = Flag(entities, "estimated");
         return result;
     }
@@ -155,7 +160,7 @@ public sealed class WorkspaceOverview(IWorkspaceRows rows, DashboardSnapshotRead
     public static object Compose(IReadOnlyList<JsonElement> sources, IReadOnlyList<JsonElement> channels, JsonElement summary,
         IReadOnlyList<JsonElement> alerts, JsonElement worker, IReadOnlyList<JsonElement> activity,
         DateTimeOffset start, DateTimeOffset end, string? selected, DateTimeOffset now, IReadOnlyList<string> failures, bool exact,
-        IReadOnlyList<JsonElement>? progressChannels = null)
+        IReadOnlyList<JsonElement>? progressChannels = null, bool activityRequested = true)
     {
         var inventory = new Dictionary<string, JsonObject>(StringComparer.OrdinalIgnoreCase);
         foreach (var source in sources)
@@ -199,9 +204,10 @@ public sealed class WorkspaceOverview(IWorkspaceRows rows, DashboardSnapshotRead
             bars[bucket][category] = bars[bucket][category]!.GetValue<long>() + Number(row, "count");
         }
         var relevant = channels.Where(c => selected is null || string.Equals(c.Text("server"), selected, StringComparison.OrdinalIgnoreCase)).ToArray();
+        bool activityAvailable = activityRequested && !failures.Contains("activity");
         return new { api_version = "v1", generated_at_utc = Iso(now), status = failures.Count == 0 ? "ok" : "partial",
             data_state = new { cache = "live", stale = false, failures },
-            metrics = new { events_total = Number(summary, "events_total"), events_estimated = true, entities_total = Number(summary, "entities_total"), entities_estimated = true,
+            metrics = new { entities_total = Number(summary, "entities_total"), entities_estimated = true,
                 important_recent = Number(summary, "important_recent"), sources_total = allSources.Length },
             alerts = alerts.Where(a => (selected is null || a.Text("source").Contains(selected, StringComparison.OrdinalIgnoreCase))
                 && (Time(a, "last_seen_utc") is not { } time || time >= start && time < end)).Take(12).Select(a => new {
@@ -212,8 +218,8 @@ public sealed class WorkspaceOverview(IWorkspaceRows rows, DashboardSnapshotRead
             sources = allSources.Where(s => selected is null || string.Equals(s["hostname"]!.GetValue<string>(), selected, StringComparison.OrdinalIgnoreCase)).ToArray(),
             collection_freshness = Freshness(relevant, now), collection_progress = Progress(progressChannels ?? channels, worker, now),
             activity = new { period_label = count == 7 ? "7 дней" : "24 часа", time_from_utc = Iso(start), time_to_utc = Iso(end), selected_source = selected,
-                items = failures.Contains("activity") ? [] : bars, available = !failures.Contains("activity"), exact = !failures.Contains("activity") && exact,
-                reason = failures.Contains("activity") ? "read_failed" : exact ? null : "catalog_context_projection_incomplete" },
+                items = activityAvailable ? bars : [], available = activityAvailable, exact = activityAvailable && exact,
+                reason = !activityRequested ? "period_not_requested" : !activityAvailable ? "read_failed" : exact ? null : "catalog_context_projection_incomplete" },
             limits = new { alerts = 12, sources = 50, full_history = false } };
     }
 
