@@ -625,24 +625,26 @@ public sealed partial class ProblemRepository
             "semantic.qw.kerberoasting" or "semantic.qw.asrep-roasting").Select(Id).Where(id => id > 0).Distinct().ToArray();
         if (kerberosIds.Length > 0) {
             var kerberos = await Rows(tx, """
-                with latest_client as (
-                    select distinct on(finding_id) finding_id,ip_address from finding_event_details337
+                with latest_event as (
+                    select distinct on(finding_id) finding_id,event_id,time_created_utc from finding_event_details337
                     where finding_id=any(@ids) and event_id in(4768,4769)
                     order by finding_id,time_created_utc desc,event_db_id desc
                 )
                 select e.finding_id,jsonb_build_object(
-                    'account',case when count(distinct (e.target_domain_name,e.target_user_name))=1
-                        then min(case when nullif(e.target_user_name,'-') is not null
-                            then concat_ws('\',nullif(e.target_domain_name,'-'),e.target_user_name) end) end,
+                    'account',case when count(distinct (lower(e.target_domain_name),lower(e.target_user_name)))=1
+                        then left(min(case when nullif(e.target_user_name,'-') is not null
+                            then concat_ws('\',nullif(e.target_domain_name,'-'),e.target_user_name) end),256) end,
                     'source',case when count(distinct e.ip_address)=1 then min(nullif(e.ip_address,'-')) end,
                     'count',count(distinct lower(btrim(e.service_name))) filter(where e.event_id=4769),
                     'minutes',greatest(1,ceil(extract(epoch from (max(e.time_created_utc)-min(e.time_created_utc)))/60)),
                     'time',to_char(max(e.time_created_utc) at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"')
                 ) as presentation_facts
-                from latest_client client join finding_event_details337 e on e.finding_id=client.finding_id
-                    and e.ip_address is not distinct from client.ip_address
-                where e.event_id in(4768,4769) group by e.finding_id
-                """, new() { ["ids"] = kerberosIds }, ct);
+                from latest_event latest join finding_event_details337 e on e.finding_id=latest.finding_id
+                    and e.event_id=latest.event_id
+                    and e.time_created_utc >= latest.time_created_utc -
+                        (case when latest.event_id=4769 then @window else 0 end * interval '1 second')
+                group by e.finding_id
+                """, new() { ["ids"] = kerberosIds, ["window"] = new Semantic.Detections.IdentityAttackPolicy().KerberoastSeconds }, ct);
             foreach (var row in rows) {
                 var facts = kerberos.OfType<JsonObject>().FirstOrDefault(r => ProblemJson.Long(r["finding_id"]) == Id(row));
                 if (facts is not null) row["presentation_facts"] = facts["presentation_facts"]?.DeepClone();

@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
-import type { AgentItem } from '../../src/api/client';
+import type { AgentInstallPackage, AgentItem } from '../../src/api/client';
 import { readFileSync } from 'node:fs';
+import { createTableViewFixture } from '../table-view-fixture';
 
 const navigation = JSON.parse(readFileSync(new URL('../../../config/navigation_v3.json', import.meta.url), 'utf8'));
 
@@ -11,7 +12,7 @@ test('agents list, computer card and registration panel', async ({ page }, testI
   const items: AgentItem[] = Array.from({ length: 20 }, (_, index) => ({
     id: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
     host_id: `00000000-0000-4000-8001-${String(index + 1).padStart(12, '0')}`,
-    host_name: `dc${index + 1}.example.test`, status: index === 19 ? 'disabled' : 'active', last_seen: observed,
+    host_name: `dc${index + 1}.example.test`, status: index === 19 ? 'disabled' : 'active', last_seen: observed, created_at: observed,
     windows_product_type: index === 3 ? 'WinNT' : 'LanmanNT',
     machine_role: index === 3 ? 'workstation' : 'domain_controller',
     agent_version: index === 1 ? '26.0.185' : '26.0.136',
@@ -19,13 +20,14 @@ test('agents list, computer card and registration panel', async ({ page }, testI
       : index === 1 ? { status: 'updated', version: '26.0.185', reason: null }
       : index === 2 ? { status: 'failed', version: '26.0.185', reason: 'agent_update_verification_failed' } : null,
     assigned_modules: index === 3 ? [{ module_id: 'sli.workstations', enabled: true, config: {} }] : [
-      { module_id: 'sli.windows.ad-dc', enabled: true, config: { channels: { Security: true } } },
+      { module_id: 'sli.windows.ad-dc', enabled: true, config: { channels: { Security: true, System: true }, initial_read_hours: 24 } },
       { module_id: 'sli.ad-snapshot', enabled: true, config: { schedule: { hours: [6, 18], timezone: 'UTC' } } },
       { module_id: 'sli.gpo-snapshot', enabled: true, config: { schedule: { hours: [8], timezone: 'UTC' } } },
     ],
     policy_revision: 2, applied_policy_revision: 2, applied_collection_state: 'active',
     collection_policy: { state: 'active', interval_seconds: 60, batch_size: 32, rate_limit_per_minute: 120, spool_max_bytes: 67108864, manage_windows_audit: true },
-    certificates: [{ serial: String(index).repeat(40), not_after: '2030-01-01T00:00:00Z', revoked_at: null }], rights_probe: {},
+    certificates: [{ serial: String(index).repeat(40), not_after: '2030-01-01T00:00:00Z', revoked_at: null }],
+    rights_probe: index === 0 ? { last_result: { status: 'allowed', policy_revision: 2, reported_at: observed } } : {},
     windows_audit: { policy_revision: 2, reported_at: observed, command_line_enabled: false, management_state: index === 0 ? 'blocked' : 'applied',
       families: { [index === 3 ? 'logons' : 'domain_controller']: { state: index === 0 ? 'managed_by_gpo' : 'missing', required: [
         { guid: 'fixture-logon', subcategory: 'logon', state: index === 0 ? 'managed_by_gpo' : 'missing',
@@ -43,18 +45,31 @@ test('agents list, computer card and registration panel', async ({ page }, testI
   const downloadPath = '/api/v1/admin/agent-install-package/download';
   const revision = '00000000000040008000000000000001';
   const fileName = 'SLI-Agent-agents.example.test-26.0.185.msi';
+  let settings: AgentInstallPackage = { server_url: serverUrl, package_url: `${downloadPath}?revision=${revision}`, sha256: 'a'.repeat(64) };
   const unexpected: string[] = [];
+  const tableView = createTableViewFixture();
   await page.route(url => url.pathname.startsWith('/api/'), async route => {
-    const path = new URL(route.request().url()).pathname;
+    const url = new URL(route.request().url());
+    const path = url.pathname;
+    const view = tableView(path, route.request().method(), () => route.request().postDataJSON());
+    if (view) { await route.fulfill({ json: view }); return; }
     let body: unknown;
     if (path === '/api/v1/ui/bootstrap') body = { api_version: 'v1', effective_role: 'admin', principal: { username: 'fixture-admin', role: 'admin' }, capabilities: ['access.manage'], navigation: [] };
     else if (path === '/api/v1/access/effective') body = { subject: { type: 'user', id: 1, username: 'fixture-admin' }, platform_owner: true, capabilities: ['access.manage'], reports: [] };
     else if (path === '/api/v2/reports') body = { contract_id: 'sli.report-catalog.v2', navigation, items: [] };
     else if (path === '/api/v1/overview') body = {};
     else if (path === '/api/v1/setup/status') body = { domains: [] };
-    else if (path === '/api/v1/admin/agents') body = { items };
-    else if (path === '/api/v1/admin/agent-install-package' && route.request().method() === 'GET')
-      body = { server_url: serverUrl, package_url: `${downloadPath}?revision=${revision}`, sha256: 'a'.repeat(64) };
+    else if (path === '/api/v1/admin/agents') body = { items: url.searchParams.has('agent_id')
+      ? items.filter(item => item.id === url.searchParams.get('agent_id')) : items };
+    else if (path === '/api/v1/admin/agent-install-package') {
+      if (route.request().method() === 'POST') settings = { ...settings, ...route.request().postDataJSON() };
+      body = settings;
+    }
+    else if (path === '/api/v1/admin/agent-console-tokens')
+      body = { items: [1, 3, 5].map((connected, index) => ({ id: items[index].id, created_at: observed, expires_at: null,
+        remaining: null, packaged: index === 0, connected })) };
+    else if (path === '/api/v1/admin/agent-deployment-directory') body = { domains: [] };
+    else if (['agent-group-tokens', 'agent-templates', 'agent-update-waves'].some(endpoint => path === '/api/v1/admin/' + endpoint)) body = { items: [] };
     else if (path === downloadPath && new URL(route.request().url()).searchParams.get('revision') === revision) {
       await route.fulfill({ contentType: 'application/octet-stream',
         headers: { 'Content-Disposition': `attachment; filename="${fileName}"` }, body: 'synthetic MSI' });
@@ -67,7 +82,7 @@ test('agents list, computer card and registration panel', async ({ page }, testI
   await page.goto('/app/agents');
   const table = page.getByRole('table', { name: 'Агенты' });
   await expect(table.getByText('dc1.example.test', { exact: true })).toBeVisible({ timeout: 20000 });
-  for (const value of ['26.0.136 · Обновляется до 26.0.185', '26.0.185 · Обновлён', '26.0.136 · Не удалось: проверка MSI не пройдена']) {
+  for (const value of ['Обновляется до 26.0.185', 'Обновлён', 'Не удалось: проверка MSI не пройдена']) {
     const version = table.getByRole('cell', { name: value, exact: true });
     await expect(version).toBeVisible();
     expect(await version.evaluate(cell => cell.scrollWidth <= cell.clientWidth), value).toBe(true);
@@ -88,14 +103,16 @@ test('agents list, computer card and registration panel', async ({ page }, testI
       wordsAboveTable: `${header?.textContent} ${filters?.textContent}`.split(/\s+/).filter(Boolean).length,
       firstRowTop: rows[0].getBoundingClientRect().top,
       visibleRows: rows.filter(row => row.getBoundingClientRect().bottom <= innerHeight).length,
+      clippedCells: rows.flatMap(row => [...row.cells]).filter(cell =>
+        cell.scrollWidth > cell.clientWidth || cell.scrollHeight > cell.clientHeight).length,
     };
   });
   console.log('Agents 1440x900:', measurements);
-  expect(measurements.rowHeight).toBeLessThanOrEqual(30);
-  expect(measurements.columns).toBeLessThanOrEqual(7);
+  expect(measurements.columns).toBeLessThanOrEqual(8);
   expect(measurements.wordsAboveTable).toBeLessThanOrEqual(30);
   expect(measurements.firstRowTop).toBeLessThanOrEqual(300);
-  expect(measurements.visibleRows).toBeGreaterThanOrEqual(14);
+  // Status and corrective-action cells wrap in standard density.
+  expect(measurements.clippedCells).toBe(0);
   await page.screenshot({ path: testInfo.outputPath('agents-list.png') });
   await page.setViewportSize({ width: 1920, height: 1080 });
   for (const [host, fixtureRole, roleName] of [
@@ -103,24 +120,34 @@ test('agents list, computer card and registration panel', async ({ page }, testI
   ]) {
     await table.getByText(host, { exact: true }).click();
     const card = page.getByRole('dialog', { name: host });
-    for (const name of ['Состояние', 'Сбор событий', 'Аудит Windows', 'Действия']) {
-      await expect(card.getByRole('heading', { name, exact: true })).toHaveCount(1);
+    for (const name of ['Состояние', 'Сбор событий', 'Аудит Windows', 'История']) {
+      await expect(card.getByRole('tab', { name, exact: true })).toHaveCount(1);
     }
+    await expect(page).toHaveURL(new RegExp('/app/agents/' + items.find(item => item.host_name === host)!.id + '$'));
     await expect(card.getByRole('definition').filter({ hasText: roleName })).toBeVisible();
+    await expect(card.getByRole('button', { name: 'Технические сведения', expanded: false })).toBeVisible();
+    if (fixtureRole === 'dc') {
+      await expect(card.getByRole('definition').filter({ hasText: /доступ есть/ })).toBeVisible();
+      await page.screenshot({ path: '.beta1_screens/after-card-status.png' });
+      await card.getByRole('tab', { name: 'Сбор событий' }).click();
+      await expect(card.getByText('Каналы', { exact: true })).toHaveCount(1);
+      await expect(card.getByRole('definition').filter({ hasText: /Security, System, Directory Service/ })).toBeVisible();
+      await card.getByRole('button', { name: 'Изменить', exact: true }).click();
+      await expect(card.getByRole('checkbox', { name: 'System', exact: true })).toBeChecked();
+      await expect(card.getByText('Дополнительно', { exact: true })).toBeVisible();
+      await expect(card.getByRole('button', { name: 'Сохранить', exact: true })).toHaveCount(1);
+      await page.screenshot({ path: '.beta1_screens/after-card-collection.png' });
+    }
+    await card.getByRole('tab', { name: 'Аудит Windows' }).click();
     if (fixtureRole === 'dc') {
       await expect(card.getByRole('checkbox', { name: 'Настраивать аудит автоматически' })).toBeChecked();
       await expect(card.getByText('Задаёт групповая политика Audit Policy', { exact: true })).toHaveCount(1);
-      await expect(card.getByRole('heading', { name: 'Снимки', exact: true })).toHaveCount(1);
-      await expect(card.getByRole('button', { name: /06:00, 18:00 · UTC/ })).toHaveCount(1);
-      await expect(card.getByRole('button', { name: /08:00 · UTC/ })).toHaveCount(1);
     }
     const audit = card.getByRole('table', { name: 'Аудит Windows' });
     await expect(audit.getByRole('columnheader')).toHaveText(['Подкатегория', 'Сейчас', 'Нужно']);
     const row = audit.getByRole('row').nth(1);
     await expect(row.getByRole('img', { name: 'Отличается от требования' })).toBeVisible();
     await expect(audit.getByRole('button', { name: 'Настроено правильно: 1' })).toBeVisible();
-    await expect(card.getByRole('button', { name: 'История', expanded: false })).toBeVisible();
-    await expect(card.getByRole('button', { name: 'Технические сведения', expanded: false })).toBeVisible();
     await expect(card).not.toContainText(/00000000-|Запрошено:|подтверждено:|agent:|SHA-256/);
     const width = (await card.boundingBox())!.width;
     const rowHeight = (await row.boundingBox())!.height;
@@ -132,33 +159,62 @@ test('agents list, computer card and registration panel', async ({ page }, testI
     expect(minColumn).toBeGreaterThanOrEqual(100);
     expect(overflows).toBe(false);
     await page.screenshot({ path: testInfo.outputPath(`${fixtureRole}-after.png`) });
-    await row.getByRole('button').click();
-    await expect(audit.getByText(/auditpol \/set/)).toBeVisible();
-    await expect(audit.getByRole('button', { name: 'Скопировать', exact: true })).toBeVisible();
-    await card.getByRole('button', { name: 'История' }).click();
+    if (fixtureRole === 'dc') await page.screenshot({ path: '.beta1_screens/after-card-audit.png' });
+    if (fixtureRole === 'dc') {
+      await row.getByRole('button').click();
+      await expect(audit.getByRole('list')).toBeVisible();
+    }
+    await card.getByRole('tab', { name: 'История' }).click();
     await expect(card.getByText(/Агент применил настройки.*×5/)).toBeVisible();
     await expect(card).not.toContainText('agent:');
+    if (fixtureRole === 'dc') await page.screenshot({ path: '.beta1_screens/after-card-history.png' });
     await page.keyboard.press('Escape');
   }
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.getByRole('button', { name: 'Отключённые 1', exact: true }).click();
   await expect(table.getByText('dc20.example.test')).toBeVisible();
+  await table.getByText('dc20.example.test').click();
+  await expect(page).toHaveURL(new RegExp(items[19].id + '\\?filter=disabled$'));
+  await page.goBack();
+  await expect(table.getByText('dc20.example.test')).toBeVisible();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
   await page.getByRole('button', { name: 'Все 19', exact: true }).click();
   await expect(table.getByText('dc20.example.test')).toHaveCount(0);
   await page.getByRole('button', { name: 'Добавить агента', exact: true }).click();
   const panel = page.getByRole('dialog', { name: 'Добавить агента', exact: true });
   const address = panel.getByRole('textbox', { name: 'Адрес сервера для агентов' });
   const download = panel.getByRole('button', { name: 'Скачать агент для Windows', exact: true });
-  const limit = panel.getByRole('spinbutton', { name: 'Максимум компьютеров' });
+  await expect(panel.getByText(serverUrl, { exact: true })).toBeVisible();
+  await expect(panel.getByText('aaaaaaaaaaaa…aaaaaaaaaaaa', { exact: true })).toBeVisible();
+  await expect(address).toHaveCount(0);
+  await page.screenshot({ path: '.beta1_screens/after-add.png' });
+  await panel.getByRole('button', { name: 'Изменить', exact: true }).click();
   await expect(address).toHaveValue(serverUrl);
   await expect(download).toBeEnabled();
   const [installer] = await Promise.all([page.waitForEvent('download'), download.click()]);
   expect(installer.suggestedFilename()).toBe(fileName);
-  await expect(limit).toBeHidden();
-  await panel.getByRole('button', { name: 'Дополнительно', exact: true }).click();
-  await panel.getByRole('button', { name: 'Ограничения регистрации', exact: true }).click();
-  await expect(limit).toBeVisible();
+  await expect(panel.getByText('Ждём первый компьютер…')).toBeVisible();
+  await page.screenshot({ path: '.beta1_screens/after-add-waiting.png' });
+  const registered = new Date().toISOString();
+  items.unshift({ ...items[0], id: '00000000-0000-4000-8000-000000000021', host_id: '00000000-0000-4000-8001-000000000021',
+    host_name: 'new.example.test', created_at: registered, last_seen: registered });
+  const connected = panel.getByRole('link', { name: 'new.example.test подключился' });
+  await expect(connected).toHaveAttribute('href', '/app/agents/' + items[0].id, { timeout: 8_000 });
+  await page.screenshot({ path: '.beta1_screens/after-add-connected.png' });
+  await panel.getByRole('button', { name: 'Закрыть', exact: true }).click();
+  await page.getByRole('button', { name: 'Регистрация', exact: true }).click();
+  const registration = page.getByRole('dialog', { name: 'Регистрация', exact: true });
+  await expect(registration.getByText('3 компьютера', { exact: true })).toBeVisible();
+  await page.screenshot({ path: '.beta1_screens/after-registration-keys.png' });
+  await registration.getByRole('tab', { name: 'Ограничения', exact: true }).click();
+  const limit = registration.getByRole('spinbutton', { name: 'Максимум компьютеров' });
   await expect(limit).toHaveValue('');
-  await page.screenshot({ path: testInfo.outputPath('agents-add.png') });
+  await limit.fill('25');
+  await registration.getByRole('button', { name: 'Сохранить', exact: true }).click();
+  await expect(registration.getByRole('status')).toContainText(/Сохранено в/);
+  await page.screenshot({ path: '.beta1_screens/after-registration-limits.png' });
+  await registration.getByRole('tab', { name: 'Ручная регистрация', exact: true }).click();
+  await expect(registration.getByRole('tabpanel')).toBeVisible();
+  await page.screenshot({ path: '.beta1_screens/after-registration-manual.png' });
   expect(unexpected).toEqual([]);
 });

@@ -26,14 +26,17 @@ afterEach(cleanup);
 it("saves channel filters, limits, domain and schedule in one revision-checked request", async () => {
   const save = vi.fn().mockResolvedValue(undefined);
   render(<AgentCollectionControls agent={agent} busy={false} save={save} timeZone="UTC"/>);
-  expect(screen.getAllByText("—").length).toBeGreaterThan(0);
+  expect(screen.getAllByText(t("agents.channels"))).toHaveLength(1);
+  expect(screen.getByText("Security, Directory Service")).toBeTruthy();
   expect(screen.queryByLabelText(t("agents.allowIds"))).toBeNull();
   edit();
   expect(saveButton()).toHaveProperty("disabled", true);
   fireEvent.click(screen.getByRole("checkbox", { name: "System" }));
   input("agents.interval", "30");
-  input("agents.allowIds", "4624, 4625");
   input("agents.initialReadHours", "0");
+  expect(screen.getByText(t("agents.collectionAdvanced")).closest("details")?.open).toBe(false);
+  fireEvent.click(screen.getByText(t("agents.collectionAdvanced")));
+  input("agents.allowIds", "4624, 4625");
   input("agents.passwordDomain.fqdn", "example.test");
   input("agents.scheduleTimezone", " UTC ");
   input("agents.scheduleHours", "23, 0, 8, 8");
@@ -63,7 +66,7 @@ it("preserves other workstation filters and non-edited settings", async () => {
     config: { family_filters: { logons: { allow_event_ids: [4624] }, processes: { deny_process_paths: ["fixture-old"] } } } };
   render(<AgentCollectionControls agent={{ ...agent, assigned_modules: [module] }} busy={false} save={save} timeZone="UTC"/>);
   edit();
-  fireEvent.click(screen.getByText(t("pluginPage.advanced")));
+  fireEvent.click(screen.getByText(t("agents.collectionAdvanced")));
   const processes = within(screen.getByRole("group", { name: t("agents.family.processes") }));
   fireEvent.change(processes.getByLabelText(t("agents.denyPaths")), { target: { value: "fixture-new\n" } });
   fireEvent.click(saveButton());
@@ -79,6 +82,7 @@ it.each(["", "24", "-1", "1.5", "1,,2"])("rejects invalid snapshot hours %s", (h
   const save = vi.fn();
   render(<AgentCollectionControls agent={agent} busy={false} save={save} timeZone="UTC"/>);
   edit();
+  fireEvent.click(screen.getByText(t("agents.collectionAdvanced")));
   input("agents.scheduleHours", hours);
   fireEvent.click(saveButton());
   expect(save).not.toHaveBeenCalled();
@@ -111,5 +115,6 @@ it("opens domain editing from the corrective link and never lets the user replac
   fireEvent.click(saveButton());
   expect(save).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: t("agents.cancel") }));
+  edit();
   expect(screen.getByText("stored.example.test")).toBeTruthy();
 });

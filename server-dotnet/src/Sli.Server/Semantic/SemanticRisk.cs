@@ -38,7 +38,7 @@ internal sealed partial class SemanticProduction
             job.source_kind='qw_signal' and exists (
                 select 1 from public.semantic_qw_signals signal where signal.signal_id=job.qw_signal_id
                 and signal.document_json->>'rule_id' in ('qw.password-brute-force','qw.password-spray',
-                    'qw.disabled-account-logon','qw.privileged-group-addition','qw.kerberoasting',
+                    'qw.disabled-account-logon','qw.privileged-group-addition','qw.kerberoasting','qw.asrep-roasting',
                     'qw.audit-disabled','qw.security-log-cleared')
                 and (signal.document_json->>'occurred_at_utc')::timestamptz >= now()-interval '5 minutes'
             )
