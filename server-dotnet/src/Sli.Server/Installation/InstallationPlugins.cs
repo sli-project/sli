@@ -95,7 +95,10 @@ public sealed partial class InstallationService
         JsonArray rows;
         try
         {
-            rows = await database.ReadAsync(s => s.QueryAsync(Sql("plugin-receipts.sql"), ct, modules, modules), ct);
+            rows = await database.ReadAsync(async s => {
+                var schema = First(await s.QueryAsync("select to_regprocedure('public.latest_plugin_imports543(text[])') is not null as stored", ct));
+                return await s.QueryAsync(Sql(Bool(schema?["stored"]) ? "plugin-stored-receipts.sql" : "plugin-receipts.sql"), ct, modules, modules);
+            }, ct);
         }
         catch (Exception e) when (e is NpgsqlException or InvalidOperationException)
         {

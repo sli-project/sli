@@ -24,13 +24,13 @@ internal sealed partial class EventReadService
             -((int.TryParse(configuration?["Sli:Storage:HotRetentionDays"] ?? "14", out int days) && days > 0)
                 ? days : throw new EventReadConfigurationException("hot_retention_days_invalid")));
 
-    internal static string ShortSource(string boundary, bool daily = true, bool includeRecordId = false) => $"""
+    internal static string ShortSource(string boundary, bool daily = true, bool includeRecordId = false, bool journalSearch = false) => $"""
         select h.event_id as id,h.time_created_utc,h.event_kind as event_id,h.domain_id,
                h.actor,h.target,h.source,h.computer,h.method,h.outcome,h.fields,
                (h.method->>'$server_id')::bigint as server_id,
                h.method->>'$channel' as channel,h.method->>'$provider' as provider_name,
                null::date as day,1::bigint as event_count,h.time_created_utc as first_seen_utc,
-               h.time_created_utc as last_seen_utc,''::text as summary_key{(includeRecordId ? ",h.event_record_id" : "")}
+               h.time_created_utc as last_seen_utc,''::text as summary_key{(includeRecordId ? ",h.event_record_id" : "")}{(journalSearch ? ",h.journal_search" : "")}
         from event_hot h where h.time_created_utc>={boundary}
         """ + (daily ? $"""
 
@@ -38,7 +38,7 @@ internal sealed partial class EventReadService
         select null::bigint,d.day::timestamp at time zone 'UTC',d.event_kind,d.domain_id,
                d.actor,d.target,d.source,d.computer,d.method,d.outcome,jsonb_build_object(),
                (d.method->>'$server_id')::bigint,d.method->>'$channel',d.method->>'$provider',
-               d.day,d.event_count,d.first_seen_utc,d.last_seen_utc,encode(d.grouping_key,'hex'){(includeRecordId ? ",null::bigint" : "")}
+               d.day,d.event_count,d.first_seen_utc,d.last_seen_utc,encode(d.grouping_key,'hex'){(includeRecordId ? ",null::bigint" : "")}{(journalSearch ? ",null::text collate \"C\"" : "")}
         from event_cold_daily d where d.day<({boundary} at time zone 'UTC')::date
         """ : "");
 

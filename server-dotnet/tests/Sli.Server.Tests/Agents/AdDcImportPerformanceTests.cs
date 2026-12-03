@@ -323,7 +323,7 @@ public sealed partial class AdDcImportPerformanceTests(ITestOutputHelper output)
         inbox.Parameters.AddWithValue("rows",NpgsqlDbType.Jsonb,sample.Rows.ToJsonString()); await inbox.ExecuteNonQueryAsync(ct);
     }
     internal static async Task SeedAsync(NpgsqlConnection db, string archive, X509Certificate2 cert, CancellationToken ct,
-        string? keyFingerprint = null, TimeSpan? authorizationLifetime = null)
+        string? keyFingerprint = null, TimeSpan? authorizationLifetime = null, JsonObject? policy = null)
     {
         await PostCollectionPostgres.Sql(db, """
             insert into servers(domain_id,hostname,fqdn,role) select id,'dc-fixture.example.test','dc-fixture.example.test','domain_controller' from domains where fqdn='example.test';
@@ -337,7 +337,7 @@ public sealed partial class AdDcImportPerformanceTests(ITestOutputHelper output)
             insert into sli_agent_certificates(agent_id,serial,fingerprint,not_before,not_after) values(@agent,@serial,@fingerprint,@before,@after);
             """, db)) {
             query.Parameters.AddWithValue("agent", Agent); query.Parameters.AddWithValue("host", Host); query.Parameters.AddWithValue("source", Host.ToString());
-            var config = AgentAdDcValidator.NormalizePolicy(new JsonObject { ["source_name"] = Source, ["connect_address"] = Source,
+            var config = policy ?? AgentAdDcValidator.NormalizePolicy(new JsonObject { ["source_name"] = Source, ["connect_address"] = Source,
                 ["channels"]=new JsonObject { ["Security"]=true,["System"]=true,["Directory Service"]=true } }, false);
             query.Parameters.AddWithValue("modules", NpgsqlDbType.Jsonb, new JsonArray(new JsonObject {
                 ["module_id"] = AgentAdDcValidator.Live, ["enabled"] = true, ["config"] = config

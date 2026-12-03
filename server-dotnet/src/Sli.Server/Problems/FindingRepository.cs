@@ -180,10 +180,15 @@ public sealed partial class ProblemRepository
     private static bool IsQueueList(FindingQuery query) =>
         query.QueueList && query.QueueView is not null && query.ClosedFrom is null && query.ClosedTo is null
             && (query.Cohort is null || StoredPasswordCohort(query));
+    private static bool CanReadStoredRows(FindingQuery query) =>
+        query.QueueList && query.QueueView is not null && (query.Cohort is null ||
+            ProblemCohorts.Parse(query.Cohort)[0]?.ToString() is "finding" or "rule-object" or "rule-source" or
+                "rule-entity" or "password" or "password-source" or "password-account-minute");
     // Keep the Home caller signature without selecting a retired event source.
-    internal static (string Page, string Summary, Dictionary<string, object?> Arguments) FindingsQueries(FindingQuery query, bool populationOnly = false, bool shortEvents = true, bool usePasswordProjection = false, bool useQueueRead = false)
+    internal static (string Page, string Summary, Dictionary<string, object?> Arguments) FindingsQueries(FindingQuery query, bool populationOnly = false, bool shortEvents = true, bool usePasswordProjection = false, bool useQueueRead = false, bool useStoredRows = false)
     {
-        useQueueRead &= IsQueueList(query);
+        useStoredRows &= CanReadStoredRows(query);
+        useQueueRead = useStoredRows || useQueueRead && IsQueueList(query);
         var args = new Dictionary<string, object?>();
         string effectiveStatus = query.QueueView is null ? EffectiveStatus : $"case when d.until_at>statement_timestamp() and findings.status in ('new','confirmed','repeated') then 'deferred' else ({EffectiveStatus}) end";
         string queueState = QueueState(effectiveStatus);
@@ -202,9 +207,10 @@ public sealed partial class ProblemRepository
             admission.Add("not (" + (useQueueRead ? QueueSuppressed : Suppressed) + ")");
         if (query.Domains is not null) {
             args["domains"] = query.Domains;
+            string domainIds = useStoredRows ? "findings.domain_ids" : "witnesses.domain_ids";
             string coreDomainMatch = query.Domains.Length == 1
-                ? "witnesses.domain_ids=@domains::bigint[]"
-                : "witnesses.domain_ids <@ @domains::bigint[]";
+                ? $"{domainIds}=@domains::bigint[]"
+                : $"{domainIds} <@ @domains::bigint[]";
             string hasExternalEvidence = joinExternalEvidence ? "external_evidence.finding_id is not null" :
                 "findings.id in (select finding_id from problem_queue_external443)";
             string domainMatch = useQueueRead ? $"""
@@ -216,13 +222,17 @@ public sealed partial class ProblemRepository
             {
                 args["workgroup_domains"] = workgroup;
                 string workgroupMatch = useQueueRead
-                    ? $"not ({hasExternalEvidence}) and cardinality(witnesses.domain_ids)=1 and witnesses.domain_ids[1]=any(@workgroup_domains)"
+                    ? $"not ({hasExternalEvidence}) and cardinality({domainIds})=1 and {domainIds}[1]=any(@workgroup_domains)"
                     : "semantic_finding_in_domains_v265(findings.id,@workgroup_domains::bigint[])";
                 domainMatch = $"(({domainMatch}) or (findings.rule_code<>'semantic.qw.file-acl-broad-write' and ({workgroupMatch})))";
             }
             admission.Add(domainMatch);
         }
-        if (query.EntityId is not null) { args["entity"] = query.EntityId; clauses.Add("exists(select 1 from finding_entities linked where linked.finding_id=findings.id and linked.entity_id=@entity)"); }
+        if (query.EntityId is not null) {
+            args["entity"] = query.EntityId;
+            clauses.Add(useStoredRows ? "findings.entity_ids @> array[@entity::bigint]" :
+                "exists(select 1 from finding_entities linked where linked.finding_id=findings.id and linked.entity_id=@entity)");
+        }
         if (!string.IsNullOrEmpty(query.Status)) {
             if (query.PageQueue && query.Status == "new") clauses.Add($"({EffectiveStatus}) in ('new','confirmed','repeated')");
             else if (query.PageQueue && query.Status == "active") clauses.Add($"({EffectiveStatus}) in ('active','review')");
@@ -236,7 +246,7 @@ public sealed partial class ProblemRepository
                         and exists(select 1 from finding_event_details337 e where e.finding_id=findings.id and e.event_id=4624))
                 then 'critical' else findings.severity end
                 """;
-            clauses.Add(query.QueueView is null ? "findings.severity=@severity" : $"({queueSeverity})=@severity");
+            clauses.Add(useStoredRows ? "findings.filter_severity=@severity" : query.QueueView is null ? "findings.severity=@severity" : $"({queueSeverity})=@severity");
         }
         if (query.QueueAssignee is {} assignee) {
             args["assignee_filter"] = assignee;
@@ -251,7 +261,7 @@ public sealed partial class ProblemRepository
         if (!string.IsNullOrEmpty(query.Search)) {
             args["q"] = "%" + query.Search + "%";
             const string search = "(findings.title ilike @q or findings.actor ilike @q or findings.target ilike @q or findings.summary ilike @q or findings.rule_code ilike @q)";
-            clauses.Add(useQueueRead
+            clauses.Add(useQueueRead && !useStoredRows
                 ? $"findings.id in (select findings.id from findings_active findings where {search})" : search);
         }
         if (query.FindingId is {} finding) {
@@ -276,9 +286,22 @@ public sealed partial class ProblemRepository
             : " where " + string.Join(" and ", admission.Concat(clauses));
         args["limit"] = query.Limit + 1;
         string deferral = query.QueueView is null ? "" : " left join finding_queue_deferrals d on d.finding_id=findings.id";
+        string storedPopulation = "from problem_queue_visible543 findings";
+        if (useStoredRows && period.Count > 0) {
+            string candidates = $"select id from problem_queue_visible543 findings where {string.Join(" and ", period)}";
+            if (query.KeepOpenOutsidePeriod) candidates += """
+
+                union select id from problem_queue_visible543 where status not in ('deferred','closed','false_positive')
+                union select finding_id from semantic_suppressions
+                    where kind='risk_acceptance' and state='active' and expires_at<=statement_timestamp()
+                """;
+            // Expired acceptances can reopen a finding. The normal effective state and
+            // admission predicates still decide membership of these indexed candidates.
+            storedPopulation = $"from ({candidates}) period_candidates join problem_queue_visible543 findings using(id)";
+        }
         string population = useQueueRead
-            ? "from problem_queue_visible443 findings" + QueueRisk + deferral +
-                (query.GroupQueue || passwordMembers || query.Domains is not null ? QueueEvidence : "") + (joinExternalEvidence ? QueueExternal : "")
+            ? (useStoredRows ? storedPopulation : "from problem_queue_visible443 findings") + QueueRisk + deferral +
+                (!useStoredRows && (query.GroupQueue || passwordMembers || query.Domains is not null) ? QueueEvidence : "") + (joinExternalEvidence ? QueueExternal : "")
             : Population + PageRisk + deferral;
         string prefix = "", groupFields = "", summaryPopulation = population, summaryWhere = where;
         if (query.GroupQueue || passwordMembers && useQueueRead) {
@@ -288,7 +311,7 @@ public sealed partial class ProblemRepository
             prefix = ProblemCohorts.Queue(population, where, effectiveStatus, Accepted,
                 query.QueueView is null ? "" : $", ({queueState}), (({effectiveStatus})='false_positive')" +
                     (query.QueueAssigneesVisible ? ", coalesce(findings.assigned_to,'')" : ""),
-                query.QueueAssigneesVisible, usePasswordProjection, useQueueRead);
+                query.QueueAssigneesVisible, usePasswordProjection, useQueueRead, useStoredRows);
             if (!useQueueRead)
                 prefix = "with queue_findings as materialized (select * from findings_active)," + prefix[5..];
             if (passwordMembers)
@@ -304,7 +327,7 @@ public sealed partial class ProblemRepository
                 summaryPopulation = "from queue_groups";
                 summaryWhere = query.FindingId is null ? "" : where;
                 groupFields = ",queue_groups.problem_cohort::jsonb as problem_cohort,queue_groups.occurrence_count,queue_groups.queue_cursor_id,queue_groups.first_seen_utc::text as first_seen_utc,queue_groups.last_seen_utc::text as last_seen_utc,queue_groups.severity as severity,queue_groups.password_facts - 'cohort_key' as presentation_facts";
-                if (usePasswordProjection && query.QueueView is not null && !query.Compact)
+                if ((usePasswordProjection || useStoredRows) && query.QueueView is not null && !query.Compact)
                     groupFields += ",queue_groups.password_aliases as queue_attack_aliases";
             }
         }
@@ -312,6 +335,10 @@ public sealed partial class ProblemRepository
             var key = ProblemCohorts.Parse(cohort);
             if (passwordMembers) where += " and false";
             else if (key[0]!.ToString() == "finding") { args["cohort_id"] = key[1]!.GetValue<long>(); where += " and findings.id=@cohort_id"; }
+            else if (useStoredRows) {
+                args["cohort"] = key.ToJsonString();
+                where += " and findings.ordinary_cohort=@cohort::jsonb::text";
+            }
             else { args["cohort_zone"] = query.Timezone; args["cohort"] = key.ToJsonString(); population += ProblemCohorts.Sql(key[0]!.ToString() == "queue" ? "legacy-queue-cohort" : key[0]!.ToString() is "rule-object" or "rule-source" or "rule-entity" or "password" ? "queue-cohort" : "cohort"); where += " and cohort.key=@cohort::jsonb"; }
             summaryPopulation = population; summaryWhere = where;
         }
@@ -359,12 +386,23 @@ public sealed partial class ProblemRepository
             if (useQueueRead) {
                 string candidates = query.GroupQueue ? "from queue_groups" : population;
                 string columns = query.GroupQueue ? "queue_groups.*" : "findings.id,findings.superseded_by_finding_id";
+                if (useStoredRows && !query.GroupQueue && !query.Compact) {
+                    columns += ",findings.password_facts,findings.password_aliases";
+                    groupFields += ",queue_groups.password_facts - 'cohort_key' as presentation_facts,queue_groups.password_aliases as queue_attack_aliases";
+                }
                 string representative = query.GroupQueue ? "offset 0" :
                     "and f.superseded_by_finding_id is not distinct from queue_groups.superseded_by_finding_id limit 1";
+                string preview = query.Compact ? "" : ",f.entities,f.evidence_preview as evidence";
+                string pageRows = useStoredRows && query.FindingId is null ? $"""
+                    select f.id,f.rule_code,f.title,f.actor,f.target,f.source,f.summary,f.confidence,f.status_reason,
+                        f.severity,f.status,f.assigned_to,f.created_at,f.updated_at,f.repeat_count,f.evidence_count,
+                        f.first_seen_text as first_seen_utc,f.last_seen_text as last_seen_utc,f.audit_review_needed{preview}
+                    from public.problem_queue_visible543 f
+                    """ : "select * from findings_active f";
                 population = $"""
                     from (select {columns} {candidates}{pageWhere}
                         order by {rankOrder}{candidateSeen} {direction},{cursorId} {direction} limit @limit{offset}) queue_groups
-                    join lateral (select * from findings_active f where f.id=queue_groups.id {representative}) findings on true
+                    join lateral ({pageRows} where f.id=queue_groups.id {representative}) findings on true
                     {PageRisk}{deferral}
                     """;
                 if (!query.GroupQueue && query.SeverityFirst) order = $"{Rank("findings.severity")} {rankDirection},{seen} {direction},{cursorId} {direction},";
@@ -379,7 +417,7 @@ public sealed partial class ProblemRepository
             """;
         const string review = "semantic_finding_review_v160(findings.id)";
         string reviewHint = query.QueueList
-            ? $"case when findings.rule_code not in ('semantic.qw.password-brute-force','semantic.qw.password-spray') then {(useQueueRead ? ProblemCohorts.Sql("queue-review") : review)} end"
+            ? $"case when {(useStoredRows && query.FindingId is null ? "findings.audit_review_needed" : "findings.rule_code not in ('semantic.qw.password-brute-force','semantic.qw.password-spray')")} then {(useQueueRead ? ProblemCohorts.Sql("queue-review") : review)} end"
             : review;
         // The admitted queue candidates already passed the suppression gate in this statement.
         string suppressed = useQueueRead && excludeSuppressed ? "false" : Suppressed;
@@ -425,17 +463,22 @@ public sealed partial class ProblemRepository
             (await One(tx, "select active_operator_count>=2 as visible from (" + Domains.HomePeriodSql.OperatorContext + ") operators",
                 new() { ["session"] = false, ["user"] = 0L }, ct))?["visible"]?.GetValue<bool>() == true;
         query = query with { QueueAssigneesVisible = showAssignment };
-        bool usePasswordProjection = (query.GroupQueue || StoredPasswordCohort(query)) && query.QueueList &&
-            (await One(tx, "select to_regprocedure('public.password_queue_presentation399(bigint,text)') is not null as enabled", null, ct))?["enabled"]?.GetValue<bool>() == true;
-        bool useQueueRead = IsQueueList(query) &&
-            (await One(tx, "select to_regclass('public.problem_queue_visible443') is not null as enabled", null, ct))?["enabled"]?.GetValue<bool>() == true;
-        if (useQueueRead && (query.GroupQueue || StoredPasswordCohort(query))) await Execute(tx, "set local " + QueueWorkMem, new(), ct);
-        var (page, summarySql, args) = FindingsQueries(query, usePasswordProjection: usePasswordProjection, useQueueRead: useQueueRead);
+        var projections = query.QueueList ? await One(tx, """
+            select to_regclass('public.problem_queue_visible543') is not null as stored_rows,
+                   to_regclass('public.problem_queue_visible443') is not null as queue_read,
+                   to_regprocedure('public.password_queue_presentation399(bigint,text)') is not null as password_projection
+            """, null, ct) : null;
+        bool useStoredRows = CanReadStoredRows(query) && ProblemJson.Bool(projections?["stored_rows"]);
+        bool usePasswordProjection = !useStoredRows && (query.GroupQueue || StoredPasswordCohort(query)) && query.QueueList &&
+            ProblemJson.Bool(projections?["password_projection"]);
+        bool useQueueRead = IsQueueList(query) && ProblemJson.Bool(projections?["queue_read"]);
+        if ((useStoredRows || useQueueRead) && (query.GroupQueue || StoredPasswordCohort(query))) await Execute(tx, "set local " + QueueWorkMem, new(), ct);
+        var (page, summarySql, args) = FindingsQueries(query, usePasswordProjection: usePasswordProjection, useQueueRead: useQueueRead, useStoredRows: useStoredRows);
         JsonArray rows, summary;
         if (query.GroupQueue) {
             // Page and counters share the same classified population and
             // statement snapshot. Do not evaluate every finding twice.
-            string prefix = FindingsQueries(query, populationOnly: true, usePasswordProjection: usePasswordProjection, useQueueRead: useQueueRead).Page;
+            string prefix = FindingsQueries(query, populationOnly: true, usePasswordProjection: usePasswordProjection, useQueueRead: useQueueRead, useStoredRows: useStoredRows).Page;
             var bundle = await One(tx, prefix + $"""
                 select (select coalesce(jsonb_agg(to_jsonb(item)),'[]'::jsonb) from ({page[prefix.Length..]}) item) as items,
                     (select coalesce(jsonb_agg(to_jsonb(counter)),'[]'::jsonb) from ({summarySql[prefix.Length..]}) counter) as summary
@@ -448,12 +491,12 @@ public sealed partial class ProblemRepository
             summary = await Rows(tx, summarySql, args, ct);
         }
         bool more = rows.Count > query.Limit; if (more) rows.RemoveAt(query.Limit);
-        if (usePasswordProjection && query.QueueView is not null && !query.Compact)
+        if ((usePasswordProjection || useStoredRows) && query.QueueView is not null && !query.Compact)
             foreach (var row in rows.OfType<JsonObject>())
                 if (row["queue_attack_aliases"] is null) row.Remove("queue_attack_aliases");
         var passwordRows = rows.OfType<JsonObject>().Where(row => ProblemPresentation.IsPasswordFinding(ProblemJson.Text(row["rule_code"])))
             .ToDictionary(row => ProblemJson.Long(row["id"]));
-        if (passwordRows.Count > 0 && !query.Compact && !query.GroupQueue) {
+        if (!useStoredRows && passwordRows.Count > 0 && !query.Compact && !query.GroupQueue) {
             var passwordFacts = await Rows(tx, $"""
                 select findings.id,({ProblemCohorts.PasswordFacts("findings")}) - 'cohort_key' as facts
                 from unnest(@ids::bigint[],@rules::text[]) findings(id,rule_code)
@@ -462,7 +505,7 @@ public sealed partial class ProblemRepository
             foreach (var fact in passwordFacts.OfType<JsonObject>())
                 passwordRows[ProblemJson.Long(fact["id"])]["presentation_facts"] = fact["facts"]?.DeepClone();
         }
-        long[] aliasIds = query.QueueView is not null && !query.Compact
+        long[] aliasIds = !useStoredRows && query.QueueView is not null && !query.Compact
             ? passwordRows.Where(pair => pair.Value["queue_attack_aliases"] is null).Select(pair => pair.Key).ToArray() : [];
         if (aliasIds.Length > 0) {
             // Project the two bounded text values before sorting, without carrying the retained event JSON.
@@ -530,7 +573,7 @@ public sealed partial class ProblemRepository
             row.Remove("decoy_label");
         }
         if (!query.Compact) {
-            await AttachDetails(tx, rows, ct, query.QueueList && query.FindingId is null);
+            await AttachDetails(tx, rows, ct, query.QueueList && query.FindingId is null, useStoredRows && query.FindingId is null);
             if (query.PageQueue) await AttachQueueNames(rows, (family, domains, token) => Sli.Server.Ad.AdV2Store.Snapshots(db, family, domains, token), ct);
             var detectionIds = rows.OfType<JsonObject>().Where(r => ProblemPresentation.CatalogDetection(ProblemJson.Text(r["rule_code"]))).Select(r => ProblemJson.Long(r["id"])).ToArray();
             if (detectionIds.Length > 0) AttachDetectionPresentation(rows.OfType<JsonObject>(), (await Rows(tx,
@@ -548,13 +591,13 @@ public sealed partial class ProblemRepository
             ["semantic_runtime"] = runtime, ["limitations"] = limitations };
         return result;
     }
-    internal static async Task AttachDetails(NpgsqlTransaction tx, JsonArray rows, CancellationToken ct, bool queueList = false)
+    internal static async Task AttachDetails(NpgsqlTransaction tx, JsonArray rows, CancellationToken ct, bool queueList = false, bool storedPreview = false)
     {
         var ids = rows.OfType<JsonObject>().Where(r => !queueList || !ProblemPresentation.IsPasswordFinding(ProblemJson.Text(r["rule_code"])))
             .Select(r => ProblemJson.Long(r["id"])).ToArray();
         if (ids.Length == 0) return;
         var args = new Dictionary<string, object?> { ["ids"] = ids };
-        var evidence = await Rows(tx, """
+        var evidence = storedPreview ? new JsonArray() : await Rows(tx, """
             select * from (select e.*,
                 min(domain_id) over(partition by finding_id) as identity_domain_min,
                 max(domain_id) over(partition by finding_id) as identity_domain_max,
@@ -563,21 +606,23 @@ public sealed partial class ProblemRepository
                 from finding_event_details337 e where finding_id=any(@ids)) ranked
             where rn<=20 order by finding_id,time_created_utc desc,event_db_id desc
             """, args, ct);
-        var entities = await Rows(tx, """
+        var entities = storedPreview ? new JsonArray() : await Rows(tx, """
             with deduplicated as(select distinct finding_id,entity_type,display_name,entity_role from finding_entities where finding_id=any(@ids) and coalesce(display_name,'')<>''),
             ranked as(select *,row_number() over(partition by finding_id order by case entity_role when 'actor' then 1 when 'target' then 2 when 'source' then 3 else 4 end,display_name) as rn from deduplicated)
             select finding_id,entity_type,display_name,entity_role from ranked where rn<=25 order by finding_id,rn
             """, args, ct);
-        var history = queueList ? new JsonArray() : await Rows(tx, """
+        var history = queueList || storedPreview ? new JsonArray() : await Rows(tx, """
             select id,finding_id,old_status,new_status,changed_at,changed_by,note from (
               select *,row_number() over(partition by finding_id order by changed_at desc,id desc) as rn from finding_status_history where finding_id=any(@ids)
             ) ranked where rn<=20 order by finding_id,changed_at desc,id desc
             """, args, ct);
         foreach (var row in rows.OfType<JsonObject>())
         {
-            long id = ProblemJson.Long(row["id"]);
-            foreach (var (key, source) in new[] { ("evidence", evidence), ("entities", entities), ("status_history", history) })
-                row[key] = new JsonArray(source.OfType<JsonObject>().Where(r => ProblemJson.Long(r["finding_id"]) == id).Select(r => r.DeepClone()).ToArray());
+            if (!storedPreview) {
+                long id = ProblemJson.Long(row["id"]);
+                foreach (var (key, source) in new[] { ("evidence", evidence), ("entities", entities), ("status_history", history) })
+                    row[key] = new JsonArray(source.OfType<JsonObject>().Where(r => ProblemJson.Long(r["finding_id"]) == id).Select(r => r.DeepClone()).ToArray());
+            }
             var observations = ProblemJson.Array(row["evidence"]).OfType<JsonObject>().ToArray();
             if (observations.Length > 0 && observations.Length == ProblemJson.Long(row["evidence_count"])) {
                 string? Unique(Func<JsonObject, string> field) {

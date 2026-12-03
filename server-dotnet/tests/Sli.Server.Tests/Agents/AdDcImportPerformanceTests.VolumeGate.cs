@@ -1,13 +1,10 @@
 using System.Diagnostics;
-using System.Security.Cryptography;
-using System.Security.Cryptography.X509Certificates;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Npgsql;
-using Sli.Server.Agents.Consumer;
 using Sli.Server.Semantic;
 using Sli.Server.Semantic.Detections;
 using Sli.Server.Semantic.Password;
@@ -22,6 +19,37 @@ public sealed partial class AdDcImportPerformanceTests
     private const int VolumeSampleCeilingSeconds = 10;
 
     [Fact(Explicit = true)]
+    public async Task Stand_problems_queue_volume_gate()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        string root = PostCollectionPostgres.Repository();
+        using var environment = new SemanticProducerPostgresTests.Admission();
+        environment.Set("SLI_PLUGIN_LOCK_DIR", Path.Combine(root, "config/plugin_packages/v3"));
+        environment.Set("SLI_PLUGIN_RUNTIME_DIR", null);
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.InstallAsync(ct, throughVersion: 542); // BackfillVolumeQueue applies 543 and measures it
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await using var ingest = await VolumeIngest.CreateAsync(fixture, owner, environment, ct);
+        await using var app = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await app.OpenAsync(ct);
+        await using (var command = new NpgsqlCommand("select public.reconcile_password_detection_domain371(@agent)", app))
+        {
+            command.Parameters.AddWithValue("agent", Agent);
+            Assert.IsType<long>(await command.ExecuteScalarAsync(ct));
+        }
+        var now = DateTimeOffset.UtcNow;
+        var attempts = Enumerable.Range(1, VolumeAccounts).Select(n => new VolumeEvent(4625,
+            now.AddHours(-1).AddSeconds(n), VolumeAccount(n), $"192.0.2.{n % 78 + 1}", AccountId: n));
+        foreach (var packet in attempts.Chunk(128))
+            await ingest.WriteAsync(packet, "Security", ct);
+
+        await BackfillVolumeQueue(fixture, owner, now, ct, largeQueue: true);
+        var timings = await ReadVolume(fixture, root, now, ct, queueOnly: true);
+        foreach (var timing in timings) VolumeProgress(timing.Markdown);
+        Assert.All(timings, row => Assert.True(row.Passed, row.Markdown));
+    }
+
+    [Fact(Explicit = true)]
     public async Task Stand_volume_gate()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -29,23 +57,11 @@ public sealed partial class AdDcImportPerformanceTests
         int hours = VolumeSetting("SLI_VOLUME_LAST_DAY_HOURS", 24, 3, 24);
         string root = PostCollectionPostgres.Repository();
         using var environment = new SemanticProducerPostgresTests.Admission();
-        environment.Set("SLI_PLUGIN_LOCK_DIR", Path.Combine(root, "config/plugin_packages/v3"));
-        environment.Set("SLI_PLUGIN_RUNTIME_DIR", null);
         await using var fixture = new SqlPostgresFixture();
-        await fixture.InstallAsync(ct, throughVersion: null);
-        environment.Set("ADLOG_POSTGRES_IMPORT_QUEUE_LOCK", Path.Combine(fixture.Pg.Root, "postgres-import.queue.lock"));
+        await fixture.InstallAsync(ct, throughVersion: 542); // BackfillVolumeQueue applies 543 and measures it
         await using var owner = await fixture.Pg.OpenAsync(ct);
         await using var probe = await fixture.Pg.OpenAsync(ct);
-        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        using var certificate = new CertificateRequest("CN=synthetic", key, HashAlgorithmName.SHA256)
-            .CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(7));
-        await SeedAsync(owner, fixture.Pg.Root, certificate, ct, authorizationLifetime: TimeSpan.FromDays(7));
-        await PostCollectionPostgres.Sql(owner, "insert into log_sources(name) values('System') on conflict do nothing", ct);
-        string catalog = Path.Combine(root, "config/event_catalog.json");
-        await using var storage = DirectAdDcRuntime.TryCreate(
-            name => name == "ADLOG_STORAGE_V2_WORKER_DSN" ? fixture.Dsn("sli_storage_login") : null,
-            _ => throw new InvalidOperationException(), catalog);
-        Assert.NotNull(storage);
+        await using var ingest = await VolumeIngest.CreateAsync(fixture, owner, environment, ct);
         await using var app = new NpgsqlConnection(fixture.Dsn("adlog_user"));
         await app.OpenAsync(ct);
         await using (var command = new NpgsqlCommand("""
@@ -56,7 +72,6 @@ public sealed partial class AdDcImportPerformanceTests
             command.Parameters.AddWithValue("agent", Agent);
             Assert.Equal(true, await command.ExecuteScalarAsync(ct));
         }
-        var ingest = new VolumeIngest(owner, app, storage.Worker, catalog);
         var before = await RelationSizesAsync(owner, ct);
         // Keep historical campaigns outside the live probe's quiet window at any ingest speed.
         var end = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow
@@ -103,9 +118,7 @@ public sealed partial class AdDcImportPerformanceTests
         var first = days == 1 ? end.AddHours(-hours) : end.AddDays(-days);
         await CatchUpVolume(owner, worker, scope, production, first.AddMinutes(1), ct);
         VolumeProgress(FormattableString.Invariant($"Password producers caught up at {clock.Elapsed.TotalSeconds:F1} s."));
-        await SeedVolumeFindings(owner, ct);
-        await using (var analyze = new NpgsqlCommand("analyze", owner) { CommandTimeout = 0 })
-            await analyze.ExecuteNonQueryAsync(ct);
+        await BackfillVolumeQueue(fixture, owner, end, ct);
         var after = await RelationSizesAsync(owner, ct);
         string sizes = "| Table | Total bytes | Added bytes per event |\n| --- | ---: | ---: |\n" + string.Join('\n',
             after.Where(row => row.Key == "database" || row.Value != before.GetValueOrDefault(row.Key))
@@ -134,6 +147,20 @@ public sealed partial class AdDcImportPerformanceTests
 
     private static void VolumeProgress(string message) => Console.WriteLine(message);
 
+    private static async Task BackfillVolumeQueue(SqlPostgresFixture fixture, NpgsqlConnection owner,
+        DateTimeOffset queueEnd, CancellationToken ct, bool largeQueue = false)
+    {
+        await SeedVolumeFindings(owner, queueEnd, largeQueue, ct);
+        var backfill = Stopwatch.StartNew();
+        await fixture.Pg.ApplyFileAsync(MigrationDirectory.Read(543).Single(item => item.Version == 543).Path, null, ct);
+        backfill.Stop();
+        VolumeProgress(FormattableString.Invariant($"Queue migration and backfill: {backfill.Elapsed.TotalSeconds:F3} s."));
+        await using var command = new NpgsqlCommand("select (select count(*) from findings)=(select count(*) from problem_queue_rows)", owner) { CommandTimeout = 0 };
+        Assert.Equal(true, await command.ExecuteScalarAsync(ct));
+        await using var analyze = new NpgsqlCommand("analyze", owner) { CommandTimeout = 0 };
+        await analyze.ExecuteNonQueryAsync(ct);
+    }
+
     private static async Task VerifyVolume(NpgsqlConnection owner, Dictionary<int, int> expected, int wrongPasswords,
         int unknownLogonNames, CancellationToken ct)
     {
@@ -149,7 +176,9 @@ public sealed partial class AdDcImportPerformanceTests
                    count(distinct method#>>'{$principals,TargetUserName}')
                        filter (where event_kind=4625 and outcome->>'SubStatus'='0xc0000064')
             from event_hot where event_kind in (4625,4776) and source_sha256 is not null;
-            select coalesce(sum(attempts),0)::bigint from public.failed_logon_counts where event_kind in (4625,4776);
+            select coalesce(sum(attempts),0)::bigint,
+                   coalesce(sum(attempts) filter (where event_kind=4776),0)::bigint
+            from public.failed_logon_counts where event_kind in (4625,4776);
             select count(distinct source) filter (where event_kind=4625),
                    count(distinct source) filter (where event_kind=4776)
             from (
@@ -172,6 +201,7 @@ public sealed partial class AdDcImportPerformanceTests
         Assert.True(await rows.NextResultAsync(ct));
         Assert.True(await rows.ReadAsync(ct));
         Assert.Equal(expected[4625] + expected[4776] - wrongPasswords, storedUnknown + rows.GetInt64(0));
+        Assert.Equal(expected[4776], rows.GetInt64(1));
         Assert.True(await rows.NextResultAsync(ct));
         Assert.True(await rows.ReadAsync(ct));
         Assert.Equal(78, rows.GetInt64(0));
@@ -225,7 +255,7 @@ public sealed partial class AdDcImportPerformanceTests
     }
 
     private static async Task<List<VolumeTiming>> ReadVolume(SqlPostgresFixture fixture, string root, DateTimeOffset end,
-        CancellationToken ct)
+        CancellationToken ct, bool queueOnly = false)
     {
         string token = await fixture.SeedOwnerAsync(ct);
         string connection = new NpgsqlConnectionStringBuilder(fixture.Dsn("adlog_user")) { Pooling = true }.ConnectionString;
@@ -253,15 +283,27 @@ public sealed partial class AdDcImportPerformanceTests
         // The 24-hour journal and searches load the visible rows before requesting period totals.
         string journal = "/api/v2/reports/events.journal/data?journal_part=rows&collapse=on&hide_open_problem_evidence=on&limit=50&" + window;
         var results = new List<VolumeTiming>();
+        const string problems = "/api/v2/reports/security.problems/data?queue_view=open&limit=50";
+        if (queueOnly)
+        {
+            string queueWindow = $"time_from={Uri.EscapeDataString(end.AddDays(-7).ToString("O"))}&time_to={Uri.EscapeDataString(end.ToString("O"))}";
+            await Measure("Problems open page with 200 open", problems + "&" + queueWindow, 50,
+                verify: body => Assert.Equal(2, body["items"]!.AsArray().Count(row =>
+                    row?["queue_attack"]?["event_count"]?.GetValue<long>() >= 1_000_000 &&
+                    row?["queue_attack"]?["address_count"]?.GetValue<long>() >= 100)));
+            await Measure("Plugin status", "/api/v1/plugins", -1, median: 0.2, maximum: 0.2);
+            return results;
+        }
         await Measure("Home 24 h", "/api/v1/home/summary?contract=v5&" + window, null);
-        await Measure("Problems open page", "/api/v2/reports/security.problems/data?queue_view=open&limit=50", 50);
+        await Measure("Problems open page", problems, 50);
         await Measure("Journal 24 h first page", journal, 50);
         await Measure("Journal account hit", journal + "&q=" + VolumeSearchAccount, -1);
         await Measure("Journal account miss", journal + "&q=volume-no-such-name", 0);
         await Measure("Journal IP", journal + "&q=" + VolumeSearchAddress, -1);
+        await Measure("Workspace overview", "/api/v1/overview", null, overview: true);
         return results;
 
-        async Task Measure(string name, string uri, int? items)
+        async Task Measure(string name, string uri, int? items, bool overview = false, double median = 1, double maximum = 2, Action<JsonNode>? verify = null)
         {
             var samples = new List<double>();
             int timeouts = 0;
@@ -296,7 +338,13 @@ public sealed partial class AdDcImportPerformanceTests
                     continue;
                 }
                 Assert.True(status is >= 200 and < 300, $"{name}: HTTP {status} {text}");
-                if (items is null)
+                verify?.Invoke(body!);
+                if (overview)
+                {
+                    Assert.IsType<JsonObject>(body?["metrics"]);
+                    Assert.Null(body?["metrics"]?["events_total"]);
+                }
+                else if (items is null)
                 {
                     Assert.NotNull(body?["problems"]?["items"]);
                     if (body?["readers"] is JsonArray readers)
@@ -317,8 +365,14 @@ public sealed partial class AdDcImportPerformanceTests
                 }
             }
             samples.Sort();
-            results.Add(new(name, samples[1], samples[2], "median < 1.0 s, max ≤ 2.0 s",
-                timeouts == 0 && samples[1] < 1 && samples[2] <= 2, timeouts == 0 ? null : $"{timeouts}/3 read timeouts"));
+            if (overview)
+            {
+                results.Add(new(name, samples[1], samples[2], "max < 0.2 s", timeouts == 0 && samples[2] < 0.2,
+                    timeouts == 0 ? null : $"{timeouts} read timeout(s)"));
+                return;
+            }
+            results.Add(new(name, samples[1], samples[2], FormattableString.Invariant($"median < {median:F1} s, max ≤ {maximum:F1} s"),
+                timeouts == 0 && samples[1] < median && samples[2] <= maximum, timeouts == 0 ? null : $"{timeouts}/3 read timeouts"));
         }
     }
 
