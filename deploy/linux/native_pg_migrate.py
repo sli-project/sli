@@ -188,6 +188,13 @@ alter table public.schema_migrations add column if not exists sha256 text;
                     "ad1f1d4c269bc3834ca7cc934e2195982ee0ac18df3b8525557109db6392826a"):
                 raise ValueError("native_pg_sql_inventory_mismatch")
             enter = "reset role;"
+        elif (item.version, item.name) == (543, "problem_queue_rows"):
+            # The pinned migration adds triggers and grants on base tables owned
+            # by sli_migration, then creates the projection as adlog_storage_owner.
+            if manifest["files"][item.path.relative_to(root).as_posix()] != (
+                    "0324d5607e89cfbb19713583e402caabb9351a615b42db9d96ab931e7694fde4"):
+                raise ValueError("native_pg_sql_inventory_mismatch")
+            enter = "reset role;"
         parts.extend([
             f"select not exists(select 1 from public.schema_migrations where version={item.version})"
             " as sli_upgrade_pending \\gset\n\\if :sli_upgrade_pending\n",

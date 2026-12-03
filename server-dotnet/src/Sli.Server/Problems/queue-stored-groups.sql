@@ -5,30 +5,26 @@ with queue_candidates as materialized (
         (__STATUS__) as status,(__ACCEPTED__) as risk_accepted,__ASSIGNEE__ as assignee,
         case (__STATUS__) when 'deferred' then 1 when 'active' then 2 when 'review' then 2
             when 'closed' then 3 when 'false_positive' then 3 else 4 end as queue_state,
-        cohort.key collate "C" as ordinary_cohort,findings.object_key,
-        case when findings.rule_code in ('semantic.qw.password-brute-force','semantic.qw.password-spray') then
-            (select array[facts,aliases] from (__PASSWORD_EVIDENCE__) password)
-        end as password_projection,
-        witnesses.domain_ids,witnesses.group_additions,witnesses.log_clears,witnesses.audit_changes
+        __ORDINARY_COHORT__ collate "C" as ordinary_cohort,findings.object_key,
+        __PASSWORD_PROJECTION__ as password_projection,
+        __QUEUE_WITNESSES__
     __POPULATION____COHORT__
     __WHERE__
 ), queue_projected_candidates as not materialized (
     select candidate.*,password_projection[1] as facts,password_projection[2] as aliases,
-        case when password_projection[1]->>'cohort_key' is not null then
-            jsonb_build_array('password',rule_code,password_projection[1]->>'cohort_key')::text collate "C"
-            else ordinary_cohort end as original_cohort
+        __ORIGINAL_COHORT__ as original_cohort
     from queue_candidates candidate
 ), queue_account_minutes as (
-    select id,case when cardinality(domain_ids)=1 and rule_code='semantic.qw.password-brute-force'
-        and severity='medium' and facts->>'password_success' is distinct from 'true'
-        and last_seen_utc is not null and account not in ('','-','—')
-        then jsonb_build_array('password-account-minute',encode(sha256(convert_to(
+    select id,jsonb_build_array('password-account-minute',encode(sha256(convert_to(
             jsonb_build_array(domain_ids[1],casefold(account collate pg_catalog.pg_unicode_fast),
                 extract(epoch from date_trunc('minute',last_seen_utc,'UTC')))::text,'UTF8')),'hex'))::text collate "C"
-        end as cohort,queue_state,status,coalesce(assignee,'') as owner
+        as cohort,queue_state,status,coalesce(assignee,'') as owner
     from queue_projected_candidates
     cross join lateral (select btrim(coalesce(facts->>'account',
         case when object_key::jsonb->>0='rule-object' then object_key::jsonb->>2 end)) as account) subject
+    where cardinality(domain_ids)=1 and rule_code='semantic.qw.password-brute-force'
+        and severity='medium' and facts->>'password_success' is distinct from 'true'
+        and last_seen_utc is not null and account not in ('','-','—')
 ), queue_account_repeats as (
     select id,cohort from (
         select id,cohort,count(*) over(partition by cohort,queue_state,status='false_positive',owner) as members
@@ -44,7 +40,7 @@ with queue_candidates as materialized (
             and nullif(facts->>'account','') is not null
             and pg_input_is_valid(coalesce(facts->>'source',facts#>>'{addresses,0}'),'inet')
             then host(coalesce(facts->>'source',facts#>>'{addresses,0}')::inet) end as source_address
-    from queue_projected_candidates candidate where rule_code='semantic.qw.password-brute-force'
+    from queue_projected_candidates candidate where rule_code='semantic.qw.password-brute-force' and cardinality(domain_ids)=1
         and not exists(select 1 from queue_account_repeats repeated where repeated.id=candidate.id)
 ), queue_source_intervals as (
     select id,domain_id,source_address,queue_state,coalesce(assignee,'') as owner,first_seen_utc,last_seen_utc,
@@ -88,13 +84,7 @@ with queue_candidates as materialized (
         case when findings.rule_code in ('semantic.qw.account-decoy','semantic.qw.file-decoy')
             or findings.rule_code='semantic.qw.password-brute-force' and findings.facts->>'password_success'='true'
             then 'critical' else findings.severity end as severity_label,
-        case findings.rule_code
-            when 'semantic.qw.privileged-group-addition' then greatest(1,findings.group_additions)
-            when 'semantic.qw.security-log-cleared' then greatest(1,findings.log_clears)
-            when 'semantic.qw.audit-disabled' then greatest(1,findings.audit_changes)
-            when 'semantic.qw.password-brute-force' then coalesce((findings.facts->>'attempts')::bigint,greatest(findings.evidence_count,1))
-            when 'semantic.qw.password-spray' then coalesce((findings.facts->>'attempts')::bigint,greatest(findings.evidence_count,1))
-            else 1+greatest(findings.repeat_count,0) end as occurrences
+        __QUEUE_OCCURRENCES__ as occurrences
     from queue_projected_candidates findings
     left join queue_source_members source_group on source_group.id=findings.id
     left join queue_account_repeats repeated on repeated.id=findings.id
@@ -107,6 +97,7 @@ with queue_candidates as materialized (
     -- The full-partition window and representative selection use the same order.
     select distinct on (problem_cohort,view_key,owner) id,problem_cohort,status,risk_accepted,assignee,severity_label,
         aliases as password_aliases,facts as representative_facts,
+        count(*) over cohort as member_count,
         sum(occurrences) over cohort as occurrence_count,
         min(first_seen_utc) over cohort as first_seen_utc,
         max(last_seen_utc) over cohort as last_seen_utc,
@@ -126,11 +117,12 @@ with queue_candidates as materialized (
         status_rank,severity_rank,account_source desc,queue_ranked_members.last_seen_utc desc,id desc
 ), queue_groups as (
     select id,problem_cohort,status,risk_accepted,assignee as queue_assignee,
-        case when password_cohort or source_facts is not null then
+        case when member_count>1 and (password_cohort or source_facts is not null) then
             (select (preferred).severity from unnest(preferred_password)
                 choice(rank int,seen timestamptz,finding_id bigint,preferred public.problem_queue_password443))
             else severity_label end as severity,
-        coalesce(source_facts,successful_facts,case when problem_cohort::jsonb->>0='password-account-minute' then representative_facts end,
+        coalesce(source_facts,successful_facts,
+            case when member_count=1 or problem_cohort::jsonb->>0='password-account-minute' then representative_facts end,
             case when preferred_password is not null then
             (select (preferred).facts from unnest(preferred_password)
                 choice(rank int,seen timestamptz,finding_id bigint,preferred public.problem_queue_password443)) end) as password_facts,
