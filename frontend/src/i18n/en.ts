@@ -1421,6 +1421,8 @@ export const en: Record<MessageKey, string> = {
   "systemStatus.dataGap.events": "Windows event collection interrupted",
   "systemStatus.dataGap.ad": "Active Directory collection interrupted",
   "systemStatus.dataGap.gpo": "Group Policy collection interrupted",
+  "systemStatus.fileAudit": "File audit",
+  "systemStatus.skippedPackets": "Skipped packets {from}–{to} · {time}",
   "systemStatus.securityLogFull": "The Security log filled up. Some audit events may not have been recorded.",
   "systemStatus.securityLogEvents": "Security log full events",
   "shell.adminNav.computers": "Agents",

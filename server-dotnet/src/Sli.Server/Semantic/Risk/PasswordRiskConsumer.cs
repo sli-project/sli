@@ -93,7 +93,8 @@ public sealed class PasswordRiskConsumer(PasswordProducerRuntime runtime,Passwor
             from public.semantic_risk_policies p join lateral(
               select j.available_at,j.created_at,j.job_id from public.semantic_risk_evaluation_jobs j
               where j.policy_id=p.policy_id and j.policy_version=p.policy_version and j.source_kind='qw_signal'
-                and j.qw_signal_id=j.source_reference and j.attempt_count<j.max_attempts and j.available_at<=now()
+                and j.qw_signal_id=j.source_reference
+                and (j.attempt_count<j.max_attempts or j.evaluation_status='leased') and j.available_at<=now()
                 and (j.evaluation_status in ('queued','failed') or (j.evaluation_status='leased' and j.lease_until<now()))
                 and j.evaluation_mode=public.semantic_policy_mode_v160(p.policy_id,p.policy_version,p.lifecycle_status)
                 and j.evaluation_mode in ('test','shadow','enabled')
@@ -130,14 +131,16 @@ public sealed class PasswordRiskConsumer(PasswordProducerRuntime runtime,Passwor
                 ), candidate as (
                   select j.job_id from eligible_policy p join public.semantic_risk_evaluation_jobs j using(policy_id,policy_version)
                   where j.policy_id=@policy and j.policy_version=1 and j.source_kind='qw_signal'
-                    and j.qw_signal_id=j.source_reference and j.attempt_count<j.max_attempts and j.available_at<=now()
+                    and j.qw_signal_id=j.source_reference
+                    and (j.attempt_count<j.max_attempts or j.evaluation_status='leased') and j.available_at<=now()
                     and j.evaluation_mode in ('test','shadow','enabled')
                     and (j.evaluation_status in ('queued','failed') or (j.evaluation_status='leased' and j.lease_until<now()))
                     and p.mode=j.evaluation_mode
                     and (j.evaluation_mode<>'enabled' or exists(select 1 from public.semantic_policy_admission a
                       where a.policy_id=p.policy_id and a.policy_version=p.policy_version and a.enabled is true))
                   order by j.available_at,j.created_at,j.job_id for update of j skip locked limit 1)
-                update public.semantic_risk_evaluation_jobs j set evaluation_status='leased',attempt_count=j.attempt_count+1,
+                update public.semantic_risk_evaluation_jobs j set evaluation_status='leased',
+                  attempt_count=case when j.attempt_count<j.max_attempts then j.attempt_count+1 else j.max_attempts end,
                   lease_token=@token,lease_until=now()+(@seconds*interval '1 second'),heartbeat_at=now(),updated_at=now(),
                   last_error_code=null,last_error_detail=null from candidate where j.job_id=candidate.job_id
                 returning j.job_id::text as job_id,j.lease_token::text as lease_token,j.attempt_count,j.max_attempts

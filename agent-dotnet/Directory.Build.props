@@ -12,6 +12,6 @@
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <RepositoryUrl>https://github.com/sli-project/sli</RepositoryUrl>
     <Company>SLI</Company>
-    <Version>0.3.4</Version>
+    <Version>0.3.5</Version>
   </PropertyGroup>
 </Project>

@@ -40,6 +40,22 @@ const notifications = (enabled = false): NotificationWorkspace => ({ channels: [
 const clients: QueryClient[] = [];
 const postgresVolume = { mount_point: "/srv/sli-db", used_bytes: 2 * 1024 ** 3, free_bytes: 3 * 1024 ** 3 };
 
+it.each(["en", "ru"] as const)("shows one File Audit gap row with the agent, exact range and time (%s)", async (locale) => {
+  setLocale(locale);
+  const accepted_at = "2026-11-14T01:15:30Z";
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent, file_audit_sequence_gap: {
+    from_sequence: "9007199254740992", to_sequence: "9007199254740993", accepted_at,
+  } }]));
+  renderPage();
+  const table = within(await screen.findByRole("table", { name: t("agents.title") }));
+  const message = locale === "en" ? "Skipped packets" : "Пропущены пакеты";
+  const fact = `${message} 9007199254740992–9007199254740993 · ${formatDateTime(accepted_at, "UTC", { seconds: true })}`;
+  const row = within(table.getByRole("row", { name: /9007199254740992/ }));
+  expect(row.getByText("LAB-DC01")).toBeTruthy();
+  expect(row.getByText(locale === "en" ? "File audit" : "Файловый аудит")).toBeTruthy();
+  expect(table.getAllByText(fact)).toHaveLength(1);
+});
+
 it("shows actual capacity for each configured place and the action only for a problem", async () => {
   setLocale("en");
   vi.mocked(api.storageOverview).mockResolvedValue({ storage: {

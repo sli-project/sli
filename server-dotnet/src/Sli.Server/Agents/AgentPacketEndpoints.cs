@@ -51,7 +51,9 @@ public static class AgentPacketEndpoints
             await using var connection = await services.GetRequiredService<IPostgresConnectionFactory>().OpenAsync(ct);
             await using var transaction = await connection.BeginTransactionAsync(ct);
             var identity = await services.GetRequiredService<IAgentIdentityService>().AuthenticateAsync(connection, transaction, peer, false, ct);
-            var receipt = await services.GetRequiredService<IAgentPacketService>().ReceiveAsync(connection, transaction, identity, peer, packet, ct);
+            var recovery = context.Request.Headers[Receipt.FileAuditRecoveryHeader];
+            var receipt = await services.GetRequiredService<IAgentPacketService>().ReceiveAsync(connection, transaction, identity, peer, packet, ct,
+                recovery.Count == 1 ? recovery[0] : null);
             await transaction.CommitAsync(ct);
             try
             {
