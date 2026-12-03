@@ -1,10 +1,5 @@
 using System.Globalization;
-using System.Text.Json.Nodes;
-using Npgsql;
 using Sli.Agent.Core;
-using Sli.Agent.Protocol;
-using Sli.Server.Agents.Ingress;
-using Xunit;
 
 namespace Sli.Server.Tests.Agents;
 
@@ -24,7 +19,7 @@ public sealed partial class AdDcImportPerformanceTests
     private const string VolumeSprayAddress = "203.0.113.241";
     private static readonly int VolumeDayCount = VolumeMix.Sum(row => row.Count);
 
-    private sealed record VolumeEvent(int Kind, DateTimeOffset At, string Account, string Address = "",
+    internal sealed record VolumeEvent(int Kind, DateTimeOffset At, string Account, string Address = "",
         string Workstation = "", int AccountId = 0)
     {
         internal string Channel => Kind == 7036 ? "System" : "Security";
@@ -43,7 +38,8 @@ public sealed partial class AdDcImportPerformanceTests
             {
                 4625 => target + logon + Data("Status", "0xc000006d") + Data("SubStatus", passwordStatus),
                 4776 => Data("PackageName", "MICROSOFT_AUTHENTICATION_PACKAGE_V1_0") + Data("TargetUserName", Account)
-                    + Data("Workstation", Workstation) + Data("Status", passwordStatus),
+                    + Data("Workstation", Workstation) + Data("Status", passwordStatus)
+                    + (Address.Length == 0 ? "" : Data("IpAddress", Address)),
                 4624 => target + logon + Data("TargetLogonId", "0x200"),
                 4688 => subject + Data("NewProcessName", @"C:\Windows\System32\svchost.exe") + Data("NewProcessId", "0x800"),
                 4689 => subject + Data("ProcessName", @"C:\Windows\System32\svchost.exe") + Data("ProcessId", "0x800"),
@@ -55,8 +51,9 @@ public sealed partial class AdDcImportPerformanceTests
                 _ => throw new InvalidOperationException("Unsupported volume event")
             };
             string provider = Kind == 7036 ? "Service Control Manager" : "Microsoft-Windows-Security-Auditing";
+            string keywords = Kind is 4625 or 4776 ? "<Keywords>0x8010000000000000</Keywords>" : "";
             return FormattableString.Invariant($"""
-                <Event xmlns='{EventXml.Namespace}'><System><Provider Name='{provider}'/><EventID>{Kind}</EventID><EventRecordID>{record}</EventRecordID><TimeCreated SystemTime='{At.UtcDateTime:yyyy-MM-ddTHH:mm:ss.ffffffZ}'/><Channel>{Channel}</Channel><Computer>{Source}</Computer></System><EventData>{fields}</EventData></Event>
+                <Event xmlns='{EventXml.Namespace}'><System><Provider Name='{provider}'/><EventID>{Kind}</EventID><EventRecordID>{record}</EventRecordID><TimeCreated SystemTime='{At.UtcDateTime:yyyy-MM-ddTHH:mm:ss.ffffffZ}'/><Channel>{Channel}</Channel><Computer>{Source}</Computer>{keywords}</System><EventData>{fields}</EventData></Event>
                 """);
         }
     }
@@ -83,6 +80,7 @@ public sealed partial class AdDcImportPerformanceTests
                 bool known = ordinal > 0 && knownOrdinal > (long)(ordinal - 1) * VolumeWrongPasswords / VolumeMix[1].Count;
                 account = (knownOrdinal - 1) % VolumeAccounts + 1;
                 string name = known ? VolumeAccount(account) : $"volume-unknown-{unknown++ % VolumeUnknownNames:D5}";
+                if (kind == 4776 && unknown % 2 == 0) name = "EXAMPLE\\" + name;
                 string address = kind == 4625 ? $"192.0.2.{(known ? account % 78 : random.Next(78)) + 1}" : "";
                 string workstation = kind == 4776 ? $"volume-client-{random.Next(13):D2}.example.test" : "";
                 item = new(kind, at, name, address, workstation, known ? account : 0);
@@ -95,71 +93,4 @@ public sealed partial class AdDcImportPerformanceTests
     }
 
     private static string VolumeAccount(int account) => $"volume-user-{account:D4}";
-
-    private sealed class VolumeIngest(NpgsqlConnection owner, NpgsqlConnection app, NpgsqlDataSource storage, string catalog)
-    {
-        private readonly Dictionary<string, long> positions = [];
-        private Cursor cursor = Cursor.Start("bookmark");
-        private long sequence;
-
-        internal async Task WriteAsync(IReadOnlyList<VolumeEvent> events, string channel, CancellationToken ct)
-        {
-            // Match the packet contract and pass through the AD DC importer's
-            // validation, identity allocation, publication and hot-store admission.
-            string host = Host.ToString();
-            string[] channels = ["Security", "System", "Directory Service"];
-            int index = Array.IndexOf(channels, channel);
-            long previous = positions.GetValueOrDefault(channel);
-            var rows = new JsonArray();
-            var records = new List<PacketRecord>(events.Count);
-            for (int i = 0; i < events.Count; i++)
-            {
-                long record = previous + i + 1;
-                var row = EventXml.Parse(events[i].Xml(record), Source, Source, channel);
-                records.Add(new("event_xml", record, row));
-                rows.Add(row);
-            }
-            long last = previous + events.Count;
-            positions[channel] = last;
-            var after = Bookmark((index + 1) % channels.Length, channels, host);
-            var now = DateTimeOffset.UtcNow;
-            var payload = CollectionPacket.Make(Source, channel, host, new JsonObject
-            {
-                ["after_record_id"] = previous == 0 ? null : JsonValue.Create(previous),
-                ["last_record_id"] = last
-            }, records, "not_proven", new JsonObject
-            {
-                ["ad_dc"] = new JsonObject
-                {
-                    ["pack_id"] = AgentAdDcValidator.Live, ["policy_revision"] = "1",
-                    ["filtered_count"] = 0, ["channel_reset"] = false, ["read_error"] = null,
-                    ["channels"] = new JsonObject { ["Security"] = true, ["System"] = true, ["Directory Service"] = false }
-                }
-            }, now);
-            var envelope = new Envelope(Guid.NewGuid().ToString(), Agent.ToString(), host, AgentAdDcValidator.Live,
-                "1.0.0", "1", "ad-dc", host, ++sequence, cursor, after, CollectionPacket.Contract,
-                Packets.Digest(payload), rows.Count, CanonicalJson.Length(payload), Iso8601.Format(now), "not_proven", 0, 0);
-            var packet = new Packet(envelope.ToJson(), payload, rows);
-            await ReceiptAsync(owner, packet, ct);
-            await using var tx = await app.BeginTransactionAsync(ct);
-            await ImportAsync(app, tx, storage, packet, catalog, ct);
-            await tx.CommitAsync(ct);
-            cursor = after;
-        }
-
-        private Cursor Bookmark(int next, string[] channels, string host)
-        {
-            var progress = new JsonObject();
-            foreach (string channel in channels.Where(positions.ContainsKey))
-            {
-                long record = positions[channel];
-                progress[channel] = new JsonObject
-                {
-                    ["record_id"] = record, ["generation"] = host,
-                    ["bookmark"] = $"<BookmarkList><Bookmark Channel='{channel}' RecordId='{record}' IsCurrent='true'/></BookmarkList>"
-                };
-            }
-            return new("bookmark", CanonicalJson.Serialize(new JsonObject { ["next"] = next, ["channels"] = progress }));
-        }
-    }
 }

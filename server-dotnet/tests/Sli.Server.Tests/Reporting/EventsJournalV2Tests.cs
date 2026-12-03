@@ -176,9 +176,7 @@ public sealed class EventsJournalV2Tests
         Assert.Contains("union all\nselect null::bigint as id", sql);
         Assert.Contains("from public.failed_logon_counts c", sql);
         Assert.Contains("lower(server.hostname)=lower(", sql);
-        Assert.Contains("strpos(casefold((event.target)", sql);
-        // The exact recorder and the literal text search each bind their own value.
-        Assert.Equal(2, values.Count(v => Equals(v, "all")));
+        Assert.Contains("all", values);
         Assert.DoesNotContain("where journal_category=@", sql);
         if (!export)
             Assert.Contains(f.Db.Commands, command => command.Sql.Contains("as window_event") && command.Values.Contains("all"));

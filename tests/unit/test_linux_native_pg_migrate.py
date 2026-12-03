@@ -510,6 +510,47 @@ def test_native_404_upgrade_installs_radius_admission_with_unchanged_schema_acl(
     assert json.loads(execute(ledger)) == inventory.expected_ledger(release)
 
 
+def test_native_535_upgrade_installs_trigrams_and_backfills_a_journal_row(tmp_path, postgres):
+    from deploy.linux import native_pg_migrate as subject
+    from scripts.maintenance import existing_postgres_bootstrap as bootstrap
+
+    def execute(body, *, database="sli"):
+        result = postgres(body, database=database)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    migrations = bootstrap.forward_migration_inventory(ROOT / "config/postgres_migrations")
+    baseline = bootstrap.load_baseline(ROOT / "config/postgres_baseline", migrations)
+    rendered = bootstrap.render_baseline_schema(baseline, "example.test", tmp_path / "baseline.sql",
+                                                seed_report_domain=False)
+    linux = ROOT / "deploy/linux"
+    grants = (linux / "runtime_grants.sql").read_text(encoding="utf-8")
+    execute("""
+        create role sli_migration login noinherit;
+        create role adlog_user login noinherit;
+        create database sli owner sli_migration;
+    """, database="postgres")
+    execute("revoke create on database sli from public; revoke create on schema public from public;")
+    execute("\n".join(("begin;", baseline.roles_path.read_text(encoding="utf-8"),
+                       rendered.read_text(encoding="utf-8"), grants,
+                       (linux / "default_semantic_policy.sql").read_text(encoding="utf-8"), "commit;")))
+    execute("insert into auth_users(username,password_hash,role) values('platform-owner','synthetic-unusable-hash','admin');")
+    execute("\n".join(item.path.read_text(encoding="utf-8") for item in migrations
+                      if baseline.version < item.version <= 535))
+    assert execute("select max(version) from public.schema_migrations;") == "535"
+    assert execute("select has_database_privilege('adlog_storage_owner','sli','create');") == "f"
+    execute("""
+        insert into public.event_hot(event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields)
+        values(1234,clock_timestamp(),4688,1,'FixtureAccount','dc.example.test','{}','{}','{}');
+    """)
+
+    execute(subject.upgrade_sql(ROOT))
+    assert execute("select extowner::regrole from pg_extension where extname='pg_trgm';") == "postgres"
+    assert execute("select event_id from public.event_hot where journal_search like '%fixtureaccount%';") == "1234"
+    ledger = "select json_agg(m order by version) from (select version,name,sha256 from public.schema_migrations) m;"
+    assert json.loads(execute(ledger)) == inventory.expected_ledger(ROOT)
+
+
 def test_native_396_queue_upgrade_preserves_published_397(tmp_path, postgres, monkeypatch):
     from deploy.linux import native_install, native_pg_migrate as subject, native_upgrade
     from scripts.maintenance import existing_postgres_bootstrap as bootstrap
