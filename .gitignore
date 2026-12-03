@@ -144,3 +144,7 @@ frontend/.sli-v4-stage6-r30/
 /.nuget/
 /agent-dotnet/.wix/
 /artifacts/
+
+# Local build state and task screenshots never belong in the repository
+/.net-local/
+/*-screenshots/
