@@ -67,4 +67,5 @@ jobs:
         run: >-
           dotnet run --project tests/Sli.Server.Tests/Sli.Server.Tests.csproj --configuration Release --no-build --
           -method Sli.Server.Tests.Agents.AdDcImportPerformanceTests.Stand_volume_gate
+          -method Sli.Server.Tests.Agents.AdDcImportPerformanceTests.Stand_problems_queue_volume_gate
           -explicit only -noColor -failSkips

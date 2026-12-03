@@ -50,7 +50,7 @@ public sealed class DashboardSnapshotTests
             Interlocked.Increment(ref Calls); Started.TrySetResult();
             if (Release is {} release) await release.Task.WaitAsync(ct);
             if (FailEntities && sql.Contains("entities_v2_active")) throw new InvalidOperationException("fixture failure");
-            if (sql.Contains("as events_total")) return JsonNode.Parse("""[{"events_total":9,"entities_total":3}]""")!.AsArray();
+            if (sql == WorkspaceOverview.EntityEstimateSql) return JsonNode.Parse("""[{"entities_total":3}]""")!.AsArray();
             if (sql.Contains("group by channel order by count")) return JsonNode.Parse("""[{"channel":"Security","count":9}]""")!.AsArray();
             if (sql==DashboardSnapshotReader.ShortLinkCountSql || sql.Contains("as count from pg_class") || sql.Contains("as estimated_rows")) return JsonNode.Parse("""[{"count":6,"estimated_rows":6}]""")!.AsArray();
             return [];
