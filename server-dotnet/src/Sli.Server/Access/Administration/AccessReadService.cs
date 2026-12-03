@@ -74,7 +74,7 @@ public sealed class AccessReadService(IPostgresConnectionFactory connections)
               from recent r
               window series as (partition by actor_type,actor_id,action,subject_type,subject_id,target_type,target_key,
                 reason,outcome,remote_address,
-                case when action<>'notification_channel_update' then details_json end,
+                case when action<>'notification_channel_update' or jsonb_typeof(details_json->'changes')='array' then details_json end,
                 case when subject_id is null and target_key is null then id end
                 order by created_at desc,id desc rows between unbounded preceding and unbounded following)
             )

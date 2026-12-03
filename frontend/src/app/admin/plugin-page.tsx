@@ -6,13 +6,13 @@ import { Button, DataTable, DetailDrawer, PageHeader, Tabs, TabList, TabPanel } 
 import { t, type MessageKey } from "../../i18n";
 import { EMPTY_VALUE } from "../../shared/format";
 import { useEffectiveAccess, useTimeZone } from "../App";
-import { navigationRedirect } from "../navigation";
+import { navigationRedirect, pluginOutsideBeta } from "../navigation";
 import { SigmaLiveRules } from "../sigma-live-rules";
 import { FileAuditWorkingHours, PluginSettingsForm } from "./plugin-settings-form";
 import { PluginReadState, PluginSources } from "./plugin-sources";
 import { PluginRadiusSources } from "./plugin-radius-sources";
 import { WorkstationRule } from "./plugin-workstation-rule";
-import { moduleStatusText, pluginSilentAgents, radiusUnavailable } from "./plugin-status";
+import { moduleStatusText, pluginSilentAgents } from "./plugin-status";
 import { useAgentSetup } from "./agent-state";
 import { selectedDomain, withDomain } from "../domain-navigation";
 import { fileAuditHref, fileAuditShare } from "../../plugins/file-audit/report";
@@ -35,9 +35,8 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
   const plugins = useQuery({ queryKey: ["plugins"], queryFn: api.plugins, refetchInterval: 5_000 });
   const item = plugins.isError ? undefined : plugins.data?.items.find((plugin) => plugin.plugin_id === pluginId);
   const reports = useQuery({ queryKey: ["report-v2", "catalog"], queryFn: api.reportsV2Catalog, enabled: !!item, staleTime: 30_000, retry: false });
-  const unavailableRadius = radiusPlugin && (item ? radiusUnavailable(item, reports.data?.navigation?.modules_preview)
-    : !!plugins.data && !plugins.isError);
-  const showTabs = !!item && !unavailableRadius;
+  const outsideBeta = !!plugins.data && !plugins.isError && pluginOutsideBeta(pluginId, item, reports.data?.navigation?.modules_preview);
+  const showTabs = !!item && !outsideBeta;
   const settings = useQuery({ queryKey: ["plugin-settings", pluginId], queryFn: () => api.pluginSettings(pluginId), enabled: showTabs });
   const setup = useAgentSetup(Boolean(item && (access?.platform_owner || access?.capabilities.includes("access.manage"))));
   const canEdit = !!access && (access.platform_owner === true || access.subject.coarse_role === "admin");
@@ -79,16 +78,16 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
   const toggleLabel = t(radiusPlugin ? "pluginPage.radius.toggle" : "plugins.toggle");
   return <section className="sli-ds-report">
     <PageHeader title={title}
-      subtitle={unavailableRadius ? t("pluginPage.radius.betaUnavailable") : installStation && statusText
+      subtitle={outsideBeta ? t("pluginPage.radius.betaUnavailable") : installStation && statusText
         ? <a href="/app/agents">{statusText}</a> : statusText}
-      actions={item && !unavailableRadius && plugins.data?.can_manage && canEdit ? <Checkbox role="switch" aria-label={toggleLabel}
+      actions={item && !outsideBeta && plugins.data?.can_manage && canEdit ? <Checkbox role="switch" aria-label={toggleLabel}
         checked={item.enabled} disabled={change.isPending || !item.installed || (!item.enabled && (!item.configured || item.component_runtime !== "stopped"))}
         onChange={(event) => {
           const enabled = event.target.checked;
           if (enabled || window.confirm(t("pluginPage.confirmDisable", { name: title }))) change.mutate({ item, enabled });
         }}>{radiusPlugin ? toggleLabel : null}</Checkbox> : undefined}/>
     <PluginReadState loading={plugins.isLoading} error={plugins.error} retry={() => void plugins.refetch()}/>
-    {plugins.data && !plugins.isError && !item && !unavailableRadius ? <p role="status">{t("plugins.error.notFound")}</p> : null}
+    {plugins.data && !plugins.isError && !item && !outsideBeta ? <p role="status">{t("plugins.error.notFound")}</p> : null}
     {change.error ? <p role="alert">{t(change.error instanceof ApiResponseError && change.error.code === "plugin_not_configured" ? "plugins.error.notConfigured"
       : change.error instanceof ApiResponseError && change.error.code === "plugin_revision_conflict" ? "plugins.error.revisionConflict" : "plugins.changeFailed")}</p> : null}
     {showTabs && activeTab ? <Tabs active={activeTab} onChange={setTab} items={availableTabs.map((key) => ({ key, label: t(`pluginPage.tab.${key}`) }))}>

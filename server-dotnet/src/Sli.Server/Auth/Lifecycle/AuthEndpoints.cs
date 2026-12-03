@@ -20,6 +20,7 @@ public static class AuthEndpoints
         services.AddSingleton<IPasswordCodec, PasswordCodec>();
         services.AddScoped<ISessionLifecycle, SessionLifecycle>();
         services.AddScoped<ILoginService, LoginService>();
+        services.AddScoped<PasswordChange>();
         services.AddScoped<InitialAdminPassword>();
         return services;
     }
@@ -29,7 +30,8 @@ public static class AuthEndpoints
         endpoints.MapPost("/api/auth/login", (HttpContext context) => HandleAsync(context, context.RequestAborted, Operation.Login));
         endpoints.MapGet("/api/auth/me", (HttpContext context) => HandleAsync(context, context.RequestAborted, Operation.Me));
         endpoints.MapPost(LogoutApi, (HttpContext context) => HandleAsync(context, context.RequestAborted, Operation.Logout));
-        endpoints.MapPost(InitialAdminPassword.ChangeApi, (HttpContext context) => HandleAsync(context, context.RequestAborted, Operation.ChangePassword));
+        endpoints.MapPost(InitialAdminPassword.ChangeApi, (HttpContext context) => HandleAsync(context, context.RequestAborted, Operation.ChangeInitialPassword));
+        endpoints.MapPost("/api/auth/change-password", (HttpContext context) => HandleAsync(context, context.RequestAborted, Operation.ChangePassword));
         return endpoints;
     }
 
@@ -57,7 +59,7 @@ public static class AuthEndpoints
         await AuthResponse.ErrorAsync(context, "password_change_required", 403, context.RequestAborted);
     });
 
-    private enum Operation { Login, Me, Logout, ChangePassword }
+    private enum Operation { Login, Me, Logout, ChangeInitialPassword, ChangePassword }
 
     private static async Task HandleAsync(HttpContext context, CancellationToken ct, Operation operation)
     {
@@ -88,9 +90,9 @@ public static class AuthEndpoints
         }
         if (login && !policy.AuthRequired) { await AuthResponse.ErrorAsync(context, "authentication_not_enabled", 409, ct); return; }
         if (!policy.OriginAllowed(context, identity)) { await AuthResponse.ErrorAsync(context, "cross_origin_request_rejected", 403, ct); return; }
-        if (operation == Operation.ChangePassword)
+        if (operation == Operation.ChangeInitialPassword)
         {
-            await ChangePasswordAsync(context, transport, identity, ct);
+            await ChangeInitialPasswordAsync(context, transport, identity, ct);
             return;
         }
         if (logout)
@@ -107,12 +109,18 @@ public static class AuthEndpoints
         var admission = services.GetRequiredService<ISourceAdmission>().TryReserve(identity.Address);
         if (!admission.Allowed)
         {
-            await services.GetRequiredService<IAuthAudit>().WriteAsync(new("anonymous", null, "login", "throttled", identity.Address), ct);
+            if (login)
+                await services.GetRequiredService<IAuthAudit>().WriteAsync(new("anonymous", null, "login", "throttled", identity.Address), ct);
             await AuthResponse.ErrorAsync(context, "login_temporarily_locked", 429, ct, admission.RetryAfterSeconds);
             return;
         }
         try
         {
+            if (operation == Operation.ChangePassword)
+            {
+                await ChangePasswordAsync(context, identity, ct);
+                return;
+            }
             using var document = await AuthJsonBody.ReadAsync(context, ct);
             var payload = document.RootElement;
             var command = new LoginCommand(AuthJsonBody.CredentialString(payload, "username"), AuthJsonBody.CredentialString(payload, "password"),
@@ -134,10 +142,33 @@ public static class AuthEndpoints
                     await DomainHttp.WriteAsync(context, new { authenticated = true, principal = PublicPrincipal(result.Principal!) }, 200, ct);
             }
         }
+        catch (LoginThrottledException error) { await AuthResponse.ErrorAsync(context, "login_temporarily_locked", 429, ct, error.RetryAfterSeconds); }
         catch (AuthInputException error) { await AuthResponse.ErrorAsync(context, error.Code, error.StatusCode, ct); }
     }
 
-    private static async Task ChangePasswordAsync(HttpContext context, TransportGate transport, AuthRequestIdentity identity, CancellationToken ct)
+    private static async Task ChangePasswordAsync(HttpContext context, AuthRequestIdentity identity, CancellationToken ct)
+    {
+        var services = context.RequestServices;
+        var auth = await services.GetRequiredService<IPrincipalAuthenticator>().AuthenticateAsync(context, ct);
+        string? token = PrincipalAuthenticator.SessionTokenFromCookie(context.Request.Headers.Cookie.ToString());
+        if (auth.Principal is not { Type: "session", Id: > 0, Username: not null } principal
+            || string.IsNullOrEmpty(token) || InitialAdminPassword.IsRestricted(token))
+        {
+            await AuthResponse.ErrorAsync(context, auth.Failure?.Code ?? "authentication_required", auth.Failure?.StatusCode ?? 401, ct);
+            return;
+        }
+        using var document = await AuthJsonBody.ReadAsync(context, ct);
+        var payload = document.RootElement;
+        await services.GetRequiredService<PasswordChange>().ChangeAsync(principal, token,
+            StringField(payload, "current_password"), StringField(payload, "new_password"),
+            StringField(payload, "repeat_password"), identity.Address, ct);
+        await DomainHttp.WriteAsync(context, new { status = "ok" }, 200, ct);
+    }
+
+    private static string? StringField(JsonElement body, string name) =>
+        body.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    private static async Task ChangeInitialPasswordAsync(HttpContext context, TransportGate transport, AuthRequestIdentity identity, CancellationToken ct)
     {
         if (!transport.IsSecureTransport(context))
         {
@@ -150,10 +181,8 @@ public static class AuthEndpoints
             if (token is not null)
             {
                 using var document = await AuthJsonBody.ReadAsync(context, ct);
-                string? Field(string name) => document.RootElement.TryGetProperty(name, out var value)
-                    && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
                 var result = await context.RequestServices.GetRequiredService<InitialAdminPassword>()
-                    .ChangeAsync(token, Field("password"), Field("repeat"), identity.Address, ct);
+                    .ChangeAsync(token, StringField(document.RootElement, "password"), StringField(document.RootElement, "repeat"), identity.Address, ct);
                 if (result.Succeeded)
                 {
                     context.Response.Headers.SetCookie = Cookie(result.SessionToken!, 43200, true);

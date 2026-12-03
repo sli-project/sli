@@ -13,7 +13,7 @@ public static class NotificationSetupCommand
     [DllImport("libc", EntryPoint = "getgrnam")] private static extern IntPtr GetGroup(string name);
     public static async Task RefreshDeliveryAsync(string action, bool native, CancellationToken ct)
     {
-        if (!native || action is not ("token" or "bind" or "smtp_save")) return;
+        if (!native || action is not ("token" or "proxy" or "bind" or "smtp_save")) return;
         var start = new ProcessStartInfo("/usr/bin/systemctl") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
         start.ArgumentList.Add("restart"); start.ArgumentList.Add("sli-dotnet-notification-delivery.service");
         start.Environment.Clear(); start.Environment["PATH"] = "/usr/bin:/bin"; start.Environment["LC_ALL"] = "C";

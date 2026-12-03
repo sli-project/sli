@@ -43,6 +43,20 @@ internal sealed record TelegramBotSettings(string BaseUrl, string Token, string 
 }
 public static class TelegramSettingsReader
 {
+    internal static string ConfiguredProxy(JsonElement value, string? nativeDefault)
+    {
+        // Older native releases use the deployment value and ignore this field.
+        // A structured value distinguishes an explicit override from a legacy copy of the default.
+        string proxy = nativeDefault is not null
+            ? value.ValueKind == JsonValueKind.Object
+                ? value.EnumerateObject().Count() == 1 && value.TryGetProperty("override", out var configured)
+                    && configured.ValueKind == JsonValueKind.String ? configured.GetString()! : throw new FormatException()
+                : nativeDefault
+            : value.ValueKind == JsonValueKind.Undefined ? "" : value.GetString() ?? throw new FormatException();
+        try { return NotificationInput.Proxy(proxy); }
+        catch (NotificationException) { throw new FormatException(); }
+    }
+
     public static TelegramSettings Read(long userId,Func<string,string?> get,Func<string,byte[]> read)
     {
         var settings = ReadBot(get, read);
@@ -74,8 +88,8 @@ public static class TelegramSettingsReader
             else
                 bindings.Remove(userId);
         }
-        string proxy=get("SLI_DEPLOYMENT_MODE")=="native" ? get("SLI_NOTIFICATION_PROXY") ?? "" : root.TryGetProperty("proxy_url",out var pv) ? pv.GetString() ?? throw new FormatException() : "";
-        ValidateProxy(proxy);
+        root.TryGetProperty("proxy_url", out var proxyValue);
+        string proxy = ConfiguredProxy(proxyValue, get("SLI_DEPLOYMENT_MODE") == "native" ? get("SLI_NOTIFICATION_PROXY") ?? "" : null);
         if(!string.IsNullOrEmpty(get("SLI_NOTIFICATION_TELEGRAM_TOKEN")))throw new FormatException();
         var tokenPath=get("SLI_NOTIFICATION_TELEGRAM_TOKEN_FILE") ?? throw new FormatException();
         var bytes=read(tokenPath);if(bytes.Length>65536)throw new FormatException();

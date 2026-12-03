@@ -43,6 +43,7 @@ function journal({
   };
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input), window.location.origin);
+    if (url.pathname === "/api/v1/table-views/events.journal") return Response.json({ item: {} });
     requests.push(url);
     const params = url.searchParams;
     const isData = url.pathname.endsWith("/data");

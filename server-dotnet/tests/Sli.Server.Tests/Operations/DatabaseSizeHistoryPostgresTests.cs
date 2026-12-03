@@ -56,17 +56,25 @@ public sealed class DatabaseSizeHistoryPostgresTests
         }
 
         long firstSize = await Capture(start);
+        Assert.Null(files.Read(StorageLifecycleWorker.DatabaseUsageFile)!["oldest_hot_utc"]);
         await using (var db = new NpgsqlConnection(fixture.Pg.ConnectionString))
         {
             await db.OpenAsync(ct);
             await PostCollectionPostgres.Sql(db, """
                 create table synthetic_size_growth as
-                select n, md5(n::text) as payload from generate_series(1, 100000) as source(n)
+                select n, md5(n::text) as payload from generate_series(1, 100000) as source(n);
+                select public.create_event_storage_partitions(date '2026-11-04', date '2026-11-05');
+                insert into public.event_hot
+                    (event_id, time_created_utc, event_kind, domain_id, computer, method, outcome, fields)
+                values (1, '2026-11-05 03:00:00+00', 4624, 1, 'dc.example.test', '{}', '{}', '{}');
                 """, ct);
         }
         DateTime secondAt = start.AddHours(6);
         long secondSize = await Capture(secondAt);
         Assert.True(firstSize > 0 && secondSize > firstSize);
+        var hotSample = files.Read(StorageLifecycleWorker.DatabaseUsageFile)!;
+        Assert.True(hotSample["hot_bytes"]!.GetValue<long>() > 0);
+        Assert.Equal(start, DateTimeOffset.Parse(hotSample["oldest_hot_utc"]!.GetValue<string>()).UtcDateTime);
         Assert.Equal(secondSize, await Capture(secondAt.AddMinutes(1)));
 
         var settings = new Dictionary<string, string?>

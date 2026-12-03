@@ -8,6 +8,13 @@ internal sealed class LifecycleConfiguration
         Sli.Server.Storage.EventReports.EventReadService.ShortReadsSetting(
             get("Sli:Storage:ShortEventReads") ?? get("Sli__Storage__ShortEventReads"));
 
+    internal static int? EventRetentionDays(Func<string, string?> get, string name, int fallback)
+    {
+        string? value = get("Sli:Storage:" + name) ?? get("Sli__Storage__" + name);
+        return value is null ? fallback
+            : int.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int days) && days > 0 ? days : null;
+    }
+
     readonly Func<string, string?> environment;
     readonly Dictionary<string, string> fallback = new(StringComparer.Ordinal);
     internal LifecycleConfiguration(string root, Func<string, string?> environment)

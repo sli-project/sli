@@ -20,7 +20,7 @@ import { AgentEventlogDiagnostics } from "./agent-eventlog-diagnostics";
 import { AgentSequenceRecovery } from "./agent-sequence-recovery";
 import { AgentConsoleEnrollment } from "./agent-console-enrollment";
 import { collectionDiagnosis, missingAuditSetting } from "./collection-diagnosis";
-import { agentAvailability, agentCounts, agentObservations, isSilentAgent, useAgentSetup, type AgentObservation } from "./agent-state";
+import { agentAvailability, agentCounts, agentObservations, isApplyingCollectionPolicy, isSilentAgent, useAgentSetup, type AgentObservation } from "./agent-state";
 import { statusSources } from "./status-view";
 
 export function AgentsPage() {
@@ -97,6 +97,7 @@ function agentUpdateState(update: NonNullable<AgentItem["update"]>): string {
 function agentCollectionState(agent: AgentItem, timeZone: string, observed?: AgentObservation, source?: ReturnType<typeof statusSources>[number]):
   { state: string; action: string; href?: string } {
   if (agent.status !== "active") return { state: t("agents.disabled"), action: EMPTY_VALUE };
+  if (isApplyingCollectionPolicy(agent)) return { state: t("agents.collectionApplying"), action: EMPTY_VALUE };
   const availability = agentAvailability(observed ?? agent);
   if (availability.state === "offline") {
     const state = availability.since ? t("agents.silentSince", { date: formatDateTime(availability.since, timeZone, { withYear: false }) }) : t("agents.notConnected");
@@ -235,10 +236,14 @@ function AgentsContent() {
   const rejections = inventory.data?.pages[0]?.rejected_enrollments ?? [];
   const groups = {
     all: [...items.filter((item) => item.status === "active"), ...rejections],
-    silent: items.filter((item) => item.status === "active" && isSilentAgent(observed(item) ?? item)),
+    silent: items.filter((item) => item.status === "active" && !isApplyingCollectionPolicy(item) && isSilentAgent(observed(item) ?? item)),
     auditOff: items.filter((item) => item.status === "active" && (auditDisabled(item) ?? 0) > 0),
     disabled: items.filter((item) => item.status !== "active"),
   };
+  const pendingFromOlderRead = items.filter((item) => {
+    const observation = observed(item);
+    return isApplyingCollectionPolicy(item) && !!observation && isSilentAgent(observation);
+  }).length;
   const columns: TableColumn<InventoryRow>[] = [
     { key: "host_name", label: t("agents.hostName"), render: (row) => "reason" in row ? row.reported_hostname || EMPTY_VALUE : agentHostName(row) },
     { key: "agent_version", label: t("agents.version"), render: (row) => "reason" in row ? EMPTY_VALUE : row.agent_version || EMPTY_VALUE },
@@ -262,6 +267,7 @@ function AgentsContent() {
     } },
     { key: "windows_audit", label: t("agents.windowsAudit"), render: (agent) => {
       if ("reason" in agent) return EMPTY_VALUE;
+      if (isApplyingCollectionPolicy(agent)) return t("agents.collectionApplying");
       const count = auditDisabled(agent);
       return dcAuditFailure(agent) ?? (count === null ? "—" : count ? t("agents.auditDisabledCount", { count }) : t("agents.auditConfigured"));
     } },
@@ -283,10 +289,12 @@ function AgentsContent() {
     <PageHeader title={t("agents.title")} actions={addButton}/>
     <FilterChips label={t("agents.title")} value={filter}
       items={quickFilters.map((key) => ({ key, label: t(`agents.quick.${key}`), count: String(key === "all" ? counts?.total ?? groups.all.length - rejections.length
-        : key === "silent" ? counts?.silent ?? groups.silent.length : groups[key].length) }))}
+        : key === "silent" ? counts ? counts.silent - pendingFromOlderRead : groups.silent.length : groups[key].length) }))}
       onChange={(key) => { const next = quickFilters.find((item) => item === key); if (next) setQuickFilter(next); }}/>
     {inventory.isLoading ? <StateView state="loading"/> : inventory.isLoadingError ? <div><p role="alert">{t("agents.loadError")}</p><button className="sli-ds-button" onClick={() => void inventory.refetch()}>{t("state.retry")}</button></div>
-      : groups[filter].length ? <div className="sli-ds-report__views"><DataTable key={filter} localPagination columns={columns} rows={groups[filter]}
+      : groups[filter].length ? <div className="sli-ds-report__views"><DataTable key={filter} localPagination rows={groups[filter]}
+        preferenceKey="admin.agents" density="standard" densityOptions={["compact", "standard"]}
+        columns={columns.map((column) => ({ ...column, hiddenByDefault: column.key === "host_name" ? undefined : false }))}
         rowKey={(row) => "reason" in row ? `enrollment-${row.id}` : row.id} canActivateRow={(row) => !("reason" in row)}
         onRowClick={(row) => { action.reset(); setCardTab("status"); setSelectedId(row.id); }} selectedKey={selectedId} caption={t("agents.title")} footerControls={more}/></div>
       : more ?? (items.length || rejections.length ? <p>{t("agents.noMatches")}</p>
@@ -316,7 +324,8 @@ function AgentsContent() {
               disabled={selected.status !== "active" || action.isPending}
               onChange={(role) => { if (role && role !== computerRole(selected)) action.mutate({ kind: "role", body: { agent_id: selected.id, machine_role: role } }); }}/> },
         ]}/>
-        {selectedState && selectedState.action !== EMPTY_VALUE ? <p>{selectedState.state}. {collectionAction(selectedState)}</p> : null}
+        {isApplyingCollectionPolicy(selected) ? <p role="status">{t("agents.collectionApplying")}</p>
+          : selectedState && selectedState.action !== EMPTY_VALUE ? <p>{selectedState.state}. {collectionAction(selectedState)}</p> : null}
         {computerRole(selected) === "file_server" ? <a href="/app/report/file-audit.overview?tab=overview">{t("file-audit.screen.overview")}</a> : null}
         <AgentRemovalStatus removal={selected.removal}/>
         {selected.rights_probe.pending ? <p role="status">{t("agents.probePending")}</p> : null}
@@ -324,6 +333,7 @@ function AgentsContent() {
         {selected.certificates.length ? <AgentTechnicalDetails key={`technical:${selected.id}`} agent={selected} timeZone={timeZone}/> : null}
       </section> : null}
       {activeCardTab === "collection" ? <section>
+        {isApplyingCollectionPolicy(selected) ? <p role="status">{t("agents.collectionApplying")}</p> : null}
         <AgentCollectionControls key={selected.id} agent={selected} busy={action.isPending} timeZone={timeZone}
           save={(body) => action.mutateAsync({ kind: "policy", body })} openPasswordDomain={selected.id === agentId && openPasswordDomain}/>
         {selected.eventlog_diagnostics?.items.length ? <AgentEventlogDiagnostics agent={selected} timeZone={timeZone}/> : null}

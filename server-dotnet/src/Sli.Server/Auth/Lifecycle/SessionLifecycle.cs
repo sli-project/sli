@@ -9,6 +9,7 @@ public interface ISessionLifecycle
 {
     Task<string?> IssueForPasswordAsync(Principal principal, string hash, bool remember, CancellationToken ct);
     Task RevokeAsync(string? token, CancellationToken ct);
+    Task RevokeOthersAsync(NpgsqlTransaction transaction, long userId, string keepToken, CancellationToken ct);
 }
 
 public sealed class SessionLifecycle(IPostgresConnectionFactory connections, ICredentialTokens tokens,
@@ -57,5 +58,16 @@ public sealed class SessionLifecycle(IPostgresConnectionFactory connections, ICr
         int revoked = await command.ExecuteNonQueryAsync(ct);
         accessCache?.Invalidate();
         return revoked;
+    }
+
+    public async Task RevokeOthersAsync(NpgsqlTransaction transaction, long userId, string keepToken, CancellationToken ct)
+    {
+        await using var command = new NpgsqlCommand("""
+            update auth_sessions set revoked_at=now()
+            where user_id=@id and token_hash<>@keep and revoked_at is null
+            """, transaction.Connection, transaction);
+        command.Parameters.AddWithValue("id", userId);
+        command.Parameters.AddWithValue("keep", InitialAdminPassword.SessionDigest(tokens, keepToken));
+        await command.ExecuteNonQueryAsync(ct);
     }
 }

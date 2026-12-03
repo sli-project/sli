@@ -52,13 +52,8 @@ public sealed class InitialAdminPassword(IPostgresConnectionFactory connections,
             principal = new("session", reader.GetInt64(0), "admin", Username: reader.GetString(1));
             oldHash = reader.GetString(2)[HashPrefix.Length..];
         }
-        if (password is null || password != repeat || password.Contains('\0')
-            || password.EnumerateRunes().Take(4097).Count() is < 12 or > 4096)
-            throw new AuthInputException("new_password_invalid", 400);
-        if (passwords.Verify(oldHash, password).Valid)
-            throw new AuthInputException("initial_password_reused", 400);
-
-        string hash = passwords.Hash(password);
+        if (password != repeat) throw new AuthInputException("new_password_invalid");
+        string hash = HashReplacement(passwords, oldHash, password);
         await using var update = new NpgsqlCommand("""
             update auth_users set password_hash=@hash, updated_at=now(),
                 previous_login_at=last_login_at, last_login_at=now() where id=@id;
@@ -72,6 +67,15 @@ public sealed class InitialAdminPassword(IPostgresConnectionFactory connections,
 
         string? session = await sessions.IssueForPasswordAsync(principal, hash, false, ct);
         return new(principal, session);
+    }
+
+    internal static string HashReplacement(IPasswordCodec passwords, string oldHash, string? password)
+    {
+        if (password is null || password.Contains('\0') || password.EnumerateRunes().Take(4097).Count() is < 12 or > 4096)
+            throw new AuthInputException("new_password_invalid");
+        if (passwords.Verify(oldHash, password).Valid)
+            throw new AuthInputException("initial_password_reused");
+        return passwords.Hash(password);
     }
 
     private NpgsqlCommand SelectPending(NpgsqlConnection connection, NpgsqlTransaction? transaction, string token)

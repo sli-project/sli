@@ -114,14 +114,14 @@ export function DetailSection({ definition, detail, row, baseParams }: {
 
   return <section aria-label={detail.title} className="sli-ds-report__views">
     <h3 style={{ margin: 0 }}>{detail.title}</h3>
-    {inlineRows ? (inlineRows.length ? <DataTable caption={detail.title} columns={columns} rows={inlineRows} rowKey={rowKey} onRowClick={pick} selectedKey={chosen ? rowKey(chosen) : null}/> : empty)
+    {inlineRows ? (inlineRows.length ? <DataTable caption={detail.title} preferenceKey={`${definition.key}.detail`} columns={columns} rows={inlineRows} rowKey={rowKey} onRowClick={pick} selectedKey={chosen ? rowKey(chosen) : null}/> : empty)
       : query.isLoading ? <StateView state="loading"/>
       : query.error && !rows.length ? <ReportState state="error" subject={detail.title} onRetry={() => void query.refetch()}/>
       : first && first.state !== "ok" && first.state !== "empty" && (!rows.length || first.state === "denied" || first.state === "error" || first.state === "not_collected") ? <ReportState state={first.state} subject={detail.title} details={problemQueue ? undefined : first.state_details} onRetry={() => void query.refetch()}/>
       : !rows.length ? empty
       : <>
         {!problemQueue && first && first.state !== "ok" && first.state !== "empty" ? <ReportState state={first.state} details={first.state_details} compact/> : null}
-        <DataTable caption={detail.title} columns={columns} rows={rows} rowKey={rowKey} onRowClick={pick} selectedKey={chosen ? rowKey(chosen) : null}
+        <DataTable caption={detail.title} preferenceKey={`${definition.key}.detail`} columns={columns} rows={rows} rowKey={rowKey} onRowClick={pick} selectedKey={chosen ? rowKey(chosen) : null}
           total={total ?? undefined} hasMore={Boolean(query.hasNextPage) && !query.isFetchNextPageError} loadingMore={query.isFetchingNextPage} onLoadMore={() => void query.fetchNextPage()}/>
         {query.isFetchNextPageError ? <ReportState state="error" subject={detail.title} onRetry={() => void query.fetchNextPage()}/> : null}
       </>}

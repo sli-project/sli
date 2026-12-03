@@ -6,7 +6,7 @@ namespace Sli.Server.Storage.Lifecycle;
 
 internal interface ILifecycleSession : IAsyncDisposable
 {
-    Task<long> ReadDatabaseSizeAsync(CancellationToken ct);
+    Task<(long Bytes, long? HotBytes, DateTime? OldestHot)> ReadDatabaseSizeAsync(CancellationToken ct);
     Task<JsonObject> ExpirePartitionsAsync(DateTime now, int batch, CancellationToken ct);
     Task PruneAccountCheckRowsAsync(Action<JsonObject, bool> progress, CancellationToken ct);
     Task<bool> TryLockAsync(string name, CancellationToken ct);
@@ -192,9 +192,9 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
     {
         try
         {
-            long bytes = await session.ReadDatabaseSizeAsync(ct);
+            var (bytes, hotBytes, oldestHot) = await session.ReadDatabaseSizeAsync(ct);
             await session.EnsureLocksAsync(ct);
-            files.Write(DatabaseUsageFile, DatabaseSizeHistory.Record(files, Now, bytes, readVolume?.Invoke()));
+            files.Write(DatabaseUsageFile, DatabaseSizeHistory.Record(files, Now, bytes, readVolume?.Invoke(), hotBytes, oldestHot));
         }
         catch (Exception e) when (!ct.IsCancellationRequested
             && e is (NpgsqlException or TimeoutException or IOException or UnauthorizedAccessException or InvalidDataException or OperationCanceledException))

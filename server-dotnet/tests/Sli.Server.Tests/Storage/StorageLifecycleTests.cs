@@ -28,10 +28,10 @@ public sealed class StorageLifecycleTests
         internal Action<JsonObject>? OnHeartbeat;
         internal Func<Task<long>> DatabaseSize = () => Task.FromResult(1024L);
         internal int DatabaseSizeReads;
-        public Task<long> ReadDatabaseSizeAsync(CancellationToken ct)
+        public async Task<(long Bytes, long? HotBytes, DateTime? OldestHot)> ReadDatabaseSizeAsync(CancellationToken ct)
         {
             DatabaseSizeReads++;
-            return DatabaseSize();
+            return (await DatabaseSize(), null, null);
         }
         public Task<bool> TryLockAsync(string name, CancellationToken ct) => Task.FromResult(ProcessLock);
         public Task EnsureLocksAsync(CancellationToken ct) { if (LostLock) throw new LifecycleBlocked("storage_lifecycle_lock_lost"); return Task.CompletedTask; }

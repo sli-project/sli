@@ -34,6 +34,7 @@ let radiusSources: Array<{ source_instance_id: string; source_state: string }>;
 let client: QueryClient;
 let pluginStates: Record<string, Partial<PluginState>>;
 let agentCollection: AgentCollectionHealth | undefined;
+let setupDomains: Array<{ fqdn: string; is_archived?: boolean }>;
 let setupSources: Array<{ pack_id: string; enabled: boolean; data_state: string;
   instances?: Array<{ source_instance_id: string; last_data_utc: string | null; data_state: string }> }>;
 const plugin = (plugin_id: string) => ({ plugin_id, installed: true, configured: plugin_id !== "sli.remote-access", enabled: plugin_id !== "sli.remote-access",
@@ -46,6 +47,7 @@ const plugin = (plugin_id: string) => ({ plugin_id, installed: true, configured:
 beforeEach(() => {
   settings = original(); requests = []; rejectKey = ""; denySettings = false; radiusSources = []; sigmaEnabled = true;
   pluginStates = {}; setupSources = []; agentCollection = undefined;
+  setupDomains = [{ fqdn: "example.test" }];
   sigmaRulesAvailable = true; sigmaReadFailed = false; sigmaMatches = 4;
   access.subject.coarse_role = "admin"; access.platform_owner = true;
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
@@ -74,7 +76,7 @@ beforeEach(() => {
       { fqdn: "one.example.invalid", observed_at_utc: "2026-10-29T01:00:00Z" }, { fqdn: "two.example.invalid", observed_at_utc: null },
     ], domain_controllers: [{ hostname: "DC-01", domain: "one.example.invalid", enabled: true }, { hostname: "DC-02", domain: "two.example.invalid", enabled: true }] });
     if (path === "/api/v1/admin/agents") return json({ items: [] });
-    if (path === "/api/v1/setup/domains") return json({ items: [{ fqdn: "example.test" }] });
+    if (path === "/api/v1/setup/domains") return json({ items: setupDomains });
     if (path === "/api/v1/domains") return json({ items: [{ id: 1, display_name: "example.test" }] });
     if (path.startsWith("/api/v2/reports/ad.users.v2/data?")) return json({ items: [] });
     if (path.startsWith("/api/v2/reports/workstations.overview/data?")) return json({
@@ -118,6 +120,34 @@ async function openSettings() {
   return screen.findByRole("spinbutton", { name: t("plugins.sli.ad.settings.ad.inactivity_days.label") });
 }
 const writes = () => requests.filter((request) => request.method === "PUT");
+
+it("shows the sole active report domain as text", async () => {
+  setupDomains.push({ fqdn: "archived.example.test", is_archived: true });
+  mount();
+  await openSettings();
+  const field = screen.getByText(t("plugins.sli.ad.settings.reports.domain_fqdn.label")).closest(".sli-ds-field")!;
+  expect(await within(field as HTMLElement).findByText("example.test")).toBeTruthy();
+  expect(within(field as HTMLElement).queryByText(t("plugins.sli.ad.settings.reports.domain_fqdn.help"))).toBeNull();
+  expect(field.querySelector("button, select")).toBeNull();
+  expect(field.textContent).not.toContain("—");
+  expect(writes()).toEqual([]);
+});
+
+it("defaults to the first active report domain and saves a different choice", async () => {
+  setupDomains.push({ fqdn: "second.example.test" }, { fqdn: "archived.example.test", is_archived: true });
+  mount();
+  await openSettings();
+  const selector = await screen.findByRole("button", { name: /Домен отчётов/ });
+  expect(selector.textContent?.trim()).toBe("example.test");
+  expect(screen.getByText(t("plugins.sli.ad.settings.reports.domain_fqdn.help"))).toBeTruthy();
+  await userEvent.click(selector);
+  const listbox = await screen.findByRole("listbox");
+  expect(within(listbox).getAllByRole("option").map(option => option.textContent?.trim())).toEqual(["example.test", "second.example.test"]);
+  await userEvent.click(within(listbox).getByRole("option", { name: "second.example.test" }));
+  fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+  await screen.findByText(/Сохранено в \d\d:\d\d/);
+  expect(writes().map(request => request.body)).toEqual([{ key: "reports.domain_fqdn", value: "second.example.test" }]);
+});
 
 it("opens Sigma rules directly and shows what each rule detects", async () => {
   mount("sli.sigma");
@@ -337,7 +367,7 @@ it("renders actual AD schema labels, help, defaults and collapsed advanced setti
   expect(screen.getByText(t("plugins.sli.ad.settings.ad.inactivity_days.help"))).toBeTruthy();
   expect(screen.getByText("Расширенные").closest("details")?.open).toBe(false);
   expect(screen.getByText("По умолчанию: 180")).toBeTruthy();
-  expect(screen.getByText("По умолчанию: —")).toBeTruthy();
+  expect(screen.queryByText("По умолчанию: —")).toBeNull();
   expect(screen.queryByRole("button", { name: "Вернуть по умолчанию" })).toBeNull();
   expect(screen.queryByRole("spinbutton", { name: "История изменений, дней" })).toBeNull();
   expect(screen.getByRole("link", { name: t("operations.history.storageLink") }).getAttribute("href")).toBe("/app/operations#history-retention");
