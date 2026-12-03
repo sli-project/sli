@@ -57,7 +57,7 @@ it("shows every step with its live state, details and manual hints", async () =>
   expect(screen.getByText("docs/ADMIN_GUIDE.md")).toBeTruthy();
   expect(screen.getByText("docs/ADMIN_GUIDE.md").closest("details")?.open).toBe(false);
   expect(screen.getByRole("heading", { name: /Первый сбор/ })).toBeTruthy();
-  expect((screen.getByRole("link", { name: t("platformSettings.page.title") }) as HTMLAnchorElement).getAttribute("href")).toBe("/app/platform-settings");
+  expect((screen.getByRole("link", { name: t("plugins.ad") }) as HTMLAnchorElement).getAttribute("href")).toBe("/app/platform-settings");
 });
 
 it("never offers to start collection or to change data", async () => {
@@ -548,7 +548,7 @@ it.each(["ru", "en"] as const)("names setup navigation destinations while preser
       agent_collection: { state: "unknown", active_agents: 0, current_agents: 0, items: [] },
     });
     mount();
-    expect((await screen.findByRole("link", { name: t("platformSettings.page.title") })).getAttribute("href")).toBe("/app/platform-settings");
+    expect((await screen.findByRole("link", { name: t("plugins.ad") })).getAttribute("href")).toBe("/app/platform-settings");
     expect(screen.getByRole("link", { name: t("shell.adminNav.status") }).getAttribute("href")).toBe("/app/admin/status");
     expect(screen.getAllByRole("link", { name: t("agents.title") }).map((link) => link.getAttribute("href"))).toEqual(["/app/agents"]);
     expect(screen.queryByRole("link", { name: t("setup.step.openPage") })).toBeNull();

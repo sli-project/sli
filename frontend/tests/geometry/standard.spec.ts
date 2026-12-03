@@ -26,6 +26,7 @@ const catalog: ReportDefinitionDto[] = readJson('../../../server-dotnet/src/Sli.
 const ad: Record<string, { declaration: ReportDefinitionDto }> = readJson('../../../server-dotnet/src/Sli.Server/Ad/report-definitions.json');
 const gpo: { declaration: ReportDefinitionDto } = readJson('../../../server-dotnet/src/Sli.Server/Gpo/declaration.json');
 const navigation = readJson('../../../config/navigation_v3.json');
+const adSettings = readJson('../../../config/plugin_settings_schema/sli.ad.settings.json');
 const observed = '2026-11-10T12:00:00Z';
 const userReviewReason = { key: 'locked_out', label: 'Учётная запись заблокирована', severity: 'high' };
 const userDeviationLabel = 'Заблокирована';
@@ -99,7 +100,7 @@ function resultFor(definition: ReportDefinitionDto, count = 60): ReportResultDto
 }
 
 async function installStandardFixtures(page: Page, count = 60, firstProblemEvidence = 1, preferences: {
-  locale: string; theme: string; computerObjects?: boolean;
+  locale: string; theme: string; computerObjects?: boolean; settings?: boolean;
 } = { locale: 'ru', theme: 'light' }) {
   const unexpected: string[] = [];
   const tableView = createTableViewFixture();
@@ -120,16 +121,28 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
     const problemDetail = pathname.match(/^\/api\/v2\/reports\/security\.problems\/rows\/([12])\/detail$/);
     let body: unknown;
     let status = 200;
+    const settingsCapabilities = preferences.settings ? ['access.manage'] : [];
     if (pathname === '/api/v1/ui/bootstrap') body = { api_version: 'v1', effective_role: 'admin',
-      principal: { username: 'synthetic.operator', role: 'admin' }, capabilities: ['operations.view', 'investigations.manage'], navigation: [] };
-    else if (pathname === '/api/v1/access/effective') body = { subject: { type: 'user', id: 1, username: 'synthetic.operator' },
-      platform_owner: false, capabilities: ['operations.view', 'problem.view', 'investigations.manage',
+      principal: { username: 'synthetic.operator', role: 'admin' }, capabilities: ['operations.view', 'investigations.manage', ...settingsCapabilities], navigation: [] };
+    else if (pathname === '/api/v1/access/effective') body = { subject: { type: 'user', id: 1, username: 'synthetic.operator', coarse_role: 'admin' },
+      platform_owner: false, capabilities: ['operations.view', 'problem.view', 'investigations.manage', ...settingsCapabilities,
         ...(preferences.computerObjects ? ['objects.computers'] : [])],
       reports: [...screens.map(({ key }) => ({ report_key: key, allowed: true })), { report_key: 'ad.computer-logons', allowed: true }] };
     else if (pathname === '/api/v2/reports') body = { contract_id: 'sli.report-catalog.v2', navigation, items: [] };
     else if (pathname === '/api/v1/overview') body = { collection_freshness: { state: 'partial' } };
     else if (pathname === '/api/v1/domains') body = { items: [{ id: 1, display_name: 'example.test',
       freshness: { snapshot_state: 'partial', observed_at_utc: observed } }] };
+    else if (preferences.settings && pathname === '/api/v1/plugins') body = { items: [{ plugin_id: 'sli.ad', installed: true, configured: true, enabled: true }] };
+    else if (preferences.settings && pathname === '/api/plugins/sli.ad/settings') body = {
+      plugin_id: 'sli.ad', schema: adSettings.settings, rules: adSettings.rules, sources: {},
+      values: Object.fromEntries(Object.entries(adSettings.settings.properties).map(([key, node]) => [key, (node as { default: unknown }).default])),
+    };
+    else if (preferences.settings && pathname === '/api/v1/setup/status') body = { sources: [], domains: [], domain_controllers: [] };
+    else if (preferences.settings && pathname === '/api/v1/setup/domains') body = { items: [{ fqdn: 'example.test' }] };
+    else if (preferences.settings && pathname === '/api/v1/platform-settings') body = { items: [
+      { key: 'server.timezone', value: 'UTC' },
+      { key: 'security.working_time', value: JSON.stringify({ timezone: 'Asia/Novosibirsk', weekdays: [0, 1, 2, 3, 4], start: '09:00', end: '18:00', excluded_dates: [], exceptions: [] }) },
+    ] };
     else if (pathname === '/api/findings/risk-responsibles' && route.request().method() === 'GET') {
       body = { items: [] };
     }
@@ -726,5 +739,53 @@ test('Earlier journal events show the account and source reported by Windows', a
   await expect(table.getByRole('cell', { name: 'test.operator' })).toBeVisible();
   await expect(table.getByRole('cell', { name: 'ws.example.test' })).toBeVisible();
   await testInfo.attach('earlier-event-context.png', { body: await page.screenshot(), contentType: 'image/png' });
+  expect(unexpected).toEqual([]);
+});
+
+test('AD settings and working hours are reachable from their entry points', async ({ page }, testInfo) => {
+  const evidence = process.env.SLI_UX1_SCREENSHOTS;
+  const { unexpected } = await installStandardFixtures(page, 0, 1, { locale: 'ru', theme: 'light', settings: true });
+  const report = definitions.get('ad.infrastructure')!;
+  await page.route(url => url.pathname === '/api/v2/reports/ad.infrastructure/data' && url.searchParams.get('tab') === 'controls', route => route.fulfill({ json: {
+    ...resultFor(report, 0), state: 'ok', items: [{ row_id: 'password-age', control_id: 'password.maximum_age', entity_type: 'password_policy',
+      domain_id: 1, domain_name: 'example.test', label: 'Максимальный возраст пароля', actual_value: '100.00:00:00',
+      expected_condition: '≤ 90 дней', qualification: 'failed', authority: 'report_rule_v1', observed_at_utc: observed },
+    { row_id: 'ldap-signing', control_id: 'domain.ldap_signing', entity_type: 'domain', entity_name: 'example.test',
+      label: 'Подписывание LDAP', actual_text: 'Обязательно', expected_condition: 'Подписывание обязательно',
+      qualification: 'passed', authority: 'report_rule_v1', observed_at_utc: observed }],
+  } }));
+  const capture = async (name: string) => {
+    const widths = [];
+    for (const width of [1440, 1024]) {
+      await page.setViewportSize({ width, height: 900 });
+      const scroll = await page.evaluate(() => document.documentElement.scrollWidth);
+      expect(scroll).toBeLessThanOrEqual(width + 1);
+      widths.push({ viewport: width, document: scroll });
+    }
+    await testInfo.attach(`${name}.json`, { body: JSON.stringify(widths), contentType: 'application/json' });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    if (evidence) await page.screenshot({ path: `${evidence}/after-${name}.png`, fullPage: true });
+  };
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/ui/bootstrap'),
+    page.goto('/app/report/ad.infrastructure?domain=1'),
+  ]);
+  await expect(page.getByRole('cell', { name: /≤ 90 дней/ })).toBeVisible();
+  await capture('ad-state');
+  await page.getByRole('link', { name: 'Изменить порог' }).click();
+  await expect(page.getByRole('spinbutton', { name: /Максимальный возраст пароля/ })).toBeFocused({ timeout: 15_000 });
+  await expect(page.getByRole('tab', { name: 'Настройки', selected: true })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Active Directory', exact: true })).toHaveAttribute('aria-current', 'page');
+  await capture('ad-settings');
+  await page.goto('/app/platform-settings');
+  await expect(page).toHaveURL(/\/app\/admin\/plugins\/sli\.ad\?tab=settings$/);
+  await expect(page.getByRole('tab', { name: 'Настройки', selected: true })).toBeVisible();
+  await page.goto('/app/settings#working-time');
+  await expect(page.getByRole('heading', { name: 'Язык и время' })).toBeVisible();
+  await expect(page.getByText('Время сбора снимков', { exact: true })).toBeVisible();
+  const workingHours = page.getByRole('region', { name: 'Рабочее время' });
+  await expect(workingHours).toBeFocused();
+  await expect(workingHours.getByRole('combobox', { name: 'Часовой пояс' })).toHaveValue('UTC+7, Новосибирск');
+  await capture('language-time');
   expect(unexpected).toEqual([]);
 });

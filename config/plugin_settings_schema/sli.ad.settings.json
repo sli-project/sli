@@ -147,6 +147,17 @@
         "ad.service_account_exceptions"
       ],
       "core_settings": []
+    },
+    {
+      "rule_id": "distributed_password_spray",
+      "name": "plugins.sli.ad.rules.distributed_password_spray.name",
+      "settings": [
+        "windows_auth.distributed_window_hours",
+        "windows_auth.distributed_min_accounts",
+        "windows_auth.distributed_min_sources",
+        "windows_auth.distributed_max_failures_per_account"
+      ],
+      "core_settings": []
     }
   ],
   "permissions": [

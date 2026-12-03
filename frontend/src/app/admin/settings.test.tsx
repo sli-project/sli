@@ -143,3 +143,43 @@ it("saves the server schedule time zone through platform settings", async () => 
   expect(input.textContent).toMatch(/^UTC\+[12], Берлин$/);
   expect((screen.getByRole("combobox", { name: t("operations.settings.tz_title") }) as HTMLInputElement).value).toBe("UTC");
 });
+
+it("saves working hours independently and clears them across reloads", async () => {
+  state.bootstrap.mockResolvedValue({ principal: { role: "admin" }, capabilities: ["access.manage"] });
+  const key = "security.working_time";
+  let stored = "";
+  state.settings.mockImplementation(async () => ({ items: [{ key, value: stored }] }));
+  state.saveSetting.mockImplementation(async (savedKey, value) => {
+    stored = value;
+    return { item: { key: savedKey, value } };
+  });
+  const schedule = () => screen.findByRole("region", { name: "Рабочее время" });
+  renderProfile();
+  let form = within(await schedule());
+  const zone = form.getByRole("combobox", { name: t("operations.settings.tz_title") });
+  expect(zone).toHaveProperty("value", "UTC");
+  await userEvent.click(zone);
+  fireEvent.change(zone, { target: { value: "Europe/Berlin" } });
+  const option = await screen.findByRole("option", { name: /UTC\+[12], Берлин/ });
+  await userEvent.click(option);
+  await userEvent.click(form.getByRole("checkbox", { name: t("platformSettings.day.mon") }));
+  fireEvent.change(form.getByLabelText("С"), { target: { value: "09:00" } });
+  fireEvent.change(form.getByLabelText("До"), { target: { value: "18:00" } });
+  await userEvent.click(form.getByRole("button", { name: t("operations.settings.save") }));
+  await form.findByRole("status");
+  expect(JSON.parse(stored)).toMatchObject({ timezone: "Europe/Berlin", weekdays: [0], start: "09:00", end: "18:00" });
+
+  cleanup(); renderProfile();
+  form = within(await schedule());
+  expect(form.getByLabelText("С")).toHaveProperty("value", "09:00");
+  expect(form.getByRole("checkbox", { name: t("platformSettings.day.mon") })).toHaveProperty("checked", true);
+  await userEvent.click(form.getByRole("button", { name: "Очистить" }));
+  await form.findByRole("status");
+  expect(stored).toBe("null");
+
+  cleanup(); renderProfile();
+  form = within(await schedule());
+  expect(form.getByLabelText("С")).toHaveProperty("value", "");
+  expect(form.getByRole("checkbox", { name: t("platformSettings.day.mon") })).toHaveProperty("checked", false);
+  expect(form.getByRole("combobox", { name: t("operations.settings.tz_title") })).toHaveProperty("value", "UTC");
+});

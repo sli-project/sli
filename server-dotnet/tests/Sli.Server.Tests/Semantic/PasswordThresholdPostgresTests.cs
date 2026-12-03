@@ -933,11 +933,17 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
 
     [Fact]
     [Trait("Kind", "Volume")]
-    public async Task Synthetic_day_preserves_password_findings_and_eliminates_95_percent_of_failed_logon_rows()
+    public Task Synthetic_day_preserves_password_findings_and_eliminates_95_percent_of_failed_logon_rows() => CompareReplay(24);
+
+    [Fact]
+    public Task Synthetic_three_hours_preserve_password_findings_and_eliminate_95_percent_of_failed_logon_rows() => CompareReplay(3);
+
+    private async Task CompareReplay(int hours)
     {
         var ct = TestContext.Current.CancellationToken;
         var start = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()).AddDays(-1);
         const int unknownPerKind = 375000, realFailures = 7000, endOfDay = 86400;
+        int endOfReplay = hours * 3600;
         var reference = await Replay(counted: false);
         var candidate = await Replay(counted: true);
         Assert.Equal(reference.Spray, candidate.Spray);
@@ -963,7 +969,7 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
             await using var worker = await runtime.OpenAsync(ct);
             int sequence = 0, firstRecord = 1;
             int cursor = 0, next = 300;
-            for (; cursor < endOfDay; cursor = next, next = Math.Min(endOfDay, next + 900))
+            for (; cursor < endOfReplay; cursor = next, next = Math.Min(endOfReplay, next + 900))
             {
                 var spray = Indices(unknownPerKind, cursor, next).Select(index =>
                 {
@@ -995,6 +1001,8 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
                 var scope = await Scope(worker, ct);
                 foreach (string rule in PasswordAttacks.Rules)
                     await Pass(runtime, worker, scope, rule, start.AddSeconds(next), ct);
+                if (next / 3600 > cursor / 3600)
+                    Console.WriteLine($"{(counted ? "Candidate" : "Reference")} replay published {firstRecord - 1} events through fixture hour {next / 3600}.");
             }
 
             var tables = new Dictionary<string, (long Rows, long Bytes)>();
@@ -1025,15 +1033,19 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
 
             async Task Admit((DateTimeOffset At, int Kind, string Name, string Address, string Station)[] batch, string sid, string status)
             {
-                if (batch.Length == 0) return;
-                var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
-                    nativeTimestamps: batch.Select(row => D.Stamp(row.At)).ToArray(), eventKinds: batch.Select(row => row.Kind).ToArray(),
-                    nativeAccounts: batch.Select(row => row.Name).ToArray(), nativeAddresses: batch.Select(row => row.Address).ToArray(),
-                    nativeWorkstations: batch.Select(row => row.Station).ToArray(), nativeTargetSids: Enumerable.Repeat(sid, batch.Length).ToArray(),
-                    nativeFailureSubStatus: status, nativeCredentialStatus: status, registered: (agent, agent, 900001, 1),
-                    packetId: Guid.NewGuid(), sequence: ++sequence, firstRecordId: firstRecord);
-                firstRecord += rows.Length;
-                await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+                // AD DC packets carry at most 128 records. Publication reads the
+                // signed packet payload for each row it attests.
+                foreach (var packet in batch.Chunk(128))
+                {
+                    var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+                        nativeTimestamps: packet.Select(row => D.Stamp(row.At)).ToArray(), eventKinds: packet.Select(row => row.Kind).ToArray(),
+                        nativeAccounts: packet.Select(row => row.Name).ToArray(), nativeAddresses: packet.Select(row => row.Address).ToArray(),
+                        nativeWorkstations: packet.Select(row => row.Station).ToArray(), nativeTargetSids: Enumerable.Repeat(sid, packet.Length).ToArray(),
+                        nativeFailureSubStatus: status, nativeCredentialStatus: status, registered: (agent, agent, 900001, 1),
+                        packetId: Guid.NewGuid(), sequence: ++sequence, firstRecordId: firstRecord);
+                    firstRecord += rows.Length;
+                    await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+                }
             }
         }
 

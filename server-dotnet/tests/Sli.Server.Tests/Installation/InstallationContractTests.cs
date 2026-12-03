@@ -105,6 +105,24 @@ public sealed class InstallationContractTests
     const string Calendar = """{"timezone":"UTC","weekdays":[0,1,2,3,4],"start":"09:00","end":"18:00","excluded_dates":[],"exceptions":[]}""";
     const string Policy = """{"version":2,"policies":[{"scope":{"kind":"station","station_id":"host"},"timezone":"UTC","weekdays":[0],"start":"09:00","end":"18:00","include_cached_interactive":false}]}""";
     [Fact]
+    public async Task WorkingHoursCanBeSavedClearedAndReadAgain()
+    {
+        const string key = "security.working_time";
+        const string path = "/api/v1/platform-settings";
+        await using var f = new InstallationFixture(); await f.StartAsync();
+        Assert.Equal(200, (await f.SendAsync("POST", $"{path}/{key}", new JsonObject { ["value"] = Calendar }.ToJsonString())).Status);
+        var saved = (await f.SendAsync("GET", path)).Body["items"]!.AsArray().Single(item => T(item!["key"]) == key)!;
+        Assert.True(JsonNode.DeepEquals(O(Calendar), O(T(saved["value"]))));
+
+        Assert.Equal(200, (await f.SendAsync("POST", $"{path}/{key}", """{"value":"null"}""")).Status);
+        var cleared = (await f.SendAsync("GET", path)).Body["items"]!.AsArray().Single(item => T(item!["key"]) == key)!;
+        Assert.Equal("null", T(cleared["value"]));
+        var audit = f.Database.Calls.Last(call => call.Sql.Contains("insert into access_audit_v4", StringComparison.Ordinal));
+        var change = O(Assert.IsType<string>(audit.Args[5]))["changes"]![0]!.AsObject();
+        Assert.Equal("09:00", T(change["previous"]!["start"]));
+        Assert.Null(change["value"]);
+    }
+    [Fact]
     public void CalendarAndPolicyAreCanonicalAndVersionsCannotBeReused()
     {
         string normalized = InstallationSettings.WorkingTime(Calendar); Assert.StartsWith("{\"end\":", normalized);

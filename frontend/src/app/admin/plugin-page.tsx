@@ -18,6 +18,7 @@ import { selectedDomain, withDomain } from "../domain-navigation";
 import { fileAuditHref, fileAuditShare } from "../../plugins/file-audit/report";
 import { auditStatus } from "../../plugins/file-audit/FileAuditCells";
 import { workstationLogonPolicyKey } from "./plugin-settings-model";
+import { workingTimeHref } from "./working-time";
 
 const tabIds = ["overview", "resources", "connection", "settings", "rules", "reports"] as const;
 
@@ -28,7 +29,8 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
   const workstationPlugin = pluginId === "sli.workstations";
   const fileAudit = pluginId === "sli.file-audit";
   const radiusPlugin = pluginId === "sli.remote-access";
-  const [tab, setTab] = useState<string>();
+  const [tab, setTab] = useState<string | undefined>(() => pluginId === "sli.ad" && new URLSearchParams(location.search).get("tab") === "settings" ? "settings" : undefined);
+  const [focusSetting, setFocusSetting] = useState<string | undefined>(() => tab === "settings" ? new URLSearchParams(location.search).get("setting") ?? undefined : undefined);
   const [openWorkstationRule, setOpenWorkstationRule] = useState(false);
   const client = useQueryClient();
   const { timeZone } = useTimeZone();
@@ -90,7 +92,7 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
     {plugins.data && !plugins.isError && !item && !outsideBeta ? <p role="status">{t("plugins.error.notFound")}</p> : null}
     {change.error ? <p role="alert">{t(change.error instanceof ApiResponseError && change.error.code === "plugin_not_configured" ? "plugins.error.notConfigured"
       : change.error instanceof ApiResponseError && change.error.code === "plugin_revision_conflict" ? "plugins.error.revisionConflict" : "plugins.changeFailed")}</p> : null}
-    {showTabs && activeTab ? <Tabs active={activeTab} onChange={setTab} items={availableTabs.map((key) => ({ key, label: t(`pluginPage.tab.${key}`) }))}>
+    {showTabs && activeTab ? <Tabs active={activeTab} onChange={(key) => { setFocusSetting(undefined); setTab(key); }} items={availableTabs.map((key) => ({ key, label: t(`pluginPage.tab.${key}`) }))}>
       <TabList label={title}/><TabPanel>
         {activeTab === "resources" ? <PluginFileResources accessRevision={access?.evaluated_at_utc} timeZone={timeZone}/> : null}
         {connection || overview && (domainPlugin || radiusPlugin) ? radiusPlugin ? <PluginRadiusSources/>
@@ -103,28 +105,37 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
           message={t(activeTab === "settings" ? "pluginPage.settingsFailed" : "pluginPage.rulesFailed")} retry={() => void settings.refetch()}/> : null}
         {hasSettings && settings.data ? <div hidden={activeTab !== "settings" || settings.isError}>
           <div className="sli-ds-form">
-            <PluginSettingsForm key={pluginId} data={settings.data} canEdit={canEdit} omit={workstationPlugin ? workstationLogonPolicyKey : undefined}/>
+            <PluginSettingsForm key={pluginId} data={settings.data} canEdit={canEdit} omit={workstationPlugin ? workstationLogonPolicyKey : undefined}
+              focusSetting={activeTab === "settings" && !settings.isError ? focusSetting : undefined}/>
             {fileAudit && activeTab === "settings" && settings.data.schema["x-core-settings"]?.includes("security.working_time") ? <FileAuditWorkingHours/> : null}
             {workstationPlugin && settings.data.schema.properties?.[workstationLogonPolicyKey] ? <div className="sli-ds-field">
               <span>{t("plugins.sli.workstations.settings.workstations.logon_policy.label")}</span>
-              <div><Button onClick={() => setOpenWorkstationRule(true)}>{t("pluginPage.setHours")}</Button></div>
+              <div className="sli-ds-form__actions">
+                <Button onClick={() => setOpenWorkstationRule(true)}>{t("pluginPage.ruleSettings")}</Button>
+                {canEdit && access?.capabilities.includes("access.manage") ? <a href={workingTimeHref}>{t("pluginPage.setHours")}</a> : null}
+              </div>
             </div> : null}
           </div>
         </div> : null}
         {activeTab === "rules" ? sigmaPlugin ? <SigmaLiveRules/>
           : !settings.isError && settings.data && pluginRules.length > 0 ? workstationPlugin
-            ? <WorkstationRule data={settings.data} canEdit={canEdit} openSettings={() => setOpenWorkstationRule(true)}/>
+            ? <WorkstationRule data={settings.data} canEdit={canEdit} canSetHours={canEdit && !!access?.capabilities.includes("access.manage")}
+              openSettings={() => setOpenWorkstationRule(true)}/>
             : <DataTable caption={t("pluginPage.tab.rules")} rows={pluginRules} rowKey={rule => rule.rule_id} showFooter={false}
               columns={[
                 { key: "rule", label: t("pluginPage.rule"), render: rule => t(rule.name as MessageKey) },
                 ...(domainPlugin ? [
                   { key: "condition", label: t("pluginPage.ruleCondition"), render: (rule: typeof pluginRules[number]) => {
-                    const value = settings.data?.values[rule.settings[0]];
-                    return typeof value === "number" ? t("pluginPage.days", { count: value }) : EMPTY_VALUE;
+                    const key = rule.settings[0];
+                    const value = settings.data?.values[key];
+                    return typeof value === "number" && key.startsWith("ad.") ? t("pluginPage.days", { count: value }) : EMPTY_VALUE;
                   } },
                   { key: "state", label: t("pluginPage.ruleState"), render: () => pluginStatus },
                   { key: "settings", label: t("pluginPage.tab.settings"), render: (rule: typeof pluginRules[number]) =>
-                    hasSettings && rule.settings.length ? <Button onClick={() => setTab("settings")}>{t("pluginPage.ruleSettings")}</Button> : null },
+                    hasSettings && rule.settings.length ? <Button onClick={() => {
+                      setFocusSetting(pluginId === "sli.ad" ? rule.settings[0] : undefined);
+                      setTab("settings");
+                    }}>{t("pluginPage.ruleSettings")}</Button> : null },
                 ] : []),
               ]}/> : null : null}
         {activeTab === "reports" ? <>

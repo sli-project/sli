@@ -15,7 +15,7 @@ export const adminPlaceholderEntries = adminEntries.filter((entry) => entry.path
 const legacyEntries: Array<NavigationEntryDto & { parent: string }> = [
   { id: "setup", label: "shell.nav.setup", path: "/setup", icon: "check", capabilities: ["access.manage"], parent: "/admin/status" },
   { id: "project-readiness", label: "shell.nav.project-readiness", path: "/project-readiness", icon: "layers", reports: ["operations.readiness"], parent: "/admin/status" },
-  { id: "platform-settings", label: "shell.nav.platform-settings", path: "/platform-settings", icon: "settings", capabilities: ["access.manage"], reports: ["decoys.registry", "watch.registry"], parent: "/admin/status" },
+  { id: "account-registries", label: "decoys.title", path: "/admin/registries", icon: "settings", reports: ["decoys.registry", "watch.registry"], parent: "/admin/status" },
   { id: "access-requests", label: "shell.nav.access-requests", path: "/access-requests", icon: "key", capabilities: ["access.manage"], parent: "/access" },
   { id: "local-accounts", label: "access.admin.title", path: "/admin", icon: "users", capabilities: ["access.manage"], parent: "/access" },
   { id: "session-settings", label: "shell.adminNav.locale", path: "/settings", icon: "settings", capabilities: ["access.manage"], parent: "/admin/language-time" },

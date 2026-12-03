@@ -18,7 +18,7 @@ import { FileAuditObjectWorkspace } from "./FileAuditObjectWorkspace";
 import { useResourceAuditControls } from "./ResourceAuditControls";
 import { formatNumber } from "../../shared/format";
 import { formatDateTime } from "../../shared/date-time";
-import { WorkingScheduleSettings } from "../../app/admin/platform-settings";
+import { workingTimeHref } from "../../app/admin/working-time";
 import "./file-audit.css";
 
 const minute = () => new Date(Math.floor(Date.now() / 60_000) * 60_000);
@@ -348,7 +348,7 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
           {rows.length === 0 && pageIndex === 0 ? <>
             <p role="status">{t(emptyMessage)}</p>
             {latest ? <p>{t("file-audit.activity.latest", { time: latest })}</p> : null}
-            {scheduleMissing && canSetSchedule ? <WorkingScheduleSettings onSaved={retry}/> : null}
+            {scheduleMissing && canSetSchedule ? <a href={workingTimeHref}>{t("pluginPage.setHours")}</a> : null}
           </> : !tableRows.length && !result.has_more && pageIndex === 0 ? resources.toolbar
             : <DataTable caption={title} compact density="compact" columns={[
             ...(view === "audit-state" && resources.column ? [resources.column] : []),
