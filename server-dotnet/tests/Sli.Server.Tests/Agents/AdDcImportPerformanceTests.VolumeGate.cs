@@ -1,0 +1,311 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
+using Npgsql;
+using Sli.Server.Agents.Consumer;
+using Sli.Server.Semantic;
+using Sli.Server.Semantic.Detections;
+using Sli.Server.Semantic.Password;
+using Sli.Server.Tests.Domains;
+using Sli.Server.Tests.Semantic;
+using Xunit;
+
+namespace Sli.Server.Tests.Agents;
+
+public sealed partial class AdDcImportPerformanceTests
+{
+    private const int VolumeSampleCeilingSeconds = 10;
+
+    [Fact(Explicit = true)]
+    public async Task Stand_volume_gate()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        int days = VolumeSetting("SLI_VOLUME_DAYS", 2, 1, 14);
+        int hours = VolumeSetting("SLI_VOLUME_LAST_DAY_HOURS", 24, 3, 24);
+        string root = PostCollectionPostgres.Repository();
+        using var environment = new SemanticProducerPostgresTests.Admission();
+        environment.Set("SLI_PLUGIN_LOCK_DIR", Path.Combine(root, "config/plugin_packages/v3"));
+        environment.Set("SLI_PLUGIN_RUNTIME_DIR", null);
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.InstallAsync(ct, throughVersion: null);
+        environment.Set("ADLOG_POSTGRES_IMPORT_QUEUE_LOCK", Path.Combine(fixture.Pg.Root, "postgres-import.queue.lock"));
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await using var probe = await fixture.Pg.OpenAsync(ct);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var certificate = new CertificateRequest("CN=synthetic", key, HashAlgorithmName.SHA256)
+            .CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(7));
+        await SeedAsync(owner, fixture.Pg.Root, certificate, ct, authorizationLifetime: TimeSpan.FromDays(7));
+        await PostCollectionPostgres.Sql(owner, "insert into log_sources(name) values('System') on conflict do nothing", ct);
+        string catalog = Path.Combine(root, "config/event_catalog.json");
+        await using var storage = DirectAdDcRuntime.TryCreate(
+            name => name == "ADLOG_STORAGE_V2_WORKER_DSN" ? fixture.Dsn("sli_storage_login") : null,
+            _ => throw new InvalidOperationException(), catalog);
+        Assert.NotNull(storage);
+        await using var app = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await app.OpenAsync(ct);
+        await using (var command = new NpgsqlCommand("""
+            select public.reconcile_password_detection_domain371(@agent) =
+                   (select id from domains where fqdn='example.test')
+            """, app))
+        {
+            command.Parameters.AddWithValue("agent", Agent);
+            Assert.Equal(true, await command.ExecuteScalarAsync(ct));
+        }
+        var ingest = new VolumeIngest(owner, app, storage.Worker, catalog);
+        var before = await RelationSizesAsync(owner, ct);
+        var end = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddMinutes(-3).ToUnixTimeSeconds());
+        var random = new Random(20261202);
+        var clock = Stopwatch.StartNew();
+        var expected = VolumeMix.ToDictionary(row => row.Kind, _ => 0);
+        int count = 0, wrongPasswords = 0;
+        for (int day = days; day >= 1; day--)
+        {
+            var events = VolumeDay(end.AddDays(-day), random, day == 1 ? hours : 24);
+            if (day > 1 || hours == 24) Assert.Equal(VolumeDayCount, events.Count);
+            wrongPasswords += events.Count(item => item.Kind == 4625 && item.AccountId != 0);
+            foreach (var group in events.GroupBy(item => item.Kind))
+                expected[group.Key] += group.Count();
+            foreach (var channel in events.GroupBy(item => item.Channel).OrderBy(group => group.Key, StringComparer.Ordinal))
+            {
+                foreach (var packet in channel.Chunk(128))
+                {
+                    await ingest.WriteAsync(packet, channel.Key, ct);
+                    count += packet.Length;
+                    if (count / 50_000 != (count - packet.Length) / 50_000)
+                        VolumeProgress(FormattableString.Invariant($"Imported {count:N0} events in {clock.Elapsed.TotalSeconds:F1} s"));
+                }
+            }
+        }
+        string volume = FormattableString.Invariant($"Imported {count:N0} events in {clock.Elapsed.TotalSeconds:F1} s ({days - 1} full days + {hours} h).");
+        VolumeProgress(volume);
+        await VerifyVolume(owner, expected, wrongPasswords, ct);
+
+        await using var runtime = PasswordProducerRuntime.Create(
+            name => name == "ADLOG_SEMANTIC_WORKER_DSN" ? fixture.Dsn("sli_semantic_login") : null,
+            _ => throw new InvalidOperationException());
+        await using var worker = await runtime.OpenAsync(ct);
+        await using var source = new NpgsqlCommand("""
+            select source::text from public.default_detection_sources() where source#>>'{scope,plugin_id}'='sli.windows.ad-dc'
+            """, worker);
+        var scope = PasswordScope.Read(JsonNode.Parse(Assert.IsType<string>(await source.ExecuteScalarAsync(ct)))!["scope"]);
+        var production = new SemanticProduction(runtime, SemanticRuntimeSettings.Read(Environment.GetEnvironmentVariable),
+            SemanticRuntimeSettings.FindingsMode, new SemanticProductionOptions().Limit);
+        var first = days == 1 ? end.AddHours(-hours) : end.AddDays(-days);
+        await CatchUpVolume(owner, worker, scope, production, first.AddMinutes(1), ct);
+        VolumeProgress(FormattableString.Invariant($"Password producers caught up at {clock.Elapsed.TotalSeconds:F1} s."));
+        await SeedVolumeFindings(owner, ct);
+        await using (var analyze = new NpgsqlCommand("analyze", owner) { CommandTimeout = 0 })
+            await analyze.ExecuteNonQueryAsync(ct);
+        var after = await RelationSizesAsync(owner, ct);
+        string sizes = "| Table | Total bytes | Added bytes per event |\n| --- | ---: | ---: |\n" + string.Join('\n',
+            after.Where(row => row.Key == "database" || row.Value != before.GetValueOrDefault(row.Key))
+                .OrderByDescending(row => row.Value - before.GetValueOrDefault(row.Key))
+                .Select(row => FormattableString.Invariant(
+                    $"| {row.Key} | {row.Value} | {(row.Value - before.GetValueOrDefault(row.Key)) / (double)count:F2} |")));
+        VolumeProgress(sizes);
+
+        var timings = await ReadVolume(fixture, root, end, ct);
+        timings.AddRange(await MeasureVolumeDetection(owner, probe, ingest, worker, scope, production, ct));
+        string table = "| Step | Median (s) | Max (s) | Target | Result |\n| --- | ---: | ---: | --- | --- |\n" +
+            string.Join('\n', timings.Select(row => row.Markdown));
+        VolumeProgress(table);
+        if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary)
+            await File.AppendAllTextAsync(summary, $"## Stand volume gate\n\n{volume}\n\n{table}\n\n{sizes}\n", ct);
+        Assert.All(timings, row => Assert.True(row.Passed, row.Markdown));
+    }
+
+    private static int VolumeSetting(string name, int fallback, int min, int max)
+    {
+        if (Environment.GetEnvironmentVariable(name) is not { } value) return fallback;
+        Assert.True(int.TryParse(value, out int result) && result >= min && result <= max,
+            $"{name} must be between {min} and {max}.");
+        return result;
+    }
+
+    private static void VolumeProgress(string message) => Console.WriteLine(message);
+
+    private static async Task VerifyVolume(NpgsqlConnection owner, Dictionary<int, int> expected, int wrongPasswords,
+        CancellationToken ct)
+    {
+        await using var command = new NpgsqlCommand("""
+            select event_kind,count(*) from event_hot
+            where source_sha256 is not null group by event_kind order by event_kind;
+            select count(*) filter (where coalesce(outcome->>'SubStatus',outcome->>'Status')='0xc000006a'),
+                   count(*) filter (where coalesce(outcome->>'SubStatus',outcome->>'Status')='0xc0000064'),
+                   count(distinct method#>>'{$principals,TargetUserName}')
+                       filter (where coalesce(outcome->>'SubStatus',outcome->>'Status')='0xc0000064'),
+                   count(distinct source) filter (where event_kind=4625),
+                   count(distinct source) filter (where event_kind=4776)
+            from event_hot where event_kind in (4625,4776) and source_sha256 is not null;
+            """, owner) { CommandTimeout = 0 };
+        await using var rows = await command.ExecuteReaderAsync(ct);
+        var actual = new Dictionary<int, long>();
+        while (await rows.ReadAsync(ct)) actual.Add(rows.GetInt32(0), rows.GetInt64(1));
+        Assert.Equal(expected.Where(row => row.Value != 0).OrderBy(row => row.Key)
+            .Select(row => (row.Key, (long)row.Value)), actual.Select(row => (row.Key, row.Value)));
+        Assert.True(await rows.NextResultAsync(ct));
+        Assert.True(await rows.ReadAsync(ct));
+        Assert.Equal(wrongPasswords, rows.GetInt64(0));
+        Assert.Equal(expected[4625] + expected[4776] - wrongPasswords, rows.GetInt64(1));
+        Assert.Equal(VolumeUnknownNames, rows.GetInt64(2));
+        Assert.Equal(78, rows.GetInt64(3));
+        Assert.Equal(13, rows.GetInt64(4));
+    }
+
+    private static async Task CatchUpVolume(NpgsqlConnection owner, NpgsqlConnection worker, PasswordScope scope,
+        SemanticProduction production, DateTimeOffset firstPoll, CancellationToken ct)
+    {
+        // Initial activation scans a recent window. Start at the first minute of
+        // the seeded timeline so the installed history lane sees the whole backlog.
+        foreach (string rule in PasswordAttacks.Rules)
+            await DetectionProducer.RunPasswordThreshold(worker, scope, rule, firstPoll, ct);
+        await using var last = new NpgsqlCommand("""
+            select max(event_id) from event_hot
+            where event_kind in (4624,4625,4776) and source_sha256 is not null
+            """, owner) { CommandTimeout = 0 };
+        long target = Assert.IsType<long>(await last.ExecuteScalarAsync(ct));
+        foreach (string rule in PasswordAttacks.Rules)
+        {
+            await using var checkpoint = new NpgsqlCommand("""
+                select (password_state418->>'cursor')::bigint
+                from semantic_identity_attack_episodes_v301
+                where rule_id=@rule and entity_key=repeat('0',64) and episode_key=repeat('0',64)
+                """, owner);
+            checkpoint.Parameters.AddWithValue("rule", rule);
+            long cursor = Assert.IsType<long>(await checkpoint.ExecuteScalarAsync(ct));
+            while (cursor < target)
+            {
+                await DetectionProducer.RunPasswordThreshold(worker, scope, rule, DateTimeOffset.UtcNow, ct);
+                await DrainVolumeRisk(production, worker, fresh: false, ct);
+                long next = Assert.IsType<long>(await checkpoint.ExecuteScalarAsync(ct));
+                Assert.True(next > cursor, $"{rule} history stalled at {cursor} of {target}.");
+                cursor = next;
+                VolumeProgress($"{rule} history cursor {cursor}/{target}");
+            }
+        }
+        await DrainVolumeRisk(production, worker, fresh: true, ct);
+        await DrainVolumeRisk(production, worker, fresh: false, ct);
+    }
+
+    private static async Task DrainVolumeRisk(SemanticProduction production, NpgsqlConnection worker, bool fresh,
+        CancellationToken ct)
+    {
+        while (true)
+        {
+            var batch = await production.ProcessRisk(worker, ct, freshDetectionsOnly: fresh, passwordHistoryOnly: !fresh);
+            Assert.Equal(0, batch.Number("failed"));
+            if (batch.Number("claimed") == 0) return;
+        }
+    }
+
+    private static async Task<List<VolumeTiming>> ReadVolume(SqlPostgresFixture fixture, string root, DateTimeOffset end,
+        CancellationToken ct)
+    {
+        string token = await fixture.SeedOwnerAsync(ct);
+        string connection = new NpgsqlConnectionStringBuilder(fixture.Dsn("adlog_user")) { Pooling = true }.ConnectionString;
+        using var host = new WebApplicationFactory<Program>()
+            .WithWebHostBuilder(SafeTestEnvironment.ConfigureApiHost)
+            .WithWebHostBuilder(b => b.ConfigureLogging(logging => logging.ClearProviders())
+                .ConfigureAppConfiguration((_, config) =>
+                {
+                    config.Sources.Clear();
+                    config.AddInMemoryCollection(new Dictionary<string, string?>
+                    {
+                        ["ConnectionStrings:Sli"] = connection,
+                        ["Sli:AuthRequired"] = "1", ["Sli:AllowUnauthenticated"] = "0",
+                        ["Sli:AuthAllowInsecureHttp"] = "1", ["Sli:OwnerSetup"] = "0",
+                        ["Sli:ProjectRoot"] = root,
+                        ["Sli:DataDirectory"] = Path.Combine(fixture.Pg.Root, "app-data"),
+                        ["Sli:LogDirectory"] = Path.Combine(fixture.Pg.Root, "app-logs"),
+                        ["Sli:Storage:HistoryReadMode"] = "disabled"
+                    });
+                }));
+        using var client = host.CreateClient();
+        client.Timeout = Timeout.InfiniteTimeSpan;
+        client.DefaultRequestHeaders.Add("Cookie", "adlog_session=" + token);
+        string window = $"period=custom&from={Uri.EscapeDataString(end.AddDays(-1).ToString("O"))}&to={Uri.EscapeDataString(end.ToString("O"))}&tz=UTC";
+        string journal = "/api/v2/reports/events.journal/data?collapse=on&hide_open_problem_evidence=on&limit=50&" + window;
+        var results = new List<VolumeTiming>();
+        await Measure("Home 24 h", "/api/v1/home/summary?contract=v5&" + window, null);
+        await Measure("Problems open page", "/api/v2/reports/security.problems/data?queue_view=open&limit=50", 50);
+        await Measure("Journal 24 h first page", journal, 50);
+        await Measure("Journal account hit", journal + "&q=" + VolumeSearchAccount, -1);
+        await Measure("Journal account miss", journal + "&q=volume-no-such-name", 0);
+        await Measure("Journal IP", journal + "&q=" + VolumeSearchAddress, -1);
+        return results;
+
+        async Task Measure(string name, string uri, int? items)
+        {
+            var samples = new List<double>();
+            int timeouts = 0;
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                var watch = Stopwatch.StartNew();
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                // Preserve timings beyond the target and bound a stalled request
+                // so the remaining measurements can still report their results.
+                deadline.CancelAfter(TimeSpan.FromSeconds(VolumeSampleCeilingSeconds));
+                string text;
+                int status;
+                try
+                {
+                    using var response = await client.GetAsync(uri, deadline.Token);
+                    status = (int)response.StatusCode;
+                    text = await response.Content.ReadAsStringAsync(deadline.Token);
+                    deadline.Token.ThrowIfCancellationRequested();
+                    watch.Stop();
+                }
+                catch (OperationCanceledException) when (deadline.IsCancellationRequested && !ct.IsCancellationRequested)
+                {
+                    samples.Add(double.PositiveInfinity);
+                    timeouts++;
+                    continue;
+                }
+                samples.Add(watch.Elapsed.TotalSeconds);
+                var body = JsonNode.Parse(text);
+                if (status == 503 && body?["error"]?.ToString() == "report_read_timeout")
+                {
+                    timeouts++;
+                    continue;
+                }
+                Assert.True(status is >= 200 and < 300, $"{name}: HTTP {status} {text}");
+                if (items is null)
+                {
+                    Assert.NotNull(body?["problems"]?["items"]);
+                    if (body?["readers"] is JsonArray readers)
+                    {
+                        if (readers.Any(reader => reader?["reason"]?.ToString() == "read_timeout"))
+                        {
+                            timeouts++;
+                            continue;
+                        }
+                        Assert.DoesNotContain(readers, reader => reader?["state"]?.ToString() == "error");
+                    }
+                }
+                else
+                {
+                    var page = Assert.IsType<JsonArray>(body?["items"]);
+                    if (items == -1) Assert.NotEmpty(page);
+                    else Assert.Equal(items.Value, page.Count);
+                }
+            }
+            samples.Sort();
+            results.Add(new(name, samples[1], samples[2], "median < 1.0 s, max ≤ 2.0 s",
+                timeouts == 0 && samples[1] < 1 && samples[2] <= 2, timeouts == 0 ? null : $"{timeouts}/3 read timeouts"));
+        }
+    }
+
+    private sealed record VolumeTiming(string Step, double? Median, double? Max, string Target, bool Passed, string? Detail = null)
+    {
+        internal string Markdown => FormattableString.Invariant(
+            $"| {Step} | {Format(Median)} | {Format(Max)} | {Target} | {(Passed ? "PASS" : "FAIL")}{(Detail is null ? "" : $" ({Detail})")} |");
+        private static string Format(double? seconds) => seconds == double.PositiveInfinity
+            ? $"≥{VolumeSampleCeilingSeconds}"
+            : seconds?.ToString("F3", System.Globalization.CultureInfo.InvariantCulture) ?? "—";
+    }
+}
