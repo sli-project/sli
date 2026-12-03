@@ -5,6 +5,20 @@ import type { DecoyInput, DecoyLabel, DecoyTouch } from "../../api/decoy-types";
 import { Badge, Button, Callout, DataTable, DetailDrawer, FactList, StateView, formatDateTime, type TableColumn } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
 import { useEffectiveAccess } from "../App";
+import { AccountWatch } from "../account-watch";
+
+export function AccountRegistriesPage() {
+  const access = useEffectiveAccess();
+  if (!access) return <StateView state="loading"/>;
+  const decoys = access.reports.some(report => report.report_key === "decoys.registry" && report.allowed);
+  const watch = access.reports.some(report => report.report_key === "watch.registry" && report.allowed);
+  // Preserve the delegated registry view and its original access boundary.
+  if ((!decoys && !watch) || access.platform_owner || access.capabilities.includes("access.manage")) return <StateView state="denied"/>;
+  return <section className="sli-ds-report">
+    {decoys ? <DecoyRegistry/> : null}
+    {watch ? <AccountWatch/> : null}
+  </section>;
+}
 
 const stamp = (value: string | null) => formatDateTime(value);
 const reasons = new Set(["identity_unverified", "identity_stale", "authentication_audit_unverified", "source_not_ready", "audit_stale",

@@ -145,7 +145,9 @@ public static class InstallationSettings
     {
         try
         {
-            var value = JsonNode.Parse(raw)!.AsObject(); Calendar(value);
+            var parsed = JsonNode.Parse(raw);
+            if (parsed is null) return "null";
+            var value = parsed.AsObject(); Calendar(value);
             string normalized = Canonical(value);
             if (normalized.EnumerateRunes().Count() > 1024) throw new InstallationException("working_time_invalid");
             return normalized;

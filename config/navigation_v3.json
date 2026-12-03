@@ -4,7 +4,7 @@
     "workspace", "problems", "security-events", "events",
     "ad-report", "users-report", "computers-report", "gpo-report", "file-audit", "workstations-overview",
     "admin-status", "agents", "access-center", "notifications", "operations", "admin-locale",
-    "admin-plugin-sigma", "plugins"
+    "admin-plugin-ad", "admin-plugin-sigma", "plugins"
   ],
   "preview_entries": [
     "vpn-connections",

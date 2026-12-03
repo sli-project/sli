@@ -2,12 +2,16 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-const state = vi.hoisted(() => ({ bootstrap: vi.fn(), storage: vi.fn(), settings: vi.fn(), update: vi.fn(), role: "admin", manage: true }));
-vi.mock("../App", () => ({ useTimeZone: () => ({ timeZone: "UTC" }), useEffectiveAccess: () => ({ capabilities: state.manage ? ["access.manage"] : [] }) }));
+const state = vi.hoisted(() => ({ bootstrap: vi.fn(), storage: vi.fn(), settings: vi.fn(), update: vi.fn(), backup: vi.fn(),
+  role: "admin", manage: true, owner: false, preview: false }));
+vi.mock("../App", () => ({ useTimeZone: () => ({ timeZone: "UTC" }), useEffectiveAccess: () => ({
+  capabilities: state.manage ? ["access.manage"] : [], platform_owner: state.owner, preview: state.preview,
+}) }));
 vi.mock("../../api/client", async (original) => {
   const actual = await original<typeof import("../../api/client")>();
   return { ...actual, api: { ...actual.api, bootstrap: () => state.bootstrap(), storageOverview: () => state.storage(),
-    platformSettings: () => state.settings(), updatePlatformSetting: (key: string, value: string) => state.update(key, value) } };
+    platformSettings: () => state.settings(), updatePlatformSetting: (key: string, value: string) => state.update(key, value),
+    backupSettings: () => state.backup() } };
 });
 import { OperationsPage } from "./operations";
 import { localeRuntime, setLocale, t } from "../../i18n";
@@ -23,12 +27,24 @@ function mount() {
 beforeEach(() => {
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
   state.role = "admin"; state.manage = true;
+  state.owner = false; state.preview = false;
   state.bootstrap.mockImplementation(async () => ({ effective_role: state.role }));
   state.storage.mockResolvedValue(overview());
   state.settings.mockResolvedValue({ items: [history, { ...history, key: "workstations.evidence_retention_days", value: "90" }] });
   state.update.mockResolvedValue({ item: { ...history, value: "730" } });
+  state.backup.mockResolvedValue({ enabled: false, path: null, revision: "fixture-revision", storage_status: "unconfigured" });
 });
 afterEach(() => { cleanup(); setLocale("ru"); vi.resetAllMocks(); });
+
+it.each([[true, false, true], [true, true, false], [false, false, false]])(
+  "gates backup settings on Storage (owner %s, preview %s)", async (owner, preview, visible) => {
+    state.owner = owner; state.preview = preview;
+    mount();
+    await screen.findByRole("table", { name: t("operations.disk.title") });
+    if (visible) await screen.findByRole("heading", { name: t("backupSettings.title") });
+    else expect(screen.queryByRole("heading", { name: t("backupSettings.title") })).toBeNull();
+    expect(state.backup).toHaveBeenCalledTimes(visible ? 1 : 0);
+  });
 it.each(["ru", "en"] as const)("shows disk use and the measured forecast in %s", async (locale) => {
   setLocale(locale);
   mount();

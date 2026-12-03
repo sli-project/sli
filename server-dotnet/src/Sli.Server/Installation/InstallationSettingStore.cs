@@ -132,7 +132,7 @@ public sealed partial class InstallationService
             return JsonValue.Create(JsonNode.Parse(value)!.AsArray().Count);
         if (key == "security.working_time")
         {
-            var schedule = JsonNode.Parse(value)!.AsObject();
+            if (JsonNode.Parse(value) is not JsonObject schedule) return null;
             return new JsonObject(schedule.Where(entry => entry.Key is "timezone" or "weekdays" or "start" or "end")
                 .Select(entry => KeyValuePair.Create(entry.Key, entry.Value?.DeepClone())));
         }

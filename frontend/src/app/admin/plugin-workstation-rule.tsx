@@ -6,9 +6,10 @@ import { Checkbox } from "../../design-system/Checkbox";
 import { t } from "../../i18n";
 import { EMPTY_VALUE } from "../../shared/format";
 import { workstationLogonPolicy, workstationLogonPolicyKey } from "./plugin-settings-model";
+import { workingTimeHref } from "./working-time";
 
-export function WorkstationRule({ data, canEdit, openSettings }: {
-  data: PluginSettings; canEdit: boolean; openSettings: () => void;
+export function WorkstationRule({ data, canEdit, canSetHours, openSettings }: {
+  data: PluginSettings; canEdit: boolean; canSetHours: boolean; openSettings: () => void;
 }) {
   const client = useQueryClient();
   const queryKey = ["plugin-settings", data.plugin_id];
@@ -36,8 +37,10 @@ export function WorkstationRule({ data, canEdit, openSettings }: {
           }}>
           {t(enabled ? "plugins.enabled" : "plugins.status.disabled")}
         </Checkbox> },
-      { key: "settings", label: t("pluginPage.tab.settings"), render: () =>
-        <Button variant="ghost" onClick={openSettings}>{t(configured ? "pluginPage.ruleSettings" : "pluginPage.setHours")}</Button> },
+      { key: "settings", label: t("pluginPage.tab.settings"), render: () => <div className="sli-ds-form__actions">
+        <Button variant="ghost" onClick={openSettings}>{t("pluginPage.ruleSettings")}</Button>
+        {!configured && canSetHours ? <a href={workingTimeHref}>{t("pluginPage.setHours")}</a> : null}
+      </div> },
     ]}/>
     {change.isError ? <p role="alert">{t("pluginPage.saveFailed", { label: name })}</p> : null}
   </>;

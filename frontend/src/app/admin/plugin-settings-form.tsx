@@ -10,12 +10,46 @@ import { t, type MessageKey } from "../../i18n";
 import { EMPTY_VALUE } from "../../shared/format";
 import { formatDateTime } from "../../shared/date-time";
 import { useEffectiveAccess, useTimeZone } from "../App";
-import { ServiceAccountsField, invalidateAdSetting } from "./platform-settings";
+import { readWorkingTime, weekdays, workingTimeHref, workingTimeKey } from "./working-time";
 import { initialSetting, schemaTypes, validSetting, workstationLogonPolicy, workstationLogonPolicyKey } from "./plugin-settings-model";
 
 const text = (key: string | undefined, fallback: string) => key ? t(key as MessageKey) : fallback;
 const serialized = (value: unknown) => JSON.stringify(value);
-const weekdays = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
+
+function ServiceAccountsField({ id, value, onChange }: { id: string; value: string; onChange: (value: string) => void }) {
+  const client = useQueryClient();
+  const [search, setSearch] = useState("");
+  const selected = value.split(/\r?\n/).filter(Boolean);
+  const accounts = useQuery({ queryKey: ["settings-accounts", search], queryFn: () => api.reportV2Data("ad.users.v2", new URLSearchParams({ tab: "all", q: search, limit: "50" })) });
+  const names = useQuery({
+    queryKey: ["settings-account-names", selected],
+    queryFn: async () => {
+      const result: Record<string, string> = {};
+      // Resolve only the saved selections; never download the whole directory.
+      for (const sid of selected) {
+        const data = await client.fetchQuery({ queryKey: ["settings-account", sid], staleTime: 60_000,
+          queryFn: () => api.reportV2Data("ad.users.v2", new URLSearchParams({ tab: "all", q: sid, limit: "50" })) });
+        const row = data.items.find((item) => item.sid === sid);
+        if (row) result[sid] = String(row.sam || row.display_name || "—");
+      }
+      return result;
+    },
+  });
+  return <div className="sli-ds-form__accounts">
+    <input id={id} type="search" value={search} maxLength={256} aria-describedby={`${id}-help`} onChange={(event) => setSearch(event.target.value)} autoComplete="off"/>
+    {search && accounts.data?.items.some((item) => typeof item.sid === "string" && !selected.includes(item.sid)) ? <Select label={t("platformSettings.service_exceptions.choose")} value="" onChange={(selectedValue) => { if (selectedValue) { onChange([...selected, selectedValue].join("\n")); setSearch(""); } }}
+      options={[{ value: "", label: "—" }, ...(accounts.data.items.filter((item) => typeof item.sid === "string" && !selected.includes(item.sid)).map((item) => ({ value: String(item.sid), label: String(item.sam || item.display_name || "—") })) ?? [])]}/> : null}
+    {selected.map((sid) => {
+      const row = accounts.data?.items.find((item) => item.sid === sid);
+      const name = names.data?.[sid] || (row ? String(row.sam || row.display_name || "—") : "—");
+      return <div className="sli-ds-form__account" key={sid}><span>{name}</span><button type="button" className="sli-ds-button" disabled={name === "—"} aria-label={t("platformSettings.service_exceptions.remove", { name })} onClick={() => {
+        if (window.confirm(t("platformSettings.service_exceptions.confirm", { name }))) onChange(selected.filter((item) => item !== sid).join("\n"));
+      }}>×</button></div>;
+    })}
+    {accounts.isError || names.isError ? <p role="alert">{t("platformSettings.service_exceptions.loadFailed")}</p> : null}
+  </div>;
+}
+
 
 function WorkstationScopeField({ id, field, value, onChange }: {
   id: string; field: "station_id" | "domain_id"; value: unknown; onChange: (value: unknown) => void;
@@ -171,8 +205,8 @@ function ValueEditor({ node, value, onChange, label, id, describedBy, field }: {
     onChange={(event) => onChange(numeric ? event.target.value === "" ? "" : Number(event.target.value) : event.target.value === "" && types.includes("null") && !node["x-secret"] ? null : event.target.value)}/></>;
 }
 
-export function PluginSettingsForm({ data, canEdit, only, omit }: {
-  data: PluginSettings; canEdit: boolean; only?: string; omit?: string;
+export function PluginSettingsForm({ data, canEdit, only, omit, focusSetting }: {
+  data: PluginSettings; canEdit: boolean; only?: string; omit?: string; focusSetting?: string;
 }) {
   const client = useQueryClient();
   const prefix = useId();
@@ -185,15 +219,24 @@ export function PluginSettingsForm({ data, canEdit, only, omit }: {
     (!only || key === only) && key !== omit && (!storageOwnsRetention || key !== retentionKey));
   // Never copy current secret values or defaults into form state or the DOM.
   const [values, setValues] = useState<Record<string, unknown>>(() => Object.fromEntries(properties.map(([key, node]) => [key, node["x-secret"] ? "" : data.values[key] ?? node.default ?? null])));
+  useEffect(() => {
+    if (!focusSetting) return;
+    const field = document.getElementById(`${prefix}-${focusSetting}`);
+    if (!field) return;
+    const advanced = field.closest("details");
+    if (advanced) advanced.open = true;
+    field.scrollIntoView?.({ block: "nearest" });
+    field.focus({ preventScroll: true });
+  }, [focusSetting, prefix]);
   const [baseline, setBaseline] = useState(values);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const changed = properties.filter(([key, node]) => node["x-secret"] ? values[key] !== "" : serialized(values[key]) !== serialized(baseline[key]));
   const edit = (key: string, value: unknown) => { setValues((current) => ({ ...current, [key]: value })); setError(""); setMessage(""); };
-  const fields = (advanced: boolean) => properties.filter(([, node]) => (node["x-group"] === "advanced") === advanced).map(([key, node], index) => {
+  const fields = (advanced: boolean) => properties.filter(([, node]) => (node["x-group"] === "advanced") === advanced).map(([key, node]) => {
     const label = text(node["x-label"], key);
-    const id = `${prefix}-${advanced}-${index}`;
+    const id = `${prefix}-${key}`;
     if (key === "reports.domain_fqdn") return <div className="sli-ds-field" key={key}><ReportDomainField
       id={id} label={label} help={text(node["x-help"], "")} value={values[key]} onChange={value => edit(key, value)}/></div>;
     if (key === "file_audit.excluded_accounts") return <div className="sli-ds-field" key={key}><FileAuditAccounts
@@ -250,7 +293,10 @@ export function PluginSettingsForm({ data, canEdit, only, omit }: {
         setValues((current) => ({ ...current, [key]: confirmed }));
         setBaseline((current) => ({ ...current, [key]: confirmed }));
         client.setQueryData<PluginSettings>(["plugin-settings", data.plugin_id], (current) => current ? { ...current, values: { ...current.values, [key]: node["x-secret"] ? null : confirmed } } : current);
-        invalidateAdSetting(client, key);
+        if (key === "ad.password_max_age_days")
+          void client.invalidateQueries({ queryKey: ["report-v2", "data", "ad.infrastructure"] });
+        if (["ad.password_max_age_days", "ad.inactivity_days", "ad.service_account_exceptions"].includes(key))
+          void client.invalidateQueries({ queryKey: ["report-v2", "data", "ad.users.v2"] });
         saved++;
       }
       setMessage(t("pluginPage.savedAt", { time: formatDateTime(new Date().toISOString(), timeZone, { timeOnly: true }) }));
@@ -277,16 +323,11 @@ export function FileAuditWorkingHours() {
   const settings = useQuery({ queryKey: ["platform-settings"], queryFn: api.platformSettings, retry: false });
   if (settings.isLoading) return <StateView state="loading" compact/>;
   if (settings.isError) return <p role="alert">{t("pluginPage.hoursFailed")} <Button onClick={() => void settings.refetch()}>{t("state.retry")}</Button></p>;
-  const raw = settings.data?.items.find(item => item.key === "security.working_time")?.value;
-  let schedule: { start: string; end: string; timezone: string; weekdays: number[] } | undefined;
-  if (raw) {
-    try { schedule = JSON.parse(raw); }
-    catch { return <p role="alert">{t("pluginPage.hoursFailed")}</p>; }
-  }
+  const schedule = readWorkingTime(settings.data?.items.find(item => item.key === workingTimeKey)?.value);
   return <div className="sli-ds-field">
-    <a href="/app/platform-settings#platform-setting-security.working_time-calendar">
-      {t(schedule ? "platformSettings.working_time.title" : "pluginPage.setHours")}
+    <a href={workingTimeHref}>
+      {t(schedule ? "settings.workingTime.title" : "pluginPage.setHours")}
     </a>
-    {schedule ? <span>{schedule.weekdays.map(day => t(`platformSettings.day.${weekdays[day]}`)).join(", ")} · {schedule.start}–{schedule.end} · {schedule.timezone}</span> : null}
+    {schedule ? <span>{schedule.weekdays.map(day => t(`platformSettings.day.${weekdays[day]}`)).join(", ")} · {schedule.start}–{schedule.end} · {schedule.timezone}</span> : <span>{t("file-audit.activity.no_schedule")}</span>}
   </div>;
 }
