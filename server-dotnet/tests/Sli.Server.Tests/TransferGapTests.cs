@@ -148,7 +148,7 @@ public sealed class TransferGapTests
         public int Calls;
         public Task<JsonArray> QueryAsync(string sql, IReadOnlyList<object> parameters, int timeoutMs, CancellationToken ct) {
             Interlocked.Increment(ref Calls);
-            return Task.FromResult(sql.Contains("as events_total") ? JsonNode.Parse("""[{"events_total":12,"entities_total":3}]""")!.AsArray() : sql.Contains("as channel,coalesce") ? JsonNode.Parse("""[{"channel":"Security","count":12}]""")!.AsArray() : sql.Contains("as count from pg_class") ? JsonNode.Parse("""[{"count":6}]""")!.AsArray() : new JsonArray());
+            return Task.FromResult(sql.Contains("as entities_total") ? JsonNode.Parse("""[{"entities_total":3}]""")!.AsArray() : sql.Contains("select channel,sum(event_count)") || sql.Contains("as channel,coalesce") ? JsonNode.Parse("""[{"channel":"Security","count":12}]""")!.AsArray() : sql.Contains("as count from pg_class") ? JsonNode.Parse("""[{"count":6}]""")!.AsArray() : new JsonArray());
         }
         public Task<JsonArray> ReadAsync(string sql, CancellationToken ct, params (string Name, object? Value)[] parameters) => Task.FromResult(new JsonArray());
         public Task<JsonArray> HistoryAsync(string sql, IReadOnlyDictionary<string, string> parameters, CancellationToken ct) => throw new InvalidOperationException("not a history read");
