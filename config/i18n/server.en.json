@@ -783,6 +783,7 @@
   "notifications.problem.account_watch.action": "What to do now: open the problem and check whether this activity matches the user’s expected work.",
   "notifications.message.test": "SLI test message: alerts work.",
   "notifications.message.problem": "Security problem",
+  "notifications.message.resumed": "Resumed: {title}",
   "notifications.message.info": "Informational",
   "notifications.message.account": "Account: {value}",
   "notifications.message.source": "Source: {value}",

@@ -55,12 +55,12 @@ internal static class PasswordRiskPublication
         string severity = RiskJson.String(scenario,"risk_class") == "critical" ? "critical" : "medium";
         var created=await sql.Rows("""
             insert into public.findings(fingerprint,rule_code,title,severity,confidence,status,first_seen_utc,last_seen_utc,
-              actor,target,source,summary,why_it_matters,recommended_action,evidence_count,status_reason,repeat_count,last_evidence_event_id)
+              actor,target,source,summary,why_it_matters,recommended_action,evidence_count,status_reason,repeat_count,last_evidence_event_id,created_at)
             values(@fingerprint,@rule,@title,@risk,@confidence,'new',@first,@last,null,null,null,@explanation,@explanation,
-              'Review the linked evidence and validate the security impact.',0,'created from enabled semantic scenario',0,null)
+              'Review the linked evidence and validate the security impact.',0,'created from enabled semantic scenario',0,null,clock_timestamp())
             on conflict(fingerprint) do nothing returning id
             """,ct,("fingerprint",fingerprint),("rule",ruleCode),("title",RiskJson.String(scenario,"title")),("risk",severity),("confidence",RiskJson.Int(scenario,"confidence_score")/100.0),("first",RiskJson.String(scenario,"first_seen_utc")),("last",RiskJson.String(scenario,"last_seen_utc")),("explanation",RiskJson.String(scenario,"explanation")));
-        var findings=await sql.Rows($"select id,rule_code,status,severity,{ProblemNotification.AdmissionAvailable} as transition_admission from public.findings where fingerprint=@fingerprint for update",ct,("fingerprint",fingerprint));
+        var findings=await sql.Rows($"select id,rule_code,status,severity,last_seen_utc,{ProblemNotification.AdmissionAvailable} as transition_admission,{ProblemNotification.ResumptionAvailable} as resume_admission from public.findings where fingerprint=@fingerprint for update",ct,("fingerprint",fingerprint));
         RiskJson.Require(findings.Count==1&&RiskJson.String(findings[0],"rule_code")==ruleCode,"password_risk_finding_replay_conflict");long finding=RiskJson.Long(findings[0],"id");
         // Re-resolve and reparse again before linking. No preflight cache/verdict is reused.
         var batches=await PasswordRiskProof.VerifyScenario(sql,sid,work.Proposal.Signal,ct);
@@ -115,6 +115,9 @@ internal static class PasswordRiskPublication
             """,ct,("finding",finding));
         if(findings[0]["transition_admission"]?.GetValue<bool>()!=true)
             await sql.Rows("select public.enqueue_qw_finding_notifications(@scenario) as enqueued",ct,("scenario",sid));
+        else if (findings[0]["resume_admission"]?.GetValue<bool>() == true && ProblemNotification.IsResumption(
+            created.Count > 0, reopened.Count > 0, RiskJson.String(findings[0], "status"), findings[0]["last_seen_utc"]?.ToString(), work.Proposal.At))
+            await sql.Rows("select public.enqueue_problem_notification530(@scenario,@job,true) as enqueued", ct, ("scenario", sid), ("job", work.Lease.Id));
         else if(ProblemNotification.IsTransition(created.Count>0,reopened.Count>0,RiskJson.String(findings[0],"status"),
             RiskJson.String(findings[0],"severity"),severity))
             await sql.Rows("select public.enqueue_problem_notification423(@scenario,@job) as enqueued",ct,("scenario",sid),("job",work.Lease.Id));

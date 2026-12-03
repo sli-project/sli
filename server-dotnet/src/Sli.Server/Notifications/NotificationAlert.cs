@@ -31,6 +31,8 @@ internal static class NotificationAlert
                 select public.notification_alert_finding(@job,@lease) as finding
             ), events as materialized (
                 select * from public.notification_alert_events(@job,@lease)
+            ), delivery as (
+                select to_jsonb(j) as data from public.notification_outbox j where j.id=@job and j.lease_token=@lease
             )
             select finding, public.notification_password_facts395(@job,@lease) as password_facts,
                 case when f.rule_code not in ('semantic.qw.password-brute-force','semantic.qw.password-spray')
@@ -38,13 +40,30 @@ internal static class NotificationAlert
                 (select min(ip_address) from events where ip_address not in ('','-','::','0.0.0.0')
                     having count(distinct ip_address)=1) as source_address,
                 public.notification_server_zone(),
-                (select to_jsonb(j)->>'evidence_at' from public.notification_outbox j
-                    where j.id=@job and j.lease_token=@lease)
+                delivery.data->>'evidence_at',coalesce((delivery.data->>'resumed')::boolean,false),
+                kerberos.facts
             from alert cross join lateral jsonb_to_record(finding) as f(id bigint,rule_code text)
+            cross join delivery
+            left join lateral (
+                select jsonb_build_object(
+                    'account',left(min(concat_ws('\',nullif(target_domain_name,'-'),nullif(target_user_name,'-'))),256),
+                    'source',case when count(distinct ip_address)=1 then min(nullif(ip_address,'-')) end,
+                    'count',count(distinct lower(btrim(service_name))) filter(where event_id=4769),
+                    'minutes',greatest(1,ceil(extract(epoch from (max(time_created_utc)-min(time_created_utc)))/60)),
+                    'time',to_char(max(time_created_utc) at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"')) as facts
+                from events
+                where (f.rule_code='semantic.qw.kerberoasting' and event_id=4769
+                       and time_created_utc >= (delivery.data->>'evidence_at')::timestamptz - (@kerberos_window * interval '1 second')
+                       and time_created_utc <= (delivery.data->>'evidence_at')::timestamptz)
+                   or (f.rule_code='semantic.qw.asrep-roasting' and event_id=4768
+                       and time_created_utc = (delivery.data->>'evidence_at')::timestamptz)
+                having count(*) > 0
+            ) kerberos on true
             where finding is not null
             """, db, tx);
         command.Parameters.AddWithValue("job", job.Id);
         command.Parameters.AddWithValue("lease", job.Lease);
+        command.Parameters.AddWithValue("kerberos_window", new Semantic.Detections.IdentityAttackPolicy().KerberoastSeconds);
         await using var rows = await command.ExecuteReaderAsync(ct);
         if (!await rows.ReadAsync(ct)) throw new FormatException();
         var finding = JsonNode.Parse(rows.GetString(0))!.AsObject();
@@ -54,6 +73,8 @@ internal static class NotificationAlert
         else if (!System.Net.IPAddress.TryParse(ProblemJson.Text(finding["source"]), out _)) finding.Remove("source");
         var zone = rows.IsDBNull(4) ? null : AdSnapshotSchedule.FindIanaZone(rows.GetString(4));
         if (!rows.IsDBNull(5)) finding["notification_evidence_at"] = rows.GetString(5);
+        job = job with { Resumed = rows.GetBoolean(6) };
+        if (!rows.IsDBNull(7)) finding["presentation_facts"] = JsonNode.Parse(rows.GetString(7));
         await rows.DisposeAsync();
         if (ProblemPresentation.IsDcCatalogFinding(ProblemJson.Text(finding["rule_code"])))
         {
