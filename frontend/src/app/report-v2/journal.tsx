@@ -570,7 +570,9 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   let content: ReactNode;
   if (!rows.length) content = firstAdSource ? <FirstAdSource/>
     : <p role="status">{journalText(first?.state === "not_collected" ? "not_loaded" : "empty")}</p>;
-  else content = <DataTable compact showEmptyColumns caption={definition.title} rows={rows} rowKey={(row) => row.key} columns={columns}
+  else content = <DataTable compact showEmptyColumns caption={definition.title} rows={rows} rowKey={(row) => row.key}
+    preferenceKey={definition.key} densityOptions={["compact", "comfortable"]}
+    columns={columns.map((column) => ({ ...column, hiddenByDefault: column.key === "title" ? undefined : false }))}
     sort={{ field: "time", direction: "desc" }} selectedKey={selection?.key ?? (restored?.page === page ? restored.group ?? restored.row : undefined)} onRowClick={setSelection} total={total} footerControls={footer}
     expanded={(row) => expanded === row.key && row.id ? <RepeatRows params={fixedParams} row={row} columns={columns} onSelect={setSelection}
       restoredMember={restored?.group === row.key ? restored.row : undefined}

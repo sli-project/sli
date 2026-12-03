@@ -58,7 +58,6 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
   const [sort, setSort] = useState<SortField>(() => (Object.keys(sortKeys) as SortField[]).find((key) => key === initial.get("sort")
     || sortKeys[key] === initial.get("sort")) ?? "modification_time");
   const [direction, setDirection] = useState<"asc" | "desc">(initial.get("direction") === "asc" ? "asc" : "desc");
-  const [compact, setCompact] = useState(initial.get("density") === "compact");
   const initialSize = Number(initial.get("page_size"));
   const [pageSize, setPageSize] = useState(pageSizes.includes(initialSize) ? initialSize : 50);
   const [page, setPage] = useState(() => /^\d{1,6}$/.test(initial.get("page") ?? "") ? Math.max(1, Number(initial.get("page"))) : 1);
@@ -121,7 +120,6 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
     if (domain) saved.set("domain", domain);
     if (initial.has("scope") && !domain) saved.set("scope", initial.get("scope")!);
     if (search.trim()) saved.set("q", search);
-    if (compact) saved.set("density", "compact");
     return saved;
   };
   const changeTab = (key: InventoryTab, nextPeriod = period) => {
@@ -250,11 +248,10 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
                     onClick={() => { setView(filter); setPage(1); }}>{t(`reports.gpo.${filter}`)}</FilterChip>)}
               </>}
               toolbarEnd={<>
-                <Button aria-pressed={compact} onClick={() => setCompact(!compact)}>{t("reports.gpo.compact")}</Button>
                 <Button icon="eye" aria-pressed={Boolean(selected)} disabled={!previewCandidate}
                   onClick={() => setPreviewId(selected ? null : previewCandidate?.guid ?? null)}>{t("reports.gpo.details")}</Button>
               </>}
-              density={compact ? "compact" : "standard"} canActivateRow={canOpen}
+              preferenceKey={definition.key} density="standard" densityOptions={["compact", "standard"]} canActivateRow={canOpen}
               onRowClick={(row) => setPreviewId(row.guid ?? null)}
               selectedKey={selected?.id ?? rows.find((row) => row.guid === focusId)?.id ?? focusId}
               emptyContent={firstAdSource ? <FirstAdSource/> : t(active.data?.state === "not_collected" ? "reports.gpo.not_observed" : "reports.gpo.policies_empty")}

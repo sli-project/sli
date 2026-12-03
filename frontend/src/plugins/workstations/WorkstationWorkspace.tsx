@@ -305,7 +305,7 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
               : <StateView state="error" onRetry={() => void query.refetch()}/>
             : selected ? row ? <EventFacts row={row} station={station} detail={eventDetail ?? detail} search={search} timeZone={timeZone}/>
               : <p role="status" className="sli-workstations__local-state">{t("workstations.workspace.event_missing")}</p>
-            : <div ref={eventList}><DataTable caption={t("workstations.workspace.station_events")} rows={rows} columns={columns} rowKey={event => event.key}
+            : <div ref={eventList}><DataTable caption={t("workstations.workspace.station_events")} preferenceKey={`${definition.key}.station-events`} rows={rows} columns={columns} rowKey={event => event.key}
               onRowClick={select} compact density="compact" total={eventTotal} showFooter={showEventPager}
               emptyContent={<p>{t("workstations.workspace.events_empty")}</p>}
               pageSize={{ value: size, options: PAGE_SIZES.filter(value => value <= definition.limits.max), onChange: value => update({ event_limit: String(value), ...resetEvents }) }}

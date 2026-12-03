@@ -178,7 +178,7 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
       : state === "partial" || state === "stale" || state === "processing" ? <></>
       : state === "empty" || state === "not_collected" ? <p className="sli-workstations__local-state" role="status">{t(emptyMessage)}</p>
       : <StateView state={state} onRetry={() => activeSearch.get("cursor") ? update({ cursor: null }) : void query.refetch()}/> }>
-    {result && !invalid ? <div ref={list} className="sli-workstations__fleet"><DataTable caption={t("workstations.overview.stations")} columns={columns} rows={rows}
+    {result && !invalid ? <div ref={list} className="sli-workstations__fleet"><DataTable caption={t("workstations.overview.stations")} preferenceKey={WORKSTATIONS_KEY} columns={columns} rows={rows}
       rowKey={row => row.station_id} compact density="compact" sort={{ field: "high_count", direction: "desc" }}
       onRowClick={open} selectedKey={activeSearch.get("selected_station")}
       total={result.filtered_count} pageSize={{ value: size, options: sizes, onChange: selectSize }}

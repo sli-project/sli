@@ -29,10 +29,12 @@ public static class AccessRequestEndpoints
         endpoints.MapPost("/api/v1/access/report-requests", context => HandleAsync(context, Operation.Create));
         endpoints.MapPost("/api/v1/access/report-requests/{**tail:regex((^|.*/)decision$)}", context => HandleAsync(context, Operation.Decide));
         endpoints.MapPost("/api/v1/reports/{**tail:regex((^|.*/)preference$)}", context => HandleAsync(context, Operation.Preference));
+        endpoints.MapGet("/api/v1/table-views/{tableKey}", context => HandleAsync(context, Operation.ReadTableView));
+        endpoints.MapPost("/api/v1/table-views/{tableKey}", context => HandleAsync(context, Operation.WriteTableView));
         return endpoints;
     }
 
-    private enum Operation { List, Create, Decide, Preference }
+    private enum Operation { List, Create, Decide, Preference, ReadTableView, WriteTableView }
 
     private static async Task HandleAsync(HttpContext context, Operation operation)
     {
@@ -45,7 +47,7 @@ public static class AccessRequestEndpoints
             if (transportFailure is not null) { await AuthResponse.ErrorAsync(context, transportFailure.Code, transportFailure.StatusCode, ct, login: false); return; }
             var policy = services.GetRequiredService<AuthRequestPolicy>();
             var identity = policy.Resolve(context);
-            bool mutation = operation != Operation.List;
+            bool mutation = operation is not (Operation.List or Operation.ReadTableView);
             if (mutation && !policy.OriginAllowed(context, identity)) { await AuthResponse.ErrorAsync(context, "cross_origin_request_rejected", 403, ct, login: false); return; }
             Principal principal;
             if (policy.AuthRequired)
@@ -66,6 +68,11 @@ public static class AccessRequestEndpoints
                     { await AuthResponse.ErrorAsync(context, "operator_token_required", 401, ct, login: false); return; }
                 }
                 principal = new("local", 0, "operator", Username: "local-operator");
+            }
+            if (operation is Operation.ReadTableView or Operation.WriteTableView)
+            {
+                await TableViewPreference.HandleAsync(context, principal, mutation, ct);
+                return;
             }
             string capability = operation == Operation.Decide ? "access.manage" : "reports.catalog";
             var facts = await new AccessFactsRepository(services.GetRequiredService<IPostgresConnectionFactory>()).LoadAsync(principal, ct);

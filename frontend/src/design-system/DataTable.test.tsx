@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { DataTable } from "./DataTable";
 
@@ -74,6 +74,42 @@ it("lets an embedded preview supply its own single count and open-all footer", (
   const { container } = render(<DataTable columns={[{ key: "id", label: "ID" }]} rows={rows} rowKey={(row) => row.id} caption="Preview" showFooter={false}/>);
   expect(screen.getByRole("table", { name: "Preview" })).toBeTruthy();
   expect(container.querySelector(".sli-ds-table__footer")).toBeNull();
+});
+
+it("restores a saved column and density on remount and resets them together", async () => {
+  let saved: { columns?: Record<string, boolean>; density?: string } = { columns: { obsolete: false } };
+  const fetchView = vi.fn(async (_: string, options?: RequestInit) => {
+    if (options?.method === "POST") {
+      const patch = JSON.parse(String(options.body));
+      saved = patch.reset ? {} : { ...saved, ...patch, columns: { ...saved.columns, ...patch.columns } };
+    }
+    return Response.json({ item: saved });
+  });
+  vi.stubGlobal("fetch", fetchView);
+  try {
+    const mount = () => render(<DataTable columns={[
+      { key: "id", label: "ID" }, { key: "ou", label: "OU", hiddenByDefault: false, value: () => "Example" },
+    ]} rows={rows} rowKey={(row) => row.id} caption="Users" preferenceKey="ad.users"
+      densityOptions={["compact", "comfortable"]} density="compact"/>);
+    const user = userEvent.setup();
+    const first = mount();
+    await user.click(screen.getByText("Колонки"));
+    const reset = screen.getByRole("button", { name: "Сбросить вид" }) as HTMLButtonElement;
+    await waitFor(() => expect(reset.disabled).toBe(false));
+    await user.click(screen.getByRole("checkbox", { name: "OU" }));
+    await user.click(screen.getByRole("button", { name: "Свободно" }));
+    expect(screen.queryByRole("columnheader", { name: "OU" })).toBeNull();
+    first.unmount();
+    const second = mount();
+    await waitFor(() => expect(second.container.querySelector(".sli-ds-table")?.getAttribute("data-density")).toBe("comfortable"));
+    expect(screen.queryByRole("columnheader", { name: "OU" })).toBeNull();
+    await user.click(screen.getByText("Колонки"));
+    await user.click(screen.getByRole("button", { name: "Сбросить вид" }));
+    expect(await screen.findByRole("columnheader", { name: "OU" })).toBeTruthy();
+    expect(second.container.querySelector(".sli-ds-table")?.getAttribute("data-density")).toBe("compact");
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 it("keeps full names available on text cells and linked cells", () => {
