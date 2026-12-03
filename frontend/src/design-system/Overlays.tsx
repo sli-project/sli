@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { t } from "../i18n";
 import { DetailDrawer } from "./DetailDrawer";
 import { Icon } from "./Icon";
@@ -61,8 +61,11 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
     document.addEventListener("keydown", handleKey);
     return () => document.removeEventListener("keydown", handleKey);
   }, [modal, closeModal]);
-  useEffect(() => {
-    if (modal) requestAnimationFrame(() => (modalRef.current?.querySelector<HTMLElement>(".sli-ds-modal__body input,.sli-ds-modal__body select,.sli-ds-modal__body textarea") ?? modalRef.current?.querySelector<HTMLElement>("button"))?.focus());
+  useLayoutEffect(() => {
+    if (!modal) return;
+    const panel = modalRef.current;
+    const control = panel?.querySelector<HTMLElement>(".sli-ds-modal__body input,.sli-ds-modal__body select,.sli-ds-modal__body textarea");
+    (control ?? panel?.querySelector<HTMLElement>("button"))?.focus();
   }, [modal]);
   useEffect(() => {
     const shell = document.querySelector<HTMLElement>("[data-sli-shell]");

@@ -127,6 +127,7 @@ it("shows the sole active report domain as text", async () => {
   await openSettings();
   const field = screen.getByText(t("plugins.sli.ad.settings.reports.domain_fqdn.label")).closest(".sli-ds-field")!;
   expect(await within(field as HTMLElement).findByText("example.test")).toBeTruthy();
+  expect(within(field as HTMLElement).queryByText(t("plugins.sli.ad.settings.reports.domain_fqdn.help"))).toBeNull();
   expect(field.querySelector("button, select")).toBeNull();
   expect(field.textContent).not.toContain("—");
   expect(writes()).toEqual([]);
@@ -138,6 +139,7 @@ it("defaults to the first active report domain and saves a different choice", as
   await openSettings();
   const selector = await screen.findByRole("button", { name: /Домен отчётов/ });
   expect(selector.textContent?.trim()).toBe("example.test");
+  expect(screen.getByText(t("plugins.sli.ad.settings.reports.domain_fqdn.help"))).toBeTruthy();
   await userEvent.click(selector);
   const listbox = await screen.findByRole("listbox");
   expect(within(listbox).getAllByRole("option").map(option => option.textContent?.trim())).toEqual(["example.test", "second.example.test"]);

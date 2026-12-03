@@ -7575,6 +7575,7 @@ export const en: Record<MessageKey, string> = {
   "plugins.unavailable": "Plugin state is unavailable.",
   "plugins.sli.ad.name": "Active Directory",
   "plugins.sli.ad.settings.reports.domain_fqdn.label": "Report domain",
+  "plugins.sli.ad.settings.reports.domain_fqdn.help": "Choose the domain for Active Directory reports.",
   "plugins.sli.ad.settings.ad.snapshot_history_days.label": "Change history, days",
   "plugins.sli.ad.settings.ad.snapshot_history_days.help": "Keep AD and group policy changes for 7 to 3650 days.",
   "plugins.sli.ad.settings.ad.password_max_age_days.label": "Maximum password age, days",

@@ -51,13 +51,12 @@ describe("useOverlays", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("closes a modal on Escape and returns focus to the trigger", () => {
+  it("focuses the modal when it opens and returns focus on Escape", () => {
     renderHarness();
     const trigger = screen.getByRole("button", { name: "modal" });
     trigger.focus();
     fireEvent.click(trigger);
     expect(screen.getByRole("dialog", { name: "Подтверждение" })).toBeTruthy();
-    act(() => { vi.advanceTimersByTime(50); });
     expect(document.activeElement).toBe(screen.getByLabelText("Причина"));
     fireEvent.keyDown(document, { key: "Escape" });
     act(() => { vi.advanceTimersByTime(50); });

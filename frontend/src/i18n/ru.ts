@@ -7571,6 +7571,7 @@ export const ru = {
   "plugins.unavailable": "Состояние плагинов недоступно.",
   "plugins.sli.ad.name": "Active Directory",
   "plugins.sli.ad.settings.reports.domain_fqdn.label": "Домен отчётов",
+  "plugins.sli.ad.settings.reports.domain_fqdn.help": "Выберите домен для отчётов Active Directory.",
   "plugins.sli.ad.settings.ad.snapshot_history_days.label": "История изменений, дней",
   "plugins.sli.ad.settings.ad.snapshot_history_days.help": "Хранить изменения AD и групповых политик от 7 до 3650 дней.",
   "plugins.sli.ad.settings.ad.password_max_age_days.label": "Максимальный возраст пароля, дней",
