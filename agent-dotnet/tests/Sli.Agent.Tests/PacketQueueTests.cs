@@ -68,6 +68,65 @@ public sealed class PacketQueueTests : IDisposable
         Assert.Empty(queue.Pending());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FileAuditResendsRetainedPacketsOrWaitsForARecordedGap(bool canResend)
+    {
+        var queue = Open();
+        var first = Capture(queue, "", "1", module: FileAuditPolicy.ModuleId);
+        var second = Capture(queue, "1", "2", module: FileAuditPolicy.ModuleId);
+        string firstPath = Path.Combine(_directory, first.Envelope.PacketId + ".packet");
+        byte[] saved = File.ReadAllBytes(firstPath);
+        File.Delete(firstPath);
+        var transport = new ResendTransport(first, second);
+        var delivery = new PacketDelivery(queue, transport);
+        var waiting = await delivery.DeliverOnceAsync(limit: 1);
+        Assert.True(waiting.FileAuditGapOnly);
+        Assert.Equal(second.Envelope.PacketId, Assert.Single(queue.Pending()).Envelope.PacketId);
+        Assert.False(queue.Acknowledge(second, Helpers.Receipt(second)));
+        if (canResend) File.WriteAllBytes(firstPath, saved);
+
+        Assert.True((await delivery.DeliverOnceAsync()).Success);
+        Assert.Equal(canResend ? new long[] { 2, 1, 2 } : new long[] { 2, 2 }, transport.Attempts.Select(attempt => attempt.Sequence));
+        Assert.Equal(canResend ? (Guid?)null : transport.Token, transport.Attempts[^1].Unavailable);
+        Close(queue);
+        var restarted = Open();
+        Assert.Empty(restarted.Pending());
+        Assert.Equal(3, Capture(restarted, "2", "3", module: FileAuditPolicy.ModuleId).Envelope.Sequence);
+    }
+
+    private sealed class ResendTransport(SignedPacket first, SignedPacket second) : IPacketTransport
+    {
+        public Guid Token { get; } = Guid.NewGuid();
+        public List<(long Sequence, Guid? Unavailable)> Attempts { get; } = [];
+        private bool _hasFirst;
+
+        public Task<JsonNode?> PostPacketAsync(SignedPacket packet, CancellationToken ct) => PostPacketAsync(packet, null, ct);
+
+        public Task<JsonNode?> PostPacketAsync(SignedPacket packet, Guid? unavailable, CancellationToken ct)
+        {
+            Attempts.Add((packet.Envelope.Sequence, unavailable));
+            if (packet.Envelope.PacketId == first.Envelope.PacketId)
+            {
+                _hasFirst = true;
+                return Task.FromResult<JsonNode?>(Helpers.Receipt(first));
+            }
+            if (_hasFirst) return Task.FromResult<JsonNode?>(Helpers.Receipt(second));
+            if (unavailable == Token)
+            {
+                var committed = Helpers.Receipt(second);
+                committed["sequence_gap"] = new JsonObject { ["from_sequence"] = "1", ["to_sequence"] = "1" };
+                return Task.FromResult<JsonNode?>(committed);
+            }
+            var retry = Helpers.ExpiredReceipt(second);
+            retry["status"] = "retry_later";
+            retry["error_code"] = "agent_sequence_gap";
+            retry["resend"] = new JsonObject { ["from_sequence"] = 1, ["token"] = Token.ToString("D") };
+            return Task.FromResult<JsonNode?>(retry);
+        }
+    }
+
     [Fact]
     public void EachQueueOperationReadsEachPendingPacketOnce()
     {

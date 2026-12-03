@@ -37,7 +37,7 @@ public sealed class AgentPacketLedger(NpgsqlConnection connection, NpgsqlTransac
         return value is string text ? JsonNode.Parse(text)!.AsObject() : null;
     }
 
-    private async Task SaveSummaryAsync(Envelope envelope, JsonObject summary, CancellationToken ct)
+    internal async Task SaveSummaryAsync(Envelope envelope, JsonObject summary, CancellationToken ct)
     {
         await using var command = Command("update sli_agents set packet_expiry=jsonb_set(packet_expiry,array[@module],@summary) where id=@agent");
         command.Parameters.AddWithValue("agent", Guid.Parse(envelope.AgentId)); command.Parameters.AddWithValue("module", envelope.ModuleId);

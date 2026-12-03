@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Globalization;
 using Npgsql;
 using NpgsqlTypes;
 using Sli.Agent.Protocol;
@@ -22,32 +23,40 @@ public sealed class AgentSequenceRecovery(NpgsqlConnection connection, NpgsqlTra
         command.Parameters.AddWithValue("action",action); command.Parameters.AddWithValue("actor","agent:"+agent); command.Parameters.AddWithValue("target",agent);
         command.Parameters.AddWithValue("details",NpgsqlDbType.Jsonb,details.ToJsonString()); await command.ExecuteNonQueryAsync(ct);
     }
-    public async Task<string?> ObserveAsync(AgentIdentity identity, Envelope e, JsonObject? previous, DateTimeOffset now, CancellationToken ct)
+    public async Task<(string? Observation, bool Authorized, bool ResendDue)> ObserveAsync(AgentIdentity identity,
+        Envelope e, JsonObject? previous, DateTimeOffset now, bool canResend, CancellationToken ct)
     {
         string agent=e.AgentId; string hash=Packets.Digest(e.ToJson()); string? previousHash=previous is null ? null : Packets.Digest(previous);
         var observed=await LatestAsync("sequence_gap_observed","target",agent,e.ModuleId,ct);
-        if (observed is { } found && found.Details["previous_hash"]?.GetValue<string>() == previousHash && found.Details["key_fingerprint"]?.GetValue<string>() == identity.KeyFingerprint)
-        {
-            if (found.Details["envelope_hash"]?.GetValue<string>() != hash) return null;
-        }
-        else
+        bool sameTip = observed is { } found && found.Details["previous_hash"]?.GetValue<string>() == previousHash
+            && found.Details["key_fingerprint"]?.GetValue<string>() == identity.KeyFingerprint;
+        bool samePacket = observed?.Details["envelope_hash"]?.GetValue<string>() == hash;
+        var first = Iso8601.TryParseUtc(observed?.Details["first_observed_at"]?.GetValue<string>(), out var stamp)
+            ? stamp : observed?.Time ?? now;
+        if (sameTip && !samePacket && (!canResend || now - first <= Receipt.FileAuditRetryInterval)) return default;
+        if (!sameTip || !samePacket)
         {
             long expected=(previous?["sequence"]?.GetValue<long>() ?? 0)+1;
             var details=new JsonObject { ["module_id"]=e.ModuleId,["packet_id"]=e.PacketId,["envelope_hash"]=hash,["previous_hash"]=previousHash,
                 ["key_fingerprint"]=identity.KeyFingerprint,["expected_sequence"]=expected.ToString(),["received_sequence"]=e.Sequence.ToString(),
                 ["missing_packets"]=(e.Sequence-expected).ToString(),["previous_observed_at"]=previous?["observed_at_utc"]?.DeepClone(),
                 ["packet_observed_at"]=e.ObservedAtUtc,["loss_event_count"]=null,["loss_time_bounds_known"]=false,
-                ["reason"]="authenticated_sequence_gap",["first_buffer_proven"]=false };
+                ["reason"]="authenticated_sequence_gap",["first_buffer_proven"]=false,
+                ["first_observed_at"]=Iso8601.Format(now) };
             await AuditAsync("sequence_gap_observed",agent,details,ct);
             observed=await LatestAsync("sequence_gap_observed","target",agent,e.ModuleId,ct);
+            first=now;
         }
         if (observed is null) throw new InvalidOperationException("Recovery observation missing");
-        string id=observed.Value.Id.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        if (await LatestAsync("sequence_gap_accepted","observation",id,null,ct) is not null) return null;
+        string id=observed.Value.Id.ToString(CultureInfo.InvariantCulture);
+        if (await LatestAsync("sequence_gap_accepted","observation",id,null,ct) is not null) return default;
         var authorization=await LatestAsync("sequence_gap_authorized","observation",id,null,ct);
-        return authorization is null || now > authorization.Value.Time.AddMinutes(20) ? null : id;
+        bool authorized = authorization is not null && now <= authorization.Value.Time.AddMinutes(20);
+        return (id, authorized, canResend && now - first > Receipt.FileAuditRetryInterval);
     }
-    public Task AcceptAsync(string id, Envelope e, DateTimeOffset now, CancellationToken ct) => AuditAsync("sequence_gap_accepted",e.AgentId,
+    public Task AcceptAsync(string id, Envelope e, DateTimeOffset now, JsonObject gap, bool unavailable, CancellationToken ct) => AuditAsync("sequence_gap_accepted",e.AgentId,
         new JsonObject { ["observation_id"]=id,["module_id"]=e.ModuleId,["packet_id"]=e.PacketId,
-            ["accepted_at"]=Iso8601.Format(now),["reason"]="operator_confirmed_sequence_gap" },ct);
+            ["accepted_at"]=Iso8601.Format(now),["from_sequence"]=gap["from_sequence"]!.DeepClone(),
+            ["to_sequence"]=gap["to_sequence"]!.DeepClone(),
+            ["reason"]=unavailable ? "agent_resend_unavailable" : "operator_confirmed_sequence_gap" },ct);
 }
