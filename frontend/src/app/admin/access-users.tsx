@@ -17,6 +17,8 @@ type User = AuthUserInventory["items"][number];
 type AuditEntry = V4AccessAuditItem & { occurrences?: V4AccessAuditItem[] | null };
 type Editor = { mode: "create" } | { mode: "details" | "role" | "password"; user: User };
 
+const smtpServerLabel: MessageKey = "notify.smtp.host";
+
 const settingLabels: Record<string, MessageKey> = {
   "server.timezone": "operations.settings.server_tz_title",
   "reports.domain_fqdn": "platformSettings.report_domain.title",
@@ -40,7 +42,7 @@ const settingLabels: Record<string, MessageKey> = {
   "rate_window_seconds": "agents.rateWindow", "schedule": "access.audit.settings.schedule",
   "enabled": "notify.enabled", "tls_mode": "notify.tls", "proxy_url": "notify.telegram.proxy",
   "chat_name": "notify.destination", "telegram_token": "notify.telegram.token", "smtp_password": "notify.smtp.password",
-  "secret_ref": "access.audit.settings.secret", "host": "notify.smtp.host", "port": "notify.smtp.port",
+  "secret_ref": "access.audit.settings.secret", host: smtpServerLabel, "port": "notify.smtp.port",
   "username": "notify.smtp.username", "sender": "notify.smtp.sender", "mailbox": "notify.destination",
   "channel": "notify.channel", "recipient_user_id": "notify.destination", "minimum_severity": "notify.minimumSeverity",
 };

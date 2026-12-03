@@ -322,7 +322,8 @@ public sealed partial class AdDcImportPerformanceTests(ITestOutputHelper output)
         inbox.Parameters.AddWithValue("payload",NpgsqlDbType.Jsonb,sample.Payload.ToJsonString());
         inbox.Parameters.AddWithValue("rows",NpgsqlDbType.Jsonb,sample.Rows.ToJsonString()); await inbox.ExecuteNonQueryAsync(ct);
     }
-    internal static async Task SeedAsync(NpgsqlConnection db, string archive, X509Certificate2 cert, CancellationToken ct, string? keyFingerprint = null)
+    internal static async Task SeedAsync(NpgsqlConnection db, string archive, X509Certificate2 cert, CancellationToken ct,
+        string? keyFingerprint = null, TimeSpan? authorizationLifetime = null)
     {
         await PostCollectionPostgres.Sql(db, """
             insert into servers(domain_id,hostname,fqdn,role) select id,'dc-fixture.example.test','dc-fixture.example.test','domain_controller' from domains where fqdn='example.test';
@@ -347,7 +348,8 @@ public sealed partial class AdDcImportPerformanceTests(ITestOutputHelper output)
             await query.ExecuteNonQueryAsync(ct);
         }
         var record = new DirectRuntimeRecord("v2", "storage-v2-fresh-bootstrap/v1", new string('a', 64), archive,
-            new JsonObject { ["kind"] = "fresh-event-store", ["version"] = 1 }, "synthetic", DateTime.UtcNow.AddMinutes(-1), DateTime.UtcNow.AddHours(1), null, "");
+            new JsonObject { ["kind"] = "fresh-event-store", ["version"] = 1 }, "synthetic", DateTime.UtcNow.AddMinutes(-1),
+            DateTime.UtcNow.Add(authorizationLifetime ?? TimeSpan.FromHours(1)), null, "");
         // PostgreSQL timestamps have microsecond precision, as does the authorization digest.
         await using var authorization = new NpgsqlCommand("""
             insert into storage_v2_runtime_authorizations(route,authority,preflight_digest,authorization_digest,archive_root,evidence,authorized_by,authorized_at,expires_at)

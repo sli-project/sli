@@ -47,10 +47,17 @@ internal sealed class LifecycleRuntime : ILifecycleSession
             throw new InvalidDataException("database_usage_unavailable");
         try
         {
+            // Retention drops whole UTC-day partitions. Use the oldest partition
+            // with allocated heap pages, ignoring precreated empty partitions.
             command.CommandText = """
-                select (select sum(pg_total_relation_size(relid))::bigint
-                         from pg_partition_tree('public.event_hot') where isleaf),
-                       (select min(time_created_utc) from public.event_hot)
+                select sum(pg_catalog.pg_total_relation_size(p.relid))::bigint,
+                       min(case when c.relname ~ '^event_hot_d[0-9]{8}$'
+                                     and pg_catalog.pg_relation_size(p.relid) > 0
+                                then pg_catalog.to_date(right(c.relname, 8), 'YYYYMMDD')
+                           end)::timestamp at time zone 'UTC'
+                from pg_catalog.pg_partition_tree('public.event_hot') p
+                join pg_catalog.pg_class c on c.oid = p.relid
+                where p.isleaf
                 """;
             await using var reader = await command.ExecuteReaderAsync(deadline.Token);
             if (await reader.ReadAsync(deadline.Token) && !reader.IsDBNull(0) && !reader.IsDBNull(1))

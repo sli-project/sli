@@ -462,6 +462,7 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
         await Check(channels + "/smtp/setup/save", new { host = "mail.example.test", port = 587, username = "fixture", sender = "sender@example.test", password = "synthetic-password", recipients = new[] { new { user_id = 1, mailbox = "recipient@example.test" } }, revision = 2, tls_mode = "starttls", enabled = true });
         await Check(channels + "/telegram/setup/status", new { });
         await Check(channels + "/telegram/setup/token", new { token = "1:synthetic" });
+        await Check(channels + "/telegram/setup/proxy", new { proxy_url = "http://proxy.example.test:8080" });
         await Check(channels + "/telegram/setup/chats", new { });
         await Check(channels + "/telegram/setup/bind", new { choice = "synthetic" });
         await Check(channels + "/telegram/setup/test", new { });
@@ -581,6 +582,7 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
 
         public Task<JsonObject> RequestAsync(string action, long user, JsonObject values, CancellationToken ct) => Task.FromResult(action switch {
             "status" => new JsonObject { ["secret_set"] = true, ["chat_bound"] = true, ["chat_name"] = "Synthetic", ["proxy_url"] = "" },
+            "proxy" => new JsonObject { ["previous_proxy_url"] = "", ["proxy_url"] = values["proxy_url"]!.DeepClone() },
             "smtp_status" => new JsonObject { ["host"] = "mail.example.test", ["port"] = 587, ["username"] = "fixture", ["sender"] = "sender@example.test", ["recipients"] = new JsonObject { ["1"] = "recipient@example.test" }, ["secret_set"] = true, ["needs_save"] = false },
             "smtp_save" => new JsonObject { ["secret_set"] = true, ["needs_save"] = false },
             "chat_generation" => new JsonObject { ["generation"] = TelegramGeneration },
