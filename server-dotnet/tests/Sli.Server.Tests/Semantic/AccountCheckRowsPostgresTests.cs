@@ -21,6 +21,57 @@ public sealed class AccountCheckRowsPostgresTests
     private static string CleanupMigration => MigrationDirectory.Read(CleanupVersion).Single(m => m.Version == CleanupVersion).Path;
 
     [Fact]
+    public async Task Unknown_target_logon_is_evidence_for_a_watched_subject()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await SeedRegistry(owner, ct);
+        var events = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            nativeAccounts: ["synthetic-missing", "synthetic-missing", "synthetic-missing"],
+            nativeAddresses: ["-", "-", "-"], nativeTargetSids: ["S-1-0-0", "S-1-0-0", "S-1-0-0"],
+            nativeFields: new Dictionary<string, string>
+            {
+                ["SubjectUserSid"] = WatchSid,
+                ["SubjectUserName"] = "synthetic-watch",
+                ["SubjectDomainName"] = "example.test",
+                ["Status"] = "0xc000006d",
+                ["SubStatus"] = "0xc0000064"
+            });
+        var failure = Assert.Single(events, row => row.Kind == 4625);
+        Assert.Equal("0xc0000064", (string?)JsonNode.Parse(failure.Outcome)?["SubStatus"]);
+        Assert.Null(JsonNode.Parse(failure.Method)?["$principals"]?["IpAddress"]);
+        await using var runtime = PasswordProducerRuntime.Create(
+            name => name == "ADLOG_SEMANTIC_WORKER_DSN" ? fixture.Dsn("sli_semantic_login") : null,
+            _ => throw new InvalidOperationException());
+        await using var worker = await runtime.OpenAsync(ct);
+        var production = new SemanticProduction(runtime, SemanticRuntimeSettings.Read(_ => null),
+            SemanticRuntimeSettings.FindingsMode, 32);
+        await using var evidence = new NpgsqlCommand("""
+            select array(select c.event_id from public.findings f
+                join public.finding_event_copies337 c on c.finding_id=f.id
+                where f.rule_code='semantic.qw.account-watch'
+                order by c.event_id)
+            """, owner);
+
+        await Detect();
+        Assert.Empty(Assert.IsType<long[]>(await evidence.ExecuteScalarAsync(ct)));
+
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, [failure], ct);
+        await Detect();
+        Assert.Equal([failure.EventId], Assert.IsType<long[]>(await evidence.ExecuteScalarAsync(ct)));
+
+        async Task Detect()
+        {
+            var (batch, _) = await production.ProcessDefaultDetections(worker, ct);
+            Assert.Equal(0, batch.Number("failed"));
+            var risk = await production.ProcessRisk(worker, ct);
+            Assert.Equal(0, risk.Number("failed"));
+        }
+    }
+
+    [Fact]
     public async Task Lifecycle_retries_a_busy_checkpoint_and_drains_fifty_thousand_legacy_rows_in_one_cycle()
     {
         var ct = TestContext.Current.CancellationToken;

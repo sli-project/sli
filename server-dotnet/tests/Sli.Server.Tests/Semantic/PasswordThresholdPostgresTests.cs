@@ -487,6 +487,57 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
     }
 
     [Theory]
+    [InlineData(false, 11)]
+    [InlineData(true, 10)]
+    public async Task Quiet_expiry_before_evaluation_excludes_an_already_stored_failure(bool expireBeforeEvaluation, long expectedTotal)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        var start = now.AddMinutes(-21);
+        const string address = "192.0.2.11";
+        var initial = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            eventKinds: Enumerable.Repeat(4625, 10).ToArray(),
+            nativeTimestamps: Enumerable.Range(0, 10).Select(i => D.Stamp(start.AddSeconds(i))).ToArray(),
+            nativeAccounts: Enumerable.Range(0, 10).Select(i => $"synthetic-spray-{i}").ToArray(),
+            nativeAddresses: Enumerable.Repeat(address, 10).ToArray());
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, initial, ct);
+        await PostCollectionPostgres.Sql(owner,
+            "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var scope = await Scope(worker, ct);
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, start.AddSeconds(10), ct);
+        var original = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        Assert.Equal(10, original.Facts.Number("attempts"));
+        Assert.Equal(10, original.Facts.Number("account_count"));
+
+        var failureAt = start.AddMinutes(19);
+        Assert.InRange((failureAt - D.Time(original.Facts["last_failure"])).TotalSeconds, 0, 1199);
+        var continuation = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            occurredAt: failureAt, eventKinds: [4625], nativeAccounts: ["synthetic-missing"],
+            nativeAddresses: [address], nativeTargetSids: ["S-1-0-0"], nativeFailureSubStatus: "0xc0000064",
+            registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
+            packetId: Guid.NewGuid(), sequence: 2, firstRecordId: 11);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, continuation, ct);
+
+        if (expireBeforeEvaluation)
+        {
+            await using var expire = new NpgsqlCommand("select public.expire_password_campaigns444()", worker);
+            Assert.Equal(1, await expire.ExecuteScalarAsync(ct));
+        }
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, now, ct);
+        var result = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        Assert.Equal(original.Id, result.Id);
+        Assert.Equal(expectedTotal, result.Facts.Number("attempts"));
+        Assert.Equal(expectedTotal, result.Facts.Number("account_count"));
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task Flood_opens_five_problems_and_upgrade_preserves_history(bool upgrade)
