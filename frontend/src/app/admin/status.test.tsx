@@ -16,10 +16,6 @@ function openRow(cell: HTMLElement) {
   return within(screen.getByRole("dialog"));
 }
 
-async function openStorage() {
-  const table = await screen.findByRole("table", { name: t("operations.page.title") });
-  return openRow(within(table).getByRole("cell", { name: t("operations.disk.title") }));
-}
 const access = vi.hoisted(() => ({ platform_owner: true, subject: { coarse_role: "admin" }, capabilities: ["operations.view"] }));
 vi.mock("../App", () => ({ useTimeZone: () => ({ timeZone: "UTC" }), useEffectiveAccess: () => access }));
 
@@ -44,7 +40,32 @@ const notifications = (enabled = false): NotificationWorkspace => ({ channels: [
 const clients: QueryClient[] = [];
 const postgresVolume = { mount_point: "/srv/sli-db", used_bytes: 2 * 1024 ** 3, free_bytes: 3 * 1024 ** 3 };
 
-it("links to the single disk usage table in Storage", async () => {
+it("shows actual capacity for each configured place and the action only for a problem", async () => {
+  setLocale("en");
+  vi.mocked(api.storageOverview).mockResolvedValue({ storage: {
+    places: [
+      { place: "database", path: "/fixture/pgdata", free_bytes: 3 * 1024 ** 3, total_bytes: 5 * 1024 ** 3, forecast_days: 12 },
+      { place: "inbox", path: "/fixture/inbox", free_bytes: 512 * 1024 ** 2, total_bytes: 12 * 1024 ** 3, forecast_days: 3 },
+      { place: "backups", path: "/fixture/backups", free_bytes: 64 * 1024 ** 3, total_bytes: 80 * 1024 ** 3, forecast_days: null },
+    ],
+    status_problems: [{ row_key: "inbox", title: "disk_forecast", subject: "" }],
+  } });
+  renderPage();
+  const table = within(await screen.findByRole("table", { name: "Storage" }));
+  const database = within(table.getByRole("row", { name: /Database/ }));
+  expect(database.getByText("/fixture/pgdata")).toBeTruthy();
+  expect(database.getByText("3 GB")).toBeTruthy();
+  expect(database.getByText("5 GB")).toBeTruthy();
+  expect(database.getByText("12 days")).toBeTruthy();
+  const inbox = within(table.getByRole("row", { name: /Event intake/ }));
+  expect(inbox.getByText("512 MB")).toBeTruthy();
+  expect(inbox.getByText("What to do: Free up space or move the directory")).toBeTruthy();
+  expect(table.getAllByText("What to do: Free up space or move the directory")).toHaveLength(1);
+  const backups = within(table.getByRole("row", { name: /Backups/ }));
+  expect(backups.getByText("—")).toBeTruthy();
+});
+
+it("keeps the capacity forecast in the Storage administration page", async () => {
   setLocale("ru");
   vi.spyOn(api, "bootstrap").mockResolvedValue({ effective_role: "admin" } as Awaited<ReturnType<typeof api.bootstrap>>);
   vi.spyOn(api, "platformSettings").mockResolvedValue({ items: [] });
@@ -52,59 +73,13 @@ it("links to the single disk usage table in Storage", async () => {
     postgres_volume: { ...postgresVolume, used_bytes: 23 * 1024 ** 3, free_bytes: 81 * 1024 ** 3 },
     postgres_volume_forecast_days: 9.4,
     postgres_volume_full_at_utc: "2026-11-23T12:00:00Z",
-    agent_inbox_capacity: "ok",
-    disk_pressure: { disk: { used_bytes: 12 * 1024 ** 3, free_bytes: 17 * 1024 ** 3 } },
   } });
   const client = new QueryClient();
   clients.push(client);
-  render(<QueryClientProvider client={client}><OperationsPage/><SystemStatusPage/></QueryClientProvider>);
-  const disk = await screen.findByRole("table", { name: t("operations.disk.title") });
-  expect(within(disk).getByText("23 ГБ")).toBeTruthy();
-  const forecast = within(disk).getByText(/Диск заполнится 23.11.2026/).textContent!;
-  expect(within(await screen.findByRole("table", { name: t("operations.page.title") })).getByText(forecast)).toBeTruthy();
-  expect(screen.queryByText(t("systemStatus.inboxDiskOk"))).toBeNull();
-  expect(screen.getAllByText("81 ГБ")).toHaveLength(1);
-  expect((await openStorage()).getByRole("link", { name: t("operations.page.title") }).getAttribute("href")).toBe("/app/operations");
-  expect(screen.queryByRole("link", { name: t("shell.adminNav.allPlugins") })).toBeNull();
-  expect(screen.queryByRole("table", { name: t("plugins.title") })).toBeNull();
-  expect(api.plugins).not.toHaveBeenCalled();
-});
-
-it.each([true, false, null])("reports a shared backup disk only when confirmed (%s)", async (sameDisk) => {
-  setLocale("ru");
-  const time = "2026-11-14T01:16:00Z";
-  vi.mocked(api.storageOverview).mockResolvedValue({ storage: { footprint: {
-    components: [], backups: { last_backup_at_utc: time, same_disk_as_postgres: sameDisk },
-  } } });
-  renderPage();
-  const table = await screen.findByRole("table", { name: t("operations.page.title") });
-  const warning = within(table).queryByText(t("systemStatus.backupSameDisk"));
-  if (sameDisk) {
-    expect(warning).toBeTruthy();
-    expect(openRow(warning!).getByText(formatDateTime(time, "UTC"))).toBeTruthy();
-  } else {
-    expect(warning).toBeNull();
-  }
-});
-
-it.each(["ru", "en"] as const)("shows disk admission refusal with an action and clears it after recovery (%s)", async (locale) => {
-  setLocale(locale);
-  vi.mocked(api.storageOverview).mockResolvedValue({ storage: { agent_inbox_capacity: "full" } });
-  renderPage();
-  const line = await screen.findByText(t("systemStatus.inboxDiskFull"));
-  expect(line.tagName).toBe("TD");
-  expect(line.closest(".sli-ds-state--banner, details")).toBeNull();
-  expect(line.textContent).toContain(locale === "ru" ? "Увеличьте диск сервера" : "Expand the server disk");
-  vi.mocked(api.storageOverview).mockResolvedValue({ storage: { agent_inbox_capacity: "ok" } });
-  await clients[clients.length - 1].invalidateQueries({ queryKey: ["operations-storage"] });
-  await waitFor(() => expect(screen.queryByText(t("systemStatus.inboxDiskFull"))).toBeNull());
-});
-
-it.each(["ru", "en"] as const)("names the failed disk measurement and action (%s)", async (locale) => {
-  setLocale(locale);
-  vi.mocked(api.storageOverview).mockResolvedValue({ storage: { agent_inbox_capacity: "unavailable" } });
-  renderPage();
-  expect(await screen.findByText(t("systemStatus.inboxDiskUnavailable"))).toBeTruthy();
+  render(<QueryClientProvider client={client}><OperationsPage/></QueryClientProvider>);
+  const disk = within(await screen.findByRole("table", { name: t("operations.disk.title") }));
+  expect(disk.getByText("23 ГБ")).toBeTruthy();
+  expect(disk.getByText(/Диск заполнится 23.11.2026/)).toBeTruthy();
 });
 
 it.each(["en", "ru"] as const)("shows the failed GPO source and observation time once and clears it on recovery (%s)", async (locale) => {
@@ -146,23 +121,23 @@ it.each(["en", "ru"] as const)("names the missing authorization in one line and 
   await waitFor(() => expect(screen.queryByText(message)).toBeNull());
 });
 
-it.each(["en", "ru"] as const)("shows one line for recent event lag above five minutes and clears it after recovery (%s)", async (locale) => {
+it.each(["en", "ru"] as const)("shows recent event lag in the attack detection details (%s)", async (locale) => {
   setLocale(locale);
-  const lag = { status: "ok", live_age_seconds: 301, backfill_age_seconds: 7200 } as const;
-  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { ...operations.workers, semantic_outbox_lag: lag } });
+  const semantic = { worker_name: "semantic", label: "", state: "active", status: "running" };
+  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { items: [semantic],
+    semantic_outbox_lag: { status: "ok", live_age_seconds: 301, backfill_age_seconds: 7200 },
+  } });
   renderPage();
   const message = t("systemStatus.liveEventLag", { minutes: 5, seconds: 1 });
-  const line = await screen.findByText(message);
-  expect(line.tagName).toBe("TD");
-  expect(line.closest(".sli-ds-state--banner")).toBeNull();
+  const row = await screen.findByText(t("systemStatus.service.detection"));
+  expect(within(row.closest("tr")!).getByText(t("systemStatus.service.running"))).toBeTruthy();
+  expect(openRow(row).getByText(message)).toBeTruthy();
 
-  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { ...operations.workers,
-    semantic_outbox_lag: { ...lag, live_age_seconds: 300 },
+  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { items: [semantic],
+    semantic_outbox_lag: { status: "ok", live_age_seconds: 300, backfill_age_seconds: 7200 },
   } });
-  const client = clients[clients.length - 1];
-  await client.invalidateQueries({ queryKey: ["operations-workers"] });
+  await clients[clients.length - 1].invalidateQueries({ queryKey: ["operations-workers"] });
   await waitFor(() => expect(screen.queryByText(message)).toBeNull());
-  expect(screen.queryByText(t("systemStatus.liveEventLag", { minutes: 5, seconds: 0 }))).toBeNull();
 });
 
 it.each(["ru", "en"] as const)("shows the retained packet refusal in the source row in %s", async (locale) => {
@@ -210,7 +185,7 @@ function renderPage() {
   return render(<QueryClientProvider client={client}><SystemStatusPage/></QueryClientProvider>);
 }
 
-it("shows partial collection once for a host and keeps a recovered gap in its history", async () => {
+it("shows the missing GPO facts without a partial badge and keeps the recovered gap", async () => {
   setLocale("ru");
   const lastPacket = "2026-12-02T21:04:00Z";
   const observation = "2026-12-02T18:00:00Z";
@@ -231,7 +206,7 @@ it("shows partial collection once for a host and keeps a recovered gap in its hi
   const host = await table.findByRole("cell", { name });
   const row = within(host.closest("tr")!);
   expect(screen.getAllByText(name)).toHaveLength(1);
-  expect(row.getByText("Данные поступают частично")).toBeTruthy();
+  expect(row.queryByText("Данные поступают частично")).toBeNull();
   expect(row.getByText(t("systemStatus.gpoSourceFailure", { source: t("systemStatus.gpoSource.acl") }))).toBeTruthy();
   expect(row.getByText(formatDateTime(lastPacket, "UTC", { withYear: false }))).toBeTruthy();
   expect(row.getByText(formatDateTime(observation, "UTC", { withYear: false }))).toBeTruthy();
@@ -265,8 +240,8 @@ it("joins source registrations by stable identity without merging equal host nam
   expect(table.getAllByRole("row")).toHaveLength(5);
   const first = within(table.getByText("example.test").closest("tr")!);
   const second = within(table.getByText("other.test").closest("tr")!);
-  expect(first.getByText(t("systemStatus.source.partial"))).toBeTruthy();
-  expect(second.getByText(t("systemStatus.gpoIncomplete"))).toBeTruthy();
+  expect(first.getByText(/Access control lists|списки прав доступа/i)).toBeTruthy();
+  expect(second.getByText(/Access control lists|списки прав доступа/i)).toBeTruthy();
   expect(table.getByText(t("systemStatus.source.waiting", { name: "REGISTERED-ONLY" }))).toBeTruthy();
 
   const unconfirmed = { ...gpo, id: "new-gpo-registration",
@@ -279,16 +254,16 @@ it("joins source registrations by stable identity without merging equal host nam
   vi.mocked(api.setupStatus).mockResolvedValue(setup([updatedEvents, gpo, unconfirmed, otherDomain, otherHost, onlyAgent]));
   await clients[clients.length - 1].invalidateQueries({ queryKey: ["setup-status"] });
   await waitFor(() => expect(first.getByText(formatDateTime(newPacket, "UTC", { withYear: false }))).toBeTruthy());
-  expect(first.getByText(t("systemStatus.source.partial"))).toBeTruthy();
+  expect(first.getByText(/Access control lists|списки прав доступа/i)).toBeTruthy();
 
   const recovered = { ...unconfirmed, modules: [{ ...unconfirmed.modules[0], channels: [{
     ...unconfirmed.modules[0].channels[0], gpo_observed_at: "2026-11-14T01:15:30Z",
   }] }] };
   vi.mocked(api.setupStatus).mockResolvedValue(setup([updatedEvents, gpo, recovered, otherDomain, otherHost, onlyAgent]));
   await clients[clients.length - 1].invalidateQueries({ queryKey: ["setup-status"] });
-  await waitFor(() => expect(first.queryByText(t("systemStatus.source.partial"))).toBeNull());
+  await waitFor(() => expect(first.queryByText(/Access control lists|списки прав доступа/i)).toBeNull());
   expect(first.getByText(t("systemStatus.source.receiving"))).toBeTruthy();
-  expect(second.getByText(t("systemStatus.gpoIncomplete"))).toBeTruthy();
+  expect(second.getByText(/Access control lists|списки прав доступа/i)).toBeTruthy();
 });
 
 it("keeps separately registered hosts distinct when a host ID maps to multiple servers", async () => {
@@ -366,7 +341,12 @@ beforeEach(() => {
   vi.spyOn(api, "plugins").mockResolvedValue({ items: [], can_manage: false });
   vi.spyOn(api, "operations").mockResolvedValue(operations);
   vi.spyOn(api, "operationsWorkers").mockResolvedValue({ workers: operations.workers });
-  vi.spyOn(api, "storageOverview").mockResolvedValue({ storage: { ...operations.storage, postgres_volume: postgresVolume } });
+  vi.spyOn(api, "storageOverview").mockResolvedValue({ storage: {
+    ...operations.storage, postgres_volume: postgresVolume, places: [
+      { place: "database", path: "/fixture/pgdata", free_bytes: 3072, total_bytes: 5120, forecast_days: null },
+      { place: "inbox", path: "/fixture/inbox", free_bytes: 2048, total_bytes: 5120, forecast_days: null },
+    ],
+  } });
   vi.spyOn(api, "diagnostics").mockResolvedValue({ status: "ok", release_metadata: { project_version: "1.0.0", generated_at_utc: "2026-11-01T01:00:00Z" } });
   vi.spyOn(api, "securityLogFull").mockResolvedValue({ items: [] });
   vi.spyOn(api, "notificationWorkspace").mockResolvedValue(notifications());
@@ -598,7 +578,7 @@ it("shows receiving without a service action when the server reports lagging", a
   expect(openRow(row).queryByText(t("systemStatus.action.agent"))).toBeNull();
 });
 
-it("keeps the service result and Storage link visible when sources fail", async () => {
+it("keeps the service result and Storage table visible when sources fail", async () => {
   vi.mocked(api.setupStatus).mockRejectedValue(new Error("fixture failure"));
   renderPage();
   expect(await screen.findByText(t("systemStatus.service.running"))).toBeTruthy();
@@ -780,80 +760,32 @@ it.each(["ru", "en"] as const)("shows running file-backed services and hides ret
   expect(within(issues).getByText(t("systemStatus.service.notifications"))).toBeTruthy();
 });
 
-it.each(["en", "ru"] as const)("shows live and historical password backlogs independently of the process in %s", async (locale) => {
+it.each(["en", "ru"] as const)("shows stopped password detectors in the attack detection row (%s)", async (locale) => {
   setLocale(locale);
   const observed = "2026-11-22T21:17:38Z";
   const workers: NonNullable<OperationsOverview["workers"]> = {
     status: "ok",
     items: [{ worker_name: "semantic", label: "semantic", state: "active", status: "running", started_at: observed }],
     password_detection: { status: "ok", items: [
-      { rule_id: "qw.password-brute-force", state: "behind", observed_at: observed },
-      { rule_id: "qw.password-spray", state: "history_pending", observed_at: observed },
+      { rule_id: "qw.password-brute-force", state: "failed", observed_at: observed },
+      { rule_id: "qw.password-spray", state: "stalled", observed_at: observed },
     ] },
   };
   vi.mocked(api.operationsWorkers).mockResolvedValue({ workers });
   renderPage();
-
-  const table = await screen.findByRole("table", { name: t("systemStatus.passwordDetection.title") });
-  const row = within(table).getByText(t("security.problems.presentation.qw.password-brute-force.title")).closest("tr")!;
-  expect(within(row).getByText(t("systemStatus.passwordDetection.behind"))).toBeTruthy();
-  expect(row.textContent).toContain(formatDateTime(observed, "UTC", { withYear: false, seconds: true }));
-  expect(within(table).getByText(t("systemStatus.passwordDetection.historyPending"))).toBeTruthy();
-  expect(within(table).queryByText(t("systemStatus.passwordDetection.stalled"))).toBeNull();
-  expect(screen.getByText(t("systemStatus.service.running"))).toBeTruthy();
+  const table = within(await screen.findByRole("table", { name: t("systemStatus.services") }));
+  const row = within(table.getByText(t("systemStatus.service.detection")).closest("tr")!);
+  expect(row.queryByText(t("systemStatus.service.running"))).toBeNull();
+  expect(row.getByText(t("security.problems.presentation.qw.password-brute-force.title") + " · " + t("systemStatus.passwordDetection.failed"))).toBeTruthy();
+  expect(row.getByText(t("security.problems.presentation.qw.password-spray.title") + " · " + t("systemStatus.passwordDetection.stalled"))).toBeTruthy();
+  expect(row.getAllByText(formatDateTime(observed, "UTC", { withYear: false, seconds: true }))).toHaveLength(2);
+  expect(screen.getAllByRole("table").filter(table => table.textContent?.includes(t("systemStatus.passwordDetection.stalled")))).toHaveLength(1);
 
   vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { ...workers, password_detection: { status: "ok", items: [
-    { rule_id: "qw.password-brute-force", state: "recovered", observed_at: "2026-11-22T21:25:08Z" },
-    { rule_id: "qw.password-spray", state: "quiet", observed_at: observed },
+    { rule_id: "qw.password-brute-force", state: "behind", observed_at: observed },
+    { rule_id: "qw.password-spray", state: "history_pending", observed_at: observed },
   ] } } });
   await clients[clients.length - 1].invalidateQueries({ queryKey: ["operations-workers"] });
-  await within(table).findByText(t("systemStatus.passwordDetection.recovered"));
-  expect(within(table).getByText(t("systemStatus.passwordDetection.quiet"))).toBeTruthy();
-  expect(within(table).queryByText(t("systemStatus.passwordDetection.stalled"))).toBeNull();
-});
-
-it.each([
-  ["en", "Check the event source"],
-  ["ru", "Проверьте источник событий"],
-] as const)("shows an action for both password rules with unobserved processing (%s)", async (locale, action) => {
-  setLocale(locale);
-  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: {
-    status: "ok", items: [], password_detection: { status: "ok", items: [
-      { rule_id: "qw.password-brute-force", state: "unknown", observed_at: null },
-      { rule_id: "qw.password-spray", state: "unknown", observed_at: null },
-    ] },
-  } });
-  renderPage();
-
-  const table = await screen.findByRole("table", { name: t("systemStatus.passwordDetection.title") });
-  expect(within(table).getAllByText(action)).toHaveLength(2);
-});
-
-it("shows failed and stalled rules with their own observed time while the process is running", async () => {
-  const failedAt = "2026-11-22T21:40:33Z";
-  const stalledAt = "2026-11-22T21:18:00Z";
-  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: {
-    status: "ok",
-    items: [{ worker_name: "semantic", label: "semantic", state: "active", status: "running" }],
-    password_detection: { status: "ok", items: [
-      { rule_id: "qw.password-brute-force", state: "failed", observed_at: failedAt },
-      { rule_id: "qw.password-spray", state: "stalled", observed_at: stalledAt },
-    ] },
-  } });
-  renderPage();
-  const table = await screen.findByRole("table", { name: t("systemStatus.passwordDetection.title") });
-  const failure = within(table).getByText(t("systemStatus.passwordDetection.failed")).closest("tr")!;
-  const stalled = within(table).getByText(t("systemStatus.passwordDetection.stalled")).closest("tr")!;
-  expect(failure.textContent).toContain(formatDateTime(failedAt, "UTC", { withYear: false, seconds: true }));
-  expect(stalled.textContent).toContain(formatDateTime(stalledAt, "UTC", { withYear: false, seconds: true }));
-  expect(screen.getByText(t("systemStatus.service.running"))).toBeTruthy();
-});
-
-it("reports missing password telemetry without a healthy rule result", async () => {
-  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: {
-    status: "ok", items: [], password_detection: { status: "unavailable", items: [] },
-  } });
-  renderPage();
-  expect(await screen.findByText(t("systemStatus.passwordDetection.unavailable"))).toBeTruthy();
-  expect(screen.queryByText(t("systemStatus.passwordDetection.current"))).toBeNull();
+  expect(await row.findByText(t("systemStatus.service.running"))).toBeTruthy();
+  expect(row.queryByText(new RegExp(t("systemStatus.passwordDetection.failed")))).toBeNull();
 });

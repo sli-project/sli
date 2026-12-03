@@ -236,9 +236,7 @@ export function statusSourceHosts(health: AgentCollectionHealth | null | undefin
     const independentPacket = newestAgentTime([...currentModules.values()]);
     const delivery = gpo && independentPacket ? independentPacket : newestAgentTime(observations.map((source) => source.lastData));
     const issues = observations.filter((source) => !source.receiving);
-    const partial = (gpo && independentPacket) || (issues.length && observations.some((source) => source.receiving));
-    const state = partial ? t("systemStatus.source.partial") : primary && (!primary.receiving || !gpo) ? primary.state
-      : t(gpo ? "systemStatus.gpoIncomplete" : "systemStatus.unchecked");
+    const state = gpo?.reason ?? primary?.state ?? t("systemStatus.unchecked");
     return [{ id,
       name: agents.find((agent) => agent.id === primary?.id && agent.name.trim())?.name.trim().slice(0, 200)
         ?? agents.find((agent) => agent.name.trim())?.name.trim().slice(0, 200) ?? t("agents.enrollmentReason.unknownComputer"),
@@ -258,26 +256,15 @@ const passwordRules: Record<PasswordDetectionStatus["items"][number]["rule_id"],
   "qw.password-spray": "security.problems.presentation.qw.password-spray.title",
 };
 
-const passwordStates: Record<PasswordDetectionStatus["items"][number]["state"], MessageKey> = {
-  failed: "systemStatus.passwordDetection.failed",
-  stalled: "systemStatus.passwordDetection.stalled",
-  behind: "systemStatus.passwordDetection.behind",
-  catching_up: "systemStatus.passwordDetection.catchingUp",
-  history_pending: "systemStatus.passwordDetection.historyPending",
-  recovered: "systemStatus.passwordDetection.recovered",
-  current: "systemStatus.passwordDetection.current",
-  quiet: "systemStatus.passwordDetection.quiet",
-  unknown: "systemStatus.passwordDetection.unknown",
-  disabled: "systemStatus.service.disabled",
-};
-
 export function statusPasswordRules(status: PasswordDetectionStatus | undefined, timeZone: string) {
   if (status?.status !== "ok") return [];
-  return status.items.filter(({ rule_id, state }) => Object.hasOwn(passwordRules, rule_id) && Object.hasOwn(passwordStates, state))
-    .map(({ rule_id, state, observed_at }) => ({
-      id: rule_id, name: t(passwordRules[rule_id]), state: t(passwordStates[state]),
+  return status.items.flatMap(({ rule_id, state, observed_at }) => {
+    if (!Object.hasOwn(passwordRules, rule_id) || (state !== "failed" && state !== "stalled")) return [];
+    return [{
+      id: rule_id, name: t(passwordRules[rule_id]), state: t(`systemStatus.passwordDetection.${state}`),
       observed: formatDateTime(observed_at, timeZone, { withYear: false, seconds: true }),
-    }));
+    }];
+  });
 }
 
 export function statusServices(workers: RuntimeWorker[], timeZone: string, problems?: SystemStatusProblem[] | null) {

@@ -71,6 +71,18 @@ internal sealed class LifecycleRuntime : ILifecycleSession
         return (bytes, null, null);
     }
 
+    internal async Task<long?> ReadDailyIngestAsync(CancellationToken ct)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        await using var connection = await Maintenance().OpenConnectionAsync(deadline.Token);
+        await using var command = new NpgsqlCommand("""
+            select coalesce(sum(quota_payload_bytes),0)::bigint from public.sli_agent_packet_inbox
+            where received_at >= now() - interval '24 hours' and received_at <= now()
+            """, connection) { CommandTimeout = 5 };
+        return await command.ExecuteScalarAsync(deadline.Token) as long?;
+    }
+
     internal static byte[] ReadSecret(string path)
     {
         using var stream = File.OpenRead(path); byte[] bytes = new byte[65537]; int n = 0, read;

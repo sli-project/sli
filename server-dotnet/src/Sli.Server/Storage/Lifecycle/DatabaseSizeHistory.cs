@@ -7,7 +7,7 @@ namespace Sli.Server.Storage.Lifecycle;
 internal static class DatabaseSizeHistory
 {
     const string DirectoryName = "storage-database-history";
-    const int MaxSampleBytes = 1024;
+    internal const int MaxSampleBytes = 32768;
 
     static string Slot(DateTime observed)
     {
@@ -16,11 +16,12 @@ internal static class DatabaseSizeHistory
     }
 
     internal static JsonObject Record(LifecycleFiles files, DateTime observed, long bytes, JsonObject? volume = null,
-        long? hotBytes = null, DateTime? oldestHot = null)
+        long? hotBytes = null, DateTime? oldestHot = null, JsonObject? storageVolumes = null)
     {
         var sample = new JsonObject { ["database_bytes"] = bytes, ["observed_at_utc"] = LifecycleJson.Iso(observed) };
         if (bytes <= 0) return sample;
         if (volume is not null) sample["postgres_volume"] = volume.DeepClone();
+        if (storageVolumes is not null) sample["storage_volumes"] = storageVolumes;
         if (hotBytes is { } hot && oldestHot is { } oldest)
         {
             sample["hot_bytes"] = hot;
@@ -60,7 +61,8 @@ internal static class DatabaseSizeHistory
         }
     }
 
-    internal static double? VolumeForecastDays(string dataRoot, DateTime now, JsonObject? volume, int? hotRetentionDays = null)
+    internal static double? VolumeForecastDays(string dataRoot, DateTime now, JsonObject? volume, int? hotRetentionDays = null,
+        string? storagePlace = null)
     {
         if (volume is null) return null;
         string mount = LifecycleJson.Text(volume, "mount_point");
@@ -69,22 +71,24 @@ internal static class DatabaseSizeHistory
 
         var files = new LifecycleFiles(dataRoot);
         var samples = new List<(DateTime Time, long Used, JsonObject Sample)>();
-        for (int offset = 0; offset <= 48; offset += 6)
+        for (int offset = 0; offset <= 7 * 24; offset += 6)
         {
             var sample = ReadSample(files, Slot(now.AddHours(-offset)));
-            if (sample?["postgres_volume"] is not JsonObject disk
+            var disk = (storagePlace is null ? sample?["postgres_volume"] : sample?["storage_volumes"]?[storagePlace]) as JsonObject;
+            if (sample is null || disk is null
                 || LifecycleJson.Text(disk, "mount_point") != mount
+                || storagePlace is not null && LifecycleJson.Text(disk, "path") != LifecycleJson.Text(volume, "path")
                 || !TryBytes(disk, "total_bytes", out long measuredTotal) || measuredTotal != total
                 || !TryBytes(disk, "used_bytes", out long used) || used > total
                 || !DateTimeOffset.TryParse(LifecycleJson.Text(sample, "observed_at_utc"), CultureInfo.InvariantCulture,
-                    DateTimeStyles.None, out var observed) || observed.UtcDateTime > now) continue;
+                    DateTimeStyles.None, out var observed) || observed.UtcDateTime > now || now - observed.UtcDateTime > TimeSpan.FromDays(7))
+                continue;
             samples.Add((observed.UtcDateTime, used, sample));
         }
         if (samples.Count < 2 || now - samples[0].Time > TimeSpan.FromHours(12)) return null;
         var latest = samples[0];
         var baseline = samples.Skip(1).Select(sample => (Elapsed: (latest.Time - sample.Time).TotalHours, sample.Used, sample.Sample))
-            .Where(sample => sample.Elapsed is >= 18 and <= 36)
-            .OrderBy(sample => Math.Abs(24 - sample.Elapsed)).FirstOrDefault();
+            .LastOrDefault(sample => sample.Elapsed >= 18);
         if (baseline.Sample is null) return null;
         if (free == 0) return 0;
         double diskPerDay = (latest.Used - baseline.Used) * 24 / baseline.Elapsed;

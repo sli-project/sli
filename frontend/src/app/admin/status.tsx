@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
-import { Badge, Button, DataTable, DetailDrawer, FactList, LoadingRegion, PageHeader, TableSkeleton, type TableColumn } from "../../design-system";
+import { Button, DataTable, DetailDrawer, FactList, LoadingRegion, PageHeader, TableSkeleton, type TableColumn } from "../../design-system";
 import { t } from "../../i18n";
 import { EMPTY_VALUE } from "../../shared/format";
 import { formatDate, formatDateTime } from "../../shared/date-time";
@@ -10,7 +10,8 @@ import { downloadOperationsExport } from "../operations-actions";
 import { statusAdDcImportIssue, statusAuditChecks, statusPasswordRules, statusServices, statusSourceHosts, statusSources } from "./status-view";
 import { RestoreAgentAction } from "./agent-restore-action";
 import { useAgentSetup } from "./agent-state";
-import { diskForecast } from "./disk-forecast";
+import { daysLabel } from "./disk-forecast";
+import { formatByteSize } from "../../shared/byte-size";
 
 const updateCommand = "sudo apt update && sudo apt upgrade";
 
@@ -20,7 +21,6 @@ type StatusRow = {
   nameDetails?: ReactNode;
   state: string;
   stateDetails?: ReactNode;
-  highlightState?: boolean;
   checked?: string;
   facts?: Array<{ label: string; value: ReactNode }>;
   action?: ReactNode;
@@ -41,8 +41,8 @@ function StatusArea({ id, title, rows, pending, retry, empty, nameLabel, timeLab
     { key: "name", label: nameLabel ?? t("systemStatus.component"), wrap: true,
       render: (row) => row.nameDetails ? <><span>{row.name}</span>{row.nameDetails}</> : row.name },
     { key: "state", label: t("systemStatus.state"), wrap: true,
-      render: (row) => row.highlightState || row.stateDetails ? <>
-        {row.highlightState ? <Badge tone="warning">{row.state}</Badge> : <strong>{row.state}</strong>}
+      render: (row) => row.stateDetails ? <>
+        <span>{row.state}</span>
         {row.stateDetails}
       </> : row.state },
     { key: "checked", label: checkedLabel, render: (row) => row.checked || missingCheck },
@@ -146,20 +146,27 @@ export function SystemStatusPage() {
 
   const workers = operations.data?.workers;
   const liveAge = workers?.semantic_outbox_lag?.status === "ok" ? workers.semantic_outbox_lag.live_age_seconds : null;
-  const services: StatusRow[] = statusServices(workers?.items ?? [], timeZone, workers?.status_problems).map((service) => ({
-    ...service, checked: service.checked === EMPTY_VALUE ? undefined : service.checked,
-    facts: service.started === EMPTY_VALUE ? [] : [{ label: t("systemStatus.started"), value: service.started }],
-  }));
+  const stoppedRules = statusPasswordRules(workers?.password_detection, timeZone);
+  const services: StatusRow[] = statusServices(workers?.items ?? [], timeZone, workers?.status_problems).map((service) => {
+    const row: StatusRow = { ...service, checked: service.checked === EMPTY_VALUE ? undefined : service.checked,
+      facts: service.started === EMPTY_VALUE ? [] : [{ label: t("systemStatus.started"), value: service.started }] };
+    if (service.id !== "semantic") return row;
+    const [first, ...others] = stoppedRules;
+    if (first) {
+      row.state = `${first.name} · ${first.state}`;
+      row.stateDetails = <>
+        {first.observed === EMPTY_VALUE ? null : <> · <span>{first.observed}</span></>}
+        {others.map((rule) => <div key={rule.id}>
+          <span>{rule.name} · {rule.state}</span>{rule.observed === EMPTY_VALUE ? null : <> · <span>{rule.observed}</span></>}
+        </div>)}
+      </>;
+    }
+    if (liveAge != null && liveAge > 300) row.facts?.push({ label: t("systemStatus.eventAnalysis"),
+      value: t("systemStatus.liveEventLag", { minutes: Math.floor(liveAge / 60), seconds: liveAge % 60 }) });
+    return row;
+  });
   const importIssue = statusAdDcImportIssue(workers?.items ?? []);
   if (importIssue) services.push({ id: "import", name: t("systemStatus.collect.events"), state: importIssue });
-  const passwordRules: StatusRow[] = statusPasswordRules(workers?.password_detection, timeZone).map((rule) => ({
-    ...rule, checked: rule.observed === EMPTY_VALUE ? undefined : rule.observed,
-  }));
-  if (liveAge != null && liveAge > 300) {
-    passwordRules.push({ id: "live-lag", name: t("systemStatus.eventAnalysis"), state: t("systemStatus.liveEventLag", {
-      minutes: Math.floor(liveAge / 60), seconds: liveAge % 60,
-    }) });
-  }
   const latest = sources.map((source) => source.lastData).filter((time): time is string => Boolean(time))
     .sort((a, b) => Date.parse(b) - Date.parse(a))[0];
   const sourcesReady = !setup.isError && health && health.state !== "unavailable" && !health.diagnostics;
@@ -178,26 +185,19 @@ export function SystemStatusPage() {
   const webConsole = diagnostics.data?.web_console;
   const consoleUrl = access?.subject?.coarse_role === "admin" && !diagnostics.isError && webConsole?.available ? webConsole.url : null;
 
-  const storageRows: StatusRow[] = [];
-  const capacity = storage.data?.storage.agent_inbox_capacity;
-  const forecast = diskForecast(storage.data?.storage, timeZone);
-  const diskProblem = storage.data?.storage.status_problems?.find((problem) => problem.row_key === "disk");
-  const diskFull = diskProblem?.title === "disk_full" || storage.data?.storage.status_problems === undefined && capacity === "full";
-  const storageLink = canViewOperations ? <a className="sli-ds-button" href="/app/operations">{t("operations.page.title")}</a> : null;
-  const storageChecked = checkedAt(storage.data?.generated_at_utc, timeZone);
-  if (capacity || forecast?.urgent || storageLink) storageRows.push({ id: "disk", name: t("operations.disk.title"), action: storageLink,
-    checked: capacity || forecast?.urgent ? storageChecked : undefined,
-    state: diskFull ? t("systemStatus.inboxDiskFull")
-      : forecast?.urgent ? forecast.label
-        : t(capacity === "unavailable" ? "systemStatus.inboxDiskUnavailable" : capacity === "ok" ? "systemStatus.inboxDiskOk" : "systemStatus.diskUnchecked"),
-    stateDetails: diskFull && forecast?.urgent ? <div>{forecast.label}</div> : undefined,
-    facts: diskFull && forecast?.urgent ? [{ label: t("operations.disk.forecastColumn"), value: forecast.label }] : undefined,
-  });
-  const backup = storage.data?.storage.footprint?.backups;
-  if (backup?.same_disk_as_postgres === true) storageRows.push({ id: "backup", name: t("operations.backup.title"),
-    state: t("systemStatus.backupSameDisk"), checked: storageChecked, action: storageLink,
-    facts: backup.last_backup_at_utc ? [{ label: t("operations.backup.last"), value: checkedAt(backup.last_backup_at_utc, timeZone) }] : [],
-  });
+  const storageRows = storage.data?.storage.places ?? [];
+  const storageProblems = new Set(storage.data?.storage.status_problems?.map(({ row_key }) => row_key));
+  const storageColumns: TableColumn<(typeof storageRows)[number]>[] = [
+    { key: "place", label: t("systemStatus.storage.place"), wrap: true, render: (row) => <>
+      <div>{t(`systemStatus.storage.${row.place}`)}</div>
+      {storageProblems.has(row.place) ? <div>{t("systemStatus.storage.action")}</div> : null}
+    </> },
+    { key: "path", label: t("systemStatus.storage.path"), wrap: true, render: (row) => row.path ?? t("systemStatus.notCollected") },
+    { key: "free", label: t("systemStatus.storage.free"), align: "end", render: (row) => formatByteSize(row.free_bytes) ?? t("systemStatus.notCollected") },
+    { key: "total", label: t("systemStatus.storage.total"), align: "end", render: (row) => formatByteSize(row.total_bytes) ?? t("systemStatus.notCollected") },
+    { key: "forecast", label: t("systemStatus.storage.forecast"), align: "end",
+      render: (row) => row.forecast_days == null ? EMPTY_VALUE : daysLabel(Number(row.forecast_days.toFixed(1))) },
+  ];
 
   return <section className="sli-ds-report">
     <PageHeader title={t("shell.adminNav.status")} actions={<>
@@ -234,9 +234,8 @@ export function SystemStatusPage() {
       rows={hosts.map((host) => ({
         ...host, checked: host.deliveryShort ?? t("systemStatus.notCollected"),
         nameDetails: host.domains.length && (hostNameCounts.get(host.name.toLowerCase()) ?? 0) > 1 ? <div>{host.domains.join(", ")}</div> : null,
-        highlightState: Boolean(host.gpo),
-        stateDetails: host.gpo && host.gpo.reason !== host.state
-          ? <div><span>{host.gpo.reason}</span> · <span className="sli-ds-text-muted">{host.gpo.shortTime}</span></div>
+        stateDetails: host.gpo
+          ? <> · <span className="sli-ds-text-muted">{host.gpo.shortTime}</span></>
           : host.issues.find((issue) => issue.state !== host.state)?.state,
         facts: [
           ...(lastCheck ? [{ label: t("systemStatus.lastCheck"), value: lastCheck }] : []),
@@ -249,7 +248,7 @@ export function SystemStatusPage() {
             ...(issue.action === EMPTY_VALUE ? [] : [{ label: t("systemStatus.action"), value: issue.action }]),
           ]),
           ...(host.gpo ? [{ label: t("systemStatus.gpoChecks"), value: <div>
-            <div>{host.gpo.reason}</div><div>{host.gpo.time}</div><div>{t("systemStatus.gpoAction")}</div>
+            <div>{host.gpo.time}</div><div>{t("systemStatus.gpoAction")}</div>
           </div> }] : []),
           ...(host.history.length ? [{ label: t("systemStatus.gap.title"), value: <ul>
             {host.history.map((gap) => <li key={gap.id}>
@@ -276,13 +275,18 @@ export function SystemStatusPage() {
     <StatusArea id="status-services" title={t("systemStatus.services")} pending={operations.isPending}
       retry={operations.isError || !workers || workers.status === "unavailable" ? operations.refetch : undefined}
       empty={t("systemStatus.noServices")} rows={services}/>
-    {canViewOperations && !operations.isPending && !operations.isError ? <StatusArea id="status-password-detection"
-      title={t("systemStatus.passwordDetection.title")} empty={t("systemStatus.passwordDetection.unavailable")} rows={passwordRules}/> : null}
     {auditChecks.length ? <StatusArea id="status-audit-checks" title={t("systemStatus.auditChecks")} nameLabel={t("systemStatus.computer")}
       rows={auditChecks.map((check) => ({ ...check, checked: lastCheck, state: check.check,
         action: <a className="sli-ds-button" href={check.href}>{check.action}</a>,
       }))}/> : null}
-    {storageRows.length || storage.isError ? <StatusArea id="status-storage" title={t("operations.page.title")} rows={storageRows} pending={storage.isPending}
-      retry={storage.isError ? storage.refetch : undefined}/> : null}
+    {canViewOperations ? <section className="sli-ds-home-section" aria-labelledby="status-storage">
+      <h2 id="status-storage" className="sli-ds-section-title">{t("operations.page.title")}</h2>
+      {storage.isPending ? <LoadingRegion><TableSkeleton columns={storageColumns.length}/></LoadingRegion>
+        : storage.isError ? <p role="status">{t("systemStatus.failed", { table: t("operations.page.title") })}{" "}
+          <Button onClick={() => void storage.refetch()}>{t("systemStatus.retry")}</Button></p>
+        : storageRows.length > 0 ? <DataTable columns={storageColumns} rows={storageRows} rowKey={(row) => row.place}
+          labelledBy="status-storage" showFooter={false}/>
+        : <p>{t("systemStatus.storage.unavailable")}</p>}
+    </section> : null}
   </section>;
 }

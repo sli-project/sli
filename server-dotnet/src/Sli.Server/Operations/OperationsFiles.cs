@@ -171,19 +171,17 @@ public partial class OperationsFiles
         return (disk.AvailableFreeSpace, disk.TotalSize);
     }
 
-    string PostgresDataPath()
+    internal string PostgresDataDirectory()
     {
         string directory = Setting("SLI_POSTGRES_DATA_DIRECTORY");
-        const string nativePgdata = "/srv/sli-db/pgdata";
-        if (directory == nativePgdata + "/18/main" ||
-            (directory.Length == 0 && Setting("SLI_DEPLOYMENT_MODE") == "native"))
-            return nativePgdata; // The SLI service can measure pgdata without entering the postgres-owned cluster.
-        return directory;
+        return directory.Length == 0 && Setting("SLI_DEPLOYMENT_MODE") == "native"
+            ? "/srv/sli-db/pgdata/18/main" : directory;
     }
 
-    internal string? PostgresMount(IEnumerable<string> mounts)
+    internal string? PostgresMount(IEnumerable<string> mounts) => VolumeMount(PostgresDataDirectory(), mounts);
+
+    static string? VolumeMount(string directory, IEnumerable<string> mounts)
     {
-        string directory = PostgresDataPath();
         if (!Path.IsPathFullyQualified(directory)) return null;
         string path = Path.TrimEndingDirectorySeparator(directory) + Path.DirectorySeparatorChar;
         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
@@ -192,14 +190,40 @@ public partial class OperationsFiles
             .OrderByDescending(mount => mount.Length).FirstOrDefault();
     }
 
-    internal JsonObject? PostgresVolume()
+    internal JsonObject? PostgresVolume() => Volume(PostgresDataDirectory(), postgres: true);
+
+    internal JsonObject StorageVolumes()
+    {
+        string backupPath = Setting("SLI_BACKUP_ROOT");
+        string? backupMount = null;
+        if (backupPath.Length == 0 && Setting("SLI_DEPLOYMENT_MODE") == "native")
+        {
+            var configured = Json("data/backup-status/settings.json", maxBytes: 8192);
+            backupPath = S(configured?["path"]);
+            backupMount = S(configured?["mount_point"]);
+        }
+        return new()
+        {
+            ["inbox"] = Volume(DataRoot) ?? new JsonObject { ["path"] = DataRoot },
+            ["backups"] = Path.IsPathFullyQualified(backupPath)
+                ? Volume(backupPath, expectedMount: backupMount) ?? new JsonObject { ["path"] = backupPath }
+                : null,
+        };
+    }
+
+    JsonObject? Volume(string path, bool postgres = false, string? expectedMount = null)
     {
         try
         {
-            string? mount = PostgresMount(DriveInfo.GetDrives().Select(drive => drive.Name));
-            if (mount is null) return null;
-            var disk = ReadPostgresDiskSpace(PostgresDataPath(), mount);
-            return new() { ["mount_point"] = mount, ["total_bytes"] = disk.Total,
+            string? mount = VolumeMount(path, DriveInfo.GetDrives().Select(drive => drive.Name));
+            if (mount is null || expectedMount is not null
+                && Path.TrimEndingDirectorySeparator(mount) != Path.TrimEndingDirectorySeparator(expectedMount)) return null;
+            // The service can read the pgdata filesystem without entering the postgres-owned cluster.
+            var disk = ReadPostgresDiskSpace(postgres && path == "/srv/sli-db/pgdata/18/main" &&
+                !mount.StartsWith("/srv/sli-db/pgdata/18/", StringComparison.Ordinal)
+                ? "/srv/sli-db/pgdata" : path, mount);
+            if (disk.Total <= 0) return null;
+            return new() { ["path"] = path, ["mount_point"] = mount, ["total_bytes"] = disk.Total,
                 ["used_bytes"] = disk.Total - disk.TotalFree, ["free_bytes"] = disk.Available };
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }

@@ -58,10 +58,10 @@ public sealed partial class WorkerSqlPostgresTests
         const string failing = """
             [{"row_key":"sample-agent","title":"agent_offline","subject":"<DC> & **name**\nhttps://example.test"}]
             """;
-        async Task<int> Publish(string rows, DateTimeOffset observed)
+        async Task<int> Publish(string rows, DateTimeOffset observed, string area = "agents")
         {
             await using var command = new NpgsqlCommand(SystemStatusNotifications.PublishSql, worker) { CommandTimeout = 5 };
-            command.Parameters.AddWithValue("area", "agents");
+            command.Parameters.AddWithValue("area", area);
             command.Parameters.AddWithValue("rows", NpgsqlDbType.Jsonb, rows);
             command.Parameters.AddWithValue("observed", observed);
             command.Parameters.AddWithValue("reminder", ProblemNotification.ResumptionInterval);
@@ -119,6 +119,41 @@ public sealed partial class WorkerSqlPostgresTests
                 if (transitions[^1] == "recovered") Assert.StartsWith("Восстановлено:", lines[0]);
             }
             Assert.Equal(["failed", "reminder", "recovered"], transitions);
+        }
+        var places = new JsonArray(
+            new JsonObject { ["place"] = "database", ["path"] = "/fixture/postgres", ["forecast_days"] = 4.5,
+                ["free_bytes"] = 1024L, ["total_bytes"] = 8192L },
+            new JsonObject { ["place"] = "inbox", ["path"] = "/fixture/inbox", ["free_bytes"] = 512L, ["total_bytes"] = 8192L });
+        var storage = new JsonObject { ["places"] = places, ["inbox_bytes_last_day"] = 1024L };
+        string diskProblems = SystemStatusProblems.Storage(storage)!.ToJsonString();
+        Assert.Equal(2, await Publish(diskProblems, time, "storage"));
+        Assert.Equal(0, await Publish(diskProblems, time.AddMinutes(1), "storage"));
+        places[0]!["forecast_days"] = 8d;
+        places[1]!["free_bytes"] = 2048L;
+        Assert.Equal(2, await Publish(SystemStatusProblems.Storage(storage)!.ToJsonString(), time.AddMinutes(2), "storage"));
+        Assert.Equal(0, await Publish("[]", time.AddMinutes(3), "storage"));
+
+        await using (var read = new NpgsqlCommand("""
+            select channel,change_key,system_status from notification_outbox
+            where object_kind='system_status' and change_key like 'storage:%'
+            order by change_key,created_at
+            """, worker))
+        await using (var rows = await read.ExecuteReaderAsync(ct))
+        {
+            var messages = new List<string>();
+            while (await rows.ReadAsync(ct))
+            {
+                Assert.Equal("telegram", rows.GetString(0));
+                string place = rows.GetString(1).Split(':')[1];
+                var payload = JsonNode.Parse(rows.GetString(2))!.AsObject();
+                var job = claimed with { Channel = "telegram" };
+                string message = NotificationMessage.Format(job, "https://sli.example.test", payload, null, "ru");
+                Assert.Contains(place == "database" ? "База данных · /fixture/postgres" : "Приём событий · /fixture/inbox", message);
+                Assert.Contains(place == "database" ? "Свободно: 1.0 KB · Дней осталось: 4,5" : "Свободно: 512 B · Дней осталось: —", message);
+                messages.Add(payload["transition"]!.GetValue<string>());
+                Assert.Equal(messages[^1] == "recovered", message.StartsWith("Восстановлено:", StringComparison.Ordinal));
+            }
+            Assert.Equal(["failed", "recovered", "failed", "recovered"], messages);
         }
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
     }

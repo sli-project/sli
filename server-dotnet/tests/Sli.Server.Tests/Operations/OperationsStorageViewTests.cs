@@ -10,6 +10,51 @@ namespace Sli.Server.Tests.Operations;
 public sealed class OperationsStorageViewTests
 {
     [Fact]
+    public async Task StorageReturnsConfiguredPlacesWithCurrentVolumeFacts()
+    {
+        using var state = new Sli.Server.Tests.Storage.StorageLifecycleTests.State();
+        using var app = await OperationsEndpointTests.Start(settings: new()
+        {
+            ["Sli:DataDirectory"] = state.Path,
+            ["Sli:Operations:SLI_POSTGRES_DATA_DIRECTORY"] = state.Path,
+            ["Sli:Operations:SLI_BACKUP_ROOT"] = state.Path,
+        });
+        using var response = await app.Client.GetAsync("/api/v1/operations/overview?view=storage", TestContext.Current.CancellationToken);
+        var storage = (await OperationsEndpointTests.Body(response))["storage"]!;
+        var places = storage["places"]!.AsArray();
+        Assert.Equal(new[] { "database", "inbox", "backups" }, places.Select(row => (string?)row?["place"]));
+        Assert.All(places, row =>
+        {
+            Assert.Equal(state.Path, (string?)row?["path"]);
+            Assert.True((long?)row?["free_bytes"] >= 0);
+            Assert.True((long?)row?["total_bytes"] > 0);
+            Assert.Null(row?["forecast_days"]);
+        });
+        Assert.Empty(storage["status_problems"]!.AsArray());
+    }
+
+    [Theory]
+    [InlineData(6.9, 100, 100, "disk_forecast")]
+    [InlineData(7.0, 99, 100, "disk_full")]
+    [InlineData(null, 99, 100, "disk_full")]
+    [InlineData(7.0, 100, 100, null)]
+    public void InboxProblemsUseTheMeasuredForecastAndDailyIntake(double? days, long free, long daily, string? title)
+    {
+        var row = new JsonObject { ["place"] = "inbox", ["path"] = "/fixture/inbox", ["free_bytes"] = free,
+            ["total_bytes"] = 1024L, ["forecast_days"] = days };
+        var problems = SystemStatusProblems.Storage(new JsonObject
+        {
+            ["places"] = new JsonArray(row), ["inbox_bytes_last_day"] = daily,
+        });
+        if (title is null) Assert.Empty(problems!);
+        else
+        {
+            var problem = Assert.Single(problems!);
+            Assert.Equal("inbox", (string?)problem?["row_key"]);
+            Assert.Equal(title, (string?)problem?["title"]);
+        }
+    }
+    [Fact]
     public void PostgresVolumeUsesTheMountContainingTheConfiguredDataDirectory()
     {
         string root = Path.GetPathRoot(Path.GetTempPath())!;
@@ -83,6 +128,21 @@ public sealed class OperationsStorageViewTests
             Assert.Equal(expected, DatabaseSizeHistory.VolumeForecastDays(root, now, Volume(57, free), 16));
         }
         finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public void InboxForecastUsesTheOldestMatchingSampleWithinSevenDays()
+    {
+        using var state = new Sli.Server.Tests.Storage.StorageLifecycleTests.State();
+        var now = OperationsEndpointTests.Now.UtcDateTime;
+        static JsonObject Volume(string path, long used) => new()
+        { ["path"] = path, ["mount_point"] = "/fixture", ["total_bytes"] = 1000L, ["used_bytes"] = used, ["free_bytes"] = 100L };
+        foreach (var (age, used) in new[] { (8, 100), (7, 400), (1, 500), (0, 540) })
+            DatabaseSizeHistory.Record(state.Files, now.AddDays(-age), 10,
+                storageVolumes: new JsonObject { ["inbox"] = Volume("/fixture/inbox", used) });
+
+        Assert.Equal(5d, DatabaseSizeHistory.VolumeForecastDays(state.Path, now, Volume("/fixture/inbox", 540), storagePlace: "inbox"));
+        Assert.Null(DatabaseSizeHistory.VolumeForecastDays(state.Path, now, Volume("/fixture/moved", 540), storagePlace: "inbox"));
     }
 
     sealed class VolumeFiles(IConfiguration config) : OperationsFiles(config)
