@@ -9,7 +9,7 @@ namespace Sli.Server.Tests.Agents;
 
 public sealed partial class AdDcImportPerformanceTests
 {
-    private static async Task SeedVolumeFindings(NpgsqlConnection owner, CancellationToken ct)
+    private static async Task SeedVolumeFindings(NpgsqlConnection owner, DateTimeOffset queueEnd, bool largeQueue, CancellationToken ct)
     {
         // Retain the findings produced by catch-up. Fill the remaining slots from
         // actual admitted evidence to model the stand's pre-existing work queue.
@@ -22,7 +22,7 @@ public sealed partial class AdDcImportPerformanceTests
             )
             update findings f set status='closed'
             from ranked r where f.id=r.id
-              and r.position>case when r.rule_code='semantic.qw.password-spray' then 1 else 199 end;
+              and r.position>case when r.rule_code='semantic.qw.password-spray' then 1 else @open_brute end;
 
             insert into semantic_risk_policies(policy_id,policy_version,source_kind,lifecycle_status,definition_json,definition_sha256)
             values('volume-fixture',1,'control_health','disabled','{}',sha256('{}'::bytea));
@@ -42,8 +42,8 @@ public sealed partial class AdDcImportPerformanceTests
                 from native group by account
             ), slots as (
                 select g.account,g.address,'semantic.qw.password-brute-force' as rule,
-                    case when g.position<=199-e.brute then 'new' else 'closed' end as status
-                from groups g cross join existing e where g.position<=199-e.brute+greatest(0,580-e.closed)
+                    case when g.position<=@open_brute-e.brute then 'new' else 'closed' end as status
+                from groups g cross join existing e where g.position<=@open_brute-e.brute+greatest(0,580-e.closed)
                 union all
                 select 'volume-spray','192.0.2.1','semantic.qw.password-spray','new' from existing where spray=0
             ), evidence as materialized (
@@ -56,7 +56,7 @@ public sealed partial class AdDcImportPerformanceTests
                        witness.event_id,witness.time_created_utc-interval '14 days',witness.event_kind,witness.domain_id,
                        witness.actor,witness.target,witness.source,witness.computer,witness.method,witness.outcome,
                        witness.fields,witness.source_sha256,witness.event_record_id
-                from (select * from native order by event_id limit 1) witness cross join generate_series(1,89800) n
+                from (select * from native order by event_id limit 1) witness cross join generate_series(1,@historical_count) n
             ), inserted as (
                 insert into findings(fingerprint,rule_code,title,status,severity,source,target,evidence_count,
                     first_seen_utc,last_seen_utc,password_threshold_facts418)
@@ -113,16 +113,17 @@ public sealed partial class AdDcImportPerformanceTests
 
             with heavy as (
                 select distinct on(rule_code) id,rule_code,target
-                from findings where status in ('new','confirmed','repeated') and rule_code in ('semantic.qw.password-brute-force','semantic.qw.password-spray')
+                from findings where @large_queue and status in ('new','confirmed','repeated')
+                  and rule_code in ('semantic.qw.password-brute-force','semantic.qw.password-spray')
                 order by rule_code,last_seen_utc desc,id
             ), addresses as (
                 select jsonb_agg('192.0.2.'||n order by n) as names from generate_series(1,100) n
             )
-            update findings f set severity='critical',last_seen_utc=statement_timestamp()::text,
+            update findings f set severity='critical',last_seen_utc=(@queue_end-interval '1 second')::text,
                 password_threshold_facts418=jsonb_build_object('version',1,'attempts',1210667,'account',h.target,
                     'account_count',case when h.rule_code='semantic.qw.password-spray' then 100 else 1 end,
                     'accounts',jsonb_build_array(h.target),'address_count',100,'addresses',a.names,
-                    'first',statement_timestamp()-interval '1 hour','last',statement_timestamp(),
+                    'first',@queue_end-interval '1 hour','last',@queue_end-interval '1 second',
                     'password_success',h.rule_code='semantic.qw.password-brute-force')
             from heavy h cross join addresses a where f.id=h.id;
 
@@ -132,11 +133,20 @@ public sealed partial class AdDcImportPerformanceTests
             from findings f where rule_code in ('semantic.qw.password-brute-force','semantic.qw.password-spray')
               and exists(select 1 from semantic_finding_publications p where p.finding_id=f.id);
             """, owner) { CommandTimeout = 0 };
+        int openBrute = largeQueue ? 199 : 174;
+        int historicalCount = largeQueue ? 89_800 : 0;
+        command.Parameters.AddWithValue("open_brute", openBrute);
+        command.Parameters.AddWithValue("historical_count", historicalCount);
+        command.Parameters.AddWithValue("large_queue", largeQueue);
+        command.Parameters.AddWithValue("queue_end", queueEnd);
         await using var rows = await command.ExecuteReaderAsync(ct);
         Assert.True(await rows.ReadAsync(ct));
-        Assert.Equal(199, rows.GetInt64(0));
+        Assert.Equal(openBrute, rows.GetInt64(0));
         Assert.Equal(1, rows.GetInt64(1));
-        Assert.True(rows.GetInt64(2) >= 89_800);
+        if (largeQueue)
+            Assert.True(rows.GetInt64(2) >= historicalCount);
+        else
+            Assert.Equal(580, rows.GetInt64(2));
     }
 
     private static async Task<VolumeTiming[]> MeasureVolumeDetection(NpgsqlConnection owner, NpgsqlConnection probe,

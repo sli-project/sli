@@ -56,7 +56,7 @@ public sealed partial class AdDcImportPerformanceTests
         foreach (var packet in attempts.Chunk(128))
             await ingest.WriteAsync(packet, "Security", ct);
 
-        await BackfillVolumeQueue(fixture, owner, ct);
+        await BackfillVolumeQueue(fixture, owner, now, ct, largeQueue: true);
         var timings = await ReadVolume(fixture, root, now, ct, queueOnly: true);
         foreach (var timing in timings) VolumeProgress(timing.Markdown);
         Assert.All(timings, row => Assert.True(row.Passed, row.Markdown));
@@ -144,7 +144,7 @@ public sealed partial class AdDcImportPerformanceTests
         var first = days == 1 ? end.AddHours(-hours) : end.AddDays(-days);
         await CatchUpVolume(owner, worker, scope, production, first.AddMinutes(1), ct);
         VolumeProgress(FormattableString.Invariant($"Password producers caught up at {clock.Elapsed.TotalSeconds:F1} s."));
-        await BackfillVolumeQueue(fixture, owner, ct);
+        await BackfillVolumeQueue(fixture, owner, end, ct);
         var after = await RelationSizesAsync(owner, ct);
         string sizes = "| Table | Total bytes | Added bytes per event |\n| --- | ---: | ---: |\n" + string.Join('\n',
             after.Where(row => row.Key == "database" || row.Value != before.GetValueOrDefault(row.Key))
@@ -173,9 +173,10 @@ public sealed partial class AdDcImportPerformanceTests
 
     private static void VolumeProgress(string message) => Console.WriteLine(message);
 
-    private static async Task BackfillVolumeQueue(SqlPostgresFixture fixture, NpgsqlConnection owner, CancellationToken ct)
+    private static async Task BackfillVolumeQueue(SqlPostgresFixture fixture, NpgsqlConnection owner,
+        DateTimeOffset queueEnd, CancellationToken ct, bool largeQueue = false)
     {
-        await SeedVolumeFindings(owner, ct);
+        await SeedVolumeFindings(owner, queueEnd, largeQueue, ct);
         var backfill = Stopwatch.StartNew();
         await fixture.Pg.ApplyFileAsync(MigrationDirectory.Read(543).Single(item => item.Version == 543).Path, null, ct);
         backfill.Stop();
@@ -305,14 +306,19 @@ public sealed partial class AdDcImportPerformanceTests
         // The 24-hour journal and searches load the visible rows before requesting period totals.
         string journal = "/api/v2/reports/events.journal/data?journal_part=rows&collapse=on&hide_open_problem_evidence=on&limit=50&" + window;
         var results = new List<VolumeTiming>();
-        if (!queueOnly) await Measure("Home 24 h", "/api/v1/home/summary?contract=v5&" + window, null);
-        string queueWindow = $"time_from={Uri.EscapeDataString(end.AddDays(-7).ToString("O"))}&time_to={Uri.EscapeDataString(end.ToString("O"))}";
-        await Measure("Problems open page with 200 open", "/api/v2/reports/security.problems/data?queue_view=open&limit=50&" + queueWindow, 50,
-            verify: body => Assert.Equal(2, body["items"]!.AsArray().Count(row =>
-                row?["queue_attack"]?["event_count"]?.GetValue<long>() >= 1_000_000 &&
-                row?["queue_attack"]?["address_count"]?.GetValue<long>() >= 100)));
-        await Measure("Plugin status", "/api/v1/plugins", -1, median: 0.2, maximum: 0.2);
-        if (queueOnly) return results;
+        const string problems = "/api/v2/reports/security.problems/data?queue_view=open&limit=50";
+        if (queueOnly)
+        {
+            string queueWindow = $"time_from={Uri.EscapeDataString(end.AddDays(-7).ToString("O"))}&time_to={Uri.EscapeDataString(end.ToString("O"))}";
+            await Measure("Problems open page with 200 open", problems + "&" + queueWindow, 50,
+                verify: body => Assert.Equal(2, body["items"]!.AsArray().Count(row =>
+                    row?["queue_attack"]?["event_count"]?.GetValue<long>() >= 1_000_000 &&
+                    row?["queue_attack"]?["address_count"]?.GetValue<long>() >= 100)));
+            await Measure("Plugin status", "/api/v1/plugins", -1, median: 0.2, maximum: 0.2);
+            return results;
+        }
+        await Measure("Home 24 h", "/api/v1/home/summary?contract=v5&" + window, null);
+        await Measure("Problems open page", problems, 50);
         await Measure("Journal 24 h first page", journal, 50);
         await Measure("Journal account hit", journal + "&q=" + VolumeSearchAccount, -1);
         await Measure("Journal account miss", journal + "&q=volume-no-such-name", 0);
