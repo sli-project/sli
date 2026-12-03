@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Npgsql;
+using Sli.Server.Access.Administration;
 
 namespace Sli.Server.Agents.Control;
 
@@ -23,7 +24,7 @@ public sealed class AgentPolicyService(IAgentControlAudit audit) : IAgentPolicyS
         if (expected.ValueKind != JsonValueKind.Number || !expected.TryGetInt64(out long n) || n != current) throw new AgentControlException("agent_policy_revision_conflict", 409);
         if (current >= 9007199254740991) throw new AgentControlException("agent_policy_revision_exhausted", 409);
         long revision = current + 1;
-        var oldControl = AgentControlJson.Element(agent["collection_policy"]!);
+        var oldControl = AgentPolicyStore.NormalizeCollectionPolicy(AgentControlJson.Element(agent["collection_policy"]!));
         var merged = JsonNode.Parse(oldControl.GetRawText())!.AsObject();
         foreach (var property in payload.GetProperty("collection_policy").EnumerateObject()) merged[property.Name] = JsonNode.Parse(property.Value.GetRawText());
         var control = AgentPolicyStore.NormalizeCollectionPolicy(AgentControlJson.Element(merged));
@@ -35,6 +36,9 @@ public sealed class AgentPolicyService(IAgentControlAudit audit) : IAgentPolicyS
         var details = JsonNode.Parse(control.GetRawText())!.AsObject(); details["revision"] = revision;
         details["changed_fields"] = JsonSerializer.SerializeToNode(payload.GetProperty("collection_policy").EnumerateObject().Select(p => p.Name).Distinct().Order(StringComparer.Ordinal).ToArray());
         await audit.AppendAsync(db, tx, "policy_update", actor, id.ToString(), details, ct);
+        var changes = AssignmentAudit.SettingsChanges(JsonNode.Parse(oldControl.GetRawText())!.AsObject(), details,
+            payload.GetProperty("collection_policy").EnumerateObject().Select(property => property.Name).ToArray());
+        await AgentControlAudit.AppendSettingsAsync(tx, actor, id, agent, changes, ct);
         return JsonSerializer.SerializeToElement(new { agent_id = id, policy_revision = revision, collection_policy = control });
     }
 }

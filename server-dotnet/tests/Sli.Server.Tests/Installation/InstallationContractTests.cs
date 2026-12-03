@@ -97,7 +97,10 @@ public sealed class InstallationContractTests
         Assert.Equal("original", T(entries[0]!["excluded_by"])); Assert.Equal("2026-01-01T00:00:00Z", T(entries[0]!["excluded_at"]));
         Assert.Equal("alice", T(entries[1]!["excluded_by"])); Assert.True(DateTimeOffset.TryParse(T(entries[1]!["excluded_at"]), out _));
         var audit = Assert.Single(f.Database.Calls, c => c.Sql.Contains("insert into access_audit_v4", StringComparison.Ordinal));
-        Assert.Equal("{\"plugin_id\":\"sli.ad\",\"key\":\"ad.service_account_exceptions\"}", audit.Args[5]);
+        var expectedDetails = O("""
+            {"plugin_id":"sli.ad","changes":[{"setting":"ad.service_account_exceptions","previous":1,"value":2}]}
+            """);
+        Assert.True(JsonNode.DeepEquals(expectedDetails, O(Assert.IsType<string>(audit.Args[5]))));
     }
     const string Calendar = """{"timezone":"UTC","weekdays":[0,1,2,3,4],"start":"09:00","end":"18:00","excluded_dates":[],"exceptions":[]}""";
     const string Policy = """{"version":2,"policies":[{"scope":{"kind":"station","station_id":"host"},"timezone":"UTC","weekdays":[0],"start":"09:00","end":"18:00","include_cached_interactive":false}]}""";

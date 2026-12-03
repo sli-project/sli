@@ -9,6 +9,15 @@ namespace Sli.Server.Access.Administration;
 
 internal static class AssignmentAudit
 {
+    internal static JsonArray SettingsChanges(JsonObject? previous, JsonObject current, params string[] fields)
+    {
+        var changes = new JsonArray();
+        foreach (string field in fields)
+            if (!JsonNode.DeepEquals(previous?[field], current[field]))
+                changes.Add(new JsonObject { ["setting"] = field, ["previous"] = previous?[field]?.DeepClone(), ["value"] = current[field]?.DeepClone() });
+        return changes;
+    }
+
     internal static async Task AppendAsync(NpgsqlTransaction transaction, AssignmentActor? actor, AssignmentValues values,
         long assignmentId, bool package, string? address, CancellationToken ct)
     {

@@ -1281,6 +1281,7 @@ export type StorageOverview = {
     disk_pressure?: { disk?: { used_bytes?: number; free_bytes?: number; used_human?: string; free_human?: string } };
     postgres_volume?: { mount_point: string; used_bytes: number; free_bytes: number } | null;
     postgres_volume_forecast_days?: number | null;
+    postgres_volume_full_at_utc?: string | null;
     retired_clickhouse_data?: boolean;
     footprint?: Pick<StorageFootprint, "components" | "backups">;
   };
@@ -2487,7 +2488,7 @@ export const api = {
   notificationWorkspace: (params: URLSearchParams) => request<import("./notification-types").NotificationWorkspace>(`/api/v1/notification-channels/workspace?${params}`),
   smtpSetupStatus: () => requestMutation<import("./notification-types").SmtpSetup>("/api/v1/notification-channels/smtp/setup/status", "POST", {}),
   smtpSetupSave: (body: import("./notification-types").SmtpSetupSave) => requestMutation<import("./notification-types").SmtpSetupResult>("/api/v1/notification-channels/smtp/setup/save", "POST", body),
-  telegramSetup: (action: "status" | "token" | "chats" | "bind" | "test", body: Record<string, string> = {}) => requestMutation<import("./notification-types").TelegramSetup>(`/api/v1/notification-channels/telegram/setup/${action}`, "POST", body),
+  telegramSetup: (action: "status" | "token" | "proxy" | "chats" | "bind" | "test", body: Record<string, string | boolean> = {}) => requestMutation<import("./notification-types").TelegramSetup>(`/api/v1/notification-channels/telegram/setup/${action}`, "POST", body),
   updateNotificationChannel: (kind: string, body: { enabled: boolean; tls_mode: string; secret_ref: string; revision: number }) => requestMutation<{ item: import("./notification-types").NotificationChannel }>(`/api/v1/notification-channels/${encodeURIComponent(kind)}`, "POST", body),
   saveNotificationSubscription: (id: string | null, body: import("./notification-types").NotificationSubscriptionSave) => requestMutation<{ item: import("./notification-types").NotificationSubscription }>(`/api/v1/notification-subscriptions${id ? `/${encodeURIComponent(id)}` : ""}`, "POST", body),
   notificationSchedules: () => request<{ items: import("./notification-types").NotificationSchedule[] }>("/api/v1/notification-subscriptions/schedules"),

@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 using Npgsql;
 using Sli.Agent.Core;
 using Sli.Agent.Protocol;
+using Sli.Server.Access.Administration;
 using Sli.Server.Agents.Ingress;
 using Sli.Server.Agents.Registry;
 using PythonJsonCompatibility = Sli.Server.Compatibility.PythonJson;
@@ -196,6 +197,20 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
             details["changed_fields"]=ChangedFields(settings);
         }
         await audit.AppendAsync(db,tx,"module_assign",actor,id.ToString(),details,ct);
+        if (module is SnapshotPolicy.Ad or SnapshotPolicy.Gpo or "sli.workstations" or "sli.windows.ad-dc" or "sli.windows.ad-dc-history")
+        {
+            var prior = oldModules.OfType<JsonObject>().FirstOrDefault(item => item["module_id"]?.ToString() == module);
+            bool wasEnabled = prior?["enabled"]?.GetValue<bool>() ?? oldModules.Any(item =>
+                item is JsonValue value && value.TryGetValue<string>(out string? name) && name == module);
+            var previousConfig = prior?["config"] as JsonObject;
+            var changes = AssignmentAudit.SettingsChanges(previousConfig, config, "channels", "initial_read_hours", "allow_event_ids",
+                "families", "rate_limits", "rate_window_seconds", "schedule");
+            if (!JsonNode.DeepEquals(previousConfig?["family_filters"], config["family_filters"]))
+                changes.Add(new JsonObject { ["setting"] = "family_filters", ["redacted"] = true });
+            if (wasEnabled != flag.GetBoolean())
+                changes.Add(new JsonObject { ["setting"] = "enabled", ["previous"] = wasEnabled, ["value"] = flag.GetBoolean() });
+            await AgentControlAudit.AppendSettingsAsync(tx, actor, id, agent, changes, ct, module);
+        }
         return JsonSerializer.SerializeToElement(new { agent_id=id,assigned_modules=modules,policy_revision=revision });
     }
     private static async Task<bool> HasUnchangedWorkstationEnrollmentAsync(NpgsqlConnection db, NpgsqlTransaction tx,

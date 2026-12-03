@@ -2,6 +2,7 @@ import { Checkbox } from "../../design-system/Checkbox";
 import { useState } from "react";
 import { Button, Dialog, Heading, Modal, ModalOverlay } from "react-aria-components";
 import type { AgentItem, AgentWindowsAudit } from "../../api/client";
+import { isApplyingCollectionPolicy } from "./agent-state";
 import { Button as ControlButton, DataTable, type TableColumn } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
 import { isValidTimeZone, zonedParts } from "../../shared/date-time";
@@ -144,6 +145,7 @@ export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone 
       <ControlButton disabled={disabled} onClick={() => setConfirmRestore(true)}>{t("agents.auditRestoreSettings")}</ControlButton>
     </div>}
     {dc && savedAt && !busy ? <p role="status">{t("agents.auditSavedAt", { time: auditTime(savedAt) })}</p> : null}
+    {isApplyingCollectionPolicy(agent) ? <p role="status">{t("agents.collectionApplying")}</p> : null}
     {policyManaged ? <p>{policyNames.length ? t("agents.auditPolicyNamed", { name: policyNames.join(", ") }) : t("agents.auditPolicyOwner")}</p> : null}
     {rows.length ? <DataTable columns={columns} rows={[...mismatches, ...unknown, ...matches]} rowKey={(row) => row.guid}
       caption={t("agents.windowsAudit")} showFooter={false} stickyHeader={false} showEmptyColumns expandedContent={expandedContent}

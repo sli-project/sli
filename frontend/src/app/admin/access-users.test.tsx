@@ -44,6 +44,30 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.resetAllMocks(); });
 
+it("names settings, objects and old and new values without displaying a secret", async () => {
+  state.fetch.mockImplementation(async (url: string) => {
+    if (url.startsWith("/api/v1/access/audit?")) return response({ items: [
+      { ...audit[0], action: "platform_setting_update", target_type: "platform_setting", target_key: "ad.password_max_age_days",
+        details_json: { plugin_id: "sli.ad", changes: [{ setting: "ad.password_max_age_days", previous: 180, value: 60 }] } },
+      { ...audit[1], action: "agent_collection_update", target_type: "agent", target_key: "fixture-agent",
+        details_json: { object_name: "fixture-host", changes: [{ setting: "interval_seconds", previous: 60, value: 61 }] } },
+      { ...audit[2], action: "notification_channel_update", target_type: "notification_channel", target_key: "telegram",
+        details_json: { changes: [{ setting: "telegram_token", secret: true, value: "synthetic-secret" }] } },
+    ] });
+    return response({ items: people });
+  });
+  mount();
+  fireEvent.click(await screen.findByRole("tab", { name: t("access.people.audit.title") }));
+  const platform = (await screen.findByText(/180 → 60/)).closest("tr")!;
+  expect(platform.textContent).toContain(t("plugins.sli.ad.settings.ad.password_max_age_days.label"));
+  expect(platform.textContent).toContain(t("plugins.sli.ad.name"));
+  const agent = screen.getByText(/60 → 61/).closest("tr")!;
+  expect(agent.textContent).toContain(t("agents.interval"));
+  expect(agent.textContent).toContain("fixture-host");
+  expect(screen.getByText(/Изменён/)).toBeTruthy();
+  expect(screen.queryByText(/synthetic-secret/)).toBeNull();
+});
+
 it.each(["ru", "en"] as const)("keeps empty people and audit lists out of the error state in %s", async locale => {
   setLocale(locale);
   state.fetch.mockImplementation(async () => response({ items: [], roles: [] }));

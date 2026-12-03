@@ -10,7 +10,7 @@ import { t, type MessageKey } from "../../i18n";
 import { EMPTY_VALUE } from "../../shared/format";
 import { formatDateTime } from "../../shared/date-time";
 import { useEffectiveAccess, useTimeZone } from "../App";
-import { ServiceAccountsField } from "./platform-settings";
+import { ServiceAccountsField, invalidateAdSetting } from "./platform-settings";
 import { initialSetting, schemaTypes, validSetting, workstationLogonPolicy, workstationLogonPolicyKey } from "./plugin-settings-model";
 
 const text = (key: string | undefined, fallback: string) => key ? t(key as MessageKey) : fallback;
@@ -245,6 +245,7 @@ export function PluginSettingsForm({ data, canEdit, only, omit }: {
         setValues((current) => ({ ...current, [key]: confirmed }));
         setBaseline((current) => ({ ...current, [key]: confirmed }));
         client.setQueryData<PluginSettings>(["plugin-settings", data.plugin_id], (current) => current ? { ...current, values: { ...current.values, [key]: node["x-secret"] ? null : confirmed } } : current);
+        invalidateAdSetting(client, key);
         saved++;
       }
       setMessage(t("pluginPage.savedAt", { time: formatDateTime(new Date().toISOString(), timeZone, { timeOnly: true }) }));

@@ -47,7 +47,7 @@ export function SmtpSetupPanel(props: Props) {
       onFailure={async (failure) => {
         setLastFailure(failure);
         const refreshed = await status.refetch();
-        if (refreshed.isSuccess && smtpStatusValid(refreshed.data)) setGeneration((value) => value + 1);
+        return refreshed.isSuccess && smtpStatusValid(refreshed.data);
       }}/>;
   }
   return <DetailDrawer open title={t("notify.smtp.title")} onClose={props.onClose}
@@ -60,7 +60,7 @@ export function SmtpSetupPanel(props: Props) {
 }
 
 function SmtpSetupForm({ item, initial, canConfigure, subscriptions, onClose, onSave, onFailure, initialFailure, savedAt }: Props & {
-  initial: SmtpSetup; initialFailure: MessageKey | null; savedAt?: string; onFailure: (failure: MessageKey) => Promise<void>;
+  initial: SmtpSetup; initialFailure: MessageKey | null; savedAt?: string; onFailure: (failure: MessageKey) => Promise<boolean>;
 }) {
   const time = useNotificationTime();
   const overlays = useOverlays();
@@ -75,23 +75,36 @@ function SmtpSetupForm({ item, initial, canConfigure, subscriptions, onClose, on
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<MessageKey | null>(initialFailure);
   const [uncertain, setUncertain] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
   const submitting = useRef(false);
   const disabled = !canConfigure || busy || uncertain;
   const dirty = initial.needs_save || host !== initial.host || port !== String(initial.port) || tls !== initial.tls_mode
     || username !== initial.username || !!password || sender !== initial.sender || enabled !== initial.enabled
     || recipients.some((recipient, index) => recipient.mailbox !== initial.recipients[index].mailbox);
   const mailbox = (value: string) => /^[^\s@<>]+@[^\s@<>]+$/.test(value);
-  const valid = !!host.trim() && !!username.trim() && (initial.secret_set || !!password)
-    && /^\d{1,5}$/.test(port) && Number(port) >= 1 && Number(port) <= 65535 && mailbox(sender)
-    && recipients.every((recipient) => mailbox(recipient.mailbox) || (recipient.user_id !== initial.self_user_id && recipient.mailbox === ""));
-  const missing = [
-    !host.trim() && t("notify.smtp.host"),
-    (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) && t("notify.smtp.port"),
-    !username.trim() && t("notify.smtp.username"),
-    !initial.secret_set && !password && t("notify.smtp.password"),
-    !mailbox(sender) && t("notify.smtp.sender"),
-    !mailbox(recipients.find((recipient) => recipient.user_id === initial.self_user_id)?.mailbox ?? "") && t("notify.smtp.selfRecipient"),
-  ].find(Boolean);
+  const errors: Record<string, MessageKey | undefined> = {
+    host: !host.trim() ? "notify.smtp.required" : undefined,
+    port: !port ? "notify.smtp.required"
+      : !/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535 ? "notify.smtp.invalidPort" : undefined,
+    username: !username.trim() ? "notify.smtp.required" : undefined,
+    password: !initial.secret_set && !password ? "notify.smtp.required" : undefined,
+    sender: !sender.trim() ? "notify.smtp.required" : !mailbox(sender) ? "notify.smtp.invalidMailbox" : undefined,
+  };
+  recipients.forEach((recipient, index) => {
+    if (!recipient.mailbox.trim()) {
+      if (recipient.user_id === initial.self_user_id) errors[`recipient-${index}`] = "notify.smtp.required";
+    } else if (!mailbox(recipient.mailbox)) errors[`recipient-${index}`] = "notify.smtp.invalidMailbox";
+  });
+  const valid = !Object.values(errors).some(Boolean);
+  const fieldError = (field: string) => submitted ? errors[field] : undefined;
+  const errorProps = (field: string, help?: string) => ({
+    "aria-invalid": fieldError(field) ? true : undefined,
+    "aria-describedby": fieldError(field) ? `smtp-${field}-error` : help,
+  });
+  const errorText = (field: string) => {
+    const error = fieldError(field);
+    return error ? <span id={`smtp-${field}-error`} className="sli-ds-field__error" role="alert">{t(error)}</span> : null;
+  };
   const save = async () => {
     if (disabled || submitting.current || !dirty || !valid) return;
     submitting.current = true;
@@ -106,44 +119,47 @@ function SmtpSetupForm({ item, initial, canConfigure, subscriptions, onClose, on
       setFailure(key); setUncertain(true);
       // A failed response may follow a committed disable/revision change.
       // Never retry or test against the stale snapshot; reload before editing.
-      await onFailure(key);
+      if (await onFailure(key)) setUncertain(false);
     }
     finally { body.password = ""; submitting.current = false; setBusy(false); }
   };
   return <DetailDrawer open title={t("notify.smtp.title")} onClose={() => { if (!busy) onClose(); }} footer={<>
     <Button disabled={busy} onClick={onClose}>{t("notify.cancel")}</Button>
-    <Button variant="primary" disabled={disabled || !dirty || !valid} onClick={() => {
+    <Button variant="primary" disabled={disabled || !dirty} onClick={() => {
+      setSubmitted(true);
+      if (!valid) return;
       if (initial.enabled && !enabled) overlays.openModal({ title: t("notify.confirmDisable", { name: t("notify.smtp.title") }),
         body: <Button onClick={() => { overlays.closeModal(); void save(); }}>{t("notify.confirm")}</Button> });
       else void save();
     }}>{t("notify.save")}</Button>
   </>}>
-    {missing ? <span className="sli-ds-muted">{t("notify.smtp.missing", { field: missing })}</span>
-      : !enabled ? <span className="sli-ds-muted">{t("notify.smtp.enable")}</span>
+    {!enabled && valid ? <span className="sli-ds-muted">{t("notify.smtp.enable")}</span>
         : item.state !== "configured" && dirty && valid ? <span className="sli-ds-muted">{t("notify.smtp.connect")}</span>
           : item.state !== "configured" && !dirty && item.last_result_code ? <span>{resultLabel(item.last_result_code)}</span> : null}
     <div className="sli-ds-field"><label htmlFor="smtp-host">{t("notify.smtp.host")}</label>
-      <input id="smtp-host" value={host} placeholder="smtp.example.test" maxLength={253} disabled={disabled} autoComplete="off" onChange={(event) => setHost(event.target.value)}/></div>
+      <input id="smtp-host" {...errorProps("host")} value={host} placeholder="smtp.example.test" maxLength={253} disabled={disabled} autoComplete="off" onChange={(event) => setHost(event.target.value)}/>{errorText("host")}</div>
     <div className="sli-ds-field" data-width="compact"><label htmlFor="smtp-port">{t("notify.smtp.port")}</label>
-      <input id="smtp-port" type="number" min="1" max="65535" step="1" value={port} disabled={disabled} onChange={(event) => setPort(event.target.value)}/></div>
+      <input id="smtp-port" {...errorProps("port")} type="number" min="1" max="65535" step="1" value={port} disabled={disabled} onChange={(event) => setPort(event.target.value)}/>{errorText("port")}</div>
     <div className="sli-ds-field" data-width="compact"><label htmlFor="smtp-tls">{t("notify.tls")}</label>
       <Select label={t("notify.tls")} id="smtp-tls" value={tls} disabled={disabled} onChange={(selectedValue) => setTls(selectedValue as SmtpSetup["tls_mode"])}
         options={[{ value: "tls", label: "TLS" }, { value: "starttls", label: "STARTTLS" }]}/></div>
     <div className="sli-ds-field"><label htmlFor="smtp-username">{t("notify.smtp.username")}</label>
-      <input id="smtp-username" value={username} placeholder="alerts@example.test" maxLength={1024} disabled={disabled} autoComplete="off" onChange={(event) => setUsername(event.target.value)}/></div>
+      <input id="smtp-username" {...errorProps("username")} value={username} placeholder="alerts@example.test" maxLength={1024} disabled={disabled} autoComplete="off" onChange={(event) => setUsername(event.target.value)}/>{errorText("username")}</div>
     <div className="sli-ds-field"><label htmlFor="smtp-password">{t("notify.smtp.password")}</label>
       <input id="smtp-password" type="password" value={password} maxLength={65536} disabled={disabled} autoComplete="new-password"
-        aria-describedby={initial.secret_set ? "smtp-password-help" : undefined} onChange={(event) => setPassword(event.target.value)}/>
+        {...errorProps("password", initial.secret_set ? "smtp-password-help" : undefined)} onChange={(event) => setPassword(event.target.value)}/>
+      {errorText("password")}
       {initial.secret_set ? <span id="smtp-password-help" className="sli-ds-field__help">{t("notify.smtp.keepPassword")}</span> : null}</div>
     <div className="sli-ds-field"><label htmlFor="smtp-sender">{t("notify.smtp.sender")}</label>
-      <input id="smtp-sender" type="email" value={sender} placeholder="alerts@example.test" maxLength={1024} disabled={disabled} autoComplete="off" onChange={(event) => setSender(event.target.value)}/></div>
+      <input id="smtp-sender" {...errorProps("sender")} type="email" value={sender} placeholder="alerts@example.test" maxLength={1024} disabled={disabled} autoComplete="off" onChange={(event) => setSender(event.target.value)}/>{errorText("sender")}</div>
     {recipients.map((recipient, index) => <div className="sli-ds-field" key={recipient.user_id}>
       <label htmlFor={`smtp-recipient-${index}`}>{recipient.user_id === initial.self_user_id ? t("notify.smtp.selfRecipient") : t("notify.smtp.recipient", { number: index + 1 })}</label>
-      <input id={`smtp-recipient-${index}`} type="email" value={recipient.mailbox} placeholder="admin@example.test" maxLength={1024} disabled={disabled} autoComplete="off"
+      <input id={`smtp-recipient-${index}`} {...errorProps(`recipient-${index}`)} type="email" value={recipient.mailbox} placeholder="admin@example.test" maxLength={1024} disabled={disabled} autoComplete="off"
         onChange={(event) => setRecipients((current) => current.map((item, position) => position === index ? { ...item, mailbox: event.target.value } : item))}/>
+      {errorText(`recipient-${index}`)}
     </div>)}
     <Checkbox checked={enabled} disabled={disabled} onChange={(event) => setEnabled(event.target.checked)}> {t("notify.enabled")}</Checkbox>
-    {savedAt ? <p role="status">{t("notify.savedAt", { time: time(savedAt) })}</p> : null}
+    {savedAt && !dirty ? <p role="status">{t("notify.savedAt", { time: time(savedAt) })}</p> : null}
     <ChannelTest channel="smtp" subscriptions={subscriptions} enabled={!disabled && !dirty && initial.enabled && initial.secret_set && valid}
       destination={(item) => initial.recipients.find((recipient) => recipient.user_id === item.recipient_user_id)?.mailbox || "—"} onRefresh={() => undefined}/>
     {failure ? <p role="alert">{t(failure)}</p> : null}

@@ -43,6 +43,8 @@ public partial class OperationsFiles
     internal string? PostgresConnectionString => config.GetConnectionString("Sli") ?? config["Sli:PostgresConnectionString"] ?? Setting("ADLOG_PG_DSN");
     public bool Flag(string name) => Setting(name).Trim().ToLowerInvariant() is "1" or "true" or "yes" or "on";
     internal JsonObject CapacityProfile() => Storage.Lifecycle.StorageCapacityProfiles.Read(new Storage.Lifecycle.LifecycleConfiguration(Root, name => Setting(name)).Get);
+    internal int? HotRetentionDays => Storage.Lifecycle.LifecycleConfiguration.EventRetentionDays(
+        name => config[name] ?? Environment.GetEnvironmentVariable(name), "HotRetentionDays", 14);
     internal string Resolve(string relative)
     {
         string portable = relative.Replace('\\', '/');

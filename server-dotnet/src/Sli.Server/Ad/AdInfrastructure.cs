@@ -102,7 +102,7 @@ internal static class AdInfrastructure
         }
     }
 
-    static bool? MatchesCondition(string field, JsonNode? value, JsonObject attrs, DateTimeOffset observed)
+    static bool? MatchesCondition(string field, JsonNode? value, JsonObject attrs, DateTimeOffset observed, int passwordMaxAgeDays)
     {
         if (value is null) return null;
         long? number = long.TryParse(value.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var integer) && integer >= 0 ? integer : null;
@@ -112,7 +112,7 @@ internal static class AdInfrastructure
             "password_min_length" => number is {} length ? length >= 12 : null,
             "password_history_length" => number is {} history ? history >= 12 : null,
             "password_min_age" => duration is {} minAge ? minAge.TotalDays >= 1 : null,
-            "password_max_age" => duration is {} maxAge ? maxAge.TotalDays > 0 && maxAge.TotalDays <= InstallationSettings.AdPasswordMaxAgeDays : null,
+            "password_max_age" => duration is {} maxAge ? maxAge.TotalDays > 0 && maxAge.TotalDays <= passwordMaxAgeDays : null,
             "password_properties" => number is {} properties ? (properties & 1) == 1 : null,
             "lockout_threshold" => number is {} threshold ? threshold is >= 5 and <= 10 : null,
             "lockout_duration" => duration is {} lockout ? lockout == TimeSpan.Zero || lockout.TotalMinutes >= 15 : null,
@@ -124,8 +124,9 @@ internal static class AdInfrastructure
         };
     }
 
-    public static List<JsonObject> Compose(IReadOnlyList<JsonObject> entities, JsonObject parameters)
+    public static List<JsonObject> Compose(IReadOnlyList<JsonObject> entities, JsonObject parameters, int? passwordMaxAgeDays = null)
     {
+        int days = passwordMaxAgeDays ?? InstallationSettings.AdPasswordMaxAgeDays;
         var rows = new List<JsonObject>();
         var controllers = entities.Where(entity => entity.Text("entity_type") == "ad_computer"
                 && entity.Text("source_section") == "domain_health")
@@ -163,7 +164,7 @@ internal static class AdInfrastructure
                     "last_replication_success_utc" => AdInventoryRows.Date(actual) is {} stamp ? entity.Time("observed_at_utc") - stamp > TimeSpan.FromHours(24) ? "failed" : "passed" : "not_evaluated",
                     "password_min_length" or "password_history_length" or "password_min_age" or "password_max_age" or "password_properties"
                     or "lockout_threshold" or "lockout_duration" or "lockout_observation_window"
-                    or "domain_mode" or "forest_mode" or "operating_system" => MatchesCondition(field, actual, attrs, AdInventoryRows.Date(entity["observed_at_utc"]) ?? default)
+                    or "domain_mode" or "forest_mode" or "operating_system" => MatchesCondition(field, actual, attrs, AdInventoryRows.Date(entity["observed_at_utc"]) ?? default, days)
                         switch { true => "passed", false => "failed", _ => "not_evaluated" },
                     _ => string.IsNullOrEmpty(value) || new[] { "unknown", "unavailable", "timeout", "not_collected", "not_evaluated", "partial" }.Contains(value.ToLowerInvariant()) ? "not_evaluated" : value.Equals("passed", StringComparison.OrdinalIgnoreCase) ? "passed" : "failed"
                 };
@@ -188,7 +189,6 @@ internal static class AdInfrastructure
                 var messages= row["presentation_messages"] as JsonObject ?? new();foreach(var(target,code)in new[]{("label","controls."+row.Text("control_id")+".label"),("expected_condition","controls."+(unset?"policy_unset":zero?"zero.expected":row.Text("control_id")+".expected")),("authority_text","authority."+row.Text("authority"))})if(AdPresentation.Message("reports.v2.ad.infrastructure."+code) is {} message)messages[target]=message;
                 if (field == "password_max_age")
                 {
-                    int days = InstallationSettings.AdPasswordMaxAgeDays;
                     row["expected_condition"] = $"≤ {days} дней";
                     messages["expected_condition"] = AdPresentation.Message("reports.v2.ad.infrastructure.controls.password.maximum_age.expected", Obj(new { days }));
                 }

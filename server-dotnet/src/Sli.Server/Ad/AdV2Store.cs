@@ -7,6 +7,7 @@ using Microsoft.Extensions.Caching.Memory;
 using Npgsql;
 using Sli.Server.Access;
 using Sli.Server.Infrastructure;
+using Sli.Server.InstallationSetup;
 using static Sli.Server.Ad.AdJson;
 
 namespace Sli.Server.Ad;
@@ -458,8 +459,13 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
             and r.status='completed' and entity_v2_is_active(e.id) order by e.id limit 5001
             """, ct, request.Domains);
         if(request.QualifyNames)foreach(var row in rows)row["display_name"]=row.Text("domain_name")+"\\"+row.Text("display_name");
-        var controls = AdInfrastructure.Compose(rows.Take(5000).ToArray(), request.Params);
-        var allControls=AdInfrastructure.Compose(rows.Take(5000).ToArray(),Obj(new{view=request.Params.Text("view")??"overview"}));
+        var setting = (await AdJson.ReadAsync(db, "select value from platform_settings where key=$1", ct,
+            InstallationSettings.AdPasswordMaxAgeKey)).SingleOrDefault();
+        int days = setting is null ? InstallationSettings.AdPasswordMaxAgeDays : int.Parse(
+            InstallationSettings.Normalize(InstallationSettings.AdPasswordMaxAgeKey, setting.Text("value")!), CultureInfo.InvariantCulture);
+        var observations = rows.Take(5000).ToArray();
+        var controls = AdInfrastructure.Compose(observations, request.Params, days);
+        var allControls=AdInfrastructure.Compose(observations,Obj(new{view=request.Params.Text("view")??"overview"}),days);
         if (request.Tab == "controls" && request.Action == "view" && request.Params.Text("include_previous") == "true")
             await AdParameterHistory.AddPreviousAsync(db, request, controls, ct);
         var coverageRows=await AdJson.ReadAsync(db,"""
