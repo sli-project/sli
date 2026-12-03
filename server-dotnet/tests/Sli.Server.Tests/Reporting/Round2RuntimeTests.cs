@@ -121,11 +121,11 @@ public sealed class Round2RuntimeTests
         var current = Entry();
         var source = new ActivityRows();
         var overview = Sli.Server.Tests.Workspace.UiWorkspaceParityTests.Overview(source, Sli.Server.Tests.Workspace.UiWorkspaceParityTests.Snapshot(), new(() => [current]));
-        await overview.ReadAsync(new QueryCollection(), TestContext.Current.CancellationToken);
+        await overview.ReadAsync(new QueryCollection(new Dictionary<string, Microsoft.Extensions.Primitives.StringValues> { ["time_from"] = DateTimeOffset.UtcNow.AddHours(-24).ToString("O") }), TestContext.Current.CancellationToken);
         Assert.Contains("high", source.Parameters.Select(p => p.Value));
         Assert.Contains("provider-a", source.Parameters.Select(p => p.Value));
         current = Entry("medium", "Provider-B", "System");
-        await overview.ReadAsync(new QueryCollection(), TestContext.Current.CancellationToken);
+        await overview.ReadAsync(new QueryCollection(new Dictionary<string, Microsoft.Extensions.Primitives.StringValues> { ["time_from"] = DateTimeOffset.UtcNow.AddHours(-24).ToString("O") }), TestContext.Current.CancellationToken);
         Assert.Contains("medium", source.Parameters.Select(p => p.Value));
         Assert.Contains("provider-b", source.Parameters.Select(p => p.Value));
         Assert.Contains("system", source.Parameters.Select(p => p.Value));

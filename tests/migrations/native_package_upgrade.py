@@ -88,6 +88,13 @@ def verify_problem_queue(connection, *, exercise_backfill):
         where f.fingerprint in ('synthetic:upgrade-421','synthetic:unrelated')
         order by f.fingerprint
     """).fetchall() == expected
+    assert connection.execute("""
+        select f.fingerprint,q.status,q.domain_ids
+        from public.findings f
+        join public.problem_queue_rows q on q.id=f.id
+        where f.fingerprint in ('synthetic:upgrade-421','synthetic:unrelated')
+        order by f.fingerprint
+    """).fetchall() == expected
     with connection.transaction():
         connection.execute("""
             update public.findings set status='active'

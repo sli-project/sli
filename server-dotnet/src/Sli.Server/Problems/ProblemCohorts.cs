@@ -9,15 +9,38 @@ internal static class ProblemCohorts
     internal static string PasswordFacts(string alias) =>
         $"case when {alias}.rule_code in ('semantic.qw.password-brute-force','semantic.qw.password-spray') " +
         $"then public.password_problem_facts395({alias}.id,{alias}.rule_code) end";
-    internal static string Queue(string population, string where, string status, string accepted, string partition = "", bool owners = false, bool usePasswordProjection = false, bool useQueueRead = false) => Sql(useQueueRead ? "queue-stored-groups" : "queue-groups", usePasswordProjection)
+    internal static string Queue(string population, string where, string status, string accepted, string partition = "", bool owners = false, bool usePasswordProjection = false, bool useQueueRead = false, bool useStoredRows = false) => Sql(useQueueRead ? "queue-stored-groups" : "queue-groups", usePasswordProjection, useStoredRows)
         .Replace("__POPULATION__", population).Replace("__WHERE__", where).Replace("__STATUS__", status).Replace("__ACCEPTED__", accepted)
         .Replace("__PARTITION__", partition)
         .Replace("__PASSWORD_QUIET_SECONDS__", Semantic.Detections.PasswordAttacks.QuietSeconds.ToString(CultureInfo.InvariantCulture)).Replace("__ASSIGNEE__", owners ? "findings.assigned_to" : "null::text")
-        .Replace("__COHORT__", Sql(useQueueRead ? "queue-stored-cohort" : "queue-cohort", usePasswordProjection));
-    internal static string Sql(string name, bool usePasswordProjection = false) {
+        .Replace("__COHORT__", useStoredRows ? "" : Sql(useQueueRead ? "queue-stored-cohort" : "queue-cohort", usePasswordProjection));
+    internal static string Sql(string name, bool usePasswordProjection = false, bool useStoredRows = false) {
         using var stream = typeof(ProblemCohorts).Assembly.GetManifestResourceStream($"Sli.Server.Problems.{name}.sql")!;
         using var reader = new StreamReader(stream);
         string sql = reader.ReadToEnd().Replace("__RETAINED_COHORT__", name == "legacy-queue-cohort" ? Sql("cohort") : "");
+        if (name == "queue-stored-groups") {
+            sql = sql.Replace("__ORDINARY_COHORT__", useStoredRows ? "findings.ordinary_cohort" : "cohort.key")
+                .Replace("__ORIGINAL_COHORT__", useStoredRows ? "ordinary_cohort" : """
+                    case when password_projection[1]->>'cohort_key' is not null then
+                        jsonb_build_array('password',rule_code,password_projection[1]->>'cohort_key')::text collate "C"
+                        else ordinary_cohort end
+                    """)
+                .Replace("__PASSWORD_PROJECTION__", useStoredRows ? "array[findings.password_facts,findings.password_aliases]" : """
+                    case when findings.rule_code in ('semantic.qw.password-brute-force','semantic.qw.password-spray') then
+                        (select array[facts,aliases] from (__PASSWORD_EVIDENCE__) password) end
+                    """)
+                .Replace("__QUEUE_WITNESSES__", useStoredRows ? "findings.domain_ids,findings.occurrences as stored_occurrences" :
+                    "witnesses.domain_ids,witnesses.group_additions,witnesses.log_clears,witnesses.audit_changes")
+                .Replace("__QUEUE_OCCURRENCES__", useStoredRows ? "findings.stored_occurrences" : """
+                    case findings.rule_code
+                        when 'semantic.qw.privileged-group-addition' then greatest(1,findings.group_additions)
+                        when 'semantic.qw.security-log-cleared' then greatest(1,findings.log_clears)
+                        when 'semantic.qw.audit-disabled' then greatest(1,findings.audit_changes)
+                        when 'semantic.qw.password-brute-force' then coalesce((findings.facts->>'attempts')::bigint,greatest(findings.evidence_count,1))
+                        when 'semantic.qw.password-spray' then coalesce((findings.facts->>'attempts')::bigint,greatest(findings.evidence_count,1))
+                        else 1+greatest(findings.repeat_count,0) end
+                    """);
+        }
         if (name is "queue-cohort" or "queue-stored-groups") sql = sql.Replace("__PASSWORD_EVIDENCE__", usePasswordProjection
             ? "select facts,aliases from public.password_queue_presentation399(findings.id,findings.rule_code)"
             : "select public.password_problem_facts395(findings.id,findings.rule_code) as facts,null::jsonb as aliases");

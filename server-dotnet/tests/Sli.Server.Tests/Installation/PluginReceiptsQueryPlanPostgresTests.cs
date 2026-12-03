@@ -98,6 +98,41 @@ public sealed class PluginReceiptsQueryPlanPostgresTests
     }
 
     [Fact]
+    public async Task StoredImportLookupKeepsTheExactLatestImportAfterCleanup()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(db, """
+            insert into sli_agents(id,host_id,key_fingerprint,assigned_modules,policy_revision)
+            values(md5('plugin-import-agent')::uuid,md5('plugin-import-host')::uuid,repeat('a',64),'[]',1);
+            insert into sli_agent_receipts(agent_id,module_id,sequence,packet_id,envelope_sha256,envelope,receipt,received_at)
+            select md5('plugin-import-agent')::uuid,
+                case when n<=2 then 'sli.file-audit' else 'sli.windows.ad-dc' end,n,md5('plugin-import-'||n)::uuid,
+                repeat('a',64),'{}','{"status":"committed"}','2026-02-01 UTC'::timestamptz+n*interval '1 minute'
+            from generate_series(1,1030) n;
+            insert into sli_agent_packet_inbox(packet_id,envelope,packet,event_rows,received_at,imported_at)
+            select packet_id,envelope,'{"contract":"sli.collection-packet.v1"}','[]',received_at,received_at
+            from sli_agent_receipts where agent_id=md5('plugin-import-agent')::uuid;
+            """, ct);
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> {
+            ["ConnectionStrings:Sli"] = fixture.Dsn("adlog_user")
+        }).Build();
+        var database = new InstallationDatabase(new PostgresConnectionFactory(configuration));
+        string stored = InstallationService.Sql("plugin-stored-receipts.sql");
+        Assert.Equal(await Rows(database, BaselineSql, Modules, ct), await Rows(database, stored, Modules, ct));
+
+        await PostCollectionPostgres.Sql(db, """
+            delete from sli_agent_packet_inbox where packet_id=md5('plugin-import-2')::uuid;
+            update sli_agent_packet_inbox set imported_at=null where packet_id=md5('plugin-import-1030')::uuid;
+            """, ct);
+        Assert.Equal(await Rows(database, BaselineSql, Modules, ct), await Rows(database, stored, Modules, ct));
+        var fileAudit = Assert.Single(await Rows(database, stored, ["sli.file-audit"], ct));
+        Assert.Equal(Utc("2026-02-01").AddMinutes(1), fileAudit.Imported);
+    }
+
+    [Fact]
     public async Task Exact_receipt_import_and_snapshot_facts_survive_prefix_boundaries_and_orphans()
     {
         var ct = TestContext.Current.CancellationToken;

@@ -15,6 +15,7 @@ using Xunit;
 
 namespace Sli.Server.Tests.Semantic;
 
+[Collection("Semantic producer environment")]
 public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
 {
     [Theory]
@@ -866,12 +867,10 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var start = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()).AddMinutes(-22);
         const string address = "192.0.2.11";
-        var initial = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
-            eventKinds: Enumerable.Repeat(4625, 10).ToArray(),
-            nativeTimestamps: Enumerable.Range(0, 10).Select(i => D.Stamp(start.AddSeconds(i))).ToArray(),
-            nativeAccounts: Enumerable.Range(0, 10).Select(i => $"synthetic-spray-{i}").ToArray(),
-            nativeAddresses: Enumerable.Repeat(address, 10).ToArray());
-        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, initial, ct);
+        using var environment = new SemanticProducerPostgresTests.Admission();
+        await using var ingest = await AdDcImportPerformanceTests.VolumeIngest.CreateAsync(fixture, owner, environment, ct);
+        await ingest.WriteAsync(Enumerable.Range(0, 10).Select(i => new AdDcImportPerformanceTests.VolumeEvent(
+            4625, start.AddSeconds(i), $"synthetic-spray-{i}", address, AccountId: 1)).ToArray(), "Security", ct);
         await PostCollectionPostgres.Sql(owner,
             "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
 
@@ -899,12 +898,7 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
         Assert.True(D.Time(original.Facts["first"]) <= failureAt);
         Assert.Equal(1131, (failureAt - D.Time(original.Facts["last_failure"])).TotalSeconds);
 
-        var continuation = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
-            occurredAt: failureAt, eventKinds: [4625], nativeAccounts: ["synthetic-missing"], nativeAddresses: [address],
-            nativeTargetSids: ["S-1-0-0"], nativeFailureSubStatus: "0xc0000064",
-            registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
-            packetId: Guid.NewGuid(), sequence: 2, firstRecordId: 11);
-        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, continuation, ct);
+        await ingest.WriteAsync([new(4625, failureAt, "synthetic-missing", address)], "Security", ct);
 
         var evaluateAt = failureAt.AddSeconds(1);
         if (!historyHasOpenedEpisode)
@@ -932,12 +926,10 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var start = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()).AddMinutes(-25);
         const string address = "192.0.2.11";
-        var opening = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
-            eventKinds: Enumerable.Repeat(4625, 10).ToArray(),
-            nativeTimestamps: Enumerable.Range(0, 10).Select(i => D.Stamp(start.AddSeconds(i))).ToArray(),
-            nativeAccounts: Enumerable.Range(0, 10).Select(i => $"fixture-open-{i}").ToArray(),
-            nativeAddresses: Enumerable.Repeat(address, 10).ToArray());
-        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, opening, ct);
+        using var environment = new SemanticProducerPostgresTests.Admission();
+        await using var ingest = await AdDcImportPerformanceTests.VolumeIngest.CreateAsync(fixture, owner, environment, ct);
+        await ingest.WriteAsync(Enumerable.Range(0, 10).Select(i => new AdDcImportPerformanceTests.VolumeEvent(
+            4625, start.AddSeconds(i), $"fixture-open-{i}", address, AccountId: 1)).ToArray(), "Security", ct);
         await PostCollectionPostgres.Sql(owner,
             "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
         await using var runtime = Runtime(fixture);
@@ -945,19 +937,11 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
         var scope = await Scope(worker, ct);
         await Pass(runtime, worker, scope, PasswordAttacks.Spray, start.AddSeconds(10), ct);
 
-        var later = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
-            eventKinds: Enumerable.Repeat(4625, length).ToArray(),
-            nativeTimestamps: Enumerable.Range(offset, length).Select(i => D.Stamp(start.AddSeconds(i))).ToArray(),
-            nativeAccounts: Enumerable.Range(0, length).Select(i => $"fixture-later-{i}").ToArray(),
-            nativeAddresses: Enumerable.Repeat(address, length).ToArray(),
-            nativeTargetSids: Enumerable.Repeat("S-1-0-0", length).ToArray(), nativeFailureSubStatus: "0xc0000064",
-            registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
-            packetId: Guid.NewGuid(), sequence: 2, firstRecordId: 11);
-        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, later, ct);
+        await ingest.WriteAsync(Enumerable.Range(offset, length).Select(i => new AdDcImportPerformanceTests.VolumeEvent(
+            4625, start.AddSeconds(i), $"fixture-later-{i}", address)).ToArray(), "Security", ct);
         await Pass(runtime, worker, scope, PasswordAttacks.Spray, start.AddSeconds(Math.Max(10, offset + length)), ct);
 
-        await using var hot = new NpgsqlCommand("select count(*) from public.event_hot where event_id=any(@ids)", owner);
-        hot.Parameters.AddWithValue("ids", later.Select(row => row.EventId).ToArray());
+        await using var hot = new NpgsqlCommand("select count(*) from public.event_hot where event_kind=4625 and event_record_id>=11", owner);
         Assert.Equal((long)length, await hot.ExecuteScalarAsync(ct));
         var results = await Findings(owner, PasswordAttacks.Spray, ct);
         Assert.Equal(findings, results.Count);
@@ -1058,15 +1042,13 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
             await fixture.StartAsync(ct);
             if (!counted) await fixture.RollbackAfterAsync(534, ct);
             await using var owner = await fixture.Pg.OpenAsync(ct);
-            var agent = ShortEventAdmissionPostgresTests.Agent;
-            const string computer = "dc.example.test";
-            const string missingSid = "S-1-0-0";
-            await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, agent, agent, 900001, 1, computer, "Security", ct);
+            using var environment = new SemanticProducerPostgresTests.Admission();
+            await using var ingest = await AdDcImportPerformanceTests.VolumeIngest.CreateAsync(fixture, owner, environment, ct);
             await PostCollectionPostgres.Sql(owner,
                 "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
             await using var runtime = Runtime(fixture);
             await using var worker = await runtime.OpenAsync(ct);
-            int sequence = 0, firstRecord = 1;
+            int admitted = 0;
             int cursor = 0, next = 300;
             for (; cursor < endOfReplay; cursor = next, next = Math.Min(endOfReplay, next + 900))
             {
@@ -1078,11 +1060,11 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
                     return (At: At(index, unknownPerKind), Kind: 4625, Name: $"fixture-missing-{index / 78 % 41}",
                         Address: $"192.0.2.{address}", Station: "-");
                 });
-                await Admit(spray.ToArray(), missingSid, "0xc0000064");
+                await Admit(spray, accountId: 0);
                 var ntlm = Indices(unknownPerKind, cursor, next).Select(index =>
                     (At: At(index, unknownPerKind), Kind: 4776, Name: $"fixture-ntlm-missing-{index % 1100}",
                         Address: "-", Station: $"fixture-station-{index % 13}.example.test"));
-                await Admit(ntlm.ToArray(), missingSid, "0xc0000064");
+                await Admit(ntlm, accountId: 0);
                 var wrong = Indices(realFailures, cursor, next).Select(index =>
                     (At: At(index, realFailures), Kind: 4625, Name: $"fixture-real-{index % 1100}",
                         Address: "192.0.2.200", Station: "-")).ToList();
@@ -1095,13 +1077,13 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
                 if (cursor <= 7200 && next > 7230)
                     wrong.AddRange(Enumerable.Range(0, 30).Select(index =>
                         (start.AddSeconds(7200 + index), 4625, $"fixture-real-spray-{index}", "192.0.2.201", "-")));
-                await Admit(wrong.OrderBy(row => row.At).ToArray(), "S-1-5-21-100000001-200000002-300000003-1001", "0xc000006a");
+                await Admit(wrong.OrderBy(row => row.At), accountId: 1);
 
                 var scope = await Scope(worker, ct);
                 foreach (string rule in PasswordAttacks.Rules)
                     await Pass(runtime, worker, scope, rule, start.AddSeconds(next), ct);
                 if (next / 3600 > cursor / 3600)
-                    Console.WriteLine($"{(counted ? "Candidate" : "Reference")} replay published {firstRecord - 1} events through fixture hour {next / 3600}.");
+                    Console.WriteLine($"{(counted ? "Candidate" : "Reference")} replay published {admitted} events through fixture hour {next / 3600}.");
             }
 
             var tables = new Dictionary<string, (long Rows, long Bytes)>();
@@ -1130,20 +1112,14 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
                 Totals((await Findings(owner, PasswordAttacks.Brute, ct)).Select(row => row.Facts)
                     .Where(facts => D.Text(facts["account"]).StartsWith("fixture-real-", StringComparison.Ordinal)), "address_count"), tables);
 
-            async Task Admit((DateTimeOffset At, int Kind, string Name, string Address, string Station)[] batch, string sid, string status)
+            async Task Admit(IEnumerable<(DateTimeOffset At, int Kind, string Name, string Address, string Station)> batch, int accountId)
             {
-                // AD DC packets carry at most 128 records. Publication reads the
-                // signed packet payload for each row it attests.
                 foreach (var packet in batch.Chunk(128))
                 {
-                    var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
-                        nativeTimestamps: packet.Select(row => D.Stamp(row.At)).ToArray(), eventKinds: packet.Select(row => row.Kind).ToArray(),
-                        nativeAccounts: packet.Select(row => row.Name).ToArray(), nativeAddresses: packet.Select(row => row.Address).ToArray(),
-                        nativeWorkstations: packet.Select(row => row.Station).ToArray(), nativeTargetSids: Enumerable.Repeat(sid, packet.Length).ToArray(),
-                        nativeFailureSubStatus: status, nativeCredentialStatus: status, registered: (agent, agent, 900001, 1),
-                        packetId: Guid.NewGuid(), sequence: ++sequence, firstRecordId: firstRecord);
-                    firstRecord += rows.Length;
-                    await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+                    var events = packet.Select(row => new AdDcImportPerformanceTests.VolumeEvent(
+                        row.Kind, row.At, row.Name, row.Address, row.Station, accountId)).ToArray();
+                    await ingest.WriteAsync(events, "Security", ct);
+                    admitted += events.Length;
                 }
             }
         }

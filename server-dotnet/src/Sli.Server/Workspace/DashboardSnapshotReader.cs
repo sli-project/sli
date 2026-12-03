@@ -65,7 +65,7 @@ public sealed class DashboardSnapshotReader(ILegacyRows rows, OperationsService 
         try { await refresh; }
         catch (Exception) { /* Refresh records failures without exposing source data. */ }
     }
-    public async Task<JsonObject> ReadAsync(bool force, CancellationToken ct) {
+    public async Task<JsonObject> ReadAsync(bool force, CancellationToken ct, bool loadWarmingRuntime = true) {
         if (force) return (await Refresh().WaitAsync(ct)).DeepClone().AsObject();
         lock (cache.Sync) {
             double age = Stopwatch.GetElapsedTime(cache.Created).TotalMilliseconds;
@@ -79,7 +79,7 @@ public sealed class DashboardSnapshotReader(ILegacyRows rows, OperationsService 
                 if (stale && S(hit["status"]) == "ok") hit["status"] = "stale"; return hit;
             }
         }
-        return WarmingResponse(await Runtime(ct));
+        return WarmingResponse(loadWarmingRuntime ? await Runtime(ct) : new JsonObject());
     }
     async Task<JsonObject> Runtime(CancellationToken ct) {
         var status = await operations.ReadAsync("/api/runtime/status", new(), ct);
@@ -157,21 +157,21 @@ public sealed class DashboardSnapshotReader(ILegacyRows rows, OperationsService 
     internal async Task<JsonObject> Events(CancellationToken ct) {
         int sample = Sample("ADLOG_DASHBOARD_RECENT_EVENT_SAMPLE", 50000, 250000);
         var boundary = EventReadService.ShortBoundary(config).UtcDateTime;
-        var summary = (await Read(WorkspaceOverview.SummarySql, ct, boundary)).FirstOrDefault();
         string cte = "with short_events as (" + EntityShortSql.Source("@p0") + "), admitted as (select e.* from short_events e join servers s on s.id=e.server_id and s.domain_id=e.domain_id) ";
         var channels = await Read(cte + "select channel,sum(event_count)::bigint as count from admitted group by channel order by count desc,channel", ct, boundary);
         var top = await Read(cte + ", recent as (select * from admitted order by time_created_utc desc,id desc nulls last,summary_key desc limit @p1) select event_id,channel,sum(event_count)::bigint as count from recent group by event_id,channel order by count desc,event_id limit 20", ct, boundary, sample);
         var important = WorkspaceJson.Declarations.GetProperty("important_event_ids").EnumerateArray().Select(n => n.GetInt32()).ToHashSet();
-        return new() { ["total_events"] = N(summary?["events_total"]) > 0 ? N(summary?["events_total"]) : channels.Sum(r => N(r?["count"])), ["by_channel"] = channels, ["top_event_ids"] = top,
+        var total = channels.Sum(r => N(r?["count"]));
+        return new() { ["total_events"] = total, ["by_channel"] = channels, ["top_event_ids"] = top,
             ["by_server"] = await Read(cte + "select s.hostname,s.fqdn,s.role,s.is_active,s.os_name,s.os_version,d.fqdn as domain_fqdn,si.name as site_name,coalesce(sum(e.event_count),0)::bigint as count from servers s join domains d on d.id=s.domain_id left join sites si on si.id=s.site_id left join admitted e on e.server_id=s.id and e.domain_id=s.domain_id group by s.id,s.hostname,s.fqdn,s.role,s.is_active,s.os_name,s.os_version,d.fqdn,si.name order by s.hostname", ct, boundary),
             ["by_server_channel"] = await Read(cte + "select s.hostname,e.channel,sum(e.event_count)::bigint as count from admitted e join servers s on s.id=e.server_id and s.domain_id=e.domain_id group by s.hostname,e.channel order by s.hostname,e.channel", ct, boundary),
             ["security_24h_summary"] = new JsonObject { ["important_total"] = top.Where(r => important.Contains((int)N(r?["event_id"]))).Sum(r => N(r?["count"])), ["mode"] = "recent_bounded_sample", ["sample_size"] = sample },
-            ["dashboard_mode"] = "postgres_v2_bounded_catalog", ["estimated"] = false, ["catalog_event_rows"] = channels.Sum(r => N(r?["count"])), ["recent_sample_size"] = sample,
+            ["dashboard_mode"] = "postgres_v2_bounded_catalog", ["estimated"] = false, ["catalog_event_rows"] = total, ["recent_sample_size"] = sample,
             ["limitations"] = new JsonArray("top_event_ids is calculated from a bounded recent event sample", "deep event reports keep exact query semantics") };
     }
     internal async Task<JsonObject> Entities(CancellationToken ct) {
         int sample = Sample("ADLOG_DASHBOARD_RECENT_ENTITY_SAMPLE", 20000, 100000);
-        var summary = (await Read(WorkspaceOverview.SummarySql, ct, EventReadService.ShortBoundary(config).UtcDateTime)).FirstOrDefault();
+        var summary = (await Read(WorkspaceOverview.EntityEstimateSql, ct)).FirstOrDefault();
         var count = (await Read(ShortLinkCountSql,ct,EventReadService.ShortBoundary(config).UtcDateTime)).FirstOrDefault();
         return new() { ["total_entities"] = N(summary?["entities_total"]), ["total_event_entity_links"] = N(count?["count"]),
             ["by_type"] = await Read("with recent as (select t.value as entity_type from entities_v2_active e join storage_v2_entity_type t on t.id=e.entity_type_id order by e.id desc limit @p0) select entity_type,count(*)::bigint as count from recent group by entity_type order by count desc,entity_type", ct, sample),

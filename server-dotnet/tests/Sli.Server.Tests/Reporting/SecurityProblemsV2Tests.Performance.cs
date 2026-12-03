@@ -75,7 +75,7 @@ public sealed partial class SecurityProblemsV2Tests
     public Task LoadedPasswordQueueReadsAnExplicitSevenDayWindow() => ReadLoadedPasswordQueue(80);
 
     [Fact]
-    public async Task PasswordQueueFallbackAliasesUseTheAuthorizedPageSnapshot()
+    public async Task StoredPasswordQueueAliasesFollowCommittedDomainChanges()
     {
         await using var fixture = new SqlPostgresFixture();
         await fixture.StartAsync(Ct);
@@ -86,47 +86,23 @@ public sealed partial class SecurityProblemsV2Tests
             update findings set rule_code='semantic.qw.password-spray',title='synthetic-alias-snapshot' where id=1;
             update finding_event_copies337 set method=jsonb_set(method,'{$principals}',
                 '{"TargetUserName":"local-visible","IpAddress":"192.0.2.1"}') where finding_id=1;
-            alter function public.password_queue_presentation399(bigint,text) rename to original_password_queue_presentation;
-            create function public.password_queue_presentation399(bigint,text) returns table(facts jsonb,aliases jsonb)
-            language plpgsql stable as $$begin
-              perform pg_advisory_xact_lock(399041);
-              return query select p.facts,p.aliases from public.original_password_queue_presentation($1,$2) p;
-            end$$;
-            select pg_advisory_lock(399041);
             """, Ct);
         var connections = new Database(fixture.Dsn("adlog_user"));
         await using var host = await ReportFixture.Start(ProblemEndpointTests.Facts(), Definition,
             nativeReader: new SecurityProblemsReader(new ProblemRepository(connections, TimeProvider.System),
                 new SecurityProblemEvidence(new SemanticDatabase(connections))));
         const string path = "/api/v2/reports/security.problems/data?queue_view=all&domain=1&q=synthetic-alias-snapshot&limit=50";
-        var pending = host.Client.GetAsync(path, Ct);
-        try
-        {
-            await using var blocked = new NpgsqlCommand("""
-                select exists(select 1 from pg_stat_activity where datname=current_database()
-                    and pg_backend_pid()=any(pg_blocking_pids(pid)))
-                """, owner);
-            var wait = Stopwatch.StartNew();
-            while (!(bool)(await blocked.ExecuteScalarAsync(Ct))!)
-            {
-                Assert.False(pending.IsCompleted, "The request must pause in the authorized page query.");
-                Assert.True(wait.Elapsed < TimeSpan.FromSeconds(10), "The page query did not reach the advisory lock.");
-                await Task.Delay(20, Ct);
-            }
-            await PostCollectionPostgres.Sql(owner, """
-                update finding_event_copies337 set domain_id=2,method=jsonb_set(method,'{$principals,TargetUserName}','"foreign-hidden"')
-                where finding_id=1;
-                """, Ct);
-        }
-        finally
-        {
-            await PostCollectionPostgres.Sql(owner, "select pg_advisory_unlock(399041)", Ct);
-        }
-
-        using var inFlight = await pending;
+        await using var writer = await owner.BeginTransactionAsync(Ct);
+        await PostCollectionPostgres.Sql(owner, """
+            update finding_event_copies337 set domain_id=2,method=jsonb_set(method,'{$principals,TargetUserName}','"foreign-hidden"')
+            where finding_id=1;
+            """, Ct);
+        using var inFlight = await host.Client.GetAsync(path, Ct);
         Assert.Equal(HttpStatusCode.OK, inFlight.StatusCode);
         var row = Assert.Single((await ReportFixture.Body(inFlight))["items"]!.AsArray())!;
         Assert.Equal("local-visible", Assert.Single(row["queue_attack"]!["accounts"]!.AsArray())!.ToString());
+        await writer.CommitAsync(Ct);
+
         using var next = await host.Client.GetAsync(path, Ct);
         Assert.Equal(HttpStatusCode.OK, next.StatusCode);
         Assert.Empty((await ReportFixture.Body(next))["items"]!.AsArray());
