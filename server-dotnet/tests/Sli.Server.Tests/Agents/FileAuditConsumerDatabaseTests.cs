@@ -14,6 +14,7 @@ using Sli.Server.Agents.Ingress;
 using Sli.Server.Access;
 using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle.Security;
+using Sli.Server.InstallationSetup;
 using Sli.Server.Semantic;
 using Sli.Server.Tests.Semantic;
 using Sli.Server.Tests.Reporting;
@@ -76,6 +77,95 @@ public class FileAuditConsumerDatabaseTests
         await using var cmd=new NpgsqlCommand("select write_file_actions389(@packet,@rows)",db);
         cmd.Parameters.AddWithValue("packet",packet);cmd.Parameters.AddWithValue("rows",NpgsqlDbType.Jsonb,rows.ToJsonString());
         await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    [Fact]
+    public async Task File_audit_resends_after_restart_or_records_unavailable_sequences_before_continuing()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 404);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await Enable(owner, ct);
+        await Register(owner, ct);
+        var (example, payload, _) = AgentFileAuditValidatorTests.ActionPacket();
+        var capturedAt = Iso8601.ParseUtc(example.ObservedAtUtc);
+        var serverTime = capturedAt;
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var cert = new CertificateRequest("CN=synthetic", key, HashAlgorithmName.SHA256)
+            .CreateSelfSigned(capturedAt.AddDays(-1), capturedAt.AddDays(1));
+        var identity = new AgentIdentity(Agent, AgentFileAuditValidatorTests.ActionHost, new string('a', 64), "active");
+        using var state = new StorageLifecycleTests.State();
+
+        Cursor Position(int record) => record == 0 ? Cursor.Start("bookmark") : new Cursor("bookmark", new JsonObject {
+            ["record_id"] = record, ["bookmark"] = $"synthetic-{record}", ["generation"] = example.Generation,
+        }.ToJsonString());
+        SignedPacket Packet(int sequence)
+        {
+            var action = payload["records"]![0]!["payload"]!.DeepClone();
+            action["record_id"] = sequence;
+            var body = CollectionPacket.Make("files.example.test", "Security", example.Generation,
+                new JsonObject { ["after_record_id"] = sequence == 1 ? null : JsonValue.Create(sequence - 1), ["last_record_id"] = sequence },
+                [new PacketRecord("file_action", sequence, action)], "not_proven", payload["context"]!.AsObject(), capturedAt);
+            return Packets.Make(new EcdsaPacketSigner(key), Agent.ToString("D"), sequence,
+                new Sample(FileAuditPolicy.ModuleId, example.SourceInstanceId, example.Channel, example.Generation,
+                    Position(sequence - 1), Position(sequence), body, LostCount: 0), capturedAt);
+        }
+        async Task<JsonObject> Send(SignedPacket packet, string? negotiation = Receipt.FileAuditRecoverySupported, bool commit = true)
+        {
+            var clock = new Clock(serverTime);
+            var service = new AgentPacketService(clock, new AgentInboxLimits(10000,100000000,10000,100000000,10000,100000000,1000000000),
+                new AgentIngressDiagnostics(state.Path, NullLogger<AgentIngressDiagnostics>.Instance, clock));
+            await using var db = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+            await db.OpenAsync(ct);
+            await using var tx = await db.BeginTransactionAsync(ct);
+            await using var locked = new NpgsqlCommand("select id from sli_agents where id=@agent for no key update", db, tx);
+            locked.Parameters.AddWithValue("agent", Agent);
+            Assert.Equal(Agent, await locked.ExecuteScalarAsync(ct));
+            var result = await service.ReceiveAsync(db, tx, identity, cert, packet.ToJson(), ct, negotiation);
+            if (commit) await tx.CommitAsync(ct);
+            return result;
+        }
+
+        var first = Packet(1);
+        var second = Packet(2);
+        var third = Packet(3);
+        Assert.True(Receipt.IsDeliveryProof(first.Envelope, await Send(first)));
+        var early = await Send(third);
+        Assert.True(Receipt.IsFileAuditSequenceGap(third.Envelope, early));
+        Assert.Null(early["resend"]);
+        Assert.True(Receipt.IsDeliveryProof(second.Envelope, await Send(second, commit: false)));
+        Assert.Equal(1, await Number(owner, "select count(*) from sli_agent_packet_inbox where imported_at is null", ct));
+        serverTime += Receipt.FileAuditRetryInterval + TimeSpan.FromSeconds(1);
+        Assert.Equal(2L, (await Send(third))["resend"]!["from_sequence"]!.GetValue<long>());
+        Assert.True(Receipt.IsDeliveryProof(second.Envelope, await Send(second)));
+        Assert.True(Receipt.IsDeliveryProof(third.Envelope, await Send(third)));
+        Assert.Equal(0, await Number(owner, "select count(*) from sli_agent_audit where action='sequence_gap_accepted'", ct));
+
+        var sixth = Packet(6);
+        Assert.True(Receipt.IsFileAuditSequenceGap(sixth.Envelope, await Send(sixth)));
+        serverTime += Receipt.FileAuditRetryInterval + TimeSpan.FromSeconds(1);
+        Assert.Null((await Send(sixth, negotiation: null))["resend"]);
+        var request = await Send(sixth, Guid.NewGuid().ToString("D"));
+        Assert.Equal(4L, request["resend"]!["from_sequence"]!.GetValue<long>());
+        var token = Receipt.FileAuditResendToken(sixth.Envelope, request);
+        Assert.NotNull(token);
+        Assert.Equal(0, await Number(owner, "select count(*) from sli_agent_audit where action='sequence_gap_accepted'", ct));
+        var accepted = await Send(sixth, token.Value.ToString("D"));
+        Assert.True(Receipt.HasRecordedFileAuditGap(sixth.Envelope, accepted));
+        Assert.Equal("duplicate", Receipt.Status(await Send(sixth, token.Value.ToString("D"))));
+        var seventh = Packet(7);
+        Assert.True(Receipt.IsDeliveryProof(seventh.Envelope, await Send(seventh)));
+        Assert.Equal(1, await Number(owner, "select count(*) from sli_agent_audit where action='sequence_gap_accepted'", ct));
+
+        await using var read = new NpgsqlCommand("select packet_expiry::text from sli_agents", owner);
+        var health = SetupCollectionHealth.View(new JsonArray(new JsonObject {
+            ["id"] = Agent.ToString("D"), ["status"] = "active", ["packet_expiry"] = JsonNode.Parse((string)(await read.ExecuteScalarAsync(ct))!),
+        }), new JsonArray(), serverTime);
+        var gap = Assert.Single(health["items"]!.AsArray())!["file_audit_sequence_gap"]!;
+        Assert.Equal("4", gap["from_sequence"]!.GetValue<string>());
+        Assert.Equal("5", gap["to_sequence"]!.GetValue<string>());
+        Assert.Equal(serverTime, Iso8601.ParseUtc(gap["accepted_at"]!.GetValue<string>()));
     }
 
     [Fact]
