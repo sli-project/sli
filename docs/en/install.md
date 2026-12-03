@@ -54,8 +54,8 @@ bash sli-debian-beta-kit/install-beta-kit
 The script checks the unpacked manifest, scripts and `.deb` files against the
 kit's own `SHA256SUMS`, refreshes the configured APT sources and installs the
 packages. It keeps newer installed vendor packages and prevents PostgreSQL
-from creating a default cluster. Setup selects the address, port and disk
-automatically unless you pass the options below.
+from creating a default cluster. In an interactive terminal, setup then asks
+you to choose automatic or manual setup.
 
 ## First sign-in
 
@@ -74,6 +74,22 @@ Check that the printed address resolves and is reachable from your PC and the
 domain controller. On a fresh installation, sign in with `admin` / `admin`,
 set a password of at least 12 characters, then
 [connect the domain controller](agents.md).
+
+## Manual setup
+
+Run `install-beta-kit` or `sudo sli-setup` without options in an interactive
+terminal to open the setup menu. Choose **Automatic** for the default settings
+or **Manual** to enter the server address and HTTPS port, choose an ext4 or XFS
+volume or database directory, and optionally select a backup folder.
+
+To restore a backup, choose **Yes** at the restore prompt and enter the absolute
+path to the recovery set for the installed kit version. Setup hands off to
+`sli-restore`, which uses the site settings from the backup. Review the summary
+and choose **Install** to proceed or **Back** to revise your choices.
+
+Run `sudo sli-setup --menu` to reopen the menu on an installed server. Setup
+uses its saved settings. If needed, the menu installs `whiptail` from the
+configured APT sources. For scripts, pass `--non-interactive` or setup flags.
 
 ## Optional setup settings
 
