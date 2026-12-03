@@ -81,7 +81,7 @@ internal sealed partial class SemanticProduction
 
     internal async Task<JsonObject> ProcessOutbox(Func<CancellationToken, Task<ISemanticSession>> open,
         CancellationToken stopping, Action<SemanticProcessingStep, TimeSpan>? timing = null, IReadOnlyList<long>? sourceEventIds = null,
-        bool batch = false, bool prioritizeLive = false)
+        bool batch = false, bool prioritizeLive = false, bool dcCatalogLive = false)
     {
         sourceEventIds ??= exactSourceIds;
         ValidateExactSources(mode, sourceEventIds, repairDigest);
@@ -97,7 +97,9 @@ internal sealed partial class SemanticProduction
             long claimStarted = System.Diagnostics.Stopwatch.GetTimestamp();
             await using (var session = await open(ct))
             {
-                jobs = prioritizeLive && batchClaims
+                jobs = dcCatalogLive
+                    ? await ClaimLiveDcCatalog(session, budget - claimed, ct)
+                    : prioritizeLive && batchClaims
                     ? await ClaimScheduled(session, budget - claimed, ct)
                     : await Claim(session, ct, repairDigest, sourceEventIds?.ToArray(), batchClaims ? budget - claimed : 1);
                 await session.CommitAsync(ct);
@@ -106,10 +108,10 @@ internal sealed partial class SemanticProduction
             if (jobs.Count == 0) break;
             claimed += jobs.Count;
 
-            // Keep scoped repairs and exact replays on their single-job path.
+            // Keep scoped repairs, exact replays and DC live work on their single-job path.
             // Ordinary batches isolate each job's writes with a savepoint and
             // commit its facts and lease completion in the same transaction.
-            await using var shared = jobs.Count > 1 ? (SemanticSession)await open(ct) : null;
+            await using var shared = jobs.Count > 1 && !dcCatalogLive ? (SemanticSession)await open(ct) : null;
             var successful = new List<JsonNode>(jobs.Count);
             if (shared is not null)
             {
@@ -140,6 +142,7 @@ internal sealed partial class SemanticProduction
                 try
                 {
                     await using var single = shared is null ? await open(ct) : null;
+                    if (dcCatalogLive) await single!.QueryAsync("set local lock_timeout='1s'", ct);
                     var (done, assembled) = await ProcessJob(shared ?? single!, job, shared is null, Mark, ct);
                     if (single is not null) { Mark(SemanticProcessingStep.Commit); await single.CommitAsync(ct); }
                     if (done) { completed++; if (shared is not null) successful.Add(job); }
@@ -264,8 +267,13 @@ internal sealed partial class SemanticProduction
         foreach (var action in assembled)
         {
             await PersistAction(session, action, version, ct);
-            if (mode == SemanticRuntimeSettings.FindingsMode && job["payload_json"].Text("queue_lane") == "live"
-                && action.Kind is "scheduled_task.created" or "audit.policy.changed" or "eventlog.cleared")
+            bool live = job["payload_json"].Text("queue_lane") == "live";
+            // A recent DC event may already have been leased by the history normalizer.
+            bool freshDcCatalog = identity.Number("event_id") is 4697 or 4698 or 7045
+                && action.Kind is "scheduled_task.created" or "service.installed"
+                && action.At >= DateTimeOffset.UtcNow.AddMinutes(-5);
+            if (mode == SemanticRuntimeSettings.FindingsMode && (freshDcCatalog ||
+                live && action.Kind is "scheduled_task.created" or "service.installed" or "audit.policy.changed" or "eventlog.cleared"))
                 await EnqueueRiskSource(session, "canonical_action", action.Id.ToString(), ct);
         }
         mark?.Invoke(SemanticProcessingStep.EnqueueDispatch);
@@ -302,6 +310,21 @@ internal sealed partial class SemanticProduction
         if (jobs.Count > 0) outboxClaimTurn = (outboxClaimTurn + 1) % 4;
         return jobs;
     }
+
+    private static async Task<JsonArray> ClaimLiveDcCatalog(ISemanticSession session, int count, CancellationToken ct)
+    {
+        await session.QueryAsync("set local lock_timeout='1s'", ct);
+        var rows = await session.QueryAsync("select id from public.read_live_dc_catalog536($1,$2)", ct, SemanticEvent.Version, count);
+        long[] ids = rows.Select(row => row.Number("id")).ToArray();
+        if (ids.Length == 0) return [];
+        // Enqueue and lease together. The history producer can subsequently record
+        // its coverage using the same normalization idempotency key.
+        await SemanticProducer.Enqueue(session, ids.Select(id => new SemanticProducer.Candidate(id, "signal")), ct, live: true);
+        return await Claim(session, ct, sourceEventIds: ids, count: ids.Length);
+    }
+
+    internal Task<JsonObject> ProcessLiveDcCatalog(NpgsqlConnection db, CancellationToken ct) =>
+        ProcessOutbox(token => Transaction(db, token), ct, dcCatalogLive: true);
 
     internal static async Task<JsonArray> Claim(ISemanticSession session, CancellationToken ct, string? repairDigest = null,
         long[]? sourceEventIds = null, int count = 1, bool? live = null)

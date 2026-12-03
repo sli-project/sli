@@ -719,6 +719,8 @@
     "config/postgres_migrations/534_system_status_notifications.sql": "3ab408e1090a9c191cfef13a734ee71407d33a165b565536b5ca003ed600ce14",
     "config/postgres_migrations/535_failed_logon_counts.rollback.sql": "6798aa1b023ec8860782743a0e897abd189445c773c1e414b0b61fca6b4bc92b",
     "config/postgres_migrations/535_failed_logon_counts.sql": "f6d9d2af01107a68ef93e67c7682f62e01e722674ff3fd06c6a8ff6bdc829184",
+    "config/postgres_migrations/536_dc_catalog_live.rollback.sql": "f472b65ea38cf45f202f9847eed5f4417fda24ad6603b812d08c68eb8a3a1c3b",
+    "config/postgres_migrations/536_dc_catalog_live.sql": "4e23e46c95e32eb1cb20ad1cc4b218f2b1b45656f185a62c9bedd7cf1e3efe44",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

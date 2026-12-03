@@ -1,6 +1,14 @@
 using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json.Nodes;
+using System.Xml.Linq;
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
+using Sli.Agent.Core;
+using Sli.Agent.Protocol;
+using Sli.Server.Agents.Consumer;
+using Sli.Server.Agents.Ingress;
 using Sli.Server.Infrastructure;
 using Sli.Server.Notifications;
 using Sli.Server.Problems;
@@ -17,8 +25,327 @@ using HomeSummaryRepository = Sli.Server.Domains.HomeSummaryRepository;
 namespace Sli.Server.Tests.Semantic;
 
 [Collection("Semantic producer environment")]
-public sealed class DcTaskServicePublicationTests
+public sealed class DcTaskServicePublicationTests(ITestOutputHelper output)
 {
+    [Fact]
+    public async Task Attested_dc_catalog_events_reach_the_live_outbox_before_history_runs()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var environment = new SemanticProducerPostgresTests.Admission();
+        environment.Set("SLI_PLUGIN_LOCK_DIR", Path.Combine(
+            PostCollectionPostgres.Repository(), "config/plugin_packages/v3"));
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        int previousVersion = MigrationDirectory.Read().Last(migration => migration.Version < 536).Version;
+        await fixture.RollbackAfterAsync(previousVersion, ct);
+        await fixture.Pg.ApplyFileAsync(MigrationDirectory.Read(536).First().Path, null, ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(owner, """
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
+            select '00000000-0000-4000-8000-000000000536',id,id,'telegram',true
+            from auth_users where username='platform-owner';
+            """, ct);
+
+        var dc = (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001L, 1L);
+        await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, dc.Item1, dc.Item2, dc.Item3, dc.Item4,
+            "dc.example.test", "Security", ct, "System");
+        var admitted = DateTimeOffset.UtcNow.AddSeconds(-3);
+        async Task Admit(int kind, int sequence, Dictionary<string, string> fields)
+        {
+            var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [kind],
+                registered: dc, eventChannel: kind == 7045 ? "System" : "Security", packetId: Guid.NewGuid(),
+                sequence: sequence, firstRecordId: sequence, nativeFields: fields,
+                occurredAt: admitted.AddSeconds(kind == 4699 ? -8 : -10), allocatedAt: [admitted]);
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+        }
+        await Admit(4698, 1, new() { ["TaskName"] = "Fixture Task", ["SubjectUserName"] = "fixture-operator" });
+        await Admit(4699, 2, new() { ["TaskName"] = "Fixture Task", ["SubjectUserName"] = "fixture-operator" });
+        await Admit(4697, 3, new() { ["ServiceName"] = "Fixture Security Service" });
+        await Admit(7045, 4, new() { ["ServiceName"] = "Fixture System Service" });
+        await Admit(4698, 5, new() { ["TaskName"] = @"\Microsoft\Windows\Fixture", ["SubjectUserName"] = "DC$" });
+        var historyHost = Guid.NewGuid();
+        await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, historyHost, historyHost, 900002, 1,
+            "history.example.test", "Security", ct, history: true);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            eventKinds: [4698], registered: (historyHost, historyHost, 900002L, 1L), packetId: Guid.NewGuid(),
+            firstRecordId: 6, hostName: "history.example.test", history: true,
+            occurredAt: admitted.AddSeconds(-10), allocatedAt: [admitted],
+            nativeFields: new Dictionary<string, string> { ["TaskName"] = "Fixture History Task" }), ct);
+
+        await using var runtime = PasswordProducerRuntime.Create(name => name == "ADLOG_SEMANTIC_WORKER_DSN"
+            ? fixture.Dsn("sli_semantic_login") : null, _ => throw new InvalidOperationException());
+        var settings = SemanticRuntimeSettings.Read(Environment.GetEnvironmentVariable);
+        await using (var pump = new SemanticOutboxPump(runtime, settings, SemanticRuntimeSettings.FindingsMode,
+            16, null, new(), ct))
+        {
+            await pump.Ready;
+            await pump.StopAsync();
+        }
+        await using var live = new NpgsqlCommand("""
+            select (select count(*) from findings)=3
+              and (select count(*) from notification_outbox where channel='telegram' and state='pending'
+                  and delivery_reason='live' and created_at>=@admitted
+                  and created_at<@admitted+interval '30 seconds')=3
+              and (select count(*) from findings where target in
+                  ('Fixture Task','Fixture Security Service','Fixture System Service'))=3
+            """, owner);
+        live.Parameters.AddWithValue("admitted", admitted);
+        var published = await live.ExecuteScalarAsync(ct);
+        if (published is not true)
+            await fixture.AssertNoSqlErrorsAsync(ct);
+        Assert.Equal(true, published);
+        await using (var timings = new NpgsqlCommand("""
+            select e.event_kind,
+                extract(epoch from n.normalized_at-@admitted)::float8,
+                extract(epoch from j.created_at-@admitted)::float8,
+                extract(epoch from s.created_at-@admitted)::float8,
+                extract(epoch from f.created_at-@admitted)::float8,
+                extract(epoch from o.created_at-@admitted)::float8
+            from notification_outbox o
+            join semantic_finding_publications p on p.scenario_id=o.publication_scenario_id
+            join findings f on f.id=p.finding_id
+            join semantic_security_scenarios s on s.scenario_id=p.scenario_id
+            join semantic_risk_evaluation_jobs j on j.job_id=p.first_job_id
+            join canonical_action_evidence a on a.canonical_action_id=j.canonical_action_id
+            join normalized_events n on n.normalized_event_id=a.normalized_event_id
+            join finding_event_copies337 e on e.finding_id=f.id and e.event_id=n.source_event_id
+            where o.channel='telegram' and o.delivery_reason='live'
+            order by e.event_kind
+            """, owner))
+        {
+            timings.Parameters.AddWithValue("admitted", admitted);
+            await using var rows = await timings.ExecuteReaderAsync(ct);
+            foreach (int kind in new[] { 4697, 4698, 7045 })
+            {
+                Assert.True(await rows.ReadAsync(ct));
+                Assert.Equal(kind, rows.GetInt32(0));
+                Assert.InRange(rows.GetDouble(5), 0, 30);
+                output.WriteLine(FormattableString.Invariant(
+                    $"{kind} after simulated admission in seconds | normalization {rows.GetDouble(1):F2} | risk job {rows.GetDouble(2):F2} | scenario {rows.GetDouble(3):F2} | finding {rows.GetDouble(4):F2} | Telegram outbox {rows.GetDouble(5):F2}"));
+            }
+            Assert.False(await rows.ReadAsync(ct));
+        }
+
+        await using var worker = await runtime.OpenAsync(ct);
+        var production = new SemanticProduction(runtime, settings, SemanticRuntimeSettings.FindingsMode, 16);
+        await SemanticProducerBackfill.RunAsync(worker, SemanticRuntimeSettings.FindingsMode, 16, ct);
+        Assert.Equal(0, (await production.ProcessOutbox(worker, ct)).Number("failed"));
+        var history = await production.ProcessRisk(worker, ct);
+        Assert.Equal(0, history.Number("failed"));
+        Assert.Equal(1, history.Number("published"));
+        await using var final = new NpgsqlCommand("""
+            select (select count(*) from findings)=4
+              and not exists(select 1 from findings where repeat_count<>0)
+              and (select count(*) from notification_outbox where delivery_reason='live')=3
+              and (select count(*) from notification_outbox where delivery_reason='history_import' and state='cancelled')=1
+            """, owner);
+        Assert.Equal(true, await final.ExecuteScalarAsync(ct));
+    }
+
+    [Fact]
+    public async Task Signed_dc_task_creations_survive_the_upgrade_and_quick_deletion()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var environment = new SemanticProducerPostgresTests.Admission();
+        string repository = PostCollectionPostgres.Repository();
+        environment.Set("SLI_PLUGIN_LOCK_DIR", Path.Combine(repository, "config/plugin_packages/v3"));
+        environment.Set("SLI_PLUGIN_RUNTIME_DIR", null);
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 524);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        environment.Set("ADLOG_POSTGRES_IMPORT_QUEUE_LOCK", Path.Combine(fixture.Pg.Root, "post-collection.lock"));
+        await PostCollectionPostgres.Sql(owner, """
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
+            select '00000000-0000-4000-8000-000000002405',id,id,'telegram',true
+            from auth_users where username='platform-owner';
+            """, ct);
+
+        var agent = AdDcImportPerformanceTests.Agent;
+        var host = AdDcImportPerformanceTests.Host;
+        string source = AdDcImportPerformanceTests.Source;
+        var now = Iso8601.Truncate(DateTimeOffset.UtcNow);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var peer = new CertificateRequest("CN=synthetic.example.test", key, HashAlgorithmName.SHA256)
+            .CreateSelfSigned(now.AddDays(-1), now.AddDays(1));
+        string fingerprint = Convert.ToHexStringLower(SHA256.HashData(key.ExportSubjectPublicKeyInfo()));
+        await AdDcImportPerformanceTests.SeedAsync(owner, fixture.Pg.Root, peer, ct, fingerprint);
+        var connections = new TestReadConnection(fixture.Dsn("adlog_user"));
+        await using var app = await connections.OpenAsync(ct);
+        await using var direct = new DirectAdDcRuntime(NpgsqlDataSource.Create(fixture.Dsn("sli_storage_login")),
+            Path.Combine(repository, "config/event_catalog.json"));
+        var consumer = new AgentWorkstationInboxConsumer(connections, direct);
+        var ingress = new AgentPacketService(TimeProvider.System,
+            AgentInboxLimits.FromEnvironment(_ => null) with { FreeDiskBytes = () => long.MaxValue },
+            new AgentIngressDiagnostics(fixture.Pg.Root, NullLogger<AgentIngressDiagnostics>.Instance, TimeProvider.System));
+        var catalog = EventCatalog.Load();
+        var policy = AgentAdDcValidator.NormalizePolicy(new JsonObject {
+            ["source_name"] = source, ["connect_address"] = source,
+            ["channels"] = new JsonObject { ["Security"] = true, ["System"] = true, ["Directory Service"] = true }
+        }, false);
+        var signer = new EcdsaPacketSigner(key);
+        CapturedPosition? position = null;
+        await using var runtime = PasswordProducerRuntime.Create(name => name == "ADLOG_SEMANTIC_WORKER_DSN"
+            ? fixture.Dsn("sli_semantic_login") : null, _ => throw new InvalidOperationException());
+        await using var worker = await runtime.OpenAsync(ct);
+        var production = new SemanticProduction(runtime, SemanticRuntimeSettings.Read(Environment.GetEnvironmentVariable),
+            SemanticRuntimeSettings.FindingsMode, 16);
+
+        async Task Publish(string name, int sequence, bool history = false)
+        {
+            var created = history ? now.AddHours(-1) : now.AddSeconds(-60 + sequence * 5);
+            int record = history ? 101 : sequence * 2 - 1;
+            var log = new TaskEventLog([
+                TaskEvent(4698, record, created, source, name),
+                TaskEvent(4699, record + 1, created.AddSeconds(2), source, name)
+            ]);
+            var capturePolicy = policy.DeepClone().AsObject();
+            if (history) capturePolicy["initial_read_hours"] = "all";
+            var module = new AdDcModule(host.ToString("D"), AdDcConfig.Parse(capturePolicy, catalog), log, catalog);
+            var sample = Assert.IsType<Sample>(module.Collect(history ? null : position, now, "Security").Sample);
+            if (history)
+            {
+                string before = Iso8601.Format(now.AddMinutes(-30));
+                capturePolicy["history_before_utc"] = before;
+                await using var assignment = new NpgsqlCommand("""
+                    update sli_agents set assigned_modules=assigned_modules || jsonb_build_array(jsonb_build_object(
+                        'module_id','sli.windows.ad-dc-history','enabled',true,'config',@config::jsonb)) where id=@agent
+                    """, owner);
+                assignment.Parameters.AddWithValue("agent", agent);
+                assignment.Parameters.AddWithValue("config", capturePolicy.ToJsonString());
+                Assert.Equal(1, await assignment.ExecuteNonQueryAsync(ct));
+                var cursor = JsonNode.Parse(sample.CursorAfter.Token)!;
+                cursor["channels"]!["Security"]!["before_utc"] = before;
+                sample = sample with { ModuleId = AgentAdDcValidator.History,
+                    CursorAfter = new Cursor("bookmark", CanonicalJson.Serialize(cursor)) };
+            }
+            var packet = Packets.Make(signer, agent.ToString("D"), sequence, sample, now);
+            await using (var tx = await app.BeginTransactionAsync(ct))
+            {
+                await using var held = new NpgsqlCommand("select id from sli_agents where id=@agent for no key update", app, tx);
+                held.Parameters.AddWithValue("agent", agent);
+                Assert.Equal(agent, await held.ExecuteScalarAsync(ct));
+                var receipt = await ingress.ReceiveAsync(app, tx, new(agent, host, fingerprint, "active"), peer, packet.ToJson(), ct);
+                Assert.True(receipt.Text("status") == "committed", receipt.ToJsonString());
+                await tx.CommitAsync(ct);
+            }
+            if (!history) position = new(sample.Generation, sample.CursorAfter);
+            var imported = await consumer.RunOnceAsync(app, 1, ct);
+            Assert.Empty(imported.PendingReasons);
+            Assert.Equal(1, imported.Imported);
+            await using (var events = new NpgsqlCommand("""
+                select exists(select 1 from event_hot where event_record_id=@record and event_kind=4698
+                    and actor='S-1-5-21-100000001-200000002-300000003-500'
+                    and fields=jsonb_build_object('TaskName',@name,'task_user','SYSTEM',
+                        'task_command',@command,'task_arguments','/c exit 0'))
+                    and exists(select 1 from event_hot where event_record_id=@record+1 and event_kind=4699
+                        and time_created_utc=@deleted and fields->>'TaskName'=@name)
+                """, owner))
+            {
+                events.Parameters.AddWithValue("record", record);
+                events.Parameters.AddWithValue("name", name);
+                events.Parameters.AddWithValue("command", @"C:\Windows\System32\cmd.exe");
+                events.Parameters.AddWithValue("deleted", created.AddSeconds(2));
+                Assert.Equal(true, await events.ExecuteScalarAsync(ct));
+            }
+            Assert.True((await SemanticProducerBackfill.RunAsync(worker, SemanticRuntimeSettings.FindingsMode, 16, ct))
+                .Number(history ? "backfill_queued" : "live_queued") > 0);
+            var normalized = await production.ProcessOutbox(worker, ct, prioritizeLive: true);
+            Assert.Equal(0, normalized.Number("failed"));
+            Assert.True(normalized.Number("completed") > 0);
+            var risk = await production.ProcessRisk(worker, ct, freshDetectionsOnly: !history, backlogOnly: history);
+            if (risk.Number("failed") > 0) await fixture.AssertNoSqlErrorsAsync(ct);
+            Assert.True(risk.Number("failed") == 0, risk.ToJsonString());
+        }
+
+        async Task<(long Id, string Name, long Repeats, long Notifications)[]> ReadFindings()
+        {
+            await using var query = new NpgsqlCommand("""
+                select f.id,f.target,f.repeat_count,count(j.id),
+                    coalesce(bool_and(j.state='pending' and j.channel='telegram' and j.delivery_reason='live'
+                        and j.created_at between f.first_seen_utc::timestamptz and f.first_seen_utc::timestamptz + interval '5 minutes')
+                        filter(where j.id is not null),false)
+                from findings f join semantic_finding_publications p on p.finding_id=f.id
+                left join notification_outbox j on j.publication_scenario_id=p.scenario_id
+                where f.rule_code='semantic.security.dc_scheduled_task_created'
+                group by f.id order by f.id
+                """, owner);
+            var rows = new List<(long, string, long, long)>();
+            await using var reader = await query.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                Assert.True(reader.GetBoolean(4));
+                rows.Add((reader.GetInt64(0), reader.GetString(1), reader.GetInt64(2), reader.GetInt64(3)));
+            }
+            return rows.ToArray();
+        }
+
+        const string firstTask = @"\Fixture Task One";
+        const string secondTask = @"\Fixture Task Two";
+        const string thirdTask = @"\Fixture Task Three";
+        const string historicalTask = @"\Fixture Historical Task";
+        await Publish(firstTask, 1);
+        var first = Assert.Single(await ReadFindings());
+        Assert.Equal((firstTask, 0L, 1L), (first.Name, first.Repeats, first.Notifications));
+        var upgrades = MigrationDirectory.Read(525).Where(migration => migration.Version <= 534).ToArray();
+        foreach (var upgrade in upgrades.Where(migration => migration.Version <= 530))
+            await fixture.Pg.ApplyFileAsync(upgrade.Path, null, ct);
+        await Publish(secondTask, 2);
+        var both = await ReadFindings();
+        Assert.Equal(2, both.Length);
+        Assert.Equal(first, both[0]);
+        Assert.Equal((secondTask, 0L, 1L), (both[1].Name, both[1].Repeats, both[1].Notifications));
+        foreach (var upgrade in upgrades.Where(migration => migration.Version > 530))
+            await fixture.Pg.ApplyFileAsync(upgrade.Path, null, ct);
+        await Publish(thirdTask, 3);
+        var all = await ReadFindings();
+        Assert.Equal(3, all.Length);
+        Assert.Equal(both, all.Take(2));
+        Assert.Equal((thirdTask, 0L, 1L), (all[2].Name, all[2].Repeats, all[2].Notifications));
+        await Publish(secondTask, 4);
+        Assert.Equal(new[] { first, (both[1].Id, secondTask, 1L, 1L), all[2] }, await ReadFindings());
+
+        await Publish(historicalTask, 1, history: true);
+        await using var historical = new NpgsqlCommand("""
+            select j.delivery_reason,j.state from findings f join semantic_finding_publications p on p.finding_id=f.id
+            join notification_outbox j on j.publication_scenario_id=p.scenario_id
+            where f.target=@name and f.rule_code='semantic.security.dc_scheduled_task_created' and j.channel='telegram'
+            """, owner);
+        historical.Parameters.AddWithValue("name", historicalTask);
+        await using var row = await historical.ExecuteReaderAsync(ct);
+        Assert.True(await row.ReadAsync(ct));
+        Assert.Equal("history_import", row.GetString(0));
+        Assert.Equal("cancelled", row.GetString(1));
+        Assert.False(await row.ReadAsync(ct));
+    }
+
+    private static EventRow TaskEvent(int kind, int record, DateTimeOffset at, string source, string name)
+    {
+        var content = new XElement("Data", new XAttribute("Name", "TaskContent"), """
+            <Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+              <Principals><Principal id="fixture"><UserId>SYSTEM</UserId></Principal></Principals>
+              <Actions Context="fixture"><Exec><Command>C:\Windows\System32\cmd.exe</Command><Arguments>/c exit 0</Arguments></Exec></Actions>
+            </Task>
+            """);
+        string xml = $"""
+            <Event xmlns="{EventXml.Namespace}"><System>
+              <Provider Name="Microsoft-Windows-Security-Auditing"/><EventID>{kind}</EventID>
+              <Version>{(kind == 4698 ? 1 : 0)}</Version>
+              <EventRecordID>{record}</EventRecordID><TimeCreated SystemTime="{Iso8601.Format(at)}"/>
+              <Channel>Security</Channel><Computer>{source}</Computer>
+            </System><EventData>
+              <Data Name="SubjectUserSid">S-1-5-21-100000001-200000002-300000003-500</Data>
+              <Data Name="SubjectUserName">Administrator</Data><Data Name="SubjectDomainName">example.test</Data>
+              <Data Name="TaskName">{name}</Data>{(kind == 4698 ? content.ToString(SaveOptions.DisableFormatting) : "")}
+            </EventData></Event>
+            """;
+        return new(xml, $"<Bookmark Channel='Security' RecordId='{record}' IsCurrent='true'/>");
+    }
+
+    private sealed class TaskEventLog(EventRow[] events) : IEventLogSource
+    {
+        public SourceBatch Read(string channel, ChannelProgress progress, int limit) => new(events);
+    }
+
     [Fact]
     public async Task Dc_registry_change_blocks_publication_until_eligible_retry()
     {
