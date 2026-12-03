@@ -17,7 +17,7 @@ export function ViewTabs({ views }: { views: ReportViewDto[] }) {
 }
 
 /** A view over a named collection of the result: a table with its own columns or a chart. */
-export function CollectionView({ view, rows, reportTitle, emptyDetail, emptyActions, state = "ok", stateDetails, columns: displayColumns }: { view: ReportViewDto; rows: Row[]; reportTitle?: string; emptyDetail?: ReactNode; emptyActions?: ReactNode; state?: ResultState; stateDetails?: ReportStateDetails; columns?: ReturnType<typeof tableColumns> }) {
+export function CollectionView({ view, rows, reportTitle, preferenceKey, emptyDetail, emptyActions, state = "ok", stateDetails, columns: displayColumns }: { view: ReportViewDto; rows: Row[]; reportTitle?: string; preferenceKey?: string; emptyDetail?: ReactNode; emptyActions?: ReactNode; state?: ResultState; stateDetails?: ReportStateDetails; columns?: ReturnType<typeof tableColumns> }) {
   const { timeZone } = useTimeZone();
   const columns = useMemo(() => tableColumns(view.columns ?? [], timeZone), [view, timeZone]);
   const spec = useMemo(() => (view.kind === "chart" ? chartSpecFor(view, rows) : null), [view, rows]);
@@ -25,6 +25,6 @@ export function CollectionView({ view, rows, reportTitle, emptyDetail, emptyActi
     {!rows.length ? <ReportState state={state === "error" || state === "denied" ? state : "empty"} details={stateDetails}
       detail={state === "ok" || state === "empty" ? <>{reportEmptyText(view, reportTitle ?? view.title ?? view.key)}{emptyDetail}</> : undefined} actions={state === "ok" || state === "empty" ? emptyActions : undefined}/>
       : spec ? <Chart title={view.title ?? ""} spec={spec}/>
-      : <DataTable caption={view.title ?? view.key} columns={displayColumns ?? columns} rows={rows} rowKey={(row) => JSON.stringify(row)}/>}
+      : <DataTable caption={view.title ?? view.key} preferenceKey={preferenceKey} columns={displayColumns ?? columns} rows={rows} rowKey={(row) => JSON.stringify(row)}/>}
   </section>;
 }

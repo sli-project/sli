@@ -6,6 +6,7 @@ import type { ReactNode } from "react";
 import type { SetupDomain, SetupDomainController } from "../../api/client";
 import type { NavigationRegistryDto, ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import registry from "../../../../config/navigation_v3.json";
+import { createTableViewFixture } from "../../../tests/table-view-fixture";
 import { buildNavigation, globalSearchTarget, navigationRedirect, preserveNavigationView } from "../../app/navigation";
 import { legacyLogonsHref, withReturnTo } from "../../app/report-v2/legacy";
 import { localeRuntime, setLocale } from "../../i18n";
@@ -110,7 +111,16 @@ it.each(captions)("renders bundled %s with the same caption, rows, export and qu
   const computerLogons = key === "ad.computer-logons";
   const computerKey = "host-1-c3ludGhldGljLWhvc3Q";
   const computerDetailPath = `/api/v2/reports/${key}/rows/${computerKey}/detail?`;
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+  const tableView = createTableViewFixture();
+  const tableViewPath = `/api/v1/table-views/${key}`;
+  const viewRequests: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const pathname = new URL(String(input), "http://example.test").pathname;
+    const view = tableView(pathname, init?.method ?? "GET", () => JSON.parse(String(init?.body)));
+    if (view) {
+      viewRequests.push(pathname);
+      return Response.json(view);
+    }
     const url = String(input); requests.push(url);
     const result = reportResult(key);
     if (computerLogons && url.includes("/detail?")) {
@@ -170,6 +180,7 @@ it.each(captions)("renders bundled %s with the same caption, rows, export and qu
   rerender(<QueryClientProvider client={client}><PluginReportPage reportKey={key} pilotEnabled/></QueryClientProvider>);
   expect(screen.getByRole("table", { name: caption }).outerHTML).toBe(before);
   expect(requests.every((url) => url === `/api/v2/reports/${key}` || url.startsWith(`/api/v2/reports/${key}/`))).toBe(true);
+  expect(viewRequests.every((path) => path === tableViewPath || path.startsWith(`${tableViewPath}.`))).toBe(true);
 });
 
 it("keeps server denial on the bundled AD route without loading external JS", async () => {
@@ -193,9 +204,12 @@ it("preserves the AD history detail and export permission", async () => {
     views: [{ kind: "table" as const, key: "table", title: "Состояние AD" },
       { kind: "table" as const, key: "changes", title: "Изменения AD" }],
   };
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => new Response(JSON.stringify(
-    String(input).includes("/data?") ? reportResult(key) : definition,
-  ))));
+  const tableView = createTableViewFixture();
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), "http://example.test");
+    const view = tableView(url.pathname, init?.method ?? "GET", () => JSON.parse(String(init?.body)));
+    return Response.json(view ?? (url.pathname.endsWith("/data") ? reportResult(key) : definition));
+  }));
   window.history.replaceState(null, "", `/app/report/${key}?domain=1&tab=changes`);
   mount(<PluginReportPage reportKey={key} pilotEnabled/>);
   const table = await screen.findByRole("table", { name: "Изменения AD" });

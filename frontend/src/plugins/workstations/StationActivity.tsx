@@ -116,7 +116,7 @@ export function ActivityTable({ tab, activity, hardware = [], search, timeZone, 
           render: row => row.severity ? <SeverityBadge severity={row.severity}/> : null },
       ] : [];
       return <div className={selected ? "sli-ds-report__side" : undefined} data-size={selected ? "standard" : undefined}>
-        <div className="sli-ds-report__list"><DataTable<StationProgram> {...common} rows={programs} rowKey={row => row.name}
+        <div className="sli-ds-report__list"><DataTable<StationProgram> {...common} preferenceKey="workstations.station-programs" rows={programs} rowKey={row => row.name}
           onRowClick={row => setSelectedProgram(row.name)} selectedKey={selectedProgram} columns={[
         ...programImportance,
         { key: "name", label: t("workstations.activity.program"), width: "16rem", render: row =>
