@@ -1013,7 +1013,7 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         }
     }
 
-    private static async Task<JsonObject> PostAsync(HttpClient client, SignedPacket packet, CancellationToken ct)
+    internal static async Task<JsonObject> PostAsync(HttpClient client, SignedPacket packet, CancellationToken ct)
     {
         using var response = await client.PostAsync(Intake, new StringContent(packet.ToCanonical(), Encoding.UTF8, "application/json"), ct);
         return await ReadAsync(response, ct);

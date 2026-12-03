@@ -18,6 +18,9 @@ public static class Receipt
     public const string FileAuditInvalidPayload = "invalid_payload";
     public const string FileAuditInvalidFormat = "invalid_record_format";
     public const string FileAuditActivityUnavailable = "file_activity_unavailable";
+    public const string FileAuditRecoveryHeader = "X-SLI-File-Audit-Recovery";
+    public const string FileAuditRecoverySupported = "1";
+    public static readonly TimeSpan FileAuditRetryInterval = TimeSpan.FromMinutes(1);
 
     public static string? FileAuditRejectionReason(JsonNode? node) =>
         node is JsonObject receipt && ErrorCode(receipt) == FileAuditInvalid
@@ -38,6 +41,19 @@ public static class Receipt
 
     public static bool IsFileAuditSequenceGap(Envelope envelope, JsonNode? node) =>
         envelope.ModuleId == "sli.file-audit" && IsRefusal(envelope, node, "agent_sequence_gap", "retry_later");
+
+    public static Guid? FileAuditResendToken(Envelope envelope, JsonNode? node) =>
+        IsFileAuditSequenceGap(envelope, node) && node!["resend"] is JsonObject resend
+        && JsonRead.TryInteger(resend["from_sequence"], out var from) && from > 0 && from < envelope.Sequence
+        && JsonRead.TryString(resend["token"], out var token) && Guid.TryParseExact(token, "D", out var id) && id != Guid.Empty
+            ? id : null;
+
+    public static bool HasRecordedFileAuditGap(Envelope envelope, JsonNode? node) =>
+        envelope.ModuleId == "sli.file-audit" && (IsDeliveryProof(envelope, node) || IsExpired(envelope, node))
+        && node!["sequence_gap"] is JsonObject gap
+        && JsonRead.TryString(gap["from_sequence"], out var from) && long.TryParse(from, out long first) && first > 0
+        && JsonRead.TryString(gap["to_sequence"], out var to) && long.TryParse(to, out long last)
+        && first <= last && last == envelope.Sequence - 1;
 
     private static bool IsRefusal(Envelope envelope, JsonNode? node, string code, string status = "rejected") =>
         node is JsonObject receipt

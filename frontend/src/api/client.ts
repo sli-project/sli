@@ -1245,6 +1245,7 @@ export type AgentCollectionHealth = {
     eventlog_diagnostics?: AgentItem["eventlog_diagnostics"];
     collection_interval_seconds?: number;
     data_gaps?: Array<{ module_id?: string; from_utc: string; to_utc: string }>;
+    file_audit_sequence_gap?: { from_sequence: string; to_sequence: string; accepted_at: string };
     completeness?: AgentCollectionCompleteness & { last_accepted_gap_at: string | null };
     state: "current" | "error" | "waiting" | "lagging" | "unknown" | "paused" | "disabled";
     connection: "online" | "offline" | "never_seen" | "unknown";
@@ -1707,7 +1708,7 @@ export type OverviewWorkspace = {
   generated_at_utc?: string | null;
   status: string;
   data_state: { cache: string; stale: boolean; failures: string[] };
-  metrics: { events_total: number; events_estimated: boolean; entities_total: number; entities_estimated: boolean; important_recent: number; sources_total: number };
+  metrics: { entities_total: number; entities_estimated: boolean; important_recent: number; sources_total: number };
   alerts: Array<{ id: number; title: string; severity: string; status: string; actor?: string | null; target?: string | null; source?: string | null; last_seen_utc?: string | null; evidence_count: number; assigned_to?: string | null; updated_at?: string | null; event_db_id?: number | null }>;
   sources: Array<{
     hostname: string; fqdn?: string | null; role?: string | null; active?: boolean | null; registered?: boolean;

@@ -44,7 +44,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
     internal async Task<SemanticOutboxPump> ContinuousPumpAsync(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (continuousPump is not null && work.Finished("processing_outbox")) {
+        if (continuousPump is not null && continuousPump.Finished) {
             var previous = continuousPump; continuousPump = null;
             try {
                 await previous.DisposeAsync();
@@ -252,9 +252,10 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
             await policyRead.CommitAsync(ct);
         }
         step = "processing_outbox"; var processing = keepPump ? await pump.ProgressAsync() : await pump.StopAsync(); result["processing"] = processing;
-        long failed = quarantine.Number("failed") + (importSummary.Flag("refresh_failed") || importSummary.Flag("tail_refresh_failed") ? 1 : 0) + processing.Number("failed") + dispatch.Number("failed") + result["risk"].Number("failed") + result["sigma"].Number("failed") + result["detections"].Number("failed") + result["password_risk"].Number("failed") + result["password_producer"].Number("failed") + result["live_detections"].Number("failed");
+        long failed = quarantine.Number("failed") + (importSummary.Flag("refresh_failed") || importSummary.Flag("tail_refresh_failed") ? 1 : 0) + processing.Number("failed") + processing.Number("risk_failed") + dispatch.Number("failed") + result["risk"].Number("failed") + result["sigma"].Number("failed") + result["detections"].Number("failed") + result["password_risk"].Number("failed") + result["password_producer"].Number("failed") + result["live_detections"].Number("failed");
 
-        result["completed"] = quarantine.Number("replayed") + processing.Number("completed") + dispatch.Number("completed") + result["risk"].Number("completed");
+        result["findings_created"] = result.Number("findings_created") + processing.Number("risk_published");
+        result["completed"] = quarantine.Number("replayed") + processing.Number("completed") + processing.Number("risk_completed") + dispatch.Number("completed") + result["risk"].Number("completed");
         result["modes"] = result["risk"]?["modes"].Copy() ?? new JsonObject { ["shadow"] = 0, ["enabled"] = 0 };
         result["failed"] = failed; result["status"] = CycleStatus(result); return result;
         }
@@ -288,7 +289,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
     internal static JsonObject CycleFailure(Exception error)
     {
         string step = error is WorkerFailure { Step: "production_admission" or "processing_outbox" or "producer_backfill" or "import_summary" or "dispatch" or "expire_semantic_suppressions_v160"
-            or "default_detections" or "password_producer" or "password_risk" or "fresh_password_risk" or "sigma" or "risk" } failure ? failure.Step : "cycle";
+            or "default_detections" or "password_producer" or "password_risk" or "fresh_password_risk" or "sigma" or "risk" or "live_dc_catalog" } failure ? failure.Step : "cycle";
         var diagnostic = DetectionDiagnostics.Describe(error, step);
         return new() { ["status"] = "error", ["failed"] = 1, ["error"] = diagnostic };
     }
@@ -437,7 +438,8 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
             await using var db = await runtime.OpenControlAsync(ct);
             if (!await AcquireWorkerLockAsync(db, ct)) { Console.Error.WriteLine("semantic_production_worker_already_running"); return 1; }
             using var workStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var capacity = await SemanticCapacity.ReadAsync(db, Environment.ProcessorCount, ct);
+            bool liveDcCatalog = mode == SemanticRuntimeSettings.FindingsMode && repair is null;
+            var capacity = await SemanticCapacity.ReadAsync(db, Environment.ProcessorCount, ct, liveDcCatalog);
             var production = new SemanticProduction(runtime, settings, mode, repair is null ? Math.Clamp(options.Limit, 1, 128) : Math.Max(options.Limit, 1), repair, independent: !options.Once, concurrency: capacity.Sources, stopping: () => ct.IsCancellationRequested || StopRequested(started)); int failed = 0, heartbeatInterval = options.PollSeconds;
             var pulse = PulseAsync(async token => {
                 await using var heartbeatDb = await runtime.OpenControlAsync(token);
@@ -448,7 +450,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
                 failed = await RunCyclesAsync(options, async token => {
                     cycleStarted.Restart();
                     if (!options.Once) {
-                        capacity = await SemanticCapacity.ReadAsync(db, Environment.ProcessorCount, token);
+                        capacity = await SemanticCapacity.ReadAsync(db, Environment.ProcessorCount, token, liveDcCatalog);
                         production.work.SetConcurrency(capacity.Sources);
                     }
                     var result = await production.RunOnceAsync(db, token, keepPump: !options.Once && repair is null);
@@ -456,7 +458,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
                 }, async (status, result) => {
                     if (status == "stopped") return; // Record stopped only after every executing stage has drained.
                     if (result is not null) heartbeatInterval = Math.Clamp(options.PollSeconds + (int)Math.Ceiling(cycleStarted.Elapsed.TotalSeconds), 1, 86400);
-                    if (status == "idle" && production.work.Snapshot().Any(x => x.Text("operation") != "processing_outbox")) status = "running";
+                    if (status == "idle" && production.work.Snapshot().Any(x => x.Text("operation") is not ("processing_outbox" or "live_dc_catalog"))) status = "running";
                     await Heartbeat(db, worker, mode, status, heartbeatInterval, workStop.Token, result, executing: production.work.Snapshot(), repairDigest: repair);
                 }, () => ct.IsCancellationRequested || StopRequested(started), Task.Delay, workStop.Token);
             } finally { await production.StopAsync(pulse, workStop); }

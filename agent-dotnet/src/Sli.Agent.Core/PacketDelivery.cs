@@ -7,6 +7,9 @@ public interface IPacketTransport
 {
     /// <summary>Posts one packet and returns the server's answer. A transport failure throws <see cref="TransportException"/>.</summary>
     Task<JsonNode?> PostPacketAsync(SignedPacket packet, CancellationToken cancellationToken);
+
+    Task<JsonNode?> PostPacketAsync(SignedPacket packet, Guid? unavailable, CancellationToken cancellationToken) =>
+        PostPacketAsync(packet, cancellationToken);
 }
 
 public sealed class TransportException(string code = "agent_transport_failed", int? httpStatus = null) : AgentException(code)
@@ -30,6 +33,8 @@ public sealed record DeliveryResult(bool Success, int Attempted, int Acknowledge
 /// </summary>
 public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transport, IPacketSigner? signer = null)
 {
+    private (string PacketId, Guid Token)? _fileAuditResend;
+
     public async Task<DeliveryResult> DeliverOnceAsync(int batchSize = 16, int? limit = null,
         ISet<string>? batchedModules = null, CancellationToken cancellationToken = default, bool deferFileAudit = false)
     {
@@ -58,9 +63,16 @@ public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transpor
             try
             {
                 var prepared = queue.PrepareDelivery(packet, signer);
-                var receipt=await transport.PostPacketAsync(prepared, cancellationToken).ConfigureAwait(false);
+                // Delivery is ordered. Any retained earlier File Audit packet is sent first and
+                // must be resolved before we can answer a resend request for the current head.
+                Guid? unavailable = _fileAuditResend is { } request && request.PacketId == prepared.Envelope.PacketId
+                    ? request.Token : null;
+                var receipt=await transport.PostPacketAsync(prepared, unavailable, cancellationToken).ConfigureAwait(false);
                 accepted = queue.Acknowledge(prepared,receipt);
                 sequenceGap = !accepted && Receipt.IsFileAuditSequenceGap(prepared.Envelope, receipt);
+                if (module == FileAuditPolicy.ModuleId)
+                    _fileAuditResend = Receipt.FileAuditResendToken(prepared.Envelope, receipt) is { } token
+                        ? (prepared.Envelope.PacketId, token) : null;
                 if (accepted && Receipt.IsFinalFileAuditRejection(prepared.Envelope,receipt)) continue;
                 if(accepted && Receipt.IsModuleDisabled(prepared.Envelope,receipt)) {
                     disabled.Add(module); blocked.Add(module);

@@ -102,7 +102,8 @@ export function SystemStatusPage() {
   const telegram = useQuery({ queryKey: ["telegram-setup-status"], queryFn: () => api.telegramSetup("status"), ...options,
     enabled: !!notifications.data?.can_configure && notifications.data.channels.some((channel) => channel.kind === "telegram" && channel.enabled) });
   const collection = setup.data?.agent_collection;
-  const unnamed = canViewAgents ? collection?.items.filter((agent) => !agent.name.trim() && agent.data_gaps?.length) ?? [] : [];
+  const unnamed = canViewAgents ? collection?.items.filter((agent) => !agent.name.trim()
+    && (agent.data_gaps?.length || agent.file_audit_sequence_gap)) ?? [] : [];
   const identities = useQueries({ queries: unnamed.map(({ id }) => ({
     queryKey: ["system-status-gap-agent", id], queryFn: () => api.agents(id), retry: false, staleTime: 60_000,
   })) });
@@ -123,7 +124,11 @@ export function SystemStatusPage() {
   const agentIssues: StatusRow[] = (health?.items ?? []).flatMap((agent) => {
     const name = agent.name || t("agents.enrollmentReason.unknownComputer");
     const href = `/app/agents?agent_id=${encodeURIComponent(agent.id)}`;
+    const gap = agent.file_audit_sequence_gap;
     return [
+      ...(gap ? [{ id: `${agent.id}:file-audit-gap`, name, nameDetails: <> · <span>{t("systemStatus.fileAudit")}</span></>, checked: lastCheck,
+        state: t("systemStatus.skippedPackets", { from: gap.from_sequence, to: gap.to_sequence,
+          time: formatDateTime(gap.accepted_at, timeZone, { seconds: true }) }), action: canViewAgents ? agentLink(href) : null }] : []),
       ...(agent.password_domain_required ? [{ id: `${agent.id}:password-domain`, name, checked: lastCheck,
         state: t("systemStatus.passwordDomainRequired", { name }),
         action: canViewAgents ? <a className="sli-ds-button" href={`${href}&configure=password-domain`}>{t("systemStatus.setPasswordDomain")}</a> : null }] : []),

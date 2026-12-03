@@ -30,7 +30,12 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
     public const int MaxResponseBytes = Packets.MaxPacketBytes;
 
     public async Task<JsonNode?> PostPacketAsync(SignedPacket packet, CancellationToken cancellationToken) =>
-        await PostAsync(PacketsPath, packet.ToJson(), cancellationToken).ConfigureAwait(false);
+        await PostPacketAsync(packet, null, cancellationToken).ConfigureAwait(false);
+
+    public async Task<JsonNode?> PostPacketAsync(SignedPacket packet, Guid? unavailable, CancellationToken cancellationToken) =>
+        await SendAsync(HttpMethod.Post, PacketsPath, packet.ToJson(), cancellationToken,
+            fileAuditRecovery: packet.Envelope.ModuleId == FileAuditPolicy.ModuleId
+                ? unavailable?.ToString("D") ?? Receipt.FileAuditRecoverySupported : null).ConfigureAwait(false);
 
     public Task<JsonObject> PostAsync(string path, JsonNode body, CancellationToken cancellationToken) => SendAsync(HttpMethod.Post, path, body, cancellationToken);
 
@@ -83,7 +88,7 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
     }
 
     private async Task<JsonObject> SendAsync(HttpMethod method, string path, JsonNode? body, CancellationToken cancellationToken,
-        bool supportsFileAuditCatalog = false)
+        bool supportsFileAuditCatalog = false, string? fileAuditRecovery = null)
     {
         // HttpClient.Timeout with ResponseHeadersRead ends at the headers. Keep the same deadline
         // through the entire body, including for bootstrap, check-in, reports and packets.
@@ -95,6 +100,7 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
         {
             using var request = new HttpRequestMessage(method, path);
             if (supportsFileAuditCatalog) request.Headers.Add("X-SLI-File-Audit-Catalog", "1");
+            if (fileAuditRecovery is not null) request.Headers.Add(Receipt.FileAuditRecoveryHeader, fileAuditRecovery);
             if (body is not null)
             {
                 request.Content = new ByteArrayContent(CanonicalJson.ToBytes(body));

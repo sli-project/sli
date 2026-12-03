@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using Npgsql;
 using Sli.Server.Infrastructure;
 using Sli.Server.Reporting;
 using Sli.Server.Tests.Agents;
@@ -127,13 +128,78 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Journal_search_backfills_schema_535_and_indexes_new_rows_with_literal_terms()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 535);
+        var day = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1), TimeSpan.Zero);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(owner, """
+            insert into servers(id,domain_id,hostname,fqdn,role)
+                values (900001,1,'dc01','dc01.example.test','domain_controller');
+            update domains set netbios_name='EXAMPLE' where id=1;
+            select create_event_storage_partitions(current_date-1,current_date-1);
+            select create_event_storage_partitions(current_date-3,current_date-3);
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields)
+            values (930001,(current_date-1)::timestamp at time zone 'UTC',4625,1,'S-1-5-21-100000001-200000002-300000003-1001',
+                    'dc01.example.test','{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing", "$principals":{"TargetUserName":"ResolvedOnly","IpAddress":"192.0.2.47"}}','{}','{}'),
+                   (930004,(current_date-3)::timestamp at time zone 'UTC',4688,1,'HistoricalOnly','dc01.example.test',
+                    '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}');
+            """, ct);
+        string migration = MigrationDirectory.Read(542).Single(item => item.Version == 542).Path;
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await PostCollectionPostgres.Sql(owner, """
+            select create_event_storage_partitions(current_date+60,current_date+60);
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            values (930002,(current_date+60)::timestamp at time zone 'UTC',4688,1,'fixture%_'||chr(92)||'literal',
+                    '192.0.2.81','indexed-pc.example.test','{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}'),
+                   (930003,(current_date+60)::timestamp at time zone 'UTC',4689,1,'fixture-other-literal',
+                    '192.0.2.82','other-pc.example.test','{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}');
+            """, ct);
+
+        await using (var db = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct))
+        {
+            await Finds("ResolvedOnly", "", day, 930001);
+            await Finds(@"EXAMPLE\ResolvedOnly", "account", day, 930001);
+            await Finds("192.0.2.47", "", day, 930001);
+            await Finds("192.0.2.47", "address", day, 930001);
+            await Finds("indexed-pc", "", day.AddDays(61), 930002);
+            await Finds("indexed-pc.example.test", "computer", day.AddDays(61), 930002);
+            await Finds("192.0.2.81", "", day.AddDays(61), 930002);
+            await Finds("4688", "", day.AddDays(61), 930002);
+            await Finds(@"%_\", "", day.AddDays(61), 930002);
+            await Finds("HistoricalOnly", "", day.AddDays(-2), 930004);
+
+            async Task Finds(string term, string pivot, DateTimeOffset from, long id)
+            {
+                var sql = new ReportQuery();
+                var page = await JournalPage.ReadAsync(db, sql, $" where event.server_id={sql.Parameter(900001L)}",
+                    new JsonObject(), ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"],
+                    new Dictionary<string, string>
+                    {
+                        ["time_from"] = from.ToString("O", CultureInfo.InvariantCulture),
+                        ["time_to"] = from.AddHours(1).ToString("O", CultureInfo.InvariantCulture),
+                        ["q"] = term,
+                    }, new JournalOptions(true, null, null, "all", "", pivot, null) { PageOnly = true, Part = JournalPart.Rows },
+                    30, day.AddDays(-13), ct);
+                Assert.Equal(id, Assert.Single(page["items"]!.AsArray())!["id"]!.GetValue<long>());
+            }
+        }
+
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        await using var check = new NpgsqlCommand("select count(*) from event_hot where event_id between 930001 and 930004", owner);
+        Assert.Equal(4L, await check.ExecuteScalarAsync(ct));
+    }
+
+    [Fact]
     public async Task Counts_groups_pages_and_finds_earlier_events_in_the_granted_slice()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
         await fixture.StartAsync(ct);
         await using (var seed = await fixture.Pg.OpenAsync(ct))
-            await PostCollectionPostgres.Sql(seed, """
+        await using (var setup = new NpgsqlCommand("""
                 insert into servers(id,domain_id,hostname,fqdn,role)
                     select 900001,id,'dc01','dc01.example.test','domain_controller' from domains where fqdn='example.test';
                 insert into servers(id,domain_id,hostname,fqdn,role)
@@ -198,7 +264,8 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
                     9223372036854775807::bigint,((current_date-20)::timestamp at time zone 'UTC')+interval '1 hour',
                     ((current_date-20)::timestamp at time zone 'UTC')+interval '2 hours'
                 from (values (4624),(4720)) v(kind);
-                """, ct);
+                """, seed) { CommandTimeout = 0 })
+            await setup.ExecuteNonQueryAsync(ct);
 
         DateTimeOffset to = new(DateTime.UtcNow.Date.AddDays(-1).AddHours(12), TimeSpan.Zero);
         DateTimeOffset from = to.AddHours(-2);

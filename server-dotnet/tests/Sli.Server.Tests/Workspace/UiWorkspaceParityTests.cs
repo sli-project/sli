@@ -81,11 +81,15 @@ public sealed class UiWorkspaceParityTests
         {
             Assert.DoesNotContain("pg_class", sql);
             Assert.DoesNotContain("findings_active", sql);
+            Assert.DoesNotContain("event_hot", sql);
             Assert.NotEqual(WorkspaceOverview.SourcesSql, sql);
             return [];
         });
         var body = Body(await Overview(rows, Snapshot()).ReadAsync(new QueryCollection(), TestContext.Current.CancellationToken));
-        Assert.Equal(J("""{"events_total":10,"events_estimated":true,"entities_total":3,"entities_estimated":true,"important_recent":2,"sources_total":1}""").GetRawText(), body.GetProperty("metrics").GetRawText());
+        Assert.False(body.GetProperty("metrics").TryGetProperty("events_total", out _));
+        Assert.False(body.GetProperty("activity").GetProperty("available").GetBoolean());
+        Assert.Equal(3, body.GetProperty("metrics").GetProperty("entities_total").GetInt32());
+        Assert.Equal(2, body.GetProperty("metrics").GetProperty("important_recent").GetInt32());
         Assert.Equal("2026-07-16T04:00:00Z", body.GetProperty("generated_at_utc").GetString());
         Assert.Equal("fresh_cache", body.GetProperty("data_state").GetProperty("cache").GetString());
         var alert = Assert.Single(body.GetProperty("alerts").EnumerateArray());

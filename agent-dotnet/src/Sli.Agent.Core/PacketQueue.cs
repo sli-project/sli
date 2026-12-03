@@ -283,7 +283,7 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
             if (entries.Count == 0 || entries[0].Packet.ToCanonical() != packet.ToCanonical()) return false;
             var state = _state.ToDictionary(pair => pair.Key, pair => pair.Value.Clone());
             var module = state[envelope.ModuleId];
-            if (envelope.Sequence != module.Committed + 1) return false;
+            if (envelope.Sequence != module.Committed + 1 && !Receipt.HasRecordedFileAuditGap(envelope, receipt)) return false;
             module.Committed = disabled ? entries[^1].Packet.Envelope.Sequence : envelope.Sequence;
             if (expired || disabled || rejected)
             {

@@ -193,7 +193,7 @@ public sealed class WorkspaceReadTests
         var result = Body(await UiWorkspaceParityTests.Overview(source, snapshot).ReadAsync(query,TestContext.Current.CancellationToken));
         Assert.Equal("v1",result.GetProperty("api_version").GetString());
         Assert.Equal("ok",result.GetProperty("status").GetString());
-        Assert.Equal(1234,result.GetProperty("metrics").GetProperty("events_total").GetInt64());
+        Assert.False(result.GetProperty("metrics").TryGetProperty("events_total", out _));
         Assert.Equal(9,result.GetProperty("metrics").GetProperty("important_recent").GetInt64());
         var returnedInventory = Assert.Single(result.GetProperty("sources").EnumerateArray());
         Assert.Equal("warning",returnedInventory.GetProperty("disk_state").GetString());

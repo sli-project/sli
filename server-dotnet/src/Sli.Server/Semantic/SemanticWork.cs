@@ -97,7 +97,6 @@ internal sealed class SemanticWork(bool independent = false, int? concurrency = 
 
     internal void Track(string key, Task task) => observed[key] = (task, SemanticJson.Stamp(DateTimeOffset.UtcNow));
     internal void Forget(string key) => observed.TryRemove(key, out _);
-    internal bool Finished(string key) => observed.TryGetValue(key, out var operation) && operation.Task.IsCompleted;
     internal JsonArray Snapshot() => new(active.Values.Select(value => (JsonNode)value.DeepClone())
         .Concat(observed.Select(pair => (JsonNode)new JsonObject {
             ["operation"] = pair.Key, ["started_at"] = pair.Value.Started,
@@ -112,31 +111,33 @@ internal sealed class SemanticWork(bool independent = false, int? concurrency = 
     }
 }
 
-internal sealed record SemanticCapacity(int MaxConnections, int Reserved, int Cpu, int OtherServices, int Sources)
+internal sealed record SemanticCapacity(int MaxConnections, int Reserved, int Cpu, int OtherServices, int Sources, int ControlSlots)
 {
-    internal bool Exhausted => MaxConnections - Reserved - OtherServices - 3 < 1;
-    internal static SemanticCapacity Calculate(int maximum, int reserved, int cpu, int observedOther = 0)
+    internal bool Exhausted => MaxConnections - Reserved - OtherServices - ControlSlots < 1;
+    internal static SemanticCapacity Calculate(int maximum, int reserved, int cpu, int observedOther = 0, bool liveDcCatalog = false)
     {
         cpu = Math.Max(1, cpu);
         int others = Math.Max(0, observedOther);
-        // The semantic session lock/coordinator, heartbeat and outbox pump each own one.
-        return new(maximum, reserved, cpu, others, Math.Max(1, Math.Min(cpu, maximum - reserved - others - 3)));
+        // Coordinator, heartbeat, normalization and (in findings mode) the DC catalog lane.
+        int controlSlots = liveDcCatalog ? 4 : 3;
+        return new(maximum, reserved, cpu, others, Math.Max(1, Math.Min(cpu, maximum - reserved - others - controlSlots)), controlSlots);
     }
-    internal static async Task<SemanticCapacity> ReadAsync(NpgsqlConnection db, int cpu, CancellationToken ct)
+    internal static async Task<SemanticCapacity> ReadAsync(NpgsqlConnection db, int cpu, CancellationToken ct, bool findingsMode = false)
     {
         // datid/usename remain visible for other logins without pg_read_all_stats;
         // backend_type is redacted and cannot be used to count their connections.
         await using var command = new NpgsqlCommand("""
             select current_setting('max_connections')::int,
               current_setting('superuser_reserved_connections')::int + coalesce(nullif(current_setting('reserved_connections',true),'')::int,0),
-              (select count(*)::int from pg_stat_activity where datid is not null and usename is not null and usename is distinct from session_user)
+              (select count(*)::int from pg_stat_activity where datid is not null and usename is not null and usename is distinct from session_user),
+              to_regprocedure('public.read_live_dc_catalog536(text,integer)') is not null
             """, db) { CommandTimeout = 0 };
         await using var rows = await command.ExecuteReaderAsync(ct); await rows.ReadAsync(ct);
-        var capacity = Calculate(rows.GetInt32(0), rows.GetInt32(1), cpu, rows.GetInt32(2));
+        var capacity = Calculate(rows.GetInt32(0), rows.GetInt32(1), cpu, rows.GetInt32(2), findingsMode && rows.GetBoolean(3));
         if (capacity.Exhausted) Console.Error.WriteLine("semantic_capacity_waiting:database_connections_exhausted:" + capacity.Json().ToJsonString());
         return capacity;
     }
     internal JsonObject Json() => new() { ["max_connections"] = MaxConnections, ["reserved_connections"] = Reserved,
-        ["cpu"] = Cpu, ["other_service_slots"] = OtherServices, ["semantic_control_slots"] = 3, ["source_concurrency"] = Sources,
+        ["cpu"] = Cpu, ["other_service_slots"] = OtherServices, ["semantic_control_slots"] = ControlSlots, ["source_concurrency"] = Sources,
         ["reason"] = Exhausted ? "database_connections_exhausted" : null };
 }

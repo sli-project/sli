@@ -1417,6 +1417,8 @@ export const ru = {
   "systemStatus.dataGap.events": "Пропуск в сборе событий Windows",
   "systemStatus.dataGap.ad": "Пропуск в сборе сведений Active Directory",
   "systemStatus.dataGap.gpo": "Пропуск в сборе групповых политик",
+  "systemStatus.fileAudit": "Файловый аудит",
+  "systemStatus.skippedPackets": "Пропущены пакеты {from}–{to} · {time}",
   "systemStatus.securityLogFull": "Журнал Security заполнился. Часть событий аудита могла не записаться.",
   "systemStatus.securityLogEvents": "Заполнение журнала Security",
   "shell.adminNav.computers": "Агенты",
