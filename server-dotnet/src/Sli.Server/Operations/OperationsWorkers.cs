@@ -12,7 +12,10 @@ public sealed partial class OperationsService
     internal async Task<JsonObject> WorkersAsync(CancellationToken ct, bool includeQueues = true, bool includeStatusDetails = true)
     {
         var rows = new JsonArray(); string? errorType = null;
-        try { rows = await queries.ReadAsync("select worker_name,worker_id,process_pid,status,phase,expected_interval_seconds,details_json,started_at,heartbeat_at from runtime_worker_heartbeats order by worker_name", ct); }
+        string heartbeatSql = includeStatusDetails
+            ? "select worker_name,worker_id,process_pid,status,phase,expected_interval_seconds,details_json,started_at,heartbeat_at from runtime_worker_heartbeats order by worker_name"
+            : "select worker_name,worker_id,process_pid,status,phase,expected_interval_seconds,started_at,heartbeat_at from public.runtime_worker_heartbeats order by worker_name";
+        try { rows = await queries.ReadAsync(heartbeatSql, ct); }
         catch (Exception e) when (!ct.IsCancellationRequested) { errorType = e.GetType().Name; }
         var items = new JsonArray();
         var declared = Components.ToList();

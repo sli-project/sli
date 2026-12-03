@@ -20,6 +20,8 @@ drop trigger system_status_on_telegram_enable534 on public.notification_channels
 drop function public.system_status_on_telegram_enable534();
 drop function public.ensure_system_status_default534();
 drop function public.publish_system_status534(text,jsonb,timestamptz,interval);
+drop function public.notification_collection_health534(jsonb);
+drop view public.notification_agent_health534,public.notification_domains534;
 drop table public.notification_system_observations534,public.notification_system_incidents534,public.notification_system_restore534;
 
 delete from public.notification_attempts a using public.notification_outbox j where a.job_id=j.id and j.object_kind='system_status';
@@ -48,4 +50,7 @@ alter table public.notification_outbox
 delete from public.schema_migrations where version=534;
 reset role;
 revoke select(user_id,owner_key) on public.access_platform_owners from adlog_storage_owner;
+revoke select(is_archived) on public.domains from adlog_storage_owner;
+revoke select(worker_name,worker_id,process_pid,status,phase,expected_interval_seconds,started_at,heartbeat_at)
+    on public.runtime_worker_heartbeats from adlog_notification_worker;
 commit;

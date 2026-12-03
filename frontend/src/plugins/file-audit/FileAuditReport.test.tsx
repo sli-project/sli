@@ -409,13 +409,13 @@ it("shows the missing schedule without a measured count or download", async () =
   expect(screen.queryByRole("link", { name: t("reports.renderer.export_csv") })).toBeNull();
 });
 
-it("offers the working schedule editor in the tab for authorized administrators", async () => {
+it("links authorized administrators to the working hours section", async () => {
   mocks.access.platform_owner = true;
   mocks.settings.mockResolvedValue({ items: [{ key: "security.working_time", value: "" }] });
   mocks.data.mockImplementation(async (key, params) => ({ ...result(key, params), state: "partial",
     items: [], filtered_count: 0, coverage: { reason: "schedule_not_configured" } }));
   mount(declaration("file-audit.out-of-hours"));
-  expect(await screen.findByLabelText(t("platformSettings.time.start"))).toBeTruthy();
+  expect((await screen.findByRole("link", { name: t("pluginPage.setHours") })).getAttribute("href")).toBe("/app/settings#working-time");
   expect(screen.queryByLabelText(t("file-audit.screen.path_search"))).toBeNull();
 });
 

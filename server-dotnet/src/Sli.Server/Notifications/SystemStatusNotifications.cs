@@ -15,6 +15,9 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
             where s.enabled and c.enabled and to_jsonb(s)->>'object_kind'='system_status')
         """;
     internal const string PublishSql = "select public.publish_system_status534(@area,@rows,@observed,@reminder)";
+    internal const string AgentsSql = "select * from public.notification_agent_health534";
+    internal const string DomainsSql = "select * from public.notification_domains534";
+    internal const string StreamsSql = "select * from public.notification_collection_health534(@requested::jsonb)";
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
@@ -36,12 +39,29 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
         await using (var check = new NpgsqlCommand(EnabledSql, db))
             if (await check.ExecuteScalarAsync(ct) is not true) return;
 
-        var installation = services.GetRequiredService<InstallationService>();
+        var queries = services.GetRequiredService<IOperationsQueries>();
         var operations = services.GetRequiredService<OperationsService>();
         var observed = clock.GetUtcNow();
-        await PublishAsync(database, "agents", await installation.SystemStatusAgentProblemsAsync(ct), observed, ct);
+        await PublishAsync(database, "agents", await AgentProblemsAsync(queries, observed, ct), observed, ct);
         await PublishAsync(database, "storage", operations.StorageOverview()["storage"]?["status_problems"] as JsonArray, observed, ct);
         await PublishAsync(database, "workers", (await operations.WorkersAsync(ct, includeStatusDetails: false))["status_problems"] as JsonArray, observed, ct);
+    }
+
+    private static async Task<JsonArray?> AgentProblemsAsync(IOperationsQueries queries, DateTimeOffset observed, CancellationToken ct)
+    {
+        try
+        {
+            var agents = await queries.ReadAsync(AgentsSql, ct);
+            var domains = await queries.ReadAsync(DomainsSql, ct);
+            var requested = SetupCollectionHealth.Requested(agents);
+            var streams = requested.Count == 0 ? new JsonArray()
+                : await queries.ReadAsync(StreamsSql, ct, ("requested", requested.ToJsonString()));
+            return SystemStatusProblems.Agents(domains, SetupCollectionHealth.View(agents, streams, observed));
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return null;
+        }
     }
 
     private static async Task PublishAsync(IPostgresConnectionFactory database, string area, JsonArray? problems,

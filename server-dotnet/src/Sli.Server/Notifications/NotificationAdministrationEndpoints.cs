@@ -22,7 +22,6 @@ public static class NotificationAdministrationEndpoints
         services.TryAddScoped<INotificationRecipientAccess, NotificationRecipientAccess>();
         services.TryAddScoped<INotificationAdministrationRepository, NotificationAdministrationRepository>();
         services.TryAddSingleton<INotificationSetupClient, NotificationSetupClient>();
-        services.AddHostedService<SystemStatusNotifications>();
         services.TryAddScoped<NotificationAdministration>(); return services;
     }
     public static IEndpointRouteBuilder MapNotificationAdministration(this IEndpointRouteBuilder routes)

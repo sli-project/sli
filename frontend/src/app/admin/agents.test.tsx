@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
+// @vitest-environment-options {"url":"https://sli.example.test:8443/app/agents"}
 import { chooseOption } from "../../../tests/select-option";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from "@tanstack/react-router";
+import { createContext, useContext } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -10,7 +13,8 @@ import { formatDateTime } from "../../shared/date-time";
 
 const state = vi.hoisted(() => ({ list: vi.fn(), action: vi.fn(), token: vi.fn(), accessRevision: "first", owner: false, capabilities: [] as string[], deploymentDirectory: vi.fn(), deploymentTemplates: vi.fn(), deploymentTokens: vi.fn(), deploymentIssue: vi.fn(), deploymentWaves: vi.fn(),
   configurePackage: vi.fn(), consoleSettings: vi.fn(), consoleTokens: vi.fn(), revokeConsoleToken: vi.fn(), setupStatus: vi.fn(), policyHistory: vi.fn() }));
-vi.mock("../App", () => ({ useEffectiveAccess: () => ({ platform_owner: state.owner, capabilities: state.capabilities, subject: { type: "session", id: 1, username: "fixture-owner" }, evaluated_at_utc: state.accessRevision }), useTimeZone: () => ({ timeZone: "UTC" }) }));
+const AccessRevision = createContext("first");
+vi.mock("../App", () => ({ useEffectiveAccess: () => ({ platform_owner: state.owner, capabilities: state.capabilities, subject: { type: "session", id: 1, username: "fixture-owner" }, evaluated_at_utc: useContext(AccessRevision) }), useTimeZone: () => ({ timeZone: "UTC" }) }));
 vi.mock("../../api/client", async (original) => ({ ...await original<typeof import("../../api/client")>(), api: {
   agentDeploymentDirectory: (body: { domain_id?: number }) => state.deploymentDirectory(body),
   agentTemplates: () => state.deploymentTemplates(), agentGroupTokens: () => state.deploymentTokens(),
@@ -38,11 +42,21 @@ const packageInfo = {
 };
 function mount() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  return { client, ...render(<QueryClientProvider client={client}><AgentsPage/></QueryClientProvider>) };
+  const root = createRootRoute();
+  const list = createRoute({ getParentRoute: () => root, path: "/agents", component: AgentsPage });
+  const card = createRoute({ getParentRoute: () => list, path: "$agentId" });
+  const router = createRouter({ routeTree: root.addChildren([list.addChildren([card])]), basepath: "/app",
+    history: createMemoryHistory({ initialEntries: [window.location.pathname + window.location.search + window.location.hash] }) });
+  const ui = () => <AccessRevision.Provider value={state.accessRevision}>
+    <QueryClientProvider client={client}><RouterProvider router={router}/></QueryClientProvider>
+  </AccessRevision.Provider>;
+  const view = render(ui());
+  return { client, router, ...view, refresh: () => view.rerender(ui()) };
 }
 beforeEach(() => {
   vi.clearAllMocks();
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
+  vi.spyOn(window, "scrollTo").mockImplementation(() => {});
   state.owner = true; state.capabilities = []; state.accessRevision = "first";
   setLocale("ru"); window.history.replaceState(null, "", "/app/agents");
   state.list.mockResolvedValue({ items: [agent] }); state.action.mockResolvedValue({});
@@ -53,22 +67,16 @@ beforeEach(() => {
   state.consoleSettings.mockResolvedValue(packageInfo);
   state.configurePackage.mockImplementation(async (settings) => ({ ...packageInfo, ...settings }));
 });
-afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); setLocale("ru"); vi.restoreAllMocks(); });
 async function openCard(name = agent.host_name!) {
   fireEvent.click((await screen.findByText(name)).closest("tr")!);
-  return screen.getByRole("dialog", { name });
-}
-function openAdvanced() {
-  const dialog = screen.queryByRole("dialog", { name: t("agents.addComputer") });
-  if (!dialog) fireEvent.click(screen.getAllByRole("button", { name: t("agents.addComputer") })[0]);
-  const panel = within(screen.getByRole("dialog", { name: t("agents.addComputer") }));
-  fireEvent.click(panel.getByRole("button", { name: t("agents.console.advanced") }));
-  return panel;
+  return screen.findByRole("dialog", { name });
 }
 function alternativeRegistration() {
-  fireEvent.click(openAdvanced().getByRole("button", { name: t("agents.registrationSettings") }));
+  fireEvent.click(screen.getByRole("button", { name: t("agents.registrationSettings") }));
 }
 async function manual() {
+  await screen.findByRole("button", { name: t("agents.registrationSettings") });
   alternativeRegistration();
   fireEvent.click(await screen.findByRole("tab", { name: t("agents.manualEnrollment") }));
   fireEvent.change(screen.getByLabelText(t("agents.host")), { target: { value: agent.host_id } });
@@ -228,9 +236,8 @@ it("opens the ready download from the registration link without creating a comma
   const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
   mount();
   const panel = within(await screen.findByRole("dialog", { name: t("agents.addComputer") }));
-  const address = panel.getByLabelText(t("agents.console.serverUrl"));
-  await waitFor(() => expect(address).toHaveProperty("value", packageInfo.server_url));
-  expect(panel.getByText(t("agents.console.checksum")).nextElementSibling?.textContent).toBe(packageInfo.sha256);
+  await panel.findByText(packageInfo.server_url);
+  expect(panel.getByText("aaaaaaaaaaaa…aaaaaaaaaaaa")).toBeTruthy();
   expect(within(panel.getByRole("list")).getAllByRole("listitem").map(item => item.textContent)).toEqual([
     t("agents.console.step.download"), t("agents.console.step.run"), t("agents.console.step.list"),
   ]);
@@ -238,7 +245,7 @@ it("opens the ready download from the registration link without creating a comma
   expect(download).toHaveBeenCalledOnce();
   expect(download.mock.contexts[0]).toHaveProperty("href", new URL(packageInfo.package_url, window.location.origin).href);
   expect(state.configurePackage).not.toHaveBeenCalled();
-  expect(panel.queryAllByRole("textbox")).toEqual([address]);
+  expect(panel.queryByRole("textbox")).toBeNull();
   expect(panel.queryByRole("checkbox")).toBeNull();
   expect(state.deploymentDirectory).not.toHaveBeenCalled();
 });
@@ -289,7 +296,8 @@ it.each(["ru", "en"] as const)("keeps the list compact and opens existing contro
   expect(within(drawer).queryByText(agent.id)).toBeNull();
   expect(within(drawer).queryByText(agent.host_id)).toBeNull();
   expect(within(drawer).queryByRole("button", { name: t("agents.technicalCopy", { label: t("agents.agentId") }) })).toBeNull();
-  fireEvent.keyDown(document, { key: "Escape" }); expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.keyDown(document, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 });
 
 it("previews five history entries and fetches older changes only after Show all", async () => {
@@ -348,13 +356,13 @@ it("filters silent computers and disabled audit requirements from received obser
     windows_audit: { policy_revision: 2, reported_at: "2026-11-13T00:00:00Z", management_state: "applied", command_line_enabled: false, families: {
       logons: { state: "missing", required: [{ guid: "fixture-logon", subcategory: "logon", success: true, failure: true, actual_success: false, actual_failure: true }], non_security_channels: [] } } },
   }] });
-  mount(); await screen.findByText("silent.example.test");
+  const { router } = mount(); await screen.findByText("silent.example.test");
   fireEvent.click(screen.getByRole("button", { name: "Молчат 1" }));
   expect(screen.queryByText(agent.host_name!)).toBeNull();
   expect(screen.getByText(/^Молчит с/)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Аудит выключен 1" }));
   expect(screen.getByText("Выключено настроек: 1")).toBeTruthy();
-  expect(window.location.search).toBe("?filter=auditOff");
+  expect(router.state.location.searchStr).toBe("?filter=auditOff");
 });
 
 it("does not claim audit configuration for an unreported audit", async () => {
@@ -429,8 +437,51 @@ it("renders one row per computer using its active registration", async () => {
 });
 
 it("opens a deep-linked computer directly in its card", async () => {
-  window.history.replaceState(null, "", `/app/agents?agent_id=${agent.id}#agent-${agent.id}`);
+  window.history.replaceState(null, "", `/app/agents/${agent.id}`);
+  state.list.mockImplementation(async (id?: string) => ({ items: id === agent.id ? [agent] : [] }));
   mount(); expect(await screen.findByRole("dialog", { name: agent.host_name! })).toBeTruthy();
+  expect(state.list).toHaveBeenCalledWith(agent.id, undefined);
+});
+
+it("returns from a computer card to the selected inventory filter on browser back", async () => {
+  state.list.mockResolvedValue({ items: [{ ...agent, status: "disabled" }] });
+  const { router } = mount();
+  fireEvent.click(await screen.findByRole("button", { name: "Отключённые 1" }));
+  await openCard();
+  expect(router.state.location.publicHref).toBe(`/app/agents/${agent.id}?filter=disabled`);
+  await act(async () => router.history.back());
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(router.state.location.publicHref).toBe("/app/agents?filter=disabled");
+  expect(screen.getByText(agent.host_name!)).toBeTruthy();
+});
+
+it("shows the pending access check or the last result in one status fact", async () => {
+  const reported = "2026-11-26T12:05:00Z";
+  const last_result = { status: "denied", policy_revision: 2, reported_at: reported };
+  state.list.mockResolvedValue({ items: [{ ...agent, rights_probe: { last_result } }] });
+  const { client } = mount();
+  const card = within(await openCard());
+  expect(card.getByText(t("agents.probe")).nextElementSibling?.textContent).toBe(
+    `${formatDateTime(reported, "UTC")} — ${t("agents.probeDenied")}`);
+  state.list.mockResolvedValue({ items: [{ ...agent, rights_probe: { last_result, pending: { request_id: agent.id, requested_at: reported } } }] });
+  await act(() => client.invalidateQueries({ queryKey: ["admin-agents"] }));
+  await waitFor(() => expect(card.getByText(t("agents.probe")).nextElementSibling?.textContent).toBe(t("agents.probePending")));
+  expect(card.queryByText(t("agents.probeDenied"), { exact: false })).toBeNull();
+});
+
+it("shows progress on the status tab when Check access is started from another tab", async () => {
+  let complete!: () => void;
+  state.action.mockImplementationOnce(() => new Promise<void>((resolve) => { complete = resolve; }));
+  mount();
+  const card = within(await openCard());
+  const user = userEvent.setup();
+  await user.click(card.getByRole("tab", { name: t("agents.collection") }));
+  await user.click(card.getByRole("button", { name: t("agents.actionsFor", { host: agent.host_name! }) }));
+  await user.click(await screen.findByRole("menuitem", { name: t("agents.checkAccess") }));
+  expect(card.getByRole("tab", { name: t("agents.status"), selected: true })).toBeTruthy();
+  expect(card.getByText(t("agents.probePending"))).toBeTruthy();
+  expect(state.action).toHaveBeenCalledExactlyOnceWith("rights-probe", { agent_id: agent.id });
+  await act(async () => complete());
 });
 
 it("opens the domain form for the linked domain controller", async () => {
@@ -447,13 +498,12 @@ it("opens the domain form for the linked domain controller", async () => {
   await waitFor(() => expect(card.getByRole("button", { name: t("agents.saveAudit") })).toHaveProperty("disabled", false));
 });
 
-it("offers registration in the add panel and hides file audit", async () => {
+it("opens registration from the page header and preserves group and manual registration", async () => {
   mount(); await screen.findByText(agent.host_name!);
   expect(state.deploymentDirectory).not.toHaveBeenCalled();
-  expect(screen.queryByRole("button", { name: t("agents.registrationSettings") })).toBeNull();
   alternativeRegistration();
   const drawer = screen.getByRole("dialog", { name: t("agents.registrationSettings") });
-  expect(within(drawer).getByRole("tab", { name: t("agents.deployment.title") }).getAttribute("aria-selected")).toBe("true");
+  fireEvent.click(within(drawer).getByRole("tab", { name: t("agents.deployment.title") }));
   expect(within(drawer).getByRole("button", { name: t("agents.deployment.create") })).toBeTruthy();
   fireEvent.click(within(drawer).getByRole("tab", { name: t("agents.manualEnrollment") }));
   expect(within(drawer).getByRole("button", { name: t("agents.createToken") })).toBeTruthy();
@@ -474,27 +524,26 @@ async function openPackageDialog() {
   return within(screen.getByRole("dialog", { name: t("agents.addComputer") }));
 }
 
-it("saves the address and optional limits before downloading a rebuilt package", async () => {
+it("saves a changed address before downloading and copies the full shortened checksum", async () => {
   const settings = { server_url: "https://branch.example.test/", host_limit: 300, expires_at: "2037-01-21T23:59:59.999Z" };
   const rebuilt = { ...packageInfo, ...settings, sha256: "b".repeat(64), package_url: packageInfo.package_url + "-updated" };
   state.configurePackage.mockResolvedValueOnce(rebuilt);
   const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
   const panel = await openPackageDialog();
+  fireEvent.click(await panel.findByRole("button", { name: t("agents.editCollection") }));
   const address = panel.getByLabelText(t("agents.console.serverUrl"));
   await waitFor(() => expect(address).toHaveProperty("value", packageInfo.server_url));
   fireEvent.change(address, { target: { value: settings.server_url } });
-  const advanced = panel.getByRole("button", { name: t("agents.console.advanced") });
-  expect(advanced.getAttribute("aria-expanded")).toBe("false");
-  fireEvent.click(advanced);
-  expect(panel.getByText(t("agents.console.limitsHelp"))).toBeTruthy();
-  fireEvent.click(panel.getByRole("button", { name: t("agents.console.limits") }));
-  fireEvent.change(panel.getByLabelText(t("agents.console.hostLimit")), { target: { value: "300" } });
-  fireEvent.change(panel.getByLabelText(t("agents.console.expiry")), { target: { value: "2037-01-21" } });
+  expect(panel.queryByLabelText(t("agents.console.hostLimit"))).toBeNull();
   fireEvent.click(panel.getByRole("button", { name: t("agents.console.download") }));
   await waitFor(() => expect(download).toHaveBeenCalledOnce());
   expect(download.mock.contexts[0]).toHaveProperty("href", new URL(rebuilt.package_url, window.location.origin).href);
-  expect(state.configurePackage).toHaveBeenCalledExactlyOnceWith(settings);
-  expect(panel.getByText(t("agents.console.checksum")).nextElementSibling?.textContent).toBe(rebuilt.sha256);
+  expect(state.configurePackage).toHaveBeenCalledExactlyOnceWith({ server_url: settings.server_url });
+  expect(panel.getByText("bbbbbbbbbbbb…bbbbbbbbbbbb")).toBeTruthy();
+  const user = userEvent.setup();
+  const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  await user.click(panel.getByRole("button", { name: t("agents.copy") }));
+  expect(copy).toHaveBeenCalledExactlyOnceWith(rebuilt.sha256);
 });
 
 it("downloads a package built for the preferred hostname and labels its checksum after rebuilding", async () => {
@@ -504,18 +553,67 @@ it("downloads a package built for the preferred hostname and labels its checksum
   state.configurePackage.mockResolvedValueOnce(rebuilt);
   const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
   const panel = await openPackageDialog();
-  await waitFor(() => expect(panel.getByLabelText(t("agents.console.serverUrl"))).toHaveProperty("value", preferred));
-  expect(panel.queryByText(t("agents.console.checksum"))).toBeNull();
+  await panel.findByText(preferred);
+  expect(panel.queryByLabelText(t("agents.console.serverUrl"))).toBeNull();
   fireEvent.click(panel.getByRole("button", { name: t("agents.console.download") }));
   await waitFor(() => expect(download).toHaveBeenCalledOnce());
   expect(state.configurePackage).toHaveBeenCalledExactlyOnceWith({ server_url: preferred });
-  expect(panel.getByText(t("agents.console.checksum")).nextElementSibling?.textContent).toBe(rebuilt.sha256);
+  expect(panel.getByText("bbbbbbbbbbbb…bbbbbbbbbbbb")).toBeTruthy();
+});
+
+it("uses the saved address when the server does not approve the browser origin", async () => {
+  state.consoleSettings.mockResolvedValueOnce({ ...packageInfo, preferred_server_url: "https://other.example.test/" });
+  const panel = await openPackageDialog();
+  await panel.findByText(packageInfo.server_url);
+  expect(panel.queryByText("https://other.example.test/")).toBeNull();
+});
+
+it("polls every five seconds after download and stops after closing the dialog", async () => {
+  const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  const panel = await openPackageDialog();
+  await panel.findByText(packageInfo.server_url);
+  vi.useFakeTimers();
+  const before = new Date(Date.now() - 1_000).toISOString();
+  const after = new Date(Date.now() + 1_000).toISOString();
+  await act(async () => {
+    fireEvent.click(panel.getByRole("button", { name: t("agents.console.download") }));
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(download).toHaveBeenCalledOnce();
+  expect(panel.getByText(t("agents.console.waiting"))).toBeTruthy();
+  state.list.mockResolvedValue({ items: [
+    { ...agent, created_at: before, last_seen: after },
+    { ...agent, id: agent.host_id, host_name: "new.example.test", created_at: after, last_seen: after },
+  ] });
+  await act(() => vi.advanceTimersByTimeAsync(5_000));
+  const link = panel.getByRole("link", { name: t("agents.console.connected", { name: "new.example.test" }) });
+  expect(link.getAttribute("href")).toBe(`/app/agents/${agent.host_id}`);
+  expect(panel.getAllByRole("link")).toHaveLength(1);
+  fireEvent.click(panel.getByRole("button", { name: t("agents.dismiss") }));
+  const requests = state.list.mock.calls.length;
+  await act(() => vi.advanceTimersByTimeAsync(5_000));
+  expect(state.list).toHaveBeenCalledTimes(requests);
+});
+
+it("continues waiting when access is refreshed for the same administrator", async () => {
+  vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  const view = mount();
+  await screen.findByText(agent.host_name!);
+  fireEvent.click(screen.getByRole("button", { name: t("agents.addComputer") }));
+  const panel = within(screen.getByRole("dialog", { name: t("agents.addComputer") }));
+  await panel.findByText(packageInfo.server_url);
+  fireEvent.click(panel.getByRole("button", { name: t("agents.console.download") }));
+  expect(panel.getByText(t("agents.console.waiting"))).toBeTruthy();
+  state.accessRevision = "second";
+  view.refresh();
+  expect(screen.getByText(t("agents.console.waiting"))).toBeTruthy();
 });
 
 it("shows the certificate names beside a rejected address", async () => {
   state.configurePackage.mockRejectedValueOnce(new ApiResponseError(400, "invalid_agent_console_server_url", undefined,
     { allowed_hosts: ["agents.example.test", "192.0.2.40"] }));
   const panel = await openPackageDialog();
+  fireEvent.click(await panel.findByRole("button", { name: t("agents.editCollection") }));
   const address = panel.getByLabelText(t("agents.console.serverUrl"));
   await waitFor(() => expect(address).toHaveProperty("value", packageInfo.server_url));
   fireEvent.change(address, { target: { value: "https://other.example.test" } });
@@ -530,8 +628,7 @@ it("can retry loading the saved address", async () => {
   state.consoleSettings.mockRejectedValueOnce(new Error("fixture settings failure"));
   const panel = await openPackageDialog();
   fireEvent.click(await panel.findByRole("button", { name: t("state.retry") }));
-  const address = panel.getByLabelText(t("agents.console.serverUrl"));
-  await waitFor(() => expect(address).toHaveProperty("value", packageInfo.server_url));
+  await panel.findByText(packageInfo.server_url);
   expect(panel.queryByRole("alert")).toBeNull();
   expect(state.consoleSettings).toHaveBeenCalledTimes(2);
 });
@@ -543,21 +640,42 @@ it("reports when the server has no ready package", async () => {
   expect(panel.getByRole("button", { name: t("agents.console.download") })).toHaveProperty("disabled", true);
 });
 
-it("shows the package key, computer count and revocation action", async () => {
-  state.consoleTokens.mockResolvedValueOnce({ items: [{ id: agent.id, created_at: "2026-11-26T12:05:00Z", expires_at: null,
-    remaining: null, connected: 3, packaged: true }] });
+it("shows Russian key counts and requires confirmation before revocation", async () => {
+  state.consoleTokens.mockResolvedValueOnce({ items: [1, 3, 5, 11, 21].map((connected) => ({
+    id: agent.id + connected, created_at: "2026-11-26T12:05:00Z", expires_at: null, remaining: null, connected, packaged: true,
+  })) });
   state.revokeConsoleToken.mockResolvedValue({});
-  const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
   mount(); await screen.findByText(agent.host_name!);
-  expect(screen.queryByRole("button", { name: t("agents.console.keys") })).toBeNull();
   expect(state.consoleTokens).not.toHaveBeenCalled();
-  fireEvent.click(openAdvanced().getByRole("button", { name: t("agents.console.keys") }));
-  const panel = within(screen.getByRole("dialog", { name: t("agents.console.keys") }));
-  await panel.findByText(t("agents.console.packagedKey", { time: "12:05", count: 3 }));
-  fireEvent.click(panel.getByRole("button", { name: t("agents.console.revoke") }));
-  expect(confirm).toHaveBeenCalledOnce();
-  await waitFor(() => expect(state.revokeConsoleToken).toHaveBeenCalledExactlyOnceWith(agent.id));
+  alternativeRegistration();
+  const panel = within(screen.getByRole("dialog", { name: t("agents.registrationSettings") }));
+  for (const form of ["1 компьютер", "3 компьютера", "5 компьютеров", "11 компьютеров", "21 компьютер"]) await panel.findByText(form);
+  fireEvent.click(panel.getAllByRole("button", { name: t("agents.console.revoke") })[0]);
+  expect(state.revokeConsoleToken).not.toHaveBeenCalled();
+  const confirmation = within(screen.getByRole("dialog", { name: t("agents.console.revoke") }));
+  fireEvent.click(confirmation.getByRole("button", { name: t("agents.console.revoke") }));
+  await waitFor(() => expect(state.revokeConsoleToken).toHaveBeenCalledExactlyOnceWith(agent.id + "1"));
   expect(state.consoleTokens).toHaveBeenCalledTimes(2);
+});
+
+it("saves limits independently of the package address and reloads the saved limits", async () => {
+  mount(); await screen.findByText(agent.host_name!);
+  alternativeRegistration();
+  const panel = within(screen.getByRole("dialog", { name: t("agents.registrationSettings") }));
+  fireEvent.click(panel.getByRole("tab", { name: t("agents.console.limits") }));
+  const limit = await panel.findByLabelText(t("agents.console.hostLimit"));
+  fireEvent.change(limit, { target: { value: "300" } });
+  fireEvent.change(panel.getByLabelText(t("agents.console.expiry")), { target: { value: "2037-01-21" } });
+  fireEvent.click(panel.getByRole("button", { name: t("agents.saveAudit") }));
+  await panel.findByRole("status");
+  const saved = { host_limit: 300, expires_at: "2037-01-21T23:59:59.999Z" };
+  expect(state.configurePackage).toHaveBeenCalledExactlyOnceWith(saved);
+  fireEvent.click(panel.getByRole("button", { name: t("drawer.close") }));
+  state.consoleSettings.mockResolvedValueOnce({ ...packageInfo, ...saved });
+  alternativeRegistration();
+  fireEvent.click(screen.getByRole("tab", { name: t("agents.console.limits") }));
+  expect(await screen.findByLabelText(t("agents.console.hostLimit"))).toHaveProperty("value", "300");
+  expect(screen.getByLabelText(t("agents.console.expiry"))).toHaveProperty("value", "2037-01-21");
 });
 
 it("shows a rejected enrollment as a non-interactive row with its time and reason", async () => {
@@ -653,7 +771,7 @@ it("clears manual registration secrets when effective access changes", async () 
   state.token.mockResolvedValue({ token: "synthetic-secret", expires_at: "2030-01-01T00:00:00Z" });
   const view = mount(); await manual();
   fireEvent.click(screen.getByRole("button", { name: t("agents.createToken") })); await screen.findByText("synthetic-secret");
-  state.accessRevision = "second"; view.rerender(<QueryClientProvider client={view.client}><AgentsPage/></QueryClientProvider>);
+  state.accessRevision = "second"; view.refresh();
   expect(screen.queryByText("synthetic-secret")).toBeNull();
 });
 
@@ -675,7 +793,9 @@ async function prepareRegistrationSession() {
   } }] });
   state.deploymentTokens.mockResolvedValue({ items: [] }); state.deploymentWaves.mockResolvedValue({ items: [] });
   const view = mount();
+  await screen.findByRole("button", { name: t("agents.registrationSettings") });
   alternativeRegistration();
+  fireEvent.click(screen.getByRole("tab", { name: t("agents.deployment.title") }));
   await chooseOption(screen.getByLabelText(t("agents.deployment.domain"), { selector: "button" }), "1");
   await chooseOption(screen.getByLabelText(t("agents.deployment.template"), { selector: "button" }), agent.id);
   fireEvent.click(screen.getByLabelText(t("agents.deployment.allComputers")));
@@ -692,10 +812,10 @@ it("same-owner access evaluation change clears issued registration material; unc
   state.deploymentIssue.mockResolvedValue({ id: agent.id, group_id: agent.id, token: secret, expires_at: new Date(Date.now() + 3600000).toISOString() });
   const view = await prepareRegistrationSession();
   expect(await screen.findByText(secret)).toBeTruthy();
-  view.rerender(<QueryClientProvider client={view.client}><AgentsPage/></QueryClientProvider>);
+  view.refresh();
   expect(screen.getByText(secret)).toBeTruthy();
   state.accessRevision = "second";
-  view.rerender(<QueryClientProvider client={view.client}><AgentsPage/></QueryClientProvider>);
+  view.refresh();
   expect(screen.queryByText(secret)).toBeNull();
   expect(screen.queryByRole("button", { name: t("agents.deployment.registrationDownload", { computer: "fixture-enrollment-computer" }) })).toBeNull();
 });
@@ -706,7 +826,7 @@ it("same-owner access evaluation change discards pending registration issuance",
   const view = await prepareRegistrationSession();
   await waitFor(() => expect(resolve).toBeDefined());
   state.accessRevision = "second";
-  view.rerender(<QueryClientProvider client={view.client}><AgentsPage/></QueryClientProvider>);
+  view.refresh();
   await act(async () => resolve({ id: agent.id, group_id: agent.id, token: secret, expires_at: new Date(Date.now() + 3600000).toISOString() }));
   expect(state.deploymentIssue).toHaveBeenCalledOnce();
   expect(screen.queryByText(secret)).toBeNull();

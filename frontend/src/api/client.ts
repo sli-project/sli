@@ -64,7 +64,7 @@ export type AgentDeliveryDiagnostics = { reported_at: string; items: AgentDelive
 export type AgentMachineRole = "domain_controller" | "file_server" | "workstation";
 export type AgentEnrollmentRejection = { id: string; reported_hostname: string | null; occurred_at: string; reason: string };
 export type AgentInstallPackage = { server_url: string | null; preferred_server_url?: string; package_url: string | null; sha256?: string; host_limit?: number | null; expires_at?: string | null };
-export type AgentInstallPackageSettings = { server_url: string; host_limit?: number | null; expires_at?: string | null };
+export type AgentInstallPackageSettings = { server_url?: string; host_limit?: number | null; expires_at?: string | null };
 export type AgentPolicyAuditEntry = { id: number; action: "module_assign" | "policy_update" | "policy_ack"; actor: string; occurred_at: string; details: Record<string, unknown> };
 
 export type AgentItem = {

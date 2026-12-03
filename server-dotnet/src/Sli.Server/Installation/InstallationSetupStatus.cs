@@ -107,12 +107,6 @@ public sealed partial class InstallationService
             ["collection"] = new JsonObject { ["collection_enabled"] = Text(health["state"]) == "unavailable" ? null : JsonValue.Create(Number(health["active_agents"]) > 0), ["block_reason"] = null,
                 ["channels"] = checks.Length, ["last_success_utc"] = lastSuccess }, ["agent_collection"] = health };
     }
-    internal async Task<JsonArray?> SystemStatusAgentProblemsAsync(CancellationToken ct)
-    {
-        var health = await SystemStatusAgentsAsync(await Safe(() => DomainsAsync(ct)), ct);
-        return health["status_problems"] as JsonArray;
-    }
-
     private async Task<JsonObject> SystemStatusAgentsAsync(JsonArray? domains, CancellationToken ct)
     {
         var health = await SetupCollectionHealth.ReadAsync(database, ct);

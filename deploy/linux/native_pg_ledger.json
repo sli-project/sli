@@ -713,8 +713,8 @@
     "config/postgres_migrations/524_short_event_retirement.sql": "734bff8546770f131b11e258fcea5b3944c10b72eadba9815164fbbf1f086910",
     "config/postgres_migrations/530_live_kerberos_problem_resumption.rollback.sql": "8562702cb92a78b0ce57ba842390b5188a9010f137b97a0d9b8374b6bb491d88",
     "config/postgres_migrations/530_live_kerberos_problem_resumption.sql": "3814ad22f58c4b66b9b329a640c5f54bc04b1e4b6026568034d3c30ca88acd60",
-    "config/postgres_migrations/534_system_status_notifications.rollback.sql": "d573082d47029ce286936e0590fdb5ce1e15919dc40d0924e0d4b2c3933e49e3",
-    "config/postgres_migrations/534_system_status_notifications.sql": "db3ff3b76e302893ef4a14c0c05403f509b83fae24d912cc5148f43c174d269b",
+    "config/postgres_migrations/534_system_status_notifications.rollback.sql": "6c468356561d2bad5471948c6f1a81a96fa471211e99cd3b43af7401230b4212",
+    "config/postgres_migrations/534_system_status_notifications.sql": "3ab408e1090a9c191cfef13a734ee71407d33a165b565536b5ca003ed600ce14",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   },

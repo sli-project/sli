@@ -6,13 +6,16 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Sli.Server.Agents.Ingress;
 using Sli.Server.Notifications;
+using Sli.Server.Operations;
 using Sli.Server.Tests.Ad;
 using Sli.Server.Tests.Agents;
 using Sli.Server.Tests.Domains;
 using Sli.Server.Tests.Notifications;
+using Sli.Server.Tests.Operations;
 using Sli.Server.Tests.Reporting;
 using Sli.Server.Tests.Storage;
 using Sli.Server.Tests.Vpn;
@@ -61,11 +64,21 @@ public sealed class BetaMenuWalkTests
         var setupFiles = new NotificationMemoryFiles();
         var setupBot = new NotificationBotStub { Error = "telegram_setup_network" };
         var setup = new NotificationSetupStub(new NotificationSetupService(setupFiles, setupBot, "https://example.test"));
+        // An unconfigured installation still has a revision. Replace the native socket
+        // in this host fixture while exercising the real owner-only endpoint.
+        const string backupPolicy = """{"ok":true,"enabled":false,"path":null,"revision":"0","storage_status":"unconfigured"}""";
+        var backup = new BackupSettingsClient(_ =>
+            ValueTask.FromResult<Stream>(new BackupSettingsEndpointTests.SocketExchange(backupPolicy + "\n")));
         using var host = new WebApplicationFactory<Program>()
             .WithWebHostBuilder(SafeTestEnvironment.ConfigureApiHost)
             .WithWebHostBuilder(builder => builder
                 .ConfigureLogging(logging => logging.ClearProviders())
-                .ConfigureServices(services => services.AddSingleton<INotificationSetupClient>(setup))
+                .ConfigureServices(services =>
+                {
+                    services.AddSingleton<INotificationSetupClient>(setup);
+                    services.RemoveAll<BackupSettingsClient>();
+                    services.AddSingleton(backup);
+                })
                 .ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(new Dictionary<string, string?>
                 {
                     ["ConnectionStrings:Sli"] = fixture.Dsn("adlog_user"),

@@ -11,6 +11,8 @@ import { formatDateTime } from "../../shared/date-time";
 import { computerRole } from "../../plugins/ad/ComputerChecks";
 import { safeInvestigationReturnTo } from "../investigation-context";
 import { preserveNavigationView } from "../navigation";
+import { useEffectiveAccess } from "../App";
+import { adSettingsHref } from "../admin/ad-settings-link";
 import { tableColumns } from "./DetailSection";
 import { withReturnTo } from "./legacy";
 import { ReportDenied } from "./ReportDenied";
@@ -181,6 +183,9 @@ function CheckFacts({ row, reportKey, params }: { row: Row; reportKey: string; p
 function Parameters({ rows, initialOpen, filters, setFilters, reportKey, params }: {
   reportKey: string; params: string; rows: Row[]; initialOpen?: string; filters: ParameterFilters; setFilters: (filters: ParameterFilters) => void;
 }) {
+  const access = useEffectiveAccess();
+  const canEditThreshold = !access?.preview && (access?.platform_owner === true || (access?.subject.coarse_role === "admin"
+    && access.capabilities.includes("operations.view") && access.capabilities.includes("access.manage")));
   const [pageSize, setPageSize] = useState(50);
   const [requestedPage, setPage] = useState(0);
   const updateFilters = (next: ParameterFilters) => { setPage(0); setExpanded(undefined); setFilters(next); };
@@ -203,7 +208,11 @@ function Parameters({ rows, initialOpen, filters, setFilters, reportKey, params 
         {row.qualification === "failed" ? "✕" : row.qualification === "passed" ? "✓" : row.qualification === "policy_not_defined" ? "–" : "?"}</span>{label(row)}</button> },
     { key: "object", label: copy("object"), render: (row) => <span>{objectLink(row)}</span> },
     { key: "actual", label: copy("actual"), render: (row) => <span>{valueText(row)}</span> },
-    { key: "expected", label: copy("expected"), render: (row) => <span>{expected(row) ?? copy("no_requirement")}</span> },
+    { key: "expected", label: copy("expected"), render: (row) => <>
+      <span>{expected(row) ?? copy("no_requirement")}</span>
+      {canEditThreshold && row.control_id === "password.maximum_age" && row.authority === "report_rule_v1" ? <> <a
+        href={adSettingsHref("ad.password_max_age_days")} onClick={(event) => event.stopPropagation()}>{copy("edit_threshold")}</a></> : null}
+    </> },
     { key: "source", label: copy("source"), render: source },
   ];
   const page = Math.min(requestedPage, Math.max(0, Math.ceil(visible.length / pageSize) - 1));

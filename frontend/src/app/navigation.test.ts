@@ -10,8 +10,6 @@ const entries = registry.sections.flatMap((section) => section.groups.flatMap((g
 const access = (reports: string[], capabilities: string[] = []): NavAccess => ({ reports: new Set(reports), capabilities: new Set(capabilities) });
 const allAccess = access(entries.flatMap((entry) => entry.reports ?? []), entries.flatMap((entry) => entry.capabilities ?? []));
 const items = (sections: ReturnType<typeof buildNavigation>) => sections.flatMap((section) => section.groups.flatMap((group) => group.items));
-const workPaths = ["/", "/report/security.problems", "/report/security.events.chains", "/report/events.journal", "/report/ad.infrastructure", "/report/ad.users.v2", "/report/ad.computers.v6", "/report/ad.gpo.v2", "/report/file-audit.overview", "/report/workstations.overview"];
-const adminPaths = ["/admin/status", "/agents", "/access", "/notifications", "/operations", "/settings", "/admin/plugins/sli.sigma", "/plugins"];
 
 afterEach(() => {
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
@@ -42,12 +40,14 @@ describe("buildNavigation for beta", () => {
     vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
     setLocale(locale);
     const nav = buildNavigation(allAccess, registry);
+    const placements = items(nav).map((item) => fixture.beta_entries.indexOf(item.id));
+    expect(placements).not.toContain(-1);
+    expect(placements).toEqual([...placements].sort((a, b) => a - b));
     const work = items(nav.filter((section) => section.id !== "admin"));
     const admin = items(nav.filter((section) => section.id === "admin"));
-    expect(work.map((item) => item.path)).toEqual(workPaths);
-    expect(admin.map((item) => item.path)).toEqual(adminPaths);
-    expect(work.map((item) => item.label)).toEqual(workLabels);
-    expect(admin.map((item) => item.label)).toEqual(adminLabels);
+    expect(work.map((item) => item.label)).toEqual(expect.arrayContaining([...workLabels]));
+    expect(admin.map((item) => item.label)).toEqual(expect.arrayContaining([...adminLabels]));
+    expect(admin).toContainEqual(expect.objectContaining({ path: "/admin/plugins/sli.ad", label: "Active Directory" }));
     expect(nav.every((section) => section.groups.length && section.groups.every((group) => group.items.length))).toBe(true);
   });
 
@@ -62,7 +62,7 @@ describe("buildNavigation for beta", () => {
       groups: [...section.groups].reverse().map((group) => ({ ...group, entries: [...group.entries].reverse() })),
     })) };
     reordered.sections[0].groups[0].entries.push({ id: "extra", label: "shell.nav.workspace", path: "/extra", icon: "grid", always: true });
-    expect(items(buildNavigation(allAccess, reordered)).map((item) => item.path)).toEqual([...workPaths, ...adminPaths]);
+    expect(items(buildNavigation(allAccess, reordered))).toEqual(items(buildNavigation(allAccess, registry)));
   });
 
   it("waits for the registry and shows only home without grants", () => {

@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using Npgsql;
 using NpgsqlTypes;
 using Sli.Server.Notifications;
+using Sli.Server.Operations;
 using Sli.Server.Tests.Agents;
 using Xunit;
 
@@ -10,7 +11,7 @@ namespace Sli.Server.Tests;
 public sealed partial class WorkerSqlPostgresTests
 {
     [Fact]
-    public async Task System_failure_upgrade_and_delivery_use_the_web_and_worker_roles()
+    public async Task System_failure_upgrade_and_delivery_use_the_worker_role_and_separate_admission()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -46,13 +47,20 @@ public sealed partial class WorkerSqlPostgresTests
             Assert.Equal(0, await security.ExecuteScalarAsync(ct));
         await PostCollectionPostgres.Sql(admin, "reset role", ct);
 
+        await using var delivery = new NotificationDatabase(fixture.Dsn("sli_notification_login"));
+        await using var worker = await delivery.OpenAsync(ct);
+        var queries = new OperationsQueries(delivery);
+        Assert.Empty(await queries.ReadAsync(SystemStatusNotifications.AgentsSql, ct));
+        Assert.NotNull(await queries.ReadAsync(SystemStatusNotifications.DomainsSql, ct));
+        Assert.Empty(await queries.ReadAsync(SystemStatusNotifications.StreamsSql, ct, ("requested", "[]")));
+
         var time = DateTimeOffset.UtcNow.AddDays(-2);
         const string failing = """
             [{"row_key":"sample-agent","title":"agent_offline","subject":"<DC> & **name**\nhttps://example.test"}]
             """;
         async Task<int> Publish(string rows, DateTimeOffset observed)
         {
-            await using var command = new NpgsqlCommand(SystemStatusNotifications.PublishSql, web);
+            await using var command = new NpgsqlCommand(SystemStatusNotifications.PublishSql, worker) { CommandTimeout = 5 };
             command.Parameters.AddWithValue("area", "agents");
             command.Parameters.AddWithValue("rows", NpgsqlDbType.Jsonb, rows);
             command.Parameters.AddWithValue("observed", observed);
@@ -60,7 +68,13 @@ public sealed partial class WorkerSqlPostgresTests
             return Assert.IsType<int>(await command.ExecuteScalarAsync(ct));
         }
 
-        Assert.Equal(1, await Publish(failing, time));
+        await using (var securityAdmission = await admin.BeginTransactionAsync(ct))
+        {
+            await using var hold = new NpgsqlCommand("select pg_advisory_xact_lock(hashtext('notification_outbox_admission'))", admin, securityAdmission);
+            await hold.ExecuteNonQueryAsync(ct);
+            Assert.Equal(1, await Publish(failing, time));
+            await securityAdmission.RollbackAsync(ct);
+        }
         Assert.Equal(0, await Publish(failing, time.AddMinutes(1)));
         Assert.Equal(0, await Publish("[]", time));
         Assert.Equal(1, await Publish(failing, time.AddHours(24)));
@@ -68,8 +82,6 @@ public sealed partial class WorkerSqlPostgresTests
         Assert.Equal(1, await Publish("[]", time.AddHours(26)));
         Assert.Equal(0, await Publish("[]", time.AddHours(27)));
 
-        await using var delivery = new NotificationDatabase(fixture.Dsn("sli_notification_login"));
-        await using var worker = await delivery.OpenAsync(ct);
         NotificationJob claimed;
         await using (var claim = new NpgsqlCommand(NotificationDeliveryWorker.ClaimSql, worker))
         await using (var row = await claim.ExecuteReaderAsync(ct))
