@@ -957,7 +957,7 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
         {
             await using var fixture = new SqlPostgresFixture();
             await fixture.StartAsync(ct);
-            if (!counted) await fixture.RollbackAfterAsync(530, ct);
+            if (!counted) await fixture.RollbackAfterAsync(534, ct);
             await using var owner = await fixture.Pg.OpenAsync(ct);
             var agent = ShortEventAdmissionPostgresTests.Agent;
             const string computer = "dc.example.test";
@@ -1073,7 +1073,7 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
         await fixture.StartAsync(ct);
-        await fixture.RollbackAfterAsync(530, ct);
+        await fixture.RollbackAfterAsync(534, ct);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var start = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()).AddMinutes(-30);
         const string missing = "0xc0000064", wrongPassword = "0xc000006a";
@@ -1173,15 +1173,19 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
             await snapshot.ExecuteNonQueryAsync(ct);
         }
 
-        string upgrade = MigrationDirectory.Read(531).Single(migration => migration.Version == 531).Path;
+        string upgrade = MigrationDirectory.Read(535).Single(migration => migration.Version == 535).Path;
         await using var status = new NpgsqlCommand(
             "select concat_ws('|',status,status_reason) from public.findings where id=@id", owner);
         status.Parameters.AddWithValue("id", finding.Id);
         string before = Assert.IsType<string>(await status.ExecuteScalarAsync(ct));
+        await using var version = new NpgsqlCommand("select max(version) from public.schema_migrations", owner);
+        Assert.Equal(534, Assert.IsType<int>(await version.ExecuteScalarAsync(ct)));
         await fixture.Pg.ApplyFileAsync(upgrade, null, ct);
+        Assert.Equal(535, Assert.IsType<int>(await version.ExecuteScalarAsync(ct)));
         Assert.Equal(shouldClose ? "closed|account_does_not_exist" : before, await status.ExecuteScalarAsync(ct));
 
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(upgrade, ".rollback.sql"), null, ct);
+        Assert.Equal(534, Assert.IsType<int>(await version.ExecuteScalarAsync(ct)));
         Assert.Equal(before, await status.ExecuteScalarAsync(ct));
         await fixture.AssertNoSqlErrorsAsync(ct);
 

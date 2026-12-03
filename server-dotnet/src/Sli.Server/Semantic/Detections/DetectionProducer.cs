@@ -209,7 +209,7 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
             var schema = (await sql.Rows("""
                 select to_regprocedure('public.write_password_threshold_pass517(jsonb,text,bigint,text,jsonb)') is not null as batched,
                        to_regprocedure('public.password_threshold_pass519(jsonb,text,timestamptz,boolean)') is not null as lanes,
-                       to_regclass('public.failed_logon_cleanup531') is not null as failed_logon_counts
+                       to_regclass('public.failed_logon_cleanup535') is not null as failed_logon_counts
                 """, ct)).Single();
             bool batched = schema.Flag("batched"), lanes = schema.Flag("lanes");
             if (live && !lanes) return 0;
@@ -236,7 +236,7 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                 IReadOnlyDictionary<string, PasswordAttacks.SprayContinuity>? continuity = null;
                 if (rule == PasswordAttacks.Spray && schema.Flag("failed_logon_counts"))
                 {
-                    var retained = await sql.Rows("select * from public.read_spray_continuity531(@scope,@now)", ct,
+                    var retained = await sql.Rows("select * from public.read_spray_continuity535(@scope,@now)", ct,
                         ("scope", scope.Document), ("now", now));
                     continuity = retained.ToDictionary(row => D.Text(row["entity_key"]), row => new PasswordAttacks.SprayContinuity(
                         D.Text(row["episode_key"]), D.Time(row["first_at"]), D.Time(row["last_failure"])));

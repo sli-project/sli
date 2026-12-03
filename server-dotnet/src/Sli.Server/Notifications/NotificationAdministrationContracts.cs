@@ -68,6 +68,12 @@ public static class NotificationInput
     public static void Subscription(string? id, JsonObject body)
     {
         string[] keys = id is null ? ["recipient_user_id", "channel", "enabled"] : ["recipient_user_id", "channel", "enabled", "revision"];
+        if (body.ContainsKey("object_kind"))
+        {
+            keys = [.. keys, "object_kind"];
+            if (Text(body, "object_kind") is not ("semantic_finding" or "system_status"))
+                throw new NotificationException("invalid_notification_request");
+        }
         if (body.ContainsKey("minimum_severity"))
         {
             keys = [.. keys, "minimum_severity", "previous_minimum_severity"];

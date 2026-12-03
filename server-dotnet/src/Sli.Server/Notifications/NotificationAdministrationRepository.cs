@@ -10,16 +10,25 @@ using Sli.Server.Problems;
 
 namespace Sli.Server.Notifications;
 
-public interface INotificationRecipientAccess { Task RequireAsync(long user, CancellationToken ct); }
+public interface INotificationRecipientAccess
+{
+    Task RequireAsync(long user, CancellationToken ct);
+    Task RequireSystemStatusAsync(long user, CancellationToken ct) => RequireAsync(user, ct);
+}
 public sealed class NotificationRecipientAccess(IPostgresConnectionFactory database, IAccessFactsRepository facts) : INotificationRecipientAccess
 {
-    public async Task RequireAsync(long user, CancellationToken ct)
+    public Task RequireAsync(long user, CancellationToken ct) => RequireAsync(user, systemStatus: false, ct);
+    public Task RequireSystemStatusAsync(long user, CancellationToken ct) => RequireAsync(user, systemStatus: true, ct);
+
+    private async Task RequireAsync(long user, bool systemStatus, CancellationToken ct)
     {
         var principal = await new AccessReadService(database).FindUserAsync(user, ct);
         if (principal is not null)
         {
             var loaded = await facts.LoadAsync(principal, ct);
-            if (NotificationAccess.Queue(new ReportEligibility().Compose(loaded, new CapabilityComposer().Compose(loaded)))) return;
+            var capabilities = new CapabilityComposer().Compose(loaded);
+            if (systemStatus ? capabilities.Decide("operations.view").Allowed
+                : NotificationAccess.Queue(new ReportEligibility().Compose(loaded, capabilities))) return;
         }
         throw new NotificationException("notifications_access_denied", 403);
     }
@@ -88,7 +97,9 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
             order by a.finished_at desc,a.job_id desc,a.attempt desc limit 1
         ) attempted on true
         """;
-    public const string SubscriptionFields = "id,owner_user_id,recipient_user_id,channel,enabled,revision,updated_at";
+    public const string SubscriptionFields = "id,owner_user_id,recipient_user_id,channel,enabled,revision,updated_at,object_kind";
+    private const string SubscriptionReadFields = "id,owner_user_id,recipient_user_id,channel,enabled,revision,updated_at," +
+        "coalesce(to_jsonb(notification_subscriptions)->>'object_kind','semantic_finding') as object_kind";
     public const string JobFields = "id,subscription_id,object_id,channel,state,attempts,result_code,created_at,updated_at,delivery_reason,delay_minutes";
     private static NpgsqlCommand Command(NpgsqlConnection db, NpgsqlTransaction? tx, string sql, params (string, object?)[] values)
     {
@@ -142,7 +153,7 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
     public async Task<JsonArray> ChannelsAsync(CancellationToken ct)
     { await using var db = await database.OpenAsync(ct); return await Rows(db, null, ChannelStatus + " order by c.kind", ct); }
     public async Task<JsonArray> SubscriptionsAsync(CancellationToken ct)
-    { await using var db = await database.OpenAsync(ct); return await Rows(db, null, "select " + SubscriptionFields + " from notification_subscriptions order by id limit 1000", ct); }
+    { await using var db = await database.OpenAsync(ct); return await Rows(db, null, "select " + SubscriptionReadFields + " from notification_subscriptions order by id limit 1000", ct); }
 
     public async Task<JsonObject> UpdateChannelAsync(Principal actor, string kind, JsonObject body, CancellationToken ct)
     {
@@ -167,34 +178,49 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
     {
         bool enabled = NotificationInput.Boolean(body, "enabled"); long recipient = NotificationInput.Positive(body, "recipient_user_id");
         string channel = NotificationInput.Text(body, "channel");
-        if (enabled) { await recipients.RequireAsync(recipient, ct); if (id is null) await recipients.RequireAsync(actor.Id, ct); }
         var key = id is null ? Guid.NewGuid() : NotificationInput.Id(id);
         long revision = id is null ? 0L : NotificationInput.Positive(body, "revision");
         await using var db = await database.OpenAsync(ct); await using var tx = await db.BeginTransactionAsync(ct);
-        var prior = id is null ? null : (await Rows(db, tx, "select " + SubscriptionFields +
+        var prior = id is null ? null : (await Rows(db, tx, "select " + SubscriptionReadFields +
             " from notification_subscriptions where id=@id and revision=@revision for update",
             ct, ("id", key), ("revision", revision))).FirstOrDefault()?.AsObject();
+        if (id is not null && prior is null) throw new NotificationException("notification_subscription_conflict", 409);
+        string kind = body["object_kind"]?.GetValue<string>() ?? prior?["object_kind"]?.GetValue<string>() ?? "semantic_finding";
+        if (kind == "system_status" && body.ContainsKey("minimum_severity"))
+            throw new NotificationException("invalid_notification_request");
+        if (enabled)
+        {
+            long owner = prior?["owner_user_id"]?.GetValue<long>() ?? actor.Id;
+            Func<long, CancellationToken, Task> require = kind == "system_status" ? recipients.RequireSystemStatusAsync : recipients.RequireAsync;
+            await require(recipient, ct);
+            if (owner != recipient) await require(owner, ct);
+        }
         JsonObject? row = null;
-        if (id is not null && body.ContainsKey("minimum_severity"))
+        if (id is not null && body.ContainsKey("minimum_severity") && kind == prior?["object_kind"]?.GetValue<string>())
         {
             // A channel-only edit leaves the subscription and its queued jobs intact.
-            var same = await Rows(db, tx, "select " + SubscriptionFields + """
+            var same = await Rows(db, tx, "select " + SubscriptionReadFields + """
                  from notification_subscriptions where id=@id and revision=@revision
                  and channel=@channel and recipient_user_id=@recipient and enabled=@enabled for update
                 """, ct, ("id", key), ("revision", revision), ("channel", channel), ("recipient", recipient), ("enabled", enabled));
             row = same.FirstOrDefault()?.AsObject();
         }
         bool subscriptionChanged = row is null;
-        row ??= await Mutate(db, tx, id is null ? """
-            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
-            values(@id,@owner,@recipient,@channel,@enabled) returning *
-            """ : """
-            update notification_subscriptions set recipient_user_id=@recipient,channel=@channel,enabled=@enabled,
-              revision=revision+1,updated_at=clock_timestamp() where id=@id and revision=@revision returning *
-            """, ct, ("id", key), ("owner", actor.Id), ("recipient", recipient), ("channel", channel),
-            ("enabled", enabled), ("revision", revision))
-            ?? throw new NotificationException("notification_subscription_conflict", 409);
-        if (enabled && id is not null) await recipients.RequireAsync(row["owner_user_id"]!.GetValue<long>(), ct);
+        bool explicitKind = body.ContainsKey("object_kind");
+        string mutation = id is null
+            ? $"insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled{(explicitKind ? ",object_kind" : "")}) " +
+              $"values(@id,@owner,@recipient,@channel,@enabled{(explicitKind ? ",@kind" : "")}) returning *"
+            : $"update notification_subscriptions set recipient_user_id=@recipient,channel=@channel,enabled=@enabled,{(explicitKind ? "object_kind=@kind," : "")} " +
+              "revision=revision+1,updated_at=clock_timestamp() where id=@id and revision=@revision returning *";
+        try
+        {
+            row ??= await Mutate(db, tx, mutation, ct, ("id", key), ("owner", actor.Id), ("recipient", recipient), ("channel", channel),
+                ("enabled", enabled), ("revision", revision), ("kind", kind))
+                ?? throw new NotificationException("notification_subscription_conflict", 409);
+        }
+        catch (PostgresException error) when (error.SqlState == PostgresErrorCodes.UniqueViolation && error.ConstraintName == "notification_system_recipient534")
+        { throw new NotificationException("notification_subscription_conflict", 409); }
+        row["object_kind"] ??= kind;
         if (id is not null && subscriptionChanged) await Execute(db, tx, """
             update notification_outbox set state='cancelled',result_code='subscription_changed',lease_token=null,lease_until=null,
               updated_at=clock_timestamp() where subscription_id=@id and state in ('pending','sending','retry')
@@ -202,6 +228,8 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
         if (subscriptionChanged && !channelAudit)
         {
             var changes = AssignmentAudit.SettingsChanges(prior, row, "channel", "recipient_user_id", "enabled");
+            if ((prior?["object_kind"]?.GetValue<string>() ?? "semantic_finding") != kind)
+                changes.Add(new JsonObject { ["setting"] = "object_kind", ["previous"] = prior?["object_kind"]?.DeepClone(), ["value"] = kind });
             await Audit(db, tx, actor, "notification_subscription_update", "notification", key.ToString(), new { channel, recipient, changes }, ct);
         }
         if (body.ContainsKey("minimum_severity"))

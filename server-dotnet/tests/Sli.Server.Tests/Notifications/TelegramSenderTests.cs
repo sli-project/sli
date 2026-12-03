@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Sli.Server.Notifications;
 using Xunit;
 namespace Sli.Server.Tests.Notifications;
@@ -24,6 +25,28 @@ public class TelegramSenderTests
         var sender=new TelegramSender(new Factory(fake),state);
         Assert.Equal("accepted",(await sender.SendAsync(new("https://example.invalid","-123","1:synthetic",""),"reference only",CancellationToken.None)).Code);
     }
+    [Fact]
+    public async Task SystemStatusHostIsSentAsPlainTextWithOnlyTheStatusLink()
+    {
+        var job = new NotificationJob(Guid.Empty, Guid.Empty, 1, "system_status", Guid.Empty, 1, 1,
+            Guid.Empty, DateTime.UtcNow, null, "live", 0);
+        var payload = new JsonObject { ["title"] = "collection_failed", ["subject"] = "<b>dc</b> **operator**\r\nhttps://example.test", ["transition"] = "failed" };
+        string text = NotificationMessage.Format(job, "https://sli.example.test", payload, null);
+        var state = new TelegramRequestState();
+        var handler = new Fake(async request =>
+        {
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            Assert.False(body.RootElement.TryGetProperty("parse_mode", out _));
+            Assert.Equal("Agent collection failed · <b>dc</b> **operator**  https:∕∕example.test\nhttps://sli.example.test/app/admin/status",
+                body.RootElement.GetProperty("text").GetString());
+            state.MarkConnected();
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"ok\":true,\"result\":{\"message_id\":1}}") };
+        });
+        var sender = new TelegramSender(new Factory(handler), state);
+        Assert.Equal("accepted", (await sender.SendAsync(new("https://example.invalid", "-123", "1:synthetic", ""), text,
+            TestContext.Current.CancellationToken)).Code);
+    }
+
     [Theory] [InlineData(false,"telegram_unavailable")] [InlineData(true,"telegram_outcome_unknown")]
     public async Task FailedSubmissionIsNeverAcknowledged(bool connected,string expected)
     {

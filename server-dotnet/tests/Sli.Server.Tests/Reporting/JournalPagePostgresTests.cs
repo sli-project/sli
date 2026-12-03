@@ -99,7 +99,7 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
             await PostCollectionPostgres.Sql(seed, """
                 insert into servers(id,domain_id,hostname,fqdn,role)
                 values (900001,1,'dc01','dc01.example.test','domain_controller');
-                select public.create_failed_logon_partitions531(current_date-1);
+                select public.create_failed_logon_partitions535(current_date-1);
                 insert into public.failed_logon_counts(hour,domain_id,server_id,computer,event_kind,source,attempts,first_at,last_at,samples)
                 select bucket,1,900001,'dc01.example.test',4776,'client.example.test',3,
                     bucket+interval '1 minute',bucket+interval '2 minutes','[{"name":"fixture-missing","count":3}]'

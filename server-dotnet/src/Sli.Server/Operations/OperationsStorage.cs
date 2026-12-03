@@ -84,8 +84,7 @@ public sealed partial class OperationsService
         var postgresVolume = files.PostgresVolume();
         double? forecastDays = files.HotRetentionDays is { } retention
             ? DatabaseSizeHistory.VolumeForecastDays(files.DataRoot, now.UtcDateTime, postgresVolume, retention) : null;
-        return new() { ["api_version"] = "v1", ["generated_at_utc"] = Generated, ["read_only"] = true,
-            ["storage"] = new JsonObject {
+        var storage = new JsonObject {
                 ["agent_inbox_capacity"] = inboxLimits?.CapacityStatus(),
                 ["retired_clickhouse_data"] = OperatingSystem.IsLinux() && Directory.Exists("/srv/sli-db/clickhouse"),
                 ["postgres_volume"] = postgresVolume,
@@ -94,7 +93,9 @@ public sealed partial class OperationsService
                 ["disk_pressure"] = new JsonObject { ["disk"] = measurements },
                 ["footprint"] = new JsonObject { ["components"] = components,
                     ["backups"] = new JsonObject { ["last_backup_at_utc"] = Copy(footprint["backups"]?["last_backup_at_utc"]),
-                        ["same_disk_as_postgres"] = Copy(footprint["backups"]?["same_disk_as_postgres"]) } } } };
+                        ["same_disk_as_postgres"] = Copy(footprint["backups"]?["same_disk_as_postgres"]) } } };
+        storage["status_problems"] = SystemStatusProblems.Storage(storage);
+        return new() { ["api_version"] = "v1", ["generated_at_utc"] = Generated, ["read_only"] = true, ["storage"] = storage };
     }
 
     static (long Bytes, DateTimeOffset ObservedAt)? DatabaseMeasurement(JsonNode? size, JsonNode? observed, DateTimeOffset now)

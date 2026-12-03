@@ -1,10 +1,10 @@
 begin;
-select pg_advisory_xact_lock(hashtext('sli_failed_logon_counts531'));
+select pg_advisory_xact_lock(hashtext('sli_failed_logon_counts535'));
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
        or not exists(select 1 from public.schema_migrations where version=524 and name='short_event_retirement')
-       or exists(select 1 from public.schema_migrations where version>=531) then
-        raise exception 'failed_logon_counts531_preflight' using errcode='55000';
+       or exists(select 1 from public.schema_migrations where version>=535) then
+        raise exception 'failed_logon_counts535_preflight' using errcode='55000';
     end if;
 end $$;
 set local role adlog_storage_owner;
@@ -26,8 +26,8 @@ create table public.failed_logon_counts(
     primary key(hour,domain_id,computer,event_kind,source,finding_id),
     check(hour<=first_at and first_at<=last_at and last_at<hour+interval '1 hour')
 ) partition by range(hour);
-create index failed_logon_counts_scope531 on public.failed_logon_counts(domain_id,last_at desc);
-create index failed_logon_counts_finding531 on public.failed_logon_counts(finding_id,hour) where finding_id>0;
+create index failed_logon_counts_scope535 on public.failed_logon_counts(domain_id,last_at desc);
+create index failed_logon_counts_finding535 on public.failed_logon_counts(finding_id,hour) where finding_id>0;
 
 create table public.spray_finding_names(
     day date not null,
@@ -43,15 +43,15 @@ create table public.spray_finding_names(
     primary key(day,finding_id,scope_key,entity_key,episode_key,name_key),
     check(first_at<=last_at)
 ) partition by range(day);
-create index spray_finding_names_episode531 on public.spray_finding_names(scope_key,entity_key,episode_key,last_at desc);
-create index spray_finding_names_finding531 on public.spray_finding_names(finding_id,name_key);
+create index spray_finding_names_episode535 on public.spray_finding_names(scope_key,entity_key,episode_key,last_at desc);
+create index spray_finding_names_finding535 on public.spray_finding_names(finding_id,name_key);
 revoke all on public.failed_logon_counts,public.spray_finding_names from public,adlog_user,adlog_semantic_worker,adlog_storage_worker;
 grant select on public.failed_logon_counts to adlog_user;
 
 -- The finding retains its lifetime facts after the hot name rows expire.
-alter table public.problem_campaigns444 add column retired_spray_names531 jsonb not null default '[]';
+alter table public.problem_campaigns444 add column retired_spray_names535 jsonb not null default '[]';
 
-create table public.failed_logon_cleanup531(
+create table public.failed_logon_cleanup535(
     finding_id bigint primary key,
     prior_status text not null,
     prior_reason text,
@@ -60,12 +60,12 @@ create table public.failed_logon_cleanup531(
     changed_at timestamptz not null,
     history_id bigint
 );
-revoke all on public.failed_logon_cleanup531 from public;
+revoke all on public.failed_logon_cleanup535 from public;
 
-create table public.failed_logon_restore_functions531(signature regprocedure primary key,definition text not null);
-revoke all on public.failed_logon_restore_functions531 from public;
+create table public.failed_logon_restore_functions535(signature regprocedure primary key,definition text not null);
+revoke all on public.failed_logon_restore_functions535 from public;
 
-create function public.create_failed_logon_partitions531(p_day date) returns void
+create function public.create_failed_logon_partitions535(p_day date) returns void
 language plpgsql set search_path=pg_catalog,pg_temp as $$
 declare counts text:='failed_logon_counts_d'||to_char(p_day,'YYYYMMDD');
     names text:='spray_finding_names_d'||to_char(p_day,'YYYYMMDD');
@@ -82,19 +82,19 @@ begin
             names,p_day,p_day+1);
     end if;
 end $$;
-revoke all on function public.create_failed_logon_partitions531(date) from public;
+revoke all on function public.create_failed_logon_partitions535(date) from public;
 
 -- Directory context belongs to the bootstrap role in existing installations.
 reset role;
-create index failed_logon_protected_names531 on public.ad_context_entity_versions
+create index failed_logon_protected_names535 on public.ad_context_entity_versions
     ((casefold((attributes_json#>>'{attributes,sam_account_name}') collate pg_catalog.pg_unicode_fast)),entity_id)
     where source_section='directory_accounts';
-create index failed_logon_protected_upns531 on public.ad_context_entity_versions
+create index failed_logon_protected_upns535 on public.ad_context_entity_versions
     ((casefold((attributes_json#>>'{attributes,user_principal_name}') collate pg_catalog.pg_unicode_fast)),entity_id)
     where source_section='directory_accounts';
 set local role adlog_storage_owner;
 
-create function public.failed_logon_account_intervals531(p_domain bigint,p_name text)
+create function public.failed_logon_account_intervals535(p_domain bigint,p_name text)
 returns tstzmultirange language sql stable set search_path=pg_catalog,pg_temp as $$
     select coalesce(range_agg(tstzrange(v.valid_from_utc,v.valid_to_utc)*registry.active_at),'{}')
     from public.ad_context_entity_versions v join public.ad_context_runs r on r.run_id=v.source_run_id
@@ -110,7 +110,7 @@ returns tstzmultirange language sql stable set search_path=pg_catalog,pg_temp as
       and (casefold((v.attributes_json#>>'{attributes,sam_account_name}') collate pg_catalog.pg_unicode_fast)=p_name
         or casefold((v.attributes_json#>>'{attributes,user_principal_name}') collate pg_catalog.pg_unicode_fast)=p_name)
 $$;
-revoke all on function public.failed_logon_account_intervals531(bigint,text) from public;
+revoke all on function public.failed_logon_account_intervals535(bigint,text) from public;
 
 -- Both paths use the original packet, receipt and allocation attestation.
 -- The new path can verify a row without first inserting that row into hot storage.
@@ -119,40 +119,40 @@ declare original text:=pg_get_functiondef('public.attest_short_event337()'::regp
     derived text;
 begin
     derived:=replace(original,'public.attest_short_event337()',
-        'public.attest_short_event_input531(new public.event_hot,old public.event_hot,tg_op text)');
+        'public.attest_short_event_input535(new public.event_hot,old public.event_hot,tg_op text)');
     derived:=replace(derived,'RETURNS trigger','RETURNS public.event_hot');
-    if derived not like '%public.attest_short_event_input531(%' or derived not like '%RETURNS public.event_hot%' then
-        raise exception 'failed_logon_counts531_attestation_shape';
+    if derived not like '%public.attest_short_event_input535(%' or derived not like '%RETURNS public.event_hot%' then
+        raise exception 'failed_logon_counts535_attestation_shape';
     end if;
-    insert into public.failed_logon_restore_functions531 values('public.attest_short_event337()'::regprocedure,original);
+    insert into public.failed_logon_restore_functions535 values('public.attest_short_event337()'::regprocedure,original);
     execute derived;
 end $$;
-revoke all on function public.attest_short_event_input531(public.event_hot,public.event_hot,text) from public;
+revoke all on function public.attest_short_event_input535(public.event_hot,public.event_hot,text) from public;
 
 create or replace function public.attest_short_event337() returns trigger
 language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
 begin
-    if tg_op='UPDATE' then return public.attest_short_event_input531(new,old,tg_op); end if;
-    return public.attest_short_event_input531(new,null,tg_op);
+    if tg_op='UPDATE' then return public.attest_short_event_input535(new,old,tg_op); end if;
+    return public.attest_short_event_input535(new,null,tg_op);
 end $$;
 
-create table public.failed_logon_publications531(
+create table public.failed_logon_publications535(
     generation bigint not null references public.short_event_generation524(generation) on delete cascade,
     block bigint not null,
     event_ids int8multirange not null check(not isempty(event_ids)),
     primary key(generation,block)
 );
-revoke all on public.failed_logon_publications531 from public;
+revoke all on public.failed_logon_publications535 from public;
 
-create function public.failed_logon_was_counted531(p_id bigint,p_time timestamptz) returns boolean
+create function public.failed_logon_was_counted535(p_id bigint,p_time timestamptz) returns boolean
 language sql stable security definer set search_path=pg_catalog,pg_temp as $$
-    select exists(select 1 from public.failed_logon_publications531 p
+    select exists(select 1 from public.failed_logon_publications535 p
         join public.short_event_generation524 g using(generation)
         where g.day=(p_time at time zone 'UTC')::date and p.block=p_id>>12 and p.event_ids @> p_id)
 $$;
-revoke all on function public.failed_logon_was_counted531(bigint,timestamptz) from public;
+revoke all on function public.failed_logon_was_counted535(bigint,timestamptz) from public;
 
-create function public.failed_logon_samples531(p_prior jsonb,p_fresh jsonb) returns jsonb
+create function public.failed_logon_samples535(p_prior jsonb,p_fresh jsonb) returns jsonb
 language sql immutable set search_path=pg_catalog,pg_temp as $$
     select coalesce(jsonb_agg(jsonb_build_object('name',name,'count',attempts) order by prior desc,attempts desc,name),'[]')
     from (
@@ -162,16 +162,16 @@ language sql immutable set search_path=pg_catalog,pg_temp as $$
         group by v.name order by bool_or(j.prior) desc,sum(v.count) desc,v.name limit 20
     ) sample
 $$;
-revoke all on function public.failed_logon_samples531(jsonb,jsonb) from public;
+revoke all on function public.failed_logon_samples535(jsonb,jsonb) from public;
 
-create function public.spray_campaign_counts531(p_finding bigint,p_facts jsonb) returns jsonb
+create function public.spray_campaign_counts535(p_finding bigint,p_facts jsonb) returns jsonb
 language sql stable set search_path=pg_catalog,pg_temp as $$
     with counted_parts as (
         select n.name_key,n.display_name label,n.attempts,n.last_at
         from public.spray_finding_names n where n.finding_id=p_finding
         union all
         select x.name_key,x.label,x.attempts,x.last_at from public.problem_campaigns444 campaign,
-            jsonb_to_recordset(campaign.retired_spray_names531) x(name_key text,label text,attempts bigint,last_at timestamptz)
+            jsonb_to_recordset(campaign.retired_spray_names535) x(name_key text,label text,attempts bigint,last_at timestamptz)
         where campaign.finding_id=p_finding
     ), counted as materialized (
         select name_key,min(label) label,sum(attempts)::bigint attempts,max(last_at) last_at
@@ -197,9 +197,9 @@ language sql stable set search_path=pg_catalog,pg_temp as $$
             select label,attempts from names order by attempts desc,label limit 20) sample)
     ) end from totals
 $$;
-revoke all on function public.spray_campaign_counts531(bigint,jsonb) from public;
+revoke all on function public.spray_campaign_counts535(bigint,jsonb) from public;
 
-create function public.archive_spray_names531(p_day date) returns void
+create function public.archive_spray_names535(p_day date) returns void
 language sql set search_path=pg_catalog,pg_temp as $$
     with retiring as materialized (
         select n.finding_id,n.name_key,n.display_name label,n.attempts,n.last_at
@@ -211,37 +211,37 @@ language sql set search_path=pg_catalog,pg_temp as $$
         union all
         select f.finding_id,x.name_key,x.label,x.attempts,x.last_at from findings f
         join public.problem_campaigns444 campaign using(finding_id),
-            jsonb_to_recordset(campaign.retired_spray_names531) x(name_key text,label text,attempts bigint,last_at timestamptz)
+            jsonb_to_recordset(campaign.retired_spray_names535) x(name_key text,label text,attempts bigint,last_at timestamptz)
     ), folded as (
         select finding_id,name_key,min(label) as label,sum(attempts)::bigint as attempts,max(last_at) as last_at
         from combined group by finding_id,name_key
     ), facts as (
         select finding_id,jsonb_agg(to_jsonb(folded)-'finding_id' order by name_key) names from folded group by finding_id
     )
-    update public.problem_campaigns444 campaign set retired_spray_names531=facts.names
+    update public.problem_campaigns444 campaign set retired_spray_names535=facts.names
     from facts where campaign.finding_id=facts.finding_id
 $$;
-revoke all on function public.archive_spray_names531(date) from public;
+revoke all on function public.archive_spray_names535(date) from public;
 
 do $$
 declare signature constant regprocedure:='public.password_campaign_facts444(bigint,boolean)';
     original text:=pg_get_functiondef(signature);
     copied text;
 begin
-    insert into public.failed_logon_restore_functions531 values(signature,original);
-    copied:=replace(original,'public.password_campaign_facts444(','public.password_campaign_stored_facts531(');
-    if copied=original then raise exception 'failed_logon_counts531_campaign_facts_shape'; end if;
+    insert into public.failed_logon_restore_functions535 values(signature,original);
+    copied:=replace(original,'public.password_campaign_facts444(','public.password_campaign_stored_facts535(');
+    if copied=original then raise exception 'failed_logon_counts535_campaign_facts_shape'; end if;
     execute copied;
 end $$;
-revoke all on function public.password_campaign_stored_facts531(bigint,boolean) from public;
+revoke all on function public.password_campaign_stored_facts535(bigint,boolean) from public;
 
 create or replace function public.password_campaign_facts444(p_finding bigint,p_spray boolean) returns jsonb
 language sql stable set search_path=pg_catalog,pg_temp as $$
-    select case when p_spray and facts is not null then public.spray_campaign_counts531(p_finding,facts) else facts end
-    from (select public.password_campaign_stored_facts531(p_finding,p_spray) as facts) stored
+    select case when p_spray and facts is not null then public.spray_campaign_counts535(p_finding,facts) else facts end
+    from (select public.password_campaign_stored_facts535(p_finding,p_spray) as facts) stored
 $$;
 
-create function public.partition_failed_logons531(p_rows jsonb)
+create function public.partition_failed_logons535(p_rows jsonb)
 returns table(full_rows jsonb,counted bigint)
 language plpgsql set search_path=pg_catalog,pg_temp as $$
 declare raw jsonb; hint jsonb; h public.event_hot; origin jsonb; scope_key_input text; entity_key_input text;
@@ -287,10 +287,10 @@ begin
                      where stored.event_id=h.event_id and stored.time_created_utc=h.time_created_utc) then
             full_rows:=full_rows||jsonb_build_array(raw); continue;
         end if;
-        h:=public.attest_short_event_input531(h,null,'INSERT');
+        h:=public.attest_short_event_input535(h,null,'INSERT');
         origin:=h.method->'$origin';
         d:=(h.time_created_utc at time zone 'UTC')::date;
-        if h.event_record_id is not null and public.failed_logon_was_counted531(h.event_id,h.time_created_utc) then
+        if h.event_record_id is not null and public.failed_logon_was_counted535(h.event_id,h.time_created_utc) then
             counted:=counted+1; continue;
         end if;
         if h.source_sha256 is null or origin->>'plugin_id' is distinct from 'sli.windows.ad-dc' then
@@ -307,7 +307,7 @@ begin
             protection_key:=h.domain_id||':'||folded;
             if not protected_intervals ? protection_key then
                 protected_intervals:=jsonb_set(protected_intervals,array[protection_key],
-                    to_jsonb(public.failed_logon_account_intervals531(h.domain_id,folded)::text));
+                    to_jsonb(public.failed_logon_account_intervals535(h.domain_id,folded)::text));
             end if;
             if (protected_intervals->>protection_key)::tstzmultirange @> h.time_created_utc then
                 full_rows:=full_rows||jsonb_build_array(raw); continue;
@@ -358,7 +358,7 @@ begin
         counted:=counted+1;
     end loop;
 
-    insert into public.failed_logon_publications531 as p(generation,block,event_ids)
+    insert into public.failed_logon_publications535 as p(generation,block,event_ids)
     select a.generation,a.event_id>>12,range_agg(int8range(a.event_id,nullif(a.event_id,9223372036854775807)+1,'[)'))
     from jsonb_to_recordset(admitted) a(generation bigint,event_id bigint) group by 1,2 order by 1,2
     on conflict(generation,block) do update set event_ids=p.event_ids+excluded.event_ids;
@@ -378,11 +378,11 @@ begin
     )
     insert into public.failed_logon_counts as c(hour,domain_id,server_id,computer,event_kind,source,finding_id,attempts,first_at,last_at,samples)
     select hour,domain_id,server_id,computer,event_kind,source,finding_id,attempts,first_at,last_at,
-        public.failed_logon_samples531('[]',samples)
+        public.failed_logon_samples535('[]',samples)
     from buckets order by hour,domain_id,computer,event_kind,source,finding_id
     on conflict(hour,domain_id,computer,event_kind,source,finding_id) do update set attempts=c.attempts+excluded.attempts,
         first_at=least(c.first_at,excluded.first_at),last_at=greatest(c.last_at,excluded.last_at),
-        samples=public.failed_logon_samples531(c.samples,(select b.samples from buckets b
+        samples=public.failed_logon_samples535(c.samples,(select b.samples from buckets b
             where (b.hour,b.domain_id,b.computer,b.event_kind,b.source,b.finding_id)
                 =(excluded.hour,excluded.domain_id,excluded.computer,excluded.event_kind,excluded.source,excluded.finding_id)));
 
@@ -405,9 +405,9 @@ begin
 
     return next;
 end $$;
-revoke all on function public.partition_failed_logons531(jsonb) from public;
+revoke all on function public.partition_failed_logons535(jsonb) from public;
 
-create function public.read_spray_continuity531(s jsonb,p_through timestamptz)
+create function public.read_spray_continuity535(s jsonb,p_through timestamptz)
 returns table(entity_key text,episode_key text,first_at timestamptz,last_failure timestamptz,history boolean)
 language plpgsql stable security definer set search_path=pg_catalog,pg_temp as $$
 declare sk text:=public.password_threshold_scope418(s,'qw.password-spray');
@@ -424,38 +424,38 @@ begin
     where e.scope_key=sk and e.rule_id='qw.password-spray' and n.last_at is not null
     order by e.entity_key,n.last_at desc,e.episode_key;
 end $$;
-revoke all on function public.read_spray_continuity531(jsonb,timestamptz) from public;
-grant execute on function public.read_spray_continuity531(jsonb,timestamptz) to adlog_semantic_worker;
+revoke all on function public.read_spray_continuity535(jsonb,timestamptz) from public;
+grant execute on function public.read_spray_continuity535(jsonb,timestamptz) to adlog_semantic_worker;
 
 do $$
 declare signature constant regprocedure:='public.write_short_events349(jsonb)';
     original text:=pg_get_functiondef(signature);
     patched text;
 begin
-    insert into public.failed_logon_restore_functions531 values(signature,original);
+    insert into public.failed_logon_restore_functions535 values(signature,original);
     patched:=replace(original,$old$begin
     perform public.create_event_storage_partitions$old$,$new$declare split record;
 begin
     perform public.create_event_storage_partitions$new$);
-    if patched=original then raise exception 'failed_logon_counts531_writer_declaration_shape'; end if;
+    if patched=original then raise exception 'failed_logon_counts535_writer_declaration_shape'; end if;
     original:=patched;
     patched:=replace(original,$old$    lock table only public.event_hot in row exclusive mode;$old$,
-        $new$    perform public.create_failed_logon_partitions531(d) from (
+        $new$    perform public.create_failed_logon_partitions535(d) from (
         select distinct ((value->>'time_created_utc')::timestamptz at time zone 'UTC')::date as d
         from jsonb_array_elements(p_rows) where value ? '$failed_logon_count'
     ) days order by d;
     lock table only public.event_hot in row exclusive mode;$new$);
-    if patched=original then raise exception 'failed_logon_counts531_writer_partition_shape'; end if;
+    if patched=original then raise exception 'failed_logon_counts535_writer_partition_shape'; end if;
     original:=patched;
     patched:=replace(original,$old$    perform public.verify_short_event_retirement524(p_rows,false);$old$,
-        $new$    select * into strict split from public.partition_failed_logons531(p_rows);
+        $new$    select * into strict split from public.partition_failed_logons535(p_rows);
     p_rows:=split.full_rows;
     perform public.verify_short_event_retirement524(p_rows,false);$new$);
-    if patched=original then raise exception 'failed_logon_counts531_writer_split_shape'; end if;
+    if patched=original then raise exception 'failed_logon_counts535_writer_split_shape'; end if;
     original:=patched;
     patched:=replace(original,$old$                (select count(*) from incoming i where exists($old$,
         $new$                split.counted+(select count(*) from incoming i where exists($new$);
-    if patched=original then raise exception 'failed_logon_counts531_writer_proof_shape'; end if;
+    if patched=original then raise exception 'failed_logon_counts535_writer_proof_shape'; end if;
     execute patched;
 end $$;
 
@@ -464,18 +464,18 @@ declare signature constant regprocedure:='public.write_generic_short_events388(j
     original text:=pg_get_functiondef(signature);
     patched text;
 begin
-    insert into public.failed_logon_restore_functions531 values(signature,original);
+    insert into public.failed_logon_restore_functions535 values(signature,original);
     patched:=replace(original,$old$    join public.event_hot h using(event_id,time_created_utc)$old$,
         $new$    left join public.event_hot h using(event_id,time_created_utc)$new$);
-    if patched=original then raise exception 'failed_logon_counts531_generic_join_shape'; end if;
+    if patched=original then raise exception 'failed_logon_counts535_generic_join_shape'; end if;
     original:=patched;
     patched:=replace(original,$old$    where h.event_record_id=proof.record_id$old$,
-        $new$    where (h.event_id is null and public.failed_logon_was_counted531(r.event_id,r.time_created_utc))
+        $new$    where (h.event_id is null and public.failed_logon_was_counted535(r.event_id,r.time_created_utc))
        or (h.event_record_id=proof.record_id$new$);
-    if patched=original then raise exception 'failed_logon_counts531_generic_proof_shape'; end if;
+    if patched=original then raise exception 'failed_logon_counts535_generic_proof_shape'; end if;
     original:=patched;
     patched:=replace(original,$old$r.outcome,r.fields);$old$,$new$r.outcome,r.fields));$new$);
-    if patched=original then raise exception 'failed_logon_counts531_generic_comparison_shape'; end if;
+    if patched=original then raise exception 'failed_logon_counts535_generic_comparison_shape'; end if;
     execute patched;
 end $$;
 
@@ -484,32 +484,32 @@ declare signature constant regprocedure:='public.expire_short_storage_partitions
     original text:=pg_get_functiondef(signature);
     patched text;
 begin
-    insert into public.failed_logon_restore_functions531 values(signature,original);
+    insert into public.failed_logon_restore_functions535 values(signature,original);
     patched:=replace(original,
         $old$(p.relname='event_hot' and c.relname~'^event_hot_d[0-9]{8}$')$old$,
         $new$(p.relname in ('event_hot','failed_logon_counts','spray_finding_names')
                 and c.relname~('^'||p.relname||'_d[0-9]{8}$'))$new$);
-    if patched=original then raise exception 'failed_logon_counts531_partition_inventory_shape'; end if;
+    if patched=original then raise exception 'failed_logon_counts535_partition_inventory_shape'; end if;
     original:=patched;
     patched:=replace(original,$old$if child.parent='event_hot' then
             upper_day$old$,
         $new$if child.parent in ('event_hot','failed_logon_counts','spray_finding_names') then
             upper_day$new$);
-    if patched=original then raise exception 'failed_logon_counts531_partition_window_shape'; end if;
+    if patched=original then raise exception 'failed_logon_counts535_partition_window_shape'; end if;
     original:=patched;
     patched:=replace(original,$old$if child.parent='event_cold_daily' then actual_upper$old$,
         $new$if child.parent in ('event_cold_daily','spray_finding_names') then actual_upper$new$);
-    if patched=original then raise exception 'failed_logon_counts531_partition_bound_shape'; end if;
+    if patched=original then raise exception 'failed_logon_counts535_partition_bound_shape'; end if;
     original:=patched;
     patched:=replace(original,$old$elsif child.parent='ad_snapshot_change_history' then snapshot_partitions$old$,
         $new$elsif child.parent in ('failed_logon_counts','spray_finding_names') then hot_partitions:=hot_partitions+1;
             elsif child.parent='ad_snapshot_change_history' then snapshot_partitions$new$);
-    if patched=original then raise exception 'failed_logon_counts531_partition_expiry_shape'; end if;
+    if patched=original then raise exception 'failed_logon_counts535_partition_expiry_shape'; end if;
     original:=patched;
     patched:=replace(original,$old$            execute format('drop table public.%I',child.relname);$old$,
-        $new$            if child.parent='spray_finding_names' then perform public.archive_spray_names531(upper_day-1); end if;
+        $new$            if child.parent='spray_finding_names' then perform public.archive_spray_names535(upper_day-1); end if;
             execute format('drop table public.%I',child.relname);$new$);
-    if patched=original then raise exception 'failed_logon_counts531_partition_archive_shape'; end if;
+    if patched=original then raise exception 'failed_logon_counts535_partition_archive_shape'; end if;
     execute patched;
 end $$;
 
@@ -519,18 +519,18 @@ declare
     original text:=pg_get_functiondef(signature);
     patched text;
 begin
-    insert into public.failed_logon_restore_functions531 values(signature,original);
+    insert into public.failed_logon_restore_functions535 values(signature,original);
     patched:=replace(original,$old$            'domain_id',h.domain_id)$old$,
         $new$            'SubStatus',left(coalesce(h.outcome->>'SubStatus',h.fields->>'SubStatus',h.method->>'SubStatus'),32),
             'domain_id',h.domain_id)$new$);
-    if patched=original then raise exception 'failed_logon_counts531_threshold_fields_shape'; end if;
+    if patched=original then raise exception 'failed_logon_counts535_threshold_fields_shape'; end if;
     execute patched;
 end $$;
 
 -- The bootstrap role owns findings and finding_status_history.
 reset role;
 
-insert into public.failed_logon_cleanup531(finding_id,prior_status,prior_reason,prior_closed,prior_updated,changed_at)
+insert into public.failed_logon_cleanup535(finding_id,prior_status,prior_reason,prior_closed,prior_updated,changed_at)
 select f.id,f.status,f.status_reason,f.closed_at,f.updated_at,transaction_timestamp()
 from public.findings f
 cross join lateral (
@@ -553,15 +553,15 @@ for update of f;
 with closed as (
     update public.findings f set status='closed',status_reason='account_does_not_exist',
         closed_at=r.changed_at::text,updated_at=r.changed_at
-    from public.failed_logon_cleanup531 r where f.id=r.finding_id
+    from public.failed_logon_cleanup535 r where f.id=r.finding_id
     returning f.id,r.prior_status,r.changed_at
 ), history as (
     insert into public.finding_status_history(finding_id,old_status,new_status,changed_at,changed_by,note)
     select id,prior_status,'closed',changed_at,'SLI','account_does_not_exist' from closed
     returning id,finding_id
 )
-update public.failed_logon_cleanup531 r set history_id=h.id from history h where r.finding_id=h.finding_id;
+update public.failed_logon_cleanup535 r set history_id=h.id from history h where r.finding_id=h.finding_id;
 
 set local role adlog_storage_owner;
-insert into public.schema_migrations(version,name) values(531,'failed_logon_counts');
+insert into public.schema_migrations(version,name) values(535,'failed_logon_counts');
 commit;

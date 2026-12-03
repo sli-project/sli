@@ -8,10 +8,12 @@ internal static class ProblemNotification
     internal static bool IsTransition(bool created, bool reopened, string status, string previousSeverity, string severity) =>
         created || reopened || status is not ("closed" or "false_positive") && Rank(severity) > Rank(previousSeverity);
 
+    internal static TimeSpan ResumptionInterval => TimeSpan.FromHours(24);
+
     internal static bool IsResumption(bool created, bool reopened, string status, string? previousActivity, DateTimeOffset activity) =>
         !created && !reopened && status is not ("closed" or "false_positive") &&
         DateTimeOffset.TryParse(previousActivity, System.Globalization.CultureInfo.InvariantCulture,
-            System.Globalization.DateTimeStyles.AssumeUniversal, out var last) && activity - last >= TimeSpan.FromHours(24);
+            System.Globalization.DateTimeStyles.AssumeUniversal, out var last) && activity - last >= ResumptionInterval;
 
     private static int Rank(string severity) => severity switch
     {

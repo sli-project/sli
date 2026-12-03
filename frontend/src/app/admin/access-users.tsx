@@ -44,7 +44,7 @@ const settingLabels: Record<string, MessageKey> = {
   "chat_name": "notify.destination", "telegram_token": "notify.telegram.token", "smtp_password": "notify.smtp.password",
   "secret_ref": "access.audit.settings.secret", host: smtpServerLabel, "port": "notify.smtp.port",
   "username": "notify.smtp.username", "sender": "notify.smtp.sender", "mailbox": "notify.destination",
-  "channel": "notify.channel", "recipient_user_id": "notify.destination", "minimum_severity": "notify.minimumSeverity",
+  "channel": "notify.channel", "recipient_user_id": "notify.destination", "minimum_severity": "notify.minimumSeverity", "object_kind": "notify.what",
 };
 
 const pluginLabels: Record<string, MessageKey> = {
@@ -61,6 +61,8 @@ function settingValue(setting: string, value: unknown, username: (id: number) =>
   if (value == null || value === "") return EMPTY_VALUE;
   if (setting === "recipient_user_id") return typeof value === "number" ? username(value) : EMPTY_VALUE;
   if (setting === "channel") return channelName(value) ?? EMPTY_VALUE;
+  if (setting === "object_kind" && (value === "system_status" || value === "semantic_finding"))
+    return t(value === "system_status" ? "notify.systemFailures" : "notify.publishedProblems");
   if (setting === "minimum_severity" && (value === "low" || value === "medium" || value === "high" || value === "critical"))
     return t(`shell.severity.${value}`);
   if (typeof value === "boolean") return t(value ? "agents.on" : "agents.off");
