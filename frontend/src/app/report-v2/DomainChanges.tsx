@@ -376,7 +376,6 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
   const [selection, setSelection] = useState<Change | null>(null);
   const [details, setDetails] = useState(true);
   const [expanded, setExpanded] = useState("");
-  const [density, setDensity] = useState<"compact" | "comfortable">("compact");
   const active = views.find((key) => key === filters.changes_view) ?? "all";
   const collapse = filters.repeat_mode !== "individual";
   const period = (filters.period ?? { preset: "7d" }) as PeriodValue;
@@ -584,15 +583,13 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
         </Button> : null}
         <div className="sli-ds-header__actions">
           <Checkbox checked={collapse} onChange={(event) => set({ ...values, repeat_mode: event.target.checked ? "collapsed" : "individual" })}>{labels("collapse")}</Checkbox>
-          <Select label={labels("density")} value={density}
-            options={[{ value: "compact", label: labels("compact") }, { value: "comfortable", label: labels("comfortable") }]}
-            onChange={(value) => setDensity(value === "compact" ? "compact" : "comfortable")}/>
         </div>
       </div>}
       side={chosen} sideSize="standard">
       <div className="sli-ds-report__views">
         {data.error && page ? <ErrorLine onRetry={() => void data.fetchNextPage()}/> : null}
-        <DataTable caption={title} columns={visibleColumns} rows={rows} rowKey={(row) => row.id} wrapCells density={density}
+        <DataTable caption={title} columns={visibleColumns} rows={rows} rowKey={(row) => row.id} wrapCells
+          preferenceKey={definition.key} density="compact" densityOptions={["compact", "comfortable"]}
           sort={{ field: "time", direction: values.changes_order === "asc" ? "asc" : "desc" }}
           onSort={() => set({ ...values, changes_order: values.changes_order === "asc" ? "desc" : "asc" })}
           onRowClick={(row) => { if (row.count > 1) setExpanded(expanded === row.id ? "" : row.id); else select(row); }}

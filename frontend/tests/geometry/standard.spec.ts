@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { createTableViewFixture } from '../table-view-fixture';
 import { readFileSync } from 'node:fs';
 import type { ReportColumnDto, ReportDefinitionDto, ReportResultDto } from '../../src/api/report-v2-types';
 
@@ -101,6 +102,7 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
   locale: string; theme: string; computerObjects?: boolean;
 } = { locale: 'ru', theme: 'light' }) {
   const unexpected: string[] = [];
+  const tableView = createTableViewFixture();
   const servedData: string[] = [];
   const decisions: unknown[] = [];
   let firstProblemStatus = 'new';
@@ -110,6 +112,11 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
   }, preferences);
   await page.route(url => url.pathname.startsWith('/api/'), async route => {
     const { pathname, searchParams } = new URL(route.request().url());
+    const view = tableView(pathname, route.request().method(), () => route.request().postDataJSON());
+    if (view) {
+      await route.fulfill({ json: view });
+      return;
+    }
     const problemDetail = pathname.match(/^\/api\/v2\/reports\/security\.problems\/rows\/([12])\/detail$/);
     let body: unknown;
     let status = 200;

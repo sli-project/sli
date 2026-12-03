@@ -488,10 +488,14 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(false, 20, 20)]
-    [InlineData(true, 80, 0)]
+    [InlineData(false, true, null, 20, 20, false)]
+    [InlineData(true, true, null, 80, 0, false)]
+    [InlineData(true, true, "fixture-existing", 80, 0, false)]
+    [InlineData(true, true, "fixture-other", 80, 0, true)]
+    [InlineData(true, false, "fixture-other", 80, 0, true)]
     public async Task Brute_force_retained_sample_can_omit_all_real_failures(bool includeUnknown,
-        long attempts, long copiedRealFailures)
+        bool realFailuresInMiddle, string? snapshotAccount, long attempts, long copiedRealFailures,
+        bool cleanupWouldClose)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -515,7 +519,8 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
 
         if (includeUnknown)
             await AdmitBurst(0, 20, missing, "S-1-0-0", 2, 2);
-        await AdmitBurst(720, 20, wrongPassword, "S-1-5-21-100000001-200000002-300000003-1001", 3, 22);
+        await AdmitBurst(720, 20, realFailuresInMiddle ? wrongPassword : missing,
+            realFailuresInMiddle ? "S-1-5-21-100000001-200000002-300000003-1001" : "S-1-0-0", 3, 22);
         if (includeUnknown)
             await AdmitBurst(1440, 40, missing, "S-1-0-0", 4, 42);
 
@@ -544,6 +549,90 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
             Assert.Equal(copiedRealFailures, rows.GetInt64(2));
             Assert.Equal(includeUnknown ? 50 : 0, rows.GetInt64(3));
         }
+
+        await using (var admitted = new NpgsqlCommand("""
+            select count(*) from event_hot
+            where event_kind=4625 and method#>>'{$principals,TargetUserName}'=@account
+              and method#>>'{$principals,TargetUserSid}'='S-1-5-21-100000001-200000002-300000003-1001'
+              and outcome->>'SubStatus'='0xc000006a'
+            """, owner))
+        {
+            admitted.Parameters.AddWithValue("account", account);
+            Assert.Equal(realFailuresInMiddle ? 20L : 0L, await admitted.ExecuteScalarAsync(ct));
+        }
+
+        if (snapshotAccount is not null)
+        {
+            // The first directory collection is after the whole failure stream.
+            // The same SID can be present under a new name with no stored former alias.
+            await using var snapshot = new NpgsqlCommand("""
+                insert into ad_context_runs(run_id,source_pack_id,source_pack_version,domain_id,mode,
+                    observed_at_utc,bundle_sha256,status,completed_at)
+                values(@run,'sli.ad','1',1,'full',@observed,sha256('synthetic-bundle'::bytea),'completed',@completed);
+                insert into ad_context_sections(run_id,section_name,status,record_count)
+                values(@run,'directory_accounts','complete',1);
+                insert into storage_v2_entity_type(value) values('ad_user') on conflict(value) do nothing;
+                with entity as (
+                    insert into entities_v2(entity_type_id,natural_key,display_name,domain_id,
+                        first_seen_utc,last_seen_utc,source_core_sha256)
+                    select id,@name,@name,1,@observed,@observed,sha256(convert_to(@name,'UTF8'))
+                    from storage_v2_entity_type where value='ad_user'
+                    returning id
+                )
+                insert into ad_context_entity_aliases(entity_id,domain_id,alias_type,alias_value,
+                    normalized_value,first_seen_utc,last_seen_utc,source_run_id)
+                select id,1,alias.kind,alias.value,lower(alias.value),@observed,@observed,@run
+                from entity
+                cross join (values ('sam_account_name',@name),
+                    ('object_sid','S-1-5-21-100000001-200000002-300000003-1001')) alias(kind,value)
+                """, owner);
+            snapshot.Parameters.AddWithValue("run", Guid.NewGuid());
+            snapshot.Parameters.AddWithValue("observed", through);
+            snapshot.Parameters.AddWithValue("completed", through.AddSeconds(1));
+            snapshot.Parameters.AddWithValue("name", snapshotAccount);
+            await snapshot.ExecuteNonQueryAsync(ct);
+        }
+
+        await using var transaction = await owner.BeginTransactionAsync(ct);
+        await using (var cleanup = new NpgsqlCommand("""
+            with evidence_domain as (
+                select min(domain_id) as id from finding_event_copies337
+                where finding_id=@id
+                having count(distinct domain_id)=1
+            )
+            update findings f
+            set status='closed',status_reason='account_does_not_exist'
+            from evidence_domain d
+            where f.id=@id and f.rule_code='semantic.qw.password-brute-force'
+              and f.status in ('new','confirmed','repeated','active','review')
+              and exists (
+                  select 1 from ad_context_runs r
+                  join ad_context_sections s on s.run_id=r.run_id
+                  where r.domain_id=d.id
+                    and r.mode='full' and r.status='completed'
+                    and r.completed_at>(f.password_threshold_facts418->>'last_failure')::timestamptz
+                    and s.section_name='directory_accounts' and s.status='complete')
+              and not exists (
+                  select 1 from ad_context_entity_aliases a
+                  where a.domain_id=d.id
+                    and a.alias_type in ('sam_account_name','user_principal_name')
+                    and casefold(a.alias_value collate pg_catalog.pg_unicode_fast)
+                        =casefold((f.password_threshold_facts418->>'account') collate pg_catalog.pg_unicode_fast))
+              and not exists (
+                  select 1 from finding_event_copies337 c
+                  where c.finding_id=f.id
+                    and (case c.event_kind
+                        when 4625 then lower(c.outcome->>'SubStatus')='0xc0000064'
+                        when 4776 then lower(c.outcome->>'Status')='0xc0000064'
+                        when 4771 then lower(c.outcome->>'Status') in ('0x6','0x00000006')
+                    end) is not true)
+            returning status_reason
+            """, owner, transaction))
+        {
+            cleanup.Parameters.AddWithValue("id", finding.Id);
+            Assert.Equal(cleanupWouldClose ? "account_does_not_exist" : null, await cleanup.ExecuteScalarAsync(ct));
+        }
+        await transaction.RollbackAsync(ct);
         await fixture.AssertNoSqlErrorsAsync(ct);
 
         async Task AdmitBurst(int second, int count, string subStatus, string sid, int sequence, int firstRecordId)

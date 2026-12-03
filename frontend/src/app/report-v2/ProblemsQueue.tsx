@@ -192,7 +192,7 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
     if (initial.get("population") === "attention" || status === "new") return "open";
     return ["id", "entity_id", "cohort", "created_from", "created_to"].some((key) => initial.has(key)) ? "all" : "open";
   });
-  const route = new URLSearchParams(initialSearch ?? window.location.search);
+  const route = new URLSearchParams(router?.history.location.search ?? initialSearch ?? window.location.search);
   const [localDomain, setLocalDomain] = useState(initial.get("domain_id") ?? initial.get("domain") ?? "");
   const domain = router
     ? route.get("domain_id") ?? route.get("domain") ?? (route.get("scope") === "all" ? "" : String(definition.default_domain_id ?? ""))
@@ -210,9 +210,12 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
   const periodFields = useMemo(() => historicalLink ? undefined
     : workspacePeriodSearch(queuePath, { preset, from, to }, timeZone, refreshAt),
   [historicalLink, preset, from, to, refreshAt, timeZone]);
-  const [compact, setCompact] = useState(true);
-  const [fold, setFold] = useState(initial.get("fold") !== "false");
-  const [hidden, setHidden] = useState<string[]>([]);
+  const [localFold, setLocalFold] = useState<boolean>();
+  const fold = (!router ? localFold : undefined) ?? (route.get("collapse") !== "off" && route.get("fold") !== "false");
+  route.delete("fold");
+  if (fold) route.delete("collapse");
+  else route.set("collapse", "off");
+  const [tableSettingsTarget, setTableSettingsTarget] = useState<HTMLDivElement | null>(null);
   const [size, setSize] = useState(() => pageSizes.find((size) => String(size) === initial.get("limit")) ?? 50);
   const [sort, setSort] = useState<SortState>({ field: "severity", direction: "desc" });
   const [page, setPage] = useState<{ key: string; cursors: string[] }>({ key: "", cursors: [] });
@@ -423,21 +426,20 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
         items={views.map((item) => ({ key: item, label: t(`problems.queue.view.${item}`),
           count: asCount(counts[item]) === null ? undefined : formatNumber(Number(counts[item])) }))}
         onChange={changeView}/>
+      <Checkbox checked={fold} onChange={(event) => {
+        const next = event.target.checked;
+        if (next) route.delete("collapse");
+        else route.set("collapse", "off");
+        writeSearch(route);
+        if (!router) setLocalFold(next);
+        clearRows();
+      }}>{t("problems.queue.fold")}</Checkbox>
       <span>{t(fold ? "problems.queue.groupUnit" : "problems.queue.findingUnit")}</span>
-      <details className="sli-ds-table__columns">
-        <summary className="sli-ds-button">{t("problems.queue.tableSettings")}</summary>
-        <div>
-          <Checkbox checked={fold} onChange={(event) => { setFold(event.target.checked); clearRows(); }}>{t("problems.queue.fold")}</Checkbox>
-          <Select label={t("problems.queue.density")} value={compact ? "compact" : "standard"} onChange={(value) => setCompact(value === "compact")}
-            options={[{ value: "compact", label: t("problems.queue.compact") }, { value: "standard", label: t("problems.queue.standard") }]}/>
-          <div role="group" aria-label={t("table.columns")}>
-            {availableColumns.filter(({ key }) => !["select", "title"].includes(key)).map(({ key, label }) =>
-              <Checkbox key={key} checked={!hidden.includes(key)} onChange={(event) => setHidden((old) => event.target.checked ? old.filter((item) => item !== key) : [...old, key])}>{label}</Checkbox>)}
-          </div>
-        </div>
-      </details>
-      <Button aria-pressed={selected !== null} disabled={selected === null && !rows.length}
-        onClick={() => select(selected === null ? rows[0].id : null)}>{t(selected === null ? "problems.queue.details" : "problems.queue.closeDetails")}</Button>
+      <div className="sli-ds-header__actions">
+        <div ref={setTableSettingsTarget}/>
+        <Button aria-pressed={selected !== null} disabled={selected === null && !rows.length}
+          onClick={() => select(selected === null ? rows[0].id : null)}>{t(selected === null ? "problems.queue.details" : "problems.queue.closeDetails")}</Button>
+      </div>
     </form>
     {checked.length ? <div className="sli-ds-list-toolbar" role="group" aria-label={t("problems.queue.bulk")}>
       <span>{t("problems.queue.selected", { count: checked.length })}</span><div className="sli-ds-header__actions">
@@ -491,8 +493,11 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
       state={denied ? "denied" : list.isLoading ? "loading" : error ? "error" : "ok"}
       busy={list.isFetching && !list.isLoading} stateView={denied ? <ReportDenied reportKey={definition.key}/> : error ? <StateView state="error" detail={t("problems.queue.loadFailed")} onRetry={() => void list.refetch()}/> : undefined}
       tabs={controls}>
-      <div ref={queueTable} data-problems-queue-table><DataTable caption={definition.title} columns={availableColumns.filter(({ key }) => !hidden.includes(key))} rows={visibleRows} rowKey={(row) => String(row.id)}
-        onRowClick={(row) => select(row.id)} selectedKey={selected === null ? null : String(selected)} density={compact ? "compact" : "standard"} showFooter={false}
+      <div ref={queueTable} data-problems-queue-table><DataTable caption={definition.title}
+        columns={availableColumns.map((column) => ({ ...column, hiddenByDefault: ["select", "title"].includes(column.key) ? undefined : false }))}
+        rows={visibleRows} rowKey={(row) => String(row.id)} preferenceKey={definition.key} columnsControlTarget={tableSettingsTarget}
+        settingsLabel={t("problems.queue.tableSettings")} density="compact" densityOptions={["compact", "standard"]}
+        onRowClick={(row) => select(row.id)} selectedKey={selected === null ? null : String(selected)} showFooter={false}
         sort={sort} onSort={(field) => {
           setSort((current) => ({ field, direction: current.field === field && current.direction === "desc" ? "asc" : "desc" }));
           clearRows();

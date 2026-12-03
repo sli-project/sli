@@ -6,7 +6,11 @@ import { t } from "../i18n";
 import { type CellKind } from "./format";
 import { Checkbox } from "./Checkbox";
 import { Pager, type PageSize } from "./Pager";
+import { Button } from "./Primitives";
+import { TableDensity } from "./TableDensity";
 import { useDateFormatters } from "./useDateFormatters";
+import { useTableView } from "./useTableView";
+import type { TableView } from "../api/client";
 
 export type SortState = { field: string; direction: "asc" | "desc" };
 type TablePagination = {
@@ -18,6 +22,7 @@ type TablePagination = {
   onNext?: () => void;
   busy?: boolean;
 };
+type Density = NonNullable<TableView["density"]>;
 const LOCAL_PAGE_SIZES = [25, 50, 100, 200];
 
 export type TableColumn<Row> = {
@@ -45,7 +50,8 @@ export function DataTable<Row>({
   hasMore = false, loadingMore = false, onLoadMore, total: serverTotal, stickyHeader = true, pageScroll = false, pagination: serverPaging, showFooter = true,
   compact, density, expanded, afterRow, renderExpanded, toolbar, toolbarEnd, footerControls, wrapCells = false,
   pageSize: serverPageSize, localPagination, columnSample = resultRows, showEmptyColumns = false,
-  columnsControlTarget, rowGroup, rowDetail, expandedContent, emptyContent, renderExpandedRow,
+  columnsControlTarget, preferenceKey, densityOptions, inlineDensity, settingsLabel,
+  rowGroup, rowDetail, expandedContent, emptyContent, renderExpandedRow,
 }: {
   columns: TableColumn<Row>[];
   rows: Row[];
@@ -76,7 +82,11 @@ export function DataTable<Row>({
   footerControls?: ReactNode;
   wrapCells?: boolean | "all" | "words";
   compact?: boolean;
-  density?: "compact" | "comfortable" | "standard";
+  density?: Density;
+  preferenceKey?: string;
+  densityOptions?: readonly ["compact", "standard" | "comfortable"];
+  inlineDensity?: boolean;
+  settingsLabel?: string;
   expanded?: (row: Row) => ReactNode;
   afterRow?: (row: Row) => ReactNode;
   pageSize?: PageSize;
@@ -90,6 +100,11 @@ export function DataTable<Row>({
 } & ({ caption: string; labelledBy?: never } | { caption?: never; labelledBy: string })) {
   const { formatCell } = useDateFormatters();
   const [visibility, setVisibility] = useState<VisibilityState>({});
+  const toggleable = columns.filter((column) => column.hiddenByDefault !== undefined);
+  const saved = useTableView(toggleable.length || densityOptions ? preferenceKey : undefined);
+  const densityOverride = saved.view.density && densityOptions?.some((option) => option === saved.view.density) ? saved.view.density : undefined;
+  const tableDensity = densityOverride ?? density;
+  const isCompact = densityOverride ? densityOverride === "compact" && (compact ?? false) : compact;
   const [localSize, setLocalSize] = useState(50);
   const [localPage, setLocalPage] = useState(0);
   const page = Math.min(localPage, Math.max(0, Math.ceil(resultRows.length / localSize) - 1));
@@ -133,7 +148,9 @@ export function DataTable<Row>({
     const populated = !showEmptyColumns && columnSample.length ? columns.filter((column) => !emptyColumns.has(column.key)) : columns;
     return { content, displayed: populated.length ? populated : columns.slice(0, 1) };
   }, [columns, rows, columnSample, formatCell, dash, showEmptyColumns]);
-  const columnVisibility = Object.fromEntries(displayed.map((column) => [column.key, visibility[column.key] ?? !column.hiddenByDefault]));
+  const choices = preferenceKey ? saved.view.columns : visibility;
+  const columnVisibility = Object.fromEntries(displayed.map((column) => [column.key,
+    column.hiddenByDefault === undefined || (typeof choices?.[column.key] === "boolean" ? choices[column.key] : !column.hiddenByDefault)]));
   const defs = useMemo<ColumnDef<Row>[]>(() => displayed.map((column) => ({
     id: column.key,
     header: column.renderHeader ?? column.label,
@@ -143,21 +160,38 @@ export function DataTable<Row>({
     data: rows, columns: defs, getCoreRowModel: getCoreRowModel(), getRowId: (row) => rowKey(row),
     state: { columnVisibility }, manualSorting: true,
   });
-  const toggleable = columns.filter((column) => column.hiddenByDefault !== undefined);
   const visibleRows = table.getRowModel().rows;
   const columnCount = table.getVisibleLeafColumns().length;
 
-  const columnsControl = toggleable.length ? <details className="sli-ds-table__columns">
-      <summary className="sli-ds-button">{t("table.columns")}</summary>
-      <div role="group" aria-label={t("table.columns")}>
+  const densityControl = densityOptions ? <TableDensity compact={tableDensity ? tableDensity === "compact" : Boolean(compact)}
+    standard={densityOptions[1] === "standard"} disabled={saved.busy}
+    onChange={(next) => saved.update({ density: densityOptions[next ? 0 : 1] })}/> : null;
+  const columnsMenu = toggleable.length || densityControl ? <details className="sli-ds-table__columns">
+    <summary className="sli-ds-button">{settingsLabel ?? t("table.columns")}</summary>
+    <div>
+      {!inlineDensity ? densityControl : null}
+      {toggleable.length ? <div className="sli-ds-table__column-options" role="group" aria-label={t("table.columns")}>
         {toggleable.map((column) => <Checkbox key={column.key} checked={columnVisibility[column.key] ?? false}
-          disabled={!displayed.some((item) => item.key === column.key)} onChange={(event) => setVisibility({ ...visibility, [column.key]: event.target.checked })}>{column.label}</Checkbox>)}
-      </div>
-    </details> : null;
-  const columnsMenu = columnsControl && columnsControlTarget ? createPortal(columnsControl, columnsControlTarget) : columnsControl;
+          disabled={saved.busy || !displayed.some((item) => item.key === column.key)} onChange={(event) => {
+            const columns = { [column.key]: event.target.checked };
+            if (preferenceKey) saved.update({ columns });
+            else setVisibility((current) => ({ ...current, ...columns }));
+          }}>{column.label}</Checkbox>)}
+      </div> : null}
+      {preferenceKey ? <Button disabled={saved.busy} onClick={() => saved.update({ reset: true })}>{t("table.resetView")}</Button> : null}
+      {saved.error ? <div role="alert">{t(saved.error === "load" ? "table.viewLoadFailed" : "table.viewSaveFailed")}
+        {saved.error === "load" ? <Button onClick={saved.reload}>{t("state.retry")}</Button> : null}
+      </div> : null}
+    </div>
+  </details> : null;
+  const controls = <>{inlineDensity ? densityControl : null}{columnsMenu}</>;
+  const hasControls = Boolean(columnsMenu);
 
-  return <div className="sli-ds-table" data-wrap={wrapCells || undefined} data-compact={compact || undefined} data-density={density}>
-    {toolbar || toolbarEnd ? <div className="sli-ds-table__toolbar">{toolbar}{columnsMenu}{toolbarEnd}</div> : columnsMenu}
+  return <div className="sli-ds-table" data-wrap={wrapCells || undefined} data-compact={isCompact || undefined} data-density={tableDensity}>
+    {hasControls && columnsControlTarget ? createPortal(controls, columnsControlTarget) : null}
+    {toolbar || toolbarEnd || hasControls && !columnsControlTarget ? <div className="sli-ds-table__toolbar">
+      {toolbar}{!columnsControlTarget ? controls : null}{toolbarEnd}
+    </div> : null}
     <div className="sli-ds-table__scroll" data-sticky={stickyHeader && !pageScroll || undefined} data-page-scroll={pageScroll || undefined}>
       <table aria-labelledby={labelledBy} data-responsive={columns.some((column) => column.mobile === false) || undefined}>
         {caption ? <caption className="sli-ds-sr-only">{caption}</caption> : null}

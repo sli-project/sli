@@ -292,7 +292,9 @@ function AgentsContent() {
         : key === "silent" ? counts ? counts.silent - pendingFromOlderRead : groups.silent.length : groups[key].length) }))}
       onChange={(key) => { const next = quickFilters.find((item) => item === key); if (next) setQuickFilter(next); }}/>
     {inventory.isLoading ? <StateView state="loading"/> : inventory.isLoadingError ? <div><p role="alert">{t("agents.loadError")}</p><button className="sli-ds-button" onClick={() => void inventory.refetch()}>{t("state.retry")}</button></div>
-      : groups[filter].length ? <div className="sli-ds-report__views"><DataTable key={filter} localPagination columns={columns} rows={groups[filter]}
+      : groups[filter].length ? <div className="sli-ds-report__views"><DataTable key={filter} localPagination rows={groups[filter]}
+        preferenceKey="admin.agents" density="standard" densityOptions={["compact", "standard"]}
+        columns={columns.map((column) => ({ ...column, hiddenByDefault: column.key === "host_name" ? undefined : false }))}
         rowKey={(row) => "reason" in row ? `enrollment-${row.id}` : row.id} canActivateRow={(row) => !("reason" in row)}
         onRowClick={(row) => { action.reset(); setCardTab("status"); setSelectedId(row.id); }} selectedKey={selectedId} caption={t("agents.title")} footerControls={more}/></div>
       : more ?? (items.length || rejections.length ? <p>{t("agents.noMatches")}</p>

@@ -113,7 +113,7 @@ export function FileAuditAclTable({ acl, title, initialPageSize = 50, onPageSize
     <h2>{title}</h2>
     {common.length ? <small>{common.map(column => column.value!(aces[0])).join(" · ")}</small> : null}
     {!acl || acl.state === "missing" ? <p className="sli-file-audit__local-state">{t("file-audit.acl.not_read")}</p> : <>
-      <DataTable caption={title} columns={visibleColumns} rows={entries.slice(page * pageSize, (page + 1) * pageSize)}
+      <DataTable caption={title} preferenceKey="file-audit.acl" columns={visibleColumns} rows={entries.slice(page * pageSize, (page + 1) * pageSize)}
         rowKey={ace => String(ace.ordinal)} compact density="compact" showFooter={!shareLevel || entries.length > pageSize} wrapCells selectedKey={selected}
         onRowClick={toggle}
         renderExpandedRow={ace => <FileAuditAceDetails ace={ace}/>}
