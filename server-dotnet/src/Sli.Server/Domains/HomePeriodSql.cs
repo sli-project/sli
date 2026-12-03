@@ -357,9 +357,9 @@ internal static class HomePeriodSql
         with short_events as not materialized ({{source}}),
         counts as materialized (
             select date_bin(interval '1 hour',e.time_created_utc,@hour) as at,
-                   count(*) filter(where e.event_id=4625 and e.time_created_utc>=@from) as failed,
+                   sum(e.event_count) filter(where e.event_id=4625 and e.time_created_utc>=@from) as failed,
                    count(*) filter(where e.event_id=4624 and e.time_created_utc>=@from) as succeeded,
-                   count(*) filter(where e.event_id=4625) as all_failed
+                   sum(e.event_count) filter(where e.event_id=4625) as all_failed
             from short_events e
             where ({{scope}}) and e.event_id in (4624,4625) and e.time_created_utc<@to
             group by 1

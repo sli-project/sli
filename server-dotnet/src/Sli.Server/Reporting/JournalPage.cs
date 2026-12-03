@@ -138,6 +138,8 @@ internal static class JournalPage
                     matches.Add($"strpos({Fold(column)},{term})>0");
                 if (!searchCode.HasValue && accounts) foreach (string column in new[] { "event.actor", "event.target", "subjects.account", "subjects.initiator", "local_account.display_name", "address.value", "source_fields.workstation" })
                     matches.Add($"strpos({Fold(column)},{term})>0");
+                if (!searchCode.HasValue && accounts)
+                    matches.Add($"exists(select 1 from jsonb_array_elements(coalesce(event.fields->'failed_logon_samples','[]')) sample where strpos({Fold("sample->>'name'")},{term})>0)");
             }
             searchMatch = matches.Count > 0 ? string.Join(" or ", matches) : "false";
             if (!pairActions) sql.Predicates.Add(searchMatch);
@@ -190,6 +192,15 @@ internal static class JournalPage
             .Replace("from event_hot h where ", $"from event_hot h where h.time_created_utc>={from} and h.time_created_utc<{to} and {focus}", StringComparison.Ordinal)
             .Replace("from event_cold_facts h where ", $"from event_cold_facts h where h.time_created_utc>={from} and h.time_created_utc<{to} and {focus}", StringComparison.Ordinal)
             .Replace("from event_cold_daily d where ", "from event_cold_daily d where " + dateRange + dailyFocus, StringComparison.Ordinal);
+        if (security && technical && !workstation && options.Before is null && options.Expand is null
+            && options.SourceInstanceId is null && options.View is "all" or "authentication" or "failures"
+            && (await db.QueryAsync("select to_regclass('public.failed_logon_counts') is not null as present", [], ct))
+                .FirstOrDefault()?.Flag("present") == true)
+        {
+            string onlyFinding = options.Finding is { } linked
+                ? $"and c.finding_id={sql.Parameter(linked.Id)} and (c.server_id::text||':Security')=any({sql.Parameter(linked.Origins)})" : "";
+            source = $"({source})\nunion all\n{EntityShortSql.FailedLogonCounts(from, to, onlyFinding)}";
+        }
         string where = scope + (sql.Predicates.Count == 0 ? "" :
             (scope.Length > 0 ? " and " : " where ") + string.Join(" and ", sql.Predicates.Select(p => "(" + p + ")")));
         const string ScopedSource = """
@@ -208,13 +219,13 @@ internal static class JournalPage
             var totals = (await db.QueryAsync($"""
                 with short_events as ({source}),
                 scoped as (
-                    select event.event_id,{JournalOutcome("event.channel", "event.provider_name", "event.event_id", "event.outcome")} as result
+                    select event.event_id,event.event_count,{JournalOutcome("event.channel", "event.provider_name", "event.event_id", "event.outcome")} as result
                     {ScopedSource}
                     {where}
                 )
-                select count(*) as all_count,
-                       count(*) filter (where (event_id=any({sql.Parameter(Views["authentication"])}) or event_id=4740)
-                                        and result='failure') as failure_count
+                select coalesce(sum(event_count),0) as all_count,
+                       coalesce(sum(event_count) filter (where (event_id=any({sql.Parameter(Views["authentication"])}) or event_id=4740)
+                                        and result='failure'),0) as failure_count
                 from scoped
                 {(options.Result.Length > 0 ? "where result=" + sql.Parameter(options.Result) : "")}
                 """, sql.Values, ct)).Single();
@@ -275,6 +286,9 @@ internal static class JournalPage
                 select event.id,event.time_created_utc,event.event_id,event.domain_id,event.server_id,
                        event.actor,event.target,nullif(nullif(nullif(btrim(event.source),''),'-'),'—') as source,event.channel,event.provider_name,
                        event.day,event.event_count,event.first_seen_utc,event.last_seen_utc,event.summary_key,
+                       event.fields ? 'failed_logon_samples' as journal_failed_logon_count,
+                       event.fields->'failed_logon_samples' as journal_failed_logon_samples,
+                       event.fields->'failed_logon_finding_id' as journal_failed_logon_finding,
                        origin.computer as journal_computer,server.role as journal_server_role,
                        case when event.channel='System' and event.provider_name='Service Control Manager'
                            and event.event_id in (7035,7036,7040,7045)
@@ -625,6 +639,12 @@ internal static class JournalPage
             if (security)
                 foreach (string field in new[] { "day", "summary_key", "event_count", "first_seen_utc", "last_seen_utc", "journal_result" })
                     item[field] = row[field]?.DeepClone();
+            if (storedRow.Flag("journal_failed_logon_count"))
+            {
+                item["journal_failed_logon_count"] = true;
+                if (accounts) item["journal_failed_logon_samples"] = storedRow["journal_failed_logon_samples"]?.DeepClone();
+                if (identity && security && technical) item["_journal_failed_logon_finding"] = storedRow["journal_failed_logon_finding"]?.DeepClone();
+            }
             if (technical)
             {
                 item["journal_computer"] = JsonValue.Create(EventDetailProjection.DisplayName(row.Text("journal_computer")));

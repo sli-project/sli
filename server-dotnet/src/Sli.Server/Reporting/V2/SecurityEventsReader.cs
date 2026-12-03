@@ -191,10 +191,13 @@ public sealed class SecurityEventsReader(IAdReportStore store, ISemanticDatabase
         var counts = new Dictionary<string, Dictionary<string, long>>();
         bool truncated = false;
         await using var db = await database.OpenAsync(false, ct);
+        bool countFailures = (await db.QueryAsync("select to_regclass('public.failed_logon_counts') is not null as present", ct))
+            .FirstOrDefault()?.Flag("present") == true;
         foreach (long id in ids)
         {
             var dailyFilters = filters.Copy(); dailyFilters.Remove("event_db_id");
-            var query = AdSecurityQuery.Create(new("security", false, false, id, period, c.Paging.Limit, dailyFilters, null),cutoff:cutoff,useColdFacts:true,config:configuration);
+            var query = AdSecurityQuery.Create(new("security", false, false, id, period, c.Paging.Limit, dailyFilters, null),
+                cutoff:cutoff,useColdFacts:true,config:configuration,includeCountedFailures:countFailures);
             var rows = await db.QueryAsync(query.DailySql, ct, query.DailyArgs.Concat(new object?[] { c.Paging.Timezone }).ToArray());
             foreach (var row in rows.OfType<JsonObject>())
             {

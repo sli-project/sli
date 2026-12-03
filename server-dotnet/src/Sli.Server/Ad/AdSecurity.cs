@@ -204,7 +204,9 @@ public static class AdSecurity
             && (await AdJson.ReadAsync(db,
                 "select to_regprocedure('public.sli_audit_apply421(bigint,timestamptz)') is not null as available", ct))
                 .Single()["available"]!.GetValue<bool>();
-        var query = AdSecurityQuery.Create(request,config:config,maintenance:maintenance);
+        bool countFailures = request.Filters["changes_view"] is null && (await AdJson.ReadAsync(db,
+            "select to_regclass('public.failed_logon_counts') is not null as present", ct)).Single()["present"]?.GetValue<bool>() == true;
+        var query = AdSecurityQuery.Create(request,config:config,maintenance:maintenance,includeCountedFailures:countFailures);
         var rows = await AdJson.ReadAsync(db, query.SelectSql, ct, query.Args.ToArray());
         var counts = query.ChangeCounts ? rows[0] : null;
         if (counts is not null) rows = rows.Where(r => r["event_db_id"] is not null).ToList();

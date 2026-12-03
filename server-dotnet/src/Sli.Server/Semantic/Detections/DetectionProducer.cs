@@ -177,7 +177,8 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
             await sql.Execute(live ? "set local lock_timeout='20s'" : "set local lock_timeout='1s'", ct);
             var schema = (await sql.Rows("""
                 select to_regprocedure('public.write_password_threshold_pass517(jsonb,text,bigint,text,jsonb)') is not null as batched,
-                       to_regprocedure('public.password_threshold_pass519(jsonb,text,timestamptz,boolean)') is not null as lanes
+                       to_regprocedure('public.password_threshold_pass519(jsonb,text,timestamptz,boolean)') is not null as lanes,
+                       to_regclass('public.failed_logon_cleanup531') is not null as failed_logon_counts
                 """, ct)).Single();
             bool batched = schema.Flag("batched"), lanes = schema.Flag("lanes");
             if (live && !lanes) return 0;
@@ -201,6 +202,19 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                 var firstAt = D.Time(first);
                 var from = (live || cursor != 0 ? firstAt : now).AddSeconds(-policy.WindowSeconds);
                 var through = lanes ? D.Time(pass["last_at"]) : now;
+                IReadOnlyDictionary<string, PasswordAttacks.SprayContinuity>? continuity = null;
+                if (rule == PasswordAttacks.Spray && schema.Flag("failed_logon_counts"))
+                {
+                    var retained = await sql.Rows("select * from public.read_spray_continuity531(@scope,@now)", ct,
+                        ("scope", scope.Document), ("now", now));
+                    continuity = retained.ToDictionary(row => D.Text(row["entity_key"]), row => new PasswordAttacks.SprayContinuity(
+                        D.Text(row["episode_key"]), D.Time(row["first_at"]), D.Time(row["last_failure"])));
+                    foreach (var row in retained.Where(row => !row.Flag("history")))
+                    {
+                        var opening = D.Time(row["first_at"]).AddTicks(-10);
+                        if (opening < from) from = opening;
+                    }
+                }
                 var active = (await sql.Rows("select * from public.read_password_threshold_episodes418(@scope,@rule,@from)", ct,
                     ("scope", scope.Document), ("rule", rule), ("from", from.AddSeconds(-PasswordAttacks.QuietSeconds))))
                     .ToDictionary(row => D.Text(row["entity_key"]), row => PasswordAttacks.Episode.Read(D.Text(row["episode_key"]), row["facts"]!.AsObject()) with
@@ -226,7 +240,8 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                         ["occurred_at_utc"] = D.Stamp(after) }, ["heartbeat"] = D.Stamp(DateTimeOffset.UtcNow) });
                     if (page.Count < pageSize) break;
                 }
-                var signals = PasswordAttacks.Evaluate(scope, rule, policy, rows, cursor, active, now, prioritizeLive: batched);
+                var signals = PasswordAttacks.Evaluate(scope, rule, policy, rows, cursor, active, now,
+                    prioritizeLive: batched, excludeUnknown: schema.Flag("failed_logon_counts"), continuity: continuity);
                 if (live) signals = signals.Where(signal => D.Time(signal["occurred_at_utc"]) >= now - PasswordAttacks.LiveWindow);
                 // The episode locks are shared with the live lane only for its short commit.
                 // Losing a whole history pass to a one-second wait would cost far more.

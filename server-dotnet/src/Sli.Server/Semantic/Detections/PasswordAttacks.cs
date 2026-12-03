@@ -58,10 +58,16 @@ internal static class PasswordAttacks
         internal long Second => Row.At.ToUnixTimeSeconds();
     }
 
-    private static string Clean(string value) => value.Length <= 256 &&
+    internal static string Clean(string value) => value.Length <= 256 &&
         !value.Any(c => char.IsControl(c) || char.GetUnicodeCategory(c) == UnicodeCategory.Format) ? value.Trim() : "";
 
-    private static string? Client(string value)
+    internal static string? TargetName(string value)
+    {
+        string name = Clean(value);
+        return name is "" or "-" ? null : name;
+    }
+
+    internal static string? Client(string value)
     {
         if (!PasswordNative.StrictIp(value, out var address, out _)) return null;
         if (address!.IsIPv4MappedToIPv6) address = address.MapToIPv4();
@@ -71,8 +77,7 @@ internal static class PasswordAttacks
 
     private static Event? Normalize(DetectionRow row, long cursor)
     {
-        string name = Clean(row.Get("TargetUserName"));
-        if (name is "" or "-") return null;
+        if (TargetName(row.Get("TargetUserName")) is not { } name) return null;
         long domain = D.Number(row.Fields?["domain_id"]) ?? 0;
         string account = domain.ToString(CultureInfo.InvariantCulture) + '\0' + UnicodeCaseFold.Fold(name);
         return new(row, account, name, domain, Clean(row.Get("TargetDomainName")), Client(row.Get("IpAddress")),
@@ -94,14 +99,19 @@ internal static class PasswordAttacks
             facts["password_success"]!.GetValue<bool>(), facts);
     }
 
+    internal sealed record SprayContinuity(string Key, DateTimeOffset First, DateTimeOffset LastFailure);
+
     internal static IEnumerable<JsonObject> Evaluate(PasswordScope scope, string rule, PasswordThresholdPolicy policy,
         IReadOnlyList<DetectionRow> rows, long cursor, IReadOnlyDictionary<string, Episode> active, DateTimeOffset now,
-        bool prioritizeLive = false)
+        bool prioritizeLive = false, bool excludeUnknown = true,
+        IReadOnlyDictionary<string, SprayContinuity>? continuity = null)
     {
         bool spray = rule == Spray;
         var events = rows.Select(row => Normalize(row, cursor)).OfType<Event>();
         if (spray) events = events.Where(e => e.Address is not null && e.Row.EventId is 4624 or 4625);
-        else events = BruteEvents(events.Where(e => e.DomainId > 0 && !e.Name.EndsWith('$')), policy.WindowSeconds);
+        else events = BruteEvents(events.Where(e => e.DomainId > 0 && !e.Name.EndsWith('$') &&
+            (!excludeUnknown || !NoSuchUser(e.Row.EventId, D.Number(e.Row.Fields?["Status"]),
+                D.Number(e.Row.Fields?["SubStatus"])))), policy.WindowSeconds);
         IEnumerable<IGrouping<string, Event>> groups = events.GroupBy(e => spray ? e.Address! : e.Account);
         // Warm a live entity with its own history. Processing its late window
         // separately would split episodes or count the overlap twice.
@@ -112,12 +122,17 @@ internal static class PasswordAttacks
             string entity = spray ? D.Hash(JsonValue.Create(group.Key)) :
                 SemanticProposal.HashText(group.Key);
             active.TryGetValue(entity, out var episode);
+            var counted = continuity?.GetValueOrDefault(entity);
             var closedAt = episode?.ClosedAt;
             if (closedAt.HasValue) episode = null;
+            else if (episode is not null && counted is not null && episode.Key == counted.Key)
+                episode = episode with { LastFailure = Max(episode.LastFailure, counted.LastFailure),
+                    Last = Max(episode.Last, counted.LastFailure) };
             Episode? previousBurst = null;
             var window = new Queue<Event>();
             var reportedDomains = new List<string>(20);
             var members = new Dictionary<string, string>(StringComparer.Ordinal);
+            var memberAttempts = new Dictionary<string, long>(StringComparer.Ordinal);
             string memberKey = spray ? "account_members" : "address_members";
             string sampleKey = spray ? "accounts" : "addresses";
             var accounts = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -134,10 +149,15 @@ internal static class PasswordAttacks
             void RestoreMembers(JsonObject? facts)
             {
                 members.Clear();
-                foreach (var item in (facts?[memberKey] ?? facts?[sampleKey]) as JsonArray ?? [])
+                memberAttempts.Clear();
+                var savedMembers = (facts?[memberKey] ?? facts?[sampleKey]) as JsonArray ?? [];
+                var savedCounts = facts?["account_attempts"] as JsonArray;
+                for (int i = 0; i < savedMembers.Count; i++)
                 {
-                    string name = D.Text(item);
-                    members.TryAdd(spray ? UnicodeCaseFold.Fold(name) : name, name);
+                    string name = D.Text(savedMembers[i]);
+                    string key = spray ? UnicodeCaseFold.Fold(name) : name;
+                    if (members.TryAdd(key, name) && spray)
+                        memberAttempts.Add(key, savedCounts is not null && i < savedCounts.Count ? D.Number(savedCounts[i]) ?? 1 : 1);
                 }
             }
             RestoreMembers(episode?.Facts);
@@ -146,6 +166,11 @@ internal static class PasswordAttacks
             {
                 if (!e.Success && (spray || e.Address is not null))
                     members.TryAdd(spray ? UnicodeCaseFold.Fold(e.Name) : e.Address!, spray ? e.Name : e.Address!);
+                if (!e.Success && spray)
+                {
+                    string key = UnicodeCaseFold.Fold(e.Name);
+                    memberAttempts[key] = memberAttempts.GetValueOrDefault(key) + 1;
+                }
                 if (reportedDomains.Count < 20 && e.ReportedDomain is not ("" or "-") && !reportedDomains.Contains(e.ReportedDomain))
                     reportedDomains.Add(e.ReportedDomain);
                 if (!spray && e.Success)
@@ -176,8 +201,11 @@ internal static class PasswordAttacks
                 else facts["account"] = current.Facts["account"]?.DeepClone() ?? JsonValue.Create(window.LastOrDefault()?.Name ?? last!.Name);
                 string countKey = spray ? "account_count" : "address_count";
                 facts[countKey] = Math.Max(checked((int)(D.Number(current.Facts[countKey]) ?? 0)), members.Count);
-                facts[sampleKey] = D.Array(members.Values.Take(20), value => JsonValue.Create(value));
-                facts[memberKey] = D.Array(members.Values, value => JsonValue.Create(value));
+                var memberOrder = spray ? members.Keys.OrderByDescending(key => memberAttempts[key]).ThenBy(key => key, StringComparer.Ordinal).ToArray()
+                    : members.Keys.ToArray();
+                facts[sampleKey] = D.Array(memberOrder.Take(20), key => JsonValue.Create(members[key]));
+                facts[memberKey] = D.Array(memberOrder, key => JsonValue.Create(members[key]));
+                if (spray) facts["account_attempts"] = D.Array(memberOrder, key => JsonValue.Create(memberAttempts[key]));
                 var context = new JsonObject { ["policy"] = policy.Document, ["facts"] = facts };
                 string severity = !spray && current.Successful ? "critical" : "high";
                 var retained = firstRefs.Concat(recentRefs.TakeLast(successfulLogon is null ? 40 : 39));
@@ -232,6 +260,8 @@ internal static class PasswordAttacks
                     episode = previousBurst is { } open
                         ? open with { LastFailure = qualifying[^1].Row.At, Last = qualifying[^1].Row.At, Attempts = open.Attempts + count }
                         : new(seed, first.Row.At, qualifying[^1].Row.At, qualifying[^1].Row.At, count, false, new());
+                    if (counted is not null && episode.First == counted.First && episode.LastFailure <= counted.LastFailure)
+                        episode = episode with { Key = counted.Key, LastFailure = counted.LastFailure, Last = counted.LastFailure };
                     RestoreMembers(episode.Facts);
                     foreach (var failed in qualifying) Keep(failed);
                 }
@@ -249,6 +279,14 @@ internal static class PasswordAttacks
     }
 
     private static DateTimeOffset Max(DateTimeOffset a, DateTimeOffset b) => a > b ? a : b;
+
+    internal static bool NoSuchUser(int eventId, long? status, long? subStatus) => eventId switch
+    {
+        4625 => subStatus == 0xc0000064,
+        4776 => status == 0xc0000064,
+        4771 => status == 0x6,
+        _ => false
+    };
 
     private static IEnumerable<Event> BruteEvents(IEnumerable<Event> events, int windowSeconds)
     {
@@ -296,19 +334,23 @@ internal static class PasswordAttacks
         var reported = facts["reported_domains"] as JsonArray;
         long? domain = D.Number(facts["domain_id"]);
         var members = facts[spray ? "account_members" : "address_members"] as JsonArray;
+        var memberAttempts = facts["account_attempts"] as JsonArray;
         int memberField = members is null ? 0 : 1;
         bool legacy = facts.Count == 9 && reported is null && domain is null;
         bool newFacts = reported is { Count: <= 20 } && reported.All(value => D.Text(value) is { Length: > 0 } text && Clean(text) == text) &&
-            (spray ? facts.Count == 10 + memberField && domain is null : facts.Count == 11 + memberField && domain > 0 &&
+            (spray ? facts.Count == 10 + memberField + (memberAttempts is null ? 0 : 1) && domain is null : facts.Count == 11 + memberField && domain > 0 &&
                 SemanticProposal.HashText(domain.Value.ToString(CultureInfo.InvariantCulture) + '\0' + UnicodeCaseFold.Fold(subject)) ==
                 D.Text(signal["entity_key"]));
         bool validMembers = members is null || members.Count <= total && names.Select(D.Text).SequenceEqual(members.Take(20).Select(D.Text)) &&
             members.All(value => D.Text(value) is { Length: > 0 } text && (spray ? Clean(text) == text : Client(text) == text)) &&
             members.Select(value => spray ? UnicodeCaseFold.Fold(D.Text(value)) : D.Text(value)).Distinct(StringComparer.Ordinal).Count() == members.Count;
+        bool validAttempts = memberAttempts is null || spray && members?.Count == memberAttempts.Count &&
+            memberAttempts.All(value => D.Number(value) is > 0 and var count && count <= attempts) &&
+            memberAttempts.Sum(value => (decimal)(D.Number(value) ?? 0)) <= attempts;
         D.Require(context.Count == 2 && (legacy || newFacts) && facts["version"]!.GetValue<int>() == 1 &&
             JsonNode.DeepEquals(DetectionSignal.Execution(signal), Execution(scope, rule, policy)) &&
             scope.PluginId == "sli.windows.ad-dc" && scope.CollectionScopeId == "" && refs.Length <= 50 && refs.All(r => r.Kind == "core_event") &&
-            attempts >= (spray ? policy.SprayAccounts : policy.BruteAttempts) && names.Count == Math.Min(total, 20) && validMembers &&
+            attempts >= (spray ? policy.SprayAccounts : policy.BruteAttempts) && names.Count == Math.Min(total, 20) && validMembers && validAttempts &&
             total >= 0 && total <= attempts && names.All(n => Clean(D.Text(n)) is { Length: > 0 }) && subject.Length > 0 && Clean(subject) == subject &&
             (!spray || Client(subject) == subject && D.Hash(JsonValue.Create(subject)) == D.Text(signal["entity_key"])) &&
             D.Time(facts["first"]) <= D.Time(facts["last_failure"]) && D.Time(facts["last_failure"]) <= D.Time(facts["last"]) &&

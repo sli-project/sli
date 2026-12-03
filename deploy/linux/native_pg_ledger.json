@@ -1,4 +1,6 @@
 {
+  "format": 1,
+  "hash_mode": "sha256-lf",
   "files": {
     "config/postgres_baseline/baseline.sql": "7cb47b29f7b63aa756e276ca27d42dc094132334888282a4c400df3318a4ab4a",
     "config/postgres_baseline/manifest.json": "2fed5150cf01ea4172643977228027a693ae7e1b946b3af214ed426b16c4a21e",
@@ -711,9 +713,9 @@
     "config/postgres_migrations/523_password_queue_historical_projection.sql": "ff0529ba0065da7338d090e16be16e7a2c65f9d8ba96919df253ce1a48f45f02",
     "config/postgres_migrations/524_short_event_retirement.rollback.sql": "d92714c7f0255e729c2bbb30af9523819abede2b3430f4e479d92191873e87fa",
     "config/postgres_migrations/524_short_event_retirement.sql": "734bff8546770f131b11e258fcea5b3944c10b72eadba9815164fbbf1f086910",
+    "config/postgres_migrations/531_failed_logon_counts.rollback.sql": "22a75a0afdcf33da79a1768065ba62e1eda9176cd4c663029493583cf411e358",
+    "config/postgres_migrations/531_failed_logon_counts.sql": "b05a26029765e49668dd669d8e785cc82a6ee65804f844dabc3b45417b32d37f",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
-  },
-  "format": 1,
-  "hash_mode": "sha256-lf"
+  }
 }

@@ -39,6 +39,8 @@ internal static class EventSearchProjection
     }
     internal static string GroupKey(SearchEvent ev)
     {
+        if (ev.SummaryKey is { } summary)
+            return EventSearchPolicy.Hash(new JsonObject { ["version"]="evsearch.group.v1",["summary"]=summary });
         if(ev.Fields["group_identity_complete"]?.ToString()!="true" || !EventSearchPolicy.GroupFields.All(ev.Fields.ContainsKey))
             return EventSearchPolicy.Hash(new JsonObject { ["version"]="evsearch.group.v1",["singleton"]=ev.Id });
         var identity=new JsonObject(); foreach(string f in EventSearchPolicy.GroupFields) identity[f]=ev.Fields[f]?.DeepClone();

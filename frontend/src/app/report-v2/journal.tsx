@@ -59,6 +59,8 @@ type JournalRow = {
   findingId: string;
   changeDomain: string;
   summary: boolean;
+  failedLogonCount: boolean;
+  sampleNames: { name: string; count: number }[];
   groupKey?: string;
   memberPage?: number;
 };
@@ -78,6 +80,10 @@ function decode(row: Record<string, unknown>): JournalRow {
   const rawLogonType = value("logon_type");
   const logonType = logonTypeCodes.find((type) => type === rawLogonType);
   const count = typeof row.event_count === "number" ? row.event_count : 1;
+  const sampleNames = Array.isArray(row.journal_failed_logon_samples)
+    ? row.journal_failed_logon_samples.filter((sample): sample is { name: string; count: number } =>
+      sample != null && typeof sample.name === "string" && typeof sample.count === "number")
+    : [];
   let title = messages?.title_text?.code === "events.unknown_type" ? "" : value("title_text");
   if (action === "failed_logon" || action === "privileged_logon") title = journalText(`action.${action}`);
   else if (kerberos && title) title = journalText(`event.${kerberos}`);
@@ -93,6 +99,7 @@ function decode(row: Record<string, unknown>): JournalRow {
     first: value("first_seen_utc"), last: value("last_seen_utc"),
     count, sourceCount: typeof row.journal_source_count === "number" ? row.journal_source_count : count,
     summary: Boolean(value("day") && value("summary_key")),
+    failedLogonCount: row.journal_failed_logon_count === true, sampleNames,
     expandable: row.journal_expandable === true,
     service: value("journal_service_name"),
     account, reportedAccount: reportedAccount === "S-1-0-0" ? "" : reportedAccount,
@@ -164,12 +171,17 @@ function resultLabel(value: string) {
 }
 
 function eventName(row: JournalRow) {
+  if (row.failedLogonCount) {
+    const source = row.address || row.workstation;
+    return source ? journalText("unknown_account_attempts_source", { count: formatNumber(row.count), source })
+      : journalText("unknown_account_attempts", { count: formatNumber(row.count) });
+  }
   const title = row.title || journalText("unknown_type");
   return row.summary ? `${journalText("summary")} · ${title}` : title;
 }
 
 function eventTitle(row: JournalRow) {
-  return row.count > 1 ? <>{eventName(row)}{" "}<span>×{formatNumber(row.sourceCount)}</span></> : eventName(row);
+  return !row.failedLogonCount && row.count > 1 ? <>{eventName(row)}{" "}<span>×{formatNumber(row.sourceCount)}</span></> : eventName(row);
 }
 
 function eventTime(row: JournalRow, zone: string, details = false, showDate = false) {
@@ -287,7 +299,7 @@ function JournalDetail({ row, params, zone, onClose, onSelect, onExpand, inline,
     { label: journalText("occurrences"), text: row.count > 1 ? formatNumber(row.count) : "" },
     { label: journalText("columns.channel.label"), text: row.channel },
   ].filter((fact) => fact.text);
-  const title = `${eventName(row)}${row.count > 1 ? ` ×${formatNumber(row.sourceCount)}` : ""}`;
+  const title = `${eventName(row)}${!row.failedLogonCount && row.count > 1 ? ` ×${formatNumber(row.sourceCount)}` : ""}`;
   const stamp = new Date(row.last || row.time);
   const offset = Number.isFinite(stamp.getTime()) && (zone === "browser" || isValidTimeZone(zone)) ? formatClockWithOffset(stamp, zone).zone : "";
   const when = eventTime(row, zone, true);
@@ -299,6 +311,11 @@ function JournalDetail({ row, params, zone, onClose, onSelect, onExpand, inline,
       <CopyFactsButton text={[title, when, ...facts.map((fact) => `${fact.label} · ${fact.text}`)].join("\n")}/>
     </>}>
     <FactList facts={facts.map((fact) => ({ label: fact.label, value: fact.value ?? fact.text }))}/>
+    {row.sampleNames.length > 0 ? <DataTable caption={journalText("sample_names")} compact rows={row.sampleNames}
+      rowKey={(sample) => sample.name} columns={[
+        { key: "name", label: journalText("account"), render: (sample) => sample.name },
+        { key: "count", label: journalText("occurrences"), render: (sample) => formatNumber(sample.count) },
+      ]}/> : null}
     {related.length ? <EarlierJournalEvents items={related} zone={zone} onSelect={onSelect}/> : null}
     {earlier.isError || earlier.data?.state === "error" ? <div role="alert">{journalText("before_failed")}{" "}<Button onClick={() => void earlier.refetch()}>{t("state.retry")}</Button></div> : null}
     {onExpand ? <Button onClick={onExpand}>{journalText("source_count", { count: formatNumber(row.sourceCount) })}</Button> : null}
@@ -528,7 +545,7 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
         {row.expandable && row.id ? <Button variant="ghost" icon={expanded === row.key ? "chevron-down" : "chevron"}
           aria-label={journalText(expanded === row.key ? "fold" : "expand")} aria-expanded={expanded === row.key}
           onClick={(event) => { event.stopPropagation(); setExpanded(expanded === row.key ? null : row.key); }}/> : null}
-        <span title={row.title || undefined}>{eventTitle(row)}{row.service ? " · " + row.service : ""}</span>
+        <span title={row.failedLogonCount ? eventName(row) : row.title || undefined}>{eventTitle(row)}{row.service ? " · " + row.service : ""}</span>
         {row.code ? row.id && row.count === 1 && !row.expandable
           ? <a href={eventHref(row)} onClick={rememberEventReturn}>{row.code}</a>
           : <span className="sli-ds-muted">{row.code}</span> : null}
