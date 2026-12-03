@@ -1,13 +1,10 @@
 using System.Diagnostics;
-using System.Security.Cryptography;
-using System.Security.Cryptography.X509Certificates;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Npgsql;
-using Sli.Server.Agents.Consumer;
 using Sli.Server.Semantic;
 using Sli.Server.Semantic.Detections;
 using Sli.Server.Semantic.Password;
@@ -29,23 +26,11 @@ public sealed partial class AdDcImportPerformanceTests
         int hours = VolumeSetting("SLI_VOLUME_LAST_DAY_HOURS", 24, 3, 24);
         string root = PostCollectionPostgres.Repository();
         using var environment = new SemanticProducerPostgresTests.Admission();
-        environment.Set("SLI_PLUGIN_LOCK_DIR", Path.Combine(root, "config/plugin_packages/v3"));
-        environment.Set("SLI_PLUGIN_RUNTIME_DIR", null);
         await using var fixture = new SqlPostgresFixture();
         await fixture.InstallAsync(ct, throughVersion: null);
-        environment.Set("ADLOG_POSTGRES_IMPORT_QUEUE_LOCK", Path.Combine(fixture.Pg.Root, "postgres-import.queue.lock"));
         await using var owner = await fixture.Pg.OpenAsync(ct);
         await using var probe = await fixture.Pg.OpenAsync(ct);
-        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        using var certificate = new CertificateRequest("CN=synthetic", key, HashAlgorithmName.SHA256)
-            .CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(7));
-        await SeedAsync(owner, fixture.Pg.Root, certificate, ct, authorizationLifetime: TimeSpan.FromDays(7));
-        await PostCollectionPostgres.Sql(owner, "insert into log_sources(name) values('System') on conflict do nothing", ct);
-        string catalog = Path.Combine(root, "config/event_catalog.json");
-        await using var storage = DirectAdDcRuntime.TryCreate(
-            name => name == "ADLOG_STORAGE_V2_WORKER_DSN" ? fixture.Dsn("sli_storage_login") : null,
-            _ => throw new InvalidOperationException(), catalog);
-        Assert.NotNull(storage);
+        await using var ingest = await VolumeIngest.CreateAsync(fixture, owner, environment, ct);
         await using var app = new NpgsqlConnection(fixture.Dsn("adlog_user"));
         await app.OpenAsync(ct);
         await using (var command = new NpgsqlCommand("""
@@ -56,7 +41,6 @@ public sealed partial class AdDcImportPerformanceTests
             command.Parameters.AddWithValue("agent", Agent);
             Assert.Equal(true, await command.ExecuteScalarAsync(ct));
         }
-        var ingest = new VolumeIngest(owner, app, storage.Worker, catalog);
         var before = await RelationSizesAsync(owner, ct);
         // Keep historical campaigns outside the live probe's quiet window at any ingest speed.
         var end = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow
@@ -149,7 +133,9 @@ public sealed partial class AdDcImportPerformanceTests
                    count(distinct method#>>'{$principals,TargetUserName}')
                        filter (where event_kind=4625 and outcome->>'SubStatus'='0xc0000064')
             from event_hot where event_kind in (4625,4776) and source_sha256 is not null;
-            select coalesce(sum(attempts),0)::bigint from public.failed_logon_counts where event_kind in (4625,4776);
+            select coalesce(sum(attempts),0)::bigint,
+                   coalesce(sum(attempts) filter (where event_kind=4776),0)::bigint
+            from public.failed_logon_counts where event_kind in (4625,4776);
             select count(distinct source) filter (where event_kind=4625),
                    count(distinct source) filter (where event_kind=4776)
             from (
@@ -172,6 +158,7 @@ public sealed partial class AdDcImportPerformanceTests
         Assert.True(await rows.NextResultAsync(ct));
         Assert.True(await rows.ReadAsync(ct));
         Assert.Equal(expected[4625] + expected[4776] - wrongPasswords, storedUnknown + rows.GetInt64(0));
+        Assert.Equal(expected[4776], rows.GetInt64(1));
         Assert.True(await rows.NextResultAsync(ct));
         Assert.True(await rows.ReadAsync(ct));
         Assert.Equal(78, rows.GetInt64(0));
