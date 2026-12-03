@@ -419,6 +419,74 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
         await fixture.AssertNoSqlErrorsAsync(ct);
     }
 
+    [Theory]
+    [InlineData(false, 10)]
+    [InlineData(true, 11)]
+    public async Task Evaluation_before_expiry_of_a_live_spray_depends_on_history_progress(bool historyHasOpenedEpisode, long expectedTotal)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var start = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()).AddMinutes(-22);
+        const string address = "192.0.2.11";
+        var initial = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            eventKinds: Enumerable.Repeat(4625, 10).ToArray(),
+            nativeTimestamps: Enumerable.Range(0, 10).Select(i => D.Stamp(start.AddSeconds(i))).ToArray(),
+            nativeAccounts: Enumerable.Range(0, 10).Select(i => $"synthetic-spray-{i}").ToArray(),
+            nativeAddresses: Enumerable.Repeat(address, 10).ToArray());
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, initial, ct);
+        await PostCollectionPostgres.Sql(owner,
+            "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var scope = await Scope(worker, ct);
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, start.AddSeconds(-1), ct);
+        if (historyHasOpenedEpisode)
+            await Pass(runtime, worker, scope, PasswordAttacks.Spray, start.AddSeconds(10), ct);
+        else
+        {
+            int liveJobs = await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Spray,
+                start.AddSeconds(10), ct, live: true);
+            Assert.Equal(1, liveJobs);
+            await Publish(runtime, worker, liveJobs, ct);
+        }
+
+        var original = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        Assert.Equal(10, original.Facts.Number("attempts"));
+        Assert.Equal(10, original.Facts.Number("account_count"));
+        await using var status = new NpgsqlCommand("select status from public.findings where id=@id", owner);
+        status.Parameters.AddWithValue("id", original.Id);
+        Assert.Equal("new", await status.ExecuteScalarAsync(ct));
+        var failureAt = start.AddMinutes(19);
+        Assert.True(D.Time(original.Facts["first"]) <= failureAt);
+        Assert.Equal(1131, (failureAt - D.Time(original.Facts["last_failure"])).TotalSeconds);
+
+        var continuation = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            occurredAt: failureAt, eventKinds: [4625], nativeAccounts: ["synthetic-missing"], nativeAddresses: [address],
+            nativeTargetSids: ["S-1-0-0"], nativeFailureSubStatus: "0xc0000064",
+            registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
+            packetId: Guid.NewGuid(), sequence: 2, firstRecordId: 11);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, continuation, ct);
+
+        // Evaluate before expiry. For a live-only episode, neither lane has
+        // history state and the opening burst is outside both read windows.
+        var evaluateAt = failureAt.AddSeconds(1);
+        if (!historyHasOpenedEpisode)
+            Assert.Equal(0, await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Spray,
+                evaluateAt, ct, live: true));
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, evaluateAt, ct);
+        await using var expire = new NpgsqlCommand("select public.expire_password_campaigns444()", worker);
+        Assert.Equal(historyHasOpenedEpisode ? 0 : 1, await expire.ExecuteScalarAsync(ct));
+        Assert.Equal(historyHasOpenedEpisode ? "new" : "closed", await status.ExecuteScalarAsync(ct));
+        var result = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        Assert.Equal(original.Id, result.Id);
+        Assert.Equal(expectedTotal, result.Facts.Number("attempts"));
+        Assert.Equal(expectedTotal, result.Facts.Number("account_count"));
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
     [Fact]
     public async Task Spray_publishes_130_accounts_and_survives_three_hours_and_restart()
     {

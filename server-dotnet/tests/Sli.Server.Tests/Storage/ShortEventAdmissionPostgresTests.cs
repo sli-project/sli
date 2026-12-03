@@ -55,7 +55,7 @@ public sealed class ShortEventAdmissionPostgresTests
         Guid? packetId = null, int sequence = 1, int firstRecordId = 1, string hostName = "dc.example.test",
         IReadOnlyDictionary<string, string>? nativeFields = null, string? eventChannel = null,
         DateTimeOffset[]? allocatedAt = null, string[]? nativeTargetSids = null, bool history = false, string[]? nativeWorkstations = null, int? nativeVersion = null,
-        string[]? nativeDomains = null)
+        string[]? nativeDomains = null, string nativeFailureSubStatus = "0xc000006a")
     {
         var agent = registered?.Agent ?? Agent; var host = registered?.Host ?? hostId ?? Agent;
         var packet = packetId ?? Packet;
@@ -72,7 +72,8 @@ public sealed class ShortEventAdmissionPostgresTests
             string fields = powershell ? "<Data Name='ScriptBlockText'>vssadmin delete shadows /all /quiet</Data>"
                 : "<Data Name='TargetUserSid'>S-1-5-21-100000001-200000002-300000003-1001</Data><Data Name='TargetUserName'>synthetic-user</Data><Data Name='TargetDomainName'>example.test</Data><Data Name='LogonType'>3</Data><Data Name='IpAddress'>192.0.2.1</Data>";
             if(eventKinds is not null) fields += kind switch {
-                4625 => "<Data Name='Status'>0xc000006d</Data><Data Name='SubStatus'>0xc000006a</Data>",
+                4625 => "<Data Name='Status'>0xc000006d</Data>" +
+                    new XElement("Data", new XAttribute("Name", "SubStatus"), nativeFailureSubStatus).ToString(SaveOptions.DisableFormatting),
                 4776 => "<Data Name='Status'>0xc000006a</Data><Data Name='Workstation'>client.example.test</Data>",
                 4769 => $"<Data Name='Status'>0x0</Data><Data Name='TicketEncryptionType'>0x17</Data><Data Name='ServiceName'>HTTP/service{natives.Count}.example.test</Data>",
                 _ => ""
