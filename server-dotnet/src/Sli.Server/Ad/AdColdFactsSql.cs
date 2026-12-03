@@ -11,11 +11,14 @@ internal static class AdColdFactsSql
 
     // Individual reads share the retention boundary and routing identity with
     // the event reader. Daily authentication groups remain explicitly marked.
-    internal static string Joins(IConfiguration? config = null, bool authentication = false, bool includeRecordId = false)
+    internal static string Joins(IConfiguration? config = null, bool authentication = false, bool includeRecordId = false,
+        string? countedFailures = null)
     {
         string boundary = "timestamptz '" + EventReadService.ShortBoundary(config).ToString("O",CultureInfo.InvariantCulture) + "'";
         const string signIn = "s.event_id in (4624,4625,4771,4776)";
         string target = $"(case when {signIn} then s.actor else s.target end)";
+        string source = EntityShortSql.Source(boundary, daily:authentication, includeRecordId:includeRecordId);
+        if (countedFailures is not null) source += "\nunion all\n" + countedFailures;
         return $"""
             from (select s.*,
                 0::bigint as channel_id,0::bigint as provider_id{(includeRecordId ? "" : ",null::bigint as event_record_id")},
@@ -27,7 +30,7 @@ internal static class AdColdFactsSql
                 case when {target} ilike 'S-1-%' then {target} end as target_user_sid,
                 case when {target} not ilike 'S-1-%' then {target} end as target_user_name,
                 s.source as ip_address,null::text as workstation_name
-              from ({EntityShortSql.Source(boundary, daily:authentication, includeRecordId:includeRecordId)}) s) event
+              from ({source}) s) event
             join servers server on server.id=event.server_id and server.domain_id=event.domain_id
             cross join lateral (select event.channel as value) channel
             cross join lateral (select event.provider_name as value) provider

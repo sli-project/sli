@@ -194,7 +194,8 @@ public sealed class SecurityEventsReader(IAdReportStore store, ISemanticDatabase
         foreach (long id in ids)
         {
             var dailyFilters = filters.Copy(); dailyFilters.Remove("event_db_id");
-            var query = AdSecurityQuery.Create(new("security", false, false, id, period, c.Paging.Limit, dailyFilters, null),cutoff:cutoff,useColdFacts:true,config:configuration);
+            var query = AdSecurityQuery.Create(new("security", false, false, id, period, c.Paging.Limit, dailyFilters, null),
+                cutoff:cutoff,useColdFacts:true,config:configuration,includeCountedFailures:true);
             var rows = await db.QueryAsync(query.DailySql, ct, query.DailyArgs.Concat(new object?[] { c.Paging.Timezone }).ToArray());
             foreach (var row in rows.OfType<JsonObject>())
             {

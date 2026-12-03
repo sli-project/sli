@@ -55,7 +55,7 @@ public sealed class ShortEventAdmissionPostgresTests
         Guid? packetId = null, int sequence = 1, int firstRecordId = 1, string hostName = "dc.example.test",
         IReadOnlyDictionary<string, string>? nativeFields = null, string? eventChannel = null,
         DateTimeOffset[]? allocatedAt = null, string[]? nativeTargetSids = null, bool history = false, string[]? nativeWorkstations = null, int? nativeVersion = null,
-        string[]? nativeDomains = null)
+        string[]? nativeDomains = null, string nativeFailureSubStatus = "0xc000006a", string nativeCredentialStatus = "0xc000006a")
     {
         var agent = registered?.Agent ?? Agent; var host = registered?.Host ?? hostId ?? Agent;
         var packet = packetId ?? Packet;
@@ -72,8 +72,10 @@ public sealed class ShortEventAdmissionPostgresTests
             string fields = powershell ? "<Data Name='ScriptBlockText'>vssadmin delete shadows /all /quiet</Data>"
                 : "<Data Name='TargetUserSid'>S-1-5-21-100000001-200000002-300000003-1001</Data><Data Name='TargetUserName'>synthetic-user</Data><Data Name='TargetDomainName'>example.test</Data><Data Name='LogonType'>3</Data><Data Name='IpAddress'>192.0.2.1</Data>";
             if(eventKinds is not null) fields += kind switch {
-                4625 => "<Data Name='Status'>0xc000006d</Data><Data Name='SubStatus'>0xc000006a</Data>",
-                4776 => "<Data Name='Status'>0xc000006a</Data><Data Name='Workstation'>client.example.test</Data>",
+                4625 => "<Data Name='Status'>0xc000006d</Data>" +
+                    new XElement("Data", new XAttribute("Name", "SubStatus"), nativeFailureSubStatus).ToString(SaveOptions.DisableFormatting),
+                4776 => new XElement("Data", new XAttribute("Name", "Status"), nativeCredentialStatus).ToString(SaveOptions.DisableFormatting) +
+                    "<Data Name='Workstation'>client.example.test</Data>",
                 4769 => $"<Data Name='Status'>0x0</Data><Data Name='TicketEncryptionType'>0x17</Data><Data Name='ServiceName'>HTTP/service{natives.Count}.example.test</Data>",
                 _ => ""
             };
@@ -114,24 +116,34 @@ public sealed class ShortEventAdmissionPostgresTests
             seed.Parameters.AddWithValue("rows",NpgsqlDbType.Jsonb,natives.ToJsonString()); await seed.ExecuteNonQueryAsync(ct);
         }
         var result = new List<ShortEventRow>();
+        var allocations = new JsonArray();
         foreach (var node in natives) {
             var native = node!.AsObject(); long id = 900000+native["record_id"]!.GetValue<long>();
-            byte[] hash = Convert.FromHexString(DirectEventIdentity.Hash(native));
-            await using var identity = new NpgsqlCommand("""
-                insert into storage_v2_event_identity_allocations(id,server_id,channel_id,event_record_id,time_created_utc,normalized_hash,allocated_at)
-                    select @id,@server,id,@record,@time,@hash,coalesce(@allocated,now()) from storage_v2_channel where value=@channel;
-                insert into event_source_representations_v2(event_id,normalized_hash,identity_version,canonical_hash,representation,representation_sha256)
-                    values(@id,@hash,2,@hash,@row,@digest);
-                """,db);
-            identity.Parameters.AddWithValue("id",id); identity.Parameters.AddWithValue("record",native["record_id"]!.GetValue<long>());
-            identity.Parameters.AddWithValue("server",server);
-            identity.Parameters.AddWithValue("time",DirectEventTime.Utc(native["time_created"]!.GetValue<string>()));
-            identity.Parameters.AddWithValue("channel",channel); identity.Parameters.AddWithValue("hash",hash);
-            identity.Parameters.AddWithValue("allocated",NpgsqlDbType.TimestampTz,(object?)allocatedAt?[result.Count] ?? DBNull.Value);
-            identity.Parameters.AddWithValue("row",NpgsqlDbType.Jsonb,native.ToJsonString());
-            identity.Parameters.AddWithValue("digest",SHA256.HashData(Encoding.UTF8.GetBytes(SourceJson.SerializeSorted(native))));
-            await identity.ExecuteNonQueryAsync(ct);
+            allocations.Add(new JsonObject {
+                ["id"] = id, ["record_id"] = native["record_id"]!.DeepClone(),
+                ["at"] = DirectEventTime.Utc(native["time_created"]!.GetValue<string>()),
+                ["hash"] = DirectEventIdentity.Hash(native), ["representation"] = native.DeepClone(),
+                ["digest"] = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(SourceJson.SerializeSorted(native)))),
+                ["allocated"] = allocatedAt is null ? null : JsonValue.Create(allocatedAt[result.Count]),
+            });
             result.Add(ShortEventRow.Create(id,domain,native,Direct4624Projection.Create(native),server)! with { PacketId=packet,PacketOrdinal=result.Count });
+        }
+        await using (var identity = new NpgsqlCommand("""
+            with source as materialized (
+                select id,record_id,at,decode(hash,'hex') as hash,representation,decode(digest,'hex') as digest,allocated
+                from jsonb_to_recordset(@rows) as r(id bigint,record_id bigint,at timestamptz,hash text,representation jsonb,digest text,allocated timestamptz)
+            ), allocated as (
+                insert into storage_v2_event_identity_allocations(id,server_id,channel_id,event_record_id,time_created_utc,normalized_hash,allocated_at)
+                select r.id,@server,channel.id,r.record_id,r.at,r.hash,coalesce(r.allocated,now())
+                from source r cross join storage_v2_channel channel where channel.value=@channel
+            )
+            insert into event_source_representations_v2(event_id,normalized_hash,identity_version,canonical_hash,representation,representation_sha256)
+            select id,hash,2,hash,representation,digest from source
+            """,db)) {
+            identity.Parameters.AddWithValue("server",server);
+            identity.Parameters.AddWithValue("channel",channel);
+            identity.Parameters.AddWithValue("rows",NpgsqlDbType.Jsonb,allocations.ToJsonString());
+            await identity.ExecuteNonQueryAsync(ct);
         }
         return result.ToArray();
     }

@@ -22,11 +22,11 @@ internal sealed class AdSecurityQuery
     private string Param(object value) { Args.Add(value); return "$" + Args.Count; }
     const string TargetSid = "coalesce(nullif(nullif(btrim(event.target_user_sid),'-'),''),nullif(nullif(btrim(facts.account_target_sid),'-'),''))";
     const string TargetName = "coalesce(nullif(nullif(btrim(event.target_user_name),'-'),''),nullif(nullif(btrim(facts.account_target_name),'-'),''))";
-    public static AdSecurityQuery Create(AdReportRequest r,JsonArray? cold=null,DateTimeOffset? cutoff=null,bool useColdFacts=false,IConfiguration? config=null,bool maintenance=false)
+    public static AdSecurityQuery Create(AdReportRequest r,JsonArray? cold=null,DateTimeOffset? cutoff=null,bool useColdFacts=false,
+        IConfiguration? config=null,bool maintenance=false,bool includeCountedFailures=false)
     {
         var q = new AdSecurityQuery(); var f = r.Filters;
         bool changes = f["changes_view"] is not null;
-        string joins=AdColdFactsSql.Joins(config,authentication:!changes,includeRecordId:changes);
         string metadata=",event.day,event.event_count,event.first_seen_utc,event.last_seen_utc,event.summary_key,event.actor,event.target,event.source,event.computer,event.fields::text as compact_fields,event.fields->>'CallerComputerName' as caller_computer ";
         q.selected = f["event_id"] is not null ? [checked((int)f.Int("event_id"))]
             : (changes ? AdSecurity.ChangeEventIds() : AdReportStore.EventIds("security"))
@@ -37,6 +37,9 @@ internal sealed class AdSecurityQuery
         string idKey = "coalesce(event.id,0)";
         string domain = q.Param(r.Domain), codes = q.Param(q.selected);
         string start = q.Param(r.Period!.Start.UtcDateTime), end = q.Param(r.Period.End.UtcDateTime);
+        string? counted = includeCountedFailures && !changes && q.selected.Any(id => id is 4625 or 4771 or 4776)
+            ? EntityShortSql.FailedLogonCounts(start, end, $"and c.domain_id={domain} and c.event_kind=any({codes})") : null;
+        string joins = AdColdFactsSql.Joins(config, authentication:!changes, includeRecordId:changes, countedFailures:counted);
         string day = "event.day";
         const string securityChannel = "(channel.value='Security' and ((event.event_id=1102 and provider.value='Microsoft-Windows-Eventlog') or (event.event_id<>1102 and provider.value='Microsoft-Windows-Security-Auditing')))";
         string scope = $" where event.domain_id={domain} and server.role='domain_controller' and {securityChannel} and (case when {day} is null then event.time_created_utc>={start} else {day}>=({start} at time zone 'UTC')::date end) and event.time_created_utc<{end}";
@@ -76,7 +79,8 @@ internal sealed class AdSecurityQuery
         if (f.Text("source_host") is {} host) selection += $" and lower(server.hostname)=lower({q.Param(host)})";
         if (f.Text("q") is {} text)
         {
-            string fields = changes ? ",event.fields::text, facts.account_name_before, facts.account_name_after" : "";
+            string fields = changes ? ",event.fields::text, facts.account_name_before, facts.account_name_after"
+                : counted is null ? "" : ",event.source,event.fields->'failed_logon_samples'";
             selection += $" and concat_ws(' ',{actorSid},{actorName},{targetSid},{targetName},facts.membership_member_sid,facts.membership_member_name,server.hostname{fields}) ilike {q.Param("%" + text.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%")}";
         }
         if (f["event_db_id"] is not null) selection += $" and event.id={q.Param(f.Int("event_db_id"))}";

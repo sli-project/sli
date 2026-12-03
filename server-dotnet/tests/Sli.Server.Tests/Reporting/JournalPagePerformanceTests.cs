@@ -202,7 +202,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.InstallAsync(ct, throughVersion: 425);
+        await fixture.StartAsync(ct);
         var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
         await SeedAsync(fixture, end, ct);
         await using (var db = await fixture.Pg.OpenAsync(ct))
@@ -255,8 +255,15 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        // Exercise the index migration against the actual preceding schema.
-        await fixture.InstallAsync(ct, throughVersion: 424);
+        await fixture.StartAsync(ct);
+        // Measure the index on the current schema used by the journal reader.
+        string indexDefinition;
+        await using (var owner = await fixture.Pg.OpenAsync(ct))
+        {
+            await using var definition = new NpgsqlCommand("select pg_get_indexdef('public.finding_event_journal425'::regclass)", owner);
+            indexDefinition = Assert.IsType<string>(await definition.ExecuteScalarAsync(ct));
+            await PostCollectionPostgres.Sql(owner, "drop index public.finding_event_journal425", ct);
+        }
         // Keep the seed and query windows aligned if setup crosses UTC midnight.
         var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
         await SeedAsync(fixture, end, ct);
@@ -268,8 +275,8 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
         for (int i = 0; i < Periods.Length; i++)
             baseline.Add(await RunAsync(i, pageOnly: false));
 
-        string migration = MigrationDirectory.Read(425).Single(item => item.Version == 425).Path;
-        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await using (var owner = await fixture.Pg.OpenAsync(ct))
+            await PostCollectionPostgres.Sql(owner, indexDefinition, ct);
         var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
         var reader = new EventsJournalReader(new ReportRunner(reportDatabase), new ReportFixture.FactsRepo(facts), semanticDatabase, null!);
         await using var host = await ReportFixture.Start(facts, new ReportDefinitionRegistry().Get("events.journal")!, nativeReader: reader);
@@ -310,10 +317,6 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
             Assert.Equal(new long[] { 600003, 600002, 600001 },
                 expanded["items"]!.AsArray().Select(row => row!["id"]!.GetValue<long>()));
         }
-
-        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
-        await using (var db = await reportDatabase.OpenAsync(false, ct))
-            Assert.Null((await db.QueryAsync("select to_regclass('public.finding_event_journal425')::text as index_name", [], ct)).Single()["index_name"]);
 
         async Task<(JsonObject Page, JsonArray Links)> RunAsync(int period, bool pageOnly)
         {

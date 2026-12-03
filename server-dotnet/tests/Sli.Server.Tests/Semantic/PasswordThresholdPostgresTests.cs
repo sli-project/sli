@@ -8,6 +8,7 @@ using Sli.Server.Semantic;
 using Sli.Server.Semantic.Detections;
 using Sli.Server.Semantic.Password;
 using Sli.Server.Semantic.Risk;
+using Sli.Server.Storage.Direct;
 using Sli.Server.Tests.Agents;
 using Sli.Server.Tests.Storage;
 using Xunit;
@@ -16,6 +17,342 @@ namespace Sli.Server.Tests.Semantic;
 
 public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
 {
+    [Fact]
+    public void Unknown_primary_failure_does_not_suppress_an_existing_accounts_ntlm_failure()
+    {
+        var scope = new PasswordScope("00000000-0000-0000-0000-000000000001", "sli.windows.ad-dc", "synthetic", "generation", "");
+        var start = DateTimeOffset.Parse("2026-11-13T08:00:00Z", CultureInfo.InvariantCulture);
+        var events = Enumerable.Range(0, 20).Select(index => Row(index + 2, 4776, index * 1000 + 800, "0xc000006a", null))
+            .Prepend(Row(1, 4625, 100, "0xc000006d", "0xc0000064")).ToArray();
+        var active = new Dictionary<string, PasswordAttacks.Episode>();
+        Assert.Empty(PasswordAttacks.Evaluate(scope, PasswordAttacks.Brute, new(), events, 0, active,
+            start.AddMinutes(1), excludeUnknown: false));
+        var signal = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Brute, new(), events, 0, active, start.AddMinutes(1)));
+        Assert.Equal(20L, PasswordAttacks.Validate(signal).Number("attempts"));
+
+        DetectionRow Row(int id, int kind, int milliseconds, string status, string? subStatus) => new(
+            new(scope, "core_event", id.ToString(CultureInfo.InvariantCulture), new('a', 64)), start.AddMilliseconds(milliseconds), kind,
+            Fields: new JsonObject { ["TargetUserName"] = "fixture-existing", ["domain_id"] = 1, ["Status"] = status, ["SubStatus"] = subStatus });
+    }
+
+    [Fact]
+    public void SprayRequiresDistinctNamesWithinThePolicyWindow()
+    {
+        var scope = new PasswordScope("00000000-0000-0000-0000-000000000001", "sli.windows.ad-dc", "synthetic", "generation", "");
+        var hour = DateTimeOffset.Parse("2026-11-13T08:00:00Z", CultureInfo.InvariantCulture);
+        var spread = Enumerable.Range(0, 12).Select(index => new DetectionRow(
+            new(scope, "core_event", (index + 1).ToString(CultureInfo.InvariantCulture), new('a', 64)),
+            hour.AddMinutes(index == 11 ? 59 : 5 * index), 4625, Fields: new JsonObject {
+                ["TargetUserName"] = $"fixture-user-{index}", ["IpAddress"] = "192.0.2.11",
+                ["Status"] = "0xc000006a", ["domain_id"] = 1
+            })).ToArray();
+        // Keep the same counts, names and hourly bounds while moving the middle ten attempts into one window.
+        var burst = spread.Select((row, index) => index is 0 or 11 ? row :
+            row with { At = hour.AddMinutes(24).AddSeconds(index) }).ToArray();
+        var episodes = new Dictionary<string, PasswordAttacks.Episode>();
+        var now = hour.AddHours(1);
+
+        Assert.Empty(PasswordAttacks.Evaluate(scope, PasswordAttacks.Spray, new(), spread, 0, episodes, now));
+        var signal = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Spray, new(), burst, 0, episodes, now));
+        var facts = PasswordAttacks.Validate(signal);
+        Assert.Equal(10L, facts.Number("attempts"));
+        Assert.Equal(10L, facts.Number("account_count"));
+    }
+
+    [Fact]
+    public void BruteForceDependsOnTimesLostByDistinctNamePrefixAndBucketCounts()
+    {
+        var scope = new PasswordScope("00000000-0000-0000-0000-000000000001", "sli.windows.ad-dc", "synthetic", "generation", "");
+        var policy = new PasswordThresholdPolicy();
+        int prefixSize = Math.Max(policy.BruteAttempts, policy.SprayAccounts) + 1;
+        var start = DateTimeOffset.Parse("2026-11-13T08:00:00Z", CultureInfo.InvariantCulture);
+        var secondBucket = start.AddSeconds(policy.WindowSeconds);
+
+        DetectionRow Failure(int id, DateTimeOffset at, string name) => new(
+            new(scope, "core_event", id.ToString(CultureInfo.InvariantCulture), new('a', 64)),
+            at, 4625, Fields: new JsonObject {
+                ["TargetUserName"] = name, ["IpAddress"] = "192.0.2.11",
+                ["Status"] = "0xc000006a", ["domain_id"] = 1
+            });
+
+        DetectionRow[] Prefix(DateTimeOffset bucket, int firstId) => Enumerable.Range(firstId, prefixSize)
+            .Select(id => Failure(id, bucket, $"fixture-prefix-{id}")).ToArray();
+
+        DetectionRow[] Overflow(DateTimeOffset bucket, int firstId, int count, int targetOffset) => [
+            Failure(firstId, bucket.AddSeconds(1), "fixture-first"),
+            .. Enumerable.Range(firstId + 1, count).Select(id => Failure(id, bucket.AddSeconds(targetOffset), "fixture-target")),
+            Failure(firstId + count + 1, bucket.AddSeconds(policy.WindowSeconds - 1), "fixture-last")
+        ];
+
+        var firstPrefix = Prefix(start, 1);
+        var secondPrefix = Prefix(secondBucket, prefixSize + 1);
+        int firstHalf = policy.BruteAttempts / 2;
+        int secondHalf = policy.BruteAttempts - firstHalf;
+        int late = policy.WindowSeconds - 2;
+        int firstOverflowId = 2 * prefixSize + 1;
+        int secondOverflowId = firstOverflowId + firstHalf + 2;
+        var firstBurst = Overflow(start, firstOverflowId, firstHalf, late);
+        var secondBurst = Overflow(secondBucket, secondOverflowId, secondHalf, 2);
+        var firstSpread = Overflow(start, firstOverflowId, firstHalf, 2);
+        var secondSpread = Overflow(secondBucket, secondOverflowId, secondHalf, late);
+
+        // Matching names in the overflow rows imply matching attempt, distinct-name and sample counts.
+        foreach (var (burst, spread) in new[] { (firstBurst, firstSpread), (secondBurst, secondSpread) })
+        {
+            Assert.Equal(burst.Select(row => row.Get("TargetUserName")), spread.Select(row => row.Get("TargetUserName")));
+            Assert.Equal(burst.Min(row => row.At), spread.Min(row => row.At));
+            Assert.Equal(burst.Max(row => row.At), spread.Max(row => row.At));
+        }
+
+        var episodes = new Dictionary<string, PasswordAttacks.Episode>();
+        var now = secondBucket.AddSeconds(policy.WindowSeconds);
+        var retained = firstPrefix.Concat(secondPrefix).ToArray();
+        var signal = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Brute, policy,
+            [.. retained, .. firstBurst, .. secondBurst], 0, episodes, now));
+        var facts = PasswordAttacks.Validate(signal);
+        Assert.Equal("fixture-target", D.Text(facts["account"]));
+        Assert.Equal((long)policy.BruteAttempts, facts.Number("attempts"));
+        Assert.Empty(PasswordAttacks.Evaluate(scope, PasswordAttacks.Brute, policy,
+            [.. retained, .. firstSpread, .. secondSpread], 0, episodes, now));
+        Assert.Empty(PasswordAttacks.Evaluate(scope, PasswordAttacks.Brute, policy, retained, 0, episodes, now));
+    }
+
+    [Fact]
+    public void Unknown_failures_are_excluded_from_brute_force_during_an_open_spray()
+    {
+        var scope = new PasswordScope("00000000-0000-0000-0000-000000000001", "sli.windows.ad-dc", "synthetic", "generation", "");
+        var hour = DateTimeOffset.Parse("2026-11-13T08:00:00Z", CultureInfo.InvariantCulture);
+        var policy = new PasswordThresholdPolicy();
+        var empty = new Dictionary<string, PasswordAttacks.Episode>();
+        var initial = Enumerable.Range(1, 10).Select(id => Failure(id, id, $"fixture-user-{id}")).ToArray();
+        var spray = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Spray, policy, initial, 0, empty, hour.AddSeconds(20)));
+        var episode = PasswordAttacks.Episode.Read(D.Text(spray["episode_key"]), PasswordAttacks.Validate(spray));
+        var open = new Dictionary<string, PasswordAttacks.Episode> { [D.Text(spray["entity_key"])] = episode };
+        Assert.Null(episode.ClosedAt);
+        Assert.Empty(PasswordAttacks.Evaluate(scope, PasswordAttacks.Brute, policy, initial, 0, empty, hour.AddSeconds(20)));
+
+        // Both continuations add 21 failures for one name to the same open spray.
+        // In the burst, 20 fit into the brute-force window. In the spread, 10 and 11 are over a window apart.
+        var burst = Enumerable.Range(0, 21).Select(i => Failure(11 + i, i == 20 ? 690 : 30 + i, "fixture-missing")).ToArray();
+        var spread = burst.Select((row, i) => i is >= 10 and < 20 ? row with { At = hour.AddSeconds(670 + i - 10) } : row).ToArray();
+        Assert.Equal(Summary(burst), Summary(spread));
+
+        foreach (var continuation in new[] { burst, spread })
+        {
+            var update = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Spray, policy,
+                [.. initial, .. continuation], initial.Length, open, hour.AddSeconds(700)));
+            Assert.Equal(episode.Key, D.Text(update["episode_key"]));
+            var facts = PasswordAttacks.Validate(update);
+            Assert.Equal(31L, facts.Number("attempts"));
+            Assert.Equal(11L, facts.Number("account_count"));
+        }
+
+        var brute = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Brute, policy,
+            [.. initial, .. burst], initial.Length, empty, hour.AddSeconds(700), excludeUnknown: false));
+        Assert.Empty(PasswordAttacks.Evaluate(scope, PasswordAttacks.Brute, policy,
+            [.. initial, .. burst], initial.Length, empty, hour.AddSeconds(700)));
+        var bruteFacts = PasswordAttacks.Validate(brute);
+        Assert.Equal("fixture-missing", D.Text(bruteFacts["account"]));
+        Assert.Equal(burst[0].At, D.Time(bruteFacts["first"]));
+        Assert.Equal(21L, bruteFacts.Number("attempts"));
+        Assert.Empty(PasswordAttacks.Evaluate(scope, PasswordAttacks.Brute, policy,
+            [.. initial, .. spread], initial.Length, empty, hour.AddSeconds(700)));
+        Assert.Empty(PasswordAttacks.Evaluate(scope, PasswordAttacks.Brute, policy, initial, initial.Length, empty, hour.AddSeconds(700)));
+
+        DetectionRow Failure(int id, int second, string account) => new(
+            new(scope, "core_event", id.ToString(CultureInfo.InvariantCulture), new('a', 64)),
+            hour.AddSeconds(second), 4625, Fields: new JsonObject {
+                ["TargetUserName"] = account, ["IpAddress"] = "192.0.2.11", ["domain_id"] = 1,
+                ["Status"] = "0xc000006d", ["SubStatus"] = "0xc0000064"
+            });
+
+        (string Finding, DateTimeOffset Hour, int Attempts, int DistinctNames, DateTimeOffset First, DateTimeOffset Last,
+            string SampleName, int SampleCount) Summary(DetectionRow[] rows) =>
+            (episode.Key, hour, rows.Length, rows.Select(row => row.Get("TargetUserName")).Distinct().Count(),
+                rows[0].At, rows[^1].At, rows[0].Get("TargetUserName"), rows.Count(row => row.Get("TargetUserName") == rows[0].Get("TargetUserName")));
+    }
+
+    [Fact]
+    public void Success_after_a_counted_unknown_name_does_not_change_spray_success()
+    {
+        var scope = new PasswordScope("00000000-0000-0000-0000-000000000001", "sli.windows.ad-dc", "synthetic", "generation", "");
+        var hour = DateTimeOffset.Parse("2026-11-13T08:00:00Z", CultureInfo.InvariantCulture);
+        var policy = new PasswordThresholdPolicy();
+        const string signedIn = "fixture-signed-in";
+        const string other = "fixture-other";
+        var opening = Enumerable.Range(1, policy.SprayAccounts)
+            .Select(id => Attempt(id, id, $"fixture-opening-{id}")).ToArray();
+        var finding = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Spray, policy, opening, 0,
+            new Dictionary<string, PasswordAttacks.Episode>(), hour.AddSeconds(20)));
+        string findingKey = D.Text(finding["episode_key"]);
+        var active = new Dictionary<string, PasswordAttacks.Episode> {
+            [D.Text(finding["entity_key"])] = PasswordAttacks.Episode.Read(findingKey, PasswordAttacks.Validate(finding))
+        };
+
+        // The same source, domain and open finding receive both continuations.
+        // Swapping two interior names preserves the hourly summary, including
+        // all sample counts and their first-seen order.
+        DetectionRow[] recent = [
+            Attempt(11, 30, signedIn), Attempt(12, 40, other), Attempt(13, 50, other),
+            Attempt(14, 690, signedIn), Attempt(15, 710, "fixture-last")
+        ];
+        DetectionRow[] earlier = [
+            recent[0], recent[1], Attempt(13, 50, signedIn), Attempt(14, 690, other), recent[4]
+        ];
+        Assert.Equal(Bounds(recent), Bounds(earlier));
+        Assert.Equal(Samples(recent), Samples(earlier));
+
+        var success = Attempt(16, 720, signedIn, eventId: 4624);
+        var withRecentFailure = Continue(recent);
+        var withEarlierFailure = Continue(earlier);
+        Assert.Equal(15L, withRecentFailure.Number("attempts"));
+        Assert.Equal(withRecentFailure.Number("attempts"), withEarlierFailure.Number("attempts"));
+        Assert.Equal(withRecentFailure.Number("account_count"), withEarlierFailure.Number("account_count"));
+        Assert.True(withRecentFailure["password_success"]!.GetValue<bool>());
+        Assert.False(withEarlierFailure["password_success"]!.GetValue<bool>());
+        Assert.Equal(success.At, D.Time(withRecentFailure["last"]));
+        Assert.Equal(earlier[^1].At, D.Time(withEarlierFailure["last"]));
+        // The account resolves only later. Removing the earlier unknown-name
+        // failures leaves no failure that can qualify this success.
+        Assert.Empty(PasswordAttacks.Evaluate(scope, PasswordAttacks.Spray, policy,
+            [success], opening.Length, active, success.At));
+
+
+        DetectionRow Attempt(int id, int second, string name, int eventId = 4625) => new(
+            new(scope, "core_event", id.ToString(CultureInfo.InvariantCulture), new('a', 64)),
+            hour.AddSeconds(second), eventId, Fields: new JsonObject {
+                ["TargetUserName"] = name, ["IpAddress"] = "192.0.2.11", ["domain_id"] = 1,
+                ["Status"] = eventId == 4625 ? "0xc000006d" : "0x0", ["SubStatus"] = eventId == 4625 ? "0xc0000064" : "0x0"
+            });
+
+        static (int Attempts, DateTimeOffset First, DateTimeOffset Last) Bounds(DetectionRow[] failures) =>
+            (failures.Length, failures[0].At, failures[^1].At);
+
+        static (string Name, int Count)[] Samples(DetectionRow[] failures) => failures
+            .GroupBy(row => row.Get("TargetUserName"), StringComparer.Ordinal)
+            .Select(group => (group.Key, group.Count())).ToArray();
+
+        JsonObject Continue(DetectionRow[] failures)
+        {
+            var update = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Spray, policy,
+                [.. failures, success], opening.Length, active, success.At));
+            Assert.Equal(findingKey, D.Text(update["episode_key"]));
+            return PasswordAttacks.Validate(update);
+        }
+    }
+
+    [Fact]
+    public void OpenSprayHourlySamplesLoseExactDistinctNameTotals()
+    {
+        var scope = new PasswordScope("00000000-0000-0000-0000-000000000001", "sli.windows.ad-dc", "synthetic", "generation", "");
+        var hour = DateTimeOffset.Parse("2026-11-13T09:00:00Z", CultureInfo.InvariantCulture);
+        var policy = new PasswordThresholdPolicy();
+        const string previousName = "fixture-opening-1";
+        var opening = Enumerable.Range(1, policy.SprayAccounts)
+            .Select(id => Failure(id, id - 30, $"fixture-opening-{id}")).ToArray();
+        var signal = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Spray, policy, opening, 0,
+            new Dictionary<string, PasswordAttacks.Episode>(), hour));
+        string findingKey = D.Text(signal["episode_key"]);
+        var episode = PasswordAttacks.Episode.Read(findingKey, PasswordAttacks.Validate(signal));
+        var active = new Dictionary<string, PasswordAttacks.Episode> { [D.Text(signal["entity_key"])] = episode };
+        Assert.Null(episode.ClosedAt);
+
+        // The same 20 names qualify as samples by frequency and by first appearance.
+        // The single name outside the sample either repeats a name from the previous hour or adds a new one.
+        var common = Enumerable.Range(0, 40)
+            .Select(index => Failure(opening.Length + index + 1, index, $"fixture-sample-{index % 20}")).ToArray();
+        var last = Failure(opening.Length + 42, 41, "fixture-sample-0");
+        DetectionRow[] repeated = [.. common, Failure(opening.Length + 41, 40, previousName), last];
+        DetectionRow[] novel = [.. common, Failure(opening.Length + 41, 40, "fixture-outside-sample"), last];
+
+        Assert.Equal(BoundsAndCounts(repeated), BoundsAndCounts(novel));
+        Assert.Equal(21, BoundsAndCounts(repeated).Names);
+        Assert.Equal(Samples(repeated), Samples(novel));
+
+        var repeatedFacts = Continue(repeated);
+        var novelFacts = Continue(novel);
+        Assert.Equal(52L, repeatedFacts.Number("attempts"));
+        Assert.Equal(52L, novelFacts.Number("attempts"));
+        Assert.Equal(last.At, D.Time(repeatedFacts["last"]));
+        Assert.Equal(last.At, D.Time(novelFacts["last"]));
+        Assert.Equal(30L, repeatedFacts.Number("account_count"));
+        Assert.Equal(31L, novelFacts.Number("account_count"));
+
+        DetectionRow Failure(int id, int second, string account) => new(
+            new(scope, "core_event", id.ToString(CultureInfo.InvariantCulture), new('a', 64)),
+            hour.AddSeconds(second), 4625, Fields: new JsonObject {
+                ["TargetUserName"] = account, ["IpAddress"] = "192.0.2.11", ["domain_id"] = 1,
+                ["Status"] = "0xc000006d", ["SubStatus"] = "0xc0000064"
+            });
+
+        static (int Attempts, int Names, DateTimeOffset First, DateTimeOffset Last) BoundsAndCounts(DetectionRow[] failures) =>
+            (failures.Length, failures.Select(row => row.Get("TargetUserName")).Distinct(StringComparer.Ordinal).Count(),
+                failures[0].At, failures[^1].At);
+
+        static (string Name, int Count)[] Samples(DetectionRow[] failures) => failures
+            .GroupBy(row => row.Get("TargetUserName"), StringComparer.Ordinal)
+            .OrderByDescending(group => group.Count()).Take(20).Select(group => (group.Key, group.Count())).ToArray();
+
+        JsonObject Continue(DetectionRow[] failures)
+        {
+            var update = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Spray, policy, failures,
+                opening.Length, active, hour.AddMinutes(1)));
+            Assert.Equal(findingKey, D.Text(update["episode_key"]));
+            return PasswordAttacks.Validate(update);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Quiet_expiry_before_evaluation_excludes_an_already_stored_failure(bool expireBeforeEvaluation)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        var start = now.AddMinutes(-21);
+        const string address = "192.0.2.11";
+        var initial = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            eventKinds: Enumerable.Repeat(4625, 10).ToArray(),
+            nativeTimestamps: Enumerable.Range(0, 10).Select(i => D.Stamp(start.AddSeconds(i))).ToArray(),
+            nativeAccounts: Enumerable.Range(0, 10).Select(i => $"synthetic-spray-{i}").ToArray(),
+            nativeAddresses: Enumerable.Repeat(address, 10).ToArray());
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, initial, ct);
+        await PostCollectionPostgres.Sql(owner,
+            "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var scope = await Scope(worker, ct);
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, start.AddSeconds(10), ct);
+        var original = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        Assert.Equal(10, original.Facts.Number("attempts"));
+        Assert.Equal(10, original.Facts.Number("account_count"));
+
+        var failureAt = start.AddMinutes(19);
+        Assert.InRange((failureAt - D.Time(original.Facts["last_failure"])).TotalSeconds, 0, 1199);
+        var continuation = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            occurredAt: failureAt, eventKinds: [4625], nativeAccounts: ["synthetic-missing"],
+            nativeAddresses: [address], nativeTargetSids: ["S-1-0-0"], nativeFailureSubStatus: "0xc0000064",
+            registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
+            packetId: Guid.NewGuid(), sequence: 2, firstRecordId: 11);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, continuation, ct);
+
+        if (expireBeforeEvaluation)
+        {
+            await using var expire = new NpgsqlCommand("select public.expire_password_campaigns444()", worker);
+            Assert.Equal(0, await expire.ExecuteScalarAsync(ct));
+        }
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, now, ct);
+        var result = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        Assert.Equal(original.Id, result.Id);
+        Assert.Equal(11L, result.Facts.Number("attempts"));
+        Assert.Equal(11L, result.Facts.Number("account_count"));
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
     [Fact]
     public async Task Fresh_success_after_twenty_failures_publishes_before_six_hour_backlog_finishes()
     {
@@ -417,6 +754,452 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
         Assert.Equal(61L, await Count("select (password_threshold_facts418->>'attempts')::bigint from findings where id=@oldest"));
         Assert.Equal(4L, await Count("select (password_threshold_facts418->>'address_count')::bigint from findings where id=@oldest"));
         await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Evaluation_before_expiry_of_a_live_spray_depends_on_history_progress(bool historyHasOpenedEpisode)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var start = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()).AddMinutes(-22);
+        const string address = "192.0.2.11";
+        var initial = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            eventKinds: Enumerable.Repeat(4625, 10).ToArray(),
+            nativeTimestamps: Enumerable.Range(0, 10).Select(i => D.Stamp(start.AddSeconds(i))).ToArray(),
+            nativeAccounts: Enumerable.Range(0, 10).Select(i => $"synthetic-spray-{i}").ToArray(),
+            nativeAddresses: Enumerable.Repeat(address, 10).ToArray());
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, initial, ct);
+        await PostCollectionPostgres.Sql(owner,
+            "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var scope = await Scope(worker, ct);
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, start.AddSeconds(-1), ct);
+        if (historyHasOpenedEpisode)
+            await Pass(runtime, worker, scope, PasswordAttacks.Spray, start.AddSeconds(10), ct);
+        else
+        {
+            int liveJobs = await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Spray,
+                start.AddSeconds(10), ct, live: true);
+            Assert.Equal(1, liveJobs);
+            await Publish(runtime, worker, liveJobs, ct);
+        }
+
+        var original = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        Assert.Equal(10, original.Facts.Number("attempts"));
+        Assert.Equal(10, original.Facts.Number("account_count"));
+        await using var status = new NpgsqlCommand("select status from public.findings where id=@id", owner);
+        status.Parameters.AddWithValue("id", original.Id);
+        Assert.Equal("new", await status.ExecuteScalarAsync(ct));
+        var failureAt = start.AddMinutes(19);
+        Assert.True(D.Time(original.Facts["first"]) <= failureAt);
+        Assert.Equal(1131, (failureAt - D.Time(original.Facts["last_failure"])).TotalSeconds);
+
+        var continuation = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            occurredAt: failureAt, eventKinds: [4625], nativeAccounts: ["synthetic-missing"], nativeAddresses: [address],
+            nativeTargetSids: ["S-1-0-0"], nativeFailureSubStatus: "0xc0000064",
+            registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
+            packetId: Guid.NewGuid(), sequence: 2, firstRecordId: 11);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, continuation, ct);
+
+        var evaluateAt = failureAt.AddSeconds(1);
+        if (!historyHasOpenedEpisode)
+            Assert.Equal(0, await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Spray,
+                evaluateAt, ct, live: true));
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, evaluateAt, ct);
+        await using var expire = new NpgsqlCommand("select public.expire_password_campaigns444()", worker);
+        Assert.Equal(0, await expire.ExecuteScalarAsync(ct));
+        Assert.Equal("new", await status.ExecuteScalarAsync(ct));
+        var result = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        Assert.Equal(original.Id, result.Id);
+        Assert.Equal(11, result.Facts.Number("attempts"));
+        Assert.Equal(11, result.Facts.Number("account_count"));
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Theory]
+    [InlineData(-1, 1, 1)]
+    [InlineData(1209, 10, 2)]
+    public async Task An_open_spray_keeps_out_of_episode_failures_as_events(int offset, int length, int findings)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var start = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()).AddMinutes(-25);
+        const string address = "192.0.2.11";
+        var opening = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            eventKinds: Enumerable.Repeat(4625, 10).ToArray(),
+            nativeTimestamps: Enumerable.Range(0, 10).Select(i => D.Stamp(start.AddSeconds(i))).ToArray(),
+            nativeAccounts: Enumerable.Range(0, 10).Select(i => $"fixture-open-{i}").ToArray(),
+            nativeAddresses: Enumerable.Repeat(address, 10).ToArray());
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, opening, ct);
+        await PostCollectionPostgres.Sql(owner,
+            "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var scope = await Scope(worker, ct);
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, start.AddSeconds(10), ct);
+
+        var later = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            eventKinds: Enumerable.Repeat(4625, length).ToArray(),
+            nativeTimestamps: Enumerable.Range(offset, length).Select(i => D.Stamp(start.AddSeconds(i))).ToArray(),
+            nativeAccounts: Enumerable.Range(0, length).Select(i => $"fixture-later-{i}").ToArray(),
+            nativeAddresses: Enumerable.Repeat(address, length).ToArray(),
+            nativeTargetSids: Enumerable.Repeat("S-1-0-0", length).ToArray(), nativeFailureSubStatus: "0xc0000064",
+            registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
+            packetId: Guid.NewGuid(), sequence: 2, firstRecordId: 11);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, later, ct);
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, start.AddSeconds(Math.Max(10, offset + length)), ct);
+
+        await using var hot = new NpgsqlCommand("select count(*) from public.event_hot where event_id=any(@ids)", owner);
+        hot.Parameters.AddWithValue("ids", later.Select(row => row.EventId).ToArray());
+        Assert.Equal((long)length, await hot.ExecuteScalarAsync(ct));
+        var results = await Findings(owner, PasswordAttacks.Spray, ct);
+        Assert.Equal(findings, results.Count);
+        Assert.All(results, finding => {
+            Assert.Equal(10, finding.Facts.Number("attempts"));
+            Assert.Equal(10, finding.Facts.Number("account_count"));
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Counted_batches_preserve_spray_totals_across_concurrent_ingest_and_retries(bool concurrent)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var start = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()).AddMinutes(-6);
+        const string address = "192.0.2.11";
+        var opening = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            occurredAt: start, eventKinds: Enumerable.Repeat(4625, 10).ToArray(),
+            nativeAccounts: Enumerable.Range(0, 10).Select(i => $"fixture-open-{i}").ToArray(),
+            nativeAddresses: Enumerable.Repeat(address, 10).ToArray());
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, opening, ct);
+        await PostCollectionPostgres.Sql(owner,
+            "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var scope = await Scope(worker, ct);
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, start.AddSeconds(1), ct);
+
+        var first = await Packet(["fixture-open-0", "Fixture-Common", "fixture-first"], 2, 11, 2);
+        var second = await Packet(["fixture-common", "fixture-second", "fixture-common"], 3, 14, 3);
+        if (concurrent)
+            await Task.WhenAll(ShortEventAdmissionPostgresTests.WriteAsync(fixture, first, ct),
+                ShortEventAdmissionPostgresTests.WriteAsync(fixture, second, ct));
+        else
+        {
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, first, ct);
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, second, ct);
+        }
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, first, ct);
+
+        var ntlm = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            occurredAt: start.AddSeconds(4), eventKinds: [4776], nativeAccounts: ["fixture-missing"],
+            nativeAddresses: ["-"], nativeTargetSids: ["S-1-0-0"], nativeCredentialStatus: "0xc0000064",
+            registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
+            packetId: Guid.NewGuid(), sequence: 4, firstRecordId: 17);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, ntlm, ct);
+        var unusable = await Packet(["-"], 5, 18, 5);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, unusable, ct);
+
+        var result = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        Assert.Equal(16L, result.Facts.Number("attempts"));
+        Assert.Equal(13L, result.Facts.Number("account_count"));
+        Assert.Equal("fixture-common", D.Text(result.Facts["accounts"]![0]).ToLowerInvariant());
+        await using var counts = new NpgsqlCommand("select sum(attempts)::bigint from public.failed_logon_counts", owner);
+        Assert.Equal(8L, await counts.ExecuteScalarAsync(ct));
+        await using var rows = new NpgsqlCommand("select count(*) from public.event_hot where event_kind in (4625,4776)", owner);
+        Assert.Equal(10L, await rows.ExecuteScalarAsync(ct));
+        await fixture.AssertNoSqlErrorsAsync(ct);
+
+        Task<ShortEventRow[]> Packet(string[] names, int sequence, int record, int seconds) =>
+            ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: start.AddSeconds(seconds),
+                eventKinds: Enumerable.Repeat(4625, names.Length).ToArray(), nativeAccounts: names,
+                nativeAddresses: Enumerable.Repeat(address, names.Length).ToArray(),
+                nativeTargetSids: Enumerable.Repeat("S-1-0-0", names.Length).ToArray(), nativeFailureSubStatus: "0xc0000064",
+                registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
+                packetId: Guid.NewGuid(), sequence: sequence, firstRecordId: record);
+    }
+
+    [Fact]
+    [Trait("Kind", "Volume")]
+    public Task Synthetic_day_preserves_password_findings_and_eliminates_95_percent_of_failed_logon_rows() => CompareReplay(24);
+
+    [Fact]
+    public Task Synthetic_three_hours_preserve_password_findings_and_eliminate_95_percent_of_failed_logon_rows() => CompareReplay(3);
+
+    private async Task CompareReplay(int hours)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var start = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()).AddDays(-1);
+        const int unknownPerKind = 375000, realFailures = 7000, endOfDay = 86400;
+        int endOfReplay = hours * 3600;
+        var reference = await Replay(counted: false);
+        var candidate = await Replay(counted: true);
+        Assert.Equal(reference.Spray, candidate.Spray);
+        Assert.Equal(reference.ExistingBrute, candidate.ExistingBrute);
+        Assert.NotEmpty(candidate.Spray);
+        Assert.NotEmpty(candidate.ExistingBrute);
+        long before = reference.Tables["event_hot"].Rows, after = candidate.Tables["event_hot"].Rows;
+        Assert.True(after * 100 <= before * 5, $"Failed logons in event_hot: {before} before and {after} after");
+
+        async Task<(string[] Spray, string[] ExistingBrute, Dictionary<string, (long Rows, long Bytes)> Tables)> Replay(bool counted)
+        {
+            await using var fixture = new SqlPostgresFixture();
+            await fixture.StartAsync(ct);
+            if (!counted) await fixture.RollbackAfterAsync(534, ct);
+            await using var owner = await fixture.Pg.OpenAsync(ct);
+            var agent = ShortEventAdmissionPostgresTests.Agent;
+            const string computer = "dc.example.test";
+            const string missingSid = "S-1-0-0";
+            await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, agent, agent, 900001, 1, computer, "Security", ct);
+            await PostCollectionPostgres.Sql(owner,
+                "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+            await using var runtime = Runtime(fixture);
+            await using var worker = await runtime.OpenAsync(ct);
+            int sequence = 0, firstRecord = 1;
+            int cursor = 0, next = 300;
+            for (; cursor < endOfReplay; cursor = next, next = Math.Min(endOfReplay, next + 900))
+            {
+                var spray = Indices(unknownPerKind, cursor, next).Select(index =>
+                {
+                    int seconds = (int)((long)index * endOfDay / unknownPerKind);
+                    int address = index % 78 + 1;
+                    if (address == 1 && seconds is >= 14400 and < 16200) address = 2;
+                    return (At: At(index, unknownPerKind), Kind: 4625, Name: $"fixture-missing-{index / 78 % 41}",
+                        Address: $"192.0.2.{address}", Station: "-");
+                });
+                await Admit(spray.ToArray(), missingSid, "0xc0000064");
+                var ntlm = Indices(unknownPerKind, cursor, next).Select(index =>
+                    (At: At(index, unknownPerKind), Kind: 4776, Name: $"fixture-ntlm-missing-{index % 1100}",
+                        Address: "-", Station: $"fixture-station-{index % 13}.example.test"));
+                await Admit(ntlm.ToArray(), missingSid, "0xc0000064");
+                var wrong = Indices(realFailures, cursor, next).Select(index =>
+                    (At: At(index, realFailures), Kind: 4625, Name: $"fixture-real-{index % 1100}",
+                        Address: "192.0.2.200", Station: "-")).ToList();
+                if (cursor <= 3600 && next > 3621)
+                {
+                    wrong.AddRange(Enumerable.Range(0, 20).Select(index =>
+                        (start.AddSeconds(3600 + index), 4625, "fixture-real-brute", "192.0.2.200", "-")));
+                    wrong.Add((start.AddSeconds(3620), 4624, "fixture-real-brute", "192.0.2.200", "-"));
+                }
+                if (cursor <= 7200 && next > 7230)
+                    wrong.AddRange(Enumerable.Range(0, 30).Select(index =>
+                        (start.AddSeconds(7200 + index), 4625, $"fixture-real-spray-{index}", "192.0.2.201", "-")));
+                await Admit(wrong.OrderBy(row => row.At).ToArray(), "S-1-5-21-100000001-200000002-300000003-1001", "0xc000006a");
+
+                var scope = await Scope(worker, ct);
+                foreach (string rule in PasswordAttacks.Rules)
+                    await Pass(runtime, worker, scope, rule, start.AddSeconds(next), ct);
+                if (next / 3600 > cursor / 3600)
+                    Console.WriteLine($"{(counted ? "Candidate" : "Reference")} replay published {firstRecord - 1} events through fixture hour {next / 3600}.");
+            }
+
+            var tables = new Dictionary<string, (long Rows, long Bytes)>();
+            foreach (string table in new[] { "event_hot", "event_cold_daily", "event_cold_facts", "failed_logon_counts",
+                "spray_finding_names", "event_source_representations_v2", "storage_v2_event_identity_allocations" })
+            {
+                await using var exists = new NpgsqlCommand("select to_regclass(@table) is not null", owner);
+                exists.Parameters.AddWithValue("table", "public." + table);
+                if (await exists.ExecuteScalarAsync(ct) is not true) { tables.Add(table, (0, 0)); continue; }
+                string where = table == "event_hot" ? "where event_kind in (4625,4771,4776)" : "";
+                await using var size = new NpgsqlCommand($"""
+                    select (select count(*) from public.{table} {where}),coalesce((select sum(pg_total_relation_size(relid))
+                        from pg_partition_tree(@table::regclass) where isleaf), pg_total_relation_size(@table::regclass))::bigint
+                    """, owner);
+                size.Parameters.AddWithValue("table", "public." + table);
+                await using var values = await size.ExecuteReaderAsync(ct);
+                Assert.True(await values.ReadAsync(ct));
+                tables.Add(table, (values.GetInt64(0), values.GetInt64(1)));
+                output.WriteLine($"{(counted ? "candidate" : "reference")} {table} {values.GetInt64(0)} rows {values.GetInt64(1)} bytes");
+            }
+
+            string[] Totals(IEnumerable<JsonObject> rows, string memberCount) => rows.Select(facts =>
+                $"{D.Text(facts["account"])}|{D.Stamp(D.Time(facts["first"]))}|{D.Stamp(D.Time(facts["last_failure"]))}|" +
+                $"{facts.Number("attempts")}|{facts.Number(memberCount)}|{facts["password_success"]}").Order(StringComparer.Ordinal).ToArray();
+            return (Totals((await Findings(owner, PasswordAttacks.Spray, ct)).Select(row => row.Facts), "account_count"),
+                Totals((await Findings(owner, PasswordAttacks.Brute, ct)).Select(row => row.Facts)
+                    .Where(facts => D.Text(facts["account"]).StartsWith("fixture-real-", StringComparison.Ordinal)), "address_count"), tables);
+
+            async Task Admit((DateTimeOffset At, int Kind, string Name, string Address, string Station)[] batch, string sid, string status)
+            {
+                // AD DC packets carry at most 128 records. Publication reads the
+                // signed packet payload for each row it attests.
+                foreach (var packet in batch.Chunk(128))
+                {
+                    var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+                        nativeTimestamps: packet.Select(row => D.Stamp(row.At)).ToArray(), eventKinds: packet.Select(row => row.Kind).ToArray(),
+                        nativeAccounts: packet.Select(row => row.Name).ToArray(), nativeAddresses: packet.Select(row => row.Address).ToArray(),
+                        nativeWorkstations: packet.Select(row => row.Station).ToArray(), nativeTargetSids: Enumerable.Repeat(sid, packet.Length).ToArray(),
+                        nativeFailureSubStatus: status, nativeCredentialStatus: status, registered: (agent, agent, 900001, 1),
+                        packetId: Guid.NewGuid(), sequence: ++sequence, firstRecordId: firstRecord);
+                    firstRecord += rows.Length;
+                    await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+                }
+            }
+        }
+
+        DateTimeOffset At(int index, int total) => start.AddTicks(TimeSpan.TicksPerDay * index / total);
+
+        static IEnumerable<int> Indices(int total, int from, int to)
+        {
+            int first = (int)(((long)total * from + endOfDay - 1) / endOfDay);
+            int last = (int)(((long)total * to + endOfDay - 1) / endOfDay);
+            return Enumerable.Range(first, last - first);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, 0, null, true)]
+    [InlineData(false, 1, null, false)]
+    [InlineData(false, 20, null, false)]
+    [InlineData(true, 20, null, false)]
+    [InlineData(true, 20, "fixture-existing", false)]
+    [InlineData(true, 20, "fixture-other", false)]
+    [InlineData(true, 0, "fixture-other", false)]
+    public async Task Brute_force_retained_sample_can_omit_all_real_failures(bool incomplete,
+        int realFailures, string? snapshotAccount, bool shouldClose)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await fixture.RollbackAfterAsync(534, ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var start = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()).AddMinutes(-30);
+        const string missing = "0xc0000064", wrongPassword = "0xc000006a";
+        const string account = "fixture-existing";
+
+        // Establish a history checkpoint so the next pass reads the entire
+        // admitted stream, including the opening burst outside its warm window.
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture,
+            await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: start.AddSeconds(-1),
+                eventKinds: [4624]), ct);
+        await PostCollectionPostgres.Sql(owner,
+            "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var scope = await Scope(worker, ct);
+        await Pass(runtime, worker, scope, PasswordAttacks.Brute, start.AddSeconds(-1), ct);
+
+        const string realSid = "S-1-5-21-100000001-200000002-300000003-1001";
+        int sequence = 2;
+        if (incomplete)
+            await AdmitBurst(0, 20, missing, "S-1-0-0", sequence++, 2);
+        if (realFailures > 0)
+            await AdmitBurst(720, realFailures, wrongPassword, realSid, sequence++, 22);
+        if (realFailures < 20)
+            await AdmitBurst(720 + realFailures, 20 - realFailures, missing, "S-1-0-0", sequence++, 22 + realFailures);
+        if (incomplete)
+            await AdmitBurst(1440, 40, missing, "S-1-0-0", sequence, 42);
+
+        // Process the history stream before running the live lane or expiry.
+        var through = start.AddSeconds(1480);
+        await Pass(runtime, worker, scope, PasswordAttacks.Brute, through, ct);
+        Assert.Equal(0, await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Brute,
+            through, ct, live: true));
+        var finding = Assert.Single(await Findings(owner, PasswordAttacks.Brute, ct));
+        Assert.Equal(account, finding.Facts.Text("account"));
+        Assert.Equal(incomplete ? 80 : 20, finding.Facts.Number("attempts"));
+        await using var evidence = new NpgsqlCommand("""
+            select f.status, count(*),
+                   count(*) filter (where e.outcome->>'SubStatus'='0xc000006a'),
+                   count(*) filter (where e.outcome->>'SubStatus'='0xc0000064')
+            from public.findings f join public.finding_event_copies337 e on e.finding_id=f.id
+            where f.id=@id and e.event_kind=4625
+            group by f.id
+            """, owner);
+        evidence.Parameters.AddWithValue("id", finding.Id);
+        await using (var rows = await evidence.ExecuteReaderAsync(ct))
+        {
+            Assert.True(await rows.ReadAsync(ct));
+            Assert.Equal("new", rows.GetString(0));
+            int copied = incomplete ? 50 : 20;
+            int copiedRealFailures = incomplete ? 0 : realFailures;
+            Assert.Equal(copied, rows.GetInt64(1));
+            Assert.Equal(copiedRealFailures, rows.GetInt64(2));
+            Assert.Equal(copied - copiedRealFailures, rows.GetInt64(3));
+        }
+
+        await using (var admitted = new NpgsqlCommand("""
+            select count(*) from event_hot
+            where event_kind=4625 and method#>>'{$principals,TargetUserName}'=@account
+              and method#>>'{$principals,TargetUserSid}'='S-1-5-21-100000001-200000002-300000003-1001'
+              and outcome->>'SubStatus'='0xc000006a'
+            """, owner))
+        {
+            admitted.Parameters.AddWithValue("account", account);
+            Assert.Equal((long)realFailures, await admitted.ExecuteScalarAsync(ct));
+        }
+
+        if (snapshotAccount is not null)
+        {
+            // The first directory collection is after the whole failure stream.
+            // The same SID can be present under a new name with no stored former alias.
+            await using var snapshot = new NpgsqlCommand("""
+                insert into ad_context_runs(run_id,source_pack_id,source_pack_version,domain_id,mode,
+                    observed_at_utc,bundle_sha256,status,completed_at)
+                values(@run,'sli.ad','1',1,'full',@observed,sha256('synthetic-bundle'::bytea),'completed',@completed);
+                insert into ad_context_sections(run_id,section_name,status,record_count)
+                values(@run,'directory_accounts','complete',1);
+                insert into storage_v2_entity_type(value) values('ad_user') on conflict(value) do nothing;
+                with entity as (
+                    insert into entities_v2(entity_type_id,natural_key,display_name,domain_id,
+                        first_seen_utc,last_seen_utc,source_core_sha256)
+                    select id,@name,@name,1,@observed,@observed,sha256(convert_to(@name,'UTF8'))
+                    from storage_v2_entity_type where value='ad_user'
+                    returning id
+                )
+                insert into ad_context_entity_aliases(entity_id,domain_id,alias_type,alias_value,
+                    normalized_value,first_seen_utc,last_seen_utc,source_run_id)
+                select id,1,alias.kind,alias.value,lower(alias.value),@observed,@observed,@run
+                from entity
+                cross join (values ('sam_account_name',@name),
+                    ('object_sid','S-1-5-21-100000001-200000002-300000003-1001')) alias(kind,value)
+                """, owner);
+            snapshot.Parameters.AddWithValue("run", Guid.NewGuid());
+            snapshot.Parameters.AddWithValue("observed", through);
+            snapshot.Parameters.AddWithValue("completed", through.AddSeconds(1));
+            snapshot.Parameters.AddWithValue("name", snapshotAccount);
+            await snapshot.ExecuteNonQueryAsync(ct);
+        }
+
+        string upgrade = MigrationDirectory.Read(535).Single(migration => migration.Version == 535).Path;
+        await using var status = new NpgsqlCommand(
+            "select concat_ws('|',status,status_reason) from public.findings where id=@id", owner);
+        status.Parameters.AddWithValue("id", finding.Id);
+        string before = Assert.IsType<string>(await status.ExecuteScalarAsync(ct));
+        await using var version = new NpgsqlCommand("select max(version) from public.schema_migrations", owner);
+        Assert.Equal(534, Assert.IsType<int>(await version.ExecuteScalarAsync(ct)));
+        await fixture.Pg.ApplyFileAsync(upgrade, null, ct);
+        Assert.Equal(535, Assert.IsType<int>(await version.ExecuteScalarAsync(ct)));
+        Assert.Equal(shouldClose ? "closed|account_does_not_exist" : before, await status.ExecuteScalarAsync(ct));
+
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(upgrade, ".rollback.sql"), null, ct);
+        Assert.Equal(534, Assert.IsType<int>(await version.ExecuteScalarAsync(ct)));
+        Assert.Equal(before, await status.ExecuteScalarAsync(ct));
+        await fixture.AssertNoSqlErrorsAsync(ct);
+
+        async Task AdmitBurst(int second, int count, string subStatus, string sid, int sequence, int firstRecordId)
+        {
+            var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+                eventKinds: Enumerable.Repeat(4625, count).ToArray(),
+                nativeTimestamps: Enumerable.Range(second, count).Select(i => D.Stamp(start.AddSeconds(i))).ToArray(),
+                nativeAccounts: Enumerable.Repeat(account, count).ToArray(),
+                nativeTargetSids: Enumerable.Repeat(sid, count).ToArray(), nativeFailureSubStatus: subStatus,
+                registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
+                packetId: Guid.NewGuid(), sequence: sequence, firstRecordId: firstRecordId);
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+        }
     }
 
     [Fact]

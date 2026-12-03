@@ -1,4 +1,6 @@
 {
+  "format": 1,
+  "hash_mode": "sha256-lf",
   "files": {
     "config/postgres_baseline/baseline.sql": "7cb47b29f7b63aa756e276ca27d42dc094132334888282a4c400df3318a4ab4a",
     "config/postgres_baseline/manifest.json": "2fed5150cf01ea4172643977228027a693ae7e1b946b3af214ed426b16c4a21e",
@@ -715,9 +717,9 @@
     "config/postgres_migrations/530_live_kerberos_problem_resumption.sql": "3814ad22f58c4b66b9b329a640c5f54bc04b1e4b6026568034d3c30ca88acd60",
     "config/postgres_migrations/534_system_status_notifications.rollback.sql": "6c468356561d2bad5471948c6f1a81a96fa471211e99cd3b43af7401230b4212",
     "config/postgres_migrations/534_system_status_notifications.sql": "3ab408e1090a9c191cfef13a734ee71407d33a165b565536b5ca003ed600ce14",
+    "config/postgres_migrations/535_failed_logon_counts.rollback.sql": "6798aa1b023ec8860782743a0e897abd189445c773c1e414b0b61fca6b4bc92b",
+    "config/postgres_migrations/535_failed_logon_counts.sql": "f6d9d2af01107a68ef93e67c7682f62e01e722674ff3fd06c6a8ff6bdc829184",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
-  },
-  "format": 1,
-  "hash_mode": "sha256-lf"
+  }
 }

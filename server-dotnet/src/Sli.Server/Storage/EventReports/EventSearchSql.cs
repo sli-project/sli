@@ -105,7 +105,14 @@ internal sealed class EventSearchSql
         var parts=new List<string> { Scope(policy.Scopes),Expr("time_created_utc")+">="+Value(search.From),Expr("time_created_utc")+"<"+Value(search.To) };
         parts.AddRange(search.Conditions.Select(Condition));
         if(search.Q is {} q)
-            parts.Add("("+string.Join(" or ",policy.Definition.Get("evsearch_q_fields").Strings().Select(f=>$"strpos(lower({Expr(f)}),lower({Value(q)}))>0"))+")");
+        {
+            var fields = policy.Definition.Get("evsearch_q_fields").Strings().ToArray();
+            string term = Value(q);
+            var matches = fields.Select(field=>$"strpos(lower({Expr(field)}),lower({term}))>0").ToList();
+            if (fields.Contains("target_user_name", StringComparer.Ordinal))
+                matches.Add($"exists(select 1 from jsonb_array_elements(coalesce(e.fields->'failed_logon_samples','[]')) s where strpos(lower(s->>'name'),lower({term}))>0)");
+            parts.Add("("+string.Join(" or ",matches)+")");
+        }
         if(search.ExcludeMachine) parts.Add("not exists (select 1 "+Links("account",search.AccountRole)+" and (kind.value='ad_computer' or entity.natural_key ~* '^sid:.+:s-1-5-(18|19|20)$'))");
         if(search.Question is {} question)
         {
