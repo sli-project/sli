@@ -22,6 +22,47 @@ public sealed partial class AdDcImportPerformanceTests
     private const int VolumeSampleCeilingSeconds = 10;
 
     [Fact(Explicit = true)]
+    public async Task Stand_problems_queue_volume_gate()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        string root = PostCollectionPostgres.Repository();
+        using var environment = new SemanticProducerPostgresTests.Admission();
+        environment.Set("SLI_PLUGIN_LOCK_DIR", Path.Combine(root, "config/plugin_packages/v3"));
+        environment.Set("SLI_PLUGIN_RUNTIME_DIR", null);
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.InstallAsync(ct, throughVersion: 535);
+        environment.Set("ADLOG_POSTGRES_IMPORT_QUEUE_LOCK", Path.Combine(fixture.Pg.Root, "postgres-import.queue.lock"));
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var certificate = new CertificateRequest("CN=synthetic", key, HashAlgorithmName.SHA256)
+            .CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(7));
+        await SeedAsync(owner, fixture.Pg.Root, certificate, ct, authorizationLifetime: TimeSpan.FromDays(7));
+        string catalog = Path.Combine(root, "config/event_catalog.json");
+        await using var storage = DirectAdDcRuntime.TryCreate(
+            name => name == "ADLOG_STORAGE_V2_WORKER_DSN" ? fixture.Dsn("sli_storage_login") : null,
+            _ => throw new InvalidOperationException(), catalog);
+        Assert.NotNull(storage);
+        await using var app = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await app.OpenAsync(ct);
+        await using (var command = new NpgsqlCommand("select public.reconcile_password_detection_domain371(@agent)", app))
+        {
+            command.Parameters.AddWithValue("agent", Agent);
+            Assert.IsType<long>(await command.ExecuteScalarAsync(ct));
+        }
+        var ingest = new VolumeIngest(owner, app, storage.Worker, catalog);
+        var now = DateTimeOffset.UtcNow;
+        var attempts = Enumerable.Range(1, VolumeAccounts).Select(n => new VolumeEvent(4625,
+            now.AddHours(-1).AddSeconds(n), VolumeAccount(n), $"192.0.2.{n % 78 + 1}", AccountId: n));
+        foreach (var packet in attempts.Chunk(128))
+            await ingest.WriteAsync(packet, "Security", ct);
+
+        await BackfillVolumeQueue(fixture, owner, ct);
+        var timings = await ReadVolume(fixture, root, now, ct, queueOnly: true);
+        foreach (var timing in timings) VolumeProgress(timing.Markdown);
+        Assert.All(timings, row => Assert.True(row.Passed, row.Markdown));
+    }
+
+    [Fact(Explicit = true)]
     public async Task Stand_volume_gate()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -32,7 +73,7 @@ public sealed partial class AdDcImportPerformanceTests
         environment.Set("SLI_PLUGIN_LOCK_DIR", Path.Combine(root, "config/plugin_packages/v3"));
         environment.Set("SLI_PLUGIN_RUNTIME_DIR", null);
         await using var fixture = new SqlPostgresFixture();
-        await fixture.InstallAsync(ct, throughVersion: null);
+        await fixture.InstallAsync(ct, throughVersion: 535);
         environment.Set("ADLOG_POSTGRES_IMPORT_QUEUE_LOCK", Path.Combine(fixture.Pg.Root, "postgres-import.queue.lock"));
         await using var owner = await fixture.Pg.OpenAsync(ct);
         await using var probe = await fixture.Pg.OpenAsync(ct);
@@ -103,9 +144,7 @@ public sealed partial class AdDcImportPerformanceTests
         var first = days == 1 ? end.AddHours(-hours) : end.AddDays(-days);
         await CatchUpVolume(owner, worker, scope, production, first.AddMinutes(1), ct);
         VolumeProgress(FormattableString.Invariant($"Password producers caught up at {clock.Elapsed.TotalSeconds:F1} s."));
-        await SeedVolumeFindings(owner, ct);
-        await using (var analyze = new NpgsqlCommand("analyze", owner) { CommandTimeout = 0 })
-            await analyze.ExecuteNonQueryAsync(ct);
+        await BackfillVolumeQueue(fixture, owner, ct);
         var after = await RelationSizesAsync(owner, ct);
         string sizes = "| Table | Total bytes | Added bytes per event |\n| --- | ---: | ---: |\n" + string.Join('\n',
             after.Where(row => row.Key == "database" || row.Value != before.GetValueOrDefault(row.Key))
@@ -133,6 +172,19 @@ public sealed partial class AdDcImportPerformanceTests
     }
 
     private static void VolumeProgress(string message) => Console.WriteLine(message);
+
+    private static async Task BackfillVolumeQueue(SqlPostgresFixture fixture, NpgsqlConnection owner, CancellationToken ct)
+    {
+        await SeedVolumeFindings(owner, ct);
+        var backfill = Stopwatch.StartNew();
+        await fixture.Pg.ApplyFileAsync(MigrationDirectory.Read(543).Single(item => item.Version == 543).Path, null, ct);
+        backfill.Stop();
+        VolumeProgress(FormattableString.Invariant($"Queue migration and backfill: {backfill.Elapsed.TotalSeconds:F3} s."));
+        await using var command = new NpgsqlCommand("select (select count(*) from findings)=(select count(*) from problem_queue_rows)", owner) { CommandTimeout = 0 };
+        Assert.Equal(true, await command.ExecuteScalarAsync(ct));
+        await using var analyze = new NpgsqlCommand("analyze", owner) { CommandTimeout = 0 };
+        await analyze.ExecuteNonQueryAsync(ct);
+    }
 
     private static async Task VerifyVolume(NpgsqlConnection owner, Dictionary<int, int> expected, int wrongPasswords,
         int unknownLogonNames, CancellationToken ct)
@@ -225,7 +277,7 @@ public sealed partial class AdDcImportPerformanceTests
     }
 
     private static async Task<List<VolumeTiming>> ReadVolume(SqlPostgresFixture fixture, string root, DateTimeOffset end,
-        CancellationToken ct)
+        CancellationToken ct, bool queueOnly = false)
     {
         string token = await fixture.SeedOwnerAsync(ct);
         string connection = new NpgsqlConnectionStringBuilder(fixture.Dsn("adlog_user")) { Pooling = true }.ConnectionString;
@@ -253,15 +305,21 @@ public sealed partial class AdDcImportPerformanceTests
         // The 24-hour journal and searches load the visible rows before requesting period totals.
         string journal = "/api/v2/reports/events.journal/data?journal_part=rows&collapse=on&hide_open_problem_evidence=on&limit=50&" + window;
         var results = new List<VolumeTiming>();
-        await Measure("Home 24 h", "/api/v1/home/summary?contract=v5&" + window, null);
-        await Measure("Problems open page", "/api/v2/reports/security.problems/data?queue_view=open&limit=50", 50);
+        if (!queueOnly) await Measure("Home 24 h", "/api/v1/home/summary?contract=v5&" + window, null);
+        string queueWindow = $"time_from={Uri.EscapeDataString(end.AddDays(-7).ToString("O"))}&time_to={Uri.EscapeDataString(end.ToString("O"))}";
+        await Measure("Problems open page with 200 open", "/api/v2/reports/security.problems/data?queue_view=open&limit=50&" + queueWindow, 50,
+            verify: body => Assert.Equal(2, body["items"]!.AsArray().Count(row =>
+                row?["queue_attack"]?["event_count"]?.GetValue<long>() >= 1_000_000 &&
+                row?["queue_attack"]?["address_count"]?.GetValue<long>() >= 100)));
+        await Measure("Plugin status", "/api/v1/plugins", -1, median: 0.2, maximum: 0.2);
+        if (queueOnly) return results;
         await Measure("Journal 24 h first page", journal, 50);
         await Measure("Journal account hit", journal + "&q=" + VolumeSearchAccount, -1);
         await Measure("Journal account miss", journal + "&q=volume-no-such-name", 0);
         await Measure("Journal IP", journal + "&q=" + VolumeSearchAddress, -1);
         return results;
 
-        async Task Measure(string name, string uri, int? items)
+        async Task Measure(string name, string uri, int? items, double median = 1, double maximum = 2, Action<JsonNode>? verify = null)
         {
             var samples = new List<double>();
             int timeouts = 0;
@@ -296,6 +354,7 @@ public sealed partial class AdDcImportPerformanceTests
                     continue;
                 }
                 Assert.True(status is >= 200 and < 300, $"{name}: HTTP {status} {text}");
+                verify?.Invoke(body!);
                 if (items is null)
                 {
                     Assert.NotNull(body?["problems"]?["items"]);
@@ -317,8 +376,8 @@ public sealed partial class AdDcImportPerformanceTests
                 }
             }
             samples.Sort();
-            results.Add(new(name, samples[1], samples[2], "median < 1.0 s, max ≤ 2.0 s",
-                timeouts == 0 && samples[1] < 1 && samples[2] <= 2, timeouts == 0 ? null : $"{timeouts}/3 read timeouts"));
+            results.Add(new(name, samples[1], samples[2], FormattableString.Invariant($"median < {median:F1} s, max ≤ {maximum:F1} s"),
+                timeouts == 0 && samples[1] < median && samples[2] <= maximum, timeouts == 0 ? null : $"{timeouts}/3 read timeouts"));
         }
     }
 

@@ -22,7 +22,7 @@ public sealed partial class AdDcImportPerformanceTests
             )
             update findings f set status='closed'
             from ranked r where f.id=r.id
-              and r.position>case when r.rule_code='semantic.qw.password-spray' then 1 else 174 end;
+              and r.position>case when r.rule_code='semantic.qw.password-spray' then 1 else 199 end;
 
             insert into semantic_risk_policies(policy_id,policy_version,source_kind,lifecycle_status,definition_json,definition_sha256)
             values('volume-fixture',1,'control_health','disabled','{}',sha256('{}'::bytea));
@@ -42,8 +42,8 @@ public sealed partial class AdDcImportPerformanceTests
                 from native group by account
             ), slots as (
                 select g.account,g.address,'semantic.qw.password-brute-force' as rule,
-                    case when g.position<=174-e.brute then 'new' else 'closed' end as status
-                from groups g cross join existing e where g.position<=174-e.brute+greatest(0,580-e.closed)
+                    case when g.position<=199-e.brute then 'new' else 'closed' end as status
+                from groups g cross join existing e where g.position<=199-e.brute+greatest(0,580-e.closed)
                 union all
                 select 'volume-spray','192.0.2.1','semantic.qw.password-spray','new' from existing where spray=0
             ), evidence as materialized (
@@ -51,13 +51,22 @@ public sealed partial class AdDcImportPerformanceTests
                        n.method,n.outcome,n.fields,n.source_sha256,n.event_record_id
                 from slots s join native n on n.address=s.address
                    and (n.account=s.account or s.rule='semantic.qw.password-spray')
+                union all
+                select 'volume-closed-'||n,'192.0.2.1','semantic.qw.password-brute-force','closed',
+                       witness.event_id,witness.time_created_utc-interval '14 days',witness.event_kind,witness.domain_id,
+                       witness.actor,witness.target,witness.source,witness.computer,witness.method,witness.outcome,
+                       witness.fields,witness.source_sha256,witness.event_record_id
+                from (select * from native order by event_id limit 1) witness cross join generate_series(1,89800) n
             ), inserted as (
                 insert into findings(fingerprint,rule_code,title,status,severity,source,target,evidence_count,
-                    first_seen_utc,last_seen_utc)
+                    first_seen_utc,last_seen_utc,password_threshold_facts418)
                 select 'semantic:'||encode(sha256(('volume:'||rule||':'||account)::bytea),'hex'),rule,
                     case when rule='semantic.qw.password-spray' then 'Password spray' else 'Password brute force' end,
                     status,'high',address,account,count(*),to_char(min(time_created_utc),'YYYY-MM-DD"T"HH24:MI:SS.US')||'+00:00',
-                    to_char(max(time_created_utc),'YYYY-MM-DD"T"HH24:MI:SS.US')||'+00:00'
+                    to_char(max(time_created_utc),'YYYY-MM-DD"T"HH24:MI:SS.US')||'+00:00',
+                    case when account like 'volume-closed-%' then jsonb_build_object('version',1,'attempts',count(*),
+                        'account',account,'account_count',1,'address_count',1,'addresses',jsonb_build_array(address),
+                        'first',min(time_created_utc),'last',max(time_created_utc),'password_success',false) end
                 from evidence group by rule,status,account,address
                 returning id,fingerprint,evidence_count
             ), copies as (
@@ -66,6 +75,8 @@ public sealed partial class AdDcImportPerformanceTests
                 select f.id,e.event_id,e.time_created_utc,e.event_kind,e.domain_id,e.actor,e.target,e.source,
                     e.computer,e.method,e.outcome,e.fields,e.source_sha256,'semantic_scenario',e.event_record_id
                 from evidence e join inserted f on f.fingerprint='semantic:'||encode(sha256(('volume:'||e.rule||':'||e.account)::bytea),'hex')
+                -- The historical findings have published facts and their event copies have already expired.
+                where e.account not like 'volume-closed-%'
             ), published as materialized (
                 select f.*,md5('volume-scenario-'||f.id)::uuid as scenario,md5('volume-job-'||f.id)::uuid as job,
                        md5('volume-observation-'||f.id)::uuid as observation
@@ -100,6 +111,21 @@ public sealed partial class AdDcImportPerformanceTests
             select r.scenario_id,p.id,r.job_id,p.fingerprint,p.evidence_count
             from published p join results r on r.scenario_id=p.scenario;
 
+            with heavy as (
+                select distinct on(rule_code) id,rule_code,target
+                from findings where status in ('new','confirmed','repeated') and rule_code in ('semantic.qw.password-brute-force','semantic.qw.password-spray')
+                order by rule_code,last_seen_utc desc,id
+            ), addresses as (
+                select jsonb_agg('192.0.2.'||n order by n) as names from generate_series(1,100) n
+            )
+            update findings f set severity='critical',last_seen_utc=statement_timestamp()::text,
+                password_threshold_facts418=jsonb_build_object('version',1,'attempts',1210667,'account',h.target,
+                    'account_count',case when h.rule_code='semantic.qw.password-spray' then 100 else 1 end,
+                    'accounts',jsonb_build_array(h.target),'address_count',100,'addresses',a.names,
+                    'first',statement_timestamp()-interval '1 hour','last',statement_timestamp(),
+                    'password_success',h.rule_code='semantic.qw.password-brute-force')
+            from heavy h cross join addresses a where f.id=h.id;
+
             select count(*) filter(where status not in ('closed','false_positive') and rule_code='semantic.qw.password-brute-force'),
                    count(*) filter(where status not in ('closed','false_positive') and rule_code='semantic.qw.password-spray'),
                    count(*) filter(where status in ('closed','false_positive'))
@@ -108,9 +134,9 @@ public sealed partial class AdDcImportPerformanceTests
             """, owner) { CommandTimeout = 0 };
         await using var rows = await command.ExecuteReaderAsync(ct);
         Assert.True(await rows.ReadAsync(ct));
-        Assert.Equal(174, rows.GetInt64(0));
+        Assert.Equal(199, rows.GetInt64(0));
         Assert.Equal(1, rows.GetInt64(1));
-        Assert.Equal(580, rows.GetInt64(2));
+        Assert.True(rows.GetInt64(2) >= 89_800);
     }
 
     private static async Task<VolumeTiming[]> MeasureVolumeDetection(NpgsqlConnection owner, NpgsqlConnection probe,
