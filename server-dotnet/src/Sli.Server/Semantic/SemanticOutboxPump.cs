@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json.Nodes;
+using Npgsql;
 using Sli.Server.Semantic.Password;
 using Sli.Server.Hosting;
 
@@ -36,18 +37,74 @@ internal sealed class SemanticOutboxPump : IAsyncDisposable
 {
     private readonly CancellationTokenSource stop = new();
     private readonly Task<JsonObject> work;
+    private readonly Task liveWork;
     private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource liveReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly SemanticWork? operations;
     private readonly object progress = new();
     private readonly JsonObject totals = new() { ["claimed"] = 0, ["completed"] = 0, ["failed"] = 0, ["normalized"] = 0, ["actions"] = 0 };
     private JsonObject reported = new();
-    internal Task Ready => ready.Task;
+    private static readonly string[] Counters = ["claimed", "completed", "failed", "normalized", "actions",
+        "risk_claimed", "risk_completed", "risk_failed", "risk_published"];
+    internal Task Ready => Task.WhenAll(ready.Task, liveReady.Task);
+    internal bool Finished => work.IsCompleted || liveWork.IsFaulted || liveWork.IsCanceled;
     internal SemanticOutboxPump(PasswordProducerRuntime runtime, SemanticRuntimeSettings settings, string mode,
         int limit, string? repair, SemanticQueueRate rate, CancellationToken ct, SemanticWork? operations = null)
     {
         this.operations = operations;
+        if (mode == SemanticRuntimeSettings.FindingsMode && settings.Findings && repair is null) {
+            liveWork = RunLive();
+            operations?.Track("live_dc_catalog", liveWork);
+        } else {
+            liveReady.SetResult();
+            liveWork = Task.CompletedTask;
+        }
         work = Run();
         operations?.Track("processing_outbox", work);
+        async Task RunLive()
+        {
+            try
+            {
+                await using var db = await runtime.OpenControlAsync(ct);
+                await using var capability = new NpgsqlCommand(
+                    "select to_regprocedure('public.read_live_dc_catalog536(text,integer)') is not null", db);
+                if (await capability.ExecuteScalarAsync(ct) is not true) {
+                    liveReady.TrySetResult();
+                    return;
+                }
+
+                var production = new SemanticProduction(runtime, settings, mode, SemanticProduction.RiskBatchSize(limit));
+                do {
+                    try {
+                        var slice = await production.ProcessLiveDcCatalog(db, ct);
+                        var risk = await production.ProcessRisk(db, ct, freshDetectionsOnly: true, dcCatalogOnly: true);
+                        lock (progress) {
+                            foreach (string key in Counters)
+                                totals[key] = totals.Number(key) + (key.StartsWith("risk_", StringComparison.Ordinal)
+                                    ? risk.Number(key[5..]) : slice.Number(key));
+                        }
+                        liveReady.TrySetResult();
+                        if (slice.Number("claimed") > 0 || risk.Number("claimed") > 0) continue;
+                    }
+                    catch (Exception error) when (SemanticProduction.LockWait(error)) { liveReady.TrySetResult(); }
+                    await WaitForWork(1000);
+                } while (!stop.IsCancellationRequested && !ct.IsCancellationRequested);
+                liveReady.TrySetResult();
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { liveReady.TrySetCanceled(ct); throw; }
+            catch (Exception error) {
+                var failure = new WorkerFailure("live_dc_catalog", WorkerFailure.Describe(error, "cycle"), error);
+                liveReady.TrySetException(failure); throw failure;
+            }
+        }
+
+        async Task WaitForWork(int milliseconds)
+        {
+            using var delay = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, ct);
+            try { await Task.Delay(milliseconds, delay.Token); }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested && !ct.IsCancellationRequested) { }
+        }
+
         async Task<JsonObject> Run()
         {
             try
@@ -66,12 +123,7 @@ internal sealed class SemanticOutboxPump : IAsyncDisposable
                         totals["jobs_per_second"] = rate.JobsPerSecond * 2;
                         totals["backfill_high_watermark"] = rate.HighWatermark;
                     }
-                    if (slice.Number("claimed") == 0)
-                    {
-                        using var delay = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, ct);
-                        try { await Task.Delay(100, delay.Token); }
-                        catch (OperationCanceledException) when (stop.IsCancellationRequested && !ct.IsCancellationRequested) { }
-                    }
+                    if (slice.Number("claimed") == 0) await WaitForWork(100);
                     // Repair stays explicitly bounded; ordinary normalization
                     // keeps draining independently of the detection cycle.
                     if (repair is not null && totals.Number("claimed") >= limit) break;
@@ -86,15 +138,23 @@ internal sealed class SemanticOutboxPump : IAsyncDisposable
         }
     }
     internal async Task<JsonObject> StopAsync() {
-        await stop.CancelAsync(); var result = await work;
-        operations?.Forget("processing_outbox"); return result;
+        await stop.CancelAsync();
+        try {
+            await Task.WhenAll(work, liveWork);
+            return await work;
+        }
+        finally {
+            operations?.Forget("processing_outbox");
+            operations?.Forget("live_dc_catalog");
+        }
     }
     internal async Task<JsonObject> ProgressAsync()
     {
         if (work.IsCompleted) await work; // Surface a dead pump even when sources are queued.
+        if (liveWork.IsCompleted) await liveWork;
         lock (progress) {
             var result = totals.DeepClone().AsObject();
-            foreach (string key in new[] { "claimed", "completed", "failed", "normalized", "actions" })
+            foreach (string key in Counters)
                 result[key] = totals.Number(key) - reported.Number(key);
             reported = totals.DeepClone().AsObject(); return result;
         }
