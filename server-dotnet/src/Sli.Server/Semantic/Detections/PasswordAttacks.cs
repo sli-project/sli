@@ -75,13 +75,14 @@ internal static class PasswordAttacks
             ? null : PasswordNative.CanonicalAddress(address);
     }
 
-    private static Event? Normalize(DetectionRow row, long cursor)
+    private static Event? Normalize(DetectionRow row, long cursor, IReadOnlySet<long>? freshIds)
     {
         if (TargetName(row.Get("TargetUserName")) is not { } name) return null;
         long domain = D.Number(row.Fields?["domain_id"]) ?? 0;
         string account = domain.ToString(CultureInfo.InvariantCulture) + '\0' + UnicodeCaseFold.Fold(name);
+        long id = long.Parse(row.Ref.NativeId, CultureInfo.InvariantCulture);
         return new(row, account, name, domain, Clean(row.Get("TargetDomainName")), Client(row.Get("IpAddress")),
-            long.Parse(row.Ref.NativeId, CultureInfo.InvariantCulture) > cursor);
+            freshIds?.Contains(id) ?? id > cursor);
     }
 
     internal static string? ScenarioPartition(string rule, JsonObject facts) =>
@@ -104,10 +105,10 @@ internal static class PasswordAttacks
     internal static IEnumerable<JsonObject> Evaluate(PasswordScope scope, string rule, PasswordThresholdPolicy policy,
         IReadOnlyList<DetectionRow> rows, long cursor, IReadOnlyDictionary<string, Episode> active, DateTimeOffset now,
         bool prioritizeLive = false, bool excludeUnknown = true,
-        IReadOnlyDictionary<string, SprayContinuity>? continuity = null)
+        IReadOnlyDictionary<string, SprayContinuity>? continuity = null, IReadOnlySet<long>? freshIds = null)
     {
         bool spray = rule == Spray;
-        var events = rows.Select(row => Normalize(row, cursor)).OfType<Event>();
+        var events = rows.Select(row => Normalize(row, cursor, freshIds)).OfType<Event>();
         if (spray) events = events.Where(e => e.Address is not null && e.Row.EventId is 4624 or 4625);
         else events = BruteEvents(events.Where(e => e.DomainId > 0 && !e.Name.EndsWith('$') &&
             (!excludeUnknown || !NoSuchUser(e.Row.EventId, D.Number(e.Row.Fields?["Status"]),

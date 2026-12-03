@@ -316,14 +316,15 @@ internal static class SemanticProductionSql
             select policy_id,policy_version from semantic_risk_evaluation_jobs where job_id=$4
         )
         """;
-    private const string RiskCandidatePage = """
+    internal const string RiskRetryEligibility = "(attempt_count < max_attempts or job.evaluation_status='leased')";
+    private const string RiskCandidatePage = $$"""
         select job.job_id,job.available_at,job.created_at,
                case when job.policy_id like 'default:qw.password-spray:%' then (
                    select signal.document_json#>>'{password_threshold_context,facts,first}'
                    from public.semantic_qw_signals signal where signal.signal_id=job.qw_signal_id
                ) end as spray_first
         from semantic_risk_evaluation_jobs job
-        where attempt_count < max_attempts and available_at<=now()
+        where {{RiskRetryEligibility}} and available_at<=now()
           and job.evaluation_status in ('queued','failed','leased')
           and (job.evaluation_status<>'leased' or job.lease_until<now())
           and exists (
@@ -348,7 +349,8 @@ internal static class SemanticProductionSql
     private const string RiskLease = """
         )
         update semantic_risk_evaluation_jobs job
-        set evaluation_status='leased',attempt_count=attempt_count+1,
+        set evaluation_status='leased',
+            attempt_count=case when attempt_count<max_attempts then attempt_count+1 else max_attempts end,
             lease_token=$2,lease_until=now()+($3 * interval '1 second'),
             heartbeat_at=now(),updated_at=now(),
             last_error_code=null,last_error_detail=null
@@ -358,9 +360,9 @@ internal static class SemanticProductionSql
     internal const string RiskClaim0 = "with " + RiskPolicyModes + "), candidates as ("
         + RiskCandidatePage + RiskOrder + " for update of job skip locked limit $1" + RiskLease;
     internal const string RiskClaimById = "with " + RiskPolicyModes + " " + RiskPolicyForJob + "), candidates as ("
-        + """
+        + $"""
         select job.job_id from semantic_risk_evaluation_jobs job
-        where job.job_id=$4 and attempt_count < max_attempts and available_at<=now()
+        where job.job_id=$4 and {RiskRetryEligibility} and available_at<=now()
           and (evaluation_status in ('queued','failed') or (evaluation_status='leased' and lease_until<now()))
           and exists (select 1 from effective_policy policy
               where (policy.policy_id,policy.policy_version)=(job.policy_id,job.policy_version)

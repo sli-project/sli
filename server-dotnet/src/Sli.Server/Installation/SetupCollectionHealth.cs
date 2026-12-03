@@ -222,6 +222,11 @@ public static class SetupCollectionHealth
                 ["eventlog_diagnostics"] = agent["eventlog_diagnostics"]?.DeepClone(),
                 ["href"] = "/app/agents?agent_id=" + T(agent["id"]) + "#agent-" + T(agent["id"]) });
             if (B(agent["password_domain_required"])) items[^1]!["password_domain_required"] = true;
+            if (agent["packet_expiry"]?[FileAuditPolicy.ModuleId]?["sequence_gap"] is JsonObject gap)
+                items[^1]!["file_audit_sequence_gap"] = new JsonObject {
+                    ["from_sequence"] = gap["from_sequence"]?.DeepClone(), ["to_sequence"] = gap["to_sequence"]?.DeepClone(),
+                    ["accepted_at"] = gap["accepted_at"]?.DeepClone(),
+                };
         }
         var replaced=ConsolidateDcSources(items);
         var sorted = items.OfType<JsonObject>().OrderBy(a => string.Join('\0', Array(a["domains"]).Select(T)), StringComparer.Ordinal).ThenBy(a => T(a["name"]), StringComparer.Ordinal).ThenBy(a => T(a["id"]), StringComparer.Ordinal).ToArray();

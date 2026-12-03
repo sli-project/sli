@@ -44,14 +44,16 @@ internal sealed partial class SemanticProduction
             )
             or job.source_kind='canonical_action' and exists (
                 select 1 from public.canonical_actions action where action.canonical_action_id=job.canonical_action_id
-                and action.action_kind in ('scheduled_task.created','audit.policy.changed','eventlog.cleared')
+                and (action.action_kind in ('scheduled_task.created','audit.policy.changed','eventlog.cleared')
+                    or action.action_kind='service.installed' and job.policy_id='l1-dc-service-installed')
                 and action.occurred_at_utc >= now()-interval '5 minutes'
             )
         )
         """;
 
     internal async Task<JsonObject> ProcessRisk(NpgsqlConnection db, CancellationToken ct, bool fileEpisodesOnly = false,
-        bool freshPasswordsOnly = false, bool passwordHistoryOnly = false, bool backlogOnly = false, bool freshDetectionsOnly = false)
+        bool freshPasswordsOnly = false, bool passwordHistoryOnly = false, bool backlogOnly = false, bool freshDetectionsOnly = false,
+        bool dcCatalogOnly = false)
     {
         int queued = 0, claimed = 0, completed = 0, failed = 0, published = 0;
         var modes = development ? new JsonObject { ["test"] = 0, ["shadow"] = 0 } : new JsonObject { ["shadow"] = 0, ["enabled"] = 0 };
@@ -92,19 +94,22 @@ internal sealed partial class SemanticProduction
                 : passwordHistoryOnly ? $" and ({FreshPasswordThreshold}) is not true" : "";
             string threshold = $"job.source_kind='qw_signal' and job.evaluation_mode='enabled' and exists({PasswordThresholdSignal}{freshness})";
             filter += freshDetectionsOnly ? $" and ({FreshBetaDetection})" : $" and {(backlogOnly ? "not " : "")}({threshold})";
+            if (dcCatalogOnly)
+                filter += " and job.source_kind='canonical_action' and job.policy_id in ('l1-dc-scheduled-task-created','l1-dc-service-installed')";
             // Both consumers use the same jobs and publication fingerprint. Keep fresh jobs
             // in their own batch until they age into backlog eligibility.
             if (backlogOnly) filter += $" and ({FreshBetaDetection}) is not true";
             // A shortlist pays the signal's RLS check once per candidate. A
             // job is still individually leased and rechecked before evaluation.
-            string shortlist = SemanticProductionSql.RiskCandidates0.Replace("where attempt_count < max_attempts",
-                $"where {filter} and attempt_count < max_attempts");
+            string shortlist = SemanticProductionSql.RiskCandidates0.Replace(SemanticProductionSql.RiskRetryEligibility,
+                $"({filter}) and {SemanticProductionSql.RiskRetryEligibility}", StringComparison.Ordinal);
             await using var tx = await db.BeginTransactionAsync(ct);
             candidates = await new SemanticSession(db, tx).QueryAsync(shortlist, ct, maxJobs);
             await tx.CommitAsync(ct);
         }
         string claim = (candidates is null ? SemanticProductionSql.RiskClaim0 : SemanticProductionSql.RiskClaimById)
-            .Replace("attempt_count < max_attempts", $"({filter}) and attempt_count < max_attempts", StringComparison.Ordinal);
+            .Replace(SemanticProductionSql.RiskRetryEligibility,
+                $"({filter}) and {SemanticProductionSql.RiskRetryEligibility}", StringComparison.Ordinal);
         for (int i = 0; i < (candidates?.Count ?? maxJobs); i++)
         {
             if (Stopping) break;
@@ -129,6 +134,7 @@ internal sealed partial class SemanticProduction
             try
             {
                 await using var tx = await db.BeginTransactionAsync(ct); var session = new SemanticSession(db, tx);
+                if (dcCatalogOnly) await session.ExecuteAsync("set local lock_timeout='1s'", ct);
                 string sourceId = job.Text("source_reference")!;
                 if (job.Text("policy_id")!.StartsWith(SigmaStarterPrefix, StringComparison.Ordinal)
                     && !await CanPublishSigmaStarter(session, sourceId, ct))
