@@ -50,6 +50,9 @@ it("links to the single disk usage table in Storage", async () => {
   vi.spyOn(api, "platformSettings").mockResolvedValue({ items: [] });
   vi.mocked(api.storageOverview).mockResolvedValue({ storage: {
     postgres_volume: { ...postgresVolume, used_bytes: 23 * 1024 ** 3, free_bytes: 81 * 1024 ** 3 },
+    postgres_volume_forecast_days: 9.4,
+    postgres_volume_full_at_utc: "2026-11-23T12:00:00Z",
+    agent_inbox_capacity: "ok",
     disk_pressure: { disk: { used_bytes: 12 * 1024 ** 3, free_bytes: 17 * 1024 ** 3 } },
   } });
   const client = new QueryClient();
@@ -57,6 +60,9 @@ it("links to the single disk usage table in Storage", async () => {
   render(<QueryClientProvider client={client}><OperationsPage/><SystemStatusPage/></QueryClientProvider>);
   const disk = await screen.findByRole("table", { name: t("operations.disk.title") });
   expect(within(disk).getByText("23 ГБ")).toBeTruthy();
+  const forecast = within(disk).getByText(/Диск заполнится 23.11.2026/).textContent!;
+  expect(within(await screen.findByRole("table", { name: t("operations.page.title") })).getByText(forecast)).toBeTruthy();
+  expect(screen.queryByText(t("systemStatus.inboxDiskOk"))).toBeNull();
   expect(screen.getAllByText("81 ГБ")).toHaveLength(1);
   expect((await openStorage()).getByRole("link", { name: t("operations.page.title") }).getAttribute("href")).toBe("/app/operations");
   expect(screen.queryByRole("link", { name: t("shell.adminNav.allPlugins") })).toBeNull();

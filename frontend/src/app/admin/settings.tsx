@@ -38,13 +38,7 @@ export function SettingsPage() {
   const [zone, setZone] = useState(timeZone);
   const [serverZone, setServerZone] = useState<string>();
   const [saving, setSaving] = useState(false);
-  const [savedAt, setSavedAt] = useState<Date | undefined>(() => {
-    try {
-      const value = sessionStorage.getItem("sli.profile.savedAt");
-      const instant = value ? Date.parse(value) : NaN;
-      return Number.isFinite(instant) ? new Date(instant) : undefined;
-    } catch { return undefined; }
-  });
+  const [savedAt, setSavedAt] = useState<Date>();
   const [saveError, setSaveError] = useState<"displayZone" | "serverZone">();
   const zones = useMemo(() => [...new Set([...Intl.supportedValuesOf("timeZone"), "UTC", ...(timeZone === "browser" ? [] : [timeZone])])], [timeZone]);
   const options = useMemo(() => {
@@ -83,10 +77,7 @@ export function SettingsPage() {
         }
         savingField = "displayZone";
         if (zone !== timeZone) setTimeZone(zone);
-        const saved = new Date();
-        // Keep the result visible after changing the interface language reloads the page.
-        try { sessionStorage.setItem("sli.profile.savedAt", saved.toISOString()); } catch { /* The result remains visible until reload. */ }
-        setSavedAt(saved);
+        setSavedAt(new Date());
         if (language !== getLocale()) setLocale(language);
       } catch {
         setSaveError(savingField);

@@ -3,7 +3,7 @@ import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiResponseError, type AuthUserInventory, type V4AccessAuditItem } from "../../api/client";
 import { Button, Checkbox, DataTable, DetailDrawer, FactList, PageHeader, StateView, Tabs, TabList, TabPanel, type TableColumn } from "../../design-system";
-import { t } from "../../i18n";
+import { t, type MessageKey } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { EMPTY_VALUE } from "../../shared/format";
 import { useTimeZone } from "../App";
@@ -11,10 +11,90 @@ import { bootstrapEffectiveRole } from "../access-control";
 import { auditActionLabel, auditReasonLabel } from "../report-labels";
 import { useReportTitles } from "../report-titles";
 import { filterAccounts } from "./account-filter";
+import { agentModuleName } from "./agent-actions";
 
 type User = AuthUserInventory["items"][number];
 type AuditEntry = V4AccessAuditItem & { occurrences?: V4AccessAuditItem[] | null };
 type Editor = { mode: "create" } | { mode: "details" | "role" | "password"; user: User };
+
+const settingLabels: Record<string, MessageKey> = {
+  "server.timezone": "operations.settings.server_tz_title",
+  "reports.domain_fqdn": "platformSettings.report_domain.title",
+  "ad.snapshot_history_days": "plugins.sli.ad.settings.ad.snapshot_history_days.label",
+  "ad.password_max_age_days": "plugins.sli.ad.settings.ad.password_max_age_days.label",
+  "ad.inactivity_days": "plugins.sli.ad.settings.ad.inactivity_days.label",
+  "ad.service_account_exceptions": "platformSettings.service_exceptions.title",
+  "windows_auth.distributed_window_hours": "platformSettings.spray.distributed_window_hours.title",
+  "windows_auth.distributed_min_accounts": "platformSettings.spray.distributed_min_accounts.title",
+  "windows_auth.distributed_min_sources": "platformSettings.spray.distributed_min_sources.title",
+  "windows_auth.distributed_max_failures_per_account": "platformSettings.spray.distributed_max_failures_per_account.title",
+  "security.working_time": "platformSettings.working_time.title",
+  "file_audit.excluded_accounts": "plugins.sli.file-audit.settings.excluded_accounts.label",
+  "workstations.evidence_retention_days": "plugins.sli.workstations.settings.workstations.evidence_retention_days.label",
+  "workstations.logon_policy": "plugins.sli.workstations.settings.workstations.logon_policy.label",
+  "interval_seconds": "agents.interval", "batch_size": "agents.batch", "rate_limit_per_minute": "agents.rate",
+  "spool_max_bytes": "agents.spool", "state": "agents.collection", "manage_windows_audit": "agents.manageWindowsAudit",
+  "manage_domain_root_sacl": "agents.auditSubcategory.domain_root_sacl", "audit_process_command_line": "agents.auditCommandLineConsent",
+  "channels": "agents.channels", "initial_read_hours": "agents.initialReadHours", "allow_event_ids": "agents.allowIds",
+  "families": "agents.familySettings", "family_filters": "agents.eventFilters", "rate_limits": "agents.eventRates",
+  "rate_window_seconds": "agents.rateWindow", "schedule": "access.audit.settings.schedule",
+  "enabled": "notify.enabled", "tls_mode": "notify.tls", "proxy_url": "notify.telegram.proxy",
+  "chat_name": "notify.destination", "telegram_token": "notify.telegram.token", "smtp_password": "notify.smtp.password",
+  "secret_ref": "access.audit.settings.secret", "host": "notify.smtp.host", "port": "notify.smtp.port",
+  "username": "notify.smtp.username", "sender": "notify.smtp.sender", "mailbox": "notify.destination",
+  "channel": "notify.channel", "recipient_user_id": "notify.destination", "minimum_severity": "notify.minimumSeverity",
+};
+
+const pluginLabels: Record<string, MessageKey> = {
+  "sli.ad": "plugins.sli.ad.name",
+  "sli.file-audit": "plugins.sli.file-audit.name",
+  "sli.workstations": "agents.moduleWorkstations",
+};
+
+function channelName(value: unknown) {
+  return value === "telegram" || value === "smtp" ? t(`reports.v2.notifications.channels.columns.kind.labels.${value}`) : null;
+}
+
+function settingValue(setting: string, value: unknown, username: (id: number) => string): string {
+  if (value == null || value === "") return EMPTY_VALUE;
+  if (setting === "recipient_user_id") return typeof value === "number" ? username(value) : EMPTY_VALUE;
+  if (setting === "channel") return channelName(value) ?? EMPTY_VALUE;
+  if (setting === "minimum_severity" && (value === "low" || value === "medium" || value === "high" || value === "critical"))
+    return t(`shell.severity.${value}`);
+  if (typeof value === "boolean") return t(value ? "agents.on" : "agents.off");
+  if (typeof value === "number") return String(value);
+  if (typeof value === "string") return value.slice(0, 253);
+  if (Array.isArray(value)) return value.filter((item) => Number.isFinite(item)).join(", ") || EMPTY_VALUE;
+  if (typeof value !== "object") return EMPTY_VALUE;
+  const fields = value as Record<string, unknown>;
+  if (setting === "channels" || setting === "families") {
+    return Object.keys(fields).filter((key) => fields[key] === true).join(", ").slice(0, 253) || EMPTY_VALUE;
+  }
+  if (setting === "rate_limits") return Object.entries(fields).filter(([id, limit]) => /^\d+$/.test(id) && Number.isFinite(limit))
+    .map(([id, limit]) => `${id} = ${limit}`).join(", ").slice(0, 253) || EMPTY_VALUE;
+  if (setting === "schedule" || setting === "security.working_time") {
+    return [fields.timezone, fields.start && fields.end ? `${fields.start}–${fields.end}` : null,
+      Array.isArray(fields.hours) ? fields.hours.filter(Number.isFinite).join(", ") : null].filter(Boolean).join(" · ").slice(0, 253) || EMPTY_VALUE;
+  }
+  return EMPTY_VALUE;
+}
+
+function settingFacts(item: V4AccessAuditItem, username: (id: number) => string) {
+  const facts: { label: string; value: string }[] = [];
+  const changes = item.details_json?.changes;
+  if (!Array.isArray(changes)) return facts;
+  for (const change of changes) {
+    if (!change || typeof change.setting !== "string" || !Object.hasOwn(settingLabels, change.setting)) continue;
+    const setting: string = change.setting;
+    const recipient = typeof change.recipient === "number" ? username(change.recipient) : null;
+    const label = [t(settingLabels[setting]), recipient].filter(Boolean).join(" · ");
+    const value = change.secret === true || change.redacted === true || ["telegram_token", "smtp_password", "secret_ref"].includes(setting)
+      ? t("access.audit.settings.changed")
+      : `${settingValue(setting, change.previous, username)} → ${settingValue(setting, change.value, username)}`;
+    facts.push({ label, value });
+  }
+  return facts;
+}
 
 function userRole(role: string) {
   if (role === "admin") return t("access.admin.roles.admin.label");
@@ -66,8 +146,18 @@ export function AccessUsersContent() {
   };
   const auditAction = (item: V4AccessAuditItem) => auditActionLabel(item.action, item.target_key);
   const auditTarget = (item: V4AccessAuditItem) => {
-    if (item.target_type === "notification_channel" && (item.target_key === "telegram" || item.target_key === "smtp"))
-      return t(`reports.v2.notifications.channels.columns.kind.labels.${item.target_key}`);
+    const details = item.details_json;
+    if (item.target_type === "notification_channel") return channelName(item.target_key) ?? EMPTY_VALUE;
+    if (item.target_type === "agent") {
+      const name = typeof details?.object_name === "string" && details.object_name.trim() ? details.object_name.slice(0, 253) : t("agents.title");
+      return typeof details?.module_id === "string" ? `${name} · ${agentModuleName(details.module_id)}` : name;
+    }
+    if (item.target_type === "notification" && item.action === "notification_subscription_update")
+      return [t("notify.rules"), channelName(details?.channel), typeof details?.recipient === "number" ? username(details.recipient) : null].filter(Boolean).join(" · ");
+    if (item.target_type === "platform_setting" && item.target_key && Object.hasOwn(settingLabels, item.target_key)) {
+      const plugin = details?.plugin_id ?? (item.target_key.startsWith("ad.") || item.target_key === "reports.domain_fqdn" ? "sli.ad" : undefined);
+      return typeof plugin === "string" && Object.hasOwn(pluginLabels, plugin) ? t(pluginLabels[plugin]) : t(settingLabels[item.target_key]);
+    }
     return item.subject_type === "user" && !item.target_key ? username(item.subject_id)
       : item.target_key ? reportTitle(item.target_key, EMPTY_VALUE) : EMPTY_VALUE;
   };
@@ -81,7 +171,10 @@ export function AccessUsersContent() {
   const auditColumns: TableColumn<AuditEntry>[] = [
     { key: "created_at", label: t(collapse ? "journal.last" : "access.center.col.time"), render: item => date(item.created_at) },
     { key: "actor_id", label: t("access.people.audit.actor"), render: auditActor },
-    { key: "action", label: t("access.audit.action"), render: auditAction },
+    { key: "action", label: t("access.audit.action"), wrap: true, render: (item) => {
+      const changes = settingFacts(item, username);
+      return changes.length ? changes.map(({ label, value }, index) => <div key={index}>{label} · {value}</div>) : auditAction(item);
+    } },
     { key: "target_key", label: t("access.people.audit.object"), render: auditTarget },
   ];
   if (collapse && audit.data?.items.some((item) => item.occurrences?.length)) auditColumns.push(
@@ -123,6 +216,7 @@ export function AccessUsersContent() {
         { label: t("access.center.col.time"), value: formatDateTime(selected.created_at, timeZone) },
         { label: t("access.people.audit.actor"), value: auditActor(selected) },
         { label: t("access.people.audit.object"), value: auditTarget(selected) },
+        ...settingFacts(selected, username),
         { label: t("access.center.audit.basis"), value: selected.reason?.trim() ? auditReasonLabel(selected.reason) : EMPTY_VALUE },
         { label: t("access.center.col.outcome"), value: selected.outcome === "ok" ? t("access.center.outcome.ok") : selected.outcome || EMPTY_VALUE },
       ]}/>

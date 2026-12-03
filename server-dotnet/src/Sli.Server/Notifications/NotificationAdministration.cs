@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Sli.Server.Access.Administration;
 using Sli.Server.Auth;
 
 namespace Sli.Server.Notifications;
@@ -8,6 +9,7 @@ public sealed class NotificationAdministration(INotificationAdministrationReposi
     public async Task<JsonObject> TelegramAsync(Principal actor, string action, JsonObject body, CancellationToken ct)
     {
         if (actor.Type != "session" || actor.Id <= 0) throw new NotificationException("notification_channels_access_denied", 403);
+        bool enableAfterBinding = true;
         try
         {
             switch (action)
@@ -16,7 +18,18 @@ public sealed class NotificationAdministration(INotificationAdministrationReposi
                     if (body.ContainsKey("proxy_url")) { NotificationInput.Keys(body, "token", "proxy_url"); body["proxy_url"] = NotificationInput.Proxy(NotificationInput.Text(body, "proxy_url")); }
                     else NotificationInput.Keys(body, "token");
                     break;
-                case "bind": NotificationInput.Keys(body, "choice"); break;
+                case "proxy":
+                    NotificationInput.Keys(body, "proxy_url");
+                    body["proxy_url"] = NotificationInput.Proxy(NotificationInput.Text(body, "proxy_url"));
+                    break;
+                case "bind":
+                    NotificationInput.Keys(body, body.ContainsKey("enabled") ? ["choice", "enabled"] : ["choice"]);
+                    if (body.ContainsKey("enabled"))
+                    {
+                        enableAfterBinding = NotificationInput.Boolean(body, "enabled");
+                        body.Remove("enabled");
+                    }
+                    break;
                 case "status" or "chats" or "test": NotificationInput.Keys(body); break;
                 default: throw new NotificationException("invalid_notification_request");
             }
@@ -45,14 +58,37 @@ public sealed class NotificationAdministration(INotificationAdministrationReposi
             body = new JsonObject { ["generation"] = generation, ["observations"] = await repository.DiscoveredTelegramChatsAsync(generation, ct) };
         }
         var result = await setup.RequestAsync(action, actor.Id, body, ct);
-        if (action is "token" or "chats") await repository.AuditSetupAsync(actor, "telegram", action, "completed", ct);
+        if (action is "token" or "proxy" or "bind")
+        {
+            var changes = new JsonArray();
+            if (action == "token") changes.Add(new JsonObject { ["setting"] = "telegram_token", ["secret"] = true });
+            if (result.ContainsKey("previous_proxy_url"))
+            {
+                string previous = NotificationInput.Proxy(NotificationInput.Text(result, "previous_proxy_url"));
+                string current = NotificationInput.Proxy(NotificationInput.Text(result, "proxy_url"));
+                if (previous != current)
+                    changes.Add(new JsonObject { ["setting"] = "proxy_url", ["previous"] = previous, ["value"] = current });
+                result.Remove("previous_proxy_url");
+                if (action == "token") result.Remove("proxy_url");
+            }
+            if (result.ContainsKey("previous_chat_name"))
+            {
+                string? previous = result["previous_chat_name"] is null ? null : NotificationMessage.Line(NotificationInput.Text(result, "previous_chat_name"), 128);
+                string? current = result["chat_name"] is null ? null : NotificationMessage.Line(NotificationInput.Text(result, "chat_name"), 128);
+                if (previous != current)
+                    changes.Add(new JsonObject { ["setting"] = "chat_name", ["previous"] = previous, ["value"] = current });
+                result.Remove("previous_chat_name");
+            }
+            if (changes.Count > 0) await repository.AuditSetupAsync(actor, "telegram", action, "completed", ct, changes);
+        }
+        if (action == "chats") await repository.AuditSetupAsync(actor, "telegram", action, "completed", ct);
         if (action == "bind")
         {
             var existing = (await repository.SubscriptionsAsync(ct)).OfType<JsonObject>().FirstOrDefault(s => Self(s, actor.Id, "telegram"));
             var values = new JsonObject { ["recipient_user_id"] = actor.Id, ["channel"] = "telegram", ["enabled"] = true };
             if (existing is not null) values["revision"] = existing["revision"]!.DeepClone();
             await repository.SaveSubscriptionAsync(actor, existing?["id"]!.GetValue<string>(), values, ct, channelAudit: true);
-            await repository.TelegramChannelAsync(actor, true, action, "completed", ct);
+            await repository.TelegramChannelAsync(actor, enableAfterBinding, action, "completed", ct);
         }
         if (action == "status")
         {
@@ -122,10 +158,24 @@ public sealed class NotificationAdministration(INotificationAdministrationReposi
                 await repository.SaveSubscriptionAsync(actor, null, new JsonObject { ["recipient_user_id"] = actor.Id, ["channel"] = "smtp", ["enabled"] = true }, ct, channelAudit: true);
         }, async reserved =>
         {
+            var previous = await setup.RequestAsync("smtp_status", actor.Id,
+                new JsonObject { ["revision"] = metadata["revision"]!.DeepClone() }, ct);
             var request = new JsonObject(); foreach (var key in new[] { "host", "port", "username", "sender", "password" }) request[key] = body[key]?.DeepClone();
             request["recipients"] = recipientsMap.DeepClone(); request["previous_revision"] = metadata["revision"]!.DeepClone(); request["revision"] = reserved;
             var response = await setup.RequestAsync("smtp_save", actor.Id, request, ct);
             if (!JsonNode.DeepEquals(response, JsonNode.Parse("{\"secret_set\":true,\"needs_save\":false}"))) throw NotificationException.Setup("smtp_setup_unavailable");
+            var changes = AssignmentAudit.SettingsChanges(previous, request, "host", "port", "username", "sender");
+            var oldRecipients = previous["recipients"]?.AsObject();
+            foreach (long user in allowed.Order())
+            {
+                string key = user.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                if (!JsonNode.DeepEquals(oldRecipients?[key], recipientsMap[key]))
+                    changes.Add(new JsonObject { ["setting"] = "mailbox", ["recipient"] = user,
+                        ["previous"] = oldRecipients?[key]?.DeepClone(), ["value"] = recipientsMap[key]?.DeepClone() });
+            }
+            if (NotificationInput.Text(request, "password").Length > 0)
+                changes.Add(new JsonObject { ["setting"] = "smtp_password", ["secret"] = true });
+            metadata["changes"] = changes;
         }, ct);
         return new JsonObject { ["secret_set"] = true, ["needs_save"] = false, ["revision"] = revision };
     }

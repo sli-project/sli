@@ -3,12 +3,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Dialog, Heading, Modal, ModalOverlay } from "react-aria-components";
 import { api, type PlatformSetting, type StorageOverview } from "../../api/client";
 import { Button, DataTable, PageHeader, StateView, type TableColumn } from "../../design-system";
-import { plural, t } from "../../i18n";
-import { EMPTY_VALUE, formatNumber } from "../../shared/format";
+import { t } from "../../i18n";
+import { EMPTY_VALUE } from "../../shared/format";
 import { formatByteSize, localizeByteSize } from "../../shared/byte-size";
 import { formatDateTime } from "../../shared/date-time";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { bootstrapEffectiveRole } from "../access-control";
+import { daysLabel, diskForecast } from "./disk-forecast";
 
 const retentionKey = "ad.snapshot_history_days";
 const settingsKey = ["platform-settings"] as const;
@@ -16,35 +17,28 @@ const minRetention = 7;
 const maxRetention = 3650;
 const validRetention = (value: string) => /^[0-9]+$/.test(value) && Number(value) >= minRetention && Number(value) <= maxRetention;
 
-function daysLabel(days: number) {
-  const count = formatNumber(days, { maximumFractionDigits: 1 });
-  return plural(days, {
-    one: t("operations.days.one", { count }), few: t("operations.days.few", { count }),
-    many: t("operations.days.many", { count }), other: t("operations.days.other", { count }),
-  });
-}
-
 function DiskTable({ data }: { data: StorageOverview }) {
+  const { timeZone } = useTimeZone();
   const volume = data.storage.postgres_volume;
   // Older responses only report the application disk.
   const legacyDisk = volume === undefined ? data.storage.disk_pressure?.disk : undefined;
   const used = formatByteSize(volume?.used_bytes ?? legacyDisk?.used_bytes) ?? localizeByteSize(legacyDisk?.used_human);
   const free = formatByteSize(volume?.free_bytes ?? legacyDisk?.free_bytes) ?? localizeByteSize(legacyDisk?.free_human);
-  const days = volume ? data.storage.postgres_volume_forecast_days : undefined;
   const database = data.storage.footprint?.components?.find((component) => component.key === "postgres_database");
   const size = formatByteSize(database?.bytes);
-  const forecast = typeof days === "number" && Number.isFinite(days) && days >= 0 ? daysLabel(Number(days.toFixed(1))) : null;
+  const forecast = diskForecast(data.storage, timeZone);
   const columns: TableColumn<{ used: string; free: string; forecast: string; size?: string }>[] = [
     { key: "used", label: t("operations.disk.used"), align: "end" },
     { key: "free", label: t("operations.disk.free"), align: "end" },
-    { key: "forecast", label: t("operations.disk.forecastColumn"), align: "end" },
+    { key: "forecast", label: t("operations.disk.forecastColumn"), align: "end",
+      render: (row) => forecast?.urgent ? <strong>{row.forecast}</strong> : row.forecast },
     ...(size !== undefined ? [{ key: "size", label: t("operations.disk.database"), align: "end" as const }] : []),
   ];
   return <section id="storage-diagnostics" className="sli-ds-home-section">
     <h2 id="storage-disk-title" className="sli-ds-section-title">{t("operations.disk.title")}</h2>
     {used != null || free != null || size !== undefined ? <DataTable columns={columns}
       rows={[{ used: used ?? t("operations.disk.notMeasured"), free: free ?? t("operations.disk.notMeasured"),
-        forecast: forecast ?? EMPTY_VALUE, size }]}
+        forecast: forecast?.label ?? EMPTY_VALUE, size }]}
       rowKey={() => "disk"} labelledBy="storage-disk-title" showFooter={false} stickyHeader={false} showEmptyColumns/>
       : <p>{t("operations.disk.unmeasured")}</p>}
   </section>;

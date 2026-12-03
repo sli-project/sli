@@ -29,7 +29,7 @@ public static class NotificationAdministrationEndpoints
         routes.MapGet(Channels, HandleAsync); routes.MapGet(Channels + "/workspace", HandleAsync);
         routes.MapPost(Channels + "/{kind}", HandleAsync);
         foreach (var action in new[] { "status", "save" }) routes.MapPost(Channels + "/smtp/setup/" + action, HandleAsync);
-        foreach (var action in new[] { "status", "token", "chats", "bind", "test" }) routes.MapPost(Channels + "/telegram/setup/" + action, HandleAsync);
+        foreach (var action in new[] { "status", "token", "proxy", "chats", "bind", "test" }) routes.MapPost(Channels + "/telegram/setup/" + action, HandleAsync);
         routes.MapGet(Subscriptions, HandleAsync); routes.MapPost(Subscriptions, HandleAsync);
         routes.MapPost(Subscriptions + "/{id}/test", HandleAsync);
         // A malformed subscription UUID has the same 400 as the reference, while

@@ -10,6 +10,7 @@ import { downloadOperationsExport } from "../operations-actions";
 import { statusAdDcImportIssue, statusAuditChecks, statusPasswordRules, statusServices, statusSourceHosts, statusSources } from "./status-view";
 import { RestoreAgentAction } from "./agent-restore-action";
 import { useAgentSetup } from "./agent-state";
+import { diskForecast } from "./disk-forecast";
 
 const updateCommand = "sudo apt update && sudo apt upgrade";
 
@@ -179,12 +180,16 @@ export function SystemStatusPage() {
 
   const storageRows: StatusRow[] = [];
   const capacity = storage.data?.storage.agent_inbox_capacity;
+  const forecast = diskForecast(storage.data?.storage, timeZone);
   const storageLink = canViewOperations ? <a className="sli-ds-button" href="/app/operations">{t("operations.page.title")}</a> : null;
   const storageChecked = checkedAt(storage.data?.generated_at_utc, timeZone);
-  if (capacity || storageLink) storageRows.push({ id: "disk", name: t("operations.disk.title"), action: storageLink,
-    checked: capacity ? storageChecked : undefined,
-    state: t(capacity === "full" ? "systemStatus.inboxDiskFull" : capacity === "unavailable" ? "systemStatus.inboxDiskUnavailable"
-      : capacity === "ok" ? "systemStatus.inboxDiskOk" : "systemStatus.diskUnchecked"),
+  if (capacity || forecast?.urgent || storageLink) storageRows.push({ id: "disk", name: t("operations.disk.title"), action: storageLink,
+    checked: capacity || forecast?.urgent ? storageChecked : undefined,
+    state: capacity === "full" ? t("systemStatus.inboxDiskFull")
+      : forecast?.urgent ? forecast.label
+        : t(capacity === "unavailable" ? "systemStatus.inboxDiskUnavailable" : capacity === "ok" ? "systemStatus.inboxDiskOk" : "systemStatus.diskUnchecked"),
+    stateDetails: capacity === "full" && forecast?.urgent ? <div>{forecast.label}</div> : undefined,
+    facts: capacity === "full" && forecast?.urgent ? [{ label: t("operations.disk.forecastColumn"), value: forecast.label }] : undefined,
   });
   const backup = storage.data?.storage.footprint?.backups;
   if (backup?.same_disk_as_postgres === true) storageRows.push({ id: "backup", name: t("operations.backup.title"),

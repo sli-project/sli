@@ -1,6 +1,6 @@
 import { Checkbox } from "../../design-system/Checkbox";
 import { Select } from "../../design-system/Select";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api, type PlatformSetting } from "../../api/client";
 import { PageHeader, StateView } from "../../design-system";
@@ -14,6 +14,12 @@ import { DecoyRegistry } from "./decoys";
 import ad from "../../../../config/plugin_settings_schema/sli.ad.settings.json";
 
 const adDefaults = ad.settings.properties;
+export function invalidateAdSetting(client: QueryClient, key: string) {
+  if (key === "ad.password_max_age_days")
+    void client.invalidateQueries({ queryKey: ["report-v2", "data", "ad.infrastructure"] });
+  if (key === "ad.password_max_age_days" || key === "ad.inactivity_days" || key === "ad.service_account_exceptions")
+    void client.invalidateQueries({ queryKey: ["report-v2", "data", "ad.users.v2"] });
+}
 const fields = [
   { key: "reports.domain_fqdn", group: "domain", text: "report_domain" },
   { key: "ad.password_max_age_days", group: "accounts", text: "ad.password", defaultValue: String(adDefaults["ad.password_max_age_days"].default), min: 1, max: 3650, unit: "days" },
@@ -146,6 +152,7 @@ function SettingsForm({ items, onSaved }: { items: PlatformSetting[]; onSaved?: 
           setValues((current) => ({ ...current, [field.key]: confirmed }));
           setBaseline((current) => ({ ...current, [field.key]: confirmed }));
           client.setQueryData<{ items: PlatformSetting[] }>(["platform-settings"], (current) => current ? { items: current.items.map((item) => item.key === field.key ? result.item : item) } : current);
+          invalidateAdSetting(client, field.key);
         } catch {
           failed = true;
           setErrors((current) => ({ ...current, [field.key]: t("platformSettings.saveFailed", { name: message(field, "title") }) }));

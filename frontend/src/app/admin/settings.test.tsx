@@ -63,8 +63,8 @@ it.each(["ru", "en"] as const)("shows a compact profile and saves the language o
   expect(localeRuntime.reload).toHaveBeenCalled();
   cleanup();
   renderProfile();
-  const status = await screen.findByText(next === "ru" ? /^Сохранено в \d{2}:\d{2}$/ : /^Saved at \d{2}:\d{2}$/);
-  expect(status.getAttribute("role")).toBe("status");
+  await screen.findByRole("combobox", { name: t("operations.settings.tz_title") });
+  expect(screen.queryByText(/^(Сохранено в|Saved at) /)).toBeNull();
 });
 
 it("offers the browser first and searches the complete Intl list without applying free text", async () => {

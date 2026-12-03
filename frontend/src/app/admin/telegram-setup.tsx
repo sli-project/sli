@@ -1,12 +1,12 @@
 import { Select } from "../../design-system/Select";
 import { Checkbox } from "../../design-system/Checkbox";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { api, ApiResponseError } from "../../api/client";
 import type { NotificationChannel, TelegramSetup, TelegramSetupErrorCode } from "../../api/notification-types";
 import { Button, DetailDrawer, useOverlays } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
-import { ChannelTest, resultLabel } from "./channel-test";
+import { ChannelTest, resultLabel, useNotificationTime } from "./channel-test";
 
 const errorMessages: Record<TelegramSetupErrorCode, MessageKey> = {
   telegram_setup_invalid_proxy: "notify.telegram.error.invalidProxy",
@@ -48,50 +48,109 @@ export const telegramStatusOptions = {
 };
 
 export function TelegramSetupPanel({ item, canConfigure, onClose, onRefresh }: {
-  item: NotificationChannel; canConfigure: boolean; onClose: () => void; onRefresh: () => void;
+  item: NotificationChannel; canConfigure: boolean; onClose: () => void; onRefresh: () => void | Promise<void>;
 }) {
   const overlays = useOverlays();
+  const time = useNotificationTime();
   const [token, setToken] = useState("");
   const [proxy, setProxy] = useState<string | null>(null);
+  const [enabled, setEnabled] = useState<boolean>();
   const [changing, setChanging] = useState(false);
   const [choice, setChoice] = useState("");
   const [actionError, setActionError] = useState<MessageKey | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [savedAt, setSavedAt] = useState<string>();
+  const [botName, setBotName] = useState<string>();
+  const submitting = useRef(false);
   const prerequisiteId = useId();
   const actionOptions = { onMutate: () => setActionError(null), onError: (error: Error) => setActionError(telegramSetupErrorKey(error)) };
   const status = useQuery({ ...telegramStatusOptions, enabled: canConfigure });
-  const verify = useMutation({ ...actionOptions, mutationFn: (value: string) => api.telegramSetup("token", { token: value, proxy_url: proxy ?? status.data?.proxy_url ?? "" }),
-    onSuccess: () => { setChanging(false); chats.reset(); setChoice(""); void status.refetch(); onRefresh(); } });
   const chats = useMutation({ ...actionOptions, mutationFn: () => api.telegramSetup("chats"), onSuccess: () => setChoice("") });
-  const bind = useMutation({ ...actionOptions, mutationFn: () => api.telegramSetup("bind", { choice }),
-    onSuccess: () => { void status.refetch(); onRefresh(); } });
-  const toggle = useMutation({ ...actionOptions, mutationFn: (enabled: boolean) => api.updateNotificationChannel("telegram", {
-    enabled, tls_mode: "tls", secret_ref: item.secret_ref, revision: item.revision,
-  }), onSuccess: onRefresh });
-  const busy = verify.isPending || chats.isPending || bind.isPending || toggle.isPending;
+  const busy = chats.isPending || saving;
   const view = telegramStatusView(status, canConfigure);
   const available = view.state === "available";
   const saved = available && view.secretSet;
   const bound = available && view.chatBound;
-  const canChooseChat = canConfigure && available && saved && !busy;
-  const canBindChat = canChooseChat && !!choice;
+  const canChooseChat = canConfigure && available && saved && !changing && !busy;
+  const currentProxy = status.data?.proxy_url ?? "";
+  const draftProxy = proxy ?? currentProxy;
+  const draftEnabled = enabled ?? item.enabled;
+  const proxyChanged = draftProxy !== currentProxy;
+  const enabledChanged = draftEnabled !== item.enabled;
+  const dirty = !!token.trim() || proxyChanged || enabledChanged || !!choice;
+  const canSave = canConfigure && available && !busy && dirty
+    && (changing || !saved ? !!token.trim() : !(enabledChanged || choice) || (bound || !!choice));
+  const save = async () => {
+    if (!canSave || submitting.current) return;
+    submitting.current = true;
+    setSaving(true); setSavedAt(undefined); setActionError(null);
+    let proxyApplied = false;
+    let switchApplied = false;
+    try {
+      if (token.trim()) {
+        const pending = api.telegramSetup("token", { token, proxy_url: draftProxy });
+        setToken("");
+        const result = await pending;
+        setBotName(result.bot_name);
+        proxyApplied = switchApplied = true;
+        setChanging(false); setChoice(""); chats.reset();
+      } else {
+        if (proxyChanged) {
+          await api.telegramSetup("proxy", { proxy_url: draftProxy });
+          proxyApplied = true;
+        }
+        if (choice) {
+          const body: Record<string, string | boolean> = { choice };
+          if (bound) body.enabled = draftEnabled;
+          await api.telegramSetup("bind", body);
+          switchApplied = true;
+          setChoice(""); chats.reset();
+        } else if (enabledChanged) {
+          await api.updateNotificationChannel("telegram", { enabled: draftEnabled, tls_mode: "tls",
+            secret_ref: item.secret_ref, revision: item.revision });
+          switchApplied = true;
+        }
+      }
+      setSavedAt(new Date().toISOString());
+    } catch (error) {
+      setActionError(telegramSetupErrorKey(error));
+    } finally {
+      try {
+        await Promise.all([status.refetch(), onRefresh()]);
+        if (proxyApplied) setProxy(null);
+        if (switchApplied) setEnabled(undefined);
+      }
+      finally { submitting.current = false; setSaving(false); }
+    }
+  };
   const prerequisite = view.state === "loading" ? telegramStatusLabel(view)
     : available ? !saved ? t("notify.telegram.needToken") : !bound ? t("notify.telegram.needChat") : !item.enabled ? t("notify.telegram.enable")
       : item.state !== "configured" && item.last_result_code ? resultLabel(item.last_result_code) : null : null;
-  return <DetailDrawer open title="Telegram" onClose={onClose} footer={<Button onClick={onClose}>{t("notify.cancel")}</Button>}>
-    <Checkbox role="switch" checked={item.enabled} aria-describedby={prerequisite ? prerequisiteId : undefined} disabled={!canConfigure || busy || !saved || !bound} onChange={(event) => { if (event.target.checked) toggle.mutate(true); else overlays.openModal({ title: t("notify.confirmDisable", { name: "Telegram" }),
-        body: <Button onClick={() => { overlays.closeModal(); toggle.mutate(false); }}>{t("notify.confirm")}</Button> }); }}> {t("notify.enabled")}</Checkbox>
+  return <DetailDrawer open title="Telegram" onClose={() => { if (!saving) onClose(); }} footer={<>
+    <Button disabled={saving} onClick={onClose}>{t("notify.cancel")}</Button>
+    <Button variant="primary" disabled={!canSave} onClick={() => {
+      if (item.enabled && !draftEnabled) overlays.openModal({ title: t("notify.confirmDisable", { name: "Telegram" }),
+        body: <Button onClick={() => { overlays.closeModal(); void save(); }}>{t("notify.confirm")}</Button> });
+      else void save();
+    }}>{t("notify.save")}</Button>
+  </>}>
+    <Checkbox role="switch" checked={draftEnabled} aria-describedby={prerequisite ? prerequisiteId : undefined}
+      disabled={!canConfigure || busy || changing || !saved || !bound} onChange={(event) => setEnabled(event.target.checked)}> {t("notify.enabled")}</Checkbox>
     {prerequisite ? <span id={prerequisiteId} className="sli-ds-muted">{prerequisite}</span> : null}
     {canConfigure && !available ? <Button disabled={status.isFetching} onClick={() => void status.refetch()}>{t("notify.telegram.retryStatus")}</Button> : null}
     {available ? <>
-      {saved && !changing ? <div className="sli-ds-header__actions"><span>{t("notify.telegram.secretSet")}</span><Button disabled={!canConfigure || busy} onClick={() => setChanging(true)}>{t("notify.telegram.change")}</Button></div> :
+      {saved && !changing ? <div className="sli-ds-header__actions"><span>{t("notify.telegram.secretSet")}</span><Button disabled={!canConfigure || busy} onClick={() => { setChanging(true); setChoice(""); setEnabled(undefined); chats.reset(); }}>{t("notify.telegram.change")}</Button></div> :
         <div className="sli-ds-field"><label htmlFor="telegram-token">{t("notify.telegram.token")}</label>
           <input id="telegram-token" type="password" autoComplete="new-password" value={token} disabled={!canConfigure || busy} onChange={(event) => setToken(event.target.value)}/></div>}
       <div className="sli-ds-field"><label htmlFor="telegram-proxy">{t("notify.telegram.proxy")}</label>
-        <input id="telegram-proxy" type="text" autoComplete="off" maxLength={1024} value={proxy ?? status.data?.proxy_url ?? ""}
-          disabled={!canConfigure || !available || busy} onChange={(event) => setProxy(event.target.value)}/>
+        <input id="telegram-proxy" type="text" autoComplete="off" maxLength={1024} value={draftProxy}
+          disabled={!canConfigure || !available || busy} aria-invalid={actionError === "notify.telegram.error.invalidProxy" || undefined}
+          aria-describedby={actionError === "notify.telegram.error.invalidProxy" ? "telegram-proxy-error" : undefined}
+          onChange={(event) => { setProxy(event.target.value); if (actionError === "notify.telegram.error.invalidProxy") setActionError(null); }}/>
+        {actionError === "notify.telegram.error.invalidProxy"
+          ? <span id="telegram-proxy-error" className="sli-ds-field__error" role="alert">{t(actionError)}</span> : null}
       </div>
-      {!saved || changing ? <div className="sli-ds-header__actions"><Button disabled={!canConfigure || busy || !token.trim()} onClick={() => { const value = token; setToken(""); verify.mutate(value); }}>{t("notify.telegram.verify")}</Button></div> : null}
-      {verify.data?.bot_name ? <span>{t("notify.telegram.bot", { name: verify.data.bot_name })}</span> : null}
+      {botName ? <span>{t("notify.telegram.bot", { name: botName })}</span> : null}
     </> : null}
     <div className="sli-ds-header__actions">
       {bound ? <span>{t("notify.destination")}: {telegramDestination(view)}</span> : null}
@@ -101,11 +160,11 @@ export function TelegramSetupPanel({ item, canConfigure, onClose, onRefresh }: {
       <div className="sli-ds-field__control">
         <Select label={t("notify.telegram.choose")} id="telegram-chat" value={choice} disabled={!canChooseChat} onChange={(selectedValue) => { if (canChooseChat) setChoice(selectedValue); }}
           options={[{ value: "", label: t("notify.telegram.choose") }, ...chats.data.chats.map((chat) => ({ value: chat.choice, label: chat.name }))]}/>
-        <Button disabled={!canBindChat} onClick={() => { if (canBindChat) bind.mutate(); }}>{t("notify.save")}</Button>
       </div>
     </div> : chats.isSuccess ? <span role="status">{t("notify.telegram.noChats")}</span> : null}
-    <ChannelTest key={item.revision} channel="telegram" enabled={canConfigure && !busy && item.enabled && saved && bound} onRefresh={onRefresh}/>
+    {savedAt && !dirty ? <p role="status">{t("notify.savedAt", { time: time(savedAt) })}</p> : null}
+    <ChannelTest key={item.revision} channel="telegram" enabled={canConfigure && !busy && !dirty && !changing && item.enabled && saved && bound} onRefresh={onRefresh}/>
     {view.state === "unavailable" || view.state === "denied" ? <p role="alert">{t(status.isError ? telegramSetupErrorKey(status.error) : view.state === "denied" ? "notify.denied" : "notify.telegram.error.unavailable")}</p> : null}
-    {actionError ? <p role="alert">{t(actionError)}</p> : null}
+    {actionError && actionError !== "notify.telegram.error.invalidProxy" ? <p role="alert">{t(actionError)}</p> : null}
   </DetailDrawer>;
 }

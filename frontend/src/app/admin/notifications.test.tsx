@@ -46,6 +46,36 @@ function telegramFixture() {
   return data;
 }
 
+it("persists Telegram switch and proxy edits only after saving", async () => {
+  const data = telegramFixture();
+  data.channels[0].enabled = false;
+  let proxy = "http://proxy.example.test:3128";
+  mock.list.mockImplementation(async () => structuredClone(data));
+  mock.update.mockImplementation(async (_kind, values) => { data.channels[0].enabled = values.enabled; });
+  mock.telegram.mockImplementation(async (action: string, values?: { proxy_url: string }) => {
+    if (action === "proxy") proxy = values!.proxy_url;
+    return { secret_set: true, chat_bound: true, chat_name: "Fixture chat", proxy_url: proxy };
+  });
+  const view = mount();
+  fireEvent.click(await screen.findByRole("button", { name: "Telegram" }));
+  const panel = within(screen.getByRole("dialog", { name: "Telegram" }));
+  const input = await panel.findByLabelText(t("notify.telegram.proxy"));
+  const save = panel.getByRole("button", { name: t("notify.save") });
+  expect(save).toHaveProperty("disabled", true);
+  fireEvent.click(panel.getByRole("switch", { name: t("notify.enabled") }));
+  fireEvent.change(input, { target: { value: "http://other.example.test:8080" } });
+  expect(mock.update).not.toHaveBeenCalled();
+  expect(mock.telegram.mock.calls.every(([action]) => action === "status")).toBe(true);
+  fireEvent.click(save);
+  await panel.findByText(/^Сохранено в /);
+  view.unmount();
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "Telegram" }));
+  const reopened = within(screen.getByRole("dialog", { name: "Telegram" }));
+  expect(await reopened.findByLabelText(t("notify.telegram.proxy"))).toHaveProperty("value", "http://other.example.test:8080");
+  expect(reopened.getByRole("switch", { name: t("notify.enabled") })).toHaveProperty("checked", true);
+});
+
 it.each((["ru", "en"] as const).flatMap((locale) => (["503", "403", "malformed", "no_token"] as const).map((failure) => ({ locale, failure }))))(
   "blocks a retained discovered choice after $failure status and permits binding only after recovery in $locale", async ({ locale, failure }) => {
     const data = telegramFixture();
@@ -117,7 +147,7 @@ it.each((["ru", "en"] as const).flatMap((locale) => setupErrors.map(([code, key,
     const panel = screen.getByRole("dialog", { name: "Telegram" });
     const field = await within(panel).findByLabelText(t("notify.telegram.token"));
     fireEvent.change(field, { target: { value: privateText } });
-    fireEvent.click(within(panel).getByRole("button", { name: t("notify.telegram.verify") }));
+    fireEvent.click(within(panel).getByRole("button", { name: t("notify.save") }));
     expect(await within(panel).findByRole("alert")).toHaveProperty("textContent", t(key));
     expect(field).toHaveProperty("value", "");
     expect(panel.textContent).not.toContain(privateText);
@@ -138,7 +168,7 @@ it.each(["ru", "en"] as const)("redacts unknown setup failures and explains toke
   const control = within(panel).getByRole("switch", { name: t("notify.enabled") });
   expect(document.getElementById(control.getAttribute("aria-describedby")!)).toHaveProperty("textContent", t("notify.telegram.needToken"));
   fireEvent.change(field, { target: { value: "synthetic-private-token" } });
-  fireEvent.click(within(panel).getByRole("button", { name: t("notify.telegram.verify") }));
+  fireEvent.click(within(panel).getByRole("button", { name: t("notify.save") }));
   expect(await within(panel).findByRole("alert")).toHaveProperty("textContent", t("notify.telegram.error.unavailable"));
   expect(panel.textContent).not.toContain("synthetic-private");
 });
@@ -215,14 +245,27 @@ it.each(["ru", "en"] as const)("toggles with revisions and clears superseded con
   const control = within(panel).getByRole("switch", { name: t("notify.enabled") });
   await waitFor(() => expect(control).toHaveProperty("disabled", false));
   fireEvent.click(control);
+  const save = within(panel).getByRole("button", { name: t("notify.save") });
+  fireEvent.click(save);
   fireEvent.click(screen.getByRole("button", { name: t("notify.confirm") }));
   expect(await within(panel).findByRole("alert")).toHaveProperty("textContent", t("notify.conflict"));
-  fireEvent.click(control);
+  await waitFor(() => expect(save).toHaveProperty("disabled", false));
+  fireEvent.click(save);
   fireEvent.click(screen.getByRole("button", { name: t("notify.confirm") }));
-  await waitFor(() => expect(control).toHaveProperty("checked", false));
+  await waitFor(() => {
+    expect(control).toHaveProperty("disabled", false);
+    expect(control).toHaveProperty("checked", false);
+    expect(save).toHaveProperty("disabled", true);
+  });
   expect(within(panel).queryByRole("alert")).toBeNull();
+  await waitFor(() => expect(control).toHaveProperty("disabled", false));
   fireEvent.click(control);
-  await waitFor(() => expect(control).toHaveProperty("checked", true));
+  fireEvent.click(save);
+  await waitFor(() => {
+    expect(mock.update).toHaveBeenCalledTimes(3);
+    expect(control).toHaveProperty("checked", true);
+    expect(control).toHaveProperty("disabled", false);
+  });
   expect(mock.update.mock.calls.map(([, body]) => body)).toEqual([
     { enabled: false, tls_mode: "tls", secret_ref: "SLI_NOTIFY_TELEGRAM_TOKEN", revision: 3 },
     { enabled: false, tls_mode: "tls", secret_ref: "SLI_NOTIFY_TELEGRAM_TOKEN", revision: 3 },
@@ -290,7 +333,7 @@ it.each(["ru", "en"] as const)("connects Telegram and waits for worker acceptanc
   const token = crypto.randomUUID();
   const field = within(panel).getByLabelText(t("notify.telegram.token"));
   fireEvent.change(field, { target: { value: token } });
-  fireEvent.click(within(panel).getByRole("button", { name: t("notify.telegram.verify") }));
+  fireEvent.click(within(panel).getByRole("button", { name: t("notify.save") }));
   await screen.findByText(t("notify.telegram.bot", { name: "Fixture bot" }));
   expect(panel.textContent).not.toContain(token);
   expect(within(panel).queryByLabelText(t("notify.telegram.token"))).toBeNull();
@@ -612,7 +655,7 @@ it.each(["ru", "en"] as const)("passes the visible saved proxy through token ver
   expect(field).toHaveProperty("value", "http://proxy.example.test:3128");
   fireEvent.change(field, { target: { value: "http://other.example.test:8080" } });
   fireEvent.change(within(panel).getByLabelText(t("notify.telegram.token")), { target: { value: "synthetic-token" } });
-  fireEvent.click(within(panel).getByRole("button", { name: t("notify.telegram.verify") }));
+  fireEvent.click(within(panel).getByRole("button", { name: t("notify.save") }));
   await waitFor(() => expect(mock.telegram).toHaveBeenCalledWith("token", { token: "synthetic-token", proxy_url: "http://other.example.test:8080" }));
 });
 
@@ -626,7 +669,7 @@ it.each([undefined, "http://proxy.example.test:3128"])("clears proxy explicitly 
   expect(field).toHaveProperty("value", savedProxy ?? "");
   fireEvent.change(field, { target: { value: "" } });
   fireEvent.change(within(panel).getByLabelText(t("notify.telegram.token")), { target: { value: "synthetic-token" } });
-  fireEvent.click(within(panel).getByRole("button", { name: t("notify.telegram.verify") }));
+  fireEvent.click(within(panel).getByRole("button", { name: t("notify.save") }));
   await waitFor(() => expect(mock.telegram).toHaveBeenCalledWith("token", { token: "synthetic-token", proxy_url: "" }));
 });
 it("keeps journal day and timestamp in the selected zone across midnight", async () => {

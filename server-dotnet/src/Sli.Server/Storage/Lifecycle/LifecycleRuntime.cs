@@ -36,15 +36,32 @@ internal sealed class LifecycleRuntime : ILifecycleSession
         cs.Options = "-c default_transaction_read_only=on -c statement_timeout=5000";
         databaseMeasurementConnection = cs.ConnectionString;
     }
-    public async Task<long> ReadDatabaseSizeAsync(CancellationToken ct)
+    public async Task<(long Bytes, long? HotBytes, DateTime? OldestHot)> ReadDatabaseSizeAsync(CancellationToken ct)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(10));
         await using var connection = new NpgsqlConnection(databaseMeasurementConnection);
         await connection.OpenAsync(deadline.Token);
         await using var command = new NpgsqlCommand("select pg_catalog.pg_database_size(pg_catalog.current_database())", connection);
-        return await command.ExecuteScalarAsync(deadline.Token) is long bytes && bytes >= 0
-            ? bytes : throw new InvalidDataException("database_usage_unavailable");
+        if (await command.ExecuteScalarAsync(deadline.Token) is not long bytes || bytes < 0)
+            throw new InvalidDataException("database_usage_unavailable");
+        try
+        {
+            command.CommandText = """
+                select (select sum(pg_total_relation_size(relid))::bigint
+                         from pg_partition_tree('public.event_hot') where isleaf),
+                       (select min(time_created_utc) from public.event_hot)
+                """;
+            await using var reader = await command.ExecuteReaderAsync(deadline.Token);
+            if (await reader.ReadAsync(deadline.Token) && !reader.IsDBNull(0) && !reader.IsDBNull(1))
+                return (bytes, reader.GetInt64(0), reader.GetDateTime(1));
+        }
+        catch (Exception error) when (!ct.IsCancellationRequested &&
+            error is NpgsqlException or TimeoutException or OperationCanceledException)
+        {
+            // A missing hot-volume sample must not discard the database-size observation.
+        }
+        return (bytes, null, null);
     }
 
     internal static byte[] ReadSecret(string path)
@@ -173,11 +190,8 @@ internal sealed class LifecycleRuntime : ILifecycleSession
     }
     public async Task<JsonObject> ExpirePartitionsAsync(DateTime now, int batch, CancellationToken ct)
     {
-        int Days(string name, int fallback) {
-            string raw = get("Sli:Storage:" + name) ?? get("Sli__Storage__" + name) ?? fallback.ToString(CultureInfo.InvariantCulture);
-            return int.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out int days) && days > 0
-                ? days : throw new LifecycleBlocked("storage_retention_days_invalid");
-        }
+        int Days(string name, int fallback) => LifecycleConfiguration.EventRetentionDays(get, name, fallback)
+            ?? throw new LifecycleBlocked("storage_retention_days_invalid");
         var day = now.ToUniversalTime().Date;
         int hot = Days("HotRetentionDays", 14), cold = Days("ColdRetentionDays", 365);
         if (cold < hot) throw new LifecycleBlocked("storage_retention_days_invalid");
