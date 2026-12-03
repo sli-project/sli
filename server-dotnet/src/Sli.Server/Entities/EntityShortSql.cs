@@ -6,7 +6,7 @@ namespace Sli.Server.Entities;
 // Facts remain individual after hot retention; daily groups never acquire IDs.
 internal static class EntityShortSql
 {
-    internal static string FailedLogonCounts(string from, string to, string filter = "") => $$"""
+    internal static string FailedLogonCounts(string from, string to, string filter = "", bool journalSearch = false) => $$"""
         select null::bigint as id,c.last_at as time_created_utc,c.event_kind as event_id,c.domain_id,
                null::text as actor,null::text as target,nullif(c.source,'') as source,c.computer,
                jsonb_build_object('$server_id',c.server_id,'$origin',jsonb_build_object('plugin_id','sli.windows.ad-dc')) as method,
@@ -16,20 +16,20 @@ internal static class EntityShortSql
                jsonb_build_object('failed_logon_samples',c.samples,'failed_logon_finding_id',nullif(c.finding_id,0)) as fields,
                c.server_id,'Security'::text as channel,'Microsoft-Windows-Security-Auditing'::text as provider_name,
                (c.hour at time zone 'UTC')::date as day,c.attempts as event_count,c.first_at as first_seen_utc,c.last_at as last_seen_utc,
-               encode(sha256(convert_to(jsonb_build_array(extract(epoch from c.hour),c.domain_id,c.computer,c.event_kind,c.source,c.finding_id)::text,'UTF8')),'hex') as summary_key
+               encode(sha256(convert_to(jsonb_build_array(extract(epoch from c.hour),c.domain_id,c.computer,c.event_kind,c.source,c.finding_id)::text,'UTF8')),'hex') as summary_key{{(journalSearch ? ",c.journal_search" : "")}}
         from public.failed_logon_counts c
         where c.hour>=date_trunc('hour',{{from}}::timestamptz,'UTC') and c.hour<{{to}}::timestamptz
           and c.last_at>={{from}}::timestamptz and c.last_at<{{to}}::timestamptz {{filter}}
         """;
 
-    internal static string Source(string boundary,bool daily=true,bool includeRecordId=false)
+    internal static string Source(string boundary,bool daily=true,bool includeRecordId=false,bool journalSearch=false)
     {
-        string facts = EventReadService.ShortSource(boundary, daily:false, includeRecordId:includeRecordId)
+        string facts = EventReadService.ShortSource(boundary, daily:false, includeRecordId:includeRecordId, journalSearch:journalSearch)
             .Replace($"from event_hot h where h.time_created_utc>={boundary}",
                 $"from event_cold_facts h where (h.time_created_utc<{boundary} or not exists(select 1 from event_hot hot where hot.event_id=h.event_id and hot.time_created_utc>={boundary}))", StringComparison.Ordinal);
         // A dimension digest repeats on different days. Entity hydration uses
         // the key independently of the cursor time, so include the UTC day.
-        return EventReadService.ShortSource(boundary,daily,includeRecordId).Replace("encode(d.grouping_key,'hex')",
+        return EventReadService.ShortSource(boundary,daily,includeRecordId,journalSearch).Replace("encode(d.grouping_key,'hex')",
             "encode(sha256(convert_to(to_char(d.day,'YYYY-MM-DD')||':'||encode(d.grouping_key,'hex'),'UTF8')),'hex')",StringComparison.Ordinal)
             + "\nunion all\n" + facts;
     }

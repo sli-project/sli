@@ -28,21 +28,21 @@ public sealed class CorePerf1DashboardTests
         public readonly TaskCompletionSource SummariesStarted = Signal(), AiStarted = Signal(), Release = Signal();
         public bool Block, FailEntities;
         int summaries;
-        public long EventEstimate = 10, CatalogCount = 10;
         public JsonArray States = [], History = [];
         public Func<string, object[], JsonArray>? Script;
         public async Task<JsonArray> QueryAsync(string sql, IReadOnlyList<object> parameters, int timeoutMs, CancellationToken ct)
         {
             Reads.Enqueue((sql, parameters.ToArray(), timeoutMs));
-            if (sql == WorkspaceOverview.SummarySql)
+            if (sql == WorkspaceOverview.EntityEstimateSql || sql.Contains("group by channel order by count"))
             {
                 if (Interlocked.Increment(ref summaries) == 2) SummariesStarted.TrySetResult();
                 if (Block) await Release.Task.WaitAsync(ct);
-                return new(new JsonObject { ["events_total"] = EventEstimate, ["entities_total"] = 5 });
+                return sql == WorkspaceOverview.EntityEstimateSql
+                    ? new(new JsonObject { ["entities_total"] = 5 })
+                    : new(new JsonObject { ["channel"] = "Security", ["count"] = 10 });
             }
             if (FailEntities && sql.Contains("as entity_type")) throw new InvalidOperationException("fixture entity failure");
             if (Script is not null) return Script(sql, parameters.ToArray());
-            if (sql.Contains("group by channel order by count")) return new(new JsonObject { ["channel"] = "Security", ["count"] = CatalogCount });
             if (sql==DashboardSnapshotReader.ShortLinkCountSql) return Array("""[{"count":8}]""");
             return [];
         }
@@ -149,7 +149,8 @@ public sealed class CorePerf1DashboardTests
         var flight = fixture.Cache.Refresh;
         var second = fixture.Reader.ReadAsync(true, Ct);
         Assert.Same(flight, fixture.Cache.Refresh);
-        Assert.Equal(2, fixture.Source.Reads.Count(r => r.Sql == WorkspaceOverview.SummarySql));
+        Assert.Single(fixture.Source.Reads, r => r.Sql == WorkspaceOverview.EntityEstimateSql);
+        Assert.Single(fixture.Source.Reads, r => r.Sql.Contains("group by channel order by count"));
         Assert.False(second.IsCompleted);
         fixture.Source.Release.TrySetResult();
         Assert.Equal("ok", (await second)["status"]!.ToString());

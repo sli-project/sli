@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Text.Json.Nodes;
 using Sli.Server.Access;
 using Sli.Server.Agents.Ingress;
@@ -119,6 +120,9 @@ internal static class JournalPage
             4625 or 4776 => [4625, 4776],
             _ => [eventId],
         } : null;
+        bool indexedSearch = search.Length > 0 && searchCode is null && accounts && technical && !workstation
+            && options.Finding is null && options.Pivot is "" or "account" or "address" or "computer";
+        string storedSearch = "";
         string searchMatch = "true";
         if (search.Length > 0)
         {
@@ -142,6 +146,18 @@ internal static class JournalPage
                     matches.Add($"exists(select 1 from jsonb_array_elements(coalesce(event.fields->'failed_logon_samples','[]')) sample where strpos({Fold("sample->>'name'")},{term})>0)");
             }
             searchMatch = matches.Count > 0 ? string.Join(" or ", matches) : "false";
+            if (indexedSearch)
+            {
+                string pattern = sql.Parameter(EscapeLike(search));
+                string? ip = IPAddress.TryParse(search, out _) ? sql.Parameter(search) : null;
+                storedSearch = StoredSearch("h", pattern, ip) + " or h.journal_search is null";
+                if (options.Pivot == "")
+                {
+                    string match = StoredSearch("event", pattern, ip);
+                    searchMatch = $"case when event.journal_search is null then ({searchMatch}) "
+                        + $"else ({match}) or (event.fields ? 'failed_logon_samples' and {Like("server.hostname", pattern, folded: false)}) end";
+                }
+            }
             if (!pairActions) sql.Predicates.Add(searchMatch);
         }
 
@@ -178,6 +194,33 @@ internal static class JournalPage
         string dateRange = $"d.day>=({from} at time zone 'UTC')::date and d.day<=(({to}-interval '1 microsecond') at time zone 'UTC')::date and ";
         string dailyFocus = stationPage ? StationSourceFilter(options, "d", sql.Parameter, daily: true, pageLogonKinds) + " and " : "";
         if (stationPage) focus += StationSourceFilter(options, "h", sql.Parameter, daily: false) + " and ";
+        string hotSearch = "";
+        if (indexedSearch)
+        {
+            string neighbors = "";
+            if (pairActions)
+            {
+                neighbors = " or h.event_kind in (4624,4625,4672,4776)";
+                if (start >= boundary)
+                {
+                    // A witness can pair within two seconds, and its partner
+                    // can have a competitor two seconds farther. The adjacent
+                    // five-second buckets hold that complete ranking context.
+                    const string bucket = "floor(extract(epoch from h.time_created_utc)/5)::bigint";
+                    string Witnesses(string table) => $"""
+                        select {bucket} as bucket from {table} h
+                        where h.time_created_utc>={from} and h.time_created_utc<{to} and ({storedSearch})
+                        """;
+                    neighbors += $"""
+                         and {bucket} in (
+                            select witness.bucket+step from (
+                                {Witnesses("event_hot")} union {Witnesses("event_cold_facts")}
+                            ) witness cross join generate_series(-1,1) step)
+                        """;
+                }
+            }
+            hotSearch = $"(({storedSearch}){neighbors}) and ";
+        }
         string source = findingSource is not null ? $"""
             select distinct on (h.time_created_utc,h.event_id)
                    h.event_id as id,h.time_created_utc,h.event_kind as event_id,h.domain_id,
@@ -188,8 +231,8 @@ internal static class JournalPage
                    h.time_created_utc as last_seen_utc,''::text as summary_key
             from {findingSource} and {focus}h.time_created_utc>={from} and h.time_created_utc<{to}
             order by h.time_created_utc,h.event_id,h.evidence_role
-            """ : EntityShortSql.Source(sql.Parameter(boundary), daily: start < boundary)
-            .Replace("from event_hot h where ", $"from event_hot h where h.time_created_utc>={from} and h.time_created_utc<{to} and {focus}", StringComparison.Ordinal)
+            """ : EntityShortSql.Source(sql.Parameter(boundary), daily: start < boundary, journalSearch: indexedSearch)
+            .Replace("from event_hot h where ", $"from event_hot h where h.time_created_utc>={from} and h.time_created_utc<{to} and {focus}{hotSearch}", StringComparison.Ordinal)
             .Replace("from event_cold_facts h where ", $"from event_cold_facts h where h.time_created_utc>={from} and h.time_created_utc<{to} and {focus}", StringComparison.Ordinal)
             .Replace("from event_cold_daily d where ", "from event_cold_daily d where " + dateRange + dailyFocus, StringComparison.Ordinal);
         bool countedFailures = security && technical && !workstation && options.Before is null && options.Expand is null
@@ -198,7 +241,7 @@ internal static class JournalPage
         {
             string onlyFinding = options.Finding is { } linked
                 ? $"and c.finding_id={sql.Parameter(linked.Id)} and (c.server_id::text||':Security')=any({sql.Parameter(linked.Origins)})" : "";
-            source = $"({source})\nunion all\n{EntityShortSql.FailedLogonCounts(from, to, onlyFinding)}";
+            source = $"({source})\nunion all\n{EntityShortSql.FailedLogonCounts(from, to, onlyFinding, indexedSearch)}";
         }
         string where = scope + (sql.Predicates.Count == 0 ? "" :
             (scope.Length > 0 ? " and " : " where ") + string.Join(" and ", sql.Predicates.Select(p => "(" + p + ")")));
@@ -605,11 +648,10 @@ internal static class JournalPage
             """);
         JsonObject meta = new();
         JsonObject[] rows;
-        // Workstation subjects can fall back to raw fields outside the text seek.
         if (pageOnly)
             rows = await ReadWindowsAsync(db, statement, sql.Values, start, end, boundary, cursorTime, options, stationPage, pairActions,
                 pageLogonKinds, scanStartIndex, windowIndex, limitIndex, limit + 1, searchKinds, countedFailures,
-                !workstation && options.Pivot.Length == 0 ? search : "", ct);
+                indexedSearch ? search : "", ct);
         else
         {
             meta = (await db.QueryAsync(statement, sql.Values, ct)).Single();
@@ -745,33 +787,21 @@ internal static class JournalPage
             if (wantedResult.Length > 0)
                 filters.Add(StoredOutcome + "=" + Value(wantedResult));
         }
-        // A simple text token can only match a stored name, a qualified
-        // account component or a recorder name. Skip windows without those
-        // witnesses; the page query still applies the full scoped predicate.
-        bool seekText = expand is null && searchKinds is null && search.Length >= 3
-            && search.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_')
-            && search.Any(c => char.IsAsciiLetter(c) && !char.IsAsciiHexDigit(c));
-        bool recorderMatch = false;
-        string countedText = "";
+        // Seek through matching windows with the index, then hydrate the
+        // complete pair population inside each window and its margin.
+        bool seekText = expand is null && search.Length > 0;
+        string eventText = "", countedText = "";
         if (seekText)
         {
-            string term = Fold(Value(search));
-            var recorders = await db.QueryAsync($"""
-                select coalesce(array_agg(s.id::text),array[]::text[]) as ids
-                from servers s left join domains d on d.id=s.domain_id
-                where strpos({Fold("concat_ws(' ',s.hostname,d.fqdn,d.netbios_name)")},{term})>0
-                """, seekValues, ct);
-            string[] matchingRecorders = recorders.Single().Array("ids").Select(id => id!.ToString()).ToArray();
-            recorderMatch = matchingRecorders.Length > 0;
-            string recorderIds = Value(matchingRecorders);
-            filters.Add($"""
-                (h.method->>'$server_id'=any({recorderIds}) or strpos(
-                  {Fold("concat_ws(' ',h.actor,h.target,h.computer,h.source,h.method->>'$principals',h.fields->>'Workstation')")},
-                  {term})>0)
-                """);
+            string pattern = Value(EscapeLike(search));
+            string? ip = IPAddress.TryParse(search, out _) ? Value(search) : null;
+            string match = StoredSearch("h", pattern, ip);
+            // Existing rows outside the backfill have no stored search text.
+            // Keep them eligible for matching after projection.
+            eventText = $" and (({match}) or h.journal_search is null)";
             countedText = $"""
-                and (c.server_id::text=any({recorderIds}) or strpos({Fold("concat_ws(' ',c.computer,c.source)")},{term})>0
-                    or exists(select 1 from jsonb_array_elements(c.samples) sample where strpos({Fold("sample->>'name'")},{term})>0))
+                and (({StoredSearch("c", pattern, ip)}) or exists(select 1 from servers recorder
+                    where recorder.id=c.server_id and recorder.domain_id=c.domain_id and {Like("recorder.hostname", pattern, folded: false)}))
                 """;
         }
         // A window can contain only counted failures. Include them when looking
@@ -800,15 +830,13 @@ internal static class JournalPage
                     and {StationSourceFilter(options, "d", Value, daily: true, logonKinds)}
                 order by d.day desc limit 1)
             """ : "";
-        string Newest(string table, bool scanPeriod) => scanPeriod
-            // A sparse text query can exhaust the rest of the period. Let
-            // PostgreSQL scan the partition without walking the time index
-            // and fetching every row in index order.
-            ? $"(select max(time_created_utc) from (select time_created_utc from {table} where time_created_utc>=@p0 and time_created_utc<@p1 {eligibility} offset 0) witness)"
-            : $"(select time_created_utc from {table} where time_created_utc>=@p0 and time_created_utc<@p1 {eligibility} order by time_created_utc desc limit 1)";
+        string WindowFilter(string text) => $"time_created_utc>=@p0 and time_created_utc<@p1 {eligibility}{text}";
+        string Newest(string table, string text, bool scanPeriod) => scanPeriod
+            ? $"(select max(window_event) from (select time_created_utc as window_event from {table} where {WindowFilter(text)} offset 0) witness)"
+            : $"(select time_created_utc from {table} where {WindowFilter(text)} order by time_created_utc desc limit 1)";
         string? findingTable = options.Finding is { } finding ? FindingSource(Value(finding.Id), Value(finding.Origins)) : null;
-        string Seek(bool scanPeriod) => $"select greatest({Newest("event_hot h", scanPeriod)},{Newest("event_cold_facts h", scanPeriod)}{dailySeek}{countedSeek}) as window_event";
-        string seek = findingTable is null ? Seek(false) : $"""
+        string Seek(bool scanPeriod) => $"select greatest({Newest("event_hot h", eventText, scanPeriod)},{Newest("event_cold_facts h", eventText, scanPeriod)}{dailySeek}{countedSeek}) as window_event";
+        string seek = findingTable is null ? Seek(seekText) : $"""
             select greatest((select time_created_utc from {findingTable}
                     and time_created_utc>=@p0 and time_created_utc<@p1 {eligibility}
                     order by time_created_utc desc limit 1){countedSeek}) as window_event
@@ -829,11 +857,10 @@ internal static class JournalPage
                 ) slice
                 """;
         }
-        string sparseSeek = seekText && !recorderMatch && findingTable is null ? Seek(true) : seek;
-        bool textWindowSeek = seekText && !recorderMatch && findingTable is null && !stationPage;
+        bool textWindowSeek = seekText && findingTable is null && !stationPage;
         Queue<JsonObject>? remainingTextWindows = null;
-        string TextWitnesses(string table) =>
-            $"select time_created_utc from {table} h where time_created_utc>=@p0 and time_created_utc<@p1 {eligibility}";
+        string TextWitnesses(string table, string text) =>
+            $"select time_created_utc from {table} h where {WindowFilter(text)}";
 
         async Task<JsonObject> ReadTextWindowAsync()
         {
@@ -853,7 +880,7 @@ internal static class JournalPage
                 seekValues[1] = probeStart;
                 remainingTextWindows = new(await db.QueryAsync($"""
                     select max(time_created_utc) as window_event
-                    from ({TextWitnesses("event_hot")} union all {TextWitnesses("event_cold_facts")}{countedWitnesses}) witness
+                    from ({TextWitnesses("event_hot", eventText)} union all {TextWitnesses("event_cold_facts", eventText)}{countedWitnesses}) witness
                     group by date_bin(interval '10 minutes',time_created_utc,timestamptz '2000-01-01 00:00:00+00')
                     order by window_event desc
                     """, seekValues, ct));
@@ -873,13 +900,12 @@ internal static class JournalPage
             // for a single day and retry the full range only for a sparse feed.
             seekValues[0] = stationPage && options.StationProgram is null && upper - start > TimeSpan.FromDays(1)
                 ? upper.AddDays(-1) : start;
-            string seekStatement = rows.Count > 0 ? sparseSeek : seek;
             var bounds = textWindowSeek ? await ReadTextWindowAsync()
-                : (await db.QueryAsync(seekStatement, seekValues, ct)).Single();
+                : (await db.QueryAsync(seek, seekValues, ct)).Single();
             if (bounds["window_event"] is null && (DateTimeOffset)seekValues[0]! > start)
             {
                 seekValues[0] = start;
-                bounds = (await db.QueryAsync(seekStatement, seekValues, ct)).Single();
+                bounds = (await db.QueryAsync(seek, seekValues, ct)).Single();
             }
             if (bounds["window_event"] is not { } newest) break;
             var stamp = DateTimeOffset.Parse(newest.ToString(), CultureInfo.InvariantCulture).ToUniversalTime();
@@ -888,8 +914,7 @@ internal static class JournalPage
             // service windows together, while expansion stays on the anchor's window.
             var bucketStart = expand.HasValue ? newestBucket
                 : search.Length > 0 && !seekText && searchKinds is null ? newestBucket.AddMinutes(-50)
-                : stationPage || options.View == "service" ? newestBucket.AddMinutes(-20)
-                : recorderMatch ? newestBucket.AddMinutes(-10) : newestBucket;
+                : stationPage || options.View == "service" ? newestBucket.AddMinutes(-20) : newestBucket;
             if (bounds["oldest_event"] is { } oldest)
             {
                 var time = DateTimeOffset.Parse(oldest.ToString(), CultureInfo.InvariantCulture).ToUniversalTime();
@@ -1137,6 +1162,15 @@ internal static class JournalPage
     }
 
     private static string Fold(string value) => $"casefold(({value}) collate pg_catalog.pg_unicode_fast)";
+
+    private static string EscapeLike(string value) => value.Replace(@"\", @"\\", StringComparison.Ordinal)
+        .Replace("%", @"\%", StringComparison.Ordinal).Replace("_", @"\_", StringComparison.Ordinal);
+
+    private static string Like(string column, string pattern, bool folded = true) =>
+        $"({(folded ? column : Fold(column))}) collate \"C\" like ('%'||{Fold(pattern)}||'%') collate \"C\" escape chr(92)";
+
+    private static string StoredSearch(string alias, string pattern, string? ip) => Like(alias + ".journal_search", pattern)
+        + (ip is null ? "" : $" or {alias}.source={ip}");
 
     private static string ValidatedAddress(string value) => $$"""
         case when length({{value}})<=64
