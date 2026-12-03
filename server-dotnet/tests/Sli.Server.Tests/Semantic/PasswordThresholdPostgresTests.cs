@@ -17,6 +17,105 @@ namespace Sli.Server.Tests.Semantic;
 
 public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Future_failures_survive_the_unrelated_higher_id(bool liveFirst)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: liveFirst ? 538 : null);
+        string? migration = liveFirst ? MigrationDirectory.Read(539).Single(item => item.Version == 539).Path : null;
+        if (migration is not null) await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var now = DateTimeOffset.UtcNow.AddMinutes(-2);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture,
+            await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: now.AddSeconds(-5),
+                firstRecordId: 100, eventKinds: [4625]), ct);
+        await PostCollectionPostgres.Sql(owner, "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var scope = await Scope(worker, ct);
+        Task<int> Run(DateTimeOffset at, bool live = false) =>
+            DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Brute, at, ct, live);
+        Assert.Equal(0, await Run(now.AddSeconds(-1)));
+
+        var input = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
+            packetId: Guid.NewGuid(), sequence: 2, firstRecordId: 101,
+            eventKinds: Enumerable.Repeat(4625, 21).ToArray(),
+            nativeAccounts: [..Enumerable.Repeat("clock-a", 20), "clock-b"],
+            nativeTimestamps: [..Enumerable.Repeat(D.Stamp(now.AddSeconds(30)), 20), D.Stamp(now)]);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, input, ct);
+        Assert.Equal(0, await Run(now, liveFirst));
+        Assert.Equal(0, await Run(now, !liveFirst));
+        if (migration is not null)
+        {
+            await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+            await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        }
+        var mature = now.AddSeconds(31);
+        Assert.True(await Run(mature, liveFirst) > 0);
+        await Publish(runtime, worker, 1, ct);
+        await Run(mature, !liveFirst);
+        Assert.Equal(0, await Run(mature, liveFirst));
+        Assert.Equal(0, await Run(mature, !liveFirst));
+        var finding = Assert.Single(await Findings(owner, PasswordAttacks.Brute, ct));
+        Assert.Equal("clock-a", finding.Facts.Text("account"));
+        Assert.Equal(20, finding.Facts.Number("attempts"));
+        await using var jobs = new NpgsqlCommand("select count(*) from semantic_risk_evaluation_jobs", owner);
+        Assert.Equal(1L, await jobs.ExecuteScalarAsync(ct));
+    }
+
+    [Fact]
+    public async Task History_reads_only_the_threshold_windows_around_separated_new_events()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var early = DateTimeOffset.UtcNow.AddHours(-3);
+        var late = early.AddHours(2);
+        var initial = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: early.AddSeconds(-3),
+            firstRecordId: 1, eventKinds: [4625], nativeAccounts: ["bootstrap"]);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, initial, ct);
+        await PostCollectionPostgres.Sql(owner, "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var scope = await Scope(worker, ct);
+        Task<int> Run(DateTimeOffset at) => DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Brute, at, ct);
+        Assert.Equal(0, await Run(early));
+
+        async Task Write((DateTimeOffset At, string Account)[] events, int sequence, int record)
+        {
+            var input = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+                registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
+                packetId: Guid.NewGuid(), sequence: sequence, firstRecordId: record,
+                eventKinds: events.Select(_ => 4625).ToArray(), nativeAccounts: events.Select(e => e.Account).ToArray(),
+                nativeTimestamps: events.Select(e => D.Stamp(e.At)).ToArray());
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, input, ct);
+        }
+        var history = Enumerable.Repeat((early.AddSeconds(1), "early"), 19)
+            .Concat(Enumerable.Range(0, 512).Select(i => (early.AddHours(1), $"gap-{i}")))
+            .Concat(Enumerable.Repeat((late.AddSeconds(-1), "late"), 19)).ToArray();
+        await Write(history, 2, 2);
+        Assert.Equal(0, await Run(late));
+        await Write([(early, "early"), (late, "late")], 3, 2 + history.Length);
+
+        var work = new SemanticWork();
+        int scanned = await work.Run("history", async () =>
+        {
+            int jobs = await Run(late.AddSeconds(2));
+            Assert.Equal(2, jobs);
+            return work.Snapshot()[0]!["cursor"]!["scanned"]!.GetValue<int>();
+        }, ct);
+        Assert.Equal(41, scanned); // Two seeds, their 38 neighbors and the bootstrap event.
+        await Publish(runtime, worker, 2, ct);
+        var findings = await Findings(owner, PasswordAttacks.Brute, ct);
+        Assert.Equal(new[] { "early", "late" }, findings.Select(f => f.Facts.Text("account")).Order());
+        Assert.All(findings, f => Assert.Equal(20, f.Facts.Number("attempts")));
+    }
+
     [Fact]
     public void Unknown_primary_failure_does_not_suppress_an_existing_accounts_ntlm_failure()
     {

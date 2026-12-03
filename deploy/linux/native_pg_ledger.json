@@ -721,6 +721,10 @@
     "config/postgres_migrations/535_failed_logon_counts.sql": "f6d9d2af01107a68ef93e67c7682f62e01e722674ff3fd06c6a8ff6bdc829184",
     "config/postgres_migrations/536_dc_catalog_live.rollback.sql": "f472b65ea38cf45f202f9847eed5f4417fda24ad6603b812d08c68eb8a3a1c3b",
     "config/postgres_migrations/536_dc_catalog_live.sql": "4e23e46c95e32eb1cb20ad1cc4b218f2b1b45656f185a62c9bedd7cf1e3efe44",
+    "config/postgres_migrations/538_risk_lease_recovery.rollback.sql": "c140a87e5dafd5422d588a7d866a8f69e6dd81ab40979eb05d8bf9d20908f345",
+    "config/postgres_migrations/538_risk_lease_recovery.sql": "82c8ff0225e8fc18b1d1fb68db3690619905498bfbb42d4a5ce4d277fff86ef9",
+    "config/postgres_migrations/539_password_threshold_windows.rollback.sql": "aad27f67e8fa00b01dfb20153af5efe6181927d0d1356eee9cf2942b8fb2f891",
+    "config/postgres_migrations/539_password_threshold_windows.sql": "c2105f16756699f2654e7903fc478e803ac560bde9b494bd86da70b064433a4f",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

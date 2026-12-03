@@ -209,9 +209,11 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
             var schema = (await sql.Rows("""
                 select to_regprocedure('public.write_password_threshold_pass517(jsonb,text,bigint,text,jsonb)') is not null as batched,
                        to_regprocedure('public.password_threshold_pass519(jsonb,text,timestamptz,boolean)') is not null as lanes,
+                       to_regprocedure('public.password_threshold_pass539(jsonb,text,timestamptz,boolean)') is not null as windowed,
                        to_regclass('public.failed_logon_cleanup535') is not null as failed_logon_counts
                 """, ct)).Single();
             bool batched = schema.Flag("batched"), lanes = schema.Flag("lanes");
+            bool windowed = schema.Flag("windowed");
             if (live && !lanes) return 0;
             if (live)
             {
@@ -222,17 +224,35 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                 }
             }
             (string, object?)[] passArgs = [("scope", scope.Document), ("rule", rule), ("now", now)];
-            var pass = (lanes
-                ? await sql.Rows("select * from public.password_threshold_pass519(@scope,@rule,@now,@live)", ct, [..passArgs, ("live", live)])
-                : await sql.Rows("select * from public.password_threshold_pass418(@scope,@rule,@now)", ct, passArgs)).Single();
+            string passQuery = windowed ? "select * from public.password_threshold_pass539(@scope,@rule,@now,@live)"
+                : lanes ? "select * from public.password_threshold_pass519(@scope,@rule,@now,@live)"
+                : "select * from public.password_threshold_pass418(@scope,@rule,@now)";
+            var pass = (await sql.Rows(passQuery, ct, lanes ? [..passArgs, ("live", live)] : passArgs)).Single();
             long cursor = pass["cursor_id"]!.GetValue<long>(), end = pass["end_id"]!.GetValue<long>();
+            var span = TimeSpan.FromSeconds(policy.WindowSeconds);
+            var windows = new List<(DateTimeOffset From, DateTimeOffset Through)>();
+            var freshIds = windowed ? new HashSet<long>() : null;
+            if (pass["seeds"] is JsonArray seeds)
+            {
+                if (live && seeds.Count > 0)
+                    windows.Add((D.Time(seeds[0]![1]) - span, D.Time(seeds[^1]![1])));
+                else if (!live)
+                {
+                    // A late failure can also make already-seen neighbors after it actionable.
+                    foreach (var seed in seeds)
+                    {
+                        var at = D.Time(seed![1]);
+                        windows.Add(((cursor == 0 ? now : at) - span, now - at <= span ? now : at + span));
+                        freshIds!.Add(seed[0]!.GetValue<long>());
+                    }
+                }
+            }
+            else if (pass["first_at"] is { } first)
+                windows.Add(((live || cursor != 0 ? D.Time(first) : now) - span, lanes ? D.Time(pass["last_at"]) : now));
             int jobs = 0;
             var states = new JsonArray();
-            if (pass["first_at"] is { } first)
+            if (windows.Count > 0)
             {
-                var firstAt = D.Time(first);
-                var from = (live || cursor != 0 ? firstAt : now).AddSeconds(-policy.WindowSeconds);
-                var through = lanes ? D.Time(pass["last_at"]) : now;
                 IReadOnlyDictionary<string, PasswordAttacks.SprayContinuity>? continuity = null;
                 if (rule == PasswordAttacks.Spray && schema.Flag("failed_logon_counts"))
                 {
@@ -243,36 +263,53 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                     foreach (var row in retained.Where(row => !row.Flag("history")))
                     {
                         var opening = D.Time(row["first_at"]).AddTicks(-10);
-                        if (opening < from) from = opening;
+                        if (windowed && !live)
+                            windows.Add((opening, D.Time(row["last_failure"])));
+                        else if (opening < windows[0].From)
+                            windows[0] = (opening, windows[0].Through);
                     }
                 }
+                var from = windows.Min(window => window.From);
                 var active = (await sql.Rows("select * from public.read_password_threshold_episodes418(@scope,@rule,@from)", ct,
                     ("scope", scope.Document), ("rule", rule), ("from", from.AddSeconds(-PasswordAttacks.QuietSeconds))))
                     .ToDictionary(row => D.Text(row["entity_key"]), row => PasswordAttacks.Episode.Read(D.Text(row["episode_key"]), row["facts"]!.AsObject()) with
                     { ClosedAt = row["closed_at"] is { } closed ? D.Time(closed) : null });
                 var rows = new List<DetectionRow>();
-                var after = from;
-                long id = 0;
                 int pageSize = batched ? 8192 : 4000;
-                while (true)
+                int scanned = 0;
+                string query = windowed
+                    ? "select * from public.read_password_threshold_events539(@scope,@rule,@live,@from,@after,@id,@now,@end,@limit)"
+                    : batched ? "select * from public.read_password_threshold_events517(@scope,@rule,@from,@after,@id,@now,@end,@limit)"
+                    : "select * from public.read_password_threshold_events418(@scope,@rule,@from,@after,@id,@now,@end)";
+                foreach (var (start, through) in MergePasswordWindows(windows))
                 {
-                    (string, object?)[] args = [("scope", scope.Document), ("rule", rule), ("from", from), ("after", after), ("id", id), ("now", through), ("end", end)];
-                    var page = batched
-                        ? await sql.Rows("select * from public.read_password_threshold_events517(@scope,@rule,@from,@after,@id,@now,@end,@limit)", ct, [..args, ("limit", pageSize)])
-                        : await sql.Rows("select * from public.read_password_threshold_events418(@scope,@rule,@from,@after,@id,@now,@end)", ct, args);
-                    foreach (var row in page)
+                    var after = start;
+                    long id = 0;
+                    while (true)
                     {
-                        id = row["native_id"]!.GetValue<long>();
-                        after = D.Time(row["occurred_at_utc"]);
-                        rows.Add(new(new(scope, "core_event", id.ToString(System.Globalization.CultureInfo.InvariantCulture), D.Text(row["sha256"])),
-                            after, row["event_id"]!.GetValue<int>(), Fields: row["fields"]!.AsObject()));
+                        (string, object?)[] args = [("scope", scope.Document), ("rule", rule), ("from", start),
+                            ("after", after), ("id", id), ("now", through), ("end", windowed ? Math.Max(end, cursor) : end)];
+                        if (batched) args = [..args, ("limit", pageSize)];
+                        if (windowed) args = [..args, ("live", live)];
+                        var page = await sql.Rows(query, ct, args);
+                        foreach (var row in page)
+                        {
+                            id = row["native_id"]!.GetValue<long>();
+                            after = D.Time(row["occurred_at_utc"]);
+                            if (windowed && row.Flag("pending")) continue;
+                            // Live facts cover work that history has not yet absorbed.
+                            if (windowed && live && (id > cursor || row.Flag("history_pending"))) freshIds!.Add(id);
+                            rows.Add(new(new(scope, "core_event", id.ToString(System.Globalization.CultureInfo.InvariantCulture), D.Text(row["sha256"])),
+                                after, row["event_id"]!.GetValue<int>(), Fields: row["fields"]!.AsObject()));
+                        }
+                        scanned += page.Count;
+                        SemanticWork.Progress(new JsonObject { ["cursor"] = new JsonObject { ["rule"] = rule, ["scanned"] = scanned,
+                            ["occurred_at_utc"] = D.Stamp(after) }, ["heartbeat"] = D.Stamp(DateTimeOffset.UtcNow) });
+                        if (page.Count < pageSize) break;
                     }
-                    SemanticWork.Progress(new JsonObject { ["cursor"] = new JsonObject { ["rule"] = rule, ["scanned"] = rows.Count,
-                        ["occurred_at_utc"] = D.Stamp(after) }, ["heartbeat"] = D.Stamp(DateTimeOffset.UtcNow) });
-                    if (page.Count < pageSize) break;
                 }
                 var signals = PasswordAttacks.Evaluate(scope, rule, policy, rows, cursor, active, now,
-                    prioritizeLive: batched, excludeUnknown: schema.Flag("failed_logon_counts"), continuity: continuity);
+                    prioritizeLive: batched, excludeUnknown: schema.Flag("failed_logon_counts"), continuity: continuity, freshIds: freshIds);
                 if (live) signals = signals.Where(signal => D.Time(signal["occurred_at_utc"]) >= now - PasswordAttacks.LiveWindow);
                 // The episode locks are shared with the live lane only for its short commit.
                 // Losing a whole history pass to a one-second wait would cost far more.
@@ -306,10 +343,10 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                     }
                     else jobs += await Enqueue(sql, batch[0], ct);
                 }
-                if (live)
-                    await sql.Execute("select public.complete_password_threshold_live519(@scope,@rule,@end)", ct,
-                        ("scope", scope.Document), ("rule", rule), ("end", end));
             }
+            if (live && (windows.Count > 0 || windowed && pass.Flag("advanced")))
+                await sql.Execute("select public.complete_password_threshold_live519(@scope,@rule,@end)", ct,
+                    ("scope", scope.Document), ("rule", rule), ("end", end));
             if (!live) await RecordPasswordPass(sql, scope, rule, end, "current", states, ct, batched);
             await tx.CommitAsync(ct);
             return jobs;
@@ -327,6 +364,24 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
             catch (PostgresException) when (!ct.IsCancellationRequested) { }
             throw;
         }
+    }
+
+    private static IEnumerable<(DateTimeOffset From, DateTimeOffset Through)> MergePasswordWindows(
+        List<(DateTimeOffset From, DateTimeOffset Through)> windows)
+    {
+        windows.Sort((left, right) => left.From.CompareTo(right.From));
+        var current = windows[0];
+        foreach (var window in windows.Skip(1))
+        {
+            if (window.From <= current.Through)
+            {
+                if (window.Through > current.Through) current.Through = window.Through;
+                continue;
+            }
+            yield return current;
+            current = window;
+        }
+        yield return current;
     }
 
     private static Task RecordPasswordPass(IDetectionSql sql, PasswordScope scope, string rule, long cursor, string state, JsonArray episodes, CancellationToken ct, bool batched = false) =>

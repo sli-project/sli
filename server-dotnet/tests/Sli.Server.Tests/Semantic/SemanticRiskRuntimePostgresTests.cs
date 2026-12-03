@@ -14,6 +14,87 @@ public sealed class SemanticRiskRuntimePostgresTests(ITestOutputHelper output)
     private static readonly DateTimeOffset Occurred = new(2026, 7, 19, 9, 0, 0, TimeSpan.Zero);
 
     [Fact]
+    public async Task Expired_final_risk_lease_is_reclaimed_and_completed_once()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 535);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(owner,
+            "update semantic_risk_policies set lifecycle_status='disabled' where lifecycle_status='enabled'", ct);
+        await SeedCandidate(owner, ct);
+        await SeedPolicy(owner, false, ct);
+        await using var runtime = Sli.Server.Semantic.Password.PasswordProducerRuntime.Create(
+            name => name == "ADLOG_SEMANTIC_WORKER_DSN" ? fixture.Dsn("sli_semantic_login") : null,
+            _ => throw new InvalidOperationException());
+        await using var worker = await runtime.OpenAsync(ct);
+        await using (var tx = await worker.BeginTransactionAsync(ct))
+        {
+            Assert.Equal(1, await SemanticProduction.EnqueueRiskSource(
+                new SemanticSession(worker, tx), "correlation_candidate", Candidate, ct, development: true));
+            await tx.CommitAsync(ct);
+        }
+        await PostCollectionPostgres.Sql(owner,
+            "update semantic_risk_evaluation_jobs set attempt_count=max_attempts-1", ct);
+        JsonNode lost;
+        await using (var tx = await worker.BeginTransactionAsync(ct))
+        {
+            lost = Assert.IsType<JsonObject>(Assert.Single(await new SemanticSession(worker, tx)
+                .QueryAsync(SemanticProductionSql.RiskClaim0, ct, 1, Guid.NewGuid(), 300)));
+            Assert.Equal(5L, lost.Number("attempt_count"));
+            await tx.CommitAsync(ct); // The worker disappears after committing its final lease.
+        }
+        await using (var tx = await worker.BeginTransactionAsync(ct))
+        {
+            var session = new SemanticSession(worker, tx);
+            Assert.Empty(await session.QueryAsync(SemanticProductionSql.RiskCandidates0, ct, 1));
+            Assert.Empty(await session.QueryAsync(SemanticProductionSql.RiskClaim0, ct, 1, Guid.NewGuid(), 300));
+        }
+        await PostCollectionPostgres.Sql(owner,
+            "update semantic_risk_evaluation_jobs set lease_until=now()-interval '1 second'", ct);
+        string migration = MigrationDirectory.Read(538).Single(item => item.Version == 538).Path;
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        foreach (bool byId in new[] { false, true })
+        {
+            await using var tx = await worker.BeginTransactionAsync(ct);
+            var session = new SemanticSession(worker, tx);
+            var candidate = Assert.Single(await session.QueryAsync(SemanticProductionSql.RiskCandidates0, ct, 1));
+            Assert.Equal(lost.Text("job_id"), candidate.Text("job_id"));
+            object[] args = byId ? [1, Guid.NewGuid(), 300, Guid.Parse(lost.Text("job_id")!)]
+                : [1, Guid.NewGuid(), 300];
+            var reclaimed = Assert.IsType<JsonObject>(Assert.Single(await session.QueryAsync(
+                byId ? SemanticProductionSql.RiskClaimById : SemanticProductionSql.RiskClaim0, ct, args)));
+            Assert.Equal(5L, reclaimed.Number("attempt_count"));
+            Assert.NotEqual(lost.Text("lease_token"), reclaimed.Text("lease_token"));
+            var stale = await Assert.ThrowsAsync<InvalidOperationException>(() => SemanticProduction.Complete(
+                session, "semantic_risk_evaluation_jobs", "evaluation_status", lost, ct));
+            Assert.Equal("semantic lease was lost", stale.Message);
+            // A genuine last-attempt failure is still terminal, unlike a lost worker.
+            await SemanticProduction.Fail(session, "semantic_risk_evaluation_jobs", "evaluation_status",
+                reclaimed, ct, new InvalidOperationException("synthetic final failure"), SemanticProcessingStep.Risk);
+            Assert.Equal("quarantined", Assert.Single(await session.QueryAsync(
+                "select evaluation_status from semantic_risk_evaluation_jobs where job_id=$1", ct,
+                Guid.Parse(lost.Text("job_id")!))).Text("evaluation_status"));
+            Assert.Empty(await session.QueryAsync(SemanticProductionSql.RiskCandidates0, ct, 1));
+            Assert.Empty(await session.QueryAsync(SemanticProductionSql.RiskClaim0, ct, 1, Guid.NewGuid(), 300));
+            await tx.RollbackAsync(ct);
+        }
+        Assert.Equal(1L, (await RunWorker(fixture, 1, ct)).Number("completed"));
+        Assert.Equal(0L, (await RunWorker(fixture, 1, ct)).Number("completed"));
+        Assert.Equal(1, await Count(owner, "semantic_risk_evaluation_results", ct));
+        await using var completed = new NpgsqlCommand("""
+            select evaluation_status='completed' and attempt_count=max_attempts
+                and lease_token is null and lease_until is null and completed_at is not null
+            from semantic_risk_evaluation_jobs
+            """, owner);
+        Assert.Equal(true, await completed.ExecuteScalarAsync(ct));
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        Assert.Equal(true, await completed.ExecuteScalarAsync(ct));
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        Assert.Equal(true, await completed.ExecuteScalarAsync(ct));
+    }
+
+    [Fact]
     public async Task Due_claim_skips_locked_jobs_and_bounds_buffers()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -33,14 +114,14 @@ public sealed class SemanticRiskRuntimePostgresTests(ITestOutputHelper output)
             select md5('claim-'||n)::uuid,'runtime-audit-gap',1,'control_health',
                 md5('observation-'||n)::uuid,md5('observation-'||n)::uuid::text,'shadow',sha256(('claim-'||n)::bytea),
                 case when n<=10000 then 'completed' when n in (22502,22504) then 'leased'
-                     when n=22503 then 'failed' else 'queued' end,
+                     when n in (22503,22505) then 'failed' else 'queued' end,
                 now()+case when n between 10001 and 22500 then interval '1 hour'
                     else (n-22510)*interval '1 second' end,
                 case when n<=10000 then now() end,
                 case when n=22505 then 5 when n in (22502,22503,22504) then 1 else 0 end,
                 case when n in (22502,22504) then md5('lease-'||n)::uuid end,
                 case n when 22502 then now()-interval '1 second' when 22504 then now()+interval '1 hour' end,
-                case when n=22503 then 'synthetic_failure' end
+                case when n in (22503,22505) then 'synthetic_failure' end
             from generate_series(1,22505) n;
             analyze semantic_risk_evaluation_jobs;
             analyze semantic_control_health_observations;

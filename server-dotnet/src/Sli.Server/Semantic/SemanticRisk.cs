@@ -101,14 +101,15 @@ internal sealed partial class SemanticProduction
             if (backlogOnly) filter += $" and ({FreshBetaDetection}) is not true";
             // A shortlist pays the signal's RLS check once per candidate. A
             // job is still individually leased and rechecked before evaluation.
-            string shortlist = SemanticProductionSql.RiskCandidates0.Replace("where attempt_count < max_attempts",
-                $"where {filter} and attempt_count < max_attempts");
+            string shortlist = SemanticProductionSql.RiskCandidates0.Replace(SemanticProductionSql.RiskRetryEligibility,
+                $"({filter}) and {SemanticProductionSql.RiskRetryEligibility}", StringComparison.Ordinal);
             await using var tx = await db.BeginTransactionAsync(ct);
             candidates = await new SemanticSession(db, tx).QueryAsync(shortlist, ct, maxJobs);
             await tx.CommitAsync(ct);
         }
         string claim = (candidates is null ? SemanticProductionSql.RiskClaim0 : SemanticProductionSql.RiskClaimById)
-            .Replace("attempt_count < max_attempts", $"({filter}) and attempt_count < max_attempts", StringComparison.Ordinal);
+            .Replace(SemanticProductionSql.RiskRetryEligibility,
+                $"({filter}) and {SemanticProductionSql.RiskRetryEligibility}", StringComparison.Ordinal);
         for (int i = 0; i < (candidates?.Count ?? maxJobs); i++)
         {
             if (Stopping) break;
