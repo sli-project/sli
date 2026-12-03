@@ -175,6 +175,7 @@ public sealed partial class AdDcImportPerformanceTests
             {
                 ["Sli:TrustedProxies"] = "", ["Sli:AuthRequired"] = "1", ["Sli:AllowUnauthenticated"] = "0",
                 ["Sli:OwnerSetup"] = "0", ["Sli:ProjectRoot"] = root,
+                ["Sli:HttpRatePerMinute"] = "5000",
                 ["Sli:DataDirectory"] = Path.Combine(fixture.Pg.Root, "data-runtime"),
                 ["Sli:LogDirectory"] = Path.Combine(fixture.Pg.Root, "logs-runtime"),
                 ["Sli:Storage:ArchiveRoot"] = fixture.Pg.Root, ["Sli:Storage:HistoryReadMode"] = "disabled",
