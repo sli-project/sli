@@ -246,6 +246,70 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void Open_spray_hourly_summary_loses_success_after_failures()
+    {
+        var scope = new PasswordScope("00000000-0000-0000-0000-000000000001", "sli.windows.ad-dc", "synthetic", "generation", "");
+        var hour = DateTimeOffset.Parse("2026-11-13T08:00:00Z", CultureInfo.InvariantCulture);
+        var policy = new PasswordThresholdPolicy();
+        const string signedIn = "fixture-signed-in";
+        const string other = "fixture-other";
+        var opening = Enumerable.Range(1, policy.SprayAccounts)
+            .Select(id => Attempt(id, id, $"fixture-opening-{id}")).ToArray();
+        var finding = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Spray, policy, opening, 0,
+            new Dictionary<string, PasswordAttacks.Episode>(), hour.AddSeconds(20)));
+        string findingKey = D.Text(finding["episode_key"]);
+        var active = new Dictionary<string, PasswordAttacks.Episode> {
+            [D.Text(finding["entity_key"])] = PasswordAttacks.Episode.Read(findingKey, PasswordAttacks.Validate(finding))
+        };
+
+        // The same source, domain and open finding receive both continuations.
+        // Swapping two interior names preserves the hourly summary, including
+        // all sample counts and their first-seen order.
+        DetectionRow[] recent = [
+            Attempt(11, 30, signedIn), Attempt(12, 40, other), Attempt(13, 50, other),
+            Attempt(14, 690, signedIn), Attempt(15, 710, "fixture-last")
+        ];
+        DetectionRow[] earlier = [
+            recent[0], recent[1], Attempt(13, 50, signedIn), Attempt(14, 690, other), recent[4]
+        ];
+        Assert.Equal(Bounds(recent), Bounds(earlier));
+        Assert.Equal(Samples(recent), Samples(earlier));
+
+        var success = Attempt(16, 720, signedIn, eventId: 4624);
+        var withRecentFailure = Continue(recent);
+        var withEarlierFailure = Continue(earlier);
+        Assert.Equal(15L, withRecentFailure.Number("attempts"));
+        Assert.Equal(withRecentFailure.Number("attempts"), withEarlierFailure.Number("attempts"));
+        Assert.Equal(withRecentFailure.Number("account_count"), withEarlierFailure.Number("account_count"));
+        Assert.True(withRecentFailure["password_success"]!.GetValue<bool>());
+        Assert.False(withEarlierFailure["password_success"]!.GetValue<bool>());
+        Assert.Equal(success.At, D.Time(withRecentFailure["last"]));
+        Assert.Equal(earlier[^1].At, D.Time(withEarlierFailure["last"]));
+
+        DetectionRow Attempt(int id, int second, string name, int eventId = 4625) => new(
+            new(scope, "core_event", id.ToString(CultureInfo.InvariantCulture), new('a', 64)),
+            hour.AddSeconds(second), eventId, Fields: new JsonObject {
+                ["TargetUserName"] = name, ["IpAddress"] = "192.0.2.11", ["domain_id"] = 1,
+                ["Status"] = eventId == 4625 ? "0xc000006d" : "0x0", ["SubStatus"] = eventId == 4625 ? "0xc0000064" : "0x0"
+            });
+
+        static (int Attempts, DateTimeOffset First, DateTimeOffset Last) Bounds(DetectionRow[] failures) =>
+            (failures.Length, failures[0].At, failures[^1].At);
+
+        static (string Name, int Count)[] Samples(DetectionRow[] failures) => failures
+            .GroupBy(row => row.Get("TargetUserName"), StringComparer.Ordinal)
+            .Select(group => (group.Key, group.Count())).ToArray();
+
+        JsonObject Continue(DetectionRow[] failures)
+        {
+            var update = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Spray, policy,
+                [.. failures, success], opening.Length, active, success.At));
+            Assert.Equal(findingKey, D.Text(update["episode_key"]));
+            return PasswordAttacks.Validate(update);
+        }
+    }
+
+    [Fact]
     public async Task Previous_maximum_accepts_the_threshold_migration_and_rollback()
     {
         var ct = TestContext.Current.CancellationToken;
