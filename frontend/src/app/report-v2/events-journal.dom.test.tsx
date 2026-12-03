@@ -81,6 +81,22 @@ it("keeps the default problem split without offering the old checkbox", async ()
   expect(requests.at(-1)?.searchParams.get("hide_open_problem_evidence")).toBe("on");
 });
 
+it("opens counted sign-ins with escaped names and the authorized problem link", async () => {
+  const name = "<b>fixture-missing</b>";
+  const requests = journal({ items: [{
+    ...group, id: null, day: "2026-11-22", summary_key: "4".repeat(64), journal_account: null,
+    journal_failed_logon_count: true, journal_expandable: false, journal_finding_id: 42,
+    journal_failed_logon_samples: [{ name, count: 7 }],
+  }] });
+
+  fireEvent.click(await screen.findByText("18 attempts with non-existent account names from 192.0.2.10"));
+  const detail = within(await screen.findByRole("dialog"));
+  expect(detail.getByText(name).querySelector("b")).toBeNull();
+  expect(detail.getByRole("cell", { name: "7" })).toBeTruthy();
+  expect(detail.getByRole("link", { name: t("reports.v2.events.journal.open_problem") }).getAttribute("href")).toContain("id=42");
+  expect(requests.some((url) => url.pathname.startsWith("/api/v1/events/"))).toBe(false);
+});
+
 it("keeps the event context in the URL during normal filter changes", async () => {
   window.history.replaceState(null, "", "/app/report/events.journal?domain=7&event_context=1&period=custom&from=2026-11-22T01%3A10%3A00Z&to=2026-11-22T01%3A30%3A00Z");
   const requests = journal();

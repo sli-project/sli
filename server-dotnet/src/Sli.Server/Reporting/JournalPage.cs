@@ -138,6 +138,8 @@ internal static class JournalPage
                     matches.Add($"strpos({Fold(column)},{term})>0");
                 if (!searchCode.HasValue && accounts) foreach (string column in new[] { "event.actor", "event.target", "subjects.account", "subjects.initiator", "local_account.display_name", "address.value", "source_fields.workstation" })
                     matches.Add($"strpos({Fold(column)},{term})>0");
+                if (!searchCode.HasValue && accounts)
+                    matches.Add($"exists(select 1 from jsonb_array_elements(coalesce(event.fields->'failed_logon_samples','[]')) sample where strpos({Fold("sample->>'name'")},{term})>0)");
             }
             searchMatch = matches.Count > 0 ? string.Join(" or ", matches) : "false";
             if (!pairActions) sql.Predicates.Add(searchMatch);
@@ -190,6 +192,14 @@ internal static class JournalPage
             .Replace("from event_hot h where ", $"from event_hot h where h.time_created_utc>={from} and h.time_created_utc<{to} and {focus}", StringComparison.Ordinal)
             .Replace("from event_cold_facts h where ", $"from event_cold_facts h where h.time_created_utc>={from} and h.time_created_utc<{to} and {focus}", StringComparison.Ordinal)
             .Replace("from event_cold_daily d where ", "from event_cold_daily d where " + dateRange + dailyFocus, StringComparison.Ordinal);
+        bool countedFailures = security && technical && !workstation && options.Before is null && options.Expand is null
+            && options.SourceInstanceId is null && options.View is "all" or "authentication" or "failures";
+        if (countedFailures)
+        {
+            string onlyFinding = options.Finding is { } linked
+                ? $"and c.finding_id={sql.Parameter(linked.Id)} and (c.server_id::text||':Security')=any({sql.Parameter(linked.Origins)})" : "";
+            source = $"({source})\nunion all\n{EntityShortSql.FailedLogonCounts(from, to, onlyFinding)}";
+        }
         string where = scope + (sql.Predicates.Count == 0 ? "" :
             (scope.Length > 0 ? " and " : " where ") + string.Join(" and ", sql.Predicates.Select(p => "(" + p + ")")));
         const string ScopedSource = """
@@ -208,13 +218,13 @@ internal static class JournalPage
             var totals = (await db.QueryAsync($"""
                 with short_events as ({source}),
                 scoped as (
-                    select event.event_id,{JournalOutcome("event.channel", "event.provider_name", "event.event_id", "event.outcome")} as result
+                    select event.event_id,event.event_count,{JournalOutcome("event.channel", "event.provider_name", "event.event_id", "event.outcome")} as result
                     {ScopedSource}
                     {where}
                 )
-                select count(*) as all_count,
-                       count(*) filter (where (event_id=any({sql.Parameter(Views["authentication"])}) or event_id=4740)
-                                        and result='failure') as failure_count
+                select coalesce(sum(event_count),0) as all_count,
+                       coalesce(sum(event_count) filter (where (event_id=any({sql.Parameter(Views["authentication"])}) or event_id=4740)
+                                        and result='failure'),0) as failure_count
                 from scoped
                 {(options.Result.Length > 0 ? "where result=" + sql.Parameter(options.Result) : "")}
                 """, sql.Values, ct)).Single();
@@ -275,6 +285,9 @@ internal static class JournalPage
                 select event.id,event.time_created_utc,event.event_id,event.domain_id,event.server_id,
                        event.actor,event.target,nullif(nullif(nullif(btrim(event.source),''),'-'),'—') as source,event.channel,event.provider_name,
                        event.day,event.event_count,event.first_seen_utc,event.last_seen_utc,event.summary_key,
+                       event.fields ? 'failed_logon_samples' as journal_failed_logon_count,
+                       event.fields->'failed_logon_samples' as journal_failed_logon_samples,
+                       event.fields->'failed_logon_finding_id' as journal_failed_logon_finding,
                        origin.computer as journal_computer,server.role as journal_server_role,
                        case when event.channel='System' and event.provider_name='Service Control Manager'
                            and event.event_id in (7035,7036,7040,7045)
@@ -595,7 +608,7 @@ internal static class JournalPage
         // Workstation subjects can fall back to raw fields outside the text seek.
         if (pageOnly)
             rows = await ReadWindowsAsync(db, statement, sql.Values, start, end, boundary, cursorTime, options, stationPage, pairActions,
-                pageLogonKinds, scanStartIndex, windowIndex, limitIndex, limit + 1, searchKinds,
+                pageLogonKinds, scanStartIndex, windowIndex, limitIndex, limit + 1, searchKinds, countedFailures,
                 !workstation && options.Pivot.Length == 0 ? search : "", ct);
         else
         {
@@ -625,6 +638,12 @@ internal static class JournalPage
             if (security)
                 foreach (string field in new[] { "day", "summary_key", "event_count", "first_seen_utc", "last_seen_utc", "journal_result" })
                     item[field] = row[field]?.DeepClone();
+            if (storedRow.Flag("journal_failed_logon_count"))
+            {
+                item["journal_failed_logon_count"] = true;
+                if (accounts) item["journal_failed_logon_samples"] = storedRow["journal_failed_logon_samples"]?.DeepClone();
+                if (identity && security && technical) item["_journal_failed_logon_finding"] = storedRow["journal_failed_logon_finding"]?.DeepClone();
+            }
             if (technical)
             {
                 item["journal_computer"] = JsonValue.Create(EventDetailProjection.DisplayName(row.Text("journal_computer")));
@@ -687,7 +706,7 @@ internal static class JournalPage
     private static async Task<JsonObject[]> ReadWindowsAsync(IReportSession db, string statement, List<object?> values,
         DateTimeOffset start, DateTimeOffset end, DateTimeOffset boundary, DateTimeOffset? cursor, JournalOptions options,
         bool stationPage, bool grouped, long[]? logonKinds, int scanStartIndex, int windowIndex, int limitIndex, int take,
-        long[]? searchKinds, string search, CancellationToken ct)
+        long[]? searchKinds, bool countedFailures, string search, CancellationToken ct)
     {
         // Windows align with repeat_key. A pair can span two seconds. Its
         // mutual ranking can depend on a competing event two seconds farther.
@@ -733,6 +752,7 @@ internal static class JournalPage
             && search.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_')
             && search.Any(c => char.IsAsciiLetter(c) && !char.IsAsciiHexDigit(c));
         bool recorderMatch = false;
+        string countedText = "";
         if (seekText)
         {
             string term = Fold(Value(search));
@@ -749,6 +769,26 @@ internal static class JournalPage
                   {Fold("concat_ws(' ',h.actor,h.target,h.computer,h.source,h.method->>'$principals',h.fields->>'Workstation')")},
                   {term})>0)
                 """);
+            countedText = $"""
+                and (c.server_id::text=any({recorderIds}) or strpos({Fold("concat_ws(' ',c.computer,c.source)")},{term})>0
+                    or exists(select 1 from jsonb_array_elements(c.samples) sample where strpos({Fold("sample->>'name'")},{term})>0))
+                """;
+        }
+        // A window can contain only counted failures. Include them when looking
+        // for the next row or for text matches in the remainder of the period.
+        string countedSeek = "", countedWitnesses = "";
+        if (countedFailures && options.Result != "success")
+        {
+            string filter = countedText;
+            if (options.Domain is { } countDomain) filter += $" and c.domain_id={Value(countDomain)}";
+            if (options.ServerId is { } serverId) filter += $" and c.server_id={Value(serverId)}";
+            if (options.EventCode is { } countCode) filter += $" and c.event_kind={Value(countCode)}";
+            if (searchKinds is not null) filter += $" and c.event_kind=any({Value(searchKinds)})";
+            if (options.Finding is { } linked)
+                filter += $" and c.finding_id={Value(linked.Id)} and (c.server_id::text||':Security')=any({Value(linked.Origins)})";
+            string source = EntityShortSql.FailedLogonCounts("@p0", "@p1", filter);
+            countedSeek = $",(select max(time_created_utc) from ({source}) counts)";
+            countedWitnesses = $" union all select time_created_utc from ({source}) counts";
         }
         string eligibility = filters.Count > 0 ? "and " + string.Join(" and ", filters) : "";
         bool programPage = stationPage && options.StationProgram is { Length: > 0 } && expand is null;
@@ -767,11 +807,11 @@ internal static class JournalPage
             ? $"(select max(time_created_utc) from (select time_created_utc from {table} where time_created_utc>=@p0 and time_created_utc<@p1 {eligibility} offset 0) witness)"
             : $"(select time_created_utc from {table} where time_created_utc>=@p0 and time_created_utc<@p1 {eligibility} order by time_created_utc desc limit 1)";
         string? findingTable = options.Finding is { } finding ? FindingSource(Value(finding.Id), Value(finding.Origins)) : null;
-        string Seek(bool scanPeriod) => $"select greatest({Newest("event_hot h", scanPeriod)},{Newest("event_cold_facts h", scanPeriod)}{dailySeek}) as window_event";
+        string Seek(bool scanPeriod) => $"select greatest({Newest("event_hot h", scanPeriod)},{Newest("event_cold_facts h", scanPeriod)}{dailySeek}{countedSeek}) as window_event";
         string seek = findingTable is null ? Seek(false) : $"""
-            select (select time_created_utc from {findingTable}
+            select greatest((select time_created_utc from {findingTable}
                     and time_created_utc>=@p0 and time_created_utc<@p1 {eligibility}
-                    order by time_created_utc desc limit 1) as window_event
+                    order by time_created_utc desc limit 1){countedSeek}) as window_event
             """;
         if (programPage)
         {
@@ -813,7 +853,7 @@ internal static class JournalPage
                 seekValues[1] = probeStart;
                 remainingTextWindows = new(await db.QueryAsync($"""
                     select max(time_created_utc) as window_event
-                    from ({TextWitnesses("event_hot")} union all {TextWitnesses("event_cold_facts")}) witness
+                    from ({TextWitnesses("event_hot")} union all {TextWitnesses("event_cold_facts")}{countedWitnesses}) witness
                     group by date_bin(interval '10 minutes',time_created_utc,timestamptz '2000-01-01 00:00:00+00')
                     order by window_event desc
                     """, seekValues, ct));

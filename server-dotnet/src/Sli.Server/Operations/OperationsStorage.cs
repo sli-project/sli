@@ -63,7 +63,7 @@ public sealed partial class OperationsService
     {
         var now = Now;
         var footprint = files.Footprint(now);
-        var sample = files.Json("data/runtime/" + StorageLifecycleWorker.DatabaseUsageFile, maxBytes: 1024);
+        var sample = files.Json("data/runtime/" + StorageLifecycleWorker.DatabaseUsageFile, maxBytes: DatabaseSizeHistory.MaxSampleBytes);
         var database = DatabaseMeasurement(sample?["database_bytes"], sample?["observed_at_utc"], now);
         var manualComponent = (footprint["components"] as JsonArray ?? []).OfType<JsonObject>()
             .FirstOrDefault(row => S(row["key"]) == "postgres_database");
@@ -82,9 +82,28 @@ public sealed partial class OperationsService
             if (disk?[name + "_bytes"] is {} bytes)
             { measurements[name + "_bytes"] = Copy(bytes); measurements[name + "_human"] = Human(N(bytes)); }
         var postgresVolume = files.PostgresVolume();
+        var volumes = files.StorageVolumes();
         double? forecastDays = files.HotRetentionDays is { } retention
             ? DatabaseSizeHistory.VolumeForecastDays(files.DataRoot, now.UtcDateTime, postgresVolume, retention) : null;
+        var places = new JsonArray();
+        void AddPlace(string place, string path, JsonObject? volume, double? forecast)
+        {
+            places.Add(new JsonObject { ["place"] = place, ["path"] = path.Length == 0 ? null : path,
+                ["free_bytes"] = Copy(volume?["free_bytes"]), ["total_bytes"] = Copy(volume?["total_bytes"]),
+                ["forecast_days"] = forecast });
+        }
+        AddPlace("database", files.PostgresDataDirectory(), postgresVolume, forecastDays);
+        foreach (string place in new[] { "inbox", "backups" })
+        {
+            if (volumes[place] is not JsonObject volume) continue;
+            AddPlace(place, S(volume["path"]), volume, DatabaseSizeHistory.VolumeForecastDays(files.DataRoot, now.UtcDateTime, volume,
+                storagePlace: place));
+        }
+        var ingest = files.Json("data/runtime/" + StorageLifecycleWorker.DailyIngestFile, maxBytes: 1024);
+        bool recentIngest = Time(ingest?["observed_at_utc"]) is { } observed && observed <= now && now - observed <= TimeSpan.FromMinutes(30);
         var storage = new JsonObject {
+                ["places"] = places,
+                ["inbox_bytes_last_day"] = recentIngest ? Copy(ingest?["bytes"]) : null,
                 ["agent_inbox_capacity"] = inboxLimits?.CapacityStatus(),
                 ["retired_clickhouse_data"] = OperatingSystem.IsLinux() && Directory.Exists("/srv/sli-db/clickhouse"),
                 ["postgres_volume"] = postgresVolume,

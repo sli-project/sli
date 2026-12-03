@@ -916,7 +916,20 @@ def reuse_transaction(preparation, tmp_path, monkeypatch):
     return preparation
 
 
-def test_reuse_runs_normal_checkpoint_migration_acceptance_commit(reuse_transaction, monkeypatch):
+@pytest.fixture
+def recovery_copies(reuse_transaction, tmp_path, monkeypatch):
+    recovery = tmp_path / 'recovery'
+    monkeypatch.setattr(upgrade, 'RECOVERY', recovery)
+    # The previous release stays protected even when its seal is the oldest.
+    for stamp, name in enumerate(('old', 'older', 'oldest', 'new', 'preceding'), 1):
+        copy = recovery / name
+        copy.mkdir(exist_ok=True)
+        (copy / 'recovery.json').write_text(json.dumps({'schema_version': 1, 'release': name}))
+        os.utime(copy / 'recovery.json', (stamp, stamp))
+    return recovery
+
+
+def test_reuse_runs_normal_checkpoint_migration_acceptance_commit(reuse_transaction, monkeypatch, recovery_copies, capsys):
     upgrade.reuse_existing('new')
     journal = upgrade.package_transaction(VERSION)
     events = reuse_transaction.events
@@ -930,12 +943,15 @@ def test_reuse_runs_normal_checkpoint_migration_acceptance_commit(reuse_transact
                    for item in events)
     result = json.loads((journal.path / 'result.json').read_text())
     assert result['status'] == 'committed' and result['terminal'] is True
+    assert {path.name for path in recovery_copies.iterdir()} == {'new', 'old', 'preceding'}
+    output = capsys.readouterr().out
+    assert 'older' in output and 'oldest' in output and 'size_bytes' in output
     monkeypatch.setattr(install, 'configure_guarded', lambda release: events.append('repeat-acceptance'))
     upgrade.reuse_existing('new')
     assert events.count('capture') == 1 and events[-1] == 'repeat-acceptance'
 
 
-def test_reuse_failed_acceptance_restores_checkpoint_and_previous_release(reuse_transaction, monkeypatch):
+def test_reuse_failed_acceptance_restores_checkpoint_and_previous_release(reuse_transaction, monkeypatch, recovery_copies):
     calls = []
     def acceptance(*args):
         calls.append('acceptance')
@@ -946,6 +962,7 @@ def test_reuse_failed_acceptance_restores_checkpoint_and_previous_release(reuse_
         upgrade.reuse_existing('new')
     journal = upgrade.package_transaction(VERSION)
     assert journal.value['status'] == 'rolled_back'
+    assert {path.name for path in recovery_copies.iterdir()} == {'older', 'oldest', 'preceding', 'new', 'old'}
     events = reuse_transaction.events
     assert events.index('restore-checkpoint') < events.index('switch-old') < events.index('restore-helpers')
     result = json.loads((journal.path / 'result.json').read_text())

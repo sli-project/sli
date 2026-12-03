@@ -7,7 +7,8 @@ using Sli.Server.Entities;
 
 namespace Sli.Server.Storage.EventReports;
 
-internal sealed record SearchEvent(long Id,DateTimeOffset Stamp,string Fingerprint,string Store,JsonObject Fields);
+internal sealed record SearchEvent(long Id,DateTimeOffset Stamp,string Fingerprint,string Store,JsonObject Fields,
+    long EventCount=1,string? SummaryKey=null);
 internal interface IEventQueryStore
 {
     Task<IReadOnlyList<SearchEvent>> CaptureAsync(EventSearchInput input,EventSearchPolicy policy,CancellationToken ct);
@@ -25,27 +26,34 @@ internal sealed partial class EventReadService
     {
         var hotCompiler=new EventSearchSql();
         string select=string.Join(",",policy.Fields.Select(f=>hotCompiler.Select(f)+" as \""+f+"\""));
-        // Daily groups have no event identity. Exact captures use individual hot
-        // events and retained cold facts, with a digest of the stored short row.
-        string prefix="with short_events as ("+EntityShortSql.Source(hotCompiler.Value(ShortBoundary(config)),daily:false)+") ";
-        string hotSql=prefix+"select "+select+",e.id as _id,e.time_created_utc as _stamp,encode(sha256(convert_to(to_jsonb(e)::text,'UTF8')),'hex') as _fingerprint "+
-            ShortJoins+" where s.id is not null and e.id>0 and "+hotCompiler.Predicate(input,policy)+" order by e.time_created_utc,e.id limit 250001";
+        string source = EntityShortSql.Source(hotCompiler.Value(ShortBoundary(config)), daily:false);
+        if ((await QueryPgAsync("select to_regclass('public.failed_logon_counts') is not null as present",
+                new Dictionary<string, object>(), ct)).Single()["present"]?.GetValue<bool>() == true)
+            source += "\nunion all\n" + EntityShortSql.FailedLogonCounts(hotCompiler.Value(input.From), hotCompiler.Value(input.To));
+        string prefix="with short_events as ("+source+") ";
+        string hotSql=prefix+"select "+select+",e.id as _id,e.time_created_utc as _stamp,e.event_count as _count,e.summary_key as _summary,"+
+            "encode(sha256(convert_to(to_jsonb(e)::text,'UTF8')),'hex') as _fingerprint "+ShortJoins+
+            " where s.id is not null and "+hotCompiler.Predicate(input,policy)+" order by e.time_created_utc,e.id,e.summary_key limit 250001";
         var hot=await QueryPgAsync(hotSql,hotCompiler.Parameters,ct);
         if(hot.Count>250000) throw new EventSearchException("storage_limit_exceeded");
         var result=new Dictionary<long,SearchEvent>(); long bytes=0;
         void Add(SearchEvent row)
         {
-            if(row.Id<=0 || row.Stamp<input.From || row.Stamp>=input.To || row.Fingerprint.Length!=64 || !row.Fingerprint.All(Uri.IsHexDigit)) throw new EventSearchException("storage_integrity_error");
+            if((row.Id>0) != (row.SummaryKey is null) || row.EventCount<1 || row.Stamp<input.From || row.Stamp>=input.To ||
+                row.Fingerprint.Length!=64 || !row.Fingerprint.All(Uri.IsHexDigit)) throw new EventSearchException("storage_integrity_error");
             if(result.TryGetValue(row.Id,out var prev))
             { if(prev.Stamp!=row.Stamp || !prev.Fingerprint.Equals(row.Fingerprint,StringComparison.OrdinalIgnoreCase)) throw new EventSearchException("storage_integrity_error"); return; }
             bytes+=JsonSerializer.SerializeToUtf8Bytes(row.Fields).Length;
             if(bytes>16*1024*1024 || result.Count>=250000) throw new EventSearchException("storage_limit_exceeded");
             result.Add(row.Id,row);
         }
+        long summaryIndex=0;
         foreach(var row in hot)
         {
             ct.ThrowIfCancellationRequested();
-            long id=Long(row,"_id"); var stamp=Stamp(row["_stamp"]);
+            string? summary = row["_id"] is null ? row["_summary"]?.GetValue<string>() : null;
+            long id=summary is null ? Long(row,"_id") : --summaryIndex;
+            var stamp=Stamp(row["_stamp"]);
             var fields=new JsonObject();
             foreach(string f in policy.Fields) {
                 var value=row[f];
@@ -54,7 +62,7 @@ internal sealed partial class EventReadService
             }
             if(fields.ContainsKey("title")) fields["title"]=EventListProjection.Title(fields);
             EventSearchProjection.Complete(fields);
-            Add(new(id,stamp,row["_fingerprint"]!.ToString().ToUpperInvariant(),"postgres",fields));
+            Add(new(id,stamp,row["_fingerprint"]!.ToString().ToUpperInvariant(),"postgres",fields,Long(row,"_count"),summary));
         }
         return result.Values.ToArray();
     }

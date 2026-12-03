@@ -34,7 +34,24 @@ public static class NotificationMessage
                 _ => throw new FormatException()
             };
             string subject = ProblemJson.Text(finding["subject"]);
-            if (ProblemJson.Text(finding["title"]) == "worker_failed")
+            string kind = ProblemJson.Text(finding["title"]);
+            if (kind is "disk_full" or "disk_forecast" && subject.StartsWith('{'))
+            {
+                var storageFacts = JsonNode.Parse(subject)!.AsObject();
+                string place = ProblemJson.Text(storageFacts["place"]);
+                if (place is not ("database" or "inbox" or "backups")) throw new FormatException();
+                string free = Operations.OpsJson.Human(ProblemJson.Long(storageFacts["free_bytes"]));
+                var culture = CultureInfo.GetCultureInfo(language == "ru" ? "ru-RU" : "en-US");
+                string forecast = storageFacts["forecast_days"] is JsonValue value && value.TryGetValue<double>(out var days)
+                    ? days.ToString("0.#", culture) : "—";
+                title = M("system.storage", new()
+                {
+                    ["title"] = title, ["place"] = M("system.storage." + place),
+                    ["path"] = Line(ProblemJson.Text(storageFacts["path"]), 512), ["free"] = free, ["forecast"] = forecast,
+                });
+                subject = "";
+            }
+            if (kind == "worker_failed")
                 subject = ProblemJson.Text(ProblemPresentation.Message(subject, language)["text"]);
             subject = Line(subject, 200);
             if (subject.Length > 0) title += " · " + subject;

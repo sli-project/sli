@@ -16,6 +16,7 @@ from deploy.linux import backup_policy, native_backup, native_host, native_insta
 from deploy.linux import native_clickhouse_endpoint as clickhouse
 
 POLICY = Path("/etc/sli/backup-settings.json")
+STATUS = Path("/var/lib/sli/backup-status/settings.json")
 SOCKET = Path("/run/sli/backup-settings/control.sock")
 ARCHIVES = "sli-regular-backups"
 MAX_FRAME = 8192
@@ -86,6 +87,16 @@ def read_policy():
 
 def save_policy(state):
     native_install.atomic(POLICY, state)
+    publish_storage_path(state)
+
+
+def publish_storage_path(state):
+    # The policy itself remains private. The status readers need only its destination.
+    from deploy.linux.backup import write_json
+
+    native_runtime.ensure_directory(STATUS.parent, 0o755)
+    write_json(STATUS, {"path": state["path"], "mount_point": (state["identity"] or {}).get("target")})
+    STATUS.chmod(0o644)
 
 
 def timer_command(*arguments):
@@ -192,9 +203,12 @@ def operation():
 
 def bootstrap():
     try:
-        if read_policy() is None:
+        state = read_policy()
+        if state is None:
             with operation():
                 load_or_migrate()
+        else:
+            publish_storage_path(state)
         return True
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
         return False

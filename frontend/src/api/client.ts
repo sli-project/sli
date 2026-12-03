@@ -1280,6 +1280,13 @@ export type StorageGrowth = {
 export type StorageOverview = {
   generated_at_utc?: string;
   storage: {
+    places?: Array<{
+      place: "database" | "inbox" | "backups";
+      path: string | null;
+      free_bytes: number | null;
+      total_bytes: number | null;
+      forecast_days: number | null;
+    }>;
     status_problems?: SystemStatusProblem[] | null;
     agent_inbox_capacity?: "ok" | "full" | "unavailable" | null;
     disk_pressure?: { disk?: { used_bytes?: number; free_bytes?: number; used_human?: string; free_human?: string } };

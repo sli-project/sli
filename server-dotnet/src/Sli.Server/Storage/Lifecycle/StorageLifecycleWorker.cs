@@ -21,11 +21,13 @@ internal interface ILifecycleSession : IAsyncDisposable
 
 internal sealed class StorageLifecycleWorker(ILifecycleSession session, LifecycleFiles files,
     Func<DateTime>? utcNow = null, Func<TimeSpan, CancellationToken, Task>? delay = null,
-    Func<TimeSpan, CancellationToken, Task>? heartbeatDelay = null, Func<JsonObject?>? readVolume = null)
+    Func<TimeSpan, CancellationToken, Task>? heartbeatDelay = null, Func<JsonObject?>? readVolume = null,
+    Func<JsonObject>? readStorageVolumes = null, Func<CancellationToken, Task<long?>>? readDailyIngest = null)
 {
     internal const string LockName = "ad_log_reports_runtime_storage_lifecycle_process";
     internal const int InboxIntervalSeconds = 900;
     internal const string DatabaseUsageFile = "storage-database-usage.json";
+    internal const string DailyIngestFile = "storage-inbox-ingest.json";
     private static readonly TimeSpan DatabaseUsageInterval = TimeSpan.FromHours(6);
     JsonObject? progress;
     void ReportProgress(string phase, JsonObject result)
@@ -137,6 +139,7 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
         string? watermark = prior?["last_successful_watermark"]?.ToString(), updated = prior?["watermark_updated_at"]?.ToString();
         DateTime nextFullCycle = DateTime.MinValue;
         DateTime nextDatabaseMeasurement = DateTime.MinValue;
+        DateTime nextIngestMeasurement = DateTime.MinValue;
         int interval = Math.Min(InboxIntervalSeconds, options.IntervalSeconds);
         await session.HeartbeatAsync("starting", "startup", interval, prior ?? new JsonObject(), ct);
         while (!ct.IsCancellationRequested) {
@@ -150,6 +153,11 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
             JsonObject result;
             try
             {
+                if (started >= nextIngestMeasurement)
+                {
+                    nextIngestMeasurement = started.AddSeconds(InboxIntervalSeconds);
+                    await CaptureIngestAsync(ct);
+                }
                 if (started >= nextDatabaseMeasurement)
                 {
                     nextDatabaseMeasurement = started + DatabaseUsageInterval;
@@ -194,12 +202,28 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
         {
             var (bytes, hotBytes, oldestHot) = await session.ReadDatabaseSizeAsync(ct);
             await session.EnsureLocksAsync(ct);
-            files.Write(DatabaseUsageFile, DatabaseSizeHistory.Record(files, Now, bytes, readVolume?.Invoke(), hotBytes, oldestHot));
+            files.Write(DatabaseUsageFile, DatabaseSizeHistory.Record(files, Now, bytes, readVolume?.Invoke(),
+                hotBytes, oldestHot, readStorageVolumes?.Invoke()));
         }
         catch (Exception e) when (!ct.IsCancellationRequested
             && e is (NpgsqlException or TimeoutException or IOException or UnauthorizedAccessException or InvalidDataException or OperationCanceledException))
         {
             // Keep the last observation until it expires. A failed measurement must not stop retention.
+        }
+    }
+    async Task CaptureIngestAsync(CancellationToken ct)
+    {
+        if (readDailyIngest is null) return;
+        try
+        {
+            var observed = Now;
+            if (await readDailyIngest(ct) is { } bytes)
+                files.Write(DailyIngestFile, new JsonObject { ["bytes"] = bytes, ["observed_at_utc"] = LifecycleJson.Iso(observed) });
+        }
+        catch (Exception e) when (!ct.IsCancellationRequested
+            && e is (NpgsqlException or TimeoutException or IOException or UnauthorizedAccessException or OperationCanceledException or LifecycleBlocked))
+        {
+            // Retention and disk measurements continue if the ingest aggregate is unavailable.
         }
     }
     async Task PulseAsync(int interval, JsonObject prior, CancellationToken ct)

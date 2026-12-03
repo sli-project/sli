@@ -35,7 +35,7 @@ internal sealed class EventSearchRuntime(TimeProvider clock)
         foreach(var row in rows)
         {
             ct.ThrowIfCancellationRequested();
-            if(row.Id<=0 || row.Stamp<input.From || row.Stamp>=input.To || row.Fields.Any(f=>!policy.Fields.Contains(f.Key))) throw new EventSearchException("storage_integrity_error");
+            if((row.Id>0) != (row.SummaryKey is null) || row.EventCount<1 || row.Stamp<input.From || row.Stamp>=input.To || row.Fields.Any(f=>!policy.Fields.Contains(f.Key))) throw new EventSearchException("storage_integrity_error");
             string key=EventSearchProjection.GroupKey(row);
             if(!groups.TryGetValue(key,out var group))
             {
@@ -43,12 +43,18 @@ internal sealed class EventSearchRuntime(TimeProvider clock)
                 groups[key]=group=new JsonObject { ["group_key"]=key,["count"]=0,["first_seen"]=row.Stamp,["last_seen"]=row.Stamp };
                 if(policy.Fields.Contains("title")) { var projected=new JsonObject(); foreach(var (f,v) in row.Fields) if(f is not ("id" or "time_created_utc" or "source_payload_state")) projected[f]=v?.DeepClone(); group["fields"]=projected; }
             }
-            group["count"]=group["count"]!.GetValue<int>()+1;
+            group["count"]=CountValue(EventReadService.Long(group,"count")+row.EventCount);
             if(EventReadService.Stamp(group["first_seen"])>row.Stamp) group["first_seen"]=row.Stamp;
             if(EventReadService.Stamp(group["last_seen"])<row.Stamp) group["last_seen"]=row.Stamp;
-            members.Add(new JsonObject { ["group_key"]=key,["event_db_id"]=row.Id,["stamp"]=row.Stamp,["fields"]=row.Fields.DeepClone(),["source_store"]=row.Store });
+            var member = new JsonObject { ["group_key"]=key,["event_db_id"]=row.Id,["stamp"]=row.Stamp,["fields"]=row.Fields.DeepClone(),["source_store"]=row.Store };
+            if (row.SummaryKey is { } summary)
+            {
+                member["summary_key"] = summary;
+                member["event_count"] = row.EventCount;
+            }
+            members.Add(member);
         }
-        var sorted=input.Sort=="count_desc"?groups.Values.OrderByDescending(g=>g["count"]!.GetValue<int>()).ThenByDescending(g=>EventReadService.Stamp(g["last_seen"])).ThenBy(g=>g["group_key"]!.ToString(),StringComparer.Ordinal):
+        var sorted=input.Sort=="count_desc"?groups.Values.OrderByDescending(g=>EventReadService.Long(g,"count")).ThenByDescending(g=>EventReadService.Stamp(g["last_seen"])).ThenBy(g=>g["group_key"]!.ToString(),StringComparer.Ordinal):
             input.Sort=="time_asc"?groups.Values.OrderBy(g=>EventReadService.Stamp(g["last_seen"])).ThenBy(g=>g["group_key"]!.ToString(),StringComparer.Ordinal):groups.Values.OrderByDescending(g=>EventReadService.Stamp(g["last_seen"])).ThenBy(g=>g["group_key"]!.ToString(),StringComparer.Ordinal);
         var grouped=new JsonArray(sorted.Select(g=>(JsonNode)g).ToArray());
         long bytes=JsonSerializer.SerializeToUtf8Bytes(grouped).Length+JsonSerializer.SerializeToUtf8Bytes(members).Length+JsonSerializer.SerializeToUtf8Bytes(input.Request).Length;
@@ -85,7 +91,11 @@ internal sealed class EventSearchRuntime(TimeProvider clock)
         {
             result.Remove("query_hash"); result.Remove("as_of"); result.Remove("expires_at"); result.Remove("storage_coverage"); result.Remove("grouping_version");
             result["group_key"]=group;
-            foreach(var row in result["items"]!.AsArray()) row!["source_payload_state"]=row["fields"]?["source_payload_state"]?.DeepClone()??JsonValue.Create("unknown");
+            foreach(var row in result["items"]!.AsArray())
+            {
+                row!["source_payload_state"]=row["fields"]?["source_payload_state"]?.DeepClone()??JsonValue.Create("unknown");
+                if (row["summary_key"] is not null) row["event_db_id"] = null;
+            }
         }
         return result;
     }
@@ -101,35 +111,38 @@ internal sealed class EventSearchRuntime(TimeProvider clock)
         if(request.ContainsKey("histogram_buckets") && (!blocks.Contains("histogram") || request["histogram_buckets"] is not JsonValue bv || !bv.TryGetValue<int>(out buckets) || buckets is <1 or >120)) throw new EventSearchException("invalid_request");
         var result=Envelope(id,entry); var totals=new JsonObject(); var facets=new JsonObject();
         JsonObject Ready()=>new() { ["status"]="ready",["accuracy"]="exact",["scope"]="retained_matches" };
-        if(blocks.Contains("totals")) foreach(var (name,count) in new[]{("events",entry.Members.Count),("groups",entry.Groups.Count)}) { var v=Ready(); v["value"]=count; totals[name]=v; }
+        if(blocks.Contains("totals")) foreach(var (name,count) in new[]{("events",entry.Members.Sum(Weight)),("groups",(long)entry.Groups.Count)}) { var v=Ready(); v["value"]=CountValue(count); totals[name]=v; }
         if(blocks.Contains("facets")) foreach(string name in field is null?facetFields.Where(policy.Fields.Contains):[field])
         {
             ct.ThrowIfCancellationRequested();
-            var eventValues=entry.Members.Select(m=>Values(m!["fields"]![name],name)).ToArray();
-            var counts=eventValues.SelectMany(v=>v).GroupBy(n=>n,StringComparer.Ordinal).ToDictionary(g=>g.Key,g=>g.Count(),StringComparer.Ordinal);
+            var eventValues=entry.Members.Select(m=>(Values:Values(m!["fields"]![name],name),Weight:Weight(m))).ToArray();
+            var counts=eventValues.SelectMany(v=>v.Values.Select(value=>(Value:value,v.Weight))).GroupBy(n=>n.Value,StringComparer.Ordinal)
+                .ToDictionary(g=>g.Key,g=>g.Sum(v=>v.Weight),StringComparer.Ordinal);
             var ordered=counts.Keys.Where(k=>query is null || (JsonNode.Parse(k)?.ToString()??"").Contains(query,StringComparison.OrdinalIgnoreCase)).OrderByDescending(k=>counts[k]).ThenBy(k=>JsonNode.Parse(k) is JsonValue v && v.TryGetValue<long>(out long n)?n:0).ThenBy(k=>JsonNode.Parse(k)!.ToString(),StringComparer.Ordinal).ToArray();
             string context=id+"|"+entry.Owner+"|facets|"+name+"|"+(query??"").ToLowerInvariant(); int offset=0;
             if(request.ContainsKey("cursor")) { string after=Position(EventSearchInput.String(request["cursor"]),context); int index=Array.IndexOf(ordered,after); if(index<0) throw new EventSearchException("invalid_cursor"); offset=index+1; }
             var selected=ordered.Skip(offset).Take(size).ToArray(); var set=selected.ToHashSet(); bool more=offset+selected.Length<ordered.Length;
-            var facet=Ready(); facet["items"]=new JsonArray(selected.Select(k=>new JsonObject { ["value"]=JsonNode.Parse(k),["count"]=counts[k] } as JsonNode).ToArray());
-            facet["other_values_count"]=counts.Count-selected.Length; facet["other_events_count"]=eventValues.Count(v=>v.Except(set).Any()); facet["unknown_events_count"]=eventValues.Count(v=>v.Count==0); facet["multi_valued"]=eventValues.Any(v=>v.Count>1); facet["has_more"]=more; facet["next_cursor"]=more?Token(context,selected[^1]):null; facets[name]=facet;
+            var facet=Ready(); facet["items"]=new JsonArray(selected.Select(k=>new JsonObject { ["value"]=JsonNode.Parse(k),["count"]=CountValue(counts[k]) } as JsonNode).ToArray());
+            facet["other_values_count"]=counts.Count-selected.Length; facet["other_events_count"]=CountValue(eventValues.Where(v=>v.Values.Except(set).Any()).Sum(v=>v.Weight)); facet["unknown_events_count"]=CountValue(eventValues.Where(v=>v.Values.Count==0).Sum(v=>v.Weight)); facet["multi_valued"]=eventValues.Any(v=>v.Values.Count>1); facet["has_more"]=more; facet["next_cursor"]=more?Token(context,selected[^1]):null; facets[name]=facet;
         }
         result["totals"]=totals; result["facets"]=facets; result["histogram"]=new JsonObject(); result["source_coverage"]=new JsonObject();
         if(blocks.Contains("histogram") || blocks.Contains("coverage")) result["source_coverage"]=Coverage(entry.Input);
         if(blocks.Contains("histogram"))
         {
             var histogram=Ready(); histogram["timezone"]=entry.Input.Zone; var items=new JsonArray(); long duration=(entry.Input.To-entry.Input.From).Ticks;
-            int[] counts=new int[buckets];
-            foreach(var member in entry.Members) { ct.ThrowIfCancellationRequested(); long ticks=(EventReadService.Stamp(member!["stamp"])-entry.Input.From).Ticks; int index=(int)Math.Min(buckets-1,(decimal)ticks*buckets/duration); counts[index]++; }
+            long[] counts=new long[buckets];
+            foreach(var member in entry.Members) { ct.ThrowIfCancellationRequested(); long ticks=(EventReadService.Stamp(member!["stamp"])-entry.Input.From).Ticks; int index=(int)Math.Min(buckets-1,(decimal)ticks*buckets/duration); counts[index]+=Weight(member); }
             for(int i=0;i<buckets;i++)
             {
                 var from=entry.Input.From.AddTicks(duration*i/buckets); var to=entry.Input.From.AddTicks(duration*(i+1)/buckets);
-                items.Add(new JsonObject { ["from"]=from,["to"]=to,["value"]=counts[i],["coverage"]="unknown" });
+                items.Add(new JsonObject { ["from"]=from,["to"]=to,["value"]=CountValue(counts[i]),["coverage"]="unknown" });
             }
             histogram["items"]=items; result["histogram"]=histogram;
         }
         return result;
     }
+    private static long Weight(JsonNode? member) => member?["event_count"]?.GetValue<long>() ?? 1;
+    private static JsonValue CountValue(long count) => count <= int.MaxValue ? JsonValue.Create((int)count) : JsonValue.Create(count);
     static HashSet<string> Values(JsonNode? raw,string name)
     {
         var values=raw is JsonArray a?a.ToArray():[raw]; var result=new HashSet<string>(StringComparer.Ordinal);

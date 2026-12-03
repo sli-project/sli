@@ -58,16 +58,21 @@ public sealed partial class AdDcImportPerformanceTests
         }
         var ingest = new VolumeIngest(owner, app, storage.Worker, catalog);
         var before = await RelationSizesAsync(owner, ct);
-        var end = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddMinutes(-3).ToUnixTimeSeconds());
+        // Keep historical campaigns outside the live probe's quiet window at any ingest speed.
+        var end = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow
+            .AddSeconds(-PasswordAttacks.QuietSeconds).AddMinutes(-3).ToUnixTimeSeconds());
         var random = new Random(20261202);
         var clock = Stopwatch.StartNew();
         var expected = VolumeMix.ToDictionary(row => row.Kind, _ => 0);
+        var unknownLogonNames = new HashSet<string>(StringComparer.Ordinal);
         int count = 0, wrongPasswords = 0;
         for (int day = days; day >= 1; day--)
         {
             var events = VolumeDay(end.AddDays(-day), random, day == 1 ? hours : 24);
             if (day > 1 || hours == 24) Assert.Equal(VolumeDayCount, events.Count);
             wrongPasswords += events.Count(item => item.Kind == 4625 && item.AccountId != 0);
+            unknownLogonNames.UnionWith(events.Where(item => item.Kind == 4625 && item.AccountId == 0)
+                .Select(item => item.Account));
             foreach (var group in events.GroupBy(item => item.Kind))
                 expected[group.Key] += group.Count();
             foreach (var channel in events.GroupBy(item => item.Channel).OrderBy(group => group.Key, StringComparer.Ordinal))
@@ -83,7 +88,7 @@ public sealed partial class AdDcImportPerformanceTests
         }
         string volume = FormattableString.Invariant($"Imported {count:N0} events in {clock.Elapsed.TotalSeconds:F1} s ({days - 1} full days + {hours} h).");
         VolumeProgress(volume);
-        await VerifyVolume(owner, expected, wrongPasswords, ct);
+        await VerifyVolume(owner, expected, wrongPasswords, unknownLogonNames.Count, ct);
 
         await using var runtime = PasswordProducerRuntime.Create(
             name => name == "ADLOG_SEMANTIC_WORKER_DSN" ? fixture.Dsn("sli_semantic_login") : null,
@@ -130,31 +135,47 @@ public sealed partial class AdDcImportPerformanceTests
     private static void VolumeProgress(string message) => Console.WriteLine(message);
 
     private static async Task VerifyVolume(NpgsqlConnection owner, Dictionary<int, int> expected, int wrongPasswords,
-        CancellationToken ct)
+        int unknownLogonNames, CancellationToken ct)
     {
         await using var command = new NpgsqlCommand("""
-            select event_kind,count(*) from event_hot
-            where source_sha256 is not null group by event_kind order by event_kind;
+            select event_kind,sum(attempts)::bigint from (
+                select event_kind,count(*) as attempts from event_hot
+                where source_sha256 is not null group by event_kind
+                union all
+                select event_kind,sum(attempts)::bigint from public.failed_logon_counts group by event_kind
+            ) stored group by event_kind order by event_kind;
             select count(*) filter (where coalesce(outcome->>'SubStatus',outcome->>'Status')='0xc000006a'),
                    count(*) filter (where coalesce(outcome->>'SubStatus',outcome->>'Status')='0xc0000064'),
                    count(distinct method#>>'{$principals,TargetUserName}')
-                       filter (where coalesce(outcome->>'SubStatus',outcome->>'Status')='0xc0000064'),
-                   count(distinct source) filter (where event_kind=4625),
-                   count(distinct source) filter (where event_kind=4776)
+                       filter (where event_kind=4625 and outcome->>'SubStatus'='0xc0000064')
             from event_hot where event_kind in (4625,4776) and source_sha256 is not null;
+            select coalesce(sum(attempts),0)::bigint from public.failed_logon_counts where event_kind in (4625,4776);
+            select count(distinct source) filter (where event_kind=4625),
+                   count(distinct source) filter (where event_kind=4776)
+            from (
+                select event_kind,source from event_hot
+                where event_kind in (4625,4776) and source_sha256 is not null
+                union all
+                select event_kind,nullif(source,'') from public.failed_logon_counts where event_kind in (4625,4776)
+            ) stored;
             """, owner) { CommandTimeout = 0 };
         await using var rows = await command.ExecuteReaderAsync(ct);
-        var actual = new Dictionary<int, long>();
-        while (await rows.ReadAsync(ct)) actual.Add(rows.GetInt32(0), rows.GetInt64(1));
+        var actual = new List<(int Kind, long Count)>();
+        while (await rows.ReadAsync(ct)) actual.Add((rows.GetInt32(0), rows.GetInt64(1)));
         Assert.Equal(expected.Where(row => row.Value != 0).OrderBy(row => row.Key)
-            .Select(row => (row.Key, (long)row.Value)), actual.Select(row => (row.Key, row.Value)));
+            .Select(row => (row.Key, (long)row.Value)), actual);
         Assert.True(await rows.NextResultAsync(ct));
         Assert.True(await rows.ReadAsync(ct));
         Assert.Equal(wrongPasswords, rows.GetInt64(0));
-        Assert.Equal(expected[4625] + expected[4776] - wrongPasswords, rows.GetInt64(1));
-        Assert.Equal(VolumeUnknownNames, rows.GetInt64(2));
-        Assert.Equal(78, rows.GetInt64(3));
-        Assert.Equal(13, rows.GetInt64(4));
+        long storedUnknown = rows.GetInt64(1);
+        Assert.Equal(unknownLogonNames, rows.GetInt64(2));
+        Assert.True(await rows.NextResultAsync(ct));
+        Assert.True(await rows.ReadAsync(ct));
+        Assert.Equal(expected[4625] + expected[4776] - wrongPasswords, storedUnknown + rows.GetInt64(0));
+        Assert.True(await rows.NextResultAsync(ct));
+        Assert.True(await rows.ReadAsync(ct));
+        Assert.Equal(78, rows.GetInt64(0));
+        Assert.Equal(13, rows.GetInt64(1));
     }
 
     private static async Task CatchUpVolume(NpgsqlConnection owner, NpgsqlConnection worker, PasswordScope scope,
@@ -229,7 +250,8 @@ public sealed partial class AdDcImportPerformanceTests
         client.Timeout = Timeout.InfiniteTimeSpan;
         client.DefaultRequestHeaders.Add("Cookie", "adlog_session=" + token);
         string window = $"period=custom&from={Uri.EscapeDataString(end.AddDays(-1).ToString("O"))}&to={Uri.EscapeDataString(end.ToString("O"))}&tz=UTC";
-        string journal = "/api/v2/reports/events.journal/data?collapse=on&hide_open_problem_evidence=on&limit=50&" + window;
+        // The 24-hour journal and searches load the visible rows before requesting period totals.
+        string journal = "/api/v2/reports/events.journal/data?journal_part=rows&collapse=on&hide_open_problem_evidence=on&limit=50&" + window;
         var results = new List<VolumeTiming>();
         await Measure("Home 24 h", "/api/v1/home/summary?contract=v5&" + window, null);
         await Measure("Problems open page", "/api/v2/reports/security.problems/data?queue_view=open&limit=50", 50);

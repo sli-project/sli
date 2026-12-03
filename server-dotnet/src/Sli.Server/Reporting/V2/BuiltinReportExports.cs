@@ -34,6 +34,13 @@ public sealed partial class BuiltinReportExports(ReportRunner runner, IAccessFac
         }
         var raw = await runner.ExecuteAsync(new(c.Principal, subject, c.Access.Capabilities, projection), "events.explorer", 200, null, "export", filters, ct, journal);
         var rows = (raw["items"] as JsonArray ?? []).OfType<JsonObject>().ToArray();
+        foreach (var row in rows.Where(row => row.Flag("journal_failed_logon_count")))
+        {
+            if (row["journal_failed_logon_samples"] is JsonArray samples)
+                row["target_user_name"] = string.Join(", ", samples.OfType<JsonObject>().Select(sample =>
+                    $"{sample.Text("name")} ({sample.Number("count").ToString(CultureInfo.InvariantCulture)})"));
+            row.Remove("_journal_failed_logon_finding");
+        }
         var columns = (raw["fields"] as JsonArray ?? []).OfType<JsonObject>().Select(f => new JsonObject { ["key"] = f["key"]!.DeepClone(), ["label"] = f["label"]?.DeepClone() ?? f["key"]!.DeepClone() });
         bool truncated = raw["has_more"]?.GetValue<bool>() == true || long.TryParse((raw["filtered_count"] ?? raw["limits"]?["total_count"])?.ToString(), out long total) && total > rows.Length;
         return new(ReportCsv.FromColumns(columns, rows), rows.Length, truncated);

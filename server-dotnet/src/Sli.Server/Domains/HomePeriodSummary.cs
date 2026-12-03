@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Sli.Server.Entities;
 using Sli.Server.Access;
 using Sli.Server.Ad;
 using Sli.Server.Auth;
@@ -405,7 +406,7 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
                 : reads.Read(HomePeriodSql.EventChanges(source, scope.Sql), ct, args);
         }
 
-        Task<IReadOnlyList<JsonObject>> ReadActivity((string Sql, Dictionary<string, object> Parameters) scope)
+        async Task<IReadOnlyList<JsonObject>> ReadActivity((string Sql, Dictionary<string, object> Parameters) scope)
         {
             var zone = TimeZoneInfo.FindSystemTimeZoneById(query.TimeZone);
             var local = TimeZoneInfo.ConvertTime(window.From, zone);
@@ -418,7 +419,11 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
                 return new(TimeZoneInfo.ConvertTimeToUtc(midnight, zone));
             }
             var history = Midnight(localStart.AddDays(-7));
-            return reads.ReadActivity(HomePeriodSql.Activity(EventReadService.ShortSource("@read_from", daily: false), scope.Sql), ct,
+            string source = EventReadService.ShortSource("@read_from", daily: false);
+            var schema = await reads.ReadActivity("select to_regclass('public.failed_logon_counts') is not null as present", ct);
+            if (schema.FirstOrDefault()?.Flag("present") == true)
+                source += "\nunion all\n" + EntityShortSql.FailedLogonCounts("@read_from", "@to", "and c.event_kind=4625");
+            return await reads.ReadActivity(HomePeriodSql.Activity(source, scope.Sql), ct,
                 [.. windowArgs, ("ids", new[] { chosen!.Id }), ("zone", query.TimeZone), ("hour", hour),
                  ("read_from", history > retention ? history : retention),
                  .. scope.Parameters.Select(p => (p.Key, (object?)p.Value))]);

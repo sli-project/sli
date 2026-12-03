@@ -90,6 +90,43 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Journal_search_finds_windows_with_only_counted_failed_logons()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using (var seed = await fixture.Pg.OpenAsync(ct))
+            await PostCollectionPostgres.Sql(seed, """
+                insert into servers(id,domain_id,hostname,fqdn,role)
+                values (900001,1,'dc01','dc01.example.test','domain_controller');
+                select public.create_failed_logon_partitions535(current_date-1);
+                insert into public.failed_logon_counts(hour,domain_id,server_id,computer,event_kind,source,attempts,first_at,last_at,samples)
+                select bucket,1,900001,'dc01.example.test',4776,'client.example.test',3,
+                    bucket+interval '1 minute',bucket+interval '2 minutes','[{"name":"fixture-missing","count":3}]'
+                from (select ((current_date-1)::timestamp at time zone 'UTC') + interval '10 hours' as bucket) period;
+                """, ct);
+
+        var day = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1), TimeSpan.Zero);
+        await using var db = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+        foreach (string term in new[] { "4776", "fixture-missing" })
+        {
+            var sql = new ReportQuery();
+            var page = await JournalPage.ReadAsync(db, sql, $" where event.server_id={sql.Parameter(900001L)}",
+                new JsonObject(), ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"],
+                new Dictionary<string, string>
+                {
+                    ["time_from"] = day.AddHours(9).ToString("O", CultureInfo.InvariantCulture),
+                    ["time_to"] = day.AddHours(12).ToString("O", CultureInfo.InvariantCulture),
+                    ["q"] = term,
+                }, new JournalOptions(true, null, null, "all", "", "", null) { PageOnly = true, Part = JournalPart.Rows },
+                30, day.AddDays(-13), ct);
+            var row = Assert.Single(page["items"]!.AsArray());
+            Assert.Equal(4776L, row!["event_id"]!.GetValue<long>());
+            Assert.Equal(3L, row["event_count"]!.GetValue<long>());
+        }
+    }
+
+    [Fact]
     public async Task Counts_groups_pages_and_finds_earlier_events_in_the_granted_slice()
     {
         var ct = TestContext.Current.CancellationToken;

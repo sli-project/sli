@@ -6,6 +6,22 @@ namespace Sli.Server.Entities;
 // Facts remain individual after hot retention; daily groups never acquire IDs.
 internal static class EntityShortSql
 {
+    internal static string FailedLogonCounts(string from, string to, string filter = "") => $$"""
+        select null::bigint as id,c.last_at as time_created_utc,c.event_kind as event_id,c.domain_id,
+               null::text as actor,null::text as target,nullif(c.source,'') as source,c.computer,
+               jsonb_build_object('$server_id',c.server_id,'$origin',jsonb_build_object('plugin_id','sli.windows.ad-dc')) as method,
+               case c.event_kind when 4625 then '{"Status":"0xc000006d","SubStatus":"0xc0000064"}'::jsonb
+                    when 4776 then '{"Status":"0xc0000064","keywords":"audit failure"}'::jsonb
+                    else '{"Status":"0x6"}'::jsonb end as outcome,
+               jsonb_build_object('failed_logon_samples',c.samples,'failed_logon_finding_id',nullif(c.finding_id,0)) as fields,
+               c.server_id,'Security'::text as channel,'Microsoft-Windows-Security-Auditing'::text as provider_name,
+               (c.hour at time zone 'UTC')::date as day,c.attempts as event_count,c.first_at as first_seen_utc,c.last_at as last_seen_utc,
+               encode(sha256(convert_to(jsonb_build_array(extract(epoch from c.hour),c.domain_id,c.computer,c.event_kind,c.source,c.finding_id)::text,'UTF8')),'hex') as summary_key
+        from public.failed_logon_counts c
+        where c.hour>=date_trunc('hour',{{from}}::timestamptz,'UTC') and c.hour<{{to}}::timestamptz
+          and c.last_at>={{from}}::timestamptz and c.last_at<{{to}}::timestamptz {{filter}}
+        """;
+
     internal static string Source(string boundary,bool daily=true,bool includeRecordId=false)
     {
         string facts = EventReadService.ShortSource(boundary, daily:false, includeRecordId:includeRecordId)

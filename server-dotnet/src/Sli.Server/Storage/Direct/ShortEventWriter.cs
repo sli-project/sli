@@ -2,6 +2,8 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Npgsql;
 using NpgsqlTypes;
+using Sli.Server.Agents.Registry;
+using Sli.Server.Semantic.Detections;
 
 namespace Sli.Server.Storage.Direct;
 
@@ -56,13 +58,28 @@ internal static class ShortEventWriter
             if (row.PacketId is { } packet) {
                 method["$packet_id"] = packet.ToString(); method["$packet_ordinal"] = row.PacketOrdinal;
             }
-            payload.Add(new JsonObject {
+            var outcome = JsonNode.Parse(row.Outcome)!.AsObject();
+            var item = new JsonObject {
                 ["event_id"] = row.EventId, ["time_created_utc"] = row.Time, ["event_kind"] = row.Kind,
                 ["domain_id"] = row.DomainId, ["actor"] = row.Actor, ["target"] = row.Target,
                 ["source"] = row.Source, ["computer"] = row.Computer,
-                ["method"] = method, ["outcome"] = JsonNode.Parse(row.Outcome),
+                ["method"] = method, ["outcome"] = outcome,
                 ["fields"] = JsonSerializer.SerializeToNode(row.Fields), ["layer"] = row.Layer
-            });
+            };
+            if (row.PacketId is not null && D.Text(method["$channel"]) == "Security" &&
+                PasswordAttacks.NoSuchUser(row.Kind, D.Number(outcome["Status"] ?? item["fields"]?["Status"]),
+                    D.Number(outcome["SubStatus"] ?? item["fields"]?["SubStatus"])))
+            {
+                var principals = method["$principals"];
+                string? name = PasswordAttacks.TargetName(D.Text(principals?["TargetUserName"]));
+                string? address = row.Kind == 4625 && name is not null
+                    ? PasswordAttacks.Client(D.Text(principals?["IpAddress"])) : null;
+                item["$failed_logon_count"] = new JsonObject {
+                    ["name"] = name, ["name_key"] = name is null ? null : UnicodeCaseFold.Fold(name),
+                    ["client"] = address
+                };
+            }
+            payload.Add(item);
         }
         return payload;
     }

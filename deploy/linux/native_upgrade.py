@@ -671,6 +671,58 @@ def cleanup_checkpoints():
               file=sys.stderr)
 
 
+def cleanup_recovery_copies(journal):
+    """Keep the accepted release, its rollback target and one earlier release."""
+    from deploy.linux import backup_policy, native_install as install
+    from deploy.linux.operation_wait import remove_tree
+
+    try:
+        if journal.value['status'] != 'committed' or not finished_transaction(journal):
+            return
+        current = journal.value['accepted_release']
+        previous = journal.value['previous']
+        keep = {current, previous}
+        preceding = []
+        rejected = set()
+        for path in TRANSACTIONS.iterdir():
+            require(path == path.resolve() and re.fullmatch(r'[a-f0-9]{32}', path.name),
+                    'native_upgrade_recovery_cleanup_unconfirmed')
+            prior = Journal(path)
+            if not finished_transaction(prior):
+                return  # An unfinished transaction can still require its recovery copy.
+            value = prior.value
+            if value['status'] == 'committed' and value['accepted_release'] == previous and not value.get('kind'):
+                preceding.append((path.joinpath('result.json').stat().st_mtime_ns, value['previous']))
+            elif value['status'] != 'committed':
+                rejected.add(value.get('testing_release', value.get('candidate')))
+
+        copies = {}
+        for path in RECOVERY.iterdir():
+            if not re.fullmatch(r'[a-z0-9][a-z0-9.+-]{0,63}', path.name):
+                continue
+            seal = path / 'recovery.json'
+            if not seal.exists() and not seal.is_symlink():
+                continue  # Leave incomplete or unrelated directories alone.
+            value = json.loads(install.trusted(seal))
+            require(value.get('schema_version') == 1 and value.get('release') == path.name,
+                    'native_upgrade_recovery_cleanup_unconfirmed')
+            copies[path.name] = seal.stat().st_mtime_ns
+        require(keep <= copies.keys(), 'native_upgrade_recovery_cleanup_unconfirmed')
+        if preceding:
+            keep.add(max(preceding)[1])
+        if len(keep & copies.keys()) < 3:
+            older = copies.keys() - keep - rejected
+            if older:
+                keep.add(max(older, key=lambda name: (copies[name], name)))
+        for name in sorted(copies.keys() - keep):
+            path = RECOVERY / name
+            size = backup_policy.tree_bytes(path)
+            remove_tree(path)
+            print('native_upgrade_recovery_removed ' + json.dumps({'release': name, 'size_bytes': size}), flush=True)
+    except Exception:
+        print('native_upgrade_recovery_cleanup_unconfirmed', file=sys.stderr, flush=True)
+
+
 def check_checkpoint_space():
     from deploy.linux import backup_policy, native_backup as native, native_host
 
@@ -1640,6 +1692,7 @@ def finish_committed(journal, candidate):
     journal.write()
     publish(journal, 'committed', accepted_release=root.name, schema_changed=journal.value.get('schema_changed', False),
             services_restored=True)
+    cleanup_recovery_copies(journal)
     cleanup_checkpoints()
 
 

@@ -103,8 +103,11 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
         if (journal is not null)
         {
             var workstationAccounts = new List<(JsonObject Event, string Account)>();
+            var countedFindings = new Dictionary<JsonObject, long>();
             foreach (var row in rows)
             {
+                var countedFinding = row["_journal_failed_logon_finding"];
+                row.Remove("_journal_failed_logon_finding");
                 var workstationEvent = row["_workstation_event"] as JsonObject;
                 row.Remove("_workstation_event");
                 if (workstationEvent is not null && Integer(row["event_id"], out long workstationCode))
@@ -125,6 +128,13 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
                 foreach (string field in new[] { "id", "event_id", "day", "summary_key", "channel" })
                     origin[field] = row[field]?.DeepClone();
                 AdmitTitle(origin);
+                if (row.Flag("journal_failed_logon_count"))
+                {
+                    if (Integer(countedFinding, out long findingId) && Integer(origin["domain_id"], out long countedDomain)
+                        && Integer(origin["server_id"], out long countedServer) && CanReadExact(countedDomain, countedServer, "Security"))
+                        countedFindings.Add(row, findingId);
+                    continue;
+                }
                 if (Identity(origin) is not {} identity || !Integer(row["id"], out long id)
                     || !Integer(origin["domain_id"], out long domain) || !Integer(origin["server_id"], out long server)) continue;
                 var ids = new HashSet<long>();
@@ -156,6 +166,7 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
             }
             if (workstationAccounts.Count > 0 && journal.Domain is { } workstationDomain)
                 await ResolveWorkstationAccountsAsync(workstationAccounts, workstationDomain, c.Access.Capabilities, ct);
+            if (countedFindings.Count > 0) await LinkCountedFindingsAsync(c, countedFindings, ct);
         }
         else if (identities.Count > 0)
         {
@@ -384,6 +395,21 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
                 .DefaultIfEmpty().MinBy(link => (link.Priority, -link.Id));
             if (link.Id > 0) row["journal_finding_id"] = link.Id;
         }
+    }
+
+    private async Task LinkCountedFindingsAsync(ReportQueryContext c, Dictionary<JsonObject, long> counted, CancellationToken ct)
+    {
+        long[]? domains;
+        try { domains = new ProblemAccess(c.Access).Scope("security.queue").Domains(); }
+        catch (ProblemException) { return; }
+
+        await using var db = await database.OpenAsync(false, ct);
+        var visible = await db.QueryAsync($"""
+            select id from findings_active findings where id=any($1) and {ProblemLinkVisibility("$2")}
+            """, ct, counted.Values.Distinct().ToArray(), domains);
+        var ids = visible.OfType<JsonObject>().Select(row => row.Number("id")).ToHashSet();
+        foreach (var (row, id) in counted)
+            if (ids.Contains(id)) row["journal_finding_id"] = id;
     }
 
     internal static readonly string ProblemLinksSql = $"""

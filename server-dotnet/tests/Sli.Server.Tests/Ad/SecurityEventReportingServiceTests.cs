@@ -137,7 +137,16 @@ public sealed partial class SecurityEventReportingTests
         context.Params["period"] = O("""{"from_utc":"2026-09-01T00:00:00Z","to_utc":"2026-09-04T00:00:00Z"}"""); context.Params["event_db_id"] = 77;
         var page = await reader.QueryAsync(context with { Paging = context.Paging with { Tab = "daily" } },Ct);
         Assert.Equal(new long[]{7,8},database.Queries.Select(q => (long)q.Args[0]!));
-        Assert.All(database.Queries,q => { Assert.Equal("UTC",q.Args[^1]); Assert.Contains("at time zone",q.Sql); Assert.Contains("group by 1,event.event_id",q.Sql); Assert.DoesNotContain(77L,q.Args); Assert.Contains(4624,(int[])q.Args[1]!); });
+        Assert.All(database.Queries, q =>
+        {
+            Assert.Equal("UTC", q.Args[^1]);
+            Assert.Contains($"at time zone ${q.Args.Length}", q.Sql);
+            Assert.Contains("sum(event.event_count) as count", q.Sql);
+            Assert.Contains("from public.failed_logon_counts c", q.Sql);
+            Assert.Contains("group by 1,event.event_id", q.Sql);
+            Assert.DoesNotContain(77L, q.Args);
+            Assert.Contains(4624, (int[])q.Args[1]!);
+        });
         var days = page["collections"]!["daily"]!.AsArray(); Assert.Equal(new[]{"2026-09-01","2026-09-02","2026-09-03"},days.Select(r => r!["date"]!.ToString()));
         Assert.Equal(12,days[1]!["total"]!.GetValue<long>()); Assert.Equal(10,days[1]!["authentication"]!.GetValue<long>()); Assert.Equal(2,days[1]!["account_lifecycle"]!.GetValue<long>());
         Assert.Equal(0,days[0]!["authentication"]!.GetValue<long>()); Assert.Equal(0,days[1]!["group_membership"]!.GetValue<long>());
