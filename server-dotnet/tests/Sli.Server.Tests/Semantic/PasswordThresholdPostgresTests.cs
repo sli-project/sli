@@ -246,6 +246,67 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void OpenSprayHourlySamplesLoseExactDistinctNameTotals()
+    {
+        var scope = new PasswordScope("00000000-0000-0000-0000-000000000001", "sli.windows.ad-dc", "synthetic", "generation", "");
+        var hour = DateTimeOffset.Parse("2026-11-13T09:00:00Z", CultureInfo.InvariantCulture);
+        var policy = new PasswordThresholdPolicy();
+        const string previousName = "fixture-opening-1";
+        var opening = Enumerable.Range(1, policy.SprayAccounts)
+            .Select(id => Failure(id, id - 30, $"fixture-opening-{id}")).ToArray();
+        var signal = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Spray, policy, opening, 0,
+            new Dictionary<string, PasswordAttacks.Episode>(), hour));
+        string findingKey = D.Text(signal["episode_key"]);
+        var episode = PasswordAttacks.Episode.Read(findingKey, PasswordAttacks.Validate(signal));
+        var active = new Dictionary<string, PasswordAttacks.Episode> { [D.Text(signal["entity_key"])] = episode };
+        Assert.Null(episode.ClosedAt);
+
+        // The same 20 names qualify as samples by frequency and by first appearance.
+        // The single name outside the sample either repeats a name from the previous hour or adds a new one.
+        var common = Enumerable.Range(0, 40)
+            .Select(index => Failure(opening.Length + index + 1, index, $"fixture-sample-{index % 20}")).ToArray();
+        var last = Failure(opening.Length + 42, 41, "fixture-sample-0");
+        DetectionRow[] repeated = [.. common, Failure(opening.Length + 41, 40, previousName), last];
+        DetectionRow[] novel = [.. common, Failure(opening.Length + 41, 40, "fixture-outside-sample"), last];
+
+        Assert.Equal(BoundsAndCounts(repeated), BoundsAndCounts(novel));
+        Assert.Equal(21, BoundsAndCounts(repeated).Names);
+        Assert.Equal(Samples(repeated), Samples(novel));
+
+        var repeatedFacts = Continue(repeated);
+        var novelFacts = Continue(novel);
+        Assert.Equal(52L, repeatedFacts.Number("attempts"));
+        Assert.Equal(52L, novelFacts.Number("attempts"));
+        Assert.Equal(last.At, D.Time(repeatedFacts["last"]));
+        Assert.Equal(last.At, D.Time(novelFacts["last"]));
+        Assert.Equal(30L, repeatedFacts.Number("account_count"));
+        Assert.Equal(31L, novelFacts.Number("account_count"));
+
+        DetectionRow Failure(int id, int second, string account) => new(
+            new(scope, "core_event", id.ToString(CultureInfo.InvariantCulture), new('a', 64)),
+            hour.AddSeconds(second), 4625, Fields: new JsonObject {
+                ["TargetUserName"] = account, ["IpAddress"] = "192.0.2.11", ["domain_id"] = 1,
+                ["Status"] = "0xc000006d", ["SubStatus"] = "0xc0000064"
+            });
+
+        static (int Attempts, int Names, DateTimeOffset First, DateTimeOffset Last) BoundsAndCounts(DetectionRow[] failures) =>
+            (failures.Length, failures.Select(row => row.Get("TargetUserName")).Distinct(StringComparer.Ordinal).Count(),
+                failures[0].At, failures[^1].At);
+
+        static (string Name, int Count)[] Samples(DetectionRow[] failures) => failures
+            .GroupBy(row => row.Get("TargetUserName"), StringComparer.Ordinal)
+            .OrderByDescending(group => group.Count()).Take(20).Select(group => (group.Key, group.Count())).ToArray();
+
+        JsonObject Continue(DetectionRow[] failures)
+        {
+            var update = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Spray, policy, failures,
+                opening.Length, active, hour.AddMinutes(1)));
+            Assert.Equal(findingKey, D.Text(update["episode_key"]));
+            return PasswordAttacks.Validate(update);
+        }
+    }
+
+    [Fact]
     public async Task Previous_maximum_accepts_the_threshold_migration_and_rollback()
     {
         var ct = TestContext.Current.CancellationToken;
