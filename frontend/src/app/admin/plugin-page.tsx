@@ -1,26 +1,23 @@
-import { Checkbox } from "../../design-system/Checkbox";
+import { Switch } from "../../design-system/Switch";
 import { useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiResponseError, type PluginState } from "../../api/client";
-import { Button, DataTable, DetailDrawer, PageHeader, Tabs, TabList, TabPanel } from "../../design-system";
+import { Button, DataTable, PageHeader, Tabs, TabList, TabPanel } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
 import { EMPTY_VALUE } from "../../shared/format";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { navigationRedirect, pluginOutsideBeta } from "../navigation";
 import { SigmaLiveRules } from "../sigma-live-rules";
-import { FileAuditWorkingHours, PluginSettingsForm } from "./plugin-settings-form";
+import { PluginSettingsForm } from "./plugin-settings-form";
 import { PluginReadState, PluginSources } from "./plugin-sources";
 import { PluginRadiusSources } from "./plugin-radius-sources";
-import { WorkstationRule } from "./plugin-workstation-rule";
 import { moduleStatusText, pluginSilentAgents } from "./plugin-status";
 import { useAgentSetup } from "./agent-state";
 import { selectedDomain, withDomain } from "../domain-navigation";
 import { fileAuditHref, fileAuditShare } from "../../plugins/file-audit/report";
 import { auditStatus } from "../../plugins/file-audit/FileAuditCells";
-import { workstationLogonPolicyKey } from "./plugin-settings-model";
-import { workingTimeHref } from "./working-time";
 
-const tabIds = ["overview", "resources", "connection", "settings", "rules", "reports"] as const;
+const tabIds = ["resources", "overview", "connection", "checks", "rules", "reports"] as const;
 
 /** Mounted only after the existing administration access gate has allowed this route. */
 export function PluginPage({ pluginId, title }: { pluginId: string; title: string }) {
@@ -29,9 +26,12 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
   const workstationPlugin = pluginId === "sli.workstations";
   const fileAudit = pluginId === "sli.file-audit";
   const radiusPlugin = pluginId === "sli.remote-access";
-  const [tab, setTab] = useState<string | undefined>(() => pluginId === "sli.ad" && new URLSearchParams(location.search).get("tab") === "settings" ? "settings" : undefined);
-  const [focusSetting, setFocusSetting] = useState<string | undefined>(() => tab === "settings" ? new URLSearchParams(location.search).get("setting") ?? undefined : undefined);
-  const [openWorkstationRule, setOpenWorkstationRule] = useState(false);
+  const checkModule = pluginId === "sli.ad" || fileAudit || workstationPlugin;
+  const search = new URLSearchParams(location.search);
+  const requestedTab = search.get("tab");
+  const [tab, setTab] = useState<string | undefined>(() =>
+    requestedTab === "settings" || requestedTab === "rules" && !sigmaPlugin ? "checks" : requestedTab ?? undefined);
+  const [focusSetting, setFocusSetting] = useState<string | undefined>(() => tab === "checks" ? search.get("setting") ?? undefined : undefined);
   const client = useQueryClient();
   const { timeZone } = useTimeZone();
   const plugins = useQuery({ queryKey: ["plugins"], queryFn: api.plugins, refetchInterval: 5_000 });
@@ -42,9 +42,13 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
   const settings = useQuery({ queryKey: ["plugin-settings", pluginId], queryFn: () => api.pluginSettings(pluginId), enabled: showTabs });
   const setup = useAgentSetup(Boolean(item && (access?.platform_owner || access?.capabilities.includes("access.manage"))));
   const canEdit = !!access && (access.platform_owner === true || access.subject.coarse_role === "admin");
+  const canEditChecks = canEdit && !!(access?.platform_owner || access?.capabilities.includes("access.manage"));
   const change = useMutation({
     mutationFn: ({ item, enabled }: { item: PluginState; enabled: boolean }) => api.setPluginEnabled(item, enabled),
-    onSuccess: () => {
+    onSuccess: (result) => {
+      client.setQueryData<Awaited<ReturnType<typeof api.plugins>>>(["plugins"], current => current ? {
+        ...current, items: current.items.map(plugin => plugin.plugin_id === result.item.plugin_id ? result.item : plugin),
+      } : current);
       void client.invalidateQueries({ queryKey: ["plugins"] });
       void client.invalidateQueries({ queryKey: ["report-v2"] });
       void client.invalidateQueries({ queryKey: ["setup-status"] });
@@ -54,17 +58,16 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
   });
   const pluginReports = reports.data?.items.filter((report) => report.owner_id === pluginId
     && (!["sli.ad", "sli.file-audit", "sli.remote-access"].includes(pluginId) || navigationRedirect(`/report/${report.key}`, {})?.to !== "/")) ?? [];
-  const pluginRules = settings.data?.rules ?? [];
-  const hasSettings = !!settings.data && (Object.keys(settings.data.schema.properties ?? {}).length > 0
-    || !!settings.data.schema["x-core-settings"]?.length);
+  const hasChecks = checkModule || !!settings.data?.rules?.length
+    || !!Object.keys(settings.data?.schema.properties ?? {}).length;
   const availableTabs = tabIds.filter((key) => {
     switch (key) {
       case "connection": return !fileAudit && !workstationPlugin && !sigmaPlugin && pluginId !== "sli.ad";
-      case "overview": return !fileAudit && !sigmaPlugin && !workstationPlugin && !radiusPlugin;
+      case "overview": return !sigmaPlugin && !radiusPlugin;
       case "resources": return fileAudit;
-      case "settings": return workstationPlugin || hasSettings || settings.isError;
-      case "rules": return sigmaPlugin || pluginRules.length > 0 || settings.isError;
-      case "reports": return pluginReports.length > 0 || reports.isError;
+      case "checks": return !sigmaPlugin && (hasChecks || settings.isError);
+      case "rules": return sigmaPlugin;
+      case "reports": return hasChecks || pluginReports.length > 0 || reports.isError;
       default: return true;
     }
   });
@@ -77,17 +80,16 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
   const statusText = fileAudit ? silent.length && item ? moduleStatusText(item, timeZone, undefined, silent) : pluginStatus
     : item ? moduleStatusText(item, timeZone, undefined, silent) : undefined;
   const installStation = workstationPlugin && item?.status?.next_action === "install_workstation_agent";
-  const toggleLabel = t(radiusPlugin ? "pluginPage.radius.toggle" : "plugins.toggle");
+  const toggleLabel = t(radiusPlugin ? "pluginPage.radius.toggle" : checkModule ? "pluginPage.checks.moduleEnabled" : "plugins.toggle");
   return <section className="sli-ds-report">
     <PageHeader title={title}
       subtitle={outsideBeta ? t("pluginPage.radius.betaUnavailable") : installStation && statusText
-        ? <a href="/app/agents">{statusText}</a> : statusText}
-      actions={item && !outsideBeta && plugins.data?.can_manage && canEdit ? <Checkbox role="switch" aria-label={toggleLabel}
-        checked={item.enabled} disabled={change.isPending || !item.installed || (!item.enabled && (!item.configured || item.component_runtime !== "stopped"))}
-        onChange={(event) => {
-          const enabled = event.target.checked;
+        ? <a href="/app/agents">{statusText}</a> : checkModule && statusText === pluginStatus ? undefined : statusText}
+      actions={item && !outsideBeta ? <Switch label={toggleLabel}
+        checked={item.enabled} disabled={!plugins.data?.can_manage || !canEdit || change.isPending || !item.installed || (!item.enabled && (!item.configured || item.component_runtime !== "stopped"))}
+        onChange={enabled => {
           if (enabled || window.confirm(t("pluginPage.confirmDisable", { name: title }))) change.mutate({ item, enabled });
-        }}>{radiusPlugin ? toggleLabel : null}</Checkbox> : undefined}/>
+        }}>{radiusPlugin || checkModule ? item.enabled || radiusPlugin ? toggleLabel : t("pluginPage.checks.moduleDisabled") : null}</Switch> : undefined}/>
     <PluginReadState loading={plugins.isLoading} error={plugins.error} retry={() => void plugins.refetch()}/>
     {plugins.data && !plugins.isError && !item && !outsideBeta ? <p role="status">{t("plugins.error.notFound")}</p> : null}
     {change.error ? <p role="alert">{t(change.error instanceof ApiResponseError && change.error.code === "plugin_not_configured" ? "plugins.error.notConfigured"
@@ -95,49 +97,16 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
     {showTabs && activeTab ? <Tabs active={activeTab} onChange={(key) => { setFocusSetting(undefined); setTab(key); }} items={availableTabs.map((key) => ({ key, label: t(`pluginPage.tab.${key}`) }))}>
       <TabList label={title}/><TabPanel>
         {activeTab === "resources" ? <PluginFileResources accessRevision={access?.evaluated_at_utc} timeZone={timeZone}/> : null}
-        {connection || overview && (domainPlugin || radiusPlugin) ? radiusPlugin ? <PluginRadiusSources/>
+        {connection || overview ? radiusPlugin ? <PluginRadiusSources/>
           : <PluginSources key={pluginId} pluginId={pluginId} connection={connection}
             sourceCount={item?.source_count ?? item?.source_names?.length}/> : null}
-        {overview && !domainPlugin && !radiusPlugin && item ? item.source_names?.length
-          ? <ul>{item.source_names.map((name, index) => <li key={`${name}:${index}`}>{name}</li>)}</ul>
-          : <Button onClick={() => setTab("connection")}>{t("pluginPage.tab.connection")}</Button> : null}
-        {activeTab === "settings" || activeTab === "rules" && !sigmaPlugin ? <PluginReadState loading={settings.isLoading} error={settings.error}
-          message={t(activeTab === "settings" ? "pluginPage.settingsFailed" : "pluginPage.rulesFailed")} retry={() => void settings.refetch()}/> : null}
-        {hasSettings && settings.data ? <div hidden={activeTab !== "settings" || settings.isError}>
-          <div className="sli-ds-form">
-            <PluginSettingsForm key={pluginId} data={settings.data} canEdit={canEdit} omit={workstationPlugin ? workstationLogonPolicyKey : undefined}
-              focusSetting={activeTab === "settings" && !settings.isError ? focusSetting : undefined}/>
-            {fileAudit && activeTab === "settings" && settings.data.schema["x-core-settings"]?.includes("security.working_time") ? <FileAuditWorkingHours/> : null}
-            {workstationPlugin && settings.data.schema.properties?.[workstationLogonPolicyKey] ? <div className="sli-ds-field">
-              <span>{t("plugins.sli.workstations.settings.workstations.logon_policy.label")}</span>
-              <div className="sli-ds-form__actions">
-                <Button onClick={() => setOpenWorkstationRule(true)}>{t("pluginPage.ruleSettings")}</Button>
-                {canEdit && access?.capabilities.includes("access.manage") ? <a href={workingTimeHref}>{t("pluginPage.setHours")}</a> : null}
-              </div>
-            </div> : null}
-          </div>
+        {activeTab === "checks" ? <PluginReadState loading={settings.isLoading} error={settings.error}
+          message={t("pluginPage.checks.loadFailed")} retry={() => void settings.refetch()}/> : null}
+        {hasChecks && item && settings.data ? <div hidden={activeTab !== "checks" || settings.isError}>
+          <PluginSettingsForm key={pluginId} data={settings.data} enabled={item.enabled} canEdit={canEditChecks && !change.isPending}
+            active={activeTab === "checks" && !settings.isError} focusSetting={focusSetting}/>
         </div> : null}
-        {activeTab === "rules" ? sigmaPlugin ? <SigmaLiveRules/>
-          : !settings.isError && settings.data && pluginRules.length > 0 ? workstationPlugin
-            ? <WorkstationRule data={settings.data} canEdit={canEdit} canSetHours={canEdit && !!access?.capabilities.includes("access.manage")}
-              openSettings={() => setOpenWorkstationRule(true)}/>
-            : <DataTable caption={t("pluginPage.tab.rules")} rows={pluginRules} rowKey={rule => rule.rule_id} showFooter={false}
-              columns={[
-                { key: "rule", label: t("pluginPage.rule"), render: rule => t(rule.name as MessageKey) },
-                ...(domainPlugin ? [
-                  { key: "condition", label: t("pluginPage.ruleCondition"), render: (rule: typeof pluginRules[number]) => {
-                    const key = rule.settings[0];
-                    const value = settings.data?.values[key];
-                    return typeof value === "number" && key.startsWith("ad.") ? t("pluginPage.days", { count: value }) : EMPTY_VALUE;
-                  } },
-                  { key: "state", label: t("pluginPage.ruleState"), render: () => pluginStatus },
-                  { key: "settings", label: t("pluginPage.tab.settings"), render: (rule: typeof pluginRules[number]) =>
-                    hasSettings && rule.settings.length ? <Button onClick={() => {
-                      setFocusSetting(pluginId === "sli.ad" ? rule.settings[0] : undefined);
-                      setTab("settings");
-                    }}>{t("pluginPage.ruleSettings")}</Button> : null },
-                ] : []),
-              ]}/> : null : null}
+        {activeTab === "rules" ? <SigmaLiveRules/> : null}
         {activeTab === "reports" ? <>
           <PluginReadState loading={reports.isLoading} error={reports.error} message={t("pluginPage.reportsFailed")} retry={() => void reports.refetch()}/>
           {!reports.isError && pluginReports.length > 0 ? <ul className="sli-ds-link-list" data-layout="rows">{pluginReports.map((report) => <li key={report.key}>
@@ -148,10 +117,6 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
         </> : null}
       </TabPanel>
     </Tabs> : null}
-    {workstationPlugin && openWorkstationRule && settings.data && !settings.isError ? <DetailDrawer open
-      title={t("plugins.sli.workstations.rules.C07.name")} onClose={() => setOpenWorkstationRule(false)}>
-      <PluginSettingsForm data={settings.data} canEdit={canEdit} only={workstationLogonPolicyKey}/>
-    </DetailDrawer> : null}
   </section>;
 }
 
