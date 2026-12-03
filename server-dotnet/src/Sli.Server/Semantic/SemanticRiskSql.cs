@@ -174,16 +174,17 @@ internal static class SemanticRiskSql
                     fingerprint,rule_code,title,severity,confidence,status,
                     first_seen_utc,last_seen_utc,actor,target,source,summary,
                     why_it_matters,recommended_action,evidence_count,status_reason,
-                    repeat_count,last_evidence_event_id
+                    repeat_count,last_evidence_event_id,created_at
                 ) values(
                     $1,$2,$3,$4,$5,'new',$6,$7,$8,$9,$10,$11,$12,$13,0,
-                    'created from enabled semantic scenario',0,null
+                    'created from enabled semantic scenario',0,null,clock_timestamp()
                 )
                 on conflict(fingerprint) do nothing
                 returning id
         """;
     internal const string publish_enabled_scenario_finding8 = $"""
-        select id,rule_code,status,severity,{Notifications.ProblemNotification.AdmissionAvailable} as transition_admission from findings
+        select id,rule_code,status,severity,first_seen_utc,last_seen_utc,{Notifications.ProblemNotification.AdmissionAvailable} as transition_admission,
+               {Notifications.ProblemNotification.ResumptionAvailable} as resume_admission from findings
                 where fingerprint=$1
                 for update
         """;

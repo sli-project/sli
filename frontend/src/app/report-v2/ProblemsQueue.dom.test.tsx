@@ -44,7 +44,13 @@ async function problemPage(name?: string | RegExp) {
   return (await screen.findByRole("heading", { level: 1, name })).closest("section")!;
 }
 
-beforeEach(() => { access.canManage = true; vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined); setLocale("en"); });
+beforeEach(() => {
+  access.canManage = true;
+  vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
+  vi.spyOn(api, "tableView").mockResolvedValue({ item: {} });
+  setLocale("en");
+  window.history.replaceState(null, "", "/app/report/security.problems");
+});
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); });
 
 function renderQueue(data = (params: URLSearchParams) => {
@@ -65,9 +71,6 @@ it("expands repeat rows in place and opens exact evidence", async () => {
   const user = userEvent.setup();
   renderQueue();
   const attack = await screen.findByRole("link", { name: "Password spray" });
-  await user.click(screen.getByText("Table settings"));
-  expect(screen.getByRole("checkbox", { name: "Collapse repeats" })).toHaveProperty("checked", true);
-  await user.click(screen.getByText("Table settings"));
   await user.click(screen.getByRole("button", { name: "Expand repeats for #41" }));
   await screen.findByRole("link", { name: /Repeated sign-in failures/ });
   await user.click(screen.getByRole("button", { name: "Collapse repeats for #41" }));
@@ -87,6 +90,26 @@ it("expands repeat rows in place and opens exact evidence", async () => {
   expect(within(audit).getAllByText("Audit policy changed")).toHaveLength(1);
   expect(within(audit).queryByRole("heading", { name: t("problems.queue.rule") })).toBeNull();
   await user.click(screen.getByRole("button", { name: "Close problem" }));
+});
+
+it("keeps the grouping switch with the queue filters and restores it from the URL", async () => {
+  const user = userEvent.setup();
+  const reads = renderQueue();
+  await screen.findByRole("link", { name: "Password spray" });
+  await user.click(screen.getByText("Table settings"));
+  const menu = screen.getByText("Table settings").closest("details")!;
+  expect(within(menu).queryByRole("checkbox", { name: "Collapse repeats" })).toBeNull();
+  const grouping = screen.getByRole("checkbox", { name: "Collapse repeats" });
+  expect(grouping.closest("form")?.contains(screen.getByRole("button", { name: "Open 2" }))).toBe(true);
+  await user.click(grouping);
+  expect(new URLSearchParams(window.location.search).get("collapse")).toBe("off");
+  await waitFor(() => expect(reads.mock.calls.some(([, params]) => params.get("fold") === "false")).toBe(true));
+
+  cleanup();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><OverlayProvider><ReportRenderer reportKey={key}/></OverlayProvider></QueryClientProvider>);
+  expect(await screen.findByRole("checkbox", { name: "Collapse repeats" })).toHaveProperty("checked", false);
+  await screen.findByRole("link", { name: "Repeated sign-in failures" });
 });
 
 it("shows the file episode response without an empty journal events section", async () => {

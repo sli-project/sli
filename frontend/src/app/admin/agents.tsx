@@ -1,7 +1,8 @@
 import { FilterChips } from "../../design-system/FilterChips";
 import { AccessRequestStateView, useAccessRequest } from "../access-request-state";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMatch, useRouter, useRouterState } from "@tanstack/react-router";
 import { api, ApiResponseError, PASSWORD_DETECTION_DOMAIN_UNAVAILABLE, type AgentItem, type AgentEnrollmentToken, type AgentEnrollmentRejection, type AgentMachineRole } from "../../api/client";
 import { Button, DataTable, DetailDrawer, FactList, PageHeader, Select, StateView, Tabs, TabList, TabPanel, type TableColumn } from "../../design-system";
 import { t } from "../../i18n";
@@ -19,9 +20,16 @@ import { AgentDeliveryDiagnostics } from "./agent-delivery-diagnostics";
 import { AgentEventlogDiagnostics } from "./agent-eventlog-diagnostics";
 import { AgentSequenceRecovery } from "./agent-sequence-recovery";
 import { AgentConsoleEnrollment } from "./agent-console-enrollment";
+import { AgentRegistrationKeys, AgentRegistrationLimits } from "./agent-registration-settings";
 import { collectionDiagnosis, missingAuditSetting } from "./collection-diagnosis";
 import { agentAvailability, agentCounts, agentObservations, isApplyingCollectionPolicy, isSilentAgent, useAgentSetup, type AgentObservation } from "./agent-state";
 import { statusSources } from "./status-view";
+
+declare module "@tanstack/react-router" {
+  interface HistoryState {
+    fromAgentList?: boolean;
+  }
+}
 
 export function AgentsPage() {
   const access = useEffectiveAccess();
@@ -167,11 +175,20 @@ function AgentsContent() {
   const access = useEffectiveAccess();
   const { timeZone } = useTimeZone();
   const client = useQueryClient();
-  const params = new URLSearchParams(window.location.search);
-  const agentId = params.get("agent_id") ?? undefined;
+  const router = useRouter();
+  const location = useRouterState({ select: (state) => state.location });
+  const routeAgentId = useMatch({ from: "/agents/$agentId", shouldThrow: false, select: (match) => match.params.agentId });
+  const params = new URLSearchParams(location.searchStr);
+  const selectedId = routeAgentId ?? params.get("agent_id") ??
+    (location.hash.startsWith("agent-") ? location.hash.slice(6) : undefined);
   const openPasswordDomain = params.get("configure") === "password-domain";
-  const inventory = useInfiniteQuery({ queryKey: ["admin-agents", "pages", agentId], initialPageParam: undefined as string | undefined,
-    queryFn: ({ pageParam }) => api.agents(agentId, pageParam), getNextPageParam: (page) => page.next_cursor ?? undefined, refetchInterval: 15_000 });
+  const inventory = useInfiniteQuery({ queryKey: ["admin-agents", "pages"], initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam }) => api.agents(undefined, pageParam), getNextPageParam: (page) => page.next_cursor ?? undefined, refetchInterval: 15_000 });
+  const inventoryItems = inventory.data?.pages.flatMap((page) => page.items) ?? [];
+  const listed = inventoryItems.find((item) => item.id === selectedId);
+  const card = useQuery({ queryKey: ["admin-agents", "card", selectedId], queryFn: () => api.agents(selectedId),
+    enabled: !!selectedId && !listed && !inventory.isLoading, refetchInterval: 15_000 });
+  const selected = listed ?? card.data?.items.find((item) => item.id === selectedId);
   const setup = useAgentSetup();
   const health = setup.isError ? null : setup.data?.agent_collection;
   const observations = agentObservations(health);
@@ -182,33 +199,33 @@ function AgentsContent() {
     return agentCollectionState(agent, timeZone, observation, sources.get(observation?.id ?? agent.id));
   };
   const counts = agentCounts(health);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [cardTab, setCardTab] = useState(() => openPasswordDomain ? "collection" : "status");
-  const linkedAgentFocused = useRef(false);
-  useEffect(() => {
-    const id = agentId ?? (window.location.hash.startsWith("#agent-") ? window.location.hash.slice(7) : undefined);
-    if (id && inventory.data?.pages.some((page) => page.items.some((item) => item.id === id)) && !linkedAgentFocused.current) {
-      linkedAgentFocused.current = true;
-      setSelectedId(id);
-    }
-  }, [agentId, inventory.data]);
-  const [enrollment, setEnrollment] = useState<"group" | "manual">(() => access?.platform_owner ? "group" : "manual");
-  const sessionKey = JSON.stringify([access?.subject.type, access?.subject.id, access?.subject.username, access?.evaluated_at_utc]);
+  const [cardView, setCardView] = useState<{ id: string | undefined; tab: string }>();
+  const cardTab = cardView && cardView.id === selectedId ? cardView.tab : openPasswordDomain ? "collection" : "status";
+  const [enrollment, setEnrollment] = useState("keys");
+  const subject = [access?.subject.type, access?.subject.id, access?.subject.username];
+  const installerSession = JSON.stringify(subject);
+  const sessionKey = JSON.stringify([...subject, access?.evaluated_at_utc]);
   const [consoleSession, setConsoleSession] = useState(() =>
-    new URLSearchParams(window.location.search).get("register") === "1" ? sessionKey : undefined);
-  const [registrationView, setRegistrationView] = useState<"installer" | "keys" | "settings">("installer");
-  const registrationOpen = consoleSession === sessionKey;
-  const showInstaller = () => setRegistrationView("installer");
+    params.get("register") === "1" ? installerSession : undefined);
+  const [registrationView, setRegistrationView] = useState<"installer" | "settings">("installer");
+  // Returning from a card in a new tab may refresh access while the installer waits.
+  const registrationOpen = consoleSession === (registrationView === "installer" ? installerSession : sessionKey);
   const [auditSaved, setAuditSaved] = useState<{ id: string; at: string }>();
-  const [filter, setFilter] = useState<AgentFilter>(() => {
-    const value = new URLSearchParams(window.location.search).get("filter");
-    return value === "silent" || value === "auditOff" || value === "disabled" ? value : "all";
-  });
+  const filterParam = params.get("filter");
+  const filter: AgentFilter = filterParam === "silent" || filterParam === "auditOff" || filterParam === "disabled" ? filterParam : "all";
+  const listSearch = () => {
+    const search = new URLSearchParams(location.searchStr);
+    for (const key of ["agent_id", "configure", "register"]) search.delete(key);
+    return Object.fromEntries(search);
+  };
   const setQuickFilter = (value: AgentFilter) => {
-    setFilter(value);
-    const url = new URL(window.location.href);
-    if (value === "all") url.searchParams.delete("filter"); else url.searchParams.set("filter", value);
-    window.history.replaceState(window.history.state, "", url);
+    const search = listSearch();
+    if (value === "all") delete search.filter; else search.filter = value;
+    void router.navigate({ to: "/agents", search, replace: true, resetScroll: false });
+  };
+  const closeCard = () => {
+    if (location.state.fromAgentList && router.history.canGoBack()) router.history.back();
+    else void router.navigate({ to: "/agents", search: listSearch(), replace: true, resetScroll: false });
   };
   const action = useMutation({ mutationFn: ({ kind, body }: { kind: "modules" | "disable" | "revoke" | "rights-probe" | "policy" | "remove" | "role"; body: Record<string, unknown> }) => api.agentAction(kind, body),
     onSuccess: async (_, { kind, body }) => {
@@ -229,10 +246,8 @@ function AgentsContent() {
     : actionErrorMessage === PASSWORD_DETECTION_DOMAIN_UNAVAILABLE || actionError instanceof ApiResponseError &&
         actionError.code === "password_detection_domain_unavailable" ? "agents.passwordDomain.unavailable" : "agents.actionError";
   const date = (value?: string | null) => formatDateTime(value, timeZone);
-  const inventoryItems = inventory.data?.pages.flatMap((page) => page.items) ?? [];
   const items = computers(inventoryItems.filter((agent) => agent.status !== "replaced"), observations);
   const oldAgents = inventoryItems.filter((agent) => agent.status === "replaced" && !agent.removal).map((agent) => ({ ...agent, name: agentHostName(agent) }));
-  const selected = inventoryItems.find((item) => item.id === selectedId);
   const rejections = inventory.data?.pages[0]?.rejected_enrollments ?? [];
   const groups = {
     all: [...items.filter((item) => item.status === "active"), ...rejections],
@@ -273,7 +288,20 @@ function AgentsContent() {
     } },
   ];
   const quickFilters = ["all", "silent", "auditOff", "disabled"] as const;
-  const addButton = <Button onClick={() => { showInstaller(); setConsoleSession(sessionKey); }}>{t("agents.addComputer")}</Button>;
+  const addButton = <Button variant="primary" onClick={() => { setRegistrationView("installer"); setConsoleSession(installerSession); }}>{t("agents.addComputer")}</Button>;
+  const closeRegistration = () => {
+    setConsoleSession(undefined);
+    if (params.has("register")) void router.navigate({ to: "/agents", search: listSearch(), replace: true, resetScroll: false });
+  };
+  const registrationTabs = [
+    { key: "keys", label: t("agents.console.keys") },
+    { key: "limits", label: t("agents.console.limits") },
+    { key: "manual", label: t("agents.manualEnrollment") },
+    ...(access?.platform_owner ? [{ key: "group", label: t("agents.deployment.title") }] : []),
+  ];
+  const probeResult = selected?.rights_probe.last_result;
+  const probePending = selected?.rights_probe.pending || action.isPending && action.variables?.kind === "rights-probe" &&
+    action.variables.body.agent_id === selectedId;
   const selectedState = selected && collectionState(selected);
   const showAudit = selected && (agentHasDcAudit(selected) || selected.windows_audit?.policy_revision !== undefined);
   const tabs = [
@@ -286,29 +314,37 @@ function AgentsContent() {
   const more = inventory.hasNextPage ? <Button disabled={inventory.isFetchingNextPage}
     onClick={() => { void inventory.fetchNextPage(); }}>{t(inventory.isFetchingNextPage ? "table.loadingMore" : "table.loadMore")}</Button> : null;
   return <section className="sli-ds-report">
-    <PageHeader title={t("agents.title")} actions={addButton}/>
+    <PageHeader title={t("agents.title")} actions={<>
+      <Button onClick={() => { setEnrollment("keys"); setRegistrationView("settings"); setConsoleSession(sessionKey); }}>{t("agents.registrationSettings")}</Button>
+      {addButton}
+    </>}/>
     <FilterChips label={t("agents.title")} value={filter}
       items={quickFilters.map((key) => ({ key, label: t(`agents.quick.${key}`), count: String(key === "all" ? counts?.total ?? groups.all.length - rejections.length
         : key === "silent" ? counts ? counts.silent - pendingFromOlderRead : groups.silent.length : groups[key].length) }))}
       onChange={(key) => { const next = quickFilters.find((item) => item === key); if (next) setQuickFilter(next); }}/>
     {inventory.isLoading ? <StateView state="loading"/> : inventory.isLoadingError ? <div><p role="alert">{t("agents.loadError")}</p><button className="sli-ds-button" onClick={() => void inventory.refetch()}>{t("state.retry")}</button></div>
-      : groups[filter].length ? <div className="sli-ds-report__views"><DataTable key={filter} localPagination columns={columns} rows={groups[filter]}
+      : groups[filter].length ? <div className="sli-ds-report__views"><DataTable key={filter} localPagination rows={groups[filter]}
+        preferenceKey="admin.agents" density="standard" densityOptions={["compact", "standard"]}
+        columns={columns.map((column) => ({ ...column, hiddenByDefault: column.key === "host_name" ? undefined : false }))}
         rowKey={(row) => "reason" in row ? `enrollment-${row.id}` : row.id} canActivateRow={(row) => !("reason" in row)}
-        onRowClick={(row) => { action.reset(); setCardTab("status"); setSelectedId(row.id); }} selectedKey={selectedId} caption={t("agents.title")} footerControls={more}/></div>
+        onRowClick={(row) => {
+          action.reset();
+          setCardView({ id: row.id, tab: "status" });
+          void router.navigate({ to: "/agents/$agentId", params: { agentId: row.id }, search: listSearch(),
+            state: { fromAgentList: true }, resetScroll: false });
+        }} selectedKey={selectedId} caption={t("agents.title")} footerControls={more}/></div>
       : more ?? (items.length || rejections.length ? <p>{t("agents.noMatches")}</p>
       : <div><p>{t("agents.emptyComputers")}</p>{addButton}</div>)}
     {inventory.isFetchNextPageError && <p role="alert">{t("agents.loadError")}</p>}
     <OldAgentsTable agents={oldAgents} canRemove={Boolean(access?.platform_owner)}/>
-    {registrationOpen && registrationView === "installer" && <AgentConsoleEnrollment onClose={() => setConsoleSession(undefined)}
-      onKeys={() => setRegistrationView("keys")} onSettings={() => {
-        setEnrollment(access?.platform_owner ? "group" : "manual");
-        setRegistrationView("settings");
-      }}/>}
-    {registrationOpen && registrationView === "keys" && <AgentConsoleKeys sessionKey={sessionKey} timeZone={timeZone} onClose={showInstaller}/>}
-    {selected ? <DetailDrawer open size="wide" title={agentHostName(selected)} onClose={() => setSelectedId(null)}
+    {registrationOpen && registrationView === "installer" && <AgentConsoleEnrollment onClose={closeRegistration}/>}
+    {selected ? <DetailDrawer open size="wide" title={agentHostName(selected)} onClose={closeCard}
       headerActions={<AgentActions key={selected.id} agent={selected} busy={action.isPending} canRemove={Boolean(access?.platform_owner)}
-        timeZone={timeZone} change={(kind, body) => action.mutate({ kind, body })}/>}>
-      <Tabs items={tabs} active={activeCardTab} onChange={setCardTab}><TabList label={agentHostName(selected)}/><TabPanel>
+        timeZone={timeZone} change={(kind, body) => {
+          if (kind === "rights-probe") setCardView({ id: selected.id, tab: "status" });
+          action.mutate({ kind, body });
+        }}/>}>
+      <Tabs items={tabs} active={activeCardTab} onChange={(tab) => setCardView({ id: selectedId, tab })}><TabList label={agentHostName(selected)}/><TabPanel>
       {activeCardTab === "status" ? <section>
         <FactList facts={[
           { label: t("agents.connection"), value: t(selected.status !== "active" ? "agents.disabled" :
@@ -321,19 +357,20 @@ function AgentsContent() {
               options={Object.entries(machineRoles).map(([value, label]) => ({ value, label: t(label) }))}
               disabled={selected.status !== "active" || action.isPending}
               onChange={(role) => { if (role && role !== computerRole(selected)) action.mutate({ kind: "role", body: { agent_id: selected.id, machine_role: role } }); }}/> },
+          ...(probePending || probeResult ? [{ label: t("agents.probe"), value: <span role="status">{probePending ? t("agents.probePending")
+            : probeResult && `${date(probeResult.reported_at)} — ${t(probeResult.status === "allowed" ? "agents.probeAllowed"
+              : probeResult.status === "denied" ? "agents.probeDenied" : "agents.probeUnavailable")}`}</span> }] : []),
         ]}/>
         {isApplyingCollectionPolicy(selected) ? <p role="status">{t("agents.collectionApplying")}</p>
           : selectedState && selectedState.action !== EMPTY_VALUE ? <p>{selectedState.state}. {collectionAction(selectedState)}</p> : null}
         {computerRole(selected) === "file_server" ? <a href="/app/report/file-audit.overview?tab=overview">{t("file-audit.screen.overview")}</a> : null}
         <AgentRemovalStatus removal={selected.removal}/>
-        {selected.rights_probe.pending ? <p role="status">{t("agents.probePending")}</p> : null}
-        {selected.rights_probe.last_result ? <p>{t(selected.rights_probe.last_result.status === "allowed" ? "agents.probeAllowed" : selected.rights_probe.last_result.status === "denied" ? "agents.probeDenied" : "agents.probeUnavailable")} · {date(selected.rights_probe.last_result.reported_at)}</p> : null}
         {selected.certificates.length ? <AgentTechnicalDetails key={`technical:${selected.id}`} agent={selected} timeZone={timeZone}/> : null}
       </section> : null}
       {activeCardTab === "collection" ? <section>
         {isApplyingCollectionPolicy(selected) ? <p role="status">{t("agents.collectionApplying")}</p> : null}
         <AgentCollectionControls key={selected.id} agent={selected} busy={action.isPending} timeZone={timeZone}
-          save={(body) => action.mutateAsync({ kind: "policy", body })} openPasswordDomain={selected.id === agentId && openPasswordDomain}/>
+          save={(body) => action.mutateAsync({ kind: "policy", body })} openPasswordDomain={openPasswordDomain}/>
         {selected.eventlog_diagnostics?.items.length ? <AgentEventlogDiagnostics agent={selected} timeZone={timeZone}/> : null}
         {selected.delivery_diagnostics ? <AgentDeliveryDiagnostics agent={selected} timeZone={timeZone} recoveryAvailable={Boolean(access?.platform_owner)}/> : null}
         {access?.platform_owner && selected.delivery_diagnostics?.items.some((item) => !item.resolved_at_utc && ["agent_sequence_gap", "agent_cursor_mismatch"].includes(item.error_code)) ? <AgentSequenceRecovery agentId={selected.id} hostName={agentHostName(selected)} canRecover active={selected.status === "active"} timeZone={timeZone}/> : null}
@@ -348,35 +385,23 @@ function AgentsContent() {
         {t(actionErrorKey)}
         {allowedIdsText ? <> {t("agents.allowIds")}: {allowedIdsText}.</> : null}
       </p> : null}
+    </DetailDrawer> : selectedId ? <DetailDrawer open size="wide" title={t("agents.hostName")} onClose={closeCard}>
+      {inventory.isLoading || card.isLoading ? <StateView state="loading"/> : card.isError ? <div>
+        <span role="alert">{t("agents.cardLoadError")}</span>{" "}
+        <Button onClick={() => void card.refetch()}>{t("state.retry")}</Button>
+      </div> : <p>{t("agents.cardMissing")}</p>}
     </DetailDrawer> : null}
-    {registrationOpen && registrationView === "settings" ? <DetailDrawer open title={t("agents.registrationSettings")} onClose={showInstaller}>
-      <div role="tablist" aria-label={t("agents.registrationSettings")}>
-        {([...(access?.platform_owner ? ["group" as const] : []), "manual" as const]).map((key) => <button key={key} type="button" className="sli-ds-button" role="tab" id={`enrollment-${key}`} aria-controls={`enrollment-panel-${key}`} aria-selected={enrollment === key} onClick={() => setEnrollment(key)}>{t(key === "group" ? "agents.deployment.title" : "agents.manualEnrollment")}</button>)}
-      </div>
-      <div role="tabpanel" id={`enrollment-panel-${enrollment}`} aria-labelledby={`enrollment-${enrollment}`}>
-        {enrollment === "group" ? access?.platform_owner ? <AgentDeploymentPanel key={sessionKey} expanded agents={items}/> : null : <ManualEnrollment key={sessionKey} timeZone={timeZone}/>}
-      </div>
+    {registrationOpen && registrationView === "settings" ? <DetailDrawer open size="wide" title={t("agents.registrationSettings")} onClose={closeRegistration}>
+      <Tabs items={registrationTabs} active={enrollment} onChange={setEnrollment}>
+        <TabList label={t("agents.registrationSettings")}/><TabPanel>
+          {enrollment === "keys" && <AgentRegistrationKeys sessionKey={sessionKey} timeZone={timeZone}/>}
+          {enrollment === "limits" && <AgentRegistrationLimits sessionKey={sessionKey} timeZone={timeZone}/>}
+          {enrollment === "manual" && <ManualEnrollment key={sessionKey} timeZone={timeZone}/>}
+          {enrollment === "group" && access?.platform_owner && <AgentDeploymentPanel key={sessionKey} expanded agents={items}/>}
+        </TabPanel>
+      </Tabs>
     </DetailDrawer> : null}
   </section>;
-}
-
-function AgentConsoleKeys({ sessionKey, timeZone, onClose }: { sessionKey: string; timeZone: string; onClose: () => void }) {
-  const tokens = useQuery({ queryKey: ["agent-console-tokens", sessionKey], queryFn: api.agentConsoleTokens,
-    refetchInterval: 15_000, meta: { persist: false } });
-  const revoke = useMutation({ mutationFn: ({ id, packaged }: { id: string; packaged: boolean }) => packaged ? api.revokeAgentInstallPackage(id) : api.revokeAgentConsoleToken(id),
-    onSuccess: async () => { await tokens.refetch(); } });
-  const date = (value: string) => formatDateTime(value, timeZone);
-  return <DetailDrawer open title={t("agents.console.keys")} onClose={onClose}>
-    {tokens.isLoading ? <StateView state="loading"/> : tokens.isError ? <p role="alert">{t("agents.console.listError")}</p>
-      : tokens.data?.items.length ? <ul>{tokens.data.items.map((token) => <li key={token.id}>
-        {token.packaged ? t("agents.console.packagedKey", { time: formatDateTime(token.created_at, timeZone, { timeOnly: true }), count: token.connected })
-          : `${date(token.created_at)} · ${t("agents.console.remaining", { count: token.remaining ?? 0 })}`}{" "}
-        <button className="sli-ds-button" type="button" disabled={revoke.isPending} onClick={() => {
-          if (window.confirm(t("agents.console.confirmRevoke", { date: date(token.created_at) }))) revoke.mutate(token);
-        }}>{t("agents.console.revoke")}</button>
-      </li>)}</ul> : <p>{t("agents.console.noKeys")}</p>}
-    {revoke.isError && <p role="alert">{t("agents.console.revokeError")}</p>}
-  </DetailDrawer>;
 }
 
 function ManualEnrollment({ timeZone }: { timeZone: string }) {

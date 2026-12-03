@@ -10,6 +10,7 @@ public sealed record NotificationJob(Guid Id,Guid Subscription,long Revision,str
     public JsonElement? ReportRun {get;init;}
     public long? ReportChannelRevision {get;init;}
     internal bool Abandoned {get;init;}
+    internal bool Resumed {get;init;}
 }
 public static class NotificationMessage
 {
@@ -29,7 +30,10 @@ public static class NotificationMessage
         string rule = ProblemJson.Text(finding["rule_code"]);
         var facts = new List<string>();
         var parameters = ProblemPresentation.RuleParameters(finding, access, language);
-        var lines = new List<string> { Headline(finding, row, parameters, language) };
+        var lines = new List<string> { Headline(finding, row, parameters, language, resumed: job.Resumed) };
+        string what = Line(ProblemJson.Text(row["what_happened"]), 384);
+        if (Semantic.Detections.IdentityAttacks.IsRoasting(rule.StartsWith("semantic.", StringComparison.Ordinal) ? rule[9..] : rule) && what.Length > 0)
+            lines.Add(what);
         void Fact(string key, string value)
         {
             value = Line(value, 160);
@@ -88,11 +92,13 @@ public static class NotificationMessage
         if (severity != "critical" && finding["presentation_facts"] is JsonObject facts) facts.Remove("password_success");
     }
 
-    private static string Headline(JsonObject finding, JsonObject row, JsonObject parameters, string language, bool forJournal = false)
+    private static string Headline(JsonObject finding, JsonObject row, JsonObject parameters, string language, bool forJournal = false, bool resumed = false)
     {
         string rule = ProblemJson.Text(finding["rule_code"]);
         string title = ProblemPresentation.HasRuleMessage(rule, "title", language) ? ProblemJson.Text(row["title_text"]) : "";
         if (title.Length == 0) title = ProblemJson.Text(ProblemPresentation.Message("notifications.message.problem", language)["text"]);
+        if (resumed)
+            title = ProblemJson.Text(ProblemPresentation.Message("notifications.message.resumed", language, new() { ["title"] = title })["text"]);
         string label = ProblemJson.Text(row["severity_message"]?["text"]);
         if (label.Length == 0) label = ProblemJson.Text(ProblemPresentation.Message("notifications.message.info", language)["text"]);
 

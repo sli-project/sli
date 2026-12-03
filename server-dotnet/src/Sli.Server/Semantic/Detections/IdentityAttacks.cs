@@ -1,4 +1,3 @@
-using System.Net;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Sli.Server.Agents.Registry;
@@ -6,7 +5,7 @@ using Sli.Server.Semantic.Password;
 
 namespace Sli.Server.Semantic.Detections;
 
-public sealed record IdentityAttackPolicy(int KerberoastServices=5,int KerberoastSeconds=60,int FanoutHosts=4,int FanoutSeconds=600,int NewAccountSeconds=600,IReadOnlyList<string>? ServiceAccounts=null)
+public sealed record IdentityAttackPolicy(int KerberoastServices=5,int KerberoastSeconds=600,int FanoutHosts=4,int FanoutSeconds=600,int NewAccountSeconds=600,IReadOnlyList<string>? ServiceAccounts=null)
 {
     public JsonObject Document=>new(){["kerberoast_services"]=KerberoastServices,["kerberoast_seconds"]=KerberoastSeconds,["fanout_hosts"]=FanoutHosts,["fanout_seconds"]=FanoutSeconds,["new_account_seconds"]=NewAccountSeconds,["service_accounts"]=D.Array(ServiceAccounts??[],s=>JsonValue.Create(s))};
     public void Validate(){D.Require(new[]{KerberoastServices,FanoutHosts}.All(n=>n is >=1 and <=256)&&new[]{KerberoastSeconds,FanoutSeconds,NewAccountSeconds}.All(n=>n is >=1 and <=600)&&(ServiceAccounts?.Count??0)<=256&&(ServiceAccounts??[]).All(s=>s.Length is >=1 and <=256&&s==s.Trim()),"identity_attack_policy_invalid");}
@@ -19,13 +18,9 @@ public sealed record IdentityAttackPolicy(int KerberoastServices=5,int Kerberoas
 public static class IdentityAttacks
 {
     public static readonly IReadOnlyDictionary<string,string> Rules=new Dictionary<string,string>{["qw.kerberoasting"]="kerberoasting",["qw.asrep-roasting"]="asrep",["qw.ad-preauth-disabled"]="preauth",["qw.logon-fanout"]="fanout",["qw.privileged-group-addition"]="privilege"};
+    internal static bool IsRoasting(string rule) => rule is "qw.kerberoasting" or "qw.asrep-roasting";
     private static bool Match(string s,string pattern)=>Regex.IsMatch(s,"\\A(?:"+pattern+")\\z",RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
     private static string Text(string s)=>s.Length<=512?UnicodeCaseFold.TrimAndFold(s):"";
-    private static string? Client(string s)
-    {
-        if(!PasswordNative.StrictIp(s,out var ip,out _))return null;if(ip!.IsIPv4MappedToIPv6)ip=ip.MapToIPv4();var bytes=ip.GetAddressBytes();
-        return ip.Equals(IPAddress.Any)||ip.Equals(IPAddress.IPv6Any)||IPAddress.IsLoopback(ip)||ip.IsIPv6Multicast||bytes.Length==4&&bytes[0] is >=224 and <=239?null:PasswordNative.CanonicalAddress(ip);
-    }
     public static JsonObject Execution(PasswordScope scope,string rule,IdentityAttackPolicy? policy=null)
     {
         policy??=new();policy.Validate();D.Require(Rules.ContainsKey(rule),"identity_attack_rule_invalid");
@@ -34,9 +29,10 @@ public static class IdentityAttacks
     private static JsonObject Signal(PasswordScope scope,string rule,JsonNode entity,IReadOnlyList<DetectionRow> rows,DateTimeOffset now,IdentityAttackPolicy policy,string[]? reasons=null,int? count=null)
     {
         var ordered=rows.OrderBy(r=>r.At).ThenBy(r=>long.Parse(r.Ref.NativeId)).ToArray();
-        // Thresholds are evaluated per client, but the problem belongs to the account.
-        if(rule is "qw.kerberoasting" or "qw.asrep-roasting")entity=new JsonArray(Text(ordered[0].Get("TargetDomainName")),Text(ordered[0].Get("TargetUserName")));
-        JsonNode seed=rule=="qw.ad-preauth-disabled"?entity.DeepClone():JsonValue.Create(long.Parse(ordered[0].Ref.NativeId))!;
+        // A scenario spans at most one UTC day. Publication links each day's evidence to the open account problem.
+        JsonNode seed = rule == "qw.ad-preauth-disabled" ? entity.DeepClone() : IsRoasting(rule)
+            ? JsonValue.Create(ordered[^1].At.UtcDateTime.Date.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture))!
+            : JsonValue.Create(long.Parse(ordered[0].Ref.NativeId))!;
         return DetectionSignal.Create(rule,"threshold",D.Text(Execution(scope,rule,policy)["rule_sha256"]),D.Hash(entity),D.Hash(new JsonArray(JsonValue.Create(rule),entity.DeepClone(),seed)),ordered.Select(r=>r.Ref),ordered[^1].At,now,rule=="qw.ad-preauth-disabled"?"medium":"high","identity_context",new(){["version"]=1,["policy"]=policy.Document,["count"]=count??ordered.Length},reasons,ordered.Length);
     }
     public static IReadOnlyList<JsonObject> Evaluate(PasswordScope scope,IReadOnlyList<DetectionRow> rows,DateTimeOffset now,IdentityAttackPolicy? policy=null)
@@ -47,9 +43,15 @@ public static class IdentityAttacks
         var excluded=(policy.ServiceAccounts??[]).Select(UnicodeCaseFold.Fold).ToHashSet(StringComparer.Ordinal);
         void Add(string rule,JsonNode entity,DetectionRow row,string dimension=""){string key=rule+":"+Sli.Agent.Protocol.CanonicalJson.Serialize(entity);if(!groups.TryGetValue(key,out var g))g=(rule,entity,[]);g.Rows.Add((row,dimension));groups[key]=g;}
         foreach(var row in unique.Values.Where(r=>r.At<=now).OrderBy(r=>r.At).ThenBy(r=>long.Parse(r.Ref.NativeId))){
-            string account=Text(row.Get("TargetUserName")),domain=Text(row.Get("TargetDomainName"));var address=Client(row.Get("IpAddress"));long? Num(string k)=>D.Number(row.Fields?[k]);
-            if(row.EventId==4769&&address!=null&&account is not ("" or "-")&&Num("Status")==0&&Num("TicketEncryptionType")==23){string service=Text(row.Get("ServiceName"));if(service is not ("" or "-" or "krbtgt")&&!service.StartsWith("krbtgt/",StringComparison.Ordinal)&&!service.EndsWith('$'))Add("qw.kerberoasting",new JsonArray(address,domain,account),row,service);}
-            if(row.EventId==4768&&Num("PreAuthType")==0&&Num("Status")==0&&account is not ("" or "-"))Add("qw.asrep-roasting",new JsonArray(address,domain,account),row);
+            string account=Text(row.Get("TargetUserName")),domain=Text(row.Get("TargetDomainName"));long? Num(string k)=>D.Number(row.Fields?[k]);
+            if (row.EventId == 4769 && account is not ("" or "-") && !account.Split('@', 2)[0].EndsWith('$') &&
+                Num("Status") == 0 && Num("TicketEncryptionType") == 0x17)
+            {
+                string service = Text(row.Get("ServiceName"));
+                if (service is not ("" or "-" or "krbtgt") && !service.StartsWith("krbtgt/", StringComparison.Ordinal))
+                    Add("qw.kerberoasting", new JsonArray(domain, account), row, service);
+            }
+            if(row.EventId==4768&&Num("PreAuthType")==0&&Num("Status")==0&&account is not ("" or "-"))Add("qw.asrep-roasting",new JsonArray(domain,account),row);
             if(row.EventId==4624&&Num("LogonType") is 3 or 10&&account is not ("" or "-")){
                 string host=Text(row.Get("Computer"));if(host=="")host=Text(row.Host);string sid=Text(row.Get("TargetUserSid"));JsonNode entity=Match(sid,@"S-1-5-21-\d+-\d+-\d+-\d+")?new JsonArray("sid",sid):new JsonArray(domain,account);
                 if(host!=""&&!account.EndsWith('$')&&!excluded.Contains(account)&&!excluded.Contains(domain+"\\"+account)&&!excluded.Contains(sid))Add("qw.logon-fanout",entity,row,host);
@@ -65,8 +67,25 @@ public static class IdentityAttacks
         var result=new List<JsonObject>();foreach(var g in groups.Values){
             if(g.Rule=="qw.asrep-roasting"){result.Add(Signal(scope,g.Rule,g.Entity,g.Rows.TakeLast(256).Select(r=>r.Row).ToArray(),now,policy));continue;}
             int seconds=g.Rule=="qw.kerberoasting"?policy.KerberoastSeconds:policy.FanoutSeconds,threshold=g.Rule=="qw.kerberoasting"?policy.KerberoastServices:policy.FanoutHosts;
-            var window=new Queue<(DetectionRow Row,string Dimension)>();DetectionRow[] proof=[];
-            foreach(var member in g.Rows){while(window.TryPeek(out var first)&&member.Row.At-first.Row.At>TimeSpan.FromSeconds(seconds))window.Dequeue();window.Enqueue(member);if(window.Select(r=>r.Dimension).Distinct().Count()>=threshold){var dimensions=new Dictionary<string,DetectionRow>();foreach(var r in window)dimensions[r.Dimension]=r.Row;proof=dimensions.Values.Take(256).ToArray();}}
+            var window = new Queue<(DetectionRow Row, string Dimension)>();
+            var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+            int lastMatch = -1;
+            for (int i = 0; i < g.Rows.Count; i++)
+            {
+                var member = g.Rows[i];
+                while (window.TryPeek(out var first) && member.Row.At - first.Row.At > TimeSpan.FromSeconds(seconds))
+                {
+                    window.Dequeue();
+                    if (--counts[first.Dimension] == 0) counts.Remove(first.Dimension);
+                }
+                window.Enqueue(member);
+                counts[member.Dimension] = counts.GetValueOrDefault(member.Dimension) + 1;
+                if (counts.Count >= threshold) lastMatch = i;
+            }
+            if (lastMatch < 0) continue;
+            var after = g.Rows[lastMatch].Row.At.AddSeconds(-seconds);
+            var proof = g.Rows.Take(lastMatch + 1).Reverse().TakeWhile(r => r.Row.At >= after)
+                .DistinctBy(r => r.Dimension).Take(256).Select(r => r.Row).ToArray();
             if(proof.Length>0)result.Add(Signal(scope,g.Rule,g.Entity,proof,now,policy,count:proof.Length));
         }
         foreach(var p in privilege.OrderBy(p=>p.Key,StringComparer.Ordinal).Select(p=>p.Value))result.Add(Signal(scope,"qw.privileged-group-addition",p.Entity,p.Proof,now,policy,p.Reasons));return result;

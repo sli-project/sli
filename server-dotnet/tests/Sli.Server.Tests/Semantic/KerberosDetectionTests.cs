@@ -4,6 +4,7 @@ using Npgsql;
 using HomePresentation = Sli.Server.Domains.HomePresentation;
 using HomeSummaryRepository = Sli.Server.Domains.HomeSummaryRepository;
 using Sli.Server.Infrastructure;
+using Sli.Server.Notifications;
 using Sli.Server.Problems;
 using Sli.Server.Semantic;
 using Sli.Server.Semantic.Detections;
@@ -15,6 +16,7 @@ using Xunit;
 
 namespace Sli.Server.Tests.Semantic;
 
+[Collection("Semantic producer environment")]
 public sealed class KerberosDetectionTests
 {
     static readonly DateTimeOffset Start = DateTimeOffset.Parse("2026-11-13T08:00:00Z");
@@ -48,6 +50,25 @@ public sealed class KerberosDetectionTests
         var rows = Events(false).Select((r, i) => r with { Fields = new JsonObject(r.Fields!.Select(p =>
             KeyValuePair.Create(p.Key, p.Key == "TargetUserName" ? JsonValue.Create("synthetic-user-" + i) : p.Value?.DeepClone()))) }).ToArray();
         Assert.Empty(IdentityAttacks.Evaluate(Scope, rows, Start.AddMinutes(2)));
+    }
+
+    [Fact]
+    public void DistinctServicesFromSeveralAddressesCrossTheSlidingAccountThreshold()
+    {
+        var rows = Events(false).Select((row, i) => row with { At = Start.AddSeconds(280 + i * 61) }).ToArray();
+        for (int i = 0; i < rows.Length; i++)
+            rows[i].Fields!["IpAddress"] = i % 2 == 0 ? "192.0.2.8" : "198.51.100.8";
+        var signal = Assert.Single(IdentityAttacks.Evaluate(Scope, rows, Start.AddMinutes(15)));
+        Assert.Equal(10, signal["identity_context"]!.Number("count"));
+        Assert.Empty(IdentityAttacks.Evaluate(Scope, rows, Start.AddMinutes(15), new(KerberoastSeconds: 240)));
+    }
+
+    [Theory]
+    [InlineData("dc$")]
+    [InlineData("workstation$@example.test")]
+    public void ComputerRequestersDoNotRaiseKerberoasting(string account)
+    {
+        Assert.Empty(IdentityAttacks.Evaluate(Scope, Events(false, account: account), Start.AddMinutes(2)));
     }
 
     [Theory]
@@ -210,7 +231,7 @@ public sealed class KerberosDetectionTests
             }
             await using (var tx = await db.BeginTransactionAsync(ct)) {
                 var session = new SemanticSession(db, tx);
-                foreach (var row in Events(asrep, 60))
+                foreach (var row in Events(asrep, 660))
                     await CopyEvidence(session, id, domain, row, asrep, "198.51.100.8", ct);
                 await tx.CommitAsync(ct);
             }
@@ -221,6 +242,99 @@ public sealed class KerberosDetectionTests
             if (!asrep) Assert.Equal(10, latest["presentation_facts"]!.Number("count"));
         }
         await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Fact]
+    public async Task UpgradedWorkerPublishesFreshKerberosAndRenotifiesOnlyAfterAQuietDay()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var environment = new SemanticProducerPostgresTests.Admission();
+        environment.Set("SLI_PLUGIN_LOCK_DIR", Path.Combine(PostCollectionPostgres.Repository(), "config/plugin_packages/v3"));
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 524);
+        string migration = MigrationDirectory.Read(530).Single(row => row.Version == 530).Path;
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(owner, """
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
+            select '00000000-0000-4000-8000-000000000530',id,id,'telegram',true
+            from auth_users where username='platform-owner';
+            """, ct);
+        var agent = ShortEventAdmissionPostgresTests.Agent;
+        var dc = (agent, agent, 900001L, 1L);
+        await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, agent, agent, dc.Item3, dc.Item4, "dc.example.test", "Security", ct);
+        await using var runtime = PasswordProducerRuntime.Create(name => name == "ADLOG_SEMANTIC_WORKER_DSN"
+            ? fixture.Dsn("sli_semantic_login") : null, _ => throw new InvalidOperationException());
+        await using var worker = await runtime.OpenAsync(ct);
+        var production = new SemanticProduction(runtime, SemanticRuntimeSettings.Read(Environment.GetEnvironmentVariable),
+            SemanticRuntimeSettings.FindingsMode, 16);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var preauth = new Dictionary<string, string> { ["Status"] = "0x0", ["PreAuthType"] = "0" };
+        async Task Import(int sequence, int first, DateTimeOffset at, int[] kinds, string[] accounts,
+            IReadOnlyDictionary<string, string>? fields = null)
+        {
+            var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, registered: dc,
+                packetId: Guid.NewGuid(), sequence: sequence, firstRecordId: first, occurredAt: at,
+                eventKinds: kinds, nativeAccounts: accounts, nativeFields: fields);
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+        }
+        async Task EvaluateAt(DateTimeOffset clock)
+        {
+            await using var tx = await worker.BeginTransactionAsync(ct);
+            var sql = new DetectionSql(worker, tx);
+            var sources = await sql.Rows("select source from public.default_detection_sources()", ct);
+            var source = Assert.Single(sources.Select(row => row["source"]!.AsObject()));
+            Assert.True(await DetectionProducer.RunIdentity(sql, source, clock, ct, kerberosLive: true) > 0);
+            await tx.CommitAsync(ct);
+        }
+
+        await Import(1, 1, now.AddHours(-25), [4768], ["quiet-account"], preauth);
+        await EvaluateAt(now.AddHours(-25).AddSeconds(1));
+        await Import(2, 2, now.AddHours(-2), [4768], ["recent-account"], preauth);
+        await EvaluateAt(now.AddHours(-2).AddSeconds(1));
+        Assert.Equal(2, (await production.ProcessRisk(worker, ct)).Number("published"));
+
+        await Import(3, 3, now.AddHours(-4), [4768], ["backlog-account"], preauth);
+        await EvaluateAt(now.AddHours(-4).AddSeconds(1));
+        await Import(4, 4, now.AddSeconds(-30), [4768, 4768], ["quiet-account", "recent-account"], preauth);
+        await Import(5, 6, now.AddSeconds(-25), Enumerable.Repeat(4769, 10).ToArray(), Enumerable.Repeat("ticket-account", 10).ToArray());
+        await Import(6, 16, now.AddSeconds(-20), [4768], ["normal-account"], new Dictionary<string, string> { ["Status"] = "0x0", ["PreAuthType"] = "2" });
+        var live = await new DetectionProducer(new(), new()).RunOnceAsync(worker, ct, discovered: null, refreshImport: false, live: true);
+        Assert.Equal(0, live.Failed);
+        var risk = await production.ProcessRisk(worker, ct, freshDetectionsOnly: true);
+        if (risk.Number("failed") > 0) await fixture.AssertNoSqlErrorsAsync(ct);
+        Assert.Equal(0, risk.Number("failed"));
+        Assert.Equal(3, risk.Number("completed"));
+        Assert.Equal(1, risk.Number("published"));
+        Assert.Equal(0, (await production.ProcessRisk(worker, ct, freshDetectionsOnly: true)).Number("completed"));
+
+        await using var check = new NpgsqlCommand("""
+            select count(*)=4 and count(*) filter(where j.resumed and j.state='pending' and j.channel='telegram')=1
+                and count(distinct f.id)=3
+                and (select count(*) from semantic_risk_evaluation_jobs where evaluation_status='queued')=1
+                and bool_and(j.created_at-f.created_at between interval '0 seconds' and interval '30 seconds')
+                    filter(where f.rule_code='semantic.qw.kerberoasting' and f.severity='high' and f.evidence_count=10)
+            from public.notification_outbox j join public.semantic_finding_publications p on p.scenario_id=j.object_id
+            join public.findings f on f.id=p.finding_id
+            """, owner);
+        Assert.Equal(true, await check.ExecuteScalarAsync(ct));
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await using var preserved = new NpgsqlCommand("select count(*) from public.notification_outbox", owner);
+        Assert.Equal(4L, await preserved.ExecuteScalarAsync(ct));
+    }
+
+    [Theory]
+    [InlineData("en", "Resumed: Ticket requested for an account without pre-authentication")]
+    [InlineData("ru", "Возобновилось: Запрошен билет учётной записи без проверки пароля")]
+    public void ResumedDeliveryUsesTheLocalizedTitle(string language, string title)
+    {
+        var finding = new JsonObject { ["id"] = 1, ["rule_code"] = "semantic.qw.asrep-roasting" };
+        var job = new NotificationJob(Guid.NewGuid(), Guid.NewGuid(), 1, "semantic_finding", Guid.NewGuid(), 1,
+            1, Guid.NewGuid(), Start.UtcDateTime, "high", "live", 0) { Resumed = true };
+        var message = NotificationMessage.Format(job, "https://sli.example.test", finding,
+            ProblemLifecycleTests.Access("security.queue"), language);
+        Assert.Contains(title, message.Split('\n')[0]);
     }
 
     private static Task<JsonArray> CopyEvidence(SemanticSession session, long finding, long domain,

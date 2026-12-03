@@ -711,6 +711,8 @@
     "config/postgres_migrations/523_password_queue_historical_projection.sql": "ff0529ba0065da7338d090e16be16e7a2c65f9d8ba96919df253ce1a48f45f02",
     "config/postgres_migrations/524_short_event_retirement.rollback.sql": "d92714c7f0255e729c2bbb30af9523819abede2b3430f4e479d92191873e87fa",
     "config/postgres_migrations/524_short_event_retirement.sql": "734bff8546770f131b11e258fcea5b3944c10b72eadba9815164fbbf1f086910",
+    "config/postgres_migrations/530_live_kerberos_problem_resumption.rollback.sql": "8562702cb92a78b0ce57ba842390b5188a9010f137b97a0d9b8374b6bb491d88",
+    "config/postgres_migrations/530_live_kerberos_problem_resumption.sql": "3814ad22f58c4b66b9b329a640c5f54bc04b1e4b6026568034d3c30ca88acd60",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   },

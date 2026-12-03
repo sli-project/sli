@@ -64,7 +64,7 @@ export type AgentDeliveryDiagnostics = { reported_at: string; items: AgentDelive
 export type AgentMachineRole = "domain_controller" | "file_server" | "workstation";
 export type AgentEnrollmentRejection = { id: string; reported_hostname: string | null; occurred_at: string; reason: string };
 export type AgentInstallPackage = { server_url: string | null; preferred_server_url?: string; package_url: string | null; sha256?: string; host_limit?: number | null; expires_at?: string | null };
-export type AgentInstallPackageSettings = { server_url: string; host_limit?: number | null; expires_at?: string | null };
+export type AgentInstallPackageSettings = { server_url?: string; host_limit?: number | null; expires_at?: string | null };
 export type AgentPolicyAuditEntry = { id: number; action: "module_assign" | "policy_update" | "policy_ack"; actor: string; occurred_at: string; details: Record<string, unknown> };
 
 export type AgentItem = {
@@ -2306,8 +2306,8 @@ async function apiResponseError(response: Response): Promise<ApiResponseError> {
   return new ApiResponseError(response.status, code, detail, extra);
 }
 
-async function requestMutation<T>(path: string, method: "POST" | "PATCH" | "PUT", body?: unknown): Promise<T> {
-  const response = await fetch(path, { method, credentials: "same-origin", headers: { Accept: "application/json", "Accept-Language": getLocale(), ...(body === undefined ? {} : { "Content-Type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+async function requestMutation<T>(path: string, method: "POST" | "PATCH" | "PUT", body?: unknown, keepalive?: boolean): Promise<T> {
+  const response = await fetch(path, { method, credentials: "same-origin", headers: { Accept: "application/json", "Accept-Language": getLocale(), ...(body === undefined ? {} : { "Content-Type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), ...(keepalive ? { keepalive } : {}) });
   if (!response.ok) throw await apiResponseError(response);
   return response.json() as Promise<T>;
 }
@@ -2317,7 +2317,12 @@ function requestEventBatch(eventDbIds: readonly (number | string)[]) {
   return request<EventBatchResponse>(`/api/v1/events/batch?${params.toString()}`);
 }
 
+export type TableView = { columns?: Record<string, boolean>; density?: "compact" | "standard" | "comfortable" };
+export type TableViewPatch = TableView | { reset: true };
+
 export const api = {
+  tableView: (key: string, signal: AbortSignal) => request<{ item: TableView }>(`/api/v1/table-views/${encodeURIComponent(key)}`, signal),
+  saveTableView: (key: string, patch: TableViewPatch) => requestMutation<{ item: TableView }>(`/api/v1/table-views/${encodeURIComponent(key)}`, "POST", patch, true),
   adOperationCredentials: () => request<AdCredentialList>("/api/v1/ad-operation-credentials"),
   createAdOperationCredential: (body: { domain_id: number; label: string; username: string; password: string }) =>
     requestMutation<AdOperationCredential>("/api/v1/ad-operation-credentials", "POST", body),

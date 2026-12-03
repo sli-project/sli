@@ -12,7 +12,6 @@ import {
 } from "../../design-system";
 import type { PageHeaderControls } from "../../design-system/PageHeader";
 import { DateInput, isPeriodBoundary } from "../../design-system/PeriodPicker";
-import { TableDensity } from "../../design-system/TableDensity";
 import { t } from "../../i18n";
 import { formatNumber } from "../../shared/format";
 import { reportMetadataText } from "../../i18n/report-metadata";
@@ -213,7 +212,6 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       ? { cursor, index } : null;
   });
   const [columnsTarget, setColumnsTarget] = useState<HTMLDivElement | null>(null);
-  const [compact, setCompact] = useState(true);
   const [refreshWindow, setRefreshWindow] = useState(0);
   const gpoReport = definition.key === "ad.gpo.v2";
   const infrastructure = definition.key === "ad.infrastructure";
@@ -246,8 +244,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   });
   const [userDetailTab, setUserDetailTab] = useState("important");
   const [userPageSize, setUserPageSize] = useState(50);
-  const [userDensity, setUserDensity] = useState<"compact" | "comfortable">("compact");
-  const [userColumnsTarget, setUserColumnsTarget] = useState<HTMLSpanElement | null>(null);
+  const [userColumnsTarget, setUserColumnsTarget] = useState<HTMLDivElement | null>(null);
   const [queuePreset, setQueuePreset] = useState<PeriodPreset>("custom");
   const [originalPeriod, setOriginalPeriod] = useState<string | null>(null);
   const views = useMemo(() => {
@@ -681,7 +678,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   });
   const userTablePaging = { pagination: { ...pagination(userPageSize),
       pageLabel: t("table.range", { from: formatNumber(userPage * userPageSize + 1), to: formatNumber(userPage * userPageSize + rows.length),
-        total: typeof first?.filtered_count === "number" ? formatNumber(first.filtered_count) : t("table.noValue") }) }, density: userDensity, total: first?.filtered_count,
+        total: typeof first?.filtered_count === "number" ? formatNumber(first.filtered_count) : t("table.noValue") }) }, total: first?.filtered_count,
     pageSize: { value: userPageSize, options: [25, 50, 100, 200], onChange: (size: number) => {
       setSelected(null); setUserPaging({ params: "", index: 0 }); setUserPageSize(size);
     } } };
@@ -753,7 +750,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       : t("reports.computers.item_range", { from: listPage * computerPageSize + 1, to: listPage * computerPageSize + rows.length }) };
   const canOpenComputer = access?.capabilities.includes("objects.computers");
   const computerTable = computerReport ? view.key === "changes"
-    ? tableColumns(view.columns ?? [], timeZone)
+    ? tableColumns(view.columns ?? [], timeZone).map((column, index) => ({ ...column, hiddenByDefault: index ? column.hiddenByDefault ?? false : undefined }))
     : computerInventoryColumns(definition.columns, timeZone, chooseComputer, String(values.q ?? ""), canOpenComputer, computerReturn)
     : columns.filter((column) => column.key !== "observation_state").map((column) => column.key === "name"
       ? { ...column, hiddenByDefault: undefined, minWidth: "calc(var(--sli-field-min-width) * .6)",
@@ -769,6 +766,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   const computerEmptyView = logonsEmpty ?? (computerReport && ready && (first?.state === "empty" || view.key === "changes"
     && ["not_collected", "partial", "stale"].includes(first?.state ?? "") && !rows.length) ?
     <DataTable caption={definition.title} columns={computerTable} rows={[]} rowKey={rowKey} compact
+      preferenceKey={definition.key} densityOptions={["compact", "comfortable"]} inlineDensity columnsControlTarget={columnsTarget}
       emptyContent={t("reports.states.empty.text")} showFooter={false}/> : null);
   const detailParams = new URLSearchParams(baseParams);
   for (const key of ["limit", "sort", "direction"]) detailParams.delete(key);
@@ -888,16 +886,14 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     tabs={computersScreen ? <div className="sli-ds-header__row">
       {views.length + linkedViews.length > 1 ? <TabList label={t("reports.views.tabs_aria")}/> : null}
       <div className="sli-ds-header__actions">
-        <TableDensity compact={compact} onChange={setCompact}/>
-        <div ref={setColumnsTarget}/>
+        <div className="sli-ds-header__actions" ref={setColumnsTarget}/>
         {computerPanel ? <button type="button" className="sli-ds-chip" aria-pressed="true"
           onClick={() => setSelected(null)}>{t("reports.computers.toggle_details")}</button> : null}
       </div>
     </div> : independentUsers ? <div className="sli-ds-report__toolbar">
       <ViewTabs views={displayedViews}/>
       <div className="sli-ds-header__actions">
-        <TableDensity compact={userDensity === "compact"} onChange={(value) => setUserDensity(value ? "compact" : "comfortable")}/>
-        <span ref={setUserColumnsTarget}/>
+        <div className="sli-ds-header__actions" ref={setUserColumnsTarget}/>
         {!userHistory ? <button type="button" className="sli-ds-button" aria-pressed={!!selected} disabled={!selected && !rows.length}
           onClick={() => selected ? setSelected(null) : selectUser(rows[0])}>{t("reports.ad.users.list.details")}</button> : null}
       </div>
@@ -959,7 +955,8 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
           : userTableColumns(definition.columns, selectUser, timeZone, userReview, userReview ? String(values.check ?? "") : undefined,
             view.key === "privileged").filter((column) => !selected || !userPanelFacts.includes(column.key))}
         rows={rows} rowKey={rowKey} sort={sort} onSort={toggleSort} onRowClick={userHistory || data.isPlaceholderData ? undefined : selectUser}
-        selectedKey={selected ? String(selected[definition.row_key]) : null} columnsControlTarget={userColumnsTarget} wrapCells="words" {...userTablePaging}/>
+        selectedKey={selected ? String(selected[definition.row_key]) : null} columnsControlTarget={userColumnsTarget} wrapCells="words" {...userTablePaging}
+        preferenceKey={definition.key} density="compact" densityOptions={["compact", "comfortable"]} inlineDensity/>
         : <p>{t(state === "not_collected" ? "reports.state.not_collected" : usersEmpty)}</p>
       : computerReport && view.key === "checks"
       ? <ComputerChecks result={first} onSelect={chooseComputer} params={baseParams}
@@ -972,7 +969,8 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
         onRowClick={view.key === "changes" ? undefined : (row) => {
           if (!computerLogons || Number(row.login_count) > 0) chooseComputer(row);
         }} total={first?.filtered_count} selectedKey={computerPanel && activeComputer ? rowKey(activeComputer) : null}
-        compact={compact} density={compact ? undefined : "comfortable"} wrapCells={view.key === "changes" ? "all" : false}
+        compact wrapCells={view.key === "changes" ? "all" : false}
+        preferenceKey={definition.key} densityOptions={["compact", "comfortable"]} inlineDensity
         pagination={listPagination} sort={activeSort}
         onSort={toggleSort} columnsControlTarget={columnsTarget}
         pageSize={{ value: computerPageSize, options: [25, 50, 100, 200], onChange: (size) => {
@@ -981,7 +979,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
         : computerEmptyView
       : gpoReport && view !== mainView
       ? (first?.collections?.[view.source ?? ""]?.length
-        ? <DataTable key={view.key} caption={view.title ?? definition.title} columns={tableColumns(view.columns ?? [], timeZone)} rows={first.collections[view.source ?? ""]} rowKey={(row) => JSON.stringify(row)}/>
+        ? <DataTable key={view.key} caption={view.title ?? definition.title} preferenceKey={`${definition.key}.${view.key}`} columns={tableColumns(view.columns ?? [], timeZone)} rows={first.collections[view.source ?? ""]} rowKey={(row) => JSON.stringify(row)}/>
         : gpoEmpty)
       : view.kind === "custom"
       ? (() => { const Custom = view.component ? VIEW_COMPONENTS[view.component] : undefined; return Custom ? <Custom params={new URLSearchParams(baseParams)} result={first}/> : <ReportState state="error" detail={t("reports.renderer.view_not_registered")}/>; })()
@@ -989,6 +987,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       ? (rows.length === 0 && !data.isLoading && !data.error
         ? (domainEvents ? domainEventsEmpty : gpoReport ? state === "not_collected" ? null : gpoEmpty : state !== "error" ? <ReportState state="empty" detail={<>{definition.key === "workstations.usb" ? t(state === "partial" || state === "stale" ? "workstations.usb.empty_unverified" : "workstations.usb.empty") : reportEmptyText(view, definition.title)}{emptyDetail}</>} actions={emptyActions}/> : null)
         : <><DataTable caption={view.title || definition.title} columns={columns} rows={rows} rowKey={(row) => String(row[definition.row_key] ?? JSON.stringify(row))}
+          preferenceKey={`${definition.key}.${view.key}`}
           sort={sort} onSort={toggleSort} onRowClick={definition.detail === "none" ? undefined : setSelected}
           selectedKey={selected ? String(selected[definition.row_key]) : null}
           hasMore={Boolean(data.hasNextPage)} loadingMore={data.isFetchingNextPage} onLoadMore={() => void data.fetchNextPage()}
@@ -996,7 +995,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       : <CollectionView view={definition.key === "vpn.connections" && ["policy_denials", "policy_denials_growth", "policy_denials_events"].includes(view.key)
           && first?.window.nps_period_clamped === true && !data.isPlaceholderData
           ? { ...view, note: t("reports.v2.vpn.connections.nps_period_clamped") } : view}
-        reportTitle={definition.title} rows={(first?.collections?.[view.source ?? ""] ?? []) as Row[]} emptyDetail={emptyDetail} emptyActions={emptyActions}
+        reportTitle={definition.title} preferenceKey={`${definition.key}.${view.key}`} rows={(first?.collections?.[view.source ?? ""] ?? []) as Row[]} emptyDetail={emptyDetail} emptyActions={emptyActions}
         state={branch?.state === "not_requested" ? state : branch?.state ?? state} stateDetails={first?.state_details}/>}
     {!problemQueue && !gpoReport && !infrastructure && !independentUsers && !domainEvents && !computersScreen && first?.limitations.length && state === "ok" ? <details aria-label={t("reports.renderer.limitations_aria")}>
       <summary>{t("reports.renderer.limitations_title")}</summary>
