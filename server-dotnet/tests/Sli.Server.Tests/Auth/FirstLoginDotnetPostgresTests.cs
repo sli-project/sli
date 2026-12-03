@@ -18,6 +18,7 @@ public sealed class FirstLoginDotnetPostgresTests
 {
     private const string Login = "/api/auth/login";
     private const string Change = "/api/auth/change-initial-password";
+    private const string ChangeOwn = "/api/auth/change-password";
     private const string InitialPassword = "admin";
     private const string NewPassword = "synthetic-first-login-replacement-91!";
     private const string NextPassword = "synthetic-second-login-replacement-82!";
@@ -39,6 +40,11 @@ public sealed class FirstLoginDotnetPostgresTests
         SetCookie(browser, await SignInAsync(browser, InitialPassword, true, ct));
         SetCookie(other, await SignInAsync(other, InitialPassword, true, ct));
 
+        using (var denied = await ChangeOwnAsync(browser, InitialPassword, NewPassword, NewPassword, ct))
+        {
+            Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+            Assert.Equal("password_change_required", await ErrorAsync(denied, ct));
+        }
         foreach (string endpoint in new[] { "/api/auth/me", "/api/health", "/api/auth/users", "/api/v1/access/me", "/api/unknown" })
         {
             using var denied = await browser.GetAsync(endpoint, ct);
@@ -118,6 +124,116 @@ public sealed class FirstLoginDotnetPostgresTests
         foreach (string credential in new[] { NewPassword, NextPassword })
             Assert.DoesNotContain(credential, diagnostics);
         await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Fact]
+    public async Task Signed_in_user_changes_password_and_keeps_only_the_current_session()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await StartAsync(fixture, ct);
+        await using var db = new NpgsqlConnection(fixture.Pg.ConnectionString);
+        await db.OpenAsync(ct);
+        await using var seed = new NpgsqlCommand("""
+            insert into auth_users(username, password_hash, role, is_active)
+            values ('test-operator', @hash, 'viewer', true) returning id
+            """, db);
+        seed.Parameters.AddWithValue("hash", new Sli.Server.Auth.Lifecycle.PasswordCodec().Hash(NewPassword));
+        long userId = (long)(await seed.ExecuteScalarAsync(ct))!;
+
+        var logs = new ConcurrentQueue<string>();
+        using var host = OpenHost(fixture, logs);
+        using var browser = OpenClient(host);
+        using var other = OpenClient(host);
+        foreach (var client in new[] { browser, other })
+        {
+            using var login = await LoginAsync(client, NewPassword, ct, "test-operator");
+            Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+            SetCookie(client, ReadCookie(login));
+        }
+        using var anonymous = OpenClient(host);
+        await AssertChangeError(anonymous, NewPassword, NextPassword, NextPassword, HttpStatusCode.Unauthorized, "authentication_required", ct);
+        await AssertChangeError(browser, NewPassword, NextPassword, NewPassword, HttpStatusCode.BadRequest, "password_mismatch", ct);
+        await AssertChangeError(browser, NewPassword, "short", "short", HttpStatusCode.BadRequest, "new_password_invalid", ct);
+        await AssertChangeError(browser, NewPassword, NewPassword, NewPassword, HttpStatusCode.BadRequest, "initial_password_reused", ct);
+        using (var foreign = new HttpRequestMessage(HttpMethod.Post, ChangeOwn) { Content = OwnPasswordBody(NewPassword, NextPassword, NextPassword) })
+        {
+            foreign.Headers.Add("Origin", "https://foreign.example.test");
+            using var denied = await browser.SendAsync(foreign, ct);
+            Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+            Assert.Equal("cross_origin_request_rejected", await ErrorAsync(denied, ct));
+        }
+
+        using var changed = await ChangeOwnAsync(browser, NewPassword, NextPassword, NextPassword, ct);
+        Assert.Equal(HttpStatusCode.OK, changed.StatusCode);
+        Assert.False(changed.Headers.Contains("Set-Cookie"));
+        foreach (string password in new[] { NewPassword, NextPassword })
+            Assert.DoesNotContain(password, await changed.Content.ReadAsStringAsync(ct));
+        using var retained = await browser.GetAsync("/api/auth/me", ct);
+        using var revoked = await other.GetAsync("/api/auth/me", ct);
+        Assert.Equal(HttpStatusCode.OK, retained.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, revoked.StatusCode);
+        using var stale = await LoginAsync(anonymous, NewPassword, ct, "test-operator");
+        using var fresh = await LoginAsync(anonymous, NextPassword, ct, "test-operator");
+        Assert.Equal(HttpStatusCode.Unauthorized, stale.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, fresh.StatusCode);
+
+        await using var audit = new NpgsqlCommand("""
+            select count(*) from auth_audit
+            where actor_type='session' and actor_id=@id and action='password_changed' and outcome='ok'
+            """, db);
+        audit.Parameters.AddWithValue("id", userId);
+        Assert.Equal(1L, (long)(await audit.ExecuteScalarAsync(ct))!);
+        string diagnostics = string.Join('\n', logs) + await fixture.Pg.DiagnosticsAsync(ct);
+        foreach (string password in new[] { NewPassword, NextPassword }) Assert.DoesNotContain(password, diagnostics);
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Fact]
+    public async Task Wrong_current_password_counts_toward_the_login_throttle()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await StartAsync(fixture, ct);
+        await SetupAsync(fixture, "prepare", ct);
+        var logs = new ConcurrentQueue<string>();
+        using var host = OpenHost(fixture, logs);
+        using var browser = OpenClient(host);
+        using var anonymous = OpenClient(host);
+        SetCookie(browser, await SignInAsync(browser, InitialPassword, true, ct));
+        using (var initial = await ChangeAsync(browser, NewPassword, NewPassword, ct))
+        {
+            Assert.Equal(HttpStatusCode.OK, initial.StatusCode);
+            SetCookie(browser, ReadCookie(initial));
+        }
+        const string wrong = "synthetic-wrong-current-password";
+        for (int i = 0; i < 5; i++)
+            await AssertChangeError(browser, wrong, NextPassword, NextPassword, HttpStatusCode.Unauthorized, "invalid_current_password", ct);
+
+        using var blocked = await ChangeOwnAsync(browser, NewPassword, NextPassword, NextPassword, ct);
+        Assert.Equal(HttpStatusCode.TooManyRequests, blocked.StatusCode);
+        Assert.Equal("login_temporarily_locked", await ErrorAsync(blocked, ct));
+        Assert.NotNull(blocked.Headers.RetryAfter);
+        using var login = await LoginAsync(anonymous, NewPassword, ct);
+        Assert.Equal(HttpStatusCode.TooManyRequests, login.StatusCode);
+        string diagnostics = string.Join('\n', logs) + await fixture.Pg.DiagnosticsAsync(ct);
+        foreach (string password in new[] { wrong, NewPassword, NextPassword }) Assert.DoesNotContain(password, diagnostics);
+    }
+
+    private static StringContent OwnPasswordBody(string current, string next, string repeat) =>
+        JsonBody(new { current_password = current, new_password = next, repeat_password = repeat });
+
+    private static Task<HttpResponseMessage> ChangeOwnAsync(HttpClient client, string current, string next, string repeat, CancellationToken ct) =>
+        client.PostAsync(ChangeOwn, OwnPasswordBody(current, next, repeat), ct);
+
+    private static async Task AssertChangeError(HttpClient client, string current, string next, string repeat,
+        HttpStatusCode status, string code, CancellationToken ct)
+    {
+        using var response = await ChangeOwnAsync(client, current, next, repeat, ct);
+        Assert.Equal(status, response.StatusCode);
+        Assert.Equal(code, await ErrorAsync(response, ct));
+        string body = await response.Content.ReadAsStringAsync(ct);
+        foreach (string password in new[] { current, next, repeat }) Assert.DoesNotContain(password, body);
     }
 
     [Fact]

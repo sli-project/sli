@@ -262,7 +262,7 @@ export type EventsResponse = {
 
 export type Bootstrap = {
   api_version: "v1";
-  principal?: { username?: string; role?: string } | null;
+  principal?: { type?: string; username?: string; role?: string } | null;
   effective_role: "viewer" | "operator" | "admin";
   navigation: Array<{ id: string; label: string; path: string }>;
   api_time_contract: string;
@@ -2576,6 +2576,8 @@ export const api = {
   entityVpnSessions: (entityId: string, params: URLSearchParams) => request<EntityVpnSessions>(`/api/v1/entities/${encodeURIComponent(entityId)}/vpn-sessions?${params.toString()}`),
   adminUsers: () => request<AuthUserInventory>("/api/auth/users"),
   logout: () => requestMutation<{ status: "ok" }>("/api/auth/logout", "POST"),
+  changePassword: (body: { current_password: string; new_password: string; repeat_password: string }) =>
+    requestMutation<{ status: "ok" }>("/api/auth/change-password", "POST", body),
   createUser: (body: { username: string; password: string; role: string }) => requestMutation<{ item: unknown }>("/api/auth/users", "POST", body),
   updateUser: (id: number, body: { role?: string; is_active?: boolean }) => requestMutation<{ item: unknown }>(`/api/auth/users/${id}`, "POST", body),
   resetUserPassword: (id: number, password: string) => requestMutation<{ item: { id: number; username: string; sessions_revoked: boolean } }>(`/api/auth/users/${id}/password`, "POST", { password }),

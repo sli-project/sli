@@ -3,6 +3,7 @@
  * authorization: pages and the server still enforce their existing grants.
  */
 import type { NavigationEntryDto, NavigationRegistryDto } from "../api/report-v2-types";
+import type { PluginState } from "../api/client";
 import declarations from "../../../config/navigation_v3.json";
 import { defaultParseSearch, defaultStringifySearch, redirect } from "@tanstack/react-router";
 import { t, type MessageKey } from "../i18n";
@@ -28,6 +29,11 @@ export function previewModulePath(path: string): boolean {
   if (plugin) return declarations.preview_plugins.includes(plugin[1]);
   return /^\/reports?\/(?:workstations|vpn|sigma)\./.test(path)
     && !betaReportPaths.has(path.replace(/^\/reports\//, "/report/").replace(/\/+$/, ""));
+}
+
+export function pluginOutsideBeta(id: string, item: PluginState | undefined, preview?: boolean): boolean {
+  return declarations.preview_plugins.includes(id)
+    && (preview === false || !item || !item.enabled && (!item.installed || !item.configured));
 }
 
 function outsideBeta(path: string): boolean {
@@ -105,10 +111,14 @@ export function preserveNavigationView(search: URLSearchParams, currentSearch: s
   return search;
 }
 
-export function buildNavigation(access: NavAccess, registry?: NavigationRegistryDto): NavSection[] {
+export function buildNavigation(access: NavAccess, registry?: NavigationRegistryDto, plugins?: readonly PluginState[]): NavSection[] {
   if (!registry) return [];
   const enabled = new Set(registry.enabled_plugins);
   const order = (id: string) => betaOrder.get(id) ?? (registry.modules_preview ? previewOrder.get(id) : undefined);
+  const pluginVisible = (entry: NavigationEntryDto) => {
+    const id = entry.plugin_id ?? /^\/admin\/plugins\/([^/]+)$/.exec(entry.path)?.[1];
+    return !id || !plugins || !pluginOutsideBeta(id, plugins.find(item => item.plugin_id === id), registry.modules_preview);
+  };
   const destination = (entry: NavigationEntryDto): NavigationEntryDto => {
     if (entry.id === "file-audit" && !access.reports.has("file-audit.overview")) {
       const allowed = entry.views?.find(view => view.reports?.some(key => access.reports.has(key)));
@@ -127,7 +137,7 @@ export function buildNavigation(access: NavAccess, registry?: NavigationRegistry
         order(entry.id) !== undefined
         && (entry.path !== "/admin/status" || access.capabilities.has("access.manage")
           || ["operations.readiness", "decoys.registry", "watch.registry"].some((key) => access.reports.has(key)))
-        && (!entry.plugin_id || enabled.has(entry.plugin_id)) && navigationEntryAllowed(entry, access)
+        && (!entry.plugin_id || enabled.has(entry.plugin_id)) && pluginVisible(entry) && navigationEntryAllowed(entry, access)
       ).sort((a, b) => order(a.id)! - order(b.id)!)
         .map(destination).map(({ id, label, path, icon }) => ({ id, label: t(label as MessageKey), path, icon: id === "computers-report" ? "computer" : icon })),
     })).filter((group) => group.items.length > 0)

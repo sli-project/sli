@@ -28,7 +28,7 @@ vi.mock("../api/client", async (importOriginal) => {
     ...actual,
     api: {
       ...actual.api,
-      bootstrap: vi.fn().mockResolvedValue({ capabilities: [], principal: { username: "test.operator" } }),
+      bootstrap: vi.fn().mockResolvedValue({ capabilities: [], principal: { type: "session", id: 1, username: "test.operator" } }),
       v4Access: vi.fn().mockImplementation(async () => state.access),
       reportsV2Catalog: vi.fn().mockImplementation(async () => ({
         contract_id: "sli.report-catalog.v2",
@@ -43,13 +43,14 @@ vi.mock("../api/client", async (importOriginal) => {
       setupStatus: vi.fn().mockResolvedValue({ sources: [], domains: [], domain_controllers: [] }),
       agents: vi.fn().mockResolvedValue({ items: [] }),
       logout: vi.fn().mockResolvedValue({}),
+      changePassword: vi.fn(),
       v4Objects: vi.fn(),
       reportV2Data: vi.fn(),
     },
   };
 });
 
-import { api } from "../api/client";
+import { api, ApiResponseError } from "../api/client";
 import { AppShell, useTimeZone } from "./App";
 import { useDateFormatters } from "../design-system/useDateFormatters";
 import { navigationBeforeLoad, parseShellSearch, stringifyShellSearch } from "./navigation";
@@ -111,6 +112,7 @@ function setLocaleQuiet(locale: "ru" | "en") {
 }
 afterEach(() => {
   cleanup();
+  vi.mocked(api.changePassword).mockReset();
   state.access = userAccess;
   registryState.disabled = [];
   registryState.preview = false;
@@ -275,19 +277,68 @@ describe("AppShell", () => {
     expect(main.queryByText("В разработке")).toBeNull();
   });
 
-  it("opens both plugin pages from the administration menu even when their collection is off", async () => {
+  it("keeps file servers in the sidebar and opens unavailable VPN only by direct URL", async () => {
     state.access = adminAccess;
     registryState.preview = true;
-    registryState.disabled = ["sli.file-audit", "sli.remote-access"];
+    registryState.disabled = ["sli.file-audit"];
+    vi.mocked(api.plugins).mockResolvedValueOnce({ items: [{
+      plugin_id: "sli.remote-access", package_version: "1.0.0", installed: true, configured: false, enabled: false,
+      receiving_data: false, component_runtime: "stopped", queue_state: "idle", revision: 1, last_data_at_utc: null,
+    }], can_manage: false });
     await renderShell("/admin/status");
     const nav = screen.getByRole("navigation", { name: "Разделы" });
     await userEvent.click(await within(nav).findByRole("link", { name: "Все плагины" }));
     expect(await screen.findByRole("heading", { name: "Плагины" })).toBeTruthy();
-    for (const name of ["Файловые серверы", "VPN / NPS"]) {
-      await userEvent.click(within(nav).getByRole("link", { name }));
-      expect(await screen.findByRole("heading", { name })).toBeTruthy();
-      expect(within(nav).getByRole("link", { name }).getAttribute("aria-current")).toBe("page");
-    }
+    expect(within(nav).queryByRole("link", { name: "VPN / NPS" })).toBeNull();
+    await userEvent.click(within(nav).getByRole("link", { name: "Файловые серверы" }));
+    expect(await screen.findByRole("heading", { name: "Файловые серверы" })).toBeTruthy();
+    cleanup();
+
+    await renderShell("/admin/plugins/sli.remote-access");
+    expect(await screen.findByText("Модуль не входит в бету")).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "VPN / NPS" })).toBeNull();
+  });
+
+  it("validates password fields, shows the server error, and confirms a saved change", async () => {
+    const user = userEvent.setup();
+    const current = "synthetic-current-example";
+    const next = "synthetic-replacement-example";
+    vi.mocked(api.changePassword)
+      .mockRejectedValueOnce(new ApiResponseError(401, "invalid_current_password"))
+      .mockResolvedValueOnce({ status: "ok" });
+    await renderShell();
+    const profile = await screen.findByRole("button", { name: "test.operator" });
+    await user.click(profile);
+    const menu = within(screen.getByRole("menu"));
+    const change = menu.getByRole("menuitem", { name: "Сменить пароль" });
+    expect(menu.getByRole("menuitem", { name: "Язык и время" }).compareDocumentPosition(change))
+      .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(change.compareDocumentPosition(menu.getByRole("menuitem", { name: "Выйти из системы" })))
+      .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    await user.click(change);
+    const dialog = within(await screen.findByRole("dialog", { name: "Сменить пароль" }));
+    const currentField = dialog.getByLabelText("Текущий пароль");
+    const newField = dialog.getByLabelText("Новый пароль");
+    const repeatField = dialog.getByLabelText("Повторите новый пароль");
+    const save = dialog.getByRole("button", { name: "Сохранить" });
+    await user.type(currentField, current);
+    await user.type(newField, next);
+    await user.type(repeatField, current);
+    await user.click(save);
+    expect(dialog.getByRole("alert").textContent).toBe("Пароли не совпадают.");
+    expect(repeatField.getAttribute("aria-invalid")).toBe("true");
+    expect(api.changePassword).not.toHaveBeenCalled();
+
+    await user.clear(repeatField);
+    await user.type(repeatField, next);
+    await user.click(save);
+    expect((await dialog.findByRole("alert")).textContent).toBe("Неверный текущий пароль.");
+    expect(currentField.getAttribute("aria-invalid")).toBe("true");
+    await user.click(save);
+    expect(api.changePassword).toHaveBeenLastCalledWith({ current_password: current, new_password: next, repeat_password: next });
+    expect(await screen.findByText(/Сохранено в \d\d:\d\d/)).toBeTruthy();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(profile));
   });
 
   it("keeps the administration menu on Status without the related sections expander", async () => {

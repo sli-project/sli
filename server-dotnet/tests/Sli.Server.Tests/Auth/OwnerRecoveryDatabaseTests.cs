@@ -39,6 +39,8 @@ public sealed class OwnerRecoveryDatabaseTests
         public Task<string?> IssueForPasswordAsync(Sli.Server.Auth.Principal principal, string hash, bool remember, CancellationToken ct) =>
             throw new InvalidOperationException("synthetic_session_failure");
         public Task RevokeAsync(string? token, CancellationToken ct) => throw new NotSupportedException();
+        public Task RevokeOthersAsync(NpgsqlTransaction transaction, long userId, string keepToken, CancellationToken ct) =>
+            throw new NotSupportedException();
     }
 
     private sealed class FailingAudit(IAuthAudit real, bool duringCredentialTransaction) : IAuthAudit

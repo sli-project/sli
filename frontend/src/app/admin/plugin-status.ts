@@ -49,9 +49,6 @@ export function useFileAuditResourceCounts(enabled: boolean, accessRevision: str
 export const moduleRows = (items: PluginState[]) => Object.keys(moduleNames)
   .flatMap((id) => items.filter((item) => item.plugin_id === id));
 export const moduleName = (item: PluginState) => t(moduleNames[item.plugin_id as keyof typeof moduleNames]);
-export function radiusUnavailable(item: PluginState, preview?: boolean) {
-  return item.plugin_id === "sli.remote-access" && (preview === false || !item.enabled && (!item.installed || !item.configured));
-}
 export function pluginNextAction(status: PluginState["status"]) {
   const requirement = status?.check_agent_requirement;
   if (status?.reason === "outdated_agent" && requirement) {
@@ -61,7 +58,6 @@ export function pluginNextAction(status: PluginState["status"]) {
 }
 export function moduleStatusText(item: PluginState, timeZone: string, serverCount?: number, silentAgents: ReturnType<typeof pluginSilentAgents> = []) {
   const status = item.status;
-  if (radiusUnavailable(item)) return t("pluginPage.radius.betaUnavailable");
   if (!status) return t("plugins.unavailable");
   if (status.state === "disabled") return t("plugins.status.disabled");
   if (item.plugin_id === "sli.file-audit" && (silentAgents.length || status.reason === "collection_delayed")) {

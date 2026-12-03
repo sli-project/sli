@@ -3,7 +3,7 @@ import { t } from "../i18n";
 import { DetailDrawer } from "./DetailDrawer";
 import { Icon } from "./Icon";
 
-export type ModalState = { title: string; subtitle?: string; body: ReactNode; footer?: ReactNode; formId?: string; onSubmit?: (event: FormEvent<HTMLFormElement>) => void; bodyOwnsForm?: boolean };
+export type ModalState = { title: string; subtitle?: string; body: ReactNode; footer?: ReactNode; formId?: string; onSubmit?: (event: FormEvent<HTMLFormElement>) => void; bodyOwnsForm?: boolean; size?: "compact" };
 export type DrawerState = { title: string; body: ReactNode; eyebrow?: string; variant?: "default" | "entity" };
 export type OverlayApi = {
   openModal: (modal: ModalState) => void;
@@ -79,7 +79,7 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
   return <OverlayContext.Provider value={{ openModal, closeModal, openDrawer, closeDrawer, toast }}>
     {children}
     {modal ? <div className="sli-ds-modal" onMouseDown={(event) => { if (event.target === event.currentTarget) closeModal(); }}>
-      <div className="sli-ds-modal__panel" role="dialog" aria-modal="true" aria-labelledby="sli-ds-modal-title" ref={modalRef}>
+      <div className="sli-ds-modal__panel" data-size={modal.size} role="dialog" aria-modal="true" aria-labelledby="sli-ds-modal-title" ref={modalRef}>
         <ModalContent id={modal.formId} onSubmit={(event: FormEvent<HTMLElement>) => {
           if (event.currentTarget instanceof HTMLFormElement) modal.onSubmit?.(event as FormEvent<HTMLFormElement>);
         }}>

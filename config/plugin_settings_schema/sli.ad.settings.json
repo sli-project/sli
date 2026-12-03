@@ -16,7 +16,6 @@
         "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$",
         "default": null,
         "x-label": "plugins.sli.ad.settings.reports.domain_fqdn.label",
-        "x-help": "plugins.sli.ad.settings.reports.domain_fqdn.help",
         "x-group": "basic",
         "x-secret": false
       },
