@@ -98,7 +98,7 @@ public sealed class NotificationAdministration(INotificationAdministrationReposi
         }
         return result;
     }
-    private static bool Self(JsonObject s, long user, string channel) => s["owner_user_id"]!.GetValue<long>() == user && s["recipient_user_id"]!.GetValue<long>() == user && s["channel"]!.GetValue<string>() == channel;
+    private static bool Self(JsonObject s, long user, string channel) => s["owner_user_id"]!.GetValue<long>() == user && s["recipient_user_id"]!.GetValue<long>() == user && s["channel"]!.GetValue<string>() == channel && s["object_kind"]?.GetValue<string>() != "system_status";
 
     public async Task<JsonObject> SmtpAsync(Principal actor, string action, JsonObject body, CancellationToken ct)
     {

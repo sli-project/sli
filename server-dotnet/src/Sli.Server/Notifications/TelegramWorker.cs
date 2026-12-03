@@ -9,7 +9,7 @@ public sealed class TelegramWorker(NotificationDatabase database,TelegramSender 
           select id,state from notification_outbox where
            ((state in ('pending','retry') and available_at<=clock_timestamp()) or (state='sending' and lease_until<=clock_timestamp()))
            and exists(select 1 from notification_channels where kind='telegram' and next_delivery_at<=clock_timestamp())
-           and channel='telegram' and object_kind in ('test_problem','semantic_finding','report_schedule')
+           and channel='telegram' and object_kind in ('test_problem','semantic_finding','report_schedule','system_status')
           order by created_at,id for update skip locked limit 1)
         update notification_outbox j set state='sending',lease_token=@token,lease_until=clock_timestamp()+interval '60 seconds',
           attempts=attempts+1,updated_at=clock_timestamp() from candidate where j.id=candidate.id
@@ -63,6 +63,10 @@ public sealed class TelegramWorker(NotificationDatabase database,TelegramSender 
                         if(preparationFailed)throw new InvalidOperationException();
                         if(prepared is null){valid=false;state="blocked";code="recipient_denied";}
                         else {job=await ReportScheduleDelivery.AuthorizeAsync(database,job,prepared.Value,ct);state="";code="";}
+                    } else if (job.Kind == "system_status") {
+                        valid = await NotificationAlert.SystemStatusAccessAsync(database, owner, ct)
+                            && (owner == job.Recipient || await NotificationAlert.SystemStatusAccessAsync(database, job.Recipient, ct));
+                        state = valid ? "" : "blocked"; code = valid ? "" : "recipient_denied";
                     } else {var recipientOwner=await NotificationAlert.QueueAccessAsync(database,owner,ct);
                         valid=recipientOwner is not null;
                         if(valid) recipientAccess=owner==job.Recipient ? recipientOwner : await NotificationAlert.QueueAccessAsync(database,job.Recipient,ct);

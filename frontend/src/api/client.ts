@@ -1226,7 +1226,10 @@ export type AgentCollectionCompleteness = {
   state: "known_gaps" | "not_assessed";
 };
 
+export type SystemStatusProblem = { row_key: string; title: "agent_offline" | "collection_failed" | "worker_failed" | "disk_full" | "disk_forecast"; subject: string };
+
 export type AgentCollectionHealth = {
+  status_problems?: SystemStatusProblem[] | null;
   connected_domain_controllers?: number;
   has_domain_controller_agent?: boolean;
   replaced_agents?: Array<{ id: string; name: string; agent_version?: string | null; replacement_version?: string | null; certificate_reissue_required?: boolean }>;
@@ -1277,6 +1280,7 @@ export type StorageGrowth = {
 export type StorageOverview = {
   generated_at_utc?: string;
   storage: {
+    status_problems?: SystemStatusProblem[] | null;
     agent_inbox_capacity?: "ok" | "full" | "unavailable" | null;
     disk_pressure?: { disk?: { used_bytes?: number; free_bytes?: number; used_human?: string; free_human?: string } };
     postgres_volume?: { mount_point: string; used_bytes: number; free_bytes: number } | null;
@@ -1324,6 +1328,7 @@ export type OperationsOverview = {
     source?: string;
     error_type?: string | null;
     items?: RuntimeWorker[];
+    status_problems?: SystemStatusProblem[] | null;
     password_detection?: PasswordDetectionStatus;
     semantic_outbox_lag?: { status: "ok" | "unavailable"; live_age_seconds?: number | null; backfill_age_seconds?: number | null };
     /**

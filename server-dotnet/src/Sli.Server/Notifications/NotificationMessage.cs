@@ -22,6 +22,33 @@ public static class NotificationMessage
         if (!baseUrl.EndsWith("/app", StringComparison.Ordinal)) baseUrl += "/app";
         string M(string key, JsonObject? args = null) => ProblemJson.Text(ProblemPresentation.Message("notifications.message." + key, language, args)["text"]);
         if (job.Kind == "test_problem") return $"{M("test")}\n{baseUrl}/report/notifications.deliveries";
+        if (job.Kind == "system_status" && finding is not null)
+        {
+            string title = ProblemJson.Text(finding["title"]) switch
+            {
+                "agent_offline" => M("system.agent_offline"),
+                "collection_failed" => M("system.collection_failed"),
+                "worker_failed" => M("system.worker_failed"),
+                "disk_full" => M("system.disk_full"),
+                "disk_forecast" => M("system.disk_forecast"),
+                _ => throw new FormatException()
+            };
+            string subject = ProblemJson.Text(finding["subject"]);
+            if (ProblemJson.Text(finding["title"]) == "worker_failed")
+                subject = ProblemJson.Text(ProblemPresentation.Message(subject, language)["text"]);
+            subject = Line(subject, 200);
+            if (subject.Length > 0) title += " · " + subject;
+            else if (ProblemJson.Text(finding["title"]) is "agent_offline" or "collection_failed") title += " · " + M("system.unknown_computer");
+            var args = new JsonObject { ["title"] = title };
+            title = ProblemJson.Text(finding["transition"]) switch
+            {
+                "failed" => title,
+                "recovered" => M("system.recovered", args),
+                "reminder" => M("system.reminder", args),
+                _ => throw new FormatException()
+            };
+            return $"{title}\n{baseUrl}/admin/status";
+        }
         if (job.Kind != "semantic_finding" || finding is null || access is null || ProblemJson.Long(finding["id"]) is not > 0)
             throw new FormatException();
 

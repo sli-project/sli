@@ -3,7 +3,7 @@ import { Select } from "../../design-system/Select";
 import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { api, ApiResponseError } from "../../api/client";
-import type { NotificationChannel, NotificationDelivery, NotificationKind, NotificationSeverity, NotificationStatus, NotificationSubscription, NotificationWorkspace, SmtpSetup } from "../../api/notification-types";
+import type { NotificationChannel, NotificationDelivery, NotificationKind, NotificationRuleKind, NotificationSeverity, NotificationStatus, NotificationSubscription, NotificationWorkspace, SmtpSetup } from "../../api/notification-types";
 import { Button, DataTable, DetailDrawer, FactList, PageHeader, StateView, TabList, TabPanel, Tabs, useDateFormatters, useOverlays, type TableColumn } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
 import { SmtpSetupPanel, smtpStatusValid } from "./smtp-setup";
@@ -14,11 +14,13 @@ const kindLabel = (kind: NotificationKind) => t(`reports.v2.notifications.channe
 const known = (value: number | null | undefined) => value == null ? "—" : String(value);
 const severityLevels = ["low", "medium", "high", "critical"] as const;
 const severityLabel = (severity: NotificationSeverity) => t(`shell.severity.${severity}`);
-const ruleName = (item: NotificationSubscription) => `${t("notify.publishedProblems")} → ${kindLabel(item.channel)}`;
+const ruleKinds = ["semantic_finding", "system_status"] as const;
+const ruleLabel = (kind?: NotificationRuleKind) => t(kind === "system_status" ? "notify.systemFailures" : "notify.publishedProblems");
+const ruleName = (item: NotificationSubscription) => `${ruleLabel(item.object_kind)} → ${kindLabel(item.channel)}`;
 const stateCodes = new Set(["pending", "sending", "dry_run", "accepted", "delivery_unknown", "retry", "failed", "blocked", "cancelled"]);
 export const deliveryState = (value: string) => stateCodes.has(value) ? t(`reports.v2.notifications.deliveries.columns.state.labels.${value}` as MessageKey) : "—";
 const problemLabel = (row: NotificationDelivery) => row.object_kind === "test_problem" ? t("notify.testProblem")
-  : row.problem_title || t("notify.publishedProblems");
+  : row.problem_title || ruleLabel(row.object_kind === "system_status" ? "system_status" : undefined);
 const errorCode = (code: string | null) => !!code && !["accepted", "simulated", "historical_replay", "history_import"].includes(code);
 const deliveryResult = (row: NotificationDelivery) => errorCode(row.result_code) || ["historical_replay", "history_import"].includes(row.result_code ?? "") ? resultLabel(row.result_code) : deliveryState(row.state);
 const ruleSaveError = (error: Error | null) => error instanceof ApiResponseError && error.status === 409 ? t("notify.conflict") : error instanceof ApiResponseError && error.status === 403 ? t("notify.denied") : t("notify.ruleSaveFailed");
@@ -124,15 +126,15 @@ function NotificationRules({ data, destination, onEdit, onSave }: { data: Notifi
       body: <Button onClick={() => { overlays.closeModal(); toggle.mutate(item); }}>{t("notify.confirm")}</Button> });
   };
   return data.subscriptions.length ? <div className="sli-ds-report__views"><DataTable columns={[
-    { key: "what", label: t("notify.what"), render: () => t("notify.publishedProblems") },
+    { key: "what", label: t("notify.what"), render: (item) => ruleLabel(item.object_kind) },
+    { key: "severity", label: t("notify.severityFrom"), render: (item) => item.object_kind === "system_status" ? "—"
+      : severityLabel(data.channels.find((entry) => entry.kind === item.channel)?.minimum_severity ?? "low") },
     { key: "channel", label: t("notify.channel"), render: (item) => kindLabel(item.channel) },
     { key: "destination", label: t("notify.destination"), render: destination },
     { key: "enabled", label: t("notify.enabled"), render: (item) => <Checkbox role="switch"
       aria-label={`${t("notify.enabled")} · ${ruleName(item)} · ${destination(item)}`}
       checked={item.enabled} disabled={!data.can_configure || toggle.isPending}
       onClick={(event) => event.stopPropagation()} onChange={() => change(item)}/> },
-    { key: "actions", label: t("notify.actions"), render: (item) => <Button disabled={!data.can_configure}
-      onClick={(event) => { event.stopPropagation(); onEdit(item); }}>{t("notify.editRule")}</Button> },
   ]} rows={data.subscriptions} rowKey={(item) => item.id} caption={t("notify.rules")} onRowClick={onEdit}/>
     {toggle.isError ? <div role="alert">{ruleSaveError(toggle.error)}</div> : null}</div>
     : <p role="status">{t("notify.emptyRules")}</p>;
@@ -144,23 +146,30 @@ function BindingEditor({ item, title, smtp, telegramDestination, canConfigure, c
 }) {
   const overlays = useOverlays();
   const [recipient, setRecipient] = useState(item ? String(item.recipient_user_id) : "");
-  const [channel, setChannel] = useState<NotificationKind>(item?.channel ?? "smtp");
+  const [channel, setChannel] = useState<NotificationKind | "">(item?.channel ?? channels.find((entry) => entry.state === "configured")?.kind ?? "");
+  const originalKind = item?.object_kind ?? "semantic_finding";
+  const [objectKind, setObjectKind] = useState<NotificationRuleKind>(originalKind);
   const [enabled, setEnabled] = useState(item?.enabled ?? true);
   const currentThreshold = channels.find((entry) => entry.kind === channel)?.minimum_severity;
   const [thresholdEdit, setThresholdEdit] = useState<{ previous: NotificationSeverity; next: NotificationSeverity }>();
   const thresholdChanged = !!thresholdEdit && thresholdEdit.next !== thresholdEdit.previous;
   const mutation = useMutation({
     mutationFn: () => {
-      const body = { recipient_user_id: Number(recipient), channel, enabled, ...(item ? { revision: item.revision } : {}) };
+      if (!channel) throw new Error("notification_channel_required");
+      const body = { recipient_user_id: Number(recipient), channel, enabled, ...(item ? { revision: item.revision } : {}),
+        ...(!item || originalKind !== objectKind ? { object_kind: objectKind } : {}) };
       return api.saveNotificationSubscription(item?.id ?? null, thresholdEdit && thresholdChanged
         ? { ...body, minimum_severity: thresholdEdit.next, previous_minimum_severity: thresholdEdit.previous }
         : body);
     },
     onSuccess: onSave,
   });
-  const choices = smtp?.recipients.filter((row) => channel === "smtp" ? !!row.mailbox : row.user_id === smtp.self_user_id && telegramDestination !== "—") ?? [];
-  const valid = choices.some((row) => String(row.user_id) === recipient) || !!item && recipient === String(item.recipient_user_id) && channel === item.channel;
-  const dirty = !item || recipient !== String(item.recipient_user_id) || channel !== item.channel || enabled !== item.enabled || thresholdChanged;
+  const choices = smtp?.recipients.filter((row) => channel === "smtp" ? !!row.mailbox
+    : channel === "telegram" && row.user_id === smtp.self_user_id && telegramDestination !== "—") ?? [];
+  const sameDestination = !!item && recipient === String(item.recipient_user_id) && channel === item.channel;
+  const valid = sameDestination || channels.some((entry) => entry.kind === channel && entry.state === "configured")
+    && choices.some((row) => String(row.user_id) === recipient);
+  const dirty = !item || !sameDestination || enabled !== item.enabled || thresholdChanged || objectKind !== originalKind;
   const save = () => {
     if (!canConfigure || !valid || !dirty || mutation.isPending) return;
     if (item?.enabled && !enabled) overlays.openModal({ title: t("notify.confirmDisable", { name: title }), body: <Button onClick={() => { overlays.closeModal(); mutation.mutate(); }}>{t("notify.confirm")}</Button> });
@@ -168,15 +177,22 @@ function BindingEditor({ item, title, smtp, telegramDestination, canConfigure, c
   };
   return <DetailDrawer open title={title} onClose={onClose} footer={<><Button onClick={onClose}>{t("notify.cancel")}</Button>
     <Button variant="primary" disabled={!canConfigure || !valid || !dirty || mutation.isPending} onClick={save}>{t("notify.save")}</Button></>}>
+    <div className="sli-ds-field" data-width="compact"><label htmlFor="notify-binding-what">{t("notify.what")}</label>
+      <Select label={t("notify.what")} id="notify-binding-what" value={objectKind} disabled={!canConfigure || mutation.isPending}
+        onChange={(value) => { setObjectKind(value as NotificationRuleKind); setThresholdEdit(undefined); }}
+        options={ruleKinds.map((kind) => ({ value: kind, label: ruleLabel(kind) }))}/></div>
     <div className="sli-ds-field" data-width="compact"><label htmlFor="notify-binding-channel">{t("notify.channel")}</label>
       <Select label={t("notify.channel")} id="notify-binding-channel" value={channel} disabled={!canConfigure || mutation.isPending} onChange={(selectedValue) => { setChannel(selectedValue as NotificationKind); setRecipient(""); setThresholdEdit(undefined); }}
-        options={(["smtp", "telegram"] as const).map((kind) => ({ value: kind, label: kindLabel(kind) }))}/></div>
+        options={(["smtp", "telegram"] as const).map((kind) => {
+          const connected = channels.some((entry) => entry.kind === kind && entry.state === "configured");
+          return { value: kind, label: connected ? kindLabel(kind) : t("notify.channelDisconnected", { channel: kindLabel(kind) }), disabled: !connected };
+        })}/></div>
     <div className="sli-ds-field"><label htmlFor="notify-recipient">{t("notify.destination")}</label>
       <Select label={t("notify.destination")} id="notify-recipient" value={recipient} disabled={!canConfigure || mutation.isPending} onChange={(selectedValue) => setRecipient(selectedValue)}
         options={[{ value: "", label: "—" }, ...(choices.map((row) => ({ value: row.user_id, label: channel === "smtp" ? row.mailbox : telegramDestination })) ?? []), ...(item && !choices.some((row) => String(row.user_id) === recipient) && recipient ? [{ value: recipient, label: "—" }] : [])]}/></div>
-    {currentThreshold ? <div className="sli-ds-field" data-width="compact">
-      <label htmlFor="notify-minimum-severity">{t("notify.minimumSeverity")}</label>
-      <Select label={t("notify.minimumSeverity")} id="notify-minimum-severity" value={thresholdEdit?.next ?? currentThreshold}
+    {objectKind === "semantic_finding" && currentThreshold ? <div className="sli-ds-field" data-width="compact">
+      <label htmlFor="notify-minimum-severity">{t("notify.severityFrom")}</label>
+      <Select label={t("notify.severityFrom")} id="notify-minimum-severity" value={thresholdEdit?.next ?? currentThreshold}
         disabled={!canConfigure || mutation.isPending}
         onChange={(value) => setThresholdEdit({ previous: thresholdEdit?.previous ?? currentThreshold, next: value as NotificationSeverity })}
         options={severityLevels.map((severity) => ({ value: severity, label: severityLabel(severity) }))}/>
@@ -245,6 +261,7 @@ function DeliveryDrawer({ delivery, filters, onClose, onEdit }: {
   });
   const rows = occurrences.data?.pages.flatMap((page) => page.items) ?? [];
   return <DetailDrawer open title={problemLabel(delivery)} subtitle={stamp(selected.created_at)} onClose={onClose} footer={<>
+    {selected.object_kind === "system_status" ? <a className="sli-ds-button" href="/app/admin/status">{t("shell.adminNav.status")}</a> : null}
     {selected.finding_id ? <a className="sli-ds-button" href={`/app/report/security.problems?id=${selected.finding_id}`}>{t("notify.openProblem")}</a> : null}
     <Button onClick={() => onEdit(selected.channel)}>{t("notify.editChannel")}</Button>
   </>}>

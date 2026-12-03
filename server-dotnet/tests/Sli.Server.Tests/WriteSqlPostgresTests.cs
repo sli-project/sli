@@ -473,6 +473,15 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
         string subscriptionId = subscription?["item"]?["id"]?.ToString() ?? agent;
         await Check("/api/v1/notification-subscriptions/" + subscriptionId, new { recipient_user_id = 2, channel = "smtp", enabled = true, revision = 1 });
         await Check("/api/v1/notification-subscriptions/" + subscriptionId + "/test", new { problem_id = agent });
+        var systemRule = await Check("/api/v1/notification-subscriptions", new { recipient_user_id = 1, channel = "smtp", enabled = true, object_kind = "system_status" });
+        Assert.Equal("system_status", systemRule?["item"]?["object_kind"]?.GetValue<string>());
+        var systemId = systemRule!["item"]!["id"]!.GetValue<string>();
+        await Check("/api/v1/notification-subscriptions/" + systemId, new { recipient_user_id = 1, channel = "smtp", enabled = true,
+            revision = 1, object_kind = "system_status", minimum_severity = "high", previous_minimum_severity = "low" },
+            400, error: "invalid_notification_request");
+        var savedSystem = await Check("/api/v1/notification-subscriptions/" + systemId,
+            new { recipient_user_id = 1, channel = "smtp", enabled = false, revision = 1 });
+        Assert.Equal("system_status", savedSystem?["item"]?["object_kind"]?.GetValue<string>());
         var scheduleBody = new JsonObject { ["report_key"] = "security.problems", ["filters"] = new JsonObject(), ["timezone"] = "UTC", ["local_time"] = "09:00", ["weekday"] = null, ["period_days"] = 1, ["language"] = "en", ["enabled"] = true, ["subscription_ids"] = new JsonArray(subscriptionId) };
         var schedule = await Check("/api/v1/notification-subscriptions/schedules", scheduleBody);
         scheduleBody["revision"] = 1;

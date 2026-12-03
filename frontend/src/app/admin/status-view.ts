@@ -1,4 +1,4 @@
-import type { AgentCollectionHealth, PasswordDetectionStatus, RuntimeWorker, SetupDomain } from "../../api/client";
+import type { AgentCollectionHealth, PasswordDetectionStatus, RuntimeWorker, SetupDomain, SystemStatusProblem } from "../../api/client";
 import { t, type MessageKey } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { EMPTY_VALUE } from "../../shared/format";
@@ -120,6 +120,7 @@ function activeSourceAgents(health: AgentCollectionHealth | null | undefined, do
 }
 
 export function statusSources(health: AgentCollectionHealth | null | undefined, domains: SetupDomain[], timeZone: string) {
+  const problems = new Map(health?.status_problems?.map((problem) => [problem.row_key, problem.title]));
   return activeSourceAgents(health, domains)
     .flatMap((agent) => {
       const collected = agent.modules.filter((module) => Object.hasOwn(modules, module.module_id));
@@ -158,6 +159,7 @@ export function statusSources(health: AgentCollectionHealth | null | undefined, 
         else if (importError) state = "systemStatus.source.importError";
         else if (silentSince) state = "systemStatus.source.silent";
         else if (missing) state = "systemStatus.source.channelSilent";
+        else if (problems.get(agent.id) === "collection_failed") state = "systemStatus.source.collectionFailed";
         else if (!lastData) state = "systemStatus.source.waiting";
         else if (active.every((channel) => ["error", "unknown", "waiting"].includes(channel.state)) || agent.connection !== "online" || !active.length)
           state = "systemStatus.source.check";
@@ -278,13 +280,16 @@ export function statusPasswordRules(status: PasswordDetectionStatus | undefined,
     }));
 }
 
-export function statusServices(workers: RuntimeWorker[], timeZone: string) {
+export function statusServices(workers: RuntimeWorker[], timeZone: string, problems?: SystemStatusProblem[] | null) {
+  const failed = problems && new Set(problems.map((problem) => problem.row_key));
   return workers.filter((worker) => Object.hasOwn(services, worker.worker_name)).map((worker) => {
     const stopped = worker.feature_enabled === false || worker.state === "disabled";
     const running = !stopped && worker.state === "active" && !["failed", "error", "blocked", "partial", "warning", "stopped"].includes(worker.status ?? "");
     const unobserved = worker.state === "unknown" || worker.state === "not_registered";
+    const broken = failed?.has(worker.worker_name) ?? (!running && !stopped && !unobserved);
     return { id: worker.worker_name, name: t(services[worker.worker_name]),
-      state: t(running ? "systemStatus.service.running" : stopped ? "systemStatus.service.disabled" : unobserved ? "systemStatus.service.check" : "systemStatus.service.failed"),
+      state: t(stopped ? "systemStatus.service.disabled" : unobserved ? "systemStatus.service.check"
+        : broken ? "systemStatus.service.failed" : "systemStatus.service.running"),
       checked: formatDateTime(worker.heartbeat_at, timeZone, { withYear: false }),
       started: formatDateTime(worker.started_at, timeZone, { withYear: false }),
     };

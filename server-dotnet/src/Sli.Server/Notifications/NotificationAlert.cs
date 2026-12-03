@@ -18,6 +18,14 @@ internal static class NotificationAlert
         return NotificationAccess.Queue(reports) ? new(reports) : null;
     }
 
+    internal static async Task<bool> SystemStatusAccessAsync(NotificationDatabase database, long userId, CancellationToken ct)
+    {
+        var principal = await new AccessReadService(database).FindUserAsync(userId, ct);
+        if (principal is null) return false;
+        var facts = await new AccessFactsRepository(database).LoadAsync(principal, ct);
+        return new CapabilityComposer().Compose(facts).Decide("operations.view").Allowed;
+    }
+
     internal static async Task<string> FormatAsync(NpgsqlConnection db, NpgsqlTransaction tx, NotificationJob job,
         string baseUrl, ProblemAccess? access, TelegramSettings? telegram, CancellationToken ct)
     {
@@ -25,6 +33,17 @@ internal static class NotificationAlert
 
         string language = await NotificationLanguages.ReadAsync(db, tx, job.Recipient, telegram, ct);
         if (job.Kind == "test_problem") return NotificationMessage.Format(job, baseUrl, null, null, language);
+        if (job.Kind == "system_status")
+        {
+            await using var status = new NpgsqlCommand("""
+                select system_status from public.notification_outbox
+                where id=@job and lease_token=@lease and object_kind='system_status'
+                """, db, tx);
+            status.Parameters.AddWithValue("job", job.Id);
+            status.Parameters.AddWithValue("lease", job.Lease);
+            if (await status.ExecuteScalarAsync(ct) is not string raw) throw new FormatException();
+            return NotificationMessage.Format(job, baseUrl, JsonNode.Parse(raw)!.AsObject(), null, language);
+        }
 
         await using var command = new NpgsqlCommand("""
             with alert as materialized (

@@ -1,0 +1,66 @@
+using System.Text.Json.Nodes;
+using Sli.Server.Notifications;
+using static Sli.Server.Operations.OpsJson;
+
+namespace Sli.Server.Operations;
+
+internal static class SystemStatusProblems
+{
+    private static readonly HashSet<string> SourceModules = ["sli.windows.ad-dc", "sli.ad-snapshot", "sli.gpo-snapshot"];
+
+    internal static JsonArray? Agents(JsonArray? domains, JsonObject health)
+    {
+        if (domains is null || health["diagnostics"] is not null || S(health["state"]) == "unavailable") return null;
+        var archived = domains.OfType<JsonObject>().Where(d => B(d["is_archived"]))
+            .Select(d => S(d["fqdn"])).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var problems = new JsonArray();
+        foreach (var agent in (health["items"] as JsonArray ?? []).OfType<JsonObject>())
+        {
+            if (S(agent["state"]) is "paused" or "disabled" || !Guid.TryParse(S(agent["id"]), out var id)) continue;
+            var names = (agent["domains"] as JsonArray ?? []).Select(d => S(d)).ToArray();
+            if (names.Length > 0 && names.All(archived.Contains)) continue;
+            var modules = (agent["modules"] as JsonArray ?? []).OfType<JsonObject>().ToArray();
+            var visible = modules.Where(m => SourceModules.Contains(S(m["module_id"]))).ToArray();
+            if (modules.Length > 0 && visible.Length == 0) continue;
+            var channels = visible.SelectMany(m => m["channels"] as JsonArray ?? []).OfType<JsonObject>()
+                .Where(c => S(c["state"]) is not ("paused" or "disabled")).ToArray();
+            if (visible.Length > 0 && channels.Length == 0) continue;
+            string? title = S(agent["connection"]) == "offline" && agent["last_seen"] is not null ? "agent_offline"
+                : channels.Any(c => S(c["state"]) == "error") ? "collection_failed" : null;
+            if (title is not null) problems.Add(Row(id.ToString("D"), title, S(agent["name"])));
+        }
+        return problems;
+    }
+
+    internal static JsonArray? Workers(JsonObject workers)
+    {
+        if (S(workers["status"]) == "unavailable") return null;
+        var problems = new JsonArray();
+        foreach (var worker in (workers["items"] as JsonArray ?? []).OfType<JsonObject>())
+        {
+            if (worker["feature_enabled"] is JsonValue enabled && enabled.TryGetValue<bool>(out var active) && !active) continue;
+            string state = S(worker["state"]);
+            string status = S(worker["status"]);
+            if (state is "disabled" or "unknown" or "not_registered" || state == "active" && status is not
+                ("failed" or "error" or "blocked" or "partial" or "warning" or "stopped")) continue;
+            string name = S(worker["worker_name"]);
+            string? title = OperationsService.Components.FirstOrDefault(component => component.Name == name)?.StatusTitle;
+            if (title is not null) problems.Add(Row(name, "worker_failed", title));
+        }
+        return problems;
+    }
+
+    internal static JsonArray? Storage(JsonObject storage)
+    {
+        string capacity = S(storage["agent_inbox_capacity"]);
+        if (capacity == "full") return [Row("disk", "disk_full", "")];
+        if (storage["postgres_volume"] is not null && Time(storage["postgres_volume_full_at_utc"]) is not null)
+            return [Row("disk", "disk_forecast", "")];
+        return capacity == "ok" || storage["postgres_volume_forecast_days"] is not null ? [] : null;
+    }
+
+    private static JsonObject Row(string key, string title, string subject) => new()
+    {
+        ["row_key"] = key, ["title"] = title, ["subject"] = NotificationMessage.Line(subject, 200)
+    };
+}

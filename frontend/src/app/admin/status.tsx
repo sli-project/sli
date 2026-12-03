@@ -146,7 +146,7 @@ export function SystemStatusPage() {
 
   const workers = operations.data?.workers;
   const liveAge = workers?.semantic_outbox_lag?.status === "ok" ? workers.semantic_outbox_lag.live_age_seconds : null;
-  const services: StatusRow[] = statusServices(workers?.items ?? [], timeZone).map((service) => ({
+  const services: StatusRow[] = statusServices(workers?.items ?? [], timeZone, workers?.status_problems).map((service) => ({
     ...service, checked: service.checked === EMPTY_VALUE ? undefined : service.checked,
     facts: service.started === EMPTY_VALUE ? [] : [{ label: t("systemStatus.started"), value: service.started }],
   }));
@@ -181,15 +181,17 @@ export function SystemStatusPage() {
   const storageRows: StatusRow[] = [];
   const capacity = storage.data?.storage.agent_inbox_capacity;
   const forecast = diskForecast(storage.data?.storage, timeZone);
+  const diskProblem = storage.data?.storage.status_problems?.find((problem) => problem.row_key === "disk");
+  const diskFull = diskProblem?.title === "disk_full" || storage.data?.storage.status_problems === undefined && capacity === "full";
   const storageLink = canViewOperations ? <a className="sli-ds-button" href="/app/operations">{t("operations.page.title")}</a> : null;
   const storageChecked = checkedAt(storage.data?.generated_at_utc, timeZone);
   if (capacity || forecast?.urgent || storageLink) storageRows.push({ id: "disk", name: t("operations.disk.title"), action: storageLink,
     checked: capacity || forecast?.urgent ? storageChecked : undefined,
-    state: capacity === "full" ? t("systemStatus.inboxDiskFull")
+    state: diskFull ? t("systemStatus.inboxDiskFull")
       : forecast?.urgent ? forecast.label
         : t(capacity === "unavailable" ? "systemStatus.inboxDiskUnavailable" : capacity === "ok" ? "systemStatus.inboxDiskOk" : "systemStatus.diskUnchecked"),
-    stateDetails: capacity === "full" && forecast?.urgent ? <div>{forecast.label}</div> : undefined,
-    facts: capacity === "full" && forecast?.urgent ? [{ label: t("operations.disk.forecastColumn"), value: forecast.label }] : undefined,
+    stateDetails: diskFull && forecast?.urgent ? <div>{forecast.label}</div> : undefined,
+    facts: diskFull && forecast?.urgent ? [{ label: t("operations.disk.forecastColumn"), value: forecast.label }] : undefined,
   });
   const backup = storage.data?.storage.footprint?.backups;
   if (backup?.same_disk_as_postgres === true) storageRows.push({ id: "backup", name: t("operations.backup.title"),

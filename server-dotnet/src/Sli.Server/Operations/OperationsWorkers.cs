@@ -5,11 +5,11 @@ using static Sli.Server.Operations.OpsJson;
 
 namespace Sli.Server.Operations;
 
-internal sealed record OperationsComponent(string Name, string Label, int Interval, string? Plugin = null);
+internal sealed record OperationsComponent(string Name, string Label, int Interval, string? Plugin = null, string? StatusTitle = null);
 
 public sealed partial class OperationsService
 {
-    internal async Task<JsonObject> WorkersAsync(CancellationToken ct, bool includeQueues = true)
+    internal async Task<JsonObject> WorkersAsync(CancellationToken ct, bool includeQueues = true, bool includeStatusDetails = true)
     {
         var rows = new JsonArray(); string? errorType = null;
         try { rows = await queries.ReadAsync("select worker_name,worker_id,process_pid,status,phase,expected_interval_seconds,details_json,started_at,heartbeat_at from runtime_worker_heartbeats order by worker_name", ct); }
@@ -63,6 +63,8 @@ public sealed partial class OperationsService
             items.Add(item);
         }
         var result = new JsonObject { ["status"] = errorType is null ? "ok" : "unavailable", ["source"] = "postgres_runtime_worker_heartbeats", ["error_type"] = errorType, ["items"] = items };
+        result["status_problems"] = SystemStatusProblems.Workers(result);
+        if (!includeStatusDetails) return result;
         result["semantic_outbox_lag"] = await SemanticOutboxLagAsync(ct);
         if (includeQueues) result["semantic_queues"] = await QueuesAsync(ct);
         else
@@ -235,18 +237,18 @@ public sealed partial class OperationsService
     }
     // Retired/manual rollback components are intentionally absent.
     internal static readonly OperationsComponent[] Components = [
-        new("ad_snapshot_manifest_coordinator", "Canonical координатор manifest-снимка AD (06:00/18:00 Asia/Novosibirsk)", 43200, null),
-        new("storage_lifecycle", "Жизненный цикл хранения", 21600, null),
-        new("post_collection", "Постобработка", 10, null),
-        new("entity_state", "Состояния сущностей", 30, null),
+        new("ad_snapshot_manifest_coordinator", "Canonical координатор manifest-снимка AD (06:00/18:00 Asia/Novosibirsk)", 43200, null, StatusTitle: "systemStatus.service.ad"),
+        new("storage_lifecycle", "Жизненный цикл хранения", 21600, null, StatusTitle: "systemStatus.service.storage"),
+        new("post_collection", "Постобработка", 10, null, StatusTitle: "systemStatus.service.processing"),
+        new("entity_state", "Состояния сущностей", 30, null, StatusTitle: "systemStatus.service.entities"),
         new("what_where_when_projection", "Проекция отчёта «что где когда»", 30, null),
         new("plugin_radius_acquisition", "Сбор RADIUS-событий", 300, "radius-acquisition"),
         new("plugin_radius_session_observation", "Наблюдение RADIUS-сессий", 30, "radius-session-observation"),
-        new("semantic", "Семантический анализ", 30, null),
-        new("notification_delivery", "Доставка уведомлений", 30),
-        new("core_job_executor_light", "Исполнение задач light", 30),
-        new("core_job_executor_heavy", "Исполнение задач heavy", 30),
-        new("core_job_executor_long", "Исполнение задач long", 30),
+        new("semantic", "Семантический анализ", 30, null, StatusTitle: "systemStatus.service.detection"),
+        new("notification_delivery", "Доставка уведомлений", 30, StatusTitle: "systemStatus.service.notifications"),
+        new("core_job_executor_light", "Исполнение задач light", 30, StatusTitle: "systemStatus.service.light"),
+        new("core_job_executor_heavy", "Исполнение задач heavy", 30, StatusTitle: "systemStatus.service.heavy"),
+        new("core_job_executor_long", "Исполнение задач long", 30, StatusTitle: "systemStatus.service.long"),
         new("radius_accounting", "Обработка RADIUS Accounting", 30)
     ];
 }
