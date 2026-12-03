@@ -152,16 +152,22 @@ public sealed class ShortEventAdmissionPostgresTests
         await fixture.StartAsync(ct);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         string[] accounts = ["Администратор", "fixture-🌐", "fixture-\uFFFD", "Ï»¿G°"];
-        var rows = await SeedAsync(owner, ct, eventKinds: [4625, 4625, 4625, 4625], nativeAccounts: accounts);
+        const string nullSid = "S-1-0-0";
+        var rows = await SeedAsync(owner, ct, eventKinds: [4625, 4625, 4625, 4625], nativeAccounts: accounts,
+            nativeTargetSids: [nullSid, nullSid, nullSid, nullSid]);
         await WriteAsync(fixture, rows, ct);
 
         await using var command = new NpgsqlCommand("""
-            select method#>>'{$principals,TargetUserName}'
+            select actor, method#>>'{$principals,TargetUserName}'
             from event_hot where event_kind=4625 order by event_record_id
             """, owner);
         await using var reader = await command.ExecuteReaderAsync(ct);
         var stored = new List<string>();
-        while (await reader.ReadAsync(ct)) stored.Add(reader.GetString(0));
+        while (await reader.ReadAsync(ct))
+        {
+            Assert.Equal(nullSid, reader.GetString(0));
+            stored.Add(reader.GetString(1));
+        }
         Assert.Equal(accounts, stored);
     }
 

@@ -246,6 +246,141 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void SprayRequiresDistinctNamesWithinThePolicyWindow()
+    {
+        var scope = new PasswordScope("00000000-0000-0000-0000-000000000001", "sli.windows.ad-dc", "synthetic", "generation", "");
+        var hour = DateTimeOffset.Parse("2026-11-13T08:00:00Z", CultureInfo.InvariantCulture);
+        var spread = Enumerable.Range(0, 12).Select(index => new DetectionRow(
+            new(scope, "core_event", (index + 1).ToString(CultureInfo.InvariantCulture), new('a', 64)),
+            hour.AddMinutes(index == 11 ? 59 : 5 * index), 4625, Fields: new JsonObject {
+                ["TargetUserName"] = $"fixture-user-{index}", ["IpAddress"] = "192.0.2.11",
+                ["Status"] = "0xc0000064", ["domain_id"] = 1
+            })).ToArray();
+        // Keep the same counts, names and hourly bounds while moving the middle ten attempts into one window.
+        var burst = spread.Select((row, index) => index is 0 or 11 ? row :
+            row with { At = hour.AddMinutes(24).AddSeconds(index) }).ToArray();
+        var episodes = new Dictionary<string, PasswordAttacks.Episode>();
+        var now = hour.AddHours(1);
+
+        Assert.Empty(PasswordAttacks.Evaluate(scope, PasswordAttacks.Spray, new(), spread, 0, episodes, now));
+        var signal = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Spray, new(), burst, 0, episodes, now));
+        var facts = PasswordAttacks.Validate(signal);
+        Assert.Equal(10L, facts.Number("attempts"));
+        Assert.Equal(10L, facts.Number("account_count"));
+    }
+
+    [Fact]
+    public void BruteForceDependsOnTimesLostByDistinctNamePrefixAndBucketCounts()
+    {
+        var scope = new PasswordScope("00000000-0000-0000-0000-000000000001", "sli.windows.ad-dc", "synthetic", "generation", "");
+        var policy = new PasswordThresholdPolicy();
+        int prefixSize = Math.Max(policy.BruteAttempts, policy.SprayAccounts) + 1;
+        var start = DateTimeOffset.Parse("2026-11-13T08:00:00Z", CultureInfo.InvariantCulture);
+        var secondBucket = start.AddSeconds(policy.WindowSeconds);
+
+        DetectionRow Failure(int id, DateTimeOffset at, string name) => new(
+            new(scope, "core_event", id.ToString(CultureInfo.InvariantCulture), new('a', 64)),
+            at, 4625, Fields: new JsonObject {
+                ["TargetUserName"] = name, ["IpAddress"] = "192.0.2.11",
+                ["Status"] = "0xc0000064", ["domain_id"] = 1
+            });
+
+        DetectionRow[] Prefix(DateTimeOffset bucket, int firstId) => Enumerable.Range(firstId, prefixSize)
+            .Select(id => Failure(id, bucket, $"fixture-prefix-{id}")).ToArray();
+
+        DetectionRow[] Overflow(DateTimeOffset bucket, int firstId, int count, int targetOffset) => [
+            Failure(firstId, bucket.AddSeconds(1), "fixture-first"),
+            .. Enumerable.Range(firstId + 1, count).Select(id => Failure(id, bucket.AddSeconds(targetOffset), "fixture-target")),
+            Failure(firstId + count + 1, bucket.AddSeconds(policy.WindowSeconds - 1), "fixture-last")
+        ];
+
+        var firstPrefix = Prefix(start, 1);
+        var secondPrefix = Prefix(secondBucket, prefixSize + 1);
+        int firstHalf = policy.BruteAttempts / 2;
+        int secondHalf = policy.BruteAttempts - firstHalf;
+        int late = policy.WindowSeconds - 2;
+        int firstOverflowId = 2 * prefixSize + 1;
+        int secondOverflowId = firstOverflowId + firstHalf + 2;
+        var firstBurst = Overflow(start, firstOverflowId, firstHalf, late);
+        var secondBurst = Overflow(secondBucket, secondOverflowId, secondHalf, 2);
+        var firstSpread = Overflow(start, firstOverflowId, firstHalf, 2);
+        var secondSpread = Overflow(secondBucket, secondOverflowId, secondHalf, late);
+
+        // Matching names in the overflow rows imply matching attempt, distinct-name and sample counts.
+        foreach (var (burst, spread) in new[] { (firstBurst, firstSpread), (secondBurst, secondSpread) })
+        {
+            Assert.Equal(burst.Select(row => row.Get("TargetUserName")), spread.Select(row => row.Get("TargetUserName")));
+            Assert.Equal(burst.Min(row => row.At), spread.Min(row => row.At));
+            Assert.Equal(burst.Max(row => row.At), spread.Max(row => row.At));
+        }
+
+        var episodes = new Dictionary<string, PasswordAttacks.Episode>();
+        var now = secondBucket.AddSeconds(policy.WindowSeconds);
+        var retained = firstPrefix.Concat(secondPrefix).ToArray();
+        var signal = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Brute, policy,
+            [.. retained, .. firstBurst, .. secondBurst], 0, episodes, now));
+        var facts = PasswordAttacks.Validate(signal);
+        Assert.Equal("fixture-target", D.Text(facts["account"]));
+        Assert.Equal((long)policy.BruteAttempts, facts.Number("attempts"));
+        Assert.Empty(PasswordAttacks.Evaluate(scope, PasswordAttacks.Brute, policy,
+            [.. retained, .. firstSpread, .. secondSpread], 0, episodes, now));
+        Assert.Empty(PasswordAttacks.Evaluate(scope, PasswordAttacks.Brute, policy, retained, 0, episodes, now));
+    }
+
+    [Fact]
+    public void OpenSpraySummariesCanHideANewBruteForceFinding()
+    {
+        var scope = new PasswordScope("00000000-0000-0000-0000-000000000001", "sli.windows.ad-dc", "synthetic", "generation", "");
+        var hour = DateTimeOffset.Parse("2026-11-13T08:00:00Z", CultureInfo.InvariantCulture);
+        var policy = new PasswordThresholdPolicy();
+        var empty = new Dictionary<string, PasswordAttacks.Episode>();
+        var initial = Enumerable.Range(1, 10).Select(id => Failure(id, id, $"fixture-user-{id}")).ToArray();
+        var spray = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Spray, policy, initial, 0, empty, hour.AddSeconds(20)));
+        var episode = PasswordAttacks.Episode.Read(D.Text(spray["episode_key"]), PasswordAttacks.Validate(spray));
+        var open = new Dictionary<string, PasswordAttacks.Episode> { [D.Text(spray["entity_key"])] = episode };
+        Assert.Null(episode.ClosedAt);
+        Assert.Empty(PasswordAttacks.Evaluate(scope, PasswordAttacks.Brute, policy, initial, 0, empty, hour.AddSeconds(20)));
+
+        // Both continuations add 21 failures for one name to the same open spray.
+        // In the burst, 20 fit into the brute-force window. In the spread, 10 and 11 are over a window apart.
+        var burst = Enumerable.Range(0, 21).Select(i => Failure(11 + i, i == 20 ? 690 : 30 + i, "fixture-missing")).ToArray();
+        var spread = burst.Select((row, i) => i is >= 10 and < 20 ? row with { At = hour.AddSeconds(670 + i - 10) } : row).ToArray();
+        Assert.Equal(Summary(burst), Summary(spread));
+
+        foreach (var continuation in new[] { burst, spread })
+        {
+            var update = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Spray, policy,
+                [.. initial, .. continuation], initial.Length, open, hour.AddSeconds(700)));
+            Assert.Equal(episode.Key, D.Text(update["episode_key"]));
+            var facts = PasswordAttacks.Validate(update);
+            Assert.Equal(31L, facts.Number("attempts"));
+            Assert.Equal(11L, facts.Number("account_count"));
+        }
+
+        var brute = Assert.Single(PasswordAttacks.Evaluate(scope, PasswordAttacks.Brute, policy,
+            [.. initial, .. burst], initial.Length, empty, hour.AddSeconds(700)));
+        var bruteFacts = PasswordAttacks.Validate(brute);
+        Assert.Equal("fixture-missing", D.Text(bruteFacts["account"]));
+        Assert.Equal(burst[0].At, D.Time(bruteFacts["first"]));
+        Assert.Equal(21L, bruteFacts.Number("attempts"));
+        Assert.Empty(PasswordAttacks.Evaluate(scope, PasswordAttacks.Brute, policy,
+            [.. initial, .. spread], initial.Length, empty, hour.AddSeconds(700)));
+        Assert.Empty(PasswordAttacks.Evaluate(scope, PasswordAttacks.Brute, policy, initial, initial.Length, empty, hour.AddSeconds(700)));
+
+        DetectionRow Failure(int id, int second, string account) => new(
+            new(scope, "core_event", id.ToString(CultureInfo.InvariantCulture), new('a', 64)),
+            hour.AddSeconds(second), 4625, Fields: new JsonObject {
+                ["TargetUserName"] = account, ["IpAddress"] = "192.0.2.11", ["domain_id"] = 1,
+                ["Status"] = "0xc000006d", ["SubStatus"] = "0xc0000064"
+            });
+
+        (string Finding, DateTimeOffset Hour, int Attempts, int DistinctNames, DateTimeOffset First, DateTimeOffset Last,
+            string SampleName, int SampleCount) Summary(DetectionRow[] rows) =>
+            (episode.Key, hour, rows.Length, rows.Select(row => row.Get("TargetUserName")).Distinct().Count(),
+                rows[0].At, rows[^1].At, rows[0].Get("TargetUserName"), rows.Count(row => row.Get("TargetUserName") == rows[0].Get("TargetUserName")));
+    }
+
+    [Fact]
     public async Task Previous_maximum_accepts_the_threshold_migration_and_rollback()
     {
         var ct = TestContext.Current.CancellationToken;
