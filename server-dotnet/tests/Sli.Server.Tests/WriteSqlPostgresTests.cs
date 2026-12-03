@@ -180,6 +180,9 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
         await Check("/api/v1/access/assignments", new { subject_type = "user", subject_id = 2, report_key = "events.explorer", business_reason = "Synthetic SQL contract", scope = new { kind = "all" }, field_categories = new[] { "security" }, allowed_actions = new[] { "view" } }, 201);
         await Check("/api/v1/access/package-assignments", new { subject_type = "user", subject_id = 2, package_key = "security_analyst", business_reason = "Synthetic SQL contract" }, 201);
         await Check("/api/v1/reports/events.explorer/preference", new { pinned = true });
+        await Check("/api/v1/table-views/events.explorer", new { density = "compact" });
+        await Check("/api/v1/table-views/events.explorer", new { columns = new { source = false } });
+        await Check("/api/v1/table-views/events.explorer", new { reset = true });
         await Check("/api/v1/access/report-requests", new { report_key = "events.explorer", business_reason = "Synthetic SQL contract", scope = new { kind = "all" }, valid_until = DateTimeOffset.UtcNow.AddDays(1) }, 400, error: "report_already_accessible");
         await Check("/api/v1/access/report-requests/1/decision", new { decision = "reject", decision_reason = "Synthetic SQL contract" }, 400, error: "access_request_not_pending");
         await Check("/api/v1/setup/domains", new { fqdn = "new.example.test", netbios_name = "NEW" }, 201);
