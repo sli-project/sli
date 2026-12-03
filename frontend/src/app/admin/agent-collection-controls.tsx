@@ -130,22 +130,20 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
   agent: AgentItem; busy: boolean; save: (body: Record<string, unknown>) => Promise<unknown>; openPasswordDomain?: boolean; timeZone: string;
 }) {
   const modules = agent.assigned_modules.filter((module): module is AgentModule => typeof module !== "string" && editableModules.includes(module.module_id));
-  const dc = modules.find((module) => module.module_id === "sli.windows.ad-dc" && module.enabled);
+  const dc = modules.find((module) => module.module_id === "sli.windows.ad-dc");
   const workstation = modules.find((module) => module.module_id === "sli.workstations");
   const reported = [...new Set(agent.eventlog_diagnostics?.items
     .filter((item) => item.policy_revision === agent.applied_policy_revision).map((item) => item.channel.trim().slice(0, 128)).filter(Boolean) ?? [])];
-  const canBind = Boolean(dc && agent.password_detection_domain?.status === "unconfigured"
+  const canBind = Boolean(dc?.enabled && agent.password_detection_domain?.status === "unconfigured"
     && agent.password_detection_domain.domain_id === null && agent.password_detection_domain.domain_fqdn === null);
   const initial = collectionDraft(agent, modules);
   const [editing, setEditing] = useState(() => openPasswordDomain ? { revision: agent.policy_revision, draft: initial } : undefined);
   const [error, setError] = useState<MessageKey>();
   const [saved, setSaved] = useState<Date>();
   const draft = editing?.draft ?? initial;
-  const requested = dc ? dcPolicyChannels(dc.config.channels).filter((channel) => object(dc.config.channels)[channel] !== false) : [];
-  const activeFamilies = workstation?.enabled ? families.filter((family) => object(workstation.config.families)[family] !== false) : [];
-  const summaryFilters = modules.some((module) => module.enabled && [module.config, ...Object.values(object(module.config.family_filters))]
-    .some((data) => ["allow_event_ids", "deny_event_ids", "allow_process_paths", "deny_process_paths"]
-      .some((key) => list(object(data)[key]).length > 0)));
+  const requested = dc?.enabled ? dcPolicyChannels(dc.config.channels).filter((channel) => object(dc.config.channels)[channel] !== false) : reported;
+  const initialDepth = dc?.config.initial_read_hours;
+  const interval = limits[0];
   const disabled = busy || agent.status !== "active";
   const stale = !!editing && editing.revision !== agent.policy_revision;
   const dirty = Object.keys(draft).some((key) => (key !== "domain" || canBind) && draft[key] !== initial[key]);
@@ -194,59 +192,65 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
 
   return <>
     {!editing ? <FactList facts={[
-      { label: t("agents.channels"), value: reported.join(", ") || EMPTY_VALUE },
-      ...(dc ? [{ label: t("agents.configuredChannels"), value: requested.join(", ") || t("agents.noChannels") }] : []),
-      ...(workstation ? [{ label: t("agents.familySettings"), value: activeFamilies.map((family) => t("agents.family." + family as MessageKey)).join(", ") || t("agents.off") }] : []),
-      ...(dc || workstation ? [{ label: t("agents.eventFilters"), value: t(summaryFilters ? "agents.filtersConfigured" : "agents.filtersDefault") }] : []),
-      ...(dc && agent.password_detection_domain?.domain_fqdn ? [{ label: t("agents.passwordDomain.fqdn"), value: agent.password_detection_domain.domain_fqdn }] : []),
-      ...limits.map(({ key, label }) => ({ label: t(label), value: agent.collection_policy?.[key] == null ? EMPTY_VALUE : formatNumber(agent.collection_policy[key]) })),
-      ...modules.filter(isSnapshot).map((module) => {
-        const schedule = moduleDraft(module);
-        return { label: agentModuleName(module.module_id), value: module.enabled ? schedule.hours + " · " + schedule.timezone : t("agents.off") };
-      }),
+      { label: t("agents.channels"), value: requested.join(", ") || t(dc?.enabled ? "agents.noChannels"
+        : (dc || workstation) && !dc?.enabled && !workstation?.enabled ? "agents.off" : "reports.ad.state.not_collected") },
+      { label: t(interval.label), value: agent.collection_policy?.interval_seconds == null ? EMPTY_VALUE : formatNumber(agent.collection_policy.interval_seconds) },
+      ...(dc?.enabled ? [{ label: t("agents.initialReadHours"), value: initialDepth === "all" ? t("agents.initialReadAll")
+        : typeof initialDepth === "number" ? formatNumber(initialDepth) : EMPTY_VALUE }] : []),
     ]}/> : null}
     {editing ? <form className="sli-ds-form" onSubmit={(event) => void submit(event)}>
       <fieldset className="sli-ds-form sli-ds-form__fields" aria-label={t("agents.collection")} disabled={disabled || stale}>
-        <div className="sli-ds-form__grid" data-columns="2">
-          {limits.map(({ key, label, min, max }) => <div key={key}>{text(key, label, { min, max, required: true })}</div>)}
-        </div>
-        {modules.map((module) => {
-          const field = (name: string) => moduleKey(module, name);
-          const enabled = draft[field("enabled")] === "true";
-          return <fieldset className="sli-ds-form sli-ds-form__fields" key={module.module_id}>
-            <legend className="sli-ds-section-title">{agentModuleName(module.module_id)}</legend>
-            {check(field("enabled"), t("agents.collectionEnabled"))}
-            {module.module_id === "sli.windows.ad-dc" && enabled ? <>
-              {dcPolicyChannels(module.config.channels).map((channel) => <div key={channel}>{check(field(channel), channel)}</div>)}
-              {canBind ? <label className="sli-ds-field">{t("agents.passwordDomain.fqdn")}
-                <input maxLength={253} value={draft.domain} onChange={(event) => set("domain", event.target.value)}/>
-              </label> : null}
-              {check(field("all"), t("agents.initialReadAll"))}
-              {draft[field("all")] !== "true" ? text(field("hours"), "agents.initialReadHours", { min: 0, max: 876000, required: true }) : null}
-              {text(field("allow"), "agents.allowIds", { placeholder: "4624, 4625" })}
-            </> : null}
-            {module.module_id === "sli.workstations" && enabled ? <>
-              {families.map((family) => <div key={family}>{check(field(family), t("agents.family." + family as MessageKey))}</div>)}
-              <details className="sli-ds-filters__additional"><summary>{t("pluginPage.advanced")}</summary>
-              {families.map((family) => <fieldset className="sli-ds-form__fields" key={family}>
-                <legend>{t("agents.family." + family as MessageKey)}</legend>
-                {text(field(family + ".allow"), "agents.allowIds", { placeholder: "4624, 4625" })}
-                {text(field(family + ".deny"), "agents.denyIds", { placeholder: "4624, 4625" })}
-                {family === "processes" ? <>
-                  {text(field("allowPaths"), "agents.allowPaths", { multiline: true })}
-                  {text(field("denyPaths"), "agents.denyPaths", { multiline: true })}
-                </> : null}
-              </fieldset>)}
-              {text(field("rates"), "agents.eventRates", { placeholder: "4624=10" })}
-              {text(field("window"), "agents.rateWindow", { min: 1, max: 86400, required: true })}
-              </details>
-            </> : null}
-            {isSnapshot(module) ? <>
-              {text(field("timezone"), "agents.scheduleTimezone", { required: true })}
-              {text(field("hours"), "agents.scheduleHours", { required: true })}
-            </> : null}
-          </fieldset>;
-        })}
+        {text(interval.key, interval.label, { min: interval.min, max: interval.max, required: true })}
+        {dc && draft[moduleKey(dc, "enabled")] === "true" ? <>
+          <fieldset className="sli-ds-form__fields">
+            <legend>{t("agents.channels")}</legend>
+            {dcPolicyChannels(dc.config.channels).map((channel) => <div key={channel}>{check(moduleKey(dc, channel), channel)}</div>)}
+          </fieldset>
+          {check(moduleKey(dc, "all"), t("agents.initialReadAll"))}
+          {draft[moduleKey(dc, "all")] !== "true"
+            ? text(moduleKey(dc, "hours"), "agents.initialReadHours", { min: 0, max: 876000, required: true }) : null}
+        </> : null}
+        <details className="sli-ds-filters__additional" open={openPasswordDomain || undefined}
+          onInvalid={(event) => { event.currentTarget.open = true; }}>
+          <summary>{t("agents.collectionAdvanced")}</summary>
+          <div className="sli-ds-form__grid" data-columns="2">
+            {limits.slice(1).map(({ key, label, min, max }) => <div key={key}>{text(key, label, { min, max, required: true })}</div>)}
+          </div>
+          {modules.map((module) => {
+            const field = (name: string) => moduleKey(module, name);
+            const enabled = draft[field("enabled")] === "true";
+            return <fieldset className="sli-ds-form sli-ds-form__fields" key={module.module_id}>
+              <legend className="sli-ds-section-title">{agentModuleName(module.module_id)}</legend>
+              {check(field("enabled"), t("agents.collectionEnabled"))}
+              {module.module_id === "sli.windows.ad-dc" && enabled ? <>
+                {canBind ? <label className="sli-ds-field">{t("agents.passwordDomain.fqdn")}
+                  <input maxLength={253} value={draft.domain} onChange={(event) => set("domain", event.target.value)}/>
+                </label> : agent.password_detection_domain?.domain_fqdn ? <FactList facts={[
+                  { label: t("agents.passwordDomain.fqdn"), value: agent.password_detection_domain.domain_fqdn },
+                ]}/> : null}
+                {text(field("allow"), "agents.allowIds", { placeholder: "4624, 4625" })}
+              </> : null}
+              {module.module_id === "sli.workstations" && enabled ? <>
+                {families.map((family) => <div key={family}>{check(field(family), t("agents.family." + family as MessageKey))}</div>)}
+                {families.map((family) => <fieldset className="sli-ds-form__fields" key={family}>
+                  <legend>{t("agents.family." + family as MessageKey)}</legend>
+                  {text(field(family + ".allow"), "agents.allowIds", { placeholder: "4624, 4625" })}
+                  {text(field(family + ".deny"), "agents.denyIds", { placeholder: "4624, 4625" })}
+                  {family === "processes" ? <>
+                    {text(field("allowPaths"), "agents.allowPaths", { multiline: true })}
+                    {text(field("denyPaths"), "agents.denyPaths", { multiline: true })}
+                  </> : null}
+                </fieldset>)}
+                {text(field("rates"), "agents.eventRates", { placeholder: "4624=10" })}
+                {text(field("window"), "agents.rateWindow", { min: 1, max: 86400, required: true })}
+              </> : null}
+              {isSnapshot(module) ? <>
+                {text(field("timezone"), "agents.scheduleTimezone", { required: true })}
+                {text(field("hours"), "agents.scheduleHours", { required: true })}
+              </> : null}
+            </fieldset>;
+          })}
+        </details>
       </fieldset>
       {error ? <p role="alert">{t(error)}</p> : null}
       {stale ? <p role="alert">{t("agents.collectionChanged")}</p> : null}
