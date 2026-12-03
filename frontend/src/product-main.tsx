@@ -24,7 +24,8 @@ import { AdminPage } from "./app/admin/admin";
 import { ProjectReadinessPage } from "./app/admin/readiness";
 import { ReportStudioPage } from "./app/admin/report-studio";
 import { SettingsPage } from "./app/admin/settings";
-import { PlatformSettingsPage } from "./app/admin/platform-settings";
+import { adSettingsHref } from "./app/admin/ad-settings-link";
+import { AccountRegistriesPage } from "./app/admin/decoys";
 import { AdAccountsPage } from "./app/admin/ad-accounts";
 import { NotificationsPage } from "./app/admin/notifications";
 import { createAdminPlaceholderRoutes } from "./app/admin/navigation-pages";
@@ -95,7 +96,11 @@ const operations = createRoute({ getParentRoute: () => rootRoute, path: "/operat
 const sourceDetail = createRoute({ getParentRoute: () => rootRoute, path: "/operations/sources/$hostname", component: SourceDetailPage });
 const projectReadiness = createRoute({ getParentRoute: () => rootRoute, path: "/project-readiness", component: ProjectReadinessPage });
 const settings = createRoute({ getParentRoute: () => rootRoute, path: "/settings", component: SettingsPage });
-const platformSettings = createRoute({ getParentRoute: () => rootRoute, path: "/platform-settings", component: PlatformSettingsPage });
+const platformSettings = createRoute({ getParentRoute: () => rootRoute, path: "/platform-settings", beforeLoad: ({ location }) => {
+  if (location.hash === "decoys") throw redirect({ to: "/admin/registries", search: location.search, hash: "decoys", replace: true });
+  throw redirect({ href: adSettingsHref(), replace: true });
+} });
+const accountRegistries = createRoute({ getParentRoute: () => rootRoute, path: "/admin/registries", component: AccountRegistriesPage });
 const adAccounts = createRoute({ getParentRoute: () => rootRoute, path: "/ad-accounts", component: AdAccountsPage });
 const notifications = createRoute({ getParentRoute: () => rootRoute, path: "/notifications", component: NotificationsPage });
 const plugins = createRoute({ getParentRoute: () => rootRoute, path: "/plugins", component: PluginsRoute });
@@ -103,7 +108,7 @@ const setup = createRoute({ getParentRoute: () => rootRoute, path: "/setup", com
 const agents = createRoute({ getParentRoute: () => rootRoute, path: "/agents", component: AgentsPage });
 const admin = createRoute({ getParentRoute: () => rootRoute, path: "/admin", component: AdminPage });
 const uiKit = createRoute({ getParentRoute: () => rootRoute, path: "/ui-kit", component: lazyRouteComponent(() => import("./app/UiKitPage"), "UiKitPage") });
-const router = createRouter({ routeTree: rootRoute.addChildren([overview, legacyOverview, reports, workstations, adReportLegacy, reportData, problems, adReport, usersReport, usersV2Report, computersReport, computersV5Report, computersV6Report, whatWhereWhenReport, gpoReport, gpoV2Report, privilegedReport, vpnReport, vpnConnections, securityEventsReport, reportV2, pluginUi, search, objects, objectDetail, access, accessCenter, accessUser, accessRequests, reportStudio, reportManagement, reportEditor, reportBuilder, events, eventDetail, investigations, cases, investigationCase, scenarios, entities, entityDetail, operations, sourceDetail, projectReadiness, settings, platformSettings, adAccounts, notifications, plugins, setup, agents, admin, ...createAdminPlaceholderRoutes(rootRoute), uiKit]), basepath: "/app", parseSearch: parseShellSearch, stringifySearch: stringifyShellSearch });
+const router = createRouter({ routeTree: rootRoute.addChildren([overview, legacyOverview, reports, workstations, adReportLegacy, reportData, problems, adReport, usersReport, usersV2Report, computersReport, computersV5Report, computersV6Report, whatWhereWhenReport, gpoReport, gpoV2Report, privilegedReport, vpnReport, vpnConnections, securityEventsReport, reportV2, pluginUi, search, objects, objectDetail, access, accessCenter, accessUser, accessRequests, reportStudio, reportManagement, reportEditor, reportBuilder, events, eventDetail, investigations, cases, investigationCase, scenarios, entities, entityDetail, operations, sourceDetail, projectReadiness, settings, platformSettings, accountRegistries, adAccounts, notifications, plugins, setup, agents, admin, ...createAdminPlaceholderRoutes(rootRoute), uiKit]), basepath: "/app", parseSearch: parseShellSearch, stringifySearch: stringifyShellSearch });
 declare module "@tanstack/react-router" { interface Register { router: typeof router } }
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: shouldRetryQuery } } });
 createRoot(document.getElementById("root")!).render(<React.StrictMode><QueryClientProvider client={queryClient}><RouterProvider router={router} /></QueryClientProvider></React.StrictMode>);

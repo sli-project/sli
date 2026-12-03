@@ -12,7 +12,7 @@ internal static class FileAuditManifestValidator
     private static readonly Dictionary<string,(string Manifest,string Settings)> Supported=new(StringComparer.Ordinal)
     {
         ["sli.file-audit"]=("c888a38b684efee504907542f2ef8e74d48d5360ba01f67a3720495ba1d8ce20","c8a3c015bdc3ac4865d6cd64b083892d3b9428aed523fca7d5b529521ffb7af2"),
-        ["sli.ad"]=("ae3ce3896bcca905ce6b6e2e3ce90920a12f7c1c69eaca8276d0d54674f0fab9","a1ac99b2d1dc2e78f370e486ce6117935f0f1e74614aa29a638f472322bc4ecf")
+        ["sli.ad"]=("ae3ce3896bcca905ce6b6e2e3ce90920a12f7c1c69eaca8276d0d54674f0fab9","630c1c0521b5de5f6a5b2275dab1d6af6b29e8f1fb6a990d77e003d81272bc24")
     };
     private static string Fingerprint(JsonNode node)=>Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(CanonicalJson.ToBytes(node)));
     private static readonly HashSet<string> Forbidden=new(StringComparer.OrdinalIgnoreCase) { "argv","command","dsn","entrypoint","html","import_path","javascript","password","secret","sql" };

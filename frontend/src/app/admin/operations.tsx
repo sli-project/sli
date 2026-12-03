@@ -10,6 +10,7 @@ import { formatDateTime } from "../../shared/date-time";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { bootstrapEffectiveRole } from "../access-control";
 import { daysLabel, diskForecast } from "./disk-forecast";
+import { BackupSettingsSection } from "./backup-settings";
 
 const retentionKey = "ad.snapshot_history_days";
 const settingsKey = ["platform-settings"] as const;
@@ -129,6 +130,7 @@ function OperationsContent({ role }: { role: string }) {
       <DataTable columns={[{ key: "last", label: t("operations.backup.last"), render: () => formatDateTime(backup, timeZone) }]}
         rows={[{ key: "backup" }]} rowKey={(row) => row.key} labelledBy="storage-backup-title" showFooter={false} stickyHeader={false}/>
     </section> : null}
+    {access?.platform_owner === true && !access.preview ? <BackupSettingsSection/> : null}
     {canEdit && storage.data?.storage.retired_clickhouse_data ? <p>{t("operations.clickhouse.cleanup")} <code>sudo rm -rf -- /srv/sli-db/clickhouse</code></p> : null}
   </section>;
 }

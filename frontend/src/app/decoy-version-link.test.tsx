@@ -12,7 +12,7 @@ it.each(["ru", "en"] as const)("links the event-time label version in %s", (loca
   setLocale(locale);
   render(<DecoyVersionLink row={{ decoy_id: id, decoy_revision: 7 }}/>);
   expect(screen.getByRole("link", { name: t("decoys.event_version", { revision: 7 }) }).getAttribute("href"))
-    .toBe(`/app/platform-settings?decoy_id=${id}&decoy_revision=7#decoys`);
+    .toBe(`/app/admin/registries?decoy_id=${id}&decoy_revision=7#decoys`);
 });
 
 it.each([{}, { decoy_id: id }, { decoy_id: "invalid", decoy_revision: 1 },

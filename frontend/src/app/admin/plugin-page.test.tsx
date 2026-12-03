@@ -320,8 +320,8 @@ it("shows the current file audit working hours and links to their setting", asyn
   fireEvent.click(await screen.findByRole("tab", { name: t("pluginPage.tab.settings") }));
   const panel = screen.getByRole("tabpanel");
   expect(await within(panel).findByText(/09:00–18:00 · UTC/)).toBeTruthy();
-  expect(within(panel).getByRole("link", { name: t("platformSettings.working_time.title") }).getAttribute("href"))
-    .toBe("/app/platform-settings#platform-setting-security.working_time-calendar");
+  expect(within(panel).getByRole("link", { name: t("settings.workingTime.title") }).getAttribute("href"))
+    .toBe("/app/settings#working-time");
   expect(panel.textContent).not.toMatch(/На этой вкладке нет настроек|Откройте «Подключение»/);
 });
 
@@ -374,11 +374,13 @@ it("renders actual AD schema labels, help, defaults and collapsed advanced setti
   expect(writes()).toEqual([]);
 });
 
-it("writes only the changed key with a typed value through the existing PUT API", async () => {
+it("writes only the changed AD key and loads the saved value with a fresh query", async () => {
   mount(); fireEvent.change(await openSettings(), { target: { value: "120" } });
   fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
   await screen.findByText(/Сохранено в \d\d:\d\d/);
   expect(writes()).toEqual([{ method: "PUT", path: "/api/plugins/sli.ad/settings", body: { key: "ad.inactivity_days", value: 120 } }]);
+  cleanup(); client.clear(); mount();
+  expect(await openSettings()).toHaveProperty("value", "120");
 });
 
 it.each(["0", "3651", "1.5", ""])("blocks invalid AD value %s before writing", async (value) => {
@@ -406,6 +408,21 @@ it("retains a settings draft while reading another tab", async () => {
   expect(writes()).toEqual([]);
 });
 
+it.each([
+  ["plugins.sli.ad.rules.password_age.name", "plugins.sli.ad.settings.ad.password_max_age_days.label", false],
+  ["plugins.sli.ad.rules.inactivity.name", "plugins.sli.ad.settings.ad.inactivity_days.label", false],
+  ["plugins.sli.ad.rules.distributed_password_spray.name", "plugins.sli.ad.settings.windows_auth.distributed_window_hours.label", true],
+] as const)("opens and focuses the setting for %s", async (rule, label, advanced) => {
+  mount();
+  fireEvent.click(await screen.findByRole("tab", { name: t("pluginPage.tab.rules") }));
+  const row = screen.getByText(t(rule)).closest("tr")!;
+  fireEvent.click(within(row).getByRole("button", { name: t("pluginPage.ruleSettings") }));
+  expect(screen.getByRole("tab", { name: t("pluginPage.tab.settings"), selected: true })).toBeTruthy();
+  const field = await screen.findByRole("spinbutton", { name: t(label) });
+  expect(document.activeElement).toBe(field);
+  expect(field.closest("details")?.open ?? false).toBe(advanced);
+});
+
 it("renders nested workstation policy controls without a JSON editor", async () => {
   settings = { plugin_id: "sli.workstations", schema: workstations.settings as unknown as SettingsSchema,
     rules: workstations.rules, sources: {}, values: { "workstations.evidence_retention_days": 90, "workstations.logon_policy": null } };
@@ -414,7 +431,8 @@ it("renders nested workstation policy controls without a JSON editor", async () 
   const retention = await screen.findByRole("spinbutton", { name: "Хранение процессов и USB, дней" });
   expect((retention as HTMLInputElement).value).toBe("90");
   expect(screen.queryByText(/Хранить доказательства/)).toBeNull();
-  fireEvent.click(await screen.findByRole("button", { name: "Задать часы" }));
+  expect(screen.getByRole("link", { name: "Задать часы" }).getAttribute("href")).toBe("/app/settings#working-time");
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки правила" }));
   expect(screen.getByRole("dialog", { name: "Вход вне разрешённого времени" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Настроить" }));
   fireEvent.click(screen.getByRole("button", { name: "Добавить запись" }));

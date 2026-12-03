@@ -1481,6 +1481,7 @@
   "plugins.sli.ad.settings.windows_auth.distributed_max_failures_per_account.help": "Include accounts with few failed attempts.",
   "plugins.sli.ad.rules.password_age.name": "Password age",
   "plugins.sli.ad.rules.inactivity.name": "Inactive accounts",
+  "plugins.sli.ad.rules.distributed_password_spray.name": "Distributed password spray review",
   "plugins.sli.file-audit.name": "File audit",
   "plugins.sli.file-audit.rules.file-audit.out-of-hours.name": "Actions outside working hours",
   "plugins.sli.file-audit.rules.file-audit.acl-review.name": "Access rights review",

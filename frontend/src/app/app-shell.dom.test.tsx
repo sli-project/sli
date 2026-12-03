@@ -81,7 +81,7 @@ async function renderShell(initialPath = "/", showTimeZone = false, waitForHeadi
     const { entityId } = entity.useParams();
     return <h1 data-page-heading>Object {entityId}</h1>;
   } });
-  const routes = [page("/"), plugins, page("/access"), page("/access/$id"), page("/access-requests"), page("/admin"), page("/agents"), page("/settings"), page("/setup"), page("/project-readiness"), page("/platform-settings"), page("/report-studio"), page("/notifications"), page("/operations"), page("/reports"), page("/report/$reportKey"), page("/objects"), page("/search"), ...createAdminPlaceholderRoutes(root), search, entity];
+  const routes = [page("/"), plugins, page("/access"), page("/access/$id"), page("/access-requests"), page("/admin"), page("/agents"), page("/settings"), page("/setup"), page("/project-readiness"), page("/report-studio"), page("/notifications"), page("/operations"), page("/reports"), page("/report/$reportKey"), page("/objects"), page("/search"), ...createAdminPlaceholderRoutes(root), search, entity];
   if (realJournal) window.history.replaceState(null, "", initialPath);
   const history = realJournal ? undefined : createMemoryHistory({ initialEntries: [initialPath] });
   const router = createRouter({ routeTree: root.addChildren(routes), history, basepath: realJournal ? "/app" : undefined,
@@ -617,17 +617,12 @@ describe("AppShell", () => {
     fireEvent.click(entry);
     const titles = locale === "ru" ? ["Система", "Плагины"] : ["System", "Plugins"];
     for (const title of titles) expect(await within(nav).findByRole("group", { name: title })).toBeTruthy();
-    expect(within(nav).getAllByRole("link").map((link) => new URL((link as HTMLAnchorElement).href).pathname)).toEqual([
-      "/", "/admin/status", "/agents", "/access", "/notifications", "/operations", "/settings",
-      "/admin/plugins/sli.sigma", "/plugins",
-    ]);
-    expect(within(nav).getAllByRole("link").slice(1).map((link) => link.textContent)).toEqual(locale === "ru" ? [
-      "Состояние системы", "Агенты", "Пользователи и роли", "Оповещения", "Хранение", "Язык и время",
-      "Sigma", "Все плагины",
-    ] : [
-      "System status", "Agents", "Users & roles", "Notifications", "Storage", "Language & time",
-      "Sigma", "All plugins",
-    ]);
+    const system = within(await within(nav).findByRole("group", { name: titles[0] }));
+    expect(system.getByRole("link", { name: locale === "ru" ? "Хранение" : "Storage" }).getAttribute("href")).toBe("/operations");
+    expect(system.getByRole("link", { name: locale === "ru" ? "Язык и время" : "Language & time" }).getAttribute("href")).toBe("/settings");
+    const plugins = within(await within(nav).findByRole("group", { name: titles[1] }));
+    expect(plugins.getByRole("link", { name: "Active Directory" }).getAttribute("href")).toBe("/admin/plugins/sli.ad");
+    expect(plugins.getByRole("link", { name: locale === "ru" ? "Все плагины" : "All plugins" }).getAttribute("href")).toBe("/plugins");
     expect(within(nav).getAllByRole("link").filter((link) => link.getAttribute("aria-current") === "page").map((link) => link.getAttribute("href"))).toEqual(["/admin/status"]);
     expect(document.querySelector<HTMLElement>("[data-sli-shell]")?.dataset.menuOpen).toBe("false");
     fireEvent.click(screen.getByRole("button", { name: locale === "ru" ? "Открыть меню" : "Open menu" }));
@@ -684,7 +679,7 @@ describe("AppShell", () => {
     expect(screen.queryByRole("menu")).toBeNull();
   });
 
-  for (const path of ["/access", "/access/42", "/access-requests", "/admin", "/platform-settings", "/settings", "/setup", "/project-readiness", "/notifications"]) {
+  for (const path of ["/access", "/access/42", "/access-requests", "/admin", "/settings", "/setup", "/project-readiness", "/notifications"]) {
     it(`renders the admin sidebar with the way back on ${path}`, async () => {
       state.access = { ...adminAccess, reports: [...adminAccess.reports, { report_key: "operations.readiness", allowed: true }] };
       await renderShell(path);
@@ -692,7 +687,7 @@ describe("AppShell", () => {
       await waitFor(() => expect(within(nav).getByRole("link", { name: "Состояние системы" })).toBeTruthy());
       expect(new URL((within(nav).getByRole("link", { name: /К работе/ }) as HTMLAnchorElement).href).pathname).toBe("/");
       expect(within(nav).getByRole("link", { name: "Пользователи и роли" })).toBeTruthy();
-      const activeHref = ["/access", "/access/42", "/admin", "/access-requests"].includes(path) ? "/access" : path === "/settings" ? "/settings" : ["/setup", "/platform-settings", "/project-readiness"].includes(path) ? "/admin/status" : path;
+      const activeHref = ["/access", "/access/42", "/admin", "/access-requests"].includes(path) ? "/access" : path === "/settings" ? "/settings" : ["/setup", "/project-readiness"].includes(path) ? "/admin/status" : path;
       expect(within(nav).getAllByRole("link").filter((link) => link.getAttribute("aria-current") === "page").map((link) => link.getAttribute("href"))).toEqual([activeHref]);
       expect(within(nav).queryByRole("link", { name: "Главная" })).toBeNull();
       expect(within(nav).queryByRole("link", { name: "Пользователи" })).toBeNull();

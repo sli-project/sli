@@ -66,7 +66,7 @@ export function setupSourceAction(action: SetupSourceAction, packId?: string, ag
 export function setupDestinationLabel(href: string): string {
   switch (href) {
     case "/admin/status": return t("shell.adminNav.status");
-    case "/platform-settings": return t("platformSettings.page.title");
+    case "/platform-settings": return t("plugins.ad");
     case "/operations": return t("shell.nav.operations");
     case "/plugins": return t("plugins.title");
     case "/agents": return t("agents.title");
