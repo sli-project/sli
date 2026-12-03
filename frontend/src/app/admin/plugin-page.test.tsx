@@ -355,7 +355,7 @@ it("renders checks with the saved values inside their sentences", async () => {
   expect(input).toHaveProperty("value", "90");
   expect(checks.getByText(/Пароль не менялся дольше/).querySelector("input")).toHaveProperty("value", "180");
   expect(checks.getByText(/Учётная запись не входила/).contains(input)).toBe(true);
-  const review = within(checks.getByText(/Проверка входов/));
+  const review = within(checks.getByText(/Подбор паролей с многих адресов/));
   for (const [key, value] of [["window_hours", "24"], ["min_accounts", "10"], ["min_sources", "5"], ["max_failures_per_account", "3"]]) {
     expect(review.getByRole("spinbutton", { name: t(`plugins.sli.ad.settings.windows_auth.distributed_${key}.label` as Parameters<typeof t>[0]) })).toHaveProperty("value", value);
   }

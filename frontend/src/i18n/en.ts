@@ -712,7 +712,7 @@ export const en: Record<MessageKey, string> = {
   "pluginPage.checks.inactivity": "Account has not signed in to the domain in more than {days} days",
   "pluginPage.checks.liveSpray": "Password guessing across accounts: failed sign-ins from one address target many accounts",
   "pluginPage.checks.liveSprayLabel": "Password guessing across accounts",
-  "pluginPage.checks.distributedReview": "Sign-in review: failures from at least {sources} sources against at least {accounts} accounts in {hours} hours, with at most {attempts} failures per counted account",
+  "pluginPage.checks.distributedReview": "Password guessing from many addresses: in {hours} hours, failed sign-ins from {sources} or more addresses against {accounts} or more accounts, at most {attempts} attempts each",
   "pluginPage.checks.adExclusions": "Skip password age and inactivity checks for:",
   "pluginPage.checks.file.outOfHours": "Files were accessed outside working hours",
   "pluginPage.checks.file.aclReview": "Access rights need review",

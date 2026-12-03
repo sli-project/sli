@@ -708,7 +708,7 @@ export const ru = {
   "pluginPage.checks.inactivity": "Учётная запись не входила в домен дольше {days} дней",
   "pluginPage.checks.liveSpray": "Подбор паролей по многим учётным записям: неудачные входы с одного адреса в разные учётные записи",
   "pluginPage.checks.liveSprayLabel": "Подбор паролей по многим учётным записям",
-  "pluginPage.checks.distributedReview": "Проверка входов: за {hours} ч неудачные входы с {sources} и более источников в {accounts} и более учётных записей, не больше {attempts} отказов на каждую учитываемую запись",
+  "pluginPage.checks.distributedReview": "Подбор паролей с многих адресов: за {hours} ч неудачные входы с {sources} и более адресов в {accounts} и более учётных записей, не больше {attempts} попыток в каждую",
   "pluginPage.checks.adExclusions": "Не проверять на возраст пароля и неактивность:",
   "pluginPage.checks.file.outOfHours": "С файлами работали вне рабочего времени",
   "pluginPage.checks.file.aclReview": "Нужно проверить права доступа",
