@@ -266,6 +266,7 @@ export type Bootstrap = {
   effective_role: "viewer" | "operator" | "admin";
   navigation: Array<{ id: string; label: string; path: string }>;
   api_time_contract: string;
+  server_time_zone?: string;
   access_model?: "composite_v4";
   capabilities?: string[];
   packages?: Array<{ key: string; name: string }>;

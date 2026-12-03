@@ -20,10 +20,7 @@ import { DEFAULT_TIME_ZONE, TimeZoneContext } from "../shared/time-zone";
 import { isValidTimeZone } from "../shared/date-time";
 export { DEFAULT_TIME_ZONE, useTimeZone } from "../shared/time-zone";
 
-const storedTimeZone = () => {
-  const stored = localStorage.getItem("sli.timeZone");
-  return stored || DEFAULT_TIME_ZONE;
-};
+const storedTimeZone = () => localStorage.getItem("sli.timeZone") || "host";
 
 type EffectiveAccessState = Awaited<ReturnType<typeof api.v4Access>> | undefined;
 const EffectiveAccessContext = createContext<EffectiveAccessState>(undefined);
@@ -54,7 +51,8 @@ function ShellContent() {
   const location = useLocation();
   const { history } = useRouter();
   const { openModal, toast } = useOverlays();
-  const [timeZone, setStoredTimeZone] = useState(storedTimeZone);
+  const [timeZonePreference, setStoredTimeZone] = useState(storedTimeZone);
+  const timeZone = timeZonePreference === "host" ? bootstrap.data?.server_time_zone ?? DEFAULT_TIME_ZONE : timeZonePreference;
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const sidebarRef = useRef<HTMLElement | null>(null);
   const mobileMenuButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -172,7 +170,7 @@ function ShellContent() {
   }, [location.pathname]);
   const username = access.data?.subject.username ?? bootstrap.data?.principal?.username ?? t("shell.user.default");
   const initials = username.split(/[ ._-]+/).filter(Boolean).slice(0, 2).map((part) => part[0]?.toUpperCase()).join("") || "?";
-  return <WorkspacePeriodContext.Provider value={{ period, setPeriod }}><TimeZoneContext.Provider value={{ timeZone, setTimeZone }}><EffectiveAccessContext.Provider value={access.data}><AccessRequestContext.Provider value={{ error: access.error, isFetching: access.isFetching, retry: () => { void access.refetch(); } }}><AccessStatusContext.Provider value={access.isError ? "отказ" : access.data ? "получены" : "загружается"}>
+  return <WorkspacePeriodContext.Provider value={{ period, setPeriod }}><TimeZoneContext.Provider value={{ timeZone, timeZonePreference, setTimeZone }}><EffectiveAccessContext.Provider value={access.data}><AccessRequestContext.Provider value={{ error: access.error, isFetching: access.isFetching, retry: () => { void access.refetch(); } }}><AccessStatusContext.Provider value={access.isError ? "отказ" : access.data ? "получены" : "загружается"}>
     <a className="sli-ds-skip-link" href="#main">{t("shell.skip")}</a><IconSprite/>
     <div className="sli-ds-shell" data-sli-shell data-menu-open={mobileMenuOpen}>
       <aside className="sli-ds-shell__sidebar" aria-label={t("shell.sidebar.aria")} ref={sidebarRef}>

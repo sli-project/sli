@@ -205,7 +205,7 @@ describe("AppShell", () => {
   );
 
   const placeholderPages = [
-    ["/admin/language-time", "Язык и время", "Language & time"],
+    ["/admin/language-time", "Общие", "General"],
   ];
   it.each((["ru", "en"] as const).flatMap((locale) => placeholderPages.map(([path, ru, en]) => [locale, path, locale === "ru" ? ru : en] as const)))("shows an honest development placeholder in %s on %s", async (locale, path, title) => {
     setLocaleQuiet(locale);
@@ -311,7 +311,7 @@ describe("AppShell", () => {
     await user.click(profile);
     const menu = within(screen.getByRole("menu"));
     const change = menu.getByRole("menuitem", { name: "Сменить пароль" });
-    expect(menu.getByRole("menuitem", { name: "Язык и время" }).compareDocumentPosition(change))
+    expect(menu.getByRole("menuitem", { name: "Общие" }).compareDocumentPosition(change))
       .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     expect(change.compareDocumentPosition(menu.getByRole("menuitem", { name: "Выйти из системы" })))
       .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
@@ -619,7 +619,7 @@ describe("AppShell", () => {
     for (const title of titles) expect(await within(nav).findByRole("group", { name: title })).toBeTruthy();
     const system = within(await within(nav).findByRole("group", { name: titles[0] }));
     expect(system.getByRole("link", { name: locale === "ru" ? "Хранение" : "Storage" }).getAttribute("href")).toBe("/operations");
-    expect(system.getByRole("link", { name: locale === "ru" ? "Язык и время" : "Language & time" }).getAttribute("href")).toBe("/settings");
+    expect(system.getByRole("link", { name: locale === "ru" ? "Общие" : "General" }).getAttribute("href")).toBe("/settings");
     const plugins = within(await within(nav).findByRole("group", { name: titles[1] }));
     expect(plugins.getByRole("link", { name: "Active Directory" }).getAttribute("href")).toBe("/admin/plugins/sli.ad");
     expect(plugins.getByRole("link", { name: locale === "ru" ? "Все плагины" : "All plugins" }).getAttribute("href")).toBe("/plugins");
@@ -644,14 +644,14 @@ describe("AppShell", () => {
     expect(within(nav).queryByRole("link", { name: "Агенты" })).toBeNull();
   });
 
-  it.each(["ru", "en"] as const)("opens Language & time from the user menu in %s", async (locale) => {
+  it.each(["ru", "en"] as const)("opens General from the user menu in %s", async (locale) => {
     setLocaleQuiet(locale);
     state.access = adminAccess;
     await renderShell();
     const profile = await screen.findByRole("button", { name: "admin.user" });
     fireEvent.click(profile);
     const menu = within(screen.getByRole("menu"));
-    const link = menu.getByRole("menuitem", { name: locale === "ru" ? "Язык и время" : "Language & time" });
+    const link = menu.getByRole("menuitem", { name: locale === "ru" ? "Общие" : "General" });
     expect(link.getAttribute("href")).toBe("/settings");
     expect(menu.queryByRole("menuitem", { name: locale === "ru" ? "Оповещения" : "Notifications" })).toBeNull();
     expect(menu.queryByRole("menuitemradio", { name: /Русский|English/ })).toBeNull();
@@ -659,7 +659,7 @@ describe("AppShell", () => {
     fireEvent.click(link);
     await waitFor(() => expect(profile.getAttribute("aria-expanded")).toBe("false"));
     const nav = within(screen.getByRole("navigation", { name: locale === "ru" ? "Разделы" : "Sections" }));
-    const settings = nav.getByRole("link", { name: locale === "ru" ? "Язык и время" : "Language & time" });
+    const settings = nav.getByRole("link", { name: locale === "ru" ? "Общие" : "General" });
     expect(settings.getAttribute("aria-current")).toBe("page");
     const icon = (label: string) => nav.getByRole("link", { name: label }).querySelector("use")?.getAttribute("href");
     expect(icon(locale === "ru" ? "Оповещения" : "Notifications")).not.toBe(icon(locale === "ru" ? "Агенты" : "Agents"));
