@@ -13,6 +13,7 @@ import { selectedDomain } from "./domain-navigation";
 import { agentCounts, useAgentSetup } from "./admin/agent-state";
 import { PageHeaderContext } from "../design-system/PageHeader";
 import { HeaderSearch } from "./HeaderSearch";
+import { ChangePasswordForm } from "./ChangePasswordForm";
 import { defaultWorkspacePeriod, readWorkspacePeriod, WorkspacePeriodContext, workspacePeriodSearch } from "./workspace-period";
 
 import { DEFAULT_TIME_ZONE, TimeZoneContext } from "../shared/time-zone";
@@ -52,12 +53,13 @@ function ShellContent() {
   const queryClient = useQueryClient();
   const location = useLocation();
   const { history } = useRouter();
-  const { toast } = useOverlays();
+  const { openModal, toast } = useOverlays();
   const [timeZone, setStoredTimeZone] = useState(storedTimeZone);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const sidebarRef = useRef<HTMLElement | null>(null);
   const mobileMenuButtonRef = useRef<HTMLButtonElement | null>(null);
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
+  const profileButtonRef = useRef<HTMLButtonElement | null>(null);
   const previousPathnameRef = useRef(location.pathname);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [theme, setThemeState] = useState<ThemePreference>(storedTheme);
@@ -103,11 +105,15 @@ function ShellContent() {
   });
   const setTimeZone = (value: string) => { localStorage.setItem("sli.timeZone", value); setStoredTimeZone(value); };
   const capabilities = new Set(access.data?.capabilities ?? bootstrap.data?.capabilities ?? []);
+  const checkPreviewPlugins = catalog.data?.navigation?.modules_preview === true && capabilities.has("operations.view");
+  const plugins = useQuery({ queryKey: ["plugins"], queryFn: api.plugins, enabled: checkPreviewPlugins, staleTime: 5_000, retry: false });
+  const session = (access.data?.subject.type ?? bootstrap.data?.principal?.type) === "session";
   const reports = access.data?.reports.filter((report) => report.allowed) ?? [];
   const navigation = useMemo(() => buildNavigation({
     reports: new Set(reports.map((report) => report.report_key)),
     capabilities,
-  }, catalog.data?.navigation), [access.data, bootstrap.data, catalog.data]);
+  }, catalog.data?.navigation, checkPreviewPlugins ? plugins.data?.items ?? [] : undefined),
+  [access.data, bootstrap.data, catalog.data, checkPreviewPlugins, plugins.data]);
   const adminSections = navigation.filter((section) => section.id === "operations" || section.id === "admin");
   const workSections = navigation.filter((section) => section.id !== "operations" && section.id !== "admin");
   const adminItems = adminSections.flatMap((section) => section.groups.flatMap((group) => group.items));
@@ -204,11 +210,16 @@ function ShellContent() {
           {t("shell.agentsStatus", { current: counts.online, total: counts.total })}
         </Link> : null}
         <div className="sli-ds-shell__profile" ref={profileMenuRef}>
-          <button type="button" className="sli-ds-button sli-ds-shell__control" aria-label={username} aria-haspopup="menu" aria-expanded={profileMenuOpen} onClick={() => setProfileMenuOpen((open) => !open)}>
+          <button type="button" className="sli-ds-button sli-ds-shell__control" aria-label={username} aria-haspopup="menu" aria-expanded={profileMenuOpen} ref={profileButtonRef} onClick={() => setProfileMenuOpen((open) => !open)}>
             <span aria-hidden="true" className="sli-ds-shell__avatar">{initials}</span><span className="sli-ds-shell__label-title" title={username}>{username}</span><Icon name="chevron-down"/>
           </button>
           {profileMenuOpen ? <div className="sli-ds-shell__menu" role="menu">
             <Link to="/settings" role="menuitem" className="sli-ds-button" data-variant="ghost" onClick={() => setProfileMenuOpen(false)}>{t("shell.adminNav.locale")}</Link>
+            {session ? <button type="button" className="sli-ds-button" data-variant="ghost" role="menuitem" onClick={() => {
+              profileButtonRef.current?.focus();
+              setProfileMenuOpen(false);
+              openModal({ title: t("shell.profile.changePassword"), body: <ChangePasswordForm timeZone={timeZone}/>, bodyOwnsForm: true, size: "compact" });
+            }}>{t("shell.profile.changePassword")}</button> : null}
             <div className="sli-ds-shell__menu-title" role="presentation">{t("shell.profile.theme.title")}</div>
             {THEME_PREFERENCES.map((value) => <button key={value} type="button" className="sli-ds-button" data-variant="ghost" role="menuitemradio" aria-checked={theme === value} data-theme-option={value} onClick={() => chooseTheme(value)}><span className="sli-ds-shell__menu-mark" aria-hidden="true">{theme === value ? <Icon name="check"/> : null}</span>{t(`shell.profile.theme.${value}` as MessageKey)}</button>)}
             <div className="sli-ds-shell__menu-sep" role="separator"/>

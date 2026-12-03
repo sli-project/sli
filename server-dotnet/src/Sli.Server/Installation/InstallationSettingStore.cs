@@ -27,10 +27,15 @@ public sealed partial class InstallationService
 
     async Task<JsonObject> ResolveAsync(string key, CancellationToken ct)
     {
-        var spec = InstallationSettings.Specs[key];
         JsonObject? row;
         try { row = await database.ReadAsync(async s => First(await s.QueryAsync("select value,updated_by,updated_at::text from platform_settings where key=@p0", ct, key)), ct); }
         catch (Exception e) when (e is NpgsqlException or InvalidOperationException) { row = null; }
+        return Resolve(key, row);
+    }
+
+    static JsonObject Resolve(string key, JsonObject? row)
+    {
+        var spec = InstallationSettings.Specs[key];
         string environment = Text(spec["environment"]);
         string? raw = row is not null ? Text(row["value"]) : environment.Length > 0 ? Environment.GetEnvironmentVariable(environment)?.Trim() : null;
         string source = row is not null ? "database" : !string.IsNullOrEmpty(raw) ? "environment" : spec.ContainsKey("default") ? "default" : "not_configured";
@@ -95,15 +100,14 @@ public sealed partial class InstallationService
     {
         string normalized = InstallationSettings.Normalize(key, raw);
         string actorName = ActorName(actor);
-        string? previous = Text((await ResolveAsync(key, ct))["value"]);
-        if (previous.Length == 0) previous = null;
         return await database.WriteAsync(async s =>
         {
+            await s.QueryAsync("select pg_advisory_xact_lock(hashtext(@p0))", ct, key);
+            var stored = First(await s.QueryAsync("select value from platform_settings where key=@p0 for update", ct, key));
+            var effective = Resolve(key, stored);
+            string? previous = Text(effective["source"]) == "not_configured" ? null : Text(effective["value"]);
             if (key is "workstations.logon_policy" or "ad.service_account_exceptions")
             {
-                await s.QueryAsync("select pg_advisory_xact_lock(hashtext(@p0))", ct, key);
-                var stored = First(await s.QueryAsync("select value from platform_settings where key=@p0 for update", ct, key));
-                previous = stored is null ? null : Text(stored["value"]);
                 if (key == "workstations.logon_policy") InstallationSettings.CheckPolicyVersion(normalized, previous);
                 else { previous ??= "[]"; normalized = InstallationSettings.AttributeExceptions(normalized, previous, actorName); }
             }
@@ -113,10 +117,25 @@ public sealed partial class InstallationService
                 insert into platform_settings(key,value,updated_by,updated_at) values(@p0,@p1,@p2,now())
                 on conflict(key) do update set value=excluded.value,updated_by=excluded.updated_by,updated_at=now()
                 """, ct, key, normalized, actorName);
-            var details = pluginId is null ? new JsonObject { ["previous"] = previous, ["value"] = normalized }
-                : new JsonObject { ["plugin_id"] = pluginId, ["key"] = key };
+            var change = new JsonObject { ["setting"] = key, ["previous"] = JournalValue(key, previous), ["value"] = JournalValue(key, normalized) };
+            if (key == "workstations.logon_policy") change["redacted"] = true;
+            var details = new JsonObject { ["plugin_id"] = pluginId, ["changes"] = new JsonArray(change) };
             await AuditAsync(s, actor, "platform_setting_update", "platform_setting", key, details, address, ct);
             return new JsonObject { ["key"] = key, ["previous"] = previous, ["value"] = normalized };
         }, ct);
+    }
+
+    static JsonNode? JournalValue(string key, string? value)
+    {
+        if (value is null || key == "workstations.logon_policy") return null;
+        if (key is "ad.service_account_exceptions" or "file_audit.excluded_accounts")
+            return JsonValue.Create(JsonNode.Parse(value)!.AsArray().Count);
+        if (key == "security.working_time")
+        {
+            var schedule = JsonNode.Parse(value)!.AsObject();
+            return new JsonObject(schedule.Where(entry => entry.Key is "timezone" or "weekdays" or "start" or "end")
+                .Select(entry => KeyValuePair.Create(entry.Key, entry.Value?.DeepClone())));
+        }
+        return JsonValue.Create(value);
     }
 }

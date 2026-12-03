@@ -262,7 +262,7 @@ export type EventsResponse = {
 
 export type Bootstrap = {
   api_version: "v1";
-  principal?: { username?: string; role?: string } | null;
+  principal?: { type?: string; username?: string; role?: string } | null;
   effective_role: "viewer" | "operator" | "admin";
   navigation: Array<{ id: string; label: string; path: string }>;
   api_time_contract: string;
@@ -1281,6 +1281,7 @@ export type StorageOverview = {
     disk_pressure?: { disk?: { used_bytes?: number; free_bytes?: number; used_human?: string; free_human?: string } };
     postgres_volume?: { mount_point: string; used_bytes: number; free_bytes: number } | null;
     postgres_volume_forecast_days?: number | null;
+    postgres_volume_full_at_utc?: string | null;
     retired_clickhouse_data?: boolean;
     footprint?: Pick<StorageFootprint, "components" | "backups">;
   };
@@ -2487,7 +2488,7 @@ export const api = {
   notificationWorkspace: (params: URLSearchParams) => request<import("./notification-types").NotificationWorkspace>(`/api/v1/notification-channels/workspace?${params}`),
   smtpSetupStatus: () => requestMutation<import("./notification-types").SmtpSetup>("/api/v1/notification-channels/smtp/setup/status", "POST", {}),
   smtpSetupSave: (body: import("./notification-types").SmtpSetupSave) => requestMutation<import("./notification-types").SmtpSetupResult>("/api/v1/notification-channels/smtp/setup/save", "POST", body),
-  telegramSetup: (action: "status" | "token" | "chats" | "bind" | "test", body: Record<string, string> = {}) => requestMutation<import("./notification-types").TelegramSetup>(`/api/v1/notification-channels/telegram/setup/${action}`, "POST", body),
+  telegramSetup: (action: "status" | "token" | "proxy" | "chats" | "bind" | "test", body: Record<string, string | boolean> = {}) => requestMutation<import("./notification-types").TelegramSetup>(`/api/v1/notification-channels/telegram/setup/${action}`, "POST", body),
   updateNotificationChannel: (kind: string, body: { enabled: boolean; tls_mode: string; secret_ref: string; revision: number }) => requestMutation<{ item: import("./notification-types").NotificationChannel }>(`/api/v1/notification-channels/${encodeURIComponent(kind)}`, "POST", body),
   saveNotificationSubscription: (id: string | null, body: import("./notification-types").NotificationSubscriptionSave) => requestMutation<{ item: import("./notification-types").NotificationSubscription }>(`/api/v1/notification-subscriptions${id ? `/${encodeURIComponent(id)}` : ""}`, "POST", body),
   notificationSchedules: () => request<{ items: import("./notification-types").NotificationSchedule[] }>("/api/v1/notification-subscriptions/schedules"),
@@ -2576,6 +2577,8 @@ export const api = {
   entityVpnSessions: (entityId: string, params: URLSearchParams) => request<EntityVpnSessions>(`/api/v1/entities/${encodeURIComponent(entityId)}/vpn-sessions?${params.toString()}`),
   adminUsers: () => request<AuthUserInventory>("/api/auth/users"),
   logout: () => requestMutation<{ status: "ok" }>("/api/auth/logout", "POST"),
+  changePassword: (body: { current_password: string; new_password: string; repeat_password: string }) =>
+    requestMutation<{ status: "ok" }>("/api/auth/change-password", "POST", body),
   createUser: (body: { username: string; password: string; role: string }) => requestMutation<{ item: unknown }>("/api/auth/users", "POST", body),
   updateUser: (id: number, body: { role?: string; is_active?: boolean }) => requestMutation<{ item: unknown }>(`/api/auth/users/${id}`, "POST", body),
   resetUserPassword: (id: number, password: string) => requestMutation<{ item: { id: number; username: string; sessions_revoked: boolean } }>(`/api/auth/users/${id}/password`, "POST", { password }),

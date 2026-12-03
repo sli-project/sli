@@ -98,7 +98,18 @@ public sealed class PlatformSettingsTests
         var audit = Assert.Single(writes, c => Audit(c.Sql)); Assert.Equal("platform_setting_update", audit.Args[2]);
         Assert.Equal("platform_setting", audit.Args[3]); Assert.Equal(key, audit.Args[4]);
         var details = JsonNode.Parse((string)audit.Args[5]!)!;
-        Assert.Equal(previous, details["previous"]?.GetValue<string>()); Assert.Equal(value, T(details["value"]));
+        var change = Assert.Single(details["changes"]!.AsArray())!;
+        Assert.Equal(key, T(change["setting"]));
+        if (key == "workstations.logon_policy")
+        {
+            Assert.True(change["redacted"]!.GetValue<bool>());
+            Assert.Null(change["previous"]); Assert.Null(change["value"]);
+        }
+        else
+        {
+            Assert.Equal(previous, change["previous"]?.GetValue<string>());
+            Assert.Equal(value, T(change["value"]));
+        }
         Assert.True(Array.FindIndex(writes, c => Upsert(c.Sql)) < Array.FindIndex(writes, c => Audit(c.Sql)));
         Assert.True(Audit(writes[^1].Sql)); Assert.Equal(1, database.Commits); Assert.Equal(0, database.Rollbacks);
         Assert.Equal(value, database.Settings[key]);
@@ -111,7 +122,7 @@ public sealed class PlatformSettingsTests
         await using var f = new InstallationFixture(); await f.StartAsync();
         var result = await f.SendAsync("POST", Prefix + "/" + Report, "{\"value\":\" Corp.Example.TEST \"}"); Assert.Equal(200, result.Status);
         Assert.Equal("corp.example.test", T(result.Body["item"]!["value"]));
-        var registration = f.Database.Calls.First(c => c.Write);
+        var registration = Assert.Single(f.Database.Calls, c => c.Write && c.Sql.StartsWith("select id from domains where lower(fqdn)="));
         Assert.StartsWith("select id from domains where lower(fqdn)=", registration.Sql);
         Assert.Equal(new object?[] { "corp.example.test" }, registration.Args);
         AssertChange(f.Database, Report, null, "corp.example.test");
@@ -124,7 +135,8 @@ public sealed class PlatformSettingsTests
         f.Database.Override = (sql, _) => sql.StartsWith("select id from domains", StringComparison.Ordinal) ? new JsonArray() : null;
         await f.StartAsync(); var result = await f.SendAsync("POST", Prefix + "/" + Report, "{\"value\":\"unknown.example.test\"}");
         Assert.Equal(400, result.Status); Assert.Equal("report_domain_not_registered", T(result.Body["error"]));
-        Assert.StartsWith("select id from domains", Assert.Single(f.Database.Calls, c => c.Write).Sql);
+        Assert.Contains(f.Database.Calls, c => c.Write && c.Sql.StartsWith("select id from domains", StringComparison.Ordinal));
+        Assert.DoesNotContain(f.Database.Calls, c => c.Write && (Upsert(c.Sql) || Audit(c.Sql)));
         Assert.Empty(f.Database.Settings); Assert.Equal(0, f.Database.Commits);
     }
 

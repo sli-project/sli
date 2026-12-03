@@ -18,6 +18,8 @@ export function agentAvailability(agent: AgentObservation | AgentItem) {
     if (agent.state === "disabled") return { state: "disabled" } as const;
     if (agent.connection === "never_seen" || agent.connection === "offline")
       return { state: "offline", since: agent.last_seen } as const;
+    if (agent.connection === "online" && agent.applied_policy_revision < agent.policy_revision &&
+        agent.windows_audit?.policy_revision !== agent.policy_revision) return { state: "online" } as const;
     const channels = agent.modules.flatMap((module) => module.channels)
       .filter((channel) => channel.state !== "disabled" && channel.state !== "paused");
     const stopped = channels.filter((channel) => channel.state === "error" &&
@@ -41,6 +43,12 @@ export function agentAvailability(agent: AgentObservation | AgentItem) {
 export function isSilentAgent(agent: AgentObservation | AgentItem) {
   const { state } = agentAvailability(agent);
   return state === "offline" || state === "silent";
+}
+
+export function isApplyingCollectionPolicy(agent: AgentItem) {
+  return agent.collection_policy !== undefined && agent.applied_policy_revision < agent.policy_revision
+    && agent.windows_audit?.policy_revision !== agent.policy_revision
+    && agentAvailability(agent).state === "online";
 }
 
 export function agentObservations(health: AgentCollectionHealth | null | undefined) {

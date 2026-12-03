@@ -21,6 +21,7 @@ public sealed class AuthAudit(IPostgresConnectionFactory connections) : IAuthAud
             ["logout"] = ("authentication", "auth.logout", null),
             ["initial_owner_claimed"] = ("access_management", "auth.initial_owner.claimed", "platform_owner"),
             ["initial_admin_password_changed"] = ("access_management", "auth.initial_admin_password.changed", "platform_owner"),
+            ["password_changed"] = ("access_management", "auth.password_changed", null),
             ["user_created"] = ("access_management", "auth.user.created", "user"),
             ["user_updated"] = ("access_management", "auth.user.updated", "user"),
             ["user_password_reset"] = ("access_management", "auth.user.password_reset", "user"),

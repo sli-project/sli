@@ -86,7 +86,7 @@ internal sealed class NotificationRepositoryStub : INotificationAdministrationRe
         Read(channelAudit ? "channel:test:enqueue" : "test:enqueue"); return Task.FromResult(new JsonObject { ["id"] = JobId, ["state"] = "pending", ["subscription_id"] = id, ["object_id"] = problem.ToString(),
             ["channel"] = "telegram", ["attempts"] = 0, ["result_code"] = null, ["created_at"] = "2026-01-01T00:00:00Z", ["updated_at"] = "2026-01-01T00:00:00Z", ["delivery_reason"] = "live", ["delay_minutes"] = 0 });
     }
-    public Task AuditSetupAsync(Principal actor, string kind, string op, string phase, CancellationToken ct) { Read(kind + ":" + op + ":" + phase); return Task.CompletedTask; }
+    public Task AuditSetupAsync(Principal actor, string kind, string op, string phase, CancellationToken ct, JsonArray? changes = null) { Read(kind + ":" + op + ":" + phase); return Task.CompletedTask; }
     public Task TelegramChannelAsync(Principal actor, bool enabled, string op, string phase, CancellationToken ct) { Read("telegram:" + op + ":" + phase); Enabled = enabled; Revision++; return Task.CompletedTask; }
     public Task<JsonObject?> LatestTelegramTestAsync(long user, CancellationToken ct) { Read("test:latest"); return Task.FromResult<JsonObject?>(null); }
     public Task<JsonObject> SmtpStatusAsync(Func<JsonObject, Task<JsonObject>> read, CancellationToken ct) { Read("smtp:status:locked"); return read(Channel("smtp")); }

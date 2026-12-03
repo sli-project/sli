@@ -86,6 +86,22 @@ public sealed class AdInventoryTests
         Assert.DoesNotContain(rows, row => AdJson.Text(row, "control_id") == "password.minimum_age" && AdJson.Text(row, "qualification") == "passed");
     }
 
+    [Fact] public void Saved_password_limit_rechecks_the_same_observation()
+    {
+        var entity = new JsonObject {
+            ["entity_id"] = 7L, ["entity_type"] = "password_policy", ["domain_name"] = "example.test",
+            ["source_section"] = "domain_posture", ["observed_at_utc"] = "2026-11-22T01:45:00Z",
+            ["record"] = """{"attributes":{"password_max_age":"90.00:00:00"}}"""
+        };
+        var before = Assert.Single(AdInfrastructure.Compose([entity], new(), 180));
+        var after = Assert.Single(AdInfrastructure.Compose([entity], new(), 60));
+        Assert.Equal("passed", before.Text("qualification"));
+        Assert.Equal("failed", after.Text("qualification"));
+        Assert.Contains("60", after.Text("expected_condition")!);
+        Assert.Equal(before.Text("actual_value"), after.Text("actual_value"));
+        Assert.Equal(before.Text("observed_at_utc"), after.Text("observed_at_utc"));
+    }
+
     [Fact] public void Infrastructure_preserves_the_os_version_without_a_requirement()
     {
         var entity = new JsonObject {

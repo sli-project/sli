@@ -1,5 +1,7 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Npgsql;
+using Sli.Server.Access.Administration;
 
 namespace Sli.Server.Agents.Control;
 
@@ -17,6 +19,19 @@ public interface IAgentControlAudit
 
 public sealed class AgentControlAudit : IAgentControlAudit
 {
+    internal static Task AppendSettingsAsync(NpgsqlTransaction tx, string actor, Guid agentId, JsonObject agent,
+        JsonArray changes, CancellationToken ct, string? module = null)
+    {
+        var parts = actor.Split(':', 2);
+        if (changes.Count == 0 || parts.Length != 2 || parts[0] is not ("session" or "api_key")
+            || !long.TryParse(parts[1], out long user) || user <= 0) return Task.CompletedTask;
+        string? host = agent["registration_host_name"]?.GetValue<string>() ?? agent["instance_name"]?.GetValue<string>();
+        var details = new JsonObject { ["object_name"] = host?[..Math.Min(host.Length, 253)],
+            ["module_id"] = module, ["changes"] = changes };
+        return AssignmentAudit.AppendEventAsync(tx, new AssignmentActor(parts[0], user), "agent_collection_update",
+            null, null, "agent", agentId.ToString(), null, details, null, ct);
+    }
+
     public async Task AppendAsync(NpgsqlConnection db, NpgsqlTransaction tx, string action, string actor, string target, object details, CancellationToken ct)
     {
         await using var query = new NpgsqlCommand("insert into sli_agent_audit(action,actor,target,details) values(@action,@actor,@target,@details::jsonb)", db, tx);

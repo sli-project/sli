@@ -152,6 +152,31 @@ public sealed class NotificationSetupTests
         Assert.Equal(new[] { "verify", "token" }, h.Client.Calls); Assert.False(h.Repository.Enabled);
         Assert.Empty(JsonNode.Parse(h.Files.Read("telegram.json"))!["recipients"]!.AsObject());
     }
+    [Fact] public async Task Saved_native_proxy_is_read_back_and_used_without_replacing_the_bot_or_recipient()
+    {
+        var files = new NotificationMemoryFiles();
+        files.Values["telegram.json"] = Encoding.UTF8.GetBytes("""{"base_url":"https://sli.invalid/app","recipients":{"7":"123"},"names":{"7":"Fixture chat"}}""");
+        files.Values["notification_telegram_token"] = Encoding.UTF8.GetBytes("1:synthetic");
+        var service = new NotificationSetupService(files, new NotificationBotStub(), "https://sli.invalid",
+            native: true, nativeProxy: "http://default.example.test:3128");
+        var status = J("""{"action":"status","user_id":7}""");
+        Assert.Equal("http://default.example.test:3128", (await service.HandleAsync(status, Ct))["proxy_url"]!.GetValue<string>());
+        var saved = await service.HandleAsync(J("""{"action":"proxy","user_id":7,"proxy_url":"http://new.example.test:8080"}"""), Ct);
+        Assert.Equal("http://default.example.test:3128", saved["previous_proxy_url"]!.GetValue<string>());
+        var readback = await service.HandleAsync(status, Ct);
+        Assert.Equal("http://new.example.test:8080", readback["proxy_url"]!.GetValue<string>());
+        Assert.Equal("Fixture chat", readback["chat_name"]!.GetValue<string>());
+        string? Get(string name) => name switch
+        {
+            "SLI_DEPLOYMENT_MODE" => "native",
+            "SLI_NOTIFICATION_PROXY" => "http://default.example.test:3128",
+            "SLI_NOTIFICATION_TELEGRAM_CONFIG_FILE" => "telegram.json",
+            "SLI_NOTIFICATION_TELEGRAM_TOKEN_FILE" => "notification_telegram_token",
+            _ => null
+        };
+        Assert.Equal("http://new.example.test:8080", TelegramSettingsReader.Read(7, Get, files.Read).Proxy);
+        Assert.Equal("telegram.json", Assert.Single(files.Writes));
+    }
     [Fact] public async Task ChatChoicesOnlyIncludePrivateStartAndAreUserBoundAndSingleUse()
     {
         await using var h = new NotificationHarness();

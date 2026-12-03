@@ -163,6 +163,41 @@ it("does not use journal errors reported before the current collection settings"
   expect(within(table).queryByText(/Нет доступа к журналу Security/)).toBeNull();
 });
 
+it("shows an unacknowledged collection change while the agent is still in contact", async () => {
+  const contact = new Date(Date.now() - 1000).toISOString();
+  const pending = { ...agent, last_seen: contact,
+    collection_policy: { state: "active", interval_seconds: 61, batch_size: 32, rate_limit_per_minute: 120, spool_max_bytes: 67108864 },
+    applied_policy_revision: 1, policy_revision: 2 } satisfies AgentItem;
+  const observation: AgentCollectionHealth["items"][number] = {
+    id: agent.id, host_id: agent.host_id, name: agent.host_name!, domains: [], href: "/app/agents",
+    state: "error", connection: "online", last_seen: contact, last_packet_at: null,
+    policy_revision: 2, applied_policy_revision: 1,
+    modules: [{ module_id: "sli.workstations", channels: [{ state: "error", failure_reason: "packet_missing",
+      channel: null, last_packet_at: null, last_import_at: null, import_lag_seconds: null, budget_seconds: 300 }] }],
+  };
+  state.setupStatus.mockResolvedValue({ agent_collection: { state: "error", items: [observation] } });
+  state.list.mockResolvedValue({ items: [pending] });
+  const { client } = mount();
+  const row = (await screen.findByText("fixture-host")).closest("tr")!;
+  const applying = "Применяется";
+  expect(within(row).getAllByText(applying)).toHaveLength(2);
+  expect(await screen.findByRole("button", { name: "Молчат 0" })).toBeTruthy();
+  expect(within(row).queryByText(t("systemStatus.action.agent"))).toBeNull();
+  const card = within(await openCard());
+  expect(card.getByText(applying)).toBeTruthy();
+  fireEvent.click(card.getByRole("button", { name: t("drawer.close") }));
+  const lastSeen = new Date(Date.now() - 301_000).toISOString();
+  state.setupStatus.mockResolvedValue({ agent_collection: { state: "error", items: [{ ...observation, last_seen: lastSeen, connection: "offline" }] } });
+  state.list.mockResolvedValue({ items: [{ ...pending, last_seen: lastSeen }] });
+  await act(async () => { await Promise.all([client.invalidateQueries({ queryKey: ["setup-status"] }),
+    client.invalidateQueries({ queryKey: ["admin-agents"] })]); });
+  await waitFor(() => {
+    const currentRow = screen.getByText("fixture-host").closest("tr")!;
+    expect(within(currentRow).getByText(t("systemStatus.action.agent"))).toBeTruthy();
+    expect(within(currentRow).queryByText(applying)).toBeNull();
+  });
+});
+
 it.each(["ru", "en"] as const)("shows the replaced version and confirms removal of the named computer (%s)", async (locale) => {
   setLocale(locale);
   const old = { ...agent, id: "00000000-0000-4000-8000-000000000003", status: "replaced", agent_version: "1.0.0", replacement_version: "1.1.0", server_id: 7 };

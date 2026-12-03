@@ -33,7 +33,7 @@ public interface INotificationAdministrationRepository
     Task<JsonObject> UpdateChannelAsync(Principal actor, string kind, JsonObject body, CancellationToken ct);
     Task<JsonObject> SaveSubscriptionAsync(Principal actor, string? id, JsonObject body, CancellationToken ct, bool channelAudit = false);
     Task<JsonObject> EnqueueAsync(Principal actor, string id, Guid problem, CancellationToken ct, bool channelAudit = false);
-    Task AuditSetupAsync(Principal actor, string kind, string operation, string phase, CancellationToken ct);
+    Task AuditSetupAsync(Principal actor, string kind, string operation, string phase, CancellationToken ct, JsonArray? changes = null);
     Task TelegramChannelAsync(Principal actor, bool enabled, string operation, string phase, CancellationToken ct);
     Task<JsonObject?> LatestTelegramTestAsync(long user, CancellationToken ct);
     Task<JsonArray> DiscoveredTelegramChatsAsync(string generation, CancellationToken ct);
@@ -135,8 +135,9 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
             values(@type,@actor,@action,@target,@key,'ok',@details::jsonb)
             """, ct, ("type", actor.Type.Length == 0 ? "local" : actor.Type), ("actor", actor.Id > 0 ? actor.Id : null),
             ("action", action), ("target", target), ("key", key), ("details", JsonSerializer.Serialize(details)));
-    private static Task SetupAudit(NpgsqlConnection db, NpgsqlTransaction tx, Principal actor, string kind, string operation, string phase, CancellationToken ct) =>
-        Audit(db, tx, actor, "notification_channel_update", "notification_channel", kind, new { kind, operation, phase }, ct);
+    private static Task SetupAudit(NpgsqlConnection db, NpgsqlTransaction tx, Principal actor, string kind, string operation,
+        string phase, CancellationToken ct, JsonArray? changes = null) =>
+        Audit(db, tx, actor, "notification_channel_update", "notification_channel", kind, new { kind, operation, phase, changes }, ct);
 
     public async Task<JsonArray> ChannelsAsync(CancellationToken ct)
     { await using var db = await database.OpenAsync(ct); return await Rows(db, null, ChannelStatus + " order by c.kind", ct); }
@@ -146,14 +147,18 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
     public async Task<JsonObject> UpdateChannelAsync(Principal actor, string kind, JsonObject body, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct); await using var tx = await db.BeginTransactionAsync(ct);
+        var previous = (await Rows(db, tx, "select enabled,tls_mode,secret_ref from notification_channels where kind=@kind for update",
+            ct, ("kind", kind))).FirstOrDefault()?.AsObject();
         var item = await Mutate(db, tx, """
             update notification_channels set enabled=@enabled,tls_mode=@tls,secret_ref=@secret,revision=revision+1,updated_at=clock_timestamp()
             where kind=@kind and revision=@revision returning *
             """, ct, ("enabled", NotificationInput.Boolean(body, "enabled")), ("tls", NotificationInput.Text(body, "tls_mode")),
             ("secret", NotificationInput.Text(body, "secret_ref")), ("kind", kind), ("revision", NotificationInput.Positive(body, "revision")))
             ?? throw new NotificationException("notification_channel_revision_conflict", 409);
-        await Audit(db, tx, actor, "notification_channel_update", "notification_channel", kind,
-            new { kind, revision = item["revision"]!.GetValue<long>(), changed_fields = new[] { "enabled", "tls_mode", "secret_ref" } }, ct);
+        var changes = AssignmentAudit.SettingsChanges(previous, item, "enabled", "tls_mode");
+        if (!JsonNode.DeepEquals(previous?["secret_ref"], item["secret_ref"]))
+            changes.Add(new JsonObject { ["setting"] = "secret_ref", ["secret"] = true });
+        await Audit(db, tx, actor, "notification_channel_update", "notification_channel", kind, new { changes }, ct);
         var status = (await Rows(db, tx, ChannelStatus + " where c.kind=@kind", ct, ("kind", kind)))[0]!.AsObject();
         await tx.CommitAsync(ct); return Project(status, ChannelFields);
     }
@@ -166,6 +171,9 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
         var key = id is null ? Guid.NewGuid() : NotificationInput.Id(id);
         long revision = id is null ? 0L : NotificationInput.Positive(body, "revision");
         await using var db = await database.OpenAsync(ct); await using var tx = await db.BeginTransactionAsync(ct);
+        var prior = id is null ? null : (await Rows(db, tx, "select " + SubscriptionFields +
+            " from notification_subscriptions where id=@id and revision=@revision for update",
+            ct, ("id", key), ("revision", revision))).FirstOrDefault()?.AsObject();
         JsonObject? row = null;
         if (id is not null && body.ContainsKey("minimum_severity"))
         {
@@ -191,8 +199,11 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
             update notification_outbox set state='cancelled',result_code='subscription_changed',lease_token=null,lease_until=null,
               updated_at=clock_timestamp() where subscription_id=@id and state in ('pending','sending','retry')
             """, ct, ("id", key));
-        if (subscriptionChanged)
-            await Audit(db, tx, actor, channelAudit ? "notification_channel_update" : "notification_subscription_update", channelAudit ? "notification_channel" : "notification", channelAudit ? "telegram" : key.ToString(), new { id = key, revision = row["revision"]!.GetValue<long>() }, ct);
+        if (subscriptionChanged && !channelAudit)
+        {
+            var changes = AssignmentAudit.SettingsChanges(prior, row, "channel", "recipient_user_id", "enabled");
+            await Audit(db, tx, actor, "notification_subscription_update", "notification", key.ToString(), new { channel, recipient, changes }, ct);
+        }
         if (body.ContainsKey("minimum_severity"))
         {
             string severity = NotificationInput.Text(body, "minimum_severity");
@@ -203,8 +214,8 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
                 """, ct, ("channel", channel), ("severity", severity), ("previous", previous))
                 ?? throw new NotificationException("notification_channel_revision_conflict", 409);
             if (severity != previous)
-                await Audit(db, tx, actor, "notification_channel_update", "notification_channel", channel,
-                    new { kind = channel, previous_minimum_severity = previous, minimum_severity = severity }, ct);
+                await Audit(db, tx, actor, "notification_subscription_update", "notification", key.ToString(),
+                    new { channel, recipient, changes = new[] { new { setting = "minimum_severity", previous, value = severity } } }, ct);
         }
         await tx.CommitAsync(ct); return Project(row, SubscriptionFields);
     }
@@ -233,13 +244,15 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
         await tx.CommitAsync(ct); return Project(row, JobFields);
     }
 
-    public async Task AuditSetupAsync(Principal actor, string kind, string operation, string phase, CancellationToken ct)
-    { await using var db = await database.OpenAsync(ct); await using var tx = await db.BeginTransactionAsync(ct); await SetupAudit(db, tx, actor, kind, operation, phase, ct); await tx.CommitAsync(ct); }
+    public async Task AuditSetupAsync(Principal actor, string kind, string operation, string phase, CancellationToken ct, JsonArray? changes = null)
+    { await using var db = await database.OpenAsync(ct); await using var tx = await db.BeginTransactionAsync(ct); await SetupAudit(db, tx, actor, kind, operation, phase, ct, changes); await tx.CommitAsync(ct); }
     public async Task TelegramChannelAsync(Principal actor, bool enabled, string operation, string phase, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct); await using var tx = await db.BeginTransactionAsync(ct);
+        var previous = (await Rows(db, tx, "select enabled from notification_channels where kind='telegram' for update", ct)).FirstOrDefault()?.AsObject();
         await Execute(db, tx, "update notification_channels set enabled=@enabled,revision=revision+1,updated_at=clock_timestamp() where kind='telegram'", ct, ("enabled", enabled));
-        await SetupAudit(db, tx, actor, "telegram", operation, phase, ct); await tx.CommitAsync(ct);
+        var changes = AssignmentAudit.SettingsChanges(previous, new JsonObject { ["enabled"] = enabled }, "enabled");
+        await SetupAudit(db, tx, actor, "telegram", operation, phase, ct, changes); await tx.CommitAsync(ct);
     }
     public async Task<JsonObject?> LatestTelegramTestAsync(long user, CancellationToken ct)
     {
@@ -270,8 +283,11 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
         try
         {
             long revision;
+            JsonObject previous;
             await using (var tx = await db.BeginTransactionAsync(ct))
             {
+                previous = (await Rows(db, tx, "select enabled,tls_mode from notification_channels where kind='smtp' for update", ct))
+                    .FirstOrDefault()?.AsObject() ?? throw NotificationException.Setup("smtp_setup_unavailable");
                 var row = await Mutate(db, tx, "update notification_channels set enabled=false,revision=revision+1,updated_at=clock_timestamp() where kind='smtp' and revision=@revision returning revision", ct,
                     ("revision", NotificationInput.Positive(metadata, "revision"))) ?? throw NotificationException.Setup("smtp_setup_conflict");
                 revision = row["revision"]!.GetValue<long>();
@@ -286,7 +302,9 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
                 await publish(revision);
                 await Execute(db, tx, "update notification_channels set enabled=@enabled,tls_mode=@tls,updated_at=clock_timestamp() where kind='smtp'", ct,
                     ("enabled", NotificationInput.Boolean(metadata, "enabled")), ("tls", NotificationInput.Text(metadata, "tls_mode")));
-                await SetupAudit(db, tx, actor, "smtp", "save", "completed", ct); await tx.CommitAsync(ct);
+                var changes = AssignmentAudit.SettingsChanges(previous, metadata, "enabled", "tls_mode");
+                foreach (var change in metadata["changes"]?.AsArray() ?? []) changes.Add(change?.DeepClone());
+                await SetupAudit(db, tx, actor, "smtp", "save", "completed", ct, changes); await tx.CommitAsync(ct);
             }
             return revision;
         }

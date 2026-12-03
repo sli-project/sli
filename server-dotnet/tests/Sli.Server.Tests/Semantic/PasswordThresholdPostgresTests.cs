@@ -487,6 +487,78 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
         await fixture.AssertNoSqlErrorsAsync(ct);
     }
 
+    [Theory]
+    [InlineData(false, 20, 20)]
+    [InlineData(true, 80, 0)]
+    public async Task Brute_force_retained_sample_can_omit_all_real_failures(bool includeUnknown,
+        long attempts, long copiedRealFailures)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var start = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()).AddMinutes(-30);
+        const string missing = "0xc0000064", wrongPassword = "0xc000006a";
+        const string account = "fixture-existing";
+
+        // Establish a history checkpoint so the next pass reads the entire
+        // admitted stream, including the opening burst outside its warm window.
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture,
+            await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: start.AddSeconds(-1),
+                eventKinds: [4624]), ct);
+        await PostCollectionPostgres.Sql(owner,
+            "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var scope = await Scope(worker, ct);
+        await Pass(runtime, worker, scope, PasswordAttacks.Brute, start.AddSeconds(-1), ct);
+
+        if (includeUnknown)
+            await AdmitBurst(0, 20, missing, "S-1-0-0", 2, 2);
+        await AdmitBurst(720, 20, wrongPassword, "S-1-5-21-100000001-200000002-300000003-1001", 3, 22);
+        if (includeUnknown)
+            await AdmitBurst(1440, 40, missing, "S-1-0-0", 4, 42);
+
+        // Process the history stream before running the live lane or expiry.
+        var through = start.AddSeconds(1480);
+        await Pass(runtime, worker, scope, PasswordAttacks.Brute, through, ct);
+        Assert.Equal(0, await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Brute,
+            through, ct, live: true));
+        var finding = Assert.Single(await Findings(owner, PasswordAttacks.Brute, ct));
+        Assert.Equal(account, finding.Facts.Text("account"));
+        Assert.Equal(attempts, finding.Facts.Number("attempts"));
+        await using var evidence = new NpgsqlCommand("""
+            select f.status, count(*),
+                   count(*) filter (where e.outcome->>'SubStatus'='0xc000006a'),
+                   count(*) filter (where e.outcome->>'SubStatus'='0xc0000064')
+            from public.findings f join public.finding_event_copies337 e on e.finding_id=f.id
+            where f.id=@id and e.event_kind=4625
+            group by f.id
+            """, owner);
+        evidence.Parameters.AddWithValue("id", finding.Id);
+        await using (var rows = await evidence.ExecuteReaderAsync(ct))
+        {
+            Assert.True(await rows.ReadAsync(ct));
+            Assert.Equal("new", rows.GetString(0));
+            Assert.Equal(includeUnknown ? 50 : 20, rows.GetInt64(1));
+            Assert.Equal(copiedRealFailures, rows.GetInt64(2));
+            Assert.Equal(includeUnknown ? 50 : 0, rows.GetInt64(3));
+        }
+        await fixture.AssertNoSqlErrorsAsync(ct);
+
+        async Task AdmitBurst(int second, int count, string subStatus, string sid, int sequence, int firstRecordId)
+        {
+            var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+                eventKinds: Enumerable.Repeat(4625, count).ToArray(),
+                nativeTimestamps: Enumerable.Range(second, count).Select(i => D.Stamp(start.AddSeconds(i))).ToArray(),
+                nativeAccounts: Enumerable.Repeat(account, count).ToArray(),
+                nativeTargetSids: Enumerable.Repeat(sid, count).ToArray(), nativeFailureSubStatus: subStatus,
+                registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
+                packetId: Guid.NewGuid(), sequence: sequence, firstRecordId: firstRecordId);
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+        }
+    }
+
     [Fact]
     public async Task Spray_publishes_130_accounts_and_survives_three_hours_and_restart()
     {

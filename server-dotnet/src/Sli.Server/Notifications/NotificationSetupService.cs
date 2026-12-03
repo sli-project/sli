@@ -95,11 +95,13 @@ public sealed class NotificationSetupService(INotificationSetupFiles files, INot
             }
             catch { throw NotificationException.Setup("telegram_setup_unavailable"); }
         }
-        if (native) config["proxy_url"] = nativeProxy;
-        try { NotificationInput.Proxy(config.ContainsKey("proxy_url") ? NotificationInput.Text(config, "proxy_url") : ""); }
+        try { EffectiveProxy(config); }
         catch { throw NotificationException.Setup("telegram_setup_unavailable"); }
         return config;
     }
+    private string EffectiveProxy(JsonObject config) => TelegramSettingsReader.ConfiguredProxy(
+        config.ContainsKey("proxy_url") ? JsonSerializer.SerializeToElement(config["proxy_url"]) : default, native ? nativeProxy : null);
+    private JsonNode ProxySetting(string proxy) => native ? new JsonObject { ["override"] = proxy } : JsonValue.Create(proxy)!;
     private void WriteTelegram(JsonObject config)
     { var bytes = Bytes(config); if (bytes.Length > 65536) throw NotificationException.Setup("telegram_setup_failed"); files.Publish("telegram.json", bytes); }
     private static string Name(JsonObject value) => string.Concat((value["first_name"]?.ToString() is { Length: > 0 } first ? first : value["username"]?.ToString() is { Length: > 0 } username ? username : "Telegram").EnumerateRunes().Take(128).Select(r => r.ToString()));
@@ -130,24 +132,42 @@ public sealed class NotificationSetupService(INotificationSetupFiles files, INot
                 var chat = config["recipients"]![key];
                 bool bound = chat is JsonValue v && v.TryGetValue<string>(out var s) && Regex.IsMatch(s, @"\A-?[1-9][0-9]{0,15}\z");
                 return new JsonObject { ["secret_set"] = files.Exists("notification_telegram_token"), ["chat_bound"] = bound,
-                    ["chat_name"] = config["names"]![key]?.DeepClone(), ["proxy_url"] = config["proxy_url"]?.DeepClone() ?? JsonValue.Create("") };
+                    ["chat_name"] = config["names"]![key]?.DeepClone(), ["proxy_url"] = EffectiveProxy(config) };
             }
             if (action is "token" or "verify")
             {
                 NotificationInput.Keys(body, body.ContainsKey("proxy_url") ? ["action", "user_id", "token", "proxy_url"] : ["action", "user_id", "token"]);
-                string proxy = NotificationInput.Proxy(native ? nativeProxy : body.ContainsKey("proxy_url") ? NotificationInput.Text(body, "proxy_url") : config["proxy_url"]?.GetValue<string>() ?? "");
+                string currentProxy = EffectiveProxy(config);
+                string proxy = body.ContainsKey("proxy_url") ? NotificationInput.Proxy(NotificationInput.Text(body, "proxy_url")) : currentProxy;
                 string token = Token(body);
                 var result = await bot.RequestAsync(token, "getMe", new(), proxy, ct);
                 if (result is not JsonObject info || info["is_bot"] is not JsonValue b || !b.TryGetValue<bool>(out var isBot) || !isBot) throw NotificationException.Setup("telegram_setup_protocol");
                 string name = Name(info);
                 if (action == "verify") return new JsonObject { ["bot_name"] = name };
-                WriteTelegram(new JsonObject { ["base_url"] = config["base_url"]!.DeepClone(), ["recipients"] = new JsonObject(), ["names"] = new JsonObject(), ["proxy_url"] = proxy });
+                var previousChat = config["names"]![key]?.DeepClone();
+                if (proxy != currentProxy) config["proxy_url"] = ProxySetting(proxy);
+                config["recipients"] = new JsonObject();
+                config["names"] = new JsonObject();
+                WriteTelegram(config);
                 files.Publish("notification_telegram_token", Encoding.UTF8.GetBytes(token)); candidates.Clear();
-                return new JsonObject { ["secret_set"] = true, ["bot_name"] = name };
+                return new JsonObject { ["secret_set"] = true, ["bot_name"] = name,
+                    ["previous_proxy_url"] = currentProxy, ["proxy_url"] = proxy, ["previous_chat_name"] = previousChat };
             }
             string saved = new UTF8Encoding(false, true).GetString(files.Read("notification_telegram_token")).TrimEnd('\r', '\n');
             Token(new JsonObject { ["token"] = saved });
             string generation = TelegramSettingsReader.BotGeneration(saved);
+            if (action == "proxy")
+            {
+                NotificationInput.Keys(body, "action", "user_id", "proxy_url");
+                string previous = EffectiveProxy(config);
+                string proxy = NotificationInput.Proxy(NotificationInput.Text(body, "proxy_url"));
+                if (proxy != previous)
+                {
+                    config["proxy_url"] = ProxySetting(proxy);
+                    WriteTelegram(config);
+                }
+                return new JsonObject { ["previous_proxy_url"] = previous, ["proxy_url"] = proxy };
+            }
             if (action == "chat_generation")
             {
                 NotificationInput.Keys(body, "action", "user_id");
@@ -177,9 +197,10 @@ public sealed class NotificationSetupService(INotificationSetupFiles files, INot
                 NotificationInput.Keys(body, "action", "user_id", "choice");
                 string choice = NotificationInput.Text(body, "choice");
                 if (!candidates.TryGetValue(user, out var pending) || pending.Generation != generation || time.GetUtcNow() >= pending.Expires || !pending.Choices.TryGetValue(choice, out var selected)) throw NotificationException.Setup("telegram_setup_failed");
+                var previousChat = config["names"]![key]?.DeepClone();
                 config["recipients"]![key] = selected.Chat; config["names"]![key] = selected.Name;
                 WriteTelegram(config); candidates.Remove(user);
-                return new JsonObject { ["chat_name"] = selected.Name, ["secret_set"] = true };
+                return new JsonObject { ["chat_name"] = selected.Name, ["secret_set"] = true, ["previous_chat_name"] = previousChat };
             }
             throw NotificationException.Setup("telegram_setup_failed");
         }

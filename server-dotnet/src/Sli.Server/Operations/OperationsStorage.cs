@@ -82,12 +82,15 @@ public sealed partial class OperationsService
             if (disk?[name + "_bytes"] is {} bytes)
             { measurements[name + "_bytes"] = Copy(bytes); measurements[name + "_human"] = Human(N(bytes)); }
         var postgresVolume = files.PostgresVolume();
+        double? forecastDays = files.HotRetentionDays is { } retention
+            ? DatabaseSizeHistory.VolumeForecastDays(files.DataRoot, now.UtcDateTime, postgresVolume, retention) : null;
         return new() { ["api_version"] = "v1", ["generated_at_utc"] = Generated, ["read_only"] = true,
             ["storage"] = new JsonObject {
                 ["agent_inbox_capacity"] = inboxLimits?.CapacityStatus(),
                 ["retired_clickhouse_data"] = OperatingSystem.IsLinux() && Directory.Exists("/srv/sli-db/clickhouse"),
                 ["postgres_volume"] = postgresVolume,
-                ["postgres_volume_forecast_days"] = DatabaseSizeHistory.VolumeForecastDays(files.DataRoot, now.UtcDateTime, postgresVolume),
+                ["postgres_volume_forecast_days"] = forecastDays,
+                ["postgres_volume_full_at_utc"] = forecastDays is >= 0 and < 14 ? Stamp(now.AddDays(forecastDays.Value)) : null,
                 ["disk_pressure"] = new JsonObject { ["disk"] = measurements },
                 ["footprint"] = new JsonObject { ["components"] = components,
                     ["backups"] = new JsonObject { ["last_backup_at_utc"] = Copy(footprint["backups"]?["last_backup_at_utc"]),

@@ -453,6 +453,7 @@ body { margin: 0; overflow-x: hidden; background: var(--sli-bg); color: var(--sl
 /* Modal and toasts */
 .sli-ds-modal { position: fixed; inset: 0; z-index: 70; display: grid; place-items: center; padding: var(--sli-space-4); background: var(--sli-overlay); }
 .sli-ds-modal__panel { width: min(640px, 100%); max-height: calc(100vh - 2 * var(--sli-space-4)); display: grid; overflow: hidden; border-radius: var(--sli-radius-lg); background: var(--sli-surface-1); color: var(--sli-text); box-shadow: var(--sli-shadow-2); }
+.sli-ds-modal__panel[data-size="compact"] { width: min(calc(var(--sli-field-max-width) + 2 * var(--sli-space-4)), 100%); }
 .sli-ds-modal__panel form { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-height: 0; }
 .sli-ds-modal__head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sli-space-3); padding: var(--sli-space-4); border-bottom: 1px solid var(--sli-border); }
 .sli-ds-modal__head h2 { margin: 0; font-size: var(--sli-text-lg); }

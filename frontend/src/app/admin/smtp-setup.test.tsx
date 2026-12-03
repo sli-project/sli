@@ -92,16 +92,29 @@ it("does not render raw provider errors or retain a failed password", async () =
 it("requires a first password and recipient mailbox before saving from zero", async () => {
   mock.status.mockResolvedValue({ ...status(), host: "", username: "", sender: "", secret_set: false, enabled: false,
     recipients: [{ user_id: 2, mailbox: "" }] });
-  mount(); await screen.findByLabelText(t("notify.smtp.host"));
+  const view = mount(); await screen.findByLabelText(t("notify.smtp.host"));
   expect(screen.getByPlaceholderText("smtp.example.test")).toBeTruthy();
-  expect(screen.getByText(t("notify.smtp.missing", { field: t("notify.smtp.host") }))).toBeTruthy();
   expect(screen.queryByText(/ID пользователя/)).toBeNull();
-  for (const [key, value] of [["host", "mail.example.test"], ["username", "test-login"], ["sender", "sender@example.test"]] as const)
+  const host = screen.getByLabelText(t("notify.smtp.host"));
+  fireEvent.change(host, { target: { value: "mail.example.test" } });
+  fireEvent.click(screen.getByRole("button", { name: t("notify.save") }));
+  for (const key of ["username", "password", "sender", "selfRecipient"] as const) {
+    const field = screen.getByLabelText(t(`notify.smtp.${key}`));
+    expect(field.getAttribute("aria-invalid")).toBe("true");
+    expect(document.getElementById(field.getAttribute("aria-describedby")!)).toBeTruthy();
+  }
+  expect(host).toHaveProperty("value", "mail.example.test");
+  expect(mock.save).not.toHaveBeenCalled();
+  for (const [key, value] of [["username", "test-login"], ["sender", "sender@example.test"]] as const)
     fireEvent.change(screen.getByLabelText(t(`notify.smtp.${key}`)), { target: { value } });
-  expect((screen.getByRole("button", { name: t("notify.save") }) as HTMLButtonElement).disabled).toBe(true);
   fireEvent.change(screen.getByLabelText(t("notify.smtp.password")), { target: { value: "synthetic-only-password" } });
   fireEvent.change(screen.getByLabelText(t("notify.smtp.selfRecipient")), { target: { value: "recipient@example.test" } });
-  expect((screen.getByRole("button", { name: t("notify.save") }) as HTMLButtonElement).disabled).toBe(false);
+  mock.status.mockResolvedValue({ ...status(), enabled: false, revision: 4 });
+  fireEvent.click(screen.getByRole("button", { name: t("notify.save") }));
+  expect(await screen.findByText(/^Сохранено в /)).toBeTruthy();
+  view.unmount();
+  mount();
+  expect(await screen.findByLabelText(t("notify.smtp.host"))).toHaveProperty("value", "mail.example.test");
 });
 
 it("preserves recipient identities while allowing an unconfigured secondary mailbox", async () => {
@@ -128,7 +141,8 @@ it("requires an explicit password and coherent save for legacy settings", async 
   mount(); await screen.findByLabelText(t("notify.smtp.host"));
 
   expect((screen.getByRole("button", { name: t("notify.sendTest") }) as HTMLButtonElement).disabled).toBe(true);
-  expect((screen.getByRole("button", { name: t("notify.save") }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: t("notify.save") }));
+  expect(screen.getByLabelText(t("notify.smtp.password")).getAttribute("aria-invalid")).toBe("true");
   fireEvent.change(screen.getByLabelText(t("notify.smtp.password")), { target: { value: "synthetic-only-password" } });
   fireEvent.click(screen.getByRole("button", { name: t("notify.save") }));
   await waitFor(() => expect(mock.save).toHaveBeenCalledOnce());

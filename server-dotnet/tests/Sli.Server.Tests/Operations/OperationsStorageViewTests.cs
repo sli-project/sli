@@ -65,6 +65,26 @@ public sealed class OperationsStorageViewTests
         finally { Directory.Delete(root, recursive: true); }
     }
 
+    [Theory]
+    [InlineData(47, null)]
+    [InlineData(26, 5.2)]
+    public void Forecast_caps_hot_growth_at_the_retention_plateau(long free, double? expected)
+    {
+        string root = Directory.CreateTempSubdirectory("sli-storage-test-").FullName;
+        try
+        {
+            var files = new LifecycleFiles(root);
+            var now = OperationsEndpointTests.Now.UtcDateTime;
+            static JsonObject Volume(long used, long free) => new()
+                { ["mount_point"] = "/fixture/history", ["total_bytes"] = used + free,
+                  ["used_bytes"] = used, ["free_bytes"] = free };
+            DatabaseSizeHistory.Record(files, now.AddDays(-1), 45, Volume(52, free + 5), 45, now.AddDays(-10));
+            DatabaseSizeHistory.Record(files, now, 50, Volume(57, free), 50, now.AddDays(-10));
+            Assert.Equal(expected, DatabaseSizeHistory.VolumeForecastDays(root, now, Volume(57, free), 16));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
     sealed class VolumeFiles(IConfiguration config) : OperationsFiles(config)
     {
         public string? MeasuredPath { get; private set; }
