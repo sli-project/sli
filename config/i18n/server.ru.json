@@ -783,6 +783,7 @@
   "notifications.problem.account_watch.action": "Что сделать сейчас: откройте проблему и проверьте, соответствует ли активность ожидаемой работе пользователя.",
   "notifications.message.test": "Проверочное сообщение SLI: оповещения работают.",
   "notifications.message.problem": "Проблема безопасности",
+  "notifications.message.resumed": "Возобновилось: {title}",
   "notifications.message.info": "Информационная",
   "notifications.message.account": "Учётная запись: {value}",
   "notifications.message.source": "Источник: {value}",

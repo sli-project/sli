@@ -41,7 +41,8 @@ public sealed record DetectionBatch(int Sources=0,int Jobs=0,int Failed=0)
 // Runs with the same restricted, non-pooled semantic login as PasswordProducer.
 public sealed class IdentityAttackProducer
 {
-    internal Task<int> RunAsync(IDetectionSql sql,JsonObject source,DateTimeOffset now,CancellationToken ct)=>DetectionProducer.RunIdentity(sql,source,now,ct);
+    internal Task<int> RunAsync(IDetectionSql sql, JsonObject source, DateTimeOffset now, CancellationToken ct, bool skipFreshKerberos = false) =>
+        DetectionProducer.RunIdentity(sql, source, now, ct, skipFreshKerberos: skipFreshKerberos);
 }
 public sealed class AttackPrecursorProducer
 {
@@ -57,11 +58,16 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
     internal async Task<DetectionBatch> RunOnceAsync(NpgsqlConnection db,CancellationToken ct,JsonArray? discovered,bool refreshImport,bool? live)
     {
         if(ct.IsCancellationRequested)return new();var diagnostics=new DetectionDiagnostics();D.Require(db.FullState==ConnectionState.Open,"detection_connection_not_idle");var sources=new List<(JsonObject Source,bool Identity)>();JsonObject importSummary=refreshImport?await RefreshImportSummary(db,ct):new();
-        bool passwordThresholds;
+        bool passwordThresholds, kerberosLive;
         JsonArray defaultSources;
         try { await using(var tx=await db.BeginTransactionAsync(ct)){
             var sql=new DetectionSql(db,tx,diagnostics);
-            passwordThresholds=(await sql.Rows("select to_regprocedure('public.password_threshold_pass418(jsonb,text,timestamptz)') is not null as enabled",ct)).Single()["enabled"]!.GetValue<bool>();
+            var schema = (await sql.Rows("""
+                select to_regprocedure('public.password_threshold_pass418(jsonb,text,timestamptz)') is not null as password_thresholds,
+                       to_regprocedure('public.read_live_kerberos530(jsonb,timestamptz,timestamptz)') is not null as kerberos_live
+                """, ct)).Single();
+            passwordThresholds = schema.Flag("password_thresholds");
+            kerberosLive = schema.Flag("kerberos_live");
             defaultSources = discovered ?? new JsonArray((await sql.Rows("select source from public.default_detection_sources()", ct)).ToArray());
             foreach(var row in defaultSources){var source=row!["source"]!.AsObject();var plugin=D.Text(source["scope"]?["plugin_id"]);if(plugin=="sli.windows.ad-dc" || live!=false && plugin=="sli.ad-snapshot")sources.Add((source,true));}
             if(live!=false)
@@ -69,6 +75,16 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
             importSummary=await ReadImportProgress(sql,ct);await tx.CommitAsync(ct);
         }}catch(OperationCanceledException)when(ct.IsCancellationRequested){throw;}
         catch(Exception error){diagnostics.Add(error);diagnostics.Write("detections");D.Require(db.FullState==ConnectionState.Open,"detection_session_lost");return new(0,0,1){FailureReasons=diagnostics.Counts,ImportSummary=importSummary};}
+        bool HasLiveKerberos(JsonObject source, bool identity) => kerberosLive && identity && source["scope"].Text("plugin_id") == "sli.windows.ad-dc";
+        async Task<int> RunKerberos(NpgsqlConnection connection, JsonObject source, DetectionDiagnostics sourceDiagnostics)
+        {
+            await using var tx = await connection.BeginTransactionAsync(ct);
+            var sql = new DetectionSql(connection, tx, sourceDiagnostics);
+            await sql.Execute("set local lock_timeout='1s'", ct);
+            int jobs = await RunIdentity(sql, source, DateTimeOffset.UtcNow, ct, kerberosLive: true);
+            await tx.CommitAsync(ct);
+            return jobs;
+        }
         async Task<int> Run(NpgsqlConnection connection,JsonObject source,bool identity,DetectionDiagnostics sourceDiagnostics) {
             int passwordJobs = 0;
             Exception? passwordFailure = null;
@@ -94,7 +110,7 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                 var lease = (await sql.Rows("select pg_try_advisory_xact_lock(hashtextextended(@key,0)) as acquired",
                     ct, ("key", key))).Single();
                 if (lease["acquired"]!.GetValue<bool>())
-                    jobs = identity ? await identities.RunAsync(sql, source, DateTimeOffset.UtcNow, ct)
+                    jobs = identity ? await identities.RunAsync(sql, source, DateTimeOffset.UtcNow, ct, skipFreshKerberos: HasLiveKerberos(source, identity))
                         : await precursors.RunAsync(sql, source, DateTimeOffset.UtcNow, ct);
                 sourceDiagnostics.Step = "source_commit";
                 await tx.CommitAsync(ct);
@@ -103,20 +119,35 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
             return jobs + passwordJobs;
         }
         if(Work is null || Runtime is null) {
-            var result=await RunSources(sources,(source,identity)=>Run(db,source,identity,diagnostics),()=>db.FullState==ConnectionState.Open,ct,diagnostics);
+            var result=await RunSources(sources, async (source, identity) =>
+            {
+                int kerberosJobs = live != false && HasLiveKerberos(source, identity) ? await RunKerberos(db, source, diagnostics) : 0;
+                return kerberosJobs + await Run(db, source, identity, diagnostics);
+            }, ()=>db.FullState==ConnectionState.Open,ct,diagnostics);
             return result with {ImportSummary=importSummary, DefaultSources=defaultSources};
         }
         int added=0,failed=0,completed=0;
         foreach(var (source,identity) in sources) {
-            var batch=await Work.Run("attack_source:"+PasswordJson.Hash(source["scope"])+":"+identity+":"+live,async()=>{
+            string key = PasswordJson.Hash(source["scope"]);
+            async Task<DetectionBatch> RunSource(Func<NpgsqlConnection, DetectionDiagnostics, Task<int>> run)
+            {
                 var sourceDiagnostics=new DetectionDiagnostics();
-                try { await using var sourceDb=await Runtime.OpenAsync(ct);int jobs=await Run(sourceDb,source,identity,sourceDiagnostics);return new DetectionBatch(1,jobs){Completed=1}; }
+                try { await using var sourceDb=await Runtime.OpenAsync(ct);int jobs=await run(sourceDb,sourceDiagnostics);return new DetectionBatch(1,jobs){Completed=1}; }
                 catch(OperationCanceledException)when(ct.IsCancellationRequested){throw;}
                 catch(Exception error)when(SemanticWork.ConnectionWait(error)){throw;}
                 catch(Exception error){sourceDiagnostics.Add(error);sourceDiagnostics.Write("detections");return new DetectionBatch(1,0,1){FailureReasons=sourceDiagnostics.Counts};}
-            },ct);
-            if(batch is null)continue;added+=batch.Jobs;failed+=batch.Failed;completed+=batch.Completed;
-            foreach(var (key,value) in batch.FailureReasons)for(int i=0;i<value!.GetValue<int>();i++)diagnostics.Add(new JsonObject{["reason"]=key});
+            }
+            // A long identity or password pass must not occupy the Kerberos source's work key.
+            var kerberos = live != false && HasLiveKerberos(source, identity)
+                ? await Work.Run("live_kerberos:" + key, () => RunSource((connection, diagnostic) => RunKerberos(connection, source, diagnostic)), ct)
+                : null;
+            var batch = await Work.Run($"attack_source:{key}:{identity}:{live}",
+                () => RunSource((connection, diagnostic) => Run(connection, source, identity, diagnostic)), ct);
+            added += (batch?.Jobs ?? 0) + (kerberos?.Jobs ?? 0);
+            failed += Math.Max(batch?.Failed ?? 0, kerberos?.Failed ?? 0);
+            completed += Math.Max(batch?.Completed ?? 0, kerberos?.Completed ?? 0);
+            foreach (var reason in (batch?.FailureReasons ?? []).Concat(kerberos?.FailureReasons ?? []))
+                for (int i = 0; i < reason.Value!.GetValue<int>(); i++) diagnostics.Add(new JsonObject { ["reason"] = reason.Key });
         }
         return new(sources.Count,added,failed){Completed=completed,FailureReasons=diagnostics.Counts,ImportSummary=importSummary,DefaultSources=defaultSources};
     }
@@ -292,14 +323,42 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
         bool snapshot=scope.PluginId=="sli.ad-snapshot";string query=snapshot?"select * from public.read_identity_attack_snapshot_v301(@scope::jsonb,@refs::bigint[])":"select * from public.read_identity_attack_events_v301(@scope::jsonb,@refs::bigint[])";
         var rows=await sql.Rows(query,ct,("scope",scope.Document),("refs",refs));return snapshot?DetectionNative.Snapshots(scope,rows):DetectionNative.ParseEvents(scope,rows,true);
     }
-    internal static async Task<int> RunIdentity(IDetectionSql sql,JsonObject source,DateTimeOffset now,CancellationToken ct)
+    internal static async Task<int> RunIdentity(IDetectionSql sql,JsonObject source,DateTimeOffset now,CancellationToken ct,
+        bool kerberosLive = false, bool skipFreshKerberos = false)
     {
         var scope=PasswordScope.Read(source["scope"]);bool snapshot=scope.PluginId=="sli.ad-snapshot";var policy=new IdentityAttackPolicy();var enabled=new HashSet<string>();
-        foreach(var rule in IdentityAttacks.Rules.Keys.Where(r=>(r=="qw.ad-preauth-disabled")==snapshot))if(await Admit(sql,IdentityAttacks.PolicyDefinition(scope,rule,policy),ct))enabled.Add(rule);
-        if(enabled.Count==0)return 0;var rows=await ReadIdentity(sql,scope,ct);var signals=snapshot?IdentityAttacks.EvaluateSnapshot(scope,rows,now,policy):IdentityAttacks.Evaluate(scope,rows,now,policy);int jobs=0;
-        foreach(var signal in signals.Where(s=>enabled.Contains(D.Text(s["rule_id"])))){
-            var episode=await sql.Rows("select public.identity_attack_episode_v301(@scope::jsonb,@rule,@entity,@at,@seed) as episode",ct,("scope",scope.Document),("rule",D.Text(signal["rule_id"])),("entity",D.Text(signal["entity_key"])),("at",D.Time(signal["occurred_at_utc"])),("seed",D.Text(signal["episode_key"])));
-            D.Require(episode.Count==1&&PasswordJson.Hex(D.Text(episode[0]["episode"])),"identity_attack_episode_invalid");signal["episode_key"]=episode[0]["episode"]!.DeepClone();await VerifyIdentity(sql,signal,ct);jobs+=await Enqueue(sql,signal,ct);
+        foreach (var rule in IdentityAttacks.Rules.Keys.Where(rule => kerberosLive ? IdentityAttacks.IsRoasting(rule)
+            : (rule == "qw.ad-preauth-disabled") == snapshot))
+        {
+            var definition = IdentityAttacks.PolicyDefinition(scope, rule, policy);
+            bool admitted = skipFreshKerberos && IdentityAttacks.IsRoasting(rule)
+                ? (await sql.Rows(LiveAdmission, ct, ("id", DetectionSignal.PolicyId(definition["source_selector"]!["execution"]!.AsObject())))).Single().Flag("enabled")
+                : await Admit(sql, definition, ct);
+            if (admitted) enabled.Add(rule);
+        }
+        if (enabled.Count == 0) return 0;
+        var fresh = now.AddMinutes(-5);
+        var rows = kerberosLive
+            ? DetectionNative.ParseEvents(scope, await sql.Rows("select * from public.read_live_kerberos530(@scope,@from,@through)", ct,
+                ("scope", scope.Document), ("from", fresh.AddSeconds(-policy.KerberoastSeconds)), ("through", now)), identity: true)
+            : await ReadIdentity(sql, scope, ct);
+        var signals = snapshot ? IdentityAttacks.EvaluateSnapshot(scope, rows, now, policy) : IdentityAttacks.Evaluate(scope, rows, now, policy);
+        int jobs = 0;
+        foreach (var signal in signals)
+        {
+            string rule = D.Text(signal["rule_id"]);
+            var at = D.Time(signal["occurred_at_utc"]);
+            if (!enabled.Contains(rule) || kerberosLive && at < fresh || skipFreshKerberos && IdentityAttacks.IsRoasting(rule) && at >= fresh)
+                continue;
+            if (!IdentityAttacks.IsRoasting(rule) || !(kerberosLive || skipFreshKerberos))
+            {
+                var episode = await sql.Rows("select public.identity_attack_episode_v301(@scope::jsonb,@rule,@entity,@at,@seed) as episode", ct,
+                    ("scope", scope.Document), ("rule", rule), ("entity", D.Text(signal["entity_key"])), ("at", at), ("seed", D.Text(signal["episode_key"])));
+                D.Require(episode.Count == 1 && PasswordJson.Hex(D.Text(episode[0]["episode"])), "identity_attack_episode_invalid");
+                signal["episode_key"] = episode[0]["episode"]!.DeepClone();
+            }
+            await VerifyIdentity(sql, signal, ct);
+            jobs += await Enqueue(sql, signal, ct);
         }return jobs;
     }
     internal static async Task VerifyIdentity(IDetectionSql sql,JsonObject signal,CancellationToken ct)

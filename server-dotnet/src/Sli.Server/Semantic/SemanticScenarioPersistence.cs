@@ -185,9 +185,18 @@ internal sealed partial class SemanticProduction
         var campaign = passwordThreshold || rule == "semantic.qw.audit-disabled"
             ? await CampaignFingerprint(session, job, ct) : null;
         if (campaign is not null) fingerprint = campaign;
+        bool kerberos = p.Policy.Source == "qw_signal" && Detections.IdentityAttacks.IsRoasting(p.Policy.Selector);
+        if (kerberos) fingerprint = await KerberosFindingFingerprint(session, p, sid, ct) ?? fingerprint;
         await session.QueryAsync("select pg_advisory_xact_lock(hashtextextended($1,0))", ct, fingerprint);
         var created = await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding7, ct, fingerprint, rule, scenario.Text("title"), scenario.Text("risk_class"), scenario.Number("confidence_score") / 100.0, scenario.Text("first_seen_utc"), scenario.Text("last_seen_utc"), actor, target, source, scenario.Text("explanation"), scenario.Text("explanation"), "Review the linked evidence and validate the security impact.");
         var finding = (await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding8, ct, fingerprint)).Single()!; if (finding.Text("rule_code") != rule) throw new InvalidDataException("finding_fingerprint_conflict"); long id = finding.Number("id");
+        if (kerberos && created.Count == 0)
+        {
+            if (SigmaProjection.At(finding, "first_seen_utc") < SigmaProjection.At(scenario, "first_seen_utc"))
+                findingFirst = finding.Text("first_seen_utc");
+            if (SigmaProjection.At(finding, "last_seen_utc") > SigmaProjection.At(scenario, "last_seen_utc"))
+                findingLast = finding.Text("last_seen_utc");
+        }
         if (!passwordThreshold && campaign is not null &&
             !string.Equals((await session.QueryAsync("select public.problem_campaign_route444($1,$2) as fingerprint", ct, job, id)).Single().Text("fingerprint"), campaign, StringComparison.Ordinal))
             throw new InvalidDataException("finding_campaign_conflict");
@@ -245,9 +254,15 @@ internal sealed partial class SemanticProduction
         bool legacyModule = rule is "semantic.qw.nps-denials" or "semantic.qw.file-decoy" or "semantic.qw.file-acl-broad-write";
         if (finding.Flag("transition_admission") && !legacyModule)
         {
-            if (canonicalPublication && (p.Policy.Source == "qw_signal" || p.DcCatalogEvidence is not null) &&
-                Notifications.ProblemNotification.IsTransition(created.Count > 0, false, finding.Text("status")!, finding.Text("severity")!, severity!))
-                await session.QueryAsync("select public.enqueue_problem_notification423($1,$2) as enqueued", ct, sid, job);
+            if (canonicalPublication && (p.Policy.Source == "qw_signal" || p.DcCatalogEvidence is not null))
+            {
+                bool resumed = finding.Flag("resume_admission") && Notifications.ProblemNotification.IsResumption(
+                    created.Count > 0, false, finding.Text("status")!, finding.Text("last_seen_utc"), p.At);
+                if (resumed)
+                    await session.QueryAsync("select public.enqueue_problem_notification530($1,$2,true) as enqueued", ct, sid, job);
+                else if (Notifications.ProblemNotification.IsTransition(created.Count > 0, false, finding.Text("status")!, finding.Text("severity")!, severity!))
+                    await session.QueryAsync("select public.enqueue_problem_notification423($1,$2) as enqueued", ct, sid, job);
+            }
         }
         else
         {
@@ -265,6 +280,23 @@ internal sealed partial class SemanticProduction
         return available.Single().Flag("available")
             ? (await session.QueryAsync("select public.problem_campaign_route444($1,null) as fingerprint", ct, job)).Single().Text("fingerprint")
             : null;
+    }
+
+    private static async Task<string?> KerberosFindingFingerprint(ISemanticSession session, SemanticProposal proposal, Guid scenario, CancellationToken ct)
+    {
+        string entity = proposal.Strict.Text("entity")!;
+        await session.QueryAsync("select pg_advisory_xact_lock(hashtextextended($1,0))", ct,
+            $"kerberos-account:{proposal.Partition}:{proposal.Policy.Kind}:{entity}");
+        return (await session.QueryAsync("""
+            select coalesce(
+                (select f.fingerprint from semantic_finding_publications p join findings f on f.id=p.finding_id
+                 where p.scenario_id=$1),
+                (select f.fingerprint from semantic_security_scenarios s
+                 join semantic_finding_publications p using(scenario_id) join findings f on f.id=p.finding_id
+                 where s.scenario_kind in ('qw.kerberoasting','qw.asrep-roasting') and s.scenario_kind=$2
+                   and s.partition_key=$3 and s.strict_keys_json->>'entity'=$4 and f.status not in ('closed','false_positive')
+                 order by s.last_seen_utc desc,s.scenario_id limit 1)) as fingerprint
+            """, ct, scenario, proposal.Policy.Kind, proposal.Partition, entity)).Single().Text("fingerprint");
     }
     private static async Task RecordScenarioIdentitySupersessions(ISemanticSession session, Guid scenario, CancellationToken ct)
     {

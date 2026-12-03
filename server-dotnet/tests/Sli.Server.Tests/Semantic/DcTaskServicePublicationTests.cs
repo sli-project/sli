@@ -243,7 +243,8 @@ public sealed class DcTaskServicePublicationTests
                 public.semantic_finding_in_domains_v265(f.id,array[1::bigint]),
                 public.semantic_finding_in_domains_v265(f.id,array[2::bigint]),
                 (select count(*) from public.notification_outbox j where j.publication_scenario_id=p.scenario_id
-                    and j.channel='telegram' and j.state='pending' and j.object_severity='high')
+                    and j.channel='telegram' and j.state='pending' and j.object_severity='high'
+                    and j.created_at-f.created_at between interval '0 seconds' and interval '30 seconds')
             from public.findings f join public.semantic_finding_publications p on p.finding_id=f.id
             order by f.rule_code
             """, owner);
