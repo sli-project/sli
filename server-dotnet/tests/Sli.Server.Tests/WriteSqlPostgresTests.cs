@@ -530,7 +530,19 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
             new { password = replacementPassword, repeat = replacementPassword });
         Assert.True(changed?["authenticated"]?.GetValue<bool>() is true);
         client.DefaultRequestHeaders.Remove("Cookie");
-        var signedIn = await Check("/api/auth/login", new { username = "platform-owner", password = replacementPassword });
+        using var ownerLogin = new StringContent(
+            System.Text.Json.JsonSerializer.Serialize(new { username = "platform-owner", password = replacementPassword }),
+            System.Text.Encoding.UTF8, "application/json");
+        using (var login = await client.PostAsync("/api/auth/login", ownerLogin, ct))
+        {
+            Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+            client.DefaultRequestHeaders.Add("Cookie", Assert.Single(login.Headers.GetValues("Set-Cookie")).Split(';')[0]);
+        }
+        const string ownPassword = "synthetic-own-password-C3!";
+        await Check("/api/auth/change-password",
+            new { current_password = replacementPassword, new_password = ownPassword, repeat_password = ownPassword });
+        client.DefaultRequestHeaders.Remove("Cookie");
+        var signedIn = await Check("/api/auth/login", new { username = "platform-owner", password = ownPassword });
         Assert.Equal("platform-owner", signedIn?["principal"]?["username"]?.GetValue<string>());
 
         var routes = host.Services.GetRequiredService<EndpointDataSource>().Endpoints.OfType<RouteEndpoint>()

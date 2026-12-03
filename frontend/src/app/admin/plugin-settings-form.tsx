@@ -57,18 +57,22 @@ function WorkstationScopeField({ id, field, value, onChange }: {
   </>;
 }
 
-function ReportDomainField({ id, label, value, onChange }: {
-  id: string; label: string; value: unknown; onChange: (value: string | null) => void;
+function ReportDomainField({ id, label, help, value, onChange }: {
+  id: string; label: string; help: string; value: unknown; onChange: (value: string) => void;
 }) {
   const domains = useQuery({ queryKey: ["setup-domains"], queryFn: api.setupDomains, retry: false });
   const options = domains.data?.items.filter(domain => !domain.is_archived).map(domain => ({ value: domain.fqdn, label: domain.fqdn })) ?? [];
-  const selected = typeof value === "string" ? value : "";
+  const first = options[0]?.value;
+  const selected = options.find(option => option.value === value)?.value ?? first;
   return <>
-    <label htmlFor={id}>{label}</label>
-    <Select label={label} id={id} value={selected} onChange={next => onChange(next || null)} options={[
-      { value: "", label: EMPTY_VALUE }, ...(selected && !options.some(option => option.value === selected)
-        ? [{ value: selected, label: selected, disabled: true }] : []), ...options,
-    ]}/>
+    {options.length > 1 ? <>
+      <label htmlFor={id}>{label}</label>
+      <Select label={label} id={id} value={selected} aria-describedby={help ? `${id}-help` : undefined} onChange={onChange} options={options}/>
+      {help ? <small id={`${id}-help`} className="sli-ds-muted">{help}</small> : null}
+    </> : <>
+      <small className="sli-ds-muted">{label}</small>
+      {first ? <span className="sli-ds-mono">{first}</span> : domains.isSuccess ? <span>{t("pluginPage.noActiveDomains")}</span> : null}
+    </>}
     {domains.isError ? <p role="alert">{t("pluginPage.domainsFailed")} <Button onClick={() => void domains.refetch()}>{t("state.retry")}</Button></p> : null}
   </>;
 }
@@ -190,6 +194,8 @@ export function PluginSettingsForm({ data, canEdit, only, omit }: {
   const fields = (advanced: boolean) => properties.filter(([, node]) => (node["x-group"] === "advanced") === advanced).map(([key, node], index) => {
     const label = text(node["x-label"], key);
     const id = `${prefix}-${advanced}-${index}`;
+    if (key === "reports.domain_fqdn") return <div className="sli-ds-field" key={key}><ReportDomainField
+      id={id} label={label} help={text(node["x-help"], "")} value={values[key]} onChange={value => edit(key, value)}/></div>;
     if (key === "file_audit.excluded_accounts") return <div className="sli-ds-field" key={key}><FileAuditAccounts
       values={Array.isArray(values[key]) ? values[key] as string[] : []} disabled={!canEdit || busy} onChange={value => edit(key, value)}/></div>;
     const editor = key === workstationLogonPolicyKey ? {
@@ -198,8 +204,7 @@ export function PluginSettingsForm({ data, canEdit, only, omit }: {
     const exceptions = key === "ad.service_account_exceptions" ? values[key] as Array<string | { sid: string }> : undefined;
     const accounts = new Map(exceptions?.map(entry => [typeof entry === "string" ? entry : entry.sid, entry]));
     return <div className="sli-ds-field" key={key}>
-      {key === "reports.domain_fqdn" ? <ReportDomainField id={id} label={label} value={values[key]} onChange={value => edit(key, value)}/>
-        : exceptions ? <>
+      {exceptions ? <>
           <label htmlFor={id}>{label}</label>
           <ServiceAccountsField id={id} value={[...accounts.keys()].join("\n")}
             onChange={next => edit(key, next ? next.split("\n").map(sid => accounts.get(sid) ?? sid) : [])}/>
