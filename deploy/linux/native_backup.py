@@ -18,7 +18,7 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 ROOT = Path('/var/backups/sli/native')
@@ -478,16 +478,19 @@ def capture(*, scheduled=False):
 
     with backup.backup_lock(ROOT):
         state = policy.read_policy()
-        if scheduled and state is not None and not state['enabled']:
+        manual = policy.manual_revision() if scheduled else None
+        if scheduled and manual is None and state is not None and not state['enabled']:
             return
         with native_host.administrative_lock():
             native_runtime.no_transaction()
             if state is None:
                 state = policy.load_or_migrate()
-        if scheduled and not state['enabled']:
+        if manual is not None:
+            require(manual == state['revision'], 'backup_settings_revision_conflict')
+        elif scheduled and not state['enabled']:
             return
         require(state.get('identity') is not None, 'native_backup_storage_unconfigured')
-        with policy.selected_storage(state, create=True) as (root, check):
+        with policy.capture_activity(), policy.selected_storage(state, create=True) as (root, check):
             return capture_locked(root, storage_check=check)
 
 
@@ -564,9 +567,13 @@ def capture_locked(root, *, writers_fenced=False, storage_check=None):
                     'content_checksums': backup.content_inventory(staging, check=inventory_progress())}
         backup.write_json(staging / 'manifest.json', manifest)
         if storage_check is not None:
+            verify(staging, stamp)
+            manifest['finished_at_utc'] = backup.utc_now().isoformat()
+            backup.write_json(staging / 'manifest.json', manifest)
             storage_check()
         staging.rename(final)
-        verify(final)
+        if storage_check is None:
+            verify(final)
         from deploy.linux.operation_wait import record_success
         record_success(DATA / 'backup-status/summary.json', 'capture', duration,
                        size=capture_size + manifest['size_bytes'])
@@ -576,11 +583,15 @@ def capture_locked(root, *, writers_fenced=False, storage_check=None):
         if not writers_fenced:
             publish_summary(root, warnings)
         return final
-    except Exception:
-        if storage_check is not None:
-            storage_check()
-        backup.write_json(root / 'last-result.json', {'schema_version': 1, 'status': 'failed',
-                                                     'backup_id': stamp, 'terminal': True})
+    except Exception as error:
+        from deploy.linux.native_backup_settings import record_capture_failure
+
+        # A detached or full volume can also prevent recording the result.
+        # Preserve the capture error even when the receipt cannot be written.
+        with suppress(OSError, RuntimeError):
+            if storage_check is not None:
+                storage_check()
+            record_capture_failure(root, stamp, error, regular=storage_check is not None)
         raise
 
 

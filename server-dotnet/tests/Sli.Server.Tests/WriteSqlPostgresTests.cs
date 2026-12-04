@@ -129,6 +129,9 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
         await seed.ExecuteNonQueryAsync(ct);
         using var backupSettingsSocket = new BackupSettingsEndpointTests.SocketExchange(
             """{"ok":true,"enabled":true,"path":"/mnt/synthetic-backup","revision":"r1","storage_status":"ready"}""" + "\n");
+        using var backupRunSocket = new BackupSettingsEndpointTests.SocketExchange(
+            """{"ok":true,"run":{"status":"running","started_at_utc":"2026-12-04T10:12:00Z"}}""" + "\n");
+        var backupSockets = new Queue<Stream>([backupSettingsSocket, backupRunSocket]);
         var catalogLog = new CatalogPollLogger(output);
         using var host = new WebApplicationFactory<Program>().WithWebHostBuilder(SafeTestEnvironment.ConfigureApiHost).WithWebHostBuilder(b => b
             .UseTestServer()
@@ -146,7 +149,7 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
             .ConfigureServices(s => {
                 s.RemoveAll<INotificationSetupClient>(); s.AddSingleton<INotificationSetupClient, SetupTransport>(); s.RemoveAll<AgentIssuingCa>(); s.AddSingleton(certificates.Ca);
                 s.RemoveAll<BackupSettingsClient>();
-                s.AddSingleton(new BackupSettingsClient(_ => ValueTask.FromResult<Stream>(backupSettingsSocket)));
+                s.AddSingleton(new BackupSettingsClient(_ => ValueTask.FromResult(backupSockets.Dequeue())));
                 s.AddSingleton(transportTrust);
                 s.AddSingleton<ILogger<AgentClientControlService>>(catalogLog);
             }));
@@ -156,9 +159,12 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
         using var client = new HttpClient(host.Server.CreateHandler(RawTarget)) { BaseAddress = new Uri("https://localhost") };
         client.DefaultRequestHeaders.Add("Cookie", "adlog_session=" + token);
         var failures = new List<string>(); var exercised = new List<(string Method, string Path)>();
-        async Task<JsonNode?> Check(string path, object body, int expected = 200, string method = "POST", string? error = null, HttpClient? asClient = null, HttpContent? content = null)
+        async Task<JsonNode?> Check(string path, object? body, int expected = 200, string method = "POST", string? error = null, HttpClient? asClient = null, HttpContent? content = null)
         {
-            using var request = new HttpRequestMessage(new HttpMethod(method), path) { Content = content ?? new StringContent(System.Text.Json.JsonSerializer.Serialize(body), System.Text.Encoding.UTF8, "application/json") };
+            using var request = new HttpRequestMessage(new HttpMethod(method), path) {
+                Content = content ?? (body is null ? null : new StringContent(System.Text.Json.JsonSerializer.Serialize(body),
+                    System.Text.Encoding.UTF8, "application/json"))
+            };
             using var response = await (asClient ?? client).SendAsync(request, ct);
             string raw = await response.Content.ReadAsStringAsync(ct); JsonNode? json = null;
             try { json = JsonNode.Parse(raw); } catch (System.Text.Json.JsonException) { }
@@ -198,10 +204,14 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
         client.DefaultRequestHeaders.Add("Origin", "https://localhost");
         var regularBackup = await Check("/api/v1/admin/backup-settings",
             new { enabled = true, path = "/mnt/synthetic-backup", revision = "0" }, method: "PUT");
+        var backupRun = await Check("/api/v1/admin/backups/run", null, 202);
         client.DefaultRequestHeaders.Remove("Origin");
         Assert.Equal("r1", regularBackup?["revision"]?.GetValue<string>());
         Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"action":"set","enabled":true,"path":"/mnt/synthetic-backup","revision":"0"}"""),
             JsonNode.Parse(backupSettingsSocket.Outgoing.ToArray())));
+        Assert.Equal("running", backupRun?["status"]?.GetValue<string>());
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"action":"run"}"""),
+            JsonNode.Parse(backupRunSocket.Outgoing.ToArray())));
         await Check("/api/plugins/sli.ad/settings", new { key = "ad.password_max_age_days", value = 30 }, method: "PUT");
         await Check("/api/v1/plugins/sli.ad", new { enabled = true, expected_revision = 1 });
         var definition = new { report_key = "studio.sql", name = "SQL report", owner = "fixture", purpose = "SQL contract", dataset_key = "entities.v2", fields = new[] { "id", "display_name" }, actions = new[] { "view" }, status = "published" };

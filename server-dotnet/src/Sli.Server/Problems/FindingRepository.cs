@@ -583,6 +583,15 @@ public sealed partial class ProblemRepository
         }
         await AttachKerberosFacts(tx, rows.OfType<JsonObject>().ToArray(), ct);
         if (!query.Compact) await AttachFileRansomFacts(tx, rows, query.Domains, ct);
+        if (query.FindingId is not null && !query.Compact && access.Fields("technical", "raw_evidence")
+            && rows.OfType<JsonObject>().FirstOrDefault(row => ProblemPresentation.IsSigmaProcessFinding(ProblemJson.Text(row["rule_code"]))) is { } process
+            && ProblemJson.Bool((await One(tx,
+                "select to_regprocedure('public.sigma_process_finding_command544(bigint,bigint[])') is not null as available", null, ct))?["available"]))
+        {
+            var command = await One(tx, "select public.sigma_process_finding_command544(@id,@domains::bigint[]) as command",
+                new() { ["id"] = ProblemJson.Long(process["id"]), ["domains"] = query.Domains }, ct);
+            process["sigma_process_command"] = command?["command"]?.DeepClone();
+        }
         await tx.CommitAsync(ct);
         var result = new JsonObject { ["generated_at_utc"] = ProblemJson.Iso(generated), ["status"] = "ok", ["source"] = "semantic_production_findings",
             ["state"] = runtimeState == "stale" ? "stale" : runtimeState is "inactive" or "unknown" ? "partial" : rows.Count > 0 ? "available" : "empty",

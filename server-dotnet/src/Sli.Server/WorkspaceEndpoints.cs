@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Sli.Server.Access;
 using Sli.Server.Access.Administration;
+using Sli.Server.Agents.SnapshotPublication;
 using Sli.Server.Auth;
 using Sli.Server.Domains;
 using Sli.Server.Infrastructure;
@@ -71,6 +72,7 @@ public static class WorkspaceEndpoints
         if (principal.Label is not null) identity["label"] = principal.Label;
         return new { principal = identity, effective_role = principal.Role,
             api_time_contract = "UTC ISO-8601; browser renders the selected local timezone",
+            server_time_zone = AdSnapshotSchedule.HostZone,
             navigation = projection.GetProperty("navigation"), access_model = "composite_v4",
             capabilities = projection.GetProperty("capabilities"), packages = projection.GetProperty("packages"),
             allowed_report_count = projection.GetProperty("allowed_report_count") };

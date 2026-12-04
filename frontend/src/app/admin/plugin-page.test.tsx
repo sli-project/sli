@@ -13,6 +13,7 @@ import workstations from "../../../../config/plugin_settings_schema/sli.workstat
 import workspaceDeclarations from "../../../../server-dotnet/src/Sli.Server/Workspace/declarations.json";
 import type { AgentCollectionHealth, PluginState } from "../../api/client";
 import type { PluginSettings, SettingsSchema } from "../../api/plugin-settings-types";
+import type { SigmaLiveRule } from "../../api/sigma-types";
 import { localeRuntime, setLocale, t } from "../../i18n";
 import { PluginPage } from "./plugin-page";
 import { validSetting } from "./plugin-settings-model";
@@ -30,6 +31,7 @@ let sigmaEnabled = true;
 let sigmaRulesAvailable = true;
 let sigmaReadFailed = false;
 let sigmaMatches = 4;
+let sigmaRule: Pick<SigmaLiveRule, "rule_id" | "title">;
 let radiusSources: Array<{ source_instance_id: string; source_state: string }>;
 let client: QueryClient;
 let pluginStates: Record<string, Partial<PluginState>>;
@@ -49,6 +51,7 @@ beforeEach(() => {
   pluginStates = {}; setupSources = []; agentCollection = undefined;
   setupDomains = [{ fqdn: "example.test" }];
   sigmaRulesAvailable = true; sigmaReadFailed = false; sigmaMatches = 4;
+  sigmaRule = { rule_id: "7b449a5e-1db5-4dd0-a2dc-4e3a67282538", title: "Hidden Local User Creation" };
   access.subject.coarse_role = "admin"; access.platform_owner = true;
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
   vi.spyOn(window, "confirm").mockReturnValue(true);
@@ -103,8 +106,7 @@ beforeEach(() => {
       if (sigmaReadFailed) return json({ error: "unexpected_error" }, 503);
       if (!sigmaRulesAvailable) return json({ rules: [] });
       if (method === "POST") sigmaEnabled = body.enabled;
-      return json({ rules: [{ rule_id: "7b449a5e-1db5-4dd0-a2dc-4e3a67282538",
-        title: "Hidden Local User Creation", level: "high", author: "SigmaHQ", license: "DRL-1.1",
+      return json({ rules: [{ ...sigmaRule, level: "high", author: "SigmaHQ", license: "DRL-1.1",
         source_uri: "https://example.test/rule", enabled: sigmaEnabled, matches_24h: sigmaMatches }] });
     }
     throw new Error(`Unexpected request ${method} ${path}`);
@@ -177,6 +179,37 @@ it("hides the Sigma matches column while all counts are zero", async () => {
   fireEvent.click(await screen.findByRole("tab", { name: "Правила" }));
   expect(await screen.findByRole("row", { name: /Создание скрытого локального пользователя/ })).toBeTruthy();
   expect(screen.queryByRole("columnheader", { name: t("security.sigma.live.matches") })).toBeNull();
+});
+
+it.each([
+  { locale: "ru" as const, rule_id: "ffa6861c-4461-4f59-8a41-578c39f3f23e", original: "LSASS Dump Keyword In CommandLine",
+    title: "Возможный дамп LSASS по командной строке", prerequisite: /с контроллеров домена.*Security 4688.*командной строкой/,
+    meaning: /не подтверждает создание дампа/ },
+  { locale: "en" as const, rule_id: "ffa6861c-4461-4f59-8a41-578c39f3f23e", original: "LSASS Dump Keyword In CommandLine",
+    title: "Possible LSASS Dump in Command Line", prerequisite: /Security 4688.*domain controllers.*command line/,
+    meaning: /does not confirm that a dump was created/ },
+  { locale: "ru" as const, rule_id: "89ca78fd-b37c-4310-b3d3-81a023f83936", original: "Schtasks Creation Or Modification With SYSTEM Privileges",
+    title: "Создание или изменение задания от имени SYSTEM", prerequisite: /с контроллеров домена.*Security 4688.*командной строкой/,
+    meaning: /не подтверждает успешное изменение задания/ },
+  { locale: "en" as const, rule_id: "89ca78fd-b37c-4310-b3d3-81a023f83936", original: "Schtasks Creation Or Modification With SYSTEM Privileges",
+    title: "Scheduled Task Creation or Modification as SYSTEM", prerequisite: /Security 4688.*domain controllers.*command line/,
+    meaning: /does not confirm that the task was created or changed/ },
+])("explains the $locale process rule $rule_id and keeps its existing toggle", async ({ locale, rule_id, original, title, prerequisite, meaning }) => {
+  setLocale(locale);
+  sigmaRule = { rule_id, title: original };
+  mount("sli.sigma");
+  const row = await screen.findByRole("row", { name: new RegExp(title) });
+  fireEvent.click(within(row).getByRole("button", { name: title }));
+  const card = screen.getByRole("dialog", { name: title });
+  expect(within(card).getByText(prerequisite)).toBeTruthy();
+  expect(within(card).getByText(meaning)).toBeTruthy();
+  expect(within(card).getByRole("link", { name: original }).getAttribute("href")).toBe("https://example.test/rule");
+  fireEvent.click(within(card).getByRole("button", { name: t("drawer.close") }));
+  fireEvent.click(within(row).getByRole("switch", { checked: true }));
+  await waitFor(() => expect(within(row).getByRole("switch", { checked: false })).toHaveProperty("disabled", false));
+  expect(requests.filter((request) => request.method === "POST")).toEqual([{
+    path: "/api/v1/semantic/sigma-live-rules", method: "POST", body: { rule_id, enabled: false },
+  }]);
 });
 
 it("keeps the directory source inventory on the AD Overview tab", async () => {
