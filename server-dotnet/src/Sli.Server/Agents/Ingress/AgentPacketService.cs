@@ -107,8 +107,9 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
         if (age < TimeSpan.FromMinutes(-5)) return Reject("agent_replay_window");
         var previous=await ledger.LatestAsync(envelope,ct);
         long lastSequence=previous?["sequence"]?.GetValue<long>() ?? 0;
+        bool aheadOfTip = envelope.Sequence - 1 > lastSequence;
         bool pastReplayWindow = age > TimeSpan.FromDays(7);
-        if (pastReplayWindow && !(canResend && envelope.Sequence - 1 > lastSequence))
+        if (pastReplayWindow && !(canResend && aheadOfTip))
         {
             // Only the next signed packet can move the transport tip. No events or delivery receipt are stored.
             bool known=envelope.ModuleId is "sli.heartbeat" or "sli.windows-eventlog" or AgentAdDcValidator.Live or AgentAdDcValidator.History
@@ -118,6 +119,7 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
         }
         bool transportGap=summary?["expiry_pending"]?.GetValue<bool>() == true && Follows(envelope,previous);
         if (transportGap && envelope.ContinuityState != "gap") return Reject("agent_reset_invalid");
+        bool markedTransportGap = transportGap || aheadOfTip && envelope.ContinuityState == "gap";
         JsonArray? rows=null; SnapshotPrepared? snapshot=null; JsonObject? workstationCurrent=null, hardware=null;
         if (envelope.ModuleId == "sli.heartbeat")
         {
@@ -208,7 +210,7 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
                 else
                 {
                     workstationCurrent=current["config"] as JsonObject ?? new JsonObject();
-                    rows=AgentWorkstationValidator.Validate(envelope,payload,selected,state.SourceHost ?? identity.HostId,transportGap && workstationScope is not null);
+                    rows=AgentWorkstationValidator.Validate(envelope,payload,selected,state.SourceHost ?? identity.HostId,markedTransportGap && workstationScope is not null);
                     if(workstationScope is not null && !WorkstationJournalAdmission.MatchesRows(workstationScope,rows))
                         return Reject("agent_workstations_packet_invalid");
                 }
@@ -235,7 +237,7 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
                 if (nativeActivity && !fileActivity)
                     return FileReject(Receipt.FileAuditActivityUnavailable,status:"retry_later");
                 rows=AgentFileAuditValidator.Validate(envelope,payload,policy,host,
-                    serverFileEventsOnly:nativeActivity,transportGap:transportGap);
+                    serverFileEventsOnly:nativeActivity,transportGap:markedTransportGap);
             }
             catch (ProtocolException e) { reason=e.Reason ?? Receipt.FileAuditInvalidPayload; }
             catch (Exception e) when (e is AgentException or InvalidOperationException or ArgumentException)
@@ -278,7 +280,7 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
         string? observation=null;
         JsonObject? sequenceGap=null;
         bool confirmedUnavailable=false;
-        if (envelope.Sequence > expected)
+        if (aheadOfTip)
         {
             if (envelope.ModuleId == "sli.heartbeat" && (envelope.CursorAfter.Strategy != "record_id" || envelope.CursorAfter.Token != envelope.Sequence.ToString(System.Globalization.CultureInfo.InvariantCulture))) return Reject("agent_heartbeat_invalid");
             var decision=await recovery.ObserveAsync(identity,envelope,previous,now,canResend,ct);
@@ -286,11 +288,12 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
             if (!decision.Authorized)
             {
                 var retry=Reject("agent_sequence_gap","retry_later");
-                if (!decision.ResendDue) return retry;
-                summary ??= new JsonObject();
-                var request=summary["sequence_resend"] as JsonObject;
-                if (request?["observation_id"]?.GetValue<string>() != observation)
+                var request=summary?["sequence_resend"] as JsonObject;
+                bool requestMatches = canResend && observation is not null && request?["observation_id"]?.GetValue<string>() == observation;
+                if (!decision.ResendDue && !requestMatches) return retry;
+                if (!requestMatches)
                 {
+                    summary ??= new JsonObject();
                     request=new JsonObject { ["observation_id"]=observation,["token"]=Guid.NewGuid().ToString("D") };
                     summary["sequence_resend"]=request;
                     await ledger.SaveSummaryAsync(envelope,summary,ct);
@@ -339,7 +342,7 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
         if (envelope.ModuleId==AgentAdDcValidator.History && await ledger.HistoryPendingAsync(identity.Id,ct))
             return Reject("agent_history_pending","retry_later");
         var receipt=AgentReceipt.Make(envelope,"committed",null,now);
-        if ((fileAudit || workstationScope is not null) && transportGap) receipt["transport_gap"]=true;
+        if ((fileAudit || workstationScope is not null) && markedTransportGap) receipt["transport_gap"]=true;
         if (sequenceGap is not null && fileAudit) receipt["sequence_gap"]=sequenceGap.DeepClone();
         string? quota=snapshot is null
             ? await AgentInboxQuota.CheckAsync(connection,transaction,envelope,payload,hardware is null ? rows : new JsonArray(),receipt,limits,diagnostics,ct)
