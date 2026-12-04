@@ -1612,10 +1612,12 @@ def restore_agents_unit(recovery):
 
 
 def refresh_server_certificate():
-    from deploy.linux import native_install as install
+    from deploy.linux import native_host as host, native_install as install
 
-    if install.refresh_tls() == 'legacy':
-        print(install.LEGACY_TLS_NOTICE, flush=True)
+    # The coordinator holds the backup operation lock and has fenced the API.
+    with host.administrative_lock():
+        if install.refresh_tls() == 'staged':
+            print(install.TLS_ROLLOVER_NOTICE, flush=True)
 
 
 def activate(journal, candidate):
@@ -1851,10 +1853,9 @@ def configure_package(release, version):
                              coordinator_sha256=hashlib.sha256(install.trusted(script)).hexdigest())
         journal.write()
     if run_service('configure-package', journal.path.name, [release, version]):
-        # The child writes to its journal. Also surface the legacy notice to APT.
-        key = install.OFFLINE_CA_DIRECTORY / 'tls_ca_key'
-        if not key.exists() and not key.is_symlink():
-            print(install.LEGACY_TLS_NOTICE, flush=True)
+        # The child writes to its journal. Also surface the rollover notice to APT.
+        if (install.SECRETS / 'tls_ca_next').exists():
+            print(install.TLS_ROLLOVER_NOTICE, flush=True)
         return
     with operation_lock(native.ROOT):
         try:

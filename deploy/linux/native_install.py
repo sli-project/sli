@@ -41,8 +41,9 @@ RECOVERY = Path("/var/lib/sli/recovery")
 SECRETS = Path("/etc/sli/secrets")
 SITE = Path("/etc/sli/site.toml")
 OFFLINE_CA_DIRECTORY = Path("/var/lib/sli-ca-offline")
-LEGACY_TLS_NOTICE = ("Server certificate names cannot be changed on this install yet; "
-                     "a later update will move it to a renewable certificate.")
+PUBLIC_TLS_CA = Path('/var/lib/sli/tls-ca.crt')
+TLS_ROLLOVER_NOTICE = ('The server certificate will switch to a renewable one after all agents confirm '
+                       'the new CA; see System Status.')
 BACKUP_TIMER = 'sli-backup.timer'
 ENABLED_BACKUP_SCHEDULES = {'enabled', 'enabled-runtime'}
 AGENT_SECRETS = ("agent_root_certificate", "agent_issuer_certificate", "agent_issuer_key", "agent_mtls_ca")
@@ -359,25 +360,41 @@ def tls_provision_arguments(site):
     return ch.tls_arguments(ch.tls_names(site, host.run))
 
 
-def refresh_tls(*, aliases=(), activate=None):
+def refresh_tls(*, aliases=(), activate=None, restage=False, stage_legacy=True):
     """Caller serializes certificate changes with backup, restore and upgrade."""
     from deploy.linux import native_clickhouse_endpoint as ch, native_host as host, sli_secrets
     from deploy.linux.native_setup import render_site, replace_text
 
-    try:
-        sli_secrets.tls_ca_key_path(SECRETS, OFFLINE_CA_DIRECTORY)
-    except sli_secrets.SecretError as error:
-        if str(error) == 'tls_ca_key_missing':
-            return 'legacy'
-        raise
+    staged = restage or sli_secrets.tls_rollover_pending(SECRETS, OFFLINE_CA_DIRECTORY)
+    if not staged:
+        try:
+            sli_secrets.tls_ca_key_path(SECRETS, OFFLINE_CA_DIRECTORY)
+        except sli_secrets.SecretError as error:
+            if str(error) != 'tls_ca_key_missing':
+                raise
+            if not stage_legacy:
+                return 'current'
+            staged = True
     site = site_configuration()
+    if staged and stage_legacy and not aliases and not site.get('extra_names'):
+        # The legacy URL can be https://sli even when server_name is an IP.
+        aliases = ('sli',)
     if aliases:
         existing = site.get('extra_names', [])
         updated = ch.extra_names(list(dict.fromkeys([*existing, *aliases])))
         if updated != existing:
             site['extra_names'] = updated
-            replace_text(SITE, render_site(site), mode=stat.S_IMODE(SITE.stat().st_mode))
-    changed = sli_secrets.renew_tls(SECRETS, ch.tls_names(site, host.run),
+            if SITE.exists():
+                replace_text(SITE, render_site(site), mode=stat.S_IMODE(SITE.stat().st_mode))
+            else:
+                host.Host().write(str(SITE), render_site(site))
+    names = ch.tls_names(site, host.run)
+    if staged:
+        sli_secrets.stage_tls_rollover(SECRETS, names, offline_root_dir=OFFLINE_CA_DIRECTORY,
+                                       activate=None if activate is None else lambda: reload_tls_api(activate),
+                                       replace=restage)
+        return 'staged'
+    changed = sli_secrets.renew_tls(SECRETS, names,
                                     offline_root_dir=OFFLINE_CA_DIRECTORY, activate=activate)
     return 'renewed' if changed else 'current'
 
@@ -388,6 +405,37 @@ def restart_api():
 
     command(['systemctl', 'restart', runtime.dotnet_unit_name('api')])
     wait_api(runtime.configuration(), startup_timeout=UPGRADE_API_READY_SECONDS)
+
+
+def reload_tls_api(activate):
+    command(['systemctl', 'daemon-reload'])
+    activate()
+
+
+def publish_public_tls_ca(ca):
+    from deploy.linux import native_host as host
+    from deploy.linux.native_setup import replace_text
+
+    if PUBLIC_TLS_CA.exists() or PUBLIC_TLS_CA.is_symlink():
+        replace_text(PUBLIC_TLS_CA, ca.decode('ascii'), mode=0o644)
+    else:
+        host.Host().write(str(PUBLIC_TLS_CA), ca.decode('ascii'), 0o644)
+
+
+def tls_rollover_ready(sha256):
+    import psycopg
+
+    from deploy.linux import native_host as host
+
+    try:
+        with psycopg.connect(host='127.0.0.1', port=5432, dbname='sli', user='adlog_user',
+                             password=host.credential('runtime_password'), connect_timeout=3,
+                             options='-c statement_timeout=3000 -c default_transaction_read_only=on') as connection:
+            return connection.execute('select public.server_trust_rollover_ready552(%s)', (sha256,)).fetchone()[0] is True
+    except psycopg.errors.UndefinedFunction:
+        return False
+    except psycopg.Error:
+        raise RuntimeError('native_tls_rollover_readiness_failed') from None
 
 
 @contextmanager
@@ -408,15 +456,18 @@ def certificate_lock():
 
 
 def refresh_live_tls(*, aliases=(), scheduled=False):
-    from deploy.linux import native_runtime as runtime
+    from deploy.linux import native_runtime as runtime, sli_secrets
 
     stamp = runtime.RUN / 'tls-checked.json'
+    daily = True
     if scheduled:
         try:
-            if 0 <= time.time() - trusted_path(stamp).stat().st_mtime < 86400:
-                return 'current'
+            daily = not 0 <= time.time() - trusted_path(stamp).stat().st_mtime < 86400
         except FileNotFoundError:
             pass
+        pending = sli_secrets.tls_rollover_pending(SECRETS, OFFLINE_CA_DIRECTORY)
+        if not (daily or pending):
+            return 'current'
         try:
             receipt = json.loads(trusted(STATE / 'package-install.json'))
         except FileNotFoundError:
@@ -426,10 +477,18 @@ def refresh_live_tls(*, aliases=(), scheduled=False):
     try:
         with certificate_lock():
             runtime.no_transaction()
-            result = refresh_tls(aliases=aliases, activate=restart_api)
+            replay = (OFFLINE_CA_DIRECTORY / sli_secrets.TLS_SWITCH_PENDING).exists()
+            if (scheduled or replay) and sli_secrets.switch_tls_rollover(
+                    SECRETS, offline_root_dir=OFFLINE_CA_DIRECTORY, ready=tls_rollover_ready,
+                    publish_ca=publish_public_tls_ca, activate=lambda: reload_tls_api(restart_api)):
+                return 'switched'
             if scheduled:
+                if not daily and not (OFFLINE_CA_DIRECTORY / sli_secrets.TLS_STAGE_PENDING).exists():
+                    return 'staged'
+                result = refresh_tls(aliases=aliases, activate=restart_api, stage_legacy=False)
                 atomic(stamp, {'result': result})
-            return result
+                return result
+            return refresh_tls(aliases=aliases, activate=restart_api)
     except RuntimeError as error:
         if scheduled and str(error) in {'native_upgrade_operation_busy', 'native_host_busy'}:
             return 'deferred'
@@ -753,8 +812,9 @@ def configure(release):
                 runtime.stop_writers()
                 command(["systemctl", "stop", "sli-ready.service"])
                 with certificate_lock():
-                    if refresh_tls() == 'legacy':
-                        print(LEGACY_TLS_NOTICE, flush=True)
+                    if refresh_tls() == 'staged':
+                        print(TLS_ROLLOVER_NOTICE, flush=True)
+                        command(['systemctl', 'daemon-reload'])
             command(list(runtime.RESET_FAILED_UNITS))
         # The readiness adapter requires systemd-delivered administrative credentials.
         command(["systemctl", "start", "sli-ready.service"])

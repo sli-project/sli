@@ -88,6 +88,21 @@ def test_privileged_api_port_grants_only_bind_capability():
             assert 'CAP_NET_BIND_SERVICE' not in body
 
 
+def test_dotnet_api_delivers_next_ca_only_during_staging(tmp_path, monkeypatch):
+    config = {'profiles': ['light'], 'radius_pilot': False, 'bind': '192.0.2.10',
+              'health_url': 'https://192.0.2.10:443/api/health/ready', 'https_port': 443}
+    path = tmp_path / 'tls_ca_next'
+    monkeypatch.setattr(runtime, 'TLS_CA_NEXT', path)
+    monkeypatch.setattr(runtime, 'trusted', Path.read_bytes)
+    assert 'tls_ca_next' not in runtime.dotnet_unit('test', config)
+    path.write_bytes(b'fixture CA')
+    unit = runtime.dotnet_unit('test', config)
+    assert 'LoadCredential=tls_ca_next:/etc/sli/secrets/tls_ca_next\n' in unit
+    assert 'Environment="SLI_TLS_CA_NEXT_FILE=%d/tls_ca_next"\n' in unit
+    path.unlink()
+    assert 'tls_ca_next' not in runtime.dotnet_unit('test', config)
+
+
 def test_launch_uses_configured_https_port(monkeypatch):
     monkeypatch.setattr(runtime, 'release', lambda: (Path('/release'), {'python': '/python'}, 'digest'))
     monkeypatch.setattr(runtime, 'configuration', lambda: {
@@ -629,25 +644,16 @@ def test_setup_fresh_then_repeat_preserves_site_and_never_reprovisions(setup_hos
     assert not any('ensure' in call for call in calls if isinstance(call, list))
 
 
-def test_setup_existing_routes_new_alias_to_renewal_and_leaves_legacy_site_unchanged(setup_host, capsys):
+def test_setup_existing_passes_new_alias_to_legacy_staging(setup_host):
     setup, args, calls, _, path = setup_host
     setup.configure(args)
     saved = path.read_bytes()
-    capsys.readouterr()
     args.name = ['sli']
     calls.clear()
     setup.configure(args)
-    assert setup.install.LEGACY_TLS_NOTICE in capsys.readouterr().out
     assert path.read_bytes() == saved
-    assert not any('refresh_live_tls' in ' '.join(call) for call in calls if isinstance(call, list))
-
-    offline = setup.install.OFFLINE_CA_DIRECTORY
-    offline.mkdir()
-    (offline / 'tls_ca_key').write_text('synthetic marker; never loaded by setup')
-    calls.clear()
-    setup.configure(args)
-    renewal = next(call for call in calls if isinstance(call, list) and 'refresh_live_tls' in ' '.join(call))
-    assert renewal[-1] == 'sli'
+    refresh = next(call for call in calls if isinstance(call, list) and 'refresh_live_tls' in ' '.join(call))
+    assert refresh[-1] == 'sli'
     assert not any('ensure' in call for call in calls if isinstance(call, list))
 
 
@@ -658,6 +664,8 @@ def test_health_schedule_checks_tls_once_daily_and_defers_during_upgrade(tmp_pat
     from deploy.linux import native_backup, native_host, native_upgrade
 
     monkeypatch.setattr(install, 'STATE', tmp_path)
+    monkeypatch.setattr(install, 'OFFLINE_CA_DIRECTORY', tmp_path)
+    monkeypatch.setattr(install, 'SECRETS', tmp_path / 'unused-secrets')
     monkeypatch.setattr(runtime, 'RUN', tmp_path)
     monkeypatch.setattr(install, 'trusted', lambda path: path.read_bytes())
     monkeypatch.setattr(install, 'trusted_path', lambda path: path)
@@ -692,6 +700,72 @@ def test_health_schedule_checks_tls_once_daily_and_defers_during_upgrade(tmp_pat
     now += 86401
     assert install.refresh_live_tls(scheduled=True) == 'current'
     assert checks == [install.restart_api, install.restart_api]
+
+
+def test_health_checks_next_ca_with_fresh_daily_stamp(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    import psycopg
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+
+    from deploy.linux import native_host, sli_secrets
+
+    secrets, offline = tmp_path / 'secrets', tmp_path / 'offline'
+    if os.name == 'nt':
+        monkeypatch.setattr(sli_secrets, '_windows_acl', lambda *args, **kwargs: None)
+    else:
+        monkeypatch.setattr(sli_secrets.os, 'geteuid', lambda: 0)
+        monkeypatch.setattr(sli_secrets.os, 'chown', lambda *args: None)
+        monkeypatch.setattr(sli_secrets, '_check_owner', lambda *args: None)
+    monkeypatch.setattr(install, 'SECRETS', secrets)
+    monkeypatch.setattr(install, 'OFFLINE_CA_DIRECTORY', offline)
+    monkeypatch.setattr(install, 'STATE', tmp_path)
+    monkeypatch.setattr(runtime, 'RUN', tmp_path)
+    monkeypatch.setattr(install, 'trusted_path', lambda path: path)
+    monkeypatch.setattr(install, 'certificate_lock', nullcontext)
+    monkeypatch.setattr(runtime, 'no_transaction', lambda: None)
+    monkeypatch.setattr(native_host, 'credential', lambda name: 'fixture-runtime-password')
+    (tmp_path / 'package-install.json').write_text('{"status":"configured"}')
+    (tmp_path / 'tls-checked.json').touch()
+    tls_names = ['tls_ca', 'tls_certificate', 'tls_key']
+    sli_secrets.ensure(secrets, names=tls_names, tls_names=['192.0.2.10'])
+    old_ca = (secrets / 'tls_ca').read_bytes()
+    sli_secrets.stage_tls_rollover(secrets, ['sli', '192.0.2.10'], offline_root_dir=offline)
+    next_ca = (secrets / 'tls_ca_next').read_bytes()
+    ca_sha = x509.load_pem_x509_certificate(next_ca).fingerprint(hashes.SHA256()).hex()
+    public_ca = tmp_path / 'tls-ca.crt'
+    public_ca.write_bytes(old_ca)
+    monkeypatch.setattr(install, 'PUBLIC_TLS_CA', public_ca)
+    actions = []
+    monkeypatch.setattr(install, 'command', actions.append)
+    monkeypatch.setattr(install, 'restart_api', lambda: actions.append('restart'))
+
+    class Connection:
+        result = None
+
+        def execute(self, query, bindings):
+            assert query == 'select public.server_trust_rollover_ready552(%s)'
+            assert bindings == (ca_sha,)
+            if self.result is None:
+                raise psycopg.errors.UndefinedFunction('fixture function is absent')
+            return self
+
+        def fetchone(self):
+            return (self.result,)
+
+    connection = Connection()
+    monkeypatch.setattr(psycopg, 'connect', lambda **kwargs: nullcontext(connection))
+    for result in (None, False):
+        connection.result = result
+        assert install.refresh_live_tls(scheduled=True) == 'staged'
+        assert (secrets / 'tls_ca').read_bytes() == old_ca
+        assert public_ca.read_bytes() == old_ca and actions == []
+    connection.result = True
+    assert install.refresh_live_tls(scheduled=True) == 'switched'
+    assert public_ca.read_bytes() == (secrets / 'tls_ca').read_bytes() == next_ca
+    assert not (secrets / 'tls_ca_next').exists()
+    assert actions == [['systemctl', 'daemon-reload'], 'restart']
 
 
 def test_live_tls_renews_without_backup_storage(tmp_path, monkeypatch):

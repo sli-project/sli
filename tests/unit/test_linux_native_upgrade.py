@@ -639,6 +639,7 @@ def activation(operation, monkeypatch, tmp_path):
     monkeypatch.setattr(runtime, 'configuration', lambda: {})
     monkeypatch.setattr(runtime, 'configure', lambda config: operation.events.append('units-configured'))
     monkeypatch.setattr(upgrade, 'configure_candidate', lambda *args: operation.events.append('units-configured'))
+    monkeypatch.setattr(upgrade, 'refresh_server_certificate', lambda: None)
     monkeypatch.setattr(upgrade, 'restore_helpers', lambda *args: operation.events.append('helpers-restored'))
     monkeypatch.setattr(upgrade, 'retained_runtime', lambda path: runtime, raising=False)
     monkeypatch.setattr(upgrade, 'switch', lambda root, *args: operation.events.append('switch-' + root.name))
