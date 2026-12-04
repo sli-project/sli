@@ -52,6 +52,7 @@ function ShellContent() {
   const { history } = useRouter();
   const { openModal, toast } = useOverlays();
   const [timeZonePreference, setStoredTimeZone] = useState(storedTimeZone);
+  const hostTimeZonePending = timeZonePreference === "host" && bootstrap.isPending;
   const timeZone = timeZonePreference === "host" ? bootstrap.data?.server_time_zone ?? DEFAULT_TIME_ZONE : timeZonePreference;
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const sidebarRef = useRef<HTMLElement | null>(null);
@@ -70,18 +71,19 @@ function ShellContent() {
   }, [history, location.searchStr]);
   const search = new URLSearchParams(committedSearch);
   const periodZone = timeZone === "browser" || isValidTimeZone(timeZone) ? timeZone : "UTC";
-  const [rememberedPeriod, rememberPeriod] = useState(() =>
-    readWorkspacePeriod("/", sessionStorage.getItem("sli.workspacePeriod") ?? "", periodZone) ?? defaultWorkspacePeriod);
+  const [rememberedPeriod, rememberPeriod] = useState<ReturnType<typeof readWorkspacePeriod>>();
   const eventContext = isActivePath(journalSearchPath, location.pathname)
     && new URLSearchParams(location.searchStr).get("event_context") === "1";
   const routePeriod = eventContext ? undefined : readWorkspacePeriod(location.pathname, location.searchStr, periodZone);
-  const period = routePeriod ?? rememberedPeriod;
+  const period = routePeriod ?? rememberedPeriod
+    ?? readWorkspacePeriod("/", sessionStorage.getItem("sli.workspacePeriod") ?? "", periodZone) ?? defaultWorkspacePeriod;
   const periodSearch = new URLSearchParams(workspacePeriodSearch("/", period, periodZone)).toString();
   useEffect(() => {
+    if (hostTimeZonePending) return;
     sessionStorage.setItem("sli.workspacePeriod", periodSearch);
     const remembered = readWorkspacePeriod("/", periodSearch, periodZone);
     if (remembered) rememberPeriod(remembered);
-  }, [periodSearch, periodZone]);
+  }, [hostTimeZonePending, periodSearch, periodZone]);
   const setPeriod = (next: typeof period) => {
     const fields = workspacePeriodSearch(location.pathname, next, periodZone);
     if (!fields) return;
@@ -168,6 +170,7 @@ function ShellContent() {
     previousPathnameRef.current = location.pathname;
     requestAnimationFrame(() => document.querySelector<HTMLElement>("[data-page-heading]")?.focus({ preventScroll: true }));
   }, [location.pathname]);
+  if (hostTimeZonePending) return <main id="main"><StateView state="loading"/></main>;
   const username = access.data?.subject.username ?? bootstrap.data?.principal?.username ?? t("shell.user.default");
   const initials = username.split(/[ ._-]+/).filter(Boolean).slice(0, 2).map((part) => part[0]?.toUpperCase()).join("") || "?";
   return <WorkspacePeriodContext.Provider value={{ period, setPeriod }}><TimeZoneContext.Provider value={{ timeZone, timeZonePreference, setTimeZone }}><EffectiveAccessContext.Provider value={access.data}><AccessRequestContext.Provider value={{ error: access.error, isFetching: access.isFetching, retry: () => { void access.refetch(); } }}><AccessStatusContext.Provider value={access.isError ? "отказ" : access.data ? "получены" : "загружается"}>

@@ -194,8 +194,8 @@ describe("AppShell", () => {
     "keeps the unavailable page at %s and mounts the route after server opt-in", async (path) => {
       state.access = adminAccess;
       const client = await renderShell(path, false, false);
-      const main = await screen.findByRole("main");
-      expect(await within(main).findByText("Модуль недоступен.")).toBeTruthy();
+      expect(await screen.findByText("Модуль недоступен.")).toBeTruthy();
+      const main = screen.getByRole("main");
       expect(within(main).queryByRole("heading")).toBeNull();
       registryState.preview = true;
       await client.invalidateQueries({ queryKey: ["report-v2", "catalog"] });
@@ -493,6 +493,33 @@ describe("AppShell", () => {
     const home = new URL(within(nav).getByRole<HTMLAnchorElement>("link", { name: "Главная" }).href);
     expect(home.searchParams.get("period")).toBe("7d");
     expect(sessionStorage.getItem("sli.workspacePeriod")).toBe("period=7d");
+  });
+
+  it("requests journal data once with the server time zone after bootstrap", async () => {
+    localStorage.setItem("sli.timeZone", "host");
+    state.access = { ...userAccess, capabilities: ["problem.view", "events.view"],
+      reports: [{ report_key: "events.journal", allowed: true }] };
+    type Bootstrap = Awaited<ReturnType<typeof api.bootstrap>>;
+    let finishBootstrap!: (response: Bootstrap) => void;
+    vi.mocked(api.bootstrap).mockReturnValueOnce(new Promise<Bootstrap>((resolve) => { finishBootstrap = resolve; }));
+    const reportData = vi.mocked(api.reportV2Data).mockClear().mockResolvedValue({
+      contract_id: "sli.report-result.v2", report_key: "events.journal", state: "ok", items: [],
+      has_more: false, next_cursor: null, filtered_count: 0, metrics: [], series: {}, filter_options: {},
+      state_details: { reason: "query_completed" }, limitations: [], coverage: { domain_id: 7 }, window: {},
+      journal_counts: { all: 19, authentication: 19, failures: 18, service: 0 },
+    });
+    const previousUrl = window.location.href;
+    try {
+      await renderShell("/app/report/events.journal?domain=7", false, false, true);
+      await screen.findByRole("main");
+      expect(reportData).not.toHaveBeenCalled();
+      finishBootstrap({ api_version: "v1", effective_role: "viewer", navigation: [],
+        api_time_contract: "utc", server_time_zone: "UTC" });
+      await screen.findByRole("tab", { name: "Все 19" });
+      expect(reportData.mock.calls.map(([key, params]) => [key, params.get("tz")])).toEqual([["events.journal", "UTC"]]);
+    } finally {
+      window.history.replaceState(null, "", previousUrl);
+    }
   });
 
   it("uses a period picked in the event context for normal journal navigation", async () => {
