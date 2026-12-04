@@ -12,7 +12,7 @@ using static Sli.Server.Reporting.ReportJson;
 
 namespace Sli.Server.Reporting;
 
-internal enum JournalPart { Full, Rows, Summary }
+internal enum JournalPart { Full, Rows, Summary, Overview }
 internal sealed record JournalFinding(long Id, string[] Origins, DateTimeOffset From, DateTimeOffset To);
 
 internal sealed record JournalOptions(bool Collapse, long? Expand, long? Before, string View, string Result, string Pivot, long? Domain)
@@ -31,10 +31,11 @@ internal sealed record JournalOptions(bool Collapse, long? Expand, long? Before,
     internal string? Computer { get; init; }
     internal long? EventCode { get; init; }
     internal AccessDecision? HideOpenEvidenceFor { get; init; }
+    internal JournalOverview? Overview { get; init; }
     internal JournalFinding? Finding { get; init; }
 }
 
-internal static class JournalPage
+internal static partial class JournalPage
 {
     private const string NativeSecurity = "channel='Security' and provider_name='Microsoft-Windows-Security-Auditing'";
     private static readonly long[] GroupChanges = [4727, 4728, 4729, 4730, 4731, 4732, 4733, 4734, 4735, 4737, 4754, 4755, 4756, 4757, 4758, 4764, 4704, 4705];
@@ -164,7 +165,8 @@ internal static class JournalPage
         var start = DateTimeOffset.Parse(query["time_from"], CultureInfo.InvariantCulture).ToUniversalTime();
         var end = DateTimeOffset.Parse(query["time_to"], CultureInfo.InvariantCulture).ToUniversalTime();
         bool stationPage = stationActivity && options.StationPageChannels is not null;
-        bool pageOnly = options.PageOnly && options.Before is null && (stationPage || options.Finding is not null || start >= boundary);
+        var overview = security && technical ? options.Overview : null;
+        bool pageOnly = options.Overview is null && options.PageOnly && options.Before is null && (stationPage || options.Finding is not null || start >= boundary);
         bool servicePage = pageOnly && options.View == "service";
         bool summaryOnly = options.Part == JournalPart.Summary;
         long[]? pageLogonKinds = pageOnly && security && technical && options.Expand is null ? options.View switch
@@ -296,7 +298,7 @@ internal static class JournalPage
                      or lower(journal_account) in ('nt authority'||chr(92)||'system','nt authority'||chr(92)||'система')
                      or (event_id in (4624,4625) and journal_logon_type='5')))
                 {(workstation ? "" : $"or ({NativeSecurity} and event_id=4688)")}
-                or (channel='System' and provider_name='Service Control Manager' and event_id in (7035,7036))
+                or {ServiceControl("channel", "provider_name", "event_id")}
                 or lower(channel) like '%taskscheduler%',false)
             """ : "false";
         string workstationFields = workstation && security ? """
@@ -332,12 +334,10 @@ internal static class JournalPage
                        event.fields->'failed_logon_samples' as journal_failed_logon_samples,
                        event.fields->'failed_logon_finding_id' as journal_failed_logon_finding,
                        origin.computer as journal_computer,server.role as journal_server_role,
-                       case when event.channel='System' and event.provider_name='Service Control Manager'
-                           and event.event_id in (7035,7036,7040,7045)
+                       case when {ServiceControl("event.channel", "event.provider_name", "event.event_id")}
                            then left(nullif(btrim(coalesce(event.fields->>'ServiceName',event.fields->>'param1')),'-'),256)
                        end as journal_service_name,
-                       case when event.channel='System' and event.provider_name='Service Control Manager'
-                           and event.event_id in (7035,7036,7040,7045) then
+                       case when {ServiceControl("event.channel", "event.provider_name", "event.event_id")} then
                            jsonb_strip_nulls(jsonb_build_object(
                                'state',coalesce(event.fields->>'State',event.fields->>'OldStartType',event.fields->>'param2'),
                                'start_type',coalesce(event.fields->>'NewStartType',event.fields->>'StartType',event.fields->>'param3'),
@@ -374,8 +374,13 @@ internal static class JournalPage
             )
             """;
         const string Failure = "(journal_category='authentication' or event_id=4740) and journal_result='failure'";
-        if (pairActions) statement += searchKinds?.Length == 1 ? NoPairs : PairMatches(servicePage);
         string population = "candidates";
+        if (overview is not null)
+        {
+            statement += await OverviewSqlAsync(db, sql, overview, identity, start, end, from, to, ct);
+            population = "journal_overview_events";
+        }
+        if (pairActions) statement += searchKinds?.Length == 1 ? NoPairs : PairMatches(servicePage, population);
         bool haveProblemCandidates = false;
         if (hideAccess is not null)
         {
@@ -616,9 +621,12 @@ internal static class JournalPage
             )
             """ : "";
         string shape = pageOnly && options.Expand is null ? "null::bigint as filtered_count"
+            : overview is not null ? "(select count(*) from visible)+(select count(*) from journal_problem_rows) as filtered_count"
             : "count(*) as filtered_count from visible";
         int limitIndex = sql.Values.Count;
-        if (!summaryOnly)
+        if (overview is not null)
+            statement += OverviewPageSql(after, sql.Parameter(limit + 1), memberLookup);
+        else if (!summaryOnly)
             statement += $"""
             , page as (
                 select event.* from visible event {after}
@@ -634,10 +642,12 @@ internal static class JournalPage
                 select shape.*,
                        {eventCount} as journal_event_count,
                        {counts} as journal_counts
+                       {(overview is not null ? ", journal_overview_meta.*" : "")}
                 from shape {(includeTotals ? "cross join totals" : "")}
+                {(overview is not null ? "cross join journal_overview_meta" : "")}
             )
             """;
-        statement += "\n" + (summaryOnly ? "select meta.* from meta" : $"""
+        statement += "\n" + (overview is not null ? OverviewResultSql(includeMembers, overview.ShowAttempts) : summaryOnly ? "select meta.* from meta" : $"""
             select meta.*,(
                 select coalesce(jsonb_agg(
                     (to_jsonb(page)-array['repeat_key','group_anchor','journal_account_sid','journal_account_match','journal_service','action_service','journal_search_match','journal_process','journal_parent_process','journal_process_context','journal_service_change','journal_status','journal_substatus','companion_time','previous_rank','action_key','bucket','service_boundary'])
@@ -661,6 +671,7 @@ internal static class JournalPage
             (identity || rows[limit - 1]["day"] is not null);
         var items = Nodes(rows.Take(limit).Select(storedRow =>
         {
+            if (storedRow["journal_problem"] is not null) return storedRow.Copy();
             var sourceRow = storedRow.Copy();
             bool grouped = storedRow.Flag("journal_expandable");
             if (grouped || options.Before.HasValue && storedRow.Number("group_count") > 1)
@@ -742,6 +753,8 @@ internal static class JournalPage
             ["journal_event_count"] = metadata ? meta["journal_event_count"]?.DeepClone() : null,
             ["journal_counts"] = metadata && security ? meta["journal_counts"]?.DeepClone() : null,
             ["journal_summary_pending"] = pageOnly && options.Part == JournalPart.Rows ? JsonValue.Create(true) : null,
+            ["journal_change_count"] = meta["journal_change_count"]?.DeepClone(),
+            ["histogram"] = meta["histogram"]?.DeepClone(),
         };
     }
 
@@ -981,6 +994,11 @@ internal static class JournalPage
     private static string FindingSource(string id, string origins) =>
         $"finding_event_copies337 h where h.finding_id={id} and {FindingOrigin(origins)}";
 
+    private const string ServiceControlCodes = "7035,7036,7040,7045";
+
+    private static string ServiceControl(string channel, string provider, string eventCode) =>
+        $"({channel}='System' and {provider}='Service Control Manager' and {eventCode} in ({ServiceControlCodes}))";
+
     private static string ServiceFocus(string authentication) => $$"""
         ((h.method->>'$channel'='Security' and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
               and (h.event_kind in (4688,4625,4672,4776)
@@ -1001,7 +1019,7 @@ internal static class JournalPage
                             or lower(btrim(value)) in ('system','система','nt authority'||chr(92)||'system','nt authority'||chr(92)||'система')
                     )
                 ))))
-         or (h.method->>'$channel'='System' and h.method->>'$provider'='Service Control Manager' and h.event_kind in (7035,7036))
+         or {{ServiceControl("h.method->>'$channel'", "h.method->>'$provider'", "h.event_kind")}}
          or lower(h.method->>'$channel') like '%taskscheduler%')
         """;
 
@@ -1032,7 +1050,7 @@ internal static class JournalPage
 
     // Logon IDs are local to the recording computer. NTLM validation does not
     // have that ID, so only pair mutually closest witnesses in a short window.
-    private static string PairMatches(bool servicePage) => $"""
+    private static string PairMatches(bool servicePage, string population) => $"""
         , {(servicePage ? "pair_candidates" : "pairable")} as materialized (
             select id,event_id,domain_id,server_id,time_created_utc,journal_address,journal_workstation,journal_service,journal_search_match,
                    case when event_id in (4624,4672) then 'session:'||logon_session
@@ -1040,7 +1058,7 @@ internal static class JournalPage
                              and (event_id=4776 or auth_package is null or auth_package in ('ntlm','negotiate'))
                         then 'ntlm:'||local_account_key end as match_key,
                    (floor(extract(epoch from time_created_utc)/2))::bigint as bucket
-            from candidates where id is not null and {NativeSecurity}
+            from {population} where id is not null and {NativeSecurity}
                 and ((event_id in (4624,4672) and logon_session is not null)
                      or (event_id in (4625,4776) and local_account_key is not null and journal_result='failure'))
         ),

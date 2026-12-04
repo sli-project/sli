@@ -36,7 +36,10 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
 
     private async Task<JsonObject> ReadAsync(ReportQueryContext c, CancellationToken ct)
     {
-        var journal = await AuthorizeFindingAsync(database, c, Options(c), ct);
+        var options = Options(c);
+        if (options?.Overview is { } overview)
+            options = options with { Overview = overview with { Configuration = configuration } };
+        var journal = await AuthorizeFindingAsync(database, c, options, ct);
         var subject = await facts.LoadAsync(c.Principal, ct);
         var projection = JsonSerializer.SerializeToNode(AccessReadProjection.Compose(c.Principal, subject, c.Access.Capabilities, c.Access, false))!.AsObject();
         var filters = new Dictionary<string, string> { ["time_from"] = c.Params["period"]!["from_utc"]!.ToString(), ["time_to"] = c.Params["period"]!["to_utc"]!.ToString() };
@@ -106,6 +109,14 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
             var countedFindings = new Dictionary<JsonObject, long>();
             foreach (var row in rows)
             {
+                if (row["journal_problem"] is JsonObject problem && problem["finding"] is JsonObject problemFinding)
+                {
+                    problem["title"] = ProblemPresentation.HasRuleMessage(problemFinding.Text("rule_code"), "title", c.Language)
+                        ? ProblemPresentation.RuleMessage(problemFinding, "title", c.Language, new ProblemAccess(c.Access)).Text("text")
+                        : problemFinding.Text("title");
+                    problem.Remove("finding");
+                    continue;
+                }
                 var countedFinding = row["_journal_failed_logon_finding"];
                 row.Remove("_journal_failed_logon_finding");
                 var workstationEvent = row["_workstation_event"] as JsonObject;
@@ -150,7 +161,7 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
                 {
                     ids.Add(id);
                     if (DomainChangeDomain(c.Access, origin) is { } changeDomain
-                        && !(identity.EventId is 5136 or 5137 or 5141
+                        && !(AdSecurity.IsDirectoryChange(identity.EventId)
                             && Guid.TryParse(row.Text("target"), out var target)
                             && target == AdSecurity.OwnAuditGpo(configuration, changeDomain)))
                         row["journal_change_domain"] = changeDomain;
@@ -183,6 +194,7 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
         }
         foreach (var row in rows)
         {
+            if (row["journal_problem"] is not null) continue;
             string? Clean(string key) => row[key]?.ToString().Trim() is { Length: > 0 } s && s is not ("-" or "—") ? s : null;
             string? target = Clean("target_user_name"), actor = Clean("subject_user_name");
             if(target is null && actor is null)
@@ -203,8 +215,8 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
 
     private async Task RemoveOwnAuditLinksAsync(JsonObject[] rows, CancellationToken ct)
     {
-        var audit = rows.Where(row => row["journal_change_domain"] is not null && row.Text("event_id") == "4719")
-            .ToLookup(row => long.Parse(row.Text("id"), CultureInfo.InvariantCulture));
+        var audit = rows.Where(row => row["journal_change_domain"] is not null && Integer(row["event_id"], out long code) && code == 4719)
+            .ToLookup(row => row.Number("id"));
         if (audit.Count == 0) return;
         await using var db = await database.OpenAsync(false, ct);
         var available = await db.QueryAsync(
@@ -307,14 +319,19 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
         {
             "rows" => JournalPart.Rows,
             "summary" => JournalPart.Summary,
+            "overview" => JournalPart.Overview,
             _ => JournalPart.Full,
         };
         if (part != JournalPart.Full && (c.Action != "view" || expand.HasValue || before.HasValue ||
-            c.WorkstationServerId.HasValue || source is not null || c.Paging.Cursor is not null))
+            c.WorkstationServerId.HasValue || source is not null || part != JournalPart.Overview && c.Paging.Cursor is not null))
             throw new ReportRequestException("report_parameter_invalid:journal_part");
         if (finding.HasValue && (c.WorkstationServerId.HasValue || source is not null))
             throw new ReportRequestException("report_parameter_invalid:finding");
-        bool interactive = finding.HasValue || eventCode.HasValue || !string.IsNullOrEmpty(computer) || !string.IsNullOrEmpty(sourceIp) ||
+        bool defaultOverview = c.Action == "view" && view == "all" && !finding.HasValue && !expand.HasValue && !before.HasValue
+            && c.WorkstationServerId is null && source is null && part == JournalPart.Overview
+            && c.Params["hide_open_problem_evidence"] is null && c.Params.Text("q").Trim().Length == 0 && pivot.Length == 0
+            && !eventCode.HasValue && string.IsNullOrEmpty(computer) && string.IsNullOrEmpty(sourceIp);
+        bool interactive = defaultOverview || finding.HasValue || eventCode.HasValue || !string.IsNullOrEmpty(computer) || !string.IsNullOrEmpty(sourceIp) ||
             c.Params["hide_open_problem_evidence"] is not null || part != JournalPart.Full;
         bool useJournal = c.Params.Text("q").Trim().Length > 0 || interactive || source is not null || c.WorkstationServerId.HasValue || c.Params["collapse"] is not null || expand.HasValue || before.HasValue || result.Length > 0 ||
             pivot.Length > 0 || view is "groups" or "audit" or "failures" or "service";
@@ -328,6 +345,7 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
                     EventCode = eventCode, Computer = string.IsNullOrEmpty(computer) ? null : computer,
                     SourceIp = string.IsNullOrEmpty(sourceIp) ? null : sourceIp,
                     IncludePeriodMetadata = interactive, Part = part,
+                    Overview = defaultOverview ? new(c.Access, c.Params.Text("show_problem_attempts") == "on") : null,
                     HideOpenEvidenceFor = !finding.HasValue && c.Params.Text("hide_open_problem_evidence") == "on" ? c.Access : null,
                     PageOnly = c.WorkstationPageChannels is not null ||
                         c.Action == "view" && c.WorkstationServerId is null && source is null && before is null
@@ -441,7 +459,7 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
         var result = ReportResult.Create(c.Definition.Key, state, new JsonArray(rows.Select(r => (JsonNode?)r.DeepClone()).ToArray()), raw["coverage"] as JsonObject,
             limitations: new JsonArray(new JsonObject { ["code"] = "no_risk_in_slice", ["text"] = "Оценка риска не входит в этот срез. Название показывается только при точном совпадении источника и разрешённом доступе к доказательству; неизвестный участник не восстанавливается." }));
         result["has_more"] = raw["has_more"]?.DeepClone() ?? JsonValue.Create(false); result["next_cursor"] = raw["next_cursor"]?.DeepClone();
-        foreach (string field in new[] { "filtered_count", "journal_event_count", "journal_counts", "journal_summary_pending" })
+        foreach (string field in new[] { "filtered_count", "journal_event_count", "journal_counts", "journal_summary_pending", "journal_change_count", "histogram" })
             if (raw[field] is { } value) result[field] = value.DeepClone();
         result["window"] = new JsonObject { ["from_utc"] = c.Params["period"]!["from_utc"]!.DeepClone(), ["to_utc_exclusive"] = c.Params["period"]!["to_utc"]!.DeepClone() };
         return result;

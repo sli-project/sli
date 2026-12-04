@@ -354,6 +354,104 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Journal_overview_groups_counted_attempts_and_keeps_changes_and_service_searchable()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await SeedAsync(fixture, end, ct, bulkEvents: 0, pairedEvidence: true);
+        await using var seed = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(seed, """
+            update findings set status='repeated' where id=900001;
+            select public.create_failed_logon_partitions535(current_date-1);
+            insert into failed_logon_counts(hour,domain_id,server_id,computer,event_kind,source,finding_id,attempts,first_at,last_at,samples)
+            select stamp,domain_id,(method->>'$server_id')::bigint,computer,4625,'192.0.2.'||n,900001,case when n=1 then 124 else 125 end,
+                   stamp+interval '10 minutes',stamp+interval '20 minutes','[]'
+            from event_hot cross join generate_series(1,40) n
+            cross join lateral (select date_trunc('hour',time_created_utc,'UTC') stamp) bucket where event_id=600002;
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+            select id,h.time_created_utc-interval '10 minutes',code,h.domain_id,h.actor,h.target,h.source,h.computer,
+                   h.method||case when code=7040 then '{"$channel":"System","$provider":"Service Control Manager"}' else '{}' end::jsonb,
+                   '{}','{}'
+            from event_hot h cross join (values (620001,4720),(620002,5136),(620003,7040),(620004,4624)) rows(id,code)
+            where h.event_id=600002;
+            """, ct);
+        var connections = new Connections(fixture);
+        var sourceFacts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
+        var facts = sourceFacts with
+        {
+            Definitions = [..sourceFacts.Definitions, ReportFixture.J("""
+                {"report_key":"security.events.chains","version":1,"dataset_version":1,"definition_json":{"actions":["view"]},"actions_json":["view"],"fields_json":[{"category":"security"},{"category":"technical"},{"category":"raw_evidence"}]}
+                """)],
+            ReportAssignments = [..sourceFacts.ReportAssignments, ReportFixture.J("""
+                {"report_key":"security.events.chains","effect":"allow","allowed_actions":["view"],"field_categories":["security","technical","raw_evidence"],"scope_json":{"kind":"all"}}
+                """)],
+            AllCapabilities = [..sourceFacts.AllCapabilities, ReportFixture.J("""{"capability_key":"events.view"}""")],
+        };
+        var definition = new ReportDefinitionRegistry().Get("events.journal")!;
+        Task<JsonObject> Read(string view = "all", string? search = null, bool attempts = false, AccessFacts? caller = null)
+        {
+            caller ??= facts;
+            var reader = new EventsJournalReader(new ReportRunner(new ReportDatabase(connections)), new ReportFixture.FactsRepo(caller),
+                new SemanticDatabase(connections), null!);
+            var access = new ReportEligibility().Compose(caller, new CapabilityComposer().Compose(caller));
+            var grants = access.Reports.Single(report => report.ReportKey == "events.explorer").Grants;
+            return reader.QueryAsync(new(definition, access, new Principal("session", 7, caller.Role),
+                new() {
+                    ["period"] = new JsonObject { ["from_utc"] = end.AddHours(-1).ToString("O"), ["to_utc"] = end.ToString("O") },
+                    ["collapse"] = "on", ["view"] = view, ["q"] = search, ["show_problem_attempts"] = attempts ? "on" : null,
+                    ["journal_part"] = view == "all" && search is null ? "overview" : null,
+                },
+                new(null, 50, "UTC", null, "desc", null), ReportScope.All, null, "view", _ => true, grants), ct);
+        }
+
+        var overview = await Read();
+        var rows = overview["items"]!.AsArray();
+        var collapsed = Assert.Single(rows, row => row!["journal_problem"] is not null)!;
+        Assert.Equal(900001, collapsed["journal_problem"]!["id"]!.GetValue<int>());
+        Assert.Equal(5000, collapsed["event_count"]!.GetValue<int>());
+        Assert.Equal(40, collapsed["journal_problem"]!["address_count"]!.GetValue<int>());
+        Assert.Equal(2, overview["journal_change_count"]!.GetValue<int>());
+        Assert.DoesNotContain(rows, row => row?["event_id"]?.GetValue<int>() is 4720 or 5136 or 7040);
+        Assert.Contains((await Read(search: "4720"))["items"]!.AsArray(), row => row?["event_id"]?.GetValue<int>() == 4720);
+        Assert.Contains((await Read(search: "5136"))["items"]!.AsArray(), row => row?["event_id"]?.GetValue<int>() == 5136);
+        Assert.Contains((await Read("service"))["items"]!.AsArray(), row => row?["event_id"]?.GetValue<int>() == 7040);
+        var buckets = overview["histogram"]!["buckets"]!.AsArray();
+        Assert.Equal(1, buckets.Sum(bucket => bucket!["success"]!.GetValue<int>()));
+        Assert.Equal(5002, buckets.Sum(bucket => bucket!["failure"]!.GetValue<int>()));
+        await PostCollectionPostgres.Sql(seed, """
+            insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,source_sha256,evidence_role)
+            select 900001,event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,
+                   sha256(event_id::text::bytea),'synthetic_witness' from event_hot where event_id=620004;
+            """, ct);
+        var expanded = Assert.Single((await Read(attempts: true))["items"]!.AsArray(), row => row!["journal_problem"] is not null)!;
+        Assert.Equal(5001, expanded["event_count"]!.GetValue<int>());
+        Assert.Equal(new[] { 600001, 620004 }, expanded["journal_problem"]!["attempts"]!.AsArray().Select(row => row!["id"]!.GetValue<int>()));
+        var restricted = facts with {
+            IsOwner = false, Role = "viewer",
+            ReportAssignments = facts.ReportAssignments.Select(grant => RestrictToOtherDomain(grant)).ToArray(),
+            DirectCapabilities = facts.DirectCapabilities.Select(grant => RestrictToOtherDomain(grant)).ToArray(),
+        };
+        var otherDomain = await Read(caller: restricted);
+        Assert.Empty(otherDomain["items"]!.AsArray());
+        Assert.Equal(0, otherDomain["journal_change_count"]?.GetValue<int>() ?? 0);
+        Assert.Null(otherDomain["histogram"]);
+
+        await PostCollectionPostgres.Sql(seed, "update findings set status='closed' where id=900001", ct);
+        var closed = (await Read())["items"]!.AsArray();
+        Assert.DoesNotContain(closed, row => row?["journal_problem"] is not null);
+        Assert.Contains(closed, row => row?["journal_failed_logon_count"]?.GetValue<bool>() == true);
+
+        static System.Text.Json.JsonElement RestrictToOtherDomain(System.Text.Json.JsonElement grant)
+        {
+            var restricted = JsonNode.Parse(grant.GetRawText())!.AsObject();
+            restricted["scope_json"] = JsonNode.Parse("""{"kind":"domain","ids":[2]}""");
+            return ReportFixture.J(restricted.ToJsonString());
+        }
+    }
+
+    [Fact]
     public async Task Open_evidence_is_hidden_before_pairing_totals_and_paging_are_presented()
     {
         var ct = TestContext.Current.CancellationToken;

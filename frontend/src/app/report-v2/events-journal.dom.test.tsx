@@ -8,6 +8,11 @@ import definitions from "../../../../server-dotnet/src/Sli.Server/Reporting/V2/r
 import { localeRuntime, setLocale, t } from "../../i18n";
 import { ReportRenderer } from "./ReportRenderer";
 
+vi.mock("../../design-system/Chart", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../design-system/Chart")>(),
+  Chart: ({ title }: { title: string }) => <div role="img" aria-label={title}/>,
+}));
+
 const definition = { ...definitions.find((item) => item.key === "events.journal"), filter_options: {} } as unknown as ReportDefinitionDto;
 const windowBounds = { from_utc: "2026-11-22T00:00:00Z", to_utc_exclusive: "2026-11-22T02:00:00Z" };
 const event = (id: number, title: string, fields = {}) => ({
@@ -30,8 +35,8 @@ beforeEach(() => {
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 function journal({
-  state = "ok", items = [exact, group], failure, pages = false, filterEvidence = false, serviceRows = false,
-}: { state?: ReportResultDto["state"]; items?: Record<string, unknown>[]; failure?: "definition" | "data"; pages?: boolean; filterEvidence?: boolean; serviceRows?: boolean } = {}) {
+  state = "ok", items = [exact, group], failure, pages = false, overview = false, serviceRows = false,
+}: { state?: ReportResultDto["state"]; items?: Record<string, unknown>[]; failure?: "definition" | "data"; pages?: boolean; overview?: boolean; serviceRows?: boolean } = {}) {
   const requests: URL[] = [];
   const data: ReportResultDto = {
     contract_id: "sli.report-result.v2", report_key: "events.journal", state, items,
@@ -60,8 +65,12 @@ function journal({
       ], next_cursor: null }
       : params.has("cursor") ? { ...data, items: [event(1, "Next page event")], next_cursor: null }
       : params.get("view") === "service" && !serviceRows ? { ...data, items: [], state: "empty" }
-      : filterEvidence && params.get("hide_open_problem_evidence") === "on"
-        ? { ...data, items: [group], filtered_count: 1, journal_counts: { all: 18, authentication: 18, failures: 18, service: 0 } }
+      : overview ? { ...data, journal_change_count: 2,
+        histogram: { interval: "hour", buckets: [{ at: windowBounds.from_utc, success: 1, failure: 5000 }] },
+        items: [...items, { ...group, id: null, summary_key: "problem-42", event_count: 5000,
+          journal_problem: { id: 42, title: "Password spray", severity: "high", address_count: 40,
+            attempts: params.get("show_problem_attempts") === "on" ? [preceding, exact] : undefined } }],
+      }
         : data;
     return new Response(JSON.stringify(failed ? { error: "synthetic_failure" } : payload), {
       status: failed ? 500 : 200, headers: { "Content-Type": "application/json" },
@@ -73,12 +82,28 @@ function journal({
   return requests;
 }
 
-it("keeps the default problem split without offering the old checkbox", async () => {
-  const requests = journal({ filterEvidence: true });
-  await screen.findByRole("tab", { name: "All 18" });
-  expect(screen.queryByRole("checkbox", { name: "Hide evidence of open problems" })).toBeNull();
-  expect(screen.queryByRole("link", { name: "Problem #42" })).toBeNull();
-  expect(requests.at(-1)?.searchParams.get("hide_open_problem_evidence")).toBe("on");
+it("links a collapsed problem and domain changes, and expands only the attempts preview", async () => {
+  const requests = journal({ overview: true, items: [] });
+  const problem = await screen.findByRole("link", { name: "Problem #42 →" });
+  expect(requests.find((request) => request.pathname.endsWith("/data"))?.searchParams.get("journal_part")).toBe("overview");
+  expect(problem.getAttribute("href")).toBe("/app/report/security.problems?id=42");
+  expect(screen.getByText(/Password spray.*5,000 attempts, 40 addresses/)).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Domain changes in this period: 2 →" }).getAttribute("href")).toContain("domain=7");
+  expect(screen.getByRole("img", { name: /Events by hour/ })).toBeTruthy();
+  expect(screen.queryByText("Previous logon failure")).toBeNull();
+  fireEvent.click(screen.getByRole("checkbox", { name: "Show problem attempts" }));
+  await screen.findByText("Previous logon failure");
+  expect(screen.getByRole("link", { name: "and 4,998 more →" }).getAttribute("href")).toContain("finding=42");
+  fireEvent.click(screen.getByRole("tab", { name: "Service events 0" }));
+  await screen.findByText("No events in this period");
+  expect(screen.queryByRole("img", { name: /Events by hour/ })).toBeNull();
+});
+
+it("keeps the tabs and omits the histogram for an empty journal", async () => {
+  journal({ state: "empty", items: [] });
+  await screen.findByText("No events in this period");
+  expect(screen.getByRole("tab", { name: "All 19" })).toBeTruthy();
+  expect(screen.queryByRole("img", { name: /Events by hour/ })).toBeNull();
 });
 
 it("opens counted sign-ins with escaped names and the authorized problem link", async () => {
@@ -189,7 +214,6 @@ it.each([
   ["7d", "all", "All", exact],
   ["7d", "authentication", "Logons", exact],
   ["7d", "failures", "Logon failures", group],
-  ["24h", "all", "All", exact],
 ] as const)("opens %s %s rows while the exact period counts are pending", async (period, category, tab, row) => {
   const requests: URLSearchParams[] = [];
   let resolveSummary: (response: Response) => void = () => {};
@@ -223,7 +247,7 @@ it.each([
   expect(Object.fromEntries(requests[1])).toMatchObject({
     journal_part: "summary", view: category, domain: "7", period: "custom",
     from: windowBounds.from_utc, to: windowBounds.to_utc_exclusive,
-    ...filters, collapse: "on", hide_open_problem_evidence: "on",
+    ...filters, collapse: "on",
   });
   resolveSummary(Response.json({
     ...response, state: "empty", items: [], filtered_count: 3, journal_event_count: 17, journal_counts: { [category]: 17 },
@@ -503,7 +527,7 @@ it("labels a retained summary without linking to an invented exact event", async
   expect(within(summary.closest("tr")!).queryByRole("link", { name: "4624" })).toBeNull();
 });
 
-it.each([["empty", "No records in the selected period"], ["not_collected", "Journal not loaded"]] as const)("keeps an explicit period and represents %s as one line", async (state, message) => {
+it.each([["empty", "No events in this period"], ["not_collected", "Journal not loaded"]] as const)("keeps an explicit period and represents %s as one line", async (state, message) => {
   window.history.replaceState(null, "", "/app/report/events.journal?domain=7&period=24h");
   const requests = journal({ state, items: [] });
   await screen.findByText(message);
