@@ -12,6 +12,7 @@ import importlib.util
 import ipaddress
 import json
 import re
+import socket
 import tarfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
@@ -133,7 +134,7 @@ def parse_site(text):
     config = {"domain_fqdn": "example.invalid", "bind": "127.0.0.1"}
     require(set(supplied) <= set(config) | {"clickhouse_mode", "docker_allowed_containers", "agents", "backup_root",
                                           "https_port", "server_name", "owner_setup", "notification_proxy",
-                                          "operation_stall_minutes", "cold_tablespace_root"},
+                                          "operation_stall_minutes", "cold_tablespace_root", "extra_names"},
             "native_site_setting_unsupported")
     if "operation_stall_minutes" in supplied:
         require(type(supplied["operation_stall_minutes"]) is int
@@ -146,6 +147,8 @@ def parse_site(text):
         require(type(supplied["owner_setup"]) is bool, "native_site_owner_setup_invalid")
     if "server_name" in supplied:
         server_name(supplied["server_name"])
+    if "extra_names" in supplied:
+        extra_names(supplied["extra_names"])
     if "agents" in supplied:
         require(type(supplied["agents"]) is bool, "native_site_agents_invalid")
     if "backup_root" in supplied:
@@ -191,6 +194,36 @@ def server_name(value):
         require(not address.is_unspecified and not address.is_multicast and '%' not in value and str(address) == value,
                 "native_site_server_name_invalid")
     return value
+
+
+def extra_names(values):
+    require(isinstance(values, list) and len(values) <= 20, "native_site_extra_names_invalid")
+    return [server_name(value) for value in values]
+
+
+def local_addresses(run):
+    addresses = sorted(set(map(ipaddress.ip_address, run(['hostname', '--all-ip-addresses']).split())),
+                       key=lambda address: (address.version, int(address)))
+    return [str(address) for address in addresses if not (address.is_loopback or address.is_link_local
+                                                          or address.is_unspecified or address.is_multicast)]
+
+
+def tls_names(site, run):
+    names = [site.get('server_name', site['domain_fqdn'])]
+    for name in (socket.gethostname(), socket.getfqdn()):
+        try:
+            names.append(server_name(name))
+        except ValueError:
+            continue
+    bind = site['bind']
+    names.extend(local_addresses(run) if ipaddress.ip_address(bind).is_unspecified else [bind])
+    names.extend(['localhost', '127.0.0.1', '::1'])
+    names.extend(extra_names(site.get('extra_names', [])))
+    return list(dict.fromkeys(names))
+
+
+def tls_arguments(names):
+    return [arg for name in names for arg in ('--tls-name', name)]
 
 
 def public_url(site):

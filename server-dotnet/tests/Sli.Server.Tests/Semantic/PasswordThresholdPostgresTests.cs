@@ -1148,7 +1148,7 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
                 or exists(select 1 from public.canonical_action_evidence c
                     join public.normalized_events n using(normalized_event_id) where n.source_event_id=a.id))
             from public.storage_v2_event_identity_allocations a
-            where a.failed_logon_representation_sha549 is not null;
+            where a.failed_logon_representation_sha555 is not null;
             """, owner);
         await using var rows = await command.ExecuteReaderAsync(ct);
         foreach (int kind in new[] { 4625, 4776 })

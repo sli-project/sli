@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -42,6 +44,21 @@ public partial class OperationsFiles
     public string Setting(string name, string fallback = "") => legacyConfig.Get(name) ?? fallback;
     internal string? PostgresConnectionString => config.GetConnectionString("Sli") ?? config["Sli:PostgresConnectionString"] ?? Setting("ADLOG_PG_DSN");
     public bool Flag(string name) => Setting(name).Trim().ToLowerInvariant() is "1" or "true" or "yes" or "on";
+    internal string? ServerCertificateExpiry()
+    {
+        if (config["SLI_DEPLOYMENT_MODE"] != "native" || config["Kestrel:Certificates:Default:Path"] is not { } path)
+            return null;
+        try
+        {
+            // Native Kestrel uses the public PEM credential loaded on this API start.
+            using var certificate = X509Certificate2.CreateFromPem(File.ReadAllText(path));
+            return Stamp(new DateTimeOffset(certificate.NotAfter.ToUniversalTime()));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or CryptographicException)
+        {
+            return null;
+        }
+    }
     internal JsonObject CapacityProfile() => Storage.Lifecycle.StorageCapacityProfiles.Read(new Storage.Lifecycle.LifecycleConfiguration(Root, name => Setting(name)).Get);
     internal int? HotRetentionDays => Storage.Lifecycle.LifecycleConfiguration.EventRetentionDays(
         name => config[name] ?? Environment.GetEnvironmentVariable(name), "HotRetentionDays", 14);

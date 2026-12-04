@@ -100,11 +100,13 @@ public sealed partial class AdDcImportPerformanceTests
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.InstallAsync(ct, throughVersion: 548);
+        var migrations = MigrationDirectory.Read();
+        string migration = migrations.Single(item => item.Version == 555).Path;
+        int previous = migrations.Where(item => item.Version < 555).Max(item => item.Version);
+        await fixture.InstallAsync(ct, throughVersion: previous);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         using var environment = new SemanticProducerPostgresTests.Admission();
         await using var ingest = await VolumeIngest.CreateAsync(fixture, owner, environment, ct);
-        string migration = MigrationDirectory.Read(549).Single(item => item.Version == 549).Path;
         var at = DateTimeOffset.UtcNow.AddMinutes(-1);
         await ingest.WriteAsync([new(4625, at, "missing-before", "192.0.2.5")], "Security", ct);
         await AssertStorageAsync(0, [1]);

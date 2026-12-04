@@ -735,8 +735,8 @@
     "config/postgres_migrations/544_sigma_process_live.sql": "fad937b2046b1480db062fdd805fd0a9729c8dc17ff5796847033da5797ee2a0",
     "config/postgres_migrations/548_hot_processing_retention.rollback.sql": "384b72179df35ab5eab6341e8d95f509cdac9db9da606f0ed0bc6eb083e2d8a1",
     "config/postgres_migrations/548_hot_processing_retention.sql": "655d0acec6f268da28920f6d395657096b484fec97be173b3b00c1fd47789b44",
-    "config/postgres_migrations/549_failed_logon_spray_inputs.rollback.sql": "3ff81993a1862a58b9fe2c4332a7c73d768d0f57c18ce4fab4f463ab79387762",
-    "config/postgres_migrations/549_failed_logon_spray_inputs.sql": "50967fcb399140532098f98631cebe5206b40b0f01fbb2e82108ab4e6a12b3fa",
+    "config/postgres_migrations/555_failed_logon_spray_inputs.rollback.sql": "1664bd10f27dd409e8be0b0b988f50d9ba5b4f0be039f412a6c327d90eb505d9",
+    "config/postgres_migrations/555_failed_logon_spray_inputs.sql": "7264bc421a9456bf09e9d3414d6815e5f8b45a7e3a94205e18bd2a97035ccb77",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

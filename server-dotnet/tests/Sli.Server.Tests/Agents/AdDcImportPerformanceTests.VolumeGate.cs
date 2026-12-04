@@ -55,7 +55,7 @@ public sealed partial class AdDcImportPerformanceTests
         VolumeProgress(FormattableString.Invariant($"Ingested {attempts:N0} attempts in {clock.Elapsed.TotalSeconds:F1} s."));
         var after = await RelationSizesAsync(owner, ct);
         foreach (string table in new[] { "database", "event_hot", "event_cold_facts", "failed_logon_counts",
-            "failed_logon_spray_inputs549", "failed_logon_publications535", "event_source_representations_v2",
+            "failed_logon_spray_inputs555", "failed_logon_publications535", "event_source_representations_v2",
             "storage_v2_event_identity_allocations", "normalized_events", "canonical_actions" })
             VolumeProgress(FormattableString.Invariant(
                 $"{table}: {after.GetValueOrDefault(table)} bytes (+{after.GetValueOrDefault(table) - before.GetValueOrDefault(table)})"));

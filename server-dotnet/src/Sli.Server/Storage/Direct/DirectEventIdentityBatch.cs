@@ -39,7 +39,7 @@ internal static partial class DirectEventIdentityStore
         if (allowCountedReplay)
         {
             await using var capability = new NpgsqlCommand(
-                "select to_regprocedure('public.guard_failed_logon_representation549()') is not null", db, tx);
+                "select to_regprocedure('public.guard_failed_logon_representation555()') is not null", db, tx);
             compactProofs = await capability.ExecuteScalarAsync(ct) is true;
         }
         if (compactProofs)
@@ -77,7 +77,7 @@ internal static partial class DirectEventIdentityStore
                 )
                 """
             : "false";
-        string countedEvent = compactProofs ? "allocation.failed_logon_representation_sha549 is not null" : "false";
+        string countedEvent = compactProofs ? "allocation.failed_logon_representation_sha555 is not null" : "false";
         await using(var lookup=new NpgsqlCommand($$"""
             select w.ordinal,allocation.id,allocation.normalized_hash,allocation.normalized_hash,
                 hot.event_record_id is not null,
@@ -107,8 +107,8 @@ internal static partial class DirectEventIdentityStore
         {
             await using var proofs = new NpgsqlCommand("""
                 select w.ordinal, case when @aliases then
-                    a.failed_logon_alias_sha549=sha256(convert_to((w.doc-'computer_name'-'connect_address')::text,'UTF8'))
-                    else a.failed_logon_representation_sha549=sha256(convert_to(w.doc::text,'UTF8'))
+                    a.failed_logon_alias_sha555=sha256(convert_to((w.doc-'computer_name'-'connect_address')::text,'UTF8'))
+                    else a.failed_logon_representation_sha555=sha256(convert_to(w.doc::text,'UTF8'))
                     end as matches
                 from unnest(@ids,@representations,@ordinals) w(id,doc,ordinal)
                 join public.storage_v2_event_identity_allocations a on a.id=w.id

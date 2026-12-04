@@ -105,20 +105,23 @@ def manual_host(monkeypatch):
 
 def test_manual_validates_directory_and_backup_before_passing_flags(setup_cli, fake_whiptail, manual_host):
     dialogs, restores = fake_whiptail(
-        (0, 'manual'), (0, '192.0.2.10'), (0, '9443'), (0, 'other'),
+        (0, 'manual'), (0, '192.0.2.10'), (0, '9443'), (0, 'invalid/name'), (0, ''),
+        (0, 'sli, alias.example.test'), (0, 'other'),
         (0, '/bad'), (0, ''), (0, '/srv/sli-data'),
         (0, 'path'), (0, '/var/lib/sli-db'), (0, ''), (0, '/mnt/backup/sli'),
         (0, 'no'), (0, ''),
     )
     assert setup.main([]) == 0
-    assert setup.main(['--server', '192.0.2.10', '--port', '9443',
+    assert setup.main(['--server', '192.0.2.10', '--port', '9443', '--name', 'sli', '--name', 'alias.example.test',
                        '--directory', '/srv/sli-data', '--backup-root', '/mnt/backup/sli']) == 0
     assert len(setup_cli) == 2 and setup_cli[0] == setup_cli[1]
     assert restores == []
-    assert '/mnt/data (48.0 GiB free) · /mnt/data/sli-db' in dialogs[3]
-    assert setup.diagnostics.MESSAGES['native_database_directory_invalid'] in dialogs[5]
-    assert '--inputbox' in dialogs[6]
-    assert '--msgbox' in dialogs[9] and '--inputbox' in dialogs[10]
+    assert 'Other names for this server (comma separated)' in dialogs[3]
+    assert setup.diagnostics.MESSAGES['native_site_server_name_invalid'] in dialogs[4]
+    assert '/mnt/data (48.0 GiB free) · /mnt/data/sli-db' in dialogs[6]
+    assert setup.diagnostics.MESSAGES['native_database_directory_invalid'] in dialogs[8]
+    assert '--inputbox' in dialogs[9]
+    assert '--msgbox' in dialogs[12] and '--inputbox' in dialogs[13]
     summary = dialogs[-1][dialogs[-1].index('--yesno') + 1]
     assert all(value in summary for value in ('192.0.2.10', '9443', '/srv/sli-data', '/mnt/backup/sli'))
 
@@ -126,7 +129,7 @@ def test_manual_validates_directory_and_backup_before_passing_flags(setup_cli, f
 def test_back_reopens_menu_and_allows_a_new_choice(setup_cli, fake_whiptail, manual_host, monkeypatch):
     monkeypatch.setenv('LC_ALL', 'ru_RU.UTF-8')
     dialogs, _ = fake_whiptail((0, 'auto'), (1, ''), (0, 'manual'), (0, '192.0.2.10'),
-                              (0, '443'), (0, '/mnt/data/sli-db'), (0, 'later'), (0, 'no'), (0, ''))
+                              (0, '443'), (0, ''), (0, '/mnt/data/sli-db'), (0, 'later'), (0, 'no'), (0, ''))
     assert setup.main([]) == 0
     assert len(setup_cli) == 1 and setup_cli[0]['directory'] == '/mnt/data/sli-db'
     assert 'Назад' in dialogs[1] and 'Установить' in dialogs[-1]
@@ -140,7 +143,10 @@ def test_restore_hands_off_without_configuring_or_holding_setup_lock(
         monkeypatch.setattr(setup, 'saved_site', lambda: setup.settings(server='192.0.2.10', port=443))
         monkeypatch.setattr(setup, 'saved_storage', lambda: {'directory': '/var/lib/sli-db'})
     else:
-        steps.extend([(0, '192.0.2.10'), (0, '443'), (0, '/mnt/data/sli-db'), (0, 'later')])
+        steps.extend([(0, '192.0.2.10'), (0, '443')])
+    steps.append((0, ''))
+    if not installed:
+        steps.extend([(0, '/mnt/data/sli-db'), (0, 'later')])
     steps.extend([(0, 'yes'), (0, 'relative/folder'), (0, ''), (0, '/mnt/backup/recovery-set'), (0, '')])
     dialogs, restores = fake_whiptail(*steps)
     checked = []

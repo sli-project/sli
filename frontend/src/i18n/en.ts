@@ -447,6 +447,8 @@ export const en: Record<MessageKey, string> = {
   "systemStatus.state": "State",
   "systemStatus.action": "Action",
   "systemStatus.started": "Running since",
+  "systemStatus.serverCertificate": "Server certificate",
+  "systemStatus.serverCertificateExpiry": "Expires {date}",
   "systemStatus.download": "Download diagnostics",
   "systemStatus.downloadFailed": "Could not download diagnostics",
   "systemStatus.version": "Version {version}, installed {date}",
