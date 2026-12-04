@@ -116,6 +116,7 @@ function OperationsContent({ role }: { role: string }) {
   const { timeZone } = useTimeZone();
   const canReadSettings = !!access?.platform_owner || !!access?.capabilities?.includes("access.manage");
   const canEdit = canReadSettings && role === "admin";
+  const canManageBackup = access?.platform_owner === true && !access.preview;
   const storage = useQuery({ queryKey: ["operations-storage"], queryFn: api.storageOverview });
   const backup = storage.isSuccess ? storage.data.storage.footprint?.backups?.last_backup_at_utc : null;
 
@@ -125,12 +126,12 @@ function OperationsContent({ role }: { role: string }) {
       {t("operations.page.unavailable")} <Button onClick={() => void storage.refetch()}>{t("state.retry")}</Button>
     </p> : storage.data ? <DiskTable data={storage.data}/> : null}
     {canReadSettings ? <HistoryRetention canEdit={canEdit}/> : null}
-    {backup && Number.isFinite(Date.parse(backup)) ? <section className="sli-ds-home-section">
+    {!canManageBackup && backup && Number.isFinite(Date.parse(backup)) ? <section className="sli-ds-home-section">
       <h2 id="storage-backup-title" className="sli-ds-section-title">{t("operations.backup.title")}</h2>
       <DataTable columns={[{ key: "last", label: t("operations.backup.last"), render: () => formatDateTime(backup, timeZone) }]}
         rows={[{ key: "backup" }]} rowKey={(row) => row.key} labelledBy="storage-backup-title" showFooter={false} stickyHeader={false}/>
     </section> : null}
-    {access?.platform_owner === true && !access.preview ? <BackupSettingsSection/> : null}
+    {canManageBackup ? <BackupSettingsSection/> : null}
     {canEdit && storage.data?.storage.retired_clickhouse_data ? <p>{t("operations.clickhouse.cleanup")} <code>sudo rm -rf -- /srv/sli-db/clickhouse</code></p> : null}
   </section>;
 }

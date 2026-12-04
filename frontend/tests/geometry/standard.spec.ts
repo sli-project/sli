@@ -123,7 +123,8 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
     let status = 200;
     const settingsCapabilities = preferences.settings ? ['access.manage'] : [];
     if (pathname === '/api/v1/ui/bootstrap') body = { api_version: 'v1', effective_role: 'admin',
-      principal: { username: 'synthetic.operator', role: 'admin' }, capabilities: ['operations.view', 'investigations.manage', ...settingsCapabilities], navigation: [] };
+      principal: { username: 'synthetic.operator', role: 'admin' }, server_time_zone: 'Asia/Novosibirsk',
+      capabilities: ['operations.view', 'investigations.manage', ...settingsCapabilities], navigation: [] };
     else if (pathname === '/api/v1/access/effective') body = { subject: { type: 'user', id: 1, username: 'synthetic.operator', coarse_role: 'admin' },
       platform_owner: preferences.settings === true, capabilities: ['operations.view', 'problem.view', 'investigations.manage', ...settingsCapabilities,
         ...(preferences.computerObjects ? ['objects.computers'] : [])],
@@ -132,7 +133,8 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
     else if (pathname === '/api/v1/overview') body = { collection_freshness: { state: 'partial' } };
     else if (pathname === '/api/v1/domains') body = { items: [{ id: 1, display_name: 'example.test',
       freshness: { snapshot_state: 'partial', observed_at_utc: observed } }] };
-    else if (preferences.settings && pathname === '/api/v1/plugins') body = { items: [{ plugin_id: 'sli.ad', installed: true, configured: true, enabled: true }] };
+    else if (preferences.settings && pathname === '/api/v1/plugins') body = { items: ['sli.ad', 'sli.file-audit', 'sli.workstations']
+      .map(plugin_id => ({ plugin_id, installed: true, configured: true, enabled: true })) };
     else if (preferences.settings && pathname === '/api/plugins/sli.ad/settings') body = {
       plugin_id: 'sli.ad', schema: adSettings.settings, rules: adSettings.rules, sources: {},
       values: Object.fromEntries(Object.entries(adSettings.settings.properties).map(([key, node]) => [key, (node as { default: unknown }).default])),
@@ -781,12 +783,12 @@ test('AD settings and working hours are reachable from their entry points', asyn
   await expect(page).toHaveURL(/\/app\/admin\/plugins\/sli\.ad\?tab=settings$/);
   await expect(page.getByRole('tab', { name: 'Проверки', selected: true })).toBeVisible();
   await page.goto('/app/settings#working-time');
-  await expect(page.getByRole('heading', { name: 'Язык и время' })).toBeVisible();
-  await expect(page.getByText('Время сбора снимков', { exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Общие' })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Часовой пояс/ })).toHaveText('UTC+7 (как на сервере)');
   const workingHours = page.getByRole('region', { name: 'Рабочее время' });
   await expect(workingHours).toBeFocused();
-  await expect(workingHours.getByRole('combobox', { name: 'Часовой пояс' })).toHaveValue('UTC+7, Новосибирск');
-  await capture('language-time');
+  await expect(workingHours.getByRole('textbox', { name: 'Начало' })).toHaveValue('09:00');
+  await capture('general-settings');
   expect(unexpected).toEqual([]);
 });
 
@@ -836,6 +838,7 @@ for (const locale of ['ru', 'en'] as const) {
       await page.goto(`/app/admin/plugins/${id}?tab=rules`);
       const panel = page.getByRole('tabpanel');
       const rows = panel.getByRole('listitem');
+      const save = panel.getByRole('button', { name: locale === 'ru' ? 'Сохранить' : 'Save', exact: true });
       await expect(rows.first()).toBeVisible();
       if (id === 'sli.ad') await expect(panel.getByRole('link', { name: /2$/ })).toBeVisible();
       if (id === 'sli.file-audit') await expect(panel.getByRole('link', { name: /09:00–18:00/ })).toBeVisible();
@@ -854,13 +857,65 @@ for (const locale of ['ru', 'en'] as const) {
           expect(new Set(geometry.rows).size).toBe(1);
           expect(geometry.width).toBeLessThanOrEqual(width);
           expect(geometry.fields.every(field => field.height === 32 && field.width === 64)).toBe(true);
+          if (state === 'changed') await expect(save).toBeInViewport();
+          else await expect(save).toHaveCount(0);
           console.log(locale, screen, state, width, JSON.stringify(geometry));
         }
-        const save = page.getByRole('button', { name: locale === 'ru' ? 'Сохранить' : 'Save', exact: true });
-        if (state === 'changed') await expect(save).toBeInViewport();
-        else await expect(save).toHaveCount(0);
         if (output) await page.screenshot({ path: `${output}/${screen}-${locale}-${state}.png` });
       }
     }
+  });
+}
+
+for (const locale of ['en', 'ru']) {
+  test(`General settings keeps one aligned form and a sticky save bar (${locale})`, async ({ page }, testInfo) => {
+    const ru = locale === 'ru';
+    const { unexpected } = await installStandardFixtures(page, 0, 1, { locale, theme: 'dark', settings: true });
+    await page.goto('/app/settings');
+    const save = page.getByRole('button', { name: ru ? 'Сохранить' : 'Save', exact: true });
+    const end = page.getByRole('textbox', { name: ru ? 'Конец' : 'End time' });
+    await expect(end).toBeEnabled();
+    await expect(page.getByRole('link', { name: ru ? 'Файловые серверы' : 'File servers' })).toBeVisible();
+    await expect(save).toHaveCount(0);
+    const measure = () => page.locator('.sli-ds-form__rows').evaluate(form => {
+      const box = (element: Element) => element.getBoundingClientRect();
+      const rows = Array.from(form.children, row => ({
+        height: box(row).height, label: box(row.children[0]).width,
+        control: box(row.querySelector('.sli-ds-select__trigger') ?? row.children[1]).left,
+      }));
+      const heights = Array.from(form.querySelectorAll('.sli-ds-segment, .sli-ds-select__trigger, input[type="text"]'), item => box(item).height);
+      return { width: box(form).width, scroll: document.documentElement.scrollWidth, rows, heights };
+    });
+    const geometry = [];
+    for (const width of [1440, 1024, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      const result = await measure();
+      expect(result.scroll).toBeLessThanOrEqual(width + 1);
+      expect(result.width).toBeLessThanOrEqual(1100);
+      expect(result.heights.every(height => height === 32)).toBe(true);
+      if (width === 1440) {
+        expect(result.rows).toEqual(result.rows.map(() => ({ height: 56, label: 220, control: result.rows[0].control })));
+      }
+      geometry.push({ width, ...result });
+    }
+    await testInfo.attach('general-settings-geometry.json', { body: JSON.stringify(geometry), contentType: 'application/json' });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const evidence = process.env.SLI_GENERAL_SETTINGS_SCREENSHOTS;
+    if (evidence) await page.screenshot({ path: `${evidence}/general-${locale}-normal.png` });
+    await end.fill('19:00');
+    await expect(save).toBeVisible();
+    await expect(page.getByRole('button', { name: ru ? 'Вернуть 18:00' : 'Revert to 18:00' })).toBeVisible();
+    const bar = page.locator('.sli-ds-form__save-bar');
+    await expect(bar.getByRole('status')).toHaveText(ru ? 'Изменено: 1' : 'Changed: 1');
+    await expect(bar).toHaveCSS('position', 'sticky');
+    for (const width of [1024, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await expect(save).toBeInViewport();
+    }
+    if (evidence) await page.screenshot({ path: `${evidence}/general-${locale}-changed.png` });
+    await page.getByRole('button', { name: ru ? 'Отменить' : 'Cancel', exact: true }).click();
+    await expect(end).toHaveValue('18:00');
+    await expect(save).toHaveCount(0);
+    expect(unexpected).toEqual([]);
   });
 }

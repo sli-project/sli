@@ -20,7 +20,7 @@ type Editor = { mode: "create" } | { mode: "details" | "role" | "password"; user
 const smtpServerLabel: MessageKey = "notify.smtp.host";
 
 const settingLabels: Record<string, MessageKey> = {
-  "server.timezone": "operations.settings.server_tz_title",
+  "server.timezone": "access.audit.snapshotScheduleTimeZone",
   "reports.domain_fqdn": "platformSettings.report_domain.title",
   "ad.snapshot_history_days": "plugins.sli.ad.settings.ad.snapshot_history_days.label",
   "ad.password_max_age_days": "plugins.sli.ad.settings.ad.password_max_age_days.label",

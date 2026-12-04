@@ -1,185 +1,193 @@
 // @vitest-environment jsdom
-import { chooseOption } from "../../../tests/select-option";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { useState } from "react";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { chooseOption } from "../../../tests/select-option";
 import { DataTable } from "../../design-system";
-import { TimeZoneContext } from "../../shared/time-zone";
 import { localeRuntime, setLocale, t } from "../../i18n";
+import { TimeZoneContext } from "../../shared/time-zone";
+import { workingTimeKey } from "./working-time";
 
-const state = vi.hoisted(() => ({ bootstrap: vi.fn(), settings: vi.fn(), saveSetting: vi.fn() }));
+const state = vi.hoisted(() => ({ bootstrap: vi.fn(), settings: vi.fn(), saveSetting: vi.fn(), plugins: vi.fn() }));
 vi.mock("../../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../api/client")>();
-  return { ...actual, api: { ...actual.api, bootstrap: () => state.bootstrap(),
+  return { ...actual, api: { ...actual.api, bootstrap: () => state.bootstrap(), plugins: () => state.plugins(),
     platformSettings: () => state.settings(), updatePlatformSetting: (key: string, value: string) => state.saveSetting(key, value) } };
 });
 import { SettingsPage } from "./settings";
 
-// Saving a preference does not need hundreds of rendered Intl options.
-const supportedTimeZones = Intl.supportedValuesOf("timeZone");
+const schedule = {
+  timezone: "Asia/Novosibirsk", weekdays: [0, 1, 2, 3, 4], start: "09:00", end: "18:00",
+  excluded_dates: ["2026-12-25"],
+  exceptions: [{ subject_sid: "S-1-5-21-100000001-200000002-300000003-1001", start_utc: "2026-12-04T06:00:00Z",
+    end_utc: "2026-12-04T07:00:00Z", reason: "Fixture" }],
+};
+const settings = (value: typeof schedule | null) => ({ items: [
+  { key: workingTimeKey, value: JSON.stringify(value) }, { key: "server.timezone", value: "Asia/Tokyo" },
+] });
+
 beforeEach(() => {
-  vi.spyOn(Intl, "supportedValuesOf").mockReturnValue(["Asia/Vladivostok", "Europe/Berlin"]);
+  vi.spyOn(Intl, "supportedValuesOf").mockReturnValue(["Asia/Novosibirsk", "Europe/Berlin"]);
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   vi.stubGlobal("CSS", { ...globalThis.CSS, escape: (value: string) =>
-    Array.from(String(value), (character) => `\\${(character.codePointAt(0) || 0xfffd).toString(16)} `).join("") });
-  state.bootstrap.mockResolvedValue({ principal: { username: "fixture-user", role: "operator" } });
+    Array.from(String(value), (character) => "\\" + character.codePointAt(0)!.toString(16) + " ").join("") });
+  state.bootstrap.mockResolvedValue({ principal: { role: "admin" }, capabilities: ["access.manage", "operations.view"],
+    server_time_zone: "Asia/Novosibirsk" });
+  state.settings.mockResolvedValue(settings(schedule));
+  state.plugins.mockResolvedValue({ items: [] });
+  state.saveSetting.mockImplementation(async (key: string, value: string) => {
+    if (key === workingTimeKey) state.settings.mockResolvedValue(settings(JSON.parse(value)));
+    return { item: { key, value } };
+  });
 });
-afterEach(() => { cleanup(); setLocale("ru"); localStorage.clear(); sessionStorage.clear(); vi.restoreAllMocks(); vi.clearAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => {
+  cleanup();
+  setLocale("ru");
+  localStorage.clear();
+  vi.restoreAllMocks();
+  vi.resetAllMocks();
+  vi.unstubAllGlobals();
+});
 
-function Profile({ withTable = false }: { withTable?: boolean }) {
-  const [timeZone, setTimeZone] = useState("UTC");
-  return <TimeZoneContext.Provider value={{ timeZone, setTimeZone }}>
+function Profile({ withTable }: { withTable: boolean }) {
+  const [preference, setTimeZone] = useState("host");
+  const timeZone = preference === "host" ? "Asia/Novosibirsk" : preference;
+  return <TimeZoneContext.Provider value={{ timeZone, timeZonePreference: preference, setTimeZone }}>
     <SettingsPage/>
     {withTable ? <DataTable columns={[{ key: "stamp", label: "Time", kind: "datetime" }]}
-      rows={[{ stamp: "2026-11-14T00:00:00Z" }]} rowKey={(row) => row.stamp} caption="Times"/> : null}
+      rows={[{ stamp: "2026-11-14T00:00:00Z" }]} rowKey={row => row.stamp} caption="Times"/> : null}
   </TimeZoneContext.Provider>;
 }
-function renderProfile(withTable = false) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(<QueryClientProvider client={client}><Profile withTable={withTable}/></QueryClientProvider>);
-}
 
-it.each(["ru", "en"] as const)("shows a compact profile and saves the language only on Save (%s)", async (locale) => {
+function renderSettings(withTable = false) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><Profile withTable={withTable}/></QueryClientProvider>);
+}
+const zone = () => screen.getByLabelText(t("operations.settings.tz_title"), { selector: "button" }) as HTMLButtonElement;
+const time = (field: "start" | "end") => screen.getByRole("textbox", { name: t(`settings.workingTime.${field}`) }) as HTMLInputElement;
+const save = () => screen.queryByRole("button", { name: t("operations.settings.save") });
+const ready = () => waitFor(() => expect(time("start").disabled).toBe(false));
+
+it.each(["ru", "en"] as const)("saves language only through the shared bar (%s)", async locale => {
   setLocale(locale);
-  const { container } = renderProfile();
-  await screen.findByRole("combobox", { name: t("operations.settings.tz_title") });
-  expect(container.textContent).not.toContain("fixture-user");
-  expect(screen.getByRole("heading", { level: 1, name: locale === "ru" ? "Язык и время" : "Language & time" })).toBeTruthy();
-  expect(screen.queryByRole("button", { name: t("shell.profile.logout") })).toBeNull();
-  expect(container.textContent).not.toMatch(/не реализована|not implemented|Текущая сессия|Current session|Запомнить меня|Remember me/);
-  expect(screen.queryByRole("link")).toBeNull();
-  if (locale === "en") expect(container.textContent?.replace("Русский", "")).not.toMatch(/[А-Яа-яЁё]/);
-  const save = screen.getByRole("button", { name: t("operations.settings.save") }) as HTMLButtonElement;
-  expect(save.disabled).toBe(true);
+  renderSettings();
+  await ready();
+  expect(screen.getByRole("heading", { level: 1, name: locale === "ru" ? "Общие" : "General" })).toBeTruthy();
+  expect(save()).toBeNull();
   const next = locale === "ru" ? "en" : "ru";
-  await chooseOption(screen.getByLabelText(t("shell.profile.language.title"), { selector: "button" }), next);
+  await userEvent.click(screen.getByRole("radio", { name: t(`shell.profile.language.${next}`) }));
   expect(localStorage.getItem("sli.locale")).toBe(locale);
-  expect(save.disabled).toBe(false);
-  await userEvent.click(save);
+  expect(screen.getByRole("status").textContent).toBe(t("settings.general.changed", { count: 1 }));
+  await userEvent.click(save()!);
+  await waitFor(() => expect(save()).toBeNull());
   expect(localStorage.getItem("sli.locale")).toBe(next);
   expect(localeRuntime.reload).toHaveBeenCalled();
-  cleanup();
-  renderProfile();
-  await screen.findByRole("combobox", { name: t("operations.settings.tz_title") });
-  expect(screen.queryByText(/^(Сохранено в|Saved at) /)).toBeNull();
-});
-
-it("offers the browser first and searches the complete Intl list without applying free text", async () => {
-  vi.mocked(Intl.supportedValuesOf).mockReturnValue(supportedTimeZones);
-  renderProfile();
-  const user = userEvent.setup();
-  const input = screen.getByRole("combobox", { name: t("operations.settings.tz_title") });
-  await user.click(screen.getByRole("button", { name: /^Часовой пояс/ }));
-  const list = within(await screen.findByRole("listbox"));
-  const options = list.getAllByRole("option", { hidden: true });
-  const labels = options.map(option => option.textContent);
-  expect(labels[0]).toBe("Как в браузере");
-  const renderedZones = new Set(options.map(option => option.dataset.key));
-  expect(supportedTimeZones.filter(zone => !renderedZones.has(zone))).toEqual([]);
-  expect(labels).toContain("UTC+7, Новосибирск");
-  fireEvent.change(input, { target: { value: "vLaDiVoStOk" } });
-  expect(await screen.findByRole("option", { name: "UTC+10, Владивосток" })).toBeTruthy();
-  expect(screen.queryByRole("option", { name: /Берлин/ })).toBeNull();
-  fireEvent.change(input, { target: { value: "Invalid/Zone" } });
-  await user.tab();
-  expect((input as HTMLInputElement).value).toBe("UTC");
-  expect((screen.getByRole("button", { name: t("operations.settings.save") }) as HTMLButtonElement).disabled).toBe(true);
-});
-
-it.each([
-  ["Asia/Vladivostok", "14.11.2026, 10:00", /Владивосток/],
-  ["Europe/Berlin", "14.11.2026, 01:00", /Берлин/],
-  ["browser", new Date("2026-11-14T00:00:00Z").toLocaleString("ru-RU", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }), /Как в браузере/],
-] as const)("applies the selected time zone %s to displayed table times on Save", async (zone, expected, label) => {
-  renderProfile(true);
-  const user = userEvent.setup();
-  const table = screen.getByRole("table");
-  expect(within(table).getByText("14.11.2026, 00:00")).toBeTruthy();
-  const input = screen.getByRole("combobox", { name: t("operations.settings.tz_title") });
-  await user.click(input);
-  fireEvent.change(input, { target: { value: zone === "browser" ? "Как в браузере" : zone } });
-  if (zone === "browser") await user.keyboard("{ArrowDown}{Enter}");
-  else await user.click(await screen.findByRole("option", { name: label }));
-  expect(within(table).getByText("14.11.2026, 00:00")).toBeTruthy();
-  const save = screen.getByRole("button", { name: t("operations.settings.save") }) as HTMLButtonElement;
-  expect(save.disabled).toBe(false);
-  await user.click(save);
-  expect(within(table).getByText(expected)).toBeTruthy();
-  expect(screen.getByRole("status").textContent).toMatch(/^Сохранено в \d{2}:\d{2}$/);
-  expect(save.disabled).toBe(true);
-});
-
-it("names a settings load failure and retries without exposing server error text", async () => {
-  state.bootstrap.mockRejectedValueOnce(new Error("fixture_internal_failure"));
-  renderProfile();
-  expect((await screen.findByRole("alert")).textContent).toContain(t("operations.settings.load_error"));
-  expect(screen.queryByText("fixture_internal_failure")).toBeNull();
-  await userEvent.click(screen.getByRole("button", { name: t("state.retry") }));
-  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
-});
-
-it("saves the server schedule time zone through platform settings", async () => {
-  state.bootstrap.mockResolvedValue({ principal: { username: "fixture-user", role: "admin" }, capabilities: ["access.manage"] });
-  state.settings.mockResolvedValue({ items: [{ key: "server.timezone", value: "host" }] });
-  state.saveSetting.mockResolvedValue({ item: { key: "server.timezone", value: "Europe/Berlin" } });
-  renderProfile();
-  const input = await screen.findByLabelText(t("operations.settings.server_tz_title"), { selector: "button" });
-  expect(input.textContent).toBe(t("operations.settings.server_tz_host"));
-  await chooseOption(input, "Europe/Berlin");
   expect(state.saveSetting).not.toHaveBeenCalled();
-  const save = screen.getByRole("button", { name: t("operations.settings.save") });
-  state.saveSetting.mockRejectedValueOnce(new Error("fixture_error"));
-  await userEvent.click(save);
-  const failure = await screen.findByRole("alert");
-  expect(failure.textContent).toBe(t("operations.settings.save_error"));
-  expect(input.getAttribute("aria-describedby")).toBe(failure.id);
-  await userEvent.click(save);
-  expect(state.saveSetting).toHaveBeenCalledTimes(2);
-  expect(state.saveSetting).toHaveBeenCalledWith("server.timezone", "Europe/Berlin");
-  await screen.findByRole("status");
-  expect(input.textContent).toMatch(/^UTC\+[12], Берлин$/);
-  expect((screen.getByRole("combobox", { name: t("operations.settings.tz_title") }) as HTMLInputElement).value).toBe("UTC");
 });
 
-it("saves working hours independently and clears them across reloads", async () => {
-  state.bootstrap.mockResolvedValue({ principal: { role: "admin" }, capabilities: ["access.manage"] });
-  const key = "security.working_time";
-  let stored = "";
-  state.settings.mockImplementation(async () => ({ items: [{ key, value: stored }] }));
-  state.saveSetting.mockImplementation(async (savedKey, value) => {
-    stored = value;
-    return { item: { key: savedKey, value } };
-  });
-  const schedule = () => screen.findByRole("region", { name: "Рабочее время" });
-  renderProfile();
-  let form = within(await schedule());
-  const zone = form.getByRole("combobox", { name: t("operations.settings.tz_title") });
-  expect(zone).toHaveProperty("value", "UTC");
-  await userEvent.click(zone);
-  fireEvent.change(zone, { target: { value: "Europe/Berlin" } });
-  const option = await screen.findByRole("option", { name: /UTC\+[12], Берлин/ });
-  await userEvent.click(option);
-  await userEvent.click(form.getByRole("checkbox", { name: t("platformSettings.day.mon") }));
-  fireEvent.change(form.getByLabelText("С"), { target: { value: "09:00" } });
-  fireEvent.change(form.getByLabelText("До"), { target: { value: "18:00" } });
-  await userEvent.click(form.getByRole("button", { name: t("operations.settings.save") }));
-  await form.findByRole("status");
-  expect(JSON.parse(stored)).toMatchObject({ timezone: "Europe/Berlin", weekdays: [0], start: "09:00", end: "18:00" });
+it("uses one zone for display and the saved schedule, preserving current exceptions and excluded dates", async () => {
+  renderSettings(true);
+  await ready();
+  expect(screen.getAllByLabelText(t("operations.settings.tz_title"), { selector: "button" })).toHaveLength(1);
+  expect(zone().textContent).toBe(t("settings.general.hostZone", { offset: "UTC+7" }));
+  const updated = { ...schedule, excluded_dates: ["2026-12-31"], exceptions: [...schedule.exceptions, {
+    ...schedule.exceptions[0], reason: "Added while the page was open",
+  }] };
+  state.settings.mockResolvedValue(settings(updated));
+  await chooseOption(zone(), "Europe/Berlin");
+  expect(state.saveSetting).not.toHaveBeenCalled();
+  await userEvent.click(save()!);
+  await waitFor(() => expect(save()).toBeNull());
+  expect(state.saveSetting).toHaveBeenCalledTimes(1);
+  const [key, value] = state.saveSetting.mock.calls[0];
+  expect(key).toBe(workingTimeKey);
+  expect(JSON.parse(value)).toEqual({ ...updated, timezone: "Europe/Berlin" });
+  expect(screen.getByRole("table", { name: "Times" }).textContent).toContain("01:00");
 
-  cleanup(); renderProfile();
-  form = within(await schedule());
-  expect(form.getByLabelText("С")).toHaveProperty("value", "09:00");
-  expect(form.getByRole("checkbox", { name: t("platformSettings.day.mon") })).toHaveProperty("checked", true);
-  await userEvent.click(form.getByRole("button", { name: "Очистить" }));
-  await form.findByRole("status");
-  expect(stored).toBe("null");
+  await chooseOption(zone(), "host");
+  await userEvent.click(save()!);
+  await waitFor(() => expect(save()).toBeNull());
+  expect(JSON.parse(state.saveSetting.mock.calls[1][1]).timezone).toBe("Asia/Novosibirsk");
+});
 
-  cleanup(); renderProfile();
-  form = within(await schedule());
-  expect(form.getByLabelText("С")).toHaveProperty("value", "");
-  expect(form.getByRole("checkbox", { name: t("platformSettings.day.mon") })).toHaveProperty("checked", false);
-  expect(form.getByRole("combobox", { name: t("operations.settings.tz_title") })).toHaveProperty("value", "UTC");
+it("saves toggled days and changed hours and supports reverting and cancelling", async () => {
+  renderSettings();
+  await ready();
+  fireEvent.change(time("end"), { target: { value: "19:00" } });
+  await userEvent.click(screen.getByRole("button", { name: t("settings.general.revert", { value: "18:00" }) }));
+  expect(time("end").value).toBe("18:00");
+  expect(save()).toBeNull();
+
+  const saturday = screen.getByRole("button", { name: t("platformSettings.day.sat") });
+  await userEvent.click(saturday);
+  fireEvent.change(time("start"), { target: { value: "10:00" } });
+  await userEvent.click(screen.getByRole("button", { name: t("settings.general.cancel") }));
+  expect(saturday.getAttribute("aria-pressed")).toBe("false");
+  expect(time("start").value).toBe("09:00");
+  expect(save()).toBeNull();
+
+  await userEvent.click(saturday);
+  fireEvent.change(time("start"), { target: { value: "10:00" } });
+  fireEvent.change(time("end"), { target: { value: "19:00" } });
+  await userEvent.click(save()!);
+  await waitFor(() => expect(save()).toBeNull());
+  expect(JSON.parse(state.saveSetting.mock.calls[0][1])).toEqual({ ...schedule, weekdays: [0, 1, 2, 3, 4, 5],
+    start: "10:00", end: "19:00" });
+});
+
+it("keeps edits available after validation and save errors", async () => {
+  renderSettings();
+  await ready();
+  fireEvent.change(time("end"), { target: { value: "09:00" } });
+  await userEvent.click(save()!);
+  expect(screen.getByRole("alert").textContent).toBe(t("settings.workingTime.differentTimes"));
+  expect(state.saveSetting).not.toHaveBeenCalled();
+
+  state.saveSetting.mockRejectedValueOnce(new Error("Fixture failure"));
+  fireEvent.change(time("end"), { target: { value: "19:00" } });
+  await userEvent.click(save()!);
+  expect((await screen.findByRole("alert")).textContent).toBe(t("settings.workingTime.saveFailed"));
+  expect(time("end").value).toBe("19:00");
+  await userEvent.click(save()!);
+  await waitFor(() => expect(save()).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("disables read-only controls and leaves the save bar hidden", async () => {
+  state.bootstrap.mockResolvedValue({ principal: { role: "operator" }, capabilities: ["access.manage", "operations.view"],
+    server_time_zone: "Asia/Novosibirsk" });
+  renderSettings();
+  await waitFor(() => expect(time("start").value).toBe("09:00"));
+  expect(zone().disabled).toBe(true);
+  expect(time("start").disabled).toBe(true);
+  expect(screen.getByRole("button", { name: t("platformSettings.day.sat") })).toHaveProperty("disabled", true);
+  expect(screen.getByRole("radio", { name: t("shell.profile.language.en") })).toHaveProperty("disabled", true);
+  expect(save()).toBeNull();
+  expect(state.saveSetting).not.toHaveBeenCalled();
+});
+
+it("does not create an unconfigured schedule when saving just the zone", async () => {
+  state.settings.mockResolvedValue(settings(null));
+  renderSettings();
+  await ready();
+  await chooseOption(zone(), "Europe/Berlin");
+  await userEvent.click(save()!);
+  await waitFor(() => expect(save()).toBeNull());
+  expect(state.saveSetting).not.toHaveBeenCalled();
+});
+
+it.each([true, false])("only links enabled modules that consume the schedule (enabled consumer: %s)", async enabled => {
+  state.plugins.mockResolvedValue({ items: [
+    { plugin_id: "sli.workstations", enabled: true }, { plugin_id: "sli.file-audit", enabled }, { plugin_id: "sli.ad", enabled: true },
+  ] });
+  renderSettings();
+  await ready();
+  if (enabled) expect((await screen.findByRole("link", { name: t("plugins.fileAudit") })).getAttribute("href"))
+    .toBe("/app/admin/plugins/sli.file-audit");
+  else expect(screen.queryByText(t("settings.general.usedBy"))).toBeNull();
+  expect(screen.queryByRole("link", { name: t("plugins.workstations") })).toBeNull();
+  expect(screen.queryAllByRole("link")).toHaveLength(Number(enabled));
 });

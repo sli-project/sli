@@ -1,4 +1,4 @@
-import { AccessRequestContext } from "./access-request-state";
+import { AccessRequestContext, AccessRequestStateView } from "./access-request-state";
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet, useLocation, useRouter } from "@tanstack/react-router";
@@ -20,10 +20,7 @@ import { DEFAULT_TIME_ZONE, TimeZoneContext } from "../shared/time-zone";
 import { isValidTimeZone } from "../shared/date-time";
 export { DEFAULT_TIME_ZONE, useTimeZone } from "../shared/time-zone";
 
-const storedTimeZone = () => {
-  const stored = localStorage.getItem("sli.timeZone");
-  return stored || DEFAULT_TIME_ZONE;
-};
+const storedTimeZone = () => localStorage.getItem("sli.timeZone") || "host";
 
 type EffectiveAccessState = Awaited<ReturnType<typeof api.v4Access>> | undefined;
 const EffectiveAccessContext = createContext<EffectiveAccessState>(undefined);
@@ -54,7 +51,9 @@ function ShellContent() {
   const location = useLocation();
   const { history } = useRouter();
   const { openModal, toast } = useOverlays();
-  const [timeZone, setStoredTimeZone] = useState(storedTimeZone);
+  const [timeZonePreference, setStoredTimeZone] = useState(storedTimeZone);
+  const hostTimeZoneUnresolved = timeZonePreference === "host" && !bootstrap.data;
+  const timeZone = timeZonePreference === "host" ? bootstrap.data?.server_time_zone ?? DEFAULT_TIME_ZONE : timeZonePreference;
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const sidebarRef = useRef<HTMLElement | null>(null);
   const mobileMenuButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -72,18 +71,19 @@ function ShellContent() {
   }, [history, location.searchStr]);
   const search = new URLSearchParams(committedSearch);
   const periodZone = timeZone === "browser" || isValidTimeZone(timeZone) ? timeZone : "UTC";
-  const [rememberedPeriod, rememberPeriod] = useState(() =>
-    readWorkspacePeriod("/", sessionStorage.getItem("sli.workspacePeriod") ?? "", periodZone) ?? defaultWorkspacePeriod);
+  const [rememberedPeriod, rememberPeriod] = useState<ReturnType<typeof readWorkspacePeriod>>();
   const eventContext = isActivePath(journalSearchPath, location.pathname)
     && new URLSearchParams(location.searchStr).get("event_context") === "1";
   const routePeriod = eventContext ? undefined : readWorkspacePeriod(location.pathname, location.searchStr, periodZone);
-  const period = routePeriod ?? rememberedPeriod;
+  const period = routePeriod ?? rememberedPeriod
+    ?? readWorkspacePeriod("/", sessionStorage.getItem("sli.workspacePeriod") ?? "", periodZone) ?? defaultWorkspacePeriod;
   const periodSearch = new URLSearchParams(workspacePeriodSearch("/", period, periodZone)).toString();
   useEffect(() => {
+    if (hostTimeZoneUnresolved) return;
     sessionStorage.setItem("sli.workspacePeriod", periodSearch);
     const remembered = readWorkspacePeriod("/", periodSearch, periodZone);
     if (remembered) rememberPeriod(remembered);
-  }, [periodSearch, periodZone]);
+  }, [hostTimeZoneUnresolved, periodSearch, periodZone]);
   const setPeriod = (next: typeof period) => {
     const fields = workspacePeriodSearch(location.pathname, next, periodZone);
     if (!fields) return;
@@ -170,9 +170,15 @@ function ShellContent() {
     previousPathnameRef.current = location.pathname;
     requestAnimationFrame(() => document.querySelector<HTMLElement>("[data-page-heading]")?.focus({ preventScroll: true }));
   }, [location.pathname]);
+  let timeZoneState = null;
+  if (hostTimeZoneUnresolved) {
+    timeZoneState = bootstrap.isError && !access.error
+      ? <StateView state="unavailable" message={t("shell.hostTimeZoneUnavailable")} onRetry={() => { void bootstrap.refetch(); }}/>
+      : <AccessRequestStateView/>;
+  }
   const username = access.data?.subject.username ?? bootstrap.data?.principal?.username ?? t("shell.user.default");
   const initials = username.split(/[ ._-]+/).filter(Boolean).slice(0, 2).map((part) => part[0]?.toUpperCase()).join("") || "?";
-  return <WorkspacePeriodContext.Provider value={{ period, setPeriod }}><TimeZoneContext.Provider value={{ timeZone, setTimeZone }}><EffectiveAccessContext.Provider value={access.data}><AccessRequestContext.Provider value={{ error: access.error, isFetching: access.isFetching, retry: () => { void access.refetch(); } }}><AccessStatusContext.Provider value={access.isError ? "отказ" : access.data ? "получены" : "загружается"}>
+  return <WorkspacePeriodContext.Provider value={{ period, setPeriod }}><TimeZoneContext.Provider value={{ timeZone, timeZonePreference, setTimeZone }}><EffectiveAccessContext.Provider value={access.data}><AccessRequestContext.Provider value={{ error: access.error, isFetching: access.isFetching, retry: () => { void access.refetch(); } }}><AccessStatusContext.Provider value={access.isError ? "отказ" : access.data ? "получены" : "загружается"}>
     <a className="sli-ds-skip-link" href="#main">{t("shell.skip")}</a><IconSprite/>
     <div className="sli-ds-shell" data-sli-shell data-menu-open={mobileMenuOpen}>
       <aside className="sli-ds-shell__sidebar" aria-label={t("shell.sidebar.aria")} ref={sidebarRef}>
@@ -230,8 +236,8 @@ function ShellContent() {
       <main className="sli-ds-shell__main" id="main" tabIndex={-1}>
         <div className="sli-ds-shell__content" key={scopeKey}>
           <PageHeaderContext.Provider value={{ domain: domainControl }}>
-            {location.pathname !== "/admin/plugins/sli.remote-access" && previewModulePath(location.pathname) && (catalog.isError || catalog.data?.navigation?.modules_preview !== true)
-              ? <StateView state={catalog.isPending ? "loading" : "unavailable"} message={t("plugins.status.moduleUnavailable")}/> : <Outlet/>}
+            {timeZoneState ?? (location.pathname !== "/admin/plugins/sli.remote-access" && previewModulePath(location.pathname) && (catalog.isError || catalog.data?.navigation?.modules_preview !== true)
+              ? <StateView state={catalog.isPending ? "loading" : "unavailable"} message={t("plugins.status.moduleUnavailable")}/> : <Outlet/>)}
           </PageHeaderContext.Provider>
           {inAdminZone ? <AdminRelatedLinks pathname={location.pathname} access={{ capabilities, reports: new Set(reports.map((report) => report.report_key)) }}/> : null}
         </div>

@@ -23,6 +23,8 @@ public sealed class WorkspaceEndpointTests
         var body = J(WorkspaceEndpoints.Bootstrap(new Principal("session", 1, role, Username: "user"), access));
         Assert.Equal(role, body.GetProperty("effective_role").GetString());
         Assert.Equal(role, body.GetProperty("principal").GetProperty("role").GetString());
+        string hostZone = body.GetProperty("server_time_zone").GetString()!;
+        Assert.True(TimeZoneInfo.FindSystemTimeZoneById(hostZone).HasIanaId || hostZone == "UTC");
         Assert.False(body.TryGetProperty("ui_mode", out _));
         var navigation = body.GetProperty("navigation").EnumerateArray().ToArray();
         foreach (string id in new[] { "workspace", "events", "operations" }) Assert.Contains(navigation, item => item.GetProperty("id").GetString() == id);
