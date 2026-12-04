@@ -722,6 +722,44 @@ for (const locale of ['ru', 'en']) {
   }
 }
 
+test('Journal overview fits at 1456 px with its histogram and collapsed problem', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1456, height: 900 });
+  const { unexpected } = await installStandardFixtures(page, 1, 2, { locale: 'ru', theme: 'light' });
+  await page.route(url => url.pathname === '/api/v2/reports/events.journal/data', async route => {
+    const result = resultFor(definitions.get('events.journal')!, 2);
+    result.window = { from_utc: '2026-11-10T02:00:00Z', to_utc_exclusive: '2026-11-10T14:00:00Z' };
+    result.journal_change_count = 2;
+    result.journal_counts = { all: 1, authentication: 5001, failures: 5000, service: 0 };
+    result.histogram = { interval: 'hour', buckets: Array.from({ length: 12 }, (_, n) => ({
+      at: new Date(Date.UTC(2026, 10, 10, n + 2)).toISOString(), success: 2 + n, failure: n === 10 ? 5000 : (n * 31) % 170,
+    })) };
+    result.items = [
+      { time_created_utc: '2026-11-10T12:30:00Z', first_seen_utc: '2026-11-10T12:02:00Z', last_seen_utc: '2026-11-10T12:30:00Z',
+        summary_key: '9'.repeat(64), event_count: 5000,
+        journal_problem: { id: 42, title: 'Подбор пароля к test.operator', severity: 'high', address_count: 40 } },
+      { id: 1, event_id: 4624, time_created_utc: observed, title_text: 'Вход пользователя', journal_account: 'test.operator',
+        journal_computer: 'dc01.example.test', journal_address: '192.0.2.20', journal_result: 'success' },
+    ];
+    await route.fulfill({ json: result });
+  });
+  await page.goto('/app/report/events.journal?domain=1');
+  await expect(page.getByRole('heading', { name: 'Журнал событий' })).toBeVisible({ timeout: 30_000 });
+  const chart = page.getByRole('img', { name: /События по часам/ });
+  await expect(chart.locator('svg')).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Проблема №42 →' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Изменения в домене за период: 2 →' })).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: 'Показать попытки проблем' })).toBeVisible();
+  const geometry = await page.evaluate(() => ({
+    viewport: document.documentElement.clientWidth, document: document.documentElement.scrollWidth,
+    chart: document.querySelector('.sli-ds-chart__canvas')?.getBoundingClientRect().height,
+    scrollableTables: Array.from(document.querySelectorAll('.sli-ds-table__scroll')).filter(node => node.scrollWidth > node.clientWidth + 1).length,
+  }));
+  expect(geometry).toEqual({ viewport: 1456, document: 1456, chart: 120, scrollableTables: 0 });
+  expect(unexpected).toEqual([]);
+  await testInfo.attach('journal-geometry.json', { body: JSON.stringify(geometry), contentType: 'application/json' });
+  await page.screenshot({ path: testInfo.outputPath('journal-overview-1456.png') });
+});
+
 test('Earlier journal events show the account and source reported by Windows', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1920, height: 1080 });
   const { unexpected } = await installStandardFixtures(page, 1, 2);

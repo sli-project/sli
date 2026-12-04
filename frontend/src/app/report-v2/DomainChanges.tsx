@@ -569,7 +569,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
         <div className="sli-ds-control-field"><span>{labels("operation")}</span>
           <Select label={labels("operation")} value={text(filters.event_id)}
             options={[{ value: "", label: labels("any_operation") }, ...operations.map(({ value }) => ({
-              value, label: ["4739", "5136", "5137", "5141"].includes(value)
+              value, label: ["4739", "5136", "5137", "5139", "5141"].includes(value)
                 ? t(`reports.v2.security.events.chains.actions.${value}` as MessageKey)
                 : t(`security.events.action.${value}` as MessageKey),
             }))]} onChange={(eventId) => set({ ...values, event_id: eventId, category: undefined, changes_view: "all" })}/>

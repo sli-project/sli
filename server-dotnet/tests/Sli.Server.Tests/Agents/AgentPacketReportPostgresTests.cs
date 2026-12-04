@@ -745,8 +745,10 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         await RunWorker();
 
         string period = $"/api/v2/reports/events.journal/data?period=custom&from={at.AddMinutes(-1).UtcDateTime:O}&to={at.AddMinutes(1).UtcDateTime:O}";
-        var items = (await GetReportAsync(analyst, period, ct))["items"]!.AsArray();
-        Assert.Equal(new[] { "4624", "5001", "7045" }, items.Select(item => item!["event_id"]!.ToString()).Order().ToArray());
+        var items = (await GetReportAsync(analyst, period + "&view=all&journal_part=overview&collapse=on", ct))["items"]!.AsArray();
+        Assert.Equal(new[] { "4624", "5001" }, items.Select(item => item!["event_id"]!.ToString()).Order().ToArray());
+        var serviceItems = (await GetReportAsync(analyst, period + "&view=service", ct))["items"]!.AsArray();
+        Assert.Equal("7045", Assert.Single(serviceItems)!["event_id"]!.ToString());
         await using var verify = new NpgsqlCommand("""
             select (select count(*) from event_hot where method#>>'{$origin,plugin_id}'='sli.workstations' and source_sha256 is null),
                    (select count(*) from event_cold_facts where method#>>'{$origin,plugin_id}'='sli.workstations'),
