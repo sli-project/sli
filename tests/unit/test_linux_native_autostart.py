@@ -108,6 +108,8 @@ def test_apt_clean_install_enables_boot_only_after_acceptance(tmp_path, monkeypa
     monkeypatch.setattr(runtime, "selected", lambda settings: ["api"])
     monkeypatch.setattr(runtime, "systemd", lambda name: {"ActiveState": "active", "MainPID": "42"})
     monkeypatch.setattr(runtime, "stop_writers", lambda: None)
+    monkeypatch.setattr(native_backup, "ROOT", tmp_path / "backups" / "native")
+    monkeypatch.setattr(install, "OFFLINE_CA_DIRECTORY", tmp_path / "offline-ca")
     monkeypatch.setattr(native_backup, "configure", lambda: None)
 
     # The apt postinst stages the fresh installation through this coordinator.

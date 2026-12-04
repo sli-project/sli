@@ -818,6 +818,11 @@ internal static partial class JournalPage
                 select coalesce(jsonb_agg(
                     (to_jsonb(page)-array['repeat_key','group_anchor','journal_account_sid','journal_account_match','journal_service','action_service','journal_search_match','journal_process','journal_parent_process','journal_process_context','journal_service_change','journal_status','journal_substatus','companion_time','previous_rank','action_key','bucket','service_boundary'])
                     {(includeMembers ? "||jsonb_build_object('_journal_members',page_members.members)" : "")}
+                    {(identity && options.Finding is not null ? """
+                    ||jsonb_build_object('event_link_available',
+                        exists(select 1 from public.event_hot h where h.event_id=page.id and h.time_created_utc=page.time_created_utc)
+                        or exists(select 1 from public.event_cold_facts f where f.event_id=page.id and f.time_created_utc=page.time_created_utc))
+                    """ : "")}
                     order by {priority}page.time_created_utc desc,coalesce(page.id,0) desc,page.summary_key desc
                 ),'[]'::jsonb) from page {(includeMembers ? "left join page_members on page_members.anchor_id=page.id" : "")}
             ) as items from meta
@@ -881,6 +886,8 @@ internal static partial class JournalPage
             var row = EventReadService.ShortRow(sourceRow);
             var item = new JsonObject();
             foreach (string field in fields) item[field] = row[field]?.DeepClone();
+            if (storedRow["event_link_available"] is { } eventLink)
+                item["event_link_available"] = eventLink.DeepClone();
             if (security)
                 foreach (string field in new[] { "day", "summary_key", "event_count", "first_seen_utc", "last_seen_utc", "journal_result" })
                     item[field] = row[field]?.DeepClone();

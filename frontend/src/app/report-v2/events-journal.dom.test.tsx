@@ -141,7 +141,7 @@ it("opens problem evidence with the same fact columns and exact source count", a
   window.history.replaceState(null, "", "/app/report/events.journal?finding=1689&domain=7");
   const requests = journal({ items: [event(8, "Logon failed", {
     event_id: 4625, journal_result: "failure", event_count: 106, journal_source_count: 107,
-    journal_finding_id: 1689, journal_expandable: true, journal_workstation: "n7e0278",
+    journal_finding_id: 1689, journal_expandable: true, journal_workstation: "n7e0278", event_link_available: false,
   })] });
   expect((await screen.findAllByRole("link", { name: "Problem #1689" }))[0]?.getAttribute("href"))
     .toContain("id=1689");
@@ -150,7 +150,9 @@ it("opens problem evidence with the same fact columns and exact source count", a
   expect(screen.getByRole("columnheader", { name: "Account" })).toBeTruthy();
   expect(screen.getByRole("columnheader", { name: "Computer" })).toBeTruthy();
   fireEvent.click(screen.getByText("Logon failed"));
-  expect(within(await screen.findByRole("dialog")).getByText("n7e0278")).toBeTruthy();
+  const detail = within(await screen.findByRole("dialog"));
+  expect(detail.getByText("n7e0278")).toBeTruthy();
+  expect(detail.queryByRole("link", { name: t("reports.v2.events.journal.original") })).toBeNull();
   const request = requests.find((url) => url.pathname.endsWith("/events.journal/data"))!;
   expect(Object.fromEntries(request.searchParams)).toMatchObject({
     finding: "1689", domain: "7", view: "failures", collapse: "on",

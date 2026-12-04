@@ -283,6 +283,10 @@ def copy_file(source, destination):
 def secret_sources():
     """Validate the online credential inventory before stopping a working runtime."""
     from deploy.linux import native_install as install
+    from deploy.linux.sli_secrets import TLS_PENDING
+
+    pending = install.OFFLINE_CA_DIRECTORY / TLS_PENDING
+    require(not pending.exists() and not pending.is_symlink(), 'native_tls_renewal_pending')
 
     inventory = json.loads(install.trusted(Path(__file__).with_name('secrets-manifest.json')))
     from deploy.linux.sli_core.ad_credential_secrets import MASTER_KEY_REF, MASTER_KEY_SPEC

@@ -1,4 +1,6 @@
 using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -131,6 +133,29 @@ public sealed class OperationsEndpointTests
     }
     internal static Task<HttpResponseMessage> Request(App app, string method, string path, string body = """{"hostname":"DC2","connect_address":"dc2.example.test","channels":["Security"]}""") => app.Client.SendAsync(new HttpRequestMessage(new HttpMethod(method), path) { Content = method == "POST" ? new StringContent(body, Encoding.UTF8, "application/json") : null }, TestContext.Current.CancellationToken);
     internal static async Task<JsonObject> Body(HttpResponseMessage response) => JsonNode.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken))!.AsObject();
+
+    [Fact]
+    public async Task Native_workers_report_the_loaded_server_certificate_expiry()
+    {
+        var file = Path.GetTempFileName();
+        try
+        {
+            using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var request = new CertificateRequest("CN=sli.example.test", key, HashAlgorithmName.SHA256);
+            var expiry = Now.AddDays(29);
+            using var certificate = request.CreateSelfSigned(Now.AddDays(-1), expiry);
+            File.WriteAllText(file, certificate.ExportCertificatePem());
+            using var app = await Start(settings: new()
+            {
+                ["SLI_DEPLOYMENT_MODE"] = "native", ["Kestrel:Certificates:Default:Path"] = file
+            });
+            using var response = await Request(app, "GET", "/api/v1/operations/overview?view=workers");
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var workers = (await Body(response))["workers"]!;
+            Assert.Equal(expiry, DateTimeOffset.Parse(workers["server_certificate_expires_at_utc"]!.GetValue<string>()));
+        }
+        finally { File.Delete(file); }
+    }
 
     [Theory]
     [InlineData("matching")]

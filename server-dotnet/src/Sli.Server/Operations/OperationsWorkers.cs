@@ -68,6 +68,8 @@ public sealed partial class OperationsService
         var result = new JsonObject { ["status"] = errorType is null ? "ok" : "unavailable", ["source"] = "postgres_runtime_worker_heartbeats", ["error_type"] = errorType, ["items"] = items };
         result["status_problems"] = SystemStatusProblems.Workers(result);
         if (!includeStatusDetails) return result;
+        if (files.ServerCertificateExpiry() is { } expiry)
+            result["server_certificate_expires_at_utc"] = expiry;
         result["semantic_outbox_lag"] = await SemanticOutboxLagAsync(ct);
         if (includeQueues) result["semantic_queues"] = await QueuesAsync(ct);
         else

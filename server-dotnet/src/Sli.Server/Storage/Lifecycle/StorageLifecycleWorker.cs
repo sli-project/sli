@@ -7,7 +7,8 @@ namespace Sli.Server.Storage.Lifecycle;
 internal interface ILifecycleSession : IAsyncDisposable
 {
     Task<(long Bytes, long? HotBytes, DateTime? OldestHot)> ReadDatabaseSizeAsync(CancellationToken ct);
-    Task<JsonObject> ExpirePartitionsAsync(DateTime now, int batch, CancellationToken ct);
+    Task<JsonObject> ExpirePartitionsAsync(DateTime now, int batch, CancellationToken ct,
+        TimeSpan? processingBudget = null, Action<JsonObject>? progress = null);
     Task PruneJournalHoursAsync(DateTime now, CancellationToken ct) => Task.CompletedTask;
     Task PruneAccountCheckRowsAsync(Action<JsonObject, bool> progress, CancellationToken ct);
     Task<bool> TryLockAsync(string name, CancellationToken ct);
@@ -41,6 +42,7 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
 
     internal async Task<JsonObject> CycleAsync(LifecycleOptions options, CancellationToken ct, Action<JsonObject>? output = null, bool inboxOnly = false)
     {
+        long cycleStart = System.Diagnostics.Stopwatch.GetTimestamp();
         DateTime started = Now;
         DateTime cutoff = started.AddDays(-7);
         var state = new JsonObject { ["status"] = "partial", ["cycle_id"] = LifecycleJson.Iso(started),
@@ -92,7 +94,13 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
             ReportProgress("partition_retention", state);
             await session.EnsureLocksAsync(ct);
             var retentionTime = Now;
-            state["partitions"] = await session.ExpirePartitionsAsync(retentionTime, batch, ct);
+            state["partitions"] = await session.ExpirePartitionsAsync(retentionTime, batch, ct,
+                TimeSpan.FromSeconds(options.IntervalSeconds) - System.Diagnostics.Stopwatch.GetElapsedTime(cycleStart),
+                partitions =>
+                {
+                    state["partitions"] = partitions.DeepClone();
+                    ReportProgress("partition_retention", state);
+                });
             await session.PruneJournalHoursAsync(retentionTime, ct);
             await Drain("agent_receipt_retention", "receipt_retention", "last_scanned_packet_id", (a, _) => session.RetainReceiptsAsync(cutoff, a, batch, ct));
         }

@@ -264,6 +264,12 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
                     9223372036854775807::bigint,((current_date-20)::timestamp at time zone 'UTC')+interval '1 hour',
                     ((current_date-20)::timestamp at time zone 'UTC')+interval '2 hours'
                 from (values (4624),(4720)) v(kind);
+                insert into findings(id,fingerprint,rule_code,title,status,severity,evidence_count)
+                values(84001,'synthetic-retired-event','semantic.synthetic','Synthetic retained problem','new','high',1);
+                insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields,source_sha256,evidence_role)
+                values(84001,84002,((now() at time zone 'UTC')::date-20)::timestamp at time zone 'UTC',4625,1,'synthetic-actor','dc01.example.test',
+                    '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                    '{}','{}',sha256('synthetic'::bytea),'primary');
                 """, seed) { CommandTimeout = 0 })
             await setup.ExecuteNonQueryAsync(ct);
 
@@ -290,6 +296,16 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
                 query, options with { PageOnly = !includePeriodMetadata }, limit, boundary, ct);
             return result;
         }
+
+        DateTimeOffset retiredStart = new(DateTime.UtcNow.Date.AddDays(-20), TimeSpan.Zero);
+        var retiredEnd = retiredStart.AddDays(1);
+        var retired = await Read(new JournalOptions(false, null, null, "all", "", "", 1)
+        {
+            Finding = new(84001, ["900001:Security"], retiredStart, retiredEnd)
+        }, start: retiredStart, end: retiredEnd);
+        var saved = Assert.Single(retired["items"]!.AsArray())!;
+        Assert.Equal(84002, saved["id"]!.GetValue<long>());
+        Assert.False(saved["event_link_available"]!.GetValue<bool>());
 
         var options = new JournalOptions(true, null, null, "all", "", "", null);
         var first = await Read(options, budgetMs: 2000);

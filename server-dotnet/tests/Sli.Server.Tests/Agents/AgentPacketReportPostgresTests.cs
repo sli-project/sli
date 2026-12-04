@@ -46,7 +46,7 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         => VerifySignedPacketsAsync(WorkstationScenario.LoadOn413);
 
     [Fact]
-    public Task Signed_workstation_replay_keeps_original_ordinals_across_partial_and_full_retirement()
+    public Task Signed_workstation_replay_before_the_hot_cutoff_is_quarantined_without_changing_history()
         => VerifySignedPacketsAsync(WorkstationScenario.Retirement);
 
     private enum WorkstationScenario { Reports, LoadOn413, Retirement }
@@ -818,7 +818,7 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         using var stationCertificate = certificate;
         using var station = client(stationCertificate);
         var at = now.AddMinutes(-2);
-        if (retire) at = at.AddDays(-1);
+        if (retire) at = at.AddDays(-3);
         string prefix = "arg<&";
         string command = prefix + new string('x', WorkstationsModule.ProcessCommandLineMaxBytes * 2);
         EventRow Native(int kind, int record, string fields, DateTimeOffset? time = null) => new($"""
@@ -843,7 +843,7 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
                 Guid.Parse(packet.Envelope.PacketId), at.UtcDateTime.Date, ct);
             var late = new WorkstationsModule(host.ToString("D"), policy, new PackagedWorkstationLog([
                 Native(4624, 4, """<Data Name="TargetUserName">fixture-user</Data><Data Name="LogonType">2</Data>""",
-                    at.AddDays(-3))
+                    at.AddDays(2))
             ]));
             var delayed = Assert.IsType<Sample>(late.Collect(new CapturedPosition(sample.Generation, sample.CursorAfter), now, security).Sample);
             var delayedPacket = Packets.Make(new EcdsaPacketSigner(key), agent.ToString("D"), 2, delayed, now);
@@ -949,26 +949,25 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
             _ => null
         }, new LifecycleFiles(fixture.Pg.Root));
         Assert.True(await lifecycle.TryLockAsync(StorageLifecycleWorker.LockName, ct));
-        await VerifyCounts([1L, 2L, 3L]);
+        await VerifyCounts([1L, 2L, 3L], imported: true, quarantineReason: null);
 
         await lifecycle.ExpirePartitionsAsync(day.AddDays(14), 1000, ct);
-        await Replay();
-        await VerifyCounts([2L, 3L]);
-
-        await lifecycle.ExpirePartitionsAsync(day.AddDays(15), 1000, ct);
-        await Replay();
-        await VerifyCounts([]);
-
-        async Task Replay()
+        await using (var requeue = new NpgsqlCommand("update sli_agent_packet_inbox set imported_at=null where packet_id=@packet", owner))
         {
-            await using var requeue = new NpgsqlCommand("update sli_agent_packet_inbox set imported_at=null where packet_id=@packet", owner);
             requeue.Parameters.AddWithValue("packet", packet);
             Assert.Equal(1, await requeue.ExecuteNonQueryAsync(ct));
-            var run = await consumer.RunOnceAsync(10, ct);
-            Assert.True(run.Imported == 1, string.Join(", ", run.PendingReasons));
         }
+        var replay = await consumer.RunOnceAsync(10, ct);
+        Assert.Equal(1, replay.Quarantined);
+        Assert.Equal(0, replay.Imported);
+        const string cutoff = "short_event_outside_hot_retention";
+        await VerifyCounts([2L, 3L], imported: false, quarantineReason: cutoff);
 
-        async Task VerifyCounts(long[] hotRecords)
+        await lifecycle.ExpirePartitionsAsync(day.AddDays(15), 1000, ct);
+        Assert.Equal(0, (await consumer.RunOnceAsync(10, ct)).Scanned);
+        await VerifyCounts([], imported: false, quarantineReason: cutoff);
+
+        async Task VerifyCounts(long[] hotRecords, bool imported, string? quarantineReason)
         {
             await using var verify = new NpgsqlCommand("""
                 select array(select event_record_id from event_hot
@@ -976,7 +975,8 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
                        (select coalesce(sum(event_count),0)::bigint from event_cold_daily
                         where method#>>'{$origin,source_instance_id}'=@host),
                        (select count(*) from event_cold_facts where method#>>'{$origin,source_instance_id}'=@host),
-                       (select imported_at is not null from sli_agent_packet_inbox where packet_id=@packet)
+                       (select imported_at is not null from sli_agent_packet_inbox where packet_id=@packet),
+                       (select reason_code from sli_agent_packet_quarantine where packet_id=@packet)
                 """, owner);
             verify.Parameters.AddWithValue("host", host.ToString("D"));
             verify.Parameters.AddWithValue("packet", packet);
@@ -985,7 +985,8 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
             Assert.Equal(hotRecords, result.GetFieldValue<long[]>(0));
             Assert.Equal(1L, result.GetInt64(1));
             Assert.Equal(2L, result.GetInt64(2));
-            Assert.True(result.GetBoolean(3));
+            Assert.Equal(imported, result.GetBoolean(3));
+            Assert.Equal(quarantineReason, result.IsDBNull(4) ? null : result.GetString(4));
         }
     }
 

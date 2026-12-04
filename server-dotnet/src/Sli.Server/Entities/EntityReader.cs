@@ -127,7 +127,10 @@ public sealed partial class EntityReader(IEntityReadStore store, EntityDirectory
             {
                 current = await Read("""
                     select current.state_type,current.status,current.projection_status,current.observed_at as observed_at_utc,
-                      current.source_event_db_id as evidence_event_db_id,current.rule_id,current.rule_version,history.summary
+                      current.source_event_db_id as evidence_event_db_id,current.rule_id,current.rule_version,history.summary,
+                      (exists(select 1 from public.event_hot h where h.event_id=current.source_event_db_id and h.time_created_utc=current.observed_at)
+                       or exists(select 1 from public.event_cold_facts f where f.event_id=current.source_event_db_id and f.time_created_utc=current.observed_at))
+                        as event_link_available
                     from entity_state_current current left join entity_states history on history.entity_id=current.entity_id
                       and history.state_type=current.state_type and history.evidence_event_id=current.source_event_db_id
                     where current.entity_id=@id order by current.observed_at desc,current.state_type asc limit 64
