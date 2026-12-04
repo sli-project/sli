@@ -178,9 +178,12 @@ public sealed partial class AgentWorkstationInboxConsumer(IPostgresConnectionFac
             quarantine.Parameters.AddWithValue("packet",row.PacketId);quarantine.Parameters.AddWithValue("reason",e.Reason);quarantine.Parameters.AddWithValue("ordinal",e.Ordinal);
             await quarantine.ExecuteNonQueryAsync(ct);reason=e.Reason;quarantined=true;
         }
-        catch(DirectAdDcPending e) {
-            reason=e.Message; diagnostic=e.Diagnostic; await tx.RollbackAsync("projection",ct);
-            if(e.Permanent) {
+        catch(Exception e) when (e is DirectAdDcPending || e is PostgresException && AdDcProjectionFailure.PermanentReason(e) is not null) {
+            var pending = e as DirectAdDcPending;
+            reason = pending?.Message ?? AdDcProjectionFailure.PermanentReason(e)!;
+            diagnostic = pending?.Diagnostic;
+            await tx.RollbackAsync("projection",ct);
+            if (pending?.Permanent ?? true) {
                 await using var quarantine=new NpgsqlCommand("insert into sli_agent_packet_quarantine(packet_id,reason_code,event_ordinal) values(@packet,@reason,0) on conflict(packet_id) do nothing",db,tx);
                 quarantine.Parameters.AddWithValue("packet",row.PacketId);quarantine.Parameters.AddWithValue("reason",reason);
                 await quarantine.ExecuteNonQueryAsync(ct);quarantined=true;
@@ -342,7 +345,8 @@ public sealed partial class AgentWorkstationInboxConsumer(IPostgresConnectionFac
             catch (DirectSourceConflict error) { WriteDiagnostic(failures,AdDcProjectionFailure.Describe(error,step),ct); throw; }
             catch (Exception error) {
                 string code = error is InvalidOperationException && error.Message is "agent_storage_unavailable" or "agent_disabled" or "agent_module_not_assigned" or "agent_packet_attestation_invalid" or "agent_plugin_disabled" or "agent_ad_dc_source_not_bound" or "agent_ad_dc_source_not_configured" or "agent_ad_dc_channel_not_configured" ? error.Message : "agent_ad_dc_projection_failed";
-                throw new DirectAdDcPending(AdDcProjectionFailure.IsPermanent(error) ? error.Message : code,AdDcProjectionFailure.Describe(error,step),AdDcProjectionFailure.IsPermanent(error));
+                string? permanent = AdDcProjectionFailure.PermanentReason(error);
+                throw new DirectAdDcPending(permanent ?? code,AdDcProjectionFailure.Describe(error,step),permanent is not null);
             }
             return;
         }
