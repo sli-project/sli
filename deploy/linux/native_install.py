@@ -16,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -390,9 +390,25 @@ def restart_api():
     wait_api(runtime.configuration(), startup_timeout=UPGRADE_API_READY_SECONDS)
 
 
-def refresh_live_tls(*, aliases=(), scheduled=False):
-    from deploy.linux import native_backup, native_runtime as runtime
+@contextmanager
+def certificate_lock():
+    from deploy.linux import native_backup, native_host as host
     from deploy.linux.native_upgrade import operation_lock
+
+    with ExitStack() as locks:
+        try:
+            native_backup.ROOT.lstat()
+        except FileNotFoundError:
+            # The administrative lock also exists before backup storage is set up.
+            pass
+        else:
+            locks.enter_context(operation_lock(native_backup.ROOT))
+        locks.enter_context(host.administrative_lock())
+        yield
+
+
+def refresh_live_tls(*, aliases=(), scheduled=False):
+    from deploy.linux import native_runtime as runtime
 
     stamp = runtime.RUN / 'tls-checked.json'
     if scheduled:
@@ -408,14 +424,14 @@ def refresh_live_tls(*, aliases=(), scheduled=False):
         if receipt.get('status') != 'configured':
             return 'deferred'
     try:
-        with operation_lock(native_backup.ROOT):
+        with certificate_lock():
             runtime.no_transaction()
             result = refresh_tls(aliases=aliases, activate=restart_api)
             if scheduled:
                 atomic(stamp, {'result': result})
             return result
     except RuntimeError as error:
-        if scheduled and str(error) == 'native_upgrade_operation_busy':
+        if scheduled and str(error) in {'native_upgrade_operation_busy', 'native_host_busy'}:
             return 'deferred'
         raise
 
@@ -736,10 +752,7 @@ def configure(release):
             if not resuming:
                 runtime.stop_writers()
                 command(["systemctl", "stop", "sli-ready.service"])
-                from deploy.linux import native_backup
-                from deploy.linux.native_upgrade import operation_lock
-
-                with operation_lock(native_backup.ROOT):
+                with certificate_lock():
                     if refresh_tls() == 'legacy':
                         print(LEGACY_TLS_NOTICE, flush=True)
             command(list(runtime.RESET_FAILED_UNITS))

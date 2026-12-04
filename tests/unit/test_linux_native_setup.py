@@ -652,17 +652,26 @@ def test_setup_existing_routes_new_alias_to_renewal_and_leaves_legacy_site_uncha
 
 
 def test_health_schedule_checks_tls_once_daily_and_defers_during_upgrade(tmp_path, monkeypatch):
-    import os
-    from contextlib import contextmanager
+    from contextlib import contextmanager, nullcontext
+    from types import SimpleNamespace
 
-    from deploy.linux import native_upgrade
+    from deploy.linux import native_backup, native_host, native_upgrade
 
     monkeypatch.setattr(install, 'STATE', tmp_path)
     monkeypatch.setattr(runtime, 'RUN', tmp_path)
     monkeypatch.setattr(install, 'trusted', lambda path: path.read_bytes())
     monkeypatch.setattr(install, 'trusted_path', lambda path: path)
-    monkeypatch.setattr(install, 'atomic', lambda path, body: path.write_text(json.dumps(body)))
+    now = 1_800_000_000
+    monkeypatch.setattr(install, 'time', SimpleNamespace(time=lambda: now))
+
+    def atomic(path, body):
+        path.write_text(json.dumps(body))
+        os.utime(path, (now, now))
+
+    monkeypatch.setattr(install, 'atomic', atomic)
     monkeypatch.setattr(runtime, 'no_transaction', lambda: None)
+    monkeypatch.setattr(native_backup, 'ROOT', tmp_path)
+    monkeypatch.setattr(native_host, 'administrative_lock', nullcontext)
     (tmp_path / 'package-install.json').write_text('{"status":"configured"}')
     busy = True
 
@@ -680,11 +689,39 @@ def test_health_schedule_checks_tls_once_daily_and_defers_during_upgrade(tmp_pat
     assert install.refresh_live_tls(scheduled=True) == 'current'
     assert install.refresh_live_tls(scheduled=True) == 'current'
     assert checks == [install.restart_api]
-    stamp = tmp_path / 'tls-checked.json'
-    yesterday = stamp.stat().st_mtime - 86401
-    os.utime(stamp, (yesterday, yesterday))
+    now += 86401
     assert install.refresh_live_tls(scheduled=True) == 'current'
     assert checks == [install.restart_api, install.restart_api]
+
+
+def test_live_tls_renews_without_backup_storage(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from deploy.linux import native_backup, native_host
+
+    backup_root = tmp_path / 'backup' / 'native'
+    monkeypatch.setattr(native_backup, 'ROOT', backup_root)
+    monkeypatch.setattr(runtime, 'no_transaction', lambda: None)
+    locked = False
+
+    @contextmanager
+    def administrative_lock():
+        nonlocal locked
+        locked = True
+        try:
+            yield
+        finally:
+            locked = False
+
+    def refresh(**options):
+        assert locked
+        assert options == {'aliases': ['sli.example.test'], 'activate': install.restart_api}
+        return 'renewed'
+
+    monkeypatch.setattr(native_host, 'administrative_lock', administrative_lock)
+    monkeypatch.setattr(install, 'refresh_tls', refresh)
+    assert install.refresh_live_tls(aliases=['sli.example.test']) == 'renewed'
+    assert not backup_root.parent.exists()
 
 
 def test_repeat_setup_waits_for_health_before_returning(setup_host, monkeypatch):
