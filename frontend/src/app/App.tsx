@@ -1,4 +1,4 @@
-import { AccessRequestContext } from "./access-request-state";
+import { AccessRequestContext, AccessRequestStateView } from "./access-request-state";
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet, useLocation, useRouter } from "@tanstack/react-router";
@@ -52,7 +52,7 @@ function ShellContent() {
   const { history } = useRouter();
   const { openModal, toast } = useOverlays();
   const [timeZonePreference, setStoredTimeZone] = useState(storedTimeZone);
-  const hostTimeZonePending = timeZonePreference === "host" && bootstrap.isPending;
+  const hostTimeZoneUnresolved = timeZonePreference === "host" && !bootstrap.data;
   const timeZone = timeZonePreference === "host" ? bootstrap.data?.server_time_zone ?? DEFAULT_TIME_ZONE : timeZonePreference;
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const sidebarRef = useRef<HTMLElement | null>(null);
@@ -79,11 +79,11 @@ function ShellContent() {
     ?? readWorkspacePeriod("/", sessionStorage.getItem("sli.workspacePeriod") ?? "", periodZone) ?? defaultWorkspacePeriod;
   const periodSearch = new URLSearchParams(workspacePeriodSearch("/", period, periodZone)).toString();
   useEffect(() => {
-    if (hostTimeZonePending) return;
+    if (hostTimeZoneUnresolved) return;
     sessionStorage.setItem("sli.workspacePeriod", periodSearch);
     const remembered = readWorkspacePeriod("/", periodSearch, periodZone);
     if (remembered) rememberPeriod(remembered);
-  }, [hostTimeZonePending, periodSearch, periodZone]);
+  }, [hostTimeZoneUnresolved, periodSearch, periodZone]);
   const setPeriod = (next: typeof period) => {
     const fields = workspacePeriodSearch(location.pathname, next, periodZone);
     if (!fields) return;
@@ -170,7 +170,12 @@ function ShellContent() {
     previousPathnameRef.current = location.pathname;
     requestAnimationFrame(() => document.querySelector<HTMLElement>("[data-page-heading]")?.focus({ preventScroll: true }));
   }, [location.pathname]);
-  if (hostTimeZonePending) return <main id="main"><StateView state="loading"/></main>;
+  let timeZoneState = null;
+  if (hostTimeZoneUnresolved) {
+    timeZoneState = bootstrap.isError && !access.error
+      ? <StateView state="unavailable" message={t("shell.hostTimeZoneUnavailable")} onRetry={() => { void bootstrap.refetch(); }}/>
+      : <AccessRequestStateView/>;
+  }
   const username = access.data?.subject.username ?? bootstrap.data?.principal?.username ?? t("shell.user.default");
   const initials = username.split(/[ ._-]+/).filter(Boolean).slice(0, 2).map((part) => part[0]?.toUpperCase()).join("") || "?";
   return <WorkspacePeriodContext.Provider value={{ period, setPeriod }}><TimeZoneContext.Provider value={{ timeZone, timeZonePreference, setTimeZone }}><EffectiveAccessContext.Provider value={access.data}><AccessRequestContext.Provider value={{ error: access.error, isFetching: access.isFetching, retry: () => { void access.refetch(); } }}><AccessStatusContext.Provider value={access.isError ? "отказ" : access.data ? "получены" : "загружается"}>
@@ -231,8 +236,8 @@ function ShellContent() {
       <main className="sli-ds-shell__main" id="main" tabIndex={-1}>
         <div className="sli-ds-shell__content" key={scopeKey}>
           <PageHeaderContext.Provider value={{ domain: domainControl }}>
-            {location.pathname !== "/admin/plugins/sli.remote-access" && previewModulePath(location.pathname) && (catalog.isError || catalog.data?.navigation?.modules_preview !== true)
-              ? <StateView state={catalog.isPending ? "loading" : "unavailable"} message={t("plugins.status.moduleUnavailable")}/> : <Outlet/>}
+            {timeZoneState ?? (location.pathname !== "/admin/plugins/sli.remote-access" && previewModulePath(location.pathname) && (catalog.isError || catalog.data?.navigation?.modules_preview !== true)
+              ? <StateView state={catalog.isPending ? "loading" : "unavailable"} message={t("plugins.status.moduleUnavailable")}/> : <Outlet/>)}
           </PageHeaderContext.Provider>
           {inAdminZone ? <AdminRelatedLinks pathname={location.pathname} access={{ capabilities, reports: new Set(reports.map((report) => report.report_key)) }}/> : null}
         </div>

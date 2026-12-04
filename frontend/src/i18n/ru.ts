@@ -1362,6 +1362,7 @@ export const ru = {
   "coverage.observedAt": "Подтверждено {time}",
   // shell
   "shell.skip": "К основному содержимому",
+  "shell.hostTimeZoneUnavailable": "Не удалось загрузить часовой пояс сервера.",
   "shell.sidebar.aria": "Основная навигация",
   "shell.nav.aria": "Разделы",
   "shell.brand.caption": "Единая аналитическая платформа",

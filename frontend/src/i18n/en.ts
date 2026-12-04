@@ -1366,6 +1366,7 @@ export const en: Record<MessageKey, string> = {
   "coverage.observedAt": "Confirmed {time}",
   // shell
   "shell.skip": "Skip to main content",
+  "shell.hostTimeZoneUnavailable": "Could not load the server time zone.",
   "shell.sidebar.aria": "Main navigation",
   "shell.nav.aria": "Sections",
   "shell.brand.caption": "Unified analytics platform",
