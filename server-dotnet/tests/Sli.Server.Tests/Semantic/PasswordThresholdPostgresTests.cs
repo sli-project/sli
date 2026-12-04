@@ -918,7 +918,7 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
     [Theory]
     [InlineData(-1, 1, 1)]
     [InlineData(1209, 10, 2)]
-    public async Task An_open_spray_keeps_out_of_episode_failures_as_events(int offset, int length, int findings)
+    public async Task An_open_spray_counts_out_of_episode_failures_without_extending_the_open_episode(int offset, int length, int findings)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -941,8 +941,16 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
             4625, start.AddSeconds(i), $"fixture-later-{i}", address)).ToArray(), "Security", ct);
         await Pass(runtime, worker, scope, PasswordAttacks.Spray, start.AddSeconds(Math.Max(10, offset + length)), ct);
 
-        await using var hot = new NpgsqlCommand("select count(*) from public.event_hot where event_kind=4625 and event_record_id>=11", owner);
-        Assert.Equal((long)length, await hot.ExecuteScalarAsync(ct));
+        await using var counts = new NpgsqlCommand("""
+            select (select count(*) from public.event_hot where event_kind=4625 and event_record_id>=11),
+                (select sum(attempts)::bigint from public.failed_logon_counts)
+            """, owner);
+        await using (var stored = await counts.ExecuteReaderAsync(ct))
+        {
+            Assert.True(await stored.ReadAsync(ct));
+            Assert.Equal(0L, stored.GetInt64(0));
+            Assert.Equal(length, stored.GetInt64(1));
+        }
         var results = await Findings(owner, PasswordAttacks.Spray, ct);
         Assert.Equal(findings, results.Count);
         Assert.All(results, finding => {
@@ -1012,6 +1020,132 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
                 nativeTargetSids: Enumerable.Repeat("S-1-0-0", names.Length).ToArray(), nativeFailureSubStatus: "0xc0000064",
                 registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
                 packetId: Guid.NewGuid(), sequence: sequence, firstRecordId: record);
+    }
+
+    [Fact]
+    public async Task Counted_sources_share_one_spray_and_known_account_failures_still_raise_brute()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        using var environment = new SemanticProducerPostgresTests.Admission();
+        await using var ingest = await AdDcImportPerformanceTests.VolumeIngest.CreateAsync(fixture, owner, environment, ct);
+        await PostCollectionPostgres.Sql(owner,
+            "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var at = DateTimeOffset.UtcNow.AddMinutes(-2);
+        var opening = (from index in Enumerable.Range(0, 10)
+                       from source in new[] { "192.0.2.1", "192.0.2.2" }
+                       select new AdDcImportPerformanceTests.VolumeEvent(4625, at.AddSeconds(index),
+                           $"fixture-missing-{index}", source)).ToArray();
+        await ingest.WriteAsync(opening, "Security", ct, replayOwner: owner);
+        var scope = await Scope(worker, ct);
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, at.AddSeconds(10), ct);
+        var first = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        Assert.Equal(20L, first.Facts.Number("attempts"));
+        Assert.Equal(2L, first.Facts.Number("address_count"));
+
+        await ingest.WriteAsync([new(4625, at.AddSeconds(11), "fixture-missing-0", "192.0.2.1")], "Security", ct);
+        var updated = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        Assert.Equal(first.Id, updated.Id);
+        Assert.Equal(21L, updated.Facts.Number("attempts"));
+        Assert.Equal(2L, updated.Facts.Number("address_count"));
+
+        await ingest.WriteAsync([.. Enumerable.Range(0, 20).Select(index =>
+            new AdDcImportPerformanceTests.VolumeEvent(4625, at.AddSeconds(12 + index), "fixture-existing",
+                "198.51.100.1", AccountId: 1)),
+            new(4624, at.AddSeconds(32), "fixture-existing", "198.51.100.1", AccountId: 1)], "Security", ct);
+        await Pass(runtime, worker, scope, PasswordAttacks.Brute, at.AddSeconds(33), ct);
+        var brute = Assert.Single(await Findings(owner, PasswordAttacks.Brute, ct));
+        Assert.Equal(20L, brute.Facts.Number("attempts"));
+        Assert.True(brute.Facts["password_success"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public async Task Signed_unknown_logons_are_counted_all_day_and_open_spray_problems()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        using var environment = new SemanticProducerPostgresTests.Admission();
+        await using var ingest = await AdDcImportPerformanceTests.VolumeIngest.CreateAsync(fixture, owner, environment, ct);
+        await PostCollectionPostgres.Sql(owner,
+            "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var firstHour = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1));
+        var ingestTime = new Stopwatch();
+        for (int hour = 0; hour < 24; hour++)
+        {
+            var at = firstHour.AddHours(hour);
+            var events = (from source in Enumerable.Range(1, 100)
+                          where (source - 1) * 24 / 100 == hour
+                          from index in Enumerable.Range(0, 50)
+                          from kind in new[] { 4625, 4776 }
+                          select new AdDcImportPerformanceTests.VolumeEvent(kind, at.AddSeconds(index),
+                              $"fixture-day-missing-{index % 10}", $"192.0.2.{source}")).ToArray();
+            ingestTime.Start();
+            await ingest.WriteAsync(events, "Security", ct, replayOwner: hour == 12 ? owner : null);
+            ingestTime.Stop();
+            await Pass(runtime, worker, await Scope(worker, ct), PasswordAttacks.Spray, at.AddMinutes(2), ct);
+        }
+
+        var known = firstHour.AddHours(23).AddMinutes(3);
+        await ingest.WriteAsync([.. Enumerable.Range(0, 20).Select(index =>
+            new AdDcImportPerformanceTests.VolumeEvent(4625, known.AddSeconds(index), "fixture-day-existing",
+                "198.51.100.1", AccountId: 1)),
+            new(4624, known.AddSeconds(20), "fixture-day-existing", "198.51.100.1", AccountId: 1)], "Security", ct);
+        await Pass(runtime, worker, await Scope(worker, ct), PasswordAttacks.Brute, known.AddMinutes(1), ct);
+
+        await using var command = new NpgsqlCommand("""
+            with counts as (
+                select event_kind, count(distinct hour) as hours, sum(attempts)::bigint as attempts,
+                       max(jsonb_array_length(samples)) as samples
+                from public.failed_logon_counts group by event_kind
+            ), full_rows as (
+                select event_kind, count(*) as attempts from public.event_hot
+                where coalesce(outcome->>'SubStatus',outcome->>'Status')='0xc0000064' group by event_kind
+            )
+            select k.kind, coalesce(c.hours,0), coalesce(c.attempts,0), coalesce(h.attempts,0), coalesce(c.samples,0)
+            from (values (4625),(4776)) k(kind) left join counts c on c.event_kind=k.kind
+            left join full_rows h on h.event_kind=k.kind order by k.kind;
+            select count(*) from public.event_hot where event_kind=4624 or outcome->>'SubStatus'='0xc000006a';
+            select count(*),count(*) filter(where
+                exists(select 1 from public.event_source_representations_v2 r where r.event_id=a.id)
+                or exists(select 1 from public.normalized_events n where n.source_event_id=a.id)
+                or exists(select 1 from public.canonical_action_evidence c
+                    join public.normalized_events n using(normalized_event_id) where n.source_event_id=a.id))
+            from public.storage_v2_event_identity_allocations a
+            where a.failed_logon_representation_sha549 is not null;
+            """, owner);
+        await using var rows = await command.ExecuteReaderAsync(ct);
+        foreach (int kind in new[] { 4625, 4776 })
+        {
+            Assert.True(await rows.ReadAsync(ct));
+            Assert.Equal(kind, rows.GetInt32(0));
+            Assert.Equal(24L, rows.GetInt64(1));
+            Assert.Equal(5_000L, rows.GetInt64(2) + rows.GetInt64(3));
+            Assert.Equal(0L, rows.GetInt64(3));
+            Assert.InRange(rows.GetInt32(4), 0, 20);
+        }
+        Assert.True(await rows.NextResultAsync(ct));
+        Assert.True(await rows.ReadAsync(ct));
+        Assert.Equal(21L, rows.GetInt64(0));
+        Assert.True(await rows.NextResultAsync(ct));
+        Assert.True(await rows.ReadAsync(ct));
+        Assert.Equal(10_000L, rows.GetInt64(0));
+        Assert.Equal(0L, rows.GetInt64(1));
+        await rows.CloseAsync();
+        var spray = await Findings(owner, PasswordAttacks.Spray, ct);
+        Assert.Equal(5_000L, spray.Sum(finding => finding.Facts.Number("attempts")));
+        Assert.Equal(100L, spray.Sum(finding => finding.Facts.Number("address_count")));
+        var brute = Assert.Single(await Findings(owner, PasswordAttacks.Brute, ct));
+        Assert.Equal(20L, brute.Facts.Number("attempts"));
+        Assert.True(brute.Facts["password_success"]!.GetValue<bool>());
+        output.WriteLine(FormattableString.Invariant($"Ingested 10,000 signed attempts in {ingestTime.Elapsed.TotalSeconds:F1} s."));
     }
 
     [Fact]

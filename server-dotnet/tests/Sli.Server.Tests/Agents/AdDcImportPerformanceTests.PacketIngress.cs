@@ -56,13 +56,18 @@ public sealed partial class AdDcImportPerformanceTests
             new(4625, at, "missing-user", "192.0.2.5"),
             new(4776, at, "existing-user", AccountId: 1),
             new(4625, at, "existing-user", "192.0.2.5", AccountId: 1),
-            new(4776, at, "EXAMPLE\\synthetic-watch")
+            new(4776, at, "EXAMPLE\\synthetic-watch"),
+            new(4771, at, "missing-kerberos-user", "192.0.2.5"),
+            new(4625, at, "missing-user@example.test", "192.0.2.5"),
+            new(4625, at, "synthetic-watch@example.test", "192.0.2.5")
         ], "Security", ct);
 
         await using var command = new NpgsqlCommand("""
             select coalesce(sum(attempts) filter (where source=''),0)::bigint,
                    coalesce(sum(attempts) filter (where source='192.0.2.5'),0)::bigint
             from public.failed_logon_counts where event_kind=4776;
+            select event_kind,sum(attempts)::bigint from public.failed_logon_counts
+            where event_kind in (4625,4771) group by event_kind order by event_kind;
             select event_record_id,event_kind,fields::text,outcome::text from public.event_hot order by event_record_id;
             """, owner);
         await using var rows = await command.ExecuteReaderAsync(ct);
@@ -70,8 +75,15 @@ public sealed partial class AdDcImportPerformanceTests
         Assert.Equal(1L, rows.GetInt64(0));
         Assert.Equal(1L, rows.GetInt64(1));
         Assert.True(await rows.NextResultAsync(ct));
+        foreach (int kind in new[] { 4625, 4771 })
+        {
+            Assert.True(await rows.ReadAsync(ct));
+            Assert.Equal(kind, rows.GetInt32(0));
+            Assert.Equal(kind == 4625 ? 2L : 1L, rows.GetInt64(1));
+        }
+        Assert.True(await rows.NextResultAsync(ct));
         foreach (var (record, kind, status) in new[]
-            { (3L, 4625, "0xc0000064"), (4L, 4776, "0xc000006a"), (5L, 4625, "0xc000006a"), (6L, 4776, "0xc0000064") })
+            { (4L, 4776, "0xc000006a"), (5L, 4625, "0xc000006a"), (6L, 4776, "0xc0000064"), (9L, 4625, "0xc0000064") })
         {
             Assert.True(await rows.ReadAsync(ct));
             Assert.Equal(record, rows.GetInt64(0));
@@ -81,6 +93,45 @@ public sealed partial class AdDcImportPerformanceTests
             Assert.Equal(status, JsonNode.Parse(rows.GetString(3))![field]?.ToString());
         }
         Assert.False(await rows.ReadAsync(ct));
+    }
+
+    [Fact]
+    public async Task Daytime_counting_upgrade_and_rollback_preserve_counts_and_replay()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.InstallAsync(ct, throughVersion: 548);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        using var environment = new SemanticProducerPostgresTests.Admission();
+        await using var ingest = await VolumeIngest.CreateAsync(fixture, owner, environment, ct);
+        string migration = MigrationDirectory.Read(549).Single(item => item.Version == 549).Path;
+        var at = DateTimeOffset.UtcNow.AddMinutes(-1);
+        await ingest.WriteAsync([new(4625, at, "missing-before", "192.0.2.5")], "Security", ct);
+        await AssertStorageAsync(0, [1]);
+
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await ingest.WriteAsync([new(4625, at, "missing-after", "192.0.2.5")], "Security", ct, replayOwner: owner);
+        await AssertStorageAsync(1, [1]);
+
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        await ingest.WriteAsync([new(4625, at, "missing-rollback", "192.0.2.5")], "Security", ct);
+        await AssertStorageAsync(1, [1, 3]);
+
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await ingest.WriteAsync([new(4625, at, "missing-reapplied", "192.0.2.5")], "Security", ct);
+        await AssertStorageAsync(2, [1, 3]);
+
+        async Task AssertStorageAsync(long attempts, long[] records)
+        {
+            await using var command = new NpgsqlCommand("""
+                select (select coalesce(sum(attempts),0)::bigint from public.failed_logon_counts),
+                       array(select event_record_id from public.event_hot order by event_record_id)
+                """, owner);
+            await using var result = await command.ExecuteReaderAsync(ct);
+            Assert.True(await result.ReadAsync(ct));
+            Assert.Equal(attempts, result.GetInt64(0));
+            Assert.Equal(records, result.GetFieldValue<long[]>(1));
+        }
     }
 
     [Fact]
@@ -202,7 +253,8 @@ public sealed partial class AdDcImportPerformanceTests
             consumer = new AgentWorkstationInboxConsumer(app.Services.GetRequiredService<IPostgresConnectionFactory>(), storage);
         }
 
-        internal async Task WriteAsync(IReadOnlyList<VolumeEvent> events, string channel, CancellationToken ct)
+        internal async Task WriteAsync(IReadOnlyList<VolumeEvent> events, string channel, CancellationToken ct,
+            NpgsqlConnection? replayOwner = null)
         {
             var signer = new EcdsaPacketSigner(key);
             long previous = positions.GetValueOrDefault(channel);
@@ -223,6 +275,20 @@ public sealed partial class AdDcImportPerformanceTests
                 Assert.True(receipt["status"]?.ToString() == "committed", receipt.ToJsonString());
                 var result = await consumer.RunOnceAsync(1, ct);
                 Assert.True(result.Imported == 1, string.Join(", ", result.PendingReasons));
+                if (replayOwner is not null && offset == 0)
+                {
+                    var duplicate = await AgentPacketReportPostgresTests.PostAsync(client!, packet, ct);
+                    receipt["status"] = "duplicate";
+                    Assert.True(JsonNode.DeepEquals(receipt, duplicate), duplicate.ToJsonString());
+                    Assert.Equal(0, (await consumer.RunOnceAsync(1, ct)).Scanned);
+
+                    await using var requeue = new NpgsqlCommand(
+                        "update sli_agent_packet_inbox set imported_at=null where packet_id=@packet", replayOwner);
+                    requeue.Parameters.AddWithValue("packet", Guid.Parse(packet.Envelope.PacketId));
+                    Assert.Equal(1, await requeue.ExecuteNonQueryAsync(ct));
+                    var replay = await consumer.RunOnceAsync(1, ct);
+                    Assert.True(replay.Imported == 1, string.Join(", ", replay.PendingReasons));
+                }
                 int collected = sample.Payload["records"]!.AsArray().Count;
                 Assert.True(collected > 0 && sample.FilteredCount == 0);
                 offset += collected;
