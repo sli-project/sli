@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Npgsql;
@@ -10,6 +11,261 @@ namespace Sli.Server.Tests.Agents;
 
 public sealed partial class AdDcImportPerformanceTests
 {
+    private static readonly DateTime ProcessingCycle = new(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc);
+
+    [Fact]
+    public async Task Processing_retention_keeps_referenced_and_current_rows_and_is_repeatable()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 544);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await SeedProcessingRows(owner, 6, 5, 6, 6, 6, ct);
+        await PostCollectionPostgres.Sql(owner, """
+            insert into semantic_security_scenarios(scenario_id,scenario_kind,result_class,identity_key,scenario_key,partition_key,
+                strict_keys_json,merge_window_seconds,title,explanation,first_seen_utc,last_seen_utc,risk_class)
+            values(md5('scenario')::uuid,'synthetic','security_incident',sha256('x'::bytea),sha256('x'::bytea),'synthetic',
+                '{}',60,'Synthetic','Synthetic','2026-10-07 UTC','2026-10-07 UTC','medium');
+            insert into semantic_scenario_steps(step_id,scenario_id,step_key,source_kind,canonical_action_id,occurred_at_utc,
+                title,explanation,confidence,confidence_score,confidence_factors_json)
+            values(md5('step')::uuid,md5('scenario')::uuid,sha256('step'::bytea),'canonical_action',md5('a2')::uuid,
+                '2026-10-07 UTC','Synthetic','Synthetic','medium',50,'{}');
+            insert into semantic_risk_contributions(contribution_id,scenario_id,contribution_key,source_kind,canonical_action_id,
+                policy_id,policy_version,policy_sha256,risk_class,raw_score,display_points,rationale)
+            values(md5('risk')::uuid,md5('scenario')::uuid,sha256('risk'::bytea),'canonical_action',md5('a3')::uuid,
+                'synthetic',1,sha256('x'::bytea),'medium',50,50,'Synthetic');
+            insert into semantic_scenario_evidence(scenario_id,normalized_event_id,evidence_order)
+            values(md5('scenario')::uuid,md5('n4')::uuid,0);
+            insert into storage_v2_entity_type(value) values('ad_user') on conflict do nothing;
+            insert into entities_v2(id,entity_type_id,natural_key,display_name,source_core_sha256)
+                select 41,id,'synthetic-state-user','Synthetic',sha256('synthetic'::bytea) from storage_v2_entity_type where value='ad_user';
+            insert into entity_state_current(entity_id,state_type,status,observed_at,source_event_db_id,rule_id,rule_version)
+            values(41,'account.access','locked','2026-10-07 UTC',5,'synthetic','1');
+            """, ct);
+        string migration = ProcessingMigration();
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await using var lifecycle = ProcessingLifecycle(fixture);
+        Assert.True(await lifecycle.TryLockAsync(StorageLifecycleWorker.LockName, ct));
+
+        var result = (await lifecycle.ExpirePartitionsAsync(ProcessingCycle, 1000, ct))["hot_processing_retention"]!;
+        Assert.Equal(3, result["canonical_action_evidence"]!["deleted"]!.GetValue<long>());
+        Assert.Equal(2, result["canonical_actions"]!["kept"]!.GetValue<long>());
+        Assert.Equal(3, result["normalized_events"]!["kept"]!.GetValue<long>());
+        Assert.Equal(4, result["storage_v2_event_identity_allocations"]!["kept"]!.GetValue<long>());
+        Assert.Equal(1, result["representations_deleted"]!.GetValue<long>());
+        Assert.Equal(4, result["representations_kept"]!.GetValue<long>());
+        await using var check = new NpgsqlCommand("""
+            select (select array_agg(id order by id) from storage_v2_event_identity_allocations)=array[2,3,4,5,6]::bigint[]
+               and (select array_agg(event_id order by event_id) from event_source_representations_v2)=array[2,3,4,5,6]::bigint[]
+               and (select array_agg(source_event_id order by source_event_id) from normalized_events)=array[2,3,4,6]::bigint[]
+               and (select count(*) from canonical_actions)=3
+               and (select count(*) from canonical_action_evidence)=3
+               and not has_function_privilege('adlog_user','public.prune_hot_processing548(text,timestamptz,integer,timestamptz,uuid,bigint)','EXECUTE')
+            """, owner);
+        Assert.Equal(true, await check.ExecuteScalarAsync(ct));
+        var second = (await lifecycle.ExpirePartitionsAsync(ProcessingCycle, 1000, ct))["hot_processing_retention"]!;
+        foreach (string table in new[] { "canonical_action_evidence", "canonical_actions", "normalized_events", "storage_v2_event_identity_allocations" })
+            Assert.Equal(0, second[table]!["deleted"]!.GetValue<long>());
+        Assert.Equal(0, second["representations_deleted"]!.GetValue<long>());
+
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        var rejected = await Assert.ThrowsAsync<PostgresException>(() => SeedProcessingRows(owner, 1, 1, 0, 0, 0, ct));
+        Assert.Equal(PostgresErrorCodes.CheckViolation, rejected.SqlState);
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        var reapplied = (await lifecycle.ExpirePartitionsAsync(ProcessingCycle, 1000, ct))["hot_processing_retention"]!;
+        Assert.Equal(4, reapplied["storage_v2_event_identity_allocations"]!["kept"]!.GetValue<long>());
+    }
+
+    [Fact]
+    public async Task Processing_retention_batches_commit_without_locking_event_hot()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await SeedProcessingRows(owner, 25_000, 25_000, 0, 25_000, 0, ct);
+        await using var maintenance = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(fixture.Dsn("sli_storage_lifecycle_delete_login"))
+        {
+            Options = "-c role=adlog_storage_lifecycle_delete"
+        }.ConnectionString);
+        await maintenance.OpenAsync(ct);
+        await using var cutoff = new NpgsqlCommand("select public.advance_hot_processing_retention548(@cutoff)", maintenance);
+        cutoff.Parameters.AddWithValue("cutoff", ProcessingCycle.AddDays(-14));
+        await cutoff.ExecuteNonQueryAsync(ct);
+        await using var hotLock = await owner.BeginTransactionAsync(ct);
+        await PostCollectionPostgres.Sql(owner, "lock table only public.event_hot in access exclusive mode", ct);
+
+        await using var prune = new NpgsqlCommand("""
+            select deleted,next_time,next_uuid from public.prune_hot_processing548(
+                'normalized_events',@cutoff,10000,@time,@uuid,0)
+            """, maintenance);
+        prune.Parameters.AddWithValue("cutoff", ProcessingCycle.AddDays(-14));
+        prune.Parameters.AddWithValue("time", DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc));
+        prune.Parameters.AddWithValue("uuid", Guid.Empty);
+        foreach (long expected in new[] { 10_000L, 10_000L, 5_000L, 0L })
+        {
+            await using var reader = await prune.ExecuteReaderAsync(ct);
+            Assert.True(await reader.ReadAsync(ct));
+            Assert.Equal(expected, reader.GetInt64(0));
+            if (expected > 0)
+            {
+                prune.Parameters["time"].Value = reader.GetDateTime(1);
+                prune.Parameters["uuid"].Value = reader.GetGuid(2);
+            }
+        }
+        await hotLock.CommitAsync(ct);
+    }
+
+    [Fact(Explicit = true)]
+    public async Task Stand_processing_retention_volume_gate()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 544);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(owner, "alter system set max_wal_size='8GB'", ct);
+        await PostCollectionPostgres.Sql(owner, "select pg_reload_conf(); set synchronous_commit=off", ct);
+        await SeedProcessingRows(owner, 8_500_000, 200_000, 8_400_000, 3_800_000, 3_700_000, ct);
+        await PostCollectionPostgres.Sql(owner, "alter system reset max_wal_size", ct);
+        await PostCollectionPostgres.Sql(owner, "select pg_reload_conf(); reset synchronous_commit", ct);
+        await using (var checkpoint = new NpgsqlCommand("checkpoint", owner) { CommandTimeout = 0 })
+            await checkpoint.ExecuteNonQueryAsync(ct);
+        var clock = Stopwatch.StartNew();
+        await fixture.Pg.ApplyFileAsync(ProcessingMigration(), null, ct);
+        VolumeProgress(FormattableString.Invariant($"Migration 548 including index builds: {clock.Elapsed.TotalSeconds:F2} s"));
+        await using var lifecycle = ProcessingLifecycle(fixture);
+        Assert.True(await lifecycle.TryLockAsync(StorageLifecycleWorker.LockName, ct));
+        clock.Restart();
+        var result = (await lifecycle.ExpirePartitionsAsync(ProcessingCycle, 1000, ct))["hot_processing_retention"]!;
+        VolumeProgress(FormattableString.Invariant($"Retention: {clock.Elapsed.TotalSeconds:F2} s. {result.ToJsonString()}"));
+        foreach (string table in new[] { "canonical_action_evidence", "canonical_actions", "normalized_events", "storage_v2_event_identity_allocations" })
+            Assert.Equal(200_000, result[table]!["deleted"]!.GetValue<long>());
+        Assert.Equal(200_000, result["representations_deleted"]!.GetValue<long>());
+        Assert.InRange(result["max_batch_ms"]!.GetValue<double>(), 0, 1999.999);
+    }
+
+    private static string ProcessingMigration() => Path.Combine(PostCollectionPostgres.Repository(),
+        "config/postgres_migrations/548_hot_processing_retention.sql");
+
+    private static LifecycleRuntime ProcessingLifecycle(SqlPostgresFixture fixture) => new(name => name switch
+    {
+        "ADLOG_PG_DSN" => fixture.Dsn("sli_storage_lifecycle_login"),
+        "ADLOG_STORAGE_LIFECYCLE_DELETE_DSN" => fixture.Dsn("sli_storage_lifecycle_delete_login"),
+        _ => null
+    }, new LifecycleFiles(fixture.Pg.Root));
+
+    private static async Task SeedProcessingRows(NpgsqlConnection owner, int allocations, int old, int representations,
+        int normalized, int actions, CancellationToken ct)
+    {
+        await PostCollectionPostgres.Sql(owner, "insert into storage_v2_channel(value) values('Security') on conflict do nothing", ct);
+        await Seed("""
+            insert into storage_v2_event_identity_allocations(id,server_id,channel_id,event_record_id,time_created_utc,normalized_hash)
+            select n,900001,(select id from storage_v2_channel where value='Security'),n,
+                case when n<=@old then timestamptz '2026-10-07 UTC' else timestamptz '2026-10-18 UTC' end
+                    + (n%86400)*interval '1 second',sha256(n::text::bytea)
+            from generate_series(@first,@last) n
+            """, allocations);
+        await Seed("""
+            insert into event_source_representations_v2(event_id,normalized_hash,identity_version,canonical_hash,representation,representation_sha256)
+            select id,normalized_hash,2,normalized_hash,jsonb_build_object('record',id,'provider','Synthetic',
+                'fields',repeat(encode(normalized_hash,'hex'),10)),normalized_hash
+            from storage_v2_event_identity_allocations where id between @first and @last
+            """, representations);
+        await Seed("""
+            insert into normalized_events(normalized_event_id,source_event_id,semantic_contract_version,normalizer_id,normalizer_version,
+                processing_status,source_event_sha256,semantic_sha256,semantic_type,occurred_at_utc,source_ingested_at,source_identity_json,facts_json)
+            select md5('n'||id)::uuid,id,1,'synthetic','1','normalized',normalized_hash,normalized_hash,'synthetic',
+                time_created_utc,time_created_utc,jsonb_build_object('id',id,'server_id',900001,'domain_id',1,'log_source_id',1,
+                    'event_id',4624,'time_created_utc',time_created_utc,'migrated_at',time_created_utc,'normalized_hash',encode(normalized_hash,'hex'),'channel','Security'),
+                jsonb_build_object('synthetic',repeat(encode(normalized_hash,'hex'),5))
+            from storage_v2_event_identity_allocations where id between @first and @last
+            """, normalized);
+        await Seed("""
+            insert into canonical_actions(canonical_action_id,action_kind,action_status,semantic_contract_version,assembler_id,assembler_version,
+                occurred_at_utc,contribution_key,canonical_deduplication_key,action_sha256,attributes_json)
+            select md5('a'||id)::uuid,'synthetic','observed',1,'synthetic','1',time_created_utc,
+                normalized_hash,normalized_hash,normalized_hash,jsonb_build_object('synthetic',repeat(encode(normalized_hash,'hex'),4))
+            from storage_v2_event_identity_allocations where id between @first and @last
+            """, actions);
+        await Seed("""
+            insert into canonical_action_evidence(canonical_action_id,normalized_event_id,evidence_role,evidence_order)
+            select md5('a'||n)::uuid,md5('n'||n)::uuid,'primary',0 from generate_series(@first,@last) n
+            """, actions);
+        await PostCollectionPostgres.Sql(owner, """
+            analyze storage_v2_event_identity_allocations; analyze event_source_representations_v2;
+            analyze canonical_actions; analyze canonical_action_evidence; analyze normalized_events
+            """, ct);
+
+        async Task Seed(string sql, int count)
+        {
+            await using var command = new NpgsqlCommand(sql, owner) { CommandTimeout = 0 };
+            var first = command.Parameters.AddWithValue("first", 1);
+            var last = command.Parameters.AddWithValue("last", 1);
+            command.Parameters.AddWithValue("old", old);
+            for (int offset = 0; offset < count; offset += 100_000)
+            {
+                first.Value = offset + 1;
+                last.Value = Math.Min(offset + 100_000, count);
+                await command.ExecuteNonQueryAsync(ct);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Processing_retention_removes_the_identity_and_refuses_its_reimport()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var environment = new SemanticProducerPostgresTests.Admission();
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var cert = new CertificateRequest("CN=synthetic", key, HashAlgorithmName.SHA256)
+            .CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        await SeedAsync(owner, fixture.Pg.Root, cert, ct);
+        await using var storage = NpgsqlDataSource.Create(fixture.Dsn("sli_storage_login"));
+        await using var app = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await app.OpenAsync(ct);
+        string catalog = Path.Combine(PostCollectionPostgres.Repository(), "config/event_catalog.json");
+
+        await Import(Sample(1));
+        long id = await Count("select event_id from public.event_hot where event_kind=4624");
+        await using var lifecycle = new LifecycleRuntime(name => name switch
+        {
+            "ADLOG_PG_DSN" => fixture.Dsn("sli_storage_lifecycle_login"),
+            "ADLOG_STORAGE_LIFECYCLE_DELETE_DSN" => fixture.Dsn("sli_storage_lifecycle_delete_login"),
+            _ => null
+        }, new LifecycleFiles(fixture.Pg.Root));
+        Assert.True(await lifecycle.TryLockAsync(StorageLifecycleWorker.LockName, ct));
+        await lifecycle.ExpirePartitionsAsync(new DateTime(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc), 1000, ct);
+        Assert.Equal(0, await Count("select count(*) from public.event_source_representations_v2 where event_id=@id", id));
+        Assert.Equal(0, await Count("select count(*) from public.storage_v2_event_identity_allocations where id=@id", id));
+
+        var replay = Sample(1);
+        replay.Envelope["sequence"] = 2L;
+        var rejected = await Assert.ThrowsAsync<PostgresException>(() => Import(replay));
+        Assert.Equal(PostgresErrorCodes.CheckViolation, rejected.SqlState);
+        Assert.Equal("short_event_outside_hot_retention", Sli.Server.Agents.Consumer.AdDcProjectionFailure.PermanentReason(rejected));
+        Assert.Equal(0, await Count("select count(*) from public.storage_v2_event_identity_allocations"));
+        Assert.Equal(0, await Count("select count(*) from public.event_hot where event_kind=4624"));
+        Assert.Equal(1, await Count("select coalesce(sum(event_count),0)::bigint from public.event_cold_daily where event_kind=4624"));
+
+        async Task Import(Packet packet)
+        {
+            await ReceiptAsync(owner, packet, ct);
+            await using var tx = await app.BeginTransactionAsync(ct);
+            await ImportAsync(app, tx, storage, packet, catalog, ct);
+            await tx.CommitAsync(ct);
+        }
+
+        async Task<long> Count(string sql, long? eventId = null)
+        {
+            await using var command = new NpgsqlCommand(sql, owner);
+            if (eventId is { } value) command.Parameters.AddWithValue("id", value);
+            return Assert.IsType<long>(await command.ExecuteScalarAsync(ct));
+        }
+    }
+
     [Theory]
     [InlineData(true, false)]
     [InlineData(false, true)]
@@ -130,7 +386,7 @@ public sealed partial class AdDcImportPerformanceTests
         var ct = TestContext.Current.CancellationToken;
         using var environment = new SemanticProducerPostgresTests.Admission();
         await using var fixture = new SqlPostgresFixture();
-        await fixture.InstallAsync(ct, throughVersion: null);
+        await fixture.InstallAsync(ct, throughVersion: 524);
         await using var admin = await fixture.Pg.OpenAsync(ct);
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         using var cert = new CertificateRequest("CN=synthetic", key, HashAlgorithmName.SHA256)

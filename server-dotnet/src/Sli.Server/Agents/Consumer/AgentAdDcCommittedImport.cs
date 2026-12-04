@@ -95,8 +95,8 @@ public sealed partial class AgentWorkstationInboxConsumer
                 ? error.Message : "agent_ad_dc_projection_failed";
             reason = AdDcProjectionFailure.StorageIssue(error, step) ?? reason;
             diagnostic=AdDcProjectionFailure.Describe(error,step);
-            if(AdDcProjectionFailure.IsPermanent(error)) {
-                reason=error.Message;
+            if(AdDcProjectionFailure.PermanentReason(error) is { } permanent) {
+                reason=permanent;
                 await using var tx=await db.BeginTransactionAsync(ct);
                 await using var quarantine=new NpgsqlCommand("insert into sli_agent_packet_quarantine(packet_id,reason_code,event_ordinal) values(@packet,@reason,0) on conflict(packet_id) do nothing",db,tx);
                 quarantine.Parameters.AddWithValue("packet",row.PacketId);quarantine.Parameters.AddWithValue("reason",reason);

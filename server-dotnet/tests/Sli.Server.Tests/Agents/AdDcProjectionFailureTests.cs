@@ -66,8 +66,8 @@ public sealed class AdDcProjectionFailureTests
         var error=new InvalidOperationException(reason);
         var diagnostic=AdDcProjectionFailure.Describe(error,AdDcProjectionStep.HotEvents);
         Assert.Equal(reason,(string?)diagnostic["reason"]);
-        Assert.Equal(permanent,AdDcProjectionFailure.IsPermanent(error));
-        Assert.False(AdDcProjectionFailure.IsPermanent(new IOException(reason)));
+        Assert.Equal(permanent ? reason : null,AdDcProjectionFailure.PermanentReason(error));
+        Assert.Null(AdDcProjectionFailure.PermanentReason(new IOException(reason)));
     }
 
     [Fact]

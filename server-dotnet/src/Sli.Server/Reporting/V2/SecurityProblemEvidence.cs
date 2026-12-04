@@ -71,6 +71,9 @@ public sealed class SecurityProblemEvidence(ISemanticDatabase database) : ISecur
 
         select e.event_db_id as evidence_id,e.event_db_id,e.event_id,e.channel,e.time_created_utc,
                e.event_record_id,e.hostname,e.evidence_role,e.note,e.priority,
+               (exists(select 1 from public.event_hot h where h.event_id=e.event_db_id and h.time_created_utc=e.time_created_utc)
+                or exists(select 1 from public.event_cold_facts f where f.event_id=e.event_db_id and f.time_created_utc=e.time_created_utc))
+                    as event_link_available,
                case when $6::boolean then e.domain_id end as account_domain,
                case when $6::boolean then case when e.event_id in (4728,4729,4732,4733,4756,4757)
                    then e.subject_user_sid else e.target_user_sid end end as account_sid,

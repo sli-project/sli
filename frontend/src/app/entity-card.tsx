@@ -304,7 +304,8 @@ function StatesTab({ data, format }: { data: EntityWorkspaceDetail; format: (val
     { key: "summary", label: t("entities.section.states.colSummary") },
     { key: "observed_at_utc", label: t("entities.section.states.colObserved"), render: (row) => (format(row.observed_at_utc)) },
     { key: "rule_id", label: t("entities.section.states.colRule"), render: (row) => (row.rule_id ? `${row.rule_id}${row.rule_version ? ` · ${row.rule_version}` : ""}` : EMPTY_VALUE) },
-    { key: "evidence_event_db_id", label: t("entities.section.states.colEvidence"), render: (row) => <a href={`/app/events/${row.evidence_event_db_id}`}>{t("entities.section.states.eventLink", { id: row.evidence_event_db_id })}</a> },
+    { key: "evidence_event_db_id", label: t("entities.section.states.colEvidence"), render: (row) => row.event_link_available === false
+      ? EMPTY_VALUE : <a href={`/app/events/${row.evidence_event_db_id}`}>{t("entities.section.states.eventLink", { id: row.evidence_event_db_id })}</a> },
   ];
   return <Section title={t("entities.section.states.tableTitle")} note={t("entities.section.states.tableNote")} badge={humanInteger(data.current_states.length)}>
     <Guarded state={data.current_states_state} empty={{ rows: data.current_states.length, detail: t("entities.section.states.tableEmpty") }}>

@@ -194,6 +194,7 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
             if (target is null && actor is null) row["presentation_messages"]!["participant"] = ReportResult.Message("events.participant_unknown");
             if (journal is not null || c.WorkstationServerId is not null)
                 row["journal_evidence_available"] = (c.WorkstationServerId is null || !row.Flag("journal_expandable"))
+                    && row["event_link_available"]?.GetValue<bool>() != false
                     && Integer(row["id"], out long eventId) && exactAccess.Contains(eventId);
         }
         await RemoveOwnAuditLinksAsync(rows, ct);
