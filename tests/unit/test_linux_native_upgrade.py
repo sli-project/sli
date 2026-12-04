@@ -1283,7 +1283,7 @@ def test_start_checked_resets_only_selected_service_instances(monkeypatch):
 
 def test_same_release_configure_checks_package_version(activation, monkeypatch):
     calls = []
-    monkeypatch.setattr(install, 'configure', lambda release: calls.append(release))
+    monkeypatch.setattr(install, 'configure', lambda release, **_: calls.append(release))
     upgrade.configure_package('old', '1.0-1~deb13')
     assert calls == ['old']
     with pytest.raises(RuntimeError, match='package_mismatch'):
