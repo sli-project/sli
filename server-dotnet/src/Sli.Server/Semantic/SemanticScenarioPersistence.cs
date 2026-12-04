@@ -254,7 +254,10 @@ internal sealed partial class SemanticProduction
         bool legacyModule = rule is "semantic.qw.nps-denials" or "semantic.qw.file-decoy" or "semantic.qw.file-acl-broad-write";
         if (finding.Flag("transition_admission") && !legacyModule)
         {
-            if (canonicalPublication && (p.Policy.Source == "qw_signal" || p.DcCatalogEvidence is not null))
+            if (canonicalPublication && created.Count > 0 && p.Policy.Source == "detection_match"
+                && p.Policy.Id.StartsWith(SigmaStarterPrefix, StringComparison.Ordinal) && IsSigmaProcessRule(p.Policy.Selector))
+                await session.QueryAsync("select public.enqueue_sigma_process_notification544($1,$2) as enqueued", ct, sid, job);
+            else if (canonicalPublication && (p.Policy.Source == "qw_signal" || p.DcCatalogEvidence is not null))
             {
                 bool resumed = finding.Flag("resume_admission") && Notifications.ProblemNotification.IsResumption(
                     created.Count > 0, false, finding.Text("status")!, finding.Text("last_seen_utc"), p.At);
