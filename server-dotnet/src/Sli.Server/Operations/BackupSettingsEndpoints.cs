@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Http.Features;
 using Sli.Server.Access;
 using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle;
@@ -8,17 +9,21 @@ namespace Sli.Server.Operations;
 internal static class BackupSettingsEndpoints
 {
     private const string Path = "/api/v1/admin/backup-settings";
+    private const string BackupsPath = "/api/v1/admin/backups";
     private const int BodyLimit = 16 * 1024;
     private static readonly BackupSettingsState Unavailable = new(new(false, null, null), "unavailable");
 
     internal static IEndpointRouteBuilder MapBackupSettings(this IEndpointRouteBuilder endpoints)
     {
-        endpoints.MapGet(Path, context => HandleAsync(context, mutation: false));
-        endpoints.MapPut(Path, context => HandleAsync(context, mutation: true));
+        endpoints.MapGet(Path, context => HandleAsync(context, mutation: false, ReadSettings));
+        endpoints.MapPut(Path, context => HandleAsync(context, mutation: true, WriteSettings));
+        endpoints.MapGet(BackupsPath, context => HandleAsync(context, mutation: false, ListBackups));
+        endpoints.MapPost(BackupsPath + "/run", context => HandleAsync(context, mutation: true, RunBackup));
         return endpoints;
     }
 
-    private static async Task HandleAsync(HttpContext context, bool mutation)
+    private static async Task HandleAsync(HttpContext context, bool mutation,
+        Func<HttpContext, BackupSettingsClient, CancellationToken, Task> handle)
     {
         var services = context.RequestServices;
         var ct = context.RequestAborted;
@@ -54,23 +59,7 @@ internal static class BackupSettingsEndpoints
                 return;
             }
 
-            var client = services.GetRequiredService<BackupSettingsClient>();
-            if (!mutation)
-            {
-                await WriteState(context, (await client.GetAsync(ct)).State ?? Unavailable, ct);
-                return;
-            }
-
-            using var body = await AuthJsonBody.ReadAsync(context, ct, BodyLimit);
-            if (BackupSettingsClient.ReadUpdate(body.RootElement) is not { } update)
-            {
-                await Error(context, BackupSettingsClient.Invalid, 400, ct);
-                return;
-            }
-            var reply = await client.SetAsync(update, ct);
-            if (reply.State is { } saved) await WriteState(context, saved, ct);
-            else await Error(context, reply.Error ?? BackupSettingsClient.Unavailable,
-                BackupSettingsClient.ErrorStatus(reply.Error) ?? 503, ct);
+            await handle(context, services.GetRequiredService<BackupSettingsClient>(), ct);
         }
         catch (AuthInputException error)
         {
@@ -80,7 +69,49 @@ internal static class BackupSettingsEndpoints
         catch (Exception error)
         {
             await DomainHttp.WriteUnexpectedAsync(context, services.GetRequiredService<ILoggerFactory>()
-                .CreateLogger(nameof(BackupSettingsEndpoints)), error, ct, Path);
+                .CreateLogger(nameof(BackupSettingsEndpoints)), error, ct, context.Request.Path);
+        }
+    }
+
+    private static async Task ReadSettings(HttpContext context, BackupSettingsClient client, CancellationToken ct) =>
+        await WriteState(context, (await client.GetAsync(ct)).State ?? Unavailable, ct);
+
+    private static async Task WriteSettings(HttpContext context, BackupSettingsClient client, CancellationToken ct)
+    {
+        using var body = await AuthJsonBody.ReadAsync(context, ct, BodyLimit);
+        if (BackupSettingsClient.ReadUpdate(body.RootElement) is not { } update)
+        {
+            await Error(context, BackupSettingsClient.Invalid, 400, ct);
+            return;
+        }
+        var reply = await client.SetAsync(update, ct);
+        if (reply.State is { } saved) await WriteState(context, saved, ct);
+        else await Error(context, reply.Error ?? BackupSettingsClient.Unavailable,
+            BackupSettingsClient.ErrorStatus(reply.Error) ?? 503, ct);
+    }
+
+    private static Task ListBackups(HttpContext context, BackupSettingsClient client, CancellationToken ct) =>
+        WriteBackupReply(context, client.ListAsync, 200, ct);
+
+    private static Task RunBackup(HttpContext context, BackupSettingsClient client, CancellationToken ct) =>
+        WriteBackupReply(context, client.RunAsync, 202, ct);
+
+    private static async Task WriteBackupReply<T>(HttpContext context,
+        Func<CancellationToken, Task<BackupReply<T>>> request, int status, CancellationToken ct) where T : class
+    {
+        if (context.Request.QueryString.HasValue || (context.Features.Get<IHttpRequestBodyDetectionFeature>()?.CanHaveBody
+            ?? context.Request.ContentLength is > 0))
+        {
+            await Error(context, BackupSettingsClient.Invalid, 400, ct);
+            return;
+        }
+        var reply = await request(ct);
+        if (reply.Data is { } data) await DomainHttp.WriteAsync(context, data, status, ct);
+        else
+        {
+            var error = reply.Error ?? BackupSettingsClient.Unavailable;
+            await DomainHttp.WriteAsync(context, new { error, message = BackupSettingsClient.MessageFor(error) },
+                BackupSettingsClient.BackupErrorStatus(error) ?? 503, ct);
         }
     }
 

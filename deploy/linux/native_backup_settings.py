@@ -10,15 +10,22 @@ import stat
 import struct
 import subprocess
 from contextlib import contextmanager, suppress
+from datetime import datetime, timedelta, timezone
+from errno import ENOSPC
 from pathlib import Path
+from time import monotonic
 
-from deploy.linux import backup_policy, native_backup, native_host, native_install, native_runtime, native_upgrade
+from deploy.linux import backup, backup_policy, native_backup, native_host, native_install, native_runtime, native_upgrade
 from deploy.linux import native_clickhouse_endpoint as clickhouse
 
 POLICY = Path("/etc/sli/backup-settings.json")
 STATUS = Path("/var/lib/sli/backup-status/settings.json")
 SOCKET = Path("/run/sli/backup-settings/control.sock")
 ARCHIVES = "sli-regular-backups"
+BACKUP_UNIT = "sli-backup.service"
+MANUAL_RUN = SOCKET.with_name("manual-run.json")
+LIST_LIMIT = 20
+METADATA_LIMIT = 16 * 1024 * 1024
 MAX_FRAME = 8192
 REVISION = re.compile(r"[A-Za-z0-9._-]{1,128}")
 IDENTITY_KEYS = {"uuid", "target", "fsroot"}
@@ -31,6 +38,27 @@ ERRORS = {
     "native_backup_root_same_device",
     "native_backup_root_insufficient_space",
     "native_backup_root_mount_mismatch",
+    "native_backup_storage_unconfigured",
+    "native_backup_running",
+    "native_transaction_pending",
+    "native_host_busy",
+    "native_backup_start_failed",
+}
+FAILURE_REASONS = {
+    "native_backup_failed",
+    "native_backup_hash_mismatch",
+    "native_backup_data_mismatch",
+    "native_backup_root_insufficient_space",
+    "native_backup_root_invalid",
+    "native_backup_root_untrusted",
+    "native_backup_root_mount_mismatch",
+    "native_backup_root_same_device",
+    "native_backup_storage_unconfigured",
+    "native_transaction_pending",
+    "native_host_busy",
+    "insufficient_data_disk_space",
+    "operation_stalled",
+    "operation_deadline_exceeded",
 }
 
 
@@ -92,10 +120,8 @@ def save_policy(state):
 
 def publish_storage_path(state):
     # The policy itself remains private. The status readers need only its destination.
-    from deploy.linux.backup import write_json
-
     native_runtime.ensure_directory(STATUS.parent, 0o755)
-    write_json(STATUS, {"path": state["path"], "mount_point": (state["identity"] or {}).get("target")})
+    backup.write_json(STATUS, {"path": state["path"], "mount_point": (state["identity"] or {}).get("target")})
     STATUS.chmod(0o644)
 
 
@@ -251,21 +277,255 @@ def update(state, request):
     return response(updated)
 
 
+def capture_command(*arguments):
+    return subprocess.run(["/usr/bin/systemctl", *arguments, BACKUP_UNIT], check=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5,
+                          text=True, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}).stdout
+
+
+def capture_unit_state():
+    fields = "LoadState,ActiveState,Job,Result,InactiveExitTimestampMonotonic,ExecMainExitTimestampMonotonic"
+    state = dict(line.split("=", 1) for line in capture_command("show", "--property=" + fields).splitlines()
+                 if "=" in line)
+    require(state.get("LoadState") == "loaded" and "ActiveState" in state, "native_backup_start_failed")
+    return state
+
+
+def unit_running(state):
+    job, *_ = (state.get("Job", "0") or "0").split()
+    return state["ActiveState"] in {"activating", "active", "reloading", "deactivating"} or job != "0"
+
+
+def unit_time(state, key):
+    value = int(state.get(key) or "0")
+    if value > 0:
+        return (backup.utc_now() - timedelta(seconds=max(0, monotonic() - value / 1_000_000))).isoformat()
+    return None
+
+
+@contextmanager
+def capture_activity():
+    import fcntl
+
+    # Only a capture takes this lock. The canonical lock also covers upgrades
+    # and drills, so it cannot tell the list whether a capture is in progress.
+    path = native_backup.ROOT / ".regular-capture.lock"
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        os.utime(descriptor)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def local_capture_started():
+    path = native_backup.ROOT / ".regular-capture.lock"
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    try:
+        import fcntl
+
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return datetime.fromtimestamp(os.fstat(descriptor).st_mtime, timezone.utc).isoformat()
+        return None
+    finally:
+        os.close(descriptor)
+
+
+def manual_revision():
+    try:
+        MANUAL_RUN.lstat()
+        request = native_runtime.document(MANUAL_RUN)
+    except FileNotFoundError:
+        return None
+    revision = request.get("revision")
+    require(isinstance(revision, str) and REVISION.fullmatch(revision))
+    MANUAL_RUN.unlink()
+    return revision
+
+
+def run_backup():
+    native_runtime.no_transaction()
+    require(not unit_running(capture_unit_state()) and local_capture_started() is None, "native_backup_running")
+    with operation():
+        state = read_policy() or initial_policy()
+        require(state["path"] is not None, "native_backup_storage_unconfigured")
+        require(state["identity"] is not None and storage_identity(state["path"]) == state["identity"],
+                "native_backup_root_mount_mismatch")
+        require(not unit_running(capture_unit_state()), "native_backup_running")
+        started = backup.utc_now().isoformat()
+        backup.write_json(MANUAL_RUN, {"schema_version": 1, "revision": state["revision"],
+                                       "started_at_utc": started})
+        try:
+            # The capture will claim the intent after this request releases
+            # the canonical lock. Never wait for the job while holding it.
+            capture_command("start", "--no-block", "--job-mode=fail")
+        except (OSError, subprocess.SubprocessError):
+            MANUAL_RUN.unlink(missing_ok=True)
+            raise SettingsError("native_backup_start_failed") from None
+    return {"ok": True, "run": {"status": "running", "started_at_utc": started}}
+
+
+def utc_time(value):
+    if not isinstance(value, str):
+        return None
+    with suppress(ValueError, OverflowError):
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.utcoffset() == timedelta(0):
+            return parsed.isoformat(timespec="microseconds")
+    return None
+
+
+def read_archive_metadata(path):
+    """Read a small root-owned metadata file and tolerate concurrent pruning."""
+    try:
+        native_host.Host().backup_trusted(path)
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > METADATA_LIMIT:
+                return {}, None
+            data = stream.read(METADATA_LIMIT + 1)
+            if len(data) > METADATA_LIMIT:
+                return {}, None
+            document = json.loads(data)
+        if isinstance(document, dict) and document.get("schema_version") == 1:
+            return document, datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat(timespec="microseconds")
+    except (OSError, ValueError, RuntimeError, RecursionError):
+        pass
+    return {}, None
+
+
+def failure_reason(code):
+    if code in ("insufficient_backup_disk_space", "native_backup_root_insufficient_space"):
+        return "native_backup_root_insufficient_space"
+    return code if isinstance(code, str) and code in FAILURE_REASONS else "native_backup_failed"
+
+
+def record_capture_failure(root, stamp, error, *, regular):
+    reason = "native_backup_root_insufficient_space" if isinstance(error, OSError) and error.errno == ENOSPC else str(error)
+    result = {"schema_version": 1, "status": "failed", "backup_id": stamp, "terminal": True,
+              "finished_at_utc": backup.utc_now().isoformat(), "reason_code": failure_reason(reason)}
+    backup.write_json(root / "last-result.json", result)
+    if regular:
+        # Keep bounded metadata for failed attempts without relabeling or
+        # measuring partially written backup contents.
+        backup.write_json(root / f".{stamp}.failed.json", result)
+        old = sorted((path for path in root.glob(".*.failed.json") if backup.BACKUP_NAME.fullmatch(path.name[1:-12])),
+                     reverse=True)
+        for path in old[LIST_LIMIT:]:
+            path.unlink(missing_ok=True)
+
+
+def archive_list(root):
+    verified, _ = read_archive_metadata(root / "restore-verified.json")
+    verified_at = utc_time(verified.get("completed_at_utc")) if verified.get("status") == "restore_verified" else None
+    last, modified = read_archive_metadata(root / "last-result.json")
+    entries, failures = {}, {}
+
+    def add_failure(receipt, modified, name):
+        identifier = receipt.get("backup_id")
+        finished = utc_time(receipt.get("finished_at_utc")) or modified
+        if (receipt.get("status") == "failed" and receipt.get("terminal") is True and identifier == name
+                and isinstance(identifier, str) and backup.BACKUP_NAME.fullmatch(identifier) and finished):
+            failures[identifier] = failure_reason(receipt.get("reason_code"))
+            entries[identifier] = {"backup_id": identifier, "finished_at_utc": finished, "size_bytes": None,
+                                   "status": "failed", "verified_at_utc": None}
+
+    for path in root.iterdir():
+        if path.name.startswith(".") and path.name.endswith(".failed.json"):
+            receipt, changed = read_archive_metadata(path)
+            add_failure(receipt, changed, path.name[1:-12])
+        elif backup.BACKUP_NAME.fullmatch(path.name):
+            manifest, _ = read_archive_metadata(path / "manifest.json")
+            size = manifest.get("size_bytes")
+            finished = utc_time(manifest.get("finished_at_utc") or manifest.get("created_at_utc"))
+            if (manifest.get("status") == "backup_created" and manifest.get("backup_id") == path.name
+                    and type(size) is int and 0 <= size <= 2**63 - 1 and finished):
+                entries.setdefault(path.name, {"backup_id": path.name, "finished_at_utc": finished, "size_bytes": size,
+                                               "status": "created", "verified_at_utc": verified_at
+                                               if verified.get("backup_id") == path.name else None})
+    add_failure(last, modified, last.get("backup_id"))
+    newest = sorted(entries.values(), key=lambda item: (item["finished_at_utc"], item["backup_id"]), reverse=True)
+    # Failed attempts must not displace all of the available restore points.
+    counts = {"created": 0, "failed": 0}
+    selected = []
+    for item in newest:
+        status = item["status"]
+        if counts[status] < LIST_LIMIT:
+            selected.append(item)
+            counts[status] += 1
+    return selected, failures.get(newest[0]["backup_id"]) if newest else None
+
+
+def list_backups():
+    unit = capture_unit_state()
+    queued, _ = read_archive_metadata(MANUAL_RUN)
+    queued_at = utc_time(queued.get("started_at_utc"))
+    started = local_capture_started()
+    if started is None and unit_running(unit):
+        started = unit_time(unit, "InactiveExitTimestampMonotonic") if unit["ActiveState"] != "inactive" else None
+        started = started or queued_at or backup.utc_now().isoformat()
+
+    state = read_policy() or initial_policy()
+    items, error, storage_error = [], None, None
+    if state["identity"] is not None:
+        try:
+            with selected_storage(state) as (root, check):
+                if root.exists():
+                    items, error = archive_list(root)
+                check()
+        except (OSError, RuntimeError) as unavailable:
+            items, error = [], None
+            storage_error = unavailable
+    if started:
+        run = {"status": "running", "started_at_utc": started}
+    else:
+        # Some failures occur before the archive can be opened, including a
+        # launcher failure. systemd reports those even without a set receipt.
+        result = unit.get("Result")
+        if result not in (None, "", "success"):
+            ended = utc_time(unit_time(unit, "ExecMainExitTimestampMonotonic"))
+            if not items or ended and ended > items[0]["finished_at_utc"]:
+                error = error or (failure_reason(str(storage_error)) if storage_error else {
+                    "watchdog": "operation_stalled", "timeout": "operation_deadline_exceeded",
+                }.get(result, "native_backup_failed"))
+        elif queued_at and queued.get("revision") == state["revision"] and (
+                not items or queued_at > items[0]["finished_at_utc"]):
+            # A dependency can cancel a queued job before its process or
+            # stop hook runs. The unclaimed intent identifies that attempt.
+            error = "native_backup_failed"
+        elif storage_error:
+            raise storage_error
+        run = {"status": "failed", "reason_code": error} if error else {"status": "idle"}
+    return {"ok": True, "items": items, "run": run}
+
+
 def handle(request):
     try:
         validate_request(request)
-        if request["action"] == "get":
+        action = request["action"]
+        if action == "get":
             return response(read_policy() or initial_policy())
+        if action == "run":
+            return run_backup()
+        if action == "list":
+            return list_backups()
         with operation():
             return update(load_or_migrate(), request)
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
-        code = str(error)
+        code = {"native_upgrade_operation_busy": "native_host_busy"}.get(str(error), str(error))
         return {"ok": False, "error": code if code in ERRORS else "backup_settings_unavailable"}
 
 
 def validate_request(request):
     require(isinstance(request, dict))
-    if request.get("action") == "get":
+    if request.get("action") in ("get", "run", "list"):
         require(set(request) == {"action"})
         return
     require(request.get("action") == "set" and set(request) == {"action", "enabled", "path", "revision"}

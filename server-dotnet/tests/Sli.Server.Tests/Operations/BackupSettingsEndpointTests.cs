@@ -20,6 +20,8 @@ namespace Sli.Server.Tests.Operations;
 public sealed class BackupSettingsEndpointTests
 {
     private const string Endpoint = "/api/v1/admin/backup-settings";
+    private const string Backups = "/api/v1/admin/backups";
+    private const string Run = Backups + "/run";
     private const string Origin = "https://sli.example.test";
     private const string Empty = """{"ok":true,"enabled":false,"path":null,"revision":"r1","storage_status":"unconfigured"}""";
     private const string Configured = """{"ok":true,"enabled":true,"path":"/mounted/backup","revision":"r2","storage_status":"ready"}""";
@@ -59,6 +61,86 @@ public sealed class BackupSettingsEndpointTests
         using var response = await fixture.Send(new HttpMethod(method), "{");
         await ExpectError(response, status, code);
         Assert.Equal(0, fixture.Connections);
+    }
+
+    [Theory]
+    [InlineData("GET", Backups)]
+    [InlineData("POST", Run)]
+    public async Task BackupOperationsRejectAnAdminWhoIsNotTheOwner(string method, string path)
+    {
+        await using var fixture = new Fixture { Owner = false };
+        using var response = await fixture.Send(new HttpMethod(method), path: path);
+        await ExpectError(response, 403, "platform_owner_required", exact: true);
+        Assert.Equal(0, fixture.Connections);
+    }
+
+    [Fact]
+    public async Task RunAcceptsAnEmptySameOriginRequestAndReturnsTheStartTime()
+    {
+        await using var fixture = new Fixture
+        {
+            Reply = """{"ok":true,"run":{"status":"running","started_at_utc":"2026-12-04T10:12:00Z"}}""" + "\n",
+        };
+        using var foreign = await fixture.Send(HttpMethod.Post, origin: null, path: Run);
+        await ExpectError(foreign, 403, "cross_origin_request_rejected", exact: true);
+        using var body = await fixture.Send(HttpMethod.Post, """{"path":"/private/files"}""", path: Run);
+        await ExpectError(body, 400, "backup_settings_invalid", exact: true);
+        using var query = await fixture.Send(HttpMethod.Get, path: Backups + "?path=/private/files");
+        await ExpectError(query, 400, "backup_settings_invalid", exact: true);
+        Assert.Equal(0, fixture.Connections);
+
+        using var accepted = await fixture.Send(HttpMethod.Post, path: Run);
+        Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
+        Assert.Equal("{\"action\":\"run\"}\n", fixture.Wire);
+        var json = await Json(accepted);
+        Assert.Equal("running", json["status"]!.GetValue<string>());
+        Assert.Equal(new DateTimeOffset(2026, 12, 4, 10, 12, 0, TimeSpan.Zero),
+            json["started_at_utc"]!.GetValue<DateTimeOffset>());
+        Assert.False(json.ContainsKey("path"));
+    }
+
+    [Fact]
+    public async Task ListsMetadataAndSanitizesAFailureReason()
+    {
+        await using var fixture = new Fixture
+        {
+            Reply = """
+            {"ok":true,"run":{"status":"failed","reason_code":"/private/stderr"},"items":[
+              {"backup_id":"20261204T101200.000000Z","finished_at_utc":"2026-12-04T10:13:00+00:00",
+               "size_bytes":4096,"status":"created","verified_at_utc":"2026-12-04T11:00:00Z"}
+            ]}
+            """.ReplaceLineEndings("") + "\n",
+        };
+        using var response = await fixture.Send(HttpMethod.Get, path: Backups);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.True(response.Headers.CacheControl?.NoStore);
+        Assert.Equal("{\"action\":\"list\"}\n", fixture.Wire);
+        var json = await Json(response);
+        Assert.Equal("native_backup_failed", json["run"]!["reason_code"]!.GetValue<string>());
+        Assert.Equal("backupRuns.generic", json["run"]!["message"]!["code"]!.GetValue<string>());
+        var item = json["items"]![0]!.AsObject();
+        Assert.Equal(4096, item["size_bytes"]!.GetValue<long>());
+        Assert.Equal("20261204T101200.000000Z", item["backup_id"]!.GetValue<string>());
+        Assert.NotNull(item["verified_at_utc"]);
+        Assert.False(item.ContainsKey("path"));
+        Assert.DoesNotContain("/private", json.ToJsonString());
+    }
+
+    [Theory]
+    [InlineData("native_backup_running", 409, "native_backup_running", "backupRuns.alreadyRunning")]
+    [InlineData("native_transaction_pending", 409, "native_transaction_pending", "backupRuns.upgrade")]
+    [InlineData("native_backup_storage_unconfigured", 409, "native_backup_storage_unconfigured", "backupRuns.unconfigured")]
+    [InlineData("native_backup_root_insufficient_space", 400, "native_backup_root_insufficient_space", "backupRuns.lowSpace")]
+    [InlineData("/private/stderr", 503, "backup_settings_unavailable", "backupRuns.unavailable")]
+    public async Task RunMapsOnlyKnownFailures(string native, int status, string publicCode, string messageKey)
+    {
+        await using var fixture = new Fixture { Reply = "{\"ok\":false,\"error\":\"" + native + "\"}\n" };
+        using var response = await fixture.Send(HttpMethod.Post, path: Run);
+        Assert.Equal(status, (int)response.StatusCode);
+        var json = await Json(response);
+        Assert.Equal(publicCode, json["error"]!.GetValue<string>());
+        Assert.Equal(messageKey, json["message"]!["code"]!.GetValue<string>());
+        Assert.DoesNotContain("/private", json.ToJsonString());
     }
 
     [Fact]
@@ -215,7 +297,7 @@ public sealed class BackupSettingsEndpointTests
         }
 
         public async Task<HttpResponseMessage> Send(HttpMethod method, string? body = null,
-            string? origin = Origin, string scheme = "https", string mediaType = "application/json")
+            string? origin = Origin, string scheme = "https", string mediaType = "application/json", string path = Endpoint)
         {
             var ct = TestContext.Current.CancellationToken;
             if (host is null)
@@ -241,7 +323,7 @@ public sealed class BackupSettingsEndpointTests
                 }).Configure(app => { app.UseRouting(); app.UseEndpoints(endpoints => endpoints.MapBackupSettings()); })).StartAsync(ct);
                 client = host.GetTestClient();
             }
-            using var request = new HttpRequestMessage(method, scheme + "://sli.example.test" + Endpoint);
+            using var request = new HttpRequestMessage(method, scheme + "://sli.example.test" + path);
             if (origin is not null) request.Headers.Add("Origin", origin);
             if (body is not null)
             {

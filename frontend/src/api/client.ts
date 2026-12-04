@@ -2184,6 +2184,16 @@ export type EventEntities = { api_version: "v1"; event_db_id: number; event_foun
 export type BackupSettingsUpdate = { enabled: boolean; path: string | null; revision: string };
 export type BackupSettings = BackupSettingsUpdate & { storage_status: "unconfigured" | "ready" | "unavailable" };
 type BackupSettingsResponse = BackupSettings | { enabled: false; path: null; revision: null; storage_status: "unavailable" };
+export type BackupRun = { status: "idle" } | { status: "running"; started_at_utc: string }
+  | { status: "failed"; reason_code: string; message: ApiMessage };
+export type BackupSet = {
+  backup_id: string;
+  finished_at_utc: string;
+  size_bytes: number | null;
+  status: "created" | "failed";
+  verified_at_utc: string | null;
+};
+export type BackupList = { items: BackupSet[]; run: BackupRun };
 
 export type PlatformSetting = {
   effective_value?: string | null;
@@ -2515,6 +2525,8 @@ export const api = {
   platformSettings: () => request<{ items: PlatformSetting[] }>("/api/v1/platform-settings"),
   backupSettings: (signal?: AbortSignal) => request<BackupSettingsResponse>("/api/v1/admin/backup-settings", signal),
   updateBackupSettings: (body: BackupSettingsUpdate) => requestMutation<BackupSettings>("/api/v1/admin/backup-settings", "PUT", body),
+  backups: (signal?: AbortSignal) => request<BackupList>("/api/v1/admin/backups", signal),
+  runBackup: () => requestMutation<Extract<BackupRun, { status: "running" }>>("/api/v1/admin/backups/run", "POST"),
   semanticControls: () => request<SemanticControls>("/api/v1/platform-settings/semantic-control"),
   updateSemanticControl: (change: SemanticControlChange) => requestMutation<{ status: string }>("/api/v1/platform-settings/semantic-control", "POST", change),
   plugins: () => request<{ items: PluginState[]; can_manage: boolean }>("/api/v1/plugins"),

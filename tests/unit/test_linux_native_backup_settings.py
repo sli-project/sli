@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 from io import BytesIO
+import json
 from pathlib import Path
 import struct
 from types import SimpleNamespace
@@ -189,6 +190,11 @@ def test_enable_with_insufficient_space_never_changes_schedule(coordinator, monk
 
 @pytest.mark.parametrize("frame", [
     b'{"action":"get","path":null}\n',
+    b'{"action":"run","path":"/mnt/other"}\n',
+    b'{"action":"run","unit":"other.service"}\n',
+    b'{"action":"list","path":"/mnt/other"}\n',
+    b'{"action":"list","action":"list"}\n',
+    b'{"action":["run"]}\n',
     b'{"action":"get","action":"set"}\n',
     b'{"action":"get"}',
     b' ' * settings.MAX_FRAME + b'\n',
@@ -197,6 +203,142 @@ def test_enable_with_insufficient_space_never_changes_schedule(coordinator, monk
 def test_protocol_rejects_invalid_frame(frame):
     with pytest.raises(settings.SettingsError, match="backup_settings_invalid"):
         settings.read_request(BytesIO(frame))
+
+
+@pytest.mark.parametrize("action", ["run", "list"])
+def test_backup_protocol_only_accepts_the_action(action):
+    frame = json.dumps({"action": action}).encode() + b"\n"
+    assert settings.read_request(BytesIO(frame)) == {"action": action}
+
+
+@pytest.fixture
+def archive_control(monkeypatch, tmp_path):
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    root = volume / settings.ARCHIVES
+    root.mkdir()
+    state = dict(settings.initial_policy(), path=PATH, identity=IDENTITY, revision="r1")
+    monkeypatch.setattr(settings, "read_policy", state.copy)
+    monkeypatch.setattr(settings, "storage_identity", lambda value, **kwargs: IDENTITY)
+    monkeypatch.setattr(settings, "operation", nullcontext)
+    monkeypatch.setattr(settings.native_runtime, "no_transaction", lambda: None)
+    monkeypatch.setattr(settings, "local_capture_started", lambda: None)
+    monkeypatch.setattr(settings, "MANUAL_RUN", tmp_path / "manual-run.json")
+    monkeypatch.setattr(settings, "selected_storage", lambda value: nullcontext((root, lambda: None)))
+    monkeypatch.setattr(settings.native_host.Host, "backup_trusted", lambda *args: None)
+    unit = {"LoadState": "loaded", "ActiveState": "inactive", "Job": "0", "Result": "success"}
+    calls = []
+
+    def systemctl(command, **kwargs):
+        assert command[0] == "/usr/bin/systemctl"
+        assert command[-1] == "sli-backup.service"
+        assert not kwargs.get("shell")
+        calls.append(command[1:-1])
+        if command[1] == "show":
+            return SimpleNamespace(stdout="\n".join(f"{key}={value}" for key, value in unit.items()))
+        assert command[1:-1] == ["start", "--no-block", "--job-mode=fail"]
+        assert json.loads(settings.MANUAL_RUN.read_text())["revision"] == state["revision"]
+        unit["Job"] = "123"
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(settings.subprocess, "run", systemctl)
+    return root, state, unit, calls
+
+
+def test_run_uses_the_timer_unit_without_enabling_the_schedule(archive_control):
+    _, state, _, calls = archive_control
+    assert not state["enabled"]
+    response = settings.handle({"action": "run"})
+    assert response["ok"]
+    assert response["run"]["status"] == "running"
+    assert response["run"]["started_at_utc"].endswith("+00:00")
+    assert settings.handle({"action": "list"})["run"] == response["run"] | {
+        "started_at_utc": settings.utc_time(response["run"]["started_at_utc"]),
+    }
+    assert settings.handle({"action": "run"}) == {"ok": False, "error": "native_backup_running"}
+    assert sum(call[0] == "start" for call in calls) == 1
+
+
+def test_list_reports_a_queued_job_cancelled_before_the_unit_runs(archive_control):
+    _, _, unit, _ = archive_control
+    assert settings.handle({"action": "run"})["ok"]
+    unit["Job"] = "0"
+    assert settings.handle({"action": "list"})["run"] == {"status": "failed", "reason_code": "native_backup_failed"}
+
+
+@pytest.mark.parametrize("condition,reason", [
+    ("running", "native_backup_running"),
+    ("cli", "native_backup_running"),
+    ("upgrade", "native_transaction_pending"),
+    ("unconfigured", "native_backup_storage_unconfigured"),
+    ("unavailable", "native_backup_root_mount_mismatch"),
+])
+def test_run_refuses_before_starting(archive_control, monkeypatch, condition, reason):
+    _, state, unit, calls = archive_control
+    if condition == "running":
+        unit["ActiveState"] = "active"
+    elif condition == "cli":
+        monkeypatch.setattr(settings, "local_capture_started", lambda: "2026-12-04T10:12:00+00:00")
+    elif condition == "upgrade":
+        def pending():
+            raise settings.native_runtime.RuntimeErrorCode(reason)
+
+        monkeypatch.setattr(settings.native_runtime, "no_transaction", pending)
+    elif condition == "unconfigured":
+        state.update(path=None, identity=None)
+    else:
+        state["identity"] = dict(IDENTITY, uuid="other-volume")
+    assert settings.handle({"action": "run"}) == {"ok": False, "error": reason}
+    assert not any(call[0] == "start" for call in calls)
+    assert not settings.MANUAL_RUN.exists()
+
+
+def test_list_uses_only_completed_metadata_and_binds_the_restore_drill(archive_control):
+    root, _, _, _ = archive_control
+    older = "20261203T101200.000000Z"
+    newer = "20261204T101200.000000Z"
+    failed = "20261204T111200.000000Z"
+    for stamp, day, size in ((older, 3, 1234), (newer, 4, 4567)):
+        copy = root / stamp
+        copy.mkdir()
+        settings.backup.write_json(copy / "manifest.json", {
+            "schema_version": 1, "status": "backup_created", "backup_id": stamp,
+            "created_at_utc": f"2026-12-0{day}T10:12:01Z", "size_bytes": size,
+            "data_path": "/private/archive",
+        })
+    (root / ".20261204T121200.000000Z.partial").mkdir()
+    settings.backup.write_json(root / "restore-verified.json", {
+        "schema_version": 1, "status": "restore_verified", "backup_id": older,
+        "completed_at_utc": "2026-12-04T10:30:00Z",
+    })
+    settings.backup.write_json(root / "last-result.json", {
+        "schema_version": 1, "status": "failed", "terminal": True, "backup_id": failed,
+        "finished_at_utc": "2026-12-04T11:12:01Z", "reason_code": "insufficient_backup_disk_space",
+        "stderr": "/private/archive",
+    })
+    response = settings.handle({"action": "list"})
+    assert response == {
+        "ok": True, "run": {"status": "failed", "reason_code": "native_backup_root_insufficient_space"},
+        "items": [
+            {"backup_id": failed, "finished_at_utc": "2026-12-04T11:12:01.000000+00:00",
+             "size_bytes": None, "status": "failed", "verified_at_utc": None},
+            {"backup_id": newer, "finished_at_utc": "2026-12-04T10:12:01.000000+00:00",
+             "size_bytes": 4567, "status": "created", "verified_at_utc": None},
+            {"backup_id": older, "finished_at_utc": "2026-12-03T10:12:01.000000+00:00",
+             "size_bytes": 1234, "status": "created", "verified_at_utc": "2026-12-04T10:30:00.000000+00:00"},
+        ],
+    }
+
+
+def test_failed_receipt_survives_a_later_result_without_exporting_error_text(archive_control):
+    root, _, _, _ = archive_control
+    failed = "20261203T101200.000000Z"
+    settings.record_capture_failure(root, failed, OSError("/private/location"), regular=True)
+    (root / "last-result.json").unlink()
+    response = settings.handle({"action": "list"})
+    assert response["items"][0]["backup_id"] == failed
+    assert response["run"] == {"status": "failed", "reason_code": "native_backup_failed"}
+    assert "/private/location" not in json.dumps(response)
 
 
 @pytest.mark.parametrize("uid", [1001, 1002])
@@ -222,12 +364,13 @@ def test_disabled_capture_never_walks_or_writes_the_checkpoint_root(monkeypatch)
 
     monkeypatch.setattr(engine, "backup_lock", lambda root: nullcontext())
     monkeypatch.setattr(settings, "read_policy", settings.initial_policy)
+    monkeypatch.setattr(settings, "manual_revision", lambda: None)
     monkeypatch.setattr(backup, "capture_locked", lambda *args, **kwargs: pytest.fail("capture called"))
     assert backup.capture(scheduled=True) is None
 
 
-@pytest.mark.parametrize("scheduled,enabled", [(True, True), (False, False)])
-def test_regular_capture_uses_selected_root_and_canonical_lock(monkeypatch, scheduled, enabled):
+@pytest.mark.parametrize("scheduled,enabled,manual", [(True, True, None), (False, False, None), (True, False, "0")])
+def test_regular_capture_uses_selected_root_and_canonical_lock(monkeypatch, scheduled, enabled, manual):
     from deploy.linux import backup as engine
 
     seen = []
@@ -238,6 +381,8 @@ def test_regular_capture_uses_selected_root_and_canonical_lock(monkeypatch, sche
                         lambda: dict(settings.initial_policy(), enabled=enabled, identity=IDENTITY))
     monkeypatch.setattr(settings.native_host, "administrative_lock", nullcontext)
     monkeypatch.setattr(settings.native_runtime, "no_transaction", lambda: None)
+    monkeypatch.setattr(settings, "manual_revision", lambda: manual)
+    monkeypatch.setattr(settings, "capture_activity", nullcontext)
     monkeypatch.setattr(settings, "selected_storage", lambda state, create: nullcontext((root, check)))
     monkeypatch.setattr(backup, "capture_locked", lambda path, *, storage_check: seen.append((path, storage_check)))
     backup.capture(scheduled=scheduled)

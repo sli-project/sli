@@ -454,7 +454,8 @@ def dotnet_units(release, config):
 def backup_schedule_override():
     # On upgrade the vendor unit may be the previous release's template.
     return ("[Service]\nExecStart=\n"
-            "ExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_backup.py launch scheduled-capture\n")
+            "ExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_backup.py launch scheduled-capture\n"
+            "ExecStopPost=/usr/bin/rm -f -- /run/sli/backup-settings/manual-run.json\n")
 
 
 def application_unit(config, service, spec, apps, *, dotnet=False):
@@ -513,7 +514,7 @@ def units(config):
             "After=sli-ready.service\n[Service]\nType=exec\n"
             "ExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_backup.py launch settings\n"
             "WorkingDirectory=/opt/sli/current\nRuntimeDirectory=sli/backup-settings\n"
-            "RuntimeDirectoryMode=0711\nUMask=0077\nRestart=on-failure\nRestartSec=3s\n"
+            "RuntimeDirectoryMode=0711\nRuntimeDirectoryPreserve=restart\nUMask=0077\nRestart=on-failure\nRestartSec=3s\n"
             "NoNewPrivileges=yes\nRestrictAddressFamilies=AF_UNIX\nProtectHome=yes\n" +
             clickhouse.SOCKET_SANDBOX),
     }
