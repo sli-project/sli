@@ -7,7 +7,7 @@ using System.Text.Json.Serialization;
 
 namespace Sli.Server.Operations;
 
-internal sealed record BackupSettingsValues(bool Enabled, string? Path, string? Revision);
+internal sealed record BackupSettingsValues(bool Enabled, string? Path, string? Revision, string? Time = null, int? Copies = null);
 internal sealed record BackupSettingsState(BackupSettingsValues Values, string StorageStatus);
 internal sealed record BackupSettingsReply(BackupSettingsState? State, string? Error);
 internal sealed record BackupMessage([property: JsonPropertyName("code")] string Code)
@@ -27,7 +27,8 @@ internal sealed record BackupSet(
     [property: JsonPropertyName("finished_at_utc")] DateTimeOffset FinishedAtUtc,
     [property: JsonPropertyName("size_bytes")] long? SizeBytes,
     [property: JsonPropertyName("status")] string Status,
-    [property: JsonPropertyName("verified_at_utc")] DateTimeOffset? VerifiedAtUtc);
+    [property: JsonPropertyName("verified_at_utc")] DateTimeOffset? VerifiedAtUtc,
+    [property: JsonPropertyName("message"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BackupMessage? Message = null);
 internal sealed record BackupList([property: JsonPropertyName("run")] BackupRun Run,
     [property: JsonPropertyName("items")] IReadOnlyList<BackupSet> Items);
 internal sealed record BackupReply<T>(T? Data, string? Error) where T : class;
@@ -51,7 +52,9 @@ internal sealed class BackupSettingsClient
         RequestAsync(new { action = "get" }, ParseResponse, Failed, new(null, Invalid), ct);
 
     internal Task<BackupSettingsReply> SetAsync(BackupSettingsValues values, CancellationToken ct) =>
-        RequestAsync(new { action = "set", enabled = values.Enabled, path = values.Path, revision = values.Revision },
+        RequestAsync(values.Time is null
+                ? (object)new { action = "set", enabled = values.Enabled, path = values.Path, revision = values.Revision }
+                : new { action = "set", enabled = values.Enabled, path = values.Path, revision = values.Revision, time = values.Time, copies = values.Copies },
             ParseResponse, Failed, new(null, Invalid), ct);
 
     internal Task<BackupReply<BackupRun>> RunAsync(CancellationToken ct) => BackupRequestAsync("run", json =>
@@ -108,7 +111,8 @@ internal sealed class BackupSettingsClient
     };
 
     internal static BackupSettingsValues? ReadUpdate(JsonElement json) =>
-        HasFields(json, "enabled", "path", "revision") ? ReadValues(json) : null;
+        HasFields(json, "enabled", "path", "revision") || HasFields(json, "enabled", "path", "revision", "time", "copies")
+            ? ReadValues(json) : null;
 
     private static bool HasFields(JsonElement json, params string[] names) =>
         json.ValueKind == JsonValueKind.Object && json.EnumerateObject().Count() == names.Length
@@ -133,7 +137,13 @@ internal sealed class BackupSettingsClient
             if (token.Length is < 1 or > 128
                 || token.Any(character => !char.IsAsciiLetterOrDigit(character) && character is not ('.' or '_' or '-')))
                 return null;
-            return new(isEnabled, selectedPath, token);
+            if (!json.TryGetProperty("time", out var time)) return new(isEnabled, selectedPath, token);
+            var copies = json.GetProperty("copies");
+            if (time.ValueKind != JsonValueKind.String || time.GetString() is not { Length: 5 } clock
+                || !TimeOnly.TryParseExact(clock, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
+                || copies.ValueKind != JsonValueKind.Number || !copies.TryGetInt32(out int count) || count is < 1 or > 365)
+                return null;
+            return new(isEnabled, selectedPath, token, clock, count);
         }
         catch (InvalidOperationException)
         {
@@ -149,7 +159,8 @@ internal sealed class BackupSettingsClient
     private static BackupSettingsReply ParseResponse(JsonElement json)
     {
         if (ReadError(json) is { } error) return ErrorStatus(error) is null ? Failed : new(null, error);
-        if (!HasFields(json, "ok", "enabled", "path", "revision", "storage_status")
+        if (!(HasFields(json, "ok", "enabled", "path", "revision", "storage_status")
+            || HasFields(json, "ok", "enabled", "path", "revision", "storage_status", "time", "copies"))
             || json.GetProperty("ok").ValueKind != JsonValueKind.True
             || json.GetProperty("storage_status").ValueKind != JsonValueKind.String
             || ReadValues(json) is not { } values) return Failed;
@@ -194,7 +205,8 @@ internal sealed class BackupSettingsClient
         var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in items.EnumerateArray())
         {
-            if (!HasFields(item, "backup_id", "finished_at_utc", "size_bytes", "status", "verified_at_utc") ||
+            bool hasReason = HasFields(item, "backup_id", "finished_at_utc", "size_bytes", "status", "verified_at_utc", "reason_code");
+            if (!(hasReason || HasFields(item, "backup_id", "finished_at_utc", "size_bytes", "status", "verified_at_utc")) ||
                 item.GetProperty("backup_id").GetString() is not { } id ||
                 !DateTime.TryParseExact(id, "yyyyMMdd'T'HHmmss'.'ffffff'Z'", CultureInfo.InvariantCulture,
                     DateTimeStyles.None, out _) || !ids.Add(id) ||
@@ -204,8 +216,9 @@ internal sealed class BackupSettingsClient
             var verified = item.GetProperty("verified_at_utc");
             var status = item.GetProperty("status").GetString();
             if (status == "failed" && size.ValueKind == JsonValueKind.Null && verified.ValueKind == JsonValueKind.Null)
-                sets.Add(new(id, finished, null, status, null));
-            else if (status == "created" && size.ValueKind == JsonValueKind.Number && size.TryGetInt64(out long bytes)
+                sets.Add(new(id, finished, null, status, null,
+                    MessageFor(FailureReason(hasReason ? item.GetProperty("reason_code").GetString() : null))));
+            else if (!hasReason && status == "created" && size.ValueKind == JsonValueKind.Number && size.TryGetInt64(out long bytes)
                 && bytes >= 0 && (verified.ValueKind == JsonValueKind.Null || UtcDate(verified) is not null))
                 sets.Add(new(id, finished, bytes, status, UtcDate(verified)));
             else return null;

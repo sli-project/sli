@@ -59,7 +59,7 @@ public sealed partial class OperationsService
 {
     // Storage reads the existing measurements only. The full overview also reads
     // collection/workers and pg_database_size; none belongs on this request path.
-    internal JsonObject StorageOverview()
+    internal JsonObject StorageOverview(int? effectiveRetention = null)
     {
         var now = Now;
         var footprint = files.Footprint(now);
@@ -83,21 +83,26 @@ public sealed partial class OperationsService
             { measurements[name + "_bytes"] = Copy(bytes); measurements[name + "_human"] = Human(N(bytes)); }
         var postgresVolume = files.PostgresVolume();
         var volumes = files.StorageVolumes();
-        double? forecastDays = files.HotRetentionDays is { } retention
+        double? forecastDays = (effectiveRetention ?? files.HotRetentionDays) is { } retention
             ? DatabaseSizeHistory.VolumeForecastDays(files.DataRoot, now.UtcDateTime, postgresVolume, retention) : null;
         var places = new JsonArray();
-        void AddPlace(string place, string path, JsonObject? volume, double? forecast)
+        void AddPlace(string place, string path, JsonObject? volume, double? forecast, long? size)
         {
             places.Add(new JsonObject { ["place"] = place, ["path"] = path.Length == 0 ? null : path,
+                ["mount_point"] = Copy(volume?["mount_point"]),
                 ["free_bytes"] = Copy(volume?["free_bytes"]), ["total_bytes"] = Copy(volume?["total_bytes"]),
+                ["sli_bytes"] = size,
                 ["forecast_days"] = forecast });
         }
-        AddPlace("database", files.PostgresDataDirectory(), postgresVolume, forecastDays);
+        AddPlace("database", S(postgresVolume?["mount_point"]), postgresVolume, forecastDays, database?.Bytes);
         foreach (string place in new[] { "inbox", "backups" })
         {
             if (volumes[place] is not JsonObject volume) continue;
+            var sampled = sample?["storage_volumes"]?[place];
+            var size = S(sampled?["path"]) == S(volume["path"]) && S(sampled?["mount_point"]) == S(volume["mount_point"])
+                ? DatabaseMeasurement(sampled?["sli_bytes"], sample?["observed_at_utc"], now)?.Bytes : null;
             AddPlace(place, S(volume["path"]), volume, DatabaseSizeHistory.VolumeForecastDays(files.DataRoot, now.UtcDateTime, volume,
-                storagePlace: place));
+                storagePlace: place), size);
         }
         var ingest = files.Json("data/runtime/" + StorageLifecycleWorker.DailyIngestFile, maxBytes: 1024);
         bool recentIngest = Time(ingest?["observed_at_utc"]) is { } observed && observed <= now && now - observed <= TimeSpan.FromMinutes(30);

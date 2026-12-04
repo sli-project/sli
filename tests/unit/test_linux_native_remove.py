@@ -51,6 +51,13 @@ def site(tmp_path, monkeypatch):
     dropins.mkdir()
     (dropins / native_host.BACKUP_DROP_IN).write_text(native_host.BACKUP_DROP_IN_BODY, encoding='utf-8')
     (dropins / '90-admin.conf').write_text('[Service]\nNice=5\n', encoding='utf-8')
+    timer_overrides = units / 'sli-backup.timer.d'
+    timer_overrides.mkdir()
+    (timer_overrides / '50-sli-settings.conf').write_text(
+        '[Timer]\nOnCalendar=\nOnCalendar=*-*-* 04:30:00\nRandomizedDelaySec=0\nAccuracySec=1s\n',
+        encoding='utf-8',
+    )
+    (timer_overrides / '90-admin.conf').write_text('[Timer]\nPersistent=false\n', encoding='utf-8')
     monkeypatch.setattr(removal, 'STATE', state)
     monkeypatch.setattr(removal, 'CURRENT', tmp_path / 'opt/sli/current')
     monkeypatch.setattr(removal, 'SYSTEM_UNITS', units)
@@ -164,6 +171,8 @@ def test_removal_stops_services_with_missing_current_and_preserves_data_by_defau
     assert (units.parent.parent / 'sli-lab-tunnel/sli-lab-tunnel.service').is_file()
     assert (units / 'sli-postgresql.service.d/90-admin.conf').is_file()
     assert not (units / 'sli-postgresql.service.d' / native_host.BACKUP_DROP_IN).exists()
+    assert not (units / 'sli-backup.timer.d/50-sli-settings.conf').exists()
+    assert (units / 'sli-backup.timer.d/90-admin.conf').is_file()
     assert not any('sli-lab-tunnel.service' in call or 'postgresql.service' in call for call in calls)
     assert any(call[:2] == ('systemctl', 'disable') and 'sli-postgresql.service' in call for call in calls)
     assert not (removal.VENDOR_UNITS / 'sli-package-fixture.service').exists()

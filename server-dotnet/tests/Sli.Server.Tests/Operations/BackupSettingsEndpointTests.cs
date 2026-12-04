@@ -35,8 +35,9 @@ public sealed class BackupSettingsEndpointTests
         Assert.Equal(HttpStatusCode.OK, get.StatusCode);
         Assert.True(get.Headers.CacheControl?.NoStore);
         Assert.Equal("{\"action\":\"get\"}\n", fixture.Wire);
-        Assert.Equal(4, (await Json(get)).Count);
         Assert.Equal("unconfigured", (await Json(get))["storage_status"]!.GetValue<string>());
+        Assert.Equal("03:00", (await Json(get))["time"]!.GetValue<string>());
+        Assert.Equal(7, (await Json(get))["copies"]!.GetValue<int>());
 
         fixture.Reply = Configured + "\n";
         using var put = await fixture.Send(HttpMethod.Put, Update);
@@ -44,8 +45,26 @@ public sealed class BackupSettingsEndpointTests
         Assert.EndsWith("\n", fixture.Wire);
         Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"action":"set","enabled":true,"path":"/mounted/backup","revision":"r1"}"""),
             JsonNode.Parse(fixture.Wire)));
-        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"enabled":true,"path":"/mounted/backup","revision":"r2","storage_status":"ready"}"""),
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"enabled":true,"path":"/mounted/backup","revision":"r2","storage_status":"ready","time":"03:00","copies":7}"""),
             await Json(put)));
+    }
+
+    [Fact]
+    public async Task ForwardsValidatedScheduleAndCopyLimit()
+    {
+        await using var fixture = new Fixture { Reply = """
+            {"ok":true,"enabled":true,"path":"/mounted/backup","revision":"r2","storage_status":"ready","time":"05:45","copies":3}
+            """ + "\n" };
+        using var response = await fixture.Send(HttpMethod.Put, """
+            {"enabled":true,"path":"/mounted/backup","revision":"r1","time":"05:45","copies":3}
+            """);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var forwarded = JsonNode.Parse(fixture.Wire)!;
+        Assert.Equal("05:45", forwarded["time"]!.GetValue<string>());
+        Assert.Equal(3, forwarded["copies"]!.GetValue<int>());
+        var confirmed = await Json(response);
+        Assert.Equal("05:45", confirmed["time"]!.GetValue<string>());
+        Assert.Equal(3, confirmed["copies"]!.GetValue<int>());
     }
 
     [Theory]
@@ -170,6 +189,9 @@ public sealed class BackupSettingsEndpointTests
     [InlineData("""{"enabled":false,"path":null,"revision":null}""")]
     [InlineData("""{"enabled":false,"path":null,"revision":""}""")]
     [InlineData("""{"enabled":false,"path":null,"revision":"r1",}""")]
+    [InlineData("""{"enabled":false,"path":null,"revision":"r1","time":"24:00","copies":7}""")]
+    [InlineData("""{"enabled":false,"path":null,"revision":"r1","time":"03:00","copies":true}""")]
+    [InlineData("""{"enabled":false,"path":null,"revision":"r1","time":"03:00","copies":366}""")]
     public async Task RejectsInvalidMutationShapeBeforeTheSocket(string payload)
     {
         await using var fixture = new Fixture();
@@ -249,8 +271,11 @@ public sealed class BackupSettingsEndpointTests
         await using var fixture = new Fixture { Reply = reply is null || reply == Configured ? reply : reply + "\n" };
         using var get = await fixture.Send(HttpMethod.Get);
         Assert.Equal(HttpStatusCode.OK, get.StatusCode);
-        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"enabled":false,"path":null,"revision":null,"storage_status":"unavailable"}"""),
-            await Json(get)));
+        var unavailable = await Json(get);
+        Assert.False(unavailable["enabled"]!.GetValue<bool>());
+        Assert.Equal("unavailable", unavailable["storage_status"]!.GetValue<string>());
+        Assert.All(new[] { "path", "revision", "time", "copies" }, key => Assert.Null(unavailable[key]));
+        Assert.DoesNotContain("/private", unavailable.ToJsonString());
         await ExpectError(await fixture.Send(HttpMethod.Put, Update), 503, "backup_settings_unavailable", exact: true);
     }
 

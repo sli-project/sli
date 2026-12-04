@@ -16,6 +16,30 @@ public sealed class PlatformSettingsTests
     static bool Upsert(string sql) => sql.Contains("insert into platform_settings", StringComparison.Ordinal);
     static bool Audit(string sql) => sql.Contains("insert into access_audit_v4", StringComparison.Ordinal);
 
+    [Theory]
+    [InlineData("6", 400)]
+    [InlineData("7", 200)]
+    [InlineData("365", 200)]
+    [InlineData("366", 400)]
+    [InlineData("7.5", 400)]
+    public async Task EventRetentionAcceptsOnlyWholeDaysInRange(string value, int status)
+    {
+        const string key = "storage.event_retention_days";
+        await using var f = new InstallationFixture(); await f.StartAsync();
+        Assert.Equal(status, (await f.SendAsync("POST", Prefix + "/" + key, $$"""{"value":"{{value}}"}""")).Status);
+        if (status == 200) Assert.Equal(value, f.Database.Settings[key]);
+        else Assert.False(f.Database.Settings.ContainsKey(key));
+    }
+
+    [Fact]
+    public async Task OnlyOwnerCanWriteEventRetention()
+    {
+        await using var f = new InstallationFixture { Owner = false }; await f.StartAsync();
+        const string key = "storage.event_retention_days";
+        Assert.Equal(403, (await f.SendAsync("POST", Prefix + "/" + key, """{"value":"7"}""")).Status);
+        Assert.False(f.Database.Settings.ContainsKey(key));
+    }
+
     // Environment is process-wide; this collection runs without parallel tests and restores it.
     sealed class EnvironmentScope(params (string Name, string? Value)[] values) : IDisposable
     {

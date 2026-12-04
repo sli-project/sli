@@ -1,157 +1,150 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-const state = vi.hoisted(() => ({ bootstrap: vi.fn(), storage: vi.fn(), settings: vi.fn(), update: vi.fn(), backup: vi.fn(),
-  role: "admin", manage: true, owner: false, preview: false }));
-vi.mock("../App", () => ({ useTimeZone: () => ({ timeZone: "UTC" }), useEffectiveAccess: () => ({
-  capabilities: state.manage ? ["access.manage"] : [], platform_owner: state.owner, preview: state.preview,
-}) }));
-vi.mock("../../api/client", async (original) => {
-  const actual = await original<typeof import("../../api/client")>();
-  return { ...actual, api: { ...actual.api, bootstrap: () => state.bootstrap(), storageOverview: () => state.storage(),
-    platformSettings: () => state.settings(), updatePlatformSetting: (key: string, value: string) => state.update(key, value),
-    backupSettings: () => state.backup() } };
-});
 import { OperationsPage } from "./operations";
+import { api, ApiResponseError, type BackupList, type StorageOverview } from "../../api/client";
 import { localeRuntime, setLocale, t } from "../../i18n";
-const history = { key: "ad.snapshot_history_days", value: "365", source: "default", environment: "SLI_AD_SNAPSHOT_HISTORY_DAYS" };
-const overview = () => ({ storage: {
-  postgres_volume: { mount_point: "/fixture-history", used_bytes: 23 * 2 ** 30, free_bytes: 80 * 2 ** 30 },
-  postgres_volume_forecast_days: 28,
-  footprint: { components: [{ key: "postgres_database", bytes: 12 * 2 ** 30 }], backups: { last_backup_at_utc: "2026-11-13T10:00:00Z" } },
-} });
+
+const access = vi.hoisted(() => ({ platform_owner: true, preview: false }));
+vi.mock("../App", () => ({ useTimeZone: () => ({ timeZone: "UTC" }), useEffectiveAccess: () => access }));
+vi.mock("../../api/client", async original => {
+  const actual = await original<typeof import("../../api/client")>();
+  return { ...actual, api: { ...actual.api, bootstrap: vi.fn(), storageOverview: vi.fn(), storageRetention: vi.fn(),
+    plugins: vi.fn(), updatePlatformSetting: vi.fn(), backupSettings: vi.fn(), readStorageBackupSettings: vi.fn(),
+    updateBackupSettings: vi.fn(), backups: vi.fn(), readStorageBackups: vi.fn(), runBackup: vi.fn() } };
+});
+
+const eventKey = "storage.event_retention_days";
+const retention = { [eventKey]: "14", "ad.snapshot_history_days": "365", "workstations.evidence_retention_days": "90" };
+const settings = { enabled: true, path: "/mnt/backup/sli", time: "03:00", copies: 7, revision: "r1", storage_status: "ready" } as const;
+const overview: StorageOverview = { storage: { places: [
+  { place: "database", path: "/srv/sli-db", sli_bytes: 57 * 2 ** 30, free_bytes: 43 * 2 ** 30,
+    total_bytes: 110 * 2 ** 30, forecast_days: 140 },
+  { place: "inbox", path: "/var/lib/sli", mount_point: "/var", sli_bytes: 253 * 2 ** 20, free_bytes: 5 * 2 ** 30,
+    total_bytes: 32 * 2 ** 30, forecast_days: 60 },
+] } };
+const backups: BackupList = { run: { status: "idle" }, items: [
+  { backup_id: "20261204T030000.000000Z", finished_at_utc: "2026-12-04T03:00:00Z",
+    status: "created", size_bytes: 4096, verified_at_utc: null },
+  { backup_id: "20261203T030000.000000Z", finished_at_utc: "2026-12-03T03:00:00Z",
+    status: "failed", size_bytes: null, verified_at_utc: null, message: { code: "backupRuns.lowSpace", params: {} } },
+] };
+
 function mount() {
-  return render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><OperationsPage/></QueryClientProvider>);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><OperationsPage/></QueryClientProvider>);
 }
+const events = () => screen.findByRole<HTMLInputElement>("spinbutton", { name: t("operations.retention.events") });
+const save = () => screen.getByRole<HTMLButtonElement>("button", { name: t("operations.settings.save") });
+const run = () => screen.getByRole<HTMLButtonElement>("button", { name: t("backupRuns.run") });
+const editEvent = async (value: string) => fireEvent.change(await events(), { target: { value } });
+
 beforeEach(() => {
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
-  state.role = "admin"; state.manage = true;
-  state.owner = false; state.preview = false;
-  state.bootstrap.mockImplementation(async () => ({ effective_role: state.role }));
-  state.storage.mockResolvedValue(overview());
-  state.settings.mockResolvedValue({ items: [history, { ...history, key: "workstations.evidence_retention_days", value: "90" }] });
-  state.update.mockResolvedValue({ item: { ...history, value: "730" } });
-  state.backup.mockResolvedValue({ enabled: false, path: null, revision: "fixture-revision", storage_status: "unconfigured" });
+  setLocale("ru");
+  access.platform_owner = true;
+  access.preview = false;
+  vi.mocked(api.bootstrap).mockResolvedValue({ effective_role: "admin" } as Awaited<ReturnType<typeof api.bootstrap>>);
+  vi.mocked(api.storageOverview).mockResolvedValue(overview);
+  vi.mocked(api.storageRetention).mockResolvedValue(retention);
+  vi.mocked(api.plugins).mockResolvedValue({ items: [{ plugin_id: "sli.workstations", enabled: true }] } as Awaited<ReturnType<typeof api.plugins>>);
+  vi.mocked(api.backupSettings).mockResolvedValue(settings);
+  vi.mocked(api.readStorageBackupSettings).mockResolvedValue({ ...settings, revision: null });
+  vi.mocked(api.backups).mockResolvedValue(backups);
+  vi.mocked(api.readStorageBackups).mockResolvedValue(backups);
+  vi.mocked(api.updatePlatformSetting).mockImplementation(async (key, value) => ({ item: { key, value } } as Awaited<ReturnType<typeof api.updatePlatformSetting>>));
+  vi.mocked(api.updateBackupSettings).mockImplementation(async fields => ({ ...settings, ...fields, revision: "r2" }));
 });
-afterEach(() => { cleanup(); setLocale("ru"); vi.resetAllMocks(); });
+afterEach(() => { cleanup(); vi.resetAllMocks(); });
 
-it.each([[true, false, true], [true, true, false], [false, false, false]])(
-  "gates backup settings on Storage (owner %s, preview %s)", async (owner, preview, visible) => {
-    state.owner = owner; state.preview = preview;
-    mount();
-    await screen.findByRole("table", { name: t("operations.disk.title") });
-    if (visible) await screen.findByRole("heading", { name: t("backupSettings.title") });
-    else expect(screen.queryByRole("heading", { name: t("backupSettings.title") })).toBeNull();
-    expect(state.backup).toHaveBeenCalledTimes(visible ? 1 : 0);
-  });
-it.each(["ru", "en"] as const)("shows disk use and the measured forecast in %s", async (locale) => {
-  setLocale(locale);
+it("shows SLI's own bytes per disk, all retention periods and the backup outcomes", async () => {
   mount();
-  const disk = await screen.findByRole("table", { name: t("operations.disk.title") });
-  expect(within(disk).getAllByRole("row")).toHaveLength(2);
-  expect(within(disk).getByText(locale === "ru" ? "23 ГБ" : "23 GB")).toBeTruthy();
-  expect(within(disk).getByText(locale === "ru" ? "80 ГБ" : "80 GB")).toBeTruthy();
-  for (const key of ["used", "free", "forecastColumn", "database"] as const)
-    expect(within(disk).getByRole("columnheader", { name: t(`operations.disk.${key}`) })).toBeTruthy();
-  expect(within(disk).getByRole("cell", { name: locale === "ru" ? "28 дней" : "28 days" })).toBeTruthy();
-  expect(within(disk).getByRole("cell", { name: locale === "ru" ? "12 ГБ" : "12 GB" })).toBeTruthy();
-  expect(disk.textContent).not.toMatch(/PostgreSQL|fixture-history/);
-  expect(screen.getByRole("table", { name: t("operations.backup.title") }).textContent).toContain("13");
+  const disk = await screen.findByRole("table", { name: "Диски" });
+  expect(within(disk).getByRole("row", { name: /База данных/ }).textContent).toContain("57 ГБ");
+  expect(within(disk).getByRole("row", { name: /Приём событий/ }).textContent).toContain("253 МБ");
+  expect(within(disk).getByText("/srv/sli-db")).toBeTruthy();
+  expect((await events()).value).toBe("14");
+  expect(screen.getByRole<HTMLInputElement>("spinbutton", { name: t("operations.history.title") }).value).toBe("365");
+  expect((await screen.findByRole<HTMLInputElement>("spinbutton", { name: t("operations.retention.workstations") })).value).toBe("90");
+  const list = await screen.findByRole("table", { name: t("backupSettings.title") });
+  expect(within(list).getByText("Не создана: мало места")).toBeTruthy();
+  expect(within(list).getAllByText("—").length).toBeGreaterThan(0);
+  expect(screen.getByLabelText<HTMLInputElement>(t("backupSettings.time")).value).toBe("03:00");
+  expect(screen.queryByRole("button", { name: t("operations.settings.save") })).toBeNull();
 });
 
-it("keeps a measured zero without substituting an application disk or making up a forecast", async () => {
-  state.storage.mockResolvedValue({ storage: {
-    postgres_volume: { mount_point: "/fixture-history", used_bytes: 0, free_bytes: 2 ** 30 },
-    disk_pressure: { disk: { used_bytes: 5 * 2 ** 30, free_bytes: 12 * 2 ** 30 } },
-  } });
+it("previews proportional disk runway and restores the current duration", async () => {
   mount();
-  const disk = await screen.findByRole("table", { name: t("operations.disk.title") });
-  expect(within(disk).getByText("0 Б")).toBeTruthy();
-  expect(within(disk).getByText("1 ГБ")).toBeTruthy();
-  expect(within(disk).getByRole("cell", { name: "—" })).toBeTruthy();
-  expect(within(disk).queryByRole("columnheader", { name: t("operations.disk.database") })).toBeNull();
+  await editEvent("30");
+  expect(await screen.findByText("≈ 28 дней")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Вернуть 14" }));
+  expect((await events()).value).toBe("14");
+  expect(screen.getByText("≈ 60 дней")).toBeTruthy();
+  expect(api.updatePlatformSetting).not.toHaveBeenCalled();
 });
 
-it("keeps disk usage visible while retention is loading", async () => {
-  state.settings.mockReturnValue(new Promise(() => undefined));
+it.each([["30", false], ["7", true]])("asks once before writing an event period of %s days", async (value, shorter) => {
   mount();
-  await screen.findByRole("table", { name: "Диск" });
-  expect(screen.queryByRole("spinbutton")).toBeNull();
-});
-
-it("validates retention and shows the new period only after the server confirms", async () => {
-  mount();
-  await screen.findByText("История хранится 365 дней");
-  fireEvent.click(screen.getByRole("button", { name: t("operations.history.edit") }));
-  const days = screen.getByRole("spinbutton", { name: t("operations.history.days") });
-  const range = t("operations.history.range", { min: 7, max: 3650 });
-  expect(document.getElementById(days.getAttribute("aria-describedby")!)?.textContent).toBe(range);
-  const save = screen.getByRole("button", { name: t("operations.settings.save") }) as HTMLButtonElement;
-  expect(save.disabled).toBe(true);
-  fireEvent.change(days, { target: { value: "6" } });
-  expect(save.disabled).toBe(true);
-  expect(screen.getByRole("alert").textContent).toBe(range);
-  expect(state.update).not.toHaveBeenCalled();
-  fireEvent.change(days, { target: { value: "730" } });
-  state.update.mockRejectedValueOnce(new Error("fixture_error"));
-  fireEvent.click(save);
-  await screen.findByText(t("operations.history.saveError"));
-  expect((days as HTMLInputElement).value).toBe("730");
-  expect(screen.queryByText("История хранится 730 дней")).toBeNull();
-  fireEvent.click(save);
-  await screen.findByText("История хранится 730 дней");
-  expect(state.update).toHaveBeenLastCalledWith(history.key, "730");
-  expect(screen.queryByRole("spinbutton")).toBeNull();
-});
-
-it("keeps an operator with settings access from editing retention", async () => {
-  state.role = "operator";
-  mount();
-  await screen.findByText("История хранится 365 дней");
-  expect(screen.queryByRole("button", { name: t("operations.history.edit") })).toBeNull();
-});
-
-it("requests confirmation before shortening history retention", async () => {
-  state.update.mockResolvedValue({ item: { ...history, value: "30" } });
-  mount();
-  fireEvent.click(await screen.findByRole("button", { name: t("operations.history.edit") }));
-  fireEvent.change(screen.getByRole("spinbutton"), { target: { value: "30" } });
-  const save = screen.getByRole("button", { name: t("operations.settings.save") });
-  fireEvent.click(save);
+  await editEvent("6");
+  expect(save().disabled).toBe(true);
+  await editEvent(value);
+  fireEvent.click(save());
   const dialog = await screen.findByRole("dialog");
-  expect(within(dialog).getByText(t("operations.history.shortenImpact"))).toBeTruthy();
-  expect(state.update).not.toHaveBeenCalled();
-  fireEvent.click(within(dialog).getByRole("button", { name: t("platformSettings.cancel") }));
-  fireEvent.click(save);
-  fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: t("operations.history.shorten") }));
-  await screen.findByText("История хранится 30 дней");
-  expect(state.update).toHaveBeenCalledOnce();
-  expect(state.update).toHaveBeenCalledWith(history.key, "30");
+  expect(within(dialog).getByText(/Диска \/var хватит примерно/)).toBeTruthy();
+  expect(!!within(dialog).queryByText(t("operations.retention.deleteOlder"))).toBe(shorter);
+  expect(api.updatePlatformSetting).not.toHaveBeenCalled();
+  fireEvent.click(within(dialog).getByRole("button", { name: t("operations.settings.save") }));
+  await waitFor(() => expect(api.updatePlatformSetting).toHaveBeenCalledWith(eventKey, value));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 });
 
-it("keeps viewers from requesting storage", async () => {
-  state.role = "viewer";
+it("preserves the draft and identifies a failed directory in the page save bar", async () => {
+  vi.mocked(api.updateBackupSettings).mockRejectedValueOnce(new ApiResponseError(400, "native_backup_root_untrusted"));
   mount();
-  await screen.findByText(t("operations.auth.denied"));
-  expect(state.storage).not.toHaveBeenCalled();
+  const path = await screen.findByLabelText<HTMLInputElement>(t("backupSettings.path"));
+  fireEvent.change(path, { target: { value: "/mnt/backup/new" } });
+  fireEvent.click(save());
+  expect((await screen.findByRole("alert")).textContent).toContain("/mnt/backup/new");
+  expect(path.getAttribute("aria-invalid")).toBe("true");
+  expect(path.value).toBe("/mnt/backup/new");
+  fireEvent.click(save());
+  await waitFor(() => expect(path.getAttribute("aria-invalid")).toBe("false"));
 });
 
-it("retries a disk failure", async () => {
-  state.storage.mockRejectedValueOnce(new Error("unavailable"));
+it("saves backup time, copy count and retention through one action and retries only unsaved changes", async () => {
+  vi.mocked(api.updatePlatformSetting).mockRejectedValueOnce(new Error("failed"));
   mount();
-  await screen.findByText(t("operations.page.unavailable"));
-  fireEvent.click(screen.getByRole("button", { name: t("state.retry") }));
-  await screen.findByRole("table", { name: "Диск" });
+  await editEvent("15");
+  fireEvent.change(await screen.findByLabelText(t("backupSettings.time")), { target: { value: "04:30" } });
+  fireEvent.change(screen.getByLabelText(/Хранить/), { target: { value: "8" } });
+  fireEvent.click(save());
+  const dialog = await screen.findByRole("dialog");
+  fireEvent.click(within(dialog).getByRole("button", { name: t("operations.settings.save") }));
+  await screen.findByRole("alert");
+  expect(api.updateBackupSettings).toHaveBeenCalledWith({ enabled: true, path: "/mnt/backup/sli", revision: "r1", time: "04:30", copies: 8 });
+  fireEvent.click(save());
+  await waitFor(() => expect(api.updatePlatformSetting).toHaveBeenCalledTimes(2));
+  expect(api.updateBackupSettings).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("dialog")).toBeNull();
 });
 
-it("shows the cleanup command only for retained ClickHouse data", async () => {
-  state.storage.mockResolvedValue({ storage: { ...overview().storage, retired_clickhouse_data: true } });
+it.each([[false, false], [true, true]])("leaves data read-only for owner=%s preview=%s", async (owner, preview) => {
+  access.platform_owner = owner;
+  access.preview = preview;
   mount();
-  await screen.findByText("sudo rm -rf -- /srv/sli-db/clickhouse");
-  cleanup();
-  state.storage.mockResolvedValue(overview());
+  expect((await events()).readOnly).toBe(true);
+  expect((await screen.findByLabelText<HTMLInputElement>(t("backupSettings.path"))).readOnly).toBe(true);
+  expect(run().disabled).toBe(true);
+  expect(screen.queryByRole("button", { name: t("operations.settings.save") })).toBeNull();
+  expect(api.backupSettings).not.toHaveBeenCalled();
+});
+
+it("shows an empty list with the same backup action and hides disabled workstation retention", async () => {
+  vi.mocked(api.plugins).mockResolvedValue({ items: [{ plugin_id: "sli.workstations", enabled: false }] } as Awaited<ReturnType<typeof api.plugins>>);
+  vi.mocked(api.backups).mockResolvedValue({ items: [], run: { status: "idle" } });
   mount();
-  await screen.findByRole("table", { name: "Диск" });
-  expect(screen.queryByText("sudo rm -rf -- /srv/sli-db/clickhouse")).toBeNull();
+  expect(await screen.findByText("Копий пока нет")).toBeTruthy();
+  expect(run().disabled).toBe(false);
+  expect(screen.queryByRole("spinbutton", { name: t("operations.retention.workstations") })).toBeNull();
 });

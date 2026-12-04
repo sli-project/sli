@@ -14,6 +14,40 @@ public sealed partial class AdDcImportPerformanceTests
     private static readonly DateTime ProcessingCycle = new(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc);
 
     [Fact]
+    public async Task SevenDaySettingPrunesBothEventPartitionsAndHotProcessingOnNextCycle()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 550);
+        var migration = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/554_event_retention_setting.sql");
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await SeedProcessingRows(owner, 2, 1, 2, 2, 2, ct);
+        await PostCollectionPostgres.Sql(owner, """
+            select create_event_storage_partitions('2026-10-07','2026-10-19');
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            values(101,'2026-10-07 10:00 UTC',4720,1,'dc.example.test','{}','{}','{}'),
+                  (102,'2026-10-18 10:00 UTC',4720,1,'dc.example.test','{}','{}','{}');
+            """, ct);
+        await using var lifecycle = ProcessingLifecycle(fixture);
+        Assert.True(await lifecycle.TryLockAsync(StorageLifecycleWorker.LockName, ct));
+        var cycle = new DateTime(2026, 10, 20, 0, 0, 0, DateTimeKind.Utc);
+        await lifecycle.ExpirePartitionsAsync(cycle, 1000, ct);
+        await using var hot = new NpgsqlCommand("select array_agg(event_id order by event_id) from event_hot", owner);
+        Assert.Equal(new long[] { 101, 102 }, (long[])(await hot.ExecuteScalarAsync(ct))!);
+
+        await PostCollectionPostgres.Sql(owner, """
+            insert into platform_settings(key,value,updated_by) values('storage.event_retention_days','7','fixture');
+            """, ct);
+        await lifecycle.ExpirePartitionsAsync(cycle, 1000, ct);
+        Assert.Equal(new long[] { 102 }, (long[])(await hot.ExecuteScalarAsync(ct))!);
+        await using var processing = new NpgsqlCommand("select array_agg(source_event_id order by source_event_id) from normalized_events", owner);
+        Assert.Equal(new long[] { 2 }, (long[])(await processing.ExecuteScalarAsync(ct))!);
+        await using var cutoff = new NpgsqlCommand("select cutoff from hot_processing_watermark548 where singleton", owner);
+        Assert.Equal(cycle.AddDays(-7), await cutoff.ExecuteScalarAsync(ct));
+    }
+
+    [Fact]
     public async Task Processing_retention_keeps_referenced_and_current_rows_and_is_repeatable()
     {
         var ct = TestContext.Current.CancellationToken;

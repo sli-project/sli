@@ -84,18 +84,18 @@ it("shows actual capacity for each configured place and the action only for a pr
 it("keeps the capacity forecast in the Storage administration page", async () => {
   setLocale("ru");
   vi.spyOn(api, "bootstrap").mockResolvedValue({ effective_role: "admin" } as Awaited<ReturnType<typeof api.bootstrap>>);
-  vi.spyOn(api, "platformSettings").mockResolvedValue({ items: [] });
+  vi.spyOn(api, "storageRetention").mockResolvedValue({ "storage.event_retention_days": "14" });
+  vi.spyOn(api, "plugins").mockResolvedValue({ items: [], can_manage: false });
   vi.mocked(api.storageOverview).mockResolvedValue({ storage: {
-    postgres_volume: { ...postgresVolume, used_bytes: 23 * 1024 ** 3, free_bytes: 81 * 1024 ** 3 },
-    postgres_volume_forecast_days: 9.4,
-    postgres_volume_full_at_utc: "2026-11-23T12:00:00Z",
+    places: [{ place: "database", path: "/srv/sli-db", sli_bytes: 12 * 1024 ** 3, total_bytes: 104 * 1024 ** 3,
+      free_bytes: 81 * 1024 ** 3, forecast_days: 9.4 }],
   } });
   const client = new QueryClient();
   clients.push(client);
   render(<QueryClientProvider client={client}><OperationsPage/></QueryClientProvider>);
   const disk = within(await screen.findByRole("table", { name: t("operations.disk.title") }));
-  expect(disk.getByText("23 ГБ")).toBeTruthy();
-  expect(disk.getByText(/Диск заполнится 23.11.2026/)).toBeTruthy();
+  expect(disk.getByText("12 ГБ")).toBeTruthy();
+  expect(disk.getByText("≈ 9,4 дня")).toBeTruthy();
 });
 
 it.each(["en", "ru"] as const)("shows the failed GPO source and observation time once and clears it on recovery (%s)", async (locale) => {

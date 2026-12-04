@@ -26,7 +26,7 @@ public static class InstallationEndpoints
     public static IEndpointRouteBuilder MapInstallation(this IEndpointRouteBuilder routes)
     {
         foreach (string path in new[] { "/api/v1/setup/status", "/api/v1/setup/domains", "/api/v1/setup/domain-controllers",
-            "/api/v1/platform-settings", "/api/v1/plugins", "/api/v1/operations/plugins", "/api/v1/operations/plugins/{**id}",
+            "/api/v1/platform-settings", "/api/v1/plugins", "/api/v1/operations/storage-retention", "/api/v1/operations/plugins", "/api/v1/operations/plugins/{**id}",
             "/api/plugins/{**tail:regex((^|.*/)settings$)}", "/api/v1/ui/plugins/{id}/descriptor", "/api/v1/ui/plugins/{id}/assets/{hash}/{**asset}", "/api/v1/ui/plugins/{**tail}" })
             routes.MapGet(path, HandleAsync);
         foreach (string path in new[] { "/api/v1/setup/domains", "/api/v1/setup/domains/{**id}",

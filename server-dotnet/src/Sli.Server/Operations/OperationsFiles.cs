@@ -228,6 +228,26 @@ public partial class OperationsFiles
         };
     }
 
+    internal JsonObject MeasureStorageVolumes()
+    {
+        var volumes = StorageVolumes();
+        if (volumes["inbox"] is not JsonObject inbox || !Directory.Exists(DataRoot)) return volumes;
+        // Native event ingestion uses the shared data directories. Installation
+        // state, recovery sets and drills are private to the host coordinator.
+        string[] directories = Setting("SLI_DEPLOYMENT_MODE") == "native"
+            ? ["ingress", "spool", "evidence", "logs", "runtime", "plugins"] : ["."];
+        var timer = Stopwatch.StartNew();
+        long bytes = 0;
+        foreach (string directory in directories)
+        {
+            var files = Scan("data/" + directory, 50000, TimeSpan.FromSeconds(2) - timer.Elapsed);
+            if (!B(files["scan"]?["complete"])) return volumes;
+            bytes += N(files["bytes"]);
+        }
+        inbox["sli_bytes"] = bytes;
+        return volumes;
+    }
+
     JsonObject? Volume(string path, bool postgres = false, string? expectedMount = null)
     {
         try

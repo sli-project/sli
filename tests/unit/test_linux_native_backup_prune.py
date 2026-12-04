@@ -26,6 +26,18 @@ def write_set(root, stamp):
     return path
 
 
+def test_copy_limit_keeps_newest_and_last_verified(tmp_path, monkeypatch):
+    oldest = write_set(tmp_path, '20261025T000000.000000Z')
+    verified = write_set(tmp_path, '20261026T000000.000000Z')
+    previous = write_set(tmp_path, '20261027T000000.000000Z')
+    latest = write_set(tmp_path, '20261027T050000.000000Z')
+    backup.write_json(tmp_path / 'restore-verified.json', {'backup_id': verified.name})
+    monkeypatch.setattr(native, 'verify', lambda path: None)
+    assert native.prune(latest, copies=2) == []
+    assert latest.is_dir() and verified.is_dir()
+    assert not oldest.exists() and not previous.exists()
+
+
 @pytest.fixture
 def capture_host(tmp_path, monkeypatch):
     root, data = tmp_path / 'backups', tmp_path / 'data'

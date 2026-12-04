@@ -214,9 +214,9 @@ internal sealed partial class LifecycleRuntime : ILifecycleSession
         int Days(string name, int fallback) => LifecycleConfiguration.EventRetentionDays(get, name, fallback)
             ?? throw new LifecycleBlocked("storage_retention_days_invalid");
         var day = now.ToUniversalTime().Date;
-        int hot = Days("HotRetentionDays", 14), cold = Days("ColdRetentionDays", 365);
-        if (cold < hot) throw new LifecycleBlocked("storage_retention_days_invalid");
         await using var reader = await source.OpenConnectionAsync(ct);
+        int hot = await HotRetentionDaysAsync(reader, ct), cold = Days("ColdRetentionDays", 365);
+        if (cold < hot) throw new LifecycleBlocked("storage_retention_days_invalid");
         var setting = await LifecyclePostgres.Rows(reader, null, "select value from public.storage_lifecycle_setting_v319", ct);
         string configured = setting.Count > 0 ? LifecycleJson.Text(setting[0], "value") : get("SLI_AD_SNAPSHOT_HISTORY_DAYS") ?? "365";
         if (!int.TryParse(configured, NumberStyles.None, CultureInfo.InvariantCulture, out int snapshots) || snapshots is < 7 or > 3650)

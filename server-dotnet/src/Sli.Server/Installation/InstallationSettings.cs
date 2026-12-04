@@ -13,6 +13,7 @@ public static class InstallationSettings
 {
     public static readonly IReadOnlyDictionary<string, JsonObject> Specs = Load();
     internal const string AdPasswordMaxAgeKey = "ad.password_max_age_days";
+    internal const string EventRetentionKey = "storage.event_retention_days";
     internal static int AdPasswordMaxAgeDays => int.Parse(Specs[AdPasswordMaxAgeKey]["default"]!.GetValue<string>(), CultureInfo.InvariantCulture);
 
     private static IReadOnlyDictionary<string, JsonObject> Load()
@@ -68,9 +69,10 @@ public static class InstallationSettings
             throw new InstallationException("invalid_plugin_setting_value");
         }
         string text = PythonText.Strip(value);
-        int min = key == "ad.snapshot_history_days" ? 7 : 1;
-        int max = key.StartsWith("windows_auth.", StringComparison.Ordinal) ? 744 : 3650;
+        int min = key is "ad.snapshot_history_days" or EventRetentionKey ? 7 : 1;
+        int max = key == EventRetentionKey ? 365 : key.StartsWith("windows_auth.", StringComparison.Ordinal) ? 744 : 3650;
         string error = key switch { "ad.snapshot_history_days" => "ad_snapshot_history_days_must_be_7_to_3650",
+            EventRetentionKey => "event_retention_days_must_be_7_to_365",
             "workstations.evidence_retention_days" => "workstation_retention_days_invalid",
             _ => max == 744 ? "value_must_be_integer_1_744" : "value_must_be_days_1_3650" };
         if (!InstallationPackages.Match(text, "[0-9]+") || !int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out int n) || n < min || n > max)

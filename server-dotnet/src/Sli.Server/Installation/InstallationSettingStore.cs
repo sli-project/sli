@@ -33,11 +33,15 @@ public sealed partial class InstallationService
         return Resolve(key, row);
     }
 
-    static JsonObject Resolve(string key, JsonObject? row)
+    JsonObject Resolve(string key, JsonObject? row)
     {
         var spec = InstallationSettings.Specs[key];
         string environment = Text(spec["environment"]);
         string? raw = row is not null ? Text(row["value"]) : environment.Length > 0 ? Environment.GetEnvironmentVariable(environment)?.Trim() : null;
+        if (row is null && key == InstallationSettings.EventRetentionKey)
+        {
+            raw = configuration?["Sli:Storage:HotRetentionDays"] ?? Environment.GetEnvironmentVariable("Sli__Storage__HotRetentionDays");
+        }
         string source = row is not null ? "database" : !string.IsNullOrEmpty(raw) ? "environment" : spec.ContainsKey("default") ? "default" : "not_configured";
         if (source == "default") raw = Text(spec["default"]);
         string value = source == "not_configured" ? "" : InstallationSettings.Normalize(key, raw ?? "");

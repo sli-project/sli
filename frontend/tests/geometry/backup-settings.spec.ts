@@ -105,7 +105,7 @@ for (const locale of ["en", "ru"] as const) {
     for (const width of [1440, 900]) {
       await page.setViewportSize({ width, height: 900 });
       const geometry = await section.evaluate((element) => {
-        const button = element.querySelector<HTMLButtonElement>(".sli-ds-state__actions button")!;
+        const button = element.querySelector<HTMLButtonElement>(".sli-ds-form__section-heading button")!;
         return { sectionWidth: element.clientWidth, contentWidth: element.scrollWidth,
           buttonHeight: button.getBoundingClientRect().height };
       });

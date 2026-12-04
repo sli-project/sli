@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, type BackupList, type BackupSettings } from "../../api/client";
@@ -14,7 +14,7 @@ vi.mock("../../api/client", async (importOriginal) => {
 });
 
 const configured: BackupSettings = {
-  enabled: false, path: "/mnt/example-backups", revision: "r1", storage_status: "ready",
+  enabled: false, path: "/mnt/example-backups", revision: "r1", storage_status: "ready", time: "03:00", copies: 7,
 };
 const empty: BackupList = { items: [], run: { status: "idle" } };
 const running = { status: "running", started_at_utc: "2026-12-04T10:12:00Z" } as const;
@@ -28,11 +28,18 @@ const completed: BackupList = {
   ],
 };
 
+function Section() {
+  const query = useQuery({ queryKey: ["backup-settings", true], queryFn: () => api.backupSettings() });
+  return <BackupSettingsSection canEdit saving={false} query={query}
+    fields={{ path: query.data?.path ?? "", time: query.data?.time ?? "", copies: String(query.data?.copies ?? ""), enabled: false }}
+    onChange={() => undefined}/>;
+}
+
 function openSection() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   return render(<QueryClientProvider client={client}>
     <TimeZoneContext.Provider value={{ timeZone: "UTC", setTimeZone: () => undefined }}>
-      <BackupSettingsSection/>
+      <Section/>
     </TimeZoneContext.Provider>
   </QueryClientProvider>);
 }
@@ -57,19 +64,12 @@ describe("Backups on the Storage page", () => {
     expect(screen.queryByRole("table")).toBeNull();
   });
 
-  it("disables capture without a folder and allows saving a folder with the timer still off", async () => {
+  it("disables capture and skips the list request without a folder", async () => {
     vi.mocked(api.backupSettings).mockResolvedValue({ ...configured, path: null, storage_status: "unconfigured" });
-    vi.mocked(api.updateBackupSettings).mockResolvedValue(configured);
     openSection();
     await screen.findByRole("button", { name: t("backupRuns.run") });
     expect(runButton().disabled).toBe(true);
     expect(api.backups).not.toHaveBeenCalled();
-    fireEvent.change(screen.getByLabelText(t("backupSettings.path")), { target: { value: configured.path } });
-    fireEvent.click(screen.getByRole("button", { name: t("backupSettings.save") }));
-    await waitFor(() => expect(api.updateBackupSettings).toHaveBeenCalledWith(
-      { enabled: false, path: configured.path, revision: "r1" }, expect.anything(),
-    ));
-    await waitFor(() => expect(runButton().disabled).toBe(false));
   });
 
   it("shows the last failure using a localized reason", async () => {

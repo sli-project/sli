@@ -179,7 +179,6 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
         <input type="password" autoComplete="new-password" value={String(current(key))} onChange={event => edit(key, event.target.value)}/>
       </label>)}
     </fieldset>
-    {workstation ? <a href="/app/operations#history-retention">{t("pluginPage.checks.storage")}</a> : null}
     {canEdit && enabled && changed.length ? <div className="sli-ds-form__save-bar">
       {error ? <div role="alert">{error}</div> : null}
       <div className="sli-ds-form__actions">
