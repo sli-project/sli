@@ -48,6 +48,8 @@ config/sigma/*.json text eol=lf
 config/sigma/requirements.lock.txt text eol=lf
 config/sigma/licenses/* -text
 config/sigma/starter/*.yml -text
+config/postgres_migrations/544_sigma_process_live.sql text eol=lf
+config/postgres_migrations/544_sigma_process_live.rollback.sql text eol=lf
 config/postgres_migrations/433_sigma_live.sql text eol=lf
 
 # Source vectors use their Git LF bytes on every platform.

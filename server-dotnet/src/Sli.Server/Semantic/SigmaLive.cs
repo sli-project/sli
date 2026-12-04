@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Npgsql;
@@ -10,6 +11,9 @@ namespace Sli.Server.Semantic;
 internal sealed partial class SemanticProduction
 {
     internal const string SigmaStarterPrefix = "default:sigma:";
+    internal const string SigmaLsassRule = "ffa6861c-4461-4f59-8a41-578c39f3f23e";
+    internal const string SigmaSchtasksRule = "89ca78fd-b37c-4310-b3d3-81a023f83936";
+    internal static bool IsSigmaProcessRule(string? rule) => rule is SigmaLsassRule or SigmaSchtasksRule;
     internal const int SigmaHourlyMatchLimit = 20;
     private const string SigmaLiveLock = "select pg_advisory_xact_lock(hashtext('sli_sigma_live433_worker'))";
 
@@ -43,7 +47,7 @@ internal sealed partial class SemanticProduction
                     {
                         if (SigmaProjection.At(row, "collected_at") < SigmaProjection.At(revision, "enabled_at")
                             || !SigmaLogSourceMatches(rule, observed)
-                            || rule.Match(observed.Fields, observed.Unavailable) != "matched") continue;
+                            || !SigmaLiveMatch(rule, observed)) continue;
                         jobs += await RecordSigmaHit(session, row, observed, rule, revision.Text("manifest_sha256")!, hour, ct);
                     }
                 }
@@ -86,9 +90,24 @@ internal sealed partial class SemanticProduction
     {
         "security" => observed.Channel == "Security",
         "system" => observed.Channel == "System",
+        "process_creation" => observed.Channel == "Security" && observed.Id == 4688,
         "ps_script" => observed.Channel == "Microsoft-Windows-PowerShell/Operational" && observed.Id == 4104,
         _ => false
     };
+
+    private static bool SigmaLiveMatch(SigmaRule rule, SigmaEvent observed)
+    {
+        if (rule.Id == SigmaSchtasksRule && observed.Fields.Text("CommandLine") is { } command
+            && command.EndsWith(" SYSTEM", StringComparison.OrdinalIgnoreCase))
+        {
+            // The pinned rule delimits SYSTEM with spaces. At the end of the
+            // command line, the end of input is also an argument boundary.
+            var fields = observed.Fields.DeepClone().AsObject();
+            fields["CommandLine"] = command + " ";
+            return rule.Match(fields, observed.Unavailable) == "matched";
+        }
+        return rule.Match(observed.Fields, observed.Unavailable) == "matched";
+    }
 
     private static SigmaEvent? ReadSigmaEvent(JsonObject row)
     {
@@ -126,6 +145,7 @@ internal sealed partial class SemanticProduction
             4732 => SigmaLabel(observed.Fields.Text("MemberName")) ?? SigmaLabel(observed.Fields.Text("MemberSid")),
             7045 => SigmaLabel(observed.Fields.Text("AccountName")),
             4104 => SigmaLabel(observed.Fields.Text("UserID")),
+            4688 => SigmaLabel(observed.Fields.Text("User")) ?? SigmaLabel(observed.Fields.Text("UserSid")),
             _ => SigmaAccount(observed.Fields, "Subject")
         };
         string entity = Password.PasswordJson.Hash(new JsonArray("sigma-starter", scopeKey,
@@ -141,6 +161,9 @@ internal sealed partial class SemanticProduction
             ["evaluation_mode"] = "enabled", ["conclusion_state"] = "observed", ["quality"] = "good", ["suppressed"] = false,
             ["sigma_starter"] = new JsonObject { ["computer"] = host, ["account"] = account,
                 ["collected_at"] = row["collected_at"].Copy() } };
+        if (IsSigmaProcessRule(rule.Id) && observed.Fields.Text("CommandLine") is { } command)
+            document["sigma_starter"]!["command_line"] = SigmaDisplayCommand(command);
+
         Guid ruleId = Guid.Parse(rule.Id);
         var hit = await session.QueryAsync("""
             insert into public.sigma_live_hits433(rule_id,event_id,occurred_at,scope_key,hour,entity_key)
@@ -272,6 +295,15 @@ internal sealed partial class SemanticProduction
         if (admission.Flag("allowed") && await SigmaPluginRunning(session, ct)) return true;
         await session.QueryAsync("delete from public.sigma_live_subjects433 where match_id=$1", ct, match);
         return false;
+    }
+
+    private static string SigmaDisplayCommand(string command)
+    {
+        const int limit = 300;
+        var characters = command.Trim().EnumerateRunes().Take(limit + 1).ToArray();
+        return string.Concat(characters.Take(characters.Length > limit ? limit - 1 : limit)
+            .Select(value => Rune.GetUnicodeCategory(value) is UnicodeCategory.Control or UnicodeCategory.Format ? " " : value.ToString()))
+            + (characters.Length > limit ? "…" : "");
     }
 
     private static string? SigmaLabel(string? label)

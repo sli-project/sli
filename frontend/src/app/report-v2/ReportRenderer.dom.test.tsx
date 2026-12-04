@@ -368,6 +368,7 @@ it.each(["ru", "en"] as const)("shows the problem queue's default columns and th
   const raw = { ...definition, ...reportDefinitions.find((item) => item.key === "security.problems"),
     description: "Synthetic queue description", params: [], presets: [], row_links: [], detail: "fields",
   } as unknown as ReportDefinitionDto;
+  const command = "=cmd|<img src=x onerror=fixture()>";
   const queueRow = { id: 7, title_text: "Synthetic problem", severity: "high", actor_text: null,
     entity_text: "fixture-object", last_seen_utc: "2026-11-13T01:00:00Z", occurrence_count: 3, status: "new" };
   dataResponse.body = page({ report_key: raw.key, items: [queueRow], metrics: [
@@ -379,7 +380,7 @@ it.each(["ru", "en"] as const)("shows the problem queue's default columns and th
     const url = new URL(String(input), window.location.origin);
     return Response.json(!url.pathname.endsWith("/data") ? raw : url.searchParams.get("id") === "7"
       ? page({ report_key: raw.key, items: [{ ...queueRow, actor: sid, entity_identifiers: sid,
-        what_happened: "Synthetic observation", why_text: "Synthetic impact", next_text: "Synthetic action" }] })
+        what_happened: command, why_text: "Synthetic impact", next_text: "Synthetic action" }] })
       : dataResponse.body);
   });
   vi.stubGlobal("fetch", fetchReport);
@@ -408,10 +409,11 @@ it.each(["ru", "en"] as const)("shows the problem queue's default columns and th
   const drawer = screen.getByRole("dialog", { name: "Synthetic problem" });
   expect((await within(drawer).findAllByText(sid)).length).toBeGreaterThan(0);
   const labels = locale === "ru" ? ["Что случилось", "Почему важно", "Что сделать"] : ["What happened", "Why it matters", "What to do"];
-  for (const [index, text] of ["Synthetic observation", "Synthetic impact", "Synthetic action"].entries()) {
+  for (const [index, text] of [command, "Synthetic impact", "Synthetic action"].entries()) {
     const paragraph = within(drawer).getByText(text, { exact: false }).closest("p");
     expect(paragraph?.textContent).toContain(labels[index]);
   }
+  expect(drawer.querySelector("img[src=x]")).toBeNull();
 });
 
 it.each(["ru", "en"] as const)("keeps status filters and hides a legacy default action in %s", async (locale) => {

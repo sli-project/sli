@@ -209,6 +209,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
             var discovered = independent ? null : liveBatch?.DefaultSources;
             step = "default_detections"; result["detections"] = await Stage(step, db, async connection =>
                 (await ProcessDefaultDetections(connection, ct, drainAccounts: false, discovered: discovered)).Result, ct);
+            step = "sigma"; result["sigma"] = await Stage(step, db, connection => ProcessSigma(connection, ct), ct);
             step = "fresh_detection_risk";
             var freshRisk = await Stage(step, db, connection => ProcessRisk(connection, ct, freshDetectionsOnly: true), ct);
             step = "password_producer";
@@ -229,7 +230,6 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
                 var batch = await new PasswordRiskConsumer(runtime, new(MaxJobs: RiskBatchSize(limit))).RunOnceAsync(ct);
                 return new JsonObject { ["claimed"] = batch.Claimed, ["completed"] = batch.Completed, ["failed"] = batch.Failed, ["published"] = batch.Published };
             }, ct) ?? EmptyStage(); result["password_risk"] = passwordRisk;
-            step = "sigma"; result["sigma"] = await Stage("sigma", db, connection => ProcessSigma(connection,ct), ct);
             step = "risk"; var risk = await Stage("risk", db, connection => ProcessRisk(connection, ct, backlogOnly: true), ct);
             foreach (string counter in new[] { "claimed", "completed", "failed", "published" })
                 risk[counter] = risk.Number(counter) + fileRisk.Number(counter) + freshRisk.Number(counter) + passwordHistoryRisk.Number(counter);
@@ -390,6 +390,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
     internal static bool CycleHasWork(JsonNode? result) => result.Number("completed") > 0 || result.Number("failed") > 0
         || result?["processing"].Number("claimed") > 0 || result?["dispatch"].Number("claimed") > 0 || result?["risk"].Number("claimed") > 0
         || result?["password_producer"].Number("jobs") > 0 || result?["live_detections"].Number("jobs") > 0 || result?["password_risk"].Number("claimed") > 0
+        || result?["sigma"].Number("events") > 0 || result?["sigma"].Number("jobs") > 0
         || result?["detections"].Flag("account_work_remaining") == true
         || result.Number("risk_queued") > 0 || result?["producer_backfill"].Number("scanned") > 0;
 
