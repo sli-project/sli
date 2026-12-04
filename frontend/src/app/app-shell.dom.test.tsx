@@ -194,8 +194,8 @@ describe("AppShell", () => {
     "keeps the unavailable page at %s and mounts the route after server opt-in", async (path) => {
       state.access = adminAccess;
       const client = await renderShell(path, false, false);
-      const main = await screen.findByRole("main");
-      expect(await within(main).findByText("Модуль недоступен.")).toBeTruthy();
+      expect(await screen.findByText("Модуль недоступен.")).toBeTruthy();
+      const main = screen.getByRole("main");
       expect(within(main).queryByRole("heading")).toBeNull();
       registryState.preview = true;
       await client.invalidateQueries({ queryKey: ["report-v2", "catalog"] });
@@ -205,7 +205,7 @@ describe("AppShell", () => {
   );
 
   const placeholderPages = [
-    ["/admin/language-time", "Язык и время", "Language & time"],
+    ["/admin/language-time", "Общие", "General"],
   ];
   it.each((["ru", "en"] as const).flatMap((locale) => placeholderPages.map(([path, ru, en]) => [locale, path, locale === "ru" ? ru : en] as const)))("shows an honest development placeholder in %s on %s", async (locale, path, title) => {
     setLocaleQuiet(locale);
@@ -311,7 +311,7 @@ describe("AppShell", () => {
     await user.click(profile);
     const menu = within(screen.getByRole("menu"));
     const change = menu.getByRole("menuitem", { name: "Сменить пароль" });
-    expect(menu.getByRole("menuitem", { name: "Язык и время" }).compareDocumentPosition(change))
+    expect(menu.getByRole("menuitem", { name: "Общие" }).compareDocumentPosition(change))
       .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     expect(change.compareDocumentPosition(menu.getByRole("menuitem", { name: "Выйти из системы" })))
       .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
@@ -495,6 +495,33 @@ describe("AppShell", () => {
     expect(sessionStorage.getItem("sli.workspacePeriod")).toBe("period=7d");
   });
 
+  it("requests journal data once with the server time zone after bootstrap", async () => {
+    localStorage.setItem("sli.timeZone", "host");
+    state.access = { ...userAccess, capabilities: ["problem.view", "events.view"],
+      reports: [{ report_key: "events.journal", allowed: true }] };
+    type Bootstrap = Awaited<ReturnType<typeof api.bootstrap>>;
+    let finishBootstrap!: (response: Bootstrap) => void;
+    vi.mocked(api.bootstrap).mockReturnValueOnce(new Promise<Bootstrap>((resolve) => { finishBootstrap = resolve; }));
+    const reportData = vi.mocked(api.reportV2Data).mockClear().mockResolvedValue({
+      contract_id: "sli.report-result.v2", report_key: "events.journal", state: "ok", items: [],
+      has_more: false, next_cursor: null, filtered_count: 0, metrics: [], series: {}, filter_options: {},
+      state_details: { reason: "query_completed" }, limitations: [], coverage: { domain_id: 7 }, window: {},
+      journal_counts: { all: 19, authentication: 19, failures: 18, service: 0 },
+    });
+    const previousUrl = window.location.href;
+    try {
+      await renderShell("/app/report/events.journal?domain=7", false, false, true);
+      await screen.findByRole("main");
+      expect(reportData).not.toHaveBeenCalled();
+      finishBootstrap({ api_version: "v1", effective_role: "viewer", navigation: [],
+        api_time_contract: "utc", server_time_zone: "UTC" });
+      await screen.findByRole("tab", { name: "Все 19" });
+      expect(reportData.mock.calls.map(([key, params]) => [key, params.get("tz")])).toEqual([["events.journal", "UTC"]]);
+    } finally {
+      window.history.replaceState(null, "", previousUrl);
+    }
+  });
+
   it("uses a period picked in the event context for normal journal navigation", async () => {
     state.access = { ...userAccess, capabilities: ["problem.view", "events.view"],
       reports: [{ report_key: "events.journal", allowed: true }] };
@@ -619,7 +646,7 @@ describe("AppShell", () => {
     for (const title of titles) expect(await within(nav).findByRole("group", { name: title })).toBeTruthy();
     const system = within(await within(nav).findByRole("group", { name: titles[0] }));
     expect(system.getByRole("link", { name: locale === "ru" ? "Хранение" : "Storage" }).getAttribute("href")).toBe("/operations");
-    expect(system.getByRole("link", { name: locale === "ru" ? "Язык и время" : "Language & time" }).getAttribute("href")).toBe("/settings");
+    expect(system.getByRole("link", { name: locale === "ru" ? "Общие" : "General" }).getAttribute("href")).toBe("/settings");
     const plugins = within(await within(nav).findByRole("group", { name: titles[1] }));
     expect(plugins.getByRole("link", { name: "Active Directory" }).getAttribute("href")).toBe("/admin/plugins/sli.ad");
     expect(plugins.getByRole("link", { name: locale === "ru" ? "Все плагины" : "All plugins" }).getAttribute("href")).toBe("/plugins");
@@ -644,14 +671,14 @@ describe("AppShell", () => {
     expect(within(nav).queryByRole("link", { name: "Агенты" })).toBeNull();
   });
 
-  it.each(["ru", "en"] as const)("opens Language & time from the user menu in %s", async (locale) => {
+  it.each(["ru", "en"] as const)("opens General from the user menu in %s", async (locale) => {
     setLocaleQuiet(locale);
     state.access = adminAccess;
     await renderShell();
     const profile = await screen.findByRole("button", { name: "admin.user" });
     fireEvent.click(profile);
     const menu = within(screen.getByRole("menu"));
-    const link = menu.getByRole("menuitem", { name: locale === "ru" ? "Язык и время" : "Language & time" });
+    const link = menu.getByRole("menuitem", { name: locale === "ru" ? "Общие" : "General" });
     expect(link.getAttribute("href")).toBe("/settings");
     expect(menu.queryByRole("menuitem", { name: locale === "ru" ? "Оповещения" : "Notifications" })).toBeNull();
     expect(menu.queryByRole("menuitemradio", { name: /Русский|English/ })).toBeNull();
@@ -659,7 +686,7 @@ describe("AppShell", () => {
     fireEvent.click(link);
     await waitFor(() => expect(profile.getAttribute("aria-expanded")).toBe("false"));
     const nav = within(screen.getByRole("navigation", { name: locale === "ru" ? "Разделы" : "Sections" }));
-    const settings = nav.getByRole("link", { name: locale === "ru" ? "Язык и время" : "Language & time" });
+    const settings = nav.getByRole("link", { name: locale === "ru" ? "Общие" : "General" });
     expect(settings.getAttribute("aria-current")).toBe("page");
     const icon = (label: string) => nav.getByRole("link", { name: label }).querySelector("use")?.getAttribute("href");
     expect(icon(locale === "ru" ? "Оповещения" : "Notifications")).not.toBe(icon(locale === "ru" ? "Агенты" : "Agents"));

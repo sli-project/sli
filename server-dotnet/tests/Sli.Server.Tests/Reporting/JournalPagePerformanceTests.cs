@@ -136,6 +136,107 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
     private static readonly (string Label, int Hours)[] Periods = [("2 h", 2), ("24 h", 24), ("7 d", 168)];
     private static readonly JournalOptions Options = new(true, null, null, "all", "", "", 1);
 
+    [Theory(Explicit = true)]
+    [InlineData(120000, 0)]
+    [InlineData(29000, 384000)]
+    public async Task Overview_probes(int exactEvents, int countedAttempts)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await SeedAsync(fixture, end, ct, bulkEvents: exactEvents);
+        await using (var db = await fixture.Pg.OpenAsync(ct))
+        {
+            if (countedAttempts > 0)
+            {
+                await using var seed = new NpgsqlCommand("""
+                    select public.create_failed_logon_partitions535(((@end-interval '1 hour') at time zone 'UTC')::date);
+                    insert into public.failed_logon_counts(hour,domain_id,server_id,computer,event_kind,source,finding_id,attempts,first_at,last_at,samples)
+                    select @end-interval '1 hour',1,900001,'dc01.example.test',4625,'192.0.2.'||address,900001,
+                        @attempts/40,@end-interval '20 minutes',@end-interval '10 minutes','[]'
+                    from generate_series(1,40) address
+                    """, db);
+                seed.Parameters.AddWithValue("end", end);
+                seed.Parameters.AddWithValue("attempts", countedAttempts);
+                await seed.ExecuteNonQueryAsync(ct);
+            }
+            await PostCollectionPostgres.Sql(db, """
+                select public.refresh_journal_hour550(hour)
+                from (select distinct hour from public.journal_hourly_dirty550) pending
+                """, ct);
+        }
+
+        var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
+        var access = new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
+        var options = Options with
+        {
+            Domain = null, Overview = new(access, false), Part = JournalPart.Overview, IncludePeriodMetadata = true
+        };
+        var database = new ReportDatabase(new Connections(fixture));
+        var elapsed = new List<double>();
+        for (int run = 0; run < 3; run++)
+        {
+            await using var session = await database.OpenAsync(false, ct);
+            var clock = Stopwatch.StartNew();
+            var result = await ReadAsync(session, options, end.AddDays(-1), end, end.AddDays(-14), ct);
+            elapsed.Add(clock.Elapsed.TotalSeconds);
+            Assert.Equal(50, result["items"]!.AsArray().Count);
+            Assert.NotNull(result["histogram"]);
+        }
+        double median = elapsed.Order().ElementAt(1);
+        output.WriteLine(FormattableString.Invariant(
+            $"{exactEvents + 3} exact and {countedAttempts} counted attempts: median {median:F3}s, max {elapsed.Max():F3}s."));
+        Assert.True(median < 1, FormattableString.Invariant($"Overview median was {median:F3}s."));
+    }
+
+    [Fact]
+    public async Task Overview_cursor_fills_pages_across_problem_evidence()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await SeedAsync(fixture, end, ct, bulkEvents: 0);
+        await using (var db = await fixture.Pg.OpenAsync(ct))
+        await using (var seed = new NpgsqlCommand("""
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select 700000+n,@end-interval '3 hours'+n*interval '100 ms',4624,1,'dc01.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}'
+            from generate_series(1,10000) n;
+            insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields,source_sha256,evidence_role)
+            select 900001,event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields,
+                sha256(event_id::text::bytea),'synthetic_witness'
+            from event_hot where event_id between 700101 and 710000;
+            """, db))
+        {
+            seed.Parameters.AddWithValue("end", end);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+        var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
+        var access = new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
+        var options = Options with { Domain = null, Overview = new(access, false), IncludePeriodMetadata = true, Part = JournalPart.Overview };
+        var database = new ReportDatabase(new Connections(fixture));
+        await using var session = await database.OpenAsync(false, ct);
+        var first = await ReadAsync(session, options, end.AddDays(-1), end, end.AddDays(-14), ct);
+        var second = await ReadAsync(session, options, end.AddDays(-1), end, end.AddDays(-14), ct,
+            first["next_cursor"]!.GetValue<string>());
+        Assert.Equal(50, first["items"]!.AsArray().Count);
+        Assert.Equal(50, second["items"]!.AsArray().Count);
+        var rows = first["items"]!.AsArray().Concat(second["items"]!.AsArray()).ToArray();
+        Assert.Single(rows, row => row?["journal_problem"] is not null);
+        var keys = rows.Where(row => row?["id"] is not null).Select(row => row!["id"]!.GetValue<long>()).ToArray();
+        Assert.Equal(keys.Length, keys.Distinct().Count());
+        Assert.DoesNotContain(keys, id => id >= 700101);
+        Assert.Equal(Enumerable.Range((int)keys[^1], keys.Count(id => id > 700000)).Reverse().Select(id => (long)id),
+            keys.Where(id => id > 700000));
+        var filtered = await ReadAsync(session, options, end.AddDays(-1), end, end.AddDays(-14), ct,
+            definition: JsonNode.Parse("""
+                {"filters":[{"field":"event_id","op":"eq","value":4625}]}
+                """)!.AsObject());
+        Assert.Equal(2, filtered["histogram"]!["buckets"]!.AsArray().Sum(bucket => bucket!["failure"]!.GetValue<int>()));
+    }
+
     [Theory]
     [InlineData("all")]
     [InlineData("service")]
@@ -421,6 +522,11 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
         var buckets = overview["histogram"]!["buckets"]!.AsArray();
         Assert.Equal(1, buckets.Sum(bucket => bucket!["success"]!.GetValue<int>()));
         Assert.Equal(5002, buckets.Sum(bucket => bucket!["failure"]!.GetValue<int>()));
+        await PostCollectionPostgres.Sql(seed, """
+            select public.refresh_journal_hour550(hour)
+            from (select distinct hour from public.journal_hourly_dirty550) pending
+            """, ct);
+        Assert.True(JsonNode.DeepEquals(overview["histogram"], (await Read())["histogram"]));
         await PostCollectionPostgres.Sql(seed, """
             insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,source_sha256,evidence_role)
             select 900001,event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,
@@ -953,7 +1059,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
     }
 
     private static Task<JsonObject> ReadAsync(IReportSession db, JournalOptions options, DateTimeOffset start,
-        DateTimeOffset end, DateTimeOffset boundary, CancellationToken ct, string? cursor = null)
+        DateTimeOffset end, DateTimeOffset boundary, CancellationToken ct, string? cursor = null, JsonObject? definition = null)
     {
         var query = new Dictionary<string, string>
         {
@@ -961,7 +1067,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
             ["time_to"] = end.ToString("O", CultureInfo.InvariantCulture),
         };
         if (cursor is not null) query["cursor"] = cursor;
-        return JournalPage.ReadAsync(db, new ReportQuery(), "", new JsonObject(),
+        return JournalPage.ReadAsync(db, new ReportQuery(), "", definition ?? new JsonObject(),
             ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"], query, options, 50, boundary, ct);
     }
 

@@ -10,12 +10,15 @@ using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Npgsql;
 using Sli.Server.Access;
 using Sli.Server.Auth;
 using Sli.Server.Infrastructure;
+using Sli.Server.Operations;
 using Sli.Server.Tests.Agents;
+using Sli.Server.Tests.Operations;
 using Sli.Server.Tests.Storage;
 using Sli.Server.Vpn;
 using Sli.Server.Workstations;
@@ -209,7 +212,17 @@ public sealed class ReadSqlPostgresTests(ITestOutputHelper output)
                 ["Sli:Storage:HistoryReadMode"] = "disabled",
                 ["Sli:Storage:ArchiveRoot"] = Path.Combine(pg.Root, "archive"),
                 ["Sli:OwnerSetup"] = "0", ["Sli:HttpRatePerMinute"] = "5000", ["urls"] = "http://127.0.0.1:0"
-            })));
+            }))
+            .ConfigureServices(s =>
+            {
+                var backupReplies = new Queue<string>([
+                    """{"ok":true,"enabled":false,"path":null,"revision":"r1","storage_status":"unconfigured"}""" + "\n",
+                    """{"ok":true,"items":[],"run":{"status":"idle"}}""" + "\n",
+                ]);
+                s.RemoveAll<BackupSettingsClient>();
+                s.AddSingleton(new BackupSettingsClient(_ => ValueTask.FromResult<Stream>(
+                    new BackupSettingsEndpointTests.SocketExchange(backupReplies.Dequeue()))));
+            }));
         host.UseKestrel(k => k.Listen(IPAddress.Loopback, 0));
         host.StartServer();
         string address = Assert.Single(host.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses);
@@ -372,6 +385,9 @@ public sealed class ReadSqlPostgresTests(ITestOutputHelper output)
                 if (path is "/api/role-views" or "/api/v2/reports/events.journal/export.csv" or "/api/v2/reports/security.events.chains/export.csv"
                     || path.StartsWith("/api/v2/reports/security.events.chains/", StringComparison.Ordinal) && path.Contains("&tab=", StringComparison.Ordinal))
                     if (status != 200) failures.Add($"{path}: expected working read, got {status} {body}");
+                if (path == "/api/v1/admin/backups" &&
+                    (status != 200 || JsonNode.Parse(body)?["run"]?["status"]?.ToString() != "idle"))
+                    failures.Add($"{path}: expected an idle backup list, got {status} {body}");
                 bool retired = RetiredModulePath(path);
                 if (retired && (response.StatusCode != HttpStatusCode.ServiceUnavailable || errorCode != "module_disabled"))
                     failures.Add($"{path}: expected 503 module_disabled, got {status} {errorCode}");

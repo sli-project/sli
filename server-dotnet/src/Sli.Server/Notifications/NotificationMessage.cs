@@ -76,7 +76,8 @@ public static class NotificationMessage
         var parameters = ProblemPresentation.RuleParameters(finding, access, language);
         var lines = new List<string> { Headline(finding, row, parameters, language, resumed: job.Resumed) };
         string what = Line(ProblemJson.Text(row["what_happened"]), 384);
-        if (Semantic.Detections.IdentityAttacks.IsRoasting(rule.StartsWith("semantic.", StringComparison.Ordinal) ? rule[9..] : rule) && what.Length > 0)
+        bool process = ProblemPresentation.IsSigmaProcessFinding(rule);
+        if ((process || Semantic.Detections.IdentityAttacks.IsRoasting(rule.StartsWith("semantic.", StringComparison.Ordinal) ? rule[9..] : rule)) && what.Length > 0)
             lines.Add(what);
         void Fact(string key, string value)
         {
@@ -86,7 +87,7 @@ public static class NotificationMessage
         if (ProblemPresentation.IsPasswordFinding(rule)) {
             if (rule == "semantic.qw.password-brute-force") Fact("account", ProblemJson.Text(row["entity_text"]));
             Fact("source", ProblemJson.Text(row["actor_text"]));
-        } else {
+        } else if (!process) {
             Fact("source", ProblemJson.Text(parameters["source"]));
             Fact("computer", ProblemJson.Text(parameters["computer"]));
         }

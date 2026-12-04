@@ -8,6 +8,7 @@ internal interface ILifecycleSession : IAsyncDisposable
 {
     Task<(long Bytes, long? HotBytes, DateTime? OldestHot)> ReadDatabaseSizeAsync(CancellationToken ct);
     Task<JsonObject> ExpirePartitionsAsync(DateTime now, int batch, CancellationToken ct);
+    Task PruneJournalHoursAsync(DateTime now, CancellationToken ct) => Task.CompletedTask;
     Task PruneAccountCheckRowsAsync(Action<JsonObject, bool> progress, CancellationToken ct);
     Task<bool> TryLockAsync(string name, CancellationToken ct);
     Task EnsureLocksAsync(CancellationToken ct);
@@ -22,7 +23,8 @@ internal interface ILifecycleSession : IAsyncDisposable
 internal sealed class StorageLifecycleWorker(ILifecycleSession session, LifecycleFiles files,
     Func<DateTime>? utcNow = null, Func<TimeSpan, CancellationToken, Task>? delay = null,
     Func<TimeSpan, CancellationToken, Task>? heartbeatDelay = null, Func<JsonObject?>? readVolume = null,
-    Func<JsonObject>? readStorageVolumes = null, Func<CancellationToken, Task<long?>>? readDailyIngest = null)
+    Func<JsonObject>? readStorageVolumes = null, Func<CancellationToken, Task<long?>>? readDailyIngest = null,
+    Func<CancellationToken, Task>? refreshJournalHours = null)
 {
     internal const string LockName = "ad_log_reports_runtime_storage_lifecycle_process";
     internal const int InboxIntervalSeconds = 900;
@@ -89,7 +91,9 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
         if (!inboxOnly) {
             ReportProgress("partition_retention", state);
             await session.EnsureLocksAsync(ct);
-            state["partitions"] = await session.ExpirePartitionsAsync(Now, batch, ct);
+            var retentionTime = Now;
+            state["partitions"] = await session.ExpirePartitionsAsync(retentionTime, batch, ct);
+            await session.PruneJournalHoursAsync(retentionTime, ct);
             await Drain("agent_receipt_retention", "receipt_retention", "last_scanned_packet_id", (a, _) => session.RetainReceiptsAsync(cutoff, a, batch, ct));
         }
         // Completed jobs need only a short retry tail even between full passes.
@@ -153,6 +157,8 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
             JsonObject result;
             try
             {
+                if (refreshJournalHours is not null)
+                    await refreshJournalHours(ct);
                 if (started >= nextIngestMeasurement)
                 {
                     nextIngestMeasurement = started.AddSeconds(InboxIntervalSeconds);
@@ -191,7 +197,21 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
                 status == "failed" ? "error" : "sleep", wait, result, ct);
             if (options.Once) return status is "ok" or "disabled" or "partial" ? 0 : 2;
             prior = result;
-            if (wait > 0) await (delay ?? Task.Delay)(TimeSpan.FromSeconds(wait), ct);
+            if (wait > 0)
+            {
+                var nextCycle = ended.AddSeconds(wait);
+                while (refreshJournalHours is not null && nextCycle - Now > TimeSpan.FromMinutes(1))
+                {
+                    await (delay ?? Task.Delay)(TimeSpan.FromMinutes(1), ct);
+                    try { await refreshJournalHours(ct); }
+                    catch (NpgsqlException error)
+                    {
+                        Console.Error.WriteLine("journal_hourly_refresh_failed:" + error.GetType().Name);
+                    }
+                }
+                if (nextCycle > Now)
+                    await (delay ?? Task.Delay)(nextCycle - Now, ct);
+            }
             else await Task.Yield();
         }
         return 0;

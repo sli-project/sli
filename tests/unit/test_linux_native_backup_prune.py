@@ -37,6 +37,7 @@ def capture_host(tmp_path, monkeypatch):
     monkeypatch.setattr(native, 'ensure_directory', lambda path, mode, **kw:
                         path.mkdir(parents=True, exist_ok=kw.get('exist_ok', True)))
     monkeypatch.setattr(backup, 'backup_lock', lambda root: nullcontext())
+    monkeypatch.setattr(native_backup_settings, 'capture_activity', nullcontext)
     monkeypatch.setattr(backup, 'capture_admission', lambda root, *, regular: None)
     monkeypatch.setattr(native_backup_settings, 'read_policy',
                         lambda: {'enabled': True, 'identity': {'uuid': 'test-volume'}})

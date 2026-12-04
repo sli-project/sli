@@ -7,7 +7,7 @@ using Sli.Server.Agents.SnapshotPublication;
 
 namespace Sli.Server.Storage.Lifecycle;
 
-internal sealed class LifecycleRuntime : ILifecycleSession
+internal sealed partial class LifecycleRuntime : ILifecycleSession
 {
     readonly NpgsqlDataSource source;
     readonly string databaseMeasurementConnection;

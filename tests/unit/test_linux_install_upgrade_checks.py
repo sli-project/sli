@@ -167,6 +167,7 @@ def test_beta_configuration_creates_dotnet_services_without_database_containers(
     assert backup_override.read_text(encoding="utf-8") == (
         "[Service]\nExecStart=\n"
         "ExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_backup.py launch scheduled-capture\n"
+        "ExecStopPost=/usr/bin/rm -f -- /run/sli/backup-settings/manual-run.json\n"
     )
     assert "sli-dotnet-api.service" in units
     assert "sli-dotnet-post-collection.service" in units

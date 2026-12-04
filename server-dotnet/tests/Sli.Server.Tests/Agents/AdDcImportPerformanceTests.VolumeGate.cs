@@ -280,6 +280,15 @@ public sealed partial class AdDcImportPerformanceTests
     private static async Task<List<VolumeTiming>> ReadVolume(SqlPostgresFixture fixture, string root, DateTimeOffset end,
         CancellationToken ct, bool queueOnly = false)
     {
+        // The gate installs 543 independently to measure its backfill. Apply
+        // the following migrations before measuring the current journal.
+        foreach (var migration in MigrationDirectory.Read(544).Where(item => item.Version <= 550))
+            await fixture.Pg.ApplyFileAsync(migration.Path, null, ct);
+        await using (var db = await fixture.Pg.OpenAsync(ct))
+            await PostCollectionPostgres.Sql(db, """
+                select public.refresh_journal_hour550(hour)
+                from (select distinct hour from public.journal_hourly_dirty550) pending
+                """, ct);
         string token = await fixture.SeedOwnerAsync(ct);
         string connection = new NpgsqlConnectionStringBuilder(fixture.Dsn("adlog_user")) { Pooling = true }.ConnectionString;
         using var host = new WebApplicationFactory<Program>()

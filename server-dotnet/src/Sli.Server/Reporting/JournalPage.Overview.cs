@@ -18,7 +18,8 @@ internal static partial class JournalPage
         """;
 
     private static async Task<string> OverviewSqlAsync(IReportSession db, ReportQuery sql, JournalOverview overview,
-        bool identity, DateTimeOffset start, DateTimeOffset end, string from, string to, CancellationToken ct, string? result)
+        bool identity, DateTimeOffset start, DateTimeOffset end, string from, string to, CancellationToken ct, string? result,
+        string where, bool hourlySummaries, string witnessRows, string witnessProjection)
     {
         long[]? problemDomains;
         try { problemDomains = new ProblemAccess(overview.Access).Scope("security.queue").Domains(); }
@@ -43,14 +44,56 @@ internal static partial class JournalPage
         string intervalStart = $"date_trunc('{interval}',{from}::timestamptz,'UTC')";
         string outcomeFilter = result is null ? "" : $"and journal_result={result}";
         string logonKinds = sql.Parameter(Views["authentication"].Where(code => code != 4672).ToArray());
+        string summaryWhere = where.Replace("event.method#>>'{$origin,plugin_id}'='sli.workstations'",
+            "event.workstation", StringComparison.Ordinal);
+        string hours = hourlySummaries ? $"""
+            journal_hours as materialized (
+                select bucket.hour,greatest(bucket.hour,{from}::timestamptz) as first_at,
+                       least(bucket.hour+interval '1 hour',{to}::timestamptz) as end_at,
+                       ready.hour is not null and not exists (
+                           select 1 from public.event_cold_facts cold
+                           where cold.time_created_utc>=bucket.hour
+                             and cold.time_created_utc<bucket.hour+interval '1 hour'
+                           limit 1
+                       ) as ready
+                from generate_series(date_trunc('hour',{from}::timestamptz,'UTC'),
+                     {to}::timestamptz-interval '1 microsecond',interval '1 hour','UTC') bucket(hour)
+                left join public.journal_hourly_ready550 ready on ready.hour=bucket.hour
+                    and bucket.hour>={from} and bucket.hour+interval '1 hour'<={to}
+                    and bucket.hour<date_trunc('hour',statement_timestamp(),'UTC')
+            ),
+            journal_hour_outcomes as (
+                select h.hour,live.journal_result,live.event_count
+                from journal_hours h
+                cross join lateral (
+                    select journal_result,sum(event_count) as event_count from journal_scope
+                    where not h.ready and time_created_utc>=h.first_at and time_created_utc<h.end_at
+                      and event_id=any({logonKinds}) and {NativeSecurity}
+                      and journal_result in ('success','failure') and first_seen_utc>={from}
+                    group by journal_result
+                ) live
+                union all
+                select h.hour,event.outcome,event.attempts
+                from journal_hours h
+                join public.journal_hourly_outcomes550 event using(hour)
+                join servers server on server.id=event.server_id and server.domain_id=event.domain_id
+                cross join lateral (select 'Security'::text as value) channel
+                {summaryWhere}{(summaryWhere.Length == 0 ? "where" : " and")} h.ready
+            ),
+            """ : "";
+        string histogramSource = hourlySummaries ? "select hour as time_created_utc,journal_result,event_count from journal_hour_outcomes"
+            : $"""
+                select time_created_utc,journal_result,event_count from journal_scope
+                where event_id=any({logonKinds}) and {NativeSecurity} and journal_result in ('success','failure')
+                  and first_seen_utc>={from}
+                """;
         string problemScope = problemDomains is null ? "null" : sql.Parameter(problemDomains);
         string openFindings = $"""
             left join lateral (
                 select state,expires_at from semantic_suppressions
                 where finding_id=findings.id and kind='risk_acceptance' order by id desc limit 1
             ) risk on true
-            where findings.id=linked.finding_id
-              and ({ProblemRepository.EffectiveStatus}) in ('new','confirmed','repeated','active','review')
+            where ({ProblemRepository.EffectiveStatus}) in ('new','confirmed','repeated','active','review')
               and {EventsJournalReader.ProblemLinkVisibility(problemScope)}
             """;
         string linked = visibleServers.Length == 0 ? "false" : $"""
@@ -60,37 +103,51 @@ internal static partial class JournalPage
             """;
         return $"""
             , journal_changes as materialized (
-                select time_created_utc,coalesce(id,0) as row_id,summary_key,event_count
-                from journal_scope candidate
-                where journal_server_role='domain_controller' and {NativeSecurity}
-                  and domain_id=any({sql.Parameter(changeDomains)}) and event_id=any({sql.Parameter(AdSecurity.ChangeEventIds())})
-                  {outcomeFilter}
-                  and (event_id<>4719 or public.sli_audit_apply421(id,time_created_utc) is null)
-                  and (event_id not in ({string.Join(',', AdSecurity.DirectoryChangeEventIds)}) or ({ownGpo}))
+                select change.*
+                from unnest({sql.Parameter(changeDomains)}::bigint[]) allowed(domain_id)
+                cross join lateral (
+                    select time_created_utc,coalesce(id,0) as row_id,summary_key,event_count
+                    from journal_scope candidate
+                    where candidate.domain_id=allowed.domain_id and event_id=any({sql.Parameter(AdSecurity.ChangeEventIds())})
+                      and journal_server_role='domain_controller' and {NativeSecurity}
+                      {outcomeFilter}
+                      and (event_id<>4719 or public.sli_audit_apply421(id,time_created_utc) is null)
+                      and (event_id not in ({string.Join(',', AdSecurity.DirectoryChangeEventIds)}) or ({ownGpo}))
+                    offset 0
+                ) change
             ),
-            journal_link_sources as materialized (
+            journal_open_findings as materialized (
+                select findings.id,findings.rule_code,findings.title,findings.severity,findings.actor,findings.target,
+                    case findings.severity when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end as priority
+                from findings_active findings
+                {openFindings}
+                and {(visibleServers.Length == 0 ? "false" : "true")}
+            ),
+            journal_exact_links as materialized (
+                select distinct copy.event_id,copy.time_created_utc,copy.finding_id
+                from journal_open_findings finding
+                join finding_event_copies337 copy on copy.finding_id=finding.id
+                where copy.time_created_utc>={from} and copy.time_created_utc<{to}
+                  and copy.event_kind=any({logonKinds})
+            ),
+            journal_exact_keys as materialized (
+                select distinct event_id,time_created_utc from journal_exact_links
+            ),
+            journal_problem_inputs as not materialized ({witnessRows}),
+            journal_problem_candidates as materialized (
+                select * from ({witnessProjection}) candidate where {linked} {outcomeFilter}
+            ),
+            journal_link_sources as (
                 select id,time_created_utc,summary_key,event_count,first_seen_utc,last_seen_utc,journal_address,
                     case when id is null then (journal_failed_logon_finding#>>array[]::text[])::bigint end as stored_finding
-                from candidates candidate where {linked}
+                from journal_problem_candidates
             ),
             journal_links as materialized (
                 select candidate.*,copy.finding_id
                 from journal_link_sources candidate
-                join finding_event_copies337 copy on (copy.event_id,copy.time_created_utc)=(candidate.id,candidate.time_created_utc)
-                where copy.time_created_utc>={from} and copy.time_created_utc<{to}
+                join journal_exact_links copy on (copy.event_id,copy.time_created_utc)=(candidate.id,candidate.time_created_utc)
                 union all
                 select candidate.*,candidate.stored_finding from journal_link_sources candidate where candidate.stored_finding is not null
-            ),
-            journal_open_findings as materialized (
-                select finding.*
-                from (select distinct finding_id from journal_links) linked
-                cross join lateral (
-                    select findings.id,findings.rule_code,findings.title,findings.severity,findings.actor,findings.target,
-                        case findings.severity when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end as priority
-                    from findings_active findings
-                    {openFindings}
-                    offset 0
-                ) finding
             ),
             journal_problem_attempts as materialized (
                 select distinct on (candidate.time_created_utc,coalesce(candidate.id,0),candidate.summary_key)
@@ -116,13 +173,12 @@ internal static partial class JournalPage
                     select time_created_utc,row_id,summary_key from journal_changes
                 )
             ),
+            {hours}
             journal_histogram as materialized (
                 select date_trunc('{interval}',time_created_utc,'UTC') as at,
                     sum(event_count) filter (where journal_result='success')::bigint as success,
                     sum(event_count) filter (where journal_result='failure')::bigint as failure
-                from journal_scope
-                where event_id=any({logonKinds}) and {NativeSecurity} and journal_result in ('success','failure')
-                  and first_seen_utc>={from}
+                from ({histogramSource}) outcomes
                 group by 1
             ),
             journal_overview_meta as (
@@ -161,7 +217,7 @@ internal static partial class JournalPage
             , 'attempts', (select coalesce(jsonb_agg(to_jsonb(preview) order by preview.time_created_utc desc,preview.id desc),'[]'::jsonb)
                 from (select candidate.id,candidate.event_id,candidate.time_created_utc,candidate.journal_result,
                              candidate.journal_account,candidate.journal_address,candidate.journal_computer
-                      from journal_problem_attempts a join candidates candidate
+                      from journal_problem_attempts a join journal_problem_candidates candidate
                           on (candidate.time_created_utc,candidate.id)=(a.time_created_utc,a.row_id)
                       where a.finding_id=p.finding_id and a.row_id>0
                       order by a.time_created_utc desc,a.row_id desc limit 2) preview)

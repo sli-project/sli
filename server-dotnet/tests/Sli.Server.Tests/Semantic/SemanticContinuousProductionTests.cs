@@ -92,14 +92,17 @@ public sealed class SemanticContinuousProductionTests
     public static IEnumerable<object[]> Activities() {
         foreach (bool production in new[] { false, true })
             foreach (string activity in new[] { "{\"completed\":128,\"failed\":0}", "{\"completed\":0,\"failed\":1}",
-                "{\"processing\":{\"claimed\":1}}", "{\"dispatch\":{\"claimed\":1}}", "{\"risk_queued\":1}" }) yield return [production, activity];
+                "{\"processing\":{\"claimed\":1}}", "{\"dispatch\":{\"claimed\":1}}", "{\"risk_queued\":1}",
+                "{\"sigma\":{\"events\":64,\"jobs\":0}}", "{\"sigma\":{\"events\":1,\"jobs\":0}}",
+                "{\"sigma\":{\"events\":0,\"jobs\":1}}" }) yield return [production, activity];
     }
     [Theory] [MemberData(nameof(Activities))]
     public async Task Continuous_worker_drains_busy_cycles_before_idle_sleep(bool production, string activity)
     {
         int cycles = 0, sleeps = 0; bool stopped = false; var statuses = new List<string>();
         int result = await SemanticProduction.RunCyclesAsync(new(Limit: 10000), _ => {
-            Assert.True(cycles < 3); var result = cycles++ < 2 ? JsonNode.Parse(activity)!.AsObject() : new JsonObject();
+            Assert.True(cycles < 3); var result = cycles++ < 2 ? JsonNode.Parse(activity)!.AsObject()
+                : new JsonObject { ["sigma"] = new JsonObject { ["events"] = 0, ["jobs"] = 0, ["policies"] = 13 } };
             result["status"] = result.Number("failed") > 0 ? "error" : "ok"; return Task.FromResult(result);
         }, (status, result) => {
             if (result is not null) Assert.Equal((production ? "production_" : "") + (cycles < 3 ? "drain" : "sleep"), SemanticProduction.HeartbeatPhase(status, result, development: !production));
