@@ -34,8 +34,8 @@ describe("buildNavigation for beta", () => {
   });
 
   it.each([
-    ["ru", ["Главная", "Проблемы", "Изменения в домене", "Журнал событий", "Состояние AD", "Пользователи", "Компьютеры", "Групповые политики", "Файловые серверы", "Рабочие станции"], ["Состояние системы", "Агенты", "Пользователи и роли", "Оповещения", "Хранение", "Язык и время", "Sigma", "Все плагины"]],
-    ["en", ["Home", "Problems", "Domain changes", "Event journal", "AD state", "Users", "Computers", "Group policies", "File servers", "Workstations"], ["System status", "Agents", "Users & roles", "Notifications", "Storage", "Language & time", "Sigma", "All plugins"]],
+    ["ru", ["Главная", "Проблемы", "Изменения в домене", "Журнал событий", "Состояние AD", "Пользователи", "Компьютеры", "Групповые политики", "Файловые серверы", "Рабочие станции"], ["Состояние системы", "Агенты", "Пользователи и роли", "Оповещения", "Хранение", "Общие", "Sigma", "Все плагины"]],
+    ["en", ["Home", "Problems", "Domain changes", "Event journal", "AD state", "Users", "Computers", "Group policies", "File servers", "Workstations"], ["System status", "Agents", "Users & roles", "Notifications", "Storage", "General", "Sigma", "All plugins"]],
   ] as const)("shows only the ordered beta destinations in %s even with all grants", (locale, workLabels, adminLabels) => {
     vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
     setLocale(locale);
