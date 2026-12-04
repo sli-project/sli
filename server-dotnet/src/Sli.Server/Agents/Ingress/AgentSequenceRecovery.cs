@@ -33,7 +33,11 @@ public sealed class AgentSequenceRecovery(NpgsqlConnection connection, NpgsqlTra
         bool samePacket = observed?.Details["envelope_hash"]?.GetValue<string>() == hash;
         var first = Iso8601.TryParseUtc(observed?.Details["first_observed_at"]?.GetValue<string>(), out var stamp)
             ? stamp : observed?.Time ?? now;
-        if (sameTip && !samePacket && (!canResend || now - first <= Receipt.FileAuditRetryInterval)) return default;
+        bool resendDue = canResend && now - first > Receipt.FileAuditRetryInterval;
+        if (sameTip && !samePacket && !resendDue) return default;
+        // A gap-marked replacement at the same stalled tip can start resending immediately.
+        // The new observation still binds the request token to this exact envelope.
+        bool reuseWait = sameTip && resendDue && e.ContinuityState == "gap";
         if (!sameTip || !samePacket)
         {
             long expected=(previous?["sequence"]?.GetValue<long>() ?? 0)+1;
@@ -52,7 +56,7 @@ public sealed class AgentSequenceRecovery(NpgsqlConnection connection, NpgsqlTra
         if (await LatestAsync("sequence_gap_accepted","observation",id,null,ct) is not null) return default;
         var authorization=await LatestAsync("sequence_gap_authorized","observation",id,null,ct);
         bool authorized = authorization is not null && now <= authorization.Value.Time.AddMinutes(20);
-        return (id, authorized, canResend && now - first > Receipt.FileAuditRetryInterval);
+        return (id, authorized, reuseWait || canResend && now - first > Receipt.FileAuditRetryInterval);
     }
     public Task AcceptAsync(string id, Envelope e, DateTimeOffset now, JsonObject gap, bool unavailable, CancellationToken ct) => AuditAsync("sequence_gap_accepted",e.AgentId,
         new JsonObject { ["observation_id"]=id,["module_id"]=e.ModuleId,["packet_id"]=e.PacketId,
