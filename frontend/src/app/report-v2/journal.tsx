@@ -37,6 +37,7 @@ type Pivot = "account" | "address" | "computer";
 type JournalRow = {
   key: string;
   id?: string;
+  linkAvailable: boolean;
   code: string;
   title: string;
   time: string;
@@ -94,6 +95,7 @@ function decode(row: Record<string, unknown>): JournalRow {
   return {
     key: id || `${value("day")}:${value("summary_key") || [value("time_created_utc"), value("event_id"), account, value("journal_computer")].join(":")}`,
     id: /^[1-9][0-9]*$/.test(id) ? id : undefined,
+    linkAvailable: row.event_link_available !== false,
     code, title,
     time: value("time_created_utc"),
     first: value("first_seen_utc"), last: value("last_seen_utc"),
@@ -307,7 +309,9 @@ function JournalDetail({ row, params, zone, onClose, onSelect, onExpand, inline,
     subtitle={[row.code, when, offset].filter(Boolean).join(" · ")}
     footer={<>
       {row.findingId ? <a className="sli-ds-button" href={`/app/report/security.problems?id=${row.findingId}`}>{journalText("open_problem")}</a> : null}
-      {event && row.id ? <a className="sli-ds-button" href={eventHref(row)} onClick={rememberEventReturn}>{journalText("original")}</a> : null}
+      {event && row.id ? row.linkAvailable
+        ? <a className="sli-ds-button" href={eventHref(row)} onClick={rememberEventReturn}>{journalText("original")}</a>
+        : <span>{EMPTY_VALUE}</span> : null}
       <CopyFactsButton text={[title, when, ...facts.map((fact) => `${fact.label} · ${fact.text}`)].join("\n")}/>
     </>}>
     <FactList facts={facts.map((fact) => ({ label: fact.label, value: fact.value ?? fact.text }))}/>
@@ -546,7 +550,7 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
           aria-label={journalText(expanded === row.key ? "fold" : "expand")} aria-expanded={expanded === row.key}
           onClick={(event) => { event.stopPropagation(); setExpanded(expanded === row.key ? null : row.key); }}/> : null}
         <span title={row.failedLogonCount ? eventName(row) : row.title || undefined}>{eventTitle(row)}{row.service ? " · " + row.service : ""}</span>
-        {row.code ? row.id && row.count === 1 && !row.expandable
+        {row.code ? row.id && row.linkAvailable && row.count === 1 && !row.expandable
           ? <a href={eventHref(row)} onClick={rememberEventReturn}>{row.code}</a>
           : <span className="sli-ds-muted">{row.code}</span> : null}
         {!finding && row.findingId ? <a href={`/app/report/security.problems?id=${row.findingId}`}

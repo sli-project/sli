@@ -13,6 +13,7 @@ import workstations from "../../../../config/plugin_settings_schema/sli.workstat
 import workspaceDeclarations from "../../../../server-dotnet/src/Sli.Server/Workspace/declarations.json";
 import type { AgentCollectionHealth, PluginState } from "../../api/client";
 import type { PluginSettings, SettingsSchema } from "../../api/plugin-settings-types";
+import type { SigmaLiveRule } from "../../api/sigma-types";
 import { localeRuntime, setLocale, t } from "../../i18n";
 import { PluginPage } from "./plugin-page";
 import { validSetting } from "./plugin-settings-model";
@@ -30,6 +31,7 @@ let sigmaEnabled = true;
 let sigmaRulesAvailable = true;
 let sigmaReadFailed = false;
 let sigmaMatches = 4;
+let sigmaRule: Pick<SigmaLiveRule, "rule_id" | "title">;
 let radiusSources: Array<{ source_instance_id: string; source_state: string }>;
 let client: QueryClient;
 let pluginStates: Record<string, Partial<PluginState>>;
@@ -49,6 +51,7 @@ beforeEach(() => {
   pluginStates = {}; setupSources = []; agentCollection = undefined;
   setupDomains = [{ fqdn: "example.test" }];
   sigmaRulesAvailable = true; sigmaReadFailed = false; sigmaMatches = 4;
+  sigmaRule = { rule_id: "7b449a5e-1db5-4dd0-a2dc-4e3a67282538", title: "Hidden Local User Creation" };
   access.subject.coarse_role = "admin"; access.platform_owner = true;
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
   vi.spyOn(window, "confirm").mockReturnValue(true);
@@ -78,7 +81,10 @@ beforeEach(() => {
     if (path === "/api/v1/admin/agents") return json({ items: [] });
     if (path === "/api/v1/setup/domains") return json({ items: setupDomains });
     if (path === "/api/v1/domains") return json({ items: [{ id: 1, display_name: "example.test" }] });
-    if (path.startsWith("/api/v2/reports/ad.users.v2/data?")) return json({ items: [] });
+    if (path.startsWith("/api/v2/reports/ad.users.v2/data?")) return json({
+      items: [{ display_name: "Irina Petrova", sam: "i.petrova", sid: "S-1-5-21-100000001-200000002-300000003-1202" }],
+    });
+    if (path.startsWith("/api/v2/reports/security.problems/data?")) return json({ state: "ok", filtered_count: 2 });
     if (path.startsWith("/api/v2/reports/workstations.overview/data?")) return json({
       items: [{ station_id: "fixture-station", display_name: "Desk 01" }],
     });
@@ -103,55 +109,42 @@ beforeEach(() => {
       if (sigmaReadFailed) return json({ error: "unexpected_error" }, 503);
       if (!sigmaRulesAvailable) return json({ rules: [] });
       if (method === "POST") sigmaEnabled = body.enabled;
-      return json({ rules: [{ rule_id: "7b449a5e-1db5-4dd0-a2dc-4e3a67282538",
-        title: "Hidden Local User Creation", level: "high", author: "SigmaHQ", license: "DRL-1.1",
+      return json({ rules: [{ ...sigmaRule, level: "high", author: "SigmaHQ", license: "DRL-1.1",
         source_uri: "https://example.test/rule", enabled: sigmaEnabled, matches_24h: sigmaMatches }] });
     }
     throw new Error(`Unexpected request ${method} ${path}`);
   }));
 });
-afterEach(() => { cleanup(); client?.clear(); setLocale("ru"); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => { history.replaceState(null, "", location.pathname); cleanup(); client?.clear(); setLocale("ru"); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 function mount(pluginId = "sli.ad") {
   client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   render(<QueryClientProvider client={client}><PluginPage pluginId={pluginId} title={pluginId === "sli.ad" ? "Active Directory" : pluginId}/></QueryClientProvider>);
 }
 async function openSettings() {
-  fireEvent.click(await screen.findByRole("tab", { name: t("pluginPage.tab.settings") }));
+  fireEvent.click(await screen.findByRole("tab", { name: t("pluginPage.tab.checks") }));
   return screen.findByRole("spinbutton", { name: t("plugins.sli.ad.settings.ad.inactivity_days.label") });
 }
 const writes = () => requests.filter((request) => request.method === "PUT");
 
-it("shows the sole active report domain as text", async () => {
-  setupDomains.push({ fqdn: "archived.example.test", is_archived: true });
+it.each(["settings", "rules", "checks"])("opens Checks from ?tab=%s", async (tab) => {
+  history.replaceState(null, "", `?tab=${tab}`);
+  settings.values["ad.password_max_age_days"] = 157;
+  settings.values["ad.inactivity_days"] = 103;
+  settings.values["windows_auth.distributed_min_sources"] = 8;
   mount();
-  await openSettings();
-  const field = screen.getByText(t("plugins.sli.ad.settings.reports.domain_fqdn.label")).closest(".sli-ds-field")!;
-  expect(await within(field as HTMLElement).findByText("example.test")).toBeTruthy();
-  expect(within(field as HTMLElement).queryByText(t("plugins.sli.ad.settings.reports.domain_fqdn.help"))).toBeNull();
-  expect(field.querySelector("button, select")).toBeNull();
-  expect(field.textContent).not.toContain("—");
-  expect(writes()).toEqual([]);
+  expect(await screen.findByRole("tab", { name: "Проверки", selected: true })).toBeTruthy();
+  expect(screen.queryByRole("tab", { name: /Настройки|Правила/ })).toBeNull();
+  expect(await screen.findByRole("spinbutton", { name: t("plugins.sli.ad.settings.ad.password_max_age_days.label") })).toHaveProperty("value", "157");
+  expect(screen.getByRole("spinbutton", { name: t("plugins.sli.ad.settings.ad.inactivity_days.label") })).toHaveProperty("value", "103");
+  expect(screen.getByRole("spinbutton", { name: t("plugins.sli.ad.settings.windows_auth.distributed_min_sources.label") })).toHaveProperty("value", "8");
+  expect(screen.queryByText(t("plugins.sli.ad.settings.reports.domain_fqdn.label"))).toBeNull();
 });
 
-it("defaults to the first active report domain and saves a different choice", async () => {
-  setupDomains.push({ fqdn: "second.example.test" }, { fqdn: "archived.example.test", is_archived: true });
-  mount();
-  await openSettings();
-  const selector = await screen.findByRole("button", { name: /Домен отчётов/ });
-  expect(selector.textContent?.trim()).toBe("example.test");
-  expect(screen.getByText(t("plugins.sli.ad.settings.reports.domain_fqdn.help"))).toBeTruthy();
-  await userEvent.click(selector);
-  const listbox = await screen.findByRole("listbox");
-  expect(within(listbox).getAllByRole("option").map(option => option.textContent?.trim())).toEqual(["example.test", "second.example.test"]);
-  await userEvent.click(within(listbox).getByRole("option", { name: "second.example.test" }));
-  fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
-  await screen.findByText(/Сохранено в \d\d:\d\d/);
-  expect(writes().map(request => request.body)).toEqual([{ key: "reports.domain_fqdn", value: "second.example.test" }]);
-});
-
-it("opens Sigma rules directly and shows what each rule detects", async () => {
+it("opens Sigma Checks from the old Rules link and shows what each rule detects", async () => {
+  history.replaceState(null, "", "?tab=rules");
   mount("sli.sigma");
-  expect(await screen.findByRole("tab", { name: "Правила", selected: true })).toBeTruthy();
+  expect(await screen.findByRole("tab", { name: t("pluginPage.tab.checks"), selected: true })).toBeTruthy();
+  expect(screen.queryByRole("tab", { name: t("pluginPage.tab.rules") })).toBeNull();
   const row = await screen.findByRole("row", { name: /Создание скрытого локального пользователя/ });
   expect(screen.queryByRole("tab", { name: "Обзор" })).toBeNull();
   expect(within(row).getByText("4")).toBeTruthy();
@@ -174,9 +167,41 @@ it("opens Sigma rules directly and shows what each rule detects", async () => {
 it("hides the Sigma matches column while all counts are zero", async () => {
   sigmaMatches = 0;
   mount("sli.sigma");
-  fireEvent.click(await screen.findByRole("tab", { name: "Правила" }));
+  fireEvent.click(await screen.findByRole("tab", { name: t("pluginPage.tab.checks") }));
   expect(await screen.findByRole("row", { name: /Создание скрытого локального пользователя/ })).toBeTruthy();
   expect(screen.queryByRole("columnheader", { name: t("security.sigma.live.matches") })).toBeNull();
+});
+
+it.each([
+  { locale: "ru" as const, rule_id: "ffa6861c-4461-4f59-8a41-578c39f3f23e", original: "LSASS Dump Keyword In CommandLine",
+    title: "Возможный дамп LSASS по командной строке", prerequisite: /с контроллеров домена.*Security 4688.*командной строкой/,
+    meaning: /не подтверждает создание дампа/ },
+  { locale: "en" as const, rule_id: "ffa6861c-4461-4f59-8a41-578c39f3f23e", original: "LSASS Dump Keyword In CommandLine",
+    title: "Possible LSASS Dump in Command Line", prerequisite: /Security 4688.*domain controllers.*command line/,
+    meaning: /does not confirm that a dump was created/ },
+  { locale: "ru" as const, rule_id: "89ca78fd-b37c-4310-b3d3-81a023f83936", original: "Schtasks Creation Or Modification With SYSTEM Privileges",
+    title: "Создание или изменение задания от имени SYSTEM", prerequisite: /с контроллеров домена.*Security 4688.*командной строкой/,
+    meaning: /не подтверждает успешное изменение задания/ },
+  { locale: "en" as const, rule_id: "89ca78fd-b37c-4310-b3d3-81a023f83936", original: "Schtasks Creation Or Modification With SYSTEM Privileges",
+    title: "Scheduled Task Creation or Modification as SYSTEM", prerequisite: /Security 4688.*domain controllers.*command line/,
+    meaning: /does not confirm that the task was created or changed/ },
+])("explains the $locale process rule $rule_id and keeps its existing toggle", async ({ locale, rule_id, original, title, prerequisite, meaning }) => {
+  setLocale(locale);
+  sigmaRule = { rule_id, title: original };
+  mount("sli.sigma");
+  expect(await screen.findByRole("tab", { name: t("pluginPage.tab.checks"), selected: true })).toBeTruthy();
+  const row = await within(screen.getByRole("tabpanel")).findByRole("row", { name: new RegExp(title) });
+  fireEvent.click(within(row).getByRole("button", { name: title }));
+  const card = screen.getByRole("dialog", { name: title });
+  expect(within(card).getByText(prerequisite)).toBeTruthy();
+  expect(within(card).getByText(meaning)).toBeTruthy();
+  expect(within(card).getByRole("link", { name: original }).getAttribute("href")).toBe("https://example.test/rule");
+  fireEvent.click(within(card).getByRole("button", { name: t("drawer.close") }));
+  fireEvent.click(within(row).getByRole("switch", { checked: true }));
+  await waitFor(() => expect(within(row).getByRole("switch", { checked: false })).toHaveProperty("disabled", false));
+  expect(requests.filter((request) => request.method === "POST")).toEqual([{
+    path: "/api/v1/semantic/sigma-live-rules", method: "POST", body: { rule_id, enabled: false },
+  }]);
 });
 
 it("keeps the directory source inventory on the AD Overview tab", async () => {
@@ -208,7 +233,7 @@ it("retains domain setup in the Group Policy Connection tab", async () => {
   fireEvent.click(screen.getByRole("tab", { name: "Подключение" }));
   expect(await screen.findByRole("link", { name: /Домены и контроллеры/ })).toBeTruthy();
   await waitFor(() => expect(client.getQueryState(["plugin-settings", id])?.status).toBe("success"));
-  expect(screen.queryByRole("tab", { name: "Настройки" })).toBeNull();
+  expect(screen.queryByRole("tab", { name: "Проверки" })).toBeNull();
   expect(screen.queryByRole("tab", { name: "Правила" })).toBeNull();
   expect(await screen.findByRole("tab", { name: "Отчёты" })).toBeTruthy();
 });
@@ -246,8 +271,9 @@ it("searches for AD accounts by name and saves only the selected SID", async () 
   vi.stubGlobal("CSS", { ...globalThis.CSS, escape: (value: string) =>
     Array.from(value, character => "\\" + character.codePointAt(0)!.toString(16) + " ").join("") });
   mount("sli.file-audit");
-  fireEvent.click(await screen.findByRole("tab", { name: "Настройки" }));
-  const picker = await screen.findByRole("combobox", { name: t("plugins.sli.file-audit.settings.excluded_accounts.label") });
+  fireEvent.click(await screen.findByRole("tab", { name: "Проверки" }));
+  await userEvent.click(await screen.findByRole("button", { name: "+ Добавить" }));
+  const picker = await screen.findByRole("combobox", { name: t("pluginPage.checks.searchAccounts") });
   const user = userEvent.setup();
   await user.type(picker, "Backup");
   await user.click(await screen.findByRole("option", { name: "EXAMPLE\\Backup Operators" }));
@@ -270,7 +296,7 @@ it("shows the workstation state consistently even when the legacy source pack is
   const header = await screen.findByText(expected, { selector: "header p a" });
   expect(screen.queryByRole("tab", { name: "Подключение" })).toBeNull();
   expect(header).toBeTruthy();
-  expect(screen.queryByRole("tab", { name: "Обзор" })).toBeNull();
+  expect(screen.getByRole("tab", { name: "Обзор" })).toBeTruthy();
   expect(screen.getByRole("link", { name: expected }).getAttribute("href")).toBe("/app/agents");
 });
 
@@ -281,7 +307,7 @@ it("counts a workstation with an agent before it has collection", async () => {
   } };
   mount("sli.workstations");
   expect(await screen.findByText("Включён · 1 компьютер подключён", { selector: "header p" })).toBeTruthy();
-  expect(screen.queryByRole("tab", { name: "Обзор" })).toBeNull();
+  expect(screen.getByRole("tab", { name: "Обзор" })).toBeTruthy();
   expect(screen.queryByRole("tab", { name: "Подключение" })).toBeNull();
 });
 
@@ -317,10 +343,9 @@ it.each(["ru", "en"] as const)("lists the workstation reports without methodolog
 
 it("shows the current file audit working hours and links to their setting", async () => {
   mount("sli.file-audit");
-  fireEvent.click(await screen.findByRole("tab", { name: t("pluginPage.tab.settings") }));
+  fireEvent.click(await screen.findByRole("tab", { name: t("pluginPage.tab.checks") }));
   const panel = screen.getByRole("tabpanel");
-  expect(await within(panel).findByText(/09:00–18:00 · UTC/)).toBeTruthy();
-  expect(within(panel).getByRole("link", { name: t("settings.workingTime.title") }).getAttribute("href"))
+  expect((await within(panel).findByRole("link", { name: /Рабочее время.*09:00–18:00/ })).getAttribute("href"))
     .toBe("/app/settings#working-time");
   expect(panel.textContent).not.toMatch(/На этой вкладке нет настроек|Откройте «Подключение»/);
 });
@@ -328,7 +353,7 @@ it("shows the current file audit working hours and links to their setting", asyn
 it("shows the connection action once when Sigma rules and sources are absent", async () => {
   sigmaRulesAvailable = false;
   mount("sli.sigma");
-  fireEvent.click(await screen.findByRole("tab", { name: "Правила" }));
+  fireEvent.click(await screen.findByRole("tab", { name: t("pluginPage.tab.checks") }));
   const panel = await screen.findByRole("tabpanel");
   expect(await within(panel).findByText(t("security.sigma.live.catalog_empty"))).toBeTruthy();
   expect(screen.getAllByText(t("plugins.next.connect_sigma_events"), { exact: false })).toHaveLength(1);
@@ -338,7 +363,7 @@ it("shows the connection action once when Sigma rules and sources are absent", a
 it("names a Sigma rules load failure and can retry", async () => {
   sigmaReadFailed = true;
   mount("sli.sigma");
-  fireEvent.click(await screen.findByRole("tab", { name: "Правила" }));
+  fireEvent.click(await screen.findByRole("tab", { name: t("pluginPage.tab.checks") }));
   expect((await screen.findByRole("alert")).textContent).toContain(t("security.sigma.live.read_failed"));
   sigmaReadFailed = false;
   fireEvent.click(screen.getByRole("button", { name: t("state.retry") }));
@@ -359,19 +384,19 @@ it("shows each registered Accounting source once with its distinct subscription 
   expect(screen.queryByText(t("pluginPage.radius.missing"))).toBeNull();
 });
 
-it("renders actual AD schema labels, help, defaults and collapsed advanced settings", async () => {
+it("renders checks with the saved values inside their sentences", async () => {
   mount();
   const input = await openSettings();
-  expect((input as HTMLInputElement).value).toBe("90");
-  expect(screen.getByText("По умолчанию: 90")).toBeTruthy();
-  expect(screen.getByText(t("plugins.sli.ad.settings.ad.inactivity_days.help"))).toBeTruthy();
-  expect(screen.getByText("Расширенные").closest("details")?.open).toBe(false);
-  expect(screen.getByText("По умолчанию: 180")).toBeTruthy();
-  expect(screen.queryByText("По умолчанию: —")).toBeNull();
-  expect(screen.queryByRole("button", { name: "Вернуть по умолчанию" })).toBeNull();
-  expect(screen.queryByRole("spinbutton", { name: "История изменений, дней" })).toBeNull();
-  expect(screen.getByRole("link", { name: t("operations.history.storageLink") }).getAttribute("href")).toBe("/app/operations#history-retention");
-  expect(writes()).toEqual([]);
+  const checks = within(screen.getByRole("list", { name: "Проверки" }));
+  expect(input).toHaveProperty("value", "90");
+  expect(checks.getByText(/Пароль не менялся дольше/).querySelector("input")).toHaveProperty("value", "180");
+  expect(checks.getByText(/Учётная запись не входила/).contains(input)).toBe(true);
+  const review = within(checks.getByText(/Подбор паролей с многих адресов/));
+  for (const [key, value] of [["window_hours", "24"], ["min_accounts", "10"], ["min_sources", "5"], ["max_failures_per_account", "3"]]) {
+    expect(review.getByRole("spinbutton", { name: t(`plugins.sli.ad.settings.windows_auth.distributed_${key}.label` as Parameters<typeof t>[0]) })).toHaveProperty("value", value);
+  }
+  expect(screen.queryByText(/По умолчанию|Расширенные/)).toBeNull();
+  expect(screen.queryByRole("button", { name: /Вернуть|Сохранить/ })).toBeNull();
 });
 
 it("writes only the changed AD key and loads the saved value with a fresh query", async () => {
@@ -393,46 +418,85 @@ it.each(["0", "3651", "1.5", ""])("blocks invalid AD value %s before writing", a
 it("resets a value to the declared default", async () => {
   settings.values["ad.inactivity_days"] = 150;
   mount(); const input = await openSettings();
-  fireEvent.click(within(input.closest(".sli-ds-field") as HTMLElement).getByRole("button", { name: "Вернуть по умолчанию" }));
+  fireEvent.click(screen.getByRole("button", { name: "Вернуть 90" }));
   expect((input as HTMLInputElement).value).toBe("90");
   fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
   await screen.findByText(/Сохранено в \d\d:\d\d/);
   expect(writes()[0].body?.value).toBe(90);
 });
 
+it("hides the problem count and disables edits when the module is off", async () => {
+  pluginStates["sli.ad"] = { enabled: false, component_runtime: "stopped" };
+  mount();
+  const field = await openSettings();
+  expect(field.matches(":disabled")).toBe(true);
+  expect(screen.queryByText(/Открытых проблем/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "Сохранить" })).toBeNull();
+  expect(requests.some(request => request.path.includes("/security.problems/data?"))).toBe(false);
+});
+
+it.each(["", "2"])("links the live spray count to the same filtered queue for domain %s", async domain => {
+  if (domain) history.replaceState(null, "", `?domain_id=${domain}`);
+  mount();
+  await openSettings();
+  const link = await screen.findByRole("link", { name: "Открытых проблем: 2" });
+  const params = new URL(link.getAttribute("href")!, "https://example.test").searchParams;
+  expect(params.get("queue_view")).toBe("open");
+  expect(params.get("rule_code")).toBe("semantic.qw.password-spray");
+  expect(params.get("domain")).toBe(domain || null);
+  expect(params.get("scope")).toBe(domain ? null : "all");
+  const request = requests.find(item => item.path.includes("/security.problems/data?"));
+  const query = new URL(request!.path, "https://example.test").searchParams;
+  expect(Object.fromEntries(query)).toEqual({
+    queue_view: "open", rule_code: "semantic.qw.password-spray", ...(domain ? { domain } : {}), limit: "1", tz: "UTC",
+  });
+});
+
+it("adds and removes directory accounts without discarding saved attribution", async () => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal("CSS", { ...globalThis.CSS, escape: (value: string) => value });
+  const existing = { sid: "S-1-5-21-100000001-200000002-300000003-1203", excluded_by: "fixture" };
+  settings.values["ad.service_account_exceptions"] = [existing];
+  mount();
+  await openSettings();
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "+ Добавить" }));
+  await user.type(screen.getByRole("combobox"), "Irina");
+  await user.click(await screen.findByRole("option", { name: "Irina Petrova (i.petrova)" }));
+  await user.click(screen.getByRole("button", { name: "Сохранить" }));
+  await screen.findByText(/Сохранено в/);
+  expect(writes().at(-1)?.body).toEqual({
+    key: "ad.service_account_exceptions", value: [existing, "S-1-5-21-100000001-200000002-300000003-1202"],
+  });
+  await user.click(screen.getByRole("button", { name: t("filters.remove", { label: "Irina Petrova (i.petrova)" }) }));
+  await user.click(screen.getByRole("button", { name: "Сохранить" }));
+  await screen.findByText(/Сохранено в/);
+  expect(writes().at(-1)?.body).toEqual({ key: "ad.service_account_exceptions", value: [existing] });
+});
+
 it("retains a settings draft while reading another tab", async () => {
   mount(); fireEvent.change(await openSettings(), { target: { value: "151" } });
   fireEvent.click(screen.getByRole("tab", { name: "Обзор" }));
-  fireEvent.click(screen.getByRole("tab", { name: "Настройки" }));
+  fireEvent.click(screen.getByRole("tab", { name: "Проверки" }));
   expect((screen.getByRole("spinbutton", { name: "Порог неактивности, дней" }) as HTMLInputElement).value).toBe("151");
   expect(writes()).toEqual([]);
 });
 
-it.each([
-  ["plugins.sli.ad.rules.password_age.name", "plugins.sli.ad.settings.ad.password_max_age_days.label", false],
-  ["plugins.sli.ad.rules.inactivity.name", "plugins.sli.ad.settings.ad.inactivity_days.label", false],
-  ["plugins.sli.ad.rules.distributed_password_spray.name", "plugins.sli.ad.settings.windows_auth.distributed_window_hours.label", true],
-] as const)("opens and focuses the setting for %s", async (rule, label, advanced) => {
+it("focuses a threshold reached through an older report link", async () => {
+  history.replaceState(null, "", "?tab=settings&setting=ad.password_max_age_days");
   mount();
-  fireEvent.click(await screen.findByRole("tab", { name: t("pluginPage.tab.rules") }));
-  const row = screen.getByText(t(rule)).closest("tr")!;
-  fireEvent.click(within(row).getByRole("button", { name: t("pluginPage.ruleSettings") }));
-  expect(screen.getByRole("tab", { name: t("pluginPage.tab.settings"), selected: true })).toBeTruthy();
-  const field = await screen.findByRole("spinbutton", { name: t(label) });
+  const field = await screen.findByRole("spinbutton", { name: t("plugins.sli.ad.settings.ad.password_max_age_days.label") });
   expect(document.activeElement).toBe(field);
-  expect(field.closest("details")?.open ?? false).toBe(advanced);
 });
 
 it("renders nested workstation policy controls without a JSON editor", async () => {
   settings = { plugin_id: "sli.workstations", schema: workstations.settings as unknown as SettingsSchema,
     rules: workstations.rules, sources: {}, values: { "workstations.evidence_retention_days": 90, "workstations.logon_policy": null } };
   mount("sli.workstations");
-  expect(await screen.findByRole("tab", { name: "Настройки", selected: true })).toBeTruthy();
-  const retention = await screen.findByRole("spinbutton", { name: "Хранение процессов и USB, дней" });
-  expect((retention as HTMLInputElement).value).toBe("90");
-  expect(screen.queryByText(/Хранить доказательства/)).toBeNull();
-  expect(screen.getByRole("link", { name: "Задать часы" }).getAttribute("href")).toBe("/app/settings#working-time");
-  fireEvent.click(await screen.findByRole("button", { name: "Настройки правила" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Проверки" }));
+  expect(await screen.findByRole("link", { name: t("pluginPage.checks.storage") })).toBeTruthy();
+  expect(screen.queryByRole("spinbutton", { name: "Хранение процессов и USB, дней" })).toBeNull();
+  fireEvent.click(await screen.findByRole("button", { name: t("pluginPage.checks.signInHours") }));
   expect(screen.getByRole("dialog", { name: "Вход вне разрешённого времени" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Настроить" }));
   fireEvent.click(screen.getByRole("button", { name: "Добавить запись" }));
@@ -450,25 +514,26 @@ it("disables and re-enables the workstation rule without removing its configured
   settings = { plugin_id: "sli.workstations", schema: workstations.settings as unknown as SettingsSchema,
     rules: workstations.rules, sources: {}, values: { "workstations.logon_policy": { version: 4, policies: [schedule] } } };
   mount("sli.workstations");
-  fireEvent.click(await screen.findByRole("tab", { name: "Правила" }));
-  const row = await screen.findByRole("row", { name: /Вход вне разрешённого времени/ });
+  fireEvent.click(await screen.findByRole("tab", { name: "Проверки" }));
+  const toggle = await screen.findByRole("switch", { name: "Вход вне разрешённого времени", checked: true });
   vi.mocked(window.confirm).mockReturnValueOnce(false);
-  fireEvent.click(within(row).getByRole("switch", { checked: true }));
-  expect(writes()).toHaveLength(0);
-  fireEvent.click(within(row).getByRole("switch", { checked: true }));
-  const off = await within(row).findByRole("switch", { checked: false });
-  expect(within(row).getByText("Выключен")).toBeTruthy();
-  fireEvent.click(off);
-  await within(row).findByRole("switch", { checked: true });
+  await userEvent.click(toggle);
+  expect(screen.queryByRole("button", { name: t("platformSettings.save") })).toBeNull();
+  await userEvent.click(toggle);
+  await userEvent.click(screen.getByRole("button", { name: t("platformSettings.save") }));
+  await screen.findByText(/Сохранено в/);
+  await userEvent.click(screen.getByRole("switch", { name: "Вход вне разрешённого времени", checked: false }));
+  await userEvent.click(screen.getByRole("button", { name: t("platformSettings.save") }));
+  await screen.findByText(/Сохранено в/);
   expect(writes().map(request => request.body)).toEqual([
     { key: "workstations.logon_policy", value: { version: 5, enabled: false, policies: [schedule] } },
     { key: "workstations.logon_policy", value: { version: 6, enabled: true, policies: [schedule] } },
   ]);
-  fireEvent.click(within(row).getByRole("button", { name: "Настройки правила" }));
-  expect(screen.getByRole("tab", { name: "Правила", selected: true })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: t("pluginPage.checks.signInHours") }));
   fireEvent.change(await screen.findByRole("textbox", { name: t("pluginPage.field.end") }), { target: { value: "19:00" } });
+  fireEvent.click(screen.getByRole("button", { name: "Готово" }));
   fireEvent.click(screen.getByRole("button", { name: t("platformSettings.save") }));
-  await screen.findByText(/Сохранено в \d\d:\d\d/);
+  await screen.findByText(/Сохранено в/);
   expect(writes().at(-1)?.body).toEqual({ key: "workstations.logon_policy",
     value: { version: 7, enabled: true, policies: [{ ...schedule, end: "19:00" }] } });
 });
@@ -487,7 +552,8 @@ it("retains confirmed writes on partial failure and retries only the remaining k
   mount(); fireEvent.change(await openSettings(), { target: { value: "123" } });
   fireEvent.change(screen.getByRole("spinbutton", { name: "Максимальный возраст пароля, дней" }), { target: { value: "150" } });
   fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
-  await screen.findByText(/Уже сохранено параметров: 1/);
+  await screen.findByRole("alert");
+  expect(screen.getByText("Изменено: 1")).toBeTruthy();
   rejectKey = "";
   fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
   await screen.findByText(/Сохранено в \d\d:\d\d/);
@@ -497,7 +563,7 @@ it("retains confirmed writes on partial failure and retries only the remaining k
 it("never renders current secret/default, sends only replacements, then clears the field", async () => {
   settings.schema = { type: "object", properties: { credential: { type: "string", minLength: 3, "x-label": "pluginPage.secretReplacement", "x-secret": true, default: "private-default-marker" } } };
   settings.values = { credential: "private-current-marker" };
-  mount(); fireEvent.click(await screen.findByRole("tab", { name: "Настройки" }));
+  mount(); fireEvent.click(await screen.findByRole("tab", { name: "Проверки" }));
   const secret = await screen.findByLabelText(t("pluginPage.secretReplacement"), { selector: "input" }) as HTMLInputElement;
   expect(secret.type).toBe("password"); expect(secret.value).toBe("");
   expect(document.body.innerHTML).not.toContain("private-default-marker");
@@ -516,14 +582,14 @@ it("keeps an observer with read capability from saving or toggling", async () =>
   access.subject.coarse_role = "viewer"; access.platform_owner = false;
   mount(); const input = await openSettings();
   expect(input.closest("fieldset")?.disabled).toBe(true);
-  expect(screen.queryByRole("switch")).toBeNull();
-  expect(screen.queryByRole("link", { name: t("operations.history.storageLink") })).toBeNull();
+  expect(screen.getAllByRole("switch").every(control => (control as HTMLInputElement).disabled || control.getAttribute("aria-disabled") === "true")).toBe(true);
+  expect(screen.queryByRole("button", { name: "Сохранить" })).toBeNull();
   fireEvent.submit(input.closest("form")!);
   expect(writes()).toEqual([]);
 });
 
 it("shows denied settings distinctly", async () => {
-  denySettings = true; mount(); fireEvent.click(await screen.findByRole("tab", { name: "Настройки" }));
+  denySettings = true; mount(); fireEvent.click(await screen.findByRole("tab", { name: "Проверки" }));
   expect(await screen.findByText(t("state.denied.title"))).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Сохранить" })).toBeNull();
 });
@@ -536,10 +602,9 @@ it("lists and filters multiple domains without discarding their controllers", as
 });
 
 it("reads rule declarations and uses registry ownership for reports in the same section", async () => {
-  mount(); fireEvent.click(await screen.findByRole("tab", { name: "Правила" }));
-  const password = await screen.findByRole("row", { name: /Возраст пароля/ });
-  expect(within(password).getByText("180 дн.")).toBeTruthy();
-  expect(within(password).getByText("Включён")).toBeTruthy();
+  mount();
+  await openSettings();
+  expect(screen.getByText(/Пароль не менялся дольше/)).toBeTruthy();
   fireEvent.click(screen.getByRole("tab", { name: "Отчёты" }));
   expect((await screen.findByRole("link", { name: "Состояние домена" })).getAttribute("href")).toBe("/app/report/ad.infrastructure");
   expect(screen.getByText(t("pluginPage.adReport.state"))).toBeTruthy();
@@ -551,7 +616,7 @@ it("renders translated schema and tabs in English", async () => {
   expect(await openSettings()).toBeTruthy();
   expect(screen.getByRole("tab", { name: "Overview" })).toBeTruthy();
   expect(screen.queryByRole("tab", { name: "Connection" })).toBeNull();
-  expect(screen.getByText("Advanced")).toBeTruthy();
+  expect(screen.getByText(/Password has not changed/)).toBeTruthy();
   expect(document.body.textContent).not.toMatch(/plugins\.sli\./);
 });
 

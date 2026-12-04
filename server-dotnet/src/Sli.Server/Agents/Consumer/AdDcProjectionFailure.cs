@@ -23,6 +23,7 @@ internal sealed class AdDcProjectionFailure(TimeProvider clock)
     internal const string AuthorizationInvalid = "agent_ad_dc_storage_authorization_invalid";
     internal const string AccessDenied = "agent_ad_dc_storage_access_denied";
     internal const string SourceNotConfigured = "agent_ad_dc_source_not_configured";
+    private const string OutsideHotRetention = "short_event_outside_hot_retention";
 
     private readonly Dictionary<(string Reason, Guid? Agent), (long LastLogged, long Suppressed)> failures = new();
 
@@ -65,7 +66,8 @@ internal sealed class AdDcProjectionFailure(TimeProvider clock)
     private static readonly HashSet<string> Constraints = new(StringComparer.Ordinal) {
         "entities_v2_pkey", "entities_v2_natural_key_key", "entity_details_v2_pkey",
         "event_source_representations_v2_pkey", "storage_v2_event_identity_allocations_pkey",
-        "storage_v2_event_identity_allocations_server_id_channel_id_event_record_id_time_created_utc_key"
+        "storage_v2_event_identity_allocations_server_id_channel_id_event_record_id_time_created_utc_key",
+        OutsideHotRetention
     };
     private static readonly HashSet<string> Reasons = new(StringComparer.Ordinal) {
         "storage_v2_event_profile_pending", "storage_v2_event_id_pending", "storage_v2_catalog_generation_pending",
@@ -79,8 +81,12 @@ internal sealed class AdDcProjectionFailure(TimeProvider clock)
         "agent_packet_attestation_invalid", "agent_plugin_disabled",
         "agent_inbox_marker_conflict", "short_event_summary_conflict", "short_event_attestation_failed"
     };
-    internal static bool IsPermanent(Exception error) => error is InvalidOperationException &&
-        error.Message is "short_event_summary_conflict" or "short_event_attestation_failed";
+    internal static string? PermanentReason(Exception error) => error switch
+    {
+        PostgresException { SqlState: PostgresErrorCodes.CheckViolation, ConstraintName: OutsideHotRetention } => OutsideHotRetention,
+        InvalidOperationException when error.Message is "short_event_summary_conflict" or "short_event_attestation_failed" => error.Message,
+        _ => null
+    };
     internal static JsonObject Describe(Exception error, AdDcProjectionStep step)
     {
         PostgresException? postgres = null;
@@ -88,6 +94,7 @@ internal sealed class AdDcProjectionFailure(TimeProvider clock)
         for (Exception? current = error; current is not null; current = current.InnerException) {
             postgres ??= current as PostgresException;
             if (Reasons.Contains(current.Message)) reason = current.Message;
+            if (PermanentReason(current) is { } permanent) reason = permanent;
         }
         string? sqlState = postgres?.SqlState;
         if (sqlState is not null && (sqlState.Length != 5 || sqlState.Any(c => c is not (>= '0' and <= '9' or >= 'A' and <= 'Z')))) sqlState = "unknown";

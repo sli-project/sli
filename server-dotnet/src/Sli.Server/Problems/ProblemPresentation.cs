@@ -113,6 +113,8 @@ public static class ProblemPresentation
     }
 
     internal static bool IsDcCatalogFinding(string rule) => rule is "semantic.security.dc_scheduled_task_created" or "semantic.security.dc_service_installed";
+    internal static bool IsSigmaProcessFinding(string rule) => rule.StartsWith("semantic.sigma.", StringComparison.Ordinal)
+        && Semantic.SemanticProduction.IsSigmaProcessRule(rule[15..]);
     internal static bool IsPasswordFinding(string rule) => rule is "semantic.qw.password-brute-force" or "semantic.qw.password-spray";
 
     internal static string? DisplayAccount(string? name, string language, int limit = 256)
@@ -194,7 +196,7 @@ public static class ProblemPresentation
             var hosts = ProblemJson.Array(finding["evidence"]).OfType<JsonObject>().Select(e => Name(e["hostname"])).Where(h => h is not null).Distinct().ToArray();
             parameters["computer"] = Name(finding["computer"] ?? finding["hostname"] ?? finding["presentation_facts"]?["computer"]) ?? (hosts.Length == 1 ? hosts[0] : null);
             if (parameters["computer"] is null && ProblemJson.Text(finding["rule_code"]).StartsWith("semantic.qw.agent-", StringComparison.Ordinal)) parameters["computer"] = Name(finding["target"]);
-            if (IsDcCatalogFinding(ProblemJson.Text(finding["rule_code"])))
+            if (IsDcCatalogFinding(ProblemJson.Text(finding["rule_code"])) || IsSigmaProcessFinding(ProblemJson.Text(finding["rule_code"])))
                 parameters["computer"] ??= Name(finding["source"]);
             parameters["host"] = parameters["computer"]?.DeepClone();
             if (CatalogDetection(ProblemJson.Text(finding["rule_code"]))) {
@@ -260,6 +262,29 @@ public static class ProblemPresentation
             else return new();
             fileMessage["rendered"] = true;
             return fileMessage;
+        }
+        if (IsSigmaProcessFinding(rule))
+        {
+            if (suffix is not ("title" or "what" or "next")) return new();
+            var facts = RuleParameters(finding, access, language);
+            if (suffix != "title" && (access is null || access.Fields("technical", "raw_evidence")))
+            {
+                string command = ProblemJson.Text(finding["sigma_process_command"]);
+                if (command.Length > 0)
+                {
+                    if (suffix == "what") facts["command"] = command;
+                    if (suffix == "next" && rule[15..] == Semantic.SemanticProduction.SigmaSchtasksRule
+                        && TaskName(command) is { } task)
+                        facts["task"] = task;
+                }
+            }
+            string processCode = RuleMessageCode(rule, suffix);
+            if (suffix == "next" && (facts["computer"] is null ||
+                (rule[15..] == Semantic.SemanticProduction.SigmaSchtasksRule ? facts["task"] is null : facts["account"] is null)))
+                processCode += "_unnamed";
+            var processMessage = Message(processCode, language, facts);
+            processMessage["rendered"] = true;
+            return processMessage;
         }
         if (rule.StartsWith("semantic.sigma.", StringComparison.Ordinal) && Guid.TryParseExact(rule[15..], "D", out _))
         {
@@ -352,6 +377,20 @@ public static class ProblemPresentation
         message["rendered"] = true;
         return message;
     }
+    private static string? TaskName(string command)
+    {
+        // Skip ambiguous quoting and keep quoted /tr values together.
+        if (command.Contains("\\\"", StringComparison.Ordinal)) return null;
+        var arguments = Regex.Matches(command, """(?:[^\s"]+|"[^"]*")+""");
+        for (int i = 1; i + 1 < arguments.Count; i++)
+        {
+            if (!arguments[i].Value.Equals("/tn", StringComparison.OrdinalIgnoreCase)) continue;
+            var value = arguments[i + 1].Value.Trim('"');
+            return value.Length is > 0 and <= 256 && !value.StartsWith('/') && !value.EndsWith('…') ? value : null;
+        }
+        return null;
+    }
+
     public static JsonObject Runtime(JsonObject heartbeat, DateTimeOffset generated)
     {
         var details = ProblemJson.Object(heartbeat["details_json"]); int? age = null;

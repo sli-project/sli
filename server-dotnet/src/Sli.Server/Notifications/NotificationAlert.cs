@@ -95,7 +95,25 @@ internal static class NotificationAlert
         job = job with { Resumed = rows.GetBoolean(6) };
         if (!rows.IsDBNull(7)) finding["presentation_facts"] = JsonNode.Parse(rows.GetString(7));
         await rows.DisposeAsync();
-        if (ProblemPresentation.IsDcCatalogFinding(ProblemJson.Text(finding["rule_code"])))
+        string rule = ProblemJson.Text(finding["rule_code"]);
+        if (ProblemPresentation.IsSigmaProcessFinding(rule))
+        {
+            if (access is null) throw new UnauthorizedAccessException();
+            long[]? domains;
+            try { domains = access.Scope("security.queue").Domains(); }
+            catch (ProblemException error) { throw new UnauthorizedAccessException("notification_domain_denied", error); }
+            await using var evidence = new NpgsqlCommand(
+                "select public.notification_sigma_process_facts544(@job,@lease,@domains,@include_command)", db, tx);
+            evidence.Parameters.AddWithValue("job", job.Id);
+            evidence.Parameters.AddWithValue("lease", job.Lease);
+            evidence.Parameters.AddWithValue("domains", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Bigint, (object?)domains ?? DBNull.Value);
+            evidence.Parameters.AddWithValue("include_command", access.Fields("technical", "raw_evidence"));
+            if (await evidence.ExecuteScalarAsync(ct) is not string payload) throw new UnauthorizedAccessException();
+            var facts = JsonNode.Parse(payload);
+            finding["computer"] = facts?["computer"]?.DeepClone();
+            finding["sigma_process_command"] = facts?["command"]?.DeepClone();
+        }
+        if (ProblemPresentation.IsDcCatalogFinding(rule))
         {
             if (access is null) throw new UnauthorizedAccessException();
             long[]? domains;

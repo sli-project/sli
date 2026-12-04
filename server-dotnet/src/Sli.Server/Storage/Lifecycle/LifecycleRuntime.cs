@@ -207,8 +207,10 @@ internal sealed class LifecycleRuntime : ILifecycleSession
             return new JsonObject { ["status"] = "known", ["read_only"] = true, ["disk_free_bytes"] = drive.AvailableFreeSpace, ["free_bytes"] = drive.AvailableFreeSpace, ["total_bytes"] = drive.TotalSize, ["free_percent"] = 100.0 * drive.AvailableFreeSpace / drive.TotalSize };
         } catch { return new JsonObject { ["status"] = "unknown", ["reason"] = "capacity_evidence_unavailable" }; }
     }
-    public async Task<JsonObject> ExpirePartitionsAsync(DateTime now, int batch, CancellationToken ct)
+    public async Task<JsonObject> ExpirePartitionsAsync(DateTime now, int batch, CancellationToken ct,
+        TimeSpan? processingBudget = null, Action<JsonObject>? progress = null)
     {
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
         int Days(string name, int fallback) => LifecycleConfiguration.EventRetentionDays(get, name, fallback)
             ?? throw new LifecycleBlocked("storage_retention_days_invalid");
         var day = now.ToUniversalTime().Date;
@@ -221,6 +223,11 @@ internal sealed class LifecycleRuntime : ILifecycleSession
             throw new LifecycleBlocked("ad_snapshot_history_days_must_be_7_to_3650");
         await using var db = await Maintenance().OpenConnectionAsync(ct);
         var hotCutoff = day.AddDays(-hot);
+        await using var processingReady = new NpgsqlCommand(
+            "select to_regprocedure('public.advance_hot_processing_retention548(timestamptz)') is not null", db);
+        bool processHot = await processingReady.ExecuteScalarAsync(ct) is true;
+        if (processHot)
+            await LifecyclePostgres.Execute(db, null, "select public.advance_hot_processing_retention548(@hot)", ct, ("hot", hotCutoff));
         var rows = await LifecyclePostgres.Rows(db, null,
             "select * from public.expire_short_storage_partitions342(@hot,@cold,@snapshots)", ct,
             ("hot", hotCutoff), ("cold", day.AddDays(-cold)), ("snapshots", day.AddDays(-snapshots)));
@@ -258,7 +265,87 @@ internal sealed class LifecycleRuntime : ILifecycleSession
             } while (count == pageSize);
             result["workstation_hardware_changes_deleted"] = deleted;
         }
+        if (processHot)
+            await PruneHotProcessingAsync(db, hotCutoff, result, progress,
+                processingBudget - System.Diagnostics.Stopwatch.GetElapsedTime(started), ct);
         return result;
+    }
+
+    private async Task PruneHotProcessingAsync(NpgsqlConnection db, DateTime cutoff, JsonObject result,
+        Action<JsonObject>? progress, TimeSpan? budget, CancellationToken ct)
+    {
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var details = new JsonObject
+        {
+            ["status"] = "running", ["cutoff_utc"] = LifecycleJson.Iso(cutoff), ["max_batch_ms"] = 0.0,
+            ["representations_deleted"] = 0L, ["representations_kept"] = 0L
+        };
+        result["hot_processing_retention"] = details;
+        await using var prune = new NpgsqlCommand("""
+            select * from public.prune_hot_processing548(@stage,@cutoff,4000,@time,@uuid,@id)
+            """, db) { CommandTimeout = 0 };
+        var stage = prune.Parameters.Add("stage", NpgsqlDbType.Text);
+        prune.Parameters.AddWithValue("cutoff", cutoff);
+        var time = prune.Parameters.Add("time", NpgsqlDbType.TimestampTz);
+        var uuid = prune.Parameters.Add("uuid", NpgsqlDbType.Uuid);
+        var id = prune.Parameters.Add("id", NpgsqlDbType.Bigint);
+        foreach (string table in new[]
+        {
+            "canonical_action_evidence", "canonical_actions", "normalized_events", "storage_v2_event_identity_allocations"
+        })
+        {
+            stage.Value = table;
+            time.Value = DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc);
+            uuid.Value = Guid.Empty;
+            id.Value = long.MinValue;
+            details["table"] = table;
+            var counts = new JsonObject
+            {
+                ["scanned"] = 0L, ["deleted"] = 0L, ["kept"] = 0L, ["busy"] = 0L, ["batches"] = 0L,
+                ["max_batch_ms"] = 0.0
+            };
+            details[table] = counts;
+            while (true)
+            {
+                if (budget is { } limit && System.Diagnostics.Stopwatch.GetElapsedTime(started) >= limit)
+                {
+                    details["status"] = "budget_used";
+                    return;
+                }
+                await EnsureLocksAsync(ct);
+                // Each call commits its own page, including both sides of an
+                // allocation and representation pair.
+                long batchStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                await using (var reader = await prune.ExecuteReaderAsync(ct))
+                {
+                    await reader.ReadAsync(ct);
+                    int scanned = reader.GetInt32(0);
+                    if (scanned == 0) break;
+                    StorageLifecycleWorker.Add(counts, "scanned", scanned);
+                    StorageLifecycleWorker.Add(counts, "deleted", reader.GetInt64(1));
+                    StorageLifecycleWorker.Add(counts, "kept", reader.GetInt64(2));
+                    StorageLifecycleWorker.Add(counts, "busy", reader.GetInt32(3));
+                    StorageLifecycleWorker.Add(counts, "batches", 1);
+                    time.Value = reader.GetDateTime(4);
+                    uuid.Value = reader.GetGuid(5);
+                    id.Value = reader.GetInt64(6);
+                    details["cursor"] = new JsonArray(JsonValue.Create((DateTime)time.Value),
+                        JsonValue.Create((Guid)uuid.Value), JsonValue.Create((long)id.Value));
+                    if (table == "storage_v2_event_identity_allocations")
+                    {
+                        StorageLifecycleWorker.Add(details, "representations_deleted", reader.GetInt64(7));
+                        StorageLifecycleWorker.Add(details, "representations_kept", reader.GetInt64(8));
+                    }
+                }
+                double elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(batchStart).TotalMilliseconds;
+                counts["max_batch_ms"] = Math.Max(counts["max_batch_ms"]!.GetValue<double>(), elapsed);
+                details["max_batch_ms"] = Math.Max(details["max_batch_ms"]!.GetValue<double>(), elapsed);
+                progress?.Invoke(result);
+            }
+        }
+        details["status"] = "complete";
+        details.Remove("table");
+        details.Remove("cursor");
     }
 
     public async Task PruneAccountCheckRowsAsync(Action<JsonObject, bool> progress, CancellationToken ct)

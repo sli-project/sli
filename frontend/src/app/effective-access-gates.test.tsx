@@ -33,6 +33,9 @@ const granted: Awaited<ReturnType<typeof api.v4Access>> = {
   allowed_report_count: 0, navigation: [], explicit_denies: { packages: [], capabilities: [], reports: [] },
 };
 const noGrants = { ...granted, capabilities: [] };
+const hostBootstrap: Awaited<ReturnType<typeof api.bootstrap>> = {
+  api_version: "v1", effective_role: "viewer", navigation: [], api_time_contract: "utc", server_time_zone: "UTC",
+};
 const CapabilityPage = () => <CapabilityGate title="Capability screen" anyOf={["access.manage"]} label="manage"><p>Protected content</p></CapabilityGate>;
 const pages = [CapabilityPage, AgentsPage, ProjectReadinessPage, AccessCenterPage, AccessRequestsPage, CaseListPage];
 const clients: QueryClient[] = [];
@@ -86,6 +89,9 @@ describe.each(pages)("effective access for $name", (Page) => {
 });
 
 it("recovers to granted content after a failed request and keeps retry pending truthful", async () => {
+  type Bootstrap = Awaited<ReturnType<typeof api.bootstrap>>;
+  let finishBootstrap!: (value: Bootstrap) => void;
+  vi.mocked(api.bootstrap).mockReturnValueOnce(new Promise<Bootstrap>((done) => { finishBootstrap = done; }));
   vi.mocked(api.v4Access).mockRejectedValueOnce(new ApiResponseError(503));
   await mount(CapabilityPage);
   const main = within(screen.getByRole("main"));
@@ -95,7 +101,23 @@ it("recovers to granted content after a failed request and keeps retry pending t
   fireEvent.click(retry);
   await waitFor(() => expect(screen.getByRole("main").querySelector('[aria-busy="true"]')).not.toBeNull());
   await act(async () => resolve(granted));
+  expect(main.queryByText("Protected content")).toBeNull();
+  await act(async () => finishBootstrap(hostBootstrap));
   expect(await main.findByText("Protected content")).toBeTruthy();
+});
+
+it("retries bootstrap before opening protected content in the host time zone", async () => {
+  vi.mocked(api.bootstrap).mockRejectedValueOnce(new ApiResponseError(503)).mockResolvedValueOnce(hostBootstrap);
+  vi.mocked(api.v4Access).mockResolvedValueOnce(granted);
+  await mount(CapabilityPage);
+  const main = within(screen.getByRole("main"));
+  const retry = await main.findByRole("button", { name: t("state.retry") });
+  expect(main.getByRole("alert").getAttribute("data-state")).toBe("unavailable");
+  expect(main.queryByText("Protected content")).toBeNull();
+  fireEvent.click(retry);
+  expect(await main.findByText("Protected content")).toBeTruthy();
+  expect(api.bootstrap).toHaveBeenCalledTimes(2);
+  expect(api.v4Access).toHaveBeenCalledTimes(1);
 });
 
 it("hides cached protected content when access refetch is forbidden", async () => {
