@@ -234,7 +234,7 @@ describe("AppShell", () => {
     ["sli.file-audit", "Файловые серверы", "Ресурсы"],
     ["sli.remote-access", "VPN / NPS", "Подключение"],
     ["sli.remote-access", "VPN / NPS", null],
-    ["sli.workstations", "Рабочие станции", "Настройки"],
+    ["sli.workstations", "Рабочие станции", "Обзор"],
   ] as const)("routes %s (%s, first tab %s) and retains the administration gate", async (id, title, firstTab) => {
     registryState.preview = id === "sli.remote-access";
     const path = `/admin/plugins/${id}`;
@@ -257,6 +257,13 @@ describe("AppShell", () => {
         values: {}, sources: {},
       });
     }
+    if (id === "sli.file-audit") {
+      vi.mocked(api.reportV2Data).mockResolvedValueOnce({
+        contract_id: "sli.report-result.v2", report_key: "file-audit.audit-state", state: "empty",
+        items: [], has_more: false, next_cursor: null, filtered_count: 0, coverage: {}, metrics: [],
+        series: {}, filter_options: {}, limitations: [], window: {},
+      });
+    }
     await renderShell(path);
     const main = within(screen.getByRole("main"));
     expect(await main.findByRole("heading", { name: title })).toBeTruthy();
@@ -269,7 +276,7 @@ describe("AppShell", () => {
     }
     if (id === "sli.workstations") {
       expect(await main.findByRole("tab", { name: "Отчёты" })).toBeTruthy();
-      expect(main.queryByRole("tab", { name: "Обзор" })).toBeNull();
+      expect(main.getByRole("tab", { name: "Проверки" })).toBeTruthy();
     }
     if (id === "sli.workstations" || id === "sli.file-audit") {
       expect(main.queryByRole("tab", { name: "Подключение" })).toBeNull();

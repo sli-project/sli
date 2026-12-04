@@ -63,7 +63,7 @@ function journal({
         event(6, "First source failure", { event_id: 4625, journal_result: "failure", journal_reported_account: "REPORTED\\synthetic.user" }),
         event(5, "Second source failure", { event_id: 4625, journal_result: "failure", journal_reported_account: "synthetic.user" }),
       ], next_cursor: null }
-      : params.has("cursor") ? { ...data, items: [event(1, "Next page event")], next_cursor: null }
+      : params.has("cursor") ? { ...data, items: [event(1, "Next page event")], has_more: false, next_cursor: null }
       : params.get("view") === "service" && !serviceRows ? { ...data, items: [], state: "empty" }
       : overview ? { ...data, journal_change_count: 2,
         histogram: { interval: "hour", buckets: [{ at: windowBounds.from_utc, success: 1, failure: 5000 }] },
@@ -474,9 +474,11 @@ it("applies search and result filters in the current domain", async () => {
 
 it("pages with the server cursor and offers the approved row sizes", async () => {
   const requests = journal({ pages: true });
-  await screen.findByText("Page 1 of 2");
-  fireEvent.click(screen.getByRole("button", { name: t("table.next") }));
+  await screen.findByText("Page 1");
+  expect(screen.queryByText("Page 1 of 2")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: t("table.loadMore") }));
   await screen.findByText("Next page event");
+  expect(screen.queryByRole("button", { name: t("table.loadMore") })).toBeNull();
   expect(requests.find((url) => url.searchParams.has("cursor"))?.searchParams.get("cursor")).toBe("next");
   fireEvent.click(screen.getByRole("button", { name: t("table.previous") }));
   await screen.findByText("Logon succeeded");
@@ -487,7 +489,7 @@ it("pages with the server cursor and offers the approved row sizes", async () =>
 it("restores the selected row and page in the original bounded slice after returning", async () => {
   window.history.replaceState(null, "", "/app/report/events.journal?domain=7&source_ip=192.0.2.10");
   journal({ pages: true });
-  await screen.findByText("Page 1 of 2");
+  await screen.findByText("Page 1");
   fireEvent.click(screen.getByRole("button", { name: t("table.next") }));
   const row = (await screen.findByText("Next page event")).closest("tr")!;
   const details = new URL(within(row).getByRole<HTMLAnchorElement>("link", { name: "4624" }).href);
@@ -497,7 +499,7 @@ it("restores the selected row and page in the original bounded slice after retur
   window.history.replaceState(null, "", back);
   const requests = journal({ pages: true });
   await waitFor(() => expect(screen.getByText("Next page event").closest("tr")?.getAttribute("data-selected")).toBe("true"));
-  expect(screen.getByText("Page 2 of 2")).toBeTruthy();
+  expect(screen.getByText("Page 2")).toBeTruthy();
   const first = requests.find((request) => request.pathname.endsWith("/data"))!;
   expect(Object.fromEntries(first.searchParams)).toMatchObject({ domain: "7", source_ip: "192.0.2.10",
     from: windowBounds.from_utc, to: windowBounds.to_utc_exclusive });

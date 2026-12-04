@@ -448,7 +448,8 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
       else if (loadRowsFirst && !pageParam.cursor) request.set("journal_part", "rows");
       return api.reportV2Data(definition.key, request, signal);
     },
-    getNextPageParam: (last, all) => last.next_cursor ? { cursor: last.next_cursor, window: pageWindow(all[0]) } : undefined,
+    getNextPageParam: (last, all) => last.next_cursor && (!overview || last.has_more)
+      ? { cursor: last.next_cursor, window: pageWindow(all[0]) } : undefined,
     enabled: valid,
     retry: false,
   });
@@ -597,7 +598,6 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   const drawer = selection ? <JournalDetail row={selection} params={fixedParams} zone={timeZone}
     inline={wide} onClose={() => setSelection(null)} onSelect={setSelection}
     link={link} pivot={pivot} eventHref={eventHref} onExpand={selection.expandable ? () => setExpanded(selection.key) : undefined}/> : undefined;
-  const total = periodSummary?.filtered_count;
   const footer = <><div className="sli-ds-header__meta" role="group" aria-label={journalText("page_size")}>
     {journalText("page_size")}{sizes.map((value) => <button type="button" className="sli-ds-chip" key={value} aria-pressed={size === value}
       onClick={() => { pickPage(0); setRestored(undefined); setSize(value); }}>{value}</button>)}
@@ -610,7 +610,7 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
     preferenceKey={definition.key} densityOptions={["compact", "comfortable"]}
     columns={columns.map((column) => ({ ...column, hiddenByDefault: column.key === "title" ? undefined : false }))}
     sort={{ field: "time", direction: "desc" }} selectedKey={selection?.key ?? (restored?.page === page ? restored.group ?? restored.row : undefined)} onRowClick={setSelection}
-    canActivateRow={(row) => !row.problem} total={total} footerControls={footer}
+    canActivateRow={(row) => !row.problem} footerControls={footer}
     expanded={(row) => row.problem?.attempts && values.show_problem_attempts === "on" ? <>
       {row.problem.attempts.length > 0 ? <DataTable compact showEmptyColumns showFooter={false} columns={columns}
         caption={journalText("show_problem_attempts")} rows={row.problem.attempts.map((attempt) => {
@@ -624,7 +624,8 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
       restoredMember={restored?.group === row.key ? restored.row : undefined}
       restoredPage={restored?.group === row.key ? restored.memberPage : undefined}/> : null}
     pagination={{ start: page * size + 1, busy: data.isFetchingNextPage,
-      label: typeof total === "number" ? journalText("page", { page: page + 1, total: Math.max(1, Math.ceil(total / size)) }) : journalText("page_number", { page: page + 1 }),
+      label: journalText("page_number", { page: page + 1 }),
+      nextLabel: overview ? t("table.loadMore") : undefined,
       onPrevious: page > 0 ? () => pickPage(page - 1) : undefined,
       onNext: data.data && page < data.data.pages.length - 1 ? () => pickPage(page + 1) : data.hasNextPage ? () => {
         void data.fetchNextPage().then((next) => {

@@ -25,6 +25,35 @@ revoke all on public.journal_hourly_outcomes550, public.journal_hourly_ready550,
     public.journal_hourly_dirty550 from public;
 grant select on public.journal_hourly_outcomes550,public.journal_hourly_ready550 to adlog_user;
 
+-- Keep an indexable set of event keys for the Domain changes count. The
+-- journal still reads the original row to apply its access and report filters.
+create function public.journal_domain_change_kind550(kind integer) returns boolean
+language sql immutable strict parallel safe as $$
+    select kind in (4719,4720,4722,4723,4724,4725,4726,4727,4728,4729,4730,4731,4732,4733,
+        4734,4735,4737,4738,4739,4740,4754,4755,4756,4757,4758,4764,4767,4781,5136,5137,5139,5141)
+$$;
+create table public.journal_domain_changes550(
+    time_created_utc timestamptz not null,
+    event_id bigint not null,
+    domain_id bigint not null,
+    primary key(time_created_utc,event_id)
+);
+create index journal_domain_changes_domain550 on public.journal_domain_changes550(domain_id,time_created_utc);
+create index journal_cold_fact_changes550 on public.event_cold_facts(domain_id,time_created_utc)
+    where public.journal_domain_change_kind550(event_kind) and method->>'$channel'='Security'
+      and method->>'$provider'='Microsoft-Windows-Security-Auditing';
+create index journal_cold_daily_changes550 on public.event_cold_daily(domain_id,day)
+    where public.journal_domain_change_kind550(event_kind) and method->>'$channel'='Security'
+      and method->>'$provider'='Microsoft-Windows-Security-Auditing';
+create index journal_counted_cursor550 on public.failed_logon_counts(last_at desc);
+revoke all on public.journal_domain_changes550 from public;
+grant select on public.journal_domain_changes550 to adlog_user;
+
+insert into public.journal_domain_changes550
+select time_created_utc,event_id,domain_id from public.event_hot
+where public.journal_domain_change_kind550(event_kind) and method->>'$channel'='Security'
+  and method->>'$provider'='Microsoft-Windows-Security-Auditing';
+
 -- The storage statement publishes dirty hours in the same transaction as its rows.
 -- Transition tables collapse a packet into a single marker per affected hour.
 create function public.mark_journal_hour550() returns trigger
@@ -32,6 +61,20 @@ language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
 declare clock_column text := tg_argv[0];
     changes text;
 begin
+    if tg_table_name='event_hot' then
+        if tg_op<>'INSERT' then
+            delete from public.journal_domain_changes550 change using old_rows row
+            where public.journal_domain_change_kind550(row.event_kind)
+              and (change.time_created_utc,change.event_id)=(row.time_created_utc,row.event_id);
+        end if;
+        if tg_op<>'DELETE' then
+            insert into public.journal_domain_changes550
+            select time_created_utc,event_id,domain_id from new_rows
+            where public.journal_domain_change_kind550(event_kind) and method->>'$channel'='Security'
+              and method->>'$provider'='Microsoft-Windows-Security-Auditing'
+            on conflict do nothing;
+        end if;
+    end if;
     changes := case tg_op
         when 'INSERT' then format('select %I as stamp from new_rows',clock_column)
         when 'DELETE' then format('select %I as stamp from old_rows',clock_column)
@@ -114,6 +157,7 @@ begin
     delete from public.journal_hourly_outcomes550 where hour<p_cutoff;
     delete from public.journal_hourly_ready550 where hour<p_cutoff;
     delete from public.journal_hourly_dirty550 where hour<p_cutoff;
+    delete from public.journal_domain_changes550 where time_created_utc<p_cutoff;
 end $$;
 revoke all on function public.prune_journal_hours550(timestamptz) from public;
 grant execute on function public.prune_journal_hours550(timestamptz) to adlog_storage_lifecycle_delete;

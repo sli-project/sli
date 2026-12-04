@@ -733,8 +733,8 @@
     "config/postgres_migrations/543_problem_queue_rows.sql": "0324d5607e89cfbb19713583e402caabb9351a615b42db9d96ab931e7694fde4",
     "config/postgres_migrations/544_sigma_process_live.rollback.sql": "2fa2ee5700ff44314a80a45d2b155c3efeae779b96e8aedc2730e01da4918a6f",
     "config/postgres_migrations/544_sigma_process_live.sql": "fad937b2046b1480db062fdd805fd0a9729c8dc17ff5796847033da5797ee2a0",
-    "config/postgres_migrations/550_journal_hourly_outcomes.rollback.sql": "a62c023a0dbcf10b786313545a6fac9415419c4c4305a5df0eafbd2624063a38",
-    "config/postgres_migrations/550_journal_hourly_outcomes.sql": "12fb46f4e444bbde69b152ecb45f283531024913e1abdbc13f2a4c8af6c3eea9",
+    "config/postgres_migrations/550_journal_hourly_outcomes.rollback.sql": "d1e4b493e0d32e78e4cc1e167fc579a62b9f4bf7260fbff57076e8edcda56ab1",
+    "config/postgres_migrations/550_journal_hourly_outcomes.sql": "1526cbea5a20d7e5210d36404f7a0df83d3aa5fc49ee3fc50871be9b0019b46a",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
