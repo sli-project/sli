@@ -49,6 +49,8 @@ MESSAGES = {
     'native_setup_port_busy': 'The HTTPS port or bind address is unavailable. Choose this server’s local IP and a free port with --bind and --port.',
     'native_site_port_invalid': 'The HTTPS port must be an integer from 1 to 65535.',
     'native_site_server_name_invalid': 'Enter a DNS hostname or IP address, without https://, port or path.',
+    'native_site_extra_names_invalid': 'Enter at most 20 additional names.',
+    'native_setup_tls_renewal_failed': 'The server certificate could not be renewed. Check the SLI service log and retry.',
     'native_setup_dns_failed': 'The server name cannot be resolved. Correct DNS or supply its local IP with --server.',
     'native_setup_server_required': 'No usable server address was found. Configure a local IP address or specify the reachable address with --server.',
     'native_setup_mode_mismatch': 'The selected ClickHouse mode differs from the installed package set. Install a matching beta kit; do not switch an existing database mode.',

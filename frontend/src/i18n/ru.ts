@@ -445,6 +445,8 @@ export const ru = {
   "systemStatus.state": "Состояние",
   "systemStatus.action": "Что сделать",
   "systemStatus.started": "Работает с",
+  "systemStatus.serverCertificate": "Сертификат сервера",
+  "systemStatus.serverCertificateExpiry": "Действует до {date}",
   "systemStatus.download": "Скачать диагностику",
   "systemStatus.downloadFailed": "Не удалось скачать диагностику",
   "systemStatus.version": "Версия {version}, установлена {date}",

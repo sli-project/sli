@@ -40,6 +40,9 @@ STATE = Path("/var/lib/sli/state")
 RECOVERY = Path("/var/lib/sli/recovery")
 SECRETS = Path("/etc/sli/secrets")
 SITE = Path("/etc/sli/site.toml")
+OFFLINE_CA_DIRECTORY = Path("/var/lib/sli-ca-offline")
+LEGACY_TLS_NOTICE = ("Server certificate names cannot be changed on this install yet; "
+                     "a later update will move it to a renewable certificate.")
 BACKUP_TIMER = 'sli-backup.timer'
 ENABLED_BACKUP_SCHEDULES = {'enabled', 'enabled-runtime'}
 AGENT_SECRETS = ("agent_root_certificate", "agent_issuer_certificate", "agent_issuer_key", "agent_mtls_ca")
@@ -345,7 +348,76 @@ def site_configuration():
 
 
 def site_digest(site):
-    return hashlib.sha256(json.dumps(site, sort_keys=True).encode()).hexdigest()
+    # Certificate aliases do not reconfigure storage, ingress or agents.
+    return hashlib.sha256(json.dumps({key: value for key, value in site.items() if key != 'extra_names'},
+                                     sort_keys=True).encode()).hexdigest()
+
+
+def tls_provision_arguments(site):
+    from deploy.linux import native_clickhouse_endpoint as ch, native_host as host
+
+    return ch.tls_arguments(ch.tls_names(site, host.run))
+
+
+def refresh_tls(*, aliases=(), activate=None):
+    """Caller serializes certificate changes with backup, restore and upgrade."""
+    from deploy.linux import native_clickhouse_endpoint as ch, native_host as host, sli_secrets
+    from deploy.linux.native_setup import render_site, replace_text
+
+    try:
+        sli_secrets.tls_ca_key_path(SECRETS, OFFLINE_CA_DIRECTORY)
+    except sli_secrets.SecretError as error:
+        if str(error) == 'tls_ca_key_missing':
+            return 'legacy'
+        raise
+    site = site_configuration()
+    if aliases:
+        existing = site.get('extra_names', [])
+        updated = ch.extra_names(list(dict.fromkeys([*existing, *aliases])))
+        if updated != existing:
+            site['extra_names'] = updated
+            replace_text(SITE, render_site(site), mode=stat.S_IMODE(SITE.stat().st_mode))
+    changed = sli_secrets.renew_tls(SECRETS, ch.tls_names(site, host.run),
+                                    offline_root_dir=OFFLINE_CA_DIRECTORY, activate=activate)
+    return 'renewed' if changed else 'current'
+
+
+def restart_api():
+    from deploy.linux import native_runtime as runtime
+    from deploy.linux.native_upgrade import UPGRADE_API_READY_SECONDS
+
+    command(['systemctl', 'restart', runtime.dotnet_unit_name('api')])
+    wait_api(runtime.configuration(), startup_timeout=UPGRADE_API_READY_SECONDS)
+
+
+def refresh_live_tls(*, aliases=(), scheduled=False):
+    from deploy.linux import native_backup, native_runtime as runtime
+    from deploy.linux.native_upgrade import operation_lock
+
+    stamp = runtime.RUN / 'tls-checked.json'
+    if scheduled:
+        try:
+            if 0 <= time.time() - trusted_path(stamp).stat().st_mtime < 86400:
+                return 'current'
+        except FileNotFoundError:
+            pass
+        try:
+            receipt = json.loads(trusted(STATE / 'package-install.json'))
+        except FileNotFoundError:
+            return 'deferred'
+        if receipt.get('status') != 'configured':
+            return 'deferred'
+    try:
+        with operation_lock(native_backup.ROOT):
+            runtime.no_transaction()
+            result = refresh_tls(aliases=aliases, activate=restart_api)
+            if scheduled:
+                atomic(stamp, {'result': result})
+            return result
+    except RuntimeError as error:
+        if scheduled and str(error) == 'native_upgrade_operation_busy':
+            return 'deferred'
+        raise
 
 
 def secret_metadata_valid(info):
@@ -638,9 +710,8 @@ def configure(release):
                 env["SLI_NATIVE_OWNER_SETUP"] = "1"
             env["SLI_INSTALL_DOMAIN"] = site["domain_fqdn"]
             python = manifest["python"]
-            tls_names = list(dict.fromkeys([site["bind"], site.get("server_name", site["domain_fqdn"])]))
             command([python, "-B", "-m", "deploy.linux.sli_secrets", "ensure", "--directory", str(SECRETS),
-                     *[arg for name in tls_names for arg in ("--tls-name", name)]], cwd=root, env=env)
+                     '--offline-root-dir', str(OFFLINE_CA_DIRECTORY), *tls_provision_arguments(site)], cwd=root, env=env)
             command(["systemctl", "start", *runtime.DATABASES])
             command(["systemctl", "start", "sli-bootstrap-pg.service"])
             runtime.wait_databases()
@@ -665,6 +736,12 @@ def configure(release):
             if not resuming:
                 runtime.stop_writers()
                 command(["systemctl", "stop", "sli-ready.service"])
+                from deploy.linux import native_backup
+                from deploy.linux.native_upgrade import operation_lock
+
+                with operation_lock(native_backup.ROOT):
+                    if refresh_tls() == 'legacy':
+                        print(LEGACY_TLS_NOTICE, flush=True)
             command(list(runtime.RESET_FAILED_UNITS))
         # The readiness adapter requires systemd-delivered administrative credentials.
         command(["systemctl", "start", "sli-ready.service"])

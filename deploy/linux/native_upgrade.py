@@ -1611,6 +1611,13 @@ def restore_agents_unit(recovery):
         install.replace_managed(UNITS / 'sli-api.service', {saved, body}, body)
 
 
+def refresh_server_certificate():
+    from deploy.linux import native_install as install
+
+    if install.refresh_tls() == 'legacy':
+        print(install.LEGACY_TLS_NOTICE, flush=True)
+
+
 def activate(journal, candidate):
     from deploy.linux import native_install as install, native_runtime as runtime
 
@@ -1648,6 +1655,7 @@ def activate(journal, candidate):
         fence()
     journal.value['activation_stage'] = 'configuring_candidate'
     configure_candidate(root, manifest)
+    refresh_server_certificate()
     switch(root, manifest, manifest_digest)
     testing_units(journal.path.name)
     journal.value['activation_stage'] = 'checking_candidate_readiness'
@@ -1843,6 +1851,10 @@ def configure_package(release, version):
                              coordinator_sha256=hashlib.sha256(install.trusted(script)).hexdigest())
         journal.write()
     if run_service('configure-package', journal.path.name, [release, version]):
+        # The child writes to its journal. Also surface the legacy notice to APT.
+        key = install.OFFLINE_CA_DIRECTORY / 'tls_ca_key'
+        if not key.exists() and not key.is_symlink():
+            print(install.LEGACY_TLS_NOTICE, flush=True)
         return
     with operation_lock(native.ROOT):
         try:

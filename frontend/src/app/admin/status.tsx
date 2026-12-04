@@ -172,6 +172,10 @@ export function SystemStatusPage() {
   });
   const importIssue = statusAdDcImportIssue(workers?.items ?? []);
   if (importIssue) services.push({ id: "import", name: t("systemStatus.collect.events"), state: importIssue });
+  const certificateExpiry = formatDate(workers?.server_certificate_expires_at_utc, timeZone);
+  if (certificateExpiry !== EMPTY_VALUE) services.push({ id: "server-certificate", name: t("systemStatus.serverCertificate"),
+    state: t("systemStatus.serverCertificateExpiry", { date: certificateExpiry }),
+    checked: checkedAt(operations.data?.generated_at_utc, timeZone) });
   const latest = sources.map((source) => source.lastData).filter((time): time is string => Boolean(time))
     .sort((a, b) => Date.parse(b) - Date.parse(a))[0];
   const sourcesReady = !setup.isError && health && health.state !== "unavailable" && !health.diagnostics;

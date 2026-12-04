@@ -137,6 +137,22 @@ it.each(["en", "ru"] as const)("names the missing authorization in one line and 
   await waitFor(() => expect(screen.queryByText(message)).toBeNull());
 });
 
+it.each(["en", "ru"] as const)("shows the server certificate expiry in one services row (%s)", async (locale) => {
+  setLocale(locale);
+  const expiry = "2027-11-20T08:00:00Z";
+  const checked = "2026-12-04T08:00:00Z";
+  vi.mocked(api.operationsWorkers).mockResolvedValue({ generated_at_utc: checked,
+    workers: { status: "ok", items: [], server_certificate_expires_at_utc: expiry } });
+  renderPage();
+  const name = t("systemStatus.serverCertificate");
+  const row = (await screen.findByText(name)).closest("tr")!;
+  expect(within(row).getByText(t("systemStatus.serverCertificateExpiry", {
+    date: formatDateTime(expiry, "UTC", { withTime: false }),
+  }))).toBeTruthy();
+  expect(within(row).getByText(formatDateTime(checked, "UTC"))).toBeTruthy();
+  expect(screen.getAllByText(name)).toHaveLength(1);
+});
+
 it.each(["en", "ru"] as const)("shows recent event lag in the attack detection details (%s)", async (locale) => {
   setLocale(locale);
   const semantic = { worker_name: "semantic", label: "", state: "active", status: "running" };
