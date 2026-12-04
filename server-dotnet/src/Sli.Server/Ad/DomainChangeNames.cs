@@ -94,7 +94,7 @@ internal static class DomainChangeNames
         }
 
         if (!includeGpos) return;
-        var objects = rows.Where(row => row.Int("event_id") is 5136 or 5137 or 5141)
+        var objects = rows.Where(row => AdSecurity.IsDirectoryChange(row.Int("event_id")))
             .Select(row => row["affected_account"]!.AsObject())
             .Where(principal => principal.Text("object_guid") is not null)
             .ToLookup(principal => Guid.Parse(principal.Text("object_guid")!).ToString("D"));

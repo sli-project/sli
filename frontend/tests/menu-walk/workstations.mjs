@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect as playwrightExpect } from '@playwright/test';
-import { redact, waitForVisibleLoadingToFinish } from './checks.mjs';
+import { redact, waitForTableViews, waitForVisibleLoadingToFinish } from './checks.mjs';
 
 const expect = playwrightExpect.configure({ timeout: 20_000 });
 const reportPath = '/api/v2/reports/workstations.overview';
@@ -35,6 +35,7 @@ async function failureBody(response) {
 }
 
 async function readResponse(page, step, path, action, accepts = () => true) {
+  await waitForTableViews(page);
   console.log(`menu-walk: Workstations ${step}; waiting for GET ${path}`);
   const observed = [];
   const observe = response => {
@@ -218,6 +219,7 @@ async function verifyStation(page, { detail, detailPath, fixture, fleetUrl, reco
     .evaluate(header => header.cellIndex);
   const groupRow = table.locator('tbody > tr').nth(groupIndex);
   await expect(groupRow.locator(':scope > td').nth(countColumn)).toHaveText(String(fixture.group_count));
+  await waitForTableViews(page);
   await groupRow.click();
   const facts = page.getByRole('region', { name: 'Сведения о событии', exact: true });
   const observations = facts.getByText('Наблюдений', { exact: true }).locator('..').locator('dd');
@@ -233,6 +235,7 @@ async function verifyStation(page, { detail, detailPath, fixture, fleetUrl, reco
   const exactIndex = events.findIndex(row => String(row.id) === String(fixture.exact_event_id));
   assert.ok(exactIndex >= 0, 'The fixture exact event must be returned by the canonical journal');
   const exact = events[exactIndex];
+  await waitForTableViews(page);
   await table.locator('tbody > tr').nth(exactIndex).click();
   const source = page.getByRole('link', { name: 'Исходное событие', exact: true });
   if (exact.journal_evidence_available === true) {
@@ -253,6 +256,7 @@ async function verifyStation(page, { detail, detailPath, fixture, fleetUrl, reco
   await expect(table).toBeVisible();
   await assertReturn(page, eventsUrl);
 
+  await waitForTableViews(page);
   await page.getByRole('button', { name: 'Сбор данных', exact: true }).click();
   const station = detail.body.detail.station;
   assert.equal(station.profile.state, 'supported');

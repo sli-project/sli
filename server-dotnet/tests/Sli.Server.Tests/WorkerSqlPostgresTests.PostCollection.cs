@@ -137,7 +137,6 @@ public sealed partial class WorkerSqlPostgresTests
         Assert.Null(Assert.Single(durable)!["issue"]);
         using (var host = new WebApplicationFactory<Program>()
             .WithWebHostBuilder(Domains.SafeTestEnvironment.ConfigureApiHost).WithWebHostBuilder(b => b
-            .ConfigureLogging(l => l.ClearProviders())
             .ConfigureAppConfiguration((_, cfg) => cfg.AddInMemoryCollection(new Dictionary<string, string?> {
                 ["ConnectionStrings:Sli"] = fixture.Dsn("adlog_user"),
                 ["Sli:AgentMtlsCaFile"] = "", ["Sli:TrustedProxies"] = "",
@@ -148,8 +147,9 @@ public sealed partial class WorkerSqlPostgresTests
             using var client = host.CreateClient();
             client.DefaultRequestHeaders.Add("Cookie", "adlog_session=" + await fixture.SeedOwnerAsync(ct));
             foreach (string suffix in new[] { "?view=readiness", "" }) {
-                using var response = await client.GetAsync("/api/v1/operations/overview" + suffix, ct);
-                response.EnsureSuccessStatusCode();
+                string path = "/api/v1/operations/overview" + suffix;
+                using var response = await client.GetAsync(path, ct);
+                Assert.True(response.IsSuccessStatusCode, $"{path} returned HTTP {(int)response.StatusCode}.");
                 var overview = JsonNode.Parse(await response.Content.ReadAsStringAsync(ct))!;
                 Assert.Null(overview["agent_collection"]?["diagnostics"]);
                 var checks = overview["agent_collection"]!["items"]!.AsArray()
