@@ -48,6 +48,11 @@ internal sealed partial class SemanticProduction
                     or action.action_kind='service.installed' and job.policy_id='l1-dc-service-installed')
                 and action.occurred_at_utc >= now()-interval '5 minutes'
             )
+            or job.source_kind='detection_match' and job.policy_id like 'default:sigma:%' and exists (
+                select 1 from public.semantic_detection_matches m where m.match_id=job.detection_match_id
+                and m.rule_id in ('ffa6861c-4461-4f59-8a41-578c39f3f23e','89ca78fd-b37c-4310-b3d3-81a023f83936')
+                and m.occurred_at_utc >= now()-interval '5 minutes'
+            )
         )
         """;
 

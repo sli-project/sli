@@ -17,7 +17,7 @@ import { selectedDomain, withDomain } from "../domain-navigation";
 import { fileAuditHref, fileAuditShare } from "../../plugins/file-audit/report";
 import { auditStatus } from "../../plugins/file-audit/FileAuditCells";
 
-const tabIds = ["resources", "overview", "connection", "checks", "rules", "reports"] as const;
+const tabIds = ["resources", "overview", "connection", "checks", "reports"] as const;
 
 /** Mounted only after the existing administration access gate has allowed this route. */
 export function PluginPage({ pluginId, title }: { pluginId: string; title: string }) {
@@ -30,7 +30,7 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
   const search = new URLSearchParams(location.search);
   const requestedTab = search.get("tab");
   const [tab, setTab] = useState<string | undefined>(() =>
-    requestedTab === "settings" || requestedTab === "rules" && !sigmaPlugin ? "checks" : requestedTab ?? undefined);
+    requestedTab === "settings" || requestedTab === "rules" ? "checks" : requestedTab ?? undefined);
   const [focusSetting, setFocusSetting] = useState<string | undefined>(() => tab === "checks" ? search.get("setting") ?? undefined : undefined);
   const client = useQueryClient();
   const { timeZone } = useTimeZone();
@@ -65,8 +65,7 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
       case "connection": return !fileAudit && !workstationPlugin && !sigmaPlugin && pluginId !== "sli.ad";
       case "overview": return !sigmaPlugin && !radiusPlugin;
       case "resources": return fileAudit;
-      case "checks": return !sigmaPlugin && (hasChecks || settings.isError);
-      case "rules": return sigmaPlugin;
+      case "checks": return sigmaPlugin || hasChecks || settings.isError;
       case "reports": return hasChecks || pluginReports.length > 0 || reports.isError;
       default: return true;
     }
@@ -74,6 +73,7 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
   const activeTab = availableTabs.find((key) => key === tab) ?? availableTabs[0];
   const connection = activeTab === "connection";
   const overview = activeTab === "overview";
+  const settingsActive = activeTab === "checks" && !sigmaPlugin;
   const domainPlugin = pluginId === "sli.ad" || pluginId === "sli.gpo";
   const pluginStatus = item ? t(item.enabled ? "plugins.enabled" : "plugins.status.disabled") : undefined;
   const silent = item && !setup.isError ? pluginSilentAgents(item, setup.data?.agent_collection) : [];
@@ -100,13 +100,13 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
         {connection || overview ? radiusPlugin ? <PluginRadiusSources/>
           : <PluginSources key={pluginId} pluginId={pluginId} connection={connection}
             sourceCount={item?.source_count ?? item?.source_names?.length}/> : null}
-        {activeTab === "checks" ? <PluginReadState loading={settings.isLoading} error={settings.error}
+        {settingsActive ? <PluginReadState loading={settings.isLoading} error={settings.error}
           message={t("pluginPage.checks.loadFailed")} retry={() => void settings.refetch()}/> : null}
-        {hasChecks && item && settings.data ? <div hidden={activeTab !== "checks" || settings.isError}>
+        {!sigmaPlugin && hasChecks && item && settings.data ? <div hidden={!settingsActive || settings.isError}>
           <PluginSettingsForm key={pluginId} data={settings.data} enabled={item.enabled} canEdit={canEditChecks && !change.isPending}
-            active={activeTab === "checks" && !settings.isError} focusSetting={focusSetting}/>
+            active={settingsActive && !settings.isError} focusSetting={focusSetting}/>
         </div> : null}
-        {activeTab === "rules" ? <SigmaLiveRules/> : null}
+        {activeTab === "checks" && sigmaPlugin ? <SigmaLiveRules/> : null}
         {activeTab === "reports" ? <>
           <PluginReadState loading={reports.isLoading} error={reports.error} message={t("pluginPage.reportsFailed")} retry={() => void reports.refetch()}/>
           {!reports.isError && pluginReports.length > 0 ? <ul className="sli-ds-link-list" data-layout="rows">{pluginReports.map((report) => <li key={report.key}>
