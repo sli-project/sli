@@ -9,12 +9,12 @@ namespace Sli.Server.Tests.Agents;
 public sealed class ServerTrustRolloverPostgresTests
 {
     [Fact]
-    public async Task MigrationAt548TracksTheLatestAuthenticatedReportAndRollsBack()
+    public async Task MigrationAfterPreviousReleaseTracksTheLatestAuthenticatedReportAndRollsBack()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 548);
-        var migration = MigrationDirectory.Read().Single(item => item.Version == 552);
+        await fixture.StartAsync(ct, throughVersion: 555);
+        var migration = MigrationDirectory.Read().Single(item => item.Version == 556);
         await fixture.Pg.ApplyFileAsync(migration.Path, null, ct);
 
         var first = new AgentIdentity(Guid.NewGuid(), Guid.NewGuid(), new string('1', 64), "active");
@@ -86,7 +86,7 @@ public sealed class ServerTrustRolloverPostgresTests
         await using var check = new NpgsqlCommand("""
             select to_regclass('public.sli_agent_server_trust552') is null
                and to_regprocedure('public.server_trust_rollover_ready552(text)') is null
-               and not exists(select 1 from public.schema_migrations where version=552)
+               and not exists(select 1 from public.schema_migrations where version=556)
             """, owner);
         Assert.Equal(true, await check.ExecuteScalarAsync(ct));
     }

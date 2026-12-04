@@ -23,15 +23,21 @@ internal static class EntityShortSql
         """;
 
     internal static string Source(string boundary,bool daily=true,bool includeRecordId=false,bool journalSearch=false)
+        => string.Join("\nunion all\n", Sources(boundary, daily, includeRecordId, journalSearch));
+
+    internal static IEnumerable<string> Sources(string boundary, bool daily, bool includeRecordId = false, bool journalSearch = false)
     {
-        string facts = EventReadService.ShortSource(boundary, daily:false, includeRecordId:includeRecordId, journalSearch:journalSearch)
+        string hot = EventReadService.ShortSource(boundary, daily:false, includeRecordId:includeRecordId, journalSearch:journalSearch);
+        yield return hot;
+        if (daily)
+            // A dimension digest repeats on different days. Entity hydration uses
+            // the key independently of the cursor time, so include the UTC day.
+            yield return EventReadService.ShortDailySource(boundary, includeRecordId, journalSearch)
+                .Replace("encode(d.grouping_key,'hex')",
+                    "encode(sha256(convert_to(to_char(d.day,'YYYY-MM-DD')||':'||encode(d.grouping_key,'hex'),'UTF8')),'hex')", StringComparison.Ordinal);
+        yield return hot
             .Replace($"from event_hot h where h.time_created_utc>={boundary}",
                 $"from event_cold_facts h where (h.time_created_utc<{boundary} or not exists(select 1 from event_hot hot where hot.event_id=h.event_id and hot.time_created_utc>={boundary}))", StringComparison.Ordinal);
-        // A dimension digest repeats on different days. Entity hydration uses
-        // the key independently of the cursor time, so include the UTC day.
-        return EventReadService.ShortSource(boundary,daily,includeRecordId,journalSearch).Replace("encode(d.grouping_key,'hex')",
-            "encode(sha256(convert_to(to_char(d.day,'YYYY-MM-DD')||':'||encode(d.grouping_key,'hex'),'UTF8')),'hex')",StringComparison.Ordinal)
-            + "\nunion all\n" + facts;
     }
 
     internal static string Cte(string boundary, string entity, bool daily = true, string exactFilter = "", string dailyFilter = "", bool computerEvents = false)

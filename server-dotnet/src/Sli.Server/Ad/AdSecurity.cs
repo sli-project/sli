@@ -11,6 +11,8 @@ namespace Sli.Server.Ad;
 public static class AdSecurity
 {
     internal static readonly string[] ChangeViews = ["all", "accounts", "groups", "passwords", "audit"];
+    internal static readonly int[] DirectoryChangeEventIds = [5136, 5137, 5139, 5141];
+    internal static bool IsDirectoryChange(long id) => id is >= int.MinValue and <= int.MaxValue && DirectoryChangeEventIds.Contains((int)id);
     internal static Guid? OwnAuditGpo(IConfiguration? configuration, long domain)
     {
         var identity = configuration?.GetSection($"Sli:OwnActions:AuditGpo:{domain}");
@@ -20,10 +22,10 @@ public static class AdSecurity
 
     internal static int[] ChangeEventIds() => AdReportStore.EventIds("security")
         .Where(id => ChangeView(id) is not null)
-        .Concat([4739, 5136, 5137, 5141]).Distinct().Order().ToArray();
+        .Concat(DirectoryChangeEventIds).Append(4739).Distinct().Order().ToArray();
     internal static string? ChangeView(long id) => id switch
     {
-        5136 or 5137 or 5141 => "accounts",
+        _ when IsDirectoryChange(id) => "accounts",
         4739 => "audit",
         1102 => null,
         _ => Family(id) switch
@@ -128,7 +130,7 @@ public static class AdSecurity
             long id = e.Int("event_id");
             string? family = request.Filters["changes_view"] is not null ? id switch
             {
-                5136 or 5137 or 5141 => "directory_change",
+                _ when IsDirectoryChange(id) => "directory_change",
                 4739 => "domain_configuration",
                 _ => Family(id),
             } : Family(id);

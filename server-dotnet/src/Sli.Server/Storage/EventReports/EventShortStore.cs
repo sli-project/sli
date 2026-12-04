@@ -32,15 +32,15 @@ internal sealed partial class EventReadService
                null::date as day,1::bigint as event_count,h.time_created_utc as first_seen_utc,
                h.time_created_utc as last_seen_utc,''::text as summary_key{(includeRecordId ? ",h.event_record_id" : "")}{(journalSearch ? ",h.journal_search" : "")}
         from event_hot h where h.time_created_utc>={boundary}
-        """ + (daily ? $"""
+        """ + (daily ? "\nunion all\n" + ShortDailySource(boundary, includeRecordId, journalSearch) : "");
 
-        union all
+    internal static string ShortDailySource(string boundary, bool includeRecordId = false, bool journalSearch = false) => $"""
         select null::bigint,d.day::timestamp at time zone 'UTC',d.event_kind,d.domain_id,
                d.actor,d.target,d.source,d.computer,d.method,d.outcome,jsonb_build_object(),
                (d.method->>'$server_id')::bigint,d.method->>'$channel',d.method->>'$provider',
                d.day,d.event_count,d.first_seen_utc,d.last_seen_utc,encode(d.grouping_key,'hex'){(includeRecordId ? ",null::bigint" : "")}{(journalSearch ? ",null::text collate \"C\"" : "")}
         from event_cold_daily d where d.day<({boundary} at time zone 'UTC')::date
-        """ : "");
+        """;
 
     internal const string ShortJoins = "from short_events e left join servers s on s.id=e.server_id and s.domain_id=e.domain_id";
 
