@@ -62,6 +62,7 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
         string token = await fixture.SeedOwnerAsync(ct), root = SqlPostgresFixture.Repository();
         using var certificates = new Certificates();
         string trust = Path.Combine(fixture.Pg.Root, "synthetic-ca.txt");
+        string pendingTrust = Path.Combine(fixture.Pg.Root, "synthetic-next-ca.txt");
         await File.WriteAllTextAsync(trust, certificates.Root.ExportCertificatePem() + "\n" + certificates.Issuer.ExportCertificatePem(), ct);
         const string consoleHost = "agents.example.test";
         string serverCertificatePath = Path.Combine(fixture.Pg.Root, "synthetic-server.crt");
@@ -142,6 +143,7 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
                 ["Sli:ProjectRoot"] = root, ["Sli:DataDirectory"] = Path.Combine(fixture.Pg.Root, "app-data"), ["Sli:LogDirectory"] = Path.Combine(fixture.Pg.Root, "app-logs"),
                 ["Sli:AgentUpdateTrustFile"] = updateTrust,
                 ["Sli:AgentServerCaFile"] = trust, ["Sli:AgentInstallerPath"] = installer,
+                ["SLI_TLS_CA_NEXT_FILE"] = pendingTrust,
                 ["Kestrel:Certificates:Default:Path"] = serverCertificatePath,
                 ["Sli:Storage:HistoryReadMode"] = "disabled", ["Sli:Storage:ArchiveRoot"] = Path.Combine(fixture.Pg.Root, "archive"),
                 ["Sli:OwnerSetup"] = "0", ["Sli:HttpRatePerMinute"] = "5000", ["urls"] = "http://127.0.0.1:0"
@@ -318,7 +320,30 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
         }
 
         agentClient.DefaultRequestHeaders.Add("X-SLI-File-Audit-Catalog", "1");
-        await Check("/api/v1/agent/identity", new { }, method: "GET", asClient: agentClient);
+        const string identityRoute = "/api/v1/agent/identity";
+        var beforeRollover = Assert.IsType<JsonObject>(await Check(identityRoute, new { }, method: "GET", asClient: agentClient));
+        Assert.Equal(ServerCaPin.FingerprintOf(certificates.Root), beforeRollover["current_ca_sha256"]!.GetValue<string>());
+        Assert.False(beforeRollover.ContainsKey("server_trust"));
+
+        using (var nextKey = ECDsa.Create(ECCurve.NamedCurves.nistP384))
+        {
+            var nextCaRequest = new CertificateRequest("CN=Synthetic Next CA", nextKey, HashAlgorithmName.SHA384);
+            nextCaRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+            using var nextCa = nextCaRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddHours(-1), DateTimeOffset.UtcNow.AddDays(1));
+            await File.WriteAllTextAsync(pendingTrust, nextCa.ExportCertificatePem(), ct);
+            string nextPin = ServerCaPin.FingerprintOf(nextCa);
+            agentClient.DefaultRequestHeaders.Add(ServerCaPin.ReportHeader, "00000000-0000-4000-8000-000000000001," + nextPin);
+            var pendingRollover = await Check(identityRoute, new { }, method: "GET", asClient: agentClient);
+            Assert.Equal(nextPin, pendingRollover?["server_trust"]?["next_ca_sha256"]?.GetValue<string>());
+            agentClient.DefaultRequestHeaders.Remove(ServerCaPin.ReportHeader);
+            File.Delete(pendingTrust);
+            await using var reports = new NpgsqlCommand("select agent_id,accepted_sha256 from public.sli_agent_server_trust552", admin);
+            await using var row = await reports.ExecuteReaderAsync(ct);
+            Assert.True(await row.ReadAsync(ct));
+            Assert.Equal(Guid.Parse(registered["agent_id"]!.GetValue<string>()), row.GetGuid(0));
+            Assert.Empty(row.GetFieldValue<string[]>(1));
+            Assert.False(await row.ReadAsync(ct));
+        }
         var requested = await Check(catalogRoute, new { agent_id = registered["agent_id"]!.ToString() });
         Assert.Equal("pending", requested?["state"]?.ToString());
         var catalogRequest = await ReadCatalogRequestAsync();

@@ -59,6 +59,23 @@ public class AgentHttpClientTests
         Assert.Equal(string.Empty, handler.Requests[0].Body);
     }
 
+    [Fact]
+    public async Task IdentityReportsBothPinsEvenWhenConnectingThroughTheNextPin()
+    {
+        var current = new string('a', 64);
+        var next = new string('b', 64);
+        using var currentConnection = new HttpClient(new StubHandler((_, _) =>
+            throw new TransportException("agent_tls_server_untrusted"))) { BaseAddress = new Uri("https://core.example.test/") };
+        using var nextConnection = new HttpClient(new StubHandler((request, _) =>
+        {
+            Assert.Equal($"{current},{next}", Assert.Single(request.Headers.GetValues("X-SLI-Server-Trust")));
+            return Task.FromResult(Json("{}"));
+        })) { BaseAddress = new Uri("https://core.example.test/") };
+        using var client = new AgentHttpClient(currentConnection, true, nextConnection);
+        await client.GetIdentityAsync(false, CancellationToken.None, $"{current},{next}");
+        Assert.True(client.IdentityUsedNextPin);
+    }
+
     [Theory]
     [InlineData(HttpStatusCode.BadRequest)]
     [InlineData(HttpStatusCode.Unauthorized)]

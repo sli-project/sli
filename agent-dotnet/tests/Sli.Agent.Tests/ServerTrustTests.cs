@@ -26,6 +26,9 @@ public sealed class ServerTrustTests
         Assert.True(ServerTrust.IsPinned(server, null, SslPolicyErrors.RemoteCertificateChainErrors, pin, embedded));
         Assert.False(ServerTrust.IsPinned(server, null, SslPolicyErrors.None, wrongPin, embedded));
         Assert.False(ServerTrust.IsPinned(otherServer, null, SslPolicyErrors.None, pin, embedded));
+        var nextRoots = new X509Certificate2Collection(wrong);
+        Assert.True(ServerTrust.IsPinned(otherServer, null, SslPolicyErrors.RemoteCertificateChainErrors, wrongPin, nextRoots));
+        Assert.False(ServerTrust.IsPinned(otherServer, null, SslPolicyErrors.RemoteCertificateNameMismatch, wrongPin, nextRoots));
         Assert.False(ServerTrust.IsPinned(server, null, SslPolicyErrors.RemoteCertificateNameMismatch, pin, embedded));
     }
 
