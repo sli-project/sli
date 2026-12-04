@@ -112,5 +112,6 @@ See the [security policy](SECURITY.md) and the [administrator guide](docs/en/adm
 
 ## License
 
+Author: Suvorov I. (suvorov2013@gmail.com).
 SLI Platform and its agent are licensed under [Apache-2.0](LICENSE).
 Separately licensed dependencies and Sigma content are listed in [NOTICE](NOTICE).
