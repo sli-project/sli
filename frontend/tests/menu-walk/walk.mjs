@@ -1,7 +1,7 @@
 import { chromium } from '@playwright/test';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { forbiddenLabels, loadErrors, markdown, redact, waitForVisibleLoadingToFinish } from './checks.mjs';
+import { forbiddenLabels, loadErrors, markdown, redact, trackTableViews, waitForTableViews, waitForVisibleLoadingToFinish } from './checks.mjs';
 import { walkFileServers } from './file-servers.mjs';
 import { walkWorkstations } from './workstations.mjs';
 
@@ -52,6 +52,7 @@ try {
         ? route.continue() : route.abort('blockedbyclient');
     });
     const page = await context.newPage();
+    trackTableViews(page);
     const reasons = new Set();
     const pending = new Set();
     page.on('response', response => {
@@ -120,6 +121,7 @@ try {
       if (entry.id === 'file-audit') await walkFileServers(page, { url, results, fixture: fileServers });
       if (entry.id === 'workstations-overview')
         await walkWorkstations(page, { url, results, fixture: workstations, admittedEventIds: workstationEventIds });
+      await waitForTableViews(page);
     } catch (error) { row.failures.push(clean(error.message)); }
     finally {
       clearInterval(heartbeat);

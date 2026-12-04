@@ -85,10 +85,17 @@ public sealed class PacketQueueTests : IDisposable
         Assert.True(waiting.FileAuditGapOnly);
         Assert.Equal(second.Envelope.PacketId, Assert.Single(queue.Pending()).Envelope.PacketId);
         Assert.False(queue.Acknowledge(second, Helpers.Receipt(second)));
-        if (canResend) File.WriteAllBytes(firstPath, saved);
+        if (canResend)
+        {
+            File.WriteAllBytes(firstPath, saved);
+            transport.RetryFirstOnce = true;
+            Assert.False((await delivery.DeliverOnceAsync()).Success);
+            Assert.Equal([1L, 2L], queue.Pending().Select(packet => packet.Envelope.Sequence));
+            Assert.Equal((1L, (Guid?)null), transport.Attempts[^1]);
+        }
 
         Assert.True((await delivery.DeliverOnceAsync()).Success);
-        Assert.Equal(canResend ? new long[] { 2, 1, 2 } : new long[] { 2, 2 }, transport.Attempts.Select(attempt => attempt.Sequence));
+        Assert.Equal(canResend ? new long[] { 2, 1, 1, 2 } : new long[] { 2, 2 }, transport.Attempts.Select(attempt => attempt.Sequence));
         Assert.Equal(canResend ? (Guid?)null : transport.Token, transport.Attempts[^1].Unavailable);
         Close(queue);
         var restarted = Open();
@@ -100,6 +107,7 @@ public sealed class PacketQueueTests : IDisposable
     {
         public Guid Token { get; } = Guid.NewGuid();
         public List<(long Sequence, Guid? Unavailable)> Attempts { get; } = [];
+        public bool RetryFirstOnce { get; set; }
         private bool _hasFirst;
 
         public Task<JsonNode?> PostPacketAsync(SignedPacket packet, CancellationToken ct) => PostPacketAsync(packet, null, ct);
@@ -109,6 +117,11 @@ public sealed class PacketQueueTests : IDisposable
             Attempts.Add((packet.Envelope.Sequence, unavailable));
             if (packet.Envelope.PacketId == first.Envelope.PacketId)
             {
+                if (RetryFirstOnce)
+                {
+                    RetryFirstOnce = false;
+                    return Task.FromResult<JsonNode?>(Helpers.Receipt(first, "retry_later"));
+                }
                 _hasFirst = true;
                 return Task.FromResult<JsonNode?>(Helpers.Receipt(first));
             }

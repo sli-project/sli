@@ -413,6 +413,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
         Assert.Equal(5000, collapsed["event_count"]!.GetValue<int>());
         Assert.Equal(40, collapsed["journal_problem"]!["address_count"]!.GetValue<int>());
         Assert.Equal(2, overview["journal_change_count"]!.GetValue<int>());
+        Assert.Equal(1, overview["journal_counts"]!["service"]!.GetValue<int>());
         Assert.DoesNotContain(rows, row => row?["event_id"]?.GetValue<int>() is 4720 or 5136 or 7040);
         Assert.Contains((await Read(search: "4720"))["items"]!.AsArray(), row => row?["event_id"]?.GetValue<int>() == 4720);
         Assert.Contains((await Read(search: "5136"))["items"]!.AsArray(), row => row?["event_id"]?.GetValue<int>() == 5136);

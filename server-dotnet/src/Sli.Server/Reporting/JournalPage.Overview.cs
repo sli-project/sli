@@ -18,7 +18,7 @@ internal static partial class JournalPage
         """;
 
     private static async Task<string> OverviewSqlAsync(IReportSession db, ReportQuery sql, JournalOverview overview,
-        bool identity, DateTimeOffset start, DateTimeOffset end, string from, string to, CancellationToken ct)
+        bool identity, DateTimeOffset start, DateTimeOffset end, string from, string to, CancellationToken ct, string? result)
     {
         long[]? problemDomains;
         try { problemDomains = new ProblemAccess(overview.Access).Scope("security.queue").Domains(); }
@@ -41,13 +41,16 @@ internal static partial class JournalPage
             """;
         string interval = end - start <= TimeSpan.FromHours(48) ? "hour" : "day";
         string intervalStart = $"date_trunc('{interval}',{from}::timestamptz,'UTC')";
+        string outcomeFilter = result is null ? "" : $"and journal_result={result}";
+        string logonKinds = sql.Parameter(Views["authentication"].Where(code => code != 4672).ToArray());
         string problemScope = problemDomains is null ? "null" : sql.Parameter(problemDomains);
         string openFindings = $"""
             left join lateral (
                 select state,expires_at from semantic_suppressions
                 where finding_id=findings.id and kind='risk_acceptance' order by id desc limit 1
             ) risk on true
-            where ({ProblemRepository.EffectiveStatus}) in ('new','confirmed','repeated','active','review')
+            where findings.id=linked.finding_id
+              and ({ProblemRepository.EffectiveStatus}) in ('new','confirmed','repeated','active','review')
               and {EventsJournalReader.ProblemLinkVisibility(problemScope)}
             """;
         string linked = visibleServers.Length == 0 ? "false" : $"""
@@ -58,9 +61,10 @@ internal static partial class JournalPage
         return $"""
             , journal_changes as materialized (
                 select time_created_utc,coalesce(id,0) as row_id,summary_key,event_count
-                from candidates candidate
+                from journal_scope candidate
                 where journal_server_role='domain_controller' and {NativeSecurity}
                   and domain_id=any({sql.Parameter(changeDomains)}) and event_id=any({sql.Parameter(AdSecurity.ChangeEventIds())})
+                  {outcomeFilter}
                   and (event_id<>4719 or public.sli_audit_apply421(id,time_created_utc) is null)
                   and (event_id not in ({string.Join(',', AdSecurity.DirectoryChangeEventIds)}) or ({ownGpo}))
             ),
@@ -78,11 +82,15 @@ internal static partial class JournalPage
                 select candidate.*,candidate.stored_finding from journal_link_sources candidate where candidate.stored_finding is not null
             ),
             journal_open_findings as materialized (
-                select findings.id,findings.rule_code,findings.title,findings.severity,findings.actor,findings.target,
-                    case findings.severity when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end as priority
+                select finding.*
                 from (select distinct finding_id from journal_links) linked
-                join findings_active findings on findings.id=linked.finding_id
-                {openFindings}
+                cross join lateral (
+                    select findings.id,findings.rule_code,findings.title,findings.severity,findings.actor,findings.target,
+                        case findings.severity when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end as priority
+                    from findings_active findings
+                    {openFindings}
+                    offset 0
+                ) finding
             ),
             journal_problem_attempts as materialized (
                 select distinct on (candidate.time_created_utc,coalesce(candidate.id,0),candidate.summary_key)
@@ -99,20 +107,22 @@ internal static partial class JournalPage
                 from journal_problem_attempts group by finding_id
             ),
             journal_overview_events as materialized (
-                select * from candidates candidate where not exists (
-                    select 1 from journal_problem_attempts p
-                    where (p.time_created_utc,p.row_id,p.summary_key)=(candidate.time_created_utc,coalesce(candidate.id,0),candidate.summary_key)
-                ) and not exists (
-                    select 1 from journal_changes d
-                    where (d.time_created_utc,d.row_id,d.summary_key)=(candidate.time_created_utc,coalesce(candidate.id,0),candidate.summary_key)
+                -- These keys are non-null in every journal source. A single
+                -- membership set avoids rescanning exclusions for each row.
+                select * from candidates candidate
+                where (candidate.time_created_utc,coalesce(candidate.id,0),candidate.summary_key) not in (
+                    select time_created_utc,row_id,summary_key from journal_problem_attempts
+                    union all
+                    select time_created_utc,row_id,summary_key from journal_changes
                 )
             ),
-            journal_histogram as (
+            journal_histogram as materialized (
                 select date_trunc('{interval}',time_created_utc,'UTC') as at,
                     sum(event_count) filter (where journal_result='success')::bigint as success,
                     sum(event_count) filter (where journal_result='failure')::bigint as failure
-                from scoped event
-                where {LogonAttempt("event")} and first_seen_utc>={from}
+                from journal_scope
+                where event_id=any({logonKinds}) and {NativeSecurity} and journal_result in ('success','failure')
+                  and first_seen_utc>={from}
                 group by 1
             ),
             journal_overview_meta as (
@@ -127,15 +137,18 @@ internal static partial class JournalPage
     }
 
     private static string OverviewPageSql(string after, string limit, string memberLookup) => $"""
-        , timeline as (
-            select time_created_utc,id,summary_key,false as problem from visible
+        , event_page as materialized (
+            select event.* from visible event {after}
+            order by time_created_utc desc,coalesce(id,0) desc,summary_key desc limit {limit}
+        ), timeline as (
+            select time_created_utc,id,summary_key,false as problem from event_page
             union all
             select last_at,null::bigint,summary_key,true from journal_problem_rows
         ), page_keys as materialized (
             select event.* from timeline event {after}
             order by time_created_utc desc,coalesce(id,0) desc,summary_key desc limit {limit}
         ), page as (
-            select visible.* from page_keys key join visible on (visible.time_created_utc,coalesce(visible.id,0),visible.summary_key)
+            select event_page.* from page_keys key join event_page on (event_page.time_created_utc,coalesce(event_page.id,0),event_page.summary_key)
                 =(key.time_created_utc,coalesce(key.id,0),key.summary_key)
             where not key.problem
         )

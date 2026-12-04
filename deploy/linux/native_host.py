@@ -507,14 +507,16 @@ class Host:
                                             expanded_ch_bytes=expanded, files_bytes=files,
                                             archive_staging_bytes=expanded, companion_bytes=companion)
 
-    def validate_backup_root(self, value):
+    def validate_backup_root(self, value, *, database=None):
         clickhouse.backup_root_path(value)
         try:
             source = self.path(value)
             if not source.is_dir():
                 raise HostError("native_backup_root_invalid")
             self.backup_trusted(source)
-            if self.backup_device(source) == self.backup_device(self.path(MOUNT)):
+            if database is None:
+                database = self.path(MOUNT)
+            if self.backup_device(source) == self.backup_device(database):
                 raise HostError("native_backup_root_same_device")
             self.require_backup_capacity(source, source / 'native')
             return source
@@ -556,9 +558,7 @@ class Host:
         if "backup_root" not in site:
             return
         source = self.validate_backup_root(site["backup_root"])
-        target = self.path("/var/backups/sli")
-        if not self.backup_mounted(source, target) and target.exists() and any(target.iterdir()):
-            raise HostError("native_backup_root_target_not_empty")
+        target = self.check_backup_target(source)
         self.directory("/var/backups/sli", 0o711)
         self.write("/etc/systemd/system/var-backups-sli.mount",
                    "[Unit]\nDescription=SLI backup volume\nRequiresMountsFor=" + site["backup_root"] + "\n"
@@ -571,6 +571,12 @@ class Host:
         if not self.backup_mounted(source, target):
             raise HostError("native_backup_root_mount_mismatch")
         self.directory("/var/backups/sli", 0o711)
+
+    def check_backup_target(self, source):
+        target = self.path("/var/backups/sli")
+        if not self.backup_mounted(source, target) and target.exists() and any(target.iterdir()):
+            raise HostError("native_backup_root_target_not_empty")
+        return target
 
     def directory(self, name, mode=0o750, owner="root", group_name="root"):
         path = self.path(name)
@@ -774,6 +780,41 @@ class Host:
             self.require_database_space(parent, value)
         return source
 
+    def database_directories(self, checked, *, backup_device=None, prefer_larger=False):
+        mounted = json.loads(run(['findmnt', '--json', '--list', '--real',
+                                  '--output', 'TARGET,FSTYPE,OPTIONS']))['filesystems']
+        mounts = sorted({row['target'] for row in mounted
+                         if row['fstype'] in {'ext4', 'xfs'} and 'rw' in row['options'].split(',')
+                         and re.fullmatch(r'/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]*', row['target'])})
+        candidates = [(DIRECTORY, None)]
+        # /srv/sli-db is the bind target for the database services.
+        candidates.extend(('/srv/sli-data' if target == '/srv' else target.rstrip('/') + '/sli-db', target)
+                          for target in mounts if target != MOUNT)
+
+        minimum = MIN_DATABASE_FREE
+        for directory, mountpoint in candidates:
+            try:
+                source = self.validate_database_directory(directory, fresh=False, mounted=mountpoint is not None)
+                parent = source if source.exists() else source.parent
+                target = mountpoint or self.database_filesystem(parent)['target']
+                available = self.backup_free(parent)
+                if re.fullmatch(r'/[A-Za-z0-9_./-]{0,160}', target):
+                    checked[target] = available
+                device = self.backup_device(parent)
+                if available < minimum or device == backup_device:
+                    continue
+                if source.exists() and any(source.iterdir()):
+                    # Keep an occupied data directory intact and try a dedicated sibling.
+                    directory += '-2'
+                    source = self.validate_database_directory(directory, fresh=False, mounted=mountpoint is not None)
+                    if source.exists() and (self.backup_device(source) != device or any(source.iterdir())):
+                        continue
+                if prefer_larger:
+                    minimum = available + 1
+                yield directory, target, available
+            except (HostError, OSError):
+                continue
+
     def select_database_directory(self, *, backup_root=None):
         # A retry must continue preparing the same bind mount even if disk usage changed.
         unit = self.path('/etc/systemd/system/' + MOUNT_UNIT)
@@ -788,39 +829,10 @@ class Host:
 
         backup = self.path(backup_root) if backup_root else None
         backup_device = self.backup_device(backup) if backup is not None and backup.is_dir() else None
-        mounted = json.loads(run(['findmnt', '--json', '--list', '--real',
-                                  '--output', 'TARGET,FSTYPE,OPTIONS']))['filesystems']
-        mounts = sorted({row['target'] for row in mounted
-                         if row['fstype'] in {'ext4', 'xfs'} and 'rw' in row['options'].split(',')
-                         and re.fullmatch(r'/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]*', row['target'])})
-        candidates = [(DIRECTORY, None)]
-        # /srv/sli-db is the bind target for the database services.
-        candidates.extend(('/srv/sli-data' if target == '/srv' else target.rstrip('/') + '/sli-db', target)
-                          for target in mounts if target != MOUNT)
-
-        best = None
-        best_free = MIN_DATABASE_FREE - 1
         checked = {}
-        for directory, mountpoint in candidates:
-            try:
-                source = self.validate_database_directory(directory, fresh=False, mounted=mountpoint is not None)
-                parent = source if source.exists() else source.parent
-                target = mountpoint or self.database_filesystem(parent)['target']
-                available = self.backup_free(parent)
-                if re.fullmatch(r'/[A-Za-z0-9_./-]{0,160}', target):
-                    checked[target] = available
-                device = self.backup_device(parent)
-                if available <= best_free or device == backup_device:
-                    continue
-                if source.exists() and any(source.iterdir()):
-                    # Keep an occupied data directory intact and try a dedicated sibling.
-                    directory += '-2'
-                    source = self.validate_database_directory(directory, fresh=False, mounted=mountpoint is not None)
-                    if source.exists() and (self.backup_device(source) != device or any(source.iterdir())):
-                        continue
-                best, best_free = directory, available
-            except (HostError, OSError):
-                continue
+        best = None
+        for directory, _, _ in self.database_directories(checked, backup_device=backup_device, prefer_larger=True):
+            best = directory
         if best is None:
             volumes = '; '.join(f'{target} ({free / 1024**3:.1f} GiB free)' for target, free in checked.items())
             raise GuardError('native_database_space_insufficient', 'Database storage',
@@ -879,6 +891,20 @@ class Host:
             if owner != "LOCAL" or target != destination or path.exists() or path.is_symlink():
                 raise HostError("native_vendor_diversion_invalid")
 
+    def new_database_directory_uuid(self, directory, source):
+        if source.exists() and any(source.iterdir()):
+            raise existing_database(directory)
+        target = self.path(MOUNT)
+        managed_mount = self.path('/etc/systemd/system/' + MOUNT_UNIT)
+        resuming = (managed_mount.exists() and managed_mount.read_text() == directory_mount_unit(directory)
+                    and self.backup_mounted(source, target))
+        if target.exists() and (not target.is_dir() or any(target.iterdir()) or os.path.ismount(target)) and not resuming:
+            raise HostError("native_existing_database")
+        filesystem_uuid = self.database_filesystem(source if source.exists() else source.parent).get('uuid')
+        if not filesystem_uuid:
+            raise HostError('native_database_mount_mismatch')
+        return filesystem_uuid
+
     def prepare(self, expected=None, *, directory=DIRECTORY):
         receipt = self.path(STATE + "/host-prepared.json")
         filesystem_uuid = None
@@ -893,17 +919,7 @@ class Host:
                 raise HostError("native_database_mount_mismatch")
             return
         if expected is None:
-            if source.exists() and any(source.iterdir()):
-                raise existing_database(directory)
-            target = self.path(MOUNT)
-            managed_mount = self.path('/etc/systemd/system/' + MOUNT_UNIT)
-            resuming = (managed_mount.exists() and managed_mount.read_text() == directory_mount_unit(directory)
-                        and self.backup_mounted(source, target))
-            if target.exists() and (not target.is_dir() or any(target.iterdir()) or os.path.ismount(target)) and not resuming:
-                raise HostError("native_existing_database")
-            filesystem_uuid = self.database_filesystem(source if source.exists() else source.parent).get('uuid')
-            if not filesystem_uuid:
-                raise HostError('native_database_mount_mismatch')
+            filesystem_uuid = self.new_database_directory_uuid(directory, source)
         config = self.path("/etc/postgresql-common/createcluster.conf")
         backup = self.path(STATE + "/createcluster.conf.before")
         original, current, managed = cluster_guard(config, backup)

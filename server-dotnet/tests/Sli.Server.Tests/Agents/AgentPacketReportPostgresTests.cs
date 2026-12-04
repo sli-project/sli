@@ -233,8 +233,8 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         await using var afterRollback = await retained.ExecuteReaderAsync(ct);
         Assert.True(await afterRollback.ReadAsync(ct));
         Assert.True(afterRollback.GetBoolean(0));
-        Assert.Equal(6L, afterRollback.GetInt64(1));
-        Assert.Equal(2L, afterRollback.GetInt64(2));
+        Assert.Equal(7L, afterRollback.GetInt64(1));
+        Assert.Equal(3L, afterRollback.GetInt64(2));
     }
 
     private static async Task ExerciseWorkstationLoadAsync(SqlPostgresFixture fixture, NpgsqlConnection owner,
@@ -745,8 +745,10 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         await RunWorker();
 
         string period = $"/api/v2/reports/events.journal/data?period=custom&from={at.AddMinutes(-1).UtcDateTime:O}&to={at.AddMinutes(1).UtcDateTime:O}";
-        var items = (await GetReportAsync(analyst, period, ct))["items"]!.AsArray();
-        Assert.Equal(new[] { "4624", "5001", "7045" }, items.Select(item => item!["event_id"]!.ToString()).Order().ToArray());
+        var items = (await GetReportAsync(analyst, period + "&view=all&journal_part=overview&collapse=on", ct))["items"]!.AsArray();
+        Assert.Equal(new[] { "4624", "5001" }, items.Select(item => item!["event_id"]!.ToString()).Order().ToArray());
+        var serviceItems = (await GetReportAsync(analyst, period + "&view=service", ct))["items"]!.AsArray();
+        Assert.Equal("7045", Assert.Single(serviceItems)!["event_id"]!.ToString());
         await using var verify = new NpgsqlCommand("""
             select (select count(*) from event_hot where method#>>'{$origin,plugin_id}'='sli.workstations' and source_sha256 is null),
                    (select count(*) from event_cold_facts where method#>>'{$origin,plugin_id}'='sli.workstations'),
@@ -901,6 +903,34 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
             """, owner);
         stored.Parameters.AddWithValue("host", host.ToString("D"));
         Assert.Equal(command[..WorkstationsModule.ProcessCommandLineMaxBytes], await stored.ExecuteScalarAsync(ct));
+
+        var resumedCollector = new WorkstationsModule(host.ToString("D"), policy, new PackagedWorkstationLog([
+            Native(4624, 5, """<Data Name="TargetUserName">fixture-user</Data><Data Name="LogonType">2</Data>""")
+        ]));
+        var resumed = Assert.IsType<Sample>(resumedCollector.Collect(
+            new CapturedPosition(sample.Generation, sample.CursorAfter), now, security).Sample);
+        var markedGap = resumed with { ContinuityState = "gap" };
+        var contiguous = Packets.Make(new EcdsaPacketSigner(key), agent.ToString("D"), 2, markedGap, now);
+        Assert.Equal("agent_workstations_packet_invalid", Receipt.ErrorCode(await PostAsync(station, contiguous, ct)));
+        var afterGap = Packets.Make(new EcdsaPacketSigner(key), agent.ToString("D"), 3, markedGap, now);
+        var waiting = await PostAsync(station, afterGap, ct);
+        Assert.Equal("retry_later", Receipt.Status(waiting));
+        Assert.Equal("agent_sequence_gap", Receipt.ErrorCode(waiting));
+        // Workstations use the existing operator authorization. File Audit alone negotiates a resend.
+        await using (var authorize = new NpgsqlCommand("""
+            insert into sli_agent_audit(action,actor,target,details)
+            select 'sequence_gap_authorized','session:1',target,
+                   jsonb_build_object('observation_id',id::text,'module_id','sli.workstations','confirm_loss',true)
+            from sli_agent_audit where action='sequence_gap_observed' and target=@agent and details->>'packet_id'=@packet
+            """, owner))
+        {
+            authorize.Parameters.AddWithValue("agent", agent.ToString("D"));
+            authorize.Parameters.AddWithValue("packet", afterGap.Envelope.PacketId);
+            Assert.Equal(1, await authorize.ExecuteNonQueryAsync(ct));
+        }
+        Assert.True(Receipt.IsDeliveryProof(afterGap.Envelope, await PostAsync(station, afterGap, ct)));
+        run = await consumer.RunOnceAsync(10, ct);
+        Assert.True(run.Imported == 1, string.Join(", ", run.PendingReasons));
 
         // The historical rollback through 442 requires ASCII registration names.
         // Retained events and their source identifiers remain in the fixture.

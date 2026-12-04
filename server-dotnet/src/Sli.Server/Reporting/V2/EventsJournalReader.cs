@@ -431,12 +431,22 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
     }
 
     internal static readonly string ProblemLinksSql = $"""
-            select distinct on (linked.event_db_id) linked.event_db_id,findings.id as finding_id,
-                   case findings.severity when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end as priority
-            from (select distinct event_db_id,finding_id from finding_event_details337 where event_db_id=any($1)) linked
-            join findings_active findings on findings.id=linked.finding_id
-            where {ProblemLinkVisibility("$2")}
-            order by linked.event_db_id,priority,findings.id desc
+            with linked as materialized (
+                select distinct event_db_id,finding_id from finding_event_details337 where event_db_id=any($1)
+            ), visible_findings as materialized (
+                select finding.*
+                from (select distinct finding_id from linked) ids
+                cross join lateral (
+                    select findings.id,
+                           case findings.severity when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end as priority
+                    from findings_active findings
+                    where findings.id=ids.finding_id and {ProblemLinkVisibility("$2")}
+                    offset 0
+                ) finding
+            )
+            select distinct on (linked.event_db_id) linked.event_db_id,visible.id as finding_id,visible.priority
+            from linked join visible_findings visible on visible.id=linked.finding_id
+            order by linked.event_db_id,visible.priority,visible.id desc
             """;
 
     internal static string ProblemLinkVisibility(string domains) => $"""

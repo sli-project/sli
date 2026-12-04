@@ -185,7 +185,7 @@ internal static partial class JournalPage
             ? FindingSource(sql.Parameter(finding.Id), sql.Parameter(finding.Origins))
             : null;
         // Both sides of every logon pairing are in the authentication category.
-        string focus = servicePage ? ServiceFocus(sql.Parameter(Views["authentication"])) + " and "
+        string focus = servicePage ? ServiceFocus(sql.Parameter(Views["authentication"]), workstation) + " and "
             : pageLogonKinds is null ? "" : $"h.event_kind=any({sql.Parameter(pageLogonKinds)}) and ";
         if (searchKinds is not null && start >= boundary)
             focus += "h.event_kind=any(" + sql.Parameter(searchKinds) + ") and ";
@@ -256,6 +256,10 @@ internal static partial class JournalPage
 
         // Prefer indexed time windows and avoid compiling the per-row expressions.
         await db.QueryAsync("set local jit=off", [], ct);
+        // The overview joins period-wide events to materialized witness sets.
+        // Keep joins with hash or merge keys from walking those sets for every event.
+        if (overview is not null)
+            await db.QueryAsync("set local enable_nestloop=off", [], ct);
         if (summaryOnly && options.Finding is not null && options.View == "failures" && search.Length == 0)
         {
             // These totals count source events. Cursor paging does not need
@@ -291,6 +295,13 @@ internal static partial class JournalPage
         if (security)
             category = "case " + string.Join(" ", Views.Select(view => $"when event_id=any({sql.Parameter(view.Value)}) then '{view.Key}'")) + " end";
         string outcome = security && technical ? JournalOutcome("channel", "provider_name", "event_id", "outcome") : "null::text";
+        string fixedService = $"""
+            coalesce(({NativeSecurity} and event_id=4688)
+                or {ServiceControl("channel", "provider_name", "event_id")}
+                or lower(channel) like '%taskscheduler%',false)
+            """;
+        string? resultParameter = options.Result.Length > 0 ? sql.Parameter(options.Result) : null;
+        string resultFilter = resultParameter is null ? "" : $"where journal_result={resultParameter}";
         string service = security && technical ? $"""
             coalesce(({NativeSecurity} and event_id=any({sql.Parameter(Views["authentication"])})
                 and (right(journal_account,1)='$' or journal_account_sid in ('S-1-5-18','S-1-5-19','S-1-5-20')
@@ -298,7 +309,7 @@ internal static partial class JournalPage
                      or lower(journal_account) in ('nt authority'||chr(92)||'system','nt authority'||chr(92)||'система')
                      or (event_id in (4624,4625) and journal_logon_type='5')))
                 {(workstation ? "" : $"or ({NativeSecurity} and event_id=4688)")}
-                or {ServiceControl("channel", "provider_name", "event_id")}
+                or {ServiceControl("channel", "provider_name", "event_id", workstation)}
                 or lower(channel) like '%taskscheduler%',false)
             """ : "false";
         string workstationFields = workstation && security ? """
@@ -324,8 +335,22 @@ internal static partial class JournalPage
             """ : "null::jsonb";
         // The station source already applies the binding, channel and time
         // window. Plan that read before joining the journal projections.
+        // Use the same authorization predicates for the overview's time and
+        // event-kind reads, before building accounts and display rows.
+        string overviewScope = overview is null ? "" : $"""
+            journal_scope as not materialized (
+                select event.*,server.role as journal_server_role,
+                       {JournalOutcome("event.channel", "event.provider_name", "event.event_id", "event.outcome")} as journal_result
+                {ScopedSource}
+                {where}
+            ),
+            """;
+        // These service rows are excluded from All and cannot be logon
+        // companions. Read them only for the category totals.
+        string eventWhere = overview is null ? where : where + (where.Length == 0 ? " where " : " and ") + $"not ({fixedService})";
         string statement = $"""
-            with short_events as {(stationPage ? "materialized " : "")}({source}),
+            with short_events as {(stationPage ? "materialized " : overview is not null ? "not materialized " : "")}({source}),
+            {overviewScope}
             scoped as (
                 select event.id,event.time_created_utc,event.event_id,event.domain_id,event.server_id,
                        event.actor,event.target,nullif(nullif(nullif(btrim(event.source),''),'-'),'—') as source,event.channel,event.provider_name,
@@ -366,18 +391,18 @@ internal static partial class JournalPage
                 cross join lateral (select coalesce(nullif(event.computer,''),server.hostname) as computer) origin
                 {SubjectJoin(accounts, workstation)}
                 {ConnectionJoin(accounts)}
-                {where}
+                {eventWhere}
             ),
             candidates as materialized (
                 select *,{service} as journal_service from scoped
-                {(options.Result.Length > 0 ? "where journal_result=" + sql.Parameter(options.Result) : "")}
+                {resultFilter}
             )
             """;
         const string Failure = "(journal_category='authentication' or event_id=4740) and journal_result='failure'";
         string population = "candidates";
         if (overview is not null)
         {
-            statement += await OverviewSqlAsync(db, sql, overview, identity, start, end, from, to, ct);
+            statement += await OverviewSqlAsync(db, sql, overview, identity, start, end, from, to, ct, resultParameter);
             population = "journal_overview_events";
         }
         if (pairActions) statement += searchKinds?.Length == 1 ? NoPairs : PairMatches(servicePage, population);
@@ -592,7 +617,13 @@ internal static partial class JournalPage
             predicates["service"] = serviceColumn;
             string sums = string.Join(",", predicates.Select(entry =>
                 $"coalesce(sum(event_count) filter (where {entry.Value}),0) as {entry.Key}_count"));
-            statement += $", totals as (select coalesce(sum(event_count),0) as total_count,{sums} from {population})";
+            string totalsSource = overview is null ? population : $"""
+                (select event_count,event_id,journal_category,journal_result,{serviceColumn} from {population}
+                 union all
+                 select event_count,event_id,{category},journal_result,true from journal_scope
+                 where {fixedService}{(resultParameter is null ? "" : $" and journal_result={resultParameter}")}) admitted_totals
+                """;
+            statement += $", totals as (select coalesce(sum(event_count),0) as total_count,{sums} from {totalsSource})";
             eventCount = predicates.ContainsKey(options.View) ? $"totals.{options.View}_count" : "totals.total_count";
             counts = "jsonb_build_object(" + string.Join(",", predicates.Keys.Select(key => $"'{key}',totals.{key}_count")) + ")";
         }
@@ -604,9 +635,9 @@ internal static partial class JournalPage
         string memberLookup = includeMembers ? $"""
             , page_actions as (
                 {(groupRepeats ? """
-                select page.id as anchor_id,action.id,action.companion_id,action.server_id
-                from page join repeated action on action.group_anchor=page.id
-                where page.journal_expandable and page.repeat_key is not null
+                select action.group_anchor as anchor_id,action.id,action.companion_id,action.server_id
+                from repeated action
+                where action.group_anchor=any(array(select id from page where journal_expandable and repeat_key is not null))
                 union all
                 """ : "")}
                 select id as anchor_id,id,companion_id,server_id from page
@@ -791,7 +822,7 @@ internal static partial class JournalPage
         if (options.EventCode is { } eventCode) filters.Add($"h.event_kind={Value(eventCode)}");
         if (searchKinds is not null) filters.Add($"h.event_kind=any({Value(searchKinds)})");
         if (expand.HasValue) filters.Add($"h.event_id={Value(expand.Value)}");
-        if (options.View == "service") filters.Add(ServiceFocus(Value(Views["authentication"])));
+        if (options.View == "service") filters.Add(ServiceFocus(Value(Views["authentication"]), options.SourcePlugin == "sli.workstations"));
         if (logonKinds is not null)
         {
             filters.Add($"h.event_kind=any({Value(logonKinds)})");
@@ -996,10 +1027,10 @@ internal static partial class JournalPage
 
     private const string ServiceControlCodes = "7035,7036,7040,7045";
 
-    private static string ServiceControl(string channel, string provider, string eventCode) =>
-        $"({channel}='System' and {provider}='Service Control Manager' and {eventCode} in ({ServiceControlCodes}))";
+    private static string ServiceControl(string channel, string provider, string eventCode, bool workstation = false) =>
+        $"({channel}='System' and {provider}='Service Control Manager' and {eventCode} in ({(workstation ? "7035,7036" : ServiceControlCodes)}))";
 
-    private static string ServiceFocus(string authentication) => $$"""
+    private static string ServiceFocus(string authentication, bool workstation) => $$"""
         ((h.method->>'$channel'='Security' and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
               and (h.event_kind in (4688,4625,4672,4776)
                 or (h.event_kind=4624 and nullif(h.fields->>'TargetLogonId','') not in ('-','0x0'))
@@ -1019,7 +1050,7 @@ internal static partial class JournalPage
                             or lower(btrim(value)) in ('system','система','nt authority'||chr(92)||'system','nt authority'||chr(92)||'система')
                     )
                 ))))
-         or {{ServiceControl("h.method->>'$channel'", "h.method->>'$provider'", "h.event_kind")}}
+         or {{ServiceControl("h.method->>'$channel'", "h.method->>'$provider'", "h.event_kind", workstation)}}
          or lower(h.method->>'$channel') like '%taskscheduler%')
         """;
 
