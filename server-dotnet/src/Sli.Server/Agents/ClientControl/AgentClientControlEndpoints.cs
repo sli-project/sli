@@ -40,9 +40,11 @@ public static class AgentClientControlEndpoints
             var auth=services.GetRequiredService<AgentIdentityService>();var service=services.GetRequiredService<AgentClientControlService>();JsonObject result;
             async Task ReportServerTrustAsync(AgentIdentity agent, JsonObject identity)
             {
+                var trust = AgentServerTrust.Read(services.GetRequiredService<IConfiguration>(),
+                    services.GetRequiredService<TimeProvider>().GetUtcNow());
+                if (trust.CurrentFingerprint is null) return;
                 await AgentServerTrust.RecordAsync(db, tx, agent, context.Request.Headers[ServerCaPin.ReportHeader].ToString(), ct);
-                AgentServerTrust.Read(services.GetRequiredService<IConfiguration>(),
-                    services.GetRequiredService<TimeProvider>().GetUtcNow()).AddIdentityFields(identity);
+                trust.AddIdentityFields(identity);
             }
             Guid? catalogAgent=null;
             if(report) {

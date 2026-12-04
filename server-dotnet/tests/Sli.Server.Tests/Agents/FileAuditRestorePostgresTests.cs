@@ -78,6 +78,7 @@ public sealed class FileAuditRestorePostgresTests(ITestOutputHelper output)
             ["Sli:LogDirectory"] = Path.Combine(fixture.Pg.Root, "logs-runtime"),
             ["Sli:Storage:ArchiveRoot"] = fixture.Pg.Root,
             ["Sli:Storage:HistoryReadMode"] = "primary",
+            ["Sli:AgentServerCaFile"] = Path.Combine(fixture.Pg.Root, "missing-server-ca.crt"),
             ["urls"] = "http://127.0.0.1:0"
         };
         using var host = new WebApplicationFactory<Program>().WithWebHostBuilder(builder => builder
@@ -193,7 +194,10 @@ public sealed class FileAuditRestorePostgresTests(ITestOutputHelper output)
         }
 
         var initial = await agent.GetFromJsonAsync<JsonObject>(AgentIdentity, ct);
-        var adAssignment = initial!["assigned_modules"]!.AsArray().Single(
+        Assert.NotNull(initial);
+        Assert.False(initial.ContainsKey("current_ca_sha256"));
+        Assert.False(initial.ContainsKey("server_trust"));
+        var adAssignment = initial["assigned_modules"]!.AsArray().Single(
             item => item?["module_id"]?.ToString() == "sli.windows.ad-dc")!.DeepClone();
         var applied = await Queue("apply", "synthetic-apply", initial["policy_revision"]!.GetValue<long>());
         var applyRevision = applied["policy_revision"]!.ToString();
