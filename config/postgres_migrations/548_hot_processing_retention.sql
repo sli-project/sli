@@ -14,6 +14,11 @@ grant select(evidence_event_id) on public.entity_states to adlog_storage_owner;
 create index entity_states_retention548 on public.entity_states(evidence_event_id);
 set local role adlog_storage_owner;
 
+alter table public.sli_agent_packet_quarantine drop constraint sli_agent_packet_quarantine_reason_code_check;
+alter table public.sli_agent_packet_quarantine add constraint sli_agent_packet_quarantine_reason_code_check
+    check(reason_code in ('source_event_allocation_hash_mismatch','published_source_event_hash_mismatch',
+                         'short_event_summary_conflict','short_event_attestation_failed','short_event_outside_hot_retention'));
+
 -- The time indexes also provide a unique cursor across each expired range.
 create index canonical_actions_retention548 on public.canonical_actions(occurred_at_utc,canonical_action_id);
 create index normalized_events_retention548 on public.normalized_events(occurred_at_utc,normalized_event_id);

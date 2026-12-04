@@ -61,8 +61,9 @@ public sealed partial class SecurityProblemsV2Tests
                     create table finding_event_copies337(finding_id bigint,event_id bigint,time_created_utc timestamptz,
                         event_kind int,domain_id bigint,evidence_role text,method jsonb,fields jsonb,source text,
                         primary key(finding_id,time_created_utc,event_id,evidence_role));
-                    create table event_hot(event_id bigint,time_created_utc timestamptz);
-                    create table event_cold_facts(event_id bigint,time_created_utc timestamptz);
+                    create table event_hot(event_id bigint,time_created_utc timestamptz,event_kind int,domain_id bigint,
+                        actor text,target text,source text,computer text,method jsonb,outcome jsonb,fields jsonb);
+                    create table event_cold_facts(like event_hot);
                     create table finding_status_history(id bigint,finding_id bigint,old_status text,new_status text,changed_at timestamptz,changed_by text,note text);
                     create function is_semantic_finding_published_v1(bigint) returns boolean language sql as $$select published from findings_active where id=$1$$;
                     create function semantic_finding_in_domains_v265(bigint,bigint[]) returns boolean language sql as $$select $2 is null or domain_id=any($2) from findings_active where id=$1$$;
@@ -240,7 +241,7 @@ public sealed partial class SecurityProblemsV2Tests
         await pg.Sql("""
             insert into finding_event_details337(finding_id,event_db_id,event_id,time_created_utc,event_record_id,hostname,channel,evidence_role,domain_id)
                 select 7,n,4719,'2026-10-01T00:00:00Z',n,'dc.example.test','Security','semantic_scenario',7 from generate_series(1,70) n;
-            insert into event_cold_facts values(1,'2026-10-01T00:00:00Z');
+            insert into event_cold_facts(event_id,time_created_utc) values(1,'2026-10-01T00:00:00Z');
             """);
         var c = Context(O("""{"status":"new","population":"attention","cohort":"[\"finding\",7]"}"""), 20) with { DomainIds = [7] };
         var reader = new SecurityProblemsReader(pg.Repository, pg.Evidence); var seen = new List<long>(); int pages = 0;
@@ -381,9 +382,6 @@ public sealed partial class SecurityProblemsV2Tests
     {
         await using var pg = await Pg.Start();
         await pg.Sql("""
-            create table event_hot(event_id bigint,time_created_utc timestamptz,event_kind int,domain_id bigint,
-                actor text,target text,source text,computer text,method jsonb,outcome jsonb,fields jsonb);
-            create table event_cold_facts(like event_hot);
             create table investigations(id bigint,public_id text,status text);
             create table investigation_finding_links(finding_id bigint,investigation_id bigint);
             create table investigation_events(investigation_id bigint,event_db_id bigint);
