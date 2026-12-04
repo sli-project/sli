@@ -4,13 +4,15 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import { useRouter } from "@tanstack/react-router";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
-import { Button, Checkbox, DataTable, FactList, FilterChips, Pager, Panel, ReportLayout, Select, SeverityBadge, StateView,
+import { Button, Checkbox, DataTable, FactList, FilterChip, FilterChips, Pager, Panel, ReportLayout, Select, SeverityBadge, StateView,
   type PeriodValue, type SortState, type TableColumn, useOverlays } from "../../design-system";
 import { getLocale, t } from "../../i18n";
 import { eventSemanticText } from "../../i18n/event-metadata";
 import { browserTimeZone, formatDateTime, localDateTimeToUtc } from "../../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../../shared/format";
 import { useEffectiveAccess, useTimeZone } from "../App";
+import { HomeContextTables, SinceLastLogin, useHomeContext } from "../home";
+import { ProblemsTrend, trendBucket, trendSeverities, useTrendVisibility } from "./ProblemsTrend";
 import { ReportDenied } from "./ReportDenied";
 import { FirstAdSource, isEmptyFirstAdReportResult, useFirstAdSource } from "../first-ad-source";
 import { statusLabel } from "../problem-lifecycle";
@@ -172,7 +174,7 @@ function setOpenEntityScope(params: URLSearchParams, entity: string | null) {
   }
 }
 
-export function ProblemsQueue({ definition, initialSearch }: { definition: ReportDefinitionDto; initialSearch?: string }) {
+export function ProblemsQueue({ definition, initialSearch, startScreen = false }: { definition: ReportDefinitionDto; initialSearch?: string; startScreen?: boolean }) {
   const { timeZone: preference } = useTimeZone();
   const timeZone = preference === "browser" ? browserTimeZone() : preference;
   const access = useEffectiveAccess();
@@ -181,42 +183,38 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
   const router = useRouter({ warn: false });
   const workspace = useWorkspacePeriod();
   const [initial] = useState(() => new URLSearchParams(initialSearch ?? window.location.search));
-  const openEntity = initial.get("population") === "open" ? initial.get("entity_id") : null;
-  const [view, setView] = useState<View>(() => {
-    const chosen = views.find((item) => item === initial.get("queue_view"));
-    if (chosen) return chosen;
-    const status = initial.get("status");
-    if (initial.get("risk") === "accepted") return "deferred";
-    if (status === "active") return "active";
-    if (status === "closed" || status === "false_positive") return "resolved";
-    if (initial.get("population") === "attention" || status === "new") return "open";
-    return ["id", "entity_id", "cohort", "created_from", "created_to"].some((key) => initial.has(key)) ? "all" : "open";
-  });
-  const route = new URLSearchParams(router?.history.location.search ?? initialSearch ?? window.location.search);
-  const [localDomain, setLocalDomain] = useState(initial.get("domain_id") ?? initial.get("domain") ?? "");
-  const domain = router
-    ? route.get("domain_id") ?? route.get("domain") ?? (route.get("scope") === "all" ? "" : String(definition.default_domain_id ?? ""))
-    : localDomain;
-  const [severity, setSeverity] = useState(initial.get("severity") ?? "");
-  const [owner, setOwner] = useState(initial.get("queue_assignee") ?? "");
-  const [search, setSearch] = useState(initial.get("q") ?? "");
+  const [localSearch, setLocalSearch] = useState<string>();
+  const route = new URLSearchParams(router?.history.location.search ?? localSearch ?? initialSearch ?? window.location.search);
+  const openEntity = route.get("population") === "open" ? route.get("entity_id") : null;
+  const view: View = views.find((item) => item === route.get("queue_view"))
+    ?? (route.get("queue") === "in_work" || route.get("status") === "active" ? "active"
+      : route.get("risk") === "accepted" ? "deferred"
+      : ["closed", "false_positive"].includes(route.get("status") ?? "") ? "resolved"
+      : route.get("population") === "attention" || route.get("status") === "new" ? "open"
+      : ["id", "problem", "entity_id", "cohort", "created_from", "created_to"].some((key) => route.has(key)) ? "all" : "open");
+  const domain = route.get("domain_id") ?? route.get("domain")
+    ?? (route.get("scope") === "all" || (!router && !startScreen) ? "" : String(definition.default_domain_id ?? ""));
+  const severity = route.get("severity") ?? "";
+  const owner = route.get("queue_assignee") ?? (route.get("queue") === "unassigned" ? "-" : "");
+  const search = route.get("q") ?? "";
   const [draft, setDraft] = useState(search);
+  useEffect(() => setDraft(search), [search]);
   const [localPeriod, setLocalPeriod] = useState<PeriodValue>(() =>
     readWorkspacePeriod(queuePath, initial.toString(), timeZone) ?? defaultWorkspacePeriod);
   const period = workspace?.period ?? localPeriod;
-  const [refreshAt, setRefreshAt] = useState(() => new Date());
-  const historicalLink = ["created_from", "created_to", "closed_from", "closed_to"].some((key) => initial.has(key));
+  const [refreshAt, setRefreshAt] = useState(() => new Date(Math.floor(Date.now() / 1000) * 1000));
+  const [priorPeriod, setPriorPeriod] = useState<PeriodValue | null>(null);
+  const historicalLink = ["created_from", "created_to", "closed_from", "closed_to"].some((key) => route.has(key));
   const { preset, from, to } = period;
-  const periodFields = useMemo(() => historicalLink ? undefined
-    : workspacePeriodSearch(queuePath, { preset, from, to }, timeZone, refreshAt),
-  [historicalLink, preset, from, to, refreshAt, timeZone]);
-  const [localFold, setLocalFold] = useState<boolean>();
-  const fold = (!router ? localFold : undefined) ?? (route.get("collapse") !== "off" && route.get("fold") !== "false");
-  route.delete("fold");
-  if (fold) route.delete("collapse");
-  else route.set("collapse", "off");
+  const savedAnchor = Date.parse(route.get("trend_anchor") ?? "");
+  const periodFields = useMemo(() => workspacePeriodSearch(queuePath, { preset, from, to }, timeZone,
+    Number.isFinite(savedAnchor) && savedAnchor <= Date.now() ? new Date(savedAnchor) : refreshAt),
+    [preset, from, to, savedAnchor, refreshAt, timeZone]);
+  const fold = route.get("collapse") !== "off" && route.get("fold") !== "false";
   const [tableSettingsTarget, setTableSettingsTarget] = useState<HTMLDivElement | null>(null);
-  const [size, setSize] = useState(() => pageSizes.find((size) => String(size) === initial.get("limit")) ?? 50);
+  const size = pageSizes.find((size) => String(size) === route.get("limit")) ?? 50;
+  const requestedPage = Number(route.get("page"));
+  const startPage = Number.isSafeInteger(requestedPage) && requestedPage > 1 && requestedPage <= 2147483647 ? requestedPage : 1;
   const [sort, setSort] = useState<SortState>({ field: "severity", direction: "desc" });
   const [page, setPage] = useState<{ key: string; cursors: string[] }>({ key: "", cursors: [] });
   const [expanded, setExpanded] = useState<number | null>(null);
@@ -238,6 +236,7 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
       else router.history.replace(url);
     } else if (push) window.history.pushState(window.history.state, "", url);
     else window.history.replaceState(window.history.state, "", url);
+    if (!router) setLocalSearch(search);
   };
   useEffect(() => {
     const params = new URLSearchParams(initialSearch ?? window.location.search);
@@ -247,37 +246,34 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
   const changeView = (next: string) => {
     const chosen = views.find((item) => item === next);
     if (!chosen || chosen === view) return;
-    route.set("queue_view", chosen);
+    changeFilter("queue_view", chosen);
+  };
+  const changeFilter = (key: string, value: string) => {
+    if (value) route.set(key, value);
+    else route.delete(key);
+    if (key === "queue_assignee") route.delete("queue");
+    route.delete("page");
     writeSearch(route);
-    setView(chosen);
     clearRows();
   };
-  const refresh = () => {
-    if (period.preset !== "custom" && !historicalLink) {
-      setRefreshAt(new Date());
-      setPage({ key: "", cursors: [] });
-    } else void list.refetch();
-  };
-
-  const base = useMemo(() => {
-    const params = new URLSearchParams({ queue_view: view, tz: timeZone, limit: String(size), direction: sort.direction });
-    if (sort.field !== "severity" || sort.direction !== "desc") params.set("sort", sort.field);
-    if (domain) params.set("domain", domain);
-    if (severity) params.set("severity", severity);
-    if (owner && ownerAllowed) params.set("queue_assignee", owner);
-    if (search && definition.params.some(({ key }) => key === "q")) params.set("q", search);
-    if (!fold) params.set("fold", "false");
-    for (const key of ["entity_id", "cohort", "rule_code", "created_from", "created_to", "closed_from", "closed_to", "show_suppressed", "risk"]) {
-      const value = initial.get(key);
-      if (value && value !== "accepted" && definition.params.some((param) => param.key === key)) params.set(key, value);
-    }
-    setOpenEntityScope(params, openEntity);
-    if (periodFields?.time_from && periodFields.time_to) {
-      params.set("time_from", periodFields.time_from);
-      params.set("time_to", periodFields.time_to);
-    }
-    return params.toString();
-  }, [view, timeZone, size, sort, domain, severity, owner, ownerAllowed, search, definition.params, fold, initial, openEntity, periodFields]);
+  const params = new URLSearchParams({ queue_view: view, tz: timeZone, limit: String(size), direction: sort.direction });
+  if (sort.field !== "severity" || sort.direction !== "desc") params.set("sort", sort.field);
+  if (domain) params.set("domain", domain);
+  if (severity) params.set("severity", severity);
+  if (owner && ownerAllowed) params.set("queue_assignee", owner);
+  if (search && definition.params.some(({ key }) => key === "q")) params.set("q", search);
+  if (!fold) params.set("fold", "false");
+  for (const key of ["entity_id", "cohort", "rule_code", "created_from", "created_to", "closed_from", "closed_to", "show_suppressed", "risk"]) {
+    const value = route.get(key);
+    if (value && value !== "accepted" && definition.params.some((param) => param.key === key)) params.set(key, value);
+  }
+  setOpenEntityScope(params, openEntity);
+  if (!historicalLink && periodFields?.time_from && periodFields.time_to) {
+    params.set("time_from", periodFields.time_from);
+    params.set("time_to", periodFields.time_to);
+  }
+  if (startPage > 1 && definition.params.some(({ key }) => key === "page")) params.set("page", String(startPage));
+  const base = params.toString();
   const cursors = page.key === base ? page.cursors : [];
   const cursor = cursors.at(-1);
   const list = useQuery({ queryKey: ["report-v2", "data", definition.key, base, cursor], retry: false, queryFn: () => {
@@ -294,6 +290,7 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
       const params = new URLSearchParams(base);
       params.set("cohort", representative!.cohort);
       params.set("limit", "200");
+      params.delete("page");
       if (pageParam) params.set("cursor", pageParam);
       const state = representative!.state;
       params.set("queue_view", state === "new" ? "open" : state === "closed" || state === "false_positive" ? "resolved" : state);
@@ -319,6 +316,7 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
         const groupParams = new URLSearchParams(detailScope);
         params.forEach((value, key) => groupParams.set(key, value));
         groupParams.set("fold", "true");
+        groupParams.delete("page");
         try {
           const group = await find(groupParams);
           if (group) return { item: group, grouped: true };
@@ -336,9 +334,64 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
   const position = visibleRows.findIndex((row) => row.id === selected);
   const denied = list.error instanceof ApiResponseError && [401, 403].includes(list.error.status) || result?.state === "denied";
   const error = list.isError || result?.state === "error";
-  const firstAdSource = useFirstAdSource(initial, initial.size === 0 && !cursor && !domain
+  const firstAdSource = useFirstAdSource(initial, !startScreen && initial.size === 0 && !cursor && !domain
     && view === "open" && !severity && !owner && !search
     && definition.access?.allowed !== false && list.isSuccess && !list.isFetching && isEmptyFirstAdReportResult(result));
+  const periodParams = periodFields?.time_from && periodFields.time_to
+    ? new URLSearchParams({ period: "custom", from: periodFields.time_from, to: periodFields.time_to, tz: timeZone }) : null;
+  if (domain) periodParams?.set("domain_id", domain);
+  const contextParams = periodParams && new URLSearchParams(periodParams);
+  contextParams?.set("section", "context");
+  const startEnabled = startScreen && !denied && definition.access?.allowed !== false && selected === null;
+  const home = useHomeContext(contextParams, startEnabled);
+  const user = access?.subject?.id ?? access?.subject?.username;
+  const visibility = useTrendVisibility(user == null ? undefined : `${access?.subject?.type}.${user}`);
+  const trendParams = periodParams && new URLSearchParams(periodParams);
+  if (!fold) trendParams?.set("fold", "false");
+  const trend = useQuery({
+    queryKey: ["home", "trend", getLocale(), access, trendParams?.toString()],
+    queryFn: () => api.problemsTrend(trendParams!), retry: false, staleTime: 30_000,
+    enabled: startEnabled && !visibility.hidden && trendParams !== null,
+  });
+  const bucketIndex = trend.data?.items.findIndex((item, index, items) => Date.parse(item.at) === Date.parse(route.get("created_from") ?? "")
+    && Date.parse(items[index + 1]?.at ?? trend.data!.to) === Date.parse(route.get("created_to") ?? "")) ?? -1;
+  const changeBucket = (index: number) => {
+    if (index < 0 || index === bucketIndex) {
+      route.delete("created_from");
+      route.delete("created_to");
+      route.delete("trend_bucket"); route.delete("trend_anchor");
+    } else if (trend.data) {
+      const bucket = trendBucket(trend.data, index, timeZone);
+      route.set("created_from", bucket.from);
+      route.set("created_to", bucket.to);
+      route.set("trend_bucket", "1");
+      if (period.preset !== "custom") route.set("trend_anchor", trend.data.to);
+    }
+    route.set("queue_view", view);
+    route.delete("closed_from");
+    route.delete("closed_to");
+    route.delete("page");
+    writeSearch(route);
+    clearRows();
+  };
+  const counter = (value: string) => {
+    route.set("queue_view", "open");
+    route.delete("closed_from");
+    route.delete("closed_to");
+    changeFilter("severity", severity === value && view === "open" ? "" : value);
+  };
+  const refresh = () => {
+    if (period.preset !== "custom" && !route.has("trend_anchor")) {
+      setRefreshAt(new Date(Math.floor(Date.now() / 1000) * 1000));
+      setPage({ key: "", cursors: [] });
+      if (historicalLink) void list.refetch();
+    } else {
+      void list.refetch();
+      if (startEnabled && !visibility.hidden) void trend.refetch();
+      if (startEnabled) home.refresh();
+    }
+  };
+
   const incomplete = (result?.state === "not_collected" || result?.state === "partial" || result?.state === "stale" || result?.state === "processing") && rows.length === 0;
   const counts = incomplete ? {} : record(result?.series?.queue_counts);
   const names = new Set([...(result?.filter_options?.queue_assignee?.map(({ value }) => value) ?? []), ...rows.map((row) => row.assignee), owner]);
@@ -371,7 +424,7 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
     if (id !== null) writeSearch(detailSearch(id), selected === null);
     else if (selected !== null) writeSearch(listSearch);
   };
-  const problemHref = (id: number) => "/app" + queuePath + "?" + detailSearch(id);
+  const problemHref = (id: number) => (startScreen ? "/app/" : "/app" + queuePath) + "?" + detailSearch(id);
   useEffect(() => {
     if (selected !== null) {
       returnToProblem.current = selected;
@@ -393,7 +446,8 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
       }}>{row.title}</a>
       {fold && row.cohort && row.occurrences > 1 && (!row.isAttack || row.occurrences !== row.evidence) ? <span>×{formatNumber(row.occurrences)}</span> : null}
       </div>
-      {row.attack && passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true })}
+      {row.attack ? passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true })
+        : startScreen && row.description && row.description !== row.title ? <div>{row.description}</div> : null}
     </div> },
     { key: "entities", label: t("problems.queue.object"), width: "11.5%", render: (row) => queueValues(row.objects, row.objectCount) },
     { key: "actor", label: t(rows.some((row) => row.isAttack) ? "problems.queue.sources" : "problems.queue.actor"), width: "calc(var(--sli-space-10) * 4)", render: (row) => queueValues(row.actors, row.addressCount, 1) },
@@ -412,12 +466,12 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
   const count = incomplete ? null : result?.filtered_count;
   const totalPages = typeof count === "number" ? Math.max(1, Math.ceil(count / size)) : null;
   const controls = !denied ? <>
-    <form className="sli-ds-list-filters sli-ds-list-toolbar" onSubmit={(event) => { event.preventDefault(); setSearch(draft.trim()); clearRows(); }}>
-      {definition.params.some(({ key }) => key === "q") ? <input aria-label={t("problems.queue.search")} type="search" maxLength={256} placeholder={t("problems.queue.search")} value={draft} onChange={(event) => { setDraft(event.target.value); if (!event.target.value) { setSearch(""); clearRows(); } }}/> : null}
-      <Select label={t("problems.queue.severity")} value={severity} onChange={(value) => { setSeverity(value); clearRows(); }}
+    <form className="sli-ds-list-filters sli-ds-list-toolbar" onSubmit={(event) => { event.preventDefault(); changeFilter("q", draft.trim()); }}>
+      {definition.params.some(({ key }) => key === "q") ? <input aria-label={t("problems.queue.search")} type="search" maxLength={256} placeholder={t("problems.queue.search")} value={draft} onChange={(event) => { setDraft(event.target.value); if (!event.target.value) { changeFilter("q", ""); } }}/> : null}
+      <Select label={t("problems.queue.severity")} value={severity} onChange={(value) => changeFilter("severity", value)}
           options={[{ value: "", label: t("problems.queue.anySeverity") }, ...severityOptions.map((value) => ({ value, label: t(`shell.severity.${value}`) }))]}/>
       {showAssignment ? <div className="sli-ds-control-field"><span>{t("problems.queue.owner")}</span>
-        <Select label={t("problems.queue.owner")} value={owner} onChange={(value) => { setOwner(value); clearRows(); }}
+        <Select label={t("problems.queue.owner")} value={owner} onChange={(value) => changeFilter("queue_assignee", value)}
           options={[{ value: "", label: t("filters.any") }, { value: "-", label: t("security.problems.assignee.unassigned") },
             ...[...names].filter((name) => name && name !== "-").sort().map((name) => ({ value: name, label: name }))]}/>
       </div> : null}
@@ -428,10 +482,11 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
         onChange={changeView}/>
       <Checkbox checked={fold} onChange={(event) => {
         const next = event.target.checked;
+        route.delete("fold");
+        route.delete("page");
         if (next) route.delete("collapse");
         else route.set("collapse", "off");
         writeSearch(route);
-        if (!router) setLocalFold(next);
         clearRows();
       }}>{t("problems.queue.fold")}</Checkbox>
       <span>{t(fold ? "problems.queue.groupUnit" : "problems.queue.findingUnit")}</span>
@@ -450,10 +505,15 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
     </div> : null}
   </> : null;
   const footer = <Pager pageSize={{ value: size, options: pageSizes, onChange: (value) => {
-    route.set("limit", String(value)); writeSearch(route); setSize(value); clearRows();
+    changeFilter("limit", String(value));
   } }}
-    label={t("table.page", { page: cursors.length + 1, total: totalPages ?? EMPTY_VALUE })} busy={list.isFetching}
-    onPrevious={cursors.length ? () => { setExpanded(null); setChecked([]); select(null); setPage({ key: base, cursors: cursors.slice(0, -1) }); } : undefined}
+    label={t("table.page", { page: startPage + cursors.length, total: totalPages ?? EMPTY_VALUE })} busy={list.isFetching}
+    onPrevious={cursors.length ? () => { setExpanded(null); setChecked([]); select(null); setPage({ key: base, cursors: cursors.slice(0, -1) }); }
+      : startPage > 1 ? () => {
+        if (startPage > 2) route.set("page", String(startPage - 1));
+        else route.delete("page");
+        writeSearch(route); clearRows();
+      } : undefined}
     onNext={result?.next_cursor ? () => { setExpanded(null); setChecked([]); select(null); setPage({ key: base, cursors: [...cursors, result.next_cursor!] }); } : undefined}/>;
 
   const domainPicker = !denied ? <Select label={t("problems.queue.domain")} value={domain}
@@ -461,7 +521,8 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
       route.delete("domain_id");
       if (value) { route.set("domain", value); route.delete("scope"); }
       else { route.delete("domain"); route.set("scope", "all"); }
-      writeSearch(route); setLocalDomain(value); clearRows();
+      route.delete("page");
+      writeSearch(route); clearRows();
     }}
     options={[{ value: "", label: t("reports.filters.all_domains") }, ...(definition.filter_options.domain ?? [])]}/> : undefined;
 
@@ -482,24 +543,64 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
       onChange={(kind, choose) => decide(kind, [active.id], choose)}/>;
   }
 
-  return <ReportLayout title={definition.title} showDomain={false} domainPicker={domainPicker}
-      controls={denied ? {} : { refreshing: list.isFetching, onRefresh: refresh, period: {
+  const context = home.context.data;
+  const title = startScreen ? t("shell.nav.problems") : definition.title;
+  const noOpen = startScreen && view === "open" && !search && !owner && !severity && !historicalLink && rows.length === 0
+    && !incomplete && (trend.data ? trendSeverities.every((key) => trend.data!.open_by_severity[key] === 0) : asCount(counts.open) === 0);
+  const changePeriod = (value: PeriodValue) => {
+    if (value.preset === "custom" && (!value.from || !value.to)) return;
+    if (bucketIndex >= 0 || route.get("trend_bucket") === "1") {
+      route.delete("created_from"); route.delete("created_to"); route.delete("trend_bucket"); route.delete("trend_anchor");
+    }
+    route.delete("page");
+    writeSearch(route);
+    router?.history.flush();
+    (workspace?.setPeriod ?? setLocalPeriod)(value);
+    clearRows();
+  };
+  return <ReportLayout title={title} showDomain={false} domainPicker={domainPicker}
+      actions={startScreen && !denied && <>
+        <Button icon="chevron-left" aria-pressed={priorPeriod !== null} disabled={!periodFields?.time_from || !periodFields.time_to} onClick={() => {
+          if (priorPeriod) { changePeriod(priorPeriod); setPriorPeriod(null); return; }
+          const from = Date.parse(periodFields!.time_from), to = Date.parse(periodFields!.time_to);
+          setPriorPeriod(period);
+          changePeriod({ preset: "custom", from: new Date(from - (to - from)).toISOString(), to: new Date(from).toISOString() });
+        }}>{t("shell.header.previousPeriod")}</Button>
+        {context?.updated_at && <span className="sli-ds-header__updated">{t("home.updated", { time: formatDateTime(context.updated_at, timeZone, { timeOnly: true }) })}</span>}
+        <Button icon="refresh" disabled={list.isFetching} onClick={refresh}>{t("shell.header.refresh")}</Button>
+      </>}
+      meta={startScreen && !denied && <SinceLastLogin delta={context?.since_previous_login ?? null}/>}
+      controls={denied ? {} : { refreshing: list.isFetching, onRefresh: startScreen ? undefined : refresh, period: {
         value: period, presets: workspacePeriodPresets, strictRange: true,
-        precision: "datetime-local", showPrevious: false, onChange: (value) => {
-          if (value.preset === "custom" && (!value.from || !value.to)) return;
-          (workspace?.setPeriod ?? setLocalPeriod)(value); clearRows();
+        precision: "datetime-local", showPrevious: false, showSelection: startScreen, onChange: (value) => {
+          setPriorPeriod(null);
+          changePeriod(value);
         },
       }}}
       state={denied ? "denied" : list.isLoading ? "loading" : error ? "error" : "ok"}
-      busy={list.isFetching && !list.isLoading} stateView={denied ? <ReportDenied reportKey={definition.key}/> : error ? <StateView state="error" detail={t("problems.queue.loadFailed")} onRetry={() => void list.refetch()}/> : undefined}
+      busy={list.isFetching && !list.isLoading} stateView={denied ? <ReportDenied reportKey={definition.key} reason={startScreen && domain ? t("home.domainDenied") : undefined}/> : error ? <StateView state="error" detail={t("problems.queue.loadFailed")} onRetry={() => void list.refetch()}/> : undefined}
+      metrics={startScreen && <>
+        {home.onboarding}
+        <ProblemsTrend data={trend.data} zone={timeZone} hidden={visibility.hidden} toggle={visibility.toggle}
+          onBucket={changeBucket} selected={bucketIndex} severity={severity} onSeverity={counter}
+          failed={trend.isError} retry={() => void trend.refetch()}/>
+        {(bucketIndex >= 0 || route.get("trend_bucket") === "1") && route.get("created_from") &&
+          <div><FilterChip onClick={() => changeBucket(-1)}>{formatDateTime(route.get("created_from")!, timeZone,
+            { withYear: false, withTime: trend.data?.bucket === "hour" })} ×</FilterChip></div>}
+      </>}
       tabs={controls}>
-      <div ref={queueTable} data-problems-queue-table><DataTable caption={definition.title}
+      {startScreen && rows.length === 0 ? <>
+        <p role="status">{t(noOpen ? "problems.queue.noOpen" : incomplete ? "reports.states.not_collected.title" : "problems.queue.empty")}</p>
+        {startPage > 1 ? footer : null}
+      </> : <>
+      <div ref={queueTable} data-problems-queue-table><DataTable caption={title}
         columns={availableColumns.map((column) => ({ ...column, hiddenByDefault: ["select", "title"].includes(column.key) ? undefined : false }))}
         rows={visibleRows} rowKey={(row) => String(row.id)} preferenceKey={definition.key} columnsControlTarget={tableSettingsTarget}
         settingsLabel={t("problems.queue.tableSettings")} density="compact" densityOptions={["compact", "standard"]}
         onRowClick={(row) => select(row.id)} selectedKey={selected === null ? null : String(selected)} showFooter={false}
         sort={sort} onSort={(field) => {
           setSort((current) => ({ field, direction: current.field === field && current.direction === "desc" ? "asc" : "desc" }));
+          if (route.has("page")) { route.delete("page"); writeSearch(route); }
           clearRows();
         }}
         afterRow={representative ? (row) => {
@@ -511,7 +612,9 @@ export function ProblemsQueue({ definition, initialSearch }: { definition: Repor
         } : undefined}/></div>
       {firstAdSource ? <FirstAdSource/>
         : rows.length === 0 ? <p role="status">{incomplete ? EMPTY_VALUE : t("problems.queue.empty")}</p> : null}
-      {footer}
+      {footer}</>}
+      {startScreen && (context || home.context.isError) && <HomeContextTables zone={timeZone}
+        data={context ?? { weak_spots: null, changes: null }} fetching={home.context.isFetching} retry={home.refresh}/>}
     </ReportLayout>;
 }
 

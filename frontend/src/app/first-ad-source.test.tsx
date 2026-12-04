@@ -10,7 +10,6 @@ import definitions from "../../../server-dotnet/src/Sli.Server/Reporting/V2/repo
 import { OverlayProvider } from "../design-system";
 import { t } from "../i18n";
 import * as app from "./App";
-import { HomePage } from "./home";
 import { ReportRenderer } from "./report-v2/ReportRenderer";
 
 vi.mock("@tanstack/react-router", async importOriginal => ({
@@ -59,6 +58,7 @@ beforeEach(() => {
   ownerAccess(true);
   vi.spyOn(app, "useAccessStatus").mockReturnValue("получены");
   vi.spyOn(api, "setupStatus").mockResolvedValue(emptySetup);
+  vi.spyOn(api, "problemsTrend").mockRejectedValue(new Error("No trend fixture"));
   vi.spyOn(api, "homePeriod").mockResolvedValue({
     domains: [], domain_id: null, from: checkedAt, to: checkedAt, updated_at: checkedAt,
     active_operator_count: null, since_previous_login: null, problems: null, weak_spots: null, changes: null,
@@ -72,7 +72,7 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 it("offers the owner a single path to add the first agent on the empty Home page", async () => {
-  show(<HomePage/>);
+  showEmptySourceReport("security.problems", { startScreen: true });
   const action = await screen.findByRole("link", { name: t("agents.addComputer") });
   expect(action.getAttribute("href")).toBe("/app/agents?register=1");
   expect(action.parentElement?.textContent).toBe(`${t("systemStatus.step.agent")} → ${t("agents.addComputer")}`);
@@ -86,7 +86,7 @@ it("keeps the Home action with a configured domain and workstation, then removes
     domains: [{ id: 7, name: "example.test" }], domain_id: 7, from: checkedAt, to: checkedAt, updated_at: checkedAt,
     active_operator_count: null, since_previous_login: null, problems: null, weak_spots: null, changes: null,
   });
-  const client = show(<HomePage/>);
+  const client = showEmptySourceReport("security.problems", { startScreen: true });
   expect(await screen.findByRole("link", { name: t("agents.addComputer") })).toBeTruthy();
   vi.mocked(api.setupStatus).mockResolvedValue({ ...workstationSetup,
     agent_collection: { ...workstationSetup.agent_collection, has_domain_controller_agent: true } });
@@ -99,8 +99,8 @@ it.each(["unavailable", "viewer"] as const)("does not show the Home action when 
   else vi.mocked(api.setupStatus).mockResolvedValue({ ...emptySetup, agent_collection: {
     ...emptySetup.agent_collection!, state: "unavailable", has_domain_controller_agent: undefined,
   } });
-  show(<HomePage/>);
-  await screen.findByText(t("home.loadFailed.problems"));
+  showEmptySourceReport("security.problems", { startScreen: true });
+  await screen.findByText(t("problems.queue.empty"));
   expect(screen.queryByRole("link", { name: t("agents.addComputer") })).toBeNull();
 });
 
@@ -237,7 +237,7 @@ it("does not treat an unavailable domain read as an empty setup", async () => {
 const sourceReportKeys = ["events.journal", "ad.gpo.v2", "security.problems"] as const;
 type SourceReportKey = typeof sourceReportKeys[number];
 
-function showEmptySourceReport(key: SourceReportKey, options: { search?: string; denied?: boolean } = {}) {
+function showEmptySourceReport(key: SourceReportKey, options: { search?: string; denied?: boolean; startScreen?: boolean } = {}) {
   const report = definitions.find(item => item.key === key);
   expect(report).toBeDefined();
   vi.mocked(api.reportV2Definition).mockResolvedValue({ ...report, filter_options: {} } as unknown as ReportDefinitionDto);
@@ -249,7 +249,7 @@ function showEmptySourceReport(key: SourceReportKey, options: { search?: string;
     };
     vi.mocked(api.reportV2Data).mockResolvedValue(result);
   }
-  show(<OverlayProvider><ReportRenderer reportKey={key} initialSearch={options.search ?? ""}/></OverlayProvider>);
+  return show(<OverlayProvider><ReportRenderer reportKey={key} initialSearch={options.search ?? ""} startScreen={options.startScreen}/></OverlayProvider>);
 }
 
 function settledEmptySourceReport(key: SourceReportKey) {

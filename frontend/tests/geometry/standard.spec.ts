@@ -28,6 +28,11 @@ const gpo: { declaration: ReportDefinitionDto } = readJson('../../../server-dotn
 const navigation = readJson('../../../config/navigation_v3.json');
 const adSettings = readJson('../../../config/plugin_settings_schema/sli.ad.settings.json');
 const observed = '2026-11-10T12:00:00Z';
+const problemBuckets = Array.from({ length: 7 }, (_, index) => ({
+  at: `2026-11-${String(4 + index).padStart(2, '0')}T00:00:00Z`,
+  critical: index === 0 ? 1 : 0, high: index === 0 ? 38 : 3 + index, medium: 2, low: 1,
+  kinds: { kind1: index === 0 ? 1 : 0, kind2: index === 0 ? 37 : 3 + index, kind3: 1, kind4: 1, kind5: 1, other: 1 },
+}));
 const userReviewReason = { key: 'locked_out', label: 'Учётная запись заблокирована', severity: 'high' };
 const userDeviationLabel = 'Заблокирована';
 const definitions = new Map(screens.map(({ key }) => {
@@ -100,7 +105,7 @@ function resultFor(definition: ReportDefinitionDto, count = 60): ReportResultDto
 }
 
 async function installStandardFixtures(page: Page, count = 60, firstProblemEvidence = 1, preferences: {
-  locale: string; theme: string; computerObjects?: boolean; settings?: boolean;
+  locale: string; theme: string; computerObjects?: boolean; settings?: boolean; problemsStart?: boolean;
 } = { locale: 'ru', theme: 'light' }) {
   const unexpected: string[] = [];
   const tableView = createTableViewFixture();
@@ -131,6 +136,24 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
       reports: [...screens.map(({ key }) => ({ report_key: key, allowed: true })), { report_key: 'ad.computer-logons', allowed: true }] };
     else if (pathname === '/api/v2/reports') body = { contract_id: 'sli.report-catalog.v2', navigation, items: [] };
     else if (pathname === '/api/v1/overview') body = { collection_freshness: { state: 'partial' } };
+    else if (pathname === '/api/v1/home/summary' && searchParams.get('section') === 'trend') {
+      const from = '2026-11-04T00:00:00Z', to = '2026-11-11T00:00:00Z';
+      const kinds = ['Sign-in after repeated password attempts', 'Password spray', 'Security log cleared', 'Account decoy used', 'Scheduled task created', 'Other'];
+      body = { bucket: 'day', from, to,
+        kinds: kinds.map((label, index) => ({ key: index === 5 ? 'other' : `kind${index + 1}`, label })),
+        items: problemBuckets,
+        open_by_severity: { critical: 1, high: 5, medium: 1, low: 1 },
+      };
+    }
+    else if (pathname === '/api/v1/home/summary') body = {
+      from: searchParams.get('from'), to: searchParams.get('to'), updated_at: observed,
+      since_previous_login: { new_count: 14, closed_count: 6,
+        new_href: '/app/report/security.problems?queue_view=all&created_from=2026-11-04T00:00:00Z&created_to=2026-11-11T00:00:00Z',
+        closed_href: '/app/report/security.problems?queue_view=resolved&closed_from=2026-11-04T00:00:00Z&closed_to=2026-11-11T00:00:00Z' },
+      weak_spots: { items: [{ id: 'dns-1', name: 'dc01.example.test', label: 'DNS', expected: 'Работает', actual: 'Ошибка', at: observed }],
+        failed: [], href: '/app/report/ad.infrastructure', total: 1 },
+      changes: { items: [{ at: observed, name: 'test.operator', event_id: 4720, initiator: 'test.admin' }], href: '/app/report/security.events.chains' },
+    };
     else if (pathname === '/api/v1/domains') body = { items: [{ id: 1, display_name: 'example.test',
       freshness: { snapshot_state: 'partial', observed_at_utc: observed } }] };
     else if (preferences.settings && pathname === '/api/v1/plugins') body = { items: ['sli.ad', 'sli.file-audit', 'sli.workstations']
@@ -209,6 +232,22 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
           }
           if (definition.key === 'security.problems') {
             if (result.items[0]) result.items[0].status = firstProblemStatus;
+            if (preferences.problemsStart) {
+              result.items.forEach((item, index) => {
+                item.severity = index === 0 ? 'critical' : index === 6 ? 'medium' : index === 7 ? 'low' : 'high';
+                item.created_at = `2026-11-${String(4 + Math.max(0, index - 1)).padStart(2, '0')}T02:00:00Z`;
+              });
+              const from = searchParams.get('created_from');
+              const to = searchParams.get('created_to');
+              if (from && to) result.items = result.items.filter(item => Date.parse(String(item.created_at)) >= Date.parse(from)
+                && Date.parse(String(item.created_at)) < Date.parse(to));
+              result.filtered_count = result.items.length;
+              const total = problemBuckets.filter(item => !from || !to ||
+                (Date.parse(item.at) >= Date.parse(from) && Date.parse(item.at) < Date.parse(to)))
+                .reduce((sum, item) => sum + item.critical + item.high + item.medium + item.low, 0);
+              result.series = { queue_counts: { all: total, open: result.items.length, active: 0, deferred: 0,
+                resolved: total - result.items.length } };
+            }
             if (firstProblemEvidence > 1) {
               result.items.forEach((item, index) => {
                 if (index % 3 !== 1) return;
@@ -513,6 +552,67 @@ test('GPO short list shows all eleven policies', async ({ page }, testInfo) => {
   expect(unexpected).toEqual([]);
   await page.screenshot({ path: testInfo.outputPath('gpo-11.png') });
 });
+
+test('Problems start screen keeps its geometry and filters the queue from a visible critical segment', async ({ page }, info) => {
+  const fixture = await installStandardFixtures(page, 8, 1, { locale: 'ru', theme: 'light', problemsStart: true });
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await page.setViewportSize({ width: 1456, height: 1080 });
+  await page.goto('/app/?domain=1&period=custom&from=2026-11-04T00:00:00Z&to=2026-11-11T00:00:00Z');
+  await expect(page.getByRole('heading', { level: 1, name: 'Проблемы' })).toBeVisible({ timeout: 40_000 });
+  await expect(page.getByRole('table', { name: 'Проблемы' })).toBeVisible();
+  const chart = page.locator('[data-problems-trend]');
+  const header = chart.locator('[data-trend-heading]');
+  const criticalSegment = () => chart.locator('.sli-ds-chart__canvas svg').evaluate(node => {
+    const rect = [...node.querySelectorAll('path, rect')].map(shape => ({ fill: getComputedStyle(shape).fill, box: shape.getBoundingClientRect() }))
+      .find(({ fill, box }) => fill === 'rgb(167, 13, 66)' && box.height >= 3 && box.height < 8 && box.width > 8)?.box;
+    return rect ? { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, height: rect.height } : null;
+  });
+  for (const width of [1456, 2000]) {
+    await page.setViewportSize({ width, height: 1080 });
+    await expect(chart.locator('.sli-ds-chart__canvas svg')).toBeVisible();
+    const height = (await header.boundingBox())!.height;
+    const legendHeight = await chart.locator('.sli-ds-chart__canvas').evaluate(node => node.getBoundingClientRect().height);
+    await expect.poll(async () => (await criticalSegment())?.height ?? 0).toBeGreaterThanOrEqual(4);
+    const segmentHeight = (await criticalSegment())!.height;
+    await page.getByRole('button', { name: 'По виду' }).click();
+    await expect(chart.getByText('Sign-in after repeated password attempts', { exact: true })).toBeVisible();
+    expect((await header.boundingBox())!.height).toBe(height);
+    expect(await chart.locator('.sli-ds-chart__canvas').evaluate(node => node.getBoundingClientRect().height)).toBe(legendHeight);
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    expect(overflow).toBeLessThanOrEqual(1);
+    console.log(`Problems ${width}px: horizontal overflow ${overflow}px, chart header ${height}px in both modes, critical segment ${segmentHeight}px.`);
+    await page.getByRole('button', { name: 'По важности' }).click();
+    if (width === 1456) {
+      await expect(page.getByRole('table', { name: 'Отклонения инфраструктуры' })).toBeVisible();
+      await page.mouse.move(0, 0);
+      await page.screenshot({ path: info.outputPath('problems-start-data-1456.png'), fullPage: true });
+      const segment = (await criticalSegment())!;
+      const request = page.waitForRequest(url => url.url().includes('created_from=2026-11-04'));
+      await page.mouse.click(segment.x, segment.y);
+      expect(new URL((await request).url()).searchParams.get('created_to')).toBe('2026-11-05T00:00:00Z');
+      await expect(page.getByRole('button', { name: '04.11 ×' })).toBeVisible();
+      await expect(page.getByRole('table', { name: 'Проблемы' }).locator('tbody > tr')).toHaveCount(2);
+      await page.mouse.move(0, 0);
+      await page.screenshot({ path: info.outputPath('problems-start-day-1456.png'), fullPage: true });
+      await page.getByRole('button', { name: '04.11 ×' }).click();
+    }
+  }
+  expect(errors).toEqual([]);
+  expect(fixture.unexpected).toEqual([]);
+});
+
+for (const link of ['/app/report/security.problems?id=1', '/app/report/security.problems?problem=2&domain=1&return_to=%2Fapp%2Freport%2Fsecurity.events.chains']) {
+  test(`old alert and domain change address opens the linked problem (${link})`, async ({ page }) => {
+    await installStandardFixtures(page, 8);
+    await page.goto(link);
+    const original = new URL(link, 'http://127.0.0.1:4173');
+    await expect(page.locator('[data-problem-card]')).toBeVisible();
+    const destination = new URL(page.url());
+    expect(destination.pathname).toBe('/app/');
+    for (const [key, value] of original.searchParams) expect(destination.searchParams.get(key)).toBe(value);
+  });
+}
 
 test('computer checks: a short list fits without data commentary', async ({ page }, testInfo) => {
   const { unexpected } = await installStandardFixtures(page, 6);

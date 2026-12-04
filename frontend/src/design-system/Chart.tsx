@@ -14,12 +14,13 @@ echarts.use([LineChart, BarChart, HeatmapChart, ScatterChart, GridComponent, Too
 
 /** One named series of points; `x` is an ISO time (timeseries) or a category. */
 export type ChartSeries = { name: string; points: Array<{ x: string; y: number | null }>; style?: "bar" | "line" | "dashed" };
+type ChartBuckets = { labels: string[]; totals: number[]; critical: number[]; selected: number; bySeverity?: boolean };
 type ChartMarker = { at: string; label: string; severity: "critical" | "high" | "medium" | "low" };
 const markerSymbols = { critical: "rect", high: "diamond", medium: "triangle", low: "circle" };
 export type HeatmapData = { xLabels: string[]; yLabels: string[]; cells: Array<{ x: number; y: number; value: number }> };
 
 export type ChartSpec =
-  | { kind: "timeseries"; series: ChartSeries[]; stacked?: boolean; bars?: boolean; markers?: ChartMarker[]; range?: [string, string]; unit?: string }
+  | { kind: "timeseries"; series: ChartSeries[]; stacked?: boolean; bars?: boolean; markers?: ChartMarker[]; range?: [string, string]; unit?: string; buckets?: ChartBuckets }
   | { kind: "bar"; series: ChartSeries[]; horizontal?: boolean }
   | { kind: "heatmap"; data: HeatmapData };
 
@@ -37,12 +38,13 @@ function token(name: string, fallback: string): string {
 
 export function chartIsEmpty(spec: ChartSpec): boolean {
   if (spec.kind === "heatmap") return spec.data.cells.length === 0;
+  if (spec.kind === "timeseries" && spec.buckets) return spec.buckets.labels.length === 0;
   if (spec.kind === "timeseries" && spec.markers?.length) return false;
   return spec.series.every((series) => series.points.every((point) => point.y === null));
 }
 
 /** Builds the ECharts option from a spec; pure so it can be unit-tested. */
-export function buildChartOption(spec: ChartSpec, colors: { text: string; muted: string; grid: string; palette: string[]; accent: string; surface: string; danger?: string; warning?: string }, timeZone?: string, emptyValue?: string): EChartsCoreOption {
+export function buildChartOption(spec: ChartSpec, colors: { text: string; muted: string; grid: string; palette: string[]; accent: string; surface: string; danger?: string; warning?: string; severity?: string[] }, timeZone?: string, emptyValue?: string): EChartsCoreOption {
   const base = {
     color: colors.palette,
     textStyle: { color: colors.text, fontFamily: "inherit" },
@@ -80,6 +82,44 @@ export function buildChartOption(spec: ChartSpec, colors: { text: string; muted:
       xAxis: spec.horizontal ? value : category,
       yAxis: spec.horizontal ? category : value,
       series: spec.series.map((series) => ({ type: "bar", name: series.name, data: series.points.map((point) => point.y) })),
+    };
+  }
+  if (spec.buckets) {
+    const { labels, totals, critical, selected, bySeverity } = spec.buckets;
+    const palette = (bySeverity ? colors.severity : undefined) ?? colors.palette;
+    const grid = { left: 36, right: 12, top: 40, bottom: 24, containLabel: false };
+    const plotHeight = 140 - grid.top - grid.bottom;
+    const maximum = Math.max(1, ...totals);
+    const magnitude = 10 ** Math.floor(Math.log10(maximum));
+    const max = Math.ceil(maximum / magnitude * 1.5) * magnitude;
+    // ECharts stacks the original values, so floor the segment before it computes the stack.
+    const floor = 4 * max / plotHeight;
+    const values = spec.series.map(({ points }) => points.map(({ y }) => y ? Math.max(y, floor) : 0));
+    return {
+      ...base, color: palette, grid,
+      legend: { ...legend, show: true, type: "scroll", top: 0, textStyle: { color: colors.muted },
+        data: spec.series.map(({ name }) => ({ name, icon: "rect" })), selectedMode: false },
+      xAxis: { type: "category", data: labels, ...axisStyle, triggerEvent: true },
+      yAxis: { type: "value", ...axisStyle, max, minInterval: 1, splitNumber: 3 },
+      series: [...spec.series.map(({ name, points }, seriesIndex) => ({
+        type: "bar", name, stack: "total", barMaxWidth: 32, barMinHeight: 4,
+        data: points.map(({ y }, index) => y ? { value: values[seriesIndex][index],
+          tooltip: { valueFormatter: () => formatNumber(y) },
+          itemStyle: index === selected ? { borderColor: colors.text, borderWidth: 1 } : undefined,
+        } : null),
+      })), {
+        type: "scatter", z: 5, symbolSize: 1, itemStyle: { color: "transparent" }, tooltip: { show: false },
+        label: { show: true, position: "top", color: colors.text,
+          rich: { critical: { color: colors.severity?.[0] ?? colors.danger }, selected: { color: colors.accent, fontWeight: "bold" } },
+          formatter: ({ dataIndex }: { dataIndex: number }) => {
+            const total = formatNumber(totals[dataIndex]);
+            const count = critical[dataIndex];
+            return (dataIndex === selected ? `{selected|${total}}` : total) + (count ? ` {critical|■${formatNumber(count)}}` : "");
+          },
+        },
+        labelLayout: { hideOverlap: true },
+        data: totals.map((_, index) => values.reduce((sum, series) => sum + series[index], 0)),
+      }],
     };
   }
   // Calendar days (no time part): one bar per day, labelled by locale; a second
@@ -139,21 +179,36 @@ function currentColors() {
     surface: token("--sli-surface-2", "#f7f9fc"),
     danger: token("--sli-danger", "#b42318"),
     warning: token("--sli-warning", "#9a5b00"),
+    severity: ["critical", "high", "medium", "low"].map((severity) => token(`--sli-severity-${severity}`, "#555c68")),
     palette: [1, 2, 3, 4, 5, 6, 7, 8].map((index) => token(`--sli-chart-${index}`, "#0868e8")),
   };
 }
 
 /** The only chart entry point for reports (ADR 0013). */
-export function Chart({ title, spec, height = 280, emptyValue }: { title: string; spec: ChartSpec; height?: number | string; emptyValue?: string }) {
+export function Chart({ title, spec, height = 280, emptyValue, onBucketClick }: {
+  title: string; spec: ChartSpec; height?: number | string; emptyValue?: string; onBucketClick?: (index: number) => void;
+}) {
   const { timeZone } = useTimeZone();
   const host = useRef<HTMLDivElement | null>(null);
+  const select = useRef(onBucketClick);
+  select.current = onBucketClick;
   const empty = useMemo(() => chartIsEmpty(spec), [spec]);
 
   useEffect(() => {
     if (empty || !host.current) return;
     const instance = echarts.init(host.current, undefined, { renderer: "svg" });
-    const render = () => instance.setOption(buildChartOption(spec, currentColors(), timeZone, emptyValue), true);
+    const render = () => {
+      const colors = currentColors();
+      if (spec.kind === "timeseries" && spec.buckets) colors.palette = [0, 1, 3, 5, 6, 7].map((index) => colors.palette[index]);
+      instance.setOption(buildChartOption(spec, colors, timeZone, emptyValue), true);
+    };
     render();
+    if (spec.kind === "timeseries" && spec.buckets) instance.getZr().on("click", ({ offsetX, offsetY }) => {
+      const point = [offsetX, offsetY];
+      if (!instance.containPixel({ gridIndex: 0 }, point)) return;
+      const [index] = instance.convertFromPixel({ gridIndex: 0 }, point) as number[];
+      if (Number.isInteger(index) && index >= 0 && index < spec.buckets!.labels.length) select.current?.(index);
+    });
     const fit = () => instance.resize();
     const resize = new ResizeObserver(fit);
     resize.observe(host.current);
@@ -165,8 +220,8 @@ export function Chart({ title, spec, height = 280, emptyValue }: { title: string
     return () => { window.removeEventListener("resize", fit); resize.disconnect(); themeObserver.disconnect(); scheme?.removeEventListener?.("change", render); instance.dispose(); };
   }, [spec, empty, timeZone, emptyValue]);
 
-  return <figure className="sli-ds-chart">
-    <figcaption>{title}</figcaption>
+  return <figure className="sli-ds-chart" data-buckets={spec.kind === "timeseries" && Boolean(spec.buckets) || undefined}>
+    <figcaption className={onBucketClick ? "sli-ds-sr-only" : undefined}>{title}</figcaption>
     {empty
       ? <div className="sli-ds-chart__empty" role="status">{emptyValue ?? t("chart.empty")}</div>
       : <div ref={host} className="sli-ds-chart__canvas" style={{ height }} role="img" aria-label={t("chart.label", { title })}/>}

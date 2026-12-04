@@ -1,6 +1,16 @@
 import type { PasswordAttackFactsDto } from "./report-v2-types";
 
 export type HomeSeverity = "critical" | "high" | "medium" | "low" | "unknown";
+export type TrendSeverity = Exclude<HomeSeverity, "unknown">;
+export type TrendCounts = Record<TrendSeverity, number>;
+export type ProblemsTrendData = {
+  bucket: "hour" | "day";
+  from: string;
+  to: string;
+  items: (TrendCounts & { at: string; kinds: Record<string, number> })[];
+  kinds: { key: string; label: string }[];
+  open_by_severity: TrendCounts;
+};
 
 export type HomeObservation = {
   at: string;
@@ -79,6 +89,6 @@ export type HomePeriod = {
     items: HomeProblem[];
     href: string | null;
   } | null;
-  weak_spots: { items: HomeWeakSpot[]; failed: HomeCheckReport[] } | null;
-  changes: { items: HomeChange[]; href: string | null } | null;
+  weak_spots: { items: HomeWeakSpot[]; failed: HomeCheckReport[]; href?: string | null; total?: number } | null;
+  changes: { items: HomeChange[]; href: string | null; total?: number } | null;
 };
