@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 def helper(name):
@@ -58,7 +58,7 @@ def resolved_addresses(name, port):
         return set()
 
 
-def server_address(server, bind, port):
+def server_address(server, bind, port, *, report=True):
     if server is not None:
         ch.server_name(server)
         try:
@@ -86,7 +86,8 @@ def server_address(server, bind, port):
             resolved = resolved_addresses(name, port)
             if resolved and resolved.issubset(addresses):
                 return name
-    print(f'Server name is not usable for HTTPS; using {addresses[0]}.', flush=True)
+    if report:
+        print(f'Server name is not usable for HTTPS; using {addresses[0]}.', flush=True)
     return addresses[0]
 
 
@@ -173,6 +174,20 @@ def check_port(site, *, saved=False):
         if not saved:
             remedy += ', or rerun sudo sli-setup --port <free-port> with the other setup flags'
         raise host.GuardError('native_setup_port_busy', f'{bind} (HTTPS port {port})', reason, remedy) from None
+
+
+def available_port(site, *, saved=False, automatic=False, report=True):
+    try:
+        check_port(site, saved=saved)
+        return site['https_port']
+    except host.GuardError as error:
+        cause = error.__context__
+        if saved or not automatic or not isinstance(cause, OSError) or cause.errno != errno.EADDRINUSE:
+            raise
+        port = check_port({**site, 'https_port': 0})
+        if report:
+            print(f'HTTPS port 443 is busy; using {port}.', flush=True)
+        return port
 
 
 @contextmanager
@@ -386,6 +401,17 @@ def wait_api(config=None):
         raise RuntimeError('native_setup_health_failed:' + reason) from None
 
 
+def saved_site():
+    if install.SITE.exists() or install.SITE.is_symlink():
+        return ch.parse_site(install.trusted(install.SITE).decode())
+    return None
+
+
+def saved_storage():
+    path = install.STATE / 'host-prepared.json'
+    return json.loads(install.trusted(path)) if path.exists() else None
+
+
 def configure(args):
     operating_system = platform.freedesktop_os_release()
     require(operating_system.get('ID') == 'debian' and operating_system.get('VERSION_ID') == '13'
@@ -395,7 +421,7 @@ def configure(args):
                 ('installed.json', 'host-prepared.json', 'package-install.json')),
                 'native_reuse_installation_required')
     machine = host.Host()
-    existing = ch.parse_site(install.trusted(install.SITE).decode()) if install.SITE.exists() or install.SITE.is_symlink() else None
+    existing = saved_site()
     if existing is None:
         port = 443 if args.port is None else args.port
         site = settings(server=args.server or 'localhost', bind=args.bind, port=port)
@@ -414,8 +440,7 @@ def configure(args):
         require(getattr(args, 'cold_tablespace_root', None) is None
                 or args.cold_tablespace_root == site.get('cold_tablespace_root'),
                 'native_setup_configuration_conflict')
-    receipt_path = install.STATE / 'host-prepared.json'
-    saved = json.loads(install.trusted(receipt_path)) if receipt_path.exists() else None
+    saved = saved_storage()
     if saved:
         require(args.uuid is None or args.uuid == saved.get('uuid'), 'native_setup_storage_conflict')
         require(args.directory is None or args.directory == saved.get('directory'), 'native_setup_storage_conflict')
@@ -444,15 +469,7 @@ def configure(args):
         pending = install.STATE / 'pending-release.json'
         require(pending.exists(), 'native_setup_not_staged')
         release = json.loads(install.trusted(pending))['release']
-        try:
-            check_port(site, saved=existing is not None)
-        except host.GuardError as error:
-            cause = error.__context__
-            if (existing is not None or args.port is not None or not isinstance(cause, OSError)
-                    or cause.errno != errno.EADDRINUSE):
-                raise
-            site['https_port'] = check_port({**site, 'https_port': 0})
-            print(f'HTTPS port 443 is busy; using {site["https_port"]}.', flush=True)
+        site['https_port'] = available_port(site, saved=existing is not None, automatic=args.port is None)
     root, manifest, _ = install.inventory(release)
     python = manifest['python']
     env = install.environment()
@@ -517,7 +534,256 @@ def configure(args):
         run_initial_admin('status', release)
 
 
+class MenuCancelled(Exception):
+    """The operator dismissed the setup menu."""
+
+
+WHIPTAIL = '/usr/bin/whiptail'
+
+
+def ensure_whiptail():
+    if not os.access(WHIPTAIL, os.X_OK):
+        result = subprocess.run(
+            ['/usr/bin/apt-get', '--assume-yes', '--no-remove', '--no-install-recommends', 'install', 'whiptail'],
+            env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C', 'DEBIAN_FRONTEND': 'noninteractive'},
+            check=False)
+        require(result.returncode == 0, 'native_setup_menu_failed')
+
+
+class SetupMenu:
+    def __init__(self):
+        locale = os.environ.get('LC_ALL') or os.environ.get('LC_MESSAGES') or os.environ.get('LANG', '')
+        self.russian = bool(re.match(r'ru(?:[_\-.@]|$)', locale.lower()))
+
+    def text(self, english, russian):
+        return russian if self.russian else english
+
+    def dialog(self, *options):
+        t = self.text
+        try:
+            result = subprocess.run(
+                [WHIPTAIL, '--title', t('SLI Setup', 'Установка SLI'),
+                 '--ok-button', t('OK', 'ОК'), '--cancel-button', t('Cancel', 'Отмена'),
+                 '--output-fd', '2', *options],
+                stderr=subprocess.PIPE, encoding='utf-8', check=False,
+                env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8', 'TERM': os.environ.get('TERM', 'linux')})
+        except OSError:
+            raise RuntimeError('native_setup_menu_failed') from None
+        if result.returncode in (0, 1):
+            return result
+        if result.returncode == 255 and not result.stderr:
+            raise MenuCancelled
+        raise RuntimeError('native_setup_menu_failed')
+
+    def choose(self, prompt, options, *, default=None):
+        default_item = ['--default-item', default] if default is not None else []
+        entries = [entry for tag, label in options for entry in (tag, label)]
+        result = self.dialog('--notags', *default_item, '--menu', prompt, '19', '76', '9', *entries)
+        if result.returncode == 1:
+            raise MenuCancelled
+        require(any(result.stderr == tag for tag, _ in options), 'native_setup_menu_failed')
+        return result.stderr
+
+    def message(self, content):
+        self.dialog('--scrolltext', '--msgbox', content, '19', '76')
+
+    def validated(self, validate):
+        try:
+            return validate()
+        except (RuntimeError, ValueError, OSError) as error:
+            self.message(self.validation_message(error))
+            return None
+
+    def validation_message(self, error):
+        code = str(error)
+        if self.russian:
+            messages = {
+                'native_site_server_name_invalid': 'Укажите DNS-имя или IP без схемы, порта и пути.',
+                'native_setup_server_required': 'Укажите доступный адрес сервера.',
+                'native_setup_dns_failed': 'Имя сервера не разрешается. Проверьте DNS или укажите IP.',
+                'native_site_port_invalid': 'Укажите целый номер порта от 1 до 65535.',
+                'native_setup_port_busy': 'Порт HTTPS занят или адрес недоступен.',
+                'native_database_directory_invalid': 'Укажите отдельный каталог для базы данных на локальном томе.',
+                'native_database_filesystem_unsupported': 'Выберите локальный том ext4 или XFS.',
+                'native_database_filesystem_readonly': 'Том доступен только для чтения. Подключите его для записи.',
+                'native_database_space_insufficient': 'На томе нужно не менее 20 ГиБ свободного места.',
+                'native_database_mount_mismatch': 'Не удалось подтвердить подключение выбранного тома.',
+                'native_existing_database': 'Каталог занят. Выберите пустой каталог.',
+                'native_site_backup_root_invalid': 'Укажите абсолютный путь вне каталогов программы и данных SLI.',
+                'native_backup_root_invalid': 'Выберите существующий каталог резервных копий.',
+                'native_backup_root_same_device': 'Выберите каталог копий на другом устройстве.',
+                'native_backup_root_insufficient_space': 'На томе копий мало места. Освободите место или выберите другой том.',
+                'native_backup_root_target_not_empty': 'Точка подключения /var/backups/sli уже занята.',
+                'native_backup_root_untrusted': 'Каталог и его родители должны принадлежать root, без ссылок и записи для остальных.',
+                'native_symlink_forbidden': 'Укажите каталог без символьных ссылок.',
+                'native_restore_folder_invalid': 'Укажите полный путь к защищённому каталогу копии с файлом manifest.json.',
+            }
+            if code in messages:
+                return messages[code]
+        elif isinstance(error, host.GuardError):
+            return error.console_message
+        messages = {
+            'native_site_backup_root_invalid': 'Choose an absolute backup path outside the SLI program and data directories.',
+            'native_backup_root_invalid': 'Choose an existing backup directory.',
+            'native_backup_root_untrusted': 'The backup directory and its parents must be root-owned, without symlinks or write access for others.',
+            'native_backup_root_target_not_empty': 'The backup mount point /var/backups/sli is already in use.',
+            'native_restore_folder_invalid': 'Enter the absolute path to a protected recovery set containing manifest.json.',
+        }
+        return self.text(messages.get(code, diagnostics.MESSAGES.get(code, 'Check the value and try again.')),
+                         'Проверьте введённое значение и повторите.')
+
+    def ask(self, prompt, validate, initial=''):
+        while True:
+            result = self.dialog('--inputbox', prompt, '10', '76', str(initial))
+            if result.returncode == 1:
+                raise MenuCancelled
+            accepted = self.validated(lambda: validate(result.stderr))
+            if accepted is not None:
+                return accepted
+
+    def confirm(self, summary):
+        t = self.text
+        return self.dialog('--scrolltext', '--yes-button', t('Install', 'Установить'),
+                           '--no-button', t('Back', 'Назад'), '--yesno', summary, '19', '76').returncode == 0
+
+
+def menu_database(menu, machine, default):
+    t = menu.text
+    uuid = machine.mounted_database_uuid()
+    if uuid:
+        machine.mount(uuid, fresh=True)
+        free = machine.backup_free(machine.path(host.MOUNT)) / 1024**3
+        menu.choose(t('Database location', 'Расположение базы данных'),
+                    [('mounted', t(f'{host.MOUNT} ({free:.1f} GiB free)',
+                                   f'{host.MOUNT} (свободно {free:.1f} ГиБ)'))])
+        return '--uuid', uuid
+
+    def validate(directory):
+        source = machine.validate_database_directory(directory)
+        machine.new_database_directory_uuid(directory, source)
+        return directory
+
+    choices = sorted(machine.database_directories({}), key=lambda option: -option[2])
+    options = [(directory, t(f'{target} ({free / 1024**3:.1f} GiB free) · {directory}',
+                             f'{target} (свободно {free / 1024**3:.1f} ГиБ) · {directory}'))
+               for directory, target, free in choices]
+    options.append(('other', t('Other directory…', 'Другой каталог…')))
+    default_item = default if any(default == tag for tag, _ in options) else None
+    while True:
+        selection = menu.choose(t('Database location', 'Расположение базы данных'), options, default=default_item)
+        if selection == 'other':
+            directory = menu.ask(t('Database directory', 'Каталог базы данных'), validate, default or '')
+        else:
+            directory = menu.validated(lambda: validate(selection))
+        if directory is not None:
+            return '--directory', directory
+
+
+def menu_restore_folder(value):
+    require(PurePosixPath(value).is_absolute() and value.isprintable(), 'native_restore_folder_invalid')
+    try:
+        install.trusted_path(Path(value) / 'manifest.json')
+    except (OSError, ValueError, RuntimeError):
+        raise ValueError('native_restore_folder_invalid') from None
+    return value
+
+
+def setup_menu():
+    menu = SetupMenu()
+    t = menu.text
+    draft = {}
+    while True:
+        mode = menu.choose(t('How do you want to set up SLI?', 'Как настроить SLI?'),
+                           [('auto', t('Automatic', 'Автоматически')), ('manual', t('Manual', 'Вручную'))],
+                           default='manual' if draft else 'auto')
+        existing, saved = saved_site(), saved_storage()
+        automatic = t('Automatic', 'Автоматически')
+        later = t('Not now', 'Не сейчас')
+        server = existing.get('server_name', existing['domain_fqdn']) if existing else automatic
+        port = existing.get('https_port', 8443) if existing else t('443 or a free port', '443 или свободный порт')
+        directory = (saved.get('directory') or host.MOUNT) if saved else automatic
+        backup = existing.get('backup_root', later) if existing else later
+        flags, source = [], None
+        if mode == 'manual':
+            machine = host.Host()
+            if existing is None:
+                default_site = settings(server='localhost', port=443)
+                default_port = available_port(default_site, automatic=True, report=False)
+
+                def validate_server(value):
+                    address = server_address(value, default_site['bind'], default_port, report=False)
+                    tls_names(settings(server=address, port=default_port))
+                    return address
+
+                def validate_port(value):
+                    try:
+                        port_number = int(value)
+                    except ValueError:
+                        raise ValueError('native_site_port_invalid') from None
+                    return available_port(settings(server=server, port=port_number))
+
+                if 'server' not in draft:
+                    try:
+                        draft['server'] = server_address(None, default_site['bind'], default_port, report=False)
+                    except RuntimeError as error:
+                        if str(error) != 'native_setup_server_required':
+                            raise
+                server = menu.ask(t('Server hostname or IP address', 'DNS-имя или IP-адрес сервера'),
+                                  validate_server, draft.get('server', ''))
+                port = menu.ask(t('HTTPS port', 'Порт HTTPS'), validate_port, draft.get('port', default_port))
+                draft.update(server=server, port=port)
+                flags.extend(['--server', server, '--port', str(port)])
+            if saved is None:
+                option, value = menu_database(menu, machine, draft.get('directory'))
+                directory = host.MOUNT if option == '--uuid' else value
+                draft['directory'] = directory
+                flags.extend([option, value])
+            if existing is None:
+                def validate_backup(value):
+                    database = machine.path(directory)
+                    destination = machine.validate_backup_root(value, database=database if database.exists() else database.parent)
+                    machine.check_backup_target(destination)
+                    return value
+
+                backup_mode = menu.choose(t('Backup folder', 'Каталог резервных копий'),
+                                          [('later', t('Not now (configure later on Storage)',
+                                                       'Не сейчас (настроить позже на странице «Хранение»)')),
+                                           ('path', t('Enter a folder', 'Указать каталог'))],
+                                          default='path' if draft.get('backup') else 'later')
+                if backup_mode == 'path':
+                    backup = menu.ask(t('Backup directory', 'Каталог резервных копий'),
+                                      validate_backup, draft.get('backup') or '')
+                    flags.extend(['--backup-root', backup])
+                draft['backup'] = backup if backup_mode == 'path' else None
+            if menu.choose(t('Restore from a backup?', 'Восстановить из резервной копии?'),
+                           [('no', t('No', 'Нет')), ('yes', t('Yes, enter a recovery set folder',
+                                                             'Да, указать каталог копии'))],
+                           default='yes' if draft.get('source') else 'no') == 'yes':
+                source = menu.ask(t('Absolute path to the recovery set', 'Полный путь к каталогу копии'),
+                                  menu_restore_folder, draft.get('source') or '')
+            draft['source'] = source
+
+        summary = '\n'.join([
+            t(f'Server address: {server}', f'Адрес сервера: {server}'),
+            t(f'HTTPS port: {port}', f'Порт HTTPS: {port}'),
+            t(f'Database: {directory}', f'База данных: {directory}'),
+            t(f'Backup folder: {backup}', f'Каталог копий: {backup}'),
+            t('Program: /opt/sli', 'Программа: /opt/sli'),
+            t('Restore: No', 'Восстановление: нет'),
+        ])
+        if source is not None:
+            details = t('The recovery set supplies the site settings. Restore uses the standard storage location.',
+                        'Настройки сайта берутся из копии. Для восстановления используется стандартный каталог базы.')
+            if existing:
+                details = t('The recovery set supplies the site settings and replaces the current data.',
+                            'Настройки сайта берутся из копии. Текущие данные будут заменены.')
+            summary = '\n\n'.join([t(f'Restore from {source}', f'Восстановить из {source}'), details])
+        if menu.confirm(summary):
+            return flags, source
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--server', help='Server hostname or IP, without scheme/port')
     parser.add_argument('--bind', help='Restrict HTTPS to a local IP (default: all server addresses)')
@@ -528,6 +794,7 @@ def main(argv=None):
     parser.add_argument('--backup-root', help='Optional trusted directory on a separate backup disk')
     parser.add_argument('--cold-tablespace-root', help='Каталог ёмкого диска для холодных таблиц PostgreSQL')
     parser.add_argument('--non-interactive', action='store_true')
+    parser.add_argument('--menu', action='store_true', help='Open the interactive setup menu')
     parser.add_argument('--reuse-existing', action='store_true', help='Upgrade retained SLI data using the newly installed package release')
     action = parser.add_mutually_exclusive_group()
     action.add_argument('--web-console', action='store_true', help='Install and enable the Cockpit web console on port 9090')
@@ -536,6 +803,8 @@ def main(argv=None):
     action.add_argument('--owner-recovery', metavar='USERNAME', help='Root terminal: issue a single-use recovery code (10 minutes; password still required)')
     action.add_argument('--initial-admin', nargs=2, metavar=('MODE', 'RELEASE'), help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.menu and len(argv) != 1:
+        parser.error('--menu must be used by itself')
     if args.reuse_existing and (args.web_console or args.no_web_console):
         parser.error('--reuse-existing cannot be combined with a web console option')
     try:
@@ -560,6 +829,18 @@ def main(argv=None):
             with setup_lock():
                 disable_web_console()
         else:
+            if args.menu or not argv:
+                terminal = sys.stdin.isatty() and sys.stdout.isatty()
+                require(terminal or not args.menu, 'native_setup_menu_terminal_required')
+                if terminal:
+                    ensure_whiptail()
+                    try:
+                        flags, source = setup_menu()
+                    except MenuCancelled:
+                        return 0
+                    if source is not None:
+                        return subprocess.run(['/usr/sbin/sli-restore', source], check=False).returncode
+                    args = parser.parse_args(flags)
             with setup_lock():
                 configure(args)
     except (Exception, KeyboardInterrupt) as error:  # noqa: BLE001 - never expose private subprocess diagnostics

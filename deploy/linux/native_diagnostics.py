@@ -70,6 +70,8 @@ MESSAGES = {
     'native_backup_root_insufficient_space': 'The backup filesystem lacks space for recovery. Free space or use a larger backup disk.',
     'native_host_busy': 'Another SLI administrative command is running. Retry after it finishes.',
     'native_setup_busy': 'Another sli-setup is running. Retry after it finishes.',
+    'native_setup_menu_terminal_required': 'Open the setup menu in an interactive terminal. / Откройте меню установки в интерактивном терминале.',
+    'native_setup_menu_failed': 'The setup menu could not open. Check whiptail and the terminal. / Не удалось открыть меню установки. Проверьте whiptail и терминал.',
     'native_symlink_forbidden': 'An administrative path contains a symbolic link. Use a dedicated directory with trusted ownership and permissions.',
     'native_existing_configuration_conflict': 'An existing configuration differs from SLI’s managed file. Preserve it and resolve the conflict before retrying.',
     'native_install_inventory_invalid': 'The staged SLI release inventory is invalid. From the matching beta kit run sudo apt install --reinstall ./sli-release-*_amd64.deb, then sudo dpkg --configure -a.',

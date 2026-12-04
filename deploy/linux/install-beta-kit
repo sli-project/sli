@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+setup_locale=${LC_ALL:-${LC_MESSAGES:-${LANG:-C}}}
 export LC_ALL=C
 
 fail() {
@@ -115,7 +116,11 @@ sudo env DEBIAN_FRONTEND=noninteractive apt-get --assume-yes \
     -o APT::Get::allow-Downgrades=false \
     -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
     install --no-remove --fix-broken "${install[@]}"
-sudo /usr/sbin/sli-setup "$@"
+if [[ -t 0 && -t 1 && ( $# -eq 0 || ${1:-} == --menu ) ]]; then
+    LC_ALL=$setup_locale sudo /usr/sbin/sli-setup "$@"
+else
+    sudo /usr/sbin/sli-setup "$@"
+fi
 
 # Package activation runs under APT. Purge only after APT and setup have exited.
 if [[ -n $upgrade ]]; then
