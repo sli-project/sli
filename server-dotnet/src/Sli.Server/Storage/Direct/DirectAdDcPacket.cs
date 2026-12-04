@@ -18,7 +18,7 @@ internal static class DirectAdDcPacket
         Action<AdDcProjectionStep>? reportStep=null)
     {
         reportStep?.Invoke(AdDcProjectionStep.ImportQueueWait);
-        using var queue = await new PostgresImportQueue().AcquireAsync(TextOrNull(packet["header"]?["source"]), ct);
+        using var queue = await new PostgresImportQueue().AcquireAsync(TextOrNull(packet["header"]?["source"]), ct, maxAttempts: 50);
         using var admission = AgentAssignmentPluginAdmission.Enter("sli.ad",
             Environment.GetEnvironmentVariable("SLI_PLUGIN_RUNTIME_DIR"),Environment.GetEnvironmentVariable("SLI_PLUGIN_LOCK_DIR"));
         var batch=await PrepareImportAsync(db,tx,worker,packetId,envelopeNode,packet,rows,catalogPath,ct,reportStep);

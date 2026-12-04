@@ -1,4 +1,5 @@
 begin;
+set local lock_timeout='5s';
 select pg_advisory_xact_lock(hashtext('sli_failed_logon_spray_inputs549'));
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
@@ -100,14 +101,21 @@ end $$;
 revoke all on function public.patch_failed_logon_function549(regprocedure,text,text,int) from public;
 
 select public.patch_failed_logon_function549('public.create_failed_logon_partitions535(date)',
-    $old$    if to_regclass(format('public.%I',counts)) is not null$old$,
-    $new$    if to_regclass(format('public.failed_logon_spray_inputs549_d%s',to_char(p_day,'YYYYMMDD'))) is null then
-        perform pg_advisory_xact_lock(hashtext('sli_event_storage_partitions_v335'));
+    $old$       and to_regclass(format('public.%I',names)) is not null then return; end if;
+    perform pg_advisory_xact_lock(hashtext('sli_event_storage_partitions_v335'));$old$,
+    $new$       and to_regclass(format('public.%I',names)) is not null
+       and to_regclass(format('public.failed_logon_spray_inputs549_d%s',to_char(p_day,'YYYYMMDD'))) is not null then return; end if;
+    perform pg_advisory_xact_lock(hashtext('sli_event_storage_partitions_v335'));
+    if to_regclass(format('public.failed_logon_spray_inputs549_d%s',to_char(p_day,'YYYYMMDD'))) is null then
         execute format('create table if not exists public.%I partition of public.failed_logon_spray_inputs549 for values from (%L) to (%L)',
             'failed_logon_spray_inputs549_d'||to_char(p_day,'YYYYMMDD'),
             p_day::timestamp at time zone 'UTC',(p_day+1)::timestamp at time zone 'UTC');
-    end if;
-    if to_regclass(format('public.%I',counts)) is not null$new$);
+    end if;$new$);
+
+-- A busy retention or partition lock must return control to the inbox worker.
+insert into public.failed_logon_restore_functions549
+select 'public.write_short_events349(jsonb)'::regprocedure,pg_get_functiondef('public.write_short_events349(jsonb)'::regprocedure);
+alter function public.write_short_events349(jsonb) set lock_timeout='5s';
 
 select public.patch_failed_logon_function549('public.expire_short_storage_partitions342(timestamptz,timestamptz,timestamptz)',
     $old$'failed_logon_counts','spray_finding_names'$old$,

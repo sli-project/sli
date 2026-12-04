@@ -44,10 +44,15 @@ internal static partial class DirectEventIdentityStore
         }
         if (compactProofs)
         {
+            // Match short-event publication: take 548 admission before the
+            // per-server counting lock, even when every identity is a replay.
             // Synchronize the replay proof lookup with the short writer that
             // replaces full source representations with their replay digests.
-            await using var guard = new NpgsqlCommand(
-                "select pg_advisory_xact_lock(hashtextextended('failed-logon-counts:'||@server::text,0))", db, tx);
+            await using var guard = new NpgsqlCommand("""
+                set local lock_timeout='5s';
+                select pg_advisory_xact_lock_shared(hashtext('sli_hot_processing_admission548'));
+                select pg_advisory_xact_lock(hashtextextended('failed-logon-counts:'||@server::text,0));
+                """, db, tx);
             guard.Parameters.AddWithValue("server", serverId);
             await guard.ExecuteNonQueryAsync(ct);
         }

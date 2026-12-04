@@ -1023,6 +1023,35 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Counted_publication_retries_after_retention_releases_admission()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [4625],
+            nativeAccounts: ["fixture-retention-missing"], nativeAddresses: ["192.0.2.10"],
+            nativeTargetSids: ["S-1-0-0"], nativeFailureSubStatus: "0xc0000064");
+
+        await using (var retention = await owner.BeginTransactionAsync(ct))
+        {
+            await PostCollectionPostgres.Sql(owner, """
+                select public.advance_hot_processing_retention548(
+                    date_trunc('day', statement_timestamp()) - interval '14 days')
+                """, ct);
+            var error = await Assert.ThrowsAsync<PostgresException>(() =>
+                ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct));
+            Assert.Equal(PostgresErrorCodes.LockNotAvailable, error.SqlState);
+            await retention.CommitAsync(ct);
+        }
+
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+        await using var count = new NpgsqlCommand("select sum(attempts)::bigint from public.failed_logon_counts", owner);
+        Assert.Equal(1L, await count.ExecuteScalarAsync(ct));
+        await fixture.AssertNoSqlErrorsAsync(ct, allowLockTimeout: true);
+    }
+
+    [Fact]
     public async Task Counted_sources_share_one_spray_and_known_account_failures_still_raise_brute()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -1150,19 +1179,24 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
 
     [Fact]
     [Trait("Kind", "Volume")]
-    public Task Synthetic_day_preserves_password_findings_and_eliminates_95_percent_of_failed_logon_rows() => CompareReplay(24);
+    public Task Synthetic_day_preserves_password_findings_and_eliminates_95_percent_of_failed_logon_rows() => CompareReplay(24, volume: true);
 
     [Fact]
-    public Task Synthetic_three_hours_preserve_password_findings_and_eliminate_95_percent_of_failed_logon_rows() => CompareReplay(3);
+    public Task Synthetic_three_hours_preserve_password_findings_and_eliminate_95_percent_of_failed_logon_rows() => CompareReplay(3, volume: false);
 
-    private async Task CompareReplay(int hours)
+    private async Task CompareReplay(int hours, bool volume)
     {
         var ct = TestContext.Current.CancellationToken;
         var start = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()).AddDays(-1);
         const int unknownPerKind = 375000, realFailures = 7000, endOfDay = 86400;
         int endOfReplay = hours * 3600;
-        var reference = await Replay(counted: false);
-        var candidate = await Replay(counted: true);
+        // The signed volume path uses process-wide configuration. The smaller
+        // replay starts at the retained-packet boundary and owns both clusters.
+        var replays = volume
+            ? new[] { await Replay(counted: false), await Replay(counted: true) }
+            : await Task.WhenAll(Replay(counted: false), Replay(counted: true));
+        var reference = replays[0];
+        var candidate = replays[1];
         Assert.Equal(reference.Spray, candidate.Spray);
         Assert.Equal(reference.ExistingBrute, candidate.ExistingBrute);
         Assert.NotEmpty(candidate.Spray);
@@ -1176,17 +1210,27 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
             await fixture.StartAsync(ct);
             if (!counted) await fixture.RollbackAfterAsync(534, ct);
             await using var owner = await fixture.Pg.OpenAsync(ct);
-            using var environment = new SemanticProducerPostgresTests.Admission();
-            await using var ingest = await AdDcImportPerformanceTests.VolumeIngest.CreateAsync(fixture, owner, environment, ct);
+            using var environment = volume ? new SemanticProducerPostgresTests.Admission() : null;
+            await using var ingest = environment is null ? null :
+                await AdDcImportPerformanceTests.VolumeIngest.CreateAsync(fixture, owner, environment, ct);
+            var fixtureAgent = ShortEventAdmissionPostgresTests.Agent;
+            const long fixtureServer = 900001;
+            if (ingest is null)
+                await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, fixtureAgent, fixtureAgent, fixtureServer,
+                    1, "dc.example.test", "Security", ct);
             await PostCollectionPostgres.Sql(owner,
                 "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
             await using var runtime = Runtime(fixture);
             await using var worker = await runtime.OpenAsync(ct);
-            int admitted = 0;
+            int admitted = 0, sequence = 0;
             int cursor = 0, next = 300;
-            for (; cursor < endOfReplay; cursor = next, next = Math.Min(endOfReplay, next + 900))
+            for (; cursor < endOfReplay; cursor = next,
+                 next = volume ? Math.Min(endOfReplay, next + 900) : (next / 3600 + 1) * 3600)
             {
-                var spray = Indices(unknownPerKind, cursor, next).Select(index =>
+                // Keep two sources continuous after the opening pass and preserve
+                // both real-account bursts at their original timestamps.
+                var spray = Indices(unknownPerKind, cursor, next).Where(index =>
+                    volume || index % 78 < 2 && (cursor == 0 || index / 78 % 3 == 0)).Select(index =>
                 {
                     int seconds = (int)((long)index * endOfDay / unknownPerKind);
                     int address = index % 78 + 1;
@@ -1194,12 +1238,12 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
                     return (At: At(index, unknownPerKind), Kind: 4625, Name: $"fixture-missing-{index / 78 % 41}",
                         Address: $"192.0.2.{address}", Station: "-");
                 });
-                await Admit(spray, accountId: 0);
-                var ntlm = Indices(unknownPerKind, cursor, next).Select(index =>
+                var ntlmIndices = Indices(unknownPerKind, cursor, next);
+                var ntlm = (volume ? ntlmIndices : ntlmIndices.Take(170)).Select(index =>
                     (At: At(index, unknownPerKind), Kind: 4776, Name: $"fixture-ntlm-missing-{index % 1100}",
                         Address: "-", Station: $"fixture-station-{index % 13}.example.test"));
-                await Admit(ntlm, accountId: 0);
-                var wrong = Indices(realFailures, cursor, next).Select(index =>
+                var wrongIndices = Indices(realFailures, cursor, next);
+                var wrong = (volume ? wrongIndices : wrongIndices.Take(1)).Select(index =>
                     (At: At(index, realFailures), Kind: 4625, Name: $"fixture-real-{index % 1100}",
                         Address: "192.0.2.200", Station: "-")).ToList();
                 if (cursor <= 3600 && next > 3621)
@@ -1211,6 +1255,15 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
                 if (cursor <= 7200 && next > 7230)
                     wrong.AddRange(Enumerable.Range(0, 30).Select(index =>
                         (start.AddSeconds(7200 + index), 4625, $"fixture-real-spray-{index}", "192.0.2.201", "-")));
+                if (volume)
+                {
+                    await Admit(spray, accountId: 0);
+                    await Admit(ntlm, accountId: 0);
+                }
+                else
+                {
+                    await Admit(spray.Concat(ntlm).OrderBy(row => row.At), accountId: 0);
+                }
                 await Admit(wrong.OrderBy(row => row.At), accountId: 1);
 
                 var scope = await Scope(worker, ct);
@@ -1250,10 +1303,29 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
             {
                 foreach (var packet in batch.Chunk(128))
                 {
-                    var events = packet.Select(row => new AdDcImportPerformanceTests.VolumeEvent(
-                        row.Kind, row.At, row.Name, row.Address, row.Station, accountId)).ToArray();
-                    await ingest.WriteAsync(events, "Security", ct);
-                    admitted += events.Length;
+                    if (ingest is not null)
+                    {
+                        var events = packet.Select(row => new AdDcImportPerformanceTests.VolumeEvent(
+                            row.Kind, row.At, row.Name, row.Address, row.Station, accountId)).ToArray();
+                        await ingest.WriteAsync(events, "Security", ct);
+                    }
+                    else
+                    {
+                        string sid = accountId == 0 ? "S-1-0-0" : "S-1-5-21-100000001-200000002-300000003-1001";
+                        var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+                            registered: (fixtureAgent, fixtureAgent, fixtureServer, 1),
+                            sequence: ++sequence, packetId: Guid.NewGuid(), firstRecordId: admitted + 1,
+                            eventKinds: packet.Select(row => row.Kind).ToArray(),
+                            nativeTimestamps: packet.Select(row => D.Stamp(row.At)).ToArray(),
+                            nativeAccounts: packet.Select(row => row.Name).ToArray(),
+                            nativeAddresses: packet.Select(row => row.Address).ToArray(),
+                            nativeWorkstations: packet.Select(row => row.Station).ToArray(),
+                            nativeTargetSids: Enumerable.Repeat(sid, packet.Length).ToArray(),
+                            nativeFailureSubStatus: accountId == 0 ? "0xc0000064" : "0xc000006a",
+                            nativeCredentialStatus: "0xc0000064");
+                        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+                    }
+                    admitted += packet.Length;
                 }
             }
         }

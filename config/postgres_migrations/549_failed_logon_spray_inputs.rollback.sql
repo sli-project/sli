@@ -1,4 +1,5 @@
 begin;
+set local lock_timeout='5s';
 select pg_advisory_xact_lock(hashtext('sli_failed_logon_spray_inputs549'));
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
