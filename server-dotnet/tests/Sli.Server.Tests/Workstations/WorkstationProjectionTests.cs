@@ -1,9 +1,31 @@
 using System.Text.Json.Nodes;
+using Sli.Server.InstallationSetup;
 using Sli.Server.Workstations;
 using Xunit;
 namespace Sli.Server.Tests.Workstations;
 public sealed class WorkstationProjectionTests
 {
+    [Theory]
+    [InlineData("2026-12-05T05:00:00Z", true)]
+    [InlineData("2026-12-07T13:00:00Z", true)]
+    [InlineData("2026-12-07T03:00:00Z", false)]
+    public void EnabledLogonRuleUsesSharedHoursWhenNoScopedHoursAreSet(string utc, bool outside)
+    {
+        var reference = Reference()["logons"]!.AsArray().OfType<JsonObject>()
+            .First(item => item["expected"]?["outside"]?.GetValue<bool>() == true);
+        var row = reference["row"]!.AsObject();
+        row["observed_at"] = utc;
+        row["observation"]!["facts"]!["logon_type"] = 2;
+        var station = reference["station"]!.AsObject();
+        var config = WorkstationEvaluators.ValidatePolicy("""{"version":1,"enabled":true,"policies":[]}""");
+        config["working_time"] = JsonNode.Parse(InstallationSettings.ResolveWorkingTime(null, "Asia/Bangkok"));
+
+        Assert.Equal(outside, WorkstationEvaluators.EvaluateLogon(row, station, config)!["outside"]!.GetValue<bool>());
+        config["enabled"] = false;
+        Assert.Null(WorkstationEvaluators.EvaluateLogon(row, station, config)!["outside"]);
+        Assert.Null(WorkstationEvaluators.EvaluateLogon(row, station, null)!["outside"]);
+    }
+
     [Fact]
     public void DisabledLogonRuleKeepsItsScheduleAndStopsEvaluatingIt()
     {
