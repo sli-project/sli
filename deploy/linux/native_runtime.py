@@ -528,7 +528,9 @@ def units(config):
             "[Service]\nType=oneshot\n" + ("RemainAfterExit=yes\n" if command == "ready" else "") +
             f"ExecStart=/usr/bin/python3 -I -B {HELPER} control {command}\n"
             "WorkingDirectory=/opt/sli/current\nTimeoutStartSec=12h\nUMask=0077\n"
-            "ReadWritePaths=/run/sli-native-host.lock /var/lib/sli/backup-status /run/sli\n"
+            "ReadWritePaths=/run/sli-native-host.lock /var/lib/sli/backup-status /run/sli\n" +
+            ("ReadWritePaths=/etc/sli/secrets -/var/lib/sli-ca-offline -/var/backups/sli/native\n"
+             if command == "health" else "") +
             "NoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\n" +
             clickhouse.SOCKET_SANDBOX +
             "".join(f"LoadCredential={s}:/etc/sli/secrets/{s}\n" for s in sorted(creds)))
@@ -904,6 +906,9 @@ def ready():
 def health():
     ready()
     from deploy.linux import native_host as host
+    from deploy.linux import native_install as install
+
+    install.refresh_live_tls(scheduled=True)
 
     config = configuration()
     directory = os.environ["CREDENTIALS_DIRECTORY"]

@@ -3,6 +3,8 @@
 import json
 import os
 import re
+import ssl
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,6 +17,7 @@ from deploy.linux import sli_secrets as subject
 from deploy.linux.sli_core.ca import IssuingCA
 
 ROOT = Path(__file__).resolve().parents[2]
+TLS_FILES = ('tls_ca', 'tls_certificate', 'tls_key')
 
 
 @pytest.fixture
@@ -196,6 +199,81 @@ def test_tls_generation_and_existing_bundle_validation(tmp_path, ownership):
     with pytest.raises(subject.SecretError, match='incomplete_bundle_restore_required'):
         subject.ensure(directory, names=names, tls_names=['127.0.0.1'])
     assert not (directory / 'tls_key').exists()
+
+
+def test_native_tls_keeps_ca_key_offline_and_reissues_for_browser_names(tmp_path, ownership):
+    directory, offline = tmp_path / 'secrets', tmp_path / 'offline'
+    subject.ensure(directory, names=TLS_FILES, tls_names=['192.0.2.10'], offline_root_dir=offline)
+    assert {path.name for path in directory.iterdir()} == set(TLS_FILES)
+    assert {path.name for path in offline.iterdir()} == {'tls_ca_key'}
+    if os.name != 'nt':
+        assert offline.stat().st_mode & 0o777 == 0o700
+        assert (offline / 'tls_ca_key').stat().st_mode & 0o777 == 0o600
+    before = {name: (directory / name).read_bytes() for name in TLS_FILES}
+    names = ['sli', 'sli-test.example.invalid', '192.0.2.10']
+    assert subject.renew_tls(directory, names, offline_root_dir=offline)
+    after = {name: (directory / name).read_bytes() for name in TLS_FILES}
+    assert after['tls_ca'] == before['tls_ca']
+    assert after['tls_key'] != before['tls_key']
+    assert after['tls_certificate'] != before['tls_certificate']
+    for name in names:
+        subject._strict_tls(after, hostname=name)
+    with pytest.raises(ssl.SSLCertVerificationError):
+        subject._strict_tls(after, hostname='other.example.test')
+
+
+@pytest.mark.parametrize('days_left, renewed', [(29, True), (30, True), (31, False)])
+def test_tls_renewal_window(tmp_path, ownership, days_left, renewed):
+    directory, offline = tmp_path / 'secrets', tmp_path / 'offline'
+    names = ['sli']
+    subject.ensure(directory, names=TLS_FILES, tls_names=names, offline_root_dir=offline)
+    certificate = directory / 'tls_certificate'
+    before = certificate.read_bytes()
+    expires = x509.load_pem_x509_certificate(before).not_valid_after_utc
+    assert subject.renew_tls(directory, names, offline_root_dir=offline,
+                             now=expires - timedelta(days=days_left)) is renewed
+    assert (certificate.read_bytes() != before) is renewed
+
+
+def test_tls_renewal_without_ca_key_changes_nothing(tmp_path, ownership):
+    directory, offline = tmp_path / 'secrets', tmp_path / 'offline'
+    subject.ensure(directory, names=TLS_FILES, tls_names=['192.0.2.10'])
+    before = {name: (directory / name).read_bytes() for name in TLS_FILES}
+    with pytest.raises(subject.SecretError, match='tls_ca_key_missing'):
+        subject.renew_tls(directory, ['sli'], offline_root_dir=offline,
+                          now=datetime.now(timezone.utc))
+    assert {name: (directory / name).read_bytes() for name in TLS_FILES} == before
+    assert not offline.exists()
+
+
+def test_tls_renewal_replays_interrupted_publication_before_activation(tmp_path, ownership, monkeypatch):
+    directory, offline = tmp_path / 'secrets', tmp_path / 'offline'
+    subject.ensure(directory, names=TLS_FILES, tls_names=['localhost'], offline_root_dir=offline)
+    ca = (directory / 'tls_ca').read_bytes()
+    publish = subject._publish
+
+    def interrupted(path, body, **options):
+        if path.name == 'tls_certificate':
+            raise OSError('synthetic interruption')
+        publish(path, body, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subject, '_publish', interrupted)
+        with pytest.raises(OSError, match='synthetic interruption'):
+            subject.renew_tls(directory, ['sli'], offline_root_dir=offline, activate=lambda: pytest.fail('partial pair'))
+
+    expected_key = (directory / 'tls_key').read_bytes()
+    active = []
+
+    def activate():
+        material = {name: (directory / name).read_bytes() for name in TLS_FILES}
+        subject._strict_tls(material, hostname='sli')
+        active.append(material)
+
+    assert subject.renew_tls(directory, ['sli'], offline_root_dir=offline, activate=activate)
+    assert [row['tls_key'] for row in active] == [expected_key]
+    assert active[0]['tls_ca'] == ca
+    assert not (offline / subject.TLS_PENDING).exists()
 
 
 def test_tls_mismatched_key_refused_without_creating_password(tmp_path, ownership):

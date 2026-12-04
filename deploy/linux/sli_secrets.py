@@ -33,6 +33,8 @@ from deploy.linux.sli_core.notification_secrets import (
 )
 
 MANIFEST = Path(__file__).with_name('secrets-manifest.json')
+TLS_CA_KEY = 'tls_ca_key'
+TLS_PENDING = 'tls_leaf_pending'
 MAX_BYTES = 1024 * 1024
 AGENT_FILE_SETTINGS = {'agent_root_certificate': 'SLI_AGENT_CA_ROOT_CERT_FILE',
                        'agent_issuer_certificate': 'SLI_AGENT_CA_ISSUER_CERT_FILE',
@@ -330,7 +332,7 @@ def _pem(value):
                                serialization.NoEncryption()).rstrip(b'\n')
 
 
-def _tls_bundle(names):
+def _tls_sans(names):
     if not names:
         raise SecretError('tls: names_required_for_initial_generation')
     sans = []
@@ -339,12 +341,21 @@ def _tls_bundle(names):
             sans.append(x509.IPAddress(ipaddress.ip_address(name)))
         except ValueError:
             sans.append(x509.DNSName(name))
-    ca_key, key = ec.generate_private_key(ec.SECP384R1()), ec.generate_private_key(ec.SECP384R1())
-    ca = _certificate(ca_key, 'SLI TLS CA', ca=True, eku=ExtendedKeyUsageOID.SERVER_AUTH,
-                      days=3650, path_length=0)
+    return sans
+
+
+def _tls_leaf(ca, ca_key, sans):
+    key = ec.generate_private_key(ec.SECP384R1())
     cert = _certificate(key, 'SLI server', ca=False, signer=ca_key, issuer=ca.subject,
                         eku=ExtendedKeyUsageOID.SERVER_AUTH, days=365, sans=sans)
-    return {'tls_ca': _pem(ca), 'tls_certificate': _pem(cert), 'tls_key': _pem(key)}
+    return {'tls_certificate': _pem(cert), 'tls_key': _pem(key)}
+
+
+def _tls_bundle(names, *, ca_key=None):
+    ca_key = ca_key or ec.generate_private_key(ec.SECP384R1())
+    ca = _certificate(ca_key, 'SLI TLS CA', ca=True, eku=ExtendedKeyUsageOID.SERVER_AUTH,
+                      days=3650, path_length=0)
+    return {'tls_ca': _pem(ca), **_tls_leaf(ca, ca_key, _tls_sans(names))}
 
 
 def _agent_bundle():
@@ -357,7 +368,7 @@ def _agent_bundle():
             'agent_issuer_certificate': _pem(issuer), 'agent_issuer_key': _pem(key)}, _pem(root_key)
 
 
-def _strict_tls(material):
+def _strict_tls(material, *, hostname=None):
     """Perform an in-memory OpenSSL handshake before publishing any files."""
     with tempfile.TemporaryDirectory(prefix='sli-tls-check-') as temporary:
         certificate, key = Path(temporary) / 'certificate', Path(temporary) / 'key'
@@ -368,9 +379,9 @@ def _strict_tls(material):
         server.load_cert_chain(certificate, key)
         client = ssl.create_default_context(cadata=material['tls_ca'].decode('ascii'))
         client.verify_flags |= ssl.VERIFY_X509_STRICT
-        client.check_hostname = False
+        client.check_hostname = hostname is not None
         client_in, client_out, server_in, server_out = (ssl.MemoryBIO() for _ in range(4))
-        peers = (client.wrap_bio(client_in, client_out, server_side=False),
+        peers = (client.wrap_bio(client_in, client_out, server_side=False, server_hostname=hostname),
                  server.wrap_bio(server_in, server_out, server_side=True))
         done = [False, False]
         for _ in range(20):
@@ -477,6 +488,71 @@ def _publish(path, body, *, offline=False, replace=False):
         temporary.unlink(missing_ok=True)
 
 
+def _offline_directory(directory, offline_root_dir):
+    offline = Path(offline_root_dir)
+    if offline.resolve().is_relative_to(directory.resolve()):
+        raise SecretError('offline_root_directory_must_be_separate')
+    return offline
+
+
+def tls_ca_key_path(directory, offline_root_dir):
+    offline = _offline_directory(directory, offline_root_dir)
+    if _exists(offline):
+        _check_path(offline, directory=True, offline=True)
+    path = offline / TLS_CA_KEY
+    if not _exists(path):
+        raise SecretError('tls_ca_key_missing')
+    _check_path(path, offline=True)
+    return path
+
+
+def renew_tls(directory, names, *, offline_root_dir, now=None, activate=None):
+    """Renew under the native operation lock. Keep the pending pair until activation succeeds."""
+    if os.name != 'nt' and os.geteuid() != 0:
+        raise SecretError('linux_root_required')
+    directory = Path(directory)
+    ca_path = tls_ca_key_path(directory, offline_root_dir)
+    pending = ca_path.with_name(TLS_PENDING)
+    _check_path(directory, directory=True)
+    for name in ('tls_ca', 'tls_certificate', 'tls_key'):
+        _check_path(directory / name)
+    ca_body = _read(directory / 'tls_ca', 'tls_ca')
+    wanted = set(_tls_sans(names))
+    now = now or datetime.now(timezone.utc)
+
+    def current(certificate):
+        cert = x509.load_pem_x509_certificate(certificate)
+        extensions = cert.extensions
+        try:
+            sans = set(extensions.get_extension_for_class(x509.SubjectAlternativeName).value)
+        except x509.ExtensionNotFound:
+            return False
+        return sans == wanted and cert.not_valid_before_utc <= now < cert.not_valid_after_utc - timedelta(days=30)
+
+    staged = _exists(pending)
+    if staged:
+        _check_path(pending, offline=True)
+        certificate, key = _read(pending, TLS_PENDING).split(b'\x00')
+        material = {'tls_ca': ca_body, 'tls_certificate': certificate, 'tls_key': key}
+        _validate_bundles(material, load_manifest())
+    else:
+        certificate = _read(directory / 'tls_certificate', 'tls_certificate')
+        if current(certificate):
+            return False
+    if not staged or not current(certificate):
+        ca = x509.load_pem_x509_certificate(ca_body)
+        ca_key = serialization.load_pem_private_key(_read(ca_path, TLS_CA_KEY), password=None)
+        material = {'tls_ca': ca_body, **_tls_leaf(ca, ca_key, _tls_sans(names))}
+        _validate_bundles(material, load_manifest())
+        _publish(pending, material['tls_certificate'] + b'\x00' + material['tls_key'], offline=True, replace=staged)
+    for name in ('tls_key', 'tls_certificate'):
+        _publish(directory / name, material[name], replace=True)
+    if activate is not None:
+        activate()
+    pending.unlink()
+    return True
+
+
 def ensure(directory, *, names=None, imports=None, tls_names=None, offline_root_dir=None, replace=False):
     manifest = load_manifest()
     selected = list(names) if names is not None else [name for name, spec in manifest.items()
@@ -555,7 +631,7 @@ def ensure(directory, *, names=None, imports=None, tls_names=None, offline_root_
             material[name] = pending[name] = _read(Path(imports[name]), name)
         elif manifest[name]['kind'] == 'password':
             material[name] = pending[name] = secrets.token_urlsafe(48).encode('ascii')
-    root_key = None
+    offline_keys = {}
     for group in ('tls', 'agents'):
         members = {name for name, spec in manifest.items() if spec['group'] == group}
         requested = members & set(selected)
@@ -563,25 +639,28 @@ def ensure(directory, *, names=None, imports=None, tls_names=None, offline_root_
             continue
         if requested != members or members & material.keys():
             raise SecretError(f'{group}: incomplete_bundle_restore_required')
-        if group == 'tls':
-            bundle = _tls_bundle(tls_names)
-        else:
-            if offline_root_dir is None:
-                raise SecretError('agents: offline_root_directory_required')
-            offline = Path(offline_root_dir)
-            if offline.resolve() == directory.resolve() or offline.resolve().is_relative_to(directory.resolve()):
-                raise SecretError('agents: offline_root_directory_must_be_separate')
+        if group == 'agents' and offline_root_dir is None:
+            raise SecretError('agents: offline_root_directory_required')
+        if offline_root_dir is not None:
+            offline = _offline_directory(directory, offline_root_dir)
             _directory(offline, offline=True)
-            if _exists(offline / 'agent_root_key'):
-                raise SecretError('agents: incomplete_bundle_restore_required')
-            bundle, root_key = _agent_bundle()
+            offline_name = TLS_CA_KEY if group == 'tls' else 'agent_root_key'
+            if _exists(offline / offline_name):
+                raise SecretError(f'{group}: incomplete_bundle_restore_required')
+        if group == 'tls':
+            ca_key = ec.generate_private_key(ec.SECP384R1()) if offline_root_dir is not None else None
+            bundle = _tls_bundle(tls_names, ca_key=ca_key)
+            if ca_key is not None:
+                offline_keys[TLS_CA_KEY] = _pem(ca_key)
+        else:
+            bundle, offline_keys['agent_root_key'] = _agent_bundle()
         material.update(bundle)
         pending.update(bundle)
     for name, body in material.items():
         _validate(name, manifest[name], body)
     _validate_bundles(material, manifest)
-    if root_key is not None:
-        _publish(offline / 'agent_root_key', root_key, offline=True)
+    for name, body in offline_keys.items():
+        _publish(offline / name, body, offline=True)
     for name, body in pending.items():
         _publish(directory / name, body, offline=name == MASTER_KEY_REF, replace=replace and name in imports)
     return len(pending)
