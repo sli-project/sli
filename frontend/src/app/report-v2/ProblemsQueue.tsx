@@ -465,7 +465,12 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     (key !== "owner" || showAssignment) && (key !== "evidence" || rows.some((row) => row.evidence !== null)));
   const count = incomplete ? null : result?.filtered_count;
   const totalPages = typeof count === "number" ? Math.max(1, Math.ceil(count / size)) : null;
+  const viewFilters = <FilterChips label={t("problems.queue.views")} value={view}
+    items={views.map((item) => ({ key: item, label: t(`problems.queue.view.${item}`),
+      count: asCount(counts[item]) === null ? undefined : formatNumber(Number(counts[item])) }))}
+    onChange={changeView}/>;
   const controls = !denied ? <>
+    {startScreen && viewFilters}
     <form className="sli-ds-list-filters sli-ds-list-toolbar" onSubmit={(event) => { event.preventDefault(); changeFilter("q", draft.trim()); }}>
       {definition.params.some(({ key }) => key === "q") ? <input aria-label={t("problems.queue.search")} type="search" maxLength={256} placeholder={t("problems.queue.search")} value={draft} onChange={(event) => { setDraft(event.target.value); if (!event.target.value) { changeFilter("q", ""); } }}/> : null}
       <Select label={t("problems.queue.severity")} value={severity} onChange={(value) => changeFilter("severity", value)}
@@ -476,10 +481,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
             ...[...names].filter((name) => name && name !== "-").sort().map((name) => ({ value: name, label: name }))]}/>
       </div> : null}
 
-      <FilterChips label={t("problems.queue.views")} value={view}
-        items={views.map((item) => ({ key: item, label: t(`problems.queue.view.${item}`),
-          count: asCount(counts[item]) === null ? undefined : formatNumber(Number(counts[item])) }))}
-        onChange={changeView}/>
+      {!startScreen && viewFilters}
       <Checkbox checked={fold} onChange={(event) => {
         const next = event.target.checked;
         route.delete("fold");
@@ -678,8 +680,9 @@ function useProblemEvidence(id: number, domain: string, zone: string, enabled = 
     }, initialPageParam: null as string | null, getNextPageParam: (page) => page.has_more ? page.next_cursor : null });
 }
 
-function eventHref(value: unknown) {
-  const id = asCount(value);
+function eventHref(row: RecordRow) {
+  if (row.event_link_available === false) return undefined;
+  const id = asCount(row.event_db_id);
   return id && id > 0 ? `/app/events/${id}` : undefined;
 }
 
@@ -702,7 +705,7 @@ function EvidenceTable({ evidence, zone, headingId }: {
       const title = code === "4776" ? t("problems.queue.credentialsChecked")
         : code === "4624" ? t("home.event.4624") : eventSemanticText(asText(row.event_title_code), "");
       const label = [title || (code === "4625" ? t("home.event.4625") : ""), code].filter(Boolean).join(" · ");
-      if (row.event_record_id == null && !eventHref(row.event_db_id)) return label;
+      if (row.event_record_id == null && !eventHref(row)) return label;
       const id = key(row);
       return <Button variant="ghost" aria-expanded={id === expandedEvent}
         onClick={() => setExpandedEvent(id === expandedEvent ? null : id)}>{label}</Button>;
@@ -713,8 +716,10 @@ function EvidenceTable({ evidence, zone, headingId }: {
   const columns: TableColumn<RecordRow>[] = card ? cardColumns.filter(({ key }) =>
     key !== "from" || events.some((row) => hostText(row.source))) : [
     timeColumn,
-    { key: "code", label: t("problems.queue.code"), render: (row) => row.event_id == null ? EMPTY_VALUE : eventHref(row.event_db_id)
-      ? <a href={eventHref(row.event_db_id)}>{String(row.event_id)}</a> : String(row.event_id) },
+    { key: "code", label: t("problems.queue.code"), render: (row) => {
+      const href = eventHref(row);
+      return row.event_id == null ? EMPTY_VALUE : href ? <a href={href}>{String(row.event_id)}</a> : String(row.event_id);
+    } },
     { key: "source", label: t("problems.queue.source"), value: (row) => asText(row.hostname) || asText(row.channel) },
   ];
   const loadFailed = t(card ? "problems.queue.eventsFailed" : "problems.queue.evidenceFailed");
@@ -733,7 +738,7 @@ function EvidenceTable({ evidence, zone, headingId }: {
         { label: t("problems.queue.windowsRecord"), value: row.event_record_id == null ? EMPTY_VALUE : String(row.event_record_id) },
         ...(row.account_raw ? [{ label: t("problems.queue.account"), value: hostText(row.account_raw) }] : []),
       ]}/>
-      {eventHref(row.event_db_id) ? <a href={eventHref(row.event_db_id)}>{t("problems.queue.original")}</a> : null}
+      {eventHref(row) ? <a href={eventHref(row)}>{t("problems.queue.original")}</a> : <span>{EMPTY_VALUE}</span>}
     </> : null : undefined}
     showFooter={false}/>}
     {snapshots.map((row) => <SecurityProblemAclEvidence key={key(row)} row={row}/>)}
@@ -773,7 +778,7 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
   const evidence = useProblemEvidence(row.id, domain, zone, canEvidence, openEntity);
   const options = new URLSearchParams({ finding: String(row.id), ...(domain ? { domain } : {}), hide_open_problem_evidence: "off" });
   const eventRows = evidence.data?.pages[0]?.items.filter((item) => item.storage_kind !== "file_audit_snapshot");
-  const event = eventRows?.find((item) => eventHref(item.event_db_id));
+  const event = eventRows?.find((item) => asCount(item.event_db_id));
   const firstAt = asText(eventRows?.[0]?.time_created_utc) || row.attack?.first || row.first;
   const first = timeLabel(firstAt, zone, true);
   const last = timeLabel(row.attack?.last || row.last, zone, true);

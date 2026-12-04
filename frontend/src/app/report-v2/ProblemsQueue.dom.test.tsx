@@ -112,6 +112,19 @@ it("keeps the grouping switch with the queue filters and restores it from the UR
   await screen.findByRole("link", { name: "Repeated sign-in failures" });
 });
 
+it("keeps copied observations and the journal available after the original event expires", async () => {
+  const user = userEvent.setup();
+  renderQueue();
+  vi.mocked(api.reportV2Detail).mockResolvedValue(page([{ ...evidence, event_link_available: false }]));
+  await user.click(await screen.findByRole("link", { name: "Password spray" }));
+  const panel = within(await problemPage("Password spray · 192.0.2.28 · 12 accounts · 64 attempts"));
+  await user.click(await panel.findByRole("button", { name: "Failed logon · 4625" }));
+  expect(panel.getByText("120519")).toBeTruthy();
+  expect(panel.getAllByText("—").length).toBeGreaterThan(0);
+  expect(panel.queryByRole("link", { name: t("problems.queue.original") })).toBeNull();
+  expect(panel.getByRole("link", { name: "Open in event journal" }).getAttribute("href")).toContain("finding=41");
+});
+
 it("shows the file episode response without an empty journal events section", async () => {
   const user = userEvent.setup();
   const title = "Mass file changes · Files · 110 files in 1 min";

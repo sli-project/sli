@@ -95,6 +95,9 @@ it("states tab shows confirmed states and otherwise says what builds them", asyn
   const state = { state_type: "account.access", status: "disabled", projection_status: "normal" as const, observed_at_utc: "2026-09-10T12:00:00Z", evidence_event_db_id: 99, rule_id: "r1", rule_version: "1", summary: "Учётная запись отключена" };
   const filled = await render("states", workspace({ current_states: [state] }), v4([]));
   expect(filled).toContain("Учётная запись отключена");
+  const retired = await render("states", workspace({ current_states: [{ ...state, event_link_available: false }] }), v4([]));
+  expect(retired).toContain("Учётная запись отключена");
+  expect(retired).not.toContain("/app/events/99");
   const empty = await render("states", workspace(), v4([]));
   expect(empty).toContain('data-state="empty"');
   expect(empty).toContain("строятся правилами из событий");

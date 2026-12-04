@@ -1794,6 +1794,7 @@ export type EntityCurrentState = {
   projection_status: "normal" | "unknown" | "conflict";
   observed_at_utc?: string | null;
   evidence_event_db_id: number;
+  event_link_available?: boolean;
   rule_id?: string | null;
   rule_version?: string | null;
   summary?: string | null;

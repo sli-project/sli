@@ -341,8 +341,10 @@ for (const screen of screens) {
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(`/app/report/${screen.key}${screen.key === 'ad.computers.v6' ? '?tab=checks' : ''}`);
     const definition = definitions.get(screen.key)!;
-    const title = screen.key === 'ad.infrastructure' ? 'Состояние AD' : definition.title;
+    const isProblems = screen.key === 'security.problems';
+    const title = isProblems ? 'Проблемы' : screen.key === 'ad.infrastructure' ? 'Состояние AD' : definition.title;
     await expect(page.locator('main').getByRole('heading', { level: 1 })).toHaveText(title, { timeout: 30_000 });
+    if (isProblems) await expect(page).toHaveURL(/\/app\/(?:\?|$)/);
     // Computer checks have hidden object-preview tables inside each closed row.
     const rows = screen.key === 'ad.computers.v6' ? '.sli-ds-review-list__item' : 'tbody tr:not([data-group])';
     const isGpo = screen.key === 'ad.gpo.v2';
@@ -351,7 +353,8 @@ for (const screen of screens) {
     const policiesPanel = page.getByRole('tabpanel', { name: 'Политики', exact: true });
     const list = isUsers ? page.getByRole('table', { name: 'Требуют проверки', exact: true })
       : isGpo ? policiesPanel.getByRole('table', { name: definition.title, exact: true })
-      : isAdState ? page.getByRole('table', { name: 'Параметры', exact: true }) : page.locator('main');
+      : isAdState ? page.getByRole('table', { name: 'Параметры', exact: true })
+      : isProblems ? page.getByRole('table', { name: title, exact: true }) : page.locator('main');
     await expect(list.locator(rows)).toHaveCount(isGpo || isUsers || isAdState ? 50 : 60);
     await page.evaluate(async () => {
       await document.fonts.ready;
@@ -390,11 +393,11 @@ for (const screen of screens) {
       await expect(finalOnFirst).toHaveCount(1);
       await expect(firstOnNext).toHaveCount(0);
     }
-    if (screen.key === 'security.problems') {
+    if (isProblems) {
       expect(measurements.horizontalOverflow).toBe(false);
       const scroll = page.locator('main .sli-ds-table__scroll').first();
       expect(await scroll.evaluate(box => box.scrollWidth - box.clientWidth)).toBeLessThanOrEqual(1);
-      const first = page.locator('main').locator(rows).first();
+      const first = list.locator(rows).first();
       const title = 'Изменены настройки учётной записи';
       await first.getByRole('link', { name: new RegExp(`^${title}`) }).first().click();
       const detail = page.locator('main');
