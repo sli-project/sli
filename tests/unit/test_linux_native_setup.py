@@ -1101,6 +1101,44 @@ def test_install_resumes_failed_first_start_without_reset(first_start_install, l
     assert calls.index('healthy') < calls.index('recovery-saved') < calls.index(['systemctl', 'enable', 'sli.target'])
 
 
+def test_reinstall_stages_certificate_under_existing_operation_lock(first_start_install, monkeypatch, capsys):
+    from contextlib import contextmanager
+
+    from deploy.linux import native_host
+
+    state, calls, control = first_start_install
+    control['fail'] = False
+    install.configure('beta')
+    calls.clear()
+    host_locked = False
+
+    @contextmanager
+    def administrative_lock():
+        nonlocal host_locked
+        assert not host_locked
+        host_locked = True
+        try:
+            yield
+        finally:
+            host_locked = False
+
+    def stage():
+        assert host_locked
+        calls.append('stage-tls')
+        return 'staged'
+
+    monkeypatch.setattr(native_host, 'administrative_lock', administrative_lock)
+    monkeypatch.setattr(install, 'backup_schedule', lambda: 'disabled')
+    monkeypatch.setattr(install, 'certificate_operation_lock', lambda: pytest.fail('operation lock already held'))
+    monkeypatch.setattr(install, 'refresh_tls', stage)
+
+    install.configure('beta', operation_locked=True)
+
+    assert calls.index('stop-writers') < calls.index('stage-tls') < calls.index('api-ready')
+    assert json.loads((state / 'package-install.json').read_text())['status'] == 'configured'
+    assert install.TLS_ROLLOVER_NOTICE in capsys.readouterr().out
+
+
 def test_install_refuses_resume_after_owner_activation(first_start_install):
     state, calls, control = first_start_install
     with pytest.raises(RuntimeError, match='synthetic_first_start_failure'):

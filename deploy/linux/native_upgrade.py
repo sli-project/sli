@@ -990,7 +990,7 @@ def reuse_existing(candidate):
         previous, _ = preflight()
         if previous == root:
             # Same release retry repeats acceptance only, never bootstrap or SQL.
-            install.configure_guarded(candidate)
+            install.configure_guarded(candidate, operation_locked=True)
             return
     version = package_metadata(root)['version']
     for path in TRANSACTIONS.iterdir():
@@ -1612,12 +1612,11 @@ def restore_agents_unit(recovery):
 
 
 def refresh_server_certificate():
-    from deploy.linux import native_host as host, native_install as install
+    from deploy.linux import native_install as install
 
     # The coordinator holds the backup operation lock and has fenced the API.
-    with host.administrative_lock():
-        if install.refresh_tls() == 'staged':
-            print(install.TLS_ROLLOVER_NOTICE, flush=True)
+    if install.refresh_tls() == 'staged':
+        print(install.TLS_ROLLOVER_NOTICE, flush=True)
 
 
 def activate(journal, candidate):

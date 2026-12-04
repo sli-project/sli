@@ -101,7 +101,7 @@ def setup_deadline():
         yield
 
 
-def configure_guarded(release):
+def configure_guarded(release, *, operation_locked=False):
     """A timed out reinstall may restart only the same accepted, unchanged DB.
 
     Setup verifies the saved intent before retrying first start. Schema-changing
@@ -118,7 +118,7 @@ def configure_guarded(release):
             previous = receipt
     try:
         with setup_deadline():
-            configure(release)
+            configure(release, operation_locked=operation_locked)
     except operations().OperationTimeout:
         if previous is not None:
             from deploy.linux import native_runtime as runtime, native_upgrade
@@ -439,19 +439,25 @@ def tls_rollover_ready(sha256):
 
 
 @contextmanager
-def certificate_lock():
-    from deploy.linux import native_backup, native_host as host
+def certificate_operation_lock():
+    from deploy.linux import native_backup
     from deploy.linux.native_upgrade import operation_lock
 
-    with ExitStack() as locks:
-        try:
-            native_backup.ROOT.lstat()
-        except FileNotFoundError:
-            # The administrative lock also exists before backup storage is set up.
-            pass
-        else:
-            locks.enter_context(operation_lock(native_backup.ROOT))
-        locks.enter_context(host.administrative_lock())
+    try:
+        native_backup.ROOT.lstat()
+    except FileNotFoundError:
+        # The administrative lock also exists before backup storage is set up.
+        yield
+    else:
+        with operation_lock(native_backup.ROOT):
+            yield
+
+
+@contextmanager
+def certificate_lock():
+    from deploy.linux import native_host as host
+
+    with certificate_operation_lock(), host.administrative_lock():
         yield
 
 
@@ -695,7 +701,7 @@ def wait_health(*, check_services=None):
                 time.sleep(30)
 
 
-def configure(release):
+def configure(release, *, operation_locked=False):
     from deploy.linux import native_host as host
     from deploy.linux import native_runtime as runtime
 
@@ -811,7 +817,11 @@ def configure(release):
             if not resuming:
                 runtime.stop_writers()
                 command(["systemctl", "stop", "sli-ready.service"])
-                with certificate_lock():
+                with ExitStack() as locks:
+                    if not operation_locked:
+                        locks.enter_context(certificate_operation_lock())
+                    locks.enter_context(host.administrative_lock())
+                    runtime.no_transaction()
                     if refresh_tls() == 'staged':
                         print(TLS_ROLLOVER_NOTICE, flush=True)
                         command(['systemctl', 'daemon-reload'])

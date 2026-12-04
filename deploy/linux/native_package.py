@@ -39,7 +39,7 @@ def write(root, name, body, mode=0o644):
 
 def control(root, name, version, depends, description):
     write(root, "DEBIAN/control", f"Package: {name}\nVersion: {version}\nArchitecture: amd64\n"
-          "Maintainer: SLI packaging <packages@example.invalid>\nSection: admin\nPriority: optional\n"
+          "Maintainer: Suvorov I. <suvorov2013@gmail.com>\nSection: admin\nPriority: optional\n"
           + (f"Depends: {depends}\n" if depends else "") + f"Description: {description}\n")
 
 
