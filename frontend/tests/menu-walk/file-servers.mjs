@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect as playwrightExpect } from '@playwright/test';
-import { redact, waitForVisibleLoadingToFinish } from './checks.mjs';
+import { redact, waitForTableViews, waitForVisibleLoadingToFinish } from './checks.mjs';
 
 const expect = playwrightExpect.configure({ timeout: 20_000 });
 const reportPath = tab => `/api/v2/reports/file-audit.${tab}/data`;
 const permissionsTitle = 'NTFS · Назначенные права';
 
 async function readResponse(page, step, path, action, accepts = () => true) {
+  await waitForTableViews(page);
   console.log(`menu-walk: FileServers ${step}; waiting for GET ${path}`);
   const observed = [];
   const observe = response => {
@@ -159,6 +160,7 @@ async function verifyFileServers(page, { url, directory, fixture }) {
     'The inventory must list the root from the current snapshot');
   await expect(page.getByRole('table', { name: 'Права', exact: true })
     .getByRole('button', { name: fixture.path, exact: true })).toBeVisible();
+  await waitForTableViews(page);
   await overviewTab.click();
   await expect(rootRow()).toHaveCount(1);
 
@@ -179,7 +181,7 @@ async function verifyFileServers(page, { url, directory, fixture }) {
   const actionRow = permissionChanges.locator('tbody > tr[data-clickable]');
   await expect(actionRow).toHaveCount(1);
   await expect(actionRow.getByRole('cell', { name: String(fixture.event_count), exact: true })).toBeVisible();
-  const savedRecords = await readResponse(page, 'check retained record availability', '/api/v1/events/batch', () => actionRow.click());
+  const savedRecords = await readResponse(page, 'check retained record availability', '/api/v1/events/batch', () => actionRow.press('Enter'));
   await expect(permissionChanges.locator('tbody > tr > td[colspan]')).toBeVisible();
   assert.deepEqual(savedRecords.body.items, [], 'The projected group has no independently available exact record');
   await expect(permissionChanges.getByRole('link', { name: 'Показать сохранённую запись', exact: true })).toHaveCount(0);

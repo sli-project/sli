@@ -59,8 +59,8 @@ internal sealed class AdSecurityQuery
         {
             if (q.selected.Contains(4719))
                 selection += " and case when event.event_id=4719 then public.sli_audit_apply421(event.id,event.time_created_utc) is null else true end";
-            if (q.selected.Any(id => id is 5136 or 5137 or 5141) && AdSecurity.OwnAuditGpo(config, r.Domain) is { } objectId)
-                selection += $" and (event.event_id not in (5136,5137,5141) or lower(trim(both '{{}}' from event.target)) is distinct from {q.Param(objectId.ToString())})";
+            if (q.selected.Any(id => AdSecurity.IsDirectoryChange(id)) && AdSecurity.OwnAuditGpo(config, r.Domain) is { } objectId)
+                selection += $" and (not event.event_id=any({q.Param(AdSecurity.DirectoryChangeEventIds)}) or lower(trim(both '{{}}' from event.target)) is distinct from {q.Param(objectId.ToString())})";
         }
         Identity("actor", actorSid, actorName);
         if (changes && f.Text("target_account") is {} account)
@@ -335,14 +335,14 @@ internal sealed class AdSecurityQuery
                     {selection} as matches_filter,
                     {auditProblem} as audit_problem_id,
                     case {category} end as change_view,
-                    case when event.event_id in (5136,5137,5141) then nullif(event.fields->>'ObjectDN','') end as directory_object,
-                    case when event.event_id in (5136,5137,5141) then event.target end as directory_target,
+                    case when event.event_id in ({string.Join(',', AdSecurity.DirectoryChangeEventIds)}) then nullif(event.fields->>'ObjectDN','') end as directory_object,
+                    case when event.event_id in ({string.Join(',', AdSecurity.DirectoryChangeEventIds)}) then event.target end as directory_target,
                     case when {actorSid} ~* '^S-1-[0-9]+(-[0-9]+)+$' and {actorSid}<>'S-1-0-0' then
                         case when {actorSid} in ('S-1-5-18','S-1-5-19','S-1-5-20') then server.id||':' else '' end || upper({actorSid})
                          when event.event_id=4740 and lower(split_part({actorName},chr(92),-1))=lower(split_part(server.hostname,'.',1)||'$')
                          then 'controller:'||server.id
                     end as initiator_key,
-                    case when event.event_id in (5136,5137,5141) then 'directory:'||lower(nullif(btrim(event.target,chr(123)||chr(125)),''))
+                    case when event.event_id in ({string.Join(',', AdSecurity.DirectoryChangeEventIds)}) then 'directory:'||lower(nullif(btrim(event.target,chr(123)||chr(125)),''))
                          when event.event_id=4719 then 'audit:'||server.id
                          when event.event_id=4739 then 'domain:'||event.domain_id
                          when {targetSid} ~* '^S-1-[0-9]+(-[0-9]+)+$' and {targetSid}<>'S-1-0-0' then upper({targetSid})

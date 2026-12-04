@@ -2138,13 +2138,24 @@
         ]
       },
       {
+        "key": "show_problem_attempts",
+        "label": "Show problem attempts",
+        "kind": "choice",
+        "hidden": true,
+        "options": [
+          { "value": "on", "label": "On" },
+          { "value": "off", "label": "Off" }
+        ]
+      },
+      {
         "key": "journal_part",
         "label": "Journal response",
         "kind": "choice",
         "hidden": true,
         "options": [
           { "value": "rows", "label": "Rows" },
-          { "value": "summary", "label": "Summary" }
+          { "value": "summary", "label": "Summary" },
+          { "value": "overview", "label": "Overview" }
         ]
       },
       {

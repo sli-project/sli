@@ -785,6 +785,8 @@ def lifecycle(tmp_path, monkeypatch):
     monkeypatch.setattr(install, "wait_api", lambda config: calls.append("api-ready"))
     monkeypatch.setattr(install, "wait_health", lambda: calls.append("workers-healthy"))
     monkeypatch.setattr(install, "backup_schedule", lambda: "enabled")
+    monkeypatch.setattr(native_backup, "ROOT", tmp_path / "backups" / "native")
+    monkeypatch.setattr(install, "OFFLINE_CA_DIRECTORY", tmp_path / "offline-ca")
     monkeypatch.setattr(native_backup, "configure", lambda: calls.append("backup-configured"))
     monkeypatch.setattr(native_upgrade, "save_recovery", lambda *args: calls.append("recovery-saved"))
     monkeypatch.setattr(host, "administrative_lock", nullcontext)

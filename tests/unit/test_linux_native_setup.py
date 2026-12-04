@@ -135,15 +135,49 @@ def test_runtime_cli_accepts_wildcard_without_using_it_as_health_destination(mon
                                       else 'https://[::1]:8443/api/health/ready')
 
 
-def test_setup_wildcard_keeps_name_and_resolved_ip_in_tls_names(monkeypatch):
+def test_setup_wildcard_keeps_name_and_local_ip_in_tls_names(monkeypatch):
     from deploy.linux import native_setup as setup
-    monkeypatch.setattr(setup.socket, 'getaddrinfo', lambda *args, **kwargs: [
-        (2, 1, 6, '', ('192.0.2.10', 443))])
+    monkeypatch.setattr(setup.socket, 'gethostname', lambda: 'invalid/hostname')
+    monkeypatch.setattr(setup.socket, 'getfqdn', lambda: 'invalid/fqdn')
+    monkeypatch.setattr(setup.host, 'run', lambda _: '192.0.2.10')
     site = setup.settings(server='sli.example.invalid', port=443, mode='docker')
     assert site['server_name'] == 'sli.example.invalid'
     assert site['bind'] == '0.0.0.0'
     assert setup.tls_names(site) == ['sli.example.invalid', '192.0.2.10', 'localhost', '127.0.0.1', '::1']
     assert ch.parse_site(setup.render_site(site)) == site
+
+
+def test_setup_keeps_unresolved_hostnames_and_extra_names(setup_host, monkeypatch, capsys):
+    setup, _, calls, _, path = setup_host
+    monkeypatch.setattr(setup.os, 'geteuid', lambda: 0, raising=False)
+    monkeypatch.setattr(setup, 'setup_lock', setup.host.administrative_lock)
+    monkeypatch.setattr(setup.socket, 'gethostname', lambda: 'sli-test')
+    monkeypatch.setattr(setup.socket, 'getfqdn', lambda: 'sli-test.example.invalid')
+    monkeypatch.setattr(setup.socket, 'getaddrinfo', lambda *_args, **_kwargs: pytest.fail('TLS SANs require no DNS'))
+    monkeypatch.setattr(setup.host, 'run', lambda _: '192.0.2.10 192.0.2.11')
+
+    assert setup.main(['--server', '192.0.2.10', '--name', 'sli', '--name', 'other.example.test']) == 0
+    site = ch.parse_site(path.read_text())
+    assert site['extra_names'] == ['sli', 'other.example.test']
+    command = next(call for call in calls if isinstance(call, list) and 'deploy.linux.sli_secrets' in call)
+    names = [command[i + 1] for i, arg in enumerate(command) if arg == '--tls-name']
+    assert names == ['192.0.2.10', 'sli-test', 'sli-test.example.invalid', '192.0.2.11',
+                     'localhost', '127.0.0.1', '::1', 'sli', 'other.example.test']
+    assert install.tls_provision_arguments(site) == command[command.index('--tls-name'):]
+    output = capsys.readouterr().out
+    for name in ('sli-test', 'sli-test.example.invalid', 'sli', 'other.example.test'):
+        assert f'https://{name}/app' in output
+
+
+@pytest.mark.parametrize('names, code', [(['bad/name'], 'native_site_server_name_invalid'),
+                                        (['sli'] * 21, 'native_site_extra_names_invalid')])
+def test_setup_rejects_invalid_extra_names_before_host_changes(setup_host, monkeypatch, capsys, names, code):
+    setup, _, calls, _, path = setup_host
+    monkeypatch.setattr(setup.os, 'geteuid', lambda: 0, raising=False)
+    monkeypatch.setattr(setup, 'setup_lock', setup.host.administrative_lock)
+    assert setup.main(['--server', '192.0.2.10', *[arg for name in names for arg in ('--name', name)]]) == 1
+    assert setup.diagnostics.MESSAGES[code] in capsys.readouterr().err
+    assert not calls and not path.exists()
 
 
 def test_setup_accepts_ip_only_and_noninteractive_flags():
@@ -260,6 +294,10 @@ def setup_host(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, 'configuration', lambda: {
         'health_url': 'https://127.0.0.1:443/api/health/ready'})
     monkeypatch.setattr(setup.host, 'administrative_lock', nullcontext)
+    monkeypatch.setattr(setup.host, 'run', lambda _: '192.0.2.10')
+    monkeypatch.setattr(setup.socket, 'gethostname', lambda: 'localhost')
+    monkeypatch.setattr(setup.socket, 'getfqdn', lambda: 'localhost')
+    monkeypatch.setattr(install, 'OFFLINE_CA_DIRECTORY', tmp_path / 'offline')
     def write(path, body, *args):
         if path.endswith('/tls-ca.crt'):
             return
@@ -430,29 +468,20 @@ def test_unresolved_explicit_name_falls_back_and_can_be_retried(setup_host, monk
 
 
 @pytest.mark.parametrize('bind', [None, '192.0.2.10'])
-def test_dns_failure_during_tls_preflight_refuses_writes_then_setup_accepts_ip(setup_host, monkeypatch, capsys, bind):
+def test_tls_provisioning_does_not_repeat_server_address_dns_lookup(setup_host, monkeypatch, bind):
     setup, args, calls, state, site = setup_host
     args.server, args.bind = 'sli.example.test', bind
 
-    resolved = iter([True, False])
+    lookups = []
 
     def unresolved(*args, **kwargs):
-        if next(resolved):
-            return [(2, 1, 6, '', ('192.0.2.10', 443))]
-        raise setup.socket.gaierror('synthetic resolver output')
+        lookups.append(args[0])
+        return [(2, 1, 6, '', ('192.0.2.10', 443))]
 
     monkeypatch.setattr(setup.socket, 'getaddrinfo', unresolved)
-    with pytest.raises(RuntimeError, match='native_setup_dns_failed') as caught:
-        setup.configure(args)
-    setup.diagnostics.failure(caught.value)
-    message = capsys.readouterr().err
-    assert 'sli.example.test' in message and 'sudo sli-setup --server <IP>' in message
-    assert 'synthetic resolver output' not in message
-    assert not site.exists() and not (state / 'host-prepared.json').exists()
-    assert calls == ['check-port']
-    args.server = '192.0.2.10'
     setup.configure(args)
     assert ch.parse_site(site.read_text())['server_name'] == args.server
+    assert lookups == ['sli.example.test']
 
 
 def test_foreign_systemd_units_are_named_and_left_intact_before_retry(setup_host, tmp_path, capsys):
@@ -600,6 +629,101 @@ def test_setup_fresh_then_repeat_preserves_site_and_never_reprovisions(setup_hos
     assert not any('ensure' in call for call in calls if isinstance(call, list))
 
 
+def test_setup_existing_routes_new_alias_to_renewal_and_leaves_legacy_site_unchanged(setup_host, capsys):
+    setup, args, calls, _, path = setup_host
+    setup.configure(args)
+    saved = path.read_bytes()
+    capsys.readouterr()
+    args.name = ['sli']
+    calls.clear()
+    setup.configure(args)
+    assert setup.install.LEGACY_TLS_NOTICE in capsys.readouterr().out
+    assert path.read_bytes() == saved
+    assert not any('refresh_live_tls' in ' '.join(call) for call in calls if isinstance(call, list))
+
+    offline = setup.install.OFFLINE_CA_DIRECTORY
+    offline.mkdir()
+    (offline / 'tls_ca_key').write_text('synthetic marker; never loaded by setup')
+    calls.clear()
+    setup.configure(args)
+    renewal = next(call for call in calls if isinstance(call, list) and 'refresh_live_tls' in ' '.join(call))
+    assert renewal[-1] == 'sli'
+    assert not any('ensure' in call for call in calls if isinstance(call, list))
+
+
+def test_health_schedule_checks_tls_once_daily_and_defers_during_upgrade(tmp_path, monkeypatch):
+    from contextlib import contextmanager, nullcontext
+    from types import SimpleNamespace
+
+    from deploy.linux import native_backup, native_host, native_upgrade
+
+    monkeypatch.setattr(install, 'STATE', tmp_path)
+    monkeypatch.setattr(runtime, 'RUN', tmp_path)
+    monkeypatch.setattr(install, 'trusted', lambda path: path.read_bytes())
+    monkeypatch.setattr(install, 'trusted_path', lambda path: path)
+    now = 1_800_000_000
+    monkeypatch.setattr(install, 'time', SimpleNamespace(time=lambda: now))
+
+    def atomic(path, body):
+        path.write_text(json.dumps(body))
+        os.utime(path, (now, now))
+
+    monkeypatch.setattr(install, 'atomic', atomic)
+    monkeypatch.setattr(runtime, 'no_transaction', lambda: None)
+    monkeypatch.setattr(native_backup, 'ROOT', tmp_path)
+    monkeypatch.setattr(native_host, 'administrative_lock', nullcontext)
+    (tmp_path / 'package-install.json').write_text('{"status":"configured"}')
+    busy = True
+
+    @contextmanager
+    def operation_lock(_):
+        if busy:
+            raise RuntimeError('native_upgrade_operation_busy')
+        yield
+
+    monkeypatch.setattr(native_upgrade, 'operation_lock', operation_lock)
+    checks = []
+    monkeypatch.setattr(install, 'refresh_tls', lambda **options: checks.append(options['activate']) or 'current')
+    assert install.refresh_live_tls(scheduled=True) == 'deferred'
+    busy = False
+    assert install.refresh_live_tls(scheduled=True) == 'current'
+    assert install.refresh_live_tls(scheduled=True) == 'current'
+    assert checks == [install.restart_api]
+    now += 86401
+    assert install.refresh_live_tls(scheduled=True) == 'current'
+    assert checks == [install.restart_api, install.restart_api]
+
+
+def test_live_tls_renews_without_backup_storage(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from deploy.linux import native_backup, native_host
+
+    backup_root = tmp_path / 'backup' / 'native'
+    monkeypatch.setattr(native_backup, 'ROOT', backup_root)
+    monkeypatch.setattr(runtime, 'no_transaction', lambda: None)
+    locked = False
+
+    @contextmanager
+    def administrative_lock():
+        nonlocal locked
+        locked = True
+        try:
+            yield
+        finally:
+            locked = False
+
+    def refresh(**options):
+        assert locked
+        assert options == {'aliases': ['sli.example.test'], 'activate': install.restart_api}
+        return 'renewed'
+
+    monkeypatch.setattr(native_host, 'administrative_lock', administrative_lock)
+    monkeypatch.setattr(install, 'refresh_tls', refresh)
+    assert install.refresh_live_tls(aliases=['sli.example.test']) == 'renewed'
+    assert not backup_root.parent.exists()
+
+
 def test_repeat_setup_waits_for_health_before_returning(setup_host, monkeypatch):
     setup, args, calls, _, _ = setup_host
     setup.configure(args)
@@ -723,7 +847,7 @@ def test_setup_dns_generates_tls_for_server_name_and_local_ip(setup_host, monkey
     setup.configure(args)
     provision = next(call for call in calls if isinstance(call, list) and 'deploy.linux.sli_secrets' in call)
     names = [provision[i + 1] for i, arg in enumerate(provision) if arg == '--tls-name']
-    assert names == ['sli.example.test', '192.0.2.10']
+    assert set(names) == {'sli.example.test', '192.0.2.10', 'localhost', '127.0.0.1', '::1'}
 
 
 def test_setup_does_not_select_clickhouse_for_new_install(setup_host):

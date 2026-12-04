@@ -70,10 +70,7 @@ def server_address(server, bind, port, *, report=True):
     if not ipaddress.ip_address(bind).is_unspecified:
         addresses = [ch.server_name(bind)]
     else:
-        local = sorted(map(ipaddress.ip_address, host.run(['hostname', '--all-ip-addresses']).split()),
-                       key=lambda address: address.version)
-        addresses = [str(address) for address in local if not (address.is_loopback or address.is_link_local
-                                                               or address.is_unspecified or address.is_multicast)]
+        addresses = ch.local_addresses(host.run)
     require(bool(addresses), 'native_setup_server_required')
 
     name = server or socket.getfqdn().lower().rstrip('.')
@@ -91,24 +88,8 @@ def server_address(server, bind, port, *, report=True):
     return addresses[0]
 
 
-def tls_names(site, *, saved=False):
-    name, bind = site.get('server_name', site['domain_fqdn']), site['bind']
-    names = [name]
-    try:
-        addresses = [str(ipaddress.ip_address(name))]
-    except ValueError:
-        addresses = sorted(resolved_addresses(name, site['https_port']), key=lambda address: (':' in address, address))
-        if not addresses:
-            remedy = f'Correct DNS so getent ahosts {name} succeeds, then rerun sudo sli-setup'
-            if not saved:
-                remedy += ', or find a local address with ip -brief address and rerun sudo sli-setup --server <IP>'
-            raise host.GuardError('native_setup_dns_failed', name, 'server name does not resolve', remedy)
-    if ipaddress.ip_address(bind).is_unspecified:
-        names.extend(addresses)
-        names.extend(['localhost', '127.0.0.1', '::1'])
-    else:
-        names.append(bind)
-    return list(dict.fromkeys(names))
+def tls_names(site):
+    return ch.tls_names(site, host.run)
 
 
 def render_site(site):
@@ -413,6 +394,7 @@ def saved_storage():
 
 
 def configure(args):
+    aliases = ch.extra_names(getattr(args, 'name', None) or [])
     operating_system = platform.freedesktop_os_release()
     require(operating_system.get('ID') == 'debian' and operating_system.get('VERSION_ID') == '13'
             and platform.machine() == 'x86_64', 'native_debian13_amd64_required')
@@ -474,7 +456,11 @@ def configure(args):
     python = manifest['python']
     env = install.environment()
     if not installed:
-        names = tls_names(site, saved=existing is not None)
+        if aliases:
+            configured_aliases = site.get('extra_names', [])
+            require(existing is None or configured_aliases == aliases, 'native_setup_configuration_conflict')
+            site['extra_names'] = aliases
+        names = tls_names(site)
         with host.administrative_lock():
             uuid = saved.get('uuid') if saved else args.uuid
             directory = saved.get('directory', host.DIRECTORY) if saved else args.directory
@@ -489,8 +475,7 @@ def configure(args):
                 machine.write('/etc/sli/site.toml', render_site(site))
         print('Preparing certificates and services / Подготовка сертификатов и служб…', flush=True)
         command([python, '-B', '-m', 'deploy.linux.sli_secrets', 'ensure', '--directory', str(install.SECRETS),
-                 '--agents', '--offline-root-dir', '/var/lib/sli-ca-offline',
-                 *[arg for name in names for arg in ('--tls-name', name)]],
+                 '--agents', '--offline-root-dir', str(install.OFFLINE_CA_DIRECTORY), *ch.tls_arguments(names)],
                 code='native_setup_secrets_failed', cwd=root, env=env)
         command(['/usr/sbin/sli-native-install', 'configure', release],
                 code='native_setup_install_failed', cwd=root, env=env)
@@ -500,6 +485,17 @@ def configure(args):
         receipt = json.loads(install.trusted(install.STATE / 'package-install.json'))
         require(receipt.get('site_sha256') == install.site_digest(site), 'native_setup_configuration_conflict')
         if receipt.get('status') == 'configured':
+            key = install.OFFLINE_CA_DIRECTORY / 'tls_ca_key'
+            result = 'legacy'
+            if key.exists() or key.is_symlink():
+                result = command([python, '-B', '-c',
+                                  'import sys; from deploy.linux.native_install import refresh_live_tls; '
+                                  'print(refresh_live_tls(aliases=sys.argv[1:]))', *aliases],
+                                 code='native_setup_tls_renewal_failed', cwd=root, env=env, timeout=None).strip()
+            if result == 'legacy':
+                print(SetupMenu().text(install.LEGACY_TLS_NOTICE,
+                      'Имена сертификата сервера в этой установке пока изменить нельзя. '
+                      'Будущее обновление переведёт её на обновляемый сертификат.'))
             command(['systemctl', 'start', 'sli.target'], code='native_setup_health_failed')
             command(['systemctl', 'start', 'sli-health.service'], code='native_setup_health_failed')
         else:
@@ -513,6 +509,15 @@ def configure(args):
     machine.write('/var/lib/sli/tls-ca.crt', ca, 0o644)
     browser_url = url(site) + '/app'
     print('SLI: ' + browser_url)
+    if not installed:
+        port = site['https_port']
+        for name in names:
+            try:
+                ipaddress.ip_address(name)
+            except ValueError:
+                address = f'https://{name}' + ('' if port == 443 else f':{port}') + '/app'
+                if address != browser_url:
+                    print('SLI: ' + address)
     wait_api()
     if getattr(args, 'web_console', False):
         enable_web_console(machine, site)
@@ -599,6 +604,7 @@ class SetupMenu:
         if self.russian:
             messages = {
                 'native_site_server_name_invalid': 'Укажите DNS-имя или IP без схемы, порта и пути.',
+                'native_site_extra_names_invalid': 'Укажите не более 20 дополнительных имён.',
                 'native_setup_server_required': 'Укажите доступный адрес сервера.',
                 'native_setup_dns_failed': 'Имя сервера не разрешается. Проверьте DNS или укажите IP.',
                 'native_site_port_invalid': 'Укажите целый номер порта от 1 до 65535.',
@@ -711,9 +717,7 @@ def setup_menu():
                 default_port = available_port(default_site, automatic=True, report=False)
 
                 def validate_server(value):
-                    address = server_address(value, default_site['bind'], default_port, report=False)
-                    tls_names(settings(server=address, port=default_port))
-                    return address
+                    return server_address(value, default_site['bind'], default_port, report=False)
 
                 def validate_port(value):
                     try:
@@ -733,6 +737,13 @@ def setup_menu():
                 port = menu.ask(t('HTTPS port', 'Порт HTTPS'), validate_port, draft.get('port', default_port))
                 draft.update(server=server, port=port)
                 flags.extend(['--server', server, '--port', str(port)])
+            aliases = menu.ask(t('Other names for this server (comma separated)',
+                                 'Другие имена этого сервера (через запятую)'),
+                               lambda value: ch.extra_names([item.strip() for item in value.split(',')]
+                                                            if value.strip() else []),
+                               ', '.join(draft.get('aliases', existing.get('extra_names', []) if existing else [])))
+            draft['aliases'] = aliases
+            flags.extend(arg for name in aliases for arg in ('--name', name))
             if saved is None:
                 option, value = menu_database(menu, machine, draft.get('directory'))
                 directory = host.MOUNT if option == '--uuid' else value
@@ -786,6 +797,7 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--server', help='Server hostname or IP, without scheme/port')
+    parser.add_argument('--name', action='append', help='Additional HTTPS hostname or IP (repeatable)')
     parser.add_argument('--bind', help='Restrict HTTPS to a local IP (default: all server addresses)')
     parser.add_argument('--port', type=int, help='HTTPS port (default: 443)')
     storage = parser.add_mutually_exclusive_group()

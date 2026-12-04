@@ -7,7 +7,7 @@ import type { EChartsCoreOption } from "echarts/core";
 import { t } from "../i18n";
 import { useTimeZone } from "../shared/time-zone";
 import { formatDateTime } from "./format";
-import { formatDateTime as sharedDateTime } from "../shared/date-time";
+import { formatClockWithOffset, formatDateTime as sharedDateTime, isValidTimeZone } from "../shared/date-time";
 import { formatNumber } from "../shared/format";
 
 echarts.use([LineChart, BarChart, HeatmapChart, ScatterChart, GridComponent, TooltipComponent, LegendComponent, VisualMapComponent, SVGRenderer]);
@@ -20,7 +20,7 @@ const markerSymbols = { critical: "rect", high: "diamond", medium: "triangle", l
 export type HeatmapData = { xLabels: string[]; yLabels: string[]; cells: Array<{ x: number; y: number; value: number }> };
 
 export type ChartSpec =
-  | { kind: "timeseries"; series: ChartSeries[]; stacked?: boolean; bars?: boolean; markers?: ChartMarker[]; range?: [string, string]; unit?: string; buckets?: ChartBuckets }
+  | { kind: "timeseries"; series: ChartSeries[]; stacked?: boolean; bars?: boolean; bucket?: "hour" | "day"; markers?: ChartMarker[]; range?: [string, string]; unit?: string; buckets?: ChartBuckets }
   | { kind: "bar"; series: ChartSeries[]; horizontal?: boolean }
   | { kind: "heatmap"; data: HeatmapData };
 
@@ -124,17 +124,21 @@ export function buildChartOption(spec: ChartSpec, colors: { text: string; muted:
   }
   // Calendar days (no time part): one bar per day, labelled by locale; a second
   // series with another magnitude gets its own right-hand axis.
+  const bucketColors = spec.bucket ? { color: [colors.palette[0] ?? colors.accent, colors.palette[3] ?? colors.muted] } : {};
+  const bucketAxis = spec.bucket ? { splitNumber: 2, minInterval: 1 } : {};
+  const bucketLabel = spec.bucket ? { ...axisStyle.axisLabel, hideOverlap: true } : axisStyle.axisLabel;
   const days = spec.series[0]?.points.map((point) => point.x) ?? [];
   if (days.length && days.every((x) => /^\d{4}-\d{2}-\d{2}$/.test(x))) {
     const dual = spec.series.length === 2 && !spec.stacked && !spec.series.some((series) => series.style);
-    const valueAxis = { type: "value", ...axisStyle, ...(spec.unit ? { name: spec.unit, minInterval: 1, nameTextStyle: { color: colors.muted, align: "left" } } : {}) };
+    const valueAxis = { type: "value", ...axisStyle, ...bucketAxis, ...(spec.unit ? { name: spec.unit, minInterval: 1, nameTextStyle: { color: colors.muted, align: "left" } } : {}) };
     return {
       ...base,
+      ...bucketColors,
       legend: legend && spec.unit ? { ...legend, data: spec.series.map(({ name, style }) => ({
         name, icon: style === "bar" ? "roundRect" : "path://M0 5h24v2H0z",
       })) } : legend,
       grid: spec.unit ? { ...legendGrid, top: legendGrid.top + 16 } : legendGrid,
-      xAxis: { type: "category", data: days.map((day) => sharedDateTime(day, "UTC", { withTime: false, withYear: false })), ...axisStyle },
+      xAxis: { type: "category", data: days.map((day) => sharedDateTime(day, "UTC", { withTime: false, withYear: false })), ...axisStyle, axisLabel: bucketLabel },
       yAxis: dual ? [valueAxis, { type: "value", ...axisStyle, splitLine: { show: false } }] : valueAxis,
       series: spec.series.map((series, index) => ({
         type: series.style ? series.style === "bar" ? "bar" : "line" : dual && index === 1 ? "line" : "bar",
@@ -144,12 +148,17 @@ export function buildChartOption(spec: ChartSpec, colors: { text: string; muted:
       })),
     };
   }
+  const bucketZone = timeZone && isValidTimeZone(timeZone) ? timeZone : "browser";
   return {
     ...base,
+    ...bucketColors,
     legend,
     grid: legendGrid,
-    xAxis: { type: "time", ...axisStyle, min: spec.range?.[0], max: spec.range?.[1], axisPointer: { label: { formatter: ({ value }: { value: string | number }) => formatDateTime(new Date(value), true, timeZone) } }, axisLabel: { color: colors.muted, formatter: (value: number) => formatDateTime(new Date(value), true, timeZone) } },
-    yAxis: { type: "value", ...axisStyle, min: spec.range ? 0 : undefined, minInterval: spec.range ? 1 : undefined },
+    xAxis: { type: "time", ...axisStyle, min: spec.range?.[0], max: spec.range?.[1],
+      axisPointer: { label: { formatter: ({ value }: { value: string | number }) => formatDateTime(new Date(value), true, timeZone) } },
+      axisLabel: { ...bucketLabel, formatter: (value: number) => spec.bucket === "hour"
+        ? formatClockWithOffset(new Date(value), bucketZone).time : formatDateTime(new Date(value), true, timeZone) } },
+    yAxis: { type: "value", ...axisStyle, min: spec.range ? 0 : undefined, minInterval: spec.range ? 1 : undefined, ...bucketAxis },
     series: [...spec.series.map((series) => ({
       type: series.style === "bar" || (!series.style && spec.bars) ? "bar" : "line", name: series.name, showSymbol: false, stack: spec.stacked ? "total" : undefined,
       ...(emptyValue === undefined ? {} : {

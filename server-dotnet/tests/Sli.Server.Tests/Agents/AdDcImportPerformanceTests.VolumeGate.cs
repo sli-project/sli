@@ -44,6 +44,7 @@ public sealed partial class AdDcImportPerformanceTests
             await ingest.WriteAsync(packet, "Security", ct);
 
         await BackfillVolumeQueue(fixture, owner, now, ct, largeQueue: true);
+        await SeedVolumeJournal(owner, now, ct);
         var timings = await ReadVolume(fixture, root, now, ct, queueOnly: true);
         foreach (var timing in timings) VolumeProgress(timing.Markdown);
         Assert.All(timings, row => Assert.True(row.Passed, row.Markdown));
@@ -146,6 +147,28 @@ public sealed partial class AdDcImportPerformanceTests
     }
 
     private static void VolumeProgress(string message) => Console.WriteLine(message);
+
+    private static async Task SeedVolumeJournal(NpgsqlConnection owner, DateTimeOffset end, CancellationToken ct)
+    {
+        // Migration 535 stores counted attempts per hour, source and finding.
+        await using var command = new NpgsqlCommand("""
+            select public.create_failed_logon_partitions535(((@end-interval '1 second') at time zone 'UTC')::date);
+            with problem as (
+                select id from findings where rule_code='semantic.qw.password-spray' and status in ('new','confirmed','repeated','active','review')
+                order by id limit 1
+            ), recorder as (
+                select id,domain_id,fqdn from servers where role='domain_controller' order by id limit 1
+            ), bucket as (
+                select date_trunc('hour',@end-interval '1 second','UTC') as at
+            )
+            insert into failed_logon_counts(hour,domain_id,server_id,computer,event_kind,source,finding_id,attempts,first_at,last_at,samples)
+            select bucket.at,recorder.domain_id,recorder.id,recorder.fqdn,4625,'198.51.100.'||n,problem.id,30000,
+                greatest(bucket.at,@end-interval '5 minutes'),@end-interval '1 second','[]'
+            from problem cross join recorder cross join bucket cross join generate_series(1,40) n;
+            """, owner);
+        command.Parameters.AddWithValue("end", end);
+        Assert.Equal(40, await command.ExecuteNonQueryAsync(ct));
+    }
 
     private static async Task BackfillVolumeQueue(SqlPostgresFixture fixture, NpgsqlConnection owner,
         DateTimeOffset queueEnd, CancellationToken ct, bool largeQueue = false)
@@ -257,6 +280,15 @@ public sealed partial class AdDcImportPerformanceTests
     private static async Task<List<VolumeTiming>> ReadVolume(SqlPostgresFixture fixture, string root, DateTimeOffset end,
         CancellationToken ct, bool queueOnly = false)
     {
+        // The gate installs 543 independently to measure its backfill. Apply
+        // the following migrations before measuring the current journal.
+        foreach (var migration in MigrationDirectory.Read(544).Where(item => item.Version <= 550))
+            await fixture.Pg.ApplyFileAsync(migration.Path, null, ct);
+        await using (var db = await fixture.Pg.OpenAsync(ct))
+            await PostCollectionPostgres.Sql(db, """
+                select public.refresh_journal_hour550(hour)
+                from (select distinct hour from public.journal_hourly_dirty550) pending
+                """, ct);
         string token = await fixture.SeedOwnerAsync(ct);
         string connection = new NpgsqlConnectionStringBuilder(fixture.Dsn("adlog_user")) { Pooling = true }.ConnectionString;
         using var host = new WebApplicationFactory<Program>()
@@ -282,6 +314,7 @@ public sealed partial class AdDcImportPerformanceTests
         string window = $"period=custom&from={Uri.EscapeDataString(end.AddDays(-1).ToString("O"))}&to={Uri.EscapeDataString(end.ToString("O"))}&tz=UTC";
         // The 24-hour journal and searches load the visible rows before requesting period totals.
         string journal = "/api/v2/reports/events.journal/data?journal_part=rows&collapse=on&hide_open_problem_evidence=on&limit=50&" + window;
+        string journalOverview = "/api/v2/reports/events.journal/data?journal_part=overview&collapse=on&limit=50&" + window;
         var results = new List<VolumeTiming>();
         const string problems = "/api/v2/reports/security.problems/data?queue_view=open&limit=50";
         string trendWindow = $"period=custom&from={Uri.EscapeDataString(end.AddDays(-7).ToString("O"))}&to={Uri.EscapeDataString(end.ToString("O"))}&tz=UTC";
@@ -299,11 +332,18 @@ public sealed partial class AdDcImportPerformanceTests
                     row?["queue_attack"]?["event_count"]?.GetValue<long>() >= 1_000_000 &&
                     row?["queue_attack"]?["address_count"]?.GetValue<long>() >= 100)));
             await Measure("Plugin status", "/api/v1/plugins", -1, median: 0.2, maximum: 0.2);
+            await Measure("Journal overview with 1.2 million attempts in one open problem", journalOverview, -1,
+                verify: body => {
+                    Assert.True(body["histogram"]!["buckets"]!.AsArray().Sum(bucket => bucket!["failure"]!.GetValue<long>()) >= 1_200_000);
+                    Assert.Single(body["items"]!.AsArray(), row => row?["journal_problem"] is not null
+                        && row["event_count"]!.GetValue<long>() >= 1_200_000);
+                });
             return results;
         }
         await Measure("Home 24 h", "/api/v1/home/summary?contract=v5&" + window, null);
         await Measure("Problems open page", problems, 50);
         await Measure("Journal 24 h first page", journal, 50);
+        await Measure("Journal 24 h overview", journalOverview, 50);
         await Measure("Journal account hit", journal + "&q=" + VolumeSearchAccount, -1);
         await Measure("Journal account miss", journal + "&q=volume-no-such-name", 0);
         await Measure("Journal IP", journal + "&q=" + VolumeSearchAddress, -1);

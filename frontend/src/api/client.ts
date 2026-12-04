@@ -1339,6 +1339,7 @@ export type OperationsOverview = {
     items?: RuntimeWorker[];
     status_problems?: SystemStatusProblem[] | null;
     password_detection?: PasswordDetectionStatus;
+    server_certificate_expires_at_utc?: string;
     semantic_outbox_lag?: { status: "ok" | "unavailable"; live_age_seconds?: number | null; backfill_age_seconds?: number | null };
     /**
      * `H4` и `L3`: глубина очередей, возраст старейшего готового задания,
@@ -2569,7 +2570,7 @@ export const api = {
   eventRelations: (eventDbId: number, signal?: AbortSignal) => request<EventRelations>(`/api/v1/events/${encodeURIComponent(String(eventDbId))}/relations`, signal),
   eventEntities: (eventDbId: number, signal?: AbortSignal) => request<EventEntities>(`/api/v1/events/${encodeURIComponent(String(eventDbId))}/entities`, signal),
   operations: () => request<OperationsOverview>("/api/v1/operations/overview"),
-  operationsWorkers: () => request<Pick<OperationsOverview, "workers">>("/api/v1/operations/overview?view=workers"),
+  operationsWorkers: () => request<Pick<OperationsOverview, "workers"> & { generated_at_utc?: string }>("/api/v1/operations/overview?view=workers"),
   storageOverview: () => request<StorageOverview>("/api/v1/operations/overview?view=storage"),
   storageGrowth: () => request<StorageGrowth>("/api/v1/operations/overview?view=storage-growth"),
   platformReadiness: () => request<PlatformReadiness>("/api/v1/operations/overview?view=readiness"),

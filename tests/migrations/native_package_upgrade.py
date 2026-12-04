@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+import io
 import os
 from pathlib import Path
 import shutil
@@ -13,7 +14,7 @@ from unittest.mock import patch
 
 import psycopg
 
-from deploy.linux import native_backup, native_pg_inventory, native_pg_migrate, native_upgrade
+from deploy.linux import native_backup, native_install, native_pg_inventory, native_pg_migrate, native_upgrade, sli_secrets
 
 
 PG_BIN = Path("/usr/lib/postgresql/18/bin")
@@ -147,6 +148,40 @@ def verify_postgres_drain(maintenance, credentials):
             pending.result()
 
 
+def verify_upgrade_certificates(work):
+    from deploy.linux import native_setup
+
+    site = work / 'site.toml'
+    site.write_text('server_name = "192.0.2.10"\nbind = "192.0.2.10"\n')
+    names = ('tls_ca', 'tls_certificate', 'tls_key')
+    offline = work / 'offline-ca'
+    legacy, renewable = work / 'legacy-secrets', work / 'renewable-secrets'
+    sli_secrets.ensure(legacy, names=names, tls_names=['192.0.2.10'])
+    before = {name: (legacy / name).read_bytes() for name in names}
+    with patch.object(native_install, 'SITE', site), patch.object(native_install, 'OFFLINE_CA_DIRECTORY', offline):
+        with patch.object(native_install, 'SECRETS', legacy), patch('sys.stdout', new_callable=io.StringIO) as output:
+            native_upgrade.refresh_server_certificate()
+        assert output.getvalue().strip() == native_install.LEGACY_TLS_NOTICE
+        assert {name: (legacy / name).read_bytes() for name in names} == before
+        assert not offline.exists()
+
+        sli_secrets.ensure(renewable, names=names, tls_names=['192.0.2.10'], offline_root_dir=offline)
+        pinned = (renewable / 'tls_ca').read_bytes()
+        with patch.object(native_install, 'SECRETS', renewable), \
+                patch.object(native_setup.socket, 'gethostname', return_value='sli-test') as short, \
+                patch.object(native_setup.socket, 'getfqdn', return_value='sli-test.example.invalid') as fqdn:
+            assert native_install.refresh_tls(aliases=['sli']) == 'renewed'
+            assert native_install.site_configuration()['extra_names'] == ['sli']
+            before = (renewable / 'tls_certificate').read_bytes()
+            short.return_value = 'sli-renamed'
+            fqdn.return_value = 'sli-renamed.example.invalid'
+            native_upgrade.refresh_server_certificate()
+        material = {name: (renewable / name).read_bytes() for name in names}
+        assert material['tls_ca'] == pinned and material['tls_certificate'] != before
+        for hostname in ('sli', 'sli-renamed.example.invalid', '192.0.2.10'):
+            sli_secrets._strict_tls(material, hostname=hostname)
+
+
 def exercise(previous, work, previous_version):
     # Match the installer and package runner's endpoints inside the private namespaces.
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
@@ -238,6 +273,7 @@ os.execve(sys.executable, [sys.executable, '-B', '-m', 'deploy.linux.entrypoint'
                 verify_backfill(connection)
             verify_problem_queue(connection, exercise_backfill=exercise_backfill)
             verify_workstation_inventory(connection)
+            verify_upgrade_certificates(work)
     finally:
         subprocess.run([*control, "-m", "fast", "-w", "stop"], env=env, check=True)
         subprocess.run(["umount", "/run/postgresql"], check=True)
