@@ -4,7 +4,7 @@ using Sli.Agent.Protocol.Compatibility;
 
 namespace Sli.Server.Storage.Direct;
 
-internal sealed record DirectEventReservation(long Id, byte[] NormalizedHash, bool Published, bool Retired = false);
+internal sealed record DirectEventReservation(long Id, byte[] NormalizedHash, bool Published, bool Retired = false, bool Counted = false);
 
 internal static partial class DirectEventIdentityStore
 {

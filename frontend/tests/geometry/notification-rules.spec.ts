@@ -18,6 +18,7 @@ for (const width of [1440, 390]) test(`notification rules and add-rule form fit 
   const fixtures: Record<string, unknown> = {
     '/api/v1/ui/bootstrap': { api_version: 'v1', effective_role: 'admin', principal, capabilities, navigation: [] },
     '/api/v1/access/effective': { subject: principal, platform_owner: true, capabilities, reports: [] },
+    '/api/diagnostics/overview': { status: 'ok' },
     '/api/v2/reports': { contract_id: 'sli.report-catalog.v2', navigation, items: [] },
     '/api/v1/overview': {},
     '/api/v1/setup/status': { domains: [] },

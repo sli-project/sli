@@ -1432,6 +1432,9 @@ export const en: Record<MessageKey, string> = {
   "coverage.observedAt": "Confirmed {time}",
   // shell
   "shell.skip": "Skip to main content",
+  "footer.release": "SLI {version} · ",
+  "footer.copyright": "© 2026",
+  "footer.author": "Suvorov I.",
   "shell.hostTimeZoneUnavailable": "Could not load the server time zone.",
   "shell.sidebar.aria": "Main navigation",
   "shell.nav.aria": "Sections",

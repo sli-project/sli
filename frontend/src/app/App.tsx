@@ -14,6 +14,8 @@ import { agentCounts, useAgentSetup } from "./admin/agent-state";
 import { PageHeaderContext } from "../design-system/PageHeader";
 import { HeaderSearch } from "./HeaderSearch";
 import { ChangePasswordForm } from "./ChangePasswordForm";
+import { PageFooter } from "./PageFooter";
+import { diagnosticsQuery, installedReleaseVersion } from "./installed-release";
 import { defaultWorkspacePeriod, readWorkspacePeriod, WorkspacePeriodContext, workspacePeriodSearch } from "./workspace-period";
 
 import { DEFAULT_TIME_ZONE, TimeZoneContext } from "../shared/time-zone";
@@ -105,6 +107,10 @@ function ShellContent() {
   });
   const setTimeZone = (value: string) => { localStorage.setItem("sli.timeZone", value); setStoredTimeZone(value); };
   const capabilities = new Set(access.data?.capabilities ?? bootstrap.data?.capabilities ?? []);
+  const canViewDiagnostics = access.data?.platform_owner === true || capabilities.has("operations.view");
+  const diagnostics = useQuery({ ...diagnosticsQuery, enabled: canViewDiagnostics });
+  const version = (canViewDiagnostics && !diagnostics.isError && installedReleaseVersion(diagnostics.data?.release_metadata))
+    || installedReleaseVersion(bootstrap.data?.release_metadata);
   const checkPreviewPlugins = catalog.data?.navigation?.modules_preview === true && capabilities.has("operations.view");
   const plugins = useQuery({ queryKey: ["plugins"], queryFn: api.plugins, enabled: checkPreviewPlugins, staleTime: 5_000, retry: false });
   const session = (access.data?.subject.type ?? bootstrap.data?.principal?.type) === "session";
@@ -240,6 +246,7 @@ function ShellContent() {
               ? <StateView state={catalog.isPending ? "loading" : "unavailable"} message={t("plugins.status.moduleUnavailable")}/> : <Outlet/>)}
           </PageHeaderContext.Provider>
           {inAdminZone ? <AdminRelatedLinks pathname={location.pathname} access={{ capabilities, reports: new Set(reports.map((report) => report.report_key)) }}/> : null}
+          <PageFooter version={version}/>
         </div>
       </main>
     </div>

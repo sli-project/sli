@@ -18,7 +18,7 @@ internal static class DirectAdDcPacket
         Action<AdDcProjectionStep>? reportStep=null)
     {
         reportStep?.Invoke(AdDcProjectionStep.ImportQueueWait);
-        using var queue = await new PostgresImportQueue().AcquireAsync(TextOrNull(packet["header"]?["source"]), ct);
+        using var queue = await new PostgresImportQueue().AcquireAsync(TextOrNull(packet["header"]?["source"]), ct, maxAttempts: 50);
         using var admission = AgentAssignmentPluginAdmission.Enter("sli.ad",
             Environment.GetEnvironmentVariable("SLI_PLUGIN_RUNTIME_DIR"),Environment.GetEnvironmentVariable("SLI_PLUGIN_LOCK_DIR"));
         var batch=await PrepareImportAsync(db,tx,worker,packetId,envelopeNode,packet,rows,catalogPath,ct,reportStep);
@@ -183,10 +183,11 @@ internal static class DirectAdDcPacket
         var reserved=new List<(JsonObject Row,Direct4624Projection Projection,DateTime Time,DirectEventReservation Reservation,int Ordinal)>();
         reportStep?.Invoke(AdDcProjectionStep.EventReservation);
         var reservations=await DirectEventIdentityStore.ReserveBatchAsync(capability,worker,serverId,
-            inputs.Select(input=>new DirectEventRequest(dictionaries[("channel",input.Projection.Channel)],input.Row["record_id"]!.GetValue<long>(),input.Time,input.Row,input.Projection.IdentityHash)).ToArray(),ct,localSourceAliases:envelope.ModuleId is AgentAdDcValidator.Live or AgentAdDcValidator.History);
-        // Reservation validates the native representation for retired identities
-        // too. These rows have already contributed to the stored facts and totals.
-        var activeInputs=inputs.Where(input=>!reservations[input.Ordinal].Retired).ToArray();
+            inputs.Select(input=>new DirectEventRequest(dictionaries[("channel",input.Projection.Channel)],input.Row["record_id"]!.GetValue<long>(),input.Time,input.Row,input.Projection.IdentityHash)).ToArray(),ct,
+            localSourceAliases:envelope.ModuleId is AgentAdDcValidator.Live or AgentAdDcValidator.History, allowCountedReplay:true);
+        // Reservation verifies the source for retired and counted events too.
+        // These rows have already contributed to the stored facts and totals.
+        var activeInputs=inputs.Where(input=>reservations[input.Ordinal] is { Retired:false, Counted:false }).ToArray();
         foreach(var input in activeInputs) {
             var reservation=reservations[input.Ordinal];
             var prior=reserved.FirstOrDefault(x=>x.Reservation.Id==reservation.Id);

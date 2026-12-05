@@ -11,7 +11,7 @@ using Xunit;
 namespace Sli.Server.Tests;
 
 // Keep cluster-wide state (roles, connection limits and server logs) isolated.
-// Each test gets a private copy of this stopped cluster and clones its database.
+// Each test gets a private copy of this stopped cluster.
 public sealed class SqlPostgresTemplate : IAsyncDisposable
 {
     private static readonly Lazy<Task<SqlPostgresFixture>> Template = new(CreateAsync);
@@ -66,7 +66,7 @@ internal sealed class SqlPostgresFixture(bool nativeJobAddress = false, string n
         var files = MigrationDirectory.Read(version + 1)
             .Where(item => installed.Contains(item.Version))
             .OrderByDescending(item => item.Version).Select(item => item.Path).ToArray();
-        foreach (string file in files) await Pg.ApplyFileAsync(Path.ChangeExtension(file, ".rollback.sql"), null, ct);
+        await Pg.ApplyMigrationsAsync(files.Select(file => Path.ChangeExtension(file, ".rollback.sql")), ct);
         return files;
     }
     internal async Task StartAsync(CancellationToken ct, int? throughVersion = null)
@@ -76,9 +76,6 @@ internal sealed class SqlPostgresFixture(bool nativeJobAddress = false, string n
             return;
         }
         await Pg.StartAsync(ct, await SqlPostgresTemplate.DataDirectoryAsync(ct));
-        await using var db = new NpgsqlConnection(Pg.ConnectionString); await db.OpenAsync(ct);
-        // PostgreSQL clones objects and their grants, but not the database ACL.
-        await GrantWorkerConnectAsync(db, int.MaxValue, ct);
     }
 
     internal async Task InstallAsync(CancellationToken ct, int? throughVersion)
@@ -98,7 +95,7 @@ internal sealed class SqlPostgresFixture(bool nativeJobAddress = false, string n
         await File.WriteAllTextAsync(rendered, File.ReadAllText(Path.Combine(baseline, "baseline.sql")).Replace(manifest["domain_placeholder"]!.GetValue<string>(), "example.test"), ct);
         await Pg.ApplyFileAsync(rendered, null, ct);
         await PostCollectionPostgres.Sql(db, "insert into auth_users(username,password_hash,role) values('platform-owner','synthetic-unusable-hash','admin')", ct);
-        foreach (var migration in migrations.Where(m => m.Version > version)) await Pg.ApplyFileAsync(migration.Path, null, ct);
+        await Pg.ApplyMigrationsAsync(migrations.Where(m => m.Version > version).Select(m => m.Path), ct);
         var installed = new List<int>();
         await using (var ledger = new NpgsqlCommand("select version from schema_migrations where version>=9 order by version", db))
         await using (var rows = await ledger.ExecuteReaderAsync(ct)) while (await rows.ReadAsync(ct)) installed.Add(rows.GetInt32(0));

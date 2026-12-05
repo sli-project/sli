@@ -20,6 +20,8 @@ internal sealed class PostgresImportQueueCanceled(string lockPath, long waitMs, 
 // deadlines with caller cancellation and observable progress for live workers.
 internal sealed class PostgresImportQueue
 {
+    internal const string Busy = "postgres_import_queue_busy";
+
     [DllImport("libc", EntryPoint = "flock", SetLastError = true)]
     private static extern int Flock(int fileDescriptor, int operation);
 
@@ -42,7 +44,8 @@ internal sealed class PostgresImportQueue
         this.report = report ?? Report;
     }
 
-    internal async Task<Lease> AcquireAsync(string? server, CancellationToken ct, long? jobId = null, string? traceId = null)
+    internal async Task<Lease> AcquireAsync(string? server, CancellationToken ct, long? jobId = null, string? traceId = null,
+        int? maxAttempts = null)
     {
         long started = Stopwatch.GetTimestamp();
         long WaitMs() => (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
@@ -54,6 +57,7 @@ internal sealed class PostgresImportQueue
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             { throw new IOException($"postgres_import_queue_unavailable path={LockPath}: {error.Message}", error); }
             long lastReport = -30_000;
+            int failedAttempts = 0;
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
@@ -66,6 +70,11 @@ internal sealed class PostgresImportQueue
                 if (handle is not null && TryLock(handle)) break;
                 long wait = WaitMs();
                 if (wait - lastReport >= 30_000) { Observe("queue_wait", wait); lastReport = wait; }
+                if (maxAttempts is int limit && ++failedAttempts >= limit)
+                {
+                    Observe("queue_busy", wait);
+                    throw new IOException(Busy);
+                }
                 await Task.Delay(PollInterval, ct);
             }
             long waitMs = WaitMs();
