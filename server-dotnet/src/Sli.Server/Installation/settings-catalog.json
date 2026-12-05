@@ -13,6 +13,13 @@
     "environment": ""
   },
   {
+    "key": "storage.event_retention_days",
+    "label": "Domain controller event logs",
+    "description": "Days to keep domain controller events in operational storage.",
+    "environment": "",
+    "default": "14"
+  },
+  {
     "key": "ad.snapshot_history_days",
     "label": "Хранение истории изменений AD/GPO, дней",
     "description": "Компактные изменения снимков в ClickHouse; допустимо от 7 до 3650 дней.",

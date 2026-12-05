@@ -21,6 +21,8 @@ public sealed partial class InstallationService(IInstallationDatabase database, 
     static long Number(JsonNode? n) => n is JsonValue v && v.TryGetValue<long>(out long l) ? l
         : n is JsonValue i && i.TryGetValue<int>(out int number) ? number : 0;
     static JsonObject Item(JsonObject value) => new() { ["item"] = value };
+    internal static readonly string[] StorageRetentionKeys = [InstallationSettings.EventRetentionKey, "ad.snapshot_history_days", "workstations.evidence_retention_days"];
+
     public async Task<JsonNode> DispatchAsync(string method, string path, JsonObject body, Principal actor, string? address, bool canManage, CancellationToken ct,
         AccessFacts? facts = null)
     {
@@ -33,11 +35,23 @@ public sealed partial class InstallationService(IInstallationDatabase database, 
         if (path.StartsWith("/api/v1/setup/domain-controllers", StringComparison.Ordinal) && !get)
             return Item(await ControllerWriteAsync(path, body, actor, address, ct));
         if (path == "/api/v1/platform-settings" && get) return new JsonObject { ["items"] = await SettingsAsync(ct) };
+        if (path == "/api/v1/operations/storage-retention" && get)
+        {
+            var values = new JsonObject();
+            foreach (string key in StorageRetentionKeys) values[key] = await GetSettingAsync(key, ct);
+            return values;
+        }
         if (path.StartsWith("/api/v1/platform-settings/", StringComparison.Ordinal) && !get)
         {
             string key = Uri.UnescapeDataString(path["/api/v1/platform-settings/".Length..]).Trim('/');
+            if (StorageRetentionKeys.Contains(key) && facts?.IsOwner != true)
+                throw new InstallationException("platform_owner_required", 403);
             await SettingWriteAsync(key, Field(body, "value"), actor, address, null, ct);
-            return Item((await SettingsAsync(ct)).OfType<JsonObject>().Single(s => Text(s["key"]) == key).DeepClone().AsObject());
+            var setting = await ResolveAsync(key, ct);
+            setting.Remove("stored_value");
+            if (key == "reports.domain_fqdn")
+                setting = (await SettingsAsync(ct)).OfType<JsonObject>().Single(s => Text(s["key"]) == key).DeepClone().AsObject();
+            return Item(setting);
         }
         if (path.StartsWith("/api/plugins/", StringComparison.Ordinal) && path.EndsWith("/settings", StringComparison.Ordinal))
         {
@@ -48,6 +62,8 @@ public sealed partial class InstallationService(IInstallationDatabase database, 
             {
                 if (!InstallationPackages.Keys(body, "key", "value")) throw new InstallationException("invalid_plugin_setting_value");
                 string key = Text(body["key"]);
+                if (StorageRetentionKeys.Contains(key) && facts?.IsOwner != true)
+                    throw new InstallationException("platform_owner_required", 403);
                 var schema = metadata["settings"]!.AsObject();
                 if (schema["properties"]?[key] is not JsonObject node) throw new InstallationException("invalid_plugin_setting_value");
                 InstallationPackages.Shape(new JsonObject { [key] = body["value"]?.DeepClone() }, schema);

@@ -524,7 +524,7 @@ it("renders nested workstation policy controls without a JSON editor", async () 
     rules: workstations.rules, sources: {}, values: { "workstations.evidence_retention_days": 90, "workstations.logon_policy": null } };
   mount("sli.workstations");
   fireEvent.click(await screen.findByRole("tab", { name: "Проверки" }));
-  expect(await screen.findByRole("link", { name: t("pluginPage.checks.storage") })).toBeTruthy();
+  expect(document.querySelector('a[href="/app/operations#history-retention"]')).toBeNull();
   expect(screen.queryByRole("spinbutton", { name: "Хранение процессов и USB, дней" })).toBeNull();
   fireEvent.click(await screen.findByRole("button", { name: "Вход вне разрешённого времени" }));
   expect(screen.getByRole("dialog", { name: "Вход вне разрешённого времени" })).toBeTruthy();

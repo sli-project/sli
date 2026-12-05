@@ -9,6 +9,7 @@ import socket
 import stat
 import struct
 import subprocess
+import tempfile
 from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from errno import ENOSPC
@@ -28,6 +29,11 @@ LIST_LIMIT = 20
 METADATA_LIMIT = 16 * 1024 * 1024
 MAX_FRAME = 8192
 REVISION = re.compile(r"[A-Za-z0-9._-]{1,128}")
+SCHEDULE_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+TIMER_OVERRIDE = Path("/etc/systemd/system/sli-backup.timer.d/50-sli-settings.conf")
+DEFAULT_TIME = "03:00"
+DEFAULT_COPIES = 7
+SCHEDULE_FIELDS = {"time", "copies"}
 IDENTITY_KEYS = {"uuid", "target", "fsroot"}
 ERRORS = {
     "backup_settings_revision_conflict",
@@ -72,7 +78,12 @@ def require(condition, code="backup_settings_invalid"):
 
 
 def initial_policy():
-    return {"schema_version": 1, "enabled": False, "path": None, "revision": "0", "identity": None}
+    return {"schema_version": 1, "enabled": False, "path": None, "revision": "0", "identity": None,
+            "time": DEFAULT_TIME, "copies": DEFAULT_COPIES}
+
+
+def valid_schedule(time, copies):
+    return isinstance(time, str) and SCHEDULE_TIME.fullmatch(time) and type(copies) is int and 1 <= copies <= 365
 
 
 def canonical_path(value):
@@ -97,7 +108,8 @@ def read_policy():
             data = stream.read(MAX_FRAME + 1)
         require(len(data) <= MAX_FRAME, "backup_settings_unavailable")
         state = json.loads(data, object_pairs_hook=unique_object)
-        require(isinstance(state, dict) and set(state) == set(initial_policy()) and type(state["schema_version"]) is int
+        require(isinstance(state, dict) and set(state) in (set(initial_policy()), set(initial_policy()) - SCHEDULE_FIELDS)
+                and type(state["schema_version"]) is int
                 and state["schema_version"] == 1 and type(state["enabled"]) is bool
                 and REVISION.fullmatch(state["revision"]), "backup_settings_unavailable")
         if state["path"] is not None:
@@ -108,6 +120,8 @@ def read_policy():
                 "backup_settings_unavailable")
         require((not state["enabled"] or identity is not None) and
                 (identity is None or state["path"] is not None), "backup_settings_unavailable")
+        state = initial_policy() | state
+        require(valid_schedule(state["time"], state["copies"]), "backup_settings_unavailable")
         return state
     except (OSError, ValueError, TypeError, RuntimeError):
         raise SettingsError("backup_settings_unavailable") from None
@@ -140,6 +154,33 @@ def apply_schedule(enabled):
         if state == "not-found":
             return
     timer_command("enable" if enabled else "disable", "--now")
+
+
+def write_schedule(time):
+    path = TIMER_OVERRIDE
+    contents = f"[Timer]\nOnCalendar=\nOnCalendar=*-*-* {time}:00\nRandomizedDelaySec=0\nAccuracySec=1s\n"
+    native_runtime.ensure_directory(path.parent)
+    require(not path.is_symlink(), "backup_settings_unavailable")
+    if path.exists() and native_install.trusted_path(path).read_text() == contents:
+        return False
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w") as stream:
+            stream.write(contents)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    native_backup.command(["/usr/bin/systemctl", "daemon-reload"])
+    return True
+
+
+def apply_policy_schedule(state):
+    changed = write_schedule(state["time"])
+    apply_schedule(state["enabled"])
+    if changed and state["enabled"]:
+        timer_command("restart")
 
 
 def mount_identity(path):
@@ -232,9 +273,13 @@ def bootstrap():
         state = read_policy()
         if state is None:
             with operation():
-                load_or_migrate()
+                state = load_or_migrate()
+                if write_schedule(state["time"]) and state["enabled"]:
+                    timer_command("try-restart")
         else:
             publish_storage_path(state)
+            if write_schedule(state["time"]) and state["enabled"]:
+                timer_command("try-restart")
         return True
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
         return False
@@ -249,7 +294,8 @@ def response(state):
                 if storage_identity(state["path"]) == state["identity"]:
                     status = "ready"
     return {"ok": True, "enabled": state["enabled"], "path": state["path"],
-            "revision": state["revision"], "storage_status": status}
+            "revision": state["revision"], "storage_status": status,
+            "time": state["time"], "copies": state["copies"]}
 
 
 def update(state, request):
@@ -262,9 +308,10 @@ def update(state, request):
         identity = storage_identity(path, capacity=enabled)
         if path == state["path"] and state["identity"] is not None:
             require(identity == state["identity"], "native_backup_root_mount_mismatch")
-    updated = dict(state, enabled=enabled, path=path, identity=identity, revision=secrets.token_hex(16))
+    updated = dict(state, enabled=enabled, path=path, identity=identity, revision=secrets.token_hex(16),
+                   time=request.get("time", state["time"]), copies=request.get("copies", state["copies"]))
     try:
-        apply_schedule(enabled)
+        apply_policy_schedule(updated)
         save_policy(updated)
     except (OSError, RuntimeError, subprocess.SubprocessError):
         # Capture consults policy under this same lock; a changed link alone
@@ -272,7 +319,7 @@ def update(state, request):
         with suppress(OSError, RuntimeError, subprocess.SubprocessError):
             if read_policy() == updated:
                 save_policy(state)
-            apply_schedule(state["enabled"])
+            apply_policy_schedule(state)
         raise
     return response(updated)
 
@@ -435,7 +482,7 @@ def archive_list(root):
                 and isinstance(identifier, str) and backup.BACKUP_NAME.fullmatch(identifier) and finished):
             failures[identifier] = failure_reason(receipt.get("reason_code"))
             entries[identifier] = {"backup_id": identifier, "finished_at_utc": finished, "size_bytes": None,
-                                   "status": "failed", "verified_at_utc": None}
+                                   "status": "failed", "verified_at_utc": None, "reason_code": failures[identifier]}
 
     for path in root.iterdir():
         if path.name.startswith(".") and path.name.endswith(".failed.json"):
@@ -528,9 +575,12 @@ def validate_request(request):
     if request.get("action") in ("get", "run", "list"):
         require(set(request) == {"action"})
         return
-    require(request.get("action") == "set" and set(request) == {"action", "enabled", "path", "revision"}
+    base = {"action", "enabled", "path", "revision"}
+    require(request.get("action") == "set" and set(request) in (base, base | SCHEDULE_FIELDS)
             and type(request["enabled"]) is bool and isinstance(request["revision"], str)
             and REVISION.fullmatch(request["revision"]))
+    if "time" in request:
+        require(valid_schedule(request["time"], request["copies"]))
     if request["path"] is not None:
         canonical_path(request["path"])
     else:

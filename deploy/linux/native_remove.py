@@ -178,6 +178,10 @@ def unit_inventory(packages):
     if re.fullmatch(r'\[Unit\]\nRequiresMountsFor=/(?:mnt|srv)/[\w/-]+\n\[Service\]\n'
                     r'ExecStartPre=\+/usr/bin/python3 -B /usr/lib/sli/native_host.py check-cold-mount\n', unit_text(cold)):
         dropins.add(cold)
+    schedule = SYSTEM_UNITS / 'sli-backup.timer.d/50-sli-settings.conf'
+    if re.fullmatch(r'\[Timer\]\nOnCalendar=\nOnCalendar=\*-\*-\* (?:[01][0-9]|2[0-3]):[0-5][0-9]:00\n'
+                    r'RandomizedDelaySec=0\nAccuracySec=1s\n', unit_text(schedule)):
+        dropins.add(schedule)
     return packaged | rendered | generated, (rendered - packaged) | dropins
 
 

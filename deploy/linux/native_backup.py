@@ -372,7 +372,7 @@ def verify(path, identifier=None):
     return manifest, data, data_manifest
 
 
-def prune(new):
+def prune(new, copies=None):
     from deploy.linux import backup, backup_policy
 
     # Keep the last successful drill until another restore has actually passed.
@@ -382,8 +382,16 @@ def prune(new):
     verify(new)
     candidates = sorted(path for path in root.iterdir() if not path.is_symlink() and path.is_dir()
                         and backup.BACKUP_NAME.fullmatch(path.name))
-    daily, weekly = backup_policy.retention_settings()
-    keep = backup_policy.retained_sets(candidates, daily, weekly)
+    if copies is None:
+        daily, weekly = backup_policy.retention_settings()
+        keep = backup_policy.retained_sets(candidates, daily, weekly)
+    else:
+        keep = {new}
+        keep.update(path for path in candidates if path.name == protected)
+        for path in reversed(candidates):
+            if len(keep) >= copies:
+                break
+            keep.add(path)
     warnings = []
     for path in root.iterdir():
         if (not path.is_symlink() and path.is_dir() and backup.BACKUP_NAME.fullmatch(path.name)
@@ -497,10 +505,10 @@ def capture(*, scheduled=False):
             return
         require(state.get('identity') is not None, 'native_backup_storage_unconfigured')
         with policy.capture_activity(), policy.selected_storage(state, create=True) as (root, check):
-            return capture_locked(root, storage_check=check)
+            return capture_locked(root, storage_check=check, copies=state.get('copies'))
 
 
-def capture_locked(root, *, writers_fenced=False, storage_check=None):
+def capture_locked(root, *, writers_fenced=False, storage_check=None, copies=None):
     """Caller holds the canonical backup lock; upgrade owns the fence."""
     from deploy.linux import backup
     from deploy.linux import native_host as host
@@ -583,7 +591,7 @@ def capture_locked(root, *, writers_fenced=False, storage_check=None):
         from deploy.linux.operation_wait import record_success
         record_success(DATA / 'backup-status/summary.json', 'capture', duration,
                        size=capture_size + manifest['size_bytes'])
-        warnings = prune(final) if not writers_fenced else []
+        warnings = prune(final, copies) if not writers_fenced else []
         backup.write_json(root / 'last-result.json', {'schema_version': 1, 'status': 'backup_created',
                                                      'backup_id': stamp, 'terminal': True, 'warnings': warnings})
         if not writers_fenced:
@@ -846,10 +854,10 @@ def drill():
             if not candidates:
                 cleanup_drills()
             require(candidates, 'native_drill_no_backup')
-            return drill_locked(candidates[-1], root)
+            return drill_locked(candidates[-1], root, copies=state.get('copies'))
 
 
-def drill_locked(selected, root, *, prune_sets=True, upgrade_checkpoint=False):
+def drill_locked(selected, root, *, prune_sets=True, upgrade_checkpoint=False, copies=None):
     """Verify this exact set while the caller holds the canonical backup lock."""
     from deploy.linux import backup, backup_policy, native_host
     from deploy.linux import restore_existing as restore
@@ -926,7 +934,7 @@ def drill_locked(selected, root, *, prune_sets=True, upgrade_checkpoint=False):
         backup.write_json(root / 'restore-verified.json', result)
         backup.write_json(result_path, result)
         if prune_sets:
-            warnings = prune(selected)
+            warnings = prune(selected, copies)
             publish_summary(root, warnings)
         return result
     except Exception:

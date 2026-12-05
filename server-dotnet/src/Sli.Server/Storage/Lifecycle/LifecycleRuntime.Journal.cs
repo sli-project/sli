@@ -6,13 +6,30 @@ internal sealed partial class LifecycleRuntime
 {
     public async Task PruneJournalHoursAsync(DateTime now, CancellationToken ct)
     {
-        var hotDays = LifecycleConfiguration.EventRetentionDays(get, "HotRetentionDays", 14)
-            ?? throw new LifecycleBlocked("storage_retention_days_invalid");
         await using var db = await Maintenance().OpenConnectionAsync(ct);
         if (!await JournalHoursReadyAsync(db, ct)) return;
+        await using var reader = await source.OpenConnectionAsync(ct);
+        var hotDays = await HotRetentionDaysAsync(reader, ct);
         await using var prune = new NpgsqlCommand("select public.prune_journal_hours550(@cutoff)", db);
         prune.Parameters.AddWithValue("cutoff", now.ToUniversalTime().Date.AddDays(-hotDays));
         await prune.ExecuteNonQueryAsync(ct);
+    }
+
+    private async Task<int> HotRetentionDaysAsync(NpgsqlConnection db, CancellationToken ct)
+    {
+        await using var command = new NpgsqlCommand("select to_regclass('public.storage_event_retention_setting558') is not null", db);
+        if (await command.ExecuteScalarAsync(ct) is true)
+        {
+            command.CommandText = "select value from public.storage_event_retention_setting558";
+            if (await command.ExecuteScalarAsync(ct) is string value)
+            {
+                if (int.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int days)
+                    && days is >= 7 and <= 365) return days;
+                throw new LifecycleBlocked("storage_retention_days_invalid");
+            }
+        }
+        return LifecycleConfiguration.EventRetentionDays(get, "HotRetentionDays", 14)
+            ?? throw new LifecycleBlocked("storage_retention_days_invalid");
     }
 
     internal async Task RefreshJournalHoursAsync(CancellationToken ct)

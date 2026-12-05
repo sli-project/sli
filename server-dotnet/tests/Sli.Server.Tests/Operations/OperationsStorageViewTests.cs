@@ -23,14 +23,34 @@ public sealed class OperationsStorageViewTests
         var storage = (await OperationsEndpointTests.Body(response))["storage"]!;
         var places = storage["places"]!.AsArray();
         Assert.Equal(new[] { "database", "inbox", "backups" }, places.Select(row => (string?)row?["place"]));
+        var database = places.Single(row => (string?)row?["place"] == "database")!;
+        Assert.Equal((string?)storage["postgres_volume"]!["mount_point"], (string?)database["path"]);
+        Assert.All(places.Where(row => (string?)row?["place"] != "database"),
+            row => Assert.Equal(state.Path, (string?)row?["path"]));
         Assert.All(places, row =>
         {
-            Assert.Equal(state.Path, (string?)row?["path"]);
             Assert.True((long?)row?["free_bytes"] >= 0);
             Assert.True((long?)row?["total_bytes"] > 0);
             Assert.Null(row?["forecast_days"]);
         });
         Assert.Empty(storage["status_problems"]!.AsArray());
+    }
+
+    [Fact]
+    public void NativeIntakeCountsOperationalFilesBesidePrivateHostState()
+    {
+        using var state = new Sli.Server.Tests.Storage.StorageLifecycleTests.State();
+        foreach (var (directory, bytes) in new[] { ("ingress", 12), ("spool", 20), ("state", 500) })
+        {
+            string path = Path.Combine(state.Path, directory);
+            Directory.CreateDirectory(path);
+            File.WriteAllBytes(Path.Combine(path, "synthetic.bin"), new byte[bytes]);
+        }
+        var files = new OperationsFiles(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Sli:ProjectRoot"] = state.Path, ["Sli:DataDirectory"] = state.Path, ["Sli:Operations:SLI_DEPLOYMENT_MODE"] = "native",
+        }).Build());
+        Assert.Equal(32L, (long?)files.MeasureStorageVolumes()["inbox"]?["sli_bytes"]);
     }
 
     [Theory]

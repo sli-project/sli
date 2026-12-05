@@ -18,7 +18,8 @@ public sealed class OperationsJobs(Sli.Server.Legacy.LegacyJobStore? legacy = nu
 }
 
 public sealed partial class OperationsService(IOperationsQueries queries, OperationsFiles files, OperationsCatalog catalog, OperationsJobs jobs, TimeProvider clock,
-    ILogger<OperationsService>? logger = null, Sli.Server.Agents.Ingress.AgentInboxLimits? inboxLimits = null)
+    ILogger<OperationsService>? logger = null, Sli.Server.Agents.Ingress.AgentInboxLimits? inboxLimits = null,
+    Sli.Server.InstallationSetup.InstallationService? settings = null)
 {
     DateTimeOffset Now => clock.GetUtcNow();
     string Generated => Stamp(Now);
@@ -30,7 +31,12 @@ public sealed partial class OperationsService(IOperationsQueries queries, Operat
             case "/api/v1/source-packs": return new JsonObject { ["api_version"] = "v1", ["items"] = catalog.PublicPacks() };
             case "/api/v1/source-adapters": return new JsonObject { ["api_version"] = "v1", ["items"] = OperationsCatalog.Adapters() };
             case "/api/v1/operations/overview":
-                if (query.TryGetValue("view", out var view) && view.SequenceEqual(["storage"])) return StorageOverview();
+                if (query.TryGetValue("view", out var view) && view.SequenceEqual(["storage"]))
+                {
+                    int? retention = settings is not null && int.TryParse(await settings.GetSettingAsync(
+                        Sli.Server.InstallationSetup.InstallationSettings.EventRetentionKey, ct), out var days) ? days : null;
+                    return StorageOverview(retention);
+                }
                 if (view is not null && view.SequenceEqual(["workers"])) return new JsonObject {
                     ["api_version"] = "v1", ["generated_at_utc"] = Generated,
                     ["workers"] = await WorkersAsync(ct, includeQueues: false), ["read_only"] = true };

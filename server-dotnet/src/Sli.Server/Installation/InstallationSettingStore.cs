@@ -42,11 +42,15 @@ public sealed partial class InstallationService
         catch (Exception e) when (e is NpgsqlException or InvalidOperationException) { return Resolve(key, null); }
     }
 
-    static JsonObject Resolve(string key, JsonObject? row, string? platformZone = null)
+    JsonObject Resolve(string key, JsonObject? row, string? platformZone = null)
     {
         var spec = InstallationSettings.Specs[key];
         string environment = Text(spec["environment"]);
         string? raw = row is not null ? Text(row["value"]) : environment.Length > 0 ? Environment.GetEnvironmentVariable(environment)?.Trim() : null;
+        if (row is null && key == InstallationSettings.EventRetentionKey)
+        {
+            raw = configuration?["Sli:Storage:HotRetentionDays"] ?? Environment.GetEnvironmentVariable("Sli__Storage__HotRetentionDays");
+        }
         string source = row is not null ? "database" : !string.IsNullOrEmpty(raw) ? "environment" : spec.ContainsKey("default") ? "default" : "not_configured";
         string value;
         if (key == InstallationSettings.WorkingTimeKey)

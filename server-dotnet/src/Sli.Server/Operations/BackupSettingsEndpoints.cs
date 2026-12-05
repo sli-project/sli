@@ -19,11 +19,13 @@ internal static class BackupSettingsEndpoints
         endpoints.MapPut(Path, context => HandleAsync(context, mutation: true, WriteSettings));
         endpoints.MapGet(BackupsPath, context => HandleAsync(context, mutation: false, ListBackups));
         endpoints.MapPost(BackupsPath + "/run", context => HandleAsync(context, mutation: true, RunBackup));
+        endpoints.MapGet("/api/v1/operations/backup-settings", context => HandleAsync(context, false, ReadSettings, ownerOnly: false));
+        endpoints.MapGet("/api/v1/operations/backups", context => HandleAsync(context, false, ListBackups, ownerOnly: false));
         return endpoints;
     }
 
     private static async Task HandleAsync(HttpContext context, bool mutation,
-        Func<HttpContext, BackupSettingsClient, CancellationToken, Task> handle)
+        Func<HttpContext, BackupSettingsClient, CancellationToken, Task> handle, bool ownerOnly = true)
     {
         var services = context.RequestServices;
         var ct = context.RequestAborted;
@@ -52,10 +54,20 @@ internal static class BackupSettingsEndpoints
                 return;
             }
             var principal = authentication.Principal!;
-            if (principal is not { Type: "session", Id: > 0 }
-                || !(await services.GetRequiredService<IAccessFactsRepository>().LoadAsync(principal, ct)).IsOwner)
+            if (principal is not { Type: "session", Id: > 0 })
             {
                 await Error(context, "platform_owner_required", 403, ct);
+                return;
+            }
+            var facts = await services.GetRequiredService<IAccessFactsRepository>().LoadAsync(principal, ct);
+            if (ownerOnly && !facts.IsOwner)
+            {
+                await Error(context, "platform_owner_required", 403, ct);
+                return;
+            }
+            if (!ownerOnly && !new CapabilityComposer().Compose(facts).Decide("operations.view").Allowed)
+            {
+                await Error(context, "insufficient_permissions", 403, ct);
                 return;
             }
 
@@ -73,8 +85,13 @@ internal static class BackupSettingsEndpoints
         }
     }
 
-    private static async Task ReadSettings(HttpContext context, BackupSettingsClient client, CancellationToken ct) =>
-        await WriteState(context, (await client.GetAsync(ct)).State ?? Unavailable, ct);
+    private static async Task ReadSettings(HttpContext context, BackupSettingsClient client, CancellationToken ct)
+    {
+        var state = (await client.GetAsync(ct)).State ?? Unavailable;
+        if (context.Request.Path.StartsWithSegments("/api/v1/operations"))
+            state = state with { Values = state.Values with { Revision = null } };
+        await WriteState(context, state, ct);
+    }
 
     private static async Task WriteSettings(HttpContext context, BackupSettingsClient client, CancellationToken ct)
     {
@@ -121,6 +138,8 @@ internal static class BackupSettingsEndpoints
             enabled = state.Values.Enabled,
             path = state.Values.Path,
             revision = state.Values.Revision,
+            time = state.Values.Time ?? (state.Values.Revision is null && state.StorageStatus == "unavailable" ? null : "03:00"),
+            copies = state.Values.Copies ?? (state.Values.Revision is null && state.StorageStatus == "unavailable" ? (int?)null : 7),
             storage_status = state.StorageStatus,
         }, 200, ct);
 

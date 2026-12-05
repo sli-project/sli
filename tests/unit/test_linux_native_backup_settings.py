@@ -45,18 +45,52 @@ def coordinator(monkeypatch):
     monkeypatch.setattr(settings.clickhouse, "site_configuration", lambda: {})
     monkeypatch.setattr(settings, "storage_identity", lambda path, **kwargs: IDENTITY)
     monkeypatch.setattr(settings, "apply_schedule", timer.append)
+    monkeypatch.setattr(settings, "write_schedule", lambda time: False)
     return state, timer
 
 
-def save(revision, enabled, path=PATH):
-    return settings.handle({"action": "set", "enabled": enabled, "path": path, "revision": revision})
+def save(revision, enabled, path=PATH, **schedule):
+    return settings.handle({"action": "set", "enabled": enabled, "path": path, "revision": revision, **schedule})
+
+
+def test_schedule_and_copy_count_are_persisted(coordinator):
+    state, _ = coordinator
+    response = save("0", True, time="23:59", copies=3)
+    assert response["ok"] and response["time"] == state["time"] == "23:59"
+    assert response["copies"] == state["copies"] == 3
+
+
+def test_enabled_timer_uses_the_configured_time(monkeypatch, tmp_path):
+    path = tmp_path / "timer.d" / "50-settings.conf"
+    commands = []
+    monkeypatch.setattr(settings, "TIMER_OVERRIDE", path)
+    monkeypatch.setattr(settings.native_runtime, "ensure_directory", lambda path: path.mkdir(exist_ok=True))
+    monkeypatch.setattr(install, "trusted_path", lambda path: path)
+    monkeypatch.setattr(backup, "command", commands.append)
+    monkeypatch.setattr(settings, "timer_command", lambda *args: commands.append(args))
+    settings.apply_policy_schedule(dict(settings.initial_policy(), enabled=True, time="04:30"))
+    assert path.read_text().splitlines() == [
+        "[Timer]", "OnCalendar=", "OnCalendar=*-*-* 04:30:00", "RandomizedDelaySec=0", "AccuracySec=1s",
+    ]
+    assert commands == [["/usr/bin/systemctl", "daemon-reload"], ("enable", "--now"), ("restart",)]
+
+
+@pytest.mark.parametrize("fields", [
+    {"time": "24:00", "copies": 7}, {"time": "3:00", "copies": 7},
+    {"time": "03:00\n", "copies": 7}, {"time": "03:00", "copies": True},
+    {"time": "03:00", "copies": "7"}, {"time": "03:00", "copies": 0},
+    {"time": "03:00", "copies": 366}, {"time": "03:00"},
+])
+def test_malformed_schedule_is_rejected_before_side_effects(coordinator, fields):
+    assert save("0", True, **fields) == {"ok": False, "error": "backup_settings_invalid"}
+    assert not any(coordinator)
 
 
 def test_fresh_opt_in_and_revision_conflict(coordinator):
     state, timer = coordinator
     initial = settings.handle({"action": "get"})
     assert initial == {"ok": True, "enabled": False, "path": None, "revision": "0",
-                       "storage_status": "unconfigured"}
+                       "storage_status": "unconfigured", "time": "03:00", "copies": 7}
     assert not state and not timer
     enabled = save(initial["revision"], True)
     assert enabled["enabled"] and enabled["storage_status"] == "ready"
@@ -321,7 +355,8 @@ def test_list_uses_only_completed_metadata_and_binds_the_restore_drill(archive_c
         "ok": True, "run": {"status": "failed", "reason_code": "native_backup_root_insufficient_space"},
         "items": [
             {"backup_id": failed, "finished_at_utc": "2026-12-04T11:12:01.000000+00:00",
-             "size_bytes": None, "status": "failed", "verified_at_utc": None},
+             "size_bytes": None, "status": "failed", "verified_at_utc": None,
+             "reason_code": "native_backup_root_insufficient_space"},
             {"backup_id": newer, "finished_at_utc": "2026-12-04T10:12:01.000000+00:00",
              "size_bytes": 4567, "status": "created", "verified_at_utc": None},
             {"backup_id": older, "finished_at_utc": "2026-12-03T10:12:01.000000+00:00",
@@ -384,7 +419,7 @@ def test_regular_capture_uses_selected_root_and_canonical_lock(monkeypatch, sche
     monkeypatch.setattr(settings, "manual_revision", lambda: manual)
     monkeypatch.setattr(settings, "capture_activity", nullcontext)
     monkeypatch.setattr(settings, "selected_storage", lambda state, create: nullcontext((root, check)))
-    monkeypatch.setattr(backup, "capture_locked", lambda path, *, storage_check: seen.append((path, storage_check)))
+    monkeypatch.setattr(backup, "capture_locked", lambda path, *, storage_check, copies: seen.append((path, storage_check)))
     backup.capture(scheduled=scheduled)
     assert seen == [backup.ROOT, (root, check)]
 

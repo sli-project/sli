@@ -218,6 +218,8 @@ public sealed class ReadSqlPostgresTests(ITestOutputHelper output)
                 var backupReplies = new Queue<string>([
                     """{"ok":true,"enabled":false,"path":null,"revision":"r1","storage_status":"unconfigured"}""" + "\n",
                     """{"ok":true,"items":[],"run":{"status":"idle"}}""" + "\n",
+                    """{"ok":true,"enabled":false,"path":null,"revision":"r1","storage_status":"unconfigured","time":"03:00","copies":7}""" + "\n",
+                    """{"ok":true,"items":[],"run":{"status":"idle"}}""" + "\n",
                 ]);
                 s.RemoveAll<BackupSettingsClient>();
                 s.AddSingleton(new BackupSettingsClient(_ => ValueTask.FromResult<Stream>(
@@ -385,9 +387,12 @@ public sealed class ReadSqlPostgresTests(ITestOutputHelper output)
                 if (path is "/api/role-views" or "/api/v2/reports/events.journal/export.csv" or "/api/v2/reports/security.events.chains/export.csv"
                     || path.StartsWith("/api/v2/reports/security.events.chains/", StringComparison.Ordinal) && path.Contains("&tab=", StringComparison.Ordinal))
                     if (status != 200) failures.Add($"{path}: expected working read, got {status} {body}");
-                if (path == "/api/v1/admin/backups" &&
+                if ((path is "/api/v1/admin/backups" or "/api/v1/operations/backups") &&
                     (status != 200 || JsonNode.Parse(body)?["run"]?["status"]?.ToString() != "idle"))
                     failures.Add($"{path}: expected an idle backup list, got {status} {body}");
+                if (path == "/api/v1/operations/backup-settings" &&
+                    (status != 200 || JsonNode.Parse(body)?["time"]?.ToString() != "03:00" || JsonNode.Parse(body)?["revision"] is not null))
+                    failures.Add($"{path}: expected read-only backup settings, got {status} {body}");
                 bool retired = RetiredModulePath(path);
                 if (retired && (response.StatusCode != HttpStatusCode.ServiceUnavailable || errorCode != "module_disabled"))
                     failures.Add($"{path}: expected 503 module_disabled, got {status} {errorCode}");

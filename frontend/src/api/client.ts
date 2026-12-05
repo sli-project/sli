@@ -1286,6 +1286,8 @@ export type StorageOverview = {
     places?: Array<{
       place: "database" | "inbox" | "backups";
       path: string | null;
+      mount_point?: string | null;
+      sli_bytes?: number | null;
       free_bytes: number | null;
       total_bytes: number | null;
       forecast_days: number | null;
@@ -2186,9 +2188,9 @@ export type EventRelations = { api_version: "v1"; event_db_id: number; truncated
 export type EventEntities = { api_version: "v1"; event_db_id: number; event_found?: boolean | null; evidence_status?: "present" | "zero_extracted" | "event_not_found" | "timeout"; warning?: string | null; limit: number; items: Array<{ id: number; type: string; natural_key: string; display_name?: string | null; link_role: string; confidence: number }> };
 
 /** Настройка платформы (страница «Настройки платформы», решение владельца 2026-10-01). */
-export type BackupSettingsUpdate = { enabled: boolean; path: string | null; revision: string };
+export type BackupSettingsUpdate = { enabled: boolean; path: string | null; revision: string; time?: string | null; copies?: number | null };
 export type BackupSettings = BackupSettingsUpdate & { storage_status: "unconfigured" | "ready" | "unavailable" };
-type BackupSettingsResponse = BackupSettings | { enabled: false; path: null; revision: null; storage_status: "unavailable" };
+export type BackupSettingsResponse = Omit<BackupSettings, "revision"> & { revision: string | null };
 export type BackupRun = { status: "idle" } | { status: "running"; started_at_utc: string }
   | { status: "failed"; reason_code: string; message: ApiMessage };
 export type BackupSet = {
@@ -2197,6 +2199,7 @@ export type BackupSet = {
   size_bytes: number | null;
   status: "created" | "failed";
   verified_at_utc: string | null;
+  message?: ApiMessage;
 };
 export type BackupList = { items: BackupSet[]; run: BackupRun };
 
@@ -2535,8 +2538,10 @@ export const api = {
   testNotificationChannel: (id: string, problemId: string) => requestMutation<{ item: import("./notification-types").NotificationDelivery }>(`/api/v1/notification-subscriptions/${encodeURIComponent(id)}/test`, "POST", { problem_id: problemId }),
   platformSettings: () => request<{ items: PlatformSetting[] }>("/api/v1/platform-settings"),
   backupSettings: (signal?: AbortSignal) => request<BackupSettingsResponse>("/api/v1/admin/backup-settings", signal),
+  readStorageBackupSettings: (signal?: AbortSignal) => request<BackupSettingsResponse>("/api/v1/operations/backup-settings", signal),
   updateBackupSettings: (body: BackupSettingsUpdate) => requestMutation<BackupSettings>("/api/v1/admin/backup-settings", "PUT", body),
   backups: (signal?: AbortSignal) => request<BackupList>("/api/v1/admin/backups", signal),
+  readStorageBackups: (signal?: AbortSignal) => request<BackupList>("/api/v1/operations/backups", signal),
   runBackup: () => requestMutation<Extract<BackupRun, { status: "running" }>>("/api/v1/admin/backups/run", "POST"),
   semanticControls: () => request<SemanticControls>("/api/v1/platform-settings/semantic-control"),
   updateSemanticControl: (change: SemanticControlChange) => requestMutation<{ status: string }>("/api/v1/platform-settings/semantic-control", "POST", change),
@@ -2574,6 +2579,7 @@ export const api = {
   operations: () => request<OperationsOverview>("/api/v1/operations/overview"),
   operationsWorkers: () => request<Pick<OperationsOverview, "workers"> & { generated_at_utc?: string }>("/api/v1/operations/overview?view=workers"),
   storageOverview: () => request<StorageOverview>("/api/v1/operations/overview?view=storage"),
+  storageRetention: () => request<Record<string, string>>("/api/v1/operations/storage-retention"),
   storageGrowth: () => request<StorageGrowth>("/api/v1/operations/overview?view=storage-growth"),
   platformReadiness: () => request<PlatformReadiness>("/api/v1/operations/overview?view=readiness"),
   sourceDetail: (hostname: string) => request<SourceDetail>(`/api/v1/operations/sources/${encodeURIComponent(hostname)}`),

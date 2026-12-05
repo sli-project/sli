@@ -1,44 +1,60 @@
-import { Checkbox } from "../../design-system/Checkbox";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
-import { api, ApiResponseError, type BackupList, type BackupSet } from "../../api/client";
+import { useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
+import { api, ApiResponseError, type BackupList, type BackupSet, type BackupSettingsResponse } from "../../api/client";
 import { Button, DataTable, StateView, type TableColumn } from "../../design-system";
+import { Switch } from "../../design-system/Switch";
 import { t, type MessageKey } from "../../i18n";
 import { resolveMessage } from "../../i18n/messages";
 import { formatByteSize } from "../../shared/byte-size";
 import { formatDateTime } from "../../shared/date-time";
 import { useTimeZone } from "../../shared/time-zone";
 
-const queryKey = ["backup-settings"] as const;
-const backupsKey = ["backups"] as const;
 const pathErrors = new Map<string, MessageKey>([
-  ["backup_settings_invalid", "backupSettings.pathInvalid"],
   ["native_backup_root_invalid", "backupSettings.pathMissing"],
   ["native_backup_root_untrusted", "backupSettings.pathUntrusted"],
   ["native_backup_root_same_device", "backupSettings.pathSameDisk"],
   ["native_backup_root_insufficient_space", "backupSettings.pathSpace"],
   ["native_backup_root_mount_mismatch", "backupSettings.pathMount"],
 ]);
-function validDirectory(value: string): boolean {
+
+export function validDirectory(value: string): boolean {
   return /^(\/[A-Za-z0-9_.-]+)+$/.test(value)
-    && !value.split("/").some((segment) => segment === "." || segment === "..");
+    && !value.split("/").some(segment => segment === "." || segment === "..");
 }
 
-function BackupRuns({ configured, ready }: { configured: boolean; ready: boolean }) {
+export function backupSaveError(error: unknown, path: string) {
+  const code = error instanceof ApiResponseError ? error.code : "";
+  const pathError = pathErrors.get(code ?? "");
+  const conflict = code === "backup_settings_revision_conflict";
+  if (pathError) return { field: "path" as const, conflict, text: t(pathError, { path }) };
+  return { conflict, text: t(conflict ? "backupSettings.conflict" : "backupSettings.saveError") };
+}
+
+type BackupFields = { path: string; time: string; copies: string; enabled: boolean };
+
+export function BackupSettingsSection({ canEdit, saving, query, fields, onChange, invalidField }: {
+  canEdit: boolean;
+  saving: boolean;
+  query: UseQueryResult<BackupSettingsResponse>;
+  fields: BackupFields;
+  onChange: (key: keyof BackupFields, value: string) => void;
+  invalidField?: string;
+}) {
   const client = useQueryClient();
   const { timeZone } = useTimeZone();
+  const backupsKey = ["backups", canEdit] as const;
+  const configured = !!query.data?.path;
   const list = useQuery({
-    queryKey: backupsKey, queryFn: ({ signal }) => api.backups(signal), enabled: configured,
-    retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false,
-    refetchInterval: (query) => query.state.data?.run.status === "running" ? 5000 : false,
+    queryKey: backupsKey, queryFn: ({ signal }) => canEdit ? api.backups(signal) : api.readStorageBackups(signal),
+    enabled: configured, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false,
+    refetchInterval: query => query.state.data?.run.status === "running" ? 5000 : false,
   });
   const start = useMutation({
     mutationFn: api.runBackup,
-    onSuccess: async (run) => {
+    onSuccess: async run => {
       await client.cancelQueries({ queryKey: backupsKey });
-      client.setQueryData<BackupList>(backupsKey, (previous) => ({ items: previous?.items ?? [], run }));
+      client.setQueryData<BackupList>(backupsKey, previous => ({ items: previous?.items ?? [], run }));
     },
-    onError: (error) => {
+    onError: error => {
       if (error instanceof ApiResponseError && error.code === "native_backup_running") void list.refetch();
     },
   });
@@ -47,124 +63,55 @@ function BackupRuns({ configured, ready }: { configured: boolean; ready: boolean
   const startError = start.error instanceof ApiResponseError ? start.error : undefined;
   const showStartError = start.isError && (startError?.code !== "native_backup_running" || list.dataUpdatedAt < start.submittedAt);
   const reason = showStartError ? resolveMessage(startError?.payload?.message, t("backupRuns.generic"))
-    : data?.run.status === "failed" ? resolveMessage(data.run.message, t("backupRuns.generic")) : undefined;
-  const copies = data?.items.filter((row) => row.status === "created").slice(0, 20) ?? [];
+    : data?.run.status === "failed" && !data.items.some(row => row.status === "failed")
+      ? resolveMessage(data.run.message, t("backupRuns.generic")) : undefined;
   const columns: TableColumn<BackupSet>[] = [
     { key: "finished_at_utc", label: t("backupRuns.date"), kind: "datetime" },
-    { key: "size_bytes", label: t("backupRuns.size"), align: "end", render: (row) => formatByteSize(row.size_bytes) },
-    { key: "verified_at_utc", label: t("backupRuns.verified"), kind: "date" },
+    { key: "size_bytes", label: t("backupRuns.size"), align: "end", render: row => formatByteSize(row.size_bytes) },
+    { key: "verified_at_utc", label: t("backupRuns.verified"), render: row => row.status === "failed"
+      ? row.message?.code === "backupRuns.lowSpace" ? t("backupRuns.rowLowSpace")
+        : t("backupRuns.failure", { reason: resolveMessage(row.message, t("backupRuns.generic")) })
+      : row.verified_at_utc ? formatDateTime(row.verified_at_utc, timeZone) : t("table.noValue") },
     { key: "actions", label: "", render: () => null },
   ];
-  return <>
-    <div className="sli-ds-state__actions">
+  const disabled = !canEdit || saving || !query.data?.revision;
+  return <section id="backup" className="sli-ds-home-section" aria-labelledby="backup-settings-title">
+    <div className="sli-ds-form__section-heading">
+      <h2 id="backup-settings-title" className="sli-ds-section-title">{t("backupSettings.title")}</h2>
       <Button onClick={() => start.mutate()}
-        disabled={!ready || list.isPending || list.isError || start.isPending || Boolean(running)}>{t("backupRuns.run")}</Button>
+        disabled={disabled || query.data?.storage_status !== "ready" || list.isPending || list.isError || start.isPending || !!running}>
+        {t("backupRuns.run")}
+      </Button>
     </div>
+    {query.isLoading ? <StateView state="loading"/> : query.isError || query.data?.storage_status === "unavailable" && !configured ? <p role="alert">
+      {t("backupSettings.loadError")} <Button onClick={() => void query.refetch()}>{t("state.retry")}</Button>
+    </p> : query.data ? <div className="sli-ds-form__rows">
+      <div className="sli-ds-form__inline-row" data-testid="backup-settings-row">
+        <label className="sli-ds-field" data-grow>{t("backupSettings.path")}
+          <input type="text" value={fields.path} readOnly={disabled} onChange={event => onChange("path", event.target.value)}
+            aria-invalid={invalidField === "path"} maxLength={4096}/>
+        </label>
+        <label className="sli-ds-field sli-ds-form__time">{t("backupSettings.time")}
+          <input type="text" inputMode="numeric" value={fields.time} readOnly={disabled}
+            onChange={event => onChange("time", event.target.value)} aria-invalid={invalidField === "time"} maxLength={5}/>
+        </label>
+        <label className="sli-ds-field">{t("backupSettings.keep")}
+          <input type="number" value={fields.copies} readOnly={disabled} onChange={event => onChange("copies", event.target.value)}
+            aria-invalid={invalidField === "copies"} min={1} max={365} step={1}/>
+          <span>{t("backupSettings.copies")}</span>
+        </label>
+        <Switch label={t("backupSettings.enabled")} disabled={disabled} checked={fields.enabled} invalid={invalidField === "enabled"}
+          onChange={checked => onChange("enabled", String(checked))}/>
+      </div>
+    </div> : null}
     {running ? <p role="status">{t("backupRuns.running", {
       time: formatDateTime(running.started_at_utc, timeZone, { timeOnly: true }),
-    })}</p> : reason && !start.isPending ? <p role="alert">
-      {t("backupRuns.failure", { reason })}
-    </p> : null}
+    })}</p> : reason && !start.isPending ? <p role="alert">{t("backupRuns.failure", { reason })}</p> : null}
     {configured && list.isError ? <p role="alert">{t("backupRuns.loadError")}{" "}
       <Button onClick={() => void list.refetch()}>{t("state.retry")}</Button>
-    </p> : null}
-    {copies.length ? <DataTable columns={columns} rows={copies}
-      rowKey={(row) => row.backup_id} labelledBy="backup-settings-title" showFooter={false} stickyHeader={false} showEmptyColumns/> : null}
-  </>;
-}
-
-export function BackupSettingsSection() {
-  const client = useQueryClient();
-  const query = useQuery({
-    queryKey, queryFn: ({ signal }) => api.backupSettings(signal),
-    refetchOnWindowFocus: false, refetchOnReconnect: false,
-  });
-  const [draft, setDraft] = useState<{ enabled: boolean; path: string } | null>(null);
-  const [saved, setSaved] = useState<Date>();
-  const { timeZone } = useTimeZone();
-  const save = useMutation({
-    mutationFn: api.updateBackupSettings,
-    onSuccess: (confirmed) => {
-      client.setQueryData(queryKey, confirmed);
-      setDraft(null);
-      setSaved(new Date());
-      void client.invalidateQueries({ queryKey: backupsKey });
-    },
-  });
-  const edit = (next: { enabled: boolean; path: string }) => {
-    setDraft(next);
-    setSaved(undefined);
-    save.reset();
-  };
-  const reload = async () => {
-    const refreshed = await query.refetch();
-    if (refreshed.isSuccess && refreshed.data.revision !== null) {
-      setDraft(null);
-      setSaved(undefined);
-      save.reset();
-    }
-  };
-  const settings = query.data;
-  let content;
-  if (query.isPending) {
-    content = <StateView state="loading" compact/>;
-  } else if (query.isError || !settings?.revision) {
-    const denied = query.error instanceof ApiResponseError && query.error.status === 403;
-    content = denied ? <StateView state="denied" compact/> : <StateView state="unavailable" compact
-      message={t("backupSettings.loadError")} onRetry={() => void reload()}/>;
-  } else {
-    const enabled = draft?.enabled ?? settings.enabled;
-    const path = draft?.path ?? settings.path ?? "";
-    const nextPath = path.trim() || null;
-    const changed = enabled !== settings.enabled || nextPath !== settings.path;
-    const valid = nextPath === null ? !enabled && settings.path === null : validDirectory(nextPath);
-    const failure = save.error instanceof ApiResponseError ? save.error : null;
-    const conflict = failure?.code === "backup_settings_revision_conflict" || failure?.status === 409;
-    const pathError = !valid ? "backupSettings.pathInvalid" : pathErrors.get(failure?.code ?? "");
-    const locked = query.isFetching || save.isPending || conflict;
-    const storageText = settings.storage_status === "ready" ? "backupSettings.storageReady"
-      : settings.storage_status === "unavailable" ? "backupSettings.storageUnavailable" : "backupSettings.storageUnconfigured";
-    content = <><form className="sli-ds-form" noValidate aria-busy={save.isPending} onSubmit={(event) => {
-      event.preventDefault();
-      if (!locked && valid && changed) {
-        setSaved(undefined);
-        save.mutate({ enabled, path: nextPath, revision: settings.revision });
-      }
-    }}>
-      <div className="sli-ds-form__fields">
-        <Checkbox checked={enabled} disabled={locked} onChange={(event) => edit({ enabled: event.target.checked, path })}>{" "}
-          {t("backupSettings.enabled")}</Checkbox>
-        <div className="sli-ds-form__row">
-          <label className="sli-ds-form__label" htmlFor="backup-settings-path">{t("backupSettings.path")}</label>
-          <div className="sli-ds-form__value sli-ds-field">
-            <input id="backup-settings-path" type="text" autoComplete="off" spellCheck={false} value={path}
-              disabled={locked} aria-invalid={Boolean(pathError)}
-              aria-describedby={pathError ? "backup-settings-path-error" : undefined}
-              onChange={(event) => edit({ enabled, path: event.target.value })}/>
-            {pathError ? <p className="sli-ds-field__error" id="backup-settings-path-error" role="alert">{t(pathError)}</p> : null}
-          </div>
-        </div>
-        <p>{t(settings.enabled ? "backupSettings.savedEnabled" : "backupSettings.savedDisabled")}{" "}
-          <span>{t(storageText)}</span></p>
-      </div>
-      {conflict ? <p role="alert">{t("backupSettings.conflict")}</p> : save.isError && !pathError ?
-        <p role="alert">{t(failure?.code === "backup_settings_unavailable" ? "backupSettings.saveUnavailable" : "backupSettings.saveError")}</p> : null}
-      <div className="sli-ds-filters__actions">
-        <Button variant="primary" type="submit" disabled={locked || !changed || !valid}>
-          {t(save.isPending ? "platformSettings.saving" : "backupSettings.save")}
-        </Button>
-        {conflict ? <Button disabled={query.isFetching}
-          onClick={() => void reload()}>{t("backupSettings.reload")}</Button> : null}
-        {saved ? <span role="status">{t("operations.settings.saved", {
-          time: formatDateTime(saved, timeZone, { timeOnly: true }),
-        })}</span> : null}
-      </div>
-    </form>
-    <BackupRuns configured={settings.path !== null} ready={settings.storage_status === "ready" && !locked && !changed}/>
-    </>;
-  }
-  return <section id="backup" className="sli-ds-home-section" aria-labelledby="backup-settings-title">
-    <h2 id="backup-settings-title" className="sli-ds-section-title">{t("backupSettings.title")}</h2>
-    {content}
+    </p> : configured && list.isLoading ? <StateView state="loading" skeleton="table"/>
+      : data?.items.length ? <DataTable columns={columns} rows={data.items}
+          rowKey={row => row.backup_id} labelledBy="backup-settings-title" showFooter={false} stickyHeader={false} showEmptyColumns/>
+      : query.isSuccess && (configured || query.data.storage_status === "unconfigured") && !running ? <p>{t("backupRuns.empty")}</p> : null}
   </section>;
 }
