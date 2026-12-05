@@ -55,7 +55,7 @@ public sealed class WorkstationWorkspaceTests
     }
 
     static AccessDecision Access(AccessFacts facts) => new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
-    static ReportQueryContext Context(string query = "", AccessFacts? facts = null)
+    internal static ReportQueryContext Context(string query = "", AccessFacts? facts = null)
     {
         var definition = new ReportDefinitionRegistry().Get(Key)!;
         var access = Access(facts ?? AuthorizedFacts());

@@ -126,8 +126,8 @@ afterEach(() => {
 
 describe("AppShell", () => {
   it.each([
-    ["/report/ad.users.v2", "ru", "Суворов И."],
-    ["/admin/language-time", "en", "Suvorov I."],
+    ["/report/ad.users.v2", "ru", "SoftAIengineering"],
+    ["/admin/language-time", "en", "SoftAIengineering"],
   ] as const)("shows the installed release and author on %s in %s", async (path, locale, author) => {
     setLocaleQuiet(locale);
     state.access = adminAccess;
@@ -137,7 +137,7 @@ describe("AppShell", () => {
     const main = screen.getByRole("main");
     const link = within(main).getByRole("link", { name: author });
     await waitFor(() => expect(link.closest("footer")?.textContent).toBe(`SLI 26.0.385 · © 2026 ${author}`));
-    expect(link.getAttribute("href")).toBe("mailto:suvorov2013@gmail.com");
+    expect(link.getAttribute("href")).toBe("mailto:softaiengineering@gmail.com");
     expect(main.querySelector(".sli-ds-shell__content")?.lastElementChild).toBe(link.closest("footer"));
   });
 
@@ -148,8 +148,8 @@ describe("AppShell", () => {
       release_metadata: { project_version: "26.0.385" },
     });
     await renderShell();
-    expect(screen.getByRole("link", { name: "Суворов И." }).closest("footer")?.textContent)
-      .toBe("SLI 26.0.385 · © 2026 Суворов И.");
+    expect(screen.getByRole("link", { name: "SoftAIengineering" }).closest("footer")?.textContent)
+      .toBe("SLI 26.0.385 · © 2026 SoftAIengineering");
     expect(api.diagnostics).not.toHaveBeenCalled();
   });
 
@@ -158,7 +158,7 @@ describe("AppShell", () => {
     vi.mocked(api.diagnostics).mockRejectedValueOnce(new ApiResponseError(403));
     const client = await renderShell();
     await waitFor(() => expect(client.getQueryState(["operations-diagnostics"])?.status).toBe("error"));
-    expect(screen.getByRole("link", { name: "Суворов И." }).closest("footer")?.textContent).toBe("© 2026 Суворов И.");
+    expect(screen.getByRole("link", { name: "SoftAIengineering" }).closest("footer")?.textContent).toBe("© 2026 SoftAIengineering");
   });
 
   it.each(["browser", "Asia/Vladivostok", "Europe/Berlin"])("restores the saved %s time zone after reload", async (zone) => {

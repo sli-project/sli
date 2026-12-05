@@ -112,6 +112,6 @@ HTTPS защищает соединения операторов и агенто
 
 ## Лицензия
 
-Автор: Суворов И. (suvorov2013@gmail.com).
+Автор: SoftAIengineering (softaiengineering@gmail.com).
 Платформа SLI и её агент распространяются под [Apache-2.0](LICENSE).
 Отдельные лицензии зависимостей и материалов Sigma перечислены в [NOTICE](NOTICE).

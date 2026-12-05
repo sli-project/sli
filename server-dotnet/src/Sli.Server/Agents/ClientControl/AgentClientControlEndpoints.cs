@@ -38,6 +38,14 @@ public static class AgentClientControlEndpoints
             await using var db=await services.GetRequiredService<IPostgresConnectionFactory>().OpenAsync(ct);
             await using var tx=await db.BeginTransactionAsync(ct);
             var auth=services.GetRequiredService<AgentIdentityService>();var service=services.GetRequiredService<AgentClientControlService>();JsonObject result;
+            async Task ReportServerTrustAsync(AgentIdentity agent, JsonObject identity)
+            {
+                var trust = AgentServerTrust.Read(services.GetRequiredService<IConfiguration>(),
+                    services.GetRequiredService<TimeProvider>().GetUtcNow());
+                if (trust.CurrentFingerprint is null) return;
+                await AgentServerTrust.RecordAsync(db, tx, agent, context.Request.Headers[ServerCaPin.ReportHeader].ToString(), ct);
+                trust.AddIdentityFields(identity);
+            }
             Guid? catalogAgent=null;
             if(report) {
                 if (body is JsonObject reportBody && reportBody.ContainsKey("dc_identity"))
@@ -50,9 +58,11 @@ public static class AgentClientControlEndpoints
                 catch(AgentCertificateException) {
                     agent=await auth.AuthenticateRemovalAsync(db,tx,peer,ct);
                     result=await AgentClientControlService.RemovalCommandAsync(db,tx,agent,ct);
+                    await ReportServerTrustAsync(agent,result);
                     await tx.CommitAsync(ct);await DomainHttp.WriteAsync(context,result,200,ct);return;
                 }
                 result=await service.CheckInAsync(db,tx,agent,ct);
+                await ReportServerTrustAsync(agent,result);
                 if (result["assigned_modules"] is JsonArray modules && modules.OfType<JsonObject>().Any(module =>
                         module["module_id"]?.ToString() == WorkstationsModule.ModuleId && module["enabled"]?.GetValue<bool>() == true)
                     && await WorkstationHardwareInventory.AvailableAsync(db,tx,ct))

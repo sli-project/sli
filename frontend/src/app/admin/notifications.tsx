@@ -6,6 +6,7 @@ import { api, ApiResponseError } from "../../api/client";
 import type { NotificationChannel, NotificationDelivery, NotificationKind, NotificationRuleKind, NotificationSeverity, NotificationStatus, NotificationSubscription, NotificationWorkspace, SmtpSetup } from "../../api/notification-types";
 import { Button, DataTable, DetailDrawer, FactList, PageHeader, StateView, TabList, TabPanel, Tabs, useDateFormatters, useOverlays, type TableColumn } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
+import { EMPTY_VALUE } from "../../shared/format";
 import { SmtpSetupPanel, smtpStatusValid } from "./smtp-setup";
 import { TelegramSetupPanel, telegramStatusOptions, telegramStatusView, telegramDestination } from "./telegram-setup";
 import { resultLabel } from "./channel-test";
@@ -71,7 +72,7 @@ export function NotificationsPage() {
       icon={item.kind === "smtp" ? "mail" : "send"} onClick={() => setEditing(item.kind)}>{kindLabel(item.kind)}</Button> },
     { key: "state", label: t("notify.state"), render: (item) => t(item.state === "configured" ? "notify.configured" : "notify.disconnected") },
     { key: "attempt", label: t("notify.lastAttempt"), mobile: false, render: (item) => item.last_attempt_at ? `${stamp(item.last_attempt_at)}, ${resultLabel(item.last_result_code)}` : "—" },
-    { key: "last", label: t("notify.lastDelivery"), mobile: false, render: (item) => item.last_accepted_at ? stamp(item.last_accepted_at) : t("notify.noAcceptedDelivery") },
+    { key: "last", label: t("notify.lastDelivery"), mobile: false, render: (item) => item.last_accepted_at ? stamp(item.last_accepted_at) : EMPTY_VALUE },
     { key: "actions", label: t("notify.actions"), mobile: false, render: (item) => <div className="sli-ds-header__actions">
       <Button disabled={!data?.can_configure} onClick={(event) => { event.stopPropagation(); setEditing(item.kind); }}>{t("notify.edit")}</Button>
       {item.state === "configured" ? <Button disabled={!data?.can_configure} onClick={(event) => { event.stopPropagation(); setEditing(item.kind); }}>{t("notify.test")}</Button> : null}
@@ -87,7 +88,8 @@ export function NotificationsPage() {
       <Tabs items={["channels", "rules", "journal"].map((key) => ({ key, label: t(`notify.${key}` as MessageKey) }))} active={tab} onChange={setTab}>
         <TabList label={t("notify.title")}/><TabPanel>
           {tab === "channels" ? <>
-            <DataTable columns={columns} rows={data.channels} rowKey={(item) => item.kind} onRowClick={(item) => setEditing(item.kind)} caption={t("notify.channels")}/>
+            <DataTable columns={columns} rows={data.channels} rowKey={(item) => item.kind}
+              onRowClick={(item) => setEditing(item.kind)} caption={t("notify.channels")} showEmptyColumns/>
             {!data.channels.some((item) => item.state === "configured") ? <p role="status">{t("notify.connectChannel")}</p> : null}
           </>
             : tab === "rules" ? <NotificationRules data={data} destination={destination} onEdit={setBinding} onSave={refresh}/>

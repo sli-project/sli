@@ -337,8 +337,8 @@ test.describe('author footer at 1456px', () => {
       await page.goto(path);
       const column = page.locator(signIn ? 'main' : 'main .sli-ds-shell__content');
       const footer = column.locator(':scope > footer');
-      await expect(footer).toHaveText(signIn ? '© 2026 Суворов И.' : 'SLI 26.0.385 · © 2026 Суворов И.', { timeout: 30_000 });
-      await expect(footer.getByRole('link', { name: 'Суворов И.' })).toHaveAttribute('href', 'mailto:suvorov2013@gmail.com');
+      await expect(footer).toHaveText(signIn ? '© 2026 SoftAIengineering' : 'SLI 26.0.385 · © 2026 SoftAIengineering', { timeout: 30_000 });
+      await expect(footer.getByRole('link', { name: 'SoftAIengineering' })).toHaveAttribute('href', 'mailto:softaiengineering@gmail.com');
       const rows = column.locator('table tbody tr');
       if (!signIn) {
         await expect(rows.first()).toBeVisible();
@@ -1076,10 +1076,21 @@ for (const locale of ['ru', 'en'] as const) {
       } }));
       await page.goto(`/app/admin/plugins/${id}?tab=rules`);
       const panel = page.getByRole('tabpanel');
+      await panel.waitFor({ timeout: 15_000 });
       const rows = panel.getByRole('listitem');
       const save = panel.getByRole('button', { name: locale === 'ru' ? 'Сохранить' : 'Save', exact: true });
       await expect(rows.first()).toBeVisible();
-      if (id === 'sli.ad') await expect(panel.getByRole('link', { name: /2$/ })).toBeVisible();
+      if (id === 'sli.ad') {
+        const spray = rows.filter({ has: page.getByRole('switch', {
+          name: locale === 'ru' ? 'Перебор паролей по разным учётным записям' : 'Password guessing across accounts',
+          exact: true,
+        }) });
+        const problems = spray.getByRole('link', {
+          name: locale === 'ru' ? 'Открытых проблем: 2' : 'Open problems: 2', exact: true,
+        });
+        await expect(problems).toBeVisible();
+        await expect(problems).toHaveAttribute('href', /[?&]rule_code=semantic\.qw\.password-spray&/);
+      }
       if (id === 'sli.file-audit') await expect(panel.getByRole('link', { name: /09:00–18:00/ })).toBeVisible();
       for (const state of ['normal', 'changed']) {
         if (state === 'changed') await edit();

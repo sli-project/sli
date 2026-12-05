@@ -6,7 +6,7 @@
   const dictionaries = {
     "ru": {
       "footer.copyright": "© 2026",
-      "footer.author": "Суворов И.",
+      "footer.author": "SoftAIengineering",
       "login.change.title": "Задайте новый пароль",
       "login.change.password": "Новый пароль",
       "login.change.repeat": "Повторите пароль",
@@ -59,7 +59,7 @@
     },
     "en": {
       "footer.copyright": "© 2026",
-      "footer.author": "Suvorov I.",
+      "footer.author": "SoftAIengineering",
       "login.change.title": "Set a new password",
       "login.change.password": "New password",
       "login.change.repeat": "Repeat password",

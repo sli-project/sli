@@ -37,7 +37,7 @@ PUBLIC_HOSTS = {
     "schemas.microsoft.com", "manifests.microsoft.com", "www.w3.org", "raw.githubusercontent.com",
 }
 # The project author's public contact address, listed exactly (not its mail domain).
-AUTHOR_ADDRESSES = ("suvorov2013@gmail.com",)
+AUTHOR_ADDRESSES = ("softaiengineering@gmail.com",)
 NON_HOST_IDENTIFIERS = {
     "frontend/src/i18n/ru.ts": {"shell.profile.language.ru", "login.language.ru"},
     "frontend/src/i18n/en.ts": {"shell.profile.language.ru", "login.language.ru"},
