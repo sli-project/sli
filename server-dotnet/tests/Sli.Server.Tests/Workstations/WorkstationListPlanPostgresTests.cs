@@ -145,6 +145,130 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Fleet_ranks_shared_buckets_and_bounds_two_hundred_thousand_copied_launches()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var sample = await NativeWorkstationsReportFixture.SeedAsync(owner, ct, count: 2);
+        var to = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-2), TimeSpan.Zero);
+        var from = to.AddDays(-7);
+        var historyStart = to.AddDays(-10);
+        var boundary = to.AddDays(-2);
+        var method = new JsonObject
+        {
+            ["$origin"] = new JsonObject
+            {
+                ["plugin_id"] = "sli.workstations",
+                ["source_instance_id"] = sample.Text("source_instance_id")
+            },
+            ["$server_id"] = sample.Number("server_id"),
+            ["$channel"] = "Security",
+            ["$provider"] = "Microsoft-Windows-Security-Auditing"
+        };
+        string lower = historyStart.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        string upper = to.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        await Ws.Exec(owner, $$"""
+            select create_event_storage_partitions((@p0-interval '1 day')::date,(@p0-interval '1 day')::date);
+            select create_event_storage_partitions(@p1::date,@p1::date);
+            create table ws_fleet_history_hot (like event_hot including defaults including constraints);
+            insert into ws_fleet_history_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select id,@p1+age,4688,@p2,@p3,@p4,'{}',
+                jsonb_build_object('NewProcessName',path,'ProcessSignatureStatus',signature)
+            from (values
+                (1,interval '-2 hours','D:\Temp\v1.1\example.exe','signed'),
+                (2,interval '-110 minutes','D:\Temp\v1.2\example.exe','unsigned'),
+                (3,interval '-100 minutes','D:\Temp\v1.3\example.exe','unsigned'),
+                (4,interval '-90 minutes','D:\Temp\v1.2\example.exe','unsigned'),
+                (5,interval '-80 minutes','D:\Temp\v1.3\example.exe',null),
+                (6,interval '-3 days','D:\Temp\old\example.exe','signed'),
+                (7,interval '-10 minutes','D:\Temp\old\example.exe','unsigned'),
+                (8,interval '-1 hour','D:\Temp\other\example.exe','unsigned'),
+                (9,interval '-24 hours','D:\Temp\edge.exe','unsigned'),
+                (10,interval '-15 minutes','D:\Temp\edge.exe','unsigned'),
+                (11,interval '-1 hour','D:\Temp\signed\example.exe','signed')
+            ) launch(id,age,path,signature);
+            insert into ws_fleet_history_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select 30000000+n,@p0+n*interval '4.32 seconds',4688,@p2,@p3,@p4,'{}',
+                '{"NewProcessName":"D:\\Temp\\volume.exe","ProcessSignatureStatus":"unsigned"}'
+            from generate_series(0,199999) n;
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                select event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields
+                from ws_fleet_history_hot where event_id not in (1,4);
+            delete from ws_fleet_history_hot where event_id=8;
+            alter table ws_fleet_history_hot owner to adlog_storage_owner;
+            alter table event_hot attach partition ws_fleet_history_hot for values from ('{{lower}} 00:00:00+00') to ('{{upper}} 00:00:00+00');
+            analyze ws_fleet_history_hot (time_created_utc,domain_id,event_kind,method);
+            analyze event_cold_facts (time_created_utc,domain_id,event_kind,method);
+            """, ct, historyStart, to, sample.Number("domain_id"), sample.Text("host_name"), method);
+
+        string query = "?period=custom&from=" + Uri.EscapeDataString(from.ToString("O"))
+            + "&to=" + Uri.EscapeDataString(to.ToString("O")) + "&limit=50";
+        var context = WorkstationWorkspaceTests.Context(query);
+        await using (var db = await fixture.Pg.OpenAsync(ct))
+        {
+            await Ws.Exec(db, "set role adlog_user", ct);
+            var results = await WorkstationActivityReader.ReadPageAsync(db, context, [sample], boundary, ct, highOnly: true);
+            var high = results[sample.Text("station_id")!].Notable.Where(fact => fact.Severity == "high")
+                .OrderBy(fact => fact.First).ToArray();
+            Assert.Collection(high, fact =>
+            {
+                Assert.Equal("writable_program", fact.Fact);
+                Assert.Equal(@"D:\Temp\v1.2\example.exe", fact.Object);
+                Assert.Equal(to.AddMinutes(-110), fact.First);
+                Assert.Equal(to.AddMinutes(-80), fact.Last);
+                Assert.Equal(4L, fact.Count);
+                Assert.Equal([@"D:\Temp\v1.2\example.exe", @"D:\Temp\v1.3\example.exe"], Assert.IsType<string[]>(fact.Programs));
+            }, fact =>
+            {
+                Assert.Equal("writable_program", fact.Fact);
+                Assert.Equal(@"D:\Temp\other\example.exe", fact.Object);
+                Assert.Equal(to.AddHours(-1), fact.First);
+                Assert.Equal(to.AddHours(-1), fact.Last);
+                Assert.Equal(1L, fact.Count);
+            });
+        }
+
+        var plans = new List<JsonNode>();
+        await using var dataSource = NpgsqlDataSource.Create(fixture.Pg.ConnectionString);
+        var ownerId = Assert.IsType<Guid>(await Ws.Scalar(owner, "select id from sli_p04_test_owner", ct));
+        var connections = new Connections(dataSource, ownerId, plans, output);
+        var definitions = new ReportDefinitionRegistry();
+        var facts = new ReportFixture.FactsRepo(WorkstationWorkspaceTests.AuthorizedFacts());
+        var settings = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            { ["Sli:Storage:HotRetentionDays"] = "4" }).Build();
+        var runner = new ReportRunner(new ReportDatabase(connections), settings);
+        var database = new SemanticDatabase(connections);
+        var journal = new EventsJournalReader(runner, facts, database, new BuiltinReportExports(runner, facts, null!, database));
+        var reader = new WorkstationWorkspaceReader(connections, facts, journal, definitions);
+        await using var host = await ReportFixture.Start(facts.Value, definitions.Get("workstations.overview"),
+            nativeReader: reader, workstationRoutes: true);
+        var watch = Stopwatch.StartNew();
+        using var response = await host.Client.GetAsync("/api/v2/reports/workstations.overview/data" + query, ct);
+        output.WriteLine($"200,000-launch fleet request: {watch.Elapsed.TotalMilliseconds:F1} ms");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var result = await ReportFixture.Body(response);
+        Assert.True(result.Text("state") == "ok", result.ToJsonString());
+        var rows = result["items"]!.AsArray();
+        Assert.Equal(2, rows.Count);
+        Assert.Equal(sample.Text("station_id"), rows[0].Text("station_id"));
+        Assert.Equal(2L, rows[0].Number("high_count"));
+        Assert.Null(rows[1]!["high_count"]);
+
+        var fleet = Assert.Single(plans.Select(plan => plan["Plan"]!),
+            root => Nodes(root).Any(node => node.Text("Subplan Name") == "CTE observations"));
+        var observations = Assert.Single(Nodes(fleet), node => node.Text("Subplan Name") == "CTE observations");
+        double sourceRows = observations["Actual Rows"]!.GetValue<double>();
+        output.WriteLine($"Fleet EXPLAIN (ANALYZE, BUFFERS): returned={fleet["Actual Rows"]}, "
+            + $"observations={sourceRows}, "
+            + $"shared hit={fleet.Number("Shared Hit Blocks")}, shared read={fleet.Number("Shared Read Blocks")}");
+        foreach (var node in Nodes(fleet).Where(node => node.Text("Index Name") is not null && Examined(node) > 0))
+            output.WriteLine($"  {node.Text("Node Type")} {node.Text("Index Name")} rows={Examined(node)} buffers={Blocks(node)}");
+        Assert.InRange(sourceRows, 1, 10);
+    }
+
+    [Fact]
     public async Task Station_event_pages_bound_reads_for_thirty_days_of_process_starts()
     {
         var ct = TestContext.Current.CancellationToken;

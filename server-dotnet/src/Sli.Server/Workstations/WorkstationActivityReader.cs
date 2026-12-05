@@ -102,13 +102,15 @@ internal static partial class WorkstationActivityReader
         if (highOnly)
         {
             // Older and signed launches still determine when a candidate program was first seen.
-            var recent = to - from > WorkstationActivity.HighProgramAge ? to - WorkstationActivity.HighProgramAge : from;
+            var cutoff = to - DateTimeOffset.MinValue >= WorkstationActivity.HighProgramAge
+                ? to - WorkstationActivity.HighProgramAge : DateTimeOffset.MinValue;
+            var recent = cutoff > from ? cutoff : from;
             var candidates = await Ws.Rows(db, FleetCandidates, ct, scopeJson, recent, to, boundary);
-            var buckets = candidates.Where(row => Clean(row, "path") is { } path
+            var programs = candidates.Where(row => Clean(row, "path") is { } path
                     && WorkstationActivity.IsSuspiciousProgramLocation(path, Clean(row, "drive_type")))
-                .Select(row => (Station: row.Text("station_key")!, Bucket: row.Text("bucket")!)).Distinct();
-            args = [..args, new JsonArray(buckets.Select(row => (JsonNode)new JsonObject
-                { ["station_key"] = row.Station, ["bucket"] = row.Bucket }).ToArray())];
+                .Select(row => (Station: row.Text("station_key")!, Bucket: row.Text("bucket")!, Key: row.Text("program_key")!)).Distinct();
+            args = [..args, new JsonArray(programs.Select(row => (JsonNode)new JsonObject
+                { ["station_key"] = row.Station, ["bucket"] = row.Bucket, ["program_key"] = row.Key }).ToArray()), cutoff];
         }
 
         string sourceSql = highOnly ? FleetSource(from < boundary) : Source(periodSelection, daily: from < boundary);
@@ -152,10 +154,6 @@ internal static partial class WorkstationActivityReader
                 target_name,target_domain,target_sid,subject_name,subject_domain,subject_sid
             """ : "select * from source";
 
-        const string activityColumns = """
-            station_key,identities,id,event_id,channel,provider_name,first_seen_utc,last_seen_utc,event_count,summary_key,
-            actor,target,source,method,outcome,fields
-            """;
         const string validPath = "nullif(nullif(btrim(h.fields->>'NewProcessName'),'-'),'') is not null";
         string FirstLaunch(string match)
         {
@@ -200,7 +198,7 @@ internal static partial class WorkstationActivityReader
             $"{Present($"event.method->>'{field}'")})";
         string sql = $$"""
             with {{(highOnly ? ScopeRows + "," : "")}} source as not materialized (
-                select {{activityColumns}}
+                select {{ActivityColumns}}
                 from ({{sourceSql}}) scoped
             ),
             activity_source as ({{activitySource}}){{programHistory}},
@@ -257,8 +255,11 @@ internal static partial class WorkstationActivityReader
                            end as account_sid
                     offset 0
                 ) p
-            ),
-            first_process as (
+            )
+            {{(highOnly ? """
+            select * from observations
+            """ + "\n" + FleetPresence(from < boundary) : $$"""
+            , first_process as (
                 select distinct on (station_key) * from observations where first_seen_utc<@p1 and event_id=4688 and path is not null and path<>''
                     and channel='Security' and provider_name='Microsoft-Windows-Security-Auditing'
                 order by station_key,first_seen_utc,id
@@ -281,7 +282,7 @@ internal static partial class WorkstationActivityReader
             union all select * from first_process
             union all select * from first_program_starts
             union all select * from previous_devices
-            {{(highOnly ? FleetPresence(from < boundary) : "")}}
+            """)}}
             """;
 
         var histories = new Dictionary<string, List<StationObservation>>(StringComparer.Ordinal);
