@@ -1,6 +1,6 @@
 import { t } from "../i18n";
 
-const authorEmail = "suvorov2013@gmail.com";
+const authorEmail = "softaiengineering@gmail.com";
 
 export function PageFooter({ version }: { version?: string }) {
   return <footer className="sli-ds-page-footer">

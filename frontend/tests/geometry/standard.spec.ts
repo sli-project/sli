@@ -337,8 +337,8 @@ test.describe('author footer at 1456px', () => {
       await page.goto(path);
       const column = page.locator(signIn ? 'main' : 'main .sli-ds-shell__content');
       const footer = column.locator(':scope > footer');
-      await expect(footer).toHaveText(signIn ? '© 2026 Суворов И.' : 'SLI 26.0.385 · © 2026 Суворов И.', { timeout: 30_000 });
-      await expect(footer.getByRole('link', { name: 'Суворов И.' })).toHaveAttribute('href', 'mailto:suvorov2013@gmail.com');
+      await expect(footer).toHaveText(signIn ? '© 2026 SoftAIengineering' : 'SLI 26.0.385 · © 2026 SoftAIengineering', { timeout: 30_000 });
+      await expect(footer.getByRole('link', { name: 'SoftAIengineering' })).toHaveAttribute('href', 'mailto:softaiengineering@gmail.com');
       const rows = column.locator('table tbody tr');
       if (!signIn) {
         await expect(rows.first()).toBeVisible();
