@@ -5,7 +5,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import { useMatch, useRouter, useRouterState } from "@tanstack/react-router";
 import { api, ApiResponseError, PASSWORD_DETECTION_DOMAIN_UNAVAILABLE, type AgentItem, type AgentEnrollmentToken, type AgentEnrollmentRejection, type AgentMachineRole } from "../../api/client";
 import { Button, DataTable, DetailDrawer, FactList, PageHeader, Select, StateView, Tabs, TabList, TabPanel, type TableColumn } from "../../design-system";
-import { t } from "../../i18n";
+import { pluralKey, t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { EMPTY_VALUE } from "../../shared/format";
 import { useEffectiveAccess, useTimeZone } from "../App";
@@ -128,7 +128,7 @@ function agentCollectionState(agent: AgentItem, timeZone: string, observed?: Age
   const issue = source ? null : collectionDiagnosis(observed ?? agent, timeZone, agent.collection_policy?.interval_seconds);
   if (issue) return issue;
   const count = auditDisabled(agent);
-  if (count && !dcAuditFailure(agent)) return { state: t("agents.auditOffStatus", { count }), action: t("collectionDiagnosis.auditAction") };
+  if (count && !dcAuditFailure(agent)) return { state: pluralKey("agents.auditOffStatus", count), action: t("collectionDiagnosis.auditAction") };
   return { state: t("agents.working"), action: EMPTY_VALUE };
 }
 

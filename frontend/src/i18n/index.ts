@@ -54,6 +54,11 @@ export function plural(count: number, forms: PluralForms): string {
   return forms.other ?? forms.many ?? forms.one;
 }
 
+/** A counted noun phrase: picks `base.one|few|many|other` by the locale's plural rule. */
+export function pluralKey(base: string, count: number, params: Record<string, string | number> = {}): string {
+  return t(`${base}.${pluralRules[currentLocale].select(count)}` as MessageKey, { count, ...params });
+}
+
 /** A translated count using the existing Intl plural rules; null stays unknown. */
 export function counted(count: number | null, noun: "groups" | "problems" | "channels" | "assignments" | "deliveries"): string {
   const form = count === null ? "many" : plural(count, { one: "one", few: "few", many: "many", other: "other" });

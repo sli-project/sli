@@ -11,7 +11,7 @@ import { useTimeZone } from "./App";
 import { подписьВывода, причинаНеполноты, разборПолноты, type СостояниеВывода } from "./conclusion-state";
 import { представлениеОпознания } from "./identity-resolution";
 import { statusLabel } from "./status-labels";
-import { t } from "../i18n";
+import { pluralKey, t } from "../i18n";
 import { SigmaRulesPanel } from "./sigma-rules";
 
 type SemanticView = "scenarios" | "actions" | "calibration" | "sigma";
@@ -138,7 +138,7 @@ function ScenarioReviewPanel({ scenario, schemaReady }: { scenario: SemanticScen
   return <section className="sli-ds-widget" aria-label={t("security.scenarios.review.aria_label", { title: scenario.title })}>
     <div className="sli-ds-widget__head">
       <h3 className="sli-ds-widget__title">{scenario.title}</h3>
-      <span><IdentityResolutionBadge factors={scenario.confidence_factors}/> <span className="sli-ds-badge">{t("security.scenarios.review.count", { count: scenario.review_count })}</span></span>
+      <span><IdentityResolutionBadge factors={scenario.confidence_factors}/> <span className="sli-ds-badge">{pluralKey("security.scenarios.review.count", scenario.review_count)}</span></span>
     </div>
     <p className="sli-ds-header__subtitle">{scenario.latest_review ? `${reviewVerdictLabel(scenario.latest_review.verdict)} · ${scenario.latest_review.reviewed_by}` : t("security.scenarios.review.unreviewed")}</p>
     {scenario.latest_review ? <p className="sli-ds-header__subtitle">{t("security.scenarios.review.latest", { rationale: scenario.latest_review.rationale })}</p> : null}
@@ -290,7 +290,7 @@ function CalibrationView({ data }: { data: SemanticCalibrationWorkspace }) {
       <h2>{t("security.scenarios.readiness.title")}</h2>
       <FactList facts={[
         { label: t("security.scenarios.readiness.controlHealth"), value: readiness.control_health.total },
-        { label: t("security.scenarios.metric.coverage"), value: t("security.scenarios.readiness.assessments", { count: readiness.coverage.total }) },
+        { label: t("security.scenarios.metric.coverage"), value: pluralKey("security.scenarios.readiness.assessments", readiness.coverage.total) },
         { label: t("security.scenarios.readiness.channels"), value: `${readiness.source_coverage_integrity.channels.total} · ${readiness.source_coverage_integrity.state}` },
         { label: t("security.scenarios.readiness.cursorRollback"), value: t("security.scenarios.readiness.cursorSummary", { actionable: readiness.source_coverage_integrity.cursor_integrity.actionable_rollbacks ?? 0, total: readiness.source_coverage_integrity.cursor_integrity.rejected_rollbacks ?? 0, gap: readiness.source_coverage_integrity.gap_detection.state ?? "unknown" }) },
         { label: t("security.scenarios.readiness.retryQuarantine"), value: `${readiness.execution_reliability.retries} / ${readiness.execution_reliability.quarantined}` },

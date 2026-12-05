@@ -8,7 +8,7 @@ import { formatDateTime } from "../../shared/date-time";
 import { stateTone } from "../../shared/state-tone";
 import { useTimeZone } from "../App";
 import { Note } from "./gate";
-import { t } from "../../i18n";
+import { pluralKey, t } from "../../i18n";
 import { fixedText } from "../../i18n/fixed-text";
 
 type Disk = SourceDetail["source"]["disks"][number];
@@ -36,8 +36,8 @@ function formatBytes(value?: number) {
 }
 
 function diskStateLabel(value: string | null | undefined, count: number) {
-  if (value === "ok") return t("operations.source.disk_state_ok", { count });
-  if (value === "warning") return t("operations.source.disk_state_warning", { count });
+  if (value === "ok") return pluralKey("operations.source.disk_state_ok", count);
+  if (value === "warning") return pluralKey("operations.source.disk_state_warning", count);
   if (value === "timeout") return t("operations.source.disk_state_timeout");
   if (value === "failed") return t("operations.source.disk_state_failed");
   return t("operations.source.disk_state_pending");

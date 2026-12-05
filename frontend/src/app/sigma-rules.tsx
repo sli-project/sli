@@ -1,3 +1,4 @@
+import { EMPTY_VALUE } from "../shared/format";
 import { useMemo, useState, useSyncExternalStore } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiResponseError, api } from "../api/client";
@@ -9,7 +10,7 @@ import { ExecutionDetails, SigmaValidationPanel } from "./sigma-validation";
 import { useEffectiveAccess } from "./App";
 import type { QueryClient } from "@tanstack/react-query";
 
-const unknown = () => t("security.sigma.unmeasured");
+const unknown = () => EMPTY_VALUE;
 const failure = (error: unknown) => error instanceof ApiResponseError && [401, 403].includes(error.status) ? "denied" : "unavailable";
 const policyKey = (policy: SigmaRulePolicy) => JSON.stringify([policy.policy_id, policy.policy_version]);
 type AdmissionOperation = { token: number; scope: SigmaRuleScope; phase: "pending" | "uncertain" | "reconciling" };

@@ -388,7 +388,7 @@ it.each([["managed_by_gpo", "agents.auditBlockedByPolicy"], ["unknown", "agents.
     mount();
     const row = (await screen.findByText(controller.host_name!)).closest("tr")!;
     expect(within(row).getByText(t(message))).toBeTruthy();
-    expect(within(row).queryByText(t("agents.auditOffStatus", { count: 1 }))).toBeNull();
+    expect(within(row).queryByText(t("agents.auditOffStatus.one", { count: 1 }))).toBeNull();
   });
 
 it("reports the blocking group policy even when the current settings match", async () => {

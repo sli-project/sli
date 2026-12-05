@@ -139,7 +139,7 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
           href="/app/agents?register=1" onClick={event => event.stopPropagation()}>{t("workstations.overview.install_agent")}</a></> : null}</> },
     { key: "high_count", label: t("workstations.overview.high_count"), kind: "number", width: "9%",
       render: row => row.high_count ? <a className="sli-ds-table__link" href={stationHref(row)} onClick={event => openStation(event, row)}>
-        {t(`workstations.activity.count_high_${plural(row.high_count, { one: "one", other: "other" }) as "one" | "other"}`,
+        {t(`workstations.activity.count_high_${plural(row.high_count, { one: "one", few: "few", other: "other" }) as "one" | "few" | "other"}`,
           { count: formatNumber(row.high_count) })}</a> : row.high_count === 0 ? formatNumber(0) : "—" },
     { key: "hardware_changed", label: t("workstations.overview.hardware_changed"),
       render: row => <span>{row.hardware_changed === null ? "—" : t(row.hardware_changed ? "workstations.hardware.changed" : "workstations.overview.hardware_unchanged")}</span> },

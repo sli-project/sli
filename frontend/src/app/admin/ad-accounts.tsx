@@ -5,7 +5,7 @@ import { useRef, useState } from "react";
 import { Dialog, Heading, Modal, ModalOverlay } from "react-aria-components";
 import { api, type AdOperationCredential } from "../../api/client";
 import { Badge, DataTable, DetailDrawer, FactList, PageHeader, StateView } from "../../design-system";
-import { t } from "../../i18n";
+import { pluralKey, t } from "../../i18n";
 
 type Action = { kind: "add" } | { kind: "details" | "password" | "delete" | "check"; row: AdOperationCredential };
 
@@ -36,7 +36,7 @@ export function AdAccountsPage() {
   const denied = accounts.error?.message === "ad_operations_denied";
   return <section className="sli-ds-report">
     <PageHeader title={t("adAccounts.title")} crumbs={[{ label: t("shell.adminNav.locale"), href: "/app/settings" }, { label: t("adAccounts.title") }]}
-      subtitle={items.length ? t("adAccounts.count", { count: items.length, domains: domains.length }) : t("adAccounts.empty")}
+      subtitle={items.length ? t("adAccounts.count", { accounts: pluralKey("adAccounts.accounts", items.length), domains: pluralKey("adAccounts.domains", domains.length) }) : t("adAccounts.empty")}
       actions={accounts.data ? <button type="button" className="sli-ds-button" data-variant="primary" disabled={!available} onClick={() => open({ kind: "add" })}>{t("adAccounts.add")}</button> : undefined}/>
     {accounts.isLoading ? <StateView state="loading"/> : accounts.error ? <StateView state={denied ? "denied" : "unavailable"}
       titleMessage={denied ? { code: "adAccounts.denied", params: {} } : undefined} detail={denied ? t("adAccounts.permission") : undefined} onRetry={() => void accounts.refetch()}/> : null}

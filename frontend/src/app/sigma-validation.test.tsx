@@ -115,7 +115,8 @@ it("shows non-evaluable reasons, fields, failed/partial/cancelled intervals and 
   expect(within(table).getAllByText(new RegExp(t("security.sigma.reason.field_unavailable"))).length).toBe(3);
   for (const status of ["failed", "partial", "cancelled"]) expect(table.textContent).toContain(t(`security.sigma.status.${status}` as keyof typeof ru));
   const rate = within(table).getByText(t("security.sigma.noise")).parentElement!;
-  expect(rate.textContent).toContain(t("security.sigma.unmeasured"));
+  expect(rate.textContent).not.toContain("Не измерено");
+  expect(rate.textContent).toContain("—");
 });
 
 it("keeps execution versions separate and displays their full pins", async () => {

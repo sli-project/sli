@@ -268,7 +268,7 @@ describe("AppShell", () => {
     ["sli.file-audit", "Файловые серверы", "Ресурсы"],
     ["sli.remote-access", "VPN / NPS", "Подключение"],
     ["sli.remote-access", "VPN / NPS", null],
-    ["sli.workstations", "Рабочие станции", "Обзор"],
+    ["sli.workstations", "Рабочие станции", "Проверки"],
   ] as const)("routes %s (%s, first tab %s) and retains the administration gate", async (id, title, firstTab) => {
     registryState.preview = id === "sli.remote-access";
     const path = `/admin/plugins/${id}`;
@@ -695,7 +695,9 @@ describe("AppShell", () => {
     expect(within(nav).getAllByRole("link").filter((link) => link.getAttribute("aria-current") === "page").map((link) => link.getAttribute("href"))).toEqual(["/admin/status"]);
     expect(document.querySelector<HTMLElement>("[data-sli-shell]")?.dataset.menuOpen).toBe("false");
     fireEvent.click(screen.getByRole("button", { name: locale === "ru" ? "Открыть меню" : "Open menu" }));
-    fireEvent.click(within(nav).getByRole("link", { name: locale === "ru" ? /К работе/ : /Back to work/ }));
+    const back = within(nav).getByRole("link", { name: locale === "ru" ? /К работе/ : /Back to work/ });
+    expect(back.textContent).not.toContain("←");
+    fireEvent.click(back);
     await within(nav).findByRole("link", { name: locale === "ru" ? "Администрирование" : "Administration" });
     expect(document.querySelector<HTMLElement>("[data-sli-shell]")?.dataset.menuOpen).toBe("false");
   });

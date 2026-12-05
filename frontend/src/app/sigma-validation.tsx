@@ -1,4 +1,4 @@
-import { formatNumber } from "../shared/format";
+import { EMPTY_VALUE, formatNumber } from "../shared/format";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ApiResponseError, api } from "../api/client";
@@ -23,7 +23,7 @@ const emptyRequest: SigmaValidationRequest = { installation_id: "", plugin_id: "
 export function ExecutionDetails({ row }: { row: { execution?: SigmaHistoryExecution; state: string;
   rule: Pick<SigmaValidationRule, "raw_sha256" | "upstream_commit"> } }) {
   const execution = row.execution;
-  const number = (value: number | null) => value === null ? t("security.sigma.unmeasured")
+  const number = (value: number | null) => value === null ? EMPTY_VALUE
     : formatNumber(value, { maximumFractionDigits: 2 });
   return <details>
     <summary>{t("security.sigma.details")}</summary>
@@ -76,7 +76,7 @@ export function SigmaValidationPanel() {
     { key: "rule", label: t("security.sigma.rule"), render: (row) => <code>{row.rule.rule_id}</code> },
     { key: "state", label: t("security.sigma.state"), render: (row) => <Badge tone={["blocked", "not_evaluable", "degraded", "incomplete"].includes(row.state) ? "warning" : "neutral"}>{sigmaStateLabel(row.state)}</Badge> },
     ...(["scanned", "evaluable", "matched"] as const).map((key) => ({ key, label: t(`security.sigma.count.${key}`),
-      render: (row: SigmaValidationRow) => row.execution ? row.execution.counts[key] : t("security.sigma.unmeasured") })),
+      render: (row: SigmaValidationRow) => row.execution ? row.execution.counts[key] : EMPTY_VALUE })),
     { key: "details", label: t("security.sigma.details"), render: (row) => <ExecutionDetails row={row}/> },
   ];
   const denied = query.error instanceof ApiResponseError && [401, 403].includes(query.error.status);

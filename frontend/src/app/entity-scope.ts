@@ -23,7 +23,7 @@ import { formatNumber } from "../shared/format";
  * они описывают, откуда пришла запись, а не кто в происшествии участвовал.
  */
 
-import { t } from "../i18n";
+import { pluralKey, t } from "../i18n";
 
 /** Технические типы, которые описывают обстоятельство, а не участника. */
 export const ТИПЫ_ОБСТОЯТЕЛЬСТВ: readonly string[] = [
@@ -122,7 +122,7 @@ export function подписьРежима(
   const всего = числоВРежиме("все", счётчики);
   const вРежиме = числоВРежиме(режим, счётчики);
   if (всего === null || вРежиме === null) return t("entities.scope.statusNoCount");
-  if (режим === "все") return t("entities.scope.statusAll", { count: formatNumber(всего) });
+  if (режим === "все") return pluralKey("entities.scope.statusAll", всего, { count: formatNumber(всего) });
   const скрыто = всего - вРежиме;
   const что = режим === "участники" ? t("entities.scope.what.circumstances") : t("entities.scope.what.participants");
   return t("entities.scope.statusFiltered", { shown: formatNumber(вРежиме), total: formatNumber(всего), hidden: formatNumber(скрыто), what: что });
