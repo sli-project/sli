@@ -135,7 +135,7 @@ it.each([[false, false], [true, true]])("leaves data read-only for owner=%s prev
   mount();
   expect((await events()).readOnly).toBe(true);
   expect((await screen.findByLabelText<HTMLInputElement>(t("backupSettings.path"))).readOnly).toBe(true);
-  expect(run().disabled).toBe(true);
+  expect(screen.queryByRole("button", { name: t("backupRuns.run") })).toBeNull();
   expect(screen.queryByRole("button", { name: t("operations.settings.save") })).toBeNull();
   expect(api.backupSettings).not.toHaveBeenCalled();
 });

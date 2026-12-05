@@ -23,17 +23,19 @@ internal static partial class WorkstationActivityReader
     // At or after the retention boundary, read cold facts only on UTC days with no hot rows.
     // A retired day that receives a late hot event after retention grows is read from hot only.
     // Keep the existence probe correlated so PostgreSQL can seek each day's time range.
-    private static string FleetColdDays(string start, string end = "@p2", string name = "cold_days") => $$"""
+    private static string FleetColdDays(string start, string end = "@p2", string name = "cold_days", string filter = "",
+        string boundary = "@p3") => $$"""
         {{name}} as materialized (
             select d at time zone 'UTC' as starts_at, (d + interval '1 day') at time zone 'UTC' as ends_at
-            from generate_series(date_trunc('day', greatest({{start}}, @p3) at time zone 'UTC'),
+            from generate_series(date_trunc('day', greatest({{start}}, {{boundary}}) at time zone 'UTC'),
                 date_trunc('day', {{end}} at time zone 'UTC'), interval '1 day') as day(d)
             where (d at time zone 'UTC') < {{end}}
+            {{filter}}
             and not exists (
                 select 1 from event_hot hot
                 where hot.time_created_utc >= (d at time zone 'UTC')
                 and hot.time_created_utc < ((d + interval '1 day') at time zone 'UTC')
-                and hot.time_created_utc >= date_trunc('day', greatest({{start}}, @p3), 'UTC')
+                and hot.time_created_utc >= date_trunc('day', greatest({{start}}, {{boundary}}), 'UTC')
                 and hot.time_created_utc < date_trunc('day', {{end}}, 'UTC') + interval '24 hours'
                 offset 0
             )

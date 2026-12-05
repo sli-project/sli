@@ -513,11 +513,12 @@ def capture(*, scheduled=False):
         elif scheduled and not state['enabled']:
             return
         require(state.get('identity') is not None, 'native_backup_storage_unconfigured')
+        local_copy = policy.allows_local_copy(state)
         with policy.capture_activity(), policy.selected_storage(state, create=True) as (root, check):
-            return capture_locked(root, storage_check=check, copies=state.get('copies'))
+            return capture_locked(root, storage_check=check, copies=state.get('copies'), local_copy=local_copy)
 
 
-def capture_locked(root, *, writers_fenced=False, storage_check=None, copies=None):
+def capture_locked(root, *, writers_fenced=False, storage_check=None, copies=None, local_copy=False):
     """Caller holds the canonical backup lock; upgrade owns the fence."""
     from deploy.linux import backup
     from deploy.linux import native_host as host
@@ -542,11 +543,12 @@ def capture_locked(root, *, writers_fenced=False, storage_check=None, copies=Non
             installed = runtime.document(STATE / 'installed.json')
             require(installed.get('release') == str(release) and installed.get('manifest_sha256') == digest,
                     'native_backup_registry_mismatch')
+        local_options = {'local_copy': True} if local_copy else {}
         with environment(settings()):
             if storage_check is None:
                 backup.capture_admission(root)
             else:
-                backup.capture_admission(root, regular=True)
+                backup.capture_admission(root, regular=True, **local_options)
                 storage_check()
         ensure_directory(staging, 0o700, exist_ok=False)
         data_root = staging / 'data'
@@ -565,7 +567,7 @@ def capture_locked(root, *, writers_fenced=False, storage_check=None, copies=Non
         env = settings() | {'SLI_BACKUP_ROOT': str(data_root), 'SLI_BACKUP_FILES_ROOT': str(file_root)}
         with environment(env):
             data = backup.run_backup(data_root, retention=1, components=("postgres", "files"),
-                                     writers_fenced=writers_fenced)
+                                     writers_fenced=writers_fenced, **local_options)
         from deploy.linux.operation_wait import remove_tree
 
         remove_tree(file_root)

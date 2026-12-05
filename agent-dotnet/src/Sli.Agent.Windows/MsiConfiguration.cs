@@ -67,6 +67,23 @@ public static class MsiConfiguration
         return ServerCaPin.Validate(pin, key.GetValue("CaCertificateNext") as string, now);
     }
 
+    public static bool PinServerCaFromBundle(string bundlePath, ServerCaPin ca)
+    {
+        using var root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        using var key = root.OpenSubKey(RegistryPath, writable: true);
+        return key is not null && PinServerCaFromBundle(key, bundlePath, ca);
+    }
+
+    internal static bool PinServerCaFromBundle(RegistryKey key, string bundlePath, ServerCaPin ca)
+    {
+        if (key.GetValue("CaFingerprint") is not (null or "")
+            || !string.Equals(bundlePath, key.GetValue("CaBundle") as string, StringComparison.Ordinal))
+            return false;
+
+        WriteCurrentServerCa(key, ca);
+        return true;
+    }
+
     public static bool WriteServerCa(string? current, ServerCaPin ca, bool promote)
     {
         using var root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
@@ -89,12 +106,17 @@ public static class MsiConfiguration
         }
 
         // Keep the next pair until the new current pair is durable.
-        key.SetValue("CaCertificate", ca.Certificate);
-        key.SetValue("CaFingerprint", ca.Fingerprint);
-        key.Flush();
+        WriteCurrentServerCa(key, ca);
         key.DeleteValue("CaFingerprintNext", throwOnMissingValue: false);
         key.DeleteValue("CaCertificateNext", throwOnMissingValue: false);
         key.DeleteValue("CaFingerprintNextFor", throwOnMissingValue: false);
+        key.Flush();
+    }
+
+    private static void WriteCurrentServerCa(RegistryKey key, ServerCaPin ca)
+    {
+        key.SetValue("CaCertificate", ca.Certificate);
+        key.SetValue("CaFingerprint", ca.Fingerprint);
         key.Flush();
     }
 }

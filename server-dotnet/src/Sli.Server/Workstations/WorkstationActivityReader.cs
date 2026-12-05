@@ -19,12 +19,15 @@ internal static partial class WorkstationActivityReader
         JsonObject station, DateTimeOffset boundary, Func<string, Func<Task>, Task> readPart, CancellationToken ct)
     {
         var history = new List<StationObservation>();
+        DateOnly[]? coldDays = null;
         foreach (string part in new[] { "important", "logons", "devices", "programs" })
         {
             await readPart(part, async () =>
             {
+                if (part == "important")
+                    coldDays = await ReadDetailColdDaysAsync(db, boundary, Ws.Time(context.Params["period"].Text("to_utc")), ct);
                 var rows = await ReadObservationsAsync(db, context, [station], boundary, ct,
-                    aggregateLaunches: true, highOnly: false, logonsOnly: false, detailPart: part);
+                    aggregateLaunches: true, highOnly: false, logonsOnly: false, detailPart: part, detailColdDays: coldDays);
                 if (rows.TryGetValue(station.Text("station_id")!, out var observations))
                     history.AddRange(observations);
             });
@@ -48,7 +51,7 @@ internal static partial class WorkstationActivityReader
 
     private static async Task<Dictionary<string, List<StationObservation>>> ReadObservationsAsync(NpgsqlConnection db,
         ReportQueryContext context, List<JsonObject> stations, DateTimeOffset boundary, CancellationToken ct,
-        bool aggregateLaunches, bool highOnly, bool logonsOnly, string? detailPart = null)
+        bool aggregateLaunches, bool highOnly, bool logonsOnly, string? detailPart = null, DateOnly[]? detailColdDays = null)
     {
         var from = Ws.Time(context.Params["period"].Text("from_utc"));
         var to = Ws.Time(context.Params["period"].Text("to_utc"));
@@ -92,6 +95,13 @@ internal static partial class WorkstationActivityReader
             """;
         const string period = "h.time_created_utc>=@p1 and h.time_created_utc<@p2";
         bool groupLaunches = aggregateLaunches && !highOnly && !logonsOnly && (detailPart is null or "programs");
+        bool dailyPrograms = detailPart == "programs";
+        bool historyPrograms = groupLaunches && !dailyPrograms;
+        bool detailHistory = detailPart is "devices" or "programs";
+        bool detailOlderFacts = from < boundary || detailHistory;
+        if (detailColdDays is not null && !detailHistory)
+            detailColdDays = detailColdDays.Where(day => day >= DateOnly.FromDateTime(from.UtcDateTime)).ToArray();
+        bool detailRecentColdFacts = detailColdDays is null || detailColdDays.Length > 0;
         string kinds = detailPart switch
         {
             "important" => "1102,4719,4720,4732,7045",
@@ -102,6 +112,16 @@ internal static partial class WorkstationActivityReader
                 : "1102,4624,4625,4688,4719,4720,4732,6416,7045"
         };
         string periodSelection = $"{period} and h.event_kind in ({kinds})";
+        if (detailPart == "devices")
+            periodSelection = """
+                h.time_created_utc<@p2 and h.event_kind in (6416) and
+                (h.time_created_utc>=@p1 or h.method->>'$provider'='Microsoft-Windows-Security-Auditing')
+                """;
+        if (dailyPrograms)
+            periodSelection = period + """
+                 and h.event_kind in (4688)
+                and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
+                """;
         string dailyKinds = detailPart switch
         {
             "important" => "1102,4719,4720",
@@ -126,11 +146,14 @@ internal static partial class WorkstationActivityReader
         string Source(string selection, bool daily, bool history = false)
         {
             if (detailPart is not null)
-                return string.Join("\nunion all\n", EntityShortSql.Sources("@p3", daily).Select(source =>
+                return string.Join("\nunion all\n", EntityShortSql.Sources("@p3", daily)
+                    .Where(source => detailOlderFacts || detailRecentColdFacts || !source.Contains(ColdCopyFilter, StringComparison.Ordinal))
+                    .Select(source =>
                     source.Contains(ColdCopyFilter, StringComparison.Ordinal)
-                        ? FleetColdFacts(BindSource(source.Replace(ColdCopyFilter, "true", StringComparison.Ordinal), selection),
-                            days: history ? "history_cold_days" : "cold_days")
-                        : BindSource(source, selection)));
+                        ? DetailColdFacts(BindSource(source.Replace(ColdCopyFilter, "true", StringComparison.Ordinal), selection),
+                            detailOlderFacts, detailRecentColdFacts, dailyPrograms)
+                        : dailyPrograms ? DetailProgramHotFacts(BindSource(source, selection))
+                            : BindSource(source, selection)));
 
             return BindSource(EntityShortSql.Source("@p3", daily)
             // The archive copies the hot row with its full storage key. The window
@@ -152,6 +175,7 @@ internal static partial class WorkstationActivityReader
             {
                 ["station_key"] = scope[0].station_key, ["domain_id"] = scope[0].domain_id,
                 ["server_id"] = scope[0].server_id, ["source_id"] = scope[0].source_id,
+                ["program_station_key"] = FormattableString.Invariant($"{scope[0].domain_id}:{scope[0].server_id}:{scope[0].source_id}"),
                 ["channels"] = new JsonObject(scope.Select(row =>
                     new KeyValuePair<string, JsonNode?>(row.channel, JsonValue.Create(row.identities))))
             }
@@ -161,6 +185,7 @@ internal static partial class WorkstationActivityReader
                     System.Text.Json.JsonSerializer.SerializeToNode(group.Select(row => new { row.station_key, row.identities })))));
         var scopeJson = highOnly ? System.Text.Json.JsonSerializer.SerializeToNode(scope) : DetailScope();
         object?[] args = [scopeJson, from, to, boundary];
+        if (detailColdDays is not null && detailRecentColdFacts) args = [..args, detailColdDays];
         if (highOnly)
         {
             // Older and signed launches still determine when a candidate program was first seen.
@@ -177,11 +202,13 @@ internal static partial class WorkstationActivityReader
 
         string sourceSql = highOnly ? FleetSource(from < boundary)
             : Source(periodSelection, daily: from < boundary && detailPart is not ("devices" or "programs"));
-        if (!highOnly && !logonsOnly && (detailPart is null or "devices"))
-            sourceSql += "\nunion all\n" + Source(groupLaunches || detailPart == "devices" ? historySelection + " and h.event_kind=6416" : historySelection,
+        if (!highOnly && !logonsOnly && detailPart is null)
+            sourceSql += "\nunion all\n" + Source(groupLaunches ? historySelection + " and h.event_kind=6416" : historySelection,
                 daily: false, history: true);
-        string programKey = WorkstationActivity.ProgramKeySql("btrim(fields->>'NewProcessName')");
-        string currentProgramKey = WorkstationActivity.ProgramKeySql("path");
+        string programKey = dailyPrograms ? "encode(public.workstation_program_key562(fields->>'NewProcessName'),'hex')"
+            : WorkstationActivity.ProgramKeySql("btrim(fields->>'NewProcessName')");
+        string currentProgramKey = dailyPrograms ? "encode(public.workstation_program_key562(path),'hex')"
+            : WorkstationActivity.ProgramKeySql("path");
         // The activity view needs the first and last launch and the total for
         // each executable and principal. Only the legacy combined view uses
         // the individual event IDs for journal severity.
@@ -212,45 +239,23 @@ internal static partial class WorkstationActivityReader
             ) launches
             group by {{launchKeys}}
             """;
-        string ProgramGroups()
-        {
-            string periodProcesses = period + " and " + process;
-            if (detailPart is null) return LaunchGroups(Source(periodProcesses, daily: false));
-
-            // Aggregate hot ranges independently so parallel append can pass
-            // groups, instead of individual event payloads, back to the leader.
-            var sources = EntityShortSql.Sources("@p3", daily: false).ToArray();
-            DateTimeOffset hotFrom = from > boundary ? from : boundary;
-            int days = (int)Math.Ceiling((to - hotFrom).TotalDays);
-            int rangeDays = Math.Max(1, (days + 7) / 8);
-            var cuts = new List<DateTimeOffset> { hotFrom };
-            for (int offset = rangeDays; offset < days; offset += rangeDays) cuts.Add(hotFrom.AddDays(offset));
-            cuts.Add(to);
-            args = [..args, cuts.ToArray()];
-            string hot = string.Join("\nunion all\n", Enumerable.Range(1, cuts.Count - 1).Select(index =>
-                LaunchGroups(BindSource(sources[0], process +
-                    $" and h.time_created_utc>=(@p4::timestamptz[])[{index}] and h.time_created_utc<(@p4::timestamptz[])[{index + 1}]"))));
-            string archived = FleetColdFacts(BindSource(sources[1].Replace(ColdCopyFilter, "true", StringComparison.Ordinal), periodProcesses));
-            return $$"""
-                select {{launchKeys}},min(id) as id,min(first_seen_utc) as first_seen_utc,
-                    max(last_seen_utc) as last_seen_utc,sum(event_count)::bigint as event_count
-                from ({{hot}} union all {{LaunchGroups(archived)}}) stored_launches
-                group by {{launchKeys}}
-                """;
-        }
-        string activitySource = groupLaunches ? $$"""
-            {{(detailPart == "programs" ? "" : "select * from source union all")}}
+        const string programFields = """
+            jsonb_build_object('NewProcessName',path,'ProcessSignatureStatus',signature_status,'ProcessDriveType',drive_type,
+                'TargetUserName',target_name,'TargetDomainName',target_domain,'TargetUserSid',target_sid,
+                'SubjectUserName',subject_name,'SubjectDomainName',subject_domain,'SubjectUserSid',subject_sid)
+            """;
+        string activitySource = dailyPrograms ? DetailProgramActivity(LaunchGroups("select * from source"), programFields)
+            : groupLaunches ? $$"""
+            select * from source union all
             select station_key,identities,id,4688,'Security','Microsoft-Windows-Security-Auditing',
                 first_seen_utc,last_seen_utc,event_count,''::text,
                 actor,null::text,null::text,jsonb_build_object('$principals',principals),'{}'::jsonb,
-                jsonb_build_object('NewProcessName',path,'ProcessSignatureStatus',signature_status,'ProcessDriveType',drive_type,
-                    'TargetUserName',target_name,'TargetDomainName',target_domain,'TargetUserSid',target_sid,
-                    'SubjectUserName',subject_name,'SubjectDomainName',subject_domain,'SubjectUserSid',subject_sid)
-            from ({{ProgramGroups()}}) program_groups
+                {{programFields}}
+            from ({{LaunchGroups(Source(period + " and " + process, daily: false))}}) program_groups
             """ : "select * from source";
 
         const string validPath = "nullif(nullif(btrim(h.fields->>'NewProcessName'),'-'),'') is not null";
-        string FirstLaunch(string match, bool forProgram = false)
+        string FirstLaunch(string match, bool matchingProgram = false)
         {
             // LIMIT goes inside each storage branch so its ordered index
             // scan can stop on the first matching launch. A copied row has
@@ -263,40 +268,31 @@ internal static partial class WorkstationActivityReader
                 from {{table}} h {{BoundScope("h")}} {{process}} and h.time_created_utc<@p1 and {{match}}
                 """;
             const string order = "order by h.time_created_utc limit 1";
-            string cold = Seek("event_cold_facts");
-            cold = detailPart is null ? $"({cold} {order})" : FleetColdFacts(cold, order, days: "process_cold_days",
-                older: forProgram ? "(select first_seen_utc<@p3 from first_launch)" : "true");
+            if (dailyPrograms)
+                return DetailRawFirstLaunch(Seek("event_hot"), Seek("event_cold_facts"), detailRecentColdFacts, matchingProgram);
+            string cold = $"({Seek("event_cold_facts")} {order})";
             return $$"""
                 ({{Seek("event_hot")}} and h.time_created_utc>=@p3 {{order}})
                 union all {{cold}}
                 order by first_seen_utc,id limit 1
                 """;
         }
+        string historicalProgramKey = dailyPrograms
+            ? $"encode(public.workstation_program_key562(btrim(h.fields->>'NewProcessName',{Whitespace})),'hex')"
+            : WorkstationActivity.ProgramKeySql("btrim(h.fields->>'NewProcessName')");
         string programHistory = groupLaunches ? $$"""
-            {{(detailPart is null ? "" : $$"""
-            , process_cold_days as materialized (
-                select d.* from history_cold_days d where exists (
-                    select 1 from event_cold_facts h {{BoundScope("h")}} {{process}}
-                        and h.time_created_utc>=greatest(d.starts_at,@p3)
-                        and h.time_created_utc<least(d.ends_at,@p1)
-                        and h.time_created_utc>=@p3 and h.time_created_utc<@p1
-                    offset 0
-                )
-            )
-            """)}}
             , first_launch as materialized (
                 {{FirstLaunch(validPath)}}
             ), wanted as (
                 select distinct public.workstation_program_bucket492(fields->>'NewProcessName') as bucket,
                     lower({{programKey}}) as program_key
-                from activity_source where event_id=4688 and nullif(nullif(btrim(fields->>'NewProcessName'),'-'),'') is not null
+                from activity_source where event_id=4688 and first_seen_utc>=@p1 and nullif(nullif(btrim(fields->>'NewProcessName'),'-'),'') is not null
                     and exists (select 1 from first_launch)
             ), launch_history as (
                 select * from first_launch
                 union all
                 select previous.* from wanted cross join lateral (
-                    {{FirstLaunch(Bucket + "=wanted.bucket and lower(" +
-                        WorkstationActivity.ProgramKeySql("btrim(h.fields->>'NewProcessName')") + ")=wanted.program_key", forProgram: true)}}
+                    {{FirstLaunch(Bucket + "=wanted.bucket and lower(" + historicalProgramKey + ")=wanted.program_key", matchingProgram: true)}}
                 ) previous
             )
             """ : "";
@@ -306,9 +302,13 @@ internal static partial class WorkstationActivityReader
             $"coalesce({Present($"event.method#>>'{{$principals,{field}}}'")},{Present($"event.fields->>'{field}'")}," +
             $"{Present($"event.method->>'{field}'")})";
         // First-launch lookup includes history before the report period.
-        string fleetScope = highOnly ? ScopeRows + "," + FleetColdDays("@p3") + ","
-            : detailPart is null ? "" : FleetColdDays("@p1") + ","
-                + (detailPart is "devices" or "programs" ? FleetColdDays("@p3", "@p1", "history_cold_days") + "," : "");
+        const string skipCovered = "and d::date <> all(array(select day from covered_days))";
+        string fleetScope = highOnly ? ScopeRows + "," + FleetColdDays("@p3") + "," : "";
+        if (dailyPrograms) fleetScope += ProgramCoverage + ",";
+        if (detailPart is not null && detailRecentColdFacts)
+            fleetScope += (detailColdDays is not null
+                ? DetailColdDays(dailyPrograms ? skipCovered : "")
+                : FleetColdDays(detailHistory ? "@p3" : "@p1", filter: dailyPrograms ? skipCovered : "")) + ",";
         string programFirst = $$"""
             , first_process as (
                 select distinct on (station_key) * from observations where first_seen_utc<@p1 and event_id=4688 and path is not null and path<>''
@@ -405,15 +405,9 @@ internal static partial class WorkstationActivityReader
             """;
 
         var histories = new Dictionary<string, List<StationObservation>>(StringComparer.Ordinal);
-        // Use the detail transaction's launch plan settings in the same command as the query.
-        if (groupLaunches)
-            sql = (detailPart is null ? "set local enable_sort=off;" : """
-                set local enable_sort=off;
-                set local enable_partitionwise_aggregate=on;
-                set local parallel_setup_cost=0;
-                set local parallel_tuple_cost=0;
-                set local max_parallel_workers_per_gather=4;
-                """) + "\n" + sql;
+        // The combined activity path still aggregates raw process launches.
+        if (historyPrograms)
+            sql = "set local enable_sort=off;\n" + sql;
         await using var command = Ws.Command(db, sql, args);
         await using (var reader = await command.ExecuteReaderAsync(ct))
             while (await reader.ReadAsync(ct))

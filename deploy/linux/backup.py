@@ -1082,7 +1082,7 @@ def record_result(root: Path, selected: tuple[str, ...], result: str, path: Path
 
 def run_backup(root: Path, retention: int = 7, *, components: tuple[str, ...] | None = None,
                reuse_recent: bool = False, scheduled_interval: int | None = None,
-               writers_fenced: bool = False) -> Path:
+               writers_fenced: bool = False, local_copy: bool = False) -> Path:
     with backup_step("settings"):
         if retention < 1:
             raise ValueError("linux_backup_invalid_retention")
@@ -1112,7 +1112,7 @@ def run_backup(root: Path, retention: int = 7, *, components: tuple[str, ...] | 
                 else:
                     final = recent_backup(root, selected) if reuse_recent else None
             if final is None:
-                final = capture_backup(root, retention, selected, writers_fenced=writers_fenced)
+                final = capture_backup(root, retention, selected, writers_fenced=writers_fenced, local_copy=local_copy)
             else:
                 print("linux_backup_reused", flush=True)
         except Exception:
@@ -1151,7 +1151,8 @@ def publish_summary(root: Path) -> None:
     (directory / 'summary.json').chmod(0o644)
 
 
-def capture_backup(root: Path, retention: int, selected: tuple[str, ...], *, writers_fenced: bool = False) -> Path:
+def capture_backup(root: Path, retention: int, selected: tuple[str, ...], *, writers_fenced: bool = False,
+                   local_copy: bool = False) -> Path:
     """Capture under the caller's backup lock; checkpoint callers always request a new set."""
     with backup_step("staging"):
         started = time.monotonic()
@@ -1171,7 +1172,10 @@ def capture_backup(root: Path, retention: int, selected: tuple[str, ...], *, wri
         if 'postgres' in selected:
             step = 'capacity'
             if native_mode():
-                capture_admission(root)
+                if local_copy:
+                    capture_admission(root, local_copy=True)
+                else:
+                    capture_admission(root)
             else:
                 backup_output_admission(root)
         step = "staging"
@@ -1249,7 +1253,7 @@ def capture_backup(root: Path, retention: int, selected: tuple[str, ...], *, wri
     return final
 
 
-def capture_admission(root: Path, *, regular=False) -> None:
+def capture_admission(root: Path, *, regular=False, local_copy=False) -> None:
     from deploy.linux.backup_restore_check import postgres_admission
 
     with pg_passfile() as passfile, pg_connect(passfile) as connection:
@@ -1262,10 +1266,12 @@ def capture_admission(root: Path, *, regular=False) -> None:
         paths = {role: Path(path).resolve() for role, path in pg_capacity_paths(point).items()}
         filesystems = {role: {'device': backup_policy.filesystem(path), 'free_bytes': shutil.disk_usage(path).free}
                        for role, path in paths.items()}
-        if regular:
+        if regular and not local_copy:
             require_separate_disk(root, paths.values())
         estimate = Host().backup_space_estimate(root if regular else ROOT, pg_bytes=point['database_size_bytes'])
         admit = backup_policy.volume_admission if regular else capture_volume_admission
+        if local_copy:
+            admit = backup_policy.local_copy_admission
         admission = admit(root, root, filesystems, estimate['capture_bytes'], work_required=0)
     else:
         admission = postgres_admission(root, point, component)

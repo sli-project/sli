@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Configuration;
 using Npgsql;
 using Sli.Server.Infrastructure;
@@ -16,14 +17,15 @@ namespace Sli.Server.Tests.Workstations;
 public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
 {
     private const string Route = "/api/v2/reports/workstations.overview";
-    private sealed class Connections(SqlPostgresFixture fixture, ITestOutputHelper output) : IPostgresConnectionFactory
+    private sealed class Connections(SqlPostgresFixture fixture, ITestOutputHelper output, bool captureBindings = false) : IPostgresConnectionFactory
     {
         internal List<JsonNode> Plans { get; } = [];
+        internal List<(string Tab, double Bind, string Sql, string Parameters)> Planning { get; } = [];
         internal int Statements { get; private set; }
 
         public async Task<NpgsqlConnection> OpenAsync(CancellationToken ct)
         {
-            var db = await fixture.Pg.OpenAsync(ct);
+            var db = await fixture.Pg.OpenAsync(ct, includeErrorDetail: captureBindings);
             try
             {
                 await Ws.Exec(db, """
@@ -39,6 +41,10 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
                     set log_min_duration_statement=0;
                     set session authorization adlog_user;
                     """, ct);
+                if (captureBindings)
+                {
+                    await Ws.Exec(db, "reset session authorization; set log_parameter_max_length=-1; set session authorization adlog_user", ct);
+                }
                 db.Notice += (_, args) =>
                 {
                     string message = args.Notice.MessageText;
@@ -59,7 +65,13 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
                         int ms = message.IndexOf(" ms", StringComparison.Ordinal);
                         var command = message[(ms + 3)..].TrimStart();
                         if (command.StartsWith("bind ", StringComparison.Ordinal))
-                            output.WriteLine($"{message[..ms]} ms | Plan {Label(command[(command.IndexOf(':') + 1)..])}");
+                        {
+                            string sql = command[(command.IndexOf(':') + 1)..];
+                            string label = Label(sql);
+                            if (captureBindings)
+                                Planning.Add((label, double.Parse(message.AsSpan(10, ms - 10), CultureInfo.InvariantCulture), sql, args.Notice.Detail ?? ""));
+                            output.WriteLine($"{message[..ms]} ms | Plan {label}");
+                        }
                         if (!command.StartsWith("execute ", StringComparison.Ordinal) && !command.StartsWith("statement:", StringComparison.Ordinal)) return;
                         Statements++;
                         output.WriteLine($"{message[..ms]} ms | {Label(command[(command.IndexOf(':') + 1)..])}");
@@ -72,7 +84,9 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
 
         private static string Label(string sql)
         {
-            if (sql.Contains("first_launch as materialized", StringComparison.Ordinal)) return "Programs";
+            if (sql.Contains("from detail_cold_probes", StringComparison.Ordinal)) return "Find cold days";
+            if (sql.Contains("first_launch as materialized", StringComparison.Ordinal)
+                || sql.Contains("workstation_program_daily562", StringComparison.Ordinal)) return "Programs";
             if (sql.Contains("h.event_kind in (6416)", StringComparison.Ordinal)) return "Devices";
             if (sql.Contains("h.event_kind in (4624,4625)", StringComparison.Ordinal)) return "Logons";
             if (sql.Contains("h.event_kind in (1102,4719,4720,4732,7045)", StringComparison.Ordinal)) return "Important";
@@ -91,8 +105,9 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
         var to = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1), TimeSpan.Zero);
         var from = to.AddDays(-7);
         await SeedAsync(owner, sample, from, ct);
+        while (await Ws.Scalar(owner, "select public.backfill_workstation_program_day562(90)::text", ct) is string) { }
 
-        var connections = new Connections(fixture, output);
+        var connections = new Connections(fixture, output, captureBindings: true);
         var definitions = new ReportDefinitionRegistry();
         var facts = new ReportFixture.FactsRepo(WorkstationWorkspaceTests.AuthorizedFacts());
         var settings = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
@@ -112,6 +127,7 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
         clock.Stop();
         TimeSpan activityElapsed = clock.Elapsed;
         int activityStatements = connections.Statements;
+        var activityPlans = connections.Planning.ToArray();
         var nodes = connections.Plans.SelectMany(plan => Nodes(plan["Plan"]!)).ToArray();
         output.WriteLine($"Activity request: {activityElapsed.TotalMilliseconds:F0} ms, {activityStatements} statements.");
         if (body["detail"]?["failed_parts"] is not null) await WriteSqlErrorsAsync(fixture, ct);
@@ -139,6 +155,18 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
         Assert.Equal(839160L, body["detail"]!["activity"]!["programs"]!.AsArray().Sum(row => row.Number("count")));
         Assert.True(activityElapsed < TimeSpan.FromSeconds(3), $"Activity detail took {activityElapsed.TotalMilliseconds:F0} ms.");
         Assert.InRange(activityStatements, 1, 23);
+        foreach (string tab in new[] { "Find cold days", "Important", "Logons", "Devices", "Programs" })
+        {
+            var plans = activityPlans.Where(plan => plan.Tab == tab).ToArray();
+            if (tab == "Find cold days") Assert.NotEmpty(plans);
+            else Assert.Single(plans);
+            foreach (var plan in plans)
+            {
+                double milliseconds = await ExplainPlanningAsync(owner, plan.Sql, plan.Parameters, ct);
+                output.WriteLine($"{tab}: EXPLAIN planning {milliseconds:F3} ms, request bind {plan.Bind:F3} ms.");
+                Assert.True(milliseconds <= 150, $"{tab} planned in {milliseconds:F1} ms.");
+            }
+        }
         Assert.NotEmpty(periodScans);
         Assert.DoesNotContain(periodScans, node => node.Text("Relation Name") == "ws12_hot_8");
         Assert.Equal(0, coldRows);
@@ -146,6 +174,30 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
         Assert.Equal("ok", events.Text("state"));
         Assert.Equal(50, events!["items"]!.AsArray().Count);
         Assert.True(clock.Elapsed < TimeSpan.FromSeconds(3), $"All Events took {clock.Elapsed.TotalMilliseconds:F0} ms.");
+
+        await Ws.Exec(owner, "delete from public.workstation_program_days562 where day=@p0", ct,
+            DateOnly.FromDateTime(from.UtcDateTime).AddDays(3));
+        using var incomplete = await host.Client.GetAsync(url + "&detail_part=activity", ct);
+        var partial = (await ReportFixture.Body(incomplete))["detail"]!;
+        Assert.Null(partial["failed_parts"]);
+        Assert.True(JsonNode.DeepEquals(body["detail"]!["activity"], partial["activity"]));
+    }
+
+    private static async Task<double> ExplainPlanningAsync(NpgsqlConnection owner, string sql, string parameters, CancellationToken ct)
+    {
+        // Bindings are generated by PostgreSQL for the synthetic fixture.
+        var values = Regex.Matches(parameters, @"\$\d+ = '((?:''|[^'])*)'").Select(match => match.Groups[1].Value).ToArray();
+        Assert.InRange(values.Length, 1, 5);
+        string types = string.Join(',', values.Select(value => value.StartsWith("{\"", StringComparison.Ordinal)
+            ? "jsonb" : value.StartsWith('{') ? "date[]" : "timestamptz"));
+        string literals = string.Join(',', values.Select(value => "'" + value + "'"));
+        await using var tx = await owner.BeginTransactionAsync(ct);
+        await Ws.Exec(owner, "set local role adlog_user; set local jit=off; set local constraint_exclusion=off", ct);
+        await Ws.Exec(owner, $"prepare ws12_plan ({types}) as {sql}", ct);
+        var explained = (string)(await Ws.Scalar(owner, $"explain (summary, format json) execute ws12_plan ({literals})", ct))!;
+        await Ws.Exec(owner, "deallocate ws12_plan", ct);
+        await tx.CommitAsync(ct);
+        return JsonNode.Parse(explained)![0]!["Planning Time"]!.GetValue<double>();
     }
 
     private static IEnumerable<JsonNode> Nodes(JsonNode root)
@@ -209,7 +261,7 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
             string upper = start.AddDays(1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             // Insert stored rows before attaching so ingest provenance triggers do not run on fixture data.
             await using var command = Ws.Command(db, $$"""
-                select create_event_storage_partitions(@p1::date,@p1::date);
+                select create_event_storage_partitions((@p1 at time zone 'UTC')::date,(@p1 at time zone 'UTC')::date);
                 drop table if exists event_hot_d{{lower.Replace("-", "", StringComparison.Ordinal)}};
                 create table {{table}} (like event_hot including defaults including constraints);
                 insert into {{table}}(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)

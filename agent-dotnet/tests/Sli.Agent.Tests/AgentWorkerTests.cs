@@ -213,6 +213,30 @@ public sealed class AgentWorkerTests
     }
 
     [Fact]
+    public async Task MissingCaBundleLogsAStartupReasonAndContinuesToTheFirstCycle()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var directory = Helpers.TempDirectory();
+        try
+        {
+            var options = new AgentOptions { StateDir = directory, CaBundle = Path.Combine(directory, "missing.pem") };
+            using var runtime = new AgentRuntime(Options.Create(options), new TestClock());
+            var logger = new RecordingLogger();
+            using var worker = new AgentWorker(runtime, logger);
+            await worker.StartAsync(CancellationToken.None);
+            var startup = await logger.Entry.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var cycle = await logger.SecondEntry.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await worker.StopAsync(CancellationToken.None);
+
+            Assert.Equal(LogLevel.Warning, startup.Level);
+            Assert.Equal("agent startup: agent_server_ca_bundle_unreadable", startup.Message);
+            Assert.Null(startup.Exception);
+            Assert.Contains("agent_config_invalid", cycle.Message, StringComparison.Ordinal);
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
+    [Fact]
     public async Task WorkerStartsAndCancelsWithoutScmRegistration()
     {
         var directory = Helpers.TempDirectory();

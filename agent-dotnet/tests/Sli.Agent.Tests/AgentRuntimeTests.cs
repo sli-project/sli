@@ -34,6 +34,32 @@ public sealed class AgentRuntimeTests : IDisposable
         }
     }
 
+    private sealed class TrustReportServer : HttpMessageHandler
+    {
+        public List<string?> Reports { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = new JsonObject();
+            if (request.RequestUri!.AbsolutePath == "/api/v1/agent/identity")
+            {
+                Reports.Add(request.Headers.TryGetValues(ServerCaPin.ReportHeader, out var values) ? values.Single() : null);
+                body["agent_id"] = Helpers.AgentId;
+                body["policy_revision"] = 1;
+                body["collection_policy"] = new JsonObject { ["state"] = "paused" };
+                body["assigned_modules"] = new JsonArray();
+            }
+            else Assert.Contains(request.RequestUri.AbsolutePath,
+                new[] { "/api/v1/agent/policy-report", "/api/v1/agent/windows-audit-report" });
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(body) });
+        }
+    }
+
+    private sealed class InactiveAudit : IWindowsAudit
+    {
+        public JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now) => new();
+    }
+
     private readonly string _directory = Helpers.TempDirectory();
 
     public void Dispose() => Directory.Delete(_directory, recursive: true);
@@ -49,6 +75,72 @@ public sealed class AgentRuntimeTests : IDisposable
     private AgentRuntime Runtime(AgentOptions options) => new(Microsoft.Extensions.Options.Options.Create(options), TimeProvider.System);
 
     private JsonNode Status() => JsonNode.Parse(File.ReadAllText(Path.Combine(_directory, "state", "status.json")))!;
+
+    [Theory]
+    [InlineData("valid", null)]
+    [InlineData("empty", "agent_server_ca_bundle_certificate_count")]
+    [InlineData("two", "agent_server_ca_bundle_certificate_count")]
+    [InlineData("malformed_second", "agent_server_ca_bundle_certificate_count")]
+    [InlineData("invalid_der", "agent_server_ca_bundle_invalid")]
+    [InlineData("expired", "agent_server_ca_bundle_invalid_ca")]
+    [InlineData("non_ca", "agent_server_ca_bundle_invalid_ca")]
+    [InlineData("missing", "agent_server_ca_bundle_unreadable")]
+    [InlineData("registry_mismatch", "agent_server_ca_bundle_registry_mismatch")]
+    [InlineData("write_denied", "agent_server_trust_save_failed")]
+    [InlineData("pinned", null)]
+    public async Task StartupBundleMigrationReportsOnlyAPersistedPin(string scenario, string? reason)
+    {
+        var options = Options("https://synthetic.example.test/");
+        var store = AgentRuntime.CreateIdentityStore(options);
+        store.Prepare();
+        using var authority = new TestAuthority();
+        using var expired = new TestAuthority(Helpers.Now.AddDays(-91));
+        using var identity = store.Accept(authority.Issue(store), Helpers.Now);
+        var bundle = options.CaBundle;
+        var pem = authority.Root.ExportCertificatePem();
+        var fingerprint = Convert.ToHexStringLower(SHA256.HashData(authority.Root.RawData));
+        var certificate = Convert.ToBase64String(authority.Root.RawData);
+        if (scenario != "missing")
+            File.WriteAllText(bundle, scenario switch
+            {
+                "empty" => "# No certificates",
+                "two" => pem + "\n" + expired.Root.ExportCertificatePem(),
+                "malformed_second" => pem + "\n-----BEGIN CERTIFICATE-----\n?\n-----END CERTIFICATE-----",
+                "invalid_der" => "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----",
+                "expired" => expired.Root.ExportCertificatePem(),
+                "non_ca" => identity.Certificate.ExportCertificatePem(),
+                _ => pem,
+            });
+        if (scenario == "pinned")
+        {
+            options.CaFingerprint = fingerprint;
+            options.CaCertificate = certificate;
+        }
+        else if (scenario == "valid") options.CaFingerprint = "";
+
+        using var server = new TrustReportServer();
+        using var runtime = new AgentRuntime(Microsoft.Extensions.Options.Options.Create(options), new TestClock(), _ =>
+            new AgentHttpClient(new HttpClient(server, disposeHandler: false) { BaseAddress = new Uri(options.ServerUrl) }),
+            audit: new InactiveAudit());
+        var writes = 0;
+        Assert.Equal(reason, runtime.MigrateServerCaFromBundle((path, pin) =>
+        {
+            writes++;
+            Assert.Equal(bundle, path);
+            Assert.Equal(new ServerCaPin(fingerprint, certificate), pin);
+            if (scenario == "write_denied") throw new UnauthorizedAccessException();
+            return scenario != "registry_mismatch";
+        }));
+        Assert.Equal(scenario is "valid" or "registry_mismatch" or "write_denied" ? 1 : 0, writes);
+        Assert.Equal(reason is null ? fingerprint : null, options.CaFingerprint);
+        Assert.Equal(reason is null ? certificate : null, options.CaCertificate);
+        Assert.Equal(bundle, options.CaBundle);
+
+        var status = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(status.ErrorCode);
+        Assert.False(status.DeliveryFailed);
+        Assert.Equal(reason is null ? fingerprint : null, Assert.Single(server.Reports));
+    }
 
     [Fact]
     public async Task LocalSharesDoNotAffectEnrollment()
