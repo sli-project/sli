@@ -67,6 +67,22 @@ internal static class PasswordAttacks
         return name is "" or "-" ? null : name;
     }
 
+    private static string? SuccessName(Event e)
+    {
+        string name = UnicodeCaseFold.Fold(e.Name);
+        int slash = name.IndexOf('\\');
+        int at = name.IndexOf('@');
+        if (slash >= 0 || at >= 0)
+        {
+            if (slash >= 0 && (at >= 0 || slash != name.LastIndexOf('\\')) || at != name.LastIndexOf('@')) return null;
+            string realm = slash >= 0 ? name[..slash] : name[(at + 1)..];
+            if (realm.Length == 0 || realm != UnicodeCaseFold.Fold(e.Row.Get("domain_netbios")) &&
+                realm != UnicodeCaseFold.Fold(e.Row.Get("domain_fqdn"))) return null;
+            name = (slash >= 0 ? name[(slash + 1)..] : name[..at]).Trim();
+        }
+        return name is "" or "-" or "system" or "local service" or "network service" || name.EndsWith('$') ? null : name;
+    }
+
     internal static string? Client(string value)
     {
         if (!PasswordNative.StrictIp(value, out var address, out _)) return null;
@@ -109,19 +125,25 @@ internal static class PasswordAttacks
     {
         bool spray = rule == Spray;
         var events = rows.Select(row => Normalize(row, cursor, freshIds)).OfType<Event>();
+        if (!spray) events = events.ToArray();
+        var successes = spray ? null : events.Where(e => e.DomainId > 0 && e.Success && e.New && e.Address is not null)
+            .Select(e => (Event: e, Name: SuccessName(e))).Where(e => e.Name is not null)
+            .ToLookup(e => (e.Event.DomainId, e.Name), e => e.Event);
         if (spray) events = events.Where(e => e.Address is not null && e.Row.EventId is 4624 or 4625);
-        else events = BruteEvents(events.Where(e => e.DomainId > 0 && !e.Name.EndsWith('$') &&
+        else events = BruteEvents(events.Where(e => !e.Success && e.DomainId > 0 && !e.Name.EndsWith('$') &&
             (!excludeUnknown || !NoSuchUser(e.Row.EventId, D.Number(e.Row.Fields?["Status"]),
                 D.Number(e.Row.Fields?["SubStatus"])))), policy.WindowSeconds);
-        IEnumerable<IGrouping<string, Event>> groups = events.GroupBy(e => spray ? e.Address! : e.Account);
+        IEnumerable<(string Key, IEnumerable<Event> Events)> groups = events
+            .GroupBy(e => spray ? e.Address! : e.Account)
+            .Select(group => (group.Key, successes is null ? (IEnumerable<Event>)group :
+                group.Concat(successes[(group.First().DomainId, SuccessName(group.First()))])));
         // Warm a live entity with its own history. Processing its late window
         // separately would split episodes or count the overlap twice.
-        if (prioritizeLive) groups = groups.OrderByDescending(group => group.Any(e => e.New && e.Row.At >= now - LiveWindow));
-        foreach (var group in groups)
+        if (prioritizeLive) groups = groups.OrderByDescending(group => group.Events.Any(e => e.New && e.Row.At >= now - LiveWindow));
+        foreach (var (key, group) in groups)
         {
             if (!group.Any(e => e.New)) continue;
-            string entity = spray ? D.Hash(JsonValue.Create(group.Key)) :
-                SemanticProposal.HashText(group.Key);
+            string entity = spray ? D.Hash(JsonValue.Create(key)) : SemanticProposal.HashText(key);
             active.TryGetValue(entity, out var episode);
             var counted = continuity?.GetValueOrDefault(entity);
             var closedAt = episode?.ClosedAt;
@@ -140,6 +162,7 @@ internal static class PasswordAttacks
             var firstRefs = new List<Event>(10);
             var recentRefs = new Queue<Event>(40);
             Event? successfulLogon = null;
+            Event? failedLogon = null;
             Event? last = null;
             int fresh = 0, primary = 0;
             bool changed = false;
@@ -174,11 +197,6 @@ internal static class PasswordAttacks
                 }
                 if (reportedDomains.Count < 20 && e.ReportedDomain is not ("" or "-") && !reportedDomains.Contains(e.ReportedDomain))
                     reportedDomains.Add(e.ReportedDomain);
-                if (!spray && e.Success)
-                {
-                    successfulLogon = e;
-                    return;
-                }
                 if (firstRefs.Count < 10) firstRefs.Add(e);
                 else
                 {
@@ -209,8 +227,14 @@ internal static class PasswordAttacks
                 if (spray) facts["account_attempts"] = D.Array(memberOrder, key => JsonValue.Create(memberAttempts[key]));
                 var context = new JsonObject { ["policy"] = policy.Document, ["facts"] = facts };
                 string severity = !spray && current.Successful ? "critical" : "high";
-                var retained = firstRefs.Concat(recentRefs.TakeLast(successfulLogon is null ? 40 : 39));
-                if (successfulLogon is not null) retained = retained.Append(successfulLogon);
+                IEnumerable<Event> retained = firstRefs.Concat(recentRefs);
+                if (successfulLogon is not null && failedLogon is not null)
+                {
+                    long failedId = failedLogon.Id;
+                    var initial = firstRefs.Append(failedLogon).DistinctBy(e => e.Id).ToArray();
+                    retained = initial.Concat(recentRefs.Where(e => e.Id != failedId).TakeLast(49 - initial.Length))
+                        .Append(successfulLogon);
+                }
                 return DetectionSignal.Create(rule, "threshold", D.Text(Execution(scope, rule, policy)["rule_sha256"]), entity,
                     current.Key, retained.Select(e => e.Row.Ref), current.Last, now, severity,
                     "password_threshold_context", context);
@@ -229,7 +253,7 @@ internal static class PasswordAttacks
                     }
                     if (!spray) previousBurst = episode;
                     firstRefs.Clear(); recentRefs.Clear(); reportedDomains.Clear(); members.Clear();
-                    successfulLogon = null; episode = null; changed = false;
+                    successfulLogon = null; failedLogon = null; episode = null; changed = false;
                 }
                 while (window.TryPeek(out var expired) && e.Row.At - expired.Row.At > span)
                 {
@@ -240,9 +264,13 @@ internal static class PasswordAttacks
                 }
                 if (e.Success)
                 {
-                    if (!e.New || episode is null || episode.Successful || !accounts.ContainsKey(e.Account)) continue;
+                    if (!e.New || episode is null || successfulLogon is not null || e.Address is null || SuccessName(e) is not { } name
+                        || !spray && !members.ContainsKey(e.Address)) continue;
+                    failedLogon = Counted().FirstOrDefault(f => f.Row.At >= episode.First && f.Row.At < e.Row.At
+                        && f.Address == e.Address && f.DomainId == e.DomainId && SuccessName(f) == name);
+                    if (failedLogon is null) continue;
                     episode = episode with { Successful = true, Last = Max(e.Row.At, episode.Last) };
-                    last = e; Keep(e); changed = true;
+                    last = e; successfulLogon = e; changed = true;
                     continue;
                 }
 
@@ -299,7 +327,6 @@ internal static class PasswordAttacks
                 .ToLookup(e => e.Second);
             foreach (var e in group)
             {
-                if (e.Success) { yield return e; continue; }
                 if (e.Row.EventId == 4776)
                 {
                     if (!primary.Contains(e.Second) && D.Number(e.Row.Fields?["Status"]) is long status && status != 0) yield return e;

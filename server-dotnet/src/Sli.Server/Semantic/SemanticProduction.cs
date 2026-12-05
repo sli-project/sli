@@ -245,6 +245,17 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
                     await session.QueryAsync("select public.expire_password_campaigns444()", ct);
                 await expiration.CommitAsync(ct);
             }
+            step = "repair_password_success";
+            await using (var repair = await db.BeginTransactionAsync(ct))
+            {
+                var session = new SemanticSession(db, repair);
+                if ((await session.QueryAsync("select to_regprocedure('public.repair_password_success557()') is not null as available", ct)).Single().Flag("available"))
+                {
+                    var page = (await session.QueryAsync("select public.repair_password_success557() as scanned", ct)).Single();
+                    result["password_success_repair"] = new JsonObject { ["scanned"] = page.Number("scanned") };
+                }
+                await repair.CommitAsync(ct);
+            }
             step = "enabled_policies";
             await using var policyRead = await db.BeginTransactionAsync(ct);
             var policies = await new SemanticSession(db, policyRead).QueryAsync(SemanticProductionSql.Guard0, ct);
@@ -392,7 +403,8 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
         || result?["password_producer"].Number("jobs") > 0 || result?["live_detections"].Number("jobs") > 0 || result?["password_risk"].Number("claimed") > 0
         || result?["sigma"].Number("events") > 0 || result?["sigma"].Number("jobs") > 0
         || result?["detections"].Flag("account_work_remaining") == true
-        || result.Number("risk_queued") > 0 || result?["producer_backfill"].Number("scanned") > 0;
+        || result.Number("risk_queued") > 0 || result?["producer_backfill"].Number("scanned") > 0
+        || result?["password_success_repair"].Number("scanned") > 0;
 
     internal static async Task<int> RunCyclesAsync(SemanticProductionOptions options, Func<CancellationToken, Task<JsonObject>> cycle,
         Func<string, JsonObject?, Task> heartbeat, Func<bool> stopped, Func<TimeSpan, CancellationToken, Task> delay, CancellationToken ct, bool development = false)

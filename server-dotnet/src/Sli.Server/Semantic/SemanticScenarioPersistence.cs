@@ -207,10 +207,12 @@ internal sealed partial class SemanticProduction
             var proof = (await session.QueryAsync("select public.copy_dc_catalog_evidence401($1,$2) as repeats", ct, id, sid)).Single();
             dcRepeats = proof?["repeats"]?.GetValue<int>() ?? throw new InvalidDataException("dc_catalog_finding_evidence_unavailable");
         }
+        string? passwordSeverity = null;
         if (passwordThreshold)
         {
             var facts = (await session.QueryAsync("select public.publish_password_threshold_facts418($1,$2) as facts", ct, id, job)).Single()!["facts"]!;
             if (campaign is not null && !facts.Flag("campaign")) throw new InvalidDataException("finding_campaign_conflict");
+            passwordSeverity = facts.Flag("password_success") ? "critical" : "high";
             target = facts.Text("account"); source = facts.Text("source");
             if (campaign is not null || facts is JsonObject password && Detections.PasswordAttacks.ScenarioPartition(p.Policy.Selector, password) is not null)
             {
@@ -237,7 +239,8 @@ internal sealed partial class SemanticProduction
         if (evidence.Number("count") <= 0) throw new InvalidOperationException("finding_without_exact_evidence");
         int? repeats = dcRepeats ?? (rule == "semantic.qw.agent-tamper"
             ? Math.Max(0, (int)evidence.Number("count") - 1) : (int?)null);
-        string? severity = campaign is not null && finding.Text("severity") == "critical" ? "critical" : scenario.Text("risk_class");
+        string? severity = passwordSeverity ??
+            (campaign is not null && finding.Text("severity") == "critical" ? "critical" : scenario.Text("risk_class"));
         if (campaign is not null && rule == "semantic.qw.audit-disabled" && created.Count == 0)
             await session.QueryAsync("""
                 update public.findings set last_seen_utc=greatest(last_seen_utc::timestamptz,$1::timestamptz),
