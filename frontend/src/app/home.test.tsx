@@ -6,13 +6,21 @@ import type { HomePeriod, ProblemsTrendData } from "../api/home-period";
 import { api } from "../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../api/report-v2-types";
 import { OverlayProvider } from "../design-system";
+import { buildChartOption, type ChartSpec } from "../design-system/Chart";
 import { localeRuntime, setLocale, t } from "../i18n";
 import { ProblemsQueue } from "./report-v2/ProblemsQueue";
 import * as shell from "./App";
 
-vi.mock("../design-system/Chart", () => ({
-  Chart: ({ onBucketClick }: { onBucketClick: (index: number) => void }) =>
-    <button onClick={() => onBucketClick(0)}>Chart bar</button>,
+vi.mock("../design-system/Chart", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../design-system/Chart")>(),
+  Chart: ({ spec, onBucketClick }: { spec: ChartSpec; onBucketClick: (index: number) => void }) => {
+    const option = buildChartOption(spec,
+      { text: "#000", muted: "#555", grid: "#ccc", palette: ["#c01650"], accent: "#00f", surface: "#fff", bucketDimOpacity: 0.32 });
+    const [series] = option.series as { data: ({ itemStyle?: { opacity?: number } } | null)[] }[];
+    const bars = series.data;
+    return bars.map((bar, index) => <button key={index} style={{ opacity: bar?.itemStyle?.opacity }}
+      onClick={() => onBucketClick(index)}>{index === 0 ? "Chart bar" : "Second chart bar"}</button>);
+  },
 }));
 const example = {
   domains: [{ id: 7, name: "example.test" }, { id: 8, name: "second.example.test" }],
@@ -42,7 +50,8 @@ const example = {
 const period = "?domain=7&period=custom&from=2026-11-21T02:00:00Z&to=2026-11-22T02:00:00Z";
 const trend = {
   bucket: "hour", from: example.from, to: example.to,
-  items: [{ at: example.from, critical: 1, high: 0, medium: 0, low: 0, kinds: { kind1: 1 } }],
+  items: [{ at: example.from, critical: 1, high: 0, medium: 0, low: 0, kinds: { kind1: 1 } },
+    { at: "2026-11-21T03:00:00Z", critical: 2, high: 0, medium: 0, low: 0, kinds: { kind1: 2 } }],
   kinds: [{ key: "kind1", label: "Security log cleared" }],
   open_by_severity: { critical: 1, high: 0, medium: 0, low: 0 },
 } satisfies ProblemsTrendData;
@@ -85,14 +94,34 @@ function show(search = period) {
 
 it("filters the queue from the bar and removes the filter with the chip", async () => {
   show();
-  fireEvent.click(await screen.findByRole("button", { name: "Chart bar" }));
+  const bar = await screen.findByRole("button", { name: "Chart bar" });
+  const other = screen.getByRole("button", { name: "Second chart bar" });
+  const fullOpacity = other.style.opacity;
+  fireEvent.click(bar);
   const chip = await screen.findByRole("button", { name: /×/ });
+  expect(other.style.opacity).not.toBe(fullOpacity);
+  expect(Number(other.style.opacity)).toBeLessThan(1);
+  expect(bar.style.opacity).toBe(fullOpacity);
   const search = new URLSearchParams(window.location.search);
   expect(search.get("created_from")).toBe(trend.from);
-  expect(search.get("created_to")).toBe(trend.to);
+  expect(search.get("created_to")).toBe(trend.items[1].at);
   await waitFor(() => expect(vi.mocked(api.reportV2Data).mock.calls.at(-1)?.[1].get("created_from")).toBe(trend.from));
   fireEvent.click(chip);
   expect(new URLSearchParams(window.location.search).has("created_from")).toBe(false);
+  expect(other.style.opacity).toBe(fullOpacity);
+  fireEvent.click(bar);
+  expect(other.style.opacity).not.toBe(fullOpacity);
+  fireEvent.click(bar);
+  expect(other.style.opacity).toBe(fullOpacity);
+});
+
+it("keeps both context links free of adjacent dash text", async () => {
+  show();
+  for (const [linkLabel, title] of [[t("home.adState"), t("home.weakSpots")], [t("home.domainChanges"), t("home.changes")]]) {
+    const link = await screen.findByRole("link", { name: linkLabel });
+    const heading = link.closest(".sli-ds-panel__head")!;
+    expect(heading.textContent).toBe(title + linkLabel);
+  }
 });
 
 it("filters the open queue from a severity counter", async () => {
