@@ -88,7 +88,7 @@ public sealed class WorkspaceV4Tests
             s.AddRouting(); s.AddLogging(); s.AddSingleton<IConfiguration>(config);
             s.AddSingleton(new AuthRequestPolicy(config)); s.AddSingleton(new TransportGate(config));
             s.AddSingleton<IPrincipalAuthenticator>(new Authentication(loggedIn, role)); s.AddSingleton<IAccessFactsRepository>(facts);
-            s.AddSingleton<IWorkspaceCompatibilityReader>(new WorkspaceCompatibilityReader(rows, config, new ReportRunner(reports), null!, null!));
+            s.AddSingleton<IWorkspaceCompatibilityReader>(new WorkspaceCompatibilityReader(rows, config, new ReportRunner(reports), null!));
         }).Configure(app => { app.UseRouting(); app.UseEndpoints(e => e.MapWorkspaceCompatibility()); })).StartAsync(Ct);
     }
     [Theory, MemberData(nameof(Scenarios))]

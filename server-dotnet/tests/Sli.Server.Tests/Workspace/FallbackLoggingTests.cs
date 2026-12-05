@@ -76,42 +76,4 @@ public sealed class FallbackLoggingTests
         Assert.Contains(logs.Entries, e => e.Message.Contains("storage_v2_outbox_unavailable"));
         Assert.DoesNotContain("private-source-fixture", result.ToJsonString());
     }
-
-    [Fact]
-    public async Task FailedDashboardRefreshLogsWarningRetainsCacheAndAllowsAnotherRefresh()
-    {
-        using var logs = new Logs();
-        var services = new ServiceCollection();
-        services.AddLogging(b => b.ClearProviders().AddProvider(logs));
-        services.AddScoped<DashboardSnapshotReader>(_ => throw new InvalidOperationException("private-source-fixture"));
-        services.AddSingleton<ILegacyRows>(new UnusedReads());
-        services.AddSingleton<ILegacyHttpReader>(new UnusedReads());
-        await using var provider = services.BuildServiceProvider();
-        var config = new ConfigurationBuilder().Build();
-        var operations = ActivatorUtilities.CreateInstance<OperationsService>(provider, new FailedSections(), new OperationsFiles(config), new OperationsCatalog(), new OperationsJobs(), TimeProvider.System);
-        var cache = new DashboardSnapshotCache { Payload = new JsonObject { ["status"] = "ok", ["fixture"] = "last-good-snapshot", ["diagnostics"] = new JsonObject() } };
-        var reader = ActivatorUtilities.CreateInstance<DashboardSnapshotReader>(provider, operations, new LegacyJobStore(), new LegacySettings(config), cache, provider.GetRequiredService<IServiceScopeFactory>());
-
-        Task? previous = null;
-        for (int attempt = 1; attempt <= 2; attempt++)
-        {
-            var result = await reader.ReadAsync(false, TestContext.Current.CancellationToken);
-            Assert.Equal("last-good-snapshot", result["fixture"]!.ToString());
-            Task refresh = cache.Refresh!;
-            Assert.NotSame(previous, refresh);
-            await refresh.WaitAsync(TestContext.Current.CancellationToken);
-            Assert.True(refresh.IsCompletedSuccessfully);
-            Assert.Equal("InvalidOperationException", cache.LastError);
-            Assert.Equal("last-good-snapshot", cache.Payload!["fixture"]!.ToString());
-            Assert.Equal(attempt, logs.Entries.Count);
-            previous = refresh;
-        }
-        Assert.All(logs.Entries, entry => {
-            Assert.Equal(LogLevel.Warning, entry.Level);
-            Assert.Contains("snapshot_refresh_failed", entry.Message);
-            Assert.Contains("InvalidOperationException", entry.Message);
-            Assert.DoesNotContain("private-source-fixture", entry.Message);
-            Assert.Null(entry.Error);
-        });
-    }
 }

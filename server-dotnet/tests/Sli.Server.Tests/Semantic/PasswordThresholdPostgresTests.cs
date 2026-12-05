@@ -2010,6 +2010,81 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
         await fixture.AssertNoSqlErrorsAsync(ct);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Migration_559_allows_password_success_repair_and_restores_prior_grants(bool legacyOwner)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 558);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(owner, """
+            create role fixture_migration login noinherit;
+            create role "fixture-findings-owner" nologin;
+            grant adlog_storage_owner to fixture_migration;
+            grant connect on database postgres to fixture_migration;
+            grant usage on schema public to fixture_migration, "fixture-findings-owner";
+            grant select on public.schema_migrations to fixture_migration;
+            """, ct);
+        await PostCollectionPostgres.Sql(owner, legacyOwner ? """
+            alter table public.findings owner to "fixture-findings-owner";
+            grant "fixture-findings-owner" to fixture_migration with set false;
+            revoke update(severity,updated_at,password_threshold_facts418) on public.findings from adlog_storage_owner;
+            """ : """
+            alter table public.findings owner to fixture_migration;
+            revoke update(updated_at) on public.findings from adlog_storage_owner;
+            """, ct);
+        await PostCollectionPostgres.Sql(owner, """
+            insert into public.findings(fingerprint,rule_code,title,severity,updated_at,password_threshold_facts418)
+            values ('repair-grants-fixture','semantic.qw.password-brute-force','Synthetic finding','critical',
+                '2026-11-01 00:00 UTC','{"account":"fixture","password_success":true}');
+            update public.password_success_repair557
+            set end_id=(select id from public.findings where fingerprint='repair-grants-fixture');
+            """, ct);
+
+        string path = MigrationDirectory.Read(559).Single(item => item.Version == 559).Path;
+        await using var version = new NpgsqlCommand("select max(version) from public.schema_migrations", owner);
+        await using var privileges = new NpgsqlCommand("""
+            select array(
+                select has_column_privilege('adlog_storage_owner','public.findings',col,'UPDATE')
+                from unnest(array['severity','updated_at','password_threshold_facts418']) as cols(col))
+            """, owner);
+        bool[] prior = [!legacyOwner, false, !legacyOwner];
+        Assert.Equal(558, await version.ExecuteScalarAsync(ct));
+        Assert.Equal(prior, (bool[])(await privileges.ExecuteScalarAsync(ct))!);
+        if (legacyOwner) {
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => fixture.Pg.ApplyFileAsync(path, "fixture_migration", ct));
+            Assert.Contains("password_success_grants559_findings_owner_required", error.Message);
+            Assert.Equal(558, await version.ExecuteScalarAsync(ct));
+            Assert.Equal(prior, (bool[])(await privileges.ExecuteScalarAsync(ct))!);
+            await PostCollectionPostgres.Sql(owner, """grant "fixture-findings-owner" to fixture_migration with set true""", ct);
+        }
+
+        await fixture.Pg.ApplyFileAsync(path, "fixture_migration", ct);
+        Assert.Equal(559, await version.ExecuteScalarAsync(ct));
+        Assert.Equal(new[] { true, true, true }, (bool[])(await privileges.ExecuteScalarAsync(ct))!);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        await using var repair = new NpgsqlCommand("select public.repair_password_success557()", worker);
+        Assert.Equal(1L, await repair.ExecuteScalarAsync(ct));
+        await using var finding = new NpgsqlCommand("""
+            select severity='high' and updated_at>'2026-11-01 00:00 UTC'
+                and password_threshold_facts418='{"account":"fixture","password_success":false}'::jsonb
+            from public.findings where fingerprint='repair-grants-fixture'
+            """, owner);
+        Assert.Equal(true, await finding.ExecuteScalarAsync(ct));
+
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(path, ".rollback.sql"), "fixture_migration", ct);
+        Assert.Equal(558, await version.ExecuteScalarAsync(ct));
+        Assert.Equal(prior, (bool[])(await privileges.ExecuteScalarAsync(ct))!);
+        await fixture.Pg.ApplyFileAsync(path, "fixture_migration", ct);
+        Assert.Equal(559, await version.ExecuteScalarAsync(ct));
+        Assert.Equal(new[] { true, true, true }, (bool[])(await privileges.ExecuteScalarAsync(ct))!);
+        output.WriteLine($"{(legacyOwner ? "Legacy" : "Fresh")} owner: 558 -> 559, worker repaired severity, updated_at and password_threshold_facts418, rollback restored prior grants, and 559 reapplied.");
+    }
+
     private static string Title(JsonObject facts, string rule, string locale, bool queue = false) => ProblemJson.Text(ProblemPresentation.RuleMessage(
         new() { ["rule_code"] = "semantic." + rule, ["presentation_facts"] = facts.DeepClone() }, "title", locale, queueTitle: queue)["text"]);
 

@@ -16,12 +16,31 @@ internal static partial class LegacyWorkspaceModels
     {
         var timer = Stopwatch.StartNew();
         var navigation = Navigation(configuration);
-        var reports = DashboardSnapshotReader.Reports(reportsDirectory);
+        var reports = Reports(reportsDirectory);
         var views = JsonNode.Parse(WorkspaceJson.ReadResource("role-view-templates.json"))!.AsArray();
         var result = CheckNavigation(navigation, reports, views);
         result["duration_ms"] = timer.ElapsedMilliseconds;
         result["release_metadata"] = navigation["release_metadata"]!.DeepClone();
         return result;
+    }
+
+    internal static JsonArray Reports(string directory) {
+        static string S(JsonNode? value) => value?.ToString() ?? "";
+        var items = new JsonArray(); var source = JsonNode.Parse(WorkspaceJson.ReadResource("legacy-reports.json"))!; var metadata = source["metadata"]!.AsObject();
+        string root = new Operations.OperationsFiles(new ConfigurationBuilder().Build()).Root;
+        var files = Directory.Exists(directory) ? Directory.EnumerateFiles(directory, "*.html").Select(p => new FileInfo(p)).Where(f => metadata.ContainsKey(f.Name) || f.Name.EndsWith("-security-profile.html", StringComparison.Ordinal)).OrderByDescending(f => f.LastWriteTimeUtc).ToArray() : [];
+        foreach (var file in files) {
+            var item = metadata[file.Name]?.DeepClone().AsObject() ?? new JsonObject { ["kind"] = "html_report", ["server"] = null, ["title"] = file.Name, ["roles"] = new JsonArray("security", "it", "technical"), ["focus_group"] = "shared", ["navigation_priority"] = 1000 };
+            if (!metadata.ContainsKey(file.Name) && file.Name.StartsWith("server-", StringComparison.Ordinal)) { string server = file.Name[7..^22]; item["kind"] = "server_security_profile"; item["server"] = server; item["title"] = "Профиль безопасности " + server; }
+            item["name"] = file.Name; string relative = Path.GetRelativePath(root, file.FullName); item["path"] = relative.StartsWith("..", StringComparison.Ordinal) ? file.FullName : relative;
+            item["size_bytes"] = file.Length; item["updated_at"] = new DateTimeOffset(file.LastWriteTimeUtc).ToUnixTimeMilliseconds() / 1000d; item["url"] = "/reports/" + file.Name; items.Add(item);
+        }
+        var existing = items.Select(i => S(i?["name"])).ToHashSet();
+        foreach (var dynamic in source["dynamic"]!.AsArray().Reverse()) {
+            string name = S(dynamic![0]); if (existing.Contains(name)) continue;
+            var item = metadata[name]!.DeepClone().AsObject(); item["name"] = name; item["path"] = "dynamic:/reports/" + name; item["size_bytes"] = null; item["updated_at"] = null; item["url"] = "/reports/" + name; item["dynamic"] = true; items.Insert(0, item);
+        }
+        return items;
     }
 
     internal static JsonObject CheckNavigation(JsonObject navigation, JsonArray reports, JsonArray views)

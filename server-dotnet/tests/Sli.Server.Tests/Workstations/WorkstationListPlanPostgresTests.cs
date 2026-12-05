@@ -145,6 +145,98 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Fleet_first_launch_seeks_program_buckets_on_busy_daily_partitions()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var sample = await NativeWorkstationsReportFixture.SeedAsync(owner, ct, count: 1);
+        var to = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-2), TimeSpan.Zero);
+        var from = to.AddDays(-7);
+        var method = new JsonObject
+        {
+            ["$origin"] = new JsonObject { ["plugin_id"] = "sli.workstations", ["source_instance_id"] = sample.Text("source_instance_id") },
+            ["$server_id"] = sample.Number("server_id"), ["$channel"] = "Security",
+            ["$provider"] = "Microsoft-Windows-Security-Auditing"
+        };
+        for (int day = 0; day < 7; day++)
+        {
+            string partition = $"ws11_hot_{day}";
+            var start = from.AddDays(day);
+            string lower = FormattableString.Invariant($"{start:yyyy-MM-dd} 00:00:00+00");
+            string upper = FormattableString.Invariant($"{start.AddDays(1):yyyy-MM-dd} 00:00:00+00");
+            int count = day is 2 or 4 or 6 ? 100_000 : 500;
+            // Other bindings make the station predicates look selective when the planner
+            // estimates them independently, even though this station dominates the busy days.
+            int backgroundCount = count == 100_000 ? 2_000 : 0;
+            await Ws.Exec(owner, $$"""
+                create table {{partition}} (like event_hot including defaults including constraints);
+                insert into {{partition}}(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                select 32000000+@p0*200000+n,@p1+n*interval '0.8 seconds',4688,@p2,@p3,
+                    case when n<=@p5 then @p4 else jsonb_set(jsonb_set(@p4,'{$origin,source_instance_id}',
+                        to_jsonb('fixture-background-'||n)),'{$server_id}',to_jsonb(1000000+n)) end,'{}',
+                    jsonb_build_object('NewProcessName','C:\Program Files\Example\ordinary-'||(n%12)||'\ordinary.exe',
+                        'ProcessSignatureStatus','signed')
+                from generate_series(1,@p5+@p6) n;
+                insert into {{partition}}(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                select id,@p1+age,4688,@p2,@p3,@p4,'{}',
+                    jsonb_build_object('NewProcessName',path,'ProcessSignatureStatus',signature)
+                from (values
+                    (0,1,interval '1 minute','D:\Temp\old.exe','signed'),
+                    (6,2,interval '10 minutes','D:\Temp\new.exe','signed'),
+                    (6,3,interval '11 minutes','D:\Temp\new.exe','unsigned'),
+                    (6,4,interval '23 hours','D:\Temp\new.exe','unsigned'),
+                    (6,5,interval '23 hours','D:\Temp\old.exe','unsigned')
+                ) launch(day,id,age,path,signature) where day=@p0;
+                alter table {{partition}} owner to adlog_storage_owner;
+                alter table event_hot attach partition {{partition}} for values from ('{{lower}}') to ('{{upper}}');
+                analyze {{partition}};
+                """, ct, day, start, sample.Number("domain_id"), sample.Text("host_name"), method, count, backgroundCount);
+        }
+
+        var plans = new List<JsonNode>();
+        await using var dataSource = NpgsqlDataSource.Create(fixture.Pg.ConnectionString);
+        var ownerId = Assert.IsType<Guid>(await Ws.Scalar(owner, "select id from sli_p04_test_owner", ct));
+        var connections = new Connections(dataSource, ownerId, plans, output);
+        await using var db = await connections.OpenAsync(ct);
+        string query = "?period=custom&from=" + Uri.EscapeDataString(from.ToString("O"))
+            + "&to=" + Uri.EscapeDataString(to.ToString("O"));
+        var activity = await WorkstationActivityReader.ReadPageAsync(db, WorkstationWorkspaceTests.Context(query), [sample], from, ct, highOnly: true);
+        var station = activity[sample.Text("station_id")!];
+        var finding = Assert.Single(station.Notable);
+        Assert.Equal(("writable_program", "high", @"D:\Temp\new.exe", to.AddDays(-1).AddMinutes(11), to.AddHours(-1), 2L),
+            (finding.Fact, finding.Severity, finding.Object, finding.First, finding.Last, finding.Count));
+        Assert.Equal("low", station.Importance(2, null));
+        Assert.Equal("high", station.Importance(3, null));
+        Assert.Equal("high", station.Importance(4, null));
+        Assert.Null(station.Importance(5, null));
+
+        var fleet = Assert.Single(plans.Select(plan => plan["Plan"]!),
+            root => Nodes(root).Any(node => node.Text("Subplan Name") == "CTE programs"));
+        var first = Assert.Single(Nodes(fleet), node => node.Text("Subplan Name") == "CTE programs");
+        output.WriteLine($"FleetSource shared hit={fleet.Number("Shared Hit Blocks")}, shared read={fleet.Number("Shared Read Blocks")}; "
+            + $"first launch shared hit={first.Number("Shared Hit Blocks")}, shared read={first.Number("Shared Read Blocks")}");
+        var scans = Nodes(first).Where(IsVolumeScan).ToArray();
+        foreach (var node in scans)
+            output.WriteLine($"  {node.Text("Relation Name")} {node.Text("Index Name")}, filtered={node["Rows Removed by Filter"] ?? JsonValue.Create(0)}, "
+                + $"shared hit={node.Number("Shared Hit Blocks")}, shared read={node.Number("Shared Read Blocks")}");
+        var launches = Assert.Single(Nodes(fleet), node => node.Text("Subplan Name") == "CTE launches");
+        var periodScans = Nodes(launches).Where(node => IsVolumeScan(node) && node.Number("Actual Loops") > 0).ToArray();
+        foreach (var node in periodScans)
+            output.WriteLine($"  Period {node.Text("Relation Name")} {node.Text("Index Name")}, filtered={node["Rows Removed by Filter"] ?? JsonValue.Create(0)}");
+        for (int day = 0; day < 7; day++)
+            Assert.Contains(scans, node => node.Text("Relation Name") == $"ws11_hot_{day}");
+        Assert.All(scans, AssertBucketSeek);
+        Assert.NotEmpty(periodScans);
+        Assert.All(periodScans, AssertBucketSeek);
+        Assert.True(Blocks(first) < 500, $"First-launch lookup used {Blocks(first)} shared blocks.");
+        Assert.True(Blocks(fleet) < 1000, $"FleetSource used {Blocks(fleet)} shared blocks.");
+
+        static bool IsVolumeScan(JsonNode node) => node.Text("Relation Name")?.StartsWith("ws11_hot_", StringComparison.Ordinal) == true;
+    }
+
+    [Fact]
     public async Task Fleet_ranks_shared_buckets_and_bounds_two_hundred_thousand_copied_launches()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -267,6 +359,14 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
         foreach (var node in Nodes(fleet).Where(node => node.Text("Index Name") is not null && Examined(node) > 0))
             output.WriteLine($"  {node.Text("Node Type")} {node.Text("Index Name")} rows={Examined(node)} buffers={Blocks(node)}");
         Assert.InRange(sourceRows, 1, 10);
+
+        foreach (string subplan in new[] { "CTE programs", "CTE launches" })
+        {
+            var root = Assert.Single(Nodes(fleet), node => node.Text("Subplan Name") == subplan);
+            var hot = Assert.Single(Nodes(root), node => node.Text("Relation Name") == "ws_fleet_history_hot");
+            AssertBucketSeek(hot);
+            Assert.True(Blocks(hot) < 1000, $"{subplan} used {Blocks(hot)} shared blocks in the hot partition.");
+        }
     }
 
     [Fact]
@@ -329,6 +429,12 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
             Assert.Equal(("writable_program", "high", @"D:\Temp\new.exe", to.AddMinutes(-2), to.AddMinutes(-1), 2L),
                 (finding.Fact, finding.Severity, finding.Object, finding.First, finding.Last, finding.Count));
         }
+        var coldFirstLookups = plans.SelectMany(plan => Nodes(plan["Plan"]!))
+            .Where(node => node.Text("Subplan Name") == "CTE programs").SelectMany(Nodes)
+            .Where(node => node.Text("Relation Name")?.StartsWith("event_cold_facts", StringComparison.Ordinal) == true
+                && (node["Actual Rows"]?.GetValue<double>() ?? 0) > 0).ToArray();
+        Assert.NotEmpty(coldFirstLookups);
+        Assert.All(coldFirstLookups, AssertBucketSeek);
 
         // Explain the production candidate SQL with the full seven-day fixture window.
         var scopes = new JsonArray(new JsonObject
@@ -517,6 +623,14 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
             || query.Contains("window_event", StringComparison.Ordinal) || query.Contains("with short_events", StringComparison.Ordinal));
 
     private static long Blocks(JsonNode node) => node.Number("Shared Hit Blocks") + node.Number("Shared Read Blocks");
+    private static void AssertBucketSeek(JsonNode node)
+    {
+        // EXPLAIN must put the bucket and time together in the index bounds.
+        Assert.Matches(@"ROW\((?:public\.)?workstation_program_bucket492\(.*\), (?:\w+\.)?time_created_utc\)",
+            node.Text("Index Cond") ?? "");
+        Assert.True((node["Rows Removed by Filter"]?.GetValue<double>() ?? 0) < 100, node.ToJsonString());
+    }
+
     private static double Examined(JsonNode node)
     {
         double Read(string key) => node[key]?.GetValue<double>() ?? 0;

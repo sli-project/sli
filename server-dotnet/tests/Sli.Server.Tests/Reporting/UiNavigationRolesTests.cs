@@ -43,7 +43,7 @@ public sealed class UiNavigationRolesTests
     [Fact]
     public void DynamicReportsIncludeNavigationRolesWithoutStoredReports()
     {
-        var reports = DashboardSnapshotReader.Reports(UnusedReportsDirectory).ToDictionary(r => r!["name"]!.ToString(), r => r!);
+        var reports = LegacyWorkspaceModels.Reports(UnusedReportsDirectory).ToDictionary(r => r!["name"]!.ToString(), r => r!);
         var navigation = reports["ui-navigation.html"];
         Assert.Equal("ui_navigation", navigation["kind"]!.ToString());
         Assert.Equal(new[] { "it", "security", "technical" }, Strings(navigation["roles"]).Order(StringComparer.Ordinal));
@@ -84,7 +84,7 @@ public sealed class UiNavigationRolesTests
     [InlineData("route", "UI navigation has unresolved routes: /reports/missing.html")]
     public void NavigationCheckReportsBrokenCatalogInsteadOfReturningSuccess(string change, string warning)
     {
-        var navigation = Navigation(); var reports = DashboardSnapshotReader.Reports(UnusedReportsDirectory); var views = Views();
+        var navigation = Navigation(); var reports = LegacyWorkspaceModels.Reports(UnusedReportsDirectory); var views = Views();
         if (change == "report") reports.Remove(reports.Single(r => r!["name"]!.ToString() == "ui-navigation.html"));
         if (change == "view") views.RemoveAt(0);
         if (change == "role") navigation["roles"]!.AsArray().RemoveAt(0);

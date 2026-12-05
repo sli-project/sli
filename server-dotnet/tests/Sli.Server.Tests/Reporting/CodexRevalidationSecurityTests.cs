@@ -195,7 +195,7 @@ public sealed class CodexRevalidationSecurityTests
             app.UseRouting(); app.UseEndpoints(endpoints => { endpoints.MapAgentUpdateAdministrationEndpoints(); endpoints.MapWorkspaceCompatibility(); });
         })).StartAsync(TestContext.Current.CancellationToken);
         using var client = host.GetTestClient();
-        foreach (var (method, path, capability) in new[] { ("GET", "/api/v1/admin/agent-packages", "access.manage"), ("POST", "/api/v1/admin/agents/update-policy", "access.manage"), ("GET", "/api/dashboard/snapshot", "workspace.view") })
+        foreach (var (method, path, capability) in new[] { ("GET", "/api/v1/admin/agent-packages", "access.manage"), ("POST", "/api/v1/admin/agents/update-policy", "access.manage"), ("GET", "/api/v1/workspace", "workspace.view") })
         {
             using var request = new HttpRequestMessage(new HttpMethod(method), path);
             using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);

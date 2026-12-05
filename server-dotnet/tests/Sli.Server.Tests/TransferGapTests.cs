@@ -125,7 +125,7 @@ public sealed class TransferGapTests
     }
     [Fact]
     public async Task WorkspaceSourcePreservesPureResponses() {
-        var config = new ConfigurationBuilder().Build(); var reader = new WorkspaceCompatibilityReader(null!, config, null!, null!, null!);
+        var config = new ConfigurationBuilder().Build(); var reader = new WorkspaceCompatibilityReader(null!, config, null!, null!);
         var facts = new AccessFacts(false, "viewer", [], [], [], [], [], [], []); var caps = new CapabilityComposer().Compose(facts); var evaluation = new AccessReadEvaluation(facts, caps, new ReportEligibility().Compose(facts, caps));
         Assert.Equal("UI_NAVIGATION", (await reader.ReadAsync("/api/ui/navigation", new QueryCollection(), new("session", 1, "viewer"), evaluation, Ct))["package_type"]!.ToString());
     }
@@ -140,47 +140,9 @@ public sealed class TransferGapTests
         var config = new ConfigurationBuilder().Build();
         var facts = new AccessFacts(false, "viewer", [], [], [JsonSerializer.SerializeToElement(new { capability_key = "objects.view", effect = "allow", scope_json = new { kind = "domain", ids = new[] { 7 } } })], [], [], [], []);
         var caps = new CapabilityComposer().Compose(facts); var evaluation = new AccessReadEvaluation(facts, caps, new ReportEligibility().Compose(facts, caps));
-        var reader = new WorkspaceCompatibilityReader(new WorkspaceRows(), config, null!, null!, null!);
+        var reader = new WorkspaceCompatibilityReader(new WorkspaceRows(), config, null!, null!);
         var result = await reader.ReadAsync("/api/v1/workspace", new QueryCollection(), new("session", 1, "viewer"), evaluation, Ct);
         var recent = Assert.Single(result["recent_objects"]!.AsArray()); Assert.Equal("1", recent!["object_id"]!.ToString()); Assert.Null(recent["natural_key"]); Assert.DoesNotContain("outside fixture", result.ToJsonString()); Assert.DoesNotContain("private fixture key", result.ToJsonString());
-    }
-    sealed class SnapshotRows : ILegacyRows, IOperationsQueries {
-        public int Calls;
-        public Task<JsonArray> QueryAsync(string sql, IReadOnlyList<object> parameters, int timeoutMs, CancellationToken ct) {
-            Interlocked.Increment(ref Calls);
-            return Task.FromResult(sql.Contains("as entities_total") ? JsonNode.Parse("""[{"entities_total":3}]""")!.AsArray() : sql.Contains("select channel,sum(event_count)") || sql.Contains("as channel,coalesce") ? JsonNode.Parse("""[{"channel":"Security","count":12}]""")!.AsArray() : sql.Contains("as count from pg_class") ? JsonNode.Parse("""[{"count":6}]""")!.AsArray() : new JsonArray());
-        }
-        public Task<JsonArray> ReadAsync(string sql, CancellationToken ct, params (string Name, object? Value)[] parameters) => Task.FromResult(new JsonArray());
-        public Task<JsonArray> HistoryAsync(string sql, IReadOnlyDictionary<string, string> parameters, CancellationToken ct) => throw new InvalidOperationException("not a history read");
-        public Task<Dictionary<long, JsonObject>> HistoryEventsAsync(long[] ids, CancellationToken ct) => throw new InvalidOperationException("not a history read");
-    }
-    sealed class Files(IConfiguration config) : OperationsFiles(config) {
-        public override JsonObject? Json(string relative, int maxBytes = 2097152) => null;
-        public override JsonObject? PluginHeartbeat(string component) => null;
-        public override JsonObject? NativeHeartbeat(string name) => null;
-        public override JsonArray LogTail(string name, int lines) => new();
-    }
-    [Fact]
-    public async Task DashboardBuildUsesBoundedSourcesAndFreshCacheDoesNotRepeatReads() {
-        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["Sli:DataDirectory"] = Path.Combine(Path.GetTempPath(), "sli-gap-fixture-" + Guid.NewGuid().ToString("N")) }).Build();
-        var source = new SnapshotRows(); var services = new ServiceCollection(); services.AddLogging(); services.AddSingleton<IConfiguration>(config); services.AddSingleton<ILegacyRows>(source); services.AddSingleton<IOperationsQueries>(source); services.AddSingleton<OperationsFiles>(new Files(config)); services.AddSingleton<OperationsCatalog>(); services.AddSingleton<OperationsJobs>(); services.AddSingleton(TimeProvider.System); services.AddScoped<OperationsService>(); services.AddSingleton<LegacySettings>(); services.AddSingleton<LegacyJobStore>(); services.AddSingleton<ILegacyHttpReader>(new LegacyReader()); services.AddWorkspaceCompatibility();
-        await using var provider = services.BuildServiceProvider(); await using var scope = provider.CreateAsyncScope(); var reader = scope.ServiceProvider.GetRequiredService<DashboardSnapshotReader>();
-        var cache = provider.GetRequiredService<DashboardSnapshotCache>(); cache.LastError = "previous_failure";
-        var built = await reader.ReadAsync(true, Ct); Assert.Equal(12, built["events_summary"]!["total_events"]!.GetValue<long>()); Assert.Equal(3, built["role_views"]!["views"]!.AsArray().Count); Assert.Equal(14, built["reports"]!["items"]!.AsArray().Count);
-        Assert.Null(cache.LastError);
-        int calls = source.Calls; var cached = await reader.ReadAsync(false, Ct); Assert.True(cached["diagnostics"]!["cache_hit"]!.GetValue<bool>()); Assert.Equal(calls, source.Calls);
-        var cards = await reader.ReadRoleViewsAsync(Ct);
-        Assert.True(JsonNode.DeepEquals(built["role_views"], cards)); Assert.Equal(calls, source.Calls);
-        cards["summary"]!["total_events"] = -1;
-        Assert.Equal(12, (await reader.ReadRoleViewsAsync(Ct))["summary"]!["total_events"]!.GetValue<long>());
-        lock (cache.Sync) { cache.Payload = null; cache.LastError = "previous_failure"; }
-        var warming = await reader.ReadAsync(false, Ct);
-        // Parity: tests/reporting/test_dashboard_warming_contract.py.
-        Assert.Equal("warming", warming["status"]!.ToString());
-        Assert.Equal("warming", warming["health"]!["status"]!.ToString());
-        Assert.True(warming["diagnostics"]!["refreshing"]!.GetValue<bool>());
-        await cache.Refresh!.WaitAsync(Ct);
-        Assert.Null(cache.LastError);
     }
     sealed class Evidence : ISecurityProblemEvidence {
         public int Calls;
