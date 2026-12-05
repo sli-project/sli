@@ -10,6 +10,56 @@ namespace Sli.Server.Tests.Agents;
 
 public sealed class AgentWorkstationValidatorTests
 {
+    [Fact]
+    public void OversizedMarkerIsAcceptedOnlyAsABoundedChannelGap()
+    {
+        var host = Guid.Parse("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+        var policy = WorkstationPolicy.Parse(new());
+        string hostId = host.ToString("D");
+        var observed = Iso8601.ParseUtc("2026-10-01T01:02:03Z");
+        var marker = new JsonObject
+        {
+            ["channel"] = "Security", ["record_id"] = 1, ["event_id"] = 4624,
+            ["time_created"] = Iso8601.Format(observed), ["size"] = 45000,
+            ["reason"] = "agent_workstations_event_size_limit",
+        };
+        var context = new JsonObject
+        {
+            ["policy_revision"] = policy.Revision, ["filtered_count"] = 1, ["dropped_count"] = 0,
+            ["dropped_by_event_id"] = new JsonObject(), ["rate_window_seconds"] = policy.RateWindowSeconds,
+            ["channel_reset"] = false, ["read_error"] = null, ["oversized_records"] = new JsonArray(marker),
+        };
+        var packet = CollectionPacket.Make(hostId, "Security", hostId,
+            new JsonObject { ["after_record_id"] = null, ["last_record_id"] = 1 },
+            [], "not_proven", new JsonObject { ["workstations"] = context }, observed);
+        var state = new JsonObject
+        {
+            ["next"] = 1, ["channels"] = new JsonObject
+            {
+                ["Security"] = new JsonObject { ["record_id"] = 1, ["bookmark"] = "bookmark-1", ["generation"] = hostId },
+            },
+            ["rate"] = new JsonObject { ["window"] = observed.ToUnixTimeSeconds() / policy.RateWindowSeconds, ["counts"] = new JsonObject() },
+        };
+        var envelope = new Envelope(hostId, hostId, hostId, WorkstationsModule.ModuleId, WorkstationsModule.ModuleVersion,
+            policy.Revision, "workstations", hostId, 1, Cursor.Start("bookmark"), new Cursor("bookmark", CanonicalJson.Serialize(state)),
+            CollectionPacket.Contract, Packets.Digest(packet), 0, CanonicalJson.Length(packet), Iso8601.Format(observed), "gap", 1, null);
+
+        Assert.Empty(AgentWorkstationValidator.Validate(envelope, packet, policy, host));
+        Assert.Throws<ProtocolException>(() => AgentWorkstationValidator.Validate(envelope with { ContinuityState = "filtered" }, packet, policy, host));
+        void Reject(string field, JsonNode? value)
+        {
+            var invalid = packet.DeepClone().AsObject();
+            invalid["context"]!["workstations"]!["oversized_records"]![0]![field] = value;
+            Assert.Throws<ProtocolException>(() => AgentWorkstationValidator.Validate(envelope, invalid, policy, host));
+        }
+        Reject("payload", new JsonObject());
+        Reject("channel", "System");
+        Reject("record_id", 2);
+        Reject("size", 10);
+        Reject("event_id", "4624");
+        Reject("time_created", "yesterday");
+    }
+
     [Theory]
     [InlineData("😀","?",true)]
     [InlineData("😀","??",false)]

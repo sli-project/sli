@@ -84,13 +84,15 @@ public static class AgentFileAuditValidator
         var observed=AgentAdDcUtc.Parse(header["observed_at_utc"]!.GetValue<string>());
         var signingDelay=AgentAdDcUtc.Parse(e.ObservedAtUtc)-observed;
         Require(signingDelay>=TimeSpan.Zero && signingDelay<=TimeSpan.FromSeconds(p.Number("wall_seconds")),InvalidObservation);
-        Require(CanonicalJson.Length(packet)<=Math.Min(p.Number("max_bytes"),44*1024),InvalidLimits);
+        Require(CanonicalJson.Length(packet)<=p.PacketByteLimit,InvalidLimits);
         JsonObject before, after;
         try { before=State(e.CursorBefore,hostId); after=State(e.CursorAfter,hostId); }
         catch (Exception error) when (InvalidData(error)) { throw Invalid(InvalidCursor); }
         var start=Id(before["record_id"]); var last=Id(after["record_id"]);
         var objectKinds = context["object_kinds"] as JsonObject;
         string[] contextFields = ["policy_revision","filtered_count","lost_count","read_error"];
+        bool oversized=context.ContainsKey("oversized_records");
+        if(oversized) contextFields=[..contextFields,"oversized_records"];
         Require(objectKinds is null ? JsonRead.HasExactly(context,contextFields)
             : !actions && !p.Workstation && objectKinds.Count > 0
                 && JsonRead.HasExactly(context,[..contextFields,"object_kinds"]),InvalidContext);
@@ -110,8 +112,8 @@ public static class AgentFileAuditValidator
         var comparableAfter=(JsonObject)after.DeepClone(); comparableAfter.Remove("since_utc");
         Require(rows.Count+filteredValue+(lost ?? 0)<=Math.Min(p.Number("max_events"),256),InvalidLimits);
         Require(readError is null or "file_audit_read_failed" or "file_audit_journal_gap"
-            && (lost is null)==(readError is not null)
-            && e.FilteredCount==filtered && e.LostCount==lost && e.ContinuityState==(transportGap || readError is not null || lost>0 ? "gap" : filtered>0 ? "filtered" : "not_proven")
+            && (lost is null)==(readError is not null || oversized)
+            && e.FilteredCount==filtered && e.LostCount==lost && e.ContinuityState==(transportGap || readError is not null || lost>0 || oversized ? "gap" : filtered>0 ? "filtered" : "not_proven")
             && JsonNode.DeepEquals(packet["continuity"],new JsonObject { ["status"]="not_proven" }),InvalidContinuity);
         Require(PythonMetadataEquality.Equal(header["cursor"],new JsonObject { ["after_record_id"]=start is null ? null : JsonRead.Integer(start.Value), ["last_record_id"]=last is null ? null : JsonRead.Integer(last.Value) }),InvalidCursor);
         Require(after["generation"]!.GetValue<string>()==e.Generation
@@ -126,6 +128,12 @@ public static class AgentFileAuditValidator
             && (filtered==0 && !(lost>0) || last is not null && (start is null || last>start))
             && (readError!="file_audit_read_failed" || rows.Count==0 && filtered==0 && JsonNode.DeepEquals(comparableAfter,comparableBefore))
             && (rows.Count!=0 || filtered!=0 || lost!=0 || gap || JsonNode.DeepEquals(comparableAfter,comparableBefore)),InvalidCursor);
+        if(oversized)
+        {
+            try { AgentAdDcValidator.ValidateOversized(context["oversized_records"],"Security",start,last,ids,filteredValue,
+                readError=="file_audit_read_failed",p.PacketByteLimit-FileAuditPolicy.PacketSizeReserve,FileAuditPolicy.OversizedReason); }
+            catch (ArgumentException) { throw Invalid(InvalidContext); }
+        }
         int matchedKinds = 0;
         foreach(var item in rows)
         {

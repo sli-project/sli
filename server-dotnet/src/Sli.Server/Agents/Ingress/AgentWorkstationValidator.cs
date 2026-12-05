@@ -43,6 +43,7 @@ public static class AgentWorkstationValidator
         var context=packet["context"]!["workstations"]!.AsObject();
         BigInteger filtered=Integer(context["filtered_count"]), dropped=Integer(context["dropped_count"]);
         string? readError=context["read_error"]?.GetValue<string>();
+        bool oversized=context.ContainsKey("oversized_records");
         if(context.ContainsKey("bookmark_recovered") && (context["bookmark_recovered"] is not JsonValue flag || flag.GetValueKind() is not (JsonValueKind.True or JsonValueKind.False))) throw new ArgumentException();
         bool recovered=context.ContainsKey("bookmark_recovered") && context["bookmark_recovered"]!.GetValue<bool>();
         var droppedById=context["dropped_by_event_id"]!.AsObject(); var rates=p.Value["rate_limits"]!.AsObject();
@@ -51,10 +52,12 @@ public static class AgentWorkstationValidator
             && droppedById.Aggregate(BigInteger.Zero,(sum,pair)=>sum+Integer(pair.Value))==dropped
             && context["channel_reset"]!.GetValue<bool>()==reset && PythonMetadataEquality.Equal(context["rate_window_seconds"],JsonValue.Create(p.RateWindowSeconds))
             && readError is null or "agent_workstations_read_failed" && (!recovered || !reset && readError is null && start is not null && old["bookmark"]!.GetValue<string>().Length>0)
-            && e.FilteredCount==filtered && (readError is not null || reset || recovered ? e.LostCount is null : e.LostCount==dropped)
-            && e.ContinuityState==(transportGap || dropped>0 || reset || readError is not null || recovered ? "gap" : filtered>0 ? "filtered" : "not_proven")
+            && e.FilteredCount==filtered && (readError is not null || reset || recovered || oversized ? e.LostCount is null : e.LostCount==dropped)
+            && e.ContinuityState==(transportGap || dropped>0 || reset || readError is not null || recovered || oversized ? "gap" : filtered>0 ? "filtered" : "not_proven")
             && packet["continuity"]!["status"]!.GetValue<string>()=="not_proven"
             && (readError is null || rows.Count==0 && filtered==0 && dropped==0 && JsonNode.DeepEquals(progress,old)));
+        if(oversized) AgentAdDcValidator.ValidateOversized(context["oversized_records"],channel,start,last,ids,filtered,
+            readError is not null,WorkstationsModule.MaxRecordBytes,WorkstationsModule.OversizedReason);
         AgentWorkstationEvidence.Validate(rows,context,p,channel,e.ModuleVersion,header["observed_at_utc"]!.GetValue<string>());
         if (e.ModuleVersion==WorkstationsModule.ModuleVersion)
         {

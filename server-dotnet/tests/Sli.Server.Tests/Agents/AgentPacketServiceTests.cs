@@ -31,6 +31,26 @@ public sealed class AgentPacketServiceTests
     }
 
     [Fact]
+    public void Published_record_gaps_keep_each_native_channel_even_without_a_delivery_outage()
+    {
+        var expiry = JsonNode.Parse("""
+            {
+              "sli.workstations": {
+                "data_gap": {"from_utc": "2026-11-21T10:21:00Z", "to_utc": "2026-11-21T10:22:00Z"},
+                "record_gaps": {"Security": "2026-11-21T10:22:00Z", "System": "2026-11-21T10:23:00Z"}
+              }
+            }
+            """);
+        var gaps = SetupCollectionHealth.DataGaps(expiry, TimeSpan.FromMinutes(5)).OfType<JsonObject>().ToArray();
+        Assert.Equal(["Security", "System"], gaps.Select(gap => gap["channel"]!.GetValue<string>()));
+        Assert.All(gaps, gap =>
+        {
+            Assert.Equal("sli.workstations", gap["module_id"]!.GetValue<string>());
+            Assert.Equal(gap["from_utc"]!.GetValue<string>(), gap["to_utc"]!.GetValue<string>());
+        });
+    }
+
+    [Fact]
     public async Task ExpiryAdvancesOnlyTheSignedNextPositionWithoutAcceptingOldData()
     {
         var ct=TestContext.Current.CancellationToken;
