@@ -7715,6 +7715,7 @@ export const en: Record<MessageKey, string> = {
   "agents.initialReadAll": "Read the entire log initially",
   "agents.backfillDc": "Load older DC events",
   "agents.moduleDcHistory": "DC event history (low priority)",
+  "agents.moduleUnsupported": "Module unsupported by this agent",
   "agents.remove": "Uninstall agent",
   "agents.confirmRemove": "Revoke certificates and send an uninstall command. An offline agent will receive it when it reconnects. Collected history is retained.",
   "agents.deployment.registrationDownload": "Save registration file for {computer}",

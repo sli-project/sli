@@ -354,7 +354,20 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
                 Guid.Parse(envelope.PacketId), Iso8601.ParseUtc(envelope.ObservedAtUtc), hardware, ct);
         if (filePermissions)
             await RecordFileAuditEventAsync(connection,transaction,identity.Id,envelope.PolicyRevision,payload,now,ct);
-        if (envelope.ContinuityState=="gap") await ledger.GapAsync(envelope,previous,summary,ct);
+        if (envelope.ContinuityState=="gap")
+        {
+            var gapContext = envelope.ModuleId switch
+            {
+                WorkstationsModule.ModuleId when hardware is null => payload["context"]?["workstations"],
+                FileAuditPolicy.ModuleId => payload["context"],
+                _ => null,
+            };
+            string? channel = gapContext?["oversized_records"] is JsonArray ? payload["header"]!["channel"]!.GetValue<string>() : null;
+            bool intervalGap = markedTransportGap || gapContext?["read_error"] is not null
+                || gapContext?["channel_reset"]?.GetValue<bool>() == true || gapContext?["bookmark_recovered"]?.GetValue<bool>() == true
+                || JsonRead.TryInteger(gapContext?["dropped_count"], out var dropped) && dropped > 0;
+            await ledger.GapAsync(envelope,previous,summary ??= new JsonObject(),channel,intervalGap,ct);
+        }
         if (snapshot is not null) await SnapshotIngress.StoreAsync(connection,transaction,snapshot,ct);
         if (sequenceGap is not null)
         {

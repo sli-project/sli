@@ -9,8 +9,23 @@ public sealed record PacketRecord(string Format, BigInteger? RecordId, JsonNode 
 public static class CollectionPacket
 {
     public const string Contract = "sli.collection-packet.v1";
+    public const int MaxOversizedMarkers = 64;
     public static readonly IReadOnlySet<string> Formats = new HashSet<string> { "event_xml", "file_action", "accounting_line", "snapshot_json" };
     private static readonly string[] Continuity = ["complete", "not_proven"];
+
+    public static JsonObject OversizedRecord(JsonObject row, string channel, BigInteger recordId, int size, string reason)
+    {
+        JsonRead.TryString(row["time_created"], out var time);
+        return new JsonObject
+        {
+            ["channel"] = channel,
+            ["record_id"] = JsonRead.Integer(recordId),
+            ["event_id"] = row["event_id"]?.DeepClone(),
+            ["time_created"] = time is { Length: <= 64 } && Compatibility.PythonIsoDateTime.TryParseUtc(time, out _) ? time : null,
+            ["size"] = size,
+            ["reason"] = reason,
+        };
+    }
 
     public static JsonObject Make(string source, string channel, string? generation, JsonObject cursor, IReadOnlyList<PacketRecord> records,
         string continuityStatus, JsonObject? context, DateTimeOffset observedAt)

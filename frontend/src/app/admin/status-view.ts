@@ -19,18 +19,33 @@ const gapMessages: Record<string, MessageKey> = {
   "sli.ad-snapshot": "systemStatus.dataGap.ad",
   "sli.gpo-snapshot": "systemStatus.dataGap.gpo",
 };
+const recordGapModules: Record<string, MessageKey> = {
+  "sli.workstations": "plugins.sli.workstations.name",
+  "sli.file-audit": "plugins.sli.file-audit.name",
+};
 
 type SourceAgent = AgentCollectionHealth["items"][number];
+type SourceGap = { id: string; type: string; end: number } & (
+  { channel: string; time: string } |
+  { channel: null; recovered: string; from: string; to: string; duration: string }
+);
 
 function sourceGaps(agents: SourceAgent[], timeZone: string) {
-  const gaps = agents.flatMap((agent) => (agent.data_gaps ?? []).flatMap((gap) => {
+  const gaps = agents.flatMap((agent) => (agent.data_gaps ?? []).flatMap<SourceGap>((gap) => {
     const start = Date.parse(gap.from_utc), end = Date.parse(gap.to_utc);
+    const module = gap.module_id;
+    if (gap.channel && module && Object.hasOwn(recordGapModules, module) && Number.isFinite(end)) {
+      return [{
+        id: [module, gap.channel, end].join(":"), type: t(recordGapModules[module]), end,
+        channel: gap.channel, time: formatDateTime(gap.to_utc, timeZone, { seconds: true }),
+      }];
+    }
     if (!(end - start >= 5 * 60_000)) return [];
     const message = gap.module_id && Object.hasOwn(gapMessages, gap.module_id) ? gapMessages[gap.module_id] : "systemStatus.dataGap";
     const minutes = Math.round((end - start) / 60_000);
     return [{
       id: [message, start, end].join(":"),
-      type: t(message), end,
+      type: t(message), end, channel: null,
       recovered: t(message === "systemStatus.dataGap.heartbeat" ? "systemStatus.gap.contactRestored" : "systemStatus.gap.collectionRestored"),
       from: formatDateTime(gap.from_utc, timeZone),
       to: formatDateTime(gap.to_utc, timeZone),

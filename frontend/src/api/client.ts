@@ -94,7 +94,7 @@ export type AgentItem = {
   applied_collection_state?: "unknown" | "active" | "paused";
   policy_audit?: AgentPolicyAuditEntry[];
   policy_audit_next_cursor?: string | null;
-  assigned_modules: Array<string | { module_id: string; enabled: boolean; config: Record<string, unknown> }>;
+  assigned_modules: Array<string | { module_id: string; enabled: boolean; config: Record<string, unknown>; error_code?: "agent_module_unsupported" }>;
   certificates: Array<{ serial: string; not_after: string; revoked_at: string | null }>;
   rights_probe: { pending?: { request_id: string; requested_at: string }; last_result?: { status: "allowed" | "denied" | "unavailable"; policy_revision: number; reported_at: string } };
 };
@@ -1246,7 +1246,7 @@ export type AgentCollectionHealth = {
     windows_audit?: AgentWindowsAudit | null;
     eventlog_diagnostics?: AgentItem["eventlog_diagnostics"];
     collection_interval_seconds?: number;
-    data_gaps?: Array<{ module_id?: string; from_utc: string; to_utc: string }>;
+    data_gaps?: Array<{ module_id?: string; channel?: string; from_utc: string; to_utc: string }>;
     file_audit_sequence_gap?: { from_sequence: string; to_sequence: string; accepted_at: string };
     completeness?: AgentCollectionCompleteness & { last_accepted_gap_at: string | null };
     state: "current" | "error" | "waiting" | "lagging" | "unknown" | "paused" | "disabled";

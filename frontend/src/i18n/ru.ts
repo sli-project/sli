@@ -7711,6 +7711,7 @@ export const ru = {
   "agents.initialReadAll": "При первом чтении прочитать весь журнал",
   "agents.backfillDc": "Догрузить старые события DC",
   "agents.moduleDcHistory": "История событий DC (низкий приоритет)",
+  "agents.moduleUnsupported": "Агент не поддерживает модуль",
   "agents.remove": "Удалить агент",
   "agents.confirmRemove": "Отозвать сертификаты и отправить команду самоудаления. Агент офлайн получит её после подключения. Собранная история сохранится.",
   "agents.deployment.registrationDownload": "Сохранить файл регистрации для {computer}",

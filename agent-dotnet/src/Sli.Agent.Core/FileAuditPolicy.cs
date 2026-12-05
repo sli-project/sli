@@ -9,12 +9,15 @@ public sealed record FileAuditPolicy(JsonObject Value)
 {
     public const string ModuleId = "sli.file-audit";
     public const string ActionContract = "sli.file-audit.action.v1";
+    public const string OversizedReason = "file_audit_event_size_limit";
+    public const int PacketSizeReserve = 128;
     public const int DefaultMassOperationFiles = 100;
     public const int DefaultMassOperationSeconds = 300;
     public JsonArray Roots => Value["roots"]!.AsArray();
     public string Revision => Value["policy_revision"]!.GetValue<string>();
     public bool Workstation => Value["source_kind"]?.GetValue<string>() == "workstation";
     public int Number(string key) => Value[key]!.GetValue<int>();
+    public int PacketByteLimit => Math.Min(Number("max_bytes"), 44 * 1024);
     public static readonly int[] Events = [4656,4659,4660,4663,4670,4907,5140,5142,5143,5144,5145,5168];
     public static readonly int[] ContextEvents = [4608,4624,4625,4634,4719,1102];
     public static readonly int[] ServerFileEvents = [4656,4660,4663,4670,5145];

@@ -11,6 +11,51 @@ namespace Sli.Server.Tests.Agents;
 
 public sealed class AgentFileAuditValidatorTests
 {
+    [Fact]
+    public void OversizedMarkerIsAcceptedOnlyAsABoundedChannelGap()
+    {
+        var fixture = Vectors().OfType<JsonObject>().First();
+        var host = Guid.Parse(fixture["host_id"]!.GetValue<string>());
+        string hostId = host.ToString("D");
+        var config = fixture["config"]!.DeepClone().AsObject();
+        config["max_bytes"] = 2048;
+        config.Remove("initial_read_hours");
+        var policy = FileAuditPolicy.Parse(config);
+        var observed = Iso8601.ParseUtc("2026-10-01T01:02:03Z");
+        var marker = new JsonObject
+        {
+            ["channel"] = "Security", ["record_id"] = 1, ["event_id"] = 4663,
+            ["time_created"] = Iso8601.Format(observed), ["size"] = 3000,
+            ["reason"] = "file_audit_event_size_limit",
+        };
+        var packet = CollectionPacket.Make(policy.Value["source_name"]?.GetValue<string>() ?? hostId, "Security", hostId,
+            new JsonObject { ["after_record_id"] = null, ["last_record_id"] = 1 }, [], "not_proven",
+            new JsonObject
+            {
+                ["policy_revision"] = policy.Revision, ["filtered_count"] = 1, ["lost_count"] = null,
+                ["read_error"] = null, ["oversized_records"] = new JsonArray(marker),
+            }, observed);
+        var state = new JsonObject { ["record_id"] = 1, ["bookmark"] = "bookmark-1", ["generation"] = hostId };
+        var envelope = new Envelope(hostId, hostId, hostId, FileAuditPolicy.ModuleId, "1.0.0", policy.Revision,
+            "Security", hostId, 1, Cursor.Start("bookmark"), new Cursor("bookmark", CanonicalJson.Serialize(state)),
+            CollectionPacket.Contract, Packets.Digest(packet), 0, CanonicalJson.Length(packet), Iso8601.Format(observed), "gap", 1, null);
+
+        Assert.Empty(AgentFileAuditValidator.Validate(envelope, packet, policy, host));
+        Assert.Throws<ProtocolException>(() => AgentFileAuditValidator.Validate(envelope with { ContinuityState = "filtered" }, packet, policy, host));
+        void Reject(string field, JsonNode? value)
+        {
+            var invalid = packet.DeepClone().AsObject();
+            invalid["context"]!["oversized_records"]![0]![field] = value;
+            Assert.Throws<ProtocolException>(() => AgentFileAuditValidator.Validate(envelope, invalid, policy, host));
+        }
+        Reject("payload", new JsonObject());
+        Reject("channel", "System");
+        Reject("record_id", 2);
+        Reject("size", 10);
+        Reject("reason", "other");
+        Reject("time_created", "yesterday");
+    }
+
     internal static readonly Guid ActionHost=Guid.Parse("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
 
     [Theory]

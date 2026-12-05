@@ -232,6 +232,21 @@ it.each(["ru", "en"] as const)("resolves names by agent ID and lists each logged
   expect(screen.queryByText(agent.id)).toBeNull();
 });
 
+it("shows a single-record collection gap under its computer and channel", async () => {
+  const observation = "2026-11-14T01:16:00Z";
+  const name = "workstation.example.test";
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent, name, data_gaps: [
+    { module_id: "sli.workstations", channel: "Security", from_utc: observation, to_utc: observation },
+  ] }]));
+
+  renderPage();
+  const table = within(await screen.findByRole("table", { name: t("systemStatus.sources") }));
+  const detail = openRow(await table.findByRole("cell", { name }));
+  const gaps = within(detail.getByRole("list"));
+  expect(gaps.getByText("Security")).toBeTruthy();
+  expect(gaps.getByText(formatDateTime(observation, "UTC", { seconds: true }))).toBeTruthy();
+});
+
 function renderPage() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   clients.push(client);

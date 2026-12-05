@@ -72,6 +72,49 @@ public sealed class WorkstationsModuleTests
         return new(root.ToString(), "bookmark-" + recordId);
     }
 
+    [Fact]
+    public void OversizedRecordDoesNotBlockFollowingRecord()
+    {
+        var sample = CollectSecurity(
+            Native(4624, 1, "Security", WorkstationPolicy.Providers[0], ("Fixture", new string('x', 44 * 1024))),
+            Native(4624, 2, "Security", WorkstationPolicy.Providers[0]));
+
+        var marker = Assert.Single(sample.Payload["context"]!["workstations"]!["oversized_records"]!.AsArray())!.AsObject();
+        Assert.Equal("Security", marker["channel"]!.GetValue<string>());
+        Assert.Equal(1L, marker["record_id"]!.GetValue<long>());
+        Assert.Equal(4624, marker["event_id"]!.GetValue<int>());
+        Assert.Null(marker["time_created"]);
+        Assert.True(marker["size"]!.GetValue<int>() > 40 * 1024);
+        Assert.False(marker.ContainsKey("payload"));
+        Assert.Equal(2, Assert.Single(sample.Payload["records"]!.AsArray())!["record_id"]!.GetValue<int>());
+        Assert.Equal("bookmark-2", JsonNode.Parse(sample.CursorAfter.Token)!["channels"]!["Security"]!["bookmark"]!.GetValue<string>());
+        Assert.Equal("gap", sample.ContinuityState);
+        Assert.Equal(1L, sample.FilteredCount);
+        Assert.Null(sample.LostCount);
+    }
+
+    [Fact]
+    public void RecordAtTheByteBudgetIsSentWhole()
+    {
+        EventRow Row(string value) => Native(4624, 1, "Security", WorkstationPolicy.Providers[0], ("Fixture", value));
+        var baseline = CollectSecurity(Row("x"));
+        // Both the XML and the parsed properties contain the field.
+        int extraBytes = 40 * 1024 - CanonicalJson.Length(baseline.Payload["records"]!);
+        string filler = new('x', extraBytes / 2 + 1);
+        var raw = Row(filler);
+        if (extraBytes % 2 != 0)
+            raw = raw with { Xml = raw.Xml + " " };
+        var sample = CollectSecurity(raw);
+
+        Assert.Equal(40 * 1024, CanonicalJson.Length(sample.Payload["records"]!));
+        Assert.Equal(raw.Xml, Assert.Single(sample.Payload["records"]!.AsArray())!["payload"]!["xml"]!.GetValue<string>());
+        Assert.Equal("not_proven", sample.ContinuityState);
+    }
+
+    private static Sample CollectSecurity(params EventRow[] rows) =>
+        new WorkstationsModule(Helpers.HostId, WorkstationPolicy.Parse(new()), new RowsSource(rows.ToList()))
+            .Collect(null, Helpers.Now).Sample!;
+
     [Theory]
     [InlineData(7036)]
     [InlineData(7040)]

@@ -62,12 +62,22 @@ public sealed class AgentPacketLedger(NpgsqlConnection connection, NpgsqlTransac
         await SaveSummaryAsync(envelope,summary,ct);
     }
 
-    public async Task GapAsync(Envelope envelope, JsonObject? previous, JsonObject? summary, CancellationToken ct)
+    public async Task GapAsync(Envelope envelope, JsonObject? previous, JsonObject summary, string? recordGapChannel,
+        bool intervalGap, CancellationToken ct)
     {
-        summary ??= new JsonObject();
-        if (summary["expiry_pending"]?.GetValue<bool>() != true)
-            summary["data_gap"] = new JsonObject { ["from_utc"] = previous?["observed_at_utc"]?.DeepClone() ?? JsonValue.Create(envelope.ObservedAtUtc) };
-        summary["data_gap"]!["to_utc"] = envelope.ObservedAtUtc;
+        bool expiryPending = summary["expiry_pending"]?.GetValue<bool>() == true;
+        if (recordGapChannel is not null)
+        {
+            if (summary["record_gaps"] is not JsonObject gaps)
+                summary["record_gaps"] = gaps = new JsonObject();
+            gaps[recordGapChannel] = envelope.ObservedAtUtc;
+        }
+        if (recordGapChannel is null || intervalGap || expiryPending)
+        {
+            if (!expiryPending)
+                summary["data_gap"] = new JsonObject { ["from_utc"] = previous?["observed_at_utc"]?.DeepClone() ?? JsonValue.Create(envelope.ObservedAtUtc) };
+            summary["data_gap"]!["to_utc"] = envelope.ObservedAtUtc;
+        }
         summary["expiry_pending"] = false;
         await SaveSummaryAsync(envelope,summary,ct);
     }

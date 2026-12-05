@@ -115,6 +115,8 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
         "Служба антивирусной программы Microsoft Defender", "Служба антивирусной программы Защитник Windows",
         "Теневое копирование тома", "Служба модуля архивации на уровне блоков"];
     private const int MaxPayloadBytes = 44 * 1024;
+    public const int MaxRecordBytes = MaxPayloadBytes - 4096 - 2;
+    public const string OversizedReason = "agent_workstations_event_size_limit";
     private (DateTimeOffset At, JsonObject Value)? _protectionSnapshot;
     private static AgentException InvalidCursor() => new("agent_workstations_cursor_invalid");
 
@@ -173,6 +175,9 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
         catch (EventLogReadException) { batch = new SourceBatch([]); error = "agent_workstations_read_failed"; }
         if (batch.Rows.Count > policy.BatchSize) throw new AgentException("agent_workstations_range_invalid");
         var records = new List<PacketRecord>();
+        var oversized = new JsonArray();
+        var recordBytes = 0;
+        var markerBytes = 0;
         var signatureCandidates = new List<(long Id, string Path, JsonObject Row)>();
         var driveTypes = new JsonObject();
         var driveTypeBytes = 0;
@@ -198,18 +203,37 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             {
                 row = BoundTamper(row, root);
                 var record = new PacketRecord("event_xml", id, row);
-                var candidate = new JsonArray(records.Append(record).Select(item => (JsonNode?)new JsonObject
-                { ["format"] = item.Format, ["record_id"] = JsonRead.Integer(item.RecordId!.Value), ["payload"] = item.Payload.DeepClone() }).ToArray());
+                int size = CanonicalJson.Length(new JsonObject
+                { ["format"] = record.Format, ["record_id"] = JsonRead.Integer(id), ["payload"] = row.DeepClone() });
+                if (size > MaxRecordBytes && id > 0)
+                {
+                    var marker = CollectionPacket.OversizedRecord(row, channel, id, size, OversizedReason);
+                    int addedMarkerBytes = CanonicalJson.Length(marker) + 1;
+                    if (oversized.Count >= CollectionPacket.MaxOversizedMarkers
+                        || recordBytes + driveTypeBytes + markerBytes + addedMarkerBytes > MaxRecordBytes)
+                    {
+                        full = true;
+                        break;
+                    }
+                    oversized.Add(marker);
+                    markerBytes += addedMarkerBytes;
+                    filtered++;
+                    progress = new JsonObject { ["record_id"] = (long)id, ["bookmark"] = raw.Bookmark, ["generation"] = generation };
+                    continue;
+                }
                 string? process = collectExecutableEvidence && eventKey == "4688" ? data.GetValueOrDefault("NewProcessName") : null;
                 string? drive = process is null ? null : WorkstationExecutableEvidence.DriveType(process);
                 const int DriveTypeEntryBudget = 40; // JSON key and value, including a 19-digit record ID.
-                if (CanonicalJson.ToBytes(candidate).Length + driveTypeBytes + (drive is null ? 0 : DriveTypeEntryBudget) > MaxPayloadBytes - 4096)
+                int addedRecordBytes = size + (records.Count == 0 ? 0 : 1);
+                if (size > MaxRecordBytes || (records.Count > 0 || oversized.Count > 0)
+                    && recordBytes + addedRecordBytes + driveTypeBytes + (drive is null ? 0 : DriveTypeEntryBudget) + markerBytes > MaxRecordBytes)
                 {
-                    if (records.Count == 0) throw new AgentException("agent_workstations_event_size_limit");
+                    if (records.Count == 0 && oversized.Count == 0) throw new AgentException(OversizedReason);
                     full = true;
                     break;
                 }
                 records.Add(record);
+                recordBytes += addedRecordBytes;
                 if (drive is not null)
                 {
                     driveTypes[id.ToString(CultureInfo.InvariantCulture)] = drive;
@@ -236,6 +260,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             ["policy_revision"] = policy.Revision, ["filtered_count"] = filtered, ["dropped_count"] = lost, ["dropped_by_event_id"] = dropped,
             ["rate_window_seconds"] = policy.RateWindowSeconds, ["channel_reset"] = reset, ["read_error"] = error,
         };
+        if (oversized.Count > 0) context["oversized_records"] = oversized;
         if (driveTypes.Count > 0) context["process_drive_types"] = driveTypes;
         var signatures = new JsonArray();
         // Spend the bounded signature budget on distinct paths before sampling repeated launches.
@@ -262,10 +287,10 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
         }
         var payload = CollectionPacket.Make(hostId, channel, generation, new JsonObject { ["after_record_id"] = afterId, ["last_record_id"] = progress["record_id"]?.DeepClone() },
             records, "not_proven", new JsonObject { ["workstations"] = context }, now);
-        if (CanonicalJson.ToBytes(payload).Length > MaxPayloadBytes) throw new AgentException("agent_workstations_event_size_limit");
+        if (CanonicalJson.Length(payload) > MaxPayloadBytes) throw new AgentException(OversizedReason);
         var token = CanonicalJson.Serialize(state);
         if (token.Length > 4096) throw new AgentException("agent_workstations_cursor_size_limit");
-        var gap = reset || error is not null || batch.BookmarkRecovered;
+        var gap = reset || error is not null || batch.BookmarkRecovered || oversized.Count > 0;
         return new(new Sample(ModuleId, hostId, "workstations", hostId, before, new Cursor("bookmark", token), payload, ModuleVersion: ModuleVersion, PolicyRevision: policy.Revision,
             ContinuityState: gap || lost > 0 ? "gap" : filtered > 0 ? "filtered" : "not_proven", FilteredCount: filtered, LostCount: gap ? null : lost),
             error is null && (full || batch.Rows.Count == policy.BatchSize) ? channel : null);
@@ -375,7 +400,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             if (row["event_id"]!.GetValue<int>() == 4104) result["secrets_masked"] = maskedCount;
             if (CanonicalJson.ToBytes(result).Length <= MaxPayloadBytes - 8192) return result;
             var script = root.Descendants(ns + "Data").FirstOrDefault(e => e.Attribute("Name")?.Value == "ScriptBlockText");
-            if (script is null || script.Value.Length == 0) throw new AgentException("agent_workstations_event_size_limit");
+            if (script is null || script.Value.Length == 0) return result;
             script.Value = BoundedUtf8(script.Value, System.Text.Encoding.UTF8.GetByteCount(script.Value) / 2);
             Mark();
         }

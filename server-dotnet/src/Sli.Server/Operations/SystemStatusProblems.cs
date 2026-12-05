@@ -50,6 +50,14 @@ internal static class SystemStatusProblems
         return problems;
     }
 
+    internal static void AddNotificationCounterProblem(JsonArray problems, long? dropped)
+    {
+        if (dropped is null)
+            problems.Add(Row("notification_counter_unreadable", "notification_counter_unreadable", "notification_deferred_state560.dropped"));
+        else if (dropped > 0 && !problems.Any(problem => S(problem?["row_key"]) == "notification_delivery"))
+            problems.Add(Row("notification_delivery", "worker_failed", "systemStatus.service.notifications"));
+    }
+
     internal static JsonArray? Storage(JsonObject storage)
     {
         var problems = new JsonArray();

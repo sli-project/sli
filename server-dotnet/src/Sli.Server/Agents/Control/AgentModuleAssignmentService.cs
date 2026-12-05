@@ -106,6 +106,7 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         if (body.TryGetProperty("expected_revision",out var e) && (e.ValueKind!=JsonValueKind.Number || !e.TryGetInt64(out expected)))
             throw new AgentControlException("agent_policy_revision_conflict",409);
         long revision=AgentModuleAssignmentRules.NextRevision(current,expected);
+        if (flag.GetBoolean()) AgentModuleAssignmentRules.ValidateCapability(agent, module);
         var oldModules=agent["assigned_modules"]!.AsArray(); var modules=new JsonArray();
         foreach (var item in oldModules)
             if (!(item is JsonValue value && value.TryGetValue<string>(out var text) && text==module)
@@ -277,7 +278,8 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         if (!control["manage_windows_audit"]!.GetValue<bool>()) { control.Remove("manage_windows_audit");control.Remove("audit_process_command_line"); }
         var result=new JsonObject { ["agent_id"]=agent["id"]!.DeepClone(),["assigned_modules"]=modules.DeepClone(),["policy_revision"]=revision,
             ["rights_probe_request"]=agent["rights_probe"]?["pending"]?.DeepClone(),["collection_policy"]=control,
-            ["eventlog_diagnostics_supported"]=true,["delivery_diagnostics_supported"]=true };
+            ["eventlog_diagnostics_supported"]=true,["delivery_diagnostics_supported"]=true,
+            [AgentPolicy.ModuleReportingSupported]=true };
         if (agent["source_host_id"] is not null) result["runtime_handoff"]=new JsonObject { ["source_host_id"]=agent["source_host_id"]!.DeepClone(),["cursors"]=agent["runtime_resume"]?.DeepClone() ?? new JsonObject() };
         if (agent["file_audit"]?["request"] is JsonNode request) result["file_audit"]=request.DeepClone();
         return result;

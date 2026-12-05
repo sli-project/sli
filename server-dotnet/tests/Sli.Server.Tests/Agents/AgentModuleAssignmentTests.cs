@@ -7,6 +7,17 @@ namespace Sli.Server.Tests.Agents;
 public sealed class AgentModuleAssignmentTests
 {
     [Fact]
+    public void HistoryAssignmentRequiresAnExplicitCapability()
+    {
+        var agent = new JsonObject { ["rights_probe"] = new JsonObject() };
+        AgentModuleAssignmentRules.ValidateCapability(agent, "sli.windows.ad-dc");
+        var error = Assert.Throws<AgentControlException>(() =>
+            AgentModuleAssignmentRules.ValidateCapability(agent, "sli.windows.ad-dc-history"));
+        Assert.Equal("agent_module_unsupported", error.Message);
+        Assert.Equal(409, error.Status);
+    }
+
+    [Fact]
     public void NewWorkstationRoleWithEmptySettingsUsesOnlyPassportEvents()
     {
         var request = AgentModuleAssignmentService.ReadConfig(default, 4);
