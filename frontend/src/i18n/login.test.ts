@@ -83,6 +83,18 @@ afterEach(() => {
 });
 
 describe("standalone login preferences", () => {
+  it("shows the localized copyright link without a release or API request", () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    loadLogin();
+    const footer = document.querySelector("footer");
+    expect(footer?.textContent?.trim()).toBe("© 2026 Суворов И.");
+    expect(footer?.querySelector("a")?.getAttribute("href")).toBe("mailto:suvorov2013@gmail.com");
+    choose("sli-locale", "en");
+    expect(footer?.textContent?.trim()).toBe("© 2026 Suvorov I.");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("shares the language preference while preserving the application's light theme", async () => {
     vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
     setLocale("en");
