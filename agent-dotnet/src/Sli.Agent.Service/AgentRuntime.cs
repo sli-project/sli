@@ -66,6 +66,46 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     public static HostIdentityStore CreateIdentityStore(AgentOptions options) => new(options.StateDir, CreateFiles(),
         OperatingSystem.IsWindows() ? new DpapiKeyProtector() : new RestrictedFileKeyProtector());
 
+    internal string? MigrateServerCaFromBundle(Func<string, ServerCaPin, bool> persist)
+    {
+        var bundlePath = _options.CaBundle;
+        if (!string.IsNullOrEmpty(_options.CaFingerprint) || string.IsNullOrEmpty(bundlePath)) return null;
+
+        ServerCaPin pin;
+        try
+        {
+            const string begin = "-----BEGIN CERTIFICATE-----";
+            const string end = "-----END CERTIFICATE-----";
+            var pem = File.ReadAllText(bundlePath);
+            // PEM readers can skip malformed blocks. Count their markers before deriving a pin.
+            var first = pem.IndexOf(begin, StringComparison.Ordinal);
+            var last = pem.IndexOf(end, StringComparison.Ordinal);
+            if (first < 0 || first != pem.LastIndexOf(begin, StringComparison.Ordinal))
+                return "agent_server_ca_bundle_certificate_count";
+            if (last < first || last != pem.LastIndexOf(end, StringComparison.Ordinal))
+                return "agent_server_ca_bundle_invalid";
+
+            using var ca = X509Certificate2.CreateFromPem(pem);
+            if (!ServerCaPin.IsValidCa(ca, clock.GetUtcNow())) return "agent_server_ca_bundle_invalid_ca";
+            pin = new(ServerCaPin.FingerprintOf(ca), Convert.ToBase64String(ca.RawData));
+        }
+        catch (CryptographicException) { return "agent_server_ca_bundle_invalid"; }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException
+            or ArgumentException or NotSupportedException)
+        { return "agent_server_ca_bundle_unreadable"; }
+
+        try
+        {
+            if (!persist(bundlePath, pin)) return "agent_server_ca_bundle_registry_mismatch";
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        { return "agent_server_trust_save_failed"; }
+
+        _options.CaCertificate = pin.Certificate;
+        _options.CaFingerprint = pin.Fingerprint;
+        return null;
+    }
+
     public async Task<CycleStatus> RunCycleAsync(CancellationToken cancellationToken)
     {
         var wasContinuingDc = _continueDcCatchUp;
