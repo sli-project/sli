@@ -36,6 +36,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     private PacketDelivery? _delivery;
     private AgentHttpClient? _http;
     private AgentIdentity? _identity;
+    private ServerCaPin? _nextServerCa;
     private MsiAgentUpdate? _updates;
     private DateTimeOffset? _lastCapture;
     private string? _lastCapturePolicy;
@@ -118,7 +119,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             async Task<AgentIdentity?> EnrollAsync(string raw, bool replacingIdentity)
             {
                 var input = EnrollmentInput.Parse(raw, clock.GetUtcNow());
-                using var bootstrapHttp = NewHttp(null);
+                using var bootstrapHttp = NewHttp(null, ReadNextServerCa());
                 attemptedEnrollment = true;
                 if (replacingIdentity)
                 {
@@ -149,7 +150,12 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     transportError = exception as TransportException;
                     error = transportError is not null || IssuedCertificate.IsValidationError(exception.Code) ? exception.Code : "agent_renewal_pending";
                 }
-                return await _http!.GetIdentityAsync(_fileAuditCatalog is not null, cancellationToken).ConfigureAwait(false);
+                var current = _options.CaFingerprint;
+                var trustReport = ServerCaPin.IsFingerprint(current)
+                    ? _nextServerCa is { } next && !next.Fingerprint.Equals(current, StringComparison.OrdinalIgnoreCase)
+                        ? current!.ToLowerInvariant() + "," + next.Fingerprint : current!.ToLowerInvariant()
+                    : null;
+                return await _http!.GetIdentityAsync(_fileAuditCatalog is not null, cancellationToken, trustReport).ConfigureAwait(false);
             }
 
             JsonObject assignment;
@@ -170,8 +176,35 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             // A locally valid certificate may belong to an earlier server. Keep the token until check-in succeeds.
             if (!attemptedEnrollment) ClearAcceptedBootstrap();
             var http = _http!;
-            var enrolled = new Enrollment(store, http, clock);
             if (assignment["agent_removal"] is not null) throw new AgentException("agent_removal_requires_admin");
+            bool trustChanged = false;
+            if (OperatingSystem.IsWindows() && transportFactory is null && ServerCaPin.IsFingerprint(_options.CaFingerprint))
+            {
+                try
+                {
+                    if (ServerCaChange.FromIdentity(assignment, _options.CaFingerprint!, _nextServerCa,
+                            http.IdentityUsedNextPin, clock.GetUtcNow()) is { } change
+                        && MsiConfiguration.WriteServerCa(_options.CaFingerprint, change.Ca, change.Promote))
+                    {
+                        trustChanged = true;
+                        if (change.Promote)
+                        {
+                            _options.CaCertificate = change.Ca.Certificate;
+                            _options.CaFingerprint = change.Ca.Fingerprint;
+                        }
+                    }
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+                {
+                    error ??= "agent_server_trust_save_failed";
+                }
+            }
+            if (trustChanged)
+            {
+                Use(store.Load()!);
+                http = _http!;
+            }
+            var enrolled = new Enrollment(store, http, clock);
             _updates ??= new MsiAgentUpdate(_options.StateDir, _files, clock);
             try
             {
@@ -623,7 +656,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         if (OperatingSystem.IsWindows() && string.IsNullOrEmpty(_options.TokenFile)) MsiConfiguration.ClearToken();
     }
 
-    private AgentHttpClient NewHttp(AgentIdentity? identity)
+    private AgentHttpClient NewHttp(AgentIdentity? identity, ServerCaPin? nextCa = null)
     {
         if (transportFactory is not null) return transportFactory(identity);
         var roots = new X509Certificate2Collection();
@@ -634,15 +667,36 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             try { roots.Add(X509CertificateLoader.LoadCertificate(Convert.FromBase64String(_options.CaCertificate))); }
             catch (Exception error) when (error is FormatException or CryptographicException) { throw new AgentException("agent_config_invalid"); }
         }
-        return new AgentHttpClient(AgentHttp.Create(new Uri(_options.ServerUrl), identity?.Certificate, roots, _options.CaFingerprint),
-            clientCertificateConfigured: identity is not null);
+        var server = new Uri(_options.ServerUrl);
+        var current = AgentHttp.Create(server, identity?.Certificate, roots, _options.CaFingerprint);
+        try
+        {
+            var next = nextCa is null ? null : AgentHttp.Create(server, identity?.Certificate,
+                new X509Certificate2Collection(X509CertificateLoader.LoadCertificate(Convert.FromBase64String(nextCa.Certificate))),
+                nextCa.Fingerprint);
+            return new AgentHttpClient(current, clientCertificateConfigured: identity is not null, nextServer: next);
+        }
+        catch
+        {
+            current.Dispose();
+            throw;
+        }
     }
+
+    private ServerCaPin? ReadNextServerCa() => OperatingSystem.IsWindows() && transportFactory is null
+        ? MsiConfiguration.ReadNextServerCa(_options.CaFingerprint, clock.GetUtcNow()) : null;
 
     private void Use(AgentIdentity identity)
     {
-        if (_identity?.Certificate.Thumbprint == identity.Certificate.Thumbprint && _http is not null) { identity.Dispose(); return; }
         AgentHttpClient next;
-        try { next = NewHttp(identity); }
+        ServerCaPin? nextCa;
+        try
+        {
+            nextCa = ReadNextServerCa();
+            if (_identity?.Certificate.Thumbprint == identity.Certificate.Thumbprint && _http is not null
+                && _nextServerCa == nextCa) { identity.Dispose(); return; }
+            next = NewHttp(identity, nextCa);
+        }
         catch { identity.Dispose(); throw; }
         _fileAuditCatalog?.Cancel();
         _fileAuditReport.Cancel();
@@ -650,6 +704,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         _identity?.Dispose();
         _identity = identity;
         _http = next;
+        _nextServerCa = nextCa;
         _delivery = null;
     }
 

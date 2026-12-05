@@ -37,6 +37,7 @@ let client: QueryClient;
 let pluginStates: Record<string, Partial<PluginState>>;
 let agentCollection: AgentCollectionHealth | undefined;
 let setupDomains: Array<{ fqdn: string; is_archived?: boolean }>;
+let workingTimeSet: boolean;
 let setupSources: Array<{ pack_id: string; enabled: boolean; data_state: string;
   instances?: Array<{ source_instance_id: string; last_data_utc: string | null; data_state: string }> }>;
 const plugin = (plugin_id: string) => ({ plugin_id, installed: true, configured: plugin_id !== "sli.remote-access", enabled: plugin_id !== "sli.remote-access",
@@ -49,7 +50,7 @@ const plugin = (plugin_id: string) => ({ plugin_id, installed: true, configured:
 beforeEach(() => {
   settings = original(); requests = []; rejectKey = ""; denySettings = false; radiusSources = []; sigmaEnabled = true;
   pluginStates = {}; setupSources = []; agentCollection = undefined;
-  setupDomains = [{ fqdn: "example.test" }];
+  setupDomains = [{ fqdn: "example.test" }]; workingTimeSet = true;
   sigmaRulesAvailable = true; sigmaReadFailed = false; sigmaMatches = 4;
   sigmaRule = { rule_id: "7b449a5e-1db5-4dd0-a2dc-4e3a67282538", title: "Hidden Local User Creation" };
   access.subject.coarse_role = "admin"; access.platform_owner = true;
@@ -84,12 +85,16 @@ beforeEach(() => {
     if (path.startsWith("/api/v2/reports/ad.users.v2/data?")) return json({
       items: [{ display_name: "Irina Petrova", sam: "i.petrova", sid: "S-1-5-21-100000001-200000002-300000003-1202" }],
     });
-    if (path.startsWith("/api/v2/reports/security.problems/data?")) return json({ state: "ok", filtered_count: 2 });
+    if (path.startsWith("/api/v2/reports/security.problems/data?")) {
+      const code = new URL(path, "https://example.test").searchParams.get("rule_code");
+      const count = code === "semantic.qw.password-spray" ? 2 : code === "semantic.qw.password-brute-force" ? 9 : 0;
+      return json({ state: count ? "ok" : "empty", filtered_count: count });
+    }
     if (path.startsWith("/api/v2/reports/workstations.overview/data?")) return json({
       items: [{ station_id: "fixture-station", display_name: "Desk 01" }],
     });
-    if (path === "/api/v1/platform-settings") return json({ items: [{ key: "security.working_time",
-      value: JSON.stringify({ weekdays: [0, 1, 2, 3, 4], start: "09:00", end: "18:00", timezone: "UTC" }) }] });
+    if (path === "/api/v1/platform-settings") return json({ items: workingTimeSet ? [{ key: "security.working_time",
+      value: JSON.stringify({ weekdays: [0, 1, 2, 3, 4], start: "09:00", end: "18:00", timezone: "UTC" }) }] : [] });
     if (path.startsWith("/api/v2/reports/file-audit.audit-state/data?")) return json({
       state: "ok", coverage: { audit_resources: { servers: 1, audited: 1, shares: 6 } },
       items: [{ id: "fixture-share", source_name: "fixture-server", share_label: "Finance", audit_state: "enabled",
@@ -341,13 +346,38 @@ it.each(["ru", "en"] as const)("lists the workstation reports without methodolog
   }
 });
 
-it("shows the current file audit working hours and links to their setting", async () => {
-  mount("sli.file-audit");
+it.each(["sli.file-audit", "sli.workstations"].flatMap(id => [true, false].map(set => [id, set] as const)))(
+  "%s links to shared working hours (configured: %s)", async (id, set) => {
+  workingTimeSet = set;
+  mount(id);
   fireEvent.click(await screen.findByRole("tab", { name: t("pluginPage.tab.checks") }));
   const panel = screen.getByRole("tabpanel");
-  expect((await within(panel).findByRole("link", { name: /Рабочее время.*09:00–18:00/ })).getAttribute("href"))
+  expect((await within(panel).findByRole("link", { name: set ? "Рабочее время: Пн–Пт 09:00–18:00" : "Рабочее время не задано" })).getAttribute("href"))
     .toBe("/app/settings#working-time");
   expect(panel.textContent).not.toMatch(/На этой вкладке нет настроек|Откройте «Подключение»/);
+});
+
+it.each(["sli.ad", "sli.file-audit", "sli.workstations"])("%s shows a queue count in every check row", async id => {
+  mount(id);
+  fireEvent.click(await screen.findByRole("tab", { name: "Проверки" }));
+  const checks = await screen.findByRole("list", { name: "Проверки" });
+  const rows = within(checks).getAllByRole("listitem");
+  for (const row of rows) {
+    const count = await within(row).findByText(/Открытых проблем: \d+/);
+    if (count.textContent?.endsWith(": 0")) expect(count.closest("a")).toBeNull();
+  }
+  if (id === "sli.ad") {
+    expect(rows.find(row => /Перебор паролей.*5.*10 мин/.test(row.textContent ?? ""))).toBeTruthy();
+    const brute = within(checks).getByRole("link", { name: "Открытых проблем: 9" });
+    expect(brute.closest('[role="listitem"]')?.textContent).toMatch(/10.*10 мин/);
+    expect(brute.getAttribute("href")).toContain("rule_code=semantic.qw.password-brute-force");
+    expect(within(checks).getByRole("spinbutton", { name: "Максимальный возраст пароля, дней" })).toHaveProperty("value", "180");
+    expect(within(checks).getByRole("spinbutton", { name: "Порог неактивности, дней" })).toHaveProperty("value", "90");
+  }
+  if (id === "sli.file-audit") {
+    for (const operation of ["Прочитано", "Изменено", "Удалено"])
+      expect(within(checks).getByText(new RegExp(`${operation}.*100.*файлов за 5 мин`))).toBeTruthy();
+  }
 });
 
 it("shows the connection action once when Sigma rules and sources are absent", async () => {
@@ -445,7 +475,7 @@ it.each(["", "2"])("links the live spray count to the same filtered queue for do
   expect(params.get("rule_code")).toBe("semantic.qw.password-spray");
   expect(params.get("domain")).toBe(domain || null);
   expect(params.get("scope")).toBe(domain ? null : "all");
-  const request = requests.find(item => item.path.includes("/security.problems/data?"));
+  const request = requests.find(item => item.path.includes("/security.problems/data?") && item.path.includes("rule_code=semantic.qw.password-spray"));
   const query = new URL(request!.path, "https://example.test").searchParams;
   expect(Object.fromEntries(query)).toEqual({
     queue_view: "open", rule_code: "semantic.qw.password-spray", ...(domain ? { domain } : {}), limit: "1", tz: "UTC",
@@ -496,7 +526,7 @@ it("renders nested workstation policy controls without a JSON editor", async () 
   fireEvent.click(await screen.findByRole("tab", { name: "Проверки" }));
   expect(document.querySelector('a[href="/app/operations#history-retention"]')).toBeNull();
   expect(screen.queryByRole("spinbutton", { name: "Хранение процессов и USB, дней" })).toBeNull();
-  fireEvent.click(await screen.findByRole("button", { name: t("pluginPage.checks.signInHours") }));
+  fireEvent.click(await screen.findByRole("button", { name: "Вход вне разрешённого времени" }));
   expect(screen.getByRole("dialog", { name: "Вход вне разрешённого времени" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Настроить" }));
   fireEvent.click(screen.getByRole("button", { name: "Добавить запись" }));
@@ -529,7 +559,7 @@ it("disables and re-enables the workstation rule without removing its configured
     { key: "workstations.logon_policy", value: { version: 5, enabled: false, policies: [schedule] } },
     { key: "workstations.logon_policy", value: { version: 6, enabled: true, policies: [schedule] } },
   ]);
-  fireEvent.click(screen.getByRole("button", { name: t("pluginPage.checks.signInHours") }));
+  fireEvent.click(screen.getByRole("button", { name: "Вход вне разрешённого времени" }));
   fireEvent.change(await screen.findByRole("textbox", { name: t("pluginPage.field.end") }), { target: { value: "19:00" } });
   fireEvent.click(screen.getByRole("button", { name: "Готово" }));
   fireEvent.click(screen.getByRole("button", { name: t("platformSettings.save") }));

@@ -59,6 +59,9 @@ public partial class OperationsFiles
             return null;
         }
     }
+
+    internal Agents.ClientControl.AgentServerTrust ServerTrust(DateTimeOffset now) =>
+        Agents.ClientControl.AgentServerTrust.Read(config, now);
     internal JsonObject CapacityProfile() => Storage.Lifecycle.StorageCapacityProfiles.Read(new Storage.Lifecycle.LifecycleConfiguration(Root, name => Setting(name)).Get);
     internal int? HotRetentionDays => Storage.Lifecycle.LifecycleConfiguration.EventRetentionDays(
         name => config[name] ?? Environment.GetEnvironmentVariable(name), "HotRetentionDays", 14);

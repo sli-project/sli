@@ -24,10 +24,15 @@ public interface IAgentControlTransport
     Task<JsonObject> GetAsync(string path, CancellationToken cancellationToken);
 }
 
-public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfigured = false) : IPacketTransport, IAgentControlTransport, IDisposable
+public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfigured = false, HttpClient? nextServer = null)
+    : IPacketTransport, IAgentControlTransport, IDisposable
 {
     public const string PacketsPath = "/api/v1/agent/packets";
     public const int MaxResponseBytes = Packets.MaxPacketBytes;
+    private readonly HttpClient currentHttp = http;
+    private HttpClient? activeHttp;
+    private HttpClient ActiveHttp => activeHttp ?? currentHttp;
+    public bool IdentityUsedNextPin { get; private set; }
 
     public async Task<JsonNode?> PostPacketAsync(SignedPacket packet, CancellationToken cancellationToken) =>
         await PostPacketAsync(packet, null, cancellationToken).ConfigureAwait(false);
@@ -41,8 +46,29 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
 
     public Task<JsonObject> GetAsync(string path, CancellationToken cancellationToken) => SendAsync(HttpMethod.Get, path, null, cancellationToken);
 
-    public Task<JsonObject> GetIdentityAsync(bool supportsFileAuditCatalog, CancellationToken cancellationToken) =>
-        SendAsync(HttpMethod.Get, "/api/v1/agent/identity", null, cancellationToken, supportsFileAuditCatalog);
+    public async Task<JsonObject> GetIdentityAsync(bool supportsFileAuditCatalog, CancellationToken cancellationToken,
+        string? serverTrustReport = null)
+    {
+        const string path = "/api/v1/agent/identity";
+        try
+        {
+            var result = await SendAsync(HttpMethod.Get, path, null, cancellationToken, supportsFileAuditCatalog,
+                serverTrustReport: serverTrustReport, connection: currentHttp).ConfigureAwait(false);
+            activeHttp = currentHttp;
+            IdentityUsedNextPin = false;
+            return result;
+        }
+        catch (TransportException error) when (nextServer is not null && error.HttpStatus is null
+            && error.Code is "agent_tls_server_untrusted" or "agent_tls_server_expired")
+        {
+            // Distinct TLS pools preserve which pin authenticated the identity response.
+            var result = await SendAsync(HttpMethod.Get, path, null, cancellationToken, supportsFileAuditCatalog,
+                serverTrustReport: serverTrustReport, connection: nextServer).ConfigureAwait(false);
+            activeHttp = nextServer;
+            IdentityUsedNextPin = true;
+            return result;
+        }
+    }
 
     public async Task DownloadMsiAsync(string digest, Stream target, CancellationToken cancellationToken)
     {
@@ -54,8 +80,8 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
         var token = deadline.Token;
         try
         {
-            using var response = await http.GetAsync("/api/v1/agent/package?sha256=" + digest,
-                HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+            using var response = await SendWithServerTrustAsync(client => client.GetAsync("/api/v1/agent/package?sha256=" + digest,
+                HttpCompletionOption.ResponseHeadersRead, token)).ConfigureAwait(false);
             if (response.StatusCode != HttpStatusCode.OK)
                 throw new AgentException("agent_update_download_failed");
             if (response.Content.Headers.ContentLength is < 1 or > limit)
@@ -88,25 +114,35 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
     }
 
     private async Task<JsonObject> SendAsync(HttpMethod method, string path, JsonNode? body, CancellationToken cancellationToken,
-        bool supportsFileAuditCatalog = false, string? fileAuditRecovery = null)
+        bool supportsFileAuditCatalog = false, string? fileAuditRecovery = null, string? serverTrustReport = null,
+        HttpClient? connection = null)
     {
+        var timeout = (connection ?? ActiveHttp).Timeout;
         // HttpClient.Timeout with ResponseHeadersRead ends at the headers. Keep the same deadline
         // through the entire body, including for bootstrap, check-in, reports and packets.
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(http.Timeout > TimeSpan.Zero && http.Timeout < AgentHttp.Timeout ? http.Timeout : AgentHttp.Timeout);
+        deadline.CancelAfter(timeout > TimeSpan.Zero && timeout < AgentHttp.Timeout ? timeout : AgentHttp.Timeout);
         var token = deadline.Token;
         int? rejectedStatus = null;
         try
         {
-            using var request = new HttpRequestMessage(method, path);
-            if (supportsFileAuditCatalog) request.Headers.Add("X-SLI-File-Audit-Catalog", "1");
-            if (fileAuditRecovery is not null) request.Headers.Add(Receipt.FileAuditRecoveryHeader, fileAuditRecovery);
-            if (body is not null)
+            using var response = connection is null
+                ? await SendWithServerTrustAsync(Send).ConfigureAwait(false)
+                : await Send(connection).ConfigureAwait(false);
+
+            async Task<HttpResponseMessage> Send(HttpClient client)
             {
-                request.Content = new ByteArrayContent(CanonicalJson.ToBytes(body));
-                request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+                using var request = new HttpRequestMessage(method, path);
+                if (supportsFileAuditCatalog) request.Headers.Add("X-SLI-File-Audit-Catalog", "1");
+                if (serverTrustReport is not null) request.Headers.Add(ServerCaPin.ReportHeader, serverTrustReport);
+                if (fileAuditRecovery is not null) request.Headers.Add(Receipt.FileAuditRecoveryHeader, fileAuditRecovery);
+                if (body is not null)
+                {
+                    request.Content = new ByteArrayContent(CanonicalJson.ToBytes(body));
+                    request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+                }
+                return await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
             }
-            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
             // These enrollment statuses require an administrator, not another attempt with the same one-use token.
             // Preserve the terminal one-use-token bootstrap contract.
             if (path == "/api/v1/agent/enroll" && response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Conflict)
@@ -159,7 +195,25 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
         }
     }
 
-    public void Dispose() => http.Dispose();
+    private async Task<HttpResponseMessage> SendWithServerTrustAsync(Func<HttpClient, Task<HttpResponseMessage>> send)
+    {
+        var preferred = ActiveHttp;
+        try { return await send(preferred).ConfigureAwait(false); }
+        catch (Exception error) when (nextServer is not null && ServerPinException.IsLocalRejection(error))
+        {
+            // The local TLS callback failed before application bytes were sent.
+            var fallback = preferred == currentHttp ? nextServer : currentHttp;
+            var response = await send(fallback).ConfigureAwait(false);
+            activeHttp = fallback;
+            return response;
+        }
+    }
+
+    public void Dispose()
+    {
+        currentHttp.Dispose();
+        nextServer?.Dispose();
+    }
 }
 
 /// <summary>Only allowlisted codes cross the transport boundary; never retain exception messages or inner exceptions.</summary>
@@ -190,6 +244,7 @@ internal static class TransportErrors
     {
         for (Exception? current = exception; current is not null; current = current.InnerException)
         {
+            if (current is ServerPinException pin) return pin.Code;
             if (current is TransportException transport && (IsDiagnostic(transport.Code) || transport.Code == "agent_tls_server_expired"))
                 return transport.Code;
             if (current is TimeoutException or SocketException { SocketErrorCode: SocketError.TimedOut })
@@ -243,6 +298,18 @@ internal static class TransportErrors
     }
 }
 
+internal sealed class ServerPinException(string code) : AuthenticationException(code)
+{
+    internal string Code => Message;
+
+    internal static bool IsLocalRejection(Exception error)
+    {
+        for (Exception? current = error; current is not null; current = current.InnerException)
+            if (current is ServerPinException) return true;
+        return false;
+    }
+}
+
 /// <summary>Builds the HTTP client: TLS 1.2+, no redirects, no proxy, trust only the configured CA, optional client certificate.</summary>
 public static class AgentHttp
 {
@@ -281,6 +348,8 @@ public static class AgentHttp
                         var expired = certificate is X509Certificate2 leaf && leaf.NotAfter.ToUniversalTime() <= now
                             || chain is not null && chain.ChainElements.Cast<X509ChainElement>()
                                 .Any(element => element.Certificate.NotAfter.ToUniversalTime() <= now);
+                        if (caFingerprint is not null)
+                            throw new ServerPinException(expired ? "agent_tls_server_expired" : "agent_tls_server_untrusted");
                         throw new TransportException(expired ? "agent_tls_server_expired" : "agent_tls_server_untrusted");
                     }
                     return true;

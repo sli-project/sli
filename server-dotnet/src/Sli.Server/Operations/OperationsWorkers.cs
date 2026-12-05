@@ -70,6 +70,8 @@ public sealed partial class OperationsService
         if (!includeStatusDetails) return result;
         if (files.ServerCertificateExpiry() is { } expiry)
             result["server_certificate_expires_at_utc"] = expiry;
+        if (await ServerTrustRolloverAsync(ct) is { } rollover)
+            result["server_trust_rollover"] = rollover;
         result["semantic_outbox_lag"] = await SemanticOutboxLagAsync(ct);
         if (includeQueues) result["semantic_queues"] = await QueuesAsync(ct);
         else
@@ -80,6 +82,36 @@ public sealed partial class OperationsService
             result["password_detection"] = await PasswordDetectionAsync(semanticStopped, semanticStale, ct);
         }
         return result;
+    }
+
+    internal const string ServerTrustRolloverSql = """
+        with agents as (
+            select id,registration_host_name,(@fingerprint=any(accepted_sha256)) is true as ready
+            from public.server_trust_rollover_agents552
+        )
+        select count(*) as total_agents,count(*) filter (where ready) as ready_agents,
+            to_json(array(select registration_host_name from agents
+                          where not ready and registration_host_name is not null
+                          order by registration_host_name,id limit 5)) as waiting_agents
+        from agents
+        """;
+
+    private async Task<JsonObject?> ServerTrustRolloverAsync(CancellationToken ct)
+    {
+        var trust = files.ServerTrust(Now);
+        if (!trust.Pending && trust.CurrentFingerprint is null) return null;
+        try
+        {
+            var row = (await queries.ReadAsync(ServerTrustRolloverSql, ct,
+                ("fingerprint", trust.Pending ? trust.Next?.Fingerprint : trust.CurrentFingerprint))).Single()!.AsObject();
+            if (!trust.Pending && N(row["ready_agents"]) == N(row["total_agents"])) return null;
+            row["pending"] = trust.Pending;
+            return row;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return null;
+        }
     }
 
     internal const string SemanticOutboxLagSql = $"""

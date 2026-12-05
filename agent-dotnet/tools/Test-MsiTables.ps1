@@ -141,6 +141,8 @@ while ($null -ne ($setting = $view.Fetch())) { $settings[$setting.StringData(1)]
 $null = $view.Close()
 if ($settings['StateDirectory'].Value -ne '[AgentDataFolder]state' -or $settings['StateDirectory'].Component -ne 'PrivateState') { throw 'Machine-wide state directory missing' }
 if ($settings['CaCertificate'].Value -ne '[SERVER_CA]' -or $settings['CaCertificate'].Component -ne 'Bootstrap') { throw 'The pinned site CA must persist with the connection settings' }
+if ($settings.ContainsKey('CaFingerprintNext') -or $settings.ContainsKey('CaCertificateNext') -or
+    $settings.ContainsKey('CaFingerprintNextFor')) { throw 'Learned trust must remain owned by the agent service' }
 foreach ($name in @('EnrollmentToken', 'TokenFile')) {
     if ($settings[$name].Component -ne 'EnrollmentBootstrap') { throw 'Bootstrap refresh must be independent of preserved connection settings' }
 }

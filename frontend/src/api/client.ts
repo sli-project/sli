@@ -1343,6 +1343,7 @@ export type OperationsOverview = {
     status_problems?: SystemStatusProblem[] | null;
     password_detection?: PasswordDetectionStatus;
     server_certificate_expires_at_utc?: string;
+    server_trust_rollover?: { pending: boolean; ready_agents: number; total_agents: number; waiting_agents: string[] };
     semantic_outbox_lag?: { status: "ok" | "unavailable"; live_age_seconds?: number | null; backfill_age_seconds?: number | null };
     /**
      * `H4` и `L3`: глубина очередей, возраст старейшего готового задания,

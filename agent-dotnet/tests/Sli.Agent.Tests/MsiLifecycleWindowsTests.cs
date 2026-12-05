@@ -91,6 +91,14 @@ public sealed class MsiLifecycleWindowsTests(ITestOutputHelper output)
             AssertServiceRunning();
             Assert.True(File.Exists(Path.Combine(program, "SliAgent.exe")));
             AssertState();
+            const string stagedPin = "synthetic-next-pin";
+            const string stagedCertificate = "synthetic-next-public-certificate";
+            using (var connection = registry.OpenSubKey(MsiConfiguration.RegistryPath, writable: true)!)
+            {
+                connection.SetValue("CaFingerprintNext", stagedPin);
+                connection.SetValue("CaCertificateNext", stagedCertificate);
+                connection.SetValue("CaFingerprintNextFor", "synthetic-current-pin");
+            }
             string oldProduct;
             Version oldVersion;
             using (var product = registry.OpenSubKey(MsiConfiguration.RegistryPath + @"\Product"))
@@ -125,6 +133,12 @@ public sealed class MsiLifecycleWindowsTests(ITestOutputHelper output)
             Assert.Equal(packet.Envelope.PacketId + ".packet", Path.GetFileName(packetPath));
             Assert.Equal(Encoding.ASCII.GetBytes(packet.ToCanonical()), File.ReadAllBytes(packetPath));
             Assert.Equal("https://127.0.0.1:1", MsiConfiguration.ReadSettings()["Agent:ServerUrl"]);
+            using (var connection = registry.OpenSubKey(MsiConfiguration.RegistryPath)!)
+            {
+                Assert.Equal(stagedPin, connection.GetValue("CaFingerprintNext"));
+                Assert.Equal(stagedCertificate, connection.GetValue("CaCertificateNext"));
+                Assert.Equal("synthetic-current-pin", connection.GetValue("CaFingerprintNextFor"));
+            }
             await Msi("repair", "/i", upgrade, "/qn", "/norestart", "REINSTALL=ALL", "REINSTALLMODE=vamus");
             AssertServiceRunning();
             AssertState();

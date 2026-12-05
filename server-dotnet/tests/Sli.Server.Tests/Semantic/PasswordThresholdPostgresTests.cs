@@ -1887,6 +1887,129 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
         output.WriteLine("Brute force: 25 failures across 4 addresses plus success => critical. NTLM-only 20 => high. 19 with same-second NTLM duplicates and 9 spray accounts => no findings.");
     }
 
+    [Fact]
+    public async Task Brute_force_publishes_only_a_success_from_a_failed_address_for_the_same_account()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var start = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var rows = new List<(int Kind, string Account, string Address)>();
+        for (int i = 0; i < 75; i++) rows.Add((4625, "Administrator", i == 12 ? "192.0.2.2" : "192.0.2.1"));
+        rows.Add((4624, "administrator@example.test", "192.0.2.3"));
+        rows.Add((4624, "administrator@example.test", "192.0.2.2"));
+        foreach (string account in new[] { "outside", "System", "fixture-machine$" })
+        {
+            for (int i = 0; i < 20; i++) rows.Add((4625, account, "192.0.2.4"));
+            rows.Add((4624, account, account == "outside" ? "192.0.2.5" : account == "System" ? "" : "192.0.2.4"));
+        }
+        var events = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: start,
+            eventKinds: rows.Select(r => r.Kind).ToArray(), nativeAccounts: rows.Select(r => r.Account).ToArray(),
+            nativeAddresses: rows.Select(r => r.Address).ToArray(), nativeTimestamps: rows.Select((_, i) =>
+                start.AddSeconds(i).ToString("yyyy-MM-ddTHH:mm:ss.ffffffZ", CultureInfo.InvariantCulture)).ToArray());
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, events, ct);
+        await PostCollectionPostgres.Sql(owner,
+            "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var scope = await Scope(worker, ct);
+        await Pass(runtime, worker, scope, PasswordAttacks.Brute, DateTimeOffset.UtcNow, ct);
+
+        var findings = await Findings(owner, PasswordAttacks.Brute, ct);
+        Assert.Equal(3, findings.Count);
+        var successful = Assert.Single(findings, problem => problem.Facts.Text("account") == "Administrator");
+        Assert.Equal("critical", successful.Severity);
+        Assert.True(successful.Facts.Flag("password_success"));
+        Assert.All(findings.Where(problem => problem.Id != successful.Id), problem =>
+        {
+            Assert.Equal("high", problem.Severity);
+            Assert.False(problem.Facts.Flag("password_success"));
+        });
+        await using var evidence = new NpgsqlCommand("""
+            select array_agg(event_kind order by time_created_utc) from finding_event_copies337
+            where finding_id=@id and method#>>'{$principals,IpAddress}'='192.0.2.2'
+            """, owner);
+        evidence.Parameters.AddWithValue("id", successful.Id);
+        Assert.Equal(new[] { 4625, 4624 }, (int[]) (await evidence.ExecuteScalarAsync(ct))!);
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Fact]
+    public async Task Migration_557_repairs_open_findings_in_pages_and_restores_functions_on_rollback()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 548);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var start = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var rows = Enumerable.Range(0, 63).Select(i => (Kind: i is 20 or 41 or 62 ? 4624 : 4625,
+            Account: i < 21 ? "proven" : i < 42 ? "unproven" : "other-account",
+            Address: i == 41 ? "192.0.2.2" : "192.0.2.1")).ToArray();
+        var events = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: start,
+            eventKinds: rows.Select(r => r.Kind).ToArray(), nativeAccounts: rows.Select(r => r.Account).ToArray(),
+            nativeAddresses: rows.Select(r => r.Address).ToArray(), nativeTimestamps: rows.Select((_, i) =>
+                start.AddSeconds(i).ToString("yyyy-MM-ddTHH:mm:ss.ffffffZ", CultureInfo.InvariantCulture)).ToArray());
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, events, ct);
+        await PostCollectionPostgres.Sql(owner,
+            "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        await Pass(runtime, worker, await Scope(worker, ct), PasswordAttacks.Brute, DateTimeOffset.UtcNow, ct);
+        var findings = await Findings(owner, PasswordAttacks.Brute, ct);
+        var proven = Assert.Single(findings, problem => problem.Facts.Text("account") == "proven");
+        var unproven = Assert.Single(findings, problem => problem.Facts.Text("account") == "unproven");
+        var other = Assert.Single(findings, problem => problem.Facts.Text("account") == "other-account");
+
+        await PostCollectionPostgres.Sql(owner, $"""
+            update findings set severity='critical', password_threshold_facts418=
+                password_threshold_facts418||jsonb_build_object('password_success',true) where id={unproven.Id};
+            update problem_campaign_sources444 set facts=facts||jsonb_build_object('password_success',true)
+                where finding_id={unproven.Id};
+            update problem_campaign_sources444 set finding_id={unproven.Id} where finding_id={other.Id};
+            insert into finding_event_copies337
+                select {unproven.Id},event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,
+                    method,outcome,fields,source_sha256,evidence_role,note,event_record_id
+                from finding_event_copies337 where finding_id={other.Id};
+            insert into findings(fingerprint,rule_code,title,severity)
+                select 'det34-padding-'||i,'semantic.qw.fixture','Synthetic finding','high' from generate_series(1,256) i;
+            """, ct);
+
+        const string definitions = """
+            select array_agg(pg_get_functiondef(signature) order by signature)
+            from unnest(array[
+                'public.password_campaign_stored_facts535(bigint,boolean)'::regprocedure,
+                'public.publish_password_threshold_facts418(bigint,uuid)'::regprocedure,
+                'public.read_password_threshold_events517(jsonb,text,timestamptz,timestamptz,bigint,timestamptz,bigint,integer)'::regprocedure,
+                'public.refresh_problem_queue_rows543(bigint[])'::regprocedure]) original(signature)
+            """;
+        await using var definition = new NpgsqlCommand(definitions, owner);
+        var original = (string[]) (await definition.ExecuteScalarAsync(ct))!;
+        string path = MigrationDirectory.Read(557).Single(item => item.Version == 557).Path;
+        await fixture.Pg.ApplyFileAsync(path, null, ct);
+        await using var merged = new NpgsqlCommand("select password_campaign_facts444(@id,false)->>'password_success'", owner);
+        merged.Parameters.AddWithValue("id", unproven.Id);
+        Assert.Equal("false", (string?) await merged.ExecuteScalarAsync(ct));
+        await using var repair = new NpgsqlCommand("select public.repair_password_success557()", worker);
+        Assert.Equal(256L, (long) (await repair.ExecuteScalarAsync(ct))!);
+        Assert.Equal(3L, (long) (await repair.ExecuteScalarAsync(ct))!);
+        Assert.Equal(0L, (long) (await repair.ExecuteScalarAsync(ct))!);
+
+        findings = await Findings(owner, PasswordAttacks.Brute, ct);
+        Assert.True(Assert.Single(findings, problem => problem.Id == proven.Id).Facts.Flag("password_success"));
+        var repaired = Assert.Single(findings, problem => problem.Id == unproven.Id);
+        Assert.Equal("high", repaired.Severity);
+        Assert.False(repaired.Facts.Flag("password_success"));
+        await using var queue = new NpgsqlCommand("select filter_severity from problem_queue_rows where id=@id", owner);
+        queue.Parameters.AddWithValue("id", unproven.Id);
+        Assert.Equal("high", (string?) await queue.ExecuteScalarAsync(ct));
+
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(path, ".rollback.sql"), null, ct);
+        Assert.Equal(original, (string[]) (await definition.ExecuteScalarAsync(ct))!);
+        await fixture.Pg.ApplyFileAsync(path, null, ct);
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
     private static string Title(JsonObject facts, string rule, string locale, bool queue = false) => ProblemJson.Text(ProblemPresentation.RuleMessage(
         new() { ["rule_code"] = "semantic." + rule, ["presentation_facts"] = facts.DeepClone() }, "title", locale, queueTitle: queue)["text"]);
 
