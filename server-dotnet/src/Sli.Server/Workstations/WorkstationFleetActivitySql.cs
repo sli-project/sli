@@ -18,11 +18,34 @@ internal static partial class WorkstationActivityReader
         and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
         """;
 
-    private const string ColdCopyCheck = """
-        case when h.time_created_utc>=@p3 then not exists (
-            select 1 from event_hot hot where hot.event_id=h.event_id and hot.time_created_utc=h.time_created_utc
-                and hot.time_created_utc>=@p3
-        ) else true end
+    // At or after the retention boundary, read cold facts only on UTC days with no hot rows.
+    // A retired day that receives a late hot event after retention grows is read from hot only.
+    // Keep the existence probe correlated so PostgreSQL can seek each day's time range.
+    private static string FleetColdDays(string start) => $$"""
+        cold_days as materialized (
+            select d at time zone 'UTC' as starts_at, (d + interval '1 day') at time zone 'UTC' as ends_at
+            from generate_series(date_trunc('day', greatest({{start}}, @p3) at time zone 'UTC'),
+                date_trunc('day', @p2 at time zone 'UTC'), interval '1 day') as day(d)
+            where (d at time zone 'UTC') < @p2
+            and not exists (
+                select 1 from event_hot hot
+                where hot.time_created_utc >= (d at time zone 'UTC')
+                and hot.time_created_utc < ((d + interval '1 day') at time zone 'UTC')
+                offset 0
+            )
+        )
+        """;
+
+    private static string FleetColdFacts(string source, string orderAndLimit = "") => $$"""
+        (
+            ({{source}} and h.time_created_utc<@p3 {{orderAndLimit}})
+            union all
+            select cold.* from cold_days d cross join lateral (
+                {{source}} and h.time_created_utc>=greatest(d.starts_at,@p3)
+                and h.time_created_utc<d.ends_at
+                {{orderAndLimit}} offset 0
+            ) cold
+        )
         """;
 
     private const string ActivityColumns = """
@@ -36,13 +59,16 @@ internal static partial class WorkstationActivityReader
         and {{alias}}.method#>>'{$origin,plugin_id}'='sli.workstations'
         """;
 
-    private static string FleetPartitionSource(string facts, string? daily = null) =>
-        EntityShortSql.Source("@p3", daily: daily is not null)
-            .Replace("(h.time_created_utc<@p3 or not exists(select 1 from event_hot hot where hot.event_id=h.event_id and hot.time_created_utc>=@p3))",
-                ColdCopyCheck, StringComparison.Ordinal)
-            .Replace("from event_hot h where ", "from event_hot h where " + FleetBinding("h") + " and " + facts + " and ", StringComparison.Ordinal)
-            .Replace("from event_cold_facts h where ", "from event_cold_facts h where " + FleetBinding("h") + " and " + facts + " and ", StringComparison.Ordinal)
-            .Replace("from event_cold_daily d where ", "from event_cold_daily d where " + FleetBinding("d") + " and " + daily + " and ", StringComparison.Ordinal);
+    private static string FleetPartitionSource(string facts, string? daily = null)
+    {
+        const string coldFilter = "(h.time_created_utc<@p3 or not exists(select 1 from event_hot hot where hot.event_id=h.event_id and hot.time_created_utc>=@p3))";
+        string factFilter = FleetBinding("h") + " and " + facts;
+        return string.Join("\nunion all\n", EntityShortSql.Sources("@p3", daily: daily is not null).Select(source =>
+            source.Contains(coldFilter, StringComparison.Ordinal)
+                ? FleetColdFacts(source.Replace(coldFilter, factFilter, StringComparison.Ordinal))
+                : source.Replace("from event_hot h where ", "from event_hot h where " + factFilter + " and ", StringComparison.Ordinal)
+                    .Replace("from event_cold_daily d where ", "from event_cold_daily d where " + FleetBinding("d") + " and " + daily + " and ", StringComparison.Ordinal)));
+    }
 
     private static string FleetProgramKey(string path)
     {
@@ -51,14 +77,19 @@ internal static partial class WorkstationActivityReader
         return $$"""replace(replace(upper(replace(replace({{key}},U&'\0131',chr(1)),U&'\017F',chr(2)) collate pg_catalog.pg_c_utf8),chr(1),U&'\0131'),chr(2),U&'\017F')""";
     }
 
-    private static string FleetProcesses(string table, string columns, string selection) => $$"""
-        select {{columns}} from {{table}} h
-        where {{FleetBinding("h")}} and {{Process}} and {{selection}}
-        {{(table == "event_hot" ? "and h.time_created_utc>=@p3" : "")}}
-        """;
+    private static string FleetProcesses(string table, string columns, string selection, string orderAndLimit = "")
+    {
+        string source = $$"""
+            select {{columns}} from {{table}} h
+            where {{FleetBinding("h")}} and {{Process}} and {{selection}}
+            """;
+        return table == "event_hot"
+            ? source + " and h.time_created_utc>=@p3 " + orderAndLimit
+            : FleetColdFacts(source, orderAndLimit);
+    }
 
-    private static readonly string FleetCandidates = $$"""
-        with {{ScopeRows}}
+    internal static readonly string FleetCandidates = $$"""
+        with {{ScopeRows}}, {{FleetColdDays("@p1")}}
         select s.station_key,public.workstation_program_bucket492(candidate.path) as bucket,
             candidate.path,candidate.drive_type,{{FleetProgramKey("candidate.path")}} as program_key
         from scopes s cross join lateral (
@@ -75,8 +106,7 @@ internal static partial class WorkstationActivityReader
 
     private static string FleetFirstLaunch(string table) => $$"""
         ({{FleetProcesses(table, $"h.time_created_utc,h.event_id as id,{ProgramPath} as path,btrim({Signature},{Whitespace}) as signature_status",
-            "h.time_created_utc<@p2 and " + FleetProgramSelection("wanted"))}}
-         order by h.time_created_utc limit 1)
+            "h.time_created_utc<@p2 and " + FleetProgramSelection("wanted"), "order by h.time_created_utc limit 1")}})
         """;
 
     // Medium launches of a young program can contribute to the same High finding.
