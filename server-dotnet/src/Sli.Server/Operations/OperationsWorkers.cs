@@ -49,8 +49,10 @@ public sealed partial class OperationsService
             long expected = Math.Max(1, N(row["expected_interval_seconds"], component.Interval));
             bool fresh = age is not null && age <= Math.Max(60, expected * 2 + 30);
             string reported = S(row["status"], "unknown");
-            // Intents lost to a full parking backlog are a delivery fault until the backlog drains.
-            if (component.Name == "notification_delivery" && reported is not ("stopped" or "failed" or "error" or "blocked") && await NotificationIntentsLostAsync(ct)) reported = "warning";
+            // The notification observer checks the loss counter independently of the heartbeat.
+            if (includeStatusDetails && component.Name == "notification_delivery"
+                && reported is not ("stopped" or "failed" or "error" or "blocked")
+                && await NotificationIntentsDroppedAsync(ct) > 0) reported = "warning";
             string state = reported == "blocked" ? "blocked" : (plugin || native && !OptionalRoles.Contains(component.Name) || component.Name == "semantic") && reported == "stopped" ? "disabled" : !fresh ? "stale" : reported is "partial" or "warning" or "failed" or "error" or "stopped" ? "warning" : native && reported != "running" ? "unknown" : "active";
             // Only a plugin, a cleanly exited process and the semantic worker (explicit stop request) are intentionally off;
             // any other worker that reports stopped is a service that is not running and must not read as disabled.
@@ -88,10 +90,14 @@ public sealed partial class OperationsService
 
     internal const string NotificationIntentsLostSql = "select dropped from public.notification_deferred_state560";
 
-    private async Task<bool> NotificationIntentsLostAsync(CancellationToken ct)
+    internal async Task<long?> NotificationIntentsDroppedAsync(CancellationToken ct)
     {
-        try { return (await queries.ReadAsync(NotificationIntentsLostSql, ct)).FirstOrDefault() is JsonObject row && N(row["dropped"]) > 0; }
-        catch (Exception) when (!ct.IsCancellationRequested) { return false; }
+        try
+        {
+            var row = (await queries.ReadAsync(NotificationIntentsLostSql, ct)).FirstOrDefault();
+            return row?["dropped"] is JsonValue value && value.TryGetValue<long>(out var count) ? count : null;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested) { return null; }
     }
 
     internal const string ServerTrustRolloverSql = """

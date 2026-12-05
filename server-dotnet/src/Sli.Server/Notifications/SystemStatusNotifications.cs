@@ -30,7 +30,7 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
         } while (await timer.WaitForNextTickAsync(ct));
     }
 
-    private async Task ObserveAsync(CancellationToken ct)
+    internal async Task ObserveAsync(CancellationToken ct)
     {
         await using var scope = scopes.CreateAsyncScope();
         var services = scope.ServiceProvider;
@@ -44,7 +44,12 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
         var observed = clock.GetUtcNow();
         await PublishAsync(database, "agents", await AgentProblemsAsync(queries, observed, ct), observed, ct);
         await PublishAsync(database, "storage", operations.StorageOverview()["storage"]?["status_problems"] as JsonArray, observed, ct);
-        await PublishAsync(database, "workers", (await operations.WorkersAsync(ct, includeStatusDetails: false))["status_problems"] as JsonArray, observed, ct);
+        var workers = await operations.WorkersAsync(ct, includeStatusDetails: false);
+        if (workers["status_problems"] is JsonArray workerProblems)
+        {
+            SystemStatusProblems.AddNotificationCounterProblem(workerProblems, await operations.NotificationIntentsDroppedAsync(ct));
+            await PublishAsync(database, "workers", workerProblems, observed, ct);
+        }
     }
 
     private static async Task<JsonArray?> AgentProblemsAsync(IOperationsQueries queries, DateTimeOffset observed, CancellationToken ct)
