@@ -106,7 +106,8 @@ it("keeps the tabs and omits the histogram for an empty journal", async () => {
   expect(screen.queryByRole("img", { name: /Events by hour/ })).toBeNull();
 });
 
-it("opens counted sign-ins with escaped names and the authorized problem link", async () => {
+it("shows counted sign-ins without repeating the source and opens escaped details", async () => {
+  setLocale("ru");
   const name = "<b>fixture-missing</b>";
   const requests = journal({ items: [{
     ...group, id: null, day: "2026-11-22", summary_key: "4".repeat(64), journal_account: null,
@@ -114,7 +115,12 @@ it("opens counted sign-ins with escaped names and the authorized problem link", 
     journal_failed_logon_samples: [{ name, count: 7 }],
   }] });
 
-  fireEvent.click(await screen.findByText("18 attempts with non-existent account names from 192.0.2.10"));
+  const event = await screen.findByText("18 попыток под несуществующими именами");
+  const eventCell = event.closest("td")!;
+  expect(eventCell.textContent).not.toContain("192.0.2.10");
+  expect(within(eventCell).getByText("4625")).toBeTruthy();
+  expect(within(eventCell.closest("tr")!).getByText("192.0.2.10").closest("td")).not.toBe(eventCell);
+  fireEvent.click(event);
   const detail = within(await screen.findByRole("dialog"));
   expect(detail.getByText(name).querySelector("b")).toBeNull();
   expect(detail.getByRole("cell", { name: "7" })).toBeTruthy();

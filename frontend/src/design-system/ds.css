@@ -536,6 +536,22 @@ button.sli-ds-activity__day:hover, button.sli-ds-activity__day:focus-visible { o
 }
 /* Density (docs/UI_STANDARD.md): one header line, one filter line, the table down to the bottom of the window. */
 .sli-ds-report { gap: var(--sli-space-2); }
+.sli-ds-report__overview { display: contents; }
+@media (min-width: 1840px) and (max-height: 900px) {
+  .sli-ds-report[data-compact-overview] {
+    grid-template-columns: calc(var(--sli-space-10) * 14) minmax(0, 1fr);
+    align-items: start;
+  }
+
+  .sli-ds-report[data-compact-overview] > * { grid-column: 1 / -1; }
+  .sli-ds-report[data-compact-overview] > :is(.sli-ds-header, .sli-ds-filter-chips) { grid-column: 1; }
+  .sli-ds-report[data-compact-overview] > :is(.sli-ds-report__overview, .sli-ds-list-filters) { grid-column: 2; }
+  .sli-ds-report[data-compact-overview] > .sli-ds-report__overview { display: block; }
+
+  .sli-ds-report[data-compact-overview] > .sli-ds-report__views > :first-child > .sli-ds-table > .sli-ds-table__scroll[data-sticky] {
+    max-height: calc(100dvh - var(--sli-list-viewport-inset) + var(--sli-row-height));
+  }
+}
 .sli-ds-report > .sli-ds-header .sli-ds-header__meta { margin-top: 0; }
 .sli-ds-report > .sli-ds-metrics, .sli-ds-report > .sli-ds-metrics[data-compact] { display: flex; flex-wrap: wrap; gap: var(--sli-space-2); }
 .sli-ds-report > .sli-ds-metrics .sli-ds-metric { display: flex; align-items: baseline; gap: var(--sli-space-2); padding: 3px var(--sli-space-3); box-shadow: none; }

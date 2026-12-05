@@ -14,14 +14,12 @@
   text-align: center;
 }
 
-[data-problems-queue-title],
 [data-problems-queue-values] {
   display: flex;
   align-items: center;
   gap: var(--sli-space-1);
 }
 
-[data-problems-queue-title] > a,
 [data-problems-queue-values] > :first-child {
   min-width: 0;
   overflow: hidden;
@@ -33,7 +31,10 @@
   overflow-wrap: anywhere;
 }
 
-[data-problems-queue-title] > .sli-ds-button,
+[data-problems-queue-table] td > .sli-ds-button + a[data-problem-link] {
+  margin-inline-start: var(--sli-space-1);
+}
+
 [data-problems-queue-values] > :nth-child(2) {
   flex: none;
 }

@@ -31,7 +31,6 @@ export function ProblemsTrend({ data, zone, hidden, toggle, onBucket, selected, 
 }) {
   const [mode, setMode] = useState("severity");
   const bySeverity = mode === "severity";
-  const title = t("problems.trend.title");
   const choices = bySeverity
     ? trendSeverities.map((key) => ({ key, label: t(`shell.severity.${key}`) }))
     : data?.kinds.map(({ key, label }) => ({ key, label: key === "other" ? t("problems.trend.other") : label })) ?? [];
@@ -40,6 +39,7 @@ export function ProblemsTrend({ data, zone, hidden, toggle, onBucket, selected, 
   </Button>;
   if (hidden) return <div>{visibility}</div>;
   if (!data) return failed ? <div role="alert">{t("problems.trend.loadFailed")} <Button onClick={retry}>{t("state.retry")}</Button></div> : null;
+  const title = t(data.bucket === "hour" ? "problems.trend.titleByHour" : "problems.trend.titleByDay");
   const series = choices.map(({ key, label }) => ({ name: label,
     points: data.items.map((item) => ({ x: item.at, y: bySeverity ? item[key as TrendSeverity] : item.kinds[key] ?? 0 })),
   }));

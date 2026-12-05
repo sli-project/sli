@@ -14,7 +14,7 @@ import { Panel } from "./Primitives";
  * Reports fill the slots; they do not define their own page geometry.
  * While loading, the metrics/table slots show skeletons of the final geometry.
  */
-export function ReportLayout({ title, subtitle, crumbs, meta, actions, controls, domain, domainPicker, periodPicker, showDomain, metrics, filters, tabs, tabbed = false, panel = false, state = "ok", stateMessage, stateDetail, stateActions, stateView, staleAge, onRetry, busy = false, children, drawer, inlineDrawer, side, sideSize, split = false }: {
+export function ReportLayout({ title, subtitle, crumbs, meta, actions, controls, domain, domainPicker, periodPicker, showDomain, metrics, compactOverview = false, filters, tabs, tabbed = false, panel = false, state = "ok", stateMessage, stateDetail, stateActions, stateView, staleAge, onRetry, busy = false, children, drawer, inlineDrawer, side, sideSize, split = false }: {
   title: string;
   subtitle?: ReactNode;
   crumbs?: Crumb[];
@@ -26,6 +26,8 @@ export function ReportLayout({ title, subtitle, crumbs, meta, actions, controls,
   periodPicker?: ReactNode;
   showDomain?: boolean;
   metrics?: ReactNode;
+  /** On wide, short screens, pair the header with metrics and tabs with the list toolbar. */
+  compactOverview?: boolean;
   filters?: ReactNode;
   tabs?: ReactNode;
   /** Uses the surrounding Tabs provider to label all result states. */
@@ -65,10 +67,10 @@ export function ReportLayout({ title, subtitle, crumbs, meta, actions, controls,
     {split ? <div className="sli-ds-report__split" data-layout={split === "inline" ? split : undefined}
       data-open={split === "inline" && drawer ? true : undefined}>{views}{drawer}</div> : views}
   </>;
-  return <section className="sli-ds-report" data-state={state} data-busy={busy || undefined} aria-busy={busy || undefined}>
+  return <section className="sli-ds-report" data-compact-overview={compactOverview || undefined} data-state={state} data-busy={busy || undefined} aria-busy={busy || undefined}>
     {busy ? <div className="sli-ds-busybar" role="progressbar" aria-label={t("state.refreshing")}/> : null}
     <PageHeader title={title} subtitle={subtitle} crumbs={crumbs} meta={meta} actions={actions} controls={controls} domain={domain} domainPicker={domainPicker} periodPicker={periodPicker} showDomain={showDomain}/>
-    {state !== "denied" ? metrics : null}
+    {state !== "denied" && (compactOverview ? <div className="sli-ds-report__overview">{metrics}</div> : metrics)}
     {state !== "denied" ? filters : null}
     {panel ? <Panel>{content}</Panel> : content}
     {split ? null : drawer}

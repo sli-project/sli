@@ -654,6 +654,52 @@ test('GPO short list shows all eleven policies', async ({ page }, testInfo) => {
   await page.screenshot({ path: testInfo.outputPath('gpo-11.png') });
 });
 
+test('Problems shows at least 18 complete rows at 1920 × 844', async ({ page }, info) => {
+  const { unexpected } = await installStandardFixtures(page, 50, 1, { locale: 'ru', theme: 'light', problemsStart: true });
+  await page.route(url => url.pathname === '/api/v2/reports/security.problems/data', route => {
+    const result = resultFor(definitions.get('security.problems')!, 50);
+    result.series = { queue_counts: { all: 62, open: 50, active: 8, deferred: 2, resolved: 2 } };
+    result.items.forEach((item, index) => {
+      item.rule_code = 'semantic.qw.password-spray';
+      item.queue_attack = {
+        accounts: ['operator.one', 'operator.two'], addresses: ['192.0.2.10'],
+        address_count: 23, event_count: 247740 + index, successful_sign_in_count: 0,
+        first: '2026-11-10T00:00:00Z', last: '2026-11-10T18:01:00Z',
+      };
+    });
+    return route.fulfill({ json: result });
+  });
+  await page.route(url => url.pathname === '/api/v1/home/summary' && url.searchParams.get('section') === 'trend', route =>
+    route.fulfill({ json: {
+      bucket: 'hour', from: '2026-11-10T00:00:00Z', to: '2026-11-11T00:00:00Z',
+      kinds: [], open_by_severity: { critical: 1, high: 49, medium: 0, low: 0 },
+      items: Array.from({ length: 24 }, (_, hour) => ({
+        at: new Date(Date.UTC(2026, 10, 10, hour)).toISOString(),
+        critical: hour === 0 ? 1 : 0, high: 2, medium: 0, low: 0, kinds: {},
+      })),
+    } }));
+  await page.setViewportSize({ width: 1920, height: 844 });
+  await page.goto('/app/?domain=1&period=24h');
+  await expect(page.getByRole('heading', { level: 1, name: 'Проблемы' })).toBeVisible({ timeout: 40_000 });
+  const rows = page.getByRole('table', { name: 'Проблемы', exact: true }).locator('tbody > tr');
+  await expect(rows).toHaveCount(50);
+  await expect(page.locator('[data-trend-body] .sli-ds-chart__canvas svg')).toBeVisible();
+  await page.evaluate(async () => { await document.fonts.ready; });
+  const geometry = await rows.evaluateAll(nodes => {
+    const scroll = nodes[0].closest('.sli-ds-table__scroll')!.getBoundingClientRect();
+    const table = nodes[0].closest('table')!;
+    const top = Math.max(0, scroll.top, table.tHead!.getBoundingClientRect().bottom);
+    const bottom = Math.min(window.innerHeight, scroll.bottom);
+    const boxes = nodes.map(node => node.getBoundingClientRect());
+    return { rows: boxes.filter(box => box.top >= top && box.bottom <= bottom).length,
+      rowHeight: boxes[0].height, firstRowTop: boxes[0].top };
+  });
+  console.log(JSON.stringify(geometry));
+  await page.screenshot({ path: info.outputPath('problems-1920x844.png') });
+  expect(geometry.rows).toBeGreaterThanOrEqual(18);
+  expect(unexpected).toEqual([]);
+});
+
 test('Problems start screen keeps its geometry and filters the queue from a visible critical segment', async ({ page }, info) => {
   const fixture = await installStandardFixtures(page, 8, 1, { locale: 'ru', theme: 'light', problemsStart: true });
   const errors: string[] = [];
@@ -978,6 +1024,35 @@ test('Journal overview fits at 1456 px with its histogram and collapsed problem'
   expect(unexpected).toEqual([]);
   await testInfo.attach('journal-geometry.json', { body: JSON.stringify(geometry), contentType: 'application/json' });
   await page.screenshot({ path: testInfo.outputPath('journal-overview-1456.png') });
+});
+
+test('Grouped journal attempts fit in the Event cell with their event code', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1920, height: 844 });
+  const { unexpected } = await installStandardFixtures(page, 1, 1);
+  await page.route(url => url.pathname === '/api/v2/reports/events.journal/data', route => {
+    const result = resultFor(definitions.get('events.journal')!, 1);
+    result.items = [{
+      event_id: 4625, event_count: 2647, summary_key: '4'.repeat(64), day: '2026-11-10',
+      time_created_utc: observed, last_seen_utc: observed, first_seen_utc: '2026-11-10T11:30:00Z',
+      journal_failed_logon_count: true, journal_address: '192.0.2.10', journal_result: 'failure',
+    }];
+    return route.fulfill({ json: result });
+  });
+  await page.goto('/app/report/events.journal?domain=1');
+  await expect(page.getByRole('heading', { name: 'Журнал событий' })).toBeVisible({ timeout: 40_000 });
+  const attempt = page.getByText(/^2\s647 попыток под несуществующими именами$/);
+  const cell = page.getByRole('cell').filter({ has: attempt });
+  await expect(cell).toBeVisible();
+  await expect(cell).not.toContainText('192.0.2.10');
+  await expect(page.getByRole('cell').filter({ hasText: '192.0.2.10' })).toBeVisible();
+  const visibleText = async (element: typeof attempt) => {
+    const overflow = await element.evaluate(node => node.scrollWidth - node.clientWidth);
+    expect(overflow).toBeLessThanOrEqual(1);
+  };
+  await visibleText(attempt);
+  await visibleText(cell.getByText('4625', { exact: true }));
+  await page.screenshot({ path: info.outputPath('journal-attempts-1920x844.png') });
+  expect(unexpected).toEqual([]);
 });
 
 test('Earlier journal events show the account and source reported by Windows', async ({ page }, testInfo) => {
