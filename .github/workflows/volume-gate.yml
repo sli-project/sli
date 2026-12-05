@@ -14,7 +14,6 @@ on:
     paths:
       - "server-dotnet/**"
       - "config/postgres_migrations/**"
-      - "frontend/src/**"
       - ".github/workflows/volume-gate.yml"
 
 permissions:
