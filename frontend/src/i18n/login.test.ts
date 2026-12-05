@@ -88,10 +88,10 @@ describe("standalone login preferences", () => {
     vi.stubGlobal("fetch", fetchMock);
     loadLogin();
     const footer = document.querySelector("footer");
-    expect(footer?.textContent?.trim()).toBe("© 2026 Суворов И.");
-    expect(footer?.querySelector("a")?.getAttribute("href")).toBe("mailto:suvorov2013@gmail.com");
+    expect(footer?.textContent?.trim()).toBe("© 2026 SoftAIengineering");
+    expect(footer?.querySelector("a")?.getAttribute("href")).toBe("mailto:softaiengineering@gmail.com");
     choose("sli-locale", "en");
-    expect(footer?.textContent?.trim()).toBe("© 2026 Suvorov I.");
+    expect(footer?.textContent?.trim()).toBe("© 2026 SoftAIengineering");
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

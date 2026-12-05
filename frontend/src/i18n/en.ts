@@ -1434,7 +1434,7 @@ export const en: Record<MessageKey, string> = {
   "shell.skip": "Skip to main content",
   "footer.release": "SLI {version} · ",
   "footer.copyright": "© 2026",
-  "footer.author": "Suvorov I.",
+  "footer.author": "SoftAIengineering",
   "shell.hostTimeZoneUnavailable": "Could not load the server time zone.",
   "shell.sidebar.aria": "Main navigation",
   "shell.nav.aria": "Sections",
