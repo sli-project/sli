@@ -2,6 +2,7 @@
 from contextlib import nullcontext
 from datetime import datetime, timezone
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,7 @@ import pytest
 from deploy.linux import native_backup, native_dotnet_generator, native_host as host
 from deploy.linux import native_install as install, native_package as package
 from deploy.linux import native_runtime as runtime
+from deploy.linux import sli_secrets
 
 
 def values(body, directive):
@@ -74,6 +76,8 @@ def test_apt_clean_install_enables_boot_only_after_acceptance(tmp_path, monkeypa
     config = {"domain_fqdn": "example.test", "bind": "192.0.2.10"}
     manifest = {"schema_version": 1, "python": "/fake/python"}
     monkeypatch.setattr(install, "STATE", state)
+    monkeypatch.setattr(install, "SECRETS", tmp_path / "secrets")
+    monkeypatch.setattr(install, "SITE", tmp_path / "site.toml")
     monkeypatch.setattr(install, "CURRENT", tmp_path / "unselected")
     monkeypatch.setattr(install, "inventory", lambda name: (release, manifest, "digest"))
     monkeypatch.setattr(install, "site_configuration", lambda: config)
@@ -126,8 +130,24 @@ def test_apt_clean_install_enables_boot_only_after_acceptance(tmp_path, monkeypa
         assert json.loads((state / "package-install.json").read_text())["status"] == "configured"
         monkeypatch.setattr(install, "CURRENT", release)
         monkeypatch.setattr(install, "trusted", lambda path: path.read_bytes())
+        # Reinstall an accepted legacy bundle. The original TLS identity keeps
+        # serving while the generated API unit starts delivering the next CA.
+        if os.name == 'nt':
+            monkeypatch.setattr(sli_secrets, '_windows_acl', lambda *args, **kwargs: None)
+        else:
+            monkeypatch.setattr(sli_secrets.os, 'geteuid', lambda: 0)
+            monkeypatch.setattr(sli_secrets.os, 'chown', lambda *args: None)
+            monkeypatch.setattr(sli_secrets, '_check_owner', lambda *args: None)
+        install.SITE.write_text('domain_fqdn = "example.test"\nbind = "192.0.2.10"\n')
+        sli_secrets.ensure(install.SECRETS, names=('tls_ca', 'tls_certificate', 'tls_key'),
+                           tls_names=['192.0.2.10'])
+        old_ca = (install.SECRETS / 'tls_ca').read_bytes()
         calls.clear()
         install.configure("test")
+        assert (install.SECRETS / 'tls_ca').read_bytes() == old_ca
+        assert (install.SECRETS / 'tls_ca_next').is_file()
+        assert (install.OFFLINE_CA_DIRECTORY / 'tls_ca_next_key').is_file()
+        assert calls.index(["systemctl", "daemon-reload"]) < calls.index(["systemctl", "start", "sli-ready.service"])
         assert all("sli-backup.timer" not in argv for argv in calls)
         assert json.loads(installed_path.read_text())["installed_at_utc"] == installed_at
         reset = ["systemctl", "reset-failed", "sli[-.]*"]

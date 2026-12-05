@@ -17,6 +17,16 @@ public sealed class HomeSummaryService(IHomeSummaryAccess access, IDomainReposit
         var reports = await access.LoadAsync(principal, ct);
         // v3 resolves its selector against queue grants, never against the workspace union.
         var queue = reports.FirstOrDefault(r => r.Key == "security.problems");
+        if (query.Section == "trend")
+        {
+            if (queue?.Capabilities is not { } capabilities || !queue.Registered || !queue.Available())
+                throw new HomeQueryException("report_access_denied", 403);
+            if (problems is null) throw new HomeQueryException("reader_failed", 503);
+            var decision = new AccessDecision(principal.Role, capabilities, reports.Select(report => report.Decision)
+                .DistinctBy(report => report.ReportKey).ToArray());
+            try { return await problems.TrendAsync(query, new(decision), ct); }
+            catch (ProblemException error) { throw new HomeQueryException(error.Code, error.Status); }
+        }
         var domainGrants = reports.Where(r => r.Registered && r.Rule.Scope == "domain" && r.Available()).Select(r => r.Grant).ToArray();
         var permitted = query.Contract == "v3" ? queue?.Grant ?? DomainGrant.None
             : domainGrants.Any(g => g.Kind == DomainGrantKind.All) ? DomainGrant.All : DomainGrant.Scoped(domainGrants.SelectMany(g => g.DomainIds));

@@ -245,10 +245,6 @@ public sealed partial class FileAuditReportReader
         }
     }
 
-    private static async Task<JsonObject?> ReadCalendarAsync(ISemanticSession session, CancellationToken ct) =>
-        (await session.QueryAsync("select value::jsonb as calendar from public.platform_settings where key='security.working_time'", ct))
-            .FirstOrDefault()?["calendar"] as JsonObject;
-
     private static async Task<JsonObject> ReadScreenActions(ISemanticSession session, ReportQueryContext context, string tab,
         JsonObject options, Func<JsonObject, int, Task<JsonArray>> read, JsonObject? calendar, CancellationToken ct)
     {

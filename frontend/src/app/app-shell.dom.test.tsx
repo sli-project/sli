@@ -29,6 +29,7 @@ vi.mock("../api/client", async (importOriginal) => {
     api: {
       ...actual.api,
       bootstrap: vi.fn().mockResolvedValue({ capabilities: [], principal: { type: "session", id: 1, username: "test.operator" } }),
+      diagnostics: vi.fn().mockResolvedValue({ status: "ok" }),
       v4Access: vi.fn().mockImplementation(async () => state.access),
       reportsV2Catalog: vi.fn().mockImplementation(async () => ({
         contract_id: "sli.report-catalog.v2",
@@ -124,6 +125,42 @@ afterEach(() => {
 });
 
 describe("AppShell", () => {
+  it.each([
+    ["/report/ad.users.v2", "ru", "Суворов И."],
+    ["/admin/language-time", "en", "Suvorov I."],
+  ] as const)("shows the installed release and author on %s in %s", async (path, locale, author) => {
+    setLocaleQuiet(locale);
+    state.access = adminAccess;
+    vi.mocked(api.diagnostics).mockResolvedValueOnce({ status: "ok", release_metadata: { release_tag: "26.0.385-0123456789ab" } });
+    await renderShell(path);
+
+    const main = screen.getByRole("main");
+    const link = within(main).getByRole("link", { name: author });
+    await waitFor(() => expect(link.closest("footer")?.textContent).toBe(`SLI 26.0.385 · © 2026 ${author}`));
+    expect(link.getAttribute("href")).toBe("mailto:suvorov2013@gmail.com");
+    expect(main.querySelector(".sli-ds-shell__content")?.lastElementChild).toBe(link.closest("footer"));
+  });
+
+  it("uses bootstrap release metadata when the user cannot read diagnostics", async () => {
+    vi.mocked(api.diagnostics).mockClear();
+    vi.mocked(api.bootstrap).mockResolvedValueOnce({
+      api_version: "v1", effective_role: "viewer", navigation: [], api_time_contract: "UTC",
+      release_metadata: { project_version: "26.0.385" },
+    });
+    await renderShell();
+    expect(screen.getByRole("link", { name: "Суворов И." }).closest("footer")?.textContent)
+      .toBe("SLI 26.0.385 · © 2026 Суворов И.");
+    expect(api.diagnostics).not.toHaveBeenCalled();
+  });
+
+  it("shows only the copyright when diagnostics denies access and bootstrap has no release", async () => {
+    state.access = adminAccess;
+    vi.mocked(api.diagnostics).mockRejectedValueOnce(new ApiResponseError(403));
+    const client = await renderShell();
+    await waitFor(() => expect(client.getQueryState(["operations-diagnostics"])?.status).toBe("error"));
+    expect(screen.getByRole("link", { name: "Суворов И." }).closest("footer")?.textContent).toBe("© 2026 Суворов И.");
+  });
+
   it.each(["browser", "Asia/Vladivostok", "Europe/Berlin"])("restores the saved %s time zone after reload", async (zone) => {
     localStorage.setItem("sli.timeZone", zone);
     await renderShell("/settings", true);
@@ -145,7 +182,7 @@ describe("AppShell", () => {
     await within(nav).findByRole("link", { name: locale === "ru" ? "Администрирование" : "Administration" });
     const regions = within(nav).getAllByRole("region");
     expect(regions.flatMap((region) => within(region).getAllByRole("link").map((link) => new URL((link as HTMLAnchorElement).href).pathname))).toEqual([
-      "/", "/report/security.problems", "/report/security.events.chains", "/report/events.journal",
+      "/", "/report/security.events.chains", "/report/events.journal",
       "/report/ad.infrastructure", "/report/ad.users.v2", "/report/ad.computers.v6", "/report/ad.gpo.v2", "/report/file-audit.overview", "/report/workstations.overview",
     ]);
     expect(within(nav).getByRole("link", { name: locale === "ru" ? "Изменения в домене" : "Domain changes" })).toBeTruthy();
@@ -161,15 +198,12 @@ describe("AppShell", () => {
     const nav = within(await screen.findByRole("navigation", { name: "Разделы" }));
     await nav.findByRole("link", { name: "Изменения в домене" });
     const links = nav.getAllByRole("link").map((link) => new URL((link as HTMLAnchorElement).href));
-    for (const path of ["/", "/report/security.problems", "/report/events.journal"]) {
+    for (const path of ["/", "/report/events.journal"]) {
       const params = links.find((url) => url.pathname === path)?.searchParams;
       expect(params?.get("period")).toBe("custom");
       expect(Date.parse(params?.get("from") ?? "")).toBe(Date.parse(from));
       expect(Date.parse(params?.get("to") ?? "")).toBe(Date.parse(to));
     }
-    const queue = links.find((url) => url.pathname === "/report/security.problems")?.searchParams;
-    expect(queue?.get("time_from")).toBe(queue?.get("from"));
-    expect(queue?.get("time_to")).toBe(queue?.get("to"));
     expect(links.find((url) => url.pathname === "/report/ad.users.v2")?.searchParams.has("period")).toBe(false);
     await userEvent.click(nav.getByRole("link", { name: "Журнал событий" }));
     expect(await screen.findByRole("heading", { name: "Журнал событий" })).toBeTruthy();
@@ -182,7 +216,7 @@ describe("AppShell", () => {
       state.access = grants;
       const client = await renderShell(path);
       const nav = screen.getByRole("navigation", { name: "Разделы" });
-      await waitFor(() => expect(within(nav).getByRole("link", { name: "Главная" }).getAttribute("aria-current")).toBe("page"));
+      await waitFor(() => expect(within(nav).getByRole("link", { name: "Проблемы" }).getAttribute("aria-current")).toBe("page"));
       expect(screen.queryByRole("tab")).toBeNull();
       expect(within(screen.getByRole("main")).getByRole("heading", { name: "Главная страница" })).toBeTruthy();
       cleanup();
@@ -379,8 +413,9 @@ describe("AppShell", () => {
     state.access = adminAccess;
     await renderShell("/admin/language-time");
     const main = screen.getByRole("main");
-    fireEvent.click(await within(main).findByText("Связанные разделы"));
-    expect(within(main).getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual(["/settings"]);
+    const related = await within(main).findByText("Связанные разделы");
+    fireEvent.click(related);
+    expect(within(related.closest("details")!).getByRole("link").getAttribute("href")).toBe("/settings");
   });
 
   it.each([["online", "0", "1"], ["never_seen", "1", "0"]] as const)("links the header count while an agent is %s", async (connection, silent, online) => {
@@ -473,7 +508,7 @@ describe("AppShell", () => {
     await renderShell();
     const nav = screen.getByRole("navigation", { name: "Разделы" });
     await waitFor(() => expect(within(nav).getByRole("link", { name: "Пользователи" })).toBeTruthy());
-    expect(within(nav).getByRole("link", { name: "Главная" }).getAttribute("aria-current")).toBe("page");
+    expect(within(nav).getByRole("link", { name: "Проблемы" }).getAttribute("aria-current")).toBe("page");
     expect(within(nav).getByRole("link", { name: "Проблемы" })).toBeTruthy();
     expect(within(nav).queryByRole("link", { name: "VPN-подключения" })).toBeNull();
     expect(within(nav).queryByRole("link", { name: "Доступ" })).toBeNull();
@@ -497,7 +532,7 @@ describe("AppShell", () => {
     const journal = await within(nav).findByRole<HTMLAnchorElement>("link", { name: "Журнал событий" });
     const target = new URL(journal.href);
     expect(Object.fromEntries(target.searchParams)).toEqual({ period: "24h" });
-    const home = new URL(within(nav).getByRole<HTMLAnchorElement>("link", { name: "Главная" }).href);
+    const home = new URL(within(nav).getByRole<HTMLAnchorElement>("link", { name: "Проблемы" }).href);
     expect(home.searchParams.get("period")).toBe("7d");
     expect(sessionStorage.getItem("sli.workspacePeriod")).toBe("period=7d");
   });
@@ -633,7 +668,7 @@ describe("AppShell", () => {
     expect(within(nav).getByText("Active Directory")).toBeTruthy();
     const gpo = within(nav).getByRole("region", { name: "Group policies" });
     expect(within(gpo).getByRole("link", { name: "Group policies" }).getAttribute("href")).toBe("/report/ad.gpo.v2");
-    expect(within(nav).getByRole("link", { name: "Home" })).toBeTruthy();
+    expect(within(nav).queryByRole("link", { name: "Home" })).toBeNull();
     expect(screen.getByRole("searchbox", { name: "Global search" })).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: /test\.operator/ }));
     expect(screen.getByRole("menuitem", { name: "Sign out" })).toBeTruthy();
@@ -723,7 +758,7 @@ describe("AppShell", () => {
       expect(within(nav).getByRole("link", { name: "Пользователи и роли" })).toBeTruthy();
       const activeHref = ["/access", "/access/42", "/admin", "/access-requests"].includes(path) ? "/access" : path === "/settings" ? "/settings" : ["/setup", "/project-readiness"].includes(path) ? "/admin/status" : path;
       expect(within(nav).getAllByRole("link").filter((link) => link.getAttribute("aria-current") === "page").map((link) => link.getAttribute("href"))).toEqual([activeHref]);
-      expect(within(nav).queryByRole("link", { name: "Главная" })).toBeNull();
+      expect(within(nav).queryByRole("link", { name: "Проблемы" })).toBeNull();
       expect(within(nav).queryByRole("link", { name: "Пользователи" })).toBeNull();
     });
   }
@@ -732,7 +767,7 @@ describe("AppShell", () => {
     state.access = adminAccess;
     await renderShell("/objects");
     const nav = screen.getByRole("navigation", { name: "Разделы" });
-    await waitFor(() => expect(within(nav).getByRole("link", { name: "Главная" })).toBeTruthy());
+    await waitFor(() => expect(within(nav).getByRole("link", { name: "Проблемы" })).toBeTruthy());
     expect(within(nav).queryByRole("link", { name: /К работе/ })).toBeNull();
     expect(within(nav).getByRole("link", { name: "Администрирование" })).toBeTruthy();
   });

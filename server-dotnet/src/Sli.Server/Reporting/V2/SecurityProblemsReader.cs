@@ -61,6 +61,7 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
             KeepOpenOutsidePeriod = queueView is not null && rowId is null && (S("id") is null || S("fold") == "true") && S("cohort") is null,
             SeverityFirst = severityFirst, BeforeSeverity = beforeSeverity,
             QueueView = queueView, QueueAssignee = S("queue_assignee") is {} owner ? owner == "-" ? "" : owner : null,
+            QueueOffset = queueView is not null && rowId is null && before is null && S("id") is null ? ((Id("page") ?? 1) - 1) * c.Paging.Limit : 0,
             QueueAssigneesVisible = queueView is not null && c.FieldAccess(["identity_basic"]),
             GroupQueue = rowId is null && S("cohort") is null &&
                 (S("id") is null ? S("fold") != "false" : queueView is not null && S("fold") == "true"), Timezone = c.Paging.Timezone

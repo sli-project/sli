@@ -1,11 +1,14 @@
 """Exercise the package migration on a previous native install in CI."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import os
 from pathlib import Path
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -149,37 +152,89 @@ def verify_postgres_drain(maintenance, credentials):
 
 
 def verify_upgrade_certificates(work):
-    from deploy.linux import native_setup
+    from deploy.linux import native_host, native_runtime, native_setup
 
     site = work / 'site.toml'
     site.write_text('server_name = "192.0.2.10"\nbind = "192.0.2.10"\n')
     names = ('tls_ca', 'tls_certificate', 'tls_key')
-    offline = work / 'offline-ca'
+    offline = work / 'legacy-offline-ca'
     legacy, renewable = work / 'legacy-secrets', work / 'renewable-secrets'
     sli_secrets.ensure(legacy, names=names, tls_names=['192.0.2.10'])
     before = {name: (legacy / name).read_bytes() for name in names}
-    with patch.object(native_install, 'SITE', site), patch.object(native_install, 'OFFLINE_CA_DIRECTORY', offline):
-        with patch.object(native_install, 'SECRETS', legacy), patch('sys.stdout', new_callable=io.StringIO) as output:
+    with ExitStack() as fixture:
+        fixture.enter_context(patch.object(native_install, 'SITE', site))
+        fixture.enter_context(patch.object(native_install, 'trusted', side_effect=Path.read_bytes))
+        fixture.enter_context(patch.object(native_host, 'administrative_lock', nullcontext))
+        fixture.enter_context(patch.object(native_install, 'SECRETS', legacy))
+        fixture.enter_context(patch.object(native_install, 'OFFLINE_CA_DIRECTORY', offline))
+        fixture.enter_context(patch.object(native_setup.socket, 'gethostname', return_value='sli-test'))
+        fixture.enter_context(patch.object(native_setup.socket, 'getfqdn', return_value='sli-test.example.test'))
+        fixture.enter_context(patch.object(native_install, 'STATE', work))
+        fixture.enter_context(patch.object(native_runtime, 'RUN', work))
+        with patch('sys.stdout', new_callable=io.StringIO) as output:
             native_upgrade.refresh_server_certificate()
-        assert output.getvalue().strip() == native_install.LEGACY_TLS_NOTICE
+        assert output.getvalue().strip() == native_install.TLS_ROLLOVER_NOTICE
         assert {name: (legacy / name).read_bytes() for name in names} == before
-        assert not offline.exists()
+        assert (offline / 'tls_ca_next_key').is_file() and not (offline / 'tls_ca_key').exists()
+        next_ca = (legacy / 'tls_ca_next').read_bytes()
+        public_ca = work / 'tls-ca.crt'
+        public_ca.write_bytes(before['tls_ca'])
+        (work / 'package-install.json').write_text('{"status":"configured"}')
+        with patch.object(native_install, 'certificate_lock', nullcontext), \
+                patch.object(native_runtime, 'no_transaction'), \
+                patch.object(native_install, 'tls_rollover_ready', return_value=True), \
+                patch.object(native_install, 'PUBLIC_TLS_CA', public_ca), \
+                patch.object(native_install, 'command') as command, \
+                patch.object(native_install, 'restart_api') as restart:
+            assert native_install.refresh_live_tls(scheduled=True) == 'switched'
+        command.assert_called_once_with(['systemctl', 'daemon-reload'])
+        restart.assert_called_once_with()
+        assert public_ca.read_bytes() == (legacy / 'tls_ca').read_bytes() == next_ca
+        assert not (legacy / 'tls_ca_next').exists() and (offline / 'tls_ca_key').is_file()
+        verify_https(legacy, public_ca)
 
-        sli_secrets.ensure(renewable, names=names, tls_names=['192.0.2.10'], offline_root_dir=offline)
+        renewable_offline = work / 'renewable-offline-ca'
+        sli_secrets.ensure(renewable, names=names, tls_names=['192.0.2.10'], offline_root_dir=renewable_offline)
         pinned = (renewable / 'tls_ca').read_bytes()
         with patch.object(native_install, 'SECRETS', renewable), \
+                patch.object(native_install, 'OFFLINE_CA_DIRECTORY', renewable_offline), \
                 patch.object(native_setup.socket, 'gethostname', return_value='sli-test') as short, \
-                patch.object(native_setup.socket, 'getfqdn', return_value='sli-test.example.invalid') as fqdn:
+                patch.object(native_setup.socket, 'getfqdn', return_value='sli-test.example.test') as fqdn:
             assert native_install.refresh_tls(aliases=['sli']) == 'renewed'
             assert native_install.site_configuration()['extra_names'] == ['sli']
             before = (renewable / 'tls_certificate').read_bytes()
             short.return_value = 'sli-renamed'
-            fqdn.return_value = 'sli-renamed.example.invalid'
+            fqdn.return_value = 'sli-renamed.example.test'
             native_upgrade.refresh_server_certificate()
         material = {name: (renewable / name).read_bytes() for name in names}
         assert material['tls_ca'] == pinned and material['tls_certificate'] != before
-        for hostname in ('sli', 'sli-renamed.example.invalid', '192.0.2.10'):
+        for hostname in ('sli', 'sli-renamed.example.test', '192.0.2.10'):
             sli_secrets._strict_tls(material, hostname=hostname)
+
+
+def verify_https(secrets, public_ca):
+    class Ready(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(secrets / 'tls_certificate', secrets / 'tls_key')
+    client = ssl.create_default_context(cafile=str(public_ca))
+    client.verify_flags |= ssl.VERIFY_X509_STRICT
+    with HTTPServer(('127.0.0.1', 0), Ready) as httpd, ThreadPoolExecutor(max_workers=1) as worker:
+        httpd.timeout = 5
+        httpd.socket = server.wrap_socket(httpd.socket, server_side=True)
+        request = worker.submit(httpd.handle_request)
+        with socket.create_connection(httpd.server_address, timeout=5) as connection:
+            with client.wrap_socket(connection, server_hostname='sli-test.example.test') as https:
+                https.sendall(b'GET /api/health/ready HTTP/1.0\r\n\r\n')
+                with https.makefile('rb') as response:
+                    assert response.readline().startswith(b'HTTP/1.0 200 ')
+        request.result()
 
 
 def exercise(previous, work, previous_version):

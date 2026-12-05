@@ -184,14 +184,21 @@ public sealed partial class ProblemRepository
         query.QueueList && query.QueueView is not null && (query.Cohort is null ||
             ProblemCohorts.Parse(query.Cohort)[0]?.ToString() is "finding" or "rule-object" or "rule-source" or
                 "rule-entity" or "password" or "password-source" or "password-account-minute");
+    private const string PromotedSeverity = """
+        case when findings.rule_code in ('semantic.qw.account-decoy','semantic.qw.file-decoy')
+            or (findings.rule_code in ('semantic.qw.password-brute-force','semantic.qw.password-spray')
+                and exists(select 1 from finding_event_details337 e where e.finding_id=findings.id and e.event_id=4624))
+        then 'critical' else findings.severity end
+        """;
     // Keep the Home caller signature without selecting a retired event source.
-    internal static (string Page, string Summary, Dictionary<string, object?> Arguments) FindingsQueries(FindingQuery query, bool populationOnly = false, bool shortEvents = true, bool usePasswordProjection = false, bool useQueueRead = false, bool useStoredRows = false)
+    internal static (string Page, string Summary, Dictionary<string, object?> Arguments) FindingsQueries(FindingQuery query, bool populationOnly = false, bool shortEvents = true, bool usePasswordProjection = false, bool useQueueRead = false, bool useStoredRows = false, bool trend = false)
     {
         useStoredRows &= CanReadStoredRows(query);
         useQueueRead = useStoredRows || useQueueRead && IsQueueList(query);
         var args = new Dictionary<string, object?>();
         string effectiveStatus = query.QueueView is null ? EffectiveStatus : $"case when d.until_at>statement_timestamp() and findings.status in ('new','confirmed','repeated') then 'deferred' else ({EffectiveStatus}) end";
         string queueState = QueueState(effectiveStatus);
+        string presentationSeverity = useStoredRows ? "findings.filter_severity" : $"({PromotedSeverity})";
         bool passwordMembers = StoredPasswordCohort(query);
         bool joinExternalEvidence = query.Domains is not null && !query.GroupQueue && !passwordMembers;
         var admission = new List<string>();
@@ -240,13 +247,9 @@ public sealed partial class ProblemRepository
         }
         if (!string.IsNullOrEmpty(query.Severity)) {
             args["severity"] = query.Severity;
-            const string queueSeverity = """
-                case when findings.rule_code in ('semantic.qw.account-decoy','semantic.qw.file-decoy')
-                    or (findings.rule_code in ('semantic.qw.password-brute-force','semantic.qw.password-spray')
-                        and exists(select 1 from finding_event_details337 e where e.finding_id=findings.id and e.event_id=4624))
-                then 'critical' else findings.severity end
-                """;
-            clauses.Add(useStoredRows ? "findings.filter_severity=@severity" : query.QueueView is null ? "findings.severity=@severity" : $"({queueSeverity})=@severity");
+            clauses.Add(query.QueueView is null ? "findings.severity=@severity" : query.Severity == "low"
+                ? $"({presentationSeverity} not in ('critical','high','medium') or {presentationSeverity} is null)"
+                : $"{presentationSeverity}=@severity");
         }
         if (query.QueueAssignee is {} assignee) {
             args["assignee_filter"] = assignee;
@@ -278,6 +281,7 @@ public sealed partial class ProblemRepository
             || string.IsNullOrEmpty(query.Status) && string.IsNullOrEmpty(query.Risk)))
             clauses.Add($"({EffectiveStatus}) in ('new','confirmed','repeated','active','review') and not ({Accepted})");
         if (query.ExcludeDeferred) clauses.Add("not exists(select 1 from finding_queue_deferrals deferred where deferred.finding_id=findings.id and deferred.until_at>statement_timestamp() and findings.status in ('new','confirmed','repeated'))");
+        if (trend) clauses.Add($"(({queueState})='open' or (findings.created_at>=@trend_from and findings.created_at<@trend_to))");
         // In the queue, apply status and risk filters before classifying event
         // witnesses. In particular, closed findings should not incur suppression
         // and domain checks just because an exception is active for their rule.
@@ -311,7 +315,9 @@ public sealed partial class ProblemRepository
             prefix = ProblemCohorts.Queue(population, where, effectiveStatus, Accepted,
                 query.QueueView is null ? "" : $", ({queueState}), (({effectiveStatus})='false_positive')" +
                     (query.QueueAssigneesVisible ? ", coalesce(findings.assigned_to,'')" : ""),
-                query.QueueAssigneesVisible, usePasswordProjection, useQueueRead, useStoredRows);
+                query.QueueAssigneesVisible, usePasswordProjection, useQueueRead, useStoredRows,
+                trend ? $"findings.rule_code as trend_kind,{presentationSeverity} as trend_severity," +
+                    (useQueueRead ? "" : "findings.created_at,") : "");
             if (!useQueueRead)
                 prefix = "with queue_findings as materialized (select * from findings_active)," + prefix[5..];
             if (passwordMembers)
@@ -341,6 +347,26 @@ public sealed partial class ProblemRepository
             }
             else { args["cohort_zone"] = query.Timezone; args["cohort"] = key.ToJsonString(); population += ProblemCohorts.Sql(key[0]!.ToString() == "queue" ? "legacy-queue-cohort" : key[0]!.ToString() is "rule-object" or "rule-source" or "rule-entity" or "password" ? "queue-cohort" : "cohort"); where += " and cohort.key=@cohort::jsonb"; }
             summaryPopulation = population; summaryWhere = where;
+        }
+        if (trend)
+        {
+            string admitted = query.GroupQueue
+                ? (useQueueRead ? "queue_candidates" : "queue_population")
+                : $"(select findings.created_at,findings.rule_code as trend_kind,{presentationSeverity} as trend_severity,({effectiveStatus}) as status {population}{where}) admitted";
+            string counters = query.GroupQueue ? "queue_groups" : "trend_findings";
+            string openSeverity = query.GroupQueue ? "severity" : "trend_severity";
+            return ("", (query.GroupQueue ? prefix + "," : "with ") + $"""
+                trend_findings as (select created_at,trend_kind,trend_severity,status from {admitted}),
+                buckets as (
+                    select width_bucket(created_at,@bucket_starts::timestamptz[]) as bucket,trend_kind,trend_severity,count(*) as count
+                    from trend_findings where created_at>=@trend_from and created_at<@trend_to group by 1,2,3
+                ), open_counts as (
+                    select {openSeverity} as severity,count(*) as count from {counters}
+                    where status in ('new','confirmed','repeated') group by 1
+                )
+                select coalesce((select jsonb_agg(to_jsonb(buckets)) from buckets),'[]'::jsonb) as buckets,
+                    coalesce((select jsonb_agg(to_jsonb(open_counts)) from open_counts),'[]'::jsonb) as open_counts
+                """, args);
         }
         if (populationOnly) return (prefix, "", args);
         string pageWhere = where;
@@ -450,28 +476,10 @@ public sealed partial class ProblemRepository
         if (query.PageQueue) await Execute(tx, "set transaction read only; set local jit=off", new(), ct);
         // Validate the persisted authorization before reading the population.
         await DirectRuntimeAuthorization.LoadAsync(db, tx, clock.GetUtcNow().UtcDateTime, ct);
-        if (query.IncludeWorkgroup && query.Domains is { Length: > 0 })
-        {
-            var allowed = access.Scope("security.queue").Domains();
-            var namespaces = await Rows(tx, """
-                select id from domains where fqdn=@namespace and is_archived
-                    and (@allowed::bigint[] is null or id=any(@allowed::bigint[]))
-                """, new() { ["namespace"] = WorkstationJournalAdmission.InstallerDomain, ["allowed"] = allowed }, ct);
-            query = query with { WorkgroupDomains = namespaces.Select(row => ProblemJson.Long(row!["id"])).ToArray() };
-        }
-        bool showAssignment = query.QueueAssigneesVisible &&
-            (await One(tx, "select active_operator_count>=2 as visible from (" + Domains.HomePeriodSql.OperatorContext + ") operators",
-                new() { ["session"] = false, ["user"] = 0L }, ct))?["visible"]?.GetValue<bool>() == true;
-        query = query with { QueueAssigneesVisible = showAssignment };
-        var projections = query.QueueList ? await One(tx, """
-            select to_regclass('public.problem_queue_visible543') is not null as stored_rows,
-                   to_regclass('public.problem_queue_visible443') is not null as queue_read,
-                   to_regprocedure('public.password_queue_presentation399(bigint,text)') is not null as password_projection
-            """, null, ct) : null;
-        bool useStoredRows = CanReadStoredRows(query) && ProblemJson.Bool(projections?["stored_rows"]);
-        bool usePasswordProjection = !useStoredRows && (query.GroupQueue || StoredPasswordCohort(query)) && query.QueueList &&
-            ProblemJson.Bool(projections?["password_projection"]);
-        bool useQueueRead = IsQueueList(query) && ProblemJson.Bool(projections?["queue_read"]);
+        query = await IncludeQueueWorkgroup(tx, query, access, ct);
+        query = query with { QueueAssigneesVisible = await QueueAssignmentVisible(tx, query, ct) };
+        bool showAssignment = query.QueueAssigneesVisible;
+        var (useStoredRows, useQueueRead, usePasswordProjection) = await QueueProjections(tx, query, ct);
         if ((useStoredRows || useQueueRead) && (query.GroupQueue || StoredPasswordCohort(query))) await Execute(tx, "set local " + QueueWorkMem, new(), ct);
         var (page, summarySql, args) = FindingsQueries(query, usePasswordProjection: usePasswordProjection, useQueueRead: useQueueRead, useStoredRows: useStoredRows);
         JsonArray rows, summary;

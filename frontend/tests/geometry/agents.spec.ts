@@ -56,6 +56,7 @@ test('agents list, computer card and registration panel', async ({ page }, testI
     let body: unknown;
     if (path === '/api/v1/ui/bootstrap') body = { api_version: 'v1', effective_role: 'admin', principal: { username: 'fixture-admin', role: 'admin' }, capabilities: ['access.manage'], navigation: [] };
     else if (path === '/api/v1/access/effective') body = { subject: { type: 'user', id: 1, username: 'fixture-admin' }, platform_owner: true, capabilities: ['access.manage'], reports: [] };
+    else if (path === '/api/diagnostics/overview') body = { status: 'ok' };
     else if (path === '/api/v2/reports') body = { contract_id: 'sli.report-catalog.v2', navigation, items: [] };
     else if (path === '/api/v1/overview') body = {};
     else if (path === '/api/v1/setup/status') body = { domains: [] };

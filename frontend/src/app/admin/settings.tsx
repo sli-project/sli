@@ -7,7 +7,7 @@ import { Select } from "../../design-system/Select";
 import { getLocale, LOCALES, setLocale, t, type Locale, type MessageKey } from "../../i18n";
 import { browserTimeZone, formatClockWithOffset, formatDateTime } from "../../shared/date-time";
 import { useTimeZone } from "../../shared/time-zone";
-import { readWorkingTime, weekdays, workingTimeKey, workingTimeSection, type WorkingTime } from "./working-time";
+import { effectiveWorkingTime, weekdays, workingTimeKey, workingTimeSection, type WorkingTime } from "./working-time";
 
 const russianCities: Record<string, string> = {
   Anadyr: "Анадырь", Astrakhan: "Астрахань", Barnaul: "Барнаул", Berlin: "Берлин",
@@ -48,13 +48,15 @@ export function SettingsPage() {
   const settings = useQuery({ queryKey: settingsKey, queryFn: api.platformSettings, enabled: canRead });
   const plugins = useQuery({ queryKey: ["plugins"], queryFn: api.plugins, enabled: capabilities?.includes("operations.view") === true });
   const enabledConsumers = calendarConsumers.filter(({ id }) => plugins.data?.items.some(item => item.plugin_id === id && item.enabled));
-  const stored = readWorkingTime(canRead ? settings.data?.items.find(item => item.key === workingTimeKey)?.value : undefined);
+  const stored = effectiveWorkingTime(canRead ? settings.data?.items : undefined);
   const baseline = stored ?? emptySchedule;
 
   const { timeZone, timeZonePreference = timeZone, setTimeZone } = useTimeZone();
   const hostZone = bootstrap.data?.server_time_zone;
-  const savedZone = timeZonePreference === "browser" ? browserTimeZone()
+  const displayZone = timeZonePreference === "browser" ? browserTimeZone()
     : timeZonePreference === "host" && !hostZone ? timeZone : timeZonePreference;
+  const savedZone = stored && stored.timezone !== (displayZone === "host" ? hostZone : displayZone)
+    ? stored.timezone : displayZone;
   const savedLanguage = getLocale();
   const [draft, setDraft] = useState<{ language?: Locale; zone?: string; schedule?: Partial<ScheduleFields> }>({});
   const [saving, setSaving] = useState(false);
@@ -111,15 +113,15 @@ export function SettingsPage() {
     let failed: MessageKey = "settings.workingTime.saveFailed";
     try {
       const calendarZone = zone === "host" ? hostZone ?? timeZone : zone;
-      if (zoneChanged || scheduleChanged || (stored && stored.timezone !== calendarZone)) {
+      if (zoneChanged || scheduleChanged) {
         // Refresh hidden fields before writing so changes made while the form was open survive.
         await client.cancelQueries({ queryKey: settingsKey });
         const current = await client.fetchQuery({ queryKey: settingsKey, queryFn: api.platformSettings });
-        const latest = readWorkingTime(current.items.find(item => item.key === workingTimeKey)?.value);
-        if (scheduleChanged || (latest && latest.timezone !== calendarZone)) {
+        const latest = effectiveWorkingTime(current.items);
+        if (scheduleChanged || (zoneChanged && latest && latest.timezone !== calendarZone)) {
           const currentSchedule = latest ?? baseline;
           const next: WorkingTime = {
-            timezone: calendarZone,
+            timezone: zoneChanged ? calendarZone : latest?.timezone ?? calendarZone,
             weekdays: daysChanged ? schedule.weekdays : currentSchedule.weekdays,
             start: startChanged ? schedule.start : currentSchedule.start,
             end: endChanged ? schedule.end : currentSchedule.end,

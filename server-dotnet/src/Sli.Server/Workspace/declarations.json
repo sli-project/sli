@@ -390,25 +390,6 @@
     },
     "sections": [
       {
-        "id": "overview",
-        "title": "shell.section.overview",
-        "groups": [
-          {
-            "id": "overview",
-            "title": "",
-            "entries": [
-              {
-                "id": "workspace",
-                "label": "shell.nav.workspace",
-                "path": "/",
-                "icon": "grid",
-                "always": true
-              }
-            ]
-          }
-        ]
-      },
-      {
         "id": "investigation",
         "title": "shell.section.investigation",
         "groups": [
@@ -419,7 +400,8 @@
               {
                 "id": "problems",
                 "label": "shell.nav.problems",
-                "path": "/report/security.problems",
+                "always": true,
+                "path": "/",
                 "icon": "warning",
                 "reports": [
                   "security.queue"

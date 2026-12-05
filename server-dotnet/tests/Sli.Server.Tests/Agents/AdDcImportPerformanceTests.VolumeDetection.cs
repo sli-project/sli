@@ -59,11 +59,11 @@ public sealed partial class AdDcImportPerformanceTests
                 from (select * from native order by event_id limit 1) witness cross join generate_series(1,@historical_count) n
             ), inserted as (
                 insert into findings(fingerprint,rule_code,title,status,severity,source,target,evidence_count,
-                    first_seen_utc,last_seen_utc,password_threshold_facts418)
+                    first_seen_utc,last_seen_utc,created_at,password_threshold_facts418)
                 select 'semantic:'||encode(sha256(('volume:'||rule||':'||account)::bytea),'hex'),rule,
                     case when rule='semantic.qw.password-spray' then 'Password spray' else 'Password brute force' end,
                     status,'high',address,account,count(*),to_char(min(time_created_utc),'YYYY-MM-DD"T"HH24:MI:SS.US')||'+00:00',
-                    to_char(max(time_created_utc),'YYYY-MM-DD"T"HH24:MI:SS.US')||'+00:00',
+                    to_char(max(time_created_utc),'YYYY-MM-DD"T"HH24:MI:SS.US')||'+00:00',min(time_created_utc),
                     case when account like 'volume-closed-%' then jsonb_build_object('version',1,'attempts',count(*),
                         'account',account,'account_count',1,'address_count',1,'addresses',jsonb_build_array(address),
                         'first',min(time_created_utc),'last',max(time_created_utc),'password_success',false) end

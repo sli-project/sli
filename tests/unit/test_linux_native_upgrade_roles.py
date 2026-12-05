@@ -130,6 +130,7 @@ def test_legacy_coordinator_configures_new_worker_without_ledger_change(monkeypa
     monkeypatch.setattr(upgrade, 'checkpoint_root', lambda journal: tmp_path)
     monkeypatch.setattr(upgrade, 'checkpoint_receipt', lambda journal: None)
     monkeypatch.setattr(upgrade, 'fence', lambda: None)
+    monkeypatch.setattr(upgrade, 'refresh_server_certificate', lambda: None)
     monkeypatch.setattr(upgrade, 'switch', lambda *a: None)
     monkeypatch.setattr(upgrade, 'testing_units', lambda *a: None)
     monkeypatch.setattr(upgrade, 'start_checked', lambda: None)

@@ -672,10 +672,9 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
         {definition.export && windowBounds && valid && !params.has("expand") && !params.has("before") ? <Button icon="download" disabled={csv.isPending}
           onClick={() => csv.mutate(fixedParams)}>{journalText("export_csv")}</Button> : null}
       </>}
-      filters={<FilterBar layout="inline" fields={filterDefinitions} primaryKeys={["q", "result", "collapse", "show_problem_attempts"]} values={values} applyInline
+      filters={<><TabList label={journalText("params.view.label")}/><FilterBar layout="inline" fields={filterDefinitions} primaryKeys={["q", "result", "collapse", "show_problem_attempts"]} values={values} applyInline
         defaults={{ ...defaults, domain: values.domain, period: values.period }}
-        onApply={(next) => change({ ...next, pivot: next.q === values.q ? values.pivot : undefined })}
-        leadingControls={<TabList label={journalText("params.view.label")}/>}/>}
+        onApply={(next) => change({ ...next, pivot: next.q === values.q ? values.pivot : undefined })}/></>}
       state={data.isLoading ? "loading" : failed ? "error" : "ok"}
       stateView={failed ? <div role="alert">{loadFailure} <Button onClick={() => void data.refetch()}>{t("state.retry")}</Button></div> : undefined}
       busy={data.isFetching && !data.isLoading} drawer={!wide ? drawer : undefined} inlineDrawer={wide ? drawer : undefined}>

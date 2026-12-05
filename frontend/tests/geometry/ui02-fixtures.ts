@@ -91,6 +91,7 @@ export async function installFixtures(page: Page, theme: string) {
     let status = 200;
     if (pathname === '/api/v1/ui/bootstrap') body = { api_version: 'v1', effective_role: 'admin', principal: { username: 'synthetic.operator', role: 'admin' }, capabilities: ['operations.view'], navigation: [] };
     else if (pathname === '/api/v1/access/effective') body = { subject: { type: 'user', id: 1, username: 'synthetic.operator' }, platform_owner: false, capabilities: ['operations.view', 'problem.view'], reports: declarations.map(definition => ({ report_key: definition.key, allowed: true })) };
+    else if (pathname === '/api/diagnostics/overview') body = { status: 'ok' };
     else if (pathname === '/api/v2/reports') body = { contract_id: 'sli.report-catalog.v2', navigation, items: [] };
     else if (pathname === '/api/v1/overview') body = { collection_freshness: { state: 'partial', label: longLabel } };
     else if (pathname === '/api/v1/home/summary') body = {

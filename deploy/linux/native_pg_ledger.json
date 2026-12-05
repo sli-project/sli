@@ -737,6 +737,8 @@
     "config/postgres_migrations/548_hot_processing_retention.sql": "655d0acec6f268da28920f6d395657096b484fec97be173b3b00c1fd47789b44",
     "config/postgres_migrations/550_journal_hourly_outcomes.rollback.sql": "d1e4b493e0d32e78e4cc1e167fc579a62b9f4bf7260fbff57076e8edcda56ab1",
     "config/postgres_migrations/550_journal_hourly_outcomes.sql": "1526cbea5a20d7e5210d36404f7a0df83d3aa5fc49ee3fc50871be9b0019b46a",
+    "config/postgres_migrations/553_password_campaign_event_time.rollback.sql": "cd9f688da64f2fd73bf600c350998ddedcef7d1fc40258ff623f58144a0aa1f9",
+    "config/postgres_migrations/553_password_campaign_event_time.sql": "03415155183a5642ca768f9b4a5c05dbd74e09cc3f17853fc1c03ee35fcde073",
     "config/postgres_migrations/555_failed_logon_spray_inputs.rollback.sql": "1664bd10f27dd409e8be0b0b988f50d9ba5b4f0be039f412a6c327d90eb505d9",
     "config/postgres_migrations/555_failed_logon_spray_inputs.sql": "7264bc421a9456bf09e9d3414d6815e5f8b45a7e3a94205e18bd2a97035ccb77",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",

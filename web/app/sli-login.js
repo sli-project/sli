@@ -1,10 +1,12 @@
 (() => {
   "use strict";
 
-  // Standalone copy of pages:login in frontend/src/i18n/{ru,en}.ts.
+  // Standalone copy of the sign-in strings in frontend/src/i18n/{ru,en}.ts.
   // login.test.ts checks the rendered translations against those dictionaries.
   const dictionaries = {
     "ru": {
+      "footer.copyright": "© 2026",
+      "footer.author": "Суворов И.",
       "login.change.title": "Задайте новый пароль",
       "login.change.password": "Новый пароль",
       "login.change.repeat": "Повторите пароль",
@@ -56,6 +58,8 @@
       "login.error.timeout": "Сервер не ответил вовремя. Проверьте соединение и повторите попытку."
     },
     "en": {
+      "footer.copyright": "© 2026",
+      "footer.author": "Suvorov I.",
       "login.change.title": "Set a new password",
       "login.change.password": "New password",
       "login.change.repeat": "Repeat password",
