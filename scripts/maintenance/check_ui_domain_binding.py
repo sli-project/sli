@@ -36,6 +36,8 @@ PUBLIC_HOSTS = {
     "api.openai.com", "api.telegram.org", "learn.microsoft.com",
     "schemas.microsoft.com", "manifests.microsoft.com", "www.w3.org", "raw.githubusercontent.com",
 }
+# The project author's public contact address, listed exactly (not its mail domain).
+AUTHOR_ADDRESSES = ("suvorov2013@gmail.com",)
 NON_HOST_IDENTIFIERS = {
     "frontend/src/i18n/ru.ts": {"shell.profile.language.ru", "login.language.ru"},
     "frontend/src/i18n/en.ts": {"shell.profile.language.ru", "login.language.ru"},
@@ -67,6 +69,8 @@ def findings(path: str, source: str) -> list[str]:
         if path.endswith(".cs"):
             line = re.sub(r'(?<=ReadObjectIdentifier\(\) != ")\d+(?:\.\d+)+(?![.\d])(?=")', "", line)
             line = re.sub(r"\bTimeZoneInfo\.Local\b", "", line)
+        for address in AUTHOR_ADDRESSES:
+            line = line.replace(address, "")
         hosts = {match.group() for match in DNS.finditer(line)}
         hosts.update(match.group() for match in IPV4.finditer(line))
         hosts.update(match["host"] for match in HOST_VALUE.finditer(line))

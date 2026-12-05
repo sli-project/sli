@@ -18,10 +18,12 @@ public sealed partial class AdDcImportPerformanceTests
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 550);
-        var migration = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/554_event_retention_setting.sql");
-        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await fixture.StartAsync(ct, throughVersion: 557);
         await using var owner = await fixture.Pg.OpenAsync(ct);
+        await using var previous = new NpgsqlCommand("select max(version) from schema_migrations", owner);
+        Assert.Equal(557, await previous.ExecuteScalarAsync(ct));
+        var migration = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/558_event_retention_setting.sql");
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
         await SeedProcessingRows(owner, 2, 1, 2, 2, 2, ct);
         await PostCollectionPostgres.Sql(owner, """
             select create_event_storage_partitions('2026-10-07','2026-10-19');

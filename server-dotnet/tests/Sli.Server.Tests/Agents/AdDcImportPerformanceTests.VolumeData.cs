@@ -40,6 +40,7 @@ public sealed partial class AdDcImportPerformanceTests
                 4776 => Data("PackageName", "MICROSOFT_AUTHENTICATION_PACKAGE_V1_0") + Data("TargetUserName", Account)
                     + Data("Workstation", Workstation) + Data("Status", passwordStatus)
                     + (Address.Length == 0 ? "" : Data("IpAddress", Address)),
+                4771 => target + Data("Status", "0x6") + Data("IpAddress", Address) + Data("ServiceName", "krbtgt"),
                 4624 => target + logon + Data("TargetLogonId", "0x200"),
                 4688 => subject + Data("NewProcessName", @"C:\Windows\System32\svchost.exe") + Data("NewProcessId", "0x800"),
                 4689 => subject + Data("ProcessName", @"C:\Windows\System32\svchost.exe") + Data("ProcessId", "0x800"),

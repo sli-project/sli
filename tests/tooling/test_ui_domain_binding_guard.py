@@ -42,6 +42,11 @@ def test_configuration_and_mail_literals_cannot_bypass_the_suffix_list(text):
     assert findings("frontend/src/new.tsx", text) == ["frontend/src/new.tsx:1:embedded_host"]
 
 
+def test_only_the_exact_author_address_is_exempt():
+    assert findings("frontend/src/new.tsx", '<a href="mailto:suvorov2013@gmail.com">') == []
+    assert findings("frontend/src/new.tsx", '"email": "someone@gmail.com"') == ["frontend/src/new.tsx:1:embedded_host"]
+
+
 def test_template_urls_query_values_and_url_validation_patterns_are_not_hosts():
     assert findings("frontend/src/new.tsx", '`http://localhost${path}`') == []
     assert findings("frontend/src/new.tsx", '"?return_to=https://outside.invalid&key=value"') == []

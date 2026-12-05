@@ -246,6 +246,114 @@ def test_tls_renewal_without_ca_key_changes_nothing(tmp_path, ownership):
     assert not offline.exists()
 
 
+@pytest.mark.parametrize('broken', [None, 'tls_ca_next', 'tls_ca_next_key', 'tls_leaf_next'])
+def test_legacy_tls_stages_a_valid_idempotent_bundle(tmp_path, ownership, broken):
+    directory, offline = tmp_path / 'secrets', tmp_path / 'offline'
+    subject.ensure(directory, names=TLS_FILES, tls_names=['192.0.2.10'])
+    names = ['sli', 'sli.example.test', '192.0.2.10']
+    old_ca = (directory / 'tls_ca').read_bytes()
+    assert subject.stage_tls_rollover(directory, names, offline_root_dir=offline)
+    paths = {name: root / name for name, root in [('tls_ca_next', directory),
+             ('tls_ca_next_key', offline), ('tls_leaf_next', offline)]}
+    staged = {name: path.read_bytes() for name, path in paths.items()}
+    assert {path.name for path in offline.iterdir()} == {'tls_ca_next_key', 'tls_leaf_next'}
+    assert {path.name for path in directory.iterdir()} == {*TLS_FILES, 'tls_ca_next'}
+    if os.name != 'nt':
+        assert paths['tls_ca_next_key'].stat().st_mode & 0o777 == 0o600
+    if broken == 'tls_ca_next':
+        paths[broken].unlink()
+    elif broken:
+        paths[broken].write_bytes(b'broken')
+    assert subject.stage_tls_rollover(directory, names, offline_root_dir=offline) is bool(broken)
+    updated = {name: path.read_bytes() for name, path in paths.items()}
+    for name in paths:
+        assert (staged[name] != updated[name]) is bool(broken)
+    certificate, key = updated['tls_leaf_next'].split(b'\x00')
+    material = {'tls_ca': updated['tls_ca_next'], 'tls_certificate': certificate, 'tls_key': key}
+    for name in names:
+        subject._strict_tls(material, hostname=name)
+    with pytest.raises(ssl.SSLCertVerificationError):
+        subject._strict_tls(dict(material, tls_ca=old_ca), hostname='sli')
+    assert (directory / 'tls_ca').read_bytes() == old_ca
+
+
+def test_legacy_tls_staging_retries_api_activation_without_replacing_ca(tmp_path, ownership):
+    directory, offline = tmp_path / 'secrets', tmp_path / 'offline'
+    subject.ensure(directory, names=TLS_FILES, tls_names=['192.0.2.10'])
+    names = ['sli', '192.0.2.10']
+
+    def api_unavailable():
+        raise OSError('synthetic restart interruption')
+
+    with pytest.raises(OSError, match='synthetic restart interruption'):
+        subject.stage_tls_rollover(directory, names, offline_root_dir=offline, activate=api_unavailable)
+    pending = directory / 'tls_ca_next'
+    ca = pending.read_bytes()
+    activated = []
+    assert not subject.stage_tls_rollover(directory, names, offline_root_dir=offline,
+                                          activate=lambda: activated.append(pending.read_bytes()))
+    assert activated == [ca]
+    assert {path.name for path in offline.iterdir()} == {'tls_ca_next_key', 'tls_leaf_next'}
+
+
+@pytest.mark.parametrize('interruption', ['tls_switch_pending', 'tls_key', 'tls_certificate', 'tls_ca',
+                         'tls_ca_key', 'tls-ca.crt', 'tls_ca_next', 'restart', 'tls_ca_next_key', 'tls_leaf_next'])
+def test_legacy_tls_switch_replays_after_each_interruption(tmp_path, monkeypatch, ownership, interruption):
+    directory, offline = tmp_path / 'secrets', tmp_path / 'offline'
+    public_ca = tmp_path / 'tls-ca.crt'
+    subject.ensure(directory, names=TLS_FILES, tls_names=['192.0.2.10'])
+    names = ['sli', 'server.example.test', '192.0.2.10']
+    subject.stage_tls_rollover(directory, names, offline_root_dir=offline)
+    next_ca = (directory / 'tls_ca_next').read_bytes()
+    next_key = (offline / 'tls_ca_next_key').read_bytes()
+    next_certificate, next_leaf_key = (offline / 'tls_leaf_next').read_bytes().split(b'\x00')
+    before = {name: (directory / name).read_bytes() for name in TLS_FILES}
+    publish, remove = subject._publish, subject._remove
+    active = []
+    interrupted = True
+
+    def cut(name):
+        if interrupted and name == interruption:
+            raise OSError('synthetic interruption')
+
+    def write(path, body, **options):
+        publish(path, body, **options)
+        cut(path.name)
+
+    def unlink(path):
+        remove(path)
+        cut(path.name)
+
+    def publish_ca(body):
+        public_ca.write_bytes(body)
+        cut(public_ca.name)
+
+    def restart():
+        assert not (directory / 'tls_ca_next').exists()
+        served = {name: (directory / name).read_bytes() for name in TLS_FILES}
+        for name in names:
+            subject._strict_tls(served, hostname=name)
+        assert public_ca.read_bytes() == served['tls_ca']
+        active.append(served)
+        cut('restart')
+
+    options = {'offline_root_dir': offline, 'publish_ca': publish_ca, 'activate': restart}
+    assert not subject.switch_tls_rollover(directory, ready=lambda _: False, **options)
+    assert {name: (directory / name).read_bytes() for name in TLS_FILES} == before
+    assert not public_ca.exists() and not active
+    monkeypatch.setattr(subject, '_publish', write)
+    monkeypatch.setattr(subject, '_remove', unlink)
+    with pytest.raises(OSError, match='synthetic interruption'):
+        subject.switch_tls_rollover(directory, ready=lambda _: True, **options)
+    interrupted = False
+    assert subject.switch_tls_rollover(directory, ready=lambda _: pytest.fail('already authorized'), **options)
+    assert active[-1] == {'tls_ca': next_ca, 'tls_certificate': next_certificate, 'tls_key': next_leaf_key}
+    assert {path.name for path in offline.iterdir()} == {'tls_ca_key'}
+    assert (offline / 'tls_ca_key').read_bytes() == next_key
+    assert {path.name for path in directory.iterdir()} == set(TLS_FILES)
+    assert not subject.renew_tls(directory, names, offline_root_dir=offline)
+
+
 def test_tls_renewal_replays_interrupted_publication_before_activation(tmp_path, ownership, monkeypatch):
     directory, offline = tmp_path / 'secrets', tmp_path / 'offline'
     subject.ensure(directory, names=TLS_FILES, tls_names=['localhost'], offline_root_dir=offline)

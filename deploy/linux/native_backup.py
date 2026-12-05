@@ -283,10 +283,12 @@ def copy_file(source, destination):
 def secret_sources():
     """Validate the online credential inventory before stopping a working runtime."""
     from deploy.linux import native_install as install
-    from deploy.linux.sli_secrets import TLS_PENDING
+    from deploy.linux.sli_secrets import TLS_PENDING, TLS_SWITCH_PENDING
 
     pending = install.OFFLINE_CA_DIRECTORY / TLS_PENDING
     require(not pending.exists() and not pending.is_symlink(), 'native_tls_renewal_pending')
+    switching = install.OFFLINE_CA_DIRECTORY / TLS_SWITCH_PENDING
+    require(not switching.exists() and not switching.is_symlink(), 'native_tls_rollover_in_progress')
 
     inventory = json.loads(install.trusted(Path(__file__).with_name('secrets-manifest.json')))
     from deploy.linux.sli_core.ad_credential_secrets import MASTER_KEY_REF, MASTER_KEY_SPEC
@@ -305,7 +307,7 @@ def secret_sources():
             # Notification credentials are imported only when configured. Their
             # absence is valid on a fresh native host; existing ones still pass
             # the same trust checks and are included in the companion.
-            require(name in {'history_password', 'warm_password'} or spec['group'] == 'notifications'
+            require(name in {'history_password', 'warm_password', 'tls_ca_next'} or spec['group'] == 'notifications'
                     or spec['group'] == 'agents' and not config.get('agents', False),
                     'native_backup_secret_missing')
     # Setup owns a bounded private directory; config, SMTP marker and password

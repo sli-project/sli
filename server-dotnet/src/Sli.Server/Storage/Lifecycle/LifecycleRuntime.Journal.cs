@@ -17,10 +17,10 @@ internal sealed partial class LifecycleRuntime
 
     private async Task<int> HotRetentionDaysAsync(NpgsqlConnection db, CancellationToken ct)
     {
-        await using var command = new NpgsqlCommand("select to_regclass('public.storage_event_retention_setting554') is not null", db);
+        await using var command = new NpgsqlCommand("select to_regclass('public.storage_event_retention_setting558') is not null", db);
         if (await command.ExecuteScalarAsync(ct) is true)
         {
-            command.CommandText = "select value from public.storage_event_retention_setting554";
+            command.CommandText = "select value from public.storage_event_retention_setting558";
             if (await command.ExecuteScalarAsync(ct) is string value)
             {
                 if (int.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int days)

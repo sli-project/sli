@@ -434,6 +434,8 @@ body { margin: 0; overflow-x: hidden; background: var(--sli-bg); color: var(--sl
 .sli-ds-shell__menu .sli-ds-button { justify-content: flex-start; }
 .sli-ds-shell__main { grid-area: main; min-width: 0; padding: var(--sli-space-3) var(--sli-space-5) var(--sli-space-6); outline: none; }
 .sli-ds-shell__content { min-width: 0; }
+.sli-ds-page-footer { margin-block-start: var(--sli-space-3); color: var(--sli-text-muted); font-size: var(--sli-text-xs); line-height: var(--sli-leading); text-align: center; }
+.sli-ds-page-footer a { color: inherit; }
 
 @media (max-width: 900px) {
   .sli-ds-shell { grid-template-columns: minmax(0, 1fr); grid-template-areas: "topbar" "main"; }

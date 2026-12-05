@@ -450,6 +450,7 @@ def test_apt_candidate_migrates_and_reconfigures_without_manual_steps(runtime_ho
     monkeypatch.setattr(upgrade, "testing_units", lambda *a: None)
     monkeypatch.setattr(install, "preserve_recovery", lambda *a: None)
     monkeypatch.setattr(install, "site_configuration", dict)
+    monkeypatch.setattr(install, "refresh_tls", lambda: "current")
     health_checks = []
     monkeypatch.setattr(install, "wait_api", lambda config, **kwargs: health_checks.append(current[0]))
     monkeypatch.setattr(install, "wait_health", lambda *, check_services: check_services())

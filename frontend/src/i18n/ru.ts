@@ -1429,6 +1429,9 @@ export const ru = {
   "coverage.observedAt": "Подтверждено {time}",
   // shell
   "shell.skip": "К основному содержимому",
+  "footer.release": "SLI {version} · ",
+  "footer.copyright": "© 2026",
+  "footer.author": "Суворов И.",
   "shell.hostTimeZoneUnavailable": "Не удалось загрузить часовой пояс сервера.",
   "shell.sidebar.aria": "Основная навигация",
   "shell.nav.aria": "Разделы",

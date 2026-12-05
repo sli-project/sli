@@ -267,6 +267,7 @@ export type Bootstrap = {
   navigation: Array<{ id: string; label: string; path: string }>;
   api_time_contract: string;
   server_time_zone?: string;
+  release_metadata?: Pick<ReleaseMetadata, "release_tag" | "project_version">;
   access_model?: "composite_v4";
   capabilities?: string[];
   packages?: Array<{ key: string; name: string }>;
@@ -1534,7 +1535,7 @@ export type RuntimeCollectionRun = {
   duration_ms?: number | null; errors_json?: string[];
 };
 
-type ReleaseMetadata = {
+export type ReleaseMetadata = {
   project_version?: string | null;
   generated_at_utc?: string;
   build_id?: string;
