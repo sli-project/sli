@@ -10,11 +10,11 @@ import { BackupSettingsSection } from "./backup-settings";
 vi.mock("../../api/client", async (importOriginal) => {
   const original = await importOriginal<typeof import("../../api/client")>();
   return { ...original, api: { ...original.api, backupSettings: vi.fn(), updateBackupSettings: vi.fn(),
-    backups: vi.fn(), runBackup: vi.fn() } };
+    backups: vi.fn(), readStorageBackups: vi.fn(), runBackup: vi.fn() } };
 });
 
 const configured: BackupSettings = {
-  enabled: false, path: "/mnt/example-backups", revision: "r1", storage_status: "ready", time: "03:00", copies: 7,
+  enabled: false, path: "/var/backups/sli/sli-regular-backups", revision: "r1", storage_status: "ready", time: "03:00", copies: 7,
 };
 const empty: BackupList = { items: [], run: { status: "idle" } };
 const running = { status: "running", started_at_utc: "2026-12-04T10:12:00Z" } as const;
@@ -28,18 +28,18 @@ const completed: BackupList = {
   ],
 };
 
-function Section() {
+function Section({ canEdit }: { canEdit: boolean }) {
   const query = useQuery({ queryKey: ["backup-settings", true], queryFn: () => api.backupSettings() });
-  return <BackupSettingsSection canEdit saving={false} query={query}
+  return <BackupSettingsSection canEdit={canEdit} saving={false} query={query}
     fields={{ path: query.data?.path ?? "", time: query.data?.time ?? "", copies: String(query.data?.copies ?? ""), enabled: false }}
     onChange={() => undefined}/>;
 }
 
-function openSection() {
+function openSection(canEdit = true) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   return render(<QueryClientProvider client={client}>
     <TimeZoneContext.Provider value={{ timeZone: "UTC", setTimeZone: () => undefined }}>
-      <Section/>
+      <Section canEdit={canEdit}/>
     </TimeZoneContext.Provider>
   </QueryClientProvider>);
 }
@@ -50,6 +50,7 @@ describe("Backups on the Storage page", () => {
   beforeEach(() => {
     vi.mocked(api.backupSettings).mockResolvedValue(configured);
     vi.mocked(api.backups).mockResolvedValue(empty);
+    vi.mocked(api.readStorageBackups).mockResolvedValue(empty);
     vi.mocked(api.runBackup).mockResolvedValue(running);
   });
   afterEach(() => {
@@ -61,7 +62,23 @@ describe("Backups on the Storage page", () => {
   it("leaves the run action available when the schedule is off and the list is empty", async () => {
     openSection();
     await waitFor(() => expect(runButton().disabled).toBe(false));
+    expect(screen.getByLabelText<HTMLInputElement>(t("backupSettings.path")).value).toBe(configured.path);
     expect(screen.queryByRole("table")).toBeNull();
+  });
+
+  it("hides the run action for a user without edit rights", async () => {
+    openSection(false);
+    expect((await screen.findByLabelText<HTMLInputElement>(t("backupSettings.path"))).readOnly).toBe(true);
+    expect(screen.queryByRole("button", { name: t("backupRuns.run") })).toBeNull();
+  });
+
+  it("shows the existing load error when the backup directory is unavailable", async () => {
+    vi.mocked(api.backupSettings).mockResolvedValue({ ...configured, storage_status: "unavailable" });
+    openSection();
+    expect((await screen.findByRole("alert")).textContent).toContain(t("backupSettings.loadError"));
+    expect(runButton().disabled).toBe(true);
+    expect(screen.getByLabelText<HTMLInputElement>(t("backupSettings.path")).value).toBe(configured.path);
+    expect(screen.queryByText(t("backupRuns.empty"))).toBeNull();
   });
 
   it("disables capture and skips the list request without a folder", async () => {

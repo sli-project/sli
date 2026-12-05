@@ -42,7 +42,8 @@ export function BackupSettingsSection({ canEdit, saving, query, fields, onChange
   const client = useQueryClient();
   const { timeZone } = useTimeZone();
   const backupsKey = ["backups", canEdit] as const;
-  const configured = !!query.data?.path;
+  const storageUnavailable = query.data?.storage_status === "unavailable";
+  const configured = !!query.data?.path && !storageUnavailable;
   const list = useQuery({
     queryKey: backupsKey, queryFn: ({ signal }) => canEdit ? api.backups(signal) : api.readStorageBackups(signal),
     enabled: configured, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false,
@@ -78,14 +79,16 @@ export function BackupSettingsSection({ canEdit, saving, query, fields, onChange
   return <section id="backup" className="sli-ds-home-section" aria-labelledby="backup-settings-title">
     <div className="sli-ds-form__section-heading">
       <h2 id="backup-settings-title" className="sli-ds-section-title">{t("backupSettings.title")}</h2>
-      <Button onClick={() => start.mutate()}
+      {canEdit ? <Button onClick={() => start.mutate()}
         disabled={disabled || query.data?.storage_status !== "ready" || list.isPending || list.isError || start.isPending || !!running}>
         {t("backupRuns.run")}
-      </Button>
+      </Button> : null}
     </div>
-    {query.isLoading ? <StateView state="loading"/> : query.isError || query.data?.storage_status === "unavailable" && !configured ? <p role="alert">
+    {query.isLoading ? <StateView state="loading"/> : null}
+    {query.isError || storageUnavailable ? <p role="alert">
       {t("backupSettings.loadError")} <Button onClick={() => void query.refetch()}>{t("state.retry")}</Button>
-    </p> : query.data ? <div className="sli-ds-form__rows">
+    </p> : null}
+    {!query.isError && query.data ? <div className="sli-ds-form__rows">
       <div className="sli-ds-form__inline-row" data-testid="backup-settings-row">
         <label className="sli-ds-field" data-grow>{t("backupSettings.path")}
           <input type="text" value={fields.path} readOnly={disabled} onChange={event => onChange("path", event.target.value)}

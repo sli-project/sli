@@ -1,4 +1,4 @@
-"""Root coordinator for optional, separately stored native recovery sets."""
+"""Root coordinator for native recovery sets."""
 from __future__ import annotations
 
 import json
@@ -23,6 +23,7 @@ POLICY = Path("/etc/sli/backup-settings.json")
 STATUS = Path("/var/lib/sli/backup-status/settings.json")
 SOCKET = Path("/run/sli/backup-settings/control.sock")
 ARCHIVES = "sli-regular-backups"
+DEFAULT_PATH = (native_backup.ROOT.parent / ARCHIVES).as_posix()
 BACKUP_UNIT = "sli-backup.service"
 MANUAL_RUN = SOCKET.with_name("manual-run.json")
 LIST_LIMIT = 20
@@ -87,6 +88,8 @@ def valid_schedule(time, copies):
 
 
 def canonical_path(value):
+    if value == DEFAULT_PATH:
+        return Path(DEFAULT_PATH)
     try:
         require(isinstance(value, str) and len(value.encode("utf-8")) <= 4096, "native_backup_root_invalid")
         clickhouse.backup_root_path(value)
@@ -183,7 +186,7 @@ def apply_policy_schedule(state):
         timer_command("restart")
 
 
-def mount_identity(path):
+def mount_identity(path, *, allow_root=False):
     try:
         result = subprocess.run(["/usr/bin/findmnt", "--json", "--target", str(path),
                                  "--output", "UUID,TARGET,FSROOT,OPTIONS"],
@@ -192,42 +195,59 @@ def mount_identity(path):
         row, = json.loads(result.stdout)["filesystems"]
         identity = {key: row[key] for key in IDENTITY_KEYS}
         require(all(isinstance(value, str) and value for value in identity.values())
-                and identity["target"] != "/" and path.is_relative_to(identity["target"])
+                and (allow_root or identity["target"] != "/") and path.is_relative_to(identity["target"])
                 and "rw" in row["options"].split(","), "native_backup_root_mount_mismatch")
         return identity
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         raise SettingsError("native_backup_root_mount_mismatch") from None
 
 
-def storage_identity(value, *, capacity=False):
+def archive_root(path):
+    return path if path == Path(DEFAULT_PATH) else path / ARCHIVES
+
+
+def allows_local_copy(state):
+    return not state["enabled"] and state["path"] == DEFAULT_PATH
+
+
+def storage_identity(value, *, capacity=False, allow_local=False, create=False):
     path = canonical_path(value)
     machine = native_host.Host()
-    archives = path / ARCHIVES
+    archives = archive_root(path)
+    local = allow_local and value == DEFAULT_PATH
     try:
+        site_root = clickhouse.site_configuration().get("backup_root")
+        if value == DEFAULT_PATH:
+            if site_root:
+                require(machine.backup_mounted(Path(site_root), path.parent), "native_backup_root_mount_mismatch")
+            if create:
+                machine.backup_trusted(path.parent)
+                native_runtime.ensure_directory(path, 0o700)
         machine.backup_trusted(path)
         require(path.is_dir(), "native_backup_root_invalid")
-        pgdata = Path(native_host.POSTGRES_DATA_DIRECTORY)
-        database_paths = [Path(native_host.MOUNT)]
-        database_paths.extend(item for item in (pgdata, pgdata / "pg_wal") if item.exists() or item.is_symlink())
-        tablespaces = pgdata / "pg_tblspc"
-        if tablespaces.is_dir():
-            database_paths.extend(tablespaces.iterdir())
-        native_backup.require_separate_disk(path, database_paths)
+        if not local:
+            pgdata = Path(native_host.POSTGRES_DATA_DIRECTORY)
+            database_paths = [Path(native_host.MOUNT)]
+            database_paths.extend(item for item in (pgdata, pgdata / "pg_wal") if item.exists() or item.is_symlink())
+            tablespaces = pgdata / "pg_tblspc"
+            if tablespaces.is_dir():
+                database_paths.extend(tablespaces.iterdir())
+            native_backup.require_separate_disk(path, database_paths)
         # A bind mount can use a different name for the canonical recovery tree.
-        site_root = clickhouse.site_configuration().get("backup_root")
         if site_root:
             require(not path.is_relative_to(Path(site_root) / native_backup.ROOT.name),
                     "native_backup_root_invalid")
         require(not any(item.exists() and item.samefile(native_backup.ROOT)
                         for item in (path, *path.parents) if native_backup.ROOT.is_dir()),
                 "native_backup_root_invalid")
-        identity = mount_identity(path)
+        identity = mount_identity(path, allow_root=local)
         if archives.is_symlink() or archives.exists():
             machine.backup_trusted(archives)
             require(archives.is_dir() and not archives.stat().st_mode & 0o077,
                     "native_backup_root_untrusted")
-            require(mount_identity(archives) == identity and archives.stat().st_dev == path.stat().st_dev,
-                    "native_backup_root_mount_mismatch")
+            if archives != path:
+                require(mount_identity(archives) == identity and archives.stat().st_dev == path.stat().st_dev,
+                        "native_backup_root_mount_mismatch")
         if capacity:
             machine.require_backup_capacity(path, archives)
         return identity
@@ -235,13 +255,15 @@ def storage_identity(value, *, capacity=False):
         raise SettingsError("native_backup_root_invalid") from None
 
 
+def needs_default(state):
+    return state["identity"] is None and state["path"] in (None, DEFAULT_PATH)
+
+
 def load_or_migrate():
-    """Caller holds the backup/upgrade lock during a legacy policy adoption."""
+    """Caller holds the backup/upgrade lock while initializing the policy."""
     current = read_policy()
-    if current is not None:
-        return current
-    state = initial_policy()
-    if native_install.backup_schedule() in native_install.ENABLED_BACKUP_SCHEDULES:
+    state = current.copy() if current is not None else initial_policy()
+    if current is None and native_install.backup_schedule() in native_install.ENABLED_BACKUP_SCHEDULES:
         path = clickhouse.site_configuration().get("backup_root")
         if path is not None:
             try:
@@ -254,7 +276,12 @@ def load_or_migrate():
             apply_schedule(False)
         if state["path"] is not None:
             state["revision"] = secrets.token_hex(16)
-    save_policy(state)
+    if needs_default(state):
+        state["path"] = DEFAULT_PATH
+        with suppress(OSError, RuntimeError):
+            state["identity"] = storage_identity(DEFAULT_PATH, allow_local=True, create=True)
+    if state != current:
+        save_policy(state)
     return state
 
 
@@ -271,7 +298,7 @@ def operation():
 def bootstrap():
     try:
         state = read_policy()
-        if state is None:
+        if state is None or needs_default(state):
             with operation():
                 state = load_or_migrate()
                 if write_schedule(state["time"]) and state["enabled"]:
@@ -280,19 +307,17 @@ def bootstrap():
             publish_storage_path(state)
             if write_schedule(state["time"]) and state["enabled"]:
                 timer_command("try-restart")
-        return True
+        return not needs_default(state)
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
         return False
 
 
 def response(state):
-    status = "unconfigured"
-    if state["path"] is not None:
-        status = "unavailable"
-        if state["identity"] is not None:
-            with suppress(RuntimeError):
-                if storage_identity(state["path"]) == state["identity"]:
-                    status = "ready"
+    status = "unavailable"
+    if state["path"] is not None and state["identity"] is not None:
+        with suppress(RuntimeError):
+            if storage_identity(state["path"], allow_local=allows_local_copy(state)) == state["identity"]:
+                status = "ready"
     return {"ok": True, "enabled": state["enabled"], "path": state["path"],
             "revision": state["revision"], "storage_status": status,
             "time": state["time"], "copies": state["copies"]}
@@ -305,7 +330,7 @@ def update(state, request):
         path = state["path"]
     identity = state["identity"]
     if enabled or path != state["path"]:
-        identity = storage_identity(path, capacity=enabled)
+        identity = storage_identity(path, capacity=enabled, allow_local=path == DEFAULT_PATH and not enabled)
         if path == state["path"] and state["identity"] is not None:
             require(identity == state["identity"], "native_backup_root_mount_mismatch")
     updated = dict(state, enabled=enabled, path=path, identity=identity, revision=secrets.token_hex(16),
@@ -402,7 +427,8 @@ def run_backup():
     with operation():
         state = read_policy() or initial_policy()
         require(state["path"] is not None, "native_backup_storage_unconfigured")
-        require(state["identity"] is not None and storage_identity(state["path"]) == state["identity"],
+        require(state["identity"] is not None
+                and storage_identity(state["path"], allow_local=allows_local_copy(state)) == state["identity"],
                 "native_backup_root_mount_mismatch")
         require(not unit_running(capture_unit_state()), "native_backup_running")
         started = backup.utc_now().isoformat()
@@ -523,7 +549,7 @@ def list_backups():
     items, error, storage_error = [], None, None
     if state["identity"] is not None:
         try:
-            with selected_storage(state) as (root, check):
+            with selected_storage(state, allow_local=True) as (root, check):
                 if root.exists():
                     items, error = archive_list(root)
                 check()
@@ -653,11 +679,13 @@ def serve():
 
 
 @contextmanager
-def selected_storage(state, *, create=False):
+def selected_storage(state, *, create=False, allow_local=False):
     path = canonical_path(state["path"])
+    local = (create or allow_local) and allows_local_copy(state)
 
     def check():
-        require(storage_identity(state["path"]) == state["identity"], "native_backup_root_mount_mismatch")
+        require(storage_identity(state["path"], allow_local=local) == state["identity"],
+                "native_backup_root_mount_mismatch")
 
     check()
     # Pin the mount during the job so it cannot be normally unmounted between
@@ -666,7 +694,7 @@ def selected_storage(state, *, create=False):
     try:
         check()
         require(os.fstat(descriptor).st_dev == path.stat().st_dev, "native_backup_root_mount_mismatch")
-        archives = path / ARCHIVES
+        archives = archive_root(path)
         if create:
             archives.mkdir(mode=0o700, exist_ok=True)
             check()
