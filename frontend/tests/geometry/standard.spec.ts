@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { createTableViewFixture } from '../table-view-fixture';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import type { ReportColumnDto, ReportDefinitionDto, ReportResultDto } from '../../src/api/report-v2-types';
 
 // Promote a screen only after all checks pass. Keep failures visible in the
@@ -105,7 +106,7 @@ function resultFor(definition: ReportDefinitionDto, count = 60): ReportResultDto
 }
 
 async function installStandardFixtures(page: Page, count = 60, firstProblemEvidence = 1, preferences: {
-  locale: string; theme: string; computerObjects?: boolean; settings?: boolean; problemsStart?: boolean;
+  locale: string; theme: string; computerObjects?: boolean; settings?: boolean; problemsStart?: boolean; systemStatus?: boolean;
 } = { locale: 'ru', theme: 'light' }) {
   const unexpected: string[] = [];
   const tableView = createTableViewFixture();
@@ -135,6 +136,21 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
         ...(preferences.computerObjects ? ['objects.computers'] : [])],
       reports: [...screens.map(({ key }) => ({ report_key: key, allowed: true })), { report_key: 'ad.computer-logons', allowed: true }] };
     else if (pathname === '/api/v2/reports') body = { contract_id: 'sli.report-catalog.v2', navigation, items: [] };
+    else if (pathname === '/api/diagnostics/overview') body = {
+      status: 'ok', release_metadata: { release_tag: '26.0.385-0123456789ab', installed_at_utc: observed },
+    };
+    else if (pathname === '/api/v1/operations/overview') body = searchParams.get('view') === 'storage'
+      ? { storage: { places: [
+        { place: 'database', path: '/fixture/pgdata', free_bytes: 3 * 1024 ** 3, total_bytes: 5 * 1024 ** 3, forecast_days: 12 },
+        { place: 'inbox', path: '/fixture/inbox', free_bytes: 12 * 1024 ** 3, total_bytes: 20 * 1024 ** 3, forecast_days: null },
+      ] } } : { generated_at_utc: observed, workers: { status: 'ok', items: [
+        { worker_name: 'semantic', state: 'active', status: 'running', started_at: observed },
+        { worker_name: 'notification_delivery', state: 'active', status: 'running', started_at: observed },
+      ] } };
+    else if (pathname === '/api/v1/operations/security-log-full') body = { items: [] };
+    else if (pathname === '/api/v1/notification-channels/workspace') body = {
+      can_configure: false, channels: [{ kind: 'telegram', enabled: true, last_accepted_at: observed }],
+    };
     else if (pathname === '/api/v1/overview') body = { collection_freshness: { state: 'partial' } };
     else if (pathname === '/api/v1/home/summary' && searchParams.get('section') === 'trend') {
       const from = '2026-11-04T00:00:00Z', to = '2026-11-11T00:00:00Z';
@@ -161,6 +177,18 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
     else if (preferences.settings && pathname === '/api/plugins/sli.ad/settings') body = {
       plugin_id: 'sli.ad', schema: adSettings.settings, rules: adSettings.rules, sources: {},
       values: Object.fromEntries(Object.entries(adSettings.settings.properties).map(([key, node]) => [key, (node as { default: unknown }).default])),
+    };
+    else if (preferences.systemStatus && pathname === '/api/v1/setup/status') body = {
+      sources: [], domains: [], domain_controllers: [],
+      agent_collection: { state: 'current', checked_at_utc: observed, active_agents: 1, current_agents: 1, connected_domain_controllers: 1,
+        items: [{ id: '00000000-0000-4000-8000-000000000001', host_id: '00000000-0000-4000-8000-000000000002',
+          name: 'dc01.example.test', domains: ['example.test'], state: 'current', connection: 'online',
+          last_seen: observed, last_packet_at: observed, href: '/app/agents', policy_revision: 1, applied_policy_revision: 1,
+          modules: [{ module_id: 'sli.windows.ad-dc', channels: [
+            { channel: 'Security', state: 'current', last_packet_at: observed, last_import_at: observed },
+          ] }],
+        }],
+      },
     };
     else if (preferences.settings && pathname === '/api/v1/setup/status') body = { sources: [], domains: [], domain_controllers: [] };
     else if (preferences.settings && pathname === '/api/v1/setup/domains') body = { items: [{ fqdn: 'example.test' }] };
@@ -275,6 +303,76 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
   });
   return { unexpected, servedData, decisions };
 }
+
+test.describe('author footer at 1456px', () => {
+  test.use({ viewport: { width: 1456, height: 900 } });
+
+  for (const [path, screenshot] of [
+    ['/app/report/security.problems', 'problems-footer.png'],
+    ['/app/admin/status', 'system-status-footer.png'],
+    ['/login', 'sign-in-footer.png'],
+  ] as const) {
+    test(`fits at the end of ${path}`, async ({ page }, info) => {
+      const signIn = path === '/login';
+      const systemStatus = path === '/app/admin/status';
+      const { unexpected } = await installStandardFixtures(page, 25, 1, {
+        locale: 'ru', theme: 'light', settings: systemStatus, systemStatus,
+      });
+      if (signIn) {
+        const files = new Map([
+          ['/login', 'login.html'],
+          ['/sli-login.js', 'sli-login.js'],
+          ['/sli-login.css', 'sli-login.css'],
+          ...['sli-logo', 'feature-eye', 'feature-brain', 'feature-shield', 'collector-server']
+            .map(name => [`/assets/sli-login/${name}.svg`, `assets/sli-login/${name}.svg`] as const),
+        ]);
+        await page.route(url => files.has(url.pathname), route => route.fulfill({
+          path: fileURLToPath(new URL(`../../../web/app/${files.get(new URL(route.request().url()).pathname)}`, import.meta.url)),
+        }));
+        await page.route(url => url.pathname.startsWith('/api/'), route => {
+          unexpected.push(route.request().url());
+          return route.abort();
+        });
+      }
+      await page.goto(path);
+      const column = page.locator(signIn ? 'main' : 'main .sli-ds-shell__content');
+      const footer = column.locator(':scope > footer');
+      await expect(footer).toHaveText(signIn ? '© 2026 Суворов И.' : 'SLI 26.0.385 · © 2026 Суворов И.', { timeout: 30_000 });
+      await expect(footer.getByRole('link', { name: 'Суворов И.' })).toHaveAttribute('href', 'mailto:suvorov2013@gmail.com');
+      const rows = column.locator('table tbody tr');
+      if (!signIn) {
+        await expect(rows.first()).toBeVisible();
+        if (!systemStatus) await column.locator('table').first().locator('tbody tr').last().scrollIntoViewIfNeeded();
+        await rows.last().scrollIntoViewIfNeeded();
+      }
+      const geometry = await footer.evaluate(element => {
+        const bounds = element.getBoundingClientRect();
+        const columnBounds = element.parentElement!.getBoundingClientRect();
+        const rowBottom = Math.max(0, ...Array.from(element.parentElement!.querySelectorAll('table tbody tr'), row =>
+          Math.min(row.getBoundingClientRect().bottom, row.closest('.sli-ds-table__scroll')?.getBoundingClientRect().bottom ?? Infinity)));
+        return {
+          height: bounds.height,
+          insideColumn: bounds.left >= columnBounds.left && bounds.right <= columnBounds.right,
+          gapAfterTableRows: bounds.top - rowBottom,
+          viewport: innerWidth,
+          document: document.documentElement.scrollWidth,
+        };
+      });
+      expect(geometry.height).toBeGreaterThan(0);
+      expect(geometry.height).toBeLessThanOrEqual(24);
+      expect(geometry.insideColumn).toBe(true);
+      expect(geometry.gapAfterTableRows).toBeGreaterThanOrEqual(0);
+      expect(geometry.document).toBe(geometry.viewport);
+      expect(unexpected).toEqual([]);
+      const screenshotPath = info.outputPath(screenshot);
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+      await expect(footer).toBeInViewport();
+      await page.screenshot({ path: screenshotPath, fullPage: signIn, animations: 'disabled' });
+      await info.attach(screenshot, { path: screenshotPath, contentType: 'image/png' });
+      await info.attach('footer-geometry', { body: JSON.stringify(geometry), contentType: 'application/json' });
+    });
+  }
+});
 
 async function measureStandard(page: Page) {
   return page.locator('main').evaluate(main => {

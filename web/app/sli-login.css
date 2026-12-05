@@ -16,6 +16,9 @@
   --sli-text: #f7f9fd;
   --sli-text-secondary: #c8cdd7;
   --sli-text-muted: #8d96a9;
+  --sli-text-xs: 12px;
+  --sli-leading: 1.35;
+  --sli-space-3: 12px;
   --sli-error: #ff91a8;
   --sli-success: #63e6b5;
   --sli-border: rgba(20, 131, 255, 0.74);
@@ -119,7 +122,7 @@ button {
 .sli-shell {
   position: relative;
   width: min(1880px, calc(100% - 60px));
-  min-height: 100svh;
+  min-height: calc(100svh - var(--sli-text-xs) * var(--sli-leading) - var(--sli-space-3));
   margin: 0 auto;
   padding: clamp(56px, 7vh, 78px) 0;
   display: grid;
@@ -127,6 +130,18 @@ button {
   grid-template-rows: auto 1fr;
   column-gap: 42px;
   align-items: start;
+}
+
+.sli-page-footer {
+  margin-block-end: var(--sli-space-3);
+  color: var(--sli-text-muted);
+  font-size: var(--sli-text-xs);
+  line-height: var(--sli-leading);
+  text-align: center;
+}
+
+.sli-page-footer a {
+  color: inherit;
 }
 
 .sli-brand {
