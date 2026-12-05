@@ -52,7 +52,7 @@ public static class WorkspaceEndpoints
                             var health = await new AgentCollectionOverview(rows).ReadAsync(ct);
                             await DomainHttp.WriteAsync(context, new { api_version = "v1", agent_collection = health }, 200, ct);
                         }
-                        else await DomainHttp.WriteAsync(context, await new WorkspaceOverview(rows, context.RequestServices.GetRequiredService<DashboardSnapshotReader>(), context.RequestServices.GetService<IConfiguration>()).ReadAsync(context.Request.Query, ct), 200, ct);
+                        else await DomainHttp.WriteAsync(context, new { error = "not_found" }, 404, ct);
                         return;
                     }
                     await DomainHttp.WriteAsync(context, await new WorkspaceReportCatalog(rows, catalog,

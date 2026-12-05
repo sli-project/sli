@@ -384,7 +384,7 @@ public sealed class ReadSqlPostgresTests(ITestOutputHelper output)
                 statuses[status] = statuses.GetValueOrDefault(status) + 1;
                 string? errorCode = response.Content.Headers.ContentType?.MediaType == "application/json" ? (JsonNode.Parse(body) as JsonObject)?["error"]?.ToString() : null;
                 output.WriteLine($"GET {path}: {status} {errorCode}");
-                if (path is "/api/role-views" or "/api/v2/reports/events.journal/export.csv" or "/api/v2/reports/security.events.chains/export.csv"
+                if (path is "/api/v2/reports/events.journal/export.csv" or "/api/v2/reports/security.events.chains/export.csv"
                     || path.StartsWith("/api/v2/reports/security.events.chains/", StringComparison.Ordinal) && path.Contains("&tab=", StringComparison.Ordinal))
                     if (status != 200) failures.Add($"{path}: expected working read, got {status} {body}");
                 if ((path is "/api/v1/admin/backups" or "/api/v1/operations/backups") &&

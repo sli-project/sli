@@ -239,7 +239,7 @@ public sealed class CollectorCursorContractTests
         })]);
         var caps = new CapabilityComposer().Compose(facts);
         var access = new AccessReadEvaluation(facts,caps,new ReportEligibility().Compose(facts,caps));
-        var reader = new WorkspaceCompatibilityReader(new RecentRows(timeout),new ConfigurationBuilder().Build(),null!,null!,null!);
+        var reader = new WorkspaceCompatibilityReader(new RecentRows(timeout),new ConfigurationBuilder().Build(),null!,null!);
         var result = await reader.ReadAsync("/api/v1/workspace",new QueryCollection(),new Principal("session",1,"platform-owner"),access,TestContext.Current.CancellationToken);
         Assert.Equal(expected,result["recent_objects_state"]!.ToString()); Assert.Equal("available",result["state"]!.ToString());
         Assert.NotEmpty(result["reports"]!.AsArray()); Assert.NotNull(result["composition"]);

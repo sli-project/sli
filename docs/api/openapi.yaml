@@ -445,20 +445,6 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
       x-sli-capability: operations.view
-  /api/dashboard/snapshot:
-    get:
-      operationId: get_api_dashboard_snapshot
-      tags:
-      - dashboard
-      summary: 'Read: dashboard snapshot'
-      responses:
-        '200':
-          description: TODO schema
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-      x-sli-capability: workspace.view
   /api/db/status:
     get:
       operationId: get_api_db_status
@@ -864,20 +850,6 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
       x-sli-capability: reports.catalog
-  /api/role-views:
-    get:
-      operationId: get_api_role_views
-      tags:
-      - role-views
-      summary: 'Read: role views'
-      responses:
-        '200':
-          description: TODO schema
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-      x-sli-capability: workspace.view
   /api/runtime/status:
     get:
       operationId: get_api_runtime_status

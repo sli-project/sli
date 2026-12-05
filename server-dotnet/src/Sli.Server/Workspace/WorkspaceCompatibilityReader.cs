@@ -9,18 +9,15 @@ using Sli.Server.Reporting;
 namespace Sli.Server.Workspace;
 
 public sealed class WorkspaceCompatibilityReader(IWorkspaceRows rows, IConfiguration configuration, ReportRunner runner,
-    DashboardSnapshotReader dashboard, LegacyInvestigationReader investigation) : IWorkspaceCompatibilityReader
+    LegacyInvestigationReader investigation) : IWorkspaceCompatibilityReader
 {
     public Task<JsonObject> ReadAsync(string path, IQueryCollection query, Principal principal, AccessReadEvaluation access, CancellationToken ct) => path switch {
         "/api/ui/navigation" => Task.FromResult(LegacyWorkspaceModels.Navigation(configuration)),
         "/api/v1/ui/route-parity" => Task.FromResult(LegacyWorkspaceModels.Parity()),
         "/api/v1/workspace" => Workspace(principal, access, ct),
-        "/api/dashboard/snapshot" => dashboard.ReadAsync(LegacyQuery.First(query, "force")?.ToLowerInvariant() is "1" or "true" or "yes", ct),
-        "/api/role-views" => RoleViews(ct),
         "/api/investigation/workspace" => investigation.ReadAsync(query, ct),
         _ => throw new LegacyInputException("not_found", 404)
     };
-    private Task<JsonObject> RoleViews(CancellationToken ct) => dashboard.ReadRoleViewsAsync(ct);
     private async Task<JsonObject> Workspace(Principal principal, AccessReadEvaluation access, CancellationToken ct) {
         var projection = JsonSerializer.SerializeToNode(AccessReadProjection.Compose(principal, access.Facts, access.Capabilities, access.Reports, false))!.AsObject();
         // The optional-auth local operator has no persisted identity in the Python contract.
