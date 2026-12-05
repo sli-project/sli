@@ -1076,10 +1076,21 @@ for (const locale of ['ru', 'en'] as const) {
       } }));
       await page.goto(`/app/admin/plugins/${id}?tab=rules`);
       const panel = page.getByRole('tabpanel');
+      await panel.waitFor({ timeout: 15_000 });
       const rows = panel.getByRole('listitem');
       const save = panel.getByRole('button', { name: locale === 'ru' ? 'Сохранить' : 'Save', exact: true });
       await expect(rows.first()).toBeVisible();
-      if (id === 'sli.ad') await expect(panel.getByRole('link', { name: /2$/ })).toBeVisible();
+      if (id === 'sli.ad') {
+        const spray = rows.filter({ has: page.getByRole('switch', {
+          name: locale === 'ru' ? 'Перебор паролей по разным учётным записям' : 'Password guessing across accounts',
+          exact: true,
+        }) });
+        const problems = spray.getByRole('link', {
+          name: locale === 'ru' ? 'Открытых проблем: 2' : 'Open problems: 2', exact: true,
+        });
+        await expect(problems).toBeVisible();
+        await expect(problems).toHaveAttribute('href', /[?&]rule_code=semantic\.qw\.password-spray&/);
+      }
       if (id === 'sli.file-audit') await expect(panel.getByRole('link', { name: /09:00–18:00/ })).toBeVisible();
       for (const state of ['normal', 'changed']) {
         if (state === 'changed') await edit();

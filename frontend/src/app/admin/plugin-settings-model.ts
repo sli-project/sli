@@ -36,7 +36,14 @@ export const checkSentences: Record<string, CheckSentence> = {
   "file-audit.mass-delete": { sentence: "pluginPage.checks.file.massDelete", fields: {} },
 };
 
-export const liveSprayRule = "semantic.qw.password-spray";
+export const livePasswordChecks = [
+  { code: "semantic.qw.password-spray", sentence: "pluginPage.checks.liveSpray", label: "pluginPage.checks.liveSprayLabel" },
+  { code: "semantic.qw.password-brute-force", sentence: "pluginPage.checks.liveBrute", label: "pluginPage.checks.liveBruteLabel" },
+] as const;
+
+export function problemRuleCode(ruleId: string) {
+  return ruleId === "file-audit.broad-write" ? "semantic.qw.file-acl-broad-write" : ruleId;
+}
 
 export function scheduleLabel(schedule: Pick<WorkingTime, "weekdays" | "start" | "end">) {
   const days = schedule.weekdays.slice().sort((a, b) => a - b);

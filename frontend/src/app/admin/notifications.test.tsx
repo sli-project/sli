@@ -365,7 +365,9 @@ afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); vi.clearAllM
 it.each(["ru", "en"] as const)("shows email configuration before the first delivery (%s)", async (locale) => {
   setLocale(locale); mount();
   expect(await screen.findByText(t("notify.configured"))).toBeTruthy();
-  expect(screen.getByText(t("notify.noAcceptedDelivery"))).toBeTruthy();
+  const table = screen.getByRole("table");
+  const last = within(table).getByRole("columnheader", { name: t("notify.lastDelivery") }) as HTMLTableCellElement;
+  expect(table.querySelector("tbody tr")?.children[last.cellIndex].textContent).toBe("—");
   expect(screen.queryByRole("columnheader", { name: t("notify.destination") })).toBeNull();
 });
 

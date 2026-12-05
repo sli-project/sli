@@ -10,7 +10,7 @@ import { formatNumber } from "../../shared/format";
 import { useTimeZone } from "../App";
 import { selectedDomain } from "../domain-navigation";
 import { PluginCheckExclusions } from "./plugin-check-exclusions";
-import { adExceptionsKey, checkSentences, fileExceptionsKey, liveSprayRule, scheduleLabel, validSetting,
+import { adExceptionsKey, checkSentences, fileExceptionsKey, livePasswordChecks, problemRuleCode, scheduleLabel, validSetting,
   workstationLogonPolicy, workstationLogonPolicyKey } from "./plugin-settings-model";
 import { WorkstationRule } from "./plugin-workstation-rule";
 import { effectiveWorkingTime, workingTimeHref, workingTimeKey } from "./working-time";
@@ -140,13 +140,13 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
           const ruleFields = Object.values(sentence?.fields ?? {})
             .filter(key => rule.settings.includes(key) && properties[key] && !properties[key]["x-secret"]);
           return <Fragment key={rule.rule_id}>
-            {ad && rule.rule_id === "distributed_password_spray" ?
-              <div role="listitem" className="sli-ds-form__check">
-                <span>{t("pluginPage.checks.liveSpray")}</span>
+            {ad && rule.rule_id === "distributed_password_spray" ? livePasswordChecks.map(check =>
+              <div key={check.code} role="listitem" className="sli-ds-form__check">
+                <span>{t(check.sentence)}</span>
                 <span/>
-                <span>{enabled && active ? <OpenProblems ruleCode={liveSprayRule} timeZone={timeZone}/> : null}</span>
-                <Switch label={t("pluginPage.checks.liveSprayLabel")} checked={enabled} disabled/>
-              </div> : null}
+                <span>{enabled && active ? <OpenProblems ruleCode={check.code} timeZone={timeZone}/> : null}</span>
+                <Switch label={t(check.label)} checked={enabled} disabled/>
+              </div>) : null}
             <div role="listitem" className="sli-ds-form__check">
               <div>
                 {scoped ? <WorkstationRule node={properties[workstationLogonPolicyKey]} value={current(workstationLogonPolicyKey)}
@@ -161,7 +161,8 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
                 {rule.core_settings.includes(workingTimeKey) || scoped && !configured ? <WorkingHours active={active}/> : null}
               </div>
               <div className="sli-ds-form__resets">{resetFields(ruleFields)}</div>
-              <span/>
+              <span>{enabled && active && (ad || fileAudit || workstation)
+                ? <OpenProblems ruleCode={problemRuleCode(rule.rule_id)} timeZone={timeZone}/> : null}</span>
               <Switch label={name} checked={ruleEnabled} disabled={disabled || !scoped}
                 onChange={scoped ? next => {
                   if (next || window.confirm(t("pluginPage.confirmDisable", { name }))) {
@@ -206,8 +207,10 @@ function OpenProblems({ ruleCode, timeZone }: { ruleCode: string; timeZone: stri
     queryFn: ({ signal }) => api.reportV2Data("security.problems", params, signal),
   });
   const data = query.data;
-  return data && (data.state === "ok" || data.state === "empty") && typeof data.filtered_count === "number"
-    ? <a href={`/app/report/security.problems?${route}`}>{t("pluginPage.checks.openProblems", { count: formatNumber(data.filtered_count) })}</a> : null;
+  if (!data || (data.state !== "ok" && data.state !== "empty") || typeof data.filtered_count !== "number") return null;
+  const label = t("pluginPage.checks.openProblems", { count: formatNumber(data.filtered_count) });
+  return data.filtered_count === 0 ? <span className="sli-ds-muted">{label}</span>
+    : <a href={`/app/report/security.problems?${route}`}>{label}</a>;
 }
 
 function WorkingHours({ active }: { active: boolean }) {
