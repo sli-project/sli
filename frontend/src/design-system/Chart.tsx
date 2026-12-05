@@ -44,7 +44,7 @@ export function chartIsEmpty(spec: ChartSpec): boolean {
 }
 
 /** Builds the ECharts option from a spec; pure so it can be unit-tested. */
-export function buildChartOption(spec: ChartSpec, colors: { text: string; muted: string; grid: string; palette: string[]; accent: string; surface: string; danger?: string; warning?: string; severity?: string[] }, timeZone?: string, emptyValue?: string): EChartsCoreOption {
+export function buildChartOption(spec: ChartSpec, colors: { text: string; muted: string; grid: string; palette: string[]; accent: string; surface: string; danger?: string; warning?: string; severity?: string[]; bucketDimOpacity?: number }, timeZone?: string, emptyValue?: string): EChartsCoreOption {
   const base = {
     color: colors.palette,
     textStyle: { color: colors.text, fontFamily: "inherit" },
@@ -87,25 +87,38 @@ export function buildChartOption(spec: ChartSpec, colors: { text: string; muted:
   if (spec.buckets) {
     const { labels, totals, critical, selected, bySeverity } = spec.buckets;
     const palette = (bySeverity ? colors.severity : undefined) ?? colors.palette;
-    const grid = { left: 36, right: 12, top: 40, bottom: 24, containLabel: false };
+    const grid = { left: 36, right: 12, top: 36, bottom: 20, containLabel: false };
     const plotHeight = 140 - grid.top - grid.bottom;
-    const maximum = Math.max(1, ...totals);
-    const magnitude = 10 ** Math.floor(Math.log10(maximum));
-    const max = Math.ceil(maximum / magnitude * 1.5) * magnitude;
-    // ECharts stacks the original values, so floor the segment before it computes the stack.
-    const floor = 4 * max / plotHeight;
-    const values = spec.series.map(({ points }) => points.map(({ y }) => y ? Math.max(y, floor) : 0));
+    const steps = 5;
+    let maximum = Math.max(1, ...totals);
+    let interval: number;
+    let max: number;
+    let values: number[][];
+    let stackHeights: number[];
+    do {
+      const step = Math.max(1, maximum / steps);
+      const magnitude = 10 ** Math.floor(Math.log10(step));
+      interval = Math.ceil([1, 2, 2.5, 5, 10].map((factor) => factor * magnitude).find((candidate) => candidate >= step)!);
+      max = interval * steps;
+      // Floor small segments before stacking so they remain visible and clickable.
+      const floor = 4 * max / plotHeight;
+      values = spec.series.map(({ points }) => points.map(({ y }) => y ? Math.max(y, floor) : 0));
+      stackHeights = totals.map((_, index) => values.reduce((sum, series) => sum + series[index], 0));
+      maximum = Math.max(...stackHeights);
+    } while (maximum > max);
     return {
       ...base, color: palette, grid,
       legend: { ...legend, show: true, type: "scroll", top: 0, textStyle: { color: colors.muted },
         data: spec.series.map(({ name }) => ({ name, icon: "rect" })), selectedMode: false },
       xAxis: { type: "category", data: labels, ...axisStyle, triggerEvent: true },
-      yAxis: { type: "value", ...axisStyle, max, minInterval: 1, splitNumber: 3 },
+      yAxis: { type: "value", ...axisStyle, min: 0, max, interval,
+        axisLabel: { ...axisStyle.axisLabel, showMinLabel: false, lineHeight: 16 } },
       series: [...spec.series.map(({ name, points }, seriesIndex) => ({
         type: "bar", name, stack: "total", barMaxWidth: 32, barMinHeight: 4,
         data: points.map(({ y }, index) => y ? { value: values[seriesIndex][index],
           tooltip: { valueFormatter: () => formatNumber(y) },
-          itemStyle: index === selected ? { borderColor: colors.text, borderWidth: 1 } : undefined,
+          itemStyle: selected < 0 ? undefined : index === selected
+            ? { borderColor: colors.text, borderWidth: 1 } : { opacity: colors.bucketDimOpacity },
         } : null),
       })), {
         type: "scatter", z: 5, symbolSize: 1, itemStyle: { color: "transparent" }, tooltip: { show: false },
@@ -118,7 +131,7 @@ export function buildChartOption(spec: ChartSpec, colors: { text: string; muted:
           },
         },
         labelLayout: { hideOverlap: true },
-        data: totals.map((_, index) => values.reduce((sum, series) => sum + series[index], 0)),
+        data: stackHeights,
       }],
     };
   }
@@ -205,11 +218,16 @@ export function Chart({ title, spec, height = 280, emptyValue, onBucketClick }: 
 
   useEffect(() => {
     if (empty || !host.current) return;
-    const instance = echarts.init(host.current, undefined, { renderer: "svg" });
+    const element = host.current;
+    const instance = echarts.init(element, undefined, { renderer: "svg" });
     const render = () => {
       const colors = currentColors();
-      if (spec.kind === "timeseries" && spec.buckets) colors.palette = [0, 1, 3, 5, 6, 7].map((index) => colors.palette[index]);
-      instance.setOption(buildChartOption(spec, colors, timeZone, emptyValue), true);
+      const bucketChart = spec.kind === "timeseries" && spec.buckets;
+      if (bucketChart) colors.palette = [0, 1, 3, 5, 6, 7].map((index) => colors.palette[index]);
+      const bucketDimOpacity = bucketChart
+        ? parseFloat(getComputedStyle(element).getPropertyValue("--sli-trend-dim-opacity")) : NaN;
+      instance.setOption(buildChartOption(spec, { ...colors, bucketDimOpacity: Number.isFinite(bucketDimOpacity) ? bucketDimOpacity : undefined },
+        timeZone, emptyValue), true);
     };
     render();
     if (spec.kind === "timeseries" && spec.buckets) instance.getZr().on("click", ({ offsetX, offsetY }) => {
