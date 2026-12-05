@@ -24,9 +24,10 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
 
     private sealed record Measurement(string Statement, long Blocks, double Milliseconds, string[] Indexes);
 
-    private sealed class PlannedConnections(SqlPostgresFixture fixture, bool nested = false) : IPostgresConnectionFactory
+    private sealed class PlannedConnections(SqlPostgresFixture fixture, bool nested = false, bool trace = false) : IPostgresConnectionFactory
     {
         internal List<JsonObject> Statements { get; } = [];
+        internal List<(string Sql, double Milliseconds)> Commands { get; } = [];
 
         public async Task<NpgsqlConnection> OpenAsync(CancellationToken ct)
         {
@@ -42,6 +43,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
                     set auto_explain.log_level='notice';
                     set auto_explain.log_nested_statements={(nested ? "on" : "off")};
                     set auto_explain.log_min_duration=0;
+                    {(trace ? "set client_min_messages=log; set log_parameter_max_length=0; set log_min_duration_statement=0;" : "")}
                     set session authorization adlog_user;
                     """, ct);
                 db.Notice += (_, args) =>
@@ -56,6 +58,14 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
                         statement["Execution Time"] = double.Parse(message[10..message.IndexOf(" ms", StringComparison.Ordinal)],
                             CultureInfo.InvariantCulture);
                         Statements.Add(statement);
+                    }
+                    else if (trace && message.StartsWith("duration:", StringComparison.Ordinal))
+                    {
+                        int milliseconds = message.IndexOf(" ms", StringComparison.Ordinal);
+                        string command = message[(milliseconds + 3)..].TrimStart();
+                        if (command.StartsWith("execute ", StringComparison.Ordinal) || command.StartsWith("statement:", StringComparison.Ordinal))
+                            Commands.Add((command[(command.IndexOf(':') + 1)..].TrimStart(),
+                                double.Parse(message[10..milliseconds], CultureInfo.InvariantCulture)));
                     }
                 };
                 return db;
@@ -135,6 +145,219 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
     private const string Explain = "explain (analyze, buffers, timing off, serialize text, format json) ";
     private static readonly (string Label, int Hours)[] Periods = [("2 h", 2), ("24 h", 24), ("7 d", 168)];
     private static readonly JournalOptions Options = new(true, null, null, "all", "", "", 1);
+
+    [Fact]
+    public async Task Hot_overview_first_page_fits_the_read_and_statement_budgets()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await SeedAsync(fixture, end, ct);
+        await using (var db = await fixture.Pg.OpenAsync(ct))
+        await using (var seed = new NpgsqlCommand("""
+            insert into event_cold_facts select * from event_hot;
+            analyze event_cold_facts;
+            select public.refresh_journal_hour550(hour)
+            from (select distinct hour from public.journal_hourly_dirty550) pending
+            """, db) { CommandTimeout = 0 })
+        {
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+
+        var plans = new PlannedConnections(fixture, trace: true);
+        await using var host = await StartOverviewHost(plans);
+        await fixture.Pg.RestartExistingAsync(ct);
+        var clock = Stopwatch.StartNew();
+        using var response = await host.Client.GetAsync(OverviewPath(end), ct);
+        var body = await ReportFixture.Body(response);
+        clock.Stop();
+        output.WriteLine(FormattableString.Invariant($"500,003 hot events, 24 h, profiled overview: {clock.Elapsed.TotalMilliseconds:F1} ms"));
+        foreach (var group in plans.Commands.GroupBy(statement => FirstLine(statement.Sql)))
+        {
+            var explained = plans.Statements.Where(statement => FirstLine(statement.Text("Query Text")) == group.Key).ToArray();
+            output.WriteLine(FormattableString.Invariant(
+                $"| {group.Key} | {group.Count()} | {group.Sum(statement => statement.Milliseconds):F1} | {explained.Sum(statement => statement["Plan"].Number("Shared Read Blocks"))} | {explained.Sum(statement => statement["Plan"].Number("Shared Hit Blocks"))} |"));
+        }
+
+        await using var plainHost = await StartOverviewHost(new Connections(fixture));
+        await fixture.Pg.RestartExistingAsync(ct);
+        clock.Restart();
+        using var plainResponse = await plainHost.Client.GetAsync(OverviewPath(end), ct);
+        var plainBody = await ReportFixture.Body(plainResponse);
+        clock.Stop();
+        output.WriteLine(FormattableString.Invariant($"500,003 hot events, 24 h, first overview: {clock.Elapsed.TotalMilliseconds:F1} ms"));
+        Assert.True(response.IsSuccessStatusCode, body.ToJsonString());
+        Assert.True(plainResponse.IsSuccessStatusCode, plainBody.ToJsonString());
+        foreach (string key in new[] { "items", "histogram", "journal_change_count", "has_more", "next_cursor" })
+            Assert.True(JsonNode.DeepEquals(body[key], plainBody[key]), $"Profiling changed {key}.");
+        Assert.Equal(50, body.Array("items").Count);
+        Assert.Contains(body.Array("items"), row => row?["journal_problem"] is not null);
+        var buckets = body["histogram"].Array("buckets");
+        Assert.Equal(24, buckets.Count);
+        Assert.Equal(447015, buckets.Sum(bucket => bucket.Number("success")));
+        Assert.Equal(1993, buckets.Sum(bucket => bucket.Number("failure")));
+        Assert.Equal(0, body.Number("journal_change_count")); // This caller lacks Domain changes access.
+        Assert.InRange(plans.Commands.Count, 6, 20);
+        Assert.Equal(6, plans.Statements.Count);
+        var page = Assert.Single(plans.Statements, statement => IsOverviewPage(statement.Text("Query Text")));
+        Assert.InRange(page["Plan"].Number("Shared Hit Blocks") + page["Plan"].Number("Shared Read Blocks"), 1, 15000);
+        var metadata = Assert.Single(plans.Statements, statement =>
+            statement.Text("Query Text").StartsWith("with short_events as not materialized", StringComparison.Ordinal));
+        Assert.InRange(metadata["Plan"].Number("Shared Read Blocks"), 1, 25000);
+        var scans = plans.Statements.SelectMany(statement => PlanNodes(statement["Plan"]!))
+            .Where(node => node.Number("Actual Loops") > 0 && node["Relation Name"] is not null).ToArray();
+        Assert.DoesNotContain(scans, node => node["Relation Name"]!.ToString().StartsWith("event_cold_facts", StringComparison.Ordinal));
+        string expectedPartition = "event_hot_d" + end.AddDays(-1).ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+        var hotScans = scans.Where(node => node["Relation Name"]!.ToString().StartsWith("event_hot_d", StringComparison.Ordinal)).ToArray();
+        Assert.NotEmpty(hotScans);
+        Assert.All(hotScans, node => Assert.Equal(expectedPartition, node.Text("Relation Name")));
+        Assert.Contains(hotScans, node => node.Text("Node Type") == "Index Only Scan" && RowsExamined(node) >= 400000);
+
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), $"Overview took {clock.Elapsed.TotalMilliseconds:F1} ms");
+
+        static string FirstLine(string sql) => sql.Split('\n', 2)[0].Trim();
+    }
+
+    private static bool IsOverviewPage(string sql) => sql.StartsWith("with recursive journal_overview_problems", StringComparison.Ordinal)
+        || sql.StartsWith("with journal_overview_problems", StringComparison.Ordinal);
+
+    [Fact]
+    public async Task Aborting_an_overview_cancels_its_inflight_postgres_statement()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await SeedAsync(fixture, end, ct, bulkEvents: 0);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await using var blocker = await fixture.Pg.OpenAsync(ct);
+        await using var transaction = await blocker.BeginTransactionAsync(ct);
+        await PostCollectionPostgres.Sql(blocker, "lock table finding_event_copies337 in access exclusive mode", ct);
+        await using var host = await StartOverviewHost(new Connections(fixture));
+        using var abort = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var request = host.Client.GetAsync(OverviewPath(end), abort.Token);
+        try
+        {
+            await using var activity = new NpgsqlCommand("""
+                select pid from pg_stat_activity
+                where state='active' and wait_event_type='Lock'
+                  and query like 'with short_events as not materialized%'
+                """, db);
+            int? pid = null;
+            using (var observe = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                observe.CancelAfter(TimeSpan.FromSeconds(10));
+                while (pid is null)
+                {
+                    Assert.False(request.IsCompleted, "The request completed before PostgreSQL reached the blocked overview statement.");
+                    pid = (int?)await activity.ExecuteScalarAsync(observe.Token);
+                    if (pid is null) await Task.Delay(20, observe.Token);
+                }
+            }
+
+            using var canceled = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            canceled.CancelAfter(TimeSpan.FromSeconds(2));
+            abort.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request.WaitAsync(canceled.Token));
+            activity.CommandText = "select exists(select 1 from pg_stat_activity where pid=@pid and state='active')";
+            activity.Parameters.AddWithValue("pid", pid.Value);
+            while ((bool)(await activity.ExecuteScalarAsync(canceled.Token))!)
+                await Task.Delay(20, canceled.Token);
+        }
+        finally
+        {
+            await transaction.RollbackAsync(ct);
+        }
+    }
+
+    private static Task<ReportFixture.Host> StartOverviewHost(IPostgresConnectionFactory connections)
+    {
+        var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
+        var reader = new EventsJournalReader(new ReportRunner(new ReportDatabase(connections)), new ReportFixture.FactsRepo(facts),
+            new SemanticDatabase(connections), null!);
+        return ReportFixture.Start(facts, new ReportDefinitionRegistry().Get("events.journal")!, nativeReader: reader);
+    }
+
+    private static string OverviewPath(DateTimeOffset end)
+    {
+        string from = Uri.EscapeDataString(end.AddDays(-1).ToString("O", CultureInfo.InvariantCulture));
+        string to = Uri.EscapeDataString(end.ToString("O", CultureInfo.InvariantCulture));
+        return $"/api/v2/reports/events.journal/data?domain=1&period=custom&from={from}&to={to}&view=all&collapse=on&limit=50&journal_part=overview";
+    }
+
+    [Fact]
+    public async Task Overview_counts_late_arrivals_and_reads_cold_facts_only_on_days_without_hot_rows()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await SeedAsync(fixture, end, ct, bulkEvents: 0);
+        await using (var db = await fixture.Pg.OpenAsync(ct))
+        await using (var seed = new NpgsqlCommand("""
+            select create_event_storage_partitions((@end at time zone 'UTC')::date-2,(@end at time zone 'UTC')::date);
+            select public.refresh_journal_hour550(@end-interval '1 hour');
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            values(700003,@end-interval '15 minutes',4624,1,'dc01.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}');
+            insert into event_cold_facts select * from event_hot;
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select id,@end-(hours*interval '1 hour'),4624,1,'dc01.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}'
+            from (values (700001,25),(700002,49)) events(id,hours)
+            """, db))
+        {
+            seed.Parameters.AddWithValue("end", end);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+        var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
+        var access = new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
+        var options = Options with { Overview = new(access, false), IncludePeriodMetadata = true, Part = JournalPart.Overview };
+        var plans = new PlannedConnections(fixture);
+        await using var session = await new ReportDatabase(plans).OpenAsync(false, ct);
+        var result = await ReadAsync(session, options, end.AddDays(-2), end, end.AddDays(-14), ct);
+        var ids = result.Array("items").Select(row => row.Number("id")).ToArray();
+        Assert.Equal(1, ids.Count(id => id == 700001));
+        Assert.DoesNotContain(700002, ids);
+        Assert.Single(result.Array("items"), row => row?["journal_problem"] is not null);
+        Assert.Equal(2, result["histogram"].Array("buckets").Sum(bucket => bucket.Number("success")));
+        Assert.Contains(plans.Statements.SelectMany(statement => PlanNodes(statement["Plan"]!)), node =>
+            node.Number("Actual Loops") > 0 && node["Relation Name"]?.ToString().StartsWith("event_cold_facts", StringComparison.Ordinal) == true);
+    }
+
+    [Fact]
+    public async Task Overview_fills_the_page_after_a_long_run_of_repeats_in_two_page_reads()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await SeedAsync(fixture, end, ct, bulkEvents: 0);
+        await using (var db = await fixture.Pg.OpenAsync(ct))
+        await using (var seed = new NpgsqlCommand("""
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select 710000+n,@end-interval '20 seconds'+n*interval '1 millisecond',4624,1,name,'192.0.2.10','dc01.example.test',
+                jsonb_build_object('$server_id',900001,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
+                    '$principals',jsonb_build_object('TargetUserName',name)),
+                '{}','{"LogonType":"3"}'
+            from generate_series(1,1100) n
+            cross join lateral (select case when n>60 then 'repeated' else 'test-'||n end as name) account
+            """, db))
+        {
+            seed.Parameters.AddWithValue("end", end);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+        var plans = new PlannedConnections(fixture);
+        await using var host = await StartOverviewHost(plans);
+        using var response = await host.Client.GetAsync(OverviewPath(end), ct);
+        var result = await ReportFixture.Body(response);
+        Assert.True(response.IsSuccessStatusCode, result.ToJsonString());
+        Assert.Equal(50, result.Array("items").Count);
+        Assert.Equal(1040, result["items"]![0].Number("event_count"));
+        Assert.True(result.Flag("has_more"));
+        Assert.Equal(2, plans.Statements.Count(statement => IsOverviewPage(statement.Text("Query Text"))));
+    }
 
     [Theory(Explicit = true)]
     [InlineData(120000, 0)]

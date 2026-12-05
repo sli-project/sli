@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text.Json.Nodes;
 using Sli.Server.Access;
 using Sli.Server.Ad;
 using Sli.Server.Problems;
@@ -13,14 +15,36 @@ internal sealed record JournalOverview(AccessDecision Access, bool ShowAttempts)
 
 internal static partial class JournalPage
 {
+    private static IEnumerable<(DateTimeOffset From, DateTimeOffset To)> OverviewColdRanges(
+        JsonArray days, DateTimeOffset start, DateTimeOffset end)
+    {
+        DateTimeOffset? firstDay = null;
+        DateTimeOffset nextDay = default;
+        foreach (var value in days)
+        {
+            var day = DateTimeOffset.Parse(value!.GetValue<string>(), CultureInfo.InvariantCulture).ToUniversalTime();
+            if (firstDay is { } first && day != nextDay)
+            {
+                yield return (first < start ? start : first, nextDay);
+                firstDay = null;
+            }
+            firstDay ??= day;
+            nextDay = day.AddDays(1);
+        }
+        if (firstDay is { } last)
+            yield return (last < start ? start : last, nextDay > end ? end : nextDay);
+    }
+
     private static string LogonAttempt(string row) => $"""
         {row}.journal_category='authentication' and {row}.event_id<>4672 and {row}.journal_result in ('success','failure')
         """;
 
     private static async Task<(string Sql, string Visible)> OverviewSqlAsync(IReportSession db, ReportQuery sql, JournalOverview overview,
         bool identity, DateTimeOffset start, DateTimeOffset end, string from, string to, CancellationToken ct, string? result,
-        string where, bool hourlySummaries, bool coldFacts, bool indexedChanges, string problemIds, string witnessRows, string witnessProjection, string[] sources,
-        Func<string, string> scopedSource)
+        string where, bool indexedChanges,
+        string problemIds, string witnessRows, string witnessProjection, string[] sources,
+        Func<string, string> scopedSource, bool coverHotLogons, string scope, string? domain, string? archivedDomains,
+        string boundary)
     {
         long[]? problemDomains;
         try { problemDomains = new ProblemAccess(overview.Access).Scope("security.queue").Domains(); }
@@ -104,52 +128,43 @@ internal static partial class JournalPage
             ) end
             """;
         string visible = $"not (({changes}) is true) and not (({problemEvidence}) is true)";
-        string summaryWhere = where.Replace("event.method#>>'{$origin,plugin_id}'='sli.workstations'",
-            "event.workstation", StringComparison.Ordinal);
-        string warmHour = coldFacts ? """
-            and not exists (
-                select 1 from public.event_cold_facts cold
-                where cold.time_created_utc>=bucket.hour
-                  and cold.time_created_utc<bucket.hour+interval '1 hour'
-                limit 1
-            )
-            """ : "";
-        string hours = hourlySummaries ? $"""
-            journal_hours as materialized (
-                select bucket.hour,greatest(bucket.hour,{from}::timestamptz) as first_at,
-                       least(bucket.hour+interval '1 hour',{to}::timestamptz) as end_at,
-                       ready.hour is not null {warmHour} as ready
-                from generate_series(date_trunc('hour',{from}::timestamptz,'UTC'),
-                     {to}::timestamptz-interval '1 microsecond',interval '1 hour','UTC') bucket(hour)
-                left join public.journal_hourly_ready550 ready on ready.hour=bucket.hour
-                    and bucket.hour>={from} and bucket.hour+interval '1 hour'<={to}
-                    and bucket.hour<date_trunc('hour',statement_timestamp(),'UTC')
-            ),
-            journal_hour_outcomes as (
-                select h.hour,live.journal_result,live.event_count
-                from journal_hours h
-                cross join lateral (
-                    select journal_result,sum(event_count) as event_count from journal_scope
-                    where not h.ready and time_created_utc>=h.first_at and time_created_utc<h.end_at
-                      and event_id=any({logonKinds}) and {NativeSecurity}
-                      and journal_result in ('success','failure') and first_seen_utc>={from}
-                    group by journal_result
-                ) live
+        string hotLogons = "";
+        string[] chartSources = sources;
+        if (coverHotLogons)
+        {
+            string domainScope = domain is null
+                ? $"=any({sql.Parameter(origins.Select(row => row.Number("domain_id")).Distinct().ToArray())})"
+                : $"={domain}";
+            string otherLogonCodes = sql.Parameter(Views["authentication"].Where(code => code is not 4624 and not 4672).ToArray());
+            const string Hot = "from event_hot h where ";
+            chartSources = sources.SelectMany(part =>
+            {
+                if (!part.Contains(Hot, StringComparison.Ordinal)) return (string[])[part];
+                string rest = part.Replace(Hot, $"{Hot}h.domain_id{domainScope} and h.event_kind=any({otherLogonCodes}) and ",
+                    StringComparison.Ordinal);
+                return archivedDomains is null ? [rest] : [rest, part.Replace(Hot,
+                    $"{Hot}h.domain_id=any({archivedDomains}) and h.event_kind=any({logonKinds}) and ",
+                    StringComparison.Ordinal)];
+            }).ToArray();
+            // The covering recorder column identifies native Security 4624s.
+            // Count them from the hot index without hydrating their payloads.
+            hotLogons = $"""
                 union all
-                select h.hour,event.outcome,event.attempts
-                from journal_hours h
-                join public.journal_hourly_outcomes550 event using(hour)
+                select event.time_created_utc,'success'::text,event.event_count
+                from (
+                    select date_trunc('{interval}',h.time_created_utc,'UTC') as time_created_utc,
+                           h.domain_id,h.ad_user_logon_recorder435 as server_id,count(*) as event_count
+                    from event_hot h where h.ad_user_logon_recorder435 is not null
+                      and h.domain_id{domainScope}
+                      and h.time_created_utc>={boundary} and h.time_created_utc>={from} and h.time_created_utc<{to}
+                    group by 1,2,3
+                ) event
                 join servers server on server.id=event.server_id and server.domain_id=event.domain_id
                 cross join lateral (select 'Security'::text as value) channel
-                {summaryWhere}{(summaryWhere.Length == 0 ? "where" : " and")} h.ready
-            ),
-            """ : "";
-        string histogramSource = hourlySummaries ? "select hour as time_created_utc,journal_result,event_count from journal_hour_outcomes"
-            : $"""
-                select time_created_utc,journal_result,event_count from journal_scope
-                where event_id=any({logonKinds}) and {NativeSecurity} and journal_result in ('success','failure')
-                  and first_seen_utc>={from}
+                {scope}
                 """;
+        }
+        string histogramSources = string.Join("\nunion all\n", chartSources.Select(part => $"({part})"));
         string problemScope = problemDomains is null ? "null" : sql.Parameter(problemDomains);
         string openFindings = $"""
             left join lateral (
@@ -165,7 +180,14 @@ internal static partial class JournalPage
               and candidate.first_seen_utc>={from} and candidate.server_id=any({visibleServerScope})
             """;
         return ($"""
-            , {changeTotal},
+            with short_events as not materialized ({histogramSources}),
+            journal_scope as not materialized (
+                select event.time_created_utc,event.event_id,event.channel,event.provider_name,event.event_count,
+                       event.first_seen_utc,{outcome} as journal_result
+                {scopedSource("short_events")}
+                {where}
+            ),
+            {changeTotal},
             journal_open_findings as materialized (
                 select findings.id,findings.rule_code,findings.title,findings.severity,findings.actor,findings.target,
                     case findings.severity when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end as priority
@@ -184,7 +206,7 @@ internal static partial class JournalPage
             journal_problem_candidates as not materialized (
                 select * from ({witnessProjection}) candidate where {linked} {outcomeFilter}
             ),
-            journal_problem_attempts as materialized (
+            journal_problem_attempts as {(overview.ShowAttempts ? "materialized " : "")}(
                 select distinct on (candidate.time_created_utc,coalesce(candidate.id,0),candidate.summary_key)
                     coalesce(candidate.id,0) as row_id,candidate.time_created_utc,candidate.summary_key,
                     finding.id as finding_id,candidate.event_count,candidate.first_seen_utc,candidate.last_seen_utc,
@@ -193,28 +215,28 @@ internal static partial class JournalPage
                 from journal_problem_candidates candidate join journal_open_findings finding on finding.id=candidate.finding_id
                 order by candidate.time_created_utc,coalesce(candidate.id,0),candidate.summary_key,finding.priority,finding.id desc
             ),
-            journal_problem_totals as (
-                select finding_id,sum(event_count)::bigint as attempts,
-                       min(first_seen_utc) as first_at,max(last_seen_utc) as last_at
-                from journal_problem_attempts group by finding_id
-            ),
             journal_problem_addresses as (
-                -- Normalize each distinct address tuple once per problem.
-                select finding_id,count(distinct {OverviewAddress}) as addresses
-                from (select distinct finding_id,address_inputs from journal_problem_attempts) inputs
-                group by finding_id
+                select finding_id,address_inputs,sum(event_count) as attempts,
+                       min(first_seen_utc) as first_at,max(last_seen_utc) as last_at
+                from journal_problem_attempts group by finding_id,address_inputs
             ),
             journal_problem_rows as (
-                select totals.*,addresses.addresses,
-                    encode(sha256(convert_to('journal-problem:'||totals.finding_id::text,'UTF8')),'hex') as summary_key
-                from journal_problem_totals totals join journal_problem_addresses addresses using(finding_id)
+                select finding_id,sum(attempts)::bigint as attempts,min(first_at) as first_at,max(last_at) as last_at,
+                    count(distinct {OverviewAddress}) as addresses,
+                    encode(sha256(convert_to('journal-problem:'||finding_id::text,'UTF8')),'hex') as summary_key
+                from journal_problem_addresses group by finding_id
             ),
-            {hours}
+            -- A ready hour can have newly committed events awaiting refresh.
             journal_histogram as materialized (
                 select date_trunc('{interval}',time_created_utc,'UTC') as at,
                     sum(event_count) filter (where journal_result='success')::bigint as success,
                     sum(event_count) filter (where journal_result='failure')::bigint as failure
-                from ({histogramSource}) outcomes
+                from (
+                    select time_created_utc,journal_result,event_count from journal_scope
+                    where event_id=any({logonKinds}) and {NativeSecurity} and journal_result in ('success','failure')
+                      and first_seen_utc>={from}
+                    {hotLogons}
+                ) outcomes
                 group by 1
             ),
             journal_overview_meta as (
@@ -229,6 +251,47 @@ internal static partial class JournalPage
     }
 
     private static readonly string OverviewAddress = AddressValue("address_inputs[1]", "address_inputs[2]", "address_inputs[3]", "address_inputs[4]");
+
+    private const string OverviewFloor = """
+        (step.floor_row is null or (event.time_created_utc,coalesce(event.id,0),event.summary_key)>=
+            ((step.floor_row->>'time_created_utc')::timestamptz,coalesce((step.floor_row->>'id')::bigint,0),step.floor_row->>'summary_key'))
+        """;
+
+    // Pairing changes the number of visible rows. Reuse the ordered source rows
+    // while choosing the prefix and then trim any groups crossing its cursor.
+    private static string OverviewPagingSql(string inputs, string page, string take, string budget) => $"""
+        {inputs},
+        journal_overview_size as (select count(*) as available from journal_overview_candidates),
+        journal_overview_steps(fetch_count, floor_row, cursor_row, items, done, needs_more_candidates) as (
+            select {take}::integer, null::jsonb, null::jsonb, '[]'::jsonb, false, false
+            union all
+            select case when progress.refill then case when edge.item_count=0 then step.fetch_count*2
+                       else greatest(step.fetch_count+1,((step.fetch_count::bigint*{take}+edge.item_count-1)/edge.item_count)::integer) end
+                       else step.fetch_count end,
+                   case when progress.trim then edge.anchor else step.floor_row end,
+                   case when edge.item_count>={take} then edge.anchor else step.cursor_row end,
+                   page.items,
+                   not (progress.trim or progress.refill),
+                   input.needs_more
+            from journal_overview_steps step
+            cross join journal_overview_size size
+            cross join lateral (
+                select (step.fetch_count>{budget} and size.available={budget}) is true as needs_more
+            ) input
+            left join lateral (
+                select * from ({page}) result where not input.needs_more
+            ) page on true
+            cross join lateral (
+                select jsonb_array_length(page.items) as item_count, page.items->({take}-2) as anchor
+            ) edge
+            cross join lateral (
+                select (edge.item_count>={take} and page.crosses_page) is true as trim,
+                       (edge.item_count<{take} and step.cursor_row is null and page.fetched=step.fetch_count) is true as refill
+            ) progress
+            where not step.done
+        )
+        select items,cursor_row,needs_more_candidates from journal_overview_steps where done
+        """;
 
     private static string OverviewPageSql(string after, string limit, string memberLookup) => $"""
         , event_page as materialized (

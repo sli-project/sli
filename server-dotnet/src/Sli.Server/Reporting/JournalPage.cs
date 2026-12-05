@@ -76,14 +76,21 @@ internal static partial class JournalPage
             !(security && technical) && options.Result != "" ||
             (!canGroup && options.Expand.HasValue) || (!(identity && security && technical) && options.Before.HasValue))
             sql.Predicates.Add("false");
+        string? overviewDomain = null;
+        string? archivedWorkstationDomains = null;
         if (options.Domain is { } domain)
         {
             if (options.ServerId is not null || options.Finding is not null) sql.Add("event.domain_id=", domain);
-            else sql.Predicates.Add($$"""
-                event.domain_id={{sql.Parameter(domain)}}
-                or (server.role='workstation' and event.method#>>'{$origin,plugin_id}'='sli.workstations'
-                    and event.domain_id in (select id from domains where is_archived and fqdn={{sql.Parameter(WorkstationJournalAdmission.InstallerDomain)}}))
-                """);
+            else
+            {
+                overviewDomain = sql.Parameter(domain);
+                archivedWorkstationDomains = $"(select id from domains where is_archived and fqdn={sql.Parameter(WorkstationJournalAdmission.InstallerDomain)})";
+                sql.Predicates.Add($$"""
+                    event.domain_id={{overviewDomain}}
+                    or (server.role='workstation' and event.method#>>'{$origin,plugin_id}'='sli.workstations'
+                        and event.domain_id in {{archivedWorkstationDomains}})
+                    """);
+            }
         }
         if (options.ServerId is { } station) sql.Add("event.server_id=", station);
         if (options.EventCode is { } eventCode)
@@ -336,16 +343,6 @@ internal static partial class JournalPage
             """ : "null::jsonb";
         // The station source already applies the binding, channel and time
         // window. Plan that read before joining the journal projections.
-        // Use the same authorization predicates for the overview's time and
-        // event-kind reads, before building accounts and display rows.
-        string overviewScope = overview is null ? "" : $"""
-            journal_scope as not materialized (
-                select event.*,server.role as journal_server_role,
-                       {JournalOutcome("event.channel", "event.provider_name", "event.event_id", "event.outcome")} as journal_result
-                {ScopedSource()}
-                {where}
-            ),
-            """;
         // Fixed service events cannot appear in the overview or pair with its logons.
         string eventWhere = overview is null ? where : where + (where.Length == 0 ? " where " : " and ") + $"not ({fixedService})";
         string ScopedRows(string name, string rowFilter) => $"""
@@ -403,10 +400,10 @@ internal static partial class JournalPage
         const string Failure = "(journal_category='authentication' or event_id=4740) and journal_result='failure'";
         string population = "candidates";
         string after = "";
-        string overviewFloor = "";
+        string overviewInputs = "";
+        string overviewBudget = "";
         JsonObject? overviewMetadata = null;
-        int overviewFetchIndex = -1;
-        int overviewFloorIndex = -1;
+        int overviewBudgetIndex = -1;
         if (overview is not null)
         {
             sql.Predicates.Clear();
@@ -415,43 +412,58 @@ internal static partial class JournalPage
                 sql.Interactive(Dataset, new Dictionary<string, string> { ["cursor"] = overviewCursor }, 90);
             string? seekTime = sql.Values.Count > index ? $"@p{index}" : null;
             after = sql.Predicates.Count == 0 ? "" : "where " + sql.Predicates.Single();
-            overviewFetchIndex = sql.Values.Count;
-            string fetch = sql.Parameter(limit + 1);
-            overviewFloorIndex = sql.Values.Count;
-            string floorTime = sql.Parameter(null) + "::timestamptz";
-            string floorId = sql.Parameter(0L);
-            string floorGroup = sql.Parameter("");
-            overviewFloor = $"({floorTime} is null or (event.time_created_utc,coalesce(event.id,0),event.summary_key)>=({floorTime},{floorId},{floorGroup}))";
-            // The overview orders its joins around each bounded source read.
             var overviewStorage = (await db.QueryAsync($"""
-                select set_config('join_collapse_limit','1',true),
-                       to_regclass('public.journal_hourly_outcomes550') is not null as hours,
-                       to_regclass('public.journal_domain_changes550') is not null as changes,
-                       exists(select 1 from event_cold_facts where time_created_utc>={from} and time_created_utc<{to}) as cold_facts,
+                select to_regclass('public.journal_domain_changes550') is not null as changes,
+                       {(archivedWorkstationDomains is null ? "array[]::bigint[]" : "array" + archivedWorkstationDomains)} as archived_domains,
+                       array(
+                           select day_at from generate_series(
+                               date_trunc('day',{from}::timestamptz,'UTC'),
+                               {to}::timestamptz-interval '1 microsecond',interval '1 day','UTC') days(day_at)
+                           where day_at<{sourceBoundary} or not exists (
+                               select 1 from event_hot hot
+                               where hot.time_created_utc>=date_trunc('day',{from}::timestamptz,'UTC')
+                                 and hot.time_created_utc<date_trunc('day',{to}::timestamptz-interval '1 microsecond','UTC')+interval '24 hours'
+                                 and hot.time_created_utc>=day_at and hot.time_created_utc<day_at+interval '24 hours'
+                               offset 0
+                           )
+                           order by day_at
+                       ) as cold_days,
                        {(countedFailures ? $"""
                            exists(select 1 from public.failed_logon_counts
                                   where hour>=date_trunc('hour',{from}::timestamptz,'UTC') and hour<{to}
                                     and last_at>={from} and last_at<{to})
                            """ : "false")} as counted
                 """, sql.Values, ct)).Single();
-            bool hourlySummaries = start >= boundary && !hasDefinitionFilters && overviewStorage.Flag("hours");
-            bool coldFacts = overviewStorage.Flag("cold_facts");
             bool counted = overviewStorage.Flag("counted");
-            string[] overviewSources = sources
-                .Where(part => coldFacts || !part.Contains("from event_cold_facts h", StringComparison.Ordinal))
-                .Where(part => counted || !part.Contains("from public.failed_logon_counts c", StringComparison.Ordinal))
-                .ToArray();
+            var archivedDomains = overviewStorage.Array("archived_domains").Select(id => id!.GetValue<long>())
+                .Where(id => id != options.Domain).ToArray();
+            string? overviewArchive = archivedDomains.Length == 0 ? null : sql.Parameter(archivedDomains);
+            var coldRanges = OverviewColdRanges(overviewStorage.Array("cold_days"), start, end)
+                .Select(range => (From: sql.Parameter(range.From), To: sql.Parameter(range.To))).ToArray();
+            // Hot and cold carry the same fact rows while a UTC day is hot.
+            // Put the surviving ranges directly on the cold partition key.
+            string ColdRange(string row, (string From, string To) range) =>
+                $"{row}.time_created_utc>={range.From} and {row}.time_created_utc<{range.To}";
+            string[] overviewSources =
+            [
+                .. sources.Where(part => !part.Contains("from event_cold_facts h", StringComparison.Ordinal)
+                    && (counted || !part.Contains("from public.failed_logon_counts c", StringComparison.Ordinal))),
+                .. coldRanges.Select(range => EventReadService.ShortSource(sourceBoundary, daily: false)
+                    .Replace($"from event_hot h where h.time_created_utc>={sourceBoundary}",
+                        $"from event_cold_facts h where {ColdRange("h", range)} and {focus}true", StringComparison.Ordinal)),
+            ];
             // The evidence writer copies canonical payloads. Probe the source
             // keys to retain the journal's exact-row boundary without fetching
             // those payloads from the event partitions again.
-            string Retained(string table, string condition = "") => $"""
+            string Retained(string table, string range) => $"""
                 exists (select 1 from {table} stored
-                    where (stored.time_created_utc,stored.event_id)=(h.time_created_utc,h.event_id) {condition}
-                      and stored.time_created_utc>={from} and stored.time_created_utc<{to}
-                    offset 0)
+                    where (stored.time_created_utc,stored.event_id)=(h.time_created_utc,h.event_id)
+                      and {range})
                 """;
-            string retained = Retained("event_hot", $"and stored.time_created_utc>={sourceBoundary}");
-            if (coldFacts) retained += " or " + Retained("event_cold_facts");
+            string retained = string.Join(" or ",
+                new[] { Retained("event_hot", $"stored.time_created_utc>={sourceBoundary} and {ColdRange("stored", (from, to))}") }
+                    .Concat(coldRanges.Select(range =>
+                        $"({ColdRange("h", range)} and {Retained("event_cold_facts", ColdRange("stored", range))})")));
             string witnessRows = EventReadService.ShortSource(from, daily: false)
                 .Replace("select h.event_id as id,", "select h.finding_id,h.event_id as id,", StringComparison.Ordinal)
                 .Replace("from event_hot h where ", $"""
@@ -480,17 +492,20 @@ internal static partial class JournalPage
                 """;
             int problemIdsIndex = sql.Values.Count;
             string problemIds = sql.Parameter(Array.Empty<long>());
+            bool coverHotLogons = !hasDefinitionFilters && filters.Count == 0 && options.EventCode is null &&
+                options.Computer is null && options.SourceIp is null && options.SourcePlugin is null && options.ServerId is null;
             var (overviewSql, visible) = await OverviewSqlAsync(db, sql, overview, identity, start, end, from, to, ct, resultParameter, where,
-                hourlySummaries, coldFacts, overviewStorage.Flag("changes"), problemIds, witnessRows, witnessProjection, overviewSources, ScopedSource);
-            string overviewSource = string.Join("\nunion all\n", overviewSources.Select(part => $"({part})"));
-            string overviewStatement = $"with short_events as not materialized ({overviewSource}), {overviewScope.TrimEnd().TrimEnd(',')}" + overviewSql;
+                overviewStorage.Flag("changes"), problemIds, witnessRows, witnessProjection, overviewSources, ScopedSource,
+                coverHotLogons, scope, overviewDomain, overviewArchive, sourceBoundary);
             string problemLimit = sql.Parameter(limit + 1);
-            overviewMetadata = (await db.QueryAsync(overviewStatement + OverviewMetadataSql(after, problemLimit, overview.ShowAttempts),
+            overviewMetadata = (await db.QueryAsync(overviewSql + OverviewMetadataSql(after, problemLimit, overview.ShowAttempts),
                 sql.Values, ct)).Single();
             sql.Values[problemIdsIndex] = overviewMetadata.Array("problem_ids").Select(id => id!.GetValue<long>()).ToArray();
             string problemPage = sql.Parameter(overviewMetadata.Array("problem_items").ToJsonString());
             string eligibility = resultParameter is null ? visible
                 : $"{visible} and ({JournalOutcome("event.channel", "event.provider_name", "event.event_id", "event.outcome")})={resultParameter}";
+            overviewBudgetIndex = sql.Values.Count;
+            overviewBudget = sql.Parameter(Math.Max(512, (limit + 1) * 16)) + "::integer";
             var slices = overviewSources.Select(part =>
             {
                 bool exact = part.Contains(" h where ", StringComparison.Ordinal);
@@ -508,24 +523,30 @@ internal static partial class JournalPage
                     ) candidate
                     {cursorWhere}
                     order by {order}
-                    limit {fetch})
+                    limit {overviewBudget})
                     """;
             });
-            statement = $"""
-                with journal_overview_problems as (
+            overviewInputs = $"""
+                with recursive journal_overview_problems as (
                     select (payload->>'time_created_utc')::timestamptz as time_created_utc,
                         payload->>'summary_key' as summary_key,payload
                     from jsonb_array_elements({problemPage}::jsonb) rows(payload)
                 ), journal_overview_candidates as materialized (
                     select * from ({string.Join("\nunion all\n", slices)}) event
-                    where {overviewFloor}
-                    order by time_created_utc desc,coalesce(id,0) desc,summary_key desc limit {fetch}
-                ), journal_overview_events as materialized (
-                    select *,{service} as journal_service
-                    from ({ScopedRows("journal_overview_candidates", "")}) scoped
+                    order by time_created_utc desc,coalesce(id,0) desc,summary_key desc limit {overviewBudget}
                 )
                 """;
-            population = "journal_overview_events";
+            statement = $"""
+                with journal_overview_prefix as materialized (
+                    select * from journal_overview_candidates event
+                    where {OverviewFloor}
+                    order by time_created_utc desc,coalesce(id,0) desc,summary_key desc limit step.fetch_count
+                ), journal_overview_window as materialized (
+                    select *,{service} as journal_service
+                    from ({ScopedRows("journal_overview_prefix", "")}) scoped
+                )
+                """;
+            population = "journal_overview_window";
         }
         if (pairActions) statement += searchKinds?.Length == 1 ? NoPairs : PairMatches(servicePage, population);
         bool haveProblemCandidates = false;
@@ -769,14 +790,16 @@ internal static partial class JournalPage
                 group by anchor_id
             )
             """ : "";
-        string shape = overview is not null ? "(select count(*) from journal_overview_events) as fetched"
+        string shape = overview is not null ? "(select count(*) from journal_overview_window) as fetched"
             : options.Overview is not null || pageOnly && options.Expand is null ? "null::bigint as filtered_count"
             : "count(*) as filtered_count from visible";
         int limitIndex = sql.Values.Count;
+        string? overviewPageLimit = null;
         if (overview is not null)
         {
             string pageLimit = sql.Parameter(limit + 1);
-            after += (after.Length == 0 ? "where " : " and ") + overviewFloor;
+            overviewPageLimit = pageLimit;
+            after += (after.Length == 0 ? "where " : " and ") + OverviewFloor;
             statement += OverviewPageSql(after, pageLimit, memberLookup);
             if (includeMembers)
                 shape += $"""
@@ -788,11 +811,12 @@ internal static partial class JournalPage
                         join page anchor on (anchor.time_created_utc,anchor.id,anchor.summary_key)
                             >=(boundary.time_created_utc,coalesce(boundary.id,0),boundary.summary_key)
                         join page_actions action on action.anchor_id=anchor.id
-                        join journal_overview_events member on member.id in (action.id,action.companion_id)
+                        join journal_overview_window member on member.id in (action.id,action.companion_id)
                         where (member.time_created_utc,member.id,member.summary_key)
                             <(boundary.time_created_utc,coalesce(boundary.id,0),boundary.summary_key)
                     ) as crosses_page
                     """;
+            else shape += ",false as crosses_page";
         }
         else if (!summaryOnly)
             statement += $"""
@@ -836,29 +860,18 @@ internal static partial class JournalPage
                 indexedSearch ? search : "", ct);
         else if (overview is not null)
         {
-            int fetched = limit + 1;
-            while (true)
+            // Preserve the ordered source reads used by the page limits.
+            await db.QueryAsync("set local join_collapse_limit=1", [], ct);
+            string pageStatement = OverviewPagingSql(overviewInputs, statement, overviewPageLimit!, overviewBudget);
+            meta = (await db.QueryAsync(pageStatement, sql.Values, ct)).Single();
+            if (meta.Flag("needs_more_candidates"))
             {
-                sql.Values[overviewFetchIndex] = fetched;
-                meta = (await db.QueryAsync(statement, sql.Values, ct)).Single();
-                rows = meta.Array("items").OfType<JsonObject>().ToArray();
-                if (rows.Length > limit)
-                {
-                    overviewNext = EventReadService.ShortCursor(rows[limit - 1]);
-                    if (!meta.Flag("crosses_page")) break;
-                    // Regroup the consumed prefix so a repeat below the cursor
-                    // is counted on its own page, even when timestamps tie.
-                    sql.Values[overviewFloorIndex] = DateTimeOffset.Parse(overviewNext.Text("time"), CultureInfo.InvariantCulture).ToUniversalTime();
-                    sql.Values[overviewFloorIndex + 1] = overviewNext.Number("id");
-                    sql.Values[overviewFloorIndex + 2] = overviewNext.Text("group");
-                    continue;
-                }
-                if (overviewNext is not null || meta.Number("fetched") < fetched) break;
-                // Pairing and repeat grouping can shrink a slice. Fetch more
-                // candidates only when the current slice cannot fill the page.
-                fetched = rows.Length == 0 ? checked(fetched * 2) : checked((int)Math.Max(fetched + 1L,
-                    ((long)fetched * (limit + 1) + rows.Length - 1) / rows.Length));
+                sql.Values[overviewBudgetIndex] = null;
+                meta = (await db.QueryAsync(pageStatement, sql.Values, ct)).Single();
             }
+            rows = meta.Array("items").OfType<JsonObject>().ToArray();
+            if (meta["cursor_row"] is JsonObject anchor)
+                overviewNext = EventReadService.ShortCursor(anchor);
         }
         else
         {
