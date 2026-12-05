@@ -29,6 +29,8 @@ public sealed class AgentClientPolicyTests
         Assert.True(JsonNode.DeepEquals(change.Probe["module_errors"], older.Probe["module_errors"]));
         Assert.True(JsonNode.DeepEquals(change.Probe["supported_modules"], older.Probe["supported_modules"]));
 
+        // The first report answered the pending rights probe; a repeated answer is rejected.
+        report.Remove("rights_probe");
         report["module_errors"] = new JsonObject();
         report["supported_modules"]!.AsArray().Add(history);
         var supporting = AgentClientPolicy.Report(agent, report, Now);
