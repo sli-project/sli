@@ -2,6 +2,8 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Npgsql;
+using Sli.Agent.Core;
+using Sli.Agent.Protocol;
 using Sli.Server.Agents.Updates;
 using Sli.Server.Hosting;
 
@@ -145,6 +147,18 @@ public sealed partial class AgentManagementService
                 await Registry.AgentEnrollmentService.ResolveDcAsync(db,tx,source,ct,id) is {} dc)
             { agent["host_name"]=dc.Name; agent["server_id"]=dc.Server; }
             var probe = agent["rights_probe"]!.AsObject();
+            if (probe["module_errors"] is JsonObject errors)
+            {
+                foreach (var module in agent["assigned_modules"]!.AsArray().OfType<JsonObject>())
+                {
+                    if (module["enabled"] is JsonValue enabled && enabled.TryGetValue<bool>(out var on) && on
+                        && JsonRead.TryString(module["module_id"], out var moduleId)
+                        && JsonRead.TryString(errors[moduleId], out var reason) && reason == AgentPolicy.UnsupportedModuleCode)
+                        module["error_code"] = reason;
+                }
+            }
+            probe.Remove("module_errors");
+            probe.Remove("supported_modules");
             agent["windows_product_type"] = probe["windows_product_type"]?.DeepClone();
             probe.Remove("windows_product_type");
             agent["eventlog_diagnostics"] = probe["eventlog_diagnostics"]?.DeepClone(); probe.Remove("eventlog_diagnostics");

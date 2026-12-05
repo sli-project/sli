@@ -35,6 +35,16 @@ public sealed record CollectionControl(string State, int IntervalSeconds, int Ba
 public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonArray Assignments, JsonObject? AdDc,
     JsonObject? Workstations, string? RightsProbeRequest)
 {
+    public const string ModuleReportingSupported = "module_reporting_supported";
+    public const string UnsupportedModuleCode = "agent_module_unsupported";
+    private const string HeartbeatModuleId = "sli.heartbeat";
+    private static readonly string[] SupportedModules =
+    [
+        HeartbeatModuleId, AdDcModule.ModuleId, WorkstationsModule.ModuleId, SnapshotPolicy.Ad, SnapshotPolicy.Gpo,
+        FileAuditPolicy.ModuleId, NpsPolicy.Nps, NpsPolicy.Accounting,
+    ];
+
+    public IReadOnlyList<string> UnsupportedModules { get; init; } = [];
     public IReadOnlyDictionary<string, SnapshotPolicy> Snapshots { get; init; } = new Dictionary<string, SnapshotPolicy>();
     public FileAuditPolicy? FileAudit { get; init; }
     public JsonObject? FileAuditRequest { get; init; }
@@ -59,13 +69,20 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
         var snapshots = new Dictionary<string, SnapshotPolicy>();
         var nps = new Dictionary<string, NpsPolicy>();
         var seen = new HashSet<string>();
+        var unsupported = new List<string>();
         foreach (var node in modules)
         {
-            if (node is not JsonObject item || !JsonRead.TryString(item["module_id"], out var moduleId) || !seen.Add(moduleId)
+            if (node is not JsonObject item || !JsonRead.TryString(item["module_id"], out var moduleId)
+                || !Envelope.IsModuleId(moduleId) || !seen.Add(moduleId)
                 || item["enabled"] is not JsonValue enabled || !enabled.TryGetValue<bool>(out var on)) throw new AgentException("agent_module_config_invalid");
             if (!on) continue;
-            if (moduleId == "sli.heartbeat") continue;
+            if (moduleId == HeartbeatModuleId) continue;
             if (item["config"] is not JsonObject settings) throw new AgentException("agent_module_config_invalid");
+            if (!SupportedModules.Contains(moduleId))
+            {
+                unsupported.Add(moduleId);
+                continue;
+            }
             var config = (JsonObject)settings.DeepClone();
             if (moduleId == AdDcModule.ModuleId)
             {
@@ -89,7 +106,7 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
                 parsed.Value["batch_size"] = Math.Min(parsed.BatchSize, control.BatchSize);
                 if (parsed.Active) nps[moduleId] = parsed;
             }
-            else throw new AgentException("agent_module_unsupported");
+            else throw new AgentException(UnsupportedModuleCode);
         }
         if (dc is not null && workstation is not null) throw new AgentException("agent_channel_owner_conflict");
         var fileRequest = body["file_audit"] is JsonObject file ? FileAuditPolicy.ParseRequest(file) : null;
@@ -101,7 +118,7 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
                 throw new AgentException("agent_rights_probe_invalid");
         }
         return new((long)revision, control, (JsonArray)modules.DeepClone(), dc, workstation, request) {
-            Snapshots = snapshots, FileAudit = fileAudit, FileAuditRequest = fileRequest,
+            Snapshots = snapshots, FileAudit = fileAudit, FileAuditRequest = fileRequest, UnsupportedModules = unsupported,
             FileAuditActivity = body["file_audit_activity"] is JsonValue activity
                 && activity.TryGetValue<bool>(out var enabledActivity) && enabledActivity,
             FileAuditRetryPagedApply = body["file_audit_retry_paged_apply"] is JsonValue retryApply
@@ -111,11 +128,19 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
         };
     }
 
-    public JsonObject Report(string state, string rightsStatus = "unavailable")
+    public JsonObject Report(string state, string rightsStatus = "unavailable", bool reportModules = false)
     {
         var body = new JsonObject { ["applied_policy_revision"] = Revision, ["collection_state"] = state, ["runtime_handoff_supported"] = true };
         body["agent_version"]=AgentVersion;
+        if (reportModules)
+        {
+            body["supported_modules"] = new JsonArray(SupportedModules.Select(module => (JsonNode?)JsonValue.Create(module)).ToArray());
+            body["module_errors"] = ModuleErrors();
+        }
         if (RightsProbeRequest is not null) body["rights_probe"] = new JsonObject { ["request_id"] = RightsProbeRequest, ["status"] = rightsStatus };
         return body;
     }
+
+    public JsonObject ModuleErrors() => new(UnsupportedModules.Select(module =>
+        KeyValuePair.Create(module, (JsonNode?)JsonValue.Create(UnsupportedModuleCode))));
 }
