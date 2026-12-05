@@ -68,6 +68,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
         var recordBytes = 2; // Canonical array brackets; add each record and its comma once.
         long filtered = 0;
         var payloadFull = false;
+        var oversized = new JsonArray();
         long? previous = afterId;
         foreach (var row in batch.Rows)
         {
@@ -94,10 +95,36 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
                     ["payload"] = parsed.DeepClone(),
                 };
                 // The wire budget is checked on the records list alone, before the rest of the packet is added.
-                var addedBytes = CanonicalJson.Length(node) + (records.Count > 0 ? 1 : 0);
+                var nodeBytes = CanonicalJson.Length(node);
+                if (nodeBytes > AdDcConfig.MaxRecordBytes)
+                {
+                    // It can never fit a packet: report a bounded marker, count it as filtered and move past it,
+                    // so the records behind it are still collected on the next reads.
+                    var marker = new JsonObject
+                    {
+                        ["channel"] = channel,
+                        ["record_id"] = JsonRead.Integer(recordId),
+                        ["time_created"] = parsed["time_created"]?.DeepClone(),
+                        ["event_id"] = eventIdValue is { } shown && shown >= int.MinValue && shown <= int.MaxValue ? JsonRead.Integer(shown) : null,
+                        ["size"] = nodeBytes,
+                        ["reason"] = AdDcConfig.OversizedReason,
+                    };
+                    // The markers travel in the packet context, so they share the same wire budget as the records.
+                    var markerBytes = CanonicalJson.Length(marker) + 1;
+                    if (oversized.Count >= AdDcConfig.MaxOversizedMarkers || recordBytes + markerBytes > AdDcConfig.MaxPayloadBytes - 4096)
+                    {
+                        payloadFull = true;
+                        break;
+                    }
+                    oversized.Add(marker);
+                    recordBytes += markerBytes;
+                    filtered++;
+                    progress = progress with { RecordId = (long)recordId, Bookmark = row.Bookmark, Generation = generation };
+                    continue;
+                }
+                var addedBytes = nodeBytes + (records.Count > 0 ? 1 : 0);
                 if (recordBytes + addedBytes > AdDcConfig.MaxPayloadBytes - 4096)
                 {
-                    if (records.Count == 0) throw new AgentException("agent_ad_dc_event_size_limit");
                     payloadFull = true;
                     break;
                 }
@@ -130,6 +157,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
             },
         };
         if (batch.BookmarkRecovered) context["ad_dc"]!["bookmark_recovered"] = true;
+        if (oversized.Count > 0) context["ad_dc"]!["oversized_records"] = oversized;
         var cursor = new JsonObject
         {
             ["after_record_id"] = afterId is { } start ? JsonValue.Create(start) : null,
@@ -138,7 +166,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
         var payload = CollectionPacket.Make(Config.SourceName, channel, generation, cursor, records, "not_proven", context, now);
         if (CanonicalJson.Length(payload) > AdDcConfig.MaxPayloadBytes) throw new AgentException("agent_ad_dc_event_size_limit");
 
-        var gap = reset || readError is not null || batch.BookmarkRecovered;
+        var gap = reset || readError is not null || batch.BookmarkRecovered || oversized.Count > 0;
         var sample = new Sample(ModuleId, hostId, EnvelopeChannel, hostId, before, after, payload,
             PolicyRevision: Config.PolicyRevision,
             ContinuityState: gap ? "gap" : filtered > 0 ? "filtered" : "not_proven",

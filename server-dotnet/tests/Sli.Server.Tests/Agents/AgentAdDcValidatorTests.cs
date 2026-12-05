@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
+using Sli.Agent.Core;
 using Sli.Agent.Protocol;
 using Sli.Server.Agents.Ingress;
 using Xunit;
@@ -88,9 +89,71 @@ public sealed class AgentAdDcValidatorTests
         var wrong=env with { CursorAfter = new Cursor("bookmark",env.CursorAfter.Token.Replace("2026-W01-1T00:00:00+00:00:00","2026-W54-1T00:00:00+00:00:00")) };
         Assert.Throws<ProtocolException>(()=>AgentAdDcValidator.Validate(wrong,packet,policy,"fixture-dc"));
     }
+
+    private sealed class FixedLog(params (long Id, string Xml)[] records) : IEventLogSource
+    {
+        public SourceBatch Read(string channel, ChannelProgress progress, int limit) =>
+            new(records.Where(r => progress.RecordId is not { } after || r.Id > after).Take(limit).Select(r => new EventRow(r.Xml, "b" + r.Id)).ToList());
+    }
+    private static string EventXml(long id,string filler="") =>
+        $"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Security-Auditing'/><EventID>4624</EventID><EventRecordID>{id}</EventRecordID>"
+        + $"<Channel>Security</Channel><Computer>dc1.example.test</Computer><TimeCreated SystemTime='2026-10-07T00:00:00Z'/></System><EventData><Data Name='A'>{filler}</Data></EventData></Event>";
+
+    private static (Envelope Envelope,JsonObject Packet,JsonObject Policy) OversizedPacket(params (long Id,string Xml)[] records)
+    {
+        const string host="6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f";
+        var settings=new JsonObject { ["source_name"]="fixture-dc",["connect_address"]="fixture-endpoint",["channels"]=new JsonObject { ["Security"]=true,["System"]=false,["Directory Service"]=false } };
+        var catalog=EventCatalog.Load();
+        var module=new AdDcModule(host,AdDcConfig.Parse(settings,catalog),new FixedLog(records),catalog);
+        var sample=module.Collect(null,new DateTimeOffset(2026,10,7,12,0,0,TimeSpan.Zero)).Sample!;
+        var packet=sample.Payload;
+        var env=new Envelope("00000000-0000-4000-8000-000000000001","aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",host,sample.ModuleId,sample.ModuleVersion,sample.PolicyRevision,"ad-dc",host,1,sample.CursorBefore,sample.CursorAfter,CollectionPacket.Contract,Packets.Digest(packet),packet["records"]!.AsArray().Count,CanonicalJson.Length(packet),packet["header"]!["observed_at_utc"]!.GetValue<string>(),sample.ContinuityState,sample.FilteredCount,sample.LostCount);
+        return (env,packet,AgentAdDcValidator.NormalizePolicy(settings,false));
+    }
+    private static string Huge(long id)=>EventXml(id,new string('x',45*1024));
+
+    [Fact]
+    public void AnOversizedRecordMarkerIsAcceptedAsACoverageGapAndKeepsTheOrder()
+    {
+        var (env,packet,policy)=OversizedPacket((1,EventXml(1)),(2,Huge(2)),(3,EventXml(3)));
+        Assert.Equal("gap",env.ContinuityState);
+        Assert.Null(env.LostCount);
+        Assert.Equal(2,AgentAdDcValidator.Validate(env,packet,policy,"fixture-dc").Count);
+        var only=OversizedPacket((1,Huge(1)));
+        Assert.Empty(AgentAdDcValidator.Validate(only.Envelope,only.Packet,only.Policy,"fixture-dc"));
+    }
+
+    [Fact]
+    public void AMalformedOrUnbackedOversizedMarkerIsRejected()
+    {
+        var (env,packet,policy)=OversizedPacket((1,EventXml(1)),(2,Huge(2)),(3,EventXml(3)));
+        void Rejects(Action<JsonObject> change,Func<Envelope,Envelope>? envelope=null)
+        {
+            var copy=(JsonObject)packet.DeepClone(); change(copy["context"]!["ad_dc"]!.AsObject());
+            Assert.Throws<ProtocolException>(()=>AgentAdDcValidator.Validate(envelope?.Invoke(env) ?? env,copy,policy,"fixture-dc"));
+        }
+        static JsonObject Marker(JsonObject context)=>context["oversized_records"]![0]!.AsObject();
+        Rejects(c=>Marker(c)["extra"]=1);
+        Rejects(c=>Marker(c).Remove("time_created"));
+        Rejects(c=>Marker(c)["size"]=100);
+        Rejects(c=>Marker(c)["size"]="60000");
+        Rejects(c=>Marker(c)["reason"]="other");
+        Rejects(c=>Marker(c)["channel"]="System");
+        Rejects(c=>Marker(c)["record_id"]=99);
+        Rejects(c=>Marker(c)["record_id"]=0);
+        Rejects(c=>Marker(c)["record_id"]=3);
+        Rejects(c=>Marker(c)["record_id"]=1);
+        Rejects(c=>Marker(c)["time_created"]="not a time");
+        Rejects(c=>Marker(c)["event_id"]="4624");
+        Rejects(c=>Marker(c)["event_id"]=long.MaxValue);
+        Rejects(c=>c["oversized_records"]=new JsonArray());
+        Rejects(c=>c["oversized_records"]="x");
+        Rejects(c=>{ var item=Marker(c).DeepClone(); c["oversized_records"]!.AsArray().Add(item); });
+        Rejects(c=>{ var many=new JsonArray(); for(int n=0;n<65;n++){ var m=Marker(c).DeepClone().AsObject(); m["record_id"]=2; many.Add(m);} c["oversized_records"]=many; });
+        // The marker is a gap: a packet that claims to be complete or lossless is refused.
+        Rejects(_=>{},e=>e with { ContinuityState="not_proven" });
+        Rejects(_=>{},e=>e with { LostCount=0 });
+        Rejects(_=>{},e=>e with { FilteredCount=0 });
+        Rejects(c=>c.Remove("oversized_records"));
+    }
 }
-
-
-
-
-

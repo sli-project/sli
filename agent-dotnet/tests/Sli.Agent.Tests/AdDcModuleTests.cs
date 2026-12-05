@@ -228,12 +228,65 @@ public class AdDcModuleTests
         Assert.Equal("agent_ad_dc_range_invalid", Assert.Throws<AgentException>(() => module.Collect(null, Helpers.Now)).Code);
     }
 
+    /// <summary>A log that honours the cursor: only records after the saved record id, in order.</summary>
+    private sealed class OrderedLog(params (long Id, string Xml)[] records) : IEventLogSource
+    {
+        public SourceBatch Read(string channel, ChannelProgress progress, int limit) =>
+            new(records.Where(r => progress.RecordId is not { } after || r.Id > after).Take(limit).Select(r => new EventRow(r.Xml, "b" + r.Id)).ToList());
+    }
+
     [Fact]
-    public void ASingleEventOverTheWireBudgetIsRefused()
+    public void AnEventOverTheWireBudgetIsReportedAsAMarkerAndTheCursorMovesPast()
     {
         var huge = Xml(1, filler: new string('x', 45 * 1024));
-        var source = new ScriptedSource { Script = new JsonObject { ["mode"] = "rows", ["rows"] = new JsonArray(new JsonObject { ["xml"] = huge, ["bookmark"] = "b" }) } };
-        Assert.Equal("agent_ad_dc_event_size_limit", Assert.Throws<AgentException>(() => Module(source).Collect(null, Helpers.Now)).Code);
+        var log = new OrderedLog((1, huge));
+        var sample = Module(log).Collect(null, Helpers.Now).Sample!;
+
+        Assert.Equal(1, DcCursor.Parse(sample.CursorAfter).Progress["Security"].RecordId);
+        Assert.Empty(sample.Payload["records"]!.AsArray());
+        Assert.Equal("gap", sample.ContinuityState);
+        Assert.Null(sample.LostCount);
+        Assert.Equal(1, sample.FilteredCount);
+        var marker = Assert.Single(sample.Payload["context"]!["ad_dc"]!["oversized_records"]!.AsArray())!.AsObject();
+        Assert.Equal(["channel", "record_id", "time_created", "event_id", "size", "reason"], marker.Select(p => p.Key).ToArray());
+        Assert.Equal(1, marker["record_id"]!.GetValue<int>());
+        Assert.Equal(4624, marker["event_id"]!.GetValue<int>());
+        Assert.True(marker["size"]!.GetValue<int>() > AdDcConfig.MaxRecordBytes);
+        Assert.Equal("agent_ad_dc_event_size_limit", marker["reason"]!.GetValue<string>());
+        Assert.True(CanonicalJson.Length(sample.Payload) <= AdDcConfig.MaxPayloadBytes);
+    }
+
+    [Fact]
+    public void TheNextCycleCollectsTheEventsBehindAnOversizedOneInOrder()
+    {
+        var huge = Xml(2, filler: new string('x', 45 * 1024));
+        var log = new OrderedLog((1, Xml(1)), (2, huge), (3, Xml(3)), (4, Xml(4)));
+        var module = Module(log);
+
+        var first = module.Collect(null, Helpers.Now).Sample!;
+        // One read: the normal event, the marker for the oversized one and the events after it, in record order.
+        Assert.Equal([1L, 3L, 4L], first.Payload["records"]!.AsArray().Select(r => r!["record_id"]!.GetValue<long>()).ToArray());
+        Assert.Equal(2, first.Payload["context"]!["ad_dc"]!["oversized_records"]![0]!["record_id"]!.GetValue<long>());
+        Assert.Equal(4, DcCursor.Parse(first.CursorAfter).Progress["Security"].RecordId);
+
+        var second = module.Collect(new CapturedPosition(Helpers.HostId, first.CursorAfter), Helpers.Now).Sample!;
+        Assert.Empty(second.Payload["records"]!.AsArray());
+        Assert.Equal("not_proven", second.ContinuityState);
+    }
+
+    [Fact]
+    public void AnOversizedEventInTheMiddleOfASmallBatchDoesNotStopLaterBatches()
+    {
+        var huge = Xml(2, filler: new string('x', 45 * 1024));
+        var log = new OrderedLog((1, Xml(1)), (2, huge), (3, Xml(3)));
+        var module = Module(log, new JsonObject { ["batch_size"] = 2 });
+
+        var first = module.Collect(null, Helpers.Now).Sample!;
+        Assert.Equal([1L], first.Payload["records"]!.AsArray().Select(r => r!["record_id"]!.GetValue<long>()).ToArray());
+        var second = module.Collect(new CapturedPosition(Helpers.HostId, first.CursorAfter), Helpers.Now).Sample!;
+        Assert.Equal([3L], second.Payload["records"]!.AsArray().Select(r => r!["record_id"]!.GetValue<long>()).ToArray());
+        Assert.Equal("gap", first.ContinuityState);
+        Assert.Equal("not_proven", second.ContinuityState);
     }
 
     [Fact]

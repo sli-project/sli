@@ -33,6 +33,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     private readonly Queue<DateTimeOffset> _attempts = new();
     private FileStream? _stateLock;
     private FilePacketQueue? _queue;
+    private int _lastPending;
     private PacketDelivery? _delivery;
     private AgentHttpClient? _http;
     private AgentIdentity? _identity;
@@ -712,8 +713,24 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         bool fileAuditDeferred = false)
     {
         var reportedError = error ?? (fileAuditDeferred ? "agent_delivery_pending" : null);
-        var pending = _queue?.Pending().Count ?? 0;
-        var quarantine = _queue?.FileAuditQuarantine();
+        // Writing the status must not depend on reading the queue again: a queue that cannot be read is
+        // reported in the status (packets stay on disk) and read once more in the next cycle.
+        var pending = _lastPending;
+        (long Count, string? Reason)? quarantine = null;
+        try
+        {
+            if (_queue is not null)
+            {
+                pending = _queue.Pending().Count;
+                quarantine = _queue.FileAuditQuarantine();
+            }
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            error ??= exception is AgentException unreadable ? unreadable.Code : "agent_spool_unreadable";
+            failed = true;
+        }
+        _lastPending = pending;
         var observed = Iso8601.Format(clock.GetUtcNow());
         var snapshotFailures = _snapshots?.Failures.ToDictionary();
         var catalogDiagnostic = _fileAuditCatalog?.Diagnostic;

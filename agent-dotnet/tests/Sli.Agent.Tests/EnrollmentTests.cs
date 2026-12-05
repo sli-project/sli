@@ -238,4 +238,49 @@ public sealed class EnrollmentTests : IDisposable
         Assert.Equal("agent_identity_persist_failed", Assert.Throws<AgentException>(() => store.Accept(_ca.Issue(store), Helpers.Now)).Code);
         Assert.Null(Store.Load());
     }
+
+    [Fact]
+    public void ATransientIdentityWriteFailureIsRetriedWithoutLosingTheCertificate()
+    {
+        Store.Prepare();
+        var failures = 0;
+        var files = new FaultyFiles(new PhysicalDurableFiles()) { FailWrite = p => p.EndsWith("identity.json", StringComparison.Ordinal) && failures++ < 1 };
+        var store = new HostIdentityStore(_directory, files, new RestrictedFileKeyProtector());
+        using var identity = store.Accept(_ca.Issue(store), Helpers.Now);
+        Assert.Equal(Helpers.AgentId, identity.AgentId);
+        Assert.Equal(2, failures);
+        Assert.NotNull(Store.Load());
+    }
+
+    [Fact]
+    public async Task ARetryAfterALostResponseOrAFailedSaveSendsTheSameKeyAndTheSameToken()
+    {
+        Store.Prepare();
+        var keys = new List<string>();
+        var tokens = new List<string>();
+        var calls = 0;
+        var transport = new Transport((_, body) =>
+        {
+            tokens.Add(body["token"]!.GetValue<string>());
+            keys.Add(body["csr_pem"]!.GetValue<string>());
+            if (++calls == 1) throw new AgentException("agent_transport_failed");
+            return _ca.Issue(Store);
+        });
+        var enrollment = new Enrollment(Store, transport, _clock);
+        await Assert.ThrowsAsync<AgentException>(() => enrollment.EnrollAsync(new string('t', 43), CancellationToken.None));
+        Assert.Null(Store.Load());
+        using var identity = await enrollment.EnrollAsync(new string('t', 43), CancellationToken.None);
+        Assert.Equal(Helpers.AgentId, identity.AgentId);
+        Assert.Equal(tokens[0], tokens[1]);
+        // The CSR is signed again, but for the same host key.
+        Assert.Equal(PublicKeyOf(keys[0]), PublicKeyOf(keys[1]));
+    }
+
+    private static string PublicKeyOf(string csrPem)
+    {
+        var request = System.Security.Cryptography.X509Certificates.CertificateRequest.LoadSigningRequestPem(csrPem,
+            System.Security.Cryptography.HashAlgorithmName.SHA256,
+            System.Security.Cryptography.X509Certificates.CertificateRequestLoadOptions.UnsafeLoadCertificateExtensions);
+        return Convert.ToHexStringLower(request.PublicKey.EncodedKeyValue.RawData);
+    }
 }

@@ -31,19 +31,25 @@ public sealed partial class AgentEnrollmentService(AgentIssuingCa ca, IAgentIden
         Guid tokenId = Guid.NewGuid(), hostId = default;
         string? keyFingerprint = null;
         string? instance = null;
-        Guid? replacement = null;
-        await using (var q = new NpgsqlCommand("select id,host_id,key_fingerprint,instance_name,replacement_for,used_at,revoked_at,expires_at from sli_agent_enrollment_tokens where token_hash=@hash for update", connection, transaction))
+        Guid? replacement = null, usedBy = null;
+        await using (var q = new NpgsqlCommand("select id,host_id,key_fingerprint,instance_name,replacement_for,used_at,revoked_at,expires_at,enrolled_agent_id from sli_agent_enrollment_tokens where token_hash=@hash for update", connection, transaction))
         {
             q.Parameters.AddWithValue("hash", digest);
             await using var reader = await q.ExecuteReaderAsync(ct);
             if (await reader.ReadAsync(ct))
             {
-                if (!reader.IsDBNull(5) || !reader.IsDBNull(6) || reader.GetFieldValue<DateTime>(7) <= DateTime.UtcNow) throw RejectToken();
+                // A used token is refused, except for the replay of a lost response (see ReplayAsync).
+                if (!reader.IsDBNull(6) || reader.GetFieldValue<DateTime>(7) <= DateTime.UtcNow
+                    || !reader.IsDBNull(5) && reader.IsDBNull(8)) throw RejectToken();
+                if (!reader.IsDBNull(5)) usedBy = reader.GetGuid(8);
                 tokenId = reader.GetGuid(0); hostId = reader.GetGuid(1); keyFingerprint = reader.GetString(2);
                 instance = reader.IsDBNull(3) ? null : reader.GetString(3);
                 replacement = reader.IsDBNull(4) ? null : reader.GetGuid(4);
             }
         }
+        if (usedBy is { } enrolled) return await ReplayAsync(connection, transaction, body, tokenId, enrolled, hostId, keyFingerprint!, ct);
+        if (keyFingerprint is null && await FindConsoleReplayAsync(connection, transaction, body, digest, ct) is { } claimed)
+            return await ReplayAsync(connection, transaction, body, claimed.Claim, claimed.Agent, claimed.Host, claimed.Key, ct);
         (Guid Id, bool ManageWindowsAudit, bool Packaged)? consoleGrant = keyFingerprint is null
             ? await LockConsoleTokenAsync(connection, transaction, digest, ct)
             : null;
@@ -665,6 +671,52 @@ public sealed partial class AgentEnrollmentService(AgentIssuingCa ca, IAgentIden
         ["agent_id"] = agent.ToString(), ["serial"] = serial, ["certificate_pem"] = cert.ExportCertificatePem() + "\n", ["ca_chain_pem"] = ca.ChainPem(),
         ["expires_at"] = new DateTimeOffset(cert.NotAfter.ToUniversalTime()).ToString("yyyy-MM-dd'T'HH:mm:sszzz", System.Globalization.CultureInfo.InvariantCulture)
     };
+    // The response of a successful enrollment can be lost, or the agent can fail to save it. The server keeps no copy of
+    // the certificate, so the same token presented with the same public key (proof of possession: the CSR signature)
+    // while the token is still valid yields a fresh certificate for the SAME agent and key. Every other case is
+    // refused exactly as a used token is.
+    private async Task<JsonObject> ReplayAsync(NpgsqlConnection db, NpgsqlTransaction tx, JsonObject body,
+        Guid claim, Guid agent, Guid host, string tokenKey, CancellationToken ct)
+    {
+        CertificateRequest csr;
+        try { csr = AgentCertificateAuthority.ParseCsr(StringValue(body, "csr_pem"), host, out _); }
+        catch (AgentCertificateException) { throw RejectToken(); }
+        var received = SHA256.HashData(csr.PublicKey.ExportSubjectPublicKeyInfo());
+        if (tokenKey.Length != received.Length * 2 || !CryptographicOperations.FixedTimeEquals(received, Convert.FromHexString(tokenKey))) throw RejectToken();
+        await AdvisoryAsync(db, tx, "sli-agent-host:" + host, ct);
+        await using (var q = new NpgsqlCommand("select 1 from sli_agents where id=@id and host_id=@host and key_fingerprint=@key and status='active' for update", db, tx))
+        {
+            q.Parameters.AddWithValue("id", agent); q.Parameters.AddWithValue("host", host); q.Parameters.AddWithValue("key", tokenKey);
+            if (await q.ExecuteScalarAsync(ct) is null) throw RejectToken();
+        }
+        using var cert = ca.Issue(csr, agent, host);
+        var serial = await StoreCertificateAsync(db, tx, agent, cert, ct);
+        await AuditAsync(db, tx, "renew", "enrollment:" + claim, agent.ToString(), new JsonObject { ["serial"] = serial, ["via"] = "enrollment_replay" }, ct);
+        return CertificateResponse(cert, agent, serial);
+    }
+
+    private static async Task<(Guid Claim, Guid Agent, Guid Host, string Key)?> FindConsoleReplayAsync(NpgsqlConnection db, NpgsqlTransaction tx,
+        JsonObject body, string digest, CancellationToken ct)
+    {
+        Guid host; string key;
+        try
+        {
+            var csr = AgentCertificateAuthority.ParseCsr(StringValue(body, "csr_pem"), null, out host);
+            key = Convert.ToHexStringLower(SHA256.HashData(csr.PublicKey.ExportSubjectPublicKeyInfo()));
+        }
+        catch (AgentCertificateException) { return null; }
+        await using var q = new NpgsqlCommand("""
+            select e.id,e.enrolled_agent_id from sli_agent_enrollment_tokens e join sli_agent_console_tokens g on g.id=e.console_token_id
+            where g.token_hash=@hash and g.revoked_at is null and (g.expires_at is null or g.expires_at>clock_timestamp())
+                and e.used_at is not null and e.revoked_at is null and e.enrolled_agent_id is not null
+                and e.host_id=@host and e.key_fingerprint=@key and e.expires_at>clock_timestamp()
+            order by e.used_at desc limit 1
+            """, db, tx);
+        q.Parameters.AddWithValue("hash", digest); q.Parameters.AddWithValue("host", host); q.Parameters.AddWithValue("key", key);
+        await using var reader = await q.ExecuteReaderAsync(ct);
+        return await reader.ReadAsync(ct) ? (reader.GetGuid(0), reader.GetGuid(1), host, key) : null;
+    }
+
     public async Task<JsonObject> RenewAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         X509Certificate2 certificate, JsonObject body, CancellationToken cancellationToken)
     {

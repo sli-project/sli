@@ -175,6 +175,51 @@ public sealed class AgentRuntimeTests : IDisposable
     }
 
     [Fact]
+    public async Task AQueueThatBecomesUnreadableIsReportedInTheStatusAndKeepsItsPackets()
+    {
+        var options = Options();
+        var store = AgentRuntime.CreateIdentityStore(options);
+        var prepared = store.Prepare();
+        using var key = store.LoadKey();
+        var request = new CertificateRequest("CN=" + Helpers.AgentId, key, HashAlgorithmName.SHA256);
+        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddDays(1));
+        File.WriteAllBytes(Path.Combine(options.StateDir, "identity.json"), CanonicalJson.ToBytes(new JsonObject
+        {
+            ["agent_id"] = Helpers.AgentId,
+            ["certificate_pem"] = certificate.ExportCertificatePem(),
+            ["ca_chain_pem"] = certificate.ExportCertificatePem(),
+        }));
+        File.WriteAllText(options.CaBundle, certificate.ExportCertificatePem());
+        using (var queue = new FilePacketQueue(Path.Combine(options.StateDir, "queue"), new PhysicalDurableFiles(), options.SpoolMaxBytes, options.SpoolMaxAgeSeconds))
+        {
+            queue.Capture(new EcdsaPacketSigner(key), Helpers.AgentId, Helpers.Sample("", "1") with { SourceInstanceId = prepared.HostId }, DateTimeOffset.UtcNow);
+        }
+        using var runtime = new AgentRuntime(Microsoft.Extensions.Options.Options.Create(options), TimeProvider.System,
+            _ => new AgentHttpClient(new HttpClient(new UnreachableServer()) { BaseAddress = new Uri(options.ServerUrl) }));
+        var status = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Equal(1, status.Pending);
+        // A packet file turns unreadable while the service runs: the queue cannot be listed any more.
+        var queueDirectory = Path.Combine(options.StateDir, "queue");
+        File.WriteAllText(Path.Combine(queueDirectory, "00000000-0000-4000-8000-000000000001.packet"), "{not json");
+        var packets = Directory.GetFiles(queueDirectory, "*.packet").Length;
+        File.Delete(Path.Combine(options.StateDir, "last-cycle.json"));
+
+        var broken = await runtime.RunCycleAsync(CancellationToken.None);
+
+        Assert.NotNull(broken.ErrorCode);
+        Assert.True(broken.DeliveryFailed);
+        Assert.Equal(broken.ErrorCode, Status()["error_code"]!.GetValue<string>());
+        Assert.True(File.Exists(Path.Combine(options.StateDir, "last-cycle.json")));
+        Assert.Equal(packets, Directory.GetFiles(queueDirectory, "*.packet").Length);
+
+        // Once the unreadable file is gone, reading works again with the old packet intact.
+        File.Delete(Path.Combine(queueDirectory, "00000000-0000-4000-8000-000000000001.packet"));
+        var recovered = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.NotEqual("agent_spool_corrupt", recovered.ErrorCode);
+        Assert.Equal(1, recovered.Pending);
+    }
+
+    [Fact]
     public void StatusCarriesOnlySafeDiagnosticsAndCounts()
     {
         // Allow only counters and diagnostics at both levels of the status model.
