@@ -86,7 +86,7 @@ export function BackupSettingsSection({ canEdit, saving, query, fields, onChange
     {query.isLoading ? <StateView state="loading"/> : query.isError || query.data?.storage_status === "unavailable" && !configured ? <p role="alert">
       {t("backupSettings.loadError")} <Button onClick={() => void query.refetch()}>{t("state.retry")}</Button>
     </p> : query.data ? <div className="sli-ds-form__rows">
-      <div className="sli-ds-form__inline-row">
+      <div className="sli-ds-form__inline-row" data-testid="backup-settings-row">
         <label className="sli-ds-field" data-grow>{t("backupSettings.path")}
           <input type="text" value={fields.path} readOnly={disabled} onChange={event => onChange("path", event.target.value)}
             aria-invalid={invalidField === "path"} maxLength={4096}/>

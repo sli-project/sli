@@ -1,3 +1,5 @@
+import type { PlatformSetting } from "../../api/client";
+
 export const workingTimeKey = "security.working_time";
 export const workingTimeSection = "working-time";
 export const workingTimeHref = `/app/settings#${workingTimeSection}`;
@@ -12,6 +14,7 @@ export type WorkingTime = {
   exceptions: unknown[];
 };
 
-export function readWorkingTime(value: string | undefined): WorkingTime | null {
+export function effectiveWorkingTime(items: Pick<PlatformSetting, "key" | "value">[] | undefined): WorkingTime | null {
+  const value = items?.find(item => item.key === workingTimeKey)?.value;
   return value ? JSON.parse(value) as WorkingTime | null : null;
 }

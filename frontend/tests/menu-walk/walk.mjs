@@ -104,9 +104,8 @@ try {
         && !await main.locator('tbody td:not([colspan]):visible, .sli-ds-review-list__item:visible').count()
         && !/(?:нет|добав|подключ|запуст|спокойно|не найден)/i.test(text)) row.appearance.push('Пустая таблица без следующего шага');
       if (entry.id === 'operations') {
-        const backup = main.getByRole('region', { name: 'Резервное копирование', exact: true });
-        const schedule = backup.getByRole('checkbox', { name: 'Регулярное резервное копирование', exact: true });
-        if (!await schedule.isVisible()) row.failures.push('Backup settings form did not load for the owner');
+        const settings = main.getByTestId('backup-settings-row');
+        if (!await settings.isVisible()) row.failures.push('Backup settings row did not load for the owner');
       }
       const visibleText = await page.locator('body').innerText();
       row.failures.push(...loadErrors(visibleText).map(clean));

@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Sli.Server.InstallationSetup;
 using Npgsql;
 using Sli.Server.Access;
 using Sli.Server.Agents.FileAudit;
@@ -67,7 +68,6 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                     to_regprocedure('public.file_action_series488(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as action_series,
                     exists (select 1 from public.schema_migrations where version=507 and name='file_audit_report_reads') as action_batches,
                     to_regprocedure('public.file_mass_rows508(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as scoped_mass_rows,
-                    exists (select 1 from public.platform_settings where key='security.working_time' and value<>'' and value<>'null') as schedule_configured,
                     exists (select 1 from pg_attribute where attrelid='public.sli_agents'::regclass
                         and attname='machine_role' and not attisdropped) as agent_machine_role
                 """, ct))[0]!.AsObject();
@@ -156,7 +156,8 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                     || tab == "mass-operations" && discovery.Flag("action_groups"))
                     && !readRoots.Any(r => Text(r, "source_kind") == "workstation");
                 bool actionEpisodes = tab == "actions" && discovery.Flag("action_episodes");
-                var calendar = tab == "out-of-hours" && discovery.Flag("action_groups") ? await ReadCalendarAsync(session, ct) : null;
+                var calendar = tab == "out-of-hours" && discovery.Flag("action_groups")
+                    ? await InstallationSettings.ReadWorkingTimeAsync(session, ct) : null;
                 bool scheduled = calendar is not null;
                 var sql = tab == "overview" ? PermissionOverviewSql : actionGroups ? FileActionGroupsSql
                     : actionEpisodes || scheduled ? FileActionsSql
@@ -195,8 +196,6 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                     await ResourceAuditAsync(session, context, items, ct);
                     foreach (var item in items.OfType<JsonObject>()) item.Remove("catalog_configured");
                 }
-                if (tab == "out-of-hours" && discovery.Flag("action_groups") && !scheduled)
-                    data["schedule_not_configured"] = true;
                 if (screenRows) await LinkActionProblemsAsync(session, context, Array(data["items"]), tab,
                     actionEpisodes || scheduled, tab == "mass-operations" && discovery.Flag("action_groups"), ct);
             }
@@ -204,11 +203,7 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                 foreach (var row in Array(data["items"]).OfType<JsonObject>())
                     if (overviewFacts.TryGetValue(ShareKey(row), out var fact)) row["top_fact"] = fact;
             if (discovery.Flag("action_groups"))
-            {
-                data["schedule_configured"] = discovery.Flag("schedule_configured");
-                if (tab == "out-of-hours" && readRoots.Count == 0 && !discovery.Flag("schedule_configured"))
-                    data["schedule_not_configured"] = true;
-            }
+                data["schedule_configured"] = true;
             if (auditResources is not null) data["audit_resources"] = auditResources;
             if (catalog)
             {

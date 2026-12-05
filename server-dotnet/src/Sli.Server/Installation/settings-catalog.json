@@ -78,7 +78,8 @@
     "key": "security.working_time",
     "label": "Рабочее время для правил ИБ",
     "description": "JSON: часовой пояс, дни недели (0–6), начало/конец, исключённые даты и исключения SID.",
-    "environment": ""
+    "environment": "",
+    "default": "{\"weekdays\":[0,1,2,3,4],\"start\":\"09:00\",\"end\":\"18:00\",\"excluded_dates\":[],\"exceptions\":[]}"
   },
   {
     "key": "file_audit.excluded_accounts",

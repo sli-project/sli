@@ -1,7 +1,8 @@
 with queue_candidates as materialized (
     -- Source episodes and the queue reuse the same admitted candidates.
     select findings.id,findings.rule_code,findings.severity,findings.repeat_count,findings.evidence_count,
-        findings.first_seen_utc,findings.last_seen_utc,
+        findings.first_seen_utc,findings.last_seen_utc,findings.created_at,
+        __TREND_COLUMNS__
         (__STATUS__) as status,(__ACCEPTED__) as risk_accepted,__ASSIGNEE__ as assignee,
         case (__STATUS__) when 'deferred' then 1 when 'active' then 2 when 'review' then 2
             when 'closed' then 3 when 'false_positive' then 3 else 4 end as queue_state,
@@ -14,6 +15,7 @@ with queue_candidates as materialized (
     select candidate.*,password_projection[1] as facts,password_projection[2] as aliases,
         __ORIGINAL_COHORT__ as original_cohort
     from queue_candidates candidate
+    __GROUP_FILTER__
 ), queue_account_minutes as (
     select id,jsonb_build_array('password-account-minute',encode(sha256(convert_to(
             jsonb_build_array(domain_ids[1],casefold(account collate pg_catalog.pg_unicode_fast),

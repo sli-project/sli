@@ -16,9 +16,10 @@ export function readWorkspacePeriod(path: string, search: string, zone: DisplayT
   const query = new URLSearchParams(search);
   const preset = workspacePeriodPresets.find((value) => value === query.get("period"));
   if (preset && preset !== "custom") return { preset };
-  const from = query.get("from") ?? (path === problems ? query.get("time_from") : null);
-  const to = query.get("to") ?? (path === problems ? query.get("time_to") : null);
-  if (!from || !to || (!preset && path !== problems)) return;
+  const problemsPage = path === problems || path === "/";
+  const from = query.get("from") ?? (problemsPage ? query.get("time_from") : null);
+  const to = query.get("to") ?? (problemsPage ? query.get("time_to") : null);
+  if (!from || !to || (!preset && !problemsPage)) return;
   if (calendarDay.test(from) && calendarDay.test(to))
     return isPeriodBoundary(from, "date") && isPeriodBoundary(to, "date") && from <= to ? { preset: "custom", from, to } : undefined;
   const start = localDateTimeToUtc(from, zone);

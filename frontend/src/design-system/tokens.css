@@ -68,10 +68,10 @@
   --sli-search-width: 760px;
   --sli-table-heading-height: 32px;
   --sli-cell-text-width: 48ch;
-  --sli-severity-critical: light-dark(#a3211b, #ff6868);
-  --sli-severity-high: light-dark(#9e2736, #ef6472);
-  --sli-severity-medium: light-dark(#914200, #ff9a3c);
-  --sli-severity-low: light-dark(#555c68, #afb8c6);
+  --sli-severity-critical: light-dark(#a70d42, #c01650);
+  --sli-severity-high: light-dark(#b45406, #f08a24);
+  --sli-severity-medium: light-dark(#957100, #e8b923);
+  --sli-severity-low: light-dark(#526781, #8fa3bd);
 
   /* Chart palette (categorical), validated for both themes */
   --sli-chart-1: #0868e8;

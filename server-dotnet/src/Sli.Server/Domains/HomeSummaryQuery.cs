@@ -22,6 +22,7 @@ public sealed record HomeSummaryQuery(string Contract, long? Domain, string Time
     internal int QueuePage { get; init; } = 1;
     internal int QueueLimit { get; init; } = 25;
     internal string? Section { get; init; }
+    internal bool FoldTrend { get; init; } = true;
     public string Language { get; init; } = "";
     public static string Iso(DateTimeOffset value)
     {
@@ -46,18 +47,19 @@ public sealed record HomeSummaryQuery(string Contract, long? Domain, string Time
         query = new QueryCollection(query.Select(p => KeyValuePair.Create(p.Key,
             new Microsoft.Extensions.Primitives.StringValues(p.Value.Where(v => !string.IsNullOrEmpty(v)).ToArray())))
             .Where(p => p.Value.Count > 0).ToDictionary(p => p.Key, p => p.Value, StringComparer.Ordinal));
-        string[] allowed = ["contract", "scope", "domain", "domain_id", "period", "from", "to", "tz", "queue", "page", "limit", "section"];
+        string[] allowed = ["contract", "scope", "domain", "domain_id", "period", "from", "to", "tz", "queue", "page", "limit", "section", "fold"];
         if (query.Keys.Except(allowed, StringComparer.Ordinal).Any()) throw new HomeQueryException("home_parameter_unknown");
         var selectedDomain = DomainQuery.ParseDomainId(query);
         if (query.Any(p => p.Value.Count != 1)) throw new HomeQueryException("home_parameter_invalid");
         string First(string key, string fallback = "") => query.TryGetValue(key, out var values) ? values[0] ?? "" : fallback;
         var contract = First("contract", "v1");
         if (contract is not ("v1" or "v2" or "v3" or "v4" or "v5")) throw new HomeQueryException("home_contract_invalid");
-        if (contract != "v5" && new[] { "queue", "page", "limit", "section" }.Any(query.ContainsKey))
+        if (contract != "v5" && new[] { "queue", "page", "limit", "section", "fold" }.Any(query.ContainsKey))
             throw new HomeQueryException("home_parameter_unknown");
         var filter = First("queue", "all");
         var section = First("section");
-        if (section is not ("" or "queue" or "context") || filter is not ("all" or "unassigned" or "in_work")
+        if (section is not ("" or "queue" or "context" or "trend") || filter is not ("all" or "unassigned" or "in_work")
+            || query.ContainsKey("fold") && (section != "trend" || First("fold") is not ("true" or "false"))
             || !int.TryParse(First("page", "1"), NumberStyles.None, CultureInfo.InvariantCulture, out int page) || page < 1
             || !int.TryParse(First("limit", "25"), NumberStyles.None, CultureInfo.InvariantCulture, out int limit)
             || limit is not (25 or 50 or 100 or 200))
@@ -134,7 +136,8 @@ public sealed record HomeSummaryQuery(string Contract, long? Domain, string Time
             current = period!; previous = new(current.From - (current.To - current.From), current.From);
         }
         return new(contract, domain, zoneName, preset, now, period, current, previous, current.To <= now)
-        { QueueFilter = filter, QueuePage = page, QueueLimit = limit, Section = section.Length > 0 ? section : null };
+        { QueueFilter = filter, QueuePage = page, QueueLimit = limit, Section = section.Length > 0 ? section : null,
+            FoldTrend = First("fold") != "false" };
     }
 
     public Dictionary<string, object?> Filters(string key)
