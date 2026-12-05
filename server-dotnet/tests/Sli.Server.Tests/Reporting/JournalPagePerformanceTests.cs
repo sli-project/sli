@@ -15,8 +15,58 @@ using Xunit;
 
 namespace Sli.Server.Tests.Reporting;
 
-public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
+public sealed class JournalPagePerformanceTests(ITestOutputHelper output, JournalPagePerformanceTests.SeededDatabases databases)
+    : IClassFixture<JournalPagePerformanceTests.SeededDatabases>
 {
+    public sealed class SeededDatabases : IAsyncDisposable
+    {
+        private readonly Lazy<Task<(SqlPostgresFixture Fixture, DateTimeOffset End)>> full = new(() => CreateAsync(500000));
+        private readonly Lazy<Task<(SqlPostgresFixture Fixture, DateTimeOffset End)>> recent = new(() => CreateAsync(120000));
+
+        internal Task<DateTimeOffset> StartFullCopyAsync(SqlPostgresFixture fixture, CancellationToken ct) =>
+            StartCopyAsync(fixture, full.Value, ct);
+
+        internal Task<DateTimeOffset> StartRecentCopyAsync(SqlPostgresFixture fixture, CancellationToken ct) =>
+            StartCopyAsync(fixture, recent.Value, ct);
+
+        private static async Task<DateTimeOffset> StartCopyAsync(SqlPostgresFixture fixture,
+            Task<(SqlPostgresFixture Fixture, DateTimeOffset End)> template, CancellationToken ct)
+        {
+            var (source, end) = await template.WaitAsync(ct);
+            await fixture.Pg.StartAsync(ct, source.Pg.DataDirectory);
+            return end;
+        }
+
+        private static async Task<(SqlPostgresFixture Fixture, DateTimeOffset End)> CreateAsync(int bulkEvents)
+        {
+            var fixture = new SqlPostgresFixture();
+            try
+            {
+                await fixture.StartAsync(CancellationToken.None);
+                var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+                await SeedAsync(fixture, end, CancellationToken.None, bulkEvents);
+                await fixture.Pg.FreezeTemplateAsync(CancellationToken.None);
+                return (fixture, end);
+            }
+            catch
+            {
+                await fixture.DisposeAsync();
+                throw;
+            }
+        }
+
+        public async ValueTask DisposeAsync() => await Task.WhenAll(DisposeAsync(full), DisposeAsync(recent));
+
+        private static async Task DisposeAsync(Lazy<Task<(SqlPostgresFixture Fixture, DateTimeOffset End)>> template)
+        {
+            if (!template.IsValueCreated) return;
+            SqlPostgresFixture fixture;
+            try { (fixture, _) = await template.Value; }
+            catch { return; } // Setup already attempted cleanup and reported the failure.
+            await fixture.DisposeAsync();
+        }
+    }
+
     private sealed class Connections(SqlPostgresFixture fixture) : IPostgresConnectionFactory
     {
         public Task<NpgsqlConnection> OpenAsync(CancellationToken ct) => fixture.Pg.OpenAsync(ct, "adlog_user");
@@ -151,9 +201,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct);
-        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
-        await SeedAsync(fixture, end, ct);
+        var end = await databases.StartFullCopyAsync(fixture, ct);
         await using (var db = await fixture.Pg.OpenAsync(ct))
         await using (var seed = new NpgsqlCommand("""
             insert into event_cold_facts select * from event_hot;
@@ -366,9 +414,17 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct);
-        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
-        await SeedAsync(fixture, end, ct, bulkEvents: exactEvents);
+        DateTimeOffset end;
+        if (exactEvents == 120000)
+        {
+            end = await databases.StartRecentCopyAsync(fixture, ct);
+        }
+        else
+        {
+            await fixture.StartAsync(ct);
+            end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+            await SeedAsync(fixture, end, ct, bulkEvents: exactEvents);
+        }
         await using (var db = await fixture.Pg.OpenAsync(ct))
         {
             if (countedAttempts > 0)
@@ -506,9 +562,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct);
-        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
-        await SeedAsync(fixture, end, ct, bulkEvents: 120000);
+        var end = await databases.StartRecentCopyAsync(fixture, ct);
         await using (var seed = await fixture.Pg.OpenAsync(ct))
         await using (var command = new NpgsqlCommand("""
             insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
@@ -565,9 +619,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct);
-        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
-        await SeedAsync(fixture, end, ct);
+        var end = await databases.StartFullCopyAsync(fixture, ct);
         await using (var db = await fixture.Pg.OpenAsync(ct))
         await using (var seed = new NpgsqlCommand("""
             update servers set hostname='LAB-DC01' where id=900001;
@@ -618,7 +670,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct);
+        var end = await databases.StartFullCopyAsync(fixture, ct);
         // Measure the index on the current schema used by the journal reader.
         string indexDefinition;
         await using (var owner = await fixture.Pg.OpenAsync(ct))
@@ -627,9 +679,6 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
             indexDefinition = Assert.IsType<string>(await definition.ExecuteScalarAsync(ct));
             await PostCollectionPostgres.Sql(owner, "drop index public.finding_event_journal425", ct);
         }
-        // Keep the seed and query windows aligned if setup crosses UTC midnight.
-        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
-        await SeedAsync(fixture, end, ct);
         var connections = new Connections(fixture);
         var reportDatabase = new ReportDatabase(connections);
         var semanticDatabase = new SemanticDatabase(connections);
@@ -982,9 +1031,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct);
-        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
-        await SeedAsync(fixture, end, ct);
+        var end = await databases.StartFullCopyAsync(fixture, ct);
         await using (var db = await fixture.Pg.OpenAsync(ct))
         await using (var seed = new NpgsqlCommand("""
             insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
@@ -1152,9 +1199,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct);
-        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
-        await SeedAsync(fixture, end, ct);
+        var end = await databases.StartFullCopyAsync(fixture, ct);
         var connections = new Connections(fixture);
         var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
         var reader = new EventsJournalReader(new ReportRunner(new ReportDatabase(connections)), new ReportFixture.FactsRepo(facts),
@@ -1333,7 +1378,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output)
     }
 
     private static async Task SeedAsync(SqlPostgresFixture fixture, DateTimeOffset end, CancellationToken ct,
-        int bulkEvents = 500000, bool pairedEvidence = false)
+        int bulkEvents, bool pairedEvidence = false)
     {
         await using var db = await fixture.Pg.OpenAsync(ct);
         await using var seed = new NpgsqlCommand("""

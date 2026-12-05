@@ -412,22 +412,25 @@ internal static partial class JournalPage
                 sql.Interactive(Dataset, new Dictionary<string, string> { ["cursor"] = overviewCursor }, 90);
             string? seekTime = sql.Values.Count > index ? $"@p{index}" : null;
             after = sql.Predicates.Count == 0 ? "" : "where " + sql.Predicates.Single();
+            // Probe each UTC day with plain bound parameters so the planner prunes
+            // event_hot partitions up front instead of expanding all of them.
+            var dayProbes = new List<string>();
+            for (var day = new DateTimeOffset(start.UtcDateTime.Date, TimeSpan.Zero); day < end; day = day.AddDays(1))
+            {
+                string dayStart = sql.Parameter(day), dayEnd = sql.Parameter(day.AddDays(1));
+                dayProbes.Add($"""
+                    select {dayStart}::timestamptz as day_at
+                    where {dayStart}<{sourceBoundary} or not exists (
+                        select 1 from event_hot hot
+                        where hot.time_created_utc>={dayStart} and hot.time_created_utc<{dayEnd}
+                        offset 0)
+                    """);
+            }
+            string coldDayProbes = dayProbes.Count == 0 ? "select null::timestamptz where false" : string.Join(" union all ", dayProbes);
             var overviewStorage = (await db.QueryAsync($"""
                 select to_regclass('public.journal_domain_changes550') is not null as changes,
                        {(archivedWorkstationDomains is null ? "array[]::bigint[]" : "array" + archivedWorkstationDomains)} as archived_domains,
-                       array(
-                           select day_at from generate_series(
-                               date_trunc('day',{from}::timestamptz,'UTC'),
-                               {to}::timestamptz-interval '1 microsecond',interval '1 day','UTC') days(day_at)
-                           where day_at<{sourceBoundary} or not exists (
-                               select 1 from event_hot hot
-                               where hot.time_created_utc>=date_trunc('day',{from}::timestamptz,'UTC')
-                                 and hot.time_created_utc<date_trunc('day',{to}::timestamptz-interval '1 microsecond','UTC')+interval '24 hours'
-                                 and hot.time_created_utc>=day_at and hot.time_created_utc<day_at+interval '24 hours'
-                               offset 0
-                           )
-                           order by day_at
-                       ) as cold_days,
+                       array(select day_at from ({coldDayProbes}) days(day_at) order by day_at) as cold_days,
                        {(countedFailures ? $"""
                            exists(select 1 from public.failed_logon_counts
                                   where hour>=date_trunc('hour',{from}::timestamptz,'UTC') and hour<{to}

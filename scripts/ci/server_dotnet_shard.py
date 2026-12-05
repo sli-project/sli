@@ -7,6 +7,7 @@ from collections.abc import Set
 import json
 import os
 from pathlib import Path
+from statistics import median
 import subprocess
 import xml.etree.ElementTree as ET
 
@@ -84,29 +85,37 @@ def measured_groups(
     """Weigh classes by measured seconds and split long classes by method.
 
     Durations name either a whole class or, for long classes, each method.
-    A class longer than an even share of the run cannot fit one runner, so
-    its measured methods are scheduled separately.
+    A class longer than an even share of the run can be scheduled by method
+    when method timings are available. Estimate new methods from the median
+    of their class, or from the suite median for classes without timings.
     """
+    measured_seconds = {
+        method: durations[method]
+        for members in groups.values() for method in members if method in durations
+    }
+    class_seconds = {group: durations[group] for group in groups if group in durations}
+    fallback = median(measured_seconds.values()) if measured_seconds else (
+        median(class_seconds.values()) if class_seconds else 1.0
+    )
     totals: dict[str, float] = {}
     method_seconds: dict[str, float] = {}
     for group, members in groups.items():
-        measured = {method: durations[method] for method in members if method in durations}
+        measured = {method: measured_seconds[method] for method in members if method in measured_seconds}
         if measured:
-            method_seconds.update(measured)
-            totals[group] = sum(measured.values())
-        elif group in durations:
-            totals[group] = durations[group]
+            estimate = median(measured.values())
+            method_seconds.update({method: measured.get(method, estimate) for method in members})
+            totals[group] = sum(measured.values()) + (len(members) - len(measured)) * estimate
+        else:
+            totals[group] = class_seconds.get(group, len(members) * fallback)
     weights = estimated_weights(groups, totals)
     limit = sum(weights.values()) / count
     split: dict[str, set[str]] = {}
     split_weights: dict[str, float] = {}
     for group, members in groups.items():
-        known = [method for method in members if method in method_seconds]
-        if weights[group] > limit and len(members) > 1 and known:
-            fallback = weights[group] / len(members)
+        if weights[group] > limit and len(members) > 1 and any(method in measured_seconds for method in members):
             for method in members:
                 split[method] = {method}
-                split_weights[method] = max(method_seconds.get(method, fallback), 0.000001)
+                split_weights[method] = max(method_seconds[method], 0.000001)
         else:
             split[group] = members
             split_weights[group] = weights[group]
