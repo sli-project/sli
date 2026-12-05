@@ -10,6 +10,7 @@ using Sli.Server.Semantic.Detections;
 using Sli.Server.Semantic.Password;
 using Sli.Server.Tests.Domains;
 using Sli.Server.Tests.Semantic;
+using Sli.Server.Tests.Storage;
 using Xunit;
 
 namespace Sli.Server.Tests.Agents;
@@ -17,6 +18,61 @@ namespace Sli.Server.Tests.Agents;
 public sealed partial class AdDcImportPerformanceTests
 {
     private const int VolumeSampleCeilingSeconds = 10;
+
+    [Fact(Explicit = true)]
+    public async Task One_million_unknown_logons_in_one_utc_day()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        int attempts = VolumeSetting("SLI_UNKNOWN_LOGON_ATTEMPTS", 1_000_000, 10_000, 1_000_000);
+        const int batchSize = 1_024;
+        var day = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1));
+        var before = await RelationSizesAsync(owner, ct);
+        var clock = Stopwatch.StartNew();
+        // The signed-packet test exercises transport, limits and replay. This
+        // gate times the production PostgreSQL writer with admitted fixtures.
+        for (int first = 0; first < attempts; first += batchSize)
+        {
+            int end = Math.Min(first + batchSize, attempts);
+            var indices = Enumerable.Range(first, end - first).ToArray();
+            var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+                registered: first == 0 ? null : (ShortEventAdmissionPostgresTests.Agent,
+                    ShortEventAdmissionPostgresTests.Agent, 900001, 1),
+                packetId: Guid.NewGuid(), sequence: first / batchSize + 1, firstRecordId: first + 1,
+                eventKinds: indices.Select(index => index % 2 == 0 ? 4625 : 4776).ToArray(),
+                nativeTimestamps: indices.Select(index => D.Stamp(day.AddTicks(TimeSpan.TicksPerDay * index / attempts))).ToArray(),
+                nativeAccounts: indices.Select(index => $"volume-no-user-{index / 200 % 20}").ToArray(),
+                nativeAddresses: indices.Select(index => $"192.0.2.{index / 2 % 100 + 1}").ToArray(),
+                nativeTargetSids: Enumerable.Repeat("S-1-0-0", indices.Length).ToArray(),
+                nativeFailureSubStatus: "0xc0000064", nativeCredentialStatus: "0xc0000064");
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+            if (first == 0 || end / 10_000 > first / 10_000)
+                VolumeProgress(FormattableString.Invariant($"Imported {end:N0} attempts in {clock.Elapsed.TotalSeconds:F1} s."));
+        }
+        clock.Stop();
+        VolumeProgress(FormattableString.Invariant($"Ingested {attempts:N0} attempts in {clock.Elapsed.TotalSeconds:F1} s."));
+        var after = await RelationSizesAsync(owner, ct);
+        foreach (string table in new[] { "database", "event_hot", "event_cold_facts", "failed_logon_counts",
+            "failed_logon_spray_inputs555", "failed_logon_publications535", "event_source_representations_v2",
+            "storage_v2_event_identity_allocations", "normalized_events", "canonical_actions" })
+            VolumeProgress(FormattableString.Invariant(
+                $"{table}: {after.GetValueOrDefault(table)} bytes (+{after.GetValueOrDefault(table) - before.GetValueOrDefault(table)})"));
+        await using var check = new NpgsqlCommand("""
+            select sum(attempts)::bigint, count(distinct hour), max(jsonb_array_length(samples)),
+                (select count(*) from public.event_hot),
+                (select count(*) from public.event_source_representations_v2)
+            from public.failed_logon_counts
+            """, owner);
+        await using var result = await check.ExecuteReaderAsync(ct);
+        Assert.True(await result.ReadAsync(ct));
+        Assert.Equal(attempts, result.GetInt64(0));
+        Assert.Equal(24L, result.GetInt64(1));
+        Assert.InRange(result.GetInt32(2), 0, 20);
+        Assert.Equal(0L, result.GetInt64(3));
+        Assert.Equal(0L, result.GetInt64(4));
+    }
 
     [Fact(Explicit = true)]
     public async Task Stand_problems_queue_volume_gate()
@@ -317,6 +373,13 @@ public sealed partial class AdDcImportPerformanceTests
         string journalOverview = "/api/v2/reports/events.journal/data?journal_part=overview&collapse=on&limit=50&" + window;
         var results = new List<VolumeTiming>();
         const string problems = "/api/v2/reports/security.problems/data?queue_view=open&limit=50";
+        string trendWindow = $"period=custom&from={Uri.EscapeDataString(end.AddDays(-7).ToString("O"))}&to={Uri.EscapeDataString(end.ToString("O"))}&tz=UTC";
+        await Measure("Problems trend 7 days", "/api/v1/home/summary?contract=v5&section=trend&" + trendWindow, 7,
+            median: 0.3, verify: body => {
+                Assert.IsType<JsonObject>(body["open_by_severity"]);
+                Assert.Contains(body["items"]!.AsArray(), bucket => bucket!["kinds"]!.AsObject().Count > 0);
+            });
+        VolumeProgress(results[^1].Markdown);
         if (queueOnly)
         {
             string queueWindow = $"time_from={Uri.EscapeDataString(end.AddDays(-7).ToString("O"))}&time_to={Uri.EscapeDataString(end.ToString("O"))}";

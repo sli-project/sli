@@ -12,6 +12,7 @@ import { RestoreAgentAction } from "./agent-restore-action";
 import { useAgentSetup } from "./agent-state";
 import { daysLabel } from "./disk-forecast";
 import { formatByteSize } from "../../shared/byte-size";
+import { diagnosticsQuery, installedReleaseVersion } from "../installed-release";
 
 const updateCommand = "sudo apt update && sudo apt upgrade";
 
@@ -94,7 +95,7 @@ export function SystemStatusPage() {
   const setup = useAgentSetup();
   const operations = useQuery({ queryKey: ["operations-workers"], queryFn: api.operationsWorkers, ...options });
   const storage = useQuery({ queryKey: ["operations-storage"], queryFn: api.storageOverview, ...options });
-  const diagnostics = useQuery({ queryKey: ["operations-diagnostics"], queryFn: api.diagnostics, ...options });
+  const diagnostics = useQuery({ ...diagnosticsQuery, ...options });
   const securityLogFull = useQuery({ queryKey: ["operations-security-log-full"], queryFn: api.securityLogFull, ...options, enabled: canViewOperations });
   const notifications = useQuery({ queryKey: ["system-status-notifications"], queryFn: () => api.notificationWorkspace(new URLSearchParams()), ...options });
   const smtp = useQuery({ queryKey: ["smtp-setup"], queryFn: api.smtpSetupStatus, ...options,
@@ -203,7 +204,7 @@ export function SystemStatusPage() {
   const notificationsFailed = notifications.isError || smtp.isError || telegram.isError;
   const showSteps = connectedControllers !== undefined && !(connected && channelReady && latest);
   const release = diagnostics.data?.release_metadata;
-  const version = (release?.release_tag || release?.project_version)?.replace(/(?:^|[-+])[0-9a-f]{7,64}$/i, "");
+  const version = installedReleaseVersion(release);
   const installed = formatDate(release?.installed_at_utc, timeZone);
   const webConsole = diagnostics.data?.web_console;
   const consoleUrl = access?.subject?.coarse_role === "admin" && !diagnostics.isError && webConsole?.available ? webConsole.url : null;

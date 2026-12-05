@@ -2,7 +2,7 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { shouldRetryQuery } from "./api/retry-policy";
-import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect, RouterProvider } from "@tanstack/react-router";
+import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect, RouterProvider, useLocation } from "@tanstack/react-router";
 import { AppShell } from "./app/App";
 import { domainSearchMiddleware } from "./app/domain-navigation";
 import { navigationBeforeLoad, objectSearchPath, parseShellSearch, stringifyShellSearch } from "./app/navigation";
@@ -17,7 +17,7 @@ import { SourceDetailPage } from "./app/admin/source";
 import { AD_STATE_LEGACY_ROUTE } from "./app/report-labels";
 import { ReportsCatalogPage } from "./app/reports-catalog";
 import { ReportViewerPage } from "./app/report-viewer";
-import { HomePage } from "./app/home";
+import { ReportRenderer } from "./app/report-v2/ReportRenderer";
 import { AccessCenterPage, AccessRequestsPage, AccessUserPage } from "./app/admin/access";
 import { AgentsPage } from "./app/admin/agents";
 import { AdminPage } from "./app/admin/admin";
@@ -51,8 +51,12 @@ function ReportV2RoutePage() {
   return <ReportWorkspacePage key={reportKey} reportKey={reportKey}/>;
 }
 function PluginRoutePage() { const { pluginId, _splat } = pluginUi.useParams(); return <InstalledPluginPage pluginId={pluginId} route={`/extensions/${pluginId}/${_splat ?? ""}`}/>; }
-const overview = createRoute({ getParentRoute: () => rootRoute, path: "/", component: HomePage });
-const legacyOverview = retiredRedirect("/security-overview", "/");
+function ProblemsStartPage() {
+  const { searchStr } = useLocation();
+  return <ReportRenderer reportKey="security.problems" initialSearch={searchStr} startScreen/>;
+}
+const overview = createRoute({ getParentRoute: () => rootRoute, path: "/", component: ProblemsStartPage });
+const legacyOverview = createRoute({ getParentRoute: () => rootRoute, path: "/security-overview" });
 const events = retiredRedirect("/events", "/report/events.journal");
 const eventDetail = createRoute({ getParentRoute: () => rootRoute, path: "/events/$eventId", component: EventCardPage });
 const investigations = createRoute({ getParentRoute: () => rootRoute, path: "/investigations", component: InvestigationsRoutePage });
@@ -65,7 +69,7 @@ const reports = createRoute({ getParentRoute: () => rootRoute, path: "/reports",
 const workstations = createRoute({ getParentRoute: () => rootRoute, path: "/workstations", component: WorkstationsPage });
 const adReportLegacy = retiredRedirect(AD_STATE_LEGACY_ROUTE, "/report/ad.infrastructure");
 const reportData = createRoute({ getParentRoute: () => rootRoute, path: "/reports/$reportKey", component: ReportViewerPage });
-const problems = retiredRedirect("/problems", "/report/security.problems");
+const problems = createRoute({ getParentRoute: () => rootRoute, path: "/problems" });
 const adReport = retiredRedirect("/ad-report", "/report/ad.infrastructure");
 const usersReport = retiredRedirect("/users-report", "/report/ad.users.v2");
 const usersV2Report = retiredRedirect("/users-v2-report", "/report/ad.users.v2");

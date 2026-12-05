@@ -61,13 +61,11 @@ internal sealed class PostCollectionPostgres(bool canonicalSchema = false, strin
         var setup = new NpgsqlConnectionStringBuilder(dsn) { Timeout = 10 };
         if (database is not ("postgres" or "sli")) throw new ArgumentException(nameof(database));
         if (templateData is not null) {
-            // Database copying and checkpoints depend on the runner's disk.
-            // Keep the application command timeout on the test connections.
-            var settings = new NpgsqlConnectionStringBuilder(setup.ConnectionString) { Database = "template1", CommandTimeout = 0 };
+            var settings = new NpgsqlConnectionStringBuilder(setup.ConnectionString) { Database = "template1" };
             await using var maintenance = new NpgsqlConnection(settings.ConnectionString);
             await maintenance.OpenAsync(ct);
-            await Sql(maintenance, $"create database {database} template {TemplateDatabase}", ct);
-            await Sql(maintenance, $"drop database {TemplateDatabase}", ct);
+            // This cluster already has its own offline data-directory copy.
+            await Sql(maintenance, $"alter database {TemplateDatabase} rename to {database}", ct);
             if (database == "sli") await Sql(maintenance, "create database postgres", ct);
         } else if (database == "sli") {
             await using var initial = new NpgsqlConnection(setup.ConnectionString); await initial.OpenAsync(ct);
@@ -152,14 +150,38 @@ internal sealed class PostCollectionPostgres(bool canonicalSchema = false, strin
     }
     internal async Task ApplyFileAsync(string path, string? role, CancellationToken ct)
     {
-        var settings = new NpgsqlConnectionStringBuilder(dsn);
         // Linux release SQL and its function-body hashes use LF, even on a CRLF checkout.
         string normalized = Path.Combine(root, "apply.sql");
         await File.WriteAllTextAsync(normalized, (await File.ReadAllTextAsync(path, ct)).Replace("\r\n", "\n"), ct);
         try {
-            await ProcessAsync("psql", ct, "-X", "-q", "-w", "-v", "ON_ERROR_STOP=1", "-h", settings.Host!, "-p", settings.Port.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                "-U", role ?? settings.Username!, "-d", settings.Database!, "-f", normalized);
+            await RunSqlFileAsync(normalized, role, ct);
         } catch (InvalidOperationException error) { throw new InvalidOperationException(Path.GetFileName(path) + ": " + error.Message, error); }
+    }
+
+    internal async Task ApplyMigrationsAsync(IEnumerable<string> paths, CancellationToken ct)
+    {
+        string script = Path.Combine(root, "migrations.sql");
+        // Starting a backend for each file dominates setup on Windows. Reset
+        // the owner session's role, settings and locks between migrations.
+        string resetSession = OperatingSystem.IsWindows() ? "discard all;" : @"\connect -reuse-previous=on";
+        await using (var writer = new StreamWriter(script) { NewLine = "\n" })
+        {
+            foreach (string path in paths)
+            {
+                await writer.WriteLineAsync(resetSession);
+                await writer.WriteLineAsync(@"\echo " + Path.GetFileName(path));
+                string sql = (await File.ReadAllTextAsync(path, ct)).Replace("\r\n", "\n");
+                await writer.WriteLineAsync(sql.AsMemory(), ct);
+            }
+        }
+        await RunSqlFileAsync(script, null, ct);
+    }
+
+    private Task RunSqlFileAsync(string path, string? role, CancellationToken ct)
+    {
+        var settings = new NpgsqlConnectionStringBuilder(dsn);
+        return ProcessAsync("psql", ct, "-X", "-q", "-w", "-v", "ON_ERROR_STOP=1", "-h", settings.Host!, "-p", settings.Port.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "-U", role ?? settings.Username!, "-d", settings.Database!, "-f", path);
     }
     internal async Task<NpgsqlConnection> OpenAsync(CancellationToken ct, string? role = null)
     {

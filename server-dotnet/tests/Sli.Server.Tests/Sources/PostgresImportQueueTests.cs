@@ -72,6 +72,22 @@ public sealed class PostgresImportQueueTests : IDisposable
     }
 
     [Fact]
+    public async Task BusyQueueReturnsAfterBoundedAttemptsAndAllowsAnotherImport()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var events = new List<string>();
+        var waiter = Queue((state, _) => events.Add(state));
+        using (await Queue().AcquireAsync("DC1", ct))
+        {
+            var error = await Assert.ThrowsAsync<IOException>(() => waiter.AcquireAsync("DC2", ct, maxAttempts: 2));
+            Assert.Equal(PostgresImportQueue.Busy, error.Message);
+            Assert.Equal(["queue_wait", "queue_busy"], events);
+        }
+        using var next = await waiter.AcquireAsync("DC2", ct, maxAttempts: 2);
+        Assert.Equal(LockPath, next.LockPath);
+    }
+
+    [Fact]
     public async Task WaitingImporterAcquiresAfterOwnerReleaseAndReplacesMetadata()
     {
         using var owner = await Queue().AcquireAsync(new string('x', 200), TestContext.Current.CancellationToken);

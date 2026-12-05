@@ -485,7 +485,7 @@ def test_timed_out_accepted_reinstall_restarts_services(tmp_path, monkeypatch, b
     monkeypatch.setattr(install, 'backup_schedule', lambda: backup_schedule)
     monkeypatch.setattr(install, 'command', lambda argv, **kw: events.append(argv))
 
-    def blocked(release):
+    def blocked(release, *, operation_locked):
         (state / 'package-install.json').write_text('{"status":"failed"}')
         raise operation.OperationTimeout('operation_stalled', {})
 

@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Npgsql;
+using Sli.Server.Sources;
 using Sli.Server.Storage.Direct;
 
 namespace Sli.Server.Agents.Consumer;
@@ -79,7 +80,7 @@ internal sealed class AdDcProjectionFailure(TimeProvider clock)
         "agent_plugin_admission_pending", "agent_ad_dc_source_not_bound",
         "agent_storage_unavailable", "agent_disabled", "agent_module_not_assigned",
         "agent_packet_attestation_invalid", "agent_plugin_disabled",
-        "agent_inbox_marker_conflict", "short_event_summary_conflict", "short_event_attestation_failed"
+        "agent_inbox_marker_conflict", "short_event_summary_conflict", "short_event_attestation_failed", PostgresImportQueue.Busy
     };
     internal static string? PermanentReason(Exception error) => error switch
     {

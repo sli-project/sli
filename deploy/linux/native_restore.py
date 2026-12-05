@@ -96,7 +96,8 @@ def write_secret(destination, body):
 
 def secret_material(companion, config):
     manifest = sli_secrets.load_manifest()
-    names = {name for name, spec in manifest.items() if spec['group'] in {'tls', 'agents', 'notifications'}}
+    names = {name for name, spec in manifest.items()
+             if spec['group'] in {'tls', 'tls_rollover', 'agents', 'notifications'}}
     names.add('platform_owner_password')
     material = {}
     for name in names | {'notifications/' + name for name in NOTIFICATION_FILES}:
@@ -208,7 +209,8 @@ def prepare_host(journal, site):
 
 def restore_credentials(material, config):
     for name, body in material.items():
-        write_secret(install.SECRETS / name, body)
+        if name != sli_secrets.TLS_CA_NEXT:
+            write_secret(install.SECRETS / name, body)
     # The fenced safety set holds the destination's current notification files.
     # A channel absent from the selected copy must not inherit later settings.
     notification_paths = {'notifications/' + name for name in NOTIFICATION_FILES}
@@ -228,6 +230,12 @@ def apply_data(data, manifest, config, site, material, *, fresh):
         replace_text(install.SITE, render_site(site), mode=0o640)
         replace_text(runtime.CONFIG, json.dumps(config, sort_keys=True) + '\n', mode=0o644)
     restore_credentials(material, config)
+    if (sli_secrets.TLS_CA_NEXT in material
+            or sli_secrets.tls_rollover_pending(install.SECRETS, install.OFFLINE_CA_DIRECTORY)):
+        # Agent confirmations from the archive cannot authorize a CA whose key
+        # was excluded. Offer a fresh CA before starting the restored API.
+        with host.administrative_lock():
+            install.refresh_tls(restage=True)
     runtime.configure(config)
     # The target PostgreSQL passwords remain bound to its local roles. The
     # dump contains role definitions and memberships, with passwords excluded.

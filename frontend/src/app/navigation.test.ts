@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildNavigation, isActivePath, reportWorkspace, type NavAccess } from "./navigation";
+import { buildNavigation, isActivePath, navigationRedirect, reportWorkspace, type NavAccess } from "./navigation";
 import fixture from "../../../config/navigation_v3.json";
 import type { NavigationRegistryDto } from "../api/report-v2-types";
 import { localeRuntime, setLocale } from "../i18n";
@@ -34,8 +34,8 @@ describe("buildNavigation for beta", () => {
   });
 
   it.each([
-    ["ru", ["Главная", "Проблемы", "Изменения в домене", "Журнал событий", "Состояние AD", "Пользователи", "Компьютеры", "Групповые политики", "Файловые серверы", "Рабочие станции"], ["Состояние системы", "Агенты", "Пользователи и роли", "Оповещения", "Хранение", "Общие", "Sigma", "Все плагины"]],
-    ["en", ["Home", "Problems", "Domain changes", "Event journal", "AD state", "Users", "Computers", "Group policies", "File servers", "Workstations"], ["System status", "Agents", "Users & roles", "Notifications", "Storage", "General", "Sigma", "All plugins"]],
+    ["ru", ["Проблемы", "Изменения в домене", "Журнал событий", "Состояние AD", "Пользователи", "Компьютеры", "Групповые политики", "Файловые серверы", "Рабочие станции"], ["Состояние системы", "Агенты", "Пользователи и роли", "Оповещения", "Хранение", "Общие", "Sigma", "Все плагины"]],
+    ["en", ["Problems", "Domain changes", "Event journal", "AD state", "Users", "Computers", "Group policies", "File servers", "Workstations"], ["System status", "Agents", "Users & roles", "Notifications", "Storage", "General", "Sigma", "All plugins"]],
   ] as const)("shows only the ordered beta destinations in %s even with all grants", (locale, workLabels, adminLabels) => {
     vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
     setLocale(locale);
@@ -45,7 +45,8 @@ describe("buildNavigation for beta", () => {
     expect(placements).toEqual([...placements].sort((a, b) => a - b));
     const work = items(nav.filter((section) => section.id !== "admin"));
     const admin = items(nav.filter((section) => section.id === "admin"));
-    expect(work.map((item) => item.label)).toEqual(expect.arrayContaining([...workLabels]));
+    expect(work.map((item) => item.label)).toEqual([...workLabels]);
+    expect(work[0].path).toBe("/");
     expect(admin.map((item) => item.label)).toEqual(expect.arrayContaining([...adminLabels]));
     expect(admin).toContainEqual(expect.objectContaining({ path: "/admin/plugins/sli.ad", label: "Active Directory" }));
     expect(nav.every((section) => section.groups.length && section.groups.every((group) => group.items.length))).toBe(true);
@@ -61,11 +62,11 @@ describe("buildNavigation for beta", () => {
     const reordered = { ...registry, sections: [...registry.sections].reverse().map((section) => ({ ...section,
       groups: [...section.groups].reverse().map((group) => ({ ...group, entries: [...group.entries].reverse() })),
     })) };
-    reordered.sections[0].groups[0].entries.push({ id: "extra", label: "shell.nav.workspace", path: "/extra", icon: "grid", always: true });
+    reordered.sections[0].groups[0].entries.push({ id: "extra", label: "shell.nav.problems", path: "/extra", icon: "grid", always: true });
     expect(items(buildNavigation(allAccess, reordered))).toEqual(items(buildNavigation(allAccess, registry)));
   });
 
-  it("waits for the registry and shows only home without grants", () => {
+  it("waits for the registry and keeps the start link without grants", () => {
     expect(buildNavigation(allAccess)).toEqual([]);
     expect(items(buildNavigation(access([]), registry)).map((item) => item.path)).toEqual(["/"]);
   });
@@ -80,7 +81,7 @@ describe("buildNavigation for beta", () => {
   it("hides disabled AD while keeping independently enabled GPO and no empty sections", () => {
     const nav = buildNavigation(access(["ad.users.v2", "ad.gpo.v2", "vpn.audit"]), { ...registry, enabled_plugins: ["sli.gpo"] });
     expect(items(nav).map((item) => item.path)).toEqual(["/", "/report/ad.gpo.v2"]);
-    expect(nav.map((section) => section.id)).toEqual(["overview", "group-policies"]);
+    expect(nav.map((section) => section.id)).toEqual(["investigation", "group-policies"]);
   });
 
   it("preserves implemented status destinations for scoped users", () => {
@@ -111,4 +112,13 @@ describe("isActivePath", () => {
     expect(isActivePath("/", "/")).toBe(true);
     expect(isActivePath("/events", "/events-archive")).toBe(false);
   });
+});
+
+it.each([
+  ["/report/security.problems", { id: 42 }],
+  ["/report/security.problems", { problem: 7, domain: 1, return_to: "/app/report/security.events.chains" }],
+  ["/security-overview", { queue: "in_work", limit: 25, page: 2 }],
+  ["/problems", { queue_view: "open", severity: "high", created_from: "2026-12-02T00:00:00Z", created_to: "2026-12-03T00:00:00Z" }],
+])("preserves deep link filters when redirecting %s", (path, search) => {
+  expect(navigationRedirect(path, search)).toEqual({ to: "/", search, replace: true });
 });

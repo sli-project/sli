@@ -280,6 +280,32 @@ def test_online_secret_preflight_refuses_missing_or_broken_credentials(tmp_path,
         native.secret_sources()
 
 
+def test_backup_companion_keeps_public_next_tls_ca_and_excludes_offline_material(tmp_path, monkeypatch):
+    from deploy.linux import native_install
+
+    config, offline = tmp_path / 'config', tmp_path / 'offline'
+    (config / 'secrets').mkdir(parents=True)
+    offline.mkdir()
+    write(config / 'runtime.json', {'agents': False})
+    inventory = json.loads(Path(native.__file__).with_name('secrets-manifest.json').read_text())
+    for name, spec in inventory['secrets'].items():
+        if spec['group'] in {'core', 'tls', 'tls_rollover'}:
+            (config / 'secrets' / name).write_bytes(b'fixture-public-or-online')
+        elif spec['group'] == 'offline':
+            (offline / name).write_bytes(b'fixture-offline')
+    (offline / 'tls_leaf_next').write_bytes(b'fixture-staged-leaf')
+    monkeypatch.setattr(native, 'CONFIG', config)
+    monkeypatch.setattr(native_install, 'OFFLINE_CA_DIRECTORY', offline)
+    monkeypatch.setattr(native_install, 'trusted', Path.read_bytes)
+    monkeypatch.setattr(native, 'ensure_directory', lambda path, *a, **kw: path.mkdir(parents=True, exist_ok=True))
+    monkeypatch.setattr(native, 'copy_private', lambda *args: None)
+    monkeypatch.setattr(native, 'command', lambda argv: b'fixture-packages')
+    archive = tmp_path / 'companion'
+    native.companion(archive)
+    assert (archive / 'secrets/tls_ca_next').read_bytes() == b'fixture-public-or-online'
+    assert not {path.name for path in archive.rglob('*')} & {path.name for path in offline.iterdir()}
+
+
 @pytest.fixture
 def drill_fakes(storage, monkeypatch):
     path = recovery_set(storage, '20261017T010000.000000Z')

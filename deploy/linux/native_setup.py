@@ -194,7 +194,7 @@ def replace_text(path, body, *, mode=0o600):
     install.trusted(path)
     fd, temporary = tempfile.mkstemp(dir=path.parent)
     try:
-        with os.fdopen(fd, 'w') as stream:
+        with os.fdopen(fd, 'w', newline='\n') as stream:
             stream.write(body)
             stream.flush()
             os.fsync(stream.fileno())
@@ -485,17 +485,14 @@ def configure(args):
         receipt = json.loads(install.trusted(install.STATE / 'package-install.json'))
         require(receipt.get('site_sha256') == install.site_digest(site), 'native_setup_configuration_conflict')
         if receipt.get('status') == 'configured':
-            key = install.OFFLINE_CA_DIRECTORY / 'tls_ca_key'
-            result = 'legacy'
-            if key.exists() or key.is_symlink():
-                result = command([python, '-B', '-c',
-                                  'import sys; from deploy.linux.native_install import refresh_live_tls; '
-                                  'print(refresh_live_tls(aliases=sys.argv[1:]))', *aliases],
-                                 code='native_setup_tls_renewal_failed', cwd=root, env=env, timeout=None).strip()
-            if result == 'legacy':
-                print(SetupMenu().text(install.LEGACY_TLS_NOTICE,
-                      'Имена сертификата сервера в этой установке пока изменить нельзя. '
-                      'Будущее обновление переведёт её на обновляемый сертификат.'))
+            result = command([python, '-B', '-c',
+                              'import sys; from deploy.linux.native_install import refresh_live_tls; '
+                              'print(refresh_live_tls(aliases=sys.argv[1:]))', *aliases],
+                             code='native_setup_tls_renewal_failed', cwd=root, env=env, timeout=None).strip()
+            if result == 'staged':
+                print(SetupMenu().text(install.TLS_ROLLOVER_NOTICE,
+                      'Сервер перейдёт на обновляемый сертификат, когда все агенты подтвердят новый '
+                      'центр сертификации. См. «Состояние системы».'))
             command(['systemctl', 'start', 'sli.target'], code='native_setup_health_failed')
             command(['systemctl', 'start', 'sli-health.service'], code='native_setup_health_failed')
         else:

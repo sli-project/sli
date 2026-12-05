@@ -2,6 +2,8 @@ import { defineConfig } from '@playwright/test';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
+const port = Number(process.env.SLI_TEST_GEOMETRY_PORT || 4173);
+const baseURL = `http://127.0.0.1:${port}`;
 
 // UI02 is opt-in; it never imports the historical parity suite.
 export default defineConfig({
@@ -14,12 +16,12 @@ export default defineConfig({
   outputDir: `${root}/artifacts/ui02/results`,
   reporter: [['list'], ['html', { outputFolder: `${root}/artifacts/ui02/report`, open: 'never' }]],
   use: {
-    baseURL: 'http://127.0.0.1:4173',
+    baseURL,
     browserName: 'chromium', locale: 'ru-RU', timezoneId: 'UTC',
     reducedMotion: 'reduce', trace: 'retain-on-failure', screenshot: 'only-on-failure',
   },
   webServer: {
-    command: 'npm --prefix frontend run dev -- --port 4173 --strictPort',
-    cwd: root, url: 'http://127.0.0.1:4173/app/', reuseExistingServer: false,
+    command: `npm --prefix frontend run dev -- --port ${port} --strictPort`,
+    cwd: root, url: `${baseURL}/app/`, reuseExistingServer: false,
   },
 });
