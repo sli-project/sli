@@ -54,6 +54,24 @@ def test_measured_long_class_is_spread_by_method_and_short_classes_stay_together
     assert max(sum(seconds[name] for name in shard) for shard in shards) == 50
 
 
+def test_unmeasured_methods_use_class_or_suite_medians():
+    groups = {
+        "Partial": {"Partial.A", "Partial.B", "Partial.C", "Partial.D", "Partial.E"},
+        "Measured": {"Measured.A", "Measured.B"},
+        "New": {"New.A", "New.B"},
+        "ClassOnly": {"ClassOnly.A", "ClassOnly.B"},
+    }
+    durations = {"Partial.A": 2.0, "Partial.B": 8.0, "Measured.A": 10.0, "Measured.B": 12.0, "ClassOnly": 4.0}
+
+    _, weights = server_dotnet_shard.measured_groups(groups, durations, 1)
+    assert weights == {"Partial": 25.0, "Measured": 22.0, "New": 18.0, "ClassOnly": 4.0}
+
+    _, weights = server_dotnet_shard.measured_groups(groups, durations, 4)
+    assert {name: seconds for name, seconds in weights.items() if name.startswith("Partial.")} == {
+        "Partial.A": 2.0, "Partial.B": 8.0, "Partial.C": 5.0, "Partial.D": 5.0, "Partial.E": 5.0,
+    }
+
+
 def test_duration_builder_lists_methods_of_long_classes(tmp_path):
     runs = []
     for index in range(3):
@@ -90,6 +108,9 @@ def test_duration_builder_sums_cases_and_shards_before_taking_run_median(tmp_pat
             )
 
     assert build_durations(runs, "dotnet", expected_shards=2) == {"A": 26.0}
+    assert build_durations(runs[-1:], "dotnet", expected_shards=2, single_run=True) == {"A": 206.0}
+    with pytest.raises(ValueError, match="exactly one run"):
+        build_durations(runs, "dotnet", single_run=True)
     with pytest.raises(ValueError, match="Expected 3 shard reports.*found 2"):
         build_durations(runs, "dotnet", expected_shards=3)
     with pytest.raises(ValueError, match="at least three distinct"):

@@ -1,7 +1,8 @@
 """Build median test durations from directories of CI XML reports.
 
 Pass one directory per successful main push for .NET, containing all of its
-shard XMLs. Use --kind postgres for successful Python PostgreSQL matrix runs.
+shard XMLs. Use --single-run to refresh from one successful run.
+Use --kind postgres for successful Python PostgreSQL matrix runs.
 The resulting JSON maps .NET class names (or Python test paths) to seconds.
 With --split-over, .NET classes longer than that many seconds are listed
 per method instead, so one long class can be spread over several runners.
@@ -61,9 +62,12 @@ def run_durations(reports: list[Path], kind: str, *, methods: bool = False) -> C
 
 def build_durations(
     runs: list[Path], kind: str, *, expected_shards: int | None = None, split_over: float | None = None,
+    single_run: bool = False,
 ) -> dict[str, float]:
     distinct_runs = {run.resolve() for run in runs}
-    if len(distinct_runs) < 3 or len(distinct_runs) != len(runs):
+    if single_run and len(runs) != 1:
+        raise ValueError("Supply exactly one run directory with --single-run")
+    if not single_run and (len(distinct_runs) < 3 or len(distinct_runs) != len(runs)):
         raise ValueError("Supply at least three distinct run directories")
     samples: dict[str, list[float]] = defaultdict(list)
     method_samples: dict[str, list[float]] = defaultdict(list)
@@ -100,16 +104,18 @@ def main() -> None:
     parser.add_argument("--kind", choices=("dotnet", "postgres"), default="dotnet")
     parser.add_argument("--expected-shards", type=int, help="Require this many XML reports per run")
     parser.add_argument("--split-over", type=float, help="List each method of .NET classes longer than these seconds")
+    parser.add_argument("--single-run", action="store_true", help="Refresh from one successful run")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("runs", nargs="+", type=Path)
     args = parser.parse_args()
     try:
         durations = build_durations(
             args.runs, args.kind, expected_shards=args.expected_shards, split_over=args.split_over,
+            single_run=args.single_run,
         )
     except (OSError, ValueError, KeyError, ET.ParseError) as error:
         parser.error(str(error))
-    args.output.write_text(json.dumps(durations, indent=2) + "\n", encoding="utf-8")
+    args.output.write_text(json.dumps(durations, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":
