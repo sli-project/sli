@@ -103,7 +103,7 @@ public sealed partial class OperationsService
         try
         {
             var row = (await queries.ReadAsync(ServerTrustRolloverSql, ct,
-                ("fingerprint", trust.Pending ? trust.Next?.Fingerprint : trust.CurrentFingerprint))).Single()!.AsObject();
+                ("fingerprint", trust.Pending ? trust.Next?.Fingerprint : trust.CurrentFingerprint))).Single()!.DeepClone().AsObject();
             if (!trust.Pending && N(row["ready_agents"]) == N(row["total_agents"])) return null;
             row["pending"] = trust.Pending;
             return row;
