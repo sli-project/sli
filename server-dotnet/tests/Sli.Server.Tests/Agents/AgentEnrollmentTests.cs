@@ -293,7 +293,10 @@ public class AgentEnrollmentTests
         Assert.True((bool)automatic["manage_windows_audit"]!);
         Assert.False((bool)automatic["audit_process_command_line"]!);
         Assert.Null(automatic["manage_domain_root_sacl"]);
-        await Reject(single.Token, csr1);
+        // The response may have been lost: the same token with the same key yields a fresh certificate for the same agent.
+        var replayed = await Enroll(single.Token, csr1);
+        Assert.Equal((string)first["agent_id"]!, (string)replayed["agent_id"]!);
+        Assert.NotEqual((string)first["serial"]!, (string)replayed["serial"]!);
         await Reject(single.Token, csr2);
 
         using var cliOutput = new StringWriter();
@@ -559,6 +562,101 @@ public class AgentEnrollmentTests
         Assert.Equal(0L, await check.ExecuteScalarAsync(ct));
     }
     [Fact]
+    public async Task Used_token_replays_a_certificate_only_for_the_same_key_while_valid_and_active()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        using var rootKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var root = CaRequest("CN=replay test root", rootKey, 1).CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(2));
+        using var issuerKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var pub = CaRequest("CN=replay test issuer", issuerKey, 0).Create(root, DateTimeOffset.UtcNow.AddHours(-1),
+            DateTimeOffset.UtcNow.AddYears(1), RandomNumberGenerator.GetBytes(16));
+        using var ca = new AgentIssuingCa(new X509Certificate2(root), pub.CopyWithPrivateKey(issuerKey));
+        var service = new AgentEnrollmentService(ca, new AgentIdentityService(ca));
+        var management = new AgentManagementService(new AgentControlAudit());
+        await using var db = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await db.OpenAsync(ct);
+        await using var admin = new NpgsqlConnection(fixture.Pg.ConnectionString);
+        await admin.OpenAsync(ct);
+
+        static string Csr(Guid host, ECDsa key) => new CertificateRequest($"CN={host}", key, HashAlgorithmName.SHA256).CreateSigningRequestPem();
+        async Task<(string Token, Guid Host)> Grant(ECDsa key)
+        {
+            var host = Guid.NewGuid();
+            await using var tx = await db.BeginTransactionAsync(ct);
+            var issued = await management.CreateTokenAsync(db, tx, JsonSerializer.SerializeToElement(new
+            {
+                host_id = host,
+                key_fingerprint = Convert.ToHexStringLower(SHA256.HashData(key.ExportSubjectPublicKeyInfo())),
+            }), "synthetic", ct);
+            await tx.CommitAsync(ct);
+            return (issued.GetProperty("token").GetString()!, host);
+        }
+        async Task<JsonObject> Enroll(string token, string csr)
+        {
+            await using var tx = await db.BeginTransactionAsync(ct);
+            try
+            {
+                var result = await service.EnrollAsync(db, tx, new JsonObject { ["token"] = token, ["csr_pem"] = csr, ["reported_hostname"] = "replay.example.test" }, ct);
+                await tx.CommitAsync(ct);
+                return result;
+            }
+            catch { await tx.RollbackAsync(ct); throw; }
+        }
+        async Task Reject(string token, string csr) =>
+            Assert.Equal("enrollment_token_rejected", (await Assert.ThrowsAsync<AgentCertificateException>(() => Enroll(token, csr))).Code);
+        async Task<long> Count(string sql, params (string, object)[] values)
+        {
+            await using var q = new NpgsqlCommand(sql, admin);
+            foreach (var (name, value) in values) q.Parameters.AddWithValue(name, value);
+            return (long)(await q.ExecuteScalarAsync(ct))!;
+        }
+
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var otherKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var (token, host) = await Grant(key);
+        var csr = Csr(host, key);
+        var first = await Enroll(token, csr);
+        var agent = Guid.Parse((string)first["agent_id"]!);
+
+        // Same token, same key: the lost response is replaced by a new certificate of the same agent and key.
+        var again = await Enroll(token, csr);
+        Assert.Equal(agent.ToString(), (string)again["agent_id"]!);
+        Assert.NotEqual((string)first["serial"]!, (string)again["serial"]!);
+        using (var certificate = X509Certificate2.CreateFromPem((string)again["certificate_pem"]!))
+            Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(key.ExportSubjectPublicKeyInfo())),
+                Convert.ToHexStringLower(SHA256.HashData(certificate.PublicKey.ExportSubjectPublicKeyInfo())));
+        Assert.Equal(1, await Count("select count(*) from sli_agents where host_id=@h", ("h", host)));
+        Assert.Equal(2, await Count("select count(*) from sli_agent_certificates where agent_id=@a", ("a", agent)));
+        Assert.Equal(1, await Count("select count(*) from sli_agent_audit where action='renew' and target=@a and details->>'via'='enrollment_replay'", ("a", agent.ToString())));
+
+        // A different key, a different host, or the same key under another token is refused as a used token is.
+        await Reject(token, Csr(host, otherKey));
+        await Reject(token, Csr(Guid.NewGuid(), key));
+        using var anotherKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var (anotherToken, anotherHost) = await Grant(anotherKey);
+        await Enroll(anotherToken, Csr(anotherHost, anotherKey));
+        await Reject(anotherToken, csr);
+        await Reject(token, Csr(anotherHost, anotherKey));
+        Assert.Equal(2, await Count("select count(*) from sli_agent_certificates where agent_id=@a", ("a", agent)));
+
+        // A revoked token, an expired token or a disabled agent are not replayed.
+        await using (var disable = new NpgsqlCommand("update sli_agents set status='disabled' where id=@a", admin))
+        { disable.Parameters.AddWithValue("a", agent); await disable.ExecuteNonQueryAsync(ct); }
+        await Reject(token, csr);
+        await using (var enable = new NpgsqlCommand("update sli_agents set status='active' where id=@a", admin))
+        { enable.Parameters.AddWithValue("a", agent); await enable.ExecuteNonQueryAsync(ct); }
+        await Enroll(token, csr);
+        await using (var expire = new NpgsqlCommand("update sli_agent_enrollment_tokens set created_at=clock_timestamp()-interval '2 hours',expires_at=clock_timestamp()-interval '90 minutes' where host_id=@h", admin))
+        { expire.Parameters.AddWithValue("h", host); await expire.ExecuteNonQueryAsync(ct); }
+        await Reject(token, csr);
+        await using (var revive = new NpgsqlCommand("update sli_agent_enrollment_tokens set created_at=clock_timestamp()-interval '1 minute',expires_at=clock_timestamp()+interval '10 minutes',revoked_at=clock_timestamp() where host_id=@h", admin))
+        { revive.Parameters.AddWithValue("h", host); await revive.ExecuteNonQueryAsync(ct); }
+        await Reject(token, csr);
+    }
+
+    [Fact]
     public async Task Concurrent_enrollment_consumes_token_exactly_once()
     {
         Assert.SkipWhen(Environment.GetEnvironmentVariable("SLI_T2_RUN_ID") is null, "Owned PostgreSQL binding required");
@@ -597,7 +695,8 @@ public class AgentEnrollmentTests
         Assert.NotSame(secondAttempt,await Task.WhenAny(secondAttempt,Task.Delay(200,ct)));
         await firstTx.CommitAsync(ct);
         Assert.True(Guid.TryParse(firstResult["agent_id"]!.GetValue<string>(),out _));
-        Assert.Equal("enrollment_token_rejected",await secondAttempt);
+        // The second request carries the same token and key: it is served as a replay of the first, not as a second agent.
+        Assert.Equal(firstResult["agent_id"]!.GetValue<string>(),await secondAttempt);
         await using var check=new NpgsqlCommand("select count(*) from sli_agents where host_id=@host",seed);
         check.Parameters.AddWithValue("host",host); Assert.Equal(1L,await check.ExecuteScalarAsync(ct));
     }

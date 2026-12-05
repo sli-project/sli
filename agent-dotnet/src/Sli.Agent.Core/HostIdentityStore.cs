@@ -178,14 +178,20 @@ public sealed class HostIdentityStore(string directory, IDurableFiles files, IKe
             ["certificate_pem"] = response["certificate_pem"]!.DeepClone(),
             ["ca_chain_pem"] = response["ca_chain_pem"]!.DeepClone(),
         };
-        try
+        // The key is already on disk, so a failed save is retried here and, if it still fails, by the next cycle:
+        // the server issues a fresh certificate for the same token and the same key (see AgentEnrollmentService.ReplayAsync).
+        for (var attempt = 1; ; attempt++)
         {
-            files.WriteAtomic(IdentityPath, CanonicalJson.ToBytes(saved));
-            return Load() ?? throw new AgentException("agent_identity_persist_failed");
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
-        {
-            throw new AgentException("agent_identity_persist_failed");
+            try
+            {
+                files.WriteAtomic(IdentityPath, CanonicalJson.ToBytes(saved));
+                return Load() ?? throw new AgentException("agent_identity_persist_failed");
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                if (attempt >= 3) throw new AgentException("agent_identity_persist_failed");
+                Thread.Sleep(100);
+            }
         }
     }
 

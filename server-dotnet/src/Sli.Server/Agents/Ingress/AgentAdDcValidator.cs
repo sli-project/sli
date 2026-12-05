@@ -81,19 +81,21 @@ public static class AgentAdDcValidator
             if(history) Require(Equal(bounds["before_utc"],policy["history_before_utc"]));
             if(oldBounds.Count==0 && bounds["since_utc"] is not null) { var depth=policy["initial_read_hours"]; Require(JsonRead.TryInteger(depth,out var hours) && AgentAdDcUtc.Parse(Text(bounds["since_utc"]))==AgentAdDcUtc.Parse(Text(header["observed_at_utc"])).AddHours(-(double)hours)); }
         }
-        string expected=reset||failed||recovered?"gap":e.FilteredCount>0?"filtered":"not_proven";
+        bool oversized=context.ContainsKey("oversized_records");
+        string expected=reset||failed||recovered||oversized?"gap":e.FilteredCount>0?"filtered":"not_proven";
         var cursor=header["cursor"]!.AsObject(); Require(cursor.Count==2 && cursor.ContainsKey("after_record_id") && cursor.ContainsKey("last_record_id") && NumberMatches(cursor["after_record_id"],start) && NumberMatches(cursor["last_record_id"],last));
         Require(e.Channel=="ad-dc" && e.Generation==e.SourceInstanceId && Text(header["source"])==sourceName && Text(header["channel"])==channel && Text(progress["generation"])==Text(header["generation"])
             && Integer(after["next"])==(index+1)%channelOrder.Length && Equal(others,oldOthers) && Text(context["pack_id"])==Live && Equal(context["policy_revision"],JsonValue.Create(e.PolicyRevision))
             && NumberMatches(context["filtered_count"],e.FilteredCount) && Bool(context["channel_reset"]) && Flag(context["channel_reset"])==reset
             && (context["read_error"] is null||Text(context["read_error"])=="agent_ad_dc_read_failed") && (!context.ContainsKey("bookmark_recovered")||Bool(context["bookmark_recovered"]))
             && (!recovered || !(reset||failed||previous is null||start is null||Text(previous["bookmark"]).Length==0))
-            && e.LostCount==(reset||failed||recovered?null:0) && (e.ContinuityState==expected || transportGap && e.ContinuityState=="gap") && Text(packet["continuity"]!["status"])=="not_proven");
+            && e.LostCount==(reset||failed||recovered||oversized?null:0) && (e.ContinuityState==expected || transportGap && e.ContinuityState=="gap") && Text(packet["continuity"]!["status"])=="not_proven");
         var ids=rows.Select(r=>Id(r!["record_id"]) ?? throw new ArgumentException()).ToArray();
         Require(ids.All(x=>x>0) && ids.SequenceEqual(ids.Distinct().Order()) && ids.All(n=>(start is null||n>start) && last is not null && n<=last)
             && (last is null||start is null||last>=start) && (e.FilteredCount!=0||failed||last==(ids.Length>0?ids[^1]:start))
             && (e.FilteredCount==0||last is not null&&(start is null||last>start)) && (!failed||rows.Count==0&&e.FilteredCount==0&&last==start)
             && (!failed||previous is null||reset||Equal(progress,previous)));
+        if(oversized) ValidateOversized(context["oversized_records"],channel,start,last,ids,e.FilteredCount,failed);
         if(policy is not null) Require(Text(header["generation"])==(generations[channel] is null?e.SourceInstanceId:Text(generations[channel])) && rows.Count+e.FilteredCount<=Integer(policy["batch_size"]));
         foreach(var node in rows) {
             var row=node!.AsObject(); Require(row.ContainsKey("connect_address")); var eventId=Number(row["event_id"]); var provider=row["provider_name"] is null?"None":Text(row["provider_name"]);
@@ -110,6 +112,26 @@ public static class AgentAdDcValidator
             if(bounds["before_utc"] is not null) Require(when<AgentAdDcUtc.Parse(Text(bounds["before_utc"])));
         }
         return rows;
+    }
+    // A record too large for any packet is reported by a bounded marker; the cursor moves past it as past a filtered
+    // record and the server keeps it as a coverage gap. Strict shape: nothing else is accepted.
+    private static void ValidateOversized(JsonNode? node,string channel,BigInteger? start,BigInteger? last,BigInteger[] ids,BigInteger filtered,bool failed)
+    {
+        static void Require(bool v) { if(!v) throw new ArgumentException(); }
+        Require(node is JsonArray a && a.Count>0 && a.Count<=AdDcConfig.MaxOversizedMarkers && a.Count<=filtered && !failed && last is not null);
+        BigInteger? prior=null;
+        foreach(var item in (JsonArray)node!) {
+            Require(item is JsonObject m && JsonRead.HasExactly(m,"channel","record_id","time_created","event_id","size","reason"));
+            var marker=(JsonObject)item!;
+            var id=Integer(marker["record_id"]);
+            Require(Text(marker["channel"])==channel && Text(marker["reason"])==AdDcConfig.OversizedReason
+                && id>0 && (start is null||id>start) && id<=last && (prior is null||id>prior) && !ids.Contains(id));
+            prior=id;
+            var size=Integer(marker["size"]);
+            Require(size>AdDcConfig.MaxRecordBytes && size<=int.MaxValue);
+            if(marker["time_created"] is not null) { var text=Text(marker["time_created"]); Require(text.Length<=64); _=AgentAdDcUtc.Parse(text); }
+            if(marker["event_id"] is not null) { var eventId=Integer(marker["event_id"]); Require(eventId>=int.MinValue && eventId<=int.MaxValue); }
+        }
     }
     private static JsonObject State(Cursor cursor)
     {

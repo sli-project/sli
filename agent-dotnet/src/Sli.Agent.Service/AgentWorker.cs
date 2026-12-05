@@ -20,6 +20,12 @@ public sealed class AgentWorker(AgentRuntime runtime, ILogger<AgentWorker> logge
             CycleStatus status;
             try { status = await runtime.RunCycleAsync(stoppingToken).ConfigureAwait(false); }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+            catch (Exception exception)
+            {
+                // A cycle must never stop the service; the status file is written inside the cycle.
+                logger.LogError("agent cycle failed: {Type}", exception.GetType().Name);
+                status = new CycleStatus("agent_cycle_failed", false, 0, 0, true);
+            }
             failures = status.DeliveryFailed ? Math.Min(failures + 1, 10) : 0;
             var snapshotErrorLoggedSeparately = false;
             if (status.SnapshotFailures is { } snapshots)
