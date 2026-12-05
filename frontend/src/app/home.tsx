@@ -38,6 +38,14 @@ function MoreRows({ items, total, href }: { items: number; total?: number; href?
   return more > 0 && href ? <div data-context-more>{link(href, t("home.more", { count: formatNumber(more) }))}</div> : null;
 }
 
+function diagnosticResult(actual: HomeWeakSpot["actual"]) {
+  switch (actual?.toLowerCase()) {
+    case "failed": return t("reports.values.failed");
+    case "passed": return t("reports.values.passed");
+    default: return actual;
+  }
+}
+
 function WeakSpots({ data, zone, fetching, retry }: {
   data: NonNullable<HomePeriod["weak_spots"]>; zone: string; fetching: boolean; retry: () => void;
 }) {
@@ -49,7 +57,7 @@ function WeakSpots({ data, zone, fetching, retry }: {
     { key: "label", label: t("home.fact"), wrap: true, render: ({ label, label_key }) => label_key ? t(label_key) : label },
     { key: "expected", label: t("home.expected"), wrap: true },
     { key: "actual", label: t("home.observed"), wrap: true, render: ({ actual, at }) =>
-      [actual, at ? formatDateTime(at, zone, { withYear: false }) : null].filter(Boolean).join(" · ") || EMPTY_VALUE },
+      [diagnosticResult(actual), at ? formatDateTime(at, zone, { withYear: false }) : null].filter(Boolean).join(" · ") || EMPTY_VALUE },
 
   ];
   return <div data-home-block="weakSpots"><Panel title={title} action={<>

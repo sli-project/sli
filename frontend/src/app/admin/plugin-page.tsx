@@ -1,6 +1,6 @@
 import { Switch } from "../../design-system/Switch";
-import { useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useLocation, useNavigate } from "@tanstack/react-router";
 import { api, ApiResponseError, type PluginState } from "../../api/client";
 import { Button, DataTable, PageHeader, Tabs, TabList, TabPanel } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
@@ -27,11 +27,12 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
   const fileAudit = pluginId === "sli.file-audit";
   const radiusPlugin = pluginId === "sli.remote-access";
   const checkModule = pluginId === "sli.ad" || fileAudit || workstationPlugin;
-  const search = new URLSearchParams(location.search);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const search = new URLSearchParams(location.searchStr);
   const requestedTab = search.get("tab");
-  const [tab, setTab] = useState<string | undefined>(() =>
-    requestedTab === "settings" || requestedTab === "rules" ? "checks" : requestedTab ?? undefined);
-  const [focusSetting, setFocusSetting] = useState<string | undefined>(() => tab === "checks" ? search.get("setting") ?? undefined : undefined);
+  const tab = requestedTab === "settings" || requestedTab === "rules" ? "checks" : requestedTab;
+  const focusSetting = tab === "checks" ? search.get("setting") ?? undefined : undefined;
   const client = useQueryClient();
   const { timeZone } = useTimeZone();
   const plugins = useQuery({ queryKey: ["plugins"], queryFn: api.plugins, refetchInterval: 5_000 });
@@ -95,7 +96,9 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
     {plugins.data && !plugins.isError && !item && !outsideBeta ? <p role="status">{t("plugins.error.notFound")}</p> : null}
     {change.error ? <p role="alert">{t(change.error instanceof ApiResponseError && change.error.code === "plugin_not_configured" ? "plugins.error.notConfigured"
       : change.error instanceof ApiResponseError && change.error.code === "plugin_revision_conflict" ? "plugins.error.revisionConflict" : "plugins.changeFailed")}</p> : null}
-    {showTabs && activeTab ? <Tabs active={activeTab} onChange={(key) => { setFocusSetting(undefined); setTab(key); }} items={availableTabs.map((key) => ({ key, label: t(`pluginPage.tab.${key}`) }))}>
+    {showTabs && activeTab ? <Tabs active={activeTab} onChange={(key) => {
+      void navigate({ search: ((previous: Record<string, unknown>) => ({ ...previous, tab: key })) as never, replace: false });
+    }} items={availableTabs.map((key) => ({ key, label: t(`pluginPage.tab.${key}`) }))}>
       <TabList label={title}/><TabPanel>
         {activeTab === "resources" ? <PluginFileResources accessRevision={access?.evaluated_at_utc} timeZone={timeZone}/> : null}
         {connection || overview ? radiusPlugin ? <PluginRadiusSources/>

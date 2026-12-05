@@ -30,7 +30,7 @@ const completed: BackupList = {
 
 function Section({ canEdit }: { canEdit: boolean }) {
   const query = useQuery({ queryKey: ["backup-settings", true], queryFn: () => api.backupSettings() });
-  return <BackupSettingsSection canEdit={canEdit} saving={false} query={query}
+  return <BackupSettingsSection canEdit={canEdit} saving={false} dirty={false} query={query}
     fields={{ path: query.data?.path ?? "", time: query.data?.time ?? "", copies: String(query.data?.copies ?? ""), enabled: false }}
     onChange={() => undefined}/>;
 }

@@ -5383,6 +5383,7 @@ export const ru = {
   "reports.states.stage.projection": "Подготовка результатов",
   "reports.states.stage.baseline": "База сравнения",
   "reports.values.passed": "Пройдено",
+  "reports.values.failed": "Сбой",
   "reports.values.require_signing": "Обязательно",
   "reports.values.not_required": "Необязательно",
   "reports.values.never": "Никогда",

@@ -74,10 +74,12 @@ it("shows SLI's own bytes per disk, all retention periods and the backup outcome
   expect(screen.queryByRole("button", { name: t("operations.settings.save") })).toBeNull();
 });
 
-it("previews proportional disk runway and restores the current duration", async () => {
+it("keeps the saved disk forecast while editing and reverting retention", async () => {
   mount();
+  const disks = within(await screen.findByRole("table", { name: "Диски" }));
   await editEvent("30");
-  expect(await screen.findByText("≈ 28 дней")).toBeTruthy();
+  expect(disks.getByText("≈ 140 дней")).toBeTruthy();
+  expect(disks.getByText("≈ 60 дней")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Вернуть 14" }));
   expect((await events()).value).toBe("14");
   expect(screen.getByText("≈ 60 дней")).toBeTruthy();
@@ -91,7 +93,7 @@ it.each([["30", false], ["7", true]])("asks once before writing an event period 
   await editEvent(value);
   fireEvent.click(save());
   const dialog = await screen.findByRole("dialog");
-  expect(within(dialog).getByText(/Диска \/var хватит примерно/)).toBeTruthy();
+  expect(within(dialog).getByText(/Диска \/var хватит примерно.*60 дней/)).toBeTruthy();
   expect(!!within(dialog).queryByText(t("operations.retention.deleteOlder"))).toBe(shorter);
   expect(api.updatePlatformSetting).not.toHaveBeenCalled();
   fireEvent.click(within(dialog).getByRole("button", { name: t("operations.settings.save") }));
@@ -108,8 +110,24 @@ it("preserves the draft and identifies a failed directory in the page save bar",
   expect((await screen.findByRole("alert")).textContent).toContain("/mnt/backup/new");
   expect(path.getAttribute("aria-invalid")).toBe("true");
   expect(path.value).toBe("/mnt/backup/new");
+  expect(run().disabled).toBe(true);
   fireEvent.click(save());
   await waitFor(() => expect(path.getAttribute("aria-invalid")).toBe("false"));
+});
+
+it("disables manual backup until the changed backup directory is saved", async () => {
+  mount();
+  const path = await screen.findByLabelText<HTMLInputElement>(t("backupSettings.path"));
+  await waitFor(() => expect(run().disabled).toBe(false));
+  fireEvent.change(path, { target: { value: "/mnt/backup/new" } });
+  expect(run().disabled).toBe(true);
+  fireEvent.click(run());
+  expect(api.runBackup).not.toHaveBeenCalled();
+
+  fireEvent.click(save());
+  await waitFor(() => expect(run().disabled).toBe(false));
+  expect(api.updateBackupSettings).toHaveBeenCalledWith(expect.objectContaining({ path: "/mnt/backup/new" }));
+  expect(path.value).toBe("/mnt/backup/new");
 });
 
 it("saves backup time, copy count and retention through one action and retries only unsaved changes", async () => {

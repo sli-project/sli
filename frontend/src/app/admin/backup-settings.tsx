@@ -31,9 +31,10 @@ export function backupSaveError(error: unknown, path: string) {
 
 type BackupFields = { path: string; time: string; copies: string; enabled: boolean };
 
-export function BackupSettingsSection({ canEdit, saving, query, fields, onChange, invalidField }: {
+export function BackupSettingsSection({ canEdit, saving, dirty, query, fields, onChange, invalidField }: {
   canEdit: boolean;
   saving: boolean;
+  dirty: boolean;
   query: UseQueryResult<BackupSettingsResponse>;
   fields: BackupFields;
   onChange: (key: keyof BackupFields, value: string) => void;
@@ -80,7 +81,7 @@ export function BackupSettingsSection({ canEdit, saving, query, fields, onChange
     <div className="sli-ds-form__section-heading">
       <h2 id="backup-settings-title" className="sli-ds-section-title">{t("backupSettings.title")}</h2>
       {canEdit ? <Button onClick={() => start.mutate()}
-        disabled={disabled || query.data?.storage_status !== "ready" || list.isPending || list.isError || start.isPending || !!running}>
+        disabled={disabled || dirty || query.data?.storage_status !== "ready" || list.isPending || list.isError || start.isPending || !!running}>
         {t("backupRuns.run")}
       </Button> : null}
     </div>
