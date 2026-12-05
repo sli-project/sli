@@ -320,6 +320,27 @@ def test_native_helper_admission_checks_its_restore_work_volume(tmp_path, monkey
     assert not work.exists()
 
 
+@pytest.mark.parametrize('regular', [True, False])
+def test_manual_local_capture_reserves_space_for_postgres(tmp_path, monkeypatch, regular):
+    root, data = tmp_path / 'backups', tmp_path / 'data'
+    root.mkdir()
+    data.mkdir()
+    monkeypatch.setattr(backup, 'native_mode', lambda: True)
+    connection = SimpleNamespace(execute=lambda query: SimpleNamespace(
+        fetchone=lambda: ({'database_size_bytes': GIB},)))
+    monkeypatch.setattr(backup, 'pg_passfile', lambda: nullcontext('synthetic'))
+    monkeypatch.setattr(backup, 'pg_connect', lambda *args: nullcontext(connection))
+    monkeypatch.setattr(backup, 'pg_capacity_paths', lambda point: {'data': str(data)})
+    monkeypatch.setattr(host.Host, 'backup_space_estimate', lambda self, path, **kwargs: {'capture_bytes': GIB})
+    monkeypatch.setattr(policy, 'filesystem', lambda path: 'local')
+    free = GIB + policy.DATA_RESERVE
+    monkeypatch.setattr(policy.shutil, 'disk_usage', lambda path: SimpleNamespace(free=free))
+    backup.capture_admission(root, regular=regular, local_copy=True)
+    free -= 1
+    with pytest.raises(backup.BackupError, match='insufficient_backup_disk_space'):
+        backup.capture_admission(root, regular=regular, local_copy=True)
+
+
 @pytest.mark.parametrize('kind', ['drill', 'restore'])
 def test_clickhouse_refusal_uses_expanded_zip_and_reports_capacity(tmp_path, monkeypatch, capsys, kind):
     selected = tmp_path / '20261031T010000.000000Z'

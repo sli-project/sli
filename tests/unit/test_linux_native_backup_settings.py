@@ -1,7 +1,7 @@
 from contextlib import nullcontext
 from io import BytesIO
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import struct
 from types import SimpleNamespace
 
@@ -13,7 +13,9 @@ from deploy.linux import native_install as install
 
 
 PATH = "/mnt/sli-archives"
+DEFAULT_PATH = "/var/backups/sli/sli-regular-backups"
 IDENTITY = {"uuid": "archive-uuid", "target": "/mnt/sli-archives", "fsroot": "/"}
+DEFAULT_IDENTITY = {"uuid": "system-uuid", "target": "/", "fsroot": "/"}
 STORAGE_IDENTITY = settings.storage_identity
 
 
@@ -43,7 +45,7 @@ def coordinator(monkeypatch):
     monkeypatch.setattr(settings, "operation", nullcontext)
     monkeypatch.setattr(install, "backup_schedule", lambda: "disabled")
     monkeypatch.setattr(settings.clickhouse, "site_configuration", lambda: {})
-    monkeypatch.setattr(settings, "storage_identity", lambda path, **kwargs: IDENTITY)
+    monkeypatch.setattr(settings, "storage_identity", lambda path, **kwargs: DEFAULT_IDENTITY if path == DEFAULT_PATH else IDENTITY)
     monkeypatch.setattr(settings, "apply_schedule", timer.append)
     monkeypatch.setattr(settings, "write_schedule", lambda time: False)
     return state, timer
@@ -86,11 +88,85 @@ def test_malformed_schedule_is_rejected_before_side_effects(coordinator, fields)
     assert not any(coordinator)
 
 
+def test_fresh_default_is_ready_with_the_schedule_off(coordinator):
+    state, timer = coordinator
+    assert settings.bootstrap()
+    assert settings.handle({"action": "get"}) == {
+        "ok": True, "enabled": False, "path": DEFAULT_PATH, "revision": "0",
+        "storage_status": "ready", "time": "03:00", "copies": 7,
+    }
+    assert state["identity"] == DEFAULT_IDENTITY and not timer
+
+
+def test_bootstrap_sets_the_default_on_existing_policy_without_a_path(coordinator):
+    state, timer = coordinator
+    state.update(settings.initial_policy(), revision="r1", time="04:25", copies=3)
+    assert settings.bootstrap()
+    result = settings.handle({"action": "get"})
+    assert result["path"] == DEFAULT_PATH and result["storage_status"] == "ready"
+    assert (result["revision"], result["time"], result["copies"]) == ("r1", "04:25", 3)
+    assert not result["enabled"] and not timer
+
+
+def test_bootstrap_preserves_an_explicit_path(coordinator, monkeypatch):
+    state, timer = coordinator
+    state.update(settings.initial_policy(), path=PATH, identity=IDENTITY, revision="r1")
+    before = state.copy()
+    monkeypatch.setattr(settings, "publish_storage_path", lambda value: None)
+    assert settings.bootstrap()
+    assert state == before and not timer
+
+
+@pytest.mark.parametrize("failure", [PermissionError(), settings.SettingsError("native_backup_root_mount_mismatch")])
+def test_default_storage_unavailable_until_it_can_be_created_and_identified(coordinator, monkeypatch, failure):
+    state, timer = coordinator
+
+    def unavailable(path, **kwargs):
+        assert path == DEFAULT_PATH
+        raise failure
+
+    with monkeypatch.context() as failed:
+        failed.setattr(settings, "storage_identity", unavailable)
+        assert not settings.bootstrap()
+        assert settings.handle({"action": "get"})["storage_status"] == "unavailable"
+        assert state["identity"] is None and not state["enabled"] and not timer
+    assert settings.bootstrap()
+    assert settings.handle({"action": "get"})["storage_status"] == "ready"
+
+
+def test_default_storage_is_unavailable_when_bootstrap_cannot_take_the_lock(coordinator, monkeypatch):
+    state, timer = coordinator
+
+    def locked():
+        raise PermissionError("synthetic lock failure")
+
+    monkeypatch.setattr(settings, "operation", locked)
+    assert not settings.bootstrap()
+    assert settings.handle({"action": "get"})["storage_status"] == "unavailable"
+    assert not state and not timer
+
+
+def test_default_mount_identity_requires_a_writable_filesystem_with_a_uuid(monkeypatch):
+    row = DEFAULT_IDENTITY | {"options": "rw,relatime"}
+    monkeypatch.setattr(settings.subprocess, "run", lambda *args, **kwargs:
+                        SimpleNamespace(stdout=json.dumps({"filesystems": [row]})))
+    path = PurePosixPath(DEFAULT_PATH)
+    assert settings.mount_identity(path, allow_root=True) == DEFAULT_IDENTITY
+    with pytest.raises(settings.SettingsError, match="native_backup_root_mount_mismatch"):
+        settings.mount_identity(path)
+    row["options"] = "ro,relatime"
+    with pytest.raises(settings.SettingsError, match="native_backup_root_mount_mismatch"):
+        settings.mount_identity(path, allow_root=True)
+    row.update(options="rw", uuid=None)
+    with pytest.raises(settings.SettingsError, match="native_backup_root_mount_mismatch"):
+        settings.mount_identity(path, allow_root=True)
+
+
 def test_fresh_opt_in_and_revision_conflict(coordinator):
     state, timer = coordinator
     initial = settings.handle({"action": "get"})
     assert initial == {"ok": True, "enabled": False, "path": None, "revision": "0",
-                       "storage_status": "unconfigured", "time": "03:00", "copies": 7}
+                       "storage_status": "unavailable", "time": "03:00", "copies": 7}
     assert not state and not timer
     enabled = save(initial["revision"], True)
     assert enabled["enabled"] and enabled["storage_status"] == "ready"
@@ -170,7 +246,7 @@ def test_legacy_copy_adopted_only_on_explicit_enabled_separate_root(coordinator,
 def test_legacy_local_timer_is_disabled_without_an_eligible_volume(coordinator, monkeypatch):
     state, timer = coordinator
     monkeypatch.setattr(install, "backup_schedule", lambda: "enabled")
-    assert settings.handle({"action": "get"})["storage_status"] == "unconfigured"
+    assert settings.handle({"action": "get"})["storage_status"] == "unavailable"
     assert not state and not timer
     assert settings.bootstrap()
     assert not state["enabled"] and timer == [False]
@@ -181,8 +257,9 @@ def test_legacy_path_outside_current_selection_contract_is_not_persisted(coordin
     monkeypatch.setattr(install, "backup_schedule", lambda: "enabled")
     monkeypatch.setattr(settings.clickhouse, "site_configuration", lambda: {"backup_root": "/tmp/old-backups"})
     assert settings.bootstrap()
-    assert state == settings.initial_policy() and timer == [False]
-    assert settings.handle({"action": "get"})["storage_status"] == "unconfigured"
+    assert state["path"] == DEFAULT_PATH and state["identity"] == DEFAULT_IDENTITY
+    assert not state["enabled"] and timer == [False]
+    assert settings.handle({"action": "get"})["storage_status"] == "ready"
 
 
 def test_selection_rejects_a_separate_partition_of_the_database_disk(monkeypatch, tmp_path):
@@ -212,9 +289,11 @@ def test_changed_mount_is_unavailable_without_selecting_or_creating_new_storage(
 
 def test_enable_with_insufficient_space_never_changes_schedule(coordinator, monkeypatch):
     state, timer = coordinator
+    assert settings.bootstrap()
 
-    def full(path, *, capacity):
+    def full(path, *, capacity, allow_local):
         assert path == PATH and capacity
+        assert not allow_local
         raise settings.native_host.HostError("native_backup_root_insufficient_space")
 
     monkeypatch.setattr(settings, "storage_identity", full)
@@ -258,7 +337,7 @@ def archive_control(monkeypatch, tmp_path):
     monkeypatch.setattr(settings.native_runtime, "no_transaction", lambda: None)
     monkeypatch.setattr(settings, "local_capture_started", lambda: None)
     monkeypatch.setattr(settings, "MANUAL_RUN", tmp_path / "manual-run.json")
-    monkeypatch.setattr(settings, "selected_storage", lambda value: nullcontext((root, lambda: None)))
+    monkeypatch.setattr(settings, "selected_storage", lambda value, **kwargs: nullcontext((root, lambda: None)))
     monkeypatch.setattr(settings.native_host.Host, "backup_trusted", lambda *args: None)
     unit = {"LoadState": "loaded", "ActiveState": "inactive", "Job": "0", "Result": "success"}
     calls = []
@@ -279,8 +358,10 @@ def archive_control(monkeypatch, tmp_path):
     return root, state, unit, calls
 
 
-def test_run_uses_the_timer_unit_without_enabling_the_schedule(archive_control):
+@pytest.mark.parametrize("path", [PATH, DEFAULT_PATH])
+def test_run_uses_the_timer_unit_without_enabling_the_schedule(archive_control, path):
     _, state, _, calls = archive_control
+    state["path"] = path
     assert not state["enabled"]
     response = settings.handle({"action": "run"})
     assert response["ok"]
@@ -389,7 +470,7 @@ def test_peer_uid_is_checked_before_reading(coordinator, monkeypatch, uid):
     )
     settings.serve_connection(connection, allowed_uid=1001)
     if uid == 1001:
-        assert reads == ["rb"] and wrote[0].endswith(b"\n") and b'"storage_status":"unconfigured"' in wrote[0]
+        assert reads == ["rb"] and wrote[0].endswith(b"\n") and b'"storage_status":"unavailable"' in wrote[0]
     else:
         assert not reads and not wrote
 
@@ -404,24 +485,28 @@ def test_disabled_capture_never_walks_or_writes_the_checkpoint_root(monkeypatch)
     assert backup.capture(scheduled=True) is None
 
 
-@pytest.mark.parametrize("scheduled,enabled,manual", [(True, True, None), (False, False, None), (True, False, "0")])
-def test_regular_capture_uses_selected_root_and_canonical_lock(monkeypatch, scheduled, enabled, manual):
+@pytest.mark.parametrize("path,scheduled,enabled,manual", [
+    (PATH, True, True, None), (PATH, False, False, None), (PATH, True, False, "0"),
+    (DEFAULT_PATH, True, False, "0"), (DEFAULT_PATH, True, True, None),
+])
+def test_regular_capture_uses_selected_root_and_canonical_lock(monkeypatch, path, scheduled, enabled, manual):
     from deploy.linux import backup as engine
 
     seen = []
-    root = Path("/mnt/sli-archives") / settings.ARCHIVES
+    root = Path(DEFAULT_PATH) if path == DEFAULT_PATH else Path(path) / settings.ARCHIVES
     check = object()
     monkeypatch.setattr(engine, "backup_lock", lambda path: seen.append(path) or nullcontext())
     monkeypatch.setattr(settings, "read_policy",
-                        lambda: dict(settings.initial_policy(), enabled=enabled, identity=IDENTITY))
+                        lambda: dict(settings.initial_policy(), enabled=enabled, path=path, identity=IDENTITY))
     monkeypatch.setattr(settings.native_host, "administrative_lock", nullcontext)
     monkeypatch.setattr(settings.native_runtime, "no_transaction", lambda: None)
     monkeypatch.setattr(settings, "manual_revision", lambda: manual)
     monkeypatch.setattr(settings, "capture_activity", nullcontext)
-    monkeypatch.setattr(settings, "selected_storage", lambda state, create: nullcontext((root, check)))
-    monkeypatch.setattr(backup, "capture_locked", lambda path, *, storage_check, copies: seen.append((path, storage_check)))
+    monkeypatch.setattr(settings, "selected_storage", lambda state, **kwargs: nullcontext((root, check)))
+    monkeypatch.setattr(backup, "capture_locked",
+                        lambda path, *, storage_check, copies, local_copy: seen.append((path, storage_check, local_copy)))
     backup.capture(scheduled=scheduled)
-    assert seen == [backup.ROOT, (root, check)]
+    assert seen == [backup.ROOT, (root, check, path == DEFAULT_PATH and not enabled)]
 
 
 def test_authoritative_disabled_policy_is_never_started_by_old_transaction(monkeypatch):
