@@ -153,11 +153,12 @@ def test_reuse_refuses_unfinished_transaction_or_foreign_identity_before_changes
 
 def test_reuse_same_accepted_release_is_idempotent(retained, monkeypatch):
     monkeypatch.setattr(upgrade, 'preflight', lambda: (retained.new, Path('/saved/recovery')))
-    monkeypatch.setattr(install, 'configure_guarded', lambda release: retained.calls.append(('accept', release)))
+    monkeypatch.setattr(install, 'configure_guarded',
+                        lambda release, *, operation_locked: retained.calls.append(('accept', release, operation_locked)))
     monkeypatch.setattr(upgrade, 'prepare', lambda *a, **kw: pytest.fail('no second checkpoint or migrations'))
     upgrade.reuse_existing('new')
     upgrade.reuse_existing('new')
-    assert retained.calls == [('accept', 'new'), ('accept', 'new')]
+    assert retained.calls == [('accept', 'new', True), ('accept', 'new', True)]
 
 
 def test_reuse_candidate_failure_uses_normal_rollback_entry(retained, monkeypatch):

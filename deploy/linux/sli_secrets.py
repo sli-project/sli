@@ -19,6 +19,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from cryptography import x509
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
@@ -35,6 +36,11 @@ from deploy.linux.sli_core.notification_secrets import (
 MANIFEST = Path(__file__).with_name('secrets-manifest.json')
 TLS_CA_KEY = 'tls_ca_key'
 TLS_PENDING = 'tls_leaf_pending'
+TLS_CA_NEXT = 'tls_ca_next'
+TLS_CA_NEXT_KEY = 'tls_ca_next_key'
+TLS_LEAF_NEXT = 'tls_leaf_next'
+TLS_STAGE_PENDING = 'tls_stage_pending'
+TLS_SWITCH_PENDING = 'tls_switch_pending'
 MAX_BYTES = 1024 * 1024
 AGENT_FILE_SETTINGS = {'agent_root_certificate': 'SLI_AGENT_CA_ROOT_CERT_FILE',
                        'agent_issuer_certificate': 'SLI_AGENT_CA_ISSUER_CERT_FILE',
@@ -55,7 +61,7 @@ def load_manifest(path=MANIFEST):
         for name, spec in specs.items():
             if (not re.fullmatch(r'[a-z][a-z0-9_]*', name)
                     or spec['kind'] not in {'password', 'certificate', 'private_key', 'symmetric_key'}
-                    or spec['group'] not in {'core', 'tls', 'agents', 'offline', 'notifications', 'ad_credentials'}
+                    or spec['group'] not in {'core', 'tls', 'tls_rollover', 'agents', 'offline', 'notifications', 'ad_credentials'}
                     or ((name == MASTER_KEY_REF or spec['kind'] == 'symmetric_key' or spec['group'] == 'ad_credentials')
                         and (name != MASTER_KEY_REF or spec != MASTER_KEY_SPEC))
                     or (spec['group'] == 'notifications' and
@@ -462,6 +468,23 @@ def _validate_bundles(material, manifest):
             raise SecretError(f'{group}: invalid_certificate_bundle') from None
 
 
+def _sync_directory(path):
+    if os.name != 'nt':
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
+def _remove(path):
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return
+    _sync_directory(path.parent)
+
+
 def _publish(path, body, *, offline=False, replace=False):
     # Publish a complete, permissioned file; replacement is explicitly opt-in.
     fd, temporary = tempfile.mkstemp(prefix='.sli-secret-', dir=path.parent)
@@ -476,12 +499,7 @@ def _publish(path, body, *, offline=False, replace=False):
             os.replace(temporary, path)
         else:
             os.link(temporary, path)
-        if os.name != 'nt':
-            descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
+        _sync_directory(path.parent)
     except FileExistsError:
         raise SecretError('concurrent_creation_retry_required') from None
     finally:
@@ -504,6 +522,148 @@ def tls_ca_key_path(directory, offline_root_dir):
         raise SecretError('tls_ca_key_missing')
     _check_path(path, offline=True)
     return path
+
+
+def _tls_rollover_paths(directory, offline):
+    return directory / TLS_CA_NEXT, offline / TLS_CA_NEXT_KEY, offline / TLS_LEAF_NEXT
+
+
+def tls_rollover_pending(directory, offline):
+    return any(_exists(path) for path in (*_tls_rollover_paths(directory, offline),
+                                          offline / TLS_STAGE_PENDING, offline / TLS_SWITCH_PENDING))
+
+
+def _check_rollover_paths(directory, offline):
+    _check_path(directory, directory=True)
+    if _exists(offline):
+        _check_path(offline, directory=True, offline=True)
+    for index, path in enumerate(_tls_rollover_paths(directory, offline)):
+        if _exists(path):
+            _check_path(path, offline=index != 0)
+
+
+def _rollover_leaf(body):
+    try:
+        certificate, key = body.split(b'\x00')
+    except ValueError:
+        raise SecretError('tls: invalid_certificate_bundle') from None
+    return {'tls_certificate': certificate, 'tls_key': key}
+
+
+def _validate_rollover(material, ca_key):
+    try:
+        (ca,) = x509.load_pem_x509_certificates(material['tls_ca'])
+        key = serialization.load_pem_private_key(ca_key, password=None)
+        if ca.public_key() != key.public_key():
+            raise ValueError
+        ca.verify_directly_issued_by(ca)
+    except (InvalidSignature, UnsupportedAlgorithm, ValueError, TypeError):
+        raise SecretError('tls: invalid_certificate_bundle') from None
+    _validate_bundles(material, load_manifest())
+
+
+def stage_tls_rollover(directory, names, *, offline_root_dir, activate=None, replace=False):
+    """Stage a replacement for a legacy CA while its current bundle stays online."""
+    if os.name != 'nt' and os.geteuid() != 0:
+        raise SecretError('linux_root_required')
+    offline = _offline_directory(directory, offline_root_dir)
+    _check_rollover_paths(directory, offline)
+    staging = offline / TLS_STAGE_PENDING
+    if _exists(staging):
+        _check_path(staging, offline=True)
+    if _exists(offline / TLS_SWITCH_PENDING):
+        raise SecretError('native_tls_rollover_in_progress')
+    ca, key, leaf = _tls_rollover_paths(directory, offline)
+    valid = False
+    if not replace and all(_exists(path) for path in (ca, key, leaf)):
+        try:
+            material = {'tls_ca': _read(ca, ca.name), **_rollover_leaf(_read(leaf, leaf.name))}
+            _validate_rollover(material, _read(key, key.name))
+        except SecretError as error:
+            if str(error) != 'tls: invalid_certificate_bundle' and not str(error).endswith(': invalid_format'):
+                raise
+        else:
+            valid = True
+    recovering = _exists(staging)
+    if not valid:
+        _directory(offline, offline=True)
+        ca_key = ec.generate_private_key(ec.SECP384R1())
+        material = _tls_bundle(names, ca_key=ca_key)
+        for name in names:
+            _strict_tls(material, hostname=name)
+        # Keep an activation receipt if the live caller dies before the API reloads.
+        if activate is not None and not recovering:
+            _publish(staging, b'pending\n', offline=True)
+        _remove(ca)
+        _publish(key, _pem(ca_key), offline=True, replace=True)
+        _publish(leaf, material['tls_certificate'] + b'\x00' + material['tls_key'], offline=True, replace=True)
+        _publish(ca, material['tls_ca'])
+    if activate is not None and (not valid or recovering):
+        activate()
+        _remove(staging)
+    return not valid
+
+
+def switch_tls_rollover(directory, *, offline_root_dir, ready, publish_ca, activate):
+    """Replay an authorized switch before allowing normal renewal to use the new CA key."""
+    offline = _offline_directory(directory, offline_root_dir)
+    ca, key, leaf = _tls_rollover_paths(directory, offline)
+    switching = offline / TLS_SWITCH_PENDING
+    replay = _exists(switching)
+    if not replay and (not _exists(ca) or _exists(offline / TLS_STAGE_PENDING)):
+        return False
+    if os.name != 'nt' and os.geteuid() != 0:
+        raise SecretError('linux_root_required')
+    _check_rollover_paths(directory, offline)
+    if replay:
+        _check_path(switching, offline=True)
+        ca_body = _read(switching, ca.name)
+    else:
+        try:
+            ca_body = _read(ca, ca.name)
+            certificate = x509.load_pem_x509_certificate(ca_body)
+        except SecretError as error:
+            if not str(error).endswith(': invalid_format'):
+                raise
+            return False
+        except ValueError:
+            return False
+        if not ready(certificate.fingerprint(hashes.SHA256()).hex()):
+            return False
+    for name in ('tls_ca', 'tls_certificate', 'tls_key'):
+        _check_path(directory / name)
+    active_key = offline / TLS_CA_KEY
+    if _exists(active_key):
+        _check_path(active_key, offline=True)
+    try:
+        if _exists(leaf):
+            pair = _rollover_leaf(_read(leaf, leaf.name))
+        elif replay:
+            pair = {name: _read(directory / name, name) for name in ('tls_certificate', 'tls_key')}
+        else:
+            return False
+        key_body = _read(active_key if replay and not _exists(key) else key, key.name)
+        material = {'tls_ca': ca_body, **pair}
+        _validate_rollover(material, key_body)
+    except (FileNotFoundError, SecretError) as error:
+        if replay or (isinstance(error, SecretError) and str(error) != 'tls: invalid_certificate_bundle'
+                      and not str(error).endswith(': invalid_format')):
+            raise
+        return False
+    if not replay:
+        _publish(switching, ca_body, offline=True)
+    # systemd snapshots credentials into the running API. Retain the durable
+    # input until all file replacements and the restart have succeeded.
+    for name in ('tls_key', 'tls_certificate', 'tls_ca'):
+        _publish(directory / name, material[name], replace=True)
+    _publish(active_key, key_body, offline=True, replace=True)
+    publish_ca(ca_body)
+    _remove(ca)
+    activate()
+    _remove(key)
+    _remove(leaf)
+    _remove(switching)
+    return True
 
 
 def renew_tls(directory, names, *, offline_root_dir, now=None, activate=None):
