@@ -276,10 +276,12 @@ export function SystemStatusPage() {
           </div> }] : []),
           ...(host.history.length ? [{ label: t("systemStatus.gap.title"), value: <ul>
             {host.history.map((gap) => <li key={gap.id}>
-              <strong>{gap.recovered}</strong>
-              <div>{t("systemStatus.gap.summary", { type: gap.type, duration: gap.duration })}</div>
-              <div>{t("systemStatus.gap.start")} <span>{gap.from}</span></div>
-              <div>{t("systemStatus.gap.end")} <span>{gap.to}</span></div>
+              {gap.channel !== null ? <div>{gap.type} · <span>{gap.channel}</span> · <span>{gap.time}</span></div> : <>
+                <strong>{gap.recovered}</strong>
+                <div>{t("systemStatus.gap.summary", { type: gap.type, duration: gap.duration })}</div>
+                <div>{t("systemStatus.gap.start")} <span>{gap.from}</span></div>
+                <div>{t("systemStatus.gap.end")} <span>{gap.to}</span></div>
+              </>}
             </li>)}
           </ul> }] : []),
         ],

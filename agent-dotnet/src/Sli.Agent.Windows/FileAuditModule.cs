@@ -70,15 +70,19 @@ public sealed class FileAuditModule(string hostId, FileAuditPolicy policy, IFile
         var records = new List<PacketRecord>(); var previous = start;
         var sourceName = policy.Value["source_name"]?.ToString() ?? hostId;
         var objectKinds = new JsonObject();
-        JsonObject Packet(IReadOnlyList<PacketRecord> items)
+        var oversized = new JsonArray();
+        JsonObject Packet(IReadOnlyList<PacketRecord> items, long? last, JsonObject context) =>
+            CollectionPacket.Make(sourceName,"Security",generation,
+                new JsonObject { ["after_record_id"]=start,["last_record_id"]=last }, items,"not_proven",context,now);
+        JsonObject Context(int filteredCount, long? lostCount, string? readError, JsonObject kinds, JsonArray markers)
         {
-            var context = new JsonObject { ["policy_revision"]=policy.Revision,["filtered_count"]=filtered,
-                ["lost_count"]=error is null ? lost : null,["read_error"]=error };
-            if (objectKinds.Count != 0) context["object_kinds"] = objectKinds.DeepClone();
-            return CollectionPacket.Make(sourceName,"Security",generation,
-                new JsonObject { ["after_record_id"]=start,["last_record_id"]=progress["record_id"]?.DeepClone() },
-                items,"not_proven",context,now);
+            var context = new JsonObject { ["policy_revision"]=policy.Revision,["filtered_count"]=filteredCount,
+                ["lost_count"]=readError is null && markers.Count == 0 ? lostCount : null,["read_error"]=readError };
+            if (kinds.Count != 0) context["object_kinds"] = kinds.DeepClone();
+            if (markers.Count != 0) context["oversized_records"] = markers.DeepClone();
+            return context;
         }
+        int recordBudget = policy.PacketByteLimit - FileAuditPolicy.PacketSizeReserve;
         foreach (var raw in batch.Rows)
         {
             if (Clock() >= deadline) break;
@@ -110,6 +114,7 @@ public sealed class FileAuditModule(string hostId, FileAuditPolicy policy, IFile
             }
             if (allowed && permissionsOnly && journalCleared && records.Count != 0) break;
             var unavailable = false;
+            var full = false;
             string? kind = null;
             try
             {
@@ -127,20 +132,40 @@ public sealed class FileAuditModule(string hostId, FileAuditPolicy policy, IFile
             catch (Exception e) when (e is not OperationCanceledException) { allowed = false; unavailable = true; lost++; }
             if (allowed)
             {
-                var oldError = error;
-                if (journalCleared) error = "file_audit_journal_gap";
-                var candidates = action is null
-                    ? records.Append(new PacketRecord("event_xml",id,FileAuditEvents.Parse(FileAuditEvents.Mask(raw.Xml,scopes.Length > 0),sourceName).Row)).ToList()
-                    : FoldPermissions(records,action,(long)id);
+                var record = action is null
+                    ? new PacketRecord("event_xml",id,FileAuditEvents.Parse(FileAuditEvents.Mask(raw.Xml,scopes.Length > 0),sourceName).Row)
+                    : new PacketRecord("file_action",id,action);
+                var candidates = action is null ? records.Append(record).ToList()
+                    : FoldPermissions(records,action.DeepClone().AsObject(),(long)id);
+                var candidateError = journalCleared ? "file_audit_journal_gap" : error;
                 string recordKey = id.ToString(CultureInfo.InvariantCulture);
                 if (kind is "file" or "directory") objectKinds[recordKey] = kind;
-                if (CanonicalJson.ToBytes(Packet(candidates)).Length + 128 > Math.Min(policy.Number("max_bytes"),44*1024))
+                if (CanonicalJson.Length(Packet(candidates,(long)id,Context(filtered,lost,candidateError,objectKinds,oversized))) > recordBudget)
                 {
                     objectKinds.Remove(recordKey);
-                    if (records.Count == 0 && filtered == 0 && lost == 0) throw new AgentException("file_audit_event_size_limit");
-                    error = oldError; break;
+                    var kinds = kind is "file" or "directory" ? new JsonObject { [recordKey] = kind } : new JsonObject();
+                    int size = CanonicalJson.Length(Packet([record],(long)id,
+                        Context(0,0,journalCleared ? candidateError : null,kinds,[])));
+                    // A record that fits alone stays for the next packet if this one is full.
+                    if (size <= recordBudget || oversized.Count >= CollectionPacket.MaxOversizedMarkers) break;
+                    oversized.Add(CollectionPacket.OversizedRecord(row,"Security",id,size,FileAuditPolicy.OversizedReason));
+                    int markedSize = CanonicalJson.Length(Packet(records,(long)id,Context(filtered+1,lost,error,objectKinds,oversized)));
+                    if (markedSize > policy.PacketByteLimit)
+                    {
+                        oversized.RemoveAt(oversized.Count-1);
+                        if (progress["record_id"]?.GetValue<long>() == start) throw new AgentException(FileAuditPolicy.OversizedReason);
+                        break;
+                    }
+                    // The remaining reserve may fit the marker, but not a later cursor change.
+                    full = markedSize > recordBudget;
+                    filtered++;
+                    allowed = false;
                 }
-                records = candidates;
+                else
+                {
+                    error = candidateError;
+                    records = candidates;
+                }
             }
             else if (!unavailable) filtered++;
             if (journalCleared) _scopedHandles.Clear();
@@ -156,14 +181,15 @@ public sealed class FileAuditModule(string hostId, FileAuditPolicy policy, IFile
             }
             progress["record_id"]=(long)id; progress["bookmark"]=raw.Bookmark; progress["generation"]=generation;
             progress["anchor_sha256"]=Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(raw.Xml)));
-            if (allowed && permissionsOnly && journalCleared) break;
+            if (full || allowed && permissionsOnly && journalCleared) break;
         }
-        var payload = Packet(records);
-        if (CanonicalJson.ToBytes(payload).Length > Math.Min(policy.Number("max_bytes"),44*1024)) throw new AgentException("file_audit_event_size_limit");
+        var payload = Packet(records,progress["record_id"]?.GetValue<long>(),Context(filtered,lost,error,objectKinds,oversized));
+        if (CanonicalJson.Length(payload) > policy.PacketByteLimit) throw new AgentException(FileAuditPolicy.OversizedReason);
         var after = progress["record_id"] is not null || generation != hostId || progress.ContainsKey("since_utc") ? new Cursor("bookmark",CanonicalJson.Serialize(progress)) : before;
         _handleCursor = after;
+        var gap = error is not null || oversized.Count > 0;
         return new(ModuleId,hostId,"Security",generation,before,after,payload,PolicyRevision:policy.Revision,
-            FilteredCount:filtered,LostCount:error is null ? lost : null,ContinuityState:error is not null || lost > 0 ? "gap" : filtered > 0 ? "filtered" : "not_proven");
+            FilteredCount:filtered,LostCount:gap ? null : lost,ContinuityState:gap || lost > 0 ? "gap" : filtered > 0 ? "filtered" : "not_proven");
     }
 
     private static List<PacketRecord> FoldPermissions(List<PacketRecord> records, JsonObject action, long recordId)

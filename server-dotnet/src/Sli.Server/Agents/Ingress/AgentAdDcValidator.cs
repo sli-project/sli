@@ -95,7 +95,8 @@ public static class AgentAdDcValidator
             && (last is null||start is null||last>=start) && (e.FilteredCount!=0||failed||last==(ids.Length>0?ids[^1]:start))
             && (e.FilteredCount==0||last is not null&&(start is null||last>start)) && (!failed||rows.Count==0&&e.FilteredCount==0&&last==start)
             && (!failed||previous is null||reset||Equal(progress,previous)));
-        if(oversized) ValidateOversized(context["oversized_records"],channel,start,last,ids,e.FilteredCount,failed);
+        if(oversized) ValidateOversized(context["oversized_records"],channel,start,last,ids,e.FilteredCount,failed,
+            AdDcConfig.MaxRecordBytes,AdDcConfig.OversizedReason);
         if(policy is not null) Require(Text(header["generation"])==(generations[channel] is null?e.SourceInstanceId:Text(generations[channel])) && rows.Count+e.FilteredCount<=Integer(policy["batch_size"]));
         foreach(var node in rows) {
             var row=node!.AsObject(); Require(row.ContainsKey("connect_address")); var eventId=Number(row["event_id"]); var provider=row["provider_name"] is null?"None":Text(row["provider_name"]);
@@ -115,20 +116,21 @@ public static class AgentAdDcValidator
     }
     // A record too large for any packet is reported by a bounded marker; the cursor moves past it as past a filtered
     // record and the server keeps it as a coverage gap. Strict shape: nothing else is accepted.
-    private static void ValidateOversized(JsonNode? node,string channel,BigInteger? start,BigInteger? last,BigInteger[] ids,BigInteger filtered,bool failed)
+    internal static void ValidateOversized(JsonNode? node,string channel,BigInteger? start,BigInteger? last,BigInteger[] ids,
+        BigInteger filtered,bool failed,int byteBudget,string reason)
     {
         static void Require(bool v) { if(!v) throw new ArgumentException(); }
-        Require(node is JsonArray a && a.Count>0 && a.Count<=AdDcConfig.MaxOversizedMarkers && a.Count<=filtered && !failed && last is not null);
+        Require(node is JsonArray a && a.Count>0 && a.Count<=CollectionPacket.MaxOversizedMarkers && a.Count<=filtered && !failed && last is not null);
         BigInteger? prior=null;
         foreach(var item in (JsonArray)node!) {
             Require(item is JsonObject m && JsonRead.HasExactly(m,"channel","record_id","time_created","event_id","size","reason"));
             var marker=(JsonObject)item!;
             var id=Integer(marker["record_id"]);
-            Require(Text(marker["channel"])==channel && Text(marker["reason"])==AdDcConfig.OversizedReason
+            Require(Text(marker["channel"])==channel && Text(marker["reason"])==reason
                 && id>0 && (start is null||id>start) && id<=last && (prior is null||id>prior) && !ids.Contains(id));
             prior=id;
             var size=Integer(marker["size"]);
-            Require(size>AdDcConfig.MaxRecordBytes && size<=int.MaxValue);
+            Require(size>byteBudget && size<=int.MaxValue);
             if(marker["time_created"] is not null) { var text=Text(marker["time_created"]); Require(text.Length<=64); _=AgentAdDcUtc.Parse(text); }
             if(marker["event_id"] is not null) { var eventId=Integer(marker["event_id"]); Require(eventId>=int.MinValue && eventId<=int.MaxValue); }
         }

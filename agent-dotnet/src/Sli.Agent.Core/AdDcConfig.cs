@@ -23,7 +23,7 @@ public sealed record AdDcConfig(
     public const int MaxPayloadBytes = 44 * 1024;
     /// <summary>The largest single record that fits an otherwise empty packet; a bigger one is reported as a marker.</summary>
     public const int MaxRecordBytes = MaxPayloadBytes - 4096 - 2;
-    public const int MaxOversizedMarkers = 64;
+    public const int MaxOversizedMarkers = CollectionPacket.MaxOversizedMarkers;
     public const string OversizedReason = "agent_ad_dc_event_size_limit";
     // Local PostgreSQL capacity: 8-event packets reach 1124 packets/minute.
     // Add 20% and round up to a 16-packet catch-up cycle: 1360/minute.

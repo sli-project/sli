@@ -20,25 +20,33 @@ public static class SetupCollectionHealth
     static string? Iso(DateTimeOffset? time) => time?.ToString("yyyy-MM-ddTHH:mm:ss.ffffffzzz");
     static long? Age(JsonNode? n, DateTimeOffset now) => Time(n) is { } t ? Math.Max(0, (long)(now - t).TotalSeconds) : null;
     static bool Snapshot(string module) => module is "sli.ad-snapshot" or "sli.gpo-snapshot";
-    internal static JsonArray DataGaps(JsonNode? expiry, TimeSpan minimumDuration = default) => new((expiry as JsonObject ?? new())
-        .Where(m => m.Value?["data_gap"] is JsonObject gap
-            && Time(gap["from_utc"]) is {} from && Time(gap["to_utc"]) is {} to && to - from >= minimumDuration)
-        .Select(m =>
+    internal static JsonArray DataGaps(JsonNode? expiry, TimeSpan minimumDuration = default)
+    {
+        var gaps = new JsonArray();
+        foreach (var (module, summary) in expiry as JsonObject ?? new())
         {
-            var gap = new JsonObject
+            if (summary?["record_gaps"] is JsonObject recordGaps)
             {
-                ["module_id"] = m.Key,
-                ["from_utc"] = m.Value!["data_gap"]!["from_utc"]?.DeepClone(),
-                ["to_utc"] = m.Value!["data_gap"]!["to_utc"]?.DeepClone(),
-            };
-            if (m.Key == FileAuditPolicy.ModuleId && JsonRead.TryString(m.Value["last_rejection_reason"],out var reason)
-                && AgentFileAuditValidator.IsRejectionReason(reason) && N(m.Value["rejected_count"]) is > 0 and var count)
+                foreach (var (channel, observed) in recordGaps)
+                    if (Time(observed) is not null)
+                        gaps.Add(new JsonObject { ["module_id"] = module, ["channel"] = channel,
+                            ["from_utc"] = observed?.DeepClone(), ["to_utc"] = observed?.DeepClone() });
+            }
+            if (summary?["data_gap"] is not JsonObject dataGap
+                || Time(dataGap["from_utc"]) is not {} from || Time(dataGap["to_utc"]) is not {} to || to - from < minimumDuration)
+                continue;
+            var gap = new JsonObject { ["module_id"] = module, ["from_utc"] = dataGap["from_utc"]?.DeepClone(),
+                ["to_utc"] = dataGap["to_utc"]?.DeepClone() };
+            if (module == FileAuditPolicy.ModuleId && JsonRead.TryString(summary["last_rejection_reason"],out var reason)
+                && AgentFileAuditValidator.IsRejectionReason(reason) && N(summary["rejected_count"]) is > 0 and var count)
             {
                 gap["last_rejection_reason"] = reason;
                 gap["rejected_count"] = count;
             }
-            return (JsonNode?)gap;
-        }).ToArray());
+            gaps.Add(gap);
+        }
+        return gaps;
+    }
     internal static long ContactBudgetSeconds(long interval) => Math.Max(300, interval * 3);
     internal static string FreshStreamState(long? pendingAge, bool missingReadEvidence, bool hasImport)
     {

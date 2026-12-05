@@ -195,13 +195,64 @@ public sealed class FileAuditTests
     }
 
     [Fact]
-    public void EventByteCountAndWallLimitsDoNotAdvanceTheSourceOnRejectedEvidence()
+    public void OversizedRecordAloneAdvancesTheBookmarkAtMinimumPacketBudget()
     {
         var config=FileAuditManagerTests.Config(); config["max_bytes"]=1024;
-        var source=new RowsSource([FirstRow()]);
+        var raw=FirstRow();
+        var source=new RowsSource([raw]);
         var module=new FileAuditModule(Helpers.HostId,FileAuditPolicy.Parse(config),source,(_,_) => { });
-        Assert.Equal("file_audit_event_size_limit",Assert.Throws<AgentException>(() => module.Collect(null,Helpers.Now)).Code);
-        config["max_bytes"]=1048576; config["max_events"]=1;
+        var sample = module.Collect(null, Helpers.Now);
+        Assert.Empty(sample.Payload["records"]!.AsArray());
+        Assert.Single(sample.Payload["context"]!["oversized_records"]!.AsArray());
+        Assert.Equal(raw.Bookmark, JsonNode.Parse(sample.CursorAfter.Token)!["bookmark"]!.GetValue<string>());
+        Assert.Equal("gap", sample.ContinuityState);
+    }
+
+    [Fact]
+    public void OversizedRecordDoesNotBlockFollowingRecord()
+    {
+        var config = FileAuditManagerTests.Config();
+        var first = NativeRow(1, 4663, @"C:\synthetic\notes.txt", 10);
+        first = first with { Xml = first.Xml.Replace("</EventData>",
+            $"<Data Name=\"AccessReason\">{new string('x', 44 * 1024)}</Data></EventData>", StringComparison.Ordinal) };
+        var sample = new FileAuditModule(Helpers.HostId, FileAuditPolicy.Parse(config),
+            new RowsSource([first, NativeRow(2, 4663, @"C:\synthetic\notes.txt", 11)]), (_, _) => { }).Collect(null, Helpers.Now);
+
+        var marker = Assert.Single(sample.Payload["context"]!["oversized_records"]!.AsArray())!.AsObject();
+        Assert.Equal("Security", marker["channel"]!.GetValue<string>());
+        Assert.Equal(1L, marker["record_id"]!.GetValue<long>());
+        Assert.Equal(4663, marker["event_id"]!.GetValue<int>());
+        Assert.Equal("2026-10-01T01:02:10.1234567Z", marker["time_created"]!.GetValue<string>());
+        Assert.True(marker["size"]!.GetValue<int>() > 44 * 1024);
+        Assert.False(marker.ContainsKey("payload"));
+        Assert.Equal(2, Assert.Single(sample.Payload["records"]!.AsArray())!["record_id"]!.GetValue<int>());
+        Assert.Equal("instant-2", JsonNode.Parse(sample.CursorAfter.Token)!["bookmark"]!.GetValue<string>());
+        Assert.Equal("gap", sample.ContinuityState);
+        Assert.Equal(1L, sample.FilteredCount);
+        Assert.Null(sample.LostCount);
+    }
+
+    [Fact]
+    public void RecordAtTheByteBudgetIsSentWhole()
+    {
+        var config = FileAuditManagerTests.Config();
+        var raw = FirstRow();
+        Sample Collect() => new FileAuditModule(Helpers.HostId, FileAuditPolicy.Parse(config),
+            new RowsSource([raw]), (_, _) => { }).Collect(null, Helpers.Now);
+        var baseline = Collect();
+        config["max_bytes"] = CanonicalJson.Length(baseline.Payload) + 128;
+
+        var sample = Collect();
+        Assert.True(JsonNode.DeepEquals(baseline.Payload["records"], sample.Payload["records"]));
+        Assert.Single(sample.Payload["records"]!.AsArray());
+        Assert.Equal("not_proven", sample.ContinuityState);
+    }
+
+    [Fact]
+    public void EventCountAndWallLimitsDoNotAdvanceTheSourceOnRejectedEvidence()
+    {
+        var config=FileAuditManagerTests.Config(); config["max_events"]=1;
+        var source=new RowsSource([FirstRow()]);
         Assert.Equal("file_audit_range_invalid",Assert.Throws<AgentException>(() => new FileAuditModule(Helpers.HostId,FileAuditPolicy.Parse(config),new RowsSource([FirstRow(),FirstRow()]),(_,_) => { }).Collect(null,Helpers.Now)).Code);
         config["wall_seconds"]=1; var time=-1;
         var sample=new FileAuditModule(Helpers.HostId,FileAuditPolicy.Parse(config),source,(_,_) => { },clock:() => TimeSpan.FromSeconds(++time)).Collect(null,Helpers.Now);
