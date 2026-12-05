@@ -25,7 +25,8 @@ internal sealed class TelegramUpdateWorker(NotificationDatabase database, ILogge
     private async Task PollAsync(CancellationToken ct)
     {
         var settings = ReadSettings();
-        if (settings is null) return;
+        // Replies and update acknowledgements cannot be undone by an upgrade rollback.
+        if (settings is null || Environment.GetEnvironmentVariable("SLI_NATIVE_UPGRADE_TESTING") == "1") return;
         await using var db = await database.OpenAsync(ct);
         await using var claim = new NpgsqlCommand("select pg_try_advisory_lock(hashtextextended('sli.telegram.get_updates',0))", db);
         if (await claim.ExecuteScalarAsync(ct) is not true) return;

@@ -280,6 +280,15 @@ def copy_file(source, destination):
         os.close(parent)
 
 
+def excluded_secret_names():
+    """Live secrets that a backup or checkpoint never carries and a restore never touches."""
+    from deploy.linux import native_install as install
+
+    inventory = json.loads(install.trusted(Path(__file__).with_name('secrets-manifest.json')))
+    return frozenset(name for name, spec in inventory['secrets'].items()
+                     if spec['group'] == 'offline' or spec.get('backup') == 'exclude')
+
+
 def secret_sources():
     """Validate the online credential inventory before stopping a working runtime."""
     from deploy.linux import native_install as install

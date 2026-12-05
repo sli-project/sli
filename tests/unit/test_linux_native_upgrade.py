@@ -664,6 +664,52 @@ def test_apt_accepts_only_after_closed_candidate_health_and_durable_commit(activ
     assert json.loads((install.STATE / 'package-install.json').read_text())['release'] == 'new'
 
 
+def start_log(a, monkeypatch, fail_first=False):
+    """Record (ingress gate closed?, journal status) at every service start."""
+    gate = {'closed': False}
+    starts = []
+
+    def testing(tx=None):
+        gate['closed'] = bool(tx)
+        a.operation.events.append('testing-on' if tx else 'testing-off')
+
+    def start():
+        starts.append((gate['closed'], upgrade.Journal(a.operation.path).value['status']))
+        a.operation.events.append('health')
+        if fail_first and len(starts) == 1:
+            raise RuntimeError('synthetic-health-failure')
+
+    monkeypatch.setattr(upgrade, 'testing_units', testing)
+    monkeypatch.setattr(upgrade, 'start_checked', start)
+    return starts
+
+
+def test_ingress_opens_only_after_durable_commit_with_a_restart(activation, monkeypatch):
+    a = activation
+    starts = start_log(a, monkeypatch)
+    upgrade.configure_package('new', '2.0-1~deb13')
+    # The candidate is tested with the gate closed and nothing committed. The gate
+    # is an environment of the API process, so it is lifted by stopping everything
+    # (fence), removing the override and starting the units again after the commit.
+    assert starts == [(True, 'candidate_testing'), (False, 'committed')]
+    events = a.operation.events
+    last_fence = len(events) - 1 - events[::-1].index('fence')
+    assert last_fence < events.index('testing-off') < events.index('save-recovery')
+    assert events.index('save-recovery') < len(events) - 1 - events[::-1].index('health')
+
+
+def test_ingress_stays_closed_when_candidate_fails_and_rolls_back(activation, monkeypatch):
+    a = activation
+    starts = start_log(a, monkeypatch, fail_first=True)
+    with pytest.raises(RuntimeError, match='synthetic-health-failure'):
+        upgrade.configure_package('new', '2.0-1~deb13')
+    assert upgrade.Journal(a.operation.path).value['status'] == 'rolled_back'
+    # Never an open start for a release that is not yet committed or rolled back.
+    assert starts[0] == (True, 'candidate_testing')
+    assert all(closed or status in {'committed', 'rolled_back'} for closed, status in starts)
+    assert starts[-1] == (False, 'rolled_back')
+
+
 def test_apt_commits_when_verified_candidate_exits_abnormally_during_planned_stop(activation, monkeypatch):
     a = activation
     ready = False
@@ -986,6 +1032,8 @@ def test_volatile_testing_overrides_are_scoped_and_removed(tmp_path, monkeypatch
     upgrade.testing_units(TX)
     assert (tmp_path / 'sli-dotnet-api.service.d/90-sli-upgrade.conf').read_text().endswith('SLI_NATIVE_UPGRADE_TESTING=1\n')
     assert (tmp_path / 'sli-dotnet-notification-setup.service.d/90-sli-upgrade.conf').read_text().endswith('SLI_NATIVE_UPGRADE_TESTING=1\n')
+    # Delivery sends Telegram/SMTP messages; the closed gate must cover it too.
+    assert (tmp_path / 'sli-dotnet-notification-delivery.service.d/90-sli-upgrade.conf').read_text().endswith('SLI_NATIVE_UPGRADE_TESTING=1\n')
     assert TX in (tmp_path / 'sli-ready.service.d/90-sli-upgrade.conf').read_text()
     upgrade.testing_units()
     assert not list(tmp_path.rglob('*.conf'))
@@ -1512,6 +1560,75 @@ def test_checkpoint_restores_postgres_files_and_protected_state(checkpoint_resto
     assert ('restore', ('postgres',), {'replace_existing': True}) in a.operation.events
     assert not any(isinstance(e, tuple) and 'DROP DATABASE' in str(e) for e in a.operation.events)
     assert a.journal.value['checkpoint_restored'] is True and a.operation.path.exists()
+
+
+def test_rollback_keeps_local_ad_key_that_checkpoints_never_carry(checkpoint_restore):
+    a, data_root, config = checkpoint_restore
+    local_key = config / 'secrets/ad_credentials_master_key'
+    local_key.write_bytes(b'synthetic-local-key-bytes')
+    local_key.chmod(0o600)
+    before = (local_key.read_bytes(), local_key.stat().st_mode, local_key.stat().st_mtime_ns)
+    upgrade.restore_checkpoint(a.journal)
+    assert (config / 'secrets/probe').read_text() == 'old-config'
+    assert (local_key.read_bytes(), local_key.stat().st_mode, local_key.stat().st_mtime_ns) == before
+    assert a.journal.value['checkpoint_restored'] is True
+
+
+def test_checkpoint_carrying_the_ad_key_is_refused(checkpoint_restore):
+    a, data_root, config = checkpoint_restore
+    checkpoint = a.operation.captured[0]
+    (checkpoint / 'companion/secrets/ad_credentials_master_key').write_bytes(b'synthetic')
+    with pytest.raises(ValueError, match='linux_backup_excluded_secret'):
+        upgrade.restore_checkpoint(a.journal)
+
+
+def test_other_unexpected_live_secret_still_blocks_restore(checkpoint_restore):
+    a, data_root, config = checkpoint_restore
+    (config / 'secrets/stray').write_bytes(b'synthetic')
+    with pytest.raises(RuntimeError, match='native_upgrade_configuration_inventory_changed'):
+        upgrade.restore_checkpoint(a.journal)
+
+
+def test_interrupted_restore_with_database_stopped_resumes_without_waiting(checkpoint_restore, monkeypatch):
+    a, data_root, config = checkpoint_restore
+    commands = []
+    stop = ['systemctl', 'stop', *runtime.DATABASES]
+    interrupted = []
+
+    def command(argv, **kwargs):
+        commands.append(list(argv))
+        if list(argv) == stop and not interrupted:
+            interrupted.append(True)
+            raise KeyboardInterrupt  # The process dies right after the database is stopped.
+
+    monkeypatch.setattr(install, 'command', command)
+    with pytest.raises(KeyboardInterrupt):
+        upgrade.restore_checkpoint(a.journal)
+    assert upgrade.Journal(a.operation.path).value['restore_databases_stopped'] is True
+    assert not any(argv[:2] == ['systemctl', 'start'] for argv in commands)
+
+    # With PostgreSQL down, a normal fence would wait for it forever.
+    monkeypatch.setattr(upgrade, 'fence', lambda: pytest.fail('fence waits for the stopped database'))
+    a.operation.events.clear()
+    upgrade.restore_checkpoint(upgrade.Journal(a.operation.path))
+    assert 'stop-application' in a.operation.events
+    assert ['systemctl', 'start', *runtime.DATABASES] in commands
+    assert (config / 'secrets/probe').read_text() == 'old-config'
+    assert (data_root / 'evidence/probe').read_text() == 'accepted'
+    value = upgrade.Journal(a.operation.path).value
+    assert value['checkpoint_restored'] is True and 'restore_databases_stopped' not in value
+
+
+def test_rollback_retry_with_database_stopped_closes_application_without_waiting(activation, monkeypatch):
+    a = activation
+    a.journal.value.update(status='recovering', step='before', candidate='new', schema_changed=True,
+                           recovery_in_progress=True, restore_databases_stopped=True)
+    a.journal.write()
+    monkeypatch.setattr(upgrade, 'fence', lambda: pytest.fail('fence waits for the stopped database'))
+    monkeypatch.setattr(upgrade, 'restore_checkpoint', lambda j: a.operation.events.append('restore'))
+    upgrade.configure_package('new', '2.0-1~deb13')
+    assert a.operation.events.index('stop-application') < a.operation.events.index('restore')
+    assert upgrade.Journal(a.operation.path).value['status'] == 'rolled_back'
 
 
 @pytest.mark.parametrize('failure', [False, True])

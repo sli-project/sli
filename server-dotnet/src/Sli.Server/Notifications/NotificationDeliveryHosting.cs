@@ -29,13 +29,15 @@ public sealed record NotificationDeliveryOptions(bool Once);
 public sealed class NotificationDeliveryHostedService(NotificationDeliveryWorker worker,NotificationDeliveryOptions options,IHostApplicationLifetime lifetime,ILogger<NotificationDeliveryHostedService> logger):BackgroundService
 {
     public int ExitCode {get;private set;}
+    // A candidate under upgrade test can still be rolled back: it sends nothing until the commit restarts it.
+    static bool TestingGate=>Environment.GetEnvironmentVariable("SLI_NATIVE_UPGRADE_TESTING")=="1";
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         try {
             do {
                 bool worked=false;
                 try {
-                    worked=await worker.ProcessAsync(stoppingToken);ExitCode=0;
+                    worked=!TestingGate&&await worker.ProcessAsync(stoppingToken);ExitCode=0;
                     string path=Environment.GetEnvironmentVariable("SLI_NOTIFICATION_STATUS_FILE")??Path.Combine(Path.GetTempPath(),"notification-delivery.json");
                     string tmp=Path.ChangeExtension(path,".tmp");await File.WriteAllTextAsync(tmp,JsonSerializer.Serialize(new {pid=Environment.ProcessId,at=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()/1000.0}),CancellationToken.None);File.Move(tmp,path,true);
                 }
