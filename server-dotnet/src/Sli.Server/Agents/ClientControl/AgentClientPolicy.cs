@@ -39,7 +39,8 @@ internal static class AgentClientPolicy
             probe["delivery_diagnostics"]=diagnostics;
             return new(new JsonObject { ["delivery_diagnostics"]=diagnostics.DeepClone() },probe,null,null,false,null);
         }
-        string[] allowed=["applied_policy_revision","rights_probe","collection_state","eventlog_diagnostics","runtime_handoff_supported","agent_version","windows_product_type","windows_product"];
+        string[] allowed=["applied_policy_revision","rights_probe","collection_state","eventlog_diagnostics","runtime_handoff_supported","agent_version","windows_product_type","windows_product",
+            "supported_modules","module_errors"];
         if(body is not JsonObject report || report.Any(x=>!allowed.Contains(x.Key)) ||
             report.ContainsKey("runtime_handoff_supported") && !IsTrue(report["runtime_handoff_supported"])) throw Error("invalid_agent_policy_report");
         long current=agent["policy_revision"]!.GetValue<long>(),previous=agent["applied_policy_revision"]!.GetValue<long>();
@@ -49,6 +50,28 @@ internal static class AgentClientPolicy
         string desired=agent["collection_policy"]?["state"]?.GetValue<string>() ?? "active";
         if(agent.ContainsKey("collection_policy") && stateNode is null || stateNode is not null &&
             (state is not ("active" or "paused") || revision==current && state!=(desired=="active"?"active":"paused"))) throw Error("invalid_agent_collection_state");
+        if (report.ContainsKey("supported_modules") || report.ContainsKey("module_errors"))
+        {
+            if (report["supported_modules"] is not JsonArray { Count: <= 64 } supported ||
+                report["module_errors"] is not JsonObject { Count: <= 64 } errors)
+                throw Error("invalid_agent_policy_report");
+            var moduleIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var node in supported)
+                if (!JsonRead.TryString(node, out var id) || !Envelope.IsModuleId(id) || !moduleIds.Add(id))
+                    throw Error("invalid_agent_policy_report");
+            foreach (var (id, reason) in errors)
+                if (!Envelope.IsModuleId(id) || moduleIds.Contains(id) || !JsonRead.TryString(reason, out var code)
+                    || code != AgentPolicy.UnsupportedModuleCode)
+                    throw Error("invalid_agent_policy_report");
+        }
+        if (revision >= previous)
+        {
+            foreach (string key in new[] { "supported_modules", "module_errors" })
+            {
+                if (report[key] is { } value) probe[key] = value.DeepClone();
+                else probe.Remove(key);
+            }
+        }
         if(IsTrue(report["runtime_handoff_supported"]))probe["runtime_handoff_supported"]=true;
         if (report.ContainsKey("windows_product_type"))
         {

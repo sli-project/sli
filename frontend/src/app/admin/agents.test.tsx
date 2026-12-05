@@ -171,6 +171,17 @@ it("does not use journal errors reported before the current collection settings"
   expect(within(table).queryByText(/Нет доступа к журналу Security/)).toBeNull();
 });
 
+it("names the unsupported assignment in the agent's status card", async () => {
+  state.list.mockResolvedValue({ items: [{ ...agent, assigned_modules: [
+    { module_id: "sli.windows.ad-dc", enabled: true, config: {} },
+    { module_id: "sli.windows.ad-dc-history", enabled: true, config: {}, error_code: "agent_module_unsupported" },
+  ] }] });
+  mount();
+  const card = within(await openCard());
+  expect(card.getByText(t("agents.moduleDcHistory"))).toBeTruthy();
+  expect(card.getByText(t("agents.moduleUnsupported"))).toBeTruthy();
+});
+
 it("shows an unacknowledged collection change while the agent is still in contact", async () => {
   const contact = new Date(Date.now() - 1000).toISOString();
   const pending = { ...agent, last_seen: contact,
