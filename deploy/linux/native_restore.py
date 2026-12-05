@@ -137,6 +137,10 @@ def restore(source):
 def restore_verified(private, identifier, fresh):
     _, data, data_manifest = native.verify(private, identifier)
     native.require(set(data_manifest['components']) == {'postgres', 'files'}, 'native_restore_components_unsupported')
+    journal = pending('restore')
+    if journal is not None:
+        # Publishing installed.json can precede completion of a fresh restore.
+        fresh = journal.value['fresh']
     companion = private / 'companion'
     captured = json.loads((companion / 'state/installed.json').read_bytes())
     release = (runtime.document(install.STATE / 'pending-release.json')['release'] if fresh
@@ -155,7 +159,6 @@ def restore_verified(private, identifier, fresh):
                        'native_restore_ad_key_required')
     material = secret_material(companion, config)
     checksum = upgrade.digest(private / 'manifest.json')
-    journal = pending('restore')
     if journal is None:
         runtime.no_transaction()
         if fresh:
@@ -178,12 +181,20 @@ def restore_verified(private, identifier, fresh):
             upgrade.fence()
             save_current(journal)
         if not value.get('data_restored'):
-            apply_data(data, data_manifest, config, site, material, fresh=value['fresh'])
-            upgrade.switch(root, manifest, digest)
+            if not value.get('data_applied'):
+                apply_data(data, data_manifest, config, site, material, journal)
+                for path in native.DATA.iterdir():
+                    if path.name not in runtime.PRESERVED_DATA_DIRECTORIES | {'plugins'}:
+                        upgrade.sync_tree(path)
+                upgrade.sync_tree(native.DATA, recursive=False)
+                value['data_applied'] = True
+                journal.write()
+            upgrade.switch(root, manifest, digest, allow_uninstalled=fresh)
             install.atomic(install.STATE / 'package-install.json', {'schema_version': 1, 'release': release,
                            'site_sha256': install.site_digest(site), 'status': 'configured', 'first_start_pending': False})
             native.configure()
-            install.preserve_recovery(root, manifest, digest)
+            staging = install.RECOVERY / ('.restore-' + journal.path.name) if fresh else None
+            install.preserve_recovery(root, manifest, digest, staging=staging)
             value['data_restored'] = True
             journal.write()
         accept(journal, release)
@@ -225,8 +236,8 @@ def restore_credentials(material, config):
         sli_secrets.agent_imports(install.SECRETS)
 
 
-def apply_data(data, manifest, config, site, material, *, fresh):
-    if not fresh:
+def apply_data(data, manifest, config, site, material, journal):
+    if not journal.value['fresh']:
         replace_text(install.SITE, render_site(site), mode=0o640)
         replace_text(runtime.CONFIG, json.dumps(config, sort_keys=True) + '\n', mode=0o644)
     restore_credentials(material, config)
@@ -236,13 +247,19 @@ def apply_data(data, manifest, config, site, material, *, fresh):
         # was excluded. Offer a fresh CA before starting the restored API.
         with host.administrative_lock():
             install.refresh_tls(restage=True)
-    runtime.configure(config)
     # The target PostgreSQL passwords remain bound to its local roles. The
     # dump contains role definitions and memberships, with passwords excluded.
-    print('Restoring PostgreSQL / Восстанавливаем PostgreSQL', flush=True)
+    if not journal.value.get('postgres_restored'):
+        print('Restoring PostgreSQL / Восстанавливаем PostgreSQL', flush=True)
+        with native.environment(native.settings()):
+            restore_existing.restore_postgres(data, manifest, replace_existing=True,
+                                              use_default_tablespace='cold_tablespace_root' not in site)
+        journal.value['postgres_restored'] = True
+        journal.write()
+    # Worker grants need the restored schema. File restore needs the sli-data
+    # group created by runtime configuration.
+    runtime.configure(config)
     with native.environment(native.settings()):
-        restore_existing.restore_postgres(data, manifest, replace_existing=True,
-                                          use_default_tablespace='cold_tablespace_root' not in site)
         print('Restoring files and settings / Восстанавливаем файлы и настройки', flush=True)
         restore_existing.restore_files(data, native.DATA, replace_existing=True)
     ca = native.DATA / 'tls-ca.crt'
@@ -274,9 +291,9 @@ def finish(journal, status, checked_runtime=None):
     upgrade.start_checked(checked_runtime)
     install.command(['systemctl', 'enable', '--now', 'sli.target'])
     install.start_backup_schedule(schedule)
+    upgrade.publish(journal, status, accepted_release=journal.value['accepted_release'], services_restored=True)
     journal.value['services_restored'] = True
     journal.write()
-    upgrade.publish(journal, status, accepted_release=journal.value['accepted_release'], services_restored=True)
 
 
 def previous_update(release):

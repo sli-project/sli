@@ -862,32 +862,49 @@ def configure(release, *, operation_locked=False):
 
 
 
-def preserve_recovery(root, manifest, digest):
+def preserve_recovery(root, manifest, digest, *, staging=None):
+    from deploy.linux import native_upgrade, operation_wait
+
     release = root.name
     # Preserve the exact accepted management code and inventory for N12.
-    recovery = RECOVERY / release
     ensure_directory(RECOVERY, 0o700)
+    destination = RECOVERY / release
+    if staging is not None:
+        # A fresh restore only publishes a complete, verified recovery tree.
+        if staging.exists() or staging.is_symlink():
+            operation_wait.remove_tree(staging)
+        if destination.exists() or destination.is_symlink():
+            native_upgrade.sync_tree(RECOVERY, recursive=False)
+            staging = None
+        else:
+            ensure_directory(staging, 0o700)
+    recovery = (staging or RECOVERY) / release
     ensure_directory(recovery, 0o700)
     for name in ("native_host.py", "native_runtime.py", "native_install.py", "native_backup.py", "native_upgrade.py",
                  "native_clickhouse_endpoint.py", "native_preinstall.py", "native_remove.py", "native_pins.json",
                  "backup_policy.py", "operation_wait.py"):
-        destination = recovery / name
+        helper = recovery / name
         body = trusted(root / "deploy/linux" / name)
-        if destination.exists():
-            require(trusted(destination) == body, "native_recovery_conflict")
+        if helper.exists():
+            require(trusted(helper) == body, "native_recovery_conflict")
         else:
-            with destination.open("xb") as stream:
+            with helper.open("xb") as stream:
                 stream.write(body)
                 stream.flush()
                 os.fsync(stream.fileno())
-            destination.chmod(0o600)
+            helper.chmod(0o600)
     installed = json.loads(trusted(STATE / "installed.json"))
     recovery_receipt = dict(manifest, release=str(root), manifest_sha256=digest)
     if installed.get("installed_at_utc") is not None:
         recovery_receipt["installed_at_utc"] = installed["installed_at_utc"]
     atomic(recovery / "installed.json", recovery_receipt)
-    from deploy.linux import native_upgrade
-    native_upgrade.save_recovery(root, manifest, digest)
+    if staging is None:
+        native_upgrade.save_recovery(root, manifest, digest)
+    else:
+        native_upgrade.save_recovery(root, manifest, digest, recovery_root=staging)
+        recovery.rename(destination)
+        staging.rmdir()
+        native_upgrade.sync_tree(RECOVERY, recursive=False)
 
 def remove():
     command(["/usr/sbin/sli-remove", "--stop-services"], timeout=None)
