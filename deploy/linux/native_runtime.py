@@ -52,6 +52,7 @@ STATE = Path("/var/lib/sli/state")
 RECOVERY = Path("/var/lib/sli/recovery")
 TRANSACTIONS = Path("/var/lib/sli/transactions")
 CONFIG = Path("/etc/sli/runtime.json")
+TLS_CA_NEXT = Path('/etc/sli/secrets/tls_ca_next')
 RADIUS_ACCOUNTING = Path("/etc/sli/radius-accounting")
 RADIUS_ACCOUNTING_FILES = ("radius-agent-route", "radius-agent-dsn", "radius-agent-password")
 RUN = Path("/run/sli")
@@ -347,6 +348,14 @@ def environment(service, config, *, dotnet=False):
         if config.get("ad_credentials"):
             secrets["SLI_AD_CREDENTIALS_MASTER_KEY"] = "ad_credentials_master_key"
         secrets.update(ADLOG_TLS_CERT="tls_certificate", ADLOG_TLS_KEY="tls_key", SLI_TLS_CA="tls_ca")
+        if dotnet:
+            try:
+                TLS_CA_NEXT.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                trusted(TLS_CA_NEXT)
+                secrets['SLI_TLS_CA_NEXT'] = 'tls_ca_next'
         if config.get("agents"):
             secrets.update(SLI_AGENT_CA_ROOT_CERT="agent_root_certificate",
                            SLI_AGENT_CA_ISSUER_CERT="agent_issuer_certificate",
@@ -529,7 +538,8 @@ def units(config):
             f"ExecStart=/usr/bin/python3 -I -B {HELPER} control {command}\n"
             "WorkingDirectory=/opt/sli/current\nTimeoutStartSec=12h\nUMask=0077\n"
             "ReadWritePaths=/run/sli-native-host.lock /var/lib/sli/backup-status /run/sli\n" +
-            ("ReadWritePaths=/etc/sli/secrets -/var/lib/sli-ca-offline -/var/backups/sli/native\n"
+            # Replacing the public TLS CA atomically needs its parent directory.
+            ("ReadWritePaths=/etc/sli/secrets /var/lib/sli -/var/lib/sli-ca-offline -/var/backups/sli/native\n"
              if command == "health" else "") +
             "NoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\n" +
             clickhouse.SOCKET_SANDBOX +
@@ -908,13 +918,15 @@ def health():
     from deploy.linux import native_host as host
     from deploy.linux import native_install as install
 
-    install.refresh_live_tls(scheduled=True)
+    tls_result = install.refresh_live_tls(scheduled=True)
 
     config = configuration()
     directory = os.environ["CREDENTIALS_DIRECTORY"]
+    # This invocation's systemd credential still contains the previous CA after a switch.
+    ca = str(install.trusted_path(install.SECRETS / 'tls_ca')) if tls_result == 'switched' else directory + '/tls_ca'
     os.environ.update(ADLOG_PG_DSN="host=127.0.0.1 port=5432 dbname=sli user=adlog_user",
                       ADLOG_PG_PASSWORD_FILE=directory + "/runtime_password",
-                      SLI_TLS_CA_FILE=directory + "/tls_ca", SLI_HEALTH_URL=config["health_url"])
+                      SLI_TLS_CA_FILE=ca, SLI_HEALTH_URL=config["health_url"])
     host.credential("runtime_password")  # Validate the delivered credential before connecting.
     return all(healthy_service(service) for service in selected(config))
 
