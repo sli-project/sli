@@ -29,6 +29,7 @@ public static class NotificationMessage
                 "agent_offline" => M("system.agent_offline"),
                 "collection_failed" => M("system.collection_failed"),
                 "worker_failed" => M("system.worker_failed"),
+                "notification_counter_unreadable" => M("system.notification_counter_unreadable"),
                 "disk_full" => M("system.disk_full"),
                 "disk_forecast" => M("system.disk_forecast"),
                 _ => throw new FormatException()

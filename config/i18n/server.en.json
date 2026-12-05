@@ -797,6 +797,7 @@
   "notifications.message.system.agent_offline": "Agent offline",
   "notifications.message.system.collection_failed": "Agent collection failed",
   "notifications.message.system.worker_failed": "Service not running",
+  "notifications.message.system.notification_counter_unreadable": "Could not read the notification loss counter",
   "notifications.message.system.disk_full": "Server disk is low on space",
   "notifications.message.system.disk_forecast": "Server disk is filling up",
   "notifications.message.system.storage": "{title} · {place} · {path} · Free: {free} · Days left: {forecast}",

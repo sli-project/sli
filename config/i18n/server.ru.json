@@ -797,6 +797,7 @@
   "notifications.message.system.agent_offline": "Агент не на связи",
   "notifications.message.system.collection_failed": "Сбой сбора данных агента",
   "notifications.message.system.worker_failed": "Служба не работает",
+  "notifications.message.system.notification_counter_unreadable": "Не удалось прочитать счётчик потерянных уведомлений",
   "notifications.message.system.disk_full": "На диске сервера мало места",
   "notifications.message.system.disk_forecast": "Диск сервера скоро заполнится",
   "notifications.message.system.storage": "{title} · {place} · {path} · Свободно: {free} · Дней осталось: {forecast}",

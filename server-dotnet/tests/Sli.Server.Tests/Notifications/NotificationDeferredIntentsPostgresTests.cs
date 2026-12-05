@@ -1,6 +1,11 @@
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
+using Sli.Server.Infrastructure;
 using Sli.Server.Notifications;
+using Sli.Server.Operations;
 using Sli.Server.Tests.Agents;
 using Xunit;
 
@@ -9,6 +14,7 @@ namespace Sli.Server.Tests.Notifications;
 public sealed class NotificationDeferredIntentsPostgresTests
 {
     private const string Migration = "config/postgres_migrations/560_notification_deferred_intents.sql";
+    private const string ReserveMigration = "config/postgres_migrations/561_notification_dropped_reports_reserve.sql";
 
     private static async Task<NotificationJob> SeedAsync(SqlPostgresFixture fixture, CancellationToken ct)
     {
@@ -59,7 +65,7 @@ public sealed class NotificationDeferredIntentsPostgresTests
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct);
+        await fixture.StartAsync(ct, throughVersion: 560);
         var job = await SeedAsync(fixture, ct);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         await FillQueueAsync(owner, ct);
@@ -106,6 +112,151 @@ public sealed class NotificationDeferredIntentsPostgresTests
         Assert.Equal(10000, await Count(owner, active, ct));
         Assert.Null(await Claim());
         Assert.Equal(1, await Count(owner, "select count(*) from notification_deferred560", ct));
+    }
+
+    [Fact]
+    public async Task Self_health_observes_zero_losses_and_an_unreadable_counter_as_distinct_results()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var admin = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(admin, """
+            update notification_channels set enabled=true where kind='telegram';
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled,object_kind)
+            select gen_random_uuid(),id,id,'telegram',true,'system_status' from auth_users where username='platform-owner';
+            """, ct);
+
+        await using var delivery = new NotificationDatabase(fixture.Dsn("sli_notification_login"));
+        var services = new ServiceCollection();
+        services.AddSingleton<IConfiguration>(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Sli:ProjectRoot"] = fixture.Pg.Root,
+            ["Sli:DataDirectory"] = fixture.Pg.Root
+        }).Build());
+        services.AddSingleton<IPostgresConnectionFactory>(delivery);
+        services.AddOperations();
+        await using var provider = services.BuildServiceProvider();
+        var observer = new SystemStatusNotifications(provider.GetRequiredService<IServiceScopeFactory>(), TimeProvider.System,
+            NullLogger<SystemStatusNotifications>.Instance);
+        const string warnings = "select count(*) from notification_outbox where object_kind='system_status' and system_status->>'transition'='failed'";
+
+        await observer.ObserveAsync(ct);
+        Assert.Equal(0, await Count(admin, warnings, ct));
+
+        await PostCollectionPostgres.Sql(admin, "update notification_deferred_state560 set dropped=1", ct);
+        await observer.ObserveAsync(ct);
+        Assert.Equal(1, await Count(admin, warnings + " and change_key='workers:notification_delivery'", ct));
+
+        await PostCollectionPostgres.Sql(admin, "revoke select(dropped) on notification_deferred_state560 from adlog_notification_worker", ct);
+        await observer.ObserveAsync(ct);
+        await using var read = new NpgsqlCommand("""
+            select system_status from notification_outbox where object_kind='system_status'
+            and change_key='workers:notification_counter_unreadable' and system_status->>'transition'='failed'
+            """, admin);
+        var payload = JsonNode.Parse(Assert.IsType<string>(await read.ExecuteScalarAsync(ct)))!.AsObject();
+        var job = new NotificationJob(Guid.Empty, Guid.Empty, 1, "system_status", Guid.Empty, 1, 1,
+            Guid.Empty, DateTime.UtcNow, null, "live", 0);
+        string message = NotificationMessage.Format(job, "https://sli.example.test", payload, null);
+        Assert.Contains("Could not read", message);
+        Assert.Contains("notification_deferred_state560.dropped", message);
+
+        const string recoveries = "select count(*) from notification_outbox where change_key='workers:notification_delivery' and system_status->>'transition'='recovered'";
+        Assert.Equal(0, await Count(admin, recoveries, ct));
+        await PostCollectionPostgres.Sql(admin, """
+            grant select(dropped) on notification_deferred_state560 to adlog_notification_worker;
+            update notification_deferred_state560 set dropped=0;
+            """, ct);
+        await observer.ObserveAsync(ct);
+        Assert.Equal(1, await Count(admin, recoveries, ct));
+    }
+
+    [Fact]
+    public async Task Parked_intents_leave_capacity_for_a_due_report_and_resume_promotion_below_the_threshold()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await fixture.SeedOwnerAsync(ct);
+        var job = await SeedAsync(fixture, ct);
+        await using var admin = await fixture.Pg.OpenAsync(ct);
+        await FillQueueAsync(admin, ct);
+        for (int i = 0; i < 3; i++)
+            Assert.Equal(0, await Admit(admin, job.ObjectId, "problem:" + Guid.NewGuid().ToString("D"), ct));
+
+        await PostCollectionPostgres.Sql(admin, """
+            update notification_outbox set state='accepted',result_code='accepted'
+            where id=(select id from notification_outbox where state='pending' limit 1);
+            create role sli_report_producer_login login noinherit;
+            grant connect on database postgres to sli_report_producer_login;
+            grant adlog_report_producer to sli_report_producer_login;
+            insert into report_producer_principals select oid,rolname from pg_roles where rolname='sli_report_producer_login';
+            insert into report_schedules(id,owner_user_id,report_key,filters,timezone,local_time,period_days,language,enabled,created_at)
+            values('00000000-0000-0000-0000-000000000561',1,'security.problems','{}','UTC','00:00',1,'en',true,now()-interval '2 days');
+            insert into report_schedule_subscriptions values
+                ('00000000-0000-0000-0000-000000000561','00000000-0000-0000-0000-000000000560');
+            """, ct);
+        await using var delivery = new NotificationDatabase(fixture.Dsn("sli_notification_login"));
+        await using var worker = await delivery.OpenAsync(ct);
+        for (int i = 0; i < 3; i++)
+            await PostCollectionPostgres.Sql(worker, NotificationDeliveryWorker.ClaimSql, ct);
+
+        await using var producerDb = new NpgsqlConnection(fixture.Dsn("sli_report_producer_login"));
+        await producerDb.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(producerDb, "set role adlog_report_producer", ct);
+        var result = await new ReportScheduleProducer(new ReportProducerBackend(producerDb)).TickAsync(null, ct);
+        Assert.Equal("ok", result.State);
+        Assert.Equal(1, result.Published);
+        Assert.Equal(1, await Count(admin, "select count(*) from notification_outbox where object_kind='report_schedule'", ct));
+        Assert.Equal(3, await Count(admin, "select count(*) from notification_deferred560", ct));
+
+        await PostCollectionPostgres.Sql(admin, """
+            update notification_outbox set state='accepted',result_code='accepted'
+            where id in (select id from notification_outbox where object_kind='test_problem' and state='pending' limit 1001);
+            """, ct);
+        await PostCollectionPostgres.Sql(worker, NotificationDeliveryWorker.ClaimSql, ct);
+        Assert.Equal(2, await Count(admin, "select count(*) from notification_deferred560", ct));
+        Assert.Equal(9000, await Count(admin, "select count(*) from notification_outbox where state in ('pending','sending','retry')", ct));
+    }
+
+    [Fact]
+    public async Task Database_at_560_accepts_561_and_rollback_restores_capacity_policy_and_counter_access()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 560);
+        await using var admin = await fixture.Pg.OpenAsync(ct);
+        const string definitions = """
+            select array_agg(pg_get_functiondef(p.oid)||pg_get_userbyid(p.proowner)||coalesce(p.proacl::text,'') order by p.proname)
+            from pg_proc p where p.pronamespace='public'::regnamespace
+            and p.proname in ('notification_maintain560','publish_system_status534','report_schedule_publish')
+            """;
+        async Task<string[]> Definitions()
+        {
+            await using var command = new NpgsqlCommand(definitions, admin);
+            return Assert.IsType<string[]>(await command.ExecuteScalarAsync(ct));
+        }
+        await using var delivery = new NotificationDatabase(fixture.Dsn("sli_notification_login"));
+        await using var worker = await delivery.OpenAsync(ct);
+        async Task AssertsDenied(string sql)
+        {
+            var failure = await Assert.ThrowsAsync<PostgresException>(() => Count(worker, sql, ct));
+            Assert.Equal(PostgresErrorCodes.InsufficientPrivilege, failure.SqlState);
+        }
+
+        var before = await Definitions();
+        await AssertsDenied(OperationsService.NotificationIntentsLostSql);
+        string path = Path.Combine(PostCollectionPostgres.Repository(), ReserveMigration);
+        await fixture.Pg.ApplyFileAsync(path, null, ct);
+        Assert.Equal(0, await Count(worker, OperationsService.NotificationIntentsLostSql, ct));
+        await AssertsDenied("select count(last_dropped_at) from notification_deferred_state560");
+        await AssertsDenied("select count(row_json) from notification_deferred560");
+
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(path, ".rollback.sql"), null, ct);
+        Assert.Equal(before, await Definitions());
+        await AssertsDenied(OperationsService.NotificationIntentsLostSql);
+        await fixture.Pg.ApplyFileAsync(path, null, ct);
+        Assert.Equal(0, await Count(worker, OperationsService.NotificationIntentsLostSql, ct));
     }
 
     [Fact]
