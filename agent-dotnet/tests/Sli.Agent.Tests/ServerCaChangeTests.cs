@@ -47,6 +47,37 @@ public sealed class ServerCaChangeTests
         if (OperatingSystem.IsWindows()) TestRegistryPromotion();
     }
 
+    [Fact]
+    public void RegistryBundlePinRequiresTheMatchingBundleAndAnEmptyFingerprint()
+    {
+        if (OperatingSystem.IsWindows()) TestRegistryBundlePin();
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void TestRegistryBundlePin()
+    {
+        string path = @"Software\SLI-AgentTest-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(path);
+            const string bundle = @"C:\synthetic\server-ca.pem";
+            var ca = CreateCa();
+            key.SetValue("CaBundle", bundle);
+            key.SetValue("CaFingerprint", "");
+
+            Assert.False(MsiConfiguration.PinServerCaFromBundle(key, "other.pem", ca));
+            Assert.Equal("", key.GetValue("CaFingerprint"));
+            Assert.Null(key.GetValue("CaCertificate"));
+
+            Assert.True(MsiConfiguration.PinServerCaFromBundle(key, bundle, ca));
+            Assert.False(MsiConfiguration.PinServerCaFromBundle(key, bundle, CreateCa()));
+            Assert.Equal(bundle, key.GetValue("CaBundle"));
+            Assert.Equal(ca.Fingerprint, key.GetValue("CaFingerprint"));
+            Assert.Equal(ca.Certificate, key.GetValue("CaCertificate"));
+        }
+        finally { Registry.CurrentUser.DeleteSubKey(path, throwOnMissingSubKey: false); }
+    }
+
     [SupportedOSPlatform("windows")]
     private static void TestRegistryPromotion()
     {

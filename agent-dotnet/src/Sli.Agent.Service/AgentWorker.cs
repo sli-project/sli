@@ -11,6 +11,9 @@ public sealed class AgentWorker(AgentRuntime runtime, ILogger<AgentWorker> logge
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (OperatingSystem.IsWindows() && runtime.MigrateServerCaFromBundle(MsiConfiguration.PinServerCaFromBundle) is { } reason)
+            logger.LogWarning("agent startup: {Code}", reason);
+
         var failures = 0;
         (string? Code, string? Detail) previous = default;
         IReadOnlyDictionary<string, SnapshotFailure>? previousSnapshots = null;
