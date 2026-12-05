@@ -82,35 +82,4 @@ public sealed class DomainModuleShortReadsPostgresTests
         Assert.Equal("event_not_found",(await guard.CheckAsync(principal,"/api/v1/events/1001",Ct))?.Code);
         await fixture.AssertNoSqlErrorsAsync(Ct);
     }
-
-    [Fact]
-    public async Task Dashboard_counts_each_layer_once_and_activity_keeps_daily_totals_out_of_events()
-    {
-        await using var fixture = new SqlPostgresFixture(); await fixture.StartAsync(Ct); await Seed(fixture);
-        var config = Config(fixture.Dsn("adlog_user")); var connections = new PostgresConnectionFactory(config);
-        using var rows = new PostgresLegacyRows(connections);
-        var dashboard = new DashboardSnapshotReader(rows,null!,null!,new LegacySettings(config),null!,null!,config:config);
-        var events = await dashboard.Events(Ct);
-        // One hot failure in each domain, one durable cold change, seven daily
-        // failures; the event with inconsistent server/domain routing is excluded.
-        Assert.Equal(10,events["total_events"]!.GetValue<long>());
-        Assert.Equal(10,Assert.Single(events["by_channel"]!.AsArray())!["count"]!.GetValue<long>());
-        Assert.Equal(9,events["by_server"]!.AsArray().Single(r=>r!["hostname"]!.ToString()=="dc01.example.test")!["count"]!.GetValue<long>());
-        Assert.Equal(10,events["top_event_ids"]!.AsArray().Sum(r=>r!["count"]!.GetValue<long>()));
-        var snapshot = UiWorkspaceParityTests.Snapshot(); snapshot["events_summary"] = events;
-        var query = new QueryCollection(new Dictionary<string,Microsoft.Extensions.Primitives.StringValues> {
-            ["time_from"]=DateTimeOffset.UtcNow.AddDays(-1).ToString("O"),["time_to"]=DateTimeOffset.UtcNow.ToString("O"),["server"]="dc01.example.test"
-        });
-        var overview = UiWorkspaceParityTests.Overview(new PostgresWorkspaceRows(connections),snapshot);
-        var result = JsonSerializer.SerializeToNode(await overview.ReadAsync(query,Ct))!;
-        Assert.Equal(1,result["activity"]!["items"]!.AsArray().Sum(b=>new[] { "critical","important","informational" }.Sum(k=>b![k]!.GetValue<long>())));
-        Assert.True(result["activity"]!["available"]!.GetValue<bool>());
-        query = new QueryCollection(new Dictionary<string,Microsoft.Extensions.Primitives.StringValues> {
-            ["time_from"]=DateTimeOffset.UtcNow.Date.AddDays(-20).ToString("O"),["time_to"]=DateTimeOffset.UtcNow.Date.AddDays(-19).ToString("O"),["server"]="dc01.example.test"
-        });
-        result = JsonSerializer.SerializeToNode(await overview.ReadAsync(query,Ct))!;
-        Assert.Equal(1,result["activity"]!["items"]!.AsArray().Sum(b=>new[] { "critical","important","informational" }.Sum(k=>b![k]!.GetValue<long>())));
-        Assert.True(result["activity"]!["available"]!.GetValue<bool>());
-        await fixture.AssertNoSqlErrorsAsync(Ct);
-    }
 }

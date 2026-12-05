@@ -320,8 +320,6 @@ public sealed class EntityShortReadsPostgresTests(ITestOutputHelper output)
                 query=AdSecurityQuery.Create(request,useColdFacts:useColdFacts,config:Config(fixture.Dsn("adlog_user")));
                 Assert.Empty(await AdJson.ReadAsync(db,query.SelectSql,ct,query.Args.ToArray()));
             }
-            await using var count=new NpgsqlCommand(DashboardSnapshotReader.ShortLinkCountSql,db);count.Parameters.AddWithValue("p0",Now.Date.AddDays(-14));
-            Assert.Equal(44,Convert.ToInt64(await count.ExecuteScalarAsync(ct)));
         }
         await using(var store=new EntityReadStore(new PostgresConnectionFactory(Config(fixture.Dsn("adlog_user"))))) {
             var reader=Reader(store,newHost.Services);var actor=(await reader.Preflight(10001,ct))!;
@@ -368,13 +366,6 @@ public sealed class EntityShortReadsPostgresTests(ITestOutputHelper output)
         var self=Row(4002);var selfMethod=JsonNode.Parse(self.Method)!.AsObject();
         selfMethod["$principals"]!["TargetUserSid"]=Sid;selfMethod["$principals"]!["TargetUserName"]="operator";
         await Write(fixture,[self with { Actor=Sid,Method=selfMethod.ToJsonString() }],ct);
-        var dashboardConfig=Config(fixture.Dsn("adlog_user"));
-        using(var dashboardRows=new PostgresLegacyRows(new PostgresConnectionFactory(dashboardConfig))) {
-            var dashboard=new DashboardSnapshotReader(dashboardRows,null!,null!,new LegacySettings(dashboardConfig),null!,null!,config:dashboardConfig);
-            var summary=await dashboard.Entities(ct);
-            Assert.NotEmpty(summary["by_role"]!.AsArray());
-            Assert.Equal(summary["by_role"]!.AsArray().Sum(r=>EntityReader.Number(r!.AsObject(),"count")),summary["total_event_entity_links"]!.GetValue<long>());
-        }
         var seed=Row(30000);
         var noise=Enumerable.Range(30000,2048).Select(n=> {
             string sid="S-1-5-21-100000001-200000002-300000003-"+n;

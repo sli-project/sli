@@ -179,17 +179,12 @@ public sealed partial class LegacyJobRuntimeTests
     }
 
     [Fact]
-    public async Task InvestigationAndRoleViewsIgnoreRefreshFlagAndReadPublishedData()
+    public async Task InvestigationIgnoresRefreshFlagAndReadsPublishedData()
     {
         using var dir = new DirectoryScope();
         var events = new InvestigationEvents(); var problems = new ProblemEndpointTests.Repository();
         var investigation = new LegacyInvestigationReader(events, problems);
-        var cache = new DashboardSnapshotCache { Created = Stopwatch.GetTimestamp(), Payload = new JsonObject {
-            ["status"] = "ok", ["diagnostics"] = new JsonObject(), ["role_views"] = new JsonObject {
-                ["views"] = new JsonArray(new JsonObject { ["id"] = "security", ["title"] = "Fixture view" }) } } };
-        var settings = Settings(dir.Path);
-        var dashboard = new DashboardSnapshotReader(null!, null!, new LegacyJobStore(), settings, cache, null!);
-        var reader = new WorkspaceCompatibilityReader(null!, new ConfigurationBuilder().Build(), null!, dashboard, investigation);
+        var reader = new WorkspaceCompatibilityReader(null!, new ConfigurationBuilder().Build(), null!, investigation);
 
         foreach (string path in new[] { "/api/investigation/workspace" }) {
             var baseline = await reader.ReadAsync(path, new QueryCollection(new Dictionary<string, StringValues> { ["q"] = "fixture-account" }),
@@ -201,14 +196,6 @@ public sealed partial class LegacyJobRuntimeTests
             var items = requested["timeline"]?["chain"];
             Assert.True(items is JsonArray, $"Missing read items for {path}: {requested}");
             Assert.Single(items.AsArray());
-        }
-        foreach (string refresh in new[] { "0", "1" }) {
-            var result = await reader.ReadAsync("/api/role-views",
-                new QueryCollection(new Dictionary<string, StringValues> { ["refresh"] = refresh }),
-                null!, null!, TestContext.Current.CancellationToken);
-            Assert.True(JsonNode.DeepEquals(cache.Payload["role_views"], result));
-            result["views"]!.AsArray().Clear();
-            Assert.Single(cache.Payload["role_views"]!["views"]!.AsArray());
         }
         Assert.Equal(2, events.Calls); Assert.Equal(2, problems.Calls);
         Assert.Null(problems.Status); Assert.Null(problems.Risk);

@@ -1599,25 +1599,6 @@ export type DcOnboardingPlan = {
   next_operator_action: string;
 };
 
-export type DashboardSnapshot = {
-  generated_at_utc?: string;
-  status?: "ok" | "partial" | "stale" | "warming" | string;
-  health?: { status?: string; runtime?: { active_backend?: string; collection?: Record<string, unknown> } };
-  sources?: { items?: Array<{ hostname?: string; fqdn?: string; role?: string; is_active?: boolean }> };
-  events_summary?: {
-    total_events?: number;
-    estimated?: boolean;
-    dashboard_mode?: string;
-    by_channel?: Array<{ channel?: string; count?: number }>;
-    by_server?: Array<{ hostname?: string; count?: number; is_active?: boolean }>;
-    limitations?: string[];
-  };
-  entity_summary?: { total_entities?: number; total_event_entity_links?: number; estimated?: boolean };
-  collector_health?: { summary?: Record<string, number>; items?: CollectorHealthItem[] };
-  role_views?: { summary?: { active_findings?: number; security_high?: number; worst_security_lag_minutes?: number | null; sources?: number } };
-  diagnostics?: { stale?: boolean; refreshing?: boolean; failures?: string[]; cache_hit?: boolean; cache_age_ms?: number; request_model?: string };
-};
-
 export type InvestigationWorkspace = {
   q: string;
   empty_query?: boolean;
@@ -1706,31 +1687,6 @@ export type CreatedApiKey = {
   item: ApiKeyInventoryItem;
   /** Returned by the server exactly once. Never persisted by the UI. */
   token: string;
-};
-
-export type OverviewWorkspace = {
-  agent_collection?: AgentCollectionHealth | null;
-  api_version: "v1";
-  generated_at_utc?: string | null;
-  status: string;
-  data_state: { cache: string; stale: boolean; failures: string[] };
-  metrics: { entities_total: number; entities_estimated: boolean; important_recent: number; sources_total: number };
-  alerts: Array<{ id: number; title: string; severity: string; status: string; actor?: string | null; target?: string | null; source?: string | null; last_seen_utc?: string | null; evidence_count: number; assigned_to?: string | null; updated_at?: string | null; event_db_id?: number | null }>;
-  sources: Array<{
-    hostname: string; fqdn?: string | null; role?: string | null; active?: boolean | null; registered?: boolean;
-    site?: string | null; os_name?: string | null; os_version?: string | null;
-    ip_addresses?: string[];
-    disk_state?: string; disks?: Array<{ name?: string; total_bytes?: number; free_bytes?: number; free_percent?: number }>;
-    inventory_observed_at_utc?: string | null; inventory_source?: string | null;
-    collection_state?: "error" | "stale" | "lagging" | "current" | string | null;
-    collection_label?: string | null; last_successful_collection_utc?: string | null;
-    last_event_time_utc?: string | null; channels_total?: number;
-    channels?: CollectorHealthItem[];
-  }>;
-  collection_freshness: CollectionFreshness;
-  collection_progress: CollectionProgress;
-  activity: { period_label: string; time_from_utc: string; time_to_utc: string; selected_source?: string | null; available: boolean; exact: boolean; reason?: string | null; items: Array<{ index: number; bucket_start_utc?: string | null; bucket_end_utc?: string | null; critical: number; important: number; informational: number }> };
-  limits: Record<string, unknown>;
 };
 
 export type InvestigationWorkspaceV1 = {
@@ -2586,8 +2542,6 @@ export const api = {
   diagnostics: () => request<DiagnosticsOverview>("/api/diagnostics/overview?run_checks=0"),
   securityLogFull: () => request<{ items: { server: string; time_created_utc: string; record_id: string }[] }>("/api/v1/operations/security-log-full"),
   systemHealth: () => request<SystemHealth>("/api/system/health"),
-  dashboardSnapshot: () => request<DashboardSnapshot>("/api/dashboard/snapshot"),
-  overview: (params = new URLSearchParams()) => request<OverviewWorkspace>(`/api/v1/overview?${params.toString()}`),
   agentCollection: () => request<{ agent_collection: AgentCollectionHealth }>("/api/v1/overview?view=agents"),
   investigationWorkspace: (params: URLSearchParams) => request<InvestigationWorkspaceV1>(`/api/v1/investigations?${params.toString()}`),
   semanticScenarios: (params = new URLSearchParams()) => request<SemanticScenariosWorkspace>(`/api/v1/semantic/scenarios?${params.toString()}`),

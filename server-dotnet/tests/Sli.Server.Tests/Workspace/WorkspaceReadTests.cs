@@ -22,21 +22,6 @@ namespace Sli.Server.Tests.Workspace;
 
 public sealed class WorkspaceReadTests
 {
-    [Theory]
-    [InlineData("completed", "stale-reason", null)]
-    [InlineData("partial", "stale-reason", null)]
-    [InlineData("failed", null, "failed")]
-    [InlineData("timeout", "", "timeout")]
-    [InlineData("access_denied", "backend-denied", "backend-denied")]
-    public void Failure_reason_only_describes_error_status(string status, string? reason, string? expected)
-    {
-        var channel = Body(new { server = "dc.example.test", channel = "Security", last_status = status, failure_reason = reason });
-        var result = Body(WorkspaceOverview.Compose([], [channel], default, [], default, [], Now.AddHours(-24), Now, null, Now, [], true));
-        var source = result.GetProperty("sources")[0].GetProperty("channels")[0];
-        Assert.Equal(expected, source.GetProperty("failure_reason").GetString());
-        var progress = result.GetProperty("collection_progress").GetProperty("items")[0];
-        Assert.Equal(expected, progress.GetProperty("failure_reason").GetString());
-    }
     private static readonly DateTimeOffset Now = new(2026, 1, 2, 12, 0, 0, TimeSpan.Zero);
     private static readonly JsonElement Reference = Load();
     private static JsonElement Load()
@@ -159,115 +144,6 @@ public sealed class WorkspaceReadTests
         Assert.DoesNotContain(body.GetProperty("navigation").GetProperty("enabled_plugins").EnumerateArray(),i=>i.GetString()=="sli.remote-access");
         body = Body(WorkspaceReportCatalog.Compose(access,rules.Where(r=>r.OwnerId!="sli.ad").ToArray(),[]));
         Assert.DoesNotContain(body.GetProperty("items").EnumerateArray(),i=>i.GetProperty("owner_id").GetString()=="sli.ad");
-    }
-
-    [Theory]
-    [InlineData("",24)]
-    [InlineData("shell",24)]
-    [InlineData("other",7)]
-    public async Task DefaultOverviewReadsNonemptyPostgresProjectionsAndBindsUntrustedFilters(string view,int bucketCount)
-    {
-        const string host = "dc'--.example.test";
-        string from = bucketCount==7 ? "2026-01-01T12:00:00Z" : "2026-01-02T11:00:00Z";
-        string to = bucketCount==7 ? "2026-01-08T12:00:00Z" : "2026-01-02T12:00:00Z";
-        var inventory = new { hostname=host,fqdn=host,role="dc",is_active=true,os_name="Windows",os_version="test",site="test",
-            ip_addresses=new[]{"192.0.2.1","not-an-ip"},logical_disks=new[]{"C:|1000|100"},technical_inventory_status="complete" };
-        var channel = new { server=host,channel="Security",last_status="completed",last_successful_collection_utc=DateTimeOffset.UtcNow,
-            last_event_time_utc="2020-01-01T00:00:00Z",adaptive_action="exit_recovery:source_boundary_reached",recovery_mode=false };
-        var snapshot = UiWorkspaceParityTests.Snapshot();
-        snapshot["sources"]!["items"] = JsonSerializer.SerializeToNode(new[] { inventory });
-        snapshot["collector_health"]!["items"] = JsonSerializer.SerializeToNode(new[] { channel });
-        snapshot["events_summary"] = JsonSerializer.SerializeToNode(new { total_events=1234,estimated=true,security_24h_summary=new { important_total=9 } });
-        snapshot["entity_summary"] = JsonSerializer.SerializeToNode(new { total_entities=56,estimated=true });
-        snapshot["findings"]!["items"] = JsonSerializer.SerializeToNode(new[] { new { id=17,title="<script>fixture</script>",severity="high",status="open",source=host,last_seen_utc=from,evidence_count=2,last_evidence_event_id=9 } });
-        var source = new FakeRows((sql,p) =>
-        {
-            Assert.DoesNotContain(host,sql);
-            if (sql==WorkspaceOverview.CollectorSql) return [Body(channel)];
-            if (sql==WorkspaceOverview.WorkerSql) return [J("{\"worker_id\":\"fixture\",\"status\":\"idle\"}")];
-            Assert.Equal(host,p.Single(v=>v.ParameterName=="server").Value);
-            Assert.Equal(bucketCount,p.Single(v=>v.ParameterName=="buckets").Value);
-            return [J("{\"bucket\":0,\"final_security_severity\":\"high\",\"count\":11}"), J("{\"bucket\":0,\"final_security_severity\":\"medium\",\"count\":3}")];
-        });
-        var query = new QueryCollection(new Dictionary<string,Microsoft.Extensions.Primitives.StringValues> { ["view"]=view,["time_from"]=from,["time_to"]=to,["server"]=host });
-        var result = Body(await UiWorkspaceParityTests.Overview(source, snapshot).ReadAsync(query,TestContext.Current.CancellationToken));
-        Assert.Equal("v1",result.GetProperty("api_version").GetString());
-        Assert.Equal("ok",result.GetProperty("status").GetString());
-        Assert.False(result.GetProperty("metrics").TryGetProperty("events_total", out _));
-        Assert.Equal(9,result.GetProperty("metrics").GetProperty("important_recent").GetInt64());
-        var returnedInventory = Assert.Single(result.GetProperty("sources").EnumerateArray());
-        Assert.Equal("warning",returnedInventory.GetProperty("disk_state").GetString());
-        Assert.Single(returnedInventory.GetProperty("ip_addresses").EnumerateArray());
-        Assert.Equal("current",result.GetProperty("collection_freshness").GetProperty("state").GetString());
-        Assert.Equal("completed",result.GetProperty("collection_progress").GetProperty("status").GetString());
-        Assert.Equal(17,Assert.Single(result.GetProperty("alerts").EnumerateArray()).GetProperty("id").GetInt64());
-        var bars=result.GetProperty("activity").GetProperty("items");
-        Assert.Equal(bucketCount,bars.GetArrayLength());
-        Assert.Equal(11,bars[0].GetProperty("critical").GetInt64());
-        Assert.Equal(3,bars[0].GetProperty("important").GetInt64());
-        Assert.Equal(3,source.Calls);
-    }
-
-    [Fact]
-    public async Task OverviewAggregatesCanonicalContextualSeverityInPostgres()
-    {
-        // Vectors from tests/reporting/test_dashboard_canonical_semantics.py.
-        var (activity, sql, parameters) = await CanonicalOverview([
-            J("{\"bucket\":0,\"final_security_severity\":\"high\",\"count\":2}"),
-            J("{\"bucket\":0,\"final_security_severity\":\"unknown\",\"count\":1}")]);
-
-        Assert.Contains("event_data_json", sql);
-        Assert.DoesNotContain("powershell", sql);
-        Assert.Contains(parameters, p => p.Value is string text && text.Contains("powershell", StringComparison.OrdinalIgnoreCase));
-        Assert.Contains("final_security_severity", sql);
-        Assert.Contains("group by bucket,final_security_severity", sql);
-        Assert.Equal(2, activity.GetProperty("items")[0].GetProperty("critical").GetInt64());
-        Assert.Equal(1, activity.GetProperty("items")[0].GetProperty("informational").GetInt64());
-        Assert.True(activity.GetProperty("exact").GetBoolean());
-        Assert.True(activity.GetProperty("available").GetBoolean());
-        Assert.Equal(JsonValueKind.Null, activity.GetProperty("reason").ValueKind);
-    }
-
-    private static async Task<(JsonElement Activity, string Sql, NpgsqlParameter[] Parameters)> CanonicalOverview(
-        IReadOnlyList<JsonElement> activityRows)
-    {
-        var queries = new List<(string Sql, NpgsqlParameter[] Parameters)>();
-        var source = new FakeRows((sql, parameters) =>
-        {
-            if (!sql.Contains("semantic_events", StringComparison.Ordinal)) return [];
-            queries.Add((sql.ToLowerInvariant(), parameters));
-            return activityRows;
-        });
-        var query = new QueryCollection(new Dictionary<string, Microsoft.Extensions.Primitives.StringValues>
-        {
-            ["time_from"] = "2026-07-17T00:00:00Z",
-            ["time_to"] = "2026-07-17T01:00:00Z"
-        });
-        var result = Body(await UiWorkspaceParityTests.Overview(source, UiWorkspaceParityTests.Snapshot()).ReadAsync(query, TestContext.Current.CancellationToken));
-        var captured = Assert.Single(queries);
-        return (result.GetProperty("activity"), captured.Sql, captured.Parameters);
-    }
-
-    [Fact]
-    public async Task OverviewUsesSafeDefaultWindowAndHonestUnavailableActivity()
-    {
-        var source=new FakeRows((sql,parameters)=>
-        {
-            if (sql.Contains("semantic_events"))
-            {
-                var start=(DateTimeOffset)parameters.Single(p=>p.ParameterName=="start").Value!;
-                var end=(DateTimeOffset)parameters.Single(p=>p.ParameterName=="end").Value!;
-                Assert.Equal(TimeSpan.FromHours(24),end-start);
-                throw new TimeoutException();
-            }
-            return [];
-        });
-        var query=new QueryCollection(new Dictionary<string,Microsoft.Extensions.Primitives.StringValues>{["time_from"]="2000-01-01",["time_to"]="2026-01-01"});
-        var body=Body(await UiWorkspaceParityTests.Overview(source, UiWorkspaceParityTests.Snapshot()).ReadAsync(query,TestContext.Current.CancellationToken));
-        Assert.Equal("ok",body.GetProperty("status").GetString());
-        Assert.False(body.GetProperty("activity").GetProperty("available").GetBoolean());
-        Assert.False(body.GetProperty("activity").GetProperty("exact").GetBoolean());
-        Assert.Empty(body.GetProperty("activity").GetProperty("items").EnumerateArray());
     }
 
     private sealed class NoDatabase : IPostgresConnectionFactory

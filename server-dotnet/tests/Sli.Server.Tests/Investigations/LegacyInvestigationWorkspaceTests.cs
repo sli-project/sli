@@ -83,7 +83,7 @@ public sealed class LegacyInvestigationWorkspaceTests
             s.AddRouting(); s.AddLogging(); s.AddSingleton<IConfiguration>(config); s.AddSingleton(new AuthRequestPolicy(config)); s.AddSingleton(new TransportGate(config));
             s.AddSingleton<IPrincipalAuthenticator>(new Auth(loggedIn, role)); s.AddSingleton<IAccessFactsRepository>(new Facts(grant));
             s.AddSingleton<ILegacyHttpReader>(events); s.AddSingleton<IProblemRepository>(findings); s.AddSingleton<LegacyInvestigationReader>();
-            s.AddSingleton<IWorkspaceCompatibilityReader>(p => new WorkspaceCompatibilityReader(null!, config, null!, null!, p.GetRequiredService<LegacyInvestigationReader>()));
+            s.AddSingleton<IWorkspaceCompatibilityReader>(p => new WorkspaceCompatibilityReader(null!, config, null!, p.GetRequiredService<LegacyInvestigationReader>()));
         }).Configure(app => { app.UseRouting(); app.UseEndpoints(e => e.MapWorkspaceCompatibility()); })).StartAsync(Ct);
     }
     [Theory, MemberData(nameof(Vectors))]

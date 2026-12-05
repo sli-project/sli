@@ -352,7 +352,6 @@ def build_targets(q_values: Iterable[str], include_api: bool = True) -> list[Tar
             Target("api_system_health", "/api/system/health", "api", "API состояния системы"),
             Target("api_findings", "/api/findings", "api", "API findings"),
             Target("api_security_events_monitor", "/api/security/events-monitor?limit=200", "api", "API ИБ-мониторинга"),
-            Target("api_role_views", "/api/role-views", "api", "API ролевых представлений"),
             Target("api_ai_runs", "/api/ai/runs", "api", "API AI runs"),
         ]
         for raw_q in q_values:
