@@ -28,6 +28,7 @@ public sealed class PolicyCycleTests : IDisposable
     private string? _timeoutPath;
     private HttpStatusCode? _enrollStatus;
     private string? _identityRejection;
+    private string? _identityJson;
     private JsonObject? _renewalResponse;
     private AgentRuntime? _runtime;
     private IDirectorySnapshotReader? _snapshotReader;
@@ -104,6 +105,8 @@ public sealed class PolicyCycleTests : IDisposable
                     if (identity.Certificate.Thumbprint == _identityRejection)
                         return new HttpResponseMessage(HttpStatusCode.Unauthorized)
                         { Content = new StringContent("""{"error":"agent_certificate_rejected"}""") };
+                    if (_identityJson is { } json)
+                        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
                     result = _assignment;
                 }
                 else if (path.EndsWith("/renew", StringComparison.Ordinal)) result = _renewalResponse ?? new JsonObject();
@@ -850,6 +853,71 @@ public sealed class PolicyCycleTests : IDisposable
         Assert.Equal("agent_module_identity_mismatch", denied.ErrorCode);
         Assert.Equal(1, denied.Pending);
         Assert.Single(_requests);
+        Assert.Equal(1, _source.Reads);
+    }
+
+    [Theory]
+    [InlineData(true, true, FilePacketQueue.HistoryModuleId)]
+    [InlineData(false, true, "sli.future-collector")]
+    [InlineData(false, false, "sli.future-collector")]
+    public async Task UnsupportedModuleDoesNotStopCollectionOrQueuedDelivery(bool live, bool reportModules, string moduleId)
+    {
+        var runtime = Runtime();
+        Assert.Equal(1, (await runtime.RunCycleAsync(CancellationToken.None)).Pending);
+        _requests.Clear();
+        _assignment["policy_revision"] = 2;
+        if (reportModules) _assignment[AgentPolicy.ModuleReportingSupported] = true;
+        if (live) ConfigureSingleRecordAdCapture();
+        else _assignment["assigned_modules"] = new JsonArray();
+        var config = live ? new JsonObject
+        {
+            ["source_name"] = "dc.example.test", ["connect_address"] = "localhost", ["history_before_utc"] = "2026-10-07T00:00:00+00:00",
+        } : new JsonObject();
+        _assignment["assigned_modules"]!.AsArray().Add(new JsonObject
+        {
+            ["module_id"] = moduleId, ["enabled"] = true, ["config"] = config,
+        });
+
+        var cycle = await runtime.RunCycleAsync(CancellationToken.None);
+
+        Assert.Null(cycle.ErrorCode);
+        Assert.False(cycle.DeliveryFailed);
+        Assert.Equal(live, cycle.CollectionActive);
+        if (live) Assert.True(cycle.Captured > 0);
+        else Assert.Equal(0, cycle.Pending);
+        var delivered = Assert.Single(_requests, request => request.Path.EndsWith("/packets", StringComparison.Ordinal));
+        Assert.Equal(WorkstationsModule.ModuleId, delivered.Body!["envelope"]!["module_id"]!.GetValue<string>());
+        var status = JsonNode.Parse(File.ReadAllText(Path.Combine(_options.StateDir, "status.json")))!;
+        Assert.Equal(AgentPolicy.UnsupportedModuleCode, status["module_errors"]?[moduleId]?.GetValue<string>());
+        var report = Assert.Single(_requests, request => request.Path.EndsWith("/policy-report", StringComparison.Ordinal)).Body!;
+        if (reportModules)
+        {
+            Assert.Equal(AgentPolicy.UnsupportedModuleCode, report["module_errors"]?[moduleId]?.GetValue<string>());
+            Assert.Contains(report["supported_modules"]!.AsArray(), item => item?.ToString() == AdDcModule.ModuleId);
+            Assert.DoesNotContain(report["supported_modules"]!.AsArray(), item => item?.ToString() == moduleId);
+        }
+        else Assert.Null(report["module_errors"]);
+    }
+
+    [Theory]
+    [InlineData(false, "agent_module_config_invalid")]
+    [InlineData(true, "agent_transport_failed")]
+    public async Task MalformedPolicyStillStopsCaptureAndDelivery(bool malformedJson, string expectedError)
+    {
+        var runtime = Runtime();
+        Assert.Equal(1, (await runtime.RunCycleAsync(CancellationToken.None)).Pending);
+        _requests.Clear();
+        _assignment["assigned_modules"]!.AsArray().Add(new JsonObject
+        {
+            ["module_id"] = "sli.future-collector", ["enabled"] = true, ["config"] = new JsonArray(),
+        });
+        if (malformedJson) _identityJson = "{\"assigned_modules\":[";
+
+        var cycle = await runtime.RunCycleAsync(CancellationToken.None);
+
+        Assert.Equal(expectedError, cycle.ErrorCode);
+        Assert.Equal(1, cycle.Pending);
+        Assert.Equal("/api/v1/agent/identity", Assert.Single(_requests).Path);
         Assert.Equal(1, _source.Reads);
     }
 

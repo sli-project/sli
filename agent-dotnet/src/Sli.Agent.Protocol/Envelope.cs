@@ -99,7 +99,7 @@ public sealed partial record Envelope(
         var channel = Text("channel");
         var generation = Text("generation");
         var payloadContract = Text("payload_contract");
-        if (!IdPattern().IsMatch(moduleId) || !IdPattern().IsMatch(payloadContract) || !VersionPattern().IsMatch(moduleVersion)) throw Invalid();
+        if (!IsModuleId(moduleId) || !IdPattern().IsMatch(payloadContract) || !VersionPattern().IsMatch(moduleVersion)) throw Invalid();
         if (!JsonRead.TryString(obj["payload_sha256"], out var sha) || !Sha256Pattern().IsMatch(sha)) throw Invalid();
         var sequence = Count("sequence", positive: true);
         var records = Count("record_count");
@@ -118,6 +118,8 @@ public sealed partial record Envelope(
         return new Envelope(packetId, agentId, sourceInstance, moduleId, moduleVersion, policyRevision, channel, generation, sequence,
             before, after, payloadContract, sha, records, bytes, observed, continuity, filtered, lost);
     }
+
+    public static bool IsModuleId(string value) => IdPattern().IsMatch(value);
 
     [GeneratedRegex(@"\A[a-z][a-z0-9_.-]{0,127}\z")]
     private static partial Regex IdPattern();

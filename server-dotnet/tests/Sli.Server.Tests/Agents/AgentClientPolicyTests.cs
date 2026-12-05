@@ -7,6 +7,48 @@ namespace Sli.Server.Tests.Agents;
 public sealed class AgentClientPolicyTests
 {
     [Fact]
+    public void CurrentModuleReportDrivesAssignmentAndOlderReportsCannotClearIt()
+    {
+        var agent = Agent();
+        var history = FilePacketQueue.HistoryModuleId;
+        agent["assigned_modules"] = new JsonArray(new JsonObject
+        {
+            ["module_id"] = history, ["enabled"] = true, ["config"] = new JsonObject(),
+        });
+        var wire = AgentClientPolicy.CheckIn(agent, false);
+        var policy = AgentPolicy.Parse(wire, agent["id"]!.GetValue<string>(), EventCatalog.Load());
+        var report = policy.Report("paused", reportModules: true);
+        var change = AgentClientPolicy.Report(agent, report, Now);
+        agent["rights_probe"] = change.Probe;
+        agent["applied_policy_revision"] = change.AppliedRevision!.Value;
+        Assert.Equal(AgentPolicy.UnsupportedModuleCode, change.Probe["module_errors"]?[history]?.GetValue<string>());
+        Assert.Equal(409, Assert.Throws<AgentControlException>(() => AgentModuleAssignmentRules.ValidateCapability(agent, history)).Status);
+        AgentModuleAssignmentRules.ValidateCapability(agent, AdDcModule.ModuleId);
+
+        var older = AgentClientPolicy.Report(agent, new JsonObject { ["applied_policy_revision"] = 3, ["collection_state"] = "paused" }, Now);
+        Assert.True(JsonNode.DeepEquals(change.Probe["module_errors"], older.Probe["module_errors"]));
+        Assert.True(JsonNode.DeepEquals(change.Probe["supported_modules"], older.Probe["supported_modules"]));
+
+        // The first report answered the pending rights probe; a repeated answer is rejected.
+        report.Remove("rights_probe");
+        report["module_errors"] = new JsonObject();
+        report["supported_modules"]!.AsArray().Add(history);
+        var supporting = AgentClientPolicy.Report(agent, report, Now);
+        agent["rights_probe"] = supporting.Probe;
+        Assert.Empty(supporting.Probe["module_errors"]!.AsObject());
+        AgentModuleAssignmentRules.ValidateCapability(agent, AdDcModule.ModuleId);
+        AgentModuleAssignmentRules.ValidateCapability(agent, history);
+
+        var liveConfig = new JsonObject { ["source_name"] = "dc.example.test", ["connect_address"] = "localhost" };
+        var historyConfig = liveConfig.DeepClone().AsObject();
+        historyConfig["history_before_utc"] = "2026-11-03T00:00:00+00:00";
+        var pair = new JsonArray(
+            new JsonObject { ["module_id"] = AdDcModule.ModuleId, ["enabled"] = true, ["config"] = liveConfig },
+            new JsonObject { ["module_id"] = history, ["enabled"] = true, ["config"] = historyConfig });
+        AgentModuleAssignmentRules.ValidateChannelOwnership(pair);
+    }
+
+    [Fact]
     public void Authenticated_version_report_is_retained_without_losing_security_observations()
     {
         var agent=Agent(); agent["rights_probe"]!["identity_conflict"]=new JsonObject { ["computer"]="dc.example.test" };
@@ -68,6 +110,8 @@ public sealed class AgentClientPolicyTests
     [InlineData("{\"applied_policy_revision\":4}","invalid_agent_collection_state")]
     [InlineData("{\"applied_policy_revision\":4,\"collection_state\":\"paused\",\"runtime_handoff_supported\":false}","invalid_agent_policy_report")]
     [InlineData("{\"agent_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"}","invalid_agent_policy_report")]
+    [InlineData("""{"applied_policy_revision":4,"collection_state":"paused","supported_modules":["sli.heartbeat","sli.heartbeat"],"module_errors":{}}""", "invalid_agent_policy_report")]
+    [InlineData("""{"applied_policy_revision":4,"collection_state":"paused","supported_modules":["sli.heartbeat"],"module_errors":{"sli.heartbeat":"agent_module_unsupported"}}""", "invalid_agent_policy_report")]
     public void InvalidReportsRetainSourceErrorPrecedence(string json,string code) =>
         Assert.Equal(code,Assert.Throws<AgentControlException>(()=>AgentClientPolicy.Report(Agent(),JsonNode.Parse(json),Now)).Message);
     [Fact]

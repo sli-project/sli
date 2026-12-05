@@ -61,7 +61,7 @@ internal static class WorkstationDefaultAssignment
             }), Actor, ct);
         }
         catch (AgentControlException error) when (error.Message is "agent_source_not_bound" or "agent_channel_owner_conflict"
-            or "workstation_journal_profile_unsupported" or "module_disabled")
+            or "workstation_journal_profile_unsupported" or "module_disabled" or AgentPolicy.UnsupportedModuleCode)
         {
             await tx.RollbackAsync(savepoint, ct);
             await tx.ReleaseAsync(savepoint, ct);

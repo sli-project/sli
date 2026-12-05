@@ -11,7 +11,7 @@ import { EMPTY_VALUE } from "../../shared/format";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { Note } from "./gate";
 import { AgentCollectionControls } from "./agent-collection-controls";
-import { AgentActions, agentHasDcAudit, agentHostName } from "./agent-actions";
+import { AgentActions, agentHasDcAudit, agentHostName, agentModuleName } from "./agent-actions";
 import { AgentHistory, AgentTechnicalDetails } from "./agent-card-details";
 import { AgentWindowsAuditStatus, auditGroupPolicyStatus } from "./agent-windows-audit";
 import { AgentRemovalStatus, OldAgentsTable } from "./agent-removal-status";
@@ -242,7 +242,8 @@ function AgentsContent() {
   const workstationProfileError = actionError instanceof ApiResponseError && actionError.code === "workstation_journal_profile_unsupported";
   const allowedIds = workstationProfileError ? actionError.payload?.allowed_event_ids : undefined;
   const allowedIdsText = Array.isArray(allowedIds) ? allowedIds.filter(Number.isSafeInteger).join(", ") : "";
-  const actionErrorKey = workstationProfileError ? "agents.invalidPolicy"
+  const actionErrorKey = actionError instanceof ApiResponseError && actionError.code === "agent_module_unsupported" ? "agents.moduleUnsupported"
+    : workstationProfileError ? "agents.invalidPolicy"
     : actionErrorMessage === PASSWORD_DETECTION_DOMAIN_UNAVAILABLE || actionError instanceof ApiResponseError &&
         actionError.code === "password_detection_domain_unavailable" ? "agents.passwordDomain.unavailable" : "agents.actionError";
   const date = (value?: string | null) => formatDateTime(value, timeZone);
@@ -352,6 +353,8 @@ function AgentsContent() {
           { label: t("agents.version"), value: selected.agent_version || EMPTY_VALUE },
           ...(selected.update ? [{ label: t("agents.updateState"), value: agentUpdateState(selected.update) }] : []),
           { label: t("agents.lastData"), value: selected.last_seen ? date(selected.last_seen) : t("agents.notConnected") },
+          ...selected.assigned_modules.flatMap((module) => typeof module !== "string" && module.enabled && module.error_code === "agent_module_unsupported"
+            ? [{ label: agentModuleName(module.module_id), value: t("agents.moduleUnsupported") }] : []),
           { label: t("agents.computerRole"), value: selected.windows_product_type ? roleLabel(selected) :
             <Select id="agent-machine-role" label={t("agents.computerRole")} value={computerRole(selected)}
               options={Object.entries(machineRoles).map(([value, label]) => ({ value, label: t(label) }))}

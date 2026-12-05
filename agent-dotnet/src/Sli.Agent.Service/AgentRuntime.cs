@@ -118,6 +118,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         var failed = false;
         var active = false;
         var fileAuditDeferred = false;
+        JsonObject? moduleErrors = null;
         try
         {
             if (!Path.IsPathFullyQualified(_options.StateDir)) return new("agent_state_path_invalid", false, 0, 0, true);
@@ -256,6 +257,9 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 error ??= exception is AgentException update ? update.Code : "agent_update_stage_failed";
             }
             var policy = AgentPolicy.Parse(assignment, _identity!.AgentId, _catalog);
+            moduleErrors = policy.ModuleErrors();
+            bool reportModules = assignment[AgentPolicy.ModuleReportingSupported] is JsonValue moduleReporting
+                && moduleReporting.TryGetValue<bool>(out var moduleReportingSupported) && moduleReportingSupported;
             bool fileAuditReadDiagnostics = assignment[FileAuditReadError.Capability] is JsonValue fileAuditFeature
                 && fileAuditFeature.TryGetValue<bool>(out var supported) && supported;
             _fileAuditCatalog?.Tick(assignment["file_audit_catalog_request"], http, fileAuditReadDiagnostics, cancellationToken);
@@ -284,7 +288,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             var rights = ProbeRights(policy, source, store.ReadHostId());
             if (state != "drain")
             {
-                var report = policy.Report(state, rights);
+                var report = policy.Report(state, rights, reportModules);
                 if (assignment["windows_product_type_required"] is JsonValue typeRequired && typeRequired.TryGetValue<bool>(out bool typeRequested) && typeRequested
                     && enrolled.ReadWindowsProductType() is { } productType)
                     report["windows_product_type"] = productType;
@@ -323,12 +327,15 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 }
                 if(result.DisabledModules.Count>0) {
                     foreach(var item in assignment["assigned_modules"]!.AsArray().OfType<JsonObject>())
-                        if(result.DisabledModules.Contains(item["module_id"]!.GetValue<string>())) item["enabled"]=false;
+                    {
+                        var moduleId = item["module_id"]!.GetValue<string>();
+                        if (result.DisabledModules.Contains(moduleId) && !policy.UnsupportedModules.Contains(moduleId)) item["enabled"] = false;
+                    }
                     policy=AgentPolicy.Parse(assignment,_identity.AgentId,_catalog);
                 }
             }
             if (state == "drain" && _queue.Pending().Count == 0)
-                await http.PostAsync("/api/v1/agent/policy-report", policy.Report("paused", rights), cancellationToken).ConfigureAwait(false);
+                await http.PostAsync("/api/v1/agent/policy-report", policy.Report("paused", rights, reportModules), cancellationToken).ConfigureAwait(false);
             if (policy.AdDc is null && auditReport is not null) await http.PostAsync("/api/v1/agent/windows-audit-report", auditReport, cancellationToken).ConfigureAwait(false);
             if (fileResult?.Report is { } fileReport)
                 _fileAuditReport.Start(fileReport, http, fileAuditReadDiagnostics, cancellationToken);
@@ -538,9 +545,9 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         catch (Exception exception) when (exception is not OperationCanceledException)
         { error = "agent_cycle_failed"; transportError = null; failed = true; active = false; }
         if (transportError is not null && (error is null || error == transportError.Code || transportError.Code == "agent_bootstrap_rejected"))
-            return Finish(error ?? transportError.Code, active, captured, failed, transportError.Detail);
+            return Finish(error ?? transportError.Code, active, captured, failed, transportError.Detail, moduleErrors: moduleErrors);
         return Finish(error ?? (failed ? "agent_delivery_pending" : null), active, captured, failed,
-            snapshotFailure?.Code == error ? snapshotFailure?.Detail : null, fileAuditDeferred);
+            snapshotFailure?.Code == error ? snapshotFailure?.Detail : null, fileAuditDeferred, moduleErrors);
     }
 
     private bool DcCatchUpPending => _dcCatchUpChannel is not null || _dcRotationRemaining > 0;
@@ -750,7 +757,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     }
 
     private CycleStatus Finish(string? error, bool active, int captured, bool failed, string? detail = null,
-        bool fileAuditDeferred = false)
+        bool fileAuditDeferred = false, JsonObject? moduleErrors = null)
     {
         var reportedError = error ?? (fileAuditDeferred ? "agent_delivery_pending" : null);
         // Writing the status must not depend on reading the queue again: a queue that cannot be read is
@@ -781,6 +788,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 var status = new JsonObject
                 { ["observed_at_utc"] = observed, ["collection_active"] = active, ["error_code"] = error ?? reportedError, ["pending_packets"] = pending };
                 if (name == "status.json" && detail is not null) status["error_detail"] = detail;
+                if (name == "status.json" && moduleErrors is { Count: > 0 }) status["module_errors"] = moduleErrors;
                 if (_fileAuditReport.Error is { } fileReportError) status["file_audit_report_error"] = fileReportError;
                 if (quarantine is { Count: > 0 } rejected)
                     status["file_audit_quarantine"] = new JsonObject

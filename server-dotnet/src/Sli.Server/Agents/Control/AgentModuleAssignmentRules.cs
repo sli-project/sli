@@ -83,6 +83,15 @@ public static class AgentModuleAssignmentRules
         try { return AgentAdDcValidator.NormalizePolicy(input,history); }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { throw new AgentException("agent_ad_dc_config_invalid"); }
     }
+    public static void ValidateCapability(JsonObject agent, string module)
+    {
+        // Legacy reports lack a capability list. History requires explicit support.
+        var supported = agent["rights_probe"]?["supported_modules"] as JsonArray;
+        if (supported is null ? module == FilePacketQueue.HistoryModuleId
+            : !supported.Any(node => JsonRead.TryString(node, out var id) && id == module))
+            throw new AgentControlException(AgentPolicy.UnsupportedModuleCode, 409);
+    }
+
     public static void ValidateChannelOwnership(JsonArray assignments)
     {
         try
