@@ -317,6 +317,13 @@ public sealed partial class AdDcImportPerformanceTests
         string journalOverview = "/api/v2/reports/events.journal/data?journal_part=overview&collapse=on&limit=50&" + window;
         var results = new List<VolumeTiming>();
         const string problems = "/api/v2/reports/security.problems/data?queue_view=open&limit=50";
+        string trendWindow = $"period=custom&from={Uri.EscapeDataString(end.AddDays(-7).ToString("O"))}&to={Uri.EscapeDataString(end.ToString("O"))}&tz=UTC";
+        await Measure("Problems trend 7 days", "/api/v1/home/summary?contract=v5&section=trend&" + trendWindow, 7,
+            median: 0.3, verify: body => {
+                Assert.IsType<JsonObject>(body["open_by_severity"]);
+                Assert.Contains(body["items"]!.AsArray(), bucket => bucket!["kinds"]!.AsObject().Count > 0);
+            });
+        VolumeProgress(results[^1].Markdown);
         if (queueOnly)
         {
             string queueWindow = $"time_from={Uri.EscapeDataString(end.AddDays(-7).ToString("O"))}&time_to={Uri.EscapeDataString(end.ToString("O"))}";

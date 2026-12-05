@@ -129,7 +129,7 @@ public sealed class NavigationRegistryTests
         Assert.True(JsonNode.DeepEquals(enabled["items"], disabled["items"]));
         var ids = Ids(disabled["navigation"]!);
         Assert.All(hidden.Split(','), id => Assert.DoesNotContain(id, ids));
-        Assert.Contains("workspace", ids); Assert.Contains("problems", ids); Assert.DoesNotContain("objects", ids);
+        Assert.DoesNotContain("workspace", ids); Assert.Contains("problems", ids); Assert.DoesNotContain("objects", ids);
         if (plugin == "sli.ad") Assert.Contains("gpo-report", ids);
         if (plugin == "sli.gpo")
         {
@@ -162,8 +162,8 @@ public sealed class NavigationRegistryTests
     [Fact]
     public void Navigation_never_widens_empty_or_denied_grants()
     {
-        Assert.Equal(new[] { "workspace" }, Ids(Nav(Access([], []))));
-        Assert.Equal(new[] { "workspace" }, Ids(Nav(Access(["ad.users.v2"], [], false))));
+        Assert.Equal(new[] { "problems" }, Ids(Nav(Access([], []))));
+        Assert.Equal(new[] { "problems" }, Ids(Nav(Access(["ad.users.v2"], [], false))));
     }
 
     [Theory]
@@ -205,7 +205,7 @@ public sealed class NavigationRegistryTests
     public void Config_disables_plugins_independently_without_mutating_shared_declarations()
     {
         var (config, manifests, schema) = Declarations(); config["enabled_plugins"] = new JsonArray("sli.gpo"); Validate(config, manifests, schema);
-        Assert.Equal(new[] { "workspace", "problems", "gpo-report" }, Ids(WorkspaceReportCatalog.Navigation(Access(), Rules, States(), config)));
+        Assert.Equal(new[] { "problems", "gpo-report" }, Ids(WorkspaceReportCatalog.Navigation(Access(), Rules, States(), config)));
         Assert.Contains("users-report", Ids(Nav()));
     }
 
@@ -303,8 +303,8 @@ public sealed class NavigationRegistryTests
         };
         Assert.Equal(expected.Keys, admin["groups"]!.AsArray().Select(g => S(g!["id"])));
         foreach (var group in admin["groups"]!.AsArray()) Assert.Equal(expected[S(group!["id"])], group["entries"]!.AsArray().Select(e => S(e!["path"])));
-        Assert.Equal(new[] { "workspace" }, Ids(Nav(Access([], []))));
-        Assert.Equal(new[] { "workspace", "admin-status", "operations", "admin-plugin-ad", "admin-plugin-gpo", "admin-plugin-sigma", "plugins" },
+        Assert.Equal(new[] { "problems" }, Ids(Nav(Access([], []))));
+        Assert.Equal(new[] { "problems", "admin-status", "operations", "admin-plugin-ad", "admin-plugin-gpo", "admin-plugin-sigma", "plugins" },
             Ids(Nav(Access([], ["operations.view"]))));
     }
 
@@ -315,7 +315,7 @@ public sealed class NavigationRegistryTests
     [InlineData("watch.registry", "admin-status")]
     public void Admin_report_grants_are_independent_and_denials_do_not_add_navigation(string report, string destination)
     {
-        Assert.Equal(new[] { "workspace", destination }, Ids(Nav(Access([report], []))));
-        Assert.Equal(new[] { "workspace" }, Ids(Nav(Access([report], [], false))));
+        Assert.Equal(new[] { "problems", destination }, Ids(Nav(Access([report], []))));
+        Assert.Equal(new[] { "problems" }, Ids(Nav(Access([report], [], false))));
     }
 }

@@ -5297,6 +5297,14 @@
         "field_categories": []
       },
       {
+        "key": "page",
+        "label": "Page",
+        "kind": "int",
+        "hidden": true,
+        "field_categories": [],
+        "max_length": 10
+      },
+      {
         "key": "created_from",
         "label": "Создано с (UTC)",
         "kind": "text",

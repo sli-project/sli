@@ -52,6 +52,9 @@ export function navigationEntryAllowed(entry: NavigationEntryDto, access: NavAcc
 /** Compatibility routes and workspace membership come from the same registry as the menu. */
 export function navigationRedirect(path: string, search: Record<string, unknown>) {
   path = path.replace(/\/+$/, "") || "/";
+  // The start screen is a full page, outside the registry's report-view aliases.
+  if (["/report/security.problems", "/security-overview", "/problems"].includes(path))
+    return { to: "/", search: { ...search }, replace: true as const };
   // This existing admin alias has no report view in the registry.
   if (path === "/access-center") return { to: "/access", search: { ...search }, replace: true as const };
   const rule = declarations.redirects.find((item) => item.from === path);
