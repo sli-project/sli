@@ -5,6 +5,7 @@ import { api, type BackupSettingsResponse, type BackupSettingsUpdate, type Stora
 import { Button, DataTable, PageHeader, StateView, type TableColumn } from "../../design-system";
 import { t } from "../../i18n";
 import { formatByteSize } from "../../shared/byte-size";
+import { EMPTY_VALUE } from "../../shared/format";
 import { formatDateTime } from "../../shared/date-time";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { bootstrapEffectiveRole } from "../access-control";
@@ -38,15 +39,15 @@ function DiskTable({ storage, scale }: { storage: StorageOverview["storage"]; sc
       free: inbox?.free_bytes ?? storage.disk_pressure?.disk?.free_bytes, total: inbox?.total_bytes,
       days: diskForecast(inbox?.forecast_days, scale) },
   ];
-  const formatBytes = (value: number | null | undefined) => formatByteSize(value) ?? t("operations.disk.notMeasured");
+  const formatBytes = (value: number | null | undefined) => formatByteSize(value) ?? EMPTY_VALUE;
   const columns: TableColumn<typeof rows[number]>[] = [
     { key: "label", label: t("operations.disk.place") },
-    { key: "path", label: t("operations.disk.path"), wrap: true, render: row => row.path ?? t("operations.disk.notMeasured") },
+    { key: "path", label: t("operations.disk.path"), wrap: true, render: row => row.path ?? EMPTY_VALUE },
     { key: "bytes", label: t("operations.disk.used"), align: "end", render: row => formatBytes(row.bytes) },
     { key: "free", label: t("operations.disk.free"), align: "end", render: row => formatBytes(row.free) },
     { key: "total", label: t("operations.disk.total"), align: "end", render: row => formatBytes(row.total) },
     { key: "days", label: t("operations.disk.forecastColumn"), align: "end", render: row => row.days === null
-      ? t("operations.disk.notMeasured") : t("operations.disk.approximate", { days: daysLabel(row.days) }) },
+      ? EMPTY_VALUE : t("operations.disk.approximate", { days: daysLabel(row.days) }) },
   ];
   return <section id="storage-diagnostics" className="sli-ds-home-section">
     <h2 id="storage-disk-title" className="sli-ds-section-title">{t("operations.disk.title")}</h2>

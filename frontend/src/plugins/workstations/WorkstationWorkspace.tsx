@@ -5,7 +5,7 @@ import type { ReportDefinitionDto } from "../../api/report-v2-types";
 import { ReportDenied } from "../../app/report-v2/ReportDenied";
 import { Button, DataTable, FactList, FilterBar, ReportLayout, SeverityBadge, StateView, TabList, Tabs, type FilterValues, type PeriodValue, type ResultState, type TableColumn } from "../../design-system";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
-import { t, type MessageKey } from "../../i18n";
+import { plural, t, type MessageKey } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { formatNumber } from "../../shared/format";
 import { ActivityTable, deviceClassLabel, notableHardware } from "./StationActivity";
@@ -246,7 +246,7 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
   return <div className="sli-workstations sli-workstations--station"><Tabs items={[
     ...ACTIVITY_TABS.map(key => ({ key, label: t(`workstations.activity.${key}`),
       count: counts[key] == null ? undefined : key === "important"
-        ? t(`workstations.activity.count_high_${counts[key] === 1 ? "one" : "other"}`, { count: formatNumber(counts[key]) })
+        ? t(`workstations.activity.count_high_${plural(counts[key], { one: "one", few: "few", other: "other" }) as "one" | "few" | "other"}`, { count: formatNumber(counts[key]) })
         : formatNumber(counts[key]) })),
     { key: "hardware", label: t("workstations.hardware.tab") },
     { key: "events", label: t("workstations.workspace.events") },

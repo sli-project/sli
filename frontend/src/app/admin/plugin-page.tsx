@@ -62,8 +62,9 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
     || !!Object.keys(settings.data?.schema.properties ?? {}).length;
   const availableTabs = tabIds.filter((key) => {
     switch (key) {
-      case "connection": return !fileAudit && !workstationPlugin && !sigmaPlugin && pluginId !== "sli.ad";
-      case "overview": return !sigmaPlugin && !radiusPlugin;
+      case "connection": return radiusPlugin;
+      case "overview": return pluginId === "sli.ad" || pluginId === "sli.gpo"
+        || (!sigmaPlugin && !radiusPlugin && !fileAudit && !workstationPlugin && (item?.source_count ?? item?.source_names?.length ?? 0) > 0);
       case "resources": return fileAudit;
       case "checks": return sigmaPlugin || hasChecks || settings.isError;
       case "reports": return hasChecks || pluginReports.length > 0 || reports.isError;
@@ -98,7 +99,7 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
       <TabList label={title}/><TabPanel>
         {activeTab === "resources" ? <PluginFileResources accessRevision={access?.evaluated_at_utc} timeZone={timeZone}/> : null}
         {connection || overview ? radiusPlugin ? <PluginRadiusSources/>
-          : <PluginSources key={pluginId} pluginId={pluginId} connection={connection}
+          : <PluginSources key={pluginId} pluginId={pluginId}
             sourceCount={item?.source_count ?? item?.source_names?.length}/> : null}
         {settingsActive ? <PluginReadState loading={settings.isLoading} error={settings.error}
           message={t("pluginPage.checks.loadFailed")} retry={() => void settings.refetch()}/> : null}

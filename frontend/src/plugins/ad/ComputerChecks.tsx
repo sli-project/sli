@@ -8,7 +8,7 @@ import { useDateFormatters } from "../../design-system/useDateFormatters";
 import { Button, DataTable, type TableColumn } from "../../design-system";
 import { ReviewList, type ReviewItem } from "../../design-system/ReviewList";
 import type { ReportResultDto } from "../../api/report-v2-types";
-import { t } from "../../i18n";
+import { pluralKey, t } from "../../i18n";
 import { DnsIp, dnsColumnLabel, formatAgentStatus } from "./ReportAdditions";
 import { ComputerGpoPlan } from "./GpoPlan";
 
@@ -126,6 +126,6 @@ export function ComputerChecks({ result, onSelect, params, entityHref }: {
   const hygiene = checks.filter((check) => check.severity === "low");
   return <>
     <ReviewList compact items={checks.filter((check) => check.severity !== "low").map(item)}/>
-    {hygiene.length ? <details><summary>{t("reports.ad.checks.hygiene")} · {t("reports.ad.computers.more_checks", { count: hygiene.length })}</summary><ReviewList compact items={hygiene.map(item)}/></details> : null}
+    {hygiene.length ? <details><summary>{t("reports.ad.checks.hygiene")} · {pluralKey("reports.ad.computers.more_checks", hygiene.length)}</summary><ReviewList compact items={hygiene.map(item)}/></details> : null}
   </>;
 }

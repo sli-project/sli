@@ -231,12 +231,19 @@ it("keeps the directory source inventory on the AD Overview tab", async () => {
   expect(screen.queryByText("workstations.invalid")).toBeNull();
 });
 
-it("retains domain setup in the Group Policy Connection tab", async () => {
+it("shows the Group Policy sources as the same table as AD and has no Connection tab", async () => {
   const id = "sli.gpo";
+  setupSources = [{ pack_id: "sli.windows.ad-context", enabled: true, data_state: "fresh", instances: [
+    { source_instance_id: "example.test", data_state: "fresh", last_data_utc: "2026-11-28T09:30:00Z" },
+  ] }];
   mount(id);
   expect(await screen.findByRole("switch", { name: t("plugins.toggle"), checked: true })).toHaveProperty("disabled", false);
-  fireEvent.click(screen.getByRole("tab", { name: "Подключение" }));
-  expect(await screen.findByRole("link", { name: /Домены и контроллеры/ })).toBeTruthy();
+  expect(await screen.findByRole("tab", { name: "Обзор", selected: true })).toBeTruthy();
+  expect(screen.queryByRole("tab", { name: "Подключение" })).toBeNull();
+  const table = await screen.findByRole("table");
+  expect(within(table).getAllByRole("columnheader").map(cell => cell.textContent)).toEqual(["Источник", "Что поступает", "Последние данные"]);
+  expect(within(table).getByRole("row", { name: /example.test.+09:30/ })).toBeTruthy();
+  expect(screen.queryByRole("link", { name: /Домены и контроллеры/ })).toBeNull();
   await waitFor(() => expect(client.getQueryState(["plugin-settings", id])?.status).toBe("success"));
   expect(screen.queryByRole("tab", { name: "Проверки" })).toBeNull();
   expect(screen.queryByRole("tab", { name: "Правила" })).toBeNull();
@@ -268,6 +275,7 @@ it("names the silent file-server agent and links straight to the shared-folder a
   expect(within(screen.getByRole("tabpanel")).getByRole("link", { name: "Открыть аудит общих папок" }).getAttribute("href"))
     .toBe("/app/report/file-audit.overview?tab=audit-state");
   expect(screen.queryByRole("tab", { name: t("pluginPage.tab.connection") })).toBeNull();
+  expect(screen.queryByRole("tab", { name: "Обзор" })).toBeNull();
   expect(requests.some((request) => request.path === "/api/v1/admin/agents")).toBe(false);
 });
 
@@ -301,7 +309,8 @@ it("shows the workstation state consistently even when the legacy source pack is
   const header = await screen.findByText(expected, { selector: "header p a" });
   expect(screen.queryByRole("tab", { name: "Подключение" })).toBeNull();
   expect(header).toBeTruthy();
-  expect(screen.getByRole("tab", { name: "Обзор" })).toBeTruthy();
+  expect(screen.queryByRole("tab", { name: "Обзор" })).toBeNull();
+  expect(screen.getByRole("tab", { name: "Проверки", selected: true })).toBeTruthy();
   expect(screen.getByRole("link", { name: expected }).getAttribute("href")).toBe("/app/agents");
 });
 
@@ -312,7 +321,7 @@ it("counts a workstation with an agent before it has collection", async () => {
   } };
   mount("sli.workstations");
   expect(await screen.findByText("Включён · 1 компьютер подключён", { selector: "header p" })).toBeTruthy();
-  expect(screen.getByRole("tab", { name: "Обзор" })).toBeTruthy();
+  expect(screen.queryByRole("tab", { name: "Обзор" })).toBeNull();
   expect(screen.queryByRole("tab", { name: "Подключение" })).toBeNull();
 });
 

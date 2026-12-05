@@ -29,23 +29,24 @@ const lastImport = (agent: AgentCollectionHealth["items"][number], pluginId: str
   .map((channel) => channel.last_import_at).filter((stamp): stamp is string => !!stamp && Number.isFinite(Date.parse(stamp)))
   .sort((left, right) => Date.parse(right) - Date.parse(left))[0];
 
-export function PluginSources({ pluginId, connection, sourceCount }: {
-  pluginId: string; connection: boolean; sourceCount?: number;
+export function PluginSources({ pluginId, sourceCount }: {
+  pluginId: string; sourceCount?: number;
 }) {
   const showSources = Object.hasOwn(packs, pluginId) || (sourceCount ?? 0) > 0;
   const status = useQuery({ queryKey: ["setup-status"], queryFn: api.setupStatus, enabled: showSources });
   return <>
-    {connection && pluginId === "sli.gpo" ? <p><a href="/app/setup#setup-domains">{t("pluginPage.manageDomains")}</a></p> : null}
     {showSources ? <>
       <PluginReadState loading={status.isLoading} error={status.error} message={t("pluginPage.sourcesFailed")} retry={() => void status.refetch()}/>
-      {status.data && !status.isError ? pluginId === "sli.ad" ? <SourceTable data={status.data}/>
+      {status.data && !status.isError ? domainPlugin(pluginId) ? <SourceTable pluginId={pluginId} data={status.data}/>
         : <SourceObjects pluginId={pluginId} data={status.data}/> : null}
     </> : null}
   </>;
 }
 
-function SourceTable({ data }: { data: SetupStatus }) {
-  const pluginId = "sli.ad";
+const domainPlugin = (pluginId: string) => pluginId === "sli.ad" || pluginId === "sli.gpo";
+
+function SourceTable({ pluginId, data }: { pluginId: string; data: SetupStatus }) {
+  const controllerPack = pluginId === "sli.ad" ? "sli.windows.ad-dc" : "sli.windows.ad-context";
   const { timeZone } = useTimeZone();
   const [domain, setDomain] = useState("");
   const rows: { name: string; packId: string; time: string | null; state: string | null; domain: string | null }[]
@@ -66,14 +67,14 @@ function SourceTable({ data }: { data: SetupStatus }) {
       }
     }
   for (const controller of controllers) {
-      const packId = "sli.windows.ad-dc";
+      const packId = controllerPack;
       if (rows.some(row => row.packId === packId && row.name.toLowerCase() === controller.hostname.toLowerCase())) continue;
       const agent = agents.find(item => item.name.toLowerCase() === controller.hostname.toLowerCase());
       rows.push({ name: controller.hostname, packId, domain: controller.domain,
         time: agent ? lastImport(agent, pluginId) ?? null : null, state: controller.enabled ? null : "disabled" });
     }
   for (const agent of agents.filter(item => item.modules.some(module => modules[pluginId].includes(module.module_id)))) {
-      const packId = "sli.windows.ad-dc";
+      const packId = controllerPack;
       if (rows.some(row => row.packId === packId && row.name.toLowerCase() === agent.name.toLowerCase())) continue;
       rows.push({ name: agent.name, packId, domain: agent.domains.length === 1 ? agent.domains[0] : null,
         time: lastImport(agent, pluginId) ?? null, state: agent.state === "disabled" ? "disabled" : null });
@@ -105,13 +106,9 @@ const isDomainSource = (name: string) => name.trim().toLowerCase() !== "workstat
 
 function SourceObjects({ pluginId, data }: { pluginId: string; data: SetupStatus }) {
   const { timeZone } = useTimeZone();
-  const [selected, setSelected] = useState("");
-  const domainPlugin = pluginId === "sli.ad" || pluginId === "sli.gpo";
   const sources = data.sources.filter((source) => packs[pluginId]?.includes(source.pack_id));
   const health = data.agent_collection;
   const agents = health?.items.filter((agent) => agent.modules.some((module) => modules[pluginId]?.includes(module.module_id))) ?? [];
-  const domains = domainPlugin ? [...new Set([...data.domains.filter((domain) => !domain.is_archived).map((domain) => domain.fqdn),
-    ...data.domain_controllers.flatMap((controller) => controller.domain ? [controller.domain] : []), ...agents.flatMap((agent) => agent.domains)].filter(isDomainSource))] : [];
   const last = (stamp: string) => t("pluginPage.latest", { time: formatDateTime(stamp, timeZone) });
   const agentRow = (agent: AgentCollectionHealth["items"][number]) => {
     const stamp = lastImport(agent, pluginId);
@@ -122,27 +119,7 @@ function SourceObjects({ pluginId, data }: { pluginId: string; data: SetupStatus
   const sourcesUnavailable = health?.state === "unavailable" || health?.diagnostics?.state === "unavailable";
   return <>
     {sourcesUnavailable ? <p role="status">{t("pluginPage.sourcesFailed")}</p> : null}
-    {domainPlugin ? <>
-      {domains.length ? <div className="sli-ds-field"><label htmlFor="plugin-domain">{t("pluginPage.object")}</label><Select label={t("pluginPage.object")} id="plugin-domain" value={selected} onChange={(selectedValue) => setSelected(selectedValue)}
-        options={[{ value: "", label: t("pluginPage.allDomains") }, ...(domains.map((domain) => ({ value: domain, label: domain })) ?? [])]}/></div> : <p>{t("pluginPage.noDomains")}</p>}
-      {domains.filter((domain) => !selected || selected === domain).map((domain) => {
-        const controllers = data.domain_controllers.filter((controller) => controller.domain?.toLowerCase() === domain.toLowerCase());
-        const domainAgents = agents.filter((agent) => agent.domains.some((name) => name.toLowerCase() === domain.toLowerCase()));
-        const stamp = data.domains.find((item) => item.fqdn === domain)?.observed_at_utc;
-        return <details key={domain} open className="sli-ds-filters__additional"><summary>{domain}</summary>
-          {pluginId === "sli.ad" && stamp ? <p>{last(stamp)}</p> : null}
-          <h2>{t("pluginPage.controllers")}</h2>
-          {!controllers.length && !domainAgents.length ? <p>{t("pluginPage.noControllers")}</p> : <ul>{controllers.map((controller) => {
-            const agent = domainAgents.find((item) => item.name.toLowerCase() === controller.hostname.toLowerCase());
-            const stamp = agent ? lastImport(agent, pluginId) : undefined;
-            return <li key={controller.hostname}>{controller.hostname}
-              {!controller.enabled ? ` · ${t("plugins.status.disabled")}` : stamp ? ` · ${last(stamp)}` : null}
-            </li>;
-          })}{domainAgents.filter((agent) => !controllers.some((controller) => controller.hostname.toLowerCase() === agent.name.toLowerCase())).map(agentRow)}</ul>}
-        </details>;
-      })}
-      {data.domain_controllers.some((controller) => !controller.domain) ? <><h2>{t("pluginPage.unknownDomain")}</h2><ul>{data.domain_controllers.filter((controller) => !controller.domain).map((controller) => <li key={controller.hostname}>{controller.hostname}</li>)}</ul></> : null}
-    </> : agents.length > 0 ? <ul>{agents.map(agentRow)}</ul> : null}
+    {agents.length > 0 ? <ul>{agents.map(agentRow)}</ul> : null}
     {sources.map((source) => <details key={source.pack_id} open className="sli-ds-filters__additional"><summary>{setupSourceName(source)}</summary>
       {!source.enabled ? <p>{t("plugins.status.disabled")}</p> : null}
       {source.instances?.some(instance => isDomainSource(instance.source_instance_id)) ? <ul>{source.instances.filter(instance => isDomainSource(instance.source_instance_id)).map((instance) => <li key={instance.source_instance_id}>
