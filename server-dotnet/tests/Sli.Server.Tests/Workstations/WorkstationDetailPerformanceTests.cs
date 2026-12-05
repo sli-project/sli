@@ -1,0 +1,237 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.Configuration;
+using Npgsql;
+using Sli.Server.Infrastructure;
+using Sli.Server.Reporting;
+using Sli.Server.Reporting.V2;
+using Sli.Server.Tests.Reporting;
+using Sli.Server.Workstations;
+using Xunit;
+using SemanticDatabase = Sli.Server.Semantic.SemanticDatabase;
+
+namespace Sli.Server.Tests.Workstations;
+
+public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
+{
+    private const string Route = "/api/v2/reports/workstations.overview";
+    private sealed class Connections(SqlPostgresFixture fixture, ITestOutputHelper output) : IPostgresConnectionFactory
+    {
+        internal List<JsonNode> Plans { get; } = [];
+        internal int Statements { get; private set; }
+
+        public async Task<NpgsqlConnection> OpenAsync(CancellationToken ct)
+        {
+            var db = await fixture.Pg.OpenAsync(ct);
+            try
+            {
+                await Ws.Exec(db, """
+                    load 'auto_explain';
+                    set auto_explain.log_format='json';
+                    set auto_explain.log_analyze=on;
+                    set auto_explain.log_buffers=on;
+                    set auto_explain.log_timing=off;
+                    set auto_explain.log_level='notice';
+                    set auto_explain.log_min_duration=0;
+                    set client_min_messages=log;
+                    set log_parameter_max_length=0;
+                    set log_min_duration_statement=0;
+                    set session authorization adlog_user;
+                    """, ct);
+                db.Notice += (_, args) =>
+                {
+                    string message = args.Notice.MessageText;
+                    const string marker = "plan:\n";
+                    int start = message.IndexOf(marker, StringComparison.Ordinal);
+                    if (message.StartsWith("duration:", StringComparison.Ordinal) && start >= 0)
+                    {
+                        var parsed = JsonNode.Parse(message[(start + marker.Length)..])!;
+                        var plan = parsed is JsonArray array ? array.Single()! : parsed;
+                        Plans.Add(plan);
+                        var node = plan["Plan"]!;
+                        output.WriteLine($"{message[..start].TrimEnd()} | {Label(plan.Text("Query Text")!)} | " +
+                            $"{node.Number("Shared Hit Blocks")} hit | {node.Number("Shared Read Blocks")} read | " +
+                            $"{node.Number("Temp Read Blocks")} temp read | {node.Number("Temp Written Blocks")} temp written");
+                    }
+                    else if (message.StartsWith("duration:", StringComparison.Ordinal))
+                    {
+                        int ms = message.IndexOf(" ms", StringComparison.Ordinal);
+                        var command = message[(ms + 3)..].TrimStart();
+                        if (command.StartsWith("bind ", StringComparison.Ordinal))
+                            output.WriteLine($"{message[..ms]} ms | Plan {Label(command[(command.IndexOf(':') + 1)..])}");
+                        if (!command.StartsWith("execute ", StringComparison.Ordinal) && !command.StartsWith("statement:", StringComparison.Ordinal)) return;
+                        Statements++;
+                        output.WriteLine($"{message[..ms]} ms | {Label(command[(command.IndexOf(':') + 1)..])}");
+                    }
+                };
+                return db;
+            }
+            catch { await db.DisposeAsync(); throw; }
+        }
+
+        private static string Label(string sql)
+        {
+            if (sql.Contains("first_launch as materialized", StringComparison.Ordinal)) return "Programs";
+            if (sql.Contains("h.event_kind in (6416)", StringComparison.Ordinal)) return "Devices";
+            if (sql.Contains("h.event_kind in (4624,4625)", StringComparison.Ordinal)) return "Logons";
+            if (sql.Contains("h.event_kind in (1102,4719,4720,4732,7045)", StringComparison.Ordinal)) return "Important";
+            return string.Join(' ', sql.Trim().Split('\n')[0].Split(' ', StringSplitOptions.RemoveEmptyEntries)).TrimEnd('\r');
+        }
+    }
+
+    [Fact]
+    public async Task Activity_detail_prunes_partitions_and_reads_seven_busy_days_within_budget()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var sample = await NativeWorkstationsReportFixture.SeedAsync(owner, ct, count: 2);
+        var to = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1), TimeSpan.Zero);
+        var from = to.AddDays(-7);
+        await SeedAsync(owner, sample, from, ct);
+
+        var connections = new Connections(fixture, output);
+        var definitions = new ReportDefinitionRegistry();
+        var facts = new ReportFixture.FactsRepo(WorkstationWorkspaceTests.AuthorizedFacts());
+        var settings = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            { ["Sli:Storage:HotRetentionDays"] = "15" }).Build();
+        var runner = new ReportRunner(new ReportDatabase(connections), settings);
+        var database = new SemanticDatabase(connections);
+        var journal = new EventsJournalReader(runner, facts, database, new BuiltinReportExports(runner, facts, null!, database));
+        var reader = new WorkstationWorkspaceReader(connections, facts, journal, definitions);
+        await using var host = await ReportFixture.Start(facts.Value, definitions.Get("workstations.overview"),
+            nativeReader: reader, workstationRoutes: true);
+        string filter = "period=custom&from=" + Uri.EscapeDataString(from.ToString("O"))
+            + "&to=" + Uri.EscapeDataString(to.ToString("O")) + "&domain=" + sample.Number("domain_id");
+        string url = Route + "/rows/" + sample.Text("station_id") + "/detail?" + filter;
+        var clock = Stopwatch.StartNew();
+        using var response = await host.Client.GetAsync(url + "&detail_part=activity", ct);
+        var body = await ReportFixture.Body(response);
+        clock.Stop();
+        TimeSpan activityElapsed = clock.Elapsed;
+        int activityStatements = connections.Statements;
+        var nodes = connections.Plans.SelectMany(plan => Nodes(plan["Plan"]!)).ToArray();
+        output.WriteLine($"Activity request: {activityElapsed.TotalMilliseconds:F0} ms, {activityStatements} statements.");
+        if (body["detail"]?["failed_parts"] is not null) await WriteSqlErrorsAsync(fixture, ct);
+
+        var scans = nodes.Where(node => node.Text("Relation Name") is not null).ToArray();
+        var periodScans = scans.Where(node => node.Text("Relation Name")!.StartsWith("ws12_hot_", StringComparison.Ordinal)
+            && node.Number("Actual Loops") > 0).ToArray();
+        var coldScans = scans.Where(node => node.Text("Relation Name")!.StartsWith("event_cold_facts", StringComparison.Ordinal)
+            && node.Number("Actual Loops") > 0).ToArray();
+        long coldBuffers = coldScans.Sum(node => node.Number("Shared Hit Blocks") + node.Number("Shared Read Blocks"));
+        output.WriteLine($"Hot partitions scanned: {string.Join(", ", periodScans.Select(node => node.Text("Relation Name")).Distinct())}.");
+        double coldRows = coldScans.Sum(node => (node["Actual Rows"]?.GetValue<double>() ?? 0) * node.Number("Actual Loops"));
+        output.WriteLine($"Cold fact scans used {coldBuffers} buffer accesses and returned {coldRows} rows.");
+        foreach (var gather in nodes.Where(node => node.Text("Node Type") == "Gather"))
+            output.WriteLine($"Parallel workers: {gather.Number("Workers Launched")} of {gather.Number("Workers Planned")}.");
+
+        clock.Restart();
+        using var eventsResponse = await host.Client.GetAsync(url + "&detail_part=events&event_limit=50", ct);
+        var events = (await ReportFixture.Body(eventsResponse))["detail"]?["events"];
+        clock.Stop();
+        output.WriteLine($"All Events request: {clock.Elapsed.TotalMilliseconds:F0} ms, {connections.Statements - activityStatements} statements.");
+
+        Assert.True(body.Text("state") == "ok" && body["detail"]?["activity"] is not null, body.ToJsonString());
+        Assert.Null(body["detail"]!["failed_parts"]);
+        Assert.Equal(839160L, body["detail"]!["activity"]!["programs"]!.AsArray().Sum(row => row.Number("count")));
+        Assert.True(activityElapsed < TimeSpan.FromSeconds(3), $"Activity detail took {activityElapsed.TotalMilliseconds:F0} ms.");
+        Assert.InRange(activityStatements, 1, 23);
+        Assert.NotEmpty(periodScans);
+        Assert.DoesNotContain(periodScans, node => node.Text("Relation Name") == "ws12_hot_8");
+        Assert.Equal(0, coldRows);
+        Assert.InRange(coldBuffers, 0, 900);
+        Assert.Equal("ok", events.Text("state"));
+        Assert.Equal(50, events!["items"]!.AsArray().Count);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(3), $"All Events took {clock.Elapsed.TotalMilliseconds:F0} ms.");
+    }
+
+    private static IEnumerable<JsonNode> Nodes(JsonNode root)
+    {
+        yield return root;
+        foreach (var child in root["Plans"]?.AsArray() ?? [])
+            foreach (var node in Nodes(child!)) yield return node;
+    }
+
+    [Fact]
+    public async Task A_hardware_read_failure_keeps_the_workstation_activity()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var sample = await NativeWorkstationsReportFixture.SeedAsync(owner, ct, count: 1);
+        await Ws.Exec(owner, """
+            alter table public.workstation_hardware_changes465 rename to ws12_unavailable_hardware_changes
+            """, ct);
+        var connections = new Connections(fixture, output);
+        var definitions = new ReportDefinitionRegistry();
+        var facts = new ReportFixture.FactsRepo(WorkstationWorkspaceTests.AuthorizedFacts());
+        var runner = new ReportRunner(new ReportDatabase(connections));
+        var database = new SemanticDatabase(connections);
+        var journal = new EventsJournalReader(runner, facts, database, new BuiltinReportExports(runner, facts, null!, database));
+        var reader = new WorkstationWorkspaceReader(connections, facts, journal, definitions);
+        await using var host = await ReportFixture.Start(facts.Value, definitions.Get("workstations.overview"),
+            nativeReader: reader, workstationRoutes: true);
+        using var response = await host.Client.GetAsync(Route + "/rows/" + sample.Text("station_id") + "/detail?"
+            + "period=custom&from=" + Uri.EscapeDataString(sample.Text("from_utc")!)
+            + "&to=" + Uri.EscapeDataString(sample.Text("to_utc")!) + "&detail_part=activity", ct);
+        var body = await ReportFixture.Body(response);
+        Assert.True(body.Text("state") == "ok", body.ToJsonString());
+        var detail = body["detail"]!;
+        if (detail["failed_parts"]?.AsArray().Count != 1) await WriteSqlErrorsAsync(fixture, ct);
+        Assert.Equal("hardware", Assert.Single(detail["failed_parts"]!.AsArray())!.GetValue<string>());
+        Assert.Null(detail["hardware"]);
+        Assert.NotEmpty(detail["activity"]!["programs"]!.AsArray());
+        Assert.NotEmpty(detail["activity"]!["logons"]!.AsArray());
+        Assert.NotEmpty(detail["activity"]!["devices"]!.AsArray());
+    }
+
+    private async Task WriteSqlErrorsAsync(SqlPostgresFixture fixture, CancellationToken ct) =>
+        output.WriteLine(string.Join('\n', (await fixture.Pg.DiagnosticsAsync(ct)).Split('\n')
+            .Where(line => line.Contains("ERROR:", StringComparison.Ordinal))));
+
+    private static async Task SeedAsync(NpgsqlConnection db, JsonObject sample, DateTimeOffset from, CancellationToken ct)
+    {
+        var method = new JsonObject
+        {
+            ["$origin"] = new JsonObject { ["plugin_id"] = "sli.workstations", ["source_instance_id"] = sample.Text("source_instance_id") },
+            ["$server_id"] = sample.Number("server_id"), ["$channel"] = "Security",
+            ["$provider"] = "Microsoft-Windows-Security-Auditing"
+        };
+        for (int day = 0; day < 9; day++)
+        {
+            string table = $"ws12_hot_{day}";
+            var start = from.AddDays(day - 1);
+            string lower = start.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            string upper = start.AddDays(1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            // Insert stored rows before attaching so ingest provenance triggers do not run on fixture data.
+            await using var command = Ws.Command(db, $$"""
+                select create_event_storage_partitions(@p1::date,@p1::date);
+                drop table if exists event_hot_d{{lower.Replace("-", "", StringComparison.Ordinal)}};
+                create table {{table}} (like event_hot including defaults including constraints);
+                insert into {{table}}(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                select 40000000+@p0*200000+n,@p1+n*interval '0.65 seconds',
+                    case when n%1000=0 then 4624 else 4688 end,@p2,@p3,
+                    case when n<=120000 then @p4::jsonb
+                         else jsonb_set(@p4::jsonb,'{$origin,source_instance_id}', '"41800000-0000-4000-8000-000000000002"') end,
+                    '{}',jsonb_build_object('NewProcessName',
+                        (case when n%7=0 then 'D:/Tools/' else 'C:/Program Files/Example/' end)||'app-'||(n%271)||'.exe',
+                        'ProcessSignatureStatus',case when n%25=0 then 'unsigned' else 'signed' end,
+                        'ProcessDriveType',case when n%35=0 then 'removable' else 'fixed' end,
+                        'SubjectUserName','example-'||(n%5),'TargetUserName','example-user','LogonType','2')
+                from generate_series(1,case when @p0 between 1 and 7 then 132000 else 60 end) n;
+                alter table {{table}} owner to adlog_storage_owner;
+                alter table event_hot attach partition {{table}} for values from ('{{lower}} 00:00:00+00') to ('{{upper}} 00:00:00+00');
+                insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                    select event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields from {{table}};
+                analyze {{table}};
+                """, [day, start, sample.Number("domain_id"), sample.Text("host_name"), method]);
+            command.CommandTimeout = 0;
+            await command.ExecuteNonQueryAsync(ct);
+        }
+        await Ws.Exec(db, "analyze event_hot; analyze event_cold_facts", ct);
+    }
+}

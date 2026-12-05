@@ -13,6 +13,7 @@ internal static partial class WorkstationActivityReader
     private const string ProgramOrder = $"order by {Bucket},h.time_created_utc";
     private const string ProgramPath = "h.fields->>'NewProcessName'";
     private const string Signature = "h.fields->>'ProcessSignatureStatus'";
+    private const string ColdCopyFilter = "(h.time_created_utc<@p3 or not exists(select 1 from event_hot hot where hot.event_id=h.event_id and hot.time_created_utc>=@p3))";
     private const string Whitespace = """U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'""";
     private const string Process = """
         h.event_kind=4688 and s.channel='Security'
@@ -22,16 +23,18 @@ internal static partial class WorkstationActivityReader
     // At or after the retention boundary, read cold facts only on UTC days with no hot rows.
     // A retired day that receives a late hot event after retention grows is read from hot only.
     // Keep the existence probe correlated so PostgreSQL can seek each day's time range.
-    private static string FleetColdDays(string start) => $$"""
-        cold_days as materialized (
+    private static string FleetColdDays(string start, string end = "@p2", string name = "cold_days") => $$"""
+        {{name}} as materialized (
             select d at time zone 'UTC' as starts_at, (d + interval '1 day') at time zone 'UTC' as ends_at
             from generate_series(date_trunc('day', greatest({{start}}, @p3) at time zone 'UTC'),
-                date_trunc('day', @p2 at time zone 'UTC'), interval '1 day') as day(d)
-            where (d at time zone 'UTC') < @p2
+                date_trunc('day', {{end}} at time zone 'UTC'), interval '1 day') as day(d)
+            where (d at time zone 'UTC') < {{end}}
             and not exists (
                 select 1 from event_hot hot
                 where hot.time_created_utc >= (d at time zone 'UTC')
                 and hot.time_created_utc < ((d + interval '1 day') at time zone 'UTC')
+                and hot.time_created_utc >= date_trunc('day', greatest({{start}}, @p3), 'UTC')
+                and hot.time_created_utc < date_trunc('day', {{end}}, 'UTC') + interval '24 hours'
                 offset 0
             )
         )
@@ -46,13 +49,15 @@ internal static partial class WorkstationActivityReader
         return prune ? timeBound + " and " + programBound : programBound;
     }
 
-    private static string FleetColdFacts(string source, string orderAndLimit = "", string? programBucket = null) => $$"""
+    private static string FleetColdFacts(string source, string orderAndLimit = "", string? programBucket = null,
+        string days = "cold_days", string older = "true") => $$"""
         (
-            ({{source}} and {{FleetTimeBound("<", "@p3", programBucket, prune: true)}}
+            ({{source}} and {{FleetTimeBound("<", "@p3", programBucket, prune: true)}} and {{older}}
                 {{(programBucket is null ? "" : $"and {Bucket}>={programBucket}")}} {{orderAndLimit}})
             union all
-            select cold.* from cold_days d cross join lateral (
+            select cold.* from {{days}} d cross join lateral (
                 {{source}} and {{FleetTimeBound(">=", "greatest(d.starts_at,@p3)", programBucket, prune: true)}}
+                and h.time_created_utc>=@p3
                 and {{FleetTimeBound("<", "d.ends_at", programBucket, prune: true)}}
                 {{orderAndLimit}} offset 0
             ) cold
@@ -72,11 +77,10 @@ internal static partial class WorkstationActivityReader
 
     private static string FleetPartitionSource(string facts, string? daily = null)
     {
-        const string coldFilter = "(h.time_created_utc<@p3 or not exists(select 1 from event_hot hot where hot.event_id=h.event_id and hot.time_created_utc>=@p3))";
         string factFilter = FleetBinding("h") + " and " + facts;
         return string.Join("\nunion all\n", EntityShortSql.Sources("@p3", daily: daily is not null).Select(source =>
-            source.Contains(coldFilter, StringComparison.Ordinal)
-                ? FleetColdFacts(source.Replace(coldFilter, factFilter, StringComparison.Ordinal))
+            source.Contains(ColdCopyFilter, StringComparison.Ordinal)
+                ? FleetColdFacts(source.Replace(ColdCopyFilter, factFilter, StringComparison.Ordinal))
                 : source.Replace("from event_hot h where ", "from event_hot h where " + factFilter + " and ", StringComparison.Ordinal)
                     .Replace("from event_cold_daily d where ", "from event_cold_daily d where " + FleetBinding("d") + " and " + daily + " and ", StringComparison.Ordinal)));
     }

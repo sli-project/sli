@@ -8,19 +8,53 @@ namespace Sli.Server.Workstations;
 internal static partial class WorkstationActivityReader
 {
     internal static async Task<WorkstationActivity> ReadAsync(NpgsqlConnection db, ReportQueryContext context,
-        JsonObject station, DateTimeOffset boundary, CancellationToken ct, bool aggregateLaunches = false, bool logonsOnly = false)
+        JsonObject station, DateTimeOffset boundary, CancellationToken ct, bool logonsOnly = false)
     {
-        var activities = await ReadPageAsync(db, context, [station], boundary, ct, aggregateLaunches, logonsOnly: logonsOnly);
+        var activities = await ReadPageAsync(db, context, [station], boundary, ct, aggregateLaunches: false, logonsOnly: logonsOnly);
         return activities.GetValueOrDefault(station.Text("station_id")!) ?? WorkstationActivity.Rank([],
             Ws.Time(context.Params["period"].Text("from_utc")), Ws.Time(context.Params["period"].Text("to_utc")), "");
+    }
+
+    internal static async Task<WorkstationActivity> ReadDetailAsync(NpgsqlConnection db, ReportQueryContext context,
+        JsonObject station, DateTimeOffset boundary, Func<string, Func<Task>, Task> readPart, CancellationToken ct)
+    {
+        var history = new List<StationObservation>();
+        foreach (string part in new[] { "important", "logons", "devices", "programs" })
+        {
+            await readPart(part, async () =>
+            {
+                var rows = await ReadObservationsAsync(db, context, [station], boundary, ct,
+                    aggregateLaunches: true, highOnly: false, logonsOnly: false, detailPart: part);
+                if (rows.TryGetValue(station.Text("station_id")!, out var observations))
+                    history.AddRange(observations);
+            });
+        }
+        // Logon observations can resolve the same account SID on another tab.
+        return WorkstationActivity.Rank(history, Ws.Time(context.Params["period"].Text("from_utc")),
+            Ws.Time(context.Params["period"].Text("to_utc")), station.Text("host_name") ?? station.Text("display_name") ?? "");
     }
 
     internal static async Task<Dictionary<string, WorkstationActivity>> ReadPageAsync(NpgsqlConnection db, ReportQueryContext context,
         List<JsonObject> stations, DateTimeOffset boundary, CancellationToken ct, bool aggregateLaunches = true, bool highOnly = false, bool logonsOnly = false)
     {
+        var histories = await ReadObservationsAsync(db, context, stations, boundary, ct, aggregateLaunches, highOnly, logonsOnly);
         var from = Ws.Time(context.Params["period"].Text("from_utc"));
         var to = Ws.Time(context.Params["period"].Text("to_utc"));
-        var scope = stations.SelectMany(station => new[] { "Security", "System" }
+        return stations.Where(station => histories.ContainsKey(station.Text("station_id")!))
+            .ToDictionary(station => station.Text("station_id")!, station => WorkstationActivity.Rank(
+                histories[station.Text("station_id")!], from, to,
+                station.Text("host_name") ?? station.Text("display_name") ?? ""));
+    }
+
+    private static async Task<Dictionary<string, List<StationObservation>>> ReadObservationsAsync(NpgsqlConnection db,
+        ReportQueryContext context, List<JsonObject> stations, DateTimeOffset boundary, CancellationToken ct,
+        bool aggregateLaunches, bool highOnly, bool logonsOnly, string? detailPart = null)
+    {
+        var from = Ws.Time(context.Params["period"].Text("from_utc"));
+        var to = Ws.Time(context.Params["period"].Text("to_utc"));
+        bool securityOnly = detailPart is "logons" or "devices" or "programs";
+        string[] channels = securityOnly ? ["Security"] : ["Security", "System"];
+        var scope = stations.SelectMany(station => channels
             .Where(channel => WorkstationWorkspaceReader.CanReadChannel(context.Access, station, channel))
             .Select(channel => new
             {
@@ -34,15 +68,20 @@ internal static partial class WorkstationActivityReader
         // A detail has one binding. Keep its source and time predicates visible
         // to the planner so the hot source/time index can be used directly.
         bool singleStation = !highOnly && stations.Count == 1;
+        string Channel(string alias) => $"{alias}.method->>'$channel'";
+        string ChannelFilter(string alias) => securityOnly ? Channel(alias) + "='Security'"
+            : Channel(alias) + "=any(array(select jsonb_object_keys(@p0->'channels')))";
+        string Identities(string alias) => securityOnly ? "(@p0->'channels'->>'Security')::boolean"
+            : $"(@p0->'channels'->>({Channel(alias)}))::boolean";
         string ScopeColumns(string alias) => singleStation ? $$"""
             @p0->>'station_key' as station_key,
-            (@p0->'channels'->>({{alias}}.method->>'$channel'))::boolean as identities,
+            {{Identities(alias)}} as identities,
             """ : "s.station_key,s.identities,";
         string BoundScope(string alias) => singleStation ? $$"""
             where {{alias}}.domain_id=(@p0->>'domain_id')::bigint
                 and {{alias}}.method->>'$server_id'=@p0->>'server_id'
                 and {{alias}}.method#>>'{$origin,source_instance_id}'=@p0->>'source_id'
-                and {{alias}}.method->>'$channel'=any(array(select jsonb_object_keys(@p0->'channels')))
+                and {{ChannelFilter(alias)}}
                 and {{alias}}.method#>>'{$origin,plugin_id}'='sli.workstations' and
             """ : $$"""
             cross join lateral jsonb_to_recordset(@p0 -> (
@@ -52,29 +91,28 @@ internal static partial class WorkstationActivityReader
             where {{alias}}.method#>>'{$origin,plugin_id}'='sli.workstations' and
             """;
         const string period = "h.time_created_utc>=@p1 and h.time_created_utc<@p2";
-        bool groupLaunches = aggregateLaunches && !highOnly && !logonsOnly;
-        string kinds = logonsOnly ? "4624,4625" : groupLaunches ? "1102,4624,4625,4719,4720,4732,6416,7045"
-            : "1102,4624,4625,4688,4719,4720,4732,6416,7045";
+        bool groupLaunches = aggregateLaunches && !highOnly && !logonsOnly && (detailPart is null or "programs");
+        string kinds = detailPart switch
+        {
+            "important" => "1102,4719,4720,4732,7045",
+            "logons" => "4624,4625",
+            "devices" => "6416",
+            "programs" => "4688",
+            _ => logonsOnly ? "4624,4625" : groupLaunches ? "1102,4624,4625,4719,4720,4732,6416,7045"
+                : "1102,4624,4625,4688,4719,4720,4732,6416,7045"
+        };
         string periodSelection = $"{period} and h.event_kind in ({kinds})";
-        string dailyKinds = logonsOnly ? "4624,4625" : "1102,4624,4625,4719,4720";
+        string dailyKinds = detailPart switch
+        {
+            "important" => "1102,4719,4720",
+            "logons" => "4624,4625",
+            _ => logonsOnly ? "4624,4625" : "1102,4624,4625,4719,4720"
+        };
         const string historySelection = """
             h.time_created_utc<@p1 and h.time_created_utc<@p2 and h.event_kind in (4688,6416)
                 and h.method->>'$channel'='Security' and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
             """;
-        string Source(string selection, bool daily, bool history = false) => EntityShortSql.Source("@p3", daily)
-            // The archive copies the hot row with its full storage key. The window
-            // check also avoids per-event probes when only archived rows remain.
-            .Replace("(h.time_created_utc<@p3 or not exists(select 1 from event_hot hot where hot.event_id=h.event_id and hot.time_created_utc>=@p3))",
-                """
-                case when h.time_created_utc>=@p3
-                    and exists(select 1 from event_hot hot where hot.time_created_utc>=@p3 and hot.time_created_utc<@p2)
-                    then not exists(select 1 from event_hot hot where hot.event_id=h.event_id
-                        and hot.time_created_utc=h.time_created_utc and hot.time_created_utc>=@p3 and hot.time_created_utc<@p2)
-                    else true end
-                """,
-                StringComparison.Ordinal)
-            .Replace("hot.time_created_utc<@p2", history ? "hot.time_created_utc<least(@p1,@p2)"
-                : "hot.time_created_utc<@p2 and hot.time_created_utc>=@p1", StringComparison.Ordinal)
+        string BindSource(string source, string selection) => source
             .Replace("select h.event_id as id", $"select {ScopeColumns("h")}h.event_id as id", StringComparison.Ordinal)
             .Replace("select null::bigint,d.day", $"select {ScopeColumns("d")}null::bigint,d.day", StringComparison.Ordinal)
             .Replace("from event_hot h where ", $"from event_hot h {BoundScope("h")} {selection} and ", StringComparison.Ordinal)
@@ -85,6 +123,30 @@ internal static partial class WorkstationActivityReader
                     and d.day>=(@p1 at time zone 'UTC')::date and d.day<=(@p2 at time zone 'UTC')::date
                     and d.event_kind in ({{dailyKinds}}) and
                 """ + " ", StringComparison.Ordinal);
+        string Source(string selection, bool daily, bool history = false)
+        {
+            if (detailPart is not null)
+                return string.Join("\nunion all\n", EntityShortSql.Sources("@p3", daily).Select(source =>
+                    source.Contains(ColdCopyFilter, StringComparison.Ordinal)
+                        ? FleetColdFacts(BindSource(source.Replace(ColdCopyFilter, "true", StringComparison.Ordinal), selection),
+                            days: history ? "history_cold_days" : "cold_days")
+                        : BindSource(source, selection)));
+
+            return BindSource(EntityShortSql.Source("@p3", daily)
+            // The archive copies the hot row with its full storage key. The window
+            // check also avoids per-event probes when only archived rows remain.
+            .Replace(ColdCopyFilter,
+                """
+                case when h.time_created_utc>=@p3
+                    and exists(select 1 from event_hot hot where hot.time_created_utc>=@p3 and hot.time_created_utc<@p2)
+                    then not exists(select 1 from event_hot hot where hot.event_id=h.event_id
+                        and hot.time_created_utc=h.time_created_utc and hot.time_created_utc>=@p3 and hot.time_created_utc<@p2)
+                    else true end
+                """,
+                StringComparison.Ordinal)
+            .Replace("hot.time_created_utc<@p2", history ? "hot.time_created_utc<least(@p1,@p2)"
+                : "hot.time_created_utc<@p2 and hot.time_created_utc>=@p1", StringComparison.Ordinal), selection);
+        }
         JsonObject DetailScope() => singleStation
             ? new JsonObject
             {
@@ -113,9 +175,10 @@ internal static partial class WorkstationActivityReader
                 { ["station_key"] = row.Station, ["bucket"] = row.Bucket, ["program_key"] = row.Key }).ToArray()), cutoff];
         }
 
-        string sourceSql = highOnly ? FleetSource(from < boundary) : Source(periodSelection, daily: from < boundary);
-        if (!highOnly && !logonsOnly)
-            sourceSql += "\nunion all\n" + Source(groupLaunches ? historySelection + " and h.event_kind=6416" : historySelection,
+        string sourceSql = highOnly ? FleetSource(from < boundary)
+            : Source(periodSelection, daily: from < boundary && detailPart is not ("devices" or "programs"));
+        if (!highOnly && !logonsOnly && (detailPart is null or "devices"))
+            sourceSql += "\nunion all\n" + Source(groupLaunches || detailPart == "devices" ? historySelection + " and h.event_kind=6416" : historySelection,
                 daily: false, history: true);
         string programKey = WorkstationActivity.ProgramKeySql("btrim(fields->>'NewProcessName')");
         string currentProgramKey = WorkstationActivity.ProgramKeySql("path");
@@ -127,15 +190,13 @@ internal static partial class WorkstationActivityReader
             h.event_kind=4688 and h.method->>'$channel'='Security'
                 and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
             """;
-        string activitySource = groupLaunches ? $$"""
-            select * from source
-            union all
-            select station_key,identities,min(id),4688,'Security','Microsoft-Windows-Security-Auditing',
-                min(first_seen_utc),max(first_seen_utc),count(*),''::text,
-                actor,null::text,null::text,jsonb_build_object('$principals',principals),'{}'::jsonb,
-                jsonb_build_object('NewProcessName',path,'ProcessSignatureStatus',signature_status,'ProcessDriveType',drive_type,
-                    'TargetUserName',target_name,'TargetDomainName',target_domain,'TargetUserSid',target_sid,
-                    'SubjectUserName',subject_name,'SubjectDomainName',subject_domain,'SubjectUserSid',subject_sid)
+        const string launchKeys = """
+            path,station_key,identities,actor,principals,signature_status,drive_type,
+            target_name,target_domain,target_sid,subject_name,subject_domain,subject_sid
+            """;
+        string LaunchGroups(string source) => $$"""
+            select {{launchKeys}},min(id) as id,min(first_seen_utc) as first_seen_utc,
+                max(first_seen_utc) as last_seen_utc,count(*) as event_count
             from (
                 select station_key,identities,id,first_seen_utc,
                     case when identities then actor end as actor,
@@ -147,34 +208,82 @@ internal static partial class WorkstationActivityReader
                     case when identities then fields->>'SubjectUserName' end as subject_name,
                     case when identities then fields->>'SubjectDomainName' end as subject_domain,
                     case when identities then fields->>'SubjectUserSid' end as subject_sid
-                from ({{Source(period + " and " + process, daily: false)}}) launches_in_period
-                offset 0
+                from ({{source}}) launches_in_period
             ) launches
-            group by path,station_key,identities,actor,principals,signature_status,drive_type,
-                target_name,target_domain,target_sid,subject_name,subject_domain,subject_sid
+            group by {{launchKeys}}
+            """;
+        string ProgramGroups()
+        {
+            string periodProcesses = period + " and " + process;
+            if (detailPart is null) return LaunchGroups(Source(periodProcesses, daily: false));
+
+            // Aggregate hot ranges independently so parallel append can pass
+            // groups, instead of individual event payloads, back to the leader.
+            var sources = EntityShortSql.Sources("@p3", daily: false).ToArray();
+            DateTimeOffset hotFrom = from > boundary ? from : boundary;
+            int days = (int)Math.Ceiling((to - hotFrom).TotalDays);
+            int rangeDays = Math.Max(1, (days + 7) / 8);
+            var cuts = new List<DateTimeOffset> { hotFrom };
+            for (int offset = rangeDays; offset < days; offset += rangeDays) cuts.Add(hotFrom.AddDays(offset));
+            cuts.Add(to);
+            args = [..args, cuts.ToArray()];
+            string hot = string.Join("\nunion all\n", Enumerable.Range(1, cuts.Count - 1).Select(index =>
+                LaunchGroups(BindSource(sources[0], process +
+                    $" and h.time_created_utc>=(@p4::timestamptz[])[{index}] and h.time_created_utc<(@p4::timestamptz[])[{index + 1}]"))));
+            string archived = FleetColdFacts(BindSource(sources[1].Replace(ColdCopyFilter, "true", StringComparison.Ordinal), periodProcesses));
+            return $$"""
+                select {{launchKeys}},min(id) as id,min(first_seen_utc) as first_seen_utc,
+                    max(last_seen_utc) as last_seen_utc,sum(event_count)::bigint as event_count
+                from ({{hot}} union all {{LaunchGroups(archived)}}) stored_launches
+                group by {{launchKeys}}
+                """;
+        }
+        string activitySource = groupLaunches ? $$"""
+            {{(detailPart == "programs" ? "" : "select * from source union all")}}
+            select station_key,identities,id,4688,'Security','Microsoft-Windows-Security-Auditing',
+                first_seen_utc,last_seen_utc,event_count,''::text,
+                actor,null::text,null::text,jsonb_build_object('$principals',principals),'{}'::jsonb,
+                jsonb_build_object('NewProcessName',path,'ProcessSignatureStatus',signature_status,'ProcessDriveType',drive_type,
+                    'TargetUserName',target_name,'TargetDomainName',target_domain,'TargetUserSid',target_sid,
+                    'SubjectUserName',subject_name,'SubjectDomainName',subject_domain,'SubjectUserSid',subject_sid)
+            from ({{ProgramGroups()}}) program_groups
             """ : "select * from source";
 
         const string validPath = "nullif(nullif(btrim(h.fields->>'NewProcessName'),'-'),'') is not null";
-        string FirstLaunch(string match)
+        string FirstLaunch(string match, bool forProgram = false)
         {
             // LIMIT goes inside each storage branch so its ordered index
             // scan can stop on the first matching launch. A copied row has
             // the same timestamp in both stores and history adds no counts.
-            string Seek(string table, string retention) => $$"""
-                (select {{ScopeColumns("h")}}h.event_id as id,4688 as event_id,'Security'::text as channel,
+            string Seek(string table) => $$"""
+                select {{ScopeColumns("h")}}h.event_id as id,4688 as event_id,'Security'::text as channel,
                         'Microsoft-Windows-Security-Auditing'::text as provider_name,h.time_created_utc as first_seen_utc,
                         h.time_created_utc as last_seen_utc,1::bigint as event_count,''::text as summary_key,
                         h.actor,h.target,h.source,h.method,h.outcome,h.fields
-                 from {{table}} h {{BoundScope("h")}} {{process}} and h.time_created_utc<@p1 {{retention}} and {{match}}
-                 order by h.time_created_utc limit 1)
+                from {{table}} h {{BoundScope("h")}} {{process}} and h.time_created_utc<@p1 and {{match}}
                 """;
+            const string order = "order by h.time_created_utc limit 1";
+            string cold = Seek("event_cold_facts");
+            cold = detailPart is null ? $"({cold} {order})" : FleetColdFacts(cold, order, days: "process_cold_days",
+                older: forProgram ? "(select first_seen_utc<@p3 from first_launch)" : "true");
             return $$"""
-                {{Seek("event_hot", "and h.time_created_utc>=@p3")}}
-                union all {{Seek("event_cold_facts", "")}}
+                ({{Seek("event_hot")}} and h.time_created_utc>=@p3 {{order}})
+                union all {{cold}}
                 order by first_seen_utc,id limit 1
                 """;
         }
         string programHistory = groupLaunches ? $$"""
+            {{(detailPart is null ? "" : $$"""
+            , process_cold_days as materialized (
+                select d.* from history_cold_days d where exists (
+                    select 1 from event_cold_facts h {{BoundScope("h")}} {{process}}
+                        and h.time_created_utc>=greatest(d.starts_at,@p3)
+                        and h.time_created_utc<least(d.ends_at,@p1)
+                        and h.time_created_utc>=@p3 and h.time_created_utc<@p1
+                    offset 0
+                )
+            )
+            """)}}
             , first_launch as materialized (
                 {{FirstLaunch(validPath)}}
             ), wanted as (
@@ -187,7 +296,7 @@ internal static partial class WorkstationActivityReader
                 union all
                 select previous.* from wanted cross join lateral (
                     {{FirstLaunch(Bucket + "=wanted.bucket and lower(" +
-                        WorkstationActivity.ProgramKeySql("btrim(h.fields->>'NewProcessName')") + ")=wanted.program_key")}}
+                        WorkstationActivity.ProgramKeySql("btrim(h.fields->>'NewProcessName')") + ")=wanted.program_key", forProgram: true)}}
                 ) previous
             )
             """ : "";
@@ -197,13 +306,47 @@ internal static partial class WorkstationActivityReader
             $"coalesce({Present($"event.method#>>'{{$principals,{field}}}'")},{Present($"event.fields->>'{field}'")}," +
             $"{Present($"event.method->>'{field}'")})";
         // First-launch lookup includes history before the report period.
-        string fleetScope = highOnly ? ScopeRows + "," + FleetColdDays("@p3") + "," : "";
+        string fleetScope = highOnly ? ScopeRows + "," + FleetColdDays("@p3") + ","
+            : detailPart is null ? "" : FleetColdDays("@p1") + ","
+                + (detailPart is "devices" or "programs" ? FleetColdDays("@p3", "@p1", "history_cold_days") + "," : "");
+        string programFirst = $$"""
+            , first_process as (
+                select distinct on (station_key) * from observations where first_seen_utc<@p1 and event_id=4688 and path is not null and path<>''
+                    and channel='Security' and provider_name='Microsoft-Windows-Security-Auditing'
+                order by station_key,first_seen_utc,id
+            ),
+            first_program_starts as (
+                select distinct on (station_key,program_key) * from observations
+                where first_seen_utc<@p1 and event_id=4688 and channel='Security'
+                    and provider_name='Microsoft-Windows-Security-Auditing'
+                    and (station_key,program_key) in (select station_key,lower({{currentProgramKey}}) from observations
+                        where first_seen_utc>=@p1 and event_id=4688)
+                order by station_key,program_key,first_seen_utc,id
+            )
+            """;
+        const string deviceFirst = """
+            , previous_devices as (
+                select distinct on (station_key,lower(device_id)) * from observations
+                where first_seen_utc<@p1 and event_id=6416 and device_id is not null
+                    and channel='Security' and provider_name='Microsoft-Windows-Security-Auditing'
+                order by station_key,lower(device_id),first_seen_utc,id
+            )
+            """;
+        bool includeProgramFirst = (detailPart is null or "programs") && !logonsOnly;
+        bool includeDeviceFirst = (detailPart is null or "devices") && !logonsOnly;
+        string readObservations = highOnly ? "select * from observations\n" + FleetPresence(from < boundary) : $$"""
+            {{(includeProgramFirst ? programFirst : "")}}
+            {{(includeDeviceFirst ? deviceFirst : "")}}
+            select * from observations where first_seen_utc>=@p1
+            {{(includeProgramFirst ? "union all select * from first_process union all select * from first_program_starts" : "")}}
+            {{(includeDeviceFirst ? "union all select * from previous_devices" : "")}}
+            """;
         string sql = $$"""
             with {{fleetScope}} source as not materialized (
                 select {{ActivityColumns}}
                 from ({{sourceSql}}) scoped
             ),
-            activity_source as ({{activitySource}}){{programHistory}},
+            activity_source({{ActivityColumns}}) as ({{activitySource}}){{programHistory}},
             observations as materialized (
                 select event.station_key,event.id,nullif(summary_key,'') as summary_key,event_id,event.channel,provider_name,first_seen_utc,last_seen_utc,event_count,
                        case event_id when 4688 then nullif(btrim(fields->>'NewProcessName'),'-')
@@ -258,40 +401,19 @@ internal static partial class WorkstationActivityReader
                     offset 0
                 ) p
             )
-            {{(highOnly ? """
-            select * from observations
-            """ + "\n" + FleetPresence(from < boundary) : $$"""
-            , first_process as (
-                select distinct on (station_key) * from observations where first_seen_utc<@p1 and event_id=4688 and path is not null and path<>''
-                    and channel='Security' and provider_name='Microsoft-Windows-Security-Auditing'
-                order by station_key,first_seen_utc,id
-            ),
-            first_program_starts as (
-                select distinct on (station_key,program_key) * from observations
-                where first_seen_utc<@p1 and event_id=4688 and channel='Security'
-                    and provider_name='Microsoft-Windows-Security-Auditing'
-                    and (station_key,program_key) in (select station_key,lower({{currentProgramKey}}) from observations
-                        where first_seen_utc>=@p1 and event_id=4688)
-                order by station_key,program_key,first_seen_utc,id
-            ),
-            previous_devices as (
-                select distinct on (station_key,lower(device_id)) * from observations
-                where first_seen_utc<@p1 and event_id=6416 and device_id is not null
-                    and channel='Security' and provider_name='Microsoft-Windows-Security-Auditing'
-                order by station_key,lower(device_id),first_seen_utc,id
-            )
-            select * from observations where first_seen_utc>=@p1
-            union all select * from first_process
-            union all select * from first_program_starts
-            union all select * from previous_devices
-            """)}}
+            {{readObservations}}
             """;
 
         var histories = new Dictionary<string, List<StationObservation>>(StringComparer.Ordinal);
-        // The planner underestimates the filtered launch stream. Prefer hashing
-        // its groups instead of sorting the stream on disk in the detail transaction.
+        // Use the detail transaction's launch plan settings in the same command as the query.
         if (groupLaunches)
-            await Ws.Exec(db, "set local enable_sort=off", ct);
+            sql = (detailPart is null ? "set local enable_sort=off;" : """
+                set local enable_sort=off;
+                set local enable_partitionwise_aggregate=on;
+                set local parallel_setup_cost=0;
+                set local parallel_tuple_cost=0;
+                set local max_parallel_workers_per_gather=4;
+                """) + "\n" + sql;
         await using var command = Ws.Command(db, sql, args);
         await using (var reader = await command.ExecuteReaderAsync(ct))
             while (await reader.ReadAsync(ct))
@@ -300,11 +422,10 @@ internal static partial class WorkstationActivityReader
                 if (!histories.TryGetValue(key, out var history)) histories[key] = history = [];
                 history.Add(Observation(reader));
             }
-        var readable = highOnly ? histories.Keys.ToHashSet(StringComparer.Ordinal) : scope.Select(row => row.station_key).ToHashSet(StringComparer.Ordinal);
-        return stations.Where(station => readable.Contains(station.Text("station_id")!))
-            .ToDictionary(station => station.Text("station_id")!, station => WorkstationActivity.Rank(
-                histories.GetValueOrDefault(station.Text("station_id")!) ?? [], from, to,
-                station.Text("host_name") ?? station.Text("display_name") ?? ""));
+        if (!highOnly)
+            foreach (var row in scope)
+                histories.TryAdd(row.station_key, []);
+        return histories;
     }
 
     private static StationObservation Observation(NpgsqlDataReader row) =>

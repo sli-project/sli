@@ -558,6 +558,63 @@ it("keeps the station name while the card is pending and names a failed card", a
   expect(within(error).getByRole("button", { name: t("state.retry") })).toBeTruthy();
 });
 
+it("names the failed Programs tab while keeping the Logons and Hardware data available", async () => {
+  setLocale("en"); standShaped = true; withHardware = true; mount();
+  const fetchFixture = vi.mocked(fetch).getMockImplementation()!;
+  let failPrograms = true;
+  vi.mocked(fetch).mockImplementation(async (input, options) => {
+    const response = await fetchFixture(input, options);
+    if (!failPrograms || !String(input).includes("detail_part=activity")) return response;
+    const body: StationDetailResult = await response.json();
+    body.detail!.failed_parts = ["programs"];
+    body.detail!.activity!.programs = [];
+    return Response.json(body);
+  });
+  fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
+  fireEvent.click(await screen.findByRole("tab", { name: /^Programs/ }));
+  const error = await screen.findByRole("alert");
+  expect(error.textContent).toContain("Could not load programs for WS-WORKSPACE-001.");
+  expect(within(error).getByRole("button", { name: t("state.retry") })).toBeTruthy();
+  fireEvent.click(screen.getByRole("tab", { name: /^Logons/ }));
+  expect(await screen.findByText("USER-ПК\\user")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.click(screen.getByRole("tab", { name: "Hardware" }));
+  expect(await screen.findByText(/No hardware changes in the selected period/i)).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.click(screen.getByRole("tab", { name: "Programs" }));
+  failPrograms = false;
+  fireEvent.click(within(await screen.findByRole("alert")).getByRole("button", { name: t("state.retry") }));
+  expect(await screen.findByRole("button", { name: "bash.exe" })).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("requests the next Programs page and keeps the complete tab count", async () => {
+  setLocale("en"); mount();
+  const fetchFixture = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (input, options) => {
+    const response = await fetchFixture(input, options);
+    const url = new URL(String(input), window.location.origin);
+    if (url.searchParams.get("detail_part") !== "activity") return response;
+    const body = await response.json() as StationDetailResult;
+    const detail = body.detail!;
+    const template = detail.activity!.programs[0];
+    const start = url.searchParams.get("activity_page") === "programs:50" ? 50 : 0;
+    detail.activity_totals = { programs: 51 };
+    detail.activity!.programs = Array.from({ length: start ? 1 : 50 }, (_, index) => ({
+      ...template, name: `program-${start + index}.exe`,
+    }));
+    return Response.json(body);
+  });
+  fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Programs 51" }));
+  expect(await screen.findByRole("button", { name: "program-0.exe" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: t("table.next") }));
+  expect(await screen.findByRole("button", { name: "program-50.exe" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "program-0.exe" })).toBeNull();
+  expect(requests.some(url => url.searchParams.get("activity_page") === "programs:50"
+    && url.searchParams.get("activity_limit") === "50")).toBe(true);
+});
+
 it("omits missing firmware fields and dates the hardware inventory without an empty change table", async () => {
   standShaped = true; withHardware = true; setLocale("ru"); mount();
   fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
