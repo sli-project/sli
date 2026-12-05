@@ -323,7 +323,7 @@ def operation_lock(root):
         os.close(descriptor)
 
 
-def save_recovery(root, manifest, manifest_digest):
+def save_recovery(root, manifest, manifest_digest, *, recovery_root=None):
     """Freeze code and unit definitions before the next package can unpack.
 
     The versioned runtime stays at its build prefix, protected by the rollback
@@ -331,12 +331,13 @@ def save_recovery(root, manifest, manifest_digest):
     """
     from deploy.linux import backup, native_backup as native, native_install as install, operation_wait
 
-    destination = RECOVERY / root.name
-    ensure_directory(RECOVERY, 0o700)
+    recovery_root = RECOVERY if recovery_root is None else recovery_root
+    destination = recovery_root / root.name
+    ensure_directory(recovery_root, 0o700)
     ensure_directory(destination, 0o700)
     seal = destination / 'recovery.json'
     if seal.exists():
-        verify_recovery(root.name)
+        verify_recovery(root.name, recovery_root=recovery_root)
         return
     require(not (destination / 'release').exists(), 'native_recovery_incomplete')
     native.copy_private(root, destination / 'release')
@@ -372,14 +373,14 @@ def save_recovery(root, manifest, manifest_digest):
                                                           check=operation_wait.InventoryProgress())}
     install.atomic(seal, value)
     sync_tree(destination)
-    verify_recovery(root.name)
+    verify_recovery(root.name, recovery_root=recovery_root)
 
 
-def verify_recovery(release):
+def verify_recovery(release, *, recovery_root=None):
     from deploy.linux import backup, native_install as install, operation_wait
 
     require(re.fullmatch(r'[a-z0-9][a-z0-9.+-]{0,63}', release))
-    root = RECOVERY / release
+    root = (RECOVERY if recovery_root is None else recovery_root) / release
     value = json.loads(install.trusted(root / 'recovery.json'))
     require(value.get('schema_version') == 1 and value.get('release') == release)
     cleanup_bytecode(root, value['content_checksums'])
@@ -1453,11 +1454,15 @@ def restore_checkpoint(journal, *, committed_source=None):
         journal.write()
 
 
-def switch(root, manifest, manifest_digest, previous_receipt_path=None):
+def switch(root, manifest, manifest_digest, previous_receipt_path=None, *, allow_uninstalled=False):
     from deploy.linux import native_install as install
 
     installed_path = install.STATE / 'installed.json'
-    receipt = json.loads(install.trusted(previous_receipt_path or installed_path))
+    receipt_path = previous_receipt_path or installed_path
+    if allow_uninstalled and previous_receipt_path is None and not (receipt_path.exists() or receipt_path.is_symlink()):
+        receipt = {}
+    else:
+        receipt = json.loads(install.trusted(receipt_path))
     installed_at = (receipt.get('installed_at_utc') if receipt.get('release') == str(root)
                     else datetime.now(timezone.utc).isoformat())
     temporary = install.CURRENT.with_name('.upgrade-current')

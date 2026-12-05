@@ -631,6 +631,82 @@ def test_s5_restore(tmp_path, monkeypatch, tampered):
     assert (transaction / "journal.json").exists()
 
 
+def test_s5_restore_clean_native_worker_can_read(tmp_path, monkeypatch, postgres):
+    import psycopg
+    from psycopg import sql
+
+    from deploy.linux import native_restore, native_worker_accounts
+
+    def bootstrap_cluster(cluster):
+        result = cluster('create role sli_migration login noinherit; create role adlog_user login noinherit; '
+                         'create database sli owner sli_migration; revoke all on database sli from public;')
+        assert result.returncode == 0
+
+    def cli(tool, *arguments):
+        executable = postgres.tools / (tool + ('.exe' if os.name == 'nt' else ''))
+        result = subprocess.run([str(executable), '--no-password', '--host=127.0.0.1',
+                                 f'--port={postgres.port}', '--username=postgres', *arguments],
+                                capture_output=True, timeout=60, check=False)
+        assert result.returncode == 0, f'{tool} failed (exit {result.returncode})'
+
+    bootstrap_cluster(postgres)
+    with psycopg.connect(host='127.0.0.1', port=postgres.port, dbname='sli',
+                         user='postgres', autocommit=True) as source:
+        for _, role, _ in native_worker_accounts.WORKER_LOGINS:
+            source.execute(sql.SQL('create role {}').format(sql.Identifier(role)))
+        source.execute('create table schema_migrations(version integer); insert into schema_migrations values (1); '
+                       'create table report_producer_principals(principal_oid oid, principal_name name); '
+                       'create table restore_probe(value integer); insert into restore_probe values (42); '
+                       'grant select on restore_probe to adlog_notification_worker; '
+                       'grant connect on database sli to adlog_user;')
+    archive = tmp_path / 'archive'
+    archive.mkdir()
+    cli('pg_dump', '--format=directory', '--dbname=sli', '--file=' + str(archive / 'postgres'))
+    cli('pg_dumpall', '--roles-only', '--no-role-passwords', '--file=' + str(archive / 'roles.sql'))
+    manifest = {'migration_ledger_max_version': 1,
+                'components': {'postgres': {'row_counts': {'restore_probe': 1}, 'roles_file': 'roles.sql'}}}
+    fixture_password = tmp_path / 'generated-password'
+    fixture_password.write_text(secrets.token_urlsafe(32), encoding='ascii')
+    monkeypatch.setattr(backup, 'helper_temporary_root', lambda: None)
+    monkeypatch.setattr(backup, 'row_counts', lambda connection: {'restore_probe': connection.execute(
+        'select count(*) from restore_probe').fetchone()[0]})
+    monkeypatch.setattr(native_restore.operation_wait, 'history_path', lambda: None)
+    monkeypatch.setattr(native_restore.sli_secrets, 'tls_rollover_pending', lambda *args: False)
+    monkeypatch.setattr(native, 'DATA', tmp_path / 'data')
+    monkeypatch.setattr(restore_existing, 'restore_files', lambda *args, **kwargs: None)
+    monkeypatch.setattr(install, 'command', lambda *args, **kwargs: None)
+    if os.name == 'nt':
+        launch = subprocess.Popen
+        system_root = os.environ['SystemRoot']
+
+        def windows_process(argv, **kwargs):
+            if 'env' in kwargs:
+                kwargs['env'] = {**kwargs['env'], 'SystemRoot': system_root}
+            return launch(argv, **kwargs)
+
+        monkeypatch.setattr(subprocess, 'Popen', windows_process)
+
+    with private_postgres(tmp_path / 'target') as target:
+        bootstrap_cluster(target)
+        env = {'PATH': str(target.tools) + os.pathsep + os.environ.get('PATH', ''),
+               'SLI_DEPLOYMENT_MODE': 'native', 'SLI_PG_PORT': str(target.port),
+               'SLI_PG_ADMIN_PASSWORD_FILE': str(fixture_password),
+               **{setting + '_FILE': str(fixture_password) for _, _, setting in native_worker_accounts.WORKER_LOGINS}}
+        monkeypatch.setattr(native, 'settings', lambda: env)
+
+        def configure_workers(_):
+            with native.environment(env), backup.pg_passfile() as passfile:
+                with backup.pg_connect(passfile, autocommit=True) as connection:
+                    native_worker_accounts.configure_worker_logins(connection)
+
+        monkeypatch.setattr(runtime, 'configure', configure_workers)
+        journal = SimpleNamespace(value={'fresh': True}, write=lambda: None)
+        native_restore.apply_data(archive, manifest, {}, {}, {}, journal)
+        with psycopg.connect(host='127.0.0.1', port=target.port, dbname='sli',
+                             user='sli_notification_login') as worker:
+            assert worker.execute('select value from restore_probe').fetchall() == [(42,)]
+
+
 def test_s5_restore_real_postgres_before_payload_retention(tmp_path, monkeypatch, postgres):
     """A pre-351 directory backup recovers real rows, roles and partition data.
 
