@@ -9,7 +9,7 @@ export function daysLabel(days: number) {
   });
 }
 
-export function diskForecast(days: number | null | undefined, scale: number) {
+export function diskForecast(days: number | null | undefined) {
   if (typeof days !== "number" || !Number.isFinite(days) || days < 0) return null;
-  return Number((days * scale).toFixed(1));
+  return Number(days.toFixed(1));
 }

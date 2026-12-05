@@ -124,6 +124,22 @@ it("keeps both context links free of adjacent dash text", async () => {
   }
 });
 
+it("localizes known diagnostic results and preserves other observations", async () => {
+  setLocale("ru");
+  vi.mocked(api.homePeriod).mockResolvedValue({
+    ...example,
+    weak_spots: { failed: [], items: ["failed", "passed", "1722"].map((actual, i) => ({
+      ...example.weak_spots.items[0], id: String(i), name: `Check ${i + 1}`, actual,
+    })) },
+  });
+  show();
+  const table = within(await screen.findByRole("table", { name: t("home.weakSpots") }));
+  for (const [name, observation] of [["Check 1", /^Сбой ·/], ["Check 2", /^Пройдено ·/], ["Check 3", /^1722 ·/]] as const) {
+    const row = within(table.getByRole("row", { name: new RegExp(name) }));
+    expect(row.getByRole("cell", { name: observation })).toBeTruthy();
+  }
+});
+
 it("filters the open queue from a severity counter", async () => {
   show();
   fireEvent.click(await screen.findByRole("button", { name: "Chart bar" }));

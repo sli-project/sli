@@ -27,17 +27,17 @@ const retentionQuery = ["storage-retention"] as const;
 const storageQuery = ["operations-storage"] as const;
 const validNumber = (value: string, min: number, max: number) => /^[0-9]+$/.test(value) && Number(value) >= min && Number(value) <= max;
 
-function DiskTable({ storage, scale }: { storage: StorageOverview["storage"]; scale: number }) {
+function DiskTable({ storage }: { storage: StorageOverview["storage"] }) {
   const database = storage.places?.find(row => row.place === "database");
   const inbox = storage.places?.find(row => row.place === "inbox");
   const rows = [
     { label: t("operations.disk.database"), path: database?.path ?? storage.postgres_volume?.mount_point,
       bytes: database?.sli_bytes ?? storage.footprint?.components?.find(row => row.key === "postgres_database")?.bytes,
       free: database?.free_bytes ?? storage.postgres_volume?.free_bytes, total: database?.total_bytes,
-      days: diskForecast(database?.forecast_days ?? storage.postgres_volume_forecast_days, scale) },
+      days: diskForecast(database?.forecast_days ?? storage.postgres_volume_forecast_days) },
     { label: t("operations.disk.inbox"), path: inbox?.path, bytes: inbox?.sli_bytes,
       free: inbox?.free_bytes ?? storage.disk_pressure?.disk?.free_bytes, total: inbox?.total_bytes,
-      days: diskForecast(inbox?.forecast_days, scale) },
+      days: diskForecast(inbox?.forecast_days) },
   ];
   const formatBytes = (value: number | null | undefined) => formatByteSize(value) ?? EMPTY_VALUE;
   const columns: TableColumn<typeof rows[number]>[] = [
@@ -98,11 +98,10 @@ function OperationsContent() {
     && (!backupChanged || (!!backupFields?.revision && !badPath && !badTime && !badCopies));
   const oldEvent = Number(base[eventKey]);
   const nextEvent = Number(current(eventKey));
-  const scale = changed.includes(eventKey) && oldEvent > 0 && validRetention(retentionRows[0]) ? oldEvent / nextEvent : 1;
   const inbox = storage.data?.storage.places?.find(row => row.place === "inbox");
   const database = storage.data?.storage.places?.find(row => row.place === "database");
-  const estimate = diskForecast(inbox?.forecast_days, scale);
-  const forecast = estimate === null ? diskForecast(database?.forecast_days ?? storage.data?.storage.postgres_volume_forecast_days, scale) : estimate;
+  const estimate = diskForecast(inbox?.forecast_days);
+  const forecast = estimate ?? diskForecast(database?.forecast_days ?? storage.data?.storage.postgres_volume_forecast_days);
   const forecastPath = estimate === null ? database?.path : inbox?.mount_point ?? inbox?.path;
   const eventChanged = changed.includes(eventKey) && nextEvent !== oldEvent;
   const historyShortened = changed.includes(historyKey) && Number(current(historyKey)) < Number(base[historyKey]);
@@ -193,7 +192,7 @@ function OperationsContent() {
     <form className="sli-ds-form sli-ds-form__bounded" onSubmit={submit} noValidate>
       {storage.isLoading ? <StateView state="loading" skeleton="table"/> : storage.isError ? <p role="alert">
         {t("operations.page.unavailable")} <Button onClick={() => void storage.refetch()}>{t("state.retry")}</Button>
-      </p> : storage.data ? <DiskTable storage={storage.data.storage} scale={scale}/> : null}
+      </p> : storage.data ? <DiskTable storage={storage.data.storage}/> : null}
       <section id="history-retention" className="sli-ds-home-section sli-ds-form__fit-table">
         <h2 id="storage-history" className="sli-ds-section-title">{t("operations.retention.title")}</h2>
         {retention.isLoading ? <StateView state="loading" skeleton="table"/> : retention.isError ? <p role="alert">
@@ -201,7 +200,7 @@ function OperationsContent() {
         </p> : retention.data ? <DataTable columns={columns} rows={rows} rowKey={row => row.key}
           labelledBy="storage-history" showFooter={false} stickyHeader={false} showEmptyColumns/> : null}
       </section>
-      <BackupSettingsSection canEdit={canEdit} saving={save.isPending} query={backup}
+      <BackupSettingsSection canEdit={canEdit} saving={save.isPending} dirty={backupChanged} query={backup}
         fields={{ path: current("path"), time: current("time"), copies: current("copies"), enabled: scheduled }}
         onChange={edit} invalidField={failure?.field ?? (backupChanged
           ? badPath ? "path" : badTime ? "time" : badCopies ? "copies" : undefined : undefined)}/>

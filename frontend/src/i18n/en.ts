@@ -5387,6 +5387,7 @@ export const en: Record<MessageKey, string> = {
   "reports.states.stage.projection": "Result preparation",
   "reports.states.stage.baseline": "Comparison baseline",
   "reports.values.passed": "Passed",
+  "reports.values.failed": "Failed",
   "reports.values.require_signing": "Required",
   "reports.values.not_required": "Optional",
   "reports.values.never": "Never",

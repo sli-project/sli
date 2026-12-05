@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { chooseOption } from "../../../tests/select-option";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from "@tanstack/react-router";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
@@ -121,15 +122,43 @@ beforeEach(() => {
   }));
 });
 afterEach(() => { history.replaceState(null, "", location.pathname); cleanup(); client?.clear(); setLocale("ru"); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
-function mount(pluginId = "sli.ad") {
+function mount(pluginId = "sli.ad", search = location.search) {
   client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  render(<QueryClientProvider client={client}><PluginPage pluginId={pluginId} title={pluginId === "sli.ad" ? "Active Directory" : pluginId}/></QueryClientProvider>);
+  const routeTree = createRootRoute({
+    component: () => <PluginPage pluginId={pluginId} title={pluginId === "sli.ad" ? "Active Directory" : pluginId}/>,
+  });
+  const router = createRouter({ routeTree, history: createMemoryHistory({ initialEntries: ["/" + search] }) });
+  const view = render(<QueryClientProvider client={client}><RouterProvider router={router}/></QueryClientProvider>);
+  return { router, unmount: view.unmount };
 }
 async function openSettings() {
   fireEvent.click(await screen.findByRole("tab", { name: t("pluginPage.tab.checks") }));
   return screen.findByRole("spinbutton", { name: t("plugins.sli.ad.settings.ad.inactivity_days.label") });
 }
 const writes = () => requests.filter((request) => request.method === "PUT");
+
+it("keeps the domain and restores plugin tabs through history and copied URLs", async () => {
+  const { router, unmount } = mount("sli.ad", "?domain=7&tab=overview");
+  expect(await screen.findByRole("tab", { name: t("pluginPage.tab.overview"), selected: true })).toBeTruthy();
+  fireEvent.click(screen.getByRole("tab", { name: t("pluginPage.tab.reports") }));
+  await screen.findByRole("tab", { name: t("pluginPage.tab.reports"), selected: true });
+  const copiedSearch = router.state.location.searchStr;
+  expect(Object.fromEntries(new URLSearchParams(copiedSearch))).toEqual({ domain: "7", tab: "reports" });
+
+  router.history.back();
+  await screen.findByRole("tab", { name: t("pluginPage.tab.overview"), selected: true });
+  router.history.forward();
+  await screen.findByRole("tab", { name: t("pluginPage.tab.reports"), selected: true });
+
+  unmount();
+  mount("sli.ad", copiedSearch);
+  expect(await screen.findByRole("tab", { name: t("pluginPage.tab.reports"), selected: true })).toBeTruthy();
+});
+
+it("falls back to the first visible plugin tab for an unknown tab", async () => {
+  mount("sli.ad", "?tab=unrecognized");
+  expect(await screen.findByRole("tab", { name: t("pluginPage.tab.overview"), selected: true })).toBeTruthy();
+});
 
 it.each(["settings", "rules", "checks"])("opens Checks from ?tab=%s", async (tab) => {
   history.replaceState(null, "", `?tab=${tab}`);
