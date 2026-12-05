@@ -49,7 +49,7 @@ it("separates channel configuration from recorded attempts and deliveries", asyn
   const state = (await within(row).findByText("Не подключён")).closest("td")!;
   expect(within(table).queryByRole("columnheader", { name: "Куда" })).toBeNull();
   expect(within(row).queryByText("Не подтверждена")).toBeNull();
-  expect(within(row).getByRole("cell", { name: "Принятых доставок нет" })).toBeTruthy();
+  expect(within(row).getByRole("cell", { name: "—" })).toBeTruthy();
   expect(state.querySelectorAll("div, .sli-ds-badge")).toHaveLength(0);
   expect(row.textContent).not.toMatch(/Токен не задан|Чат не подключён/);
   expect(row.querySelector('use[href="#i-send"]')).toBeTruthy();
@@ -107,5 +107,5 @@ it.each(["ru", "en"] as const)("keeps configured channels separate from an old f
   const cells = within(row).getAllByRole("cell");
   expect(cells[2].textContent).toMatch(/2026.*9:01|09:01/);
   expect(cells[2].textContent).toContain(t("reports.v2.notifications.deliveries.columns.result_code.labels.telegram_chat_denied"));
-  expect(cells[3].textContent).toBe(t("notify.noAcceptedDelivery"));
+  expect(cells[3].textContent).toBe("—");
 });

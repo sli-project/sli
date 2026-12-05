@@ -571,10 +571,10 @@ button.sli-ds-activity__day:hover, button.sli-ds-activity__day:focus-visible { o
 .sli-ds-switch[data-focus-visible] .sli-ds-switch__track { outline: 2px solid var(--sli-accent); outline-offset: 2px; }
 .sli-ds-switch[data-disabled] { color: var(--sli-text-muted); cursor: default; }
 .sli-ds-switch[data-disabled][data-selected] .sli-ds-switch__track { background: var(--sli-text-muted); border-color: var(--sli-text-muted); }
-.sli-ds-form__checks { display: grid; grid-auto-rows: 1fr; border: 1px solid var(--sli-border); border-radius: var(--sli-radius-md); background: var(--sli-surface-1); }
-.sli-ds-form__check { display: grid; grid-template-columns: minmax(0, 1fr) calc(var(--sli-space-10) * 3) minmax(0, var(--sli-field-min-width)) max-content; align-items: center; gap: var(--sli-space-3); min-height: var(--sli-space-10); padding: var(--sli-space-1) var(--sli-space-2); }
+.sli-ds-form__checks { display: grid; grid-template-columns: minmax(0, 1fr) fit-content(calc(var(--sli-space-10) * 3)) max-content max-content; gap: 0 var(--sli-space-3); border: 1px solid var(--sli-border); border-radius: var(--sli-radius-md); background: var(--sli-surface-1); }
+.sli-ds-form__check { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; min-height: var(--sli-space-10); padding: var(--sli-space-1) var(--sli-space-2); }
 .sli-ds-form__check + .sli-ds-form__check { border-top: 1px solid var(--sli-row-separator); }
-.sli-ds-form__check [role="switch"] { justify-self: end; }
+.sli-ds-form__check > :last-child { justify-self: end; }
 .sli-ds-form__inline-number { display: inline-flex; width: calc(var(--sli-space-8) * 2); min-width: 0; vertical-align: middle; }
 .sli-ds-form__inline-number input { text-align: center; }
 .sli-ds-form__resets { display: flex; flex-wrap: wrap; column-gap: var(--sli-space-1); }
@@ -587,7 +587,7 @@ button.sli-ds-activity__day:hover, button.sli-ds-activity__day:focus-visible { o
 .sli-ds-form__fields[data-module-disabled] input { color: inherit; }
 .sli-ds-form__save-bar [role="alert"] { margin-block-end: var(--sli-space-2); }
 @media (max-width: 1120px) {
-  .sli-ds-form__check { grid-template-columns: minmax(0, 1fr) max-content; }
+  .sli-ds-form__checks { grid-template-columns: minmax(0, 1fr) max-content; }
   .sli-ds-form__check > :first-child { grid-row: 1; grid-column: 1; }
   .sli-ds-form__check > :nth-child(2) { grid-row: 2; grid-column: 2; }
   .sli-ds-form__check > :nth-child(3) { grid-row: 2; grid-column: 1; }

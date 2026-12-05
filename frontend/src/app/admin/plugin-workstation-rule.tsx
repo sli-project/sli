@@ -7,8 +7,8 @@ import { Checkbox } from "../../design-system/Checkbox";
 import { Select } from "../../design-system/Select";
 import { t, type MessageKey } from "../../i18n";
 import { EMPTY_VALUE } from "../../shared/format";
-import { initialSetting, scheduleLabel, schemaTypes, validSetting, workstationLogonPolicy } from "./plugin-settings-model";
-import { weekdays, type WorkingTime } from "./working-time";
+import { initialSetting, schemaTypes, validSetting, workstationLogonPolicy } from "./plugin-settings-model";
+import { weekdays } from "./working-time";
 
 const text = (key: string | undefined, fallback: string) => key ? t(key as MessageKey) : fallback;
 const serialized = (value: unknown) => JSON.stringify(value);
@@ -20,13 +20,9 @@ export function WorkstationRule({ node, value, disabled, onChange }: {
   const id = useId();
   const label = t("plugins.sli.workstations.rules.C07.name");
   const policy = workstationLogonPolicy(value);
-  const schedule = policy?.policies.length === 1
-    ? policy.policies[0] as Pick<WorkingTime, "weekdays" | "start" | "end"> : undefined;
   const editor = { ...node, required: ["policies"], properties: { policies: node.properties!.policies } };
   return <>
-    {label} <Button variant="ghost" aria-label={t("pluginPage.checks.signInHours")} disabled={disabled} onClick={() => setOpen(true)}>
-      {schedule?.weekdays?.length && schedule.start && schedule.end ? scheduleLabel(schedule) : t("pluginPage.checks.signInHours")}
-    </Button>
+    {disabled ? label : <Button variant="ghost" onClick={() => setOpen(true)}>{label}</Button>}
     {open && !disabled ? <DetailDrawer open title={label} onClose={() => setOpen(false)}>
       <div className="sli-ds-form">
         <ValueEditor node={editor} value={value} label={label} id={id} onChange={next => {
