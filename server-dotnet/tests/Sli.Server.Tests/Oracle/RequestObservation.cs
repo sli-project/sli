@@ -14,7 +14,11 @@ internal sealed class RequestObservation(SqlPostgresFixture fixture, long[] sess
         ["public.sli_ad_credential_audit", "public.sli_agent_gpo_plan_audit", "public.storage_v2_shadow_results"];
     internal sealed record Fingerprint(long Rows, string Sha256);
     internal sealed record Snapshot(DateTime ClockStart, DateTime ClockEnd, JsonObject Auth,
-        SortedDictionary<string, Fingerprint> Tables);
+        SortedDictionary<string, Fingerprint> Tables)
+    {
+        // JSON deserialization builds a culture-sorted dictionary; keep the ordinal order of the original.
+        public SortedDictionary<string, Fingerprint> Tables { get; init; } = new(Tables, StringComparer.Ordinal);
+    }
     internal sealed record HttpResult(int Status, string BodyBase64, KeyValuePair<string, string[]>[] Headers,
         string[] Normalizations);
     internal sealed record Observation(string CaseId, string Kind, Snapshot Before, Snapshot After, HttpResult? Http);
