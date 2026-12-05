@@ -990,7 +990,7 @@ def reuse_existing(candidate):
         previous, _ = preflight()
         if previous == root:
             # Same release retry repeats acceptance only, never bootstrap or SQL.
-            install.configure_guarded(candidate)
+            install.configure_guarded(candidate, operation_locked=True)
             return
     version = package_metadata(root)['version']
     for path in TRANSACTIONS.iterdir():
@@ -1614,8 +1614,9 @@ def restore_agents_unit(recovery):
 def refresh_server_certificate():
     from deploy.linux import native_install as install
 
-    if install.refresh_tls() == 'legacy':
-        print(install.LEGACY_TLS_NOTICE, flush=True)
+    # The coordinator holds the backup operation lock and has fenced the API.
+    if install.refresh_tls() == 'staged':
+        print(install.TLS_ROLLOVER_NOTICE, flush=True)
 
 
 def activate(journal, candidate):
@@ -1851,10 +1852,9 @@ def configure_package(release, version):
                              coordinator_sha256=hashlib.sha256(install.trusted(script)).hexdigest())
         journal.write()
     if run_service('configure-package', journal.path.name, [release, version]):
-        # The child writes to its journal. Also surface the legacy notice to APT.
-        key = install.OFFLINE_CA_DIRECTORY / 'tls_ca_key'
-        if not key.exists() and not key.is_symlink():
-            print(install.LEGACY_TLS_NOTICE, flush=True)
+        # The child writes to its journal. Also surface the rollover notice to APT.
+        if (install.SECRETS / 'tls_ca_next').exists():
+            print(install.TLS_ROLLOVER_NOTICE, flush=True)
         return
     with operation_lock(native.ROOT):
         try:

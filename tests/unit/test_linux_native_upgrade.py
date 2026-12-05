@@ -639,6 +639,7 @@ def activation(operation, monkeypatch, tmp_path):
     monkeypatch.setattr(runtime, 'configuration', lambda: {})
     monkeypatch.setattr(runtime, 'configure', lambda config: operation.events.append('units-configured'))
     monkeypatch.setattr(upgrade, 'configure_candidate', lambda *args: operation.events.append('units-configured'))
+    monkeypatch.setattr(upgrade, 'refresh_server_certificate', lambda: None)
     monkeypatch.setattr(upgrade, 'restore_helpers', lambda *args: operation.events.append('helpers-restored'))
     monkeypatch.setattr(upgrade, 'retained_runtime', lambda path: runtime, raising=False)
     monkeypatch.setattr(upgrade, 'switch', lambda root, *args: operation.events.append('switch-' + root.name))
@@ -1282,7 +1283,7 @@ def test_start_checked_resets_only_selected_service_instances(monkeypatch):
 
 def test_same_release_configure_checks_package_version(activation, monkeypatch):
     calls = []
-    monkeypatch.setattr(install, 'configure', lambda release: calls.append(release))
+    monkeypatch.setattr(install, 'configure', lambda release, **_: calls.append(release))
     upgrade.configure_package('old', '1.0-1~deb13')
     assert calls == ['old']
     with pytest.raises(RuntimeError, match='package_mismatch'):

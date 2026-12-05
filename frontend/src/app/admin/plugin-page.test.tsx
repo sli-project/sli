@@ -568,6 +568,23 @@ it("disables and re-enables the workstation rule without removing its configured
     value: { version: 7, enabled: true, policies: [{ ...schedule, end: "19:00" }] } });
 });
 
+it("keeps the workstation rule off until enabled with the shared hours", async () => {
+  settings = { plugin_id: "sli.workstations", schema: workstations.settings as unknown as SettingsSchema,
+    rules: workstations.rules, sources: {}, values: { "workstations.logon_policy": null } };
+  mount("sli.workstations");
+  fireEvent.click(await screen.findByRole("tab", { name: "Проверки" }));
+  const toggle = await screen.findByRole("switch", { name: "Вход вне разрешённого времени", checked: false });
+  const hours = await screen.findByRole("link", { name: /09:00–18:00/ });
+  expect(hours.getAttribute("href")).toBe("/app/settings#working-time");
+  expect(writes()).toHaveLength(0);
+  await userEvent.click(toggle);
+  await userEvent.click(screen.getByRole("button", { name: t("platformSettings.save") }));
+  await screen.findByText(/Сохранено в/);
+  expect(writes().at(-1)?.body).toEqual({
+    key: "workstations.logon_policy", value: { version: 1, enabled: true, policies: [] },
+  });
+});
+
 it("shows a safe validation refusal and preserves the unsaved edit", async () => {
   rejectKey = "ad.inactivity_days";
   mount(); const input = await openSettings(); fireEvent.change(input, { target: { value: "123" } });

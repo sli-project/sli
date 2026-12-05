@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Configuration;
+using Sli.Server.Agents.FileAudit;
 using Sli.Server.Auth;
 using Sli.Server.InstallationSetup;
 using Xunit;
@@ -116,11 +117,57 @@ public sealed class InstallationContractTests
 
         Assert.Equal(200, (await f.SendAsync("POST", $"{path}/{key}", """{"value":"null"}""")).Status);
         var cleared = (await f.SendAsync("GET", path)).Body["items"]!.AsArray().Single(item => T(item!["key"]) == key)!;
-        Assert.Equal("null", T(cleared["value"]));
+        Assert.Equal("default", T(cleared["source"]));
+        Assert.Equal("09:00", T(O(T(cleared["value"]))["start"]));
         var audit = f.Database.Calls.Last(call => call.Sql.Contains("insert into access_audit_v4", StringComparison.Ordinal));
         var change = O(Assert.IsType<string>(audit.Args[5]))["changes"]![0]!.AsObject();
         Assert.Equal("09:00", T(change["previous"]!["start"]));
         Assert.Null(change["value"]);
+    }
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" null ")]
+    public async Task FileWritesUseDefaultWorkingHoursUntilAnAdministratorSavesThem(string? storedValue)
+    {
+        const string key = "security.working_time";
+        await using var f = new InstallationFixture();
+        f.Database.Settings["server.timezone"] = "Asia/Bangkok";
+        if (storedValue is not null) f.Database.Settings[key] = storedValue;
+        await f.StartAsync();
+
+        async Task<string[]> Findings()
+        {
+            var settings = await f.SendAsync("GET", "/api/v1/platform-settings");
+            Assert.Equal(200, settings.Status);
+            var item = settings.Body["items"]!.AsArray().Single(row => T(row!["key"]) == key)!;
+            var calendar = O(T(item["value"]));
+            Assert.Equal("Asia/Bangkok", T(calendar["timezone"]));
+            JsonObject Action(string id, string utc) => new()
+            {
+                ["action_id"] = id, ["agent_id"] = "agent", ["source_instance_id"] = "source",
+                ["collection_scope_id"] = "scope", ["subject_sid"] = "S-1-5-21-100000001-200000002-300000003-1001",
+                ["operation"] = "write", ["outcome"] = "success", ["evidence"] = new JsonArray("evidence"),
+                ["path"] = @"C:\synthetic\file.txt", ["object_type"] = "file",
+                ["correlation_state"] = "complete", ["observed_at"] = utc,
+            };
+            var actions = new JsonArray(Action("saturday", "2026-12-05T05:00:00Z"),
+                Action("monday-evening", "2026-12-07T13:00:00Z"), Action("monday-morning", "2026-12-07T03:00:00Z"));
+            var policy = O("""{"roots":[{"collection_scope_id":"scope","path":"C:\\synthetic","important":true}],"service_account_exclusions":[],"mass_operation_files":10,"mass_operation_seconds":300}""");
+            return FileAuditActivityRules.Evaluate(actions, policy, "agent", "source", [], calendar).Results
+                .Where(row => T(row!["rule_code"]) == "file-audit.out-of-hours")
+                .Select(row => T(row!["action_ids"]![0])).Order().ToArray();
+        }
+
+        Assert.Equal(new[] { "monday-evening", "saturday" }, await Findings());
+        var custom = O(Calendar);
+        custom["timezone"] = "Asia/Bangkok";
+        custom["weekdays"] = new JsonArray(0, 5);
+        custom["start"] = "11:00";
+        custom["end"] = "21:00";
+        Assert.Equal(200, (await f.SendAsync("POST", $"/api/v1/platform-settings/{key}",
+            new JsonObject { ["value"] = custom.ToJsonString() }.ToJsonString())).Status);
+        Assert.Equal(new[] { "monday-morning" }, await Findings());
     }
     [Fact]
     public void CalendarAndPolicyAreCanonicalAndVersionsCannotBeReused()

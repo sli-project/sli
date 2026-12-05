@@ -899,6 +899,7 @@ def reuse_transaction(preparation, tmp_path, monkeypatch):
     monkeypatch.setattr(install, 'wait_health', lambda: pytest.fail('removed application is stopped'))
     monkeypatch.setattr(upgrade, 'verify_recovery', lambda release: (tmp_path / 'recovery/old', {}))
     monkeypatch.setattr(upgrade, 'configure_candidate', lambda *a: preparation.events.append('candidate-units'))
+    monkeypatch.setattr(install, 'refresh_tls', lambda: preparation.events.append('stage-tls') or 'staged')
     monkeypatch.setattr(upgrade, 'testing_units', lambda tx=None: None)
     monkeypatch.setattr(upgrade, 'start_checked', lambda *args: preparation.events.append('acceptance'))
     monkeypatch.setattr(install, 'preserve_recovery', lambda *a: preparation.events.append('save-recovery'))
@@ -937,7 +938,8 @@ def test_reuse_runs_normal_checkpoint_migration_acceptance_commit(reuse_transact
     assert journal.value['coordinator_release'] == 'new'
     assert events.index('stop-writers') < events.index('new-ready') < events.index('fence') < events.index('capture')
     migration = next(i for i, item in enumerate(events) if isinstance(item, list) and 'migrate' in item)
-    assert events.index('capture') < migration < events.index('candidate-units') < events.index('acceptance')
+    assert events.index('capture') < migration < events.index('candidate-units') < events.index('stage-tls')
+    assert events.index('stage-tls') < events.index('switch-new') < events.index('acceptance')
     assert events.index('acceptance') < events.index('save-recovery')
     assert not any(isinstance(item, list) and ('ensure' in item or 'sli-bootstrap-pg.service' in item)
                    for item in events)
@@ -946,9 +948,11 @@ def test_reuse_runs_normal_checkpoint_migration_acceptance_commit(reuse_transact
     assert {path.name for path in recovery_copies.iterdir()} == {'new', 'old', 'preceding'}
     output = capsys.readouterr().out
     assert 'older' in output and 'oldest' in output and 'size_bytes' in output
-    monkeypatch.setattr(install, 'configure_guarded', lambda release: events.append('repeat-acceptance'))
+    assert install.TLS_ROLLOVER_NOTICE in output
+    monkeypatch.setattr(install, 'configure_guarded',
+                        lambda release, *, operation_locked: events.append(('repeat-acceptance', operation_locked)))
     upgrade.reuse_existing('new')
-    assert events.count('capture') == 1 and events[-1] == 'repeat-acceptance'
+    assert events.count('capture') == 1 and events[-1] == ('repeat-acceptance', True)
 
 
 def test_reuse_failed_acceptance_restores_checkpoint_and_previous_release(reuse_transaction, monkeypatch, recovery_copies):
