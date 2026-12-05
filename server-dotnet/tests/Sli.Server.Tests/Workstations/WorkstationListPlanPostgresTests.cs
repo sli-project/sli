@@ -153,6 +153,7 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var sample = await NativeWorkstationsReportFixture.SeedAsync(owner, ct, count: 2);
         var to = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-2), TimeSpan.Zero);
+        var reportTo = to.AddHours(1);
         var from = to.AddDays(-7);
         var historyStart = to.AddDays(-10);
         var boundary = to.AddDays(-2);
@@ -184,8 +185,8 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
                 (5,interval '-80 minutes','D:\Temp\v1.3\example.exe',null),
                 (6,interval '-3 days','D:\Temp\old\example.exe','signed'),
                 (7,interval '-10 minutes','D:\Temp\old\example.exe','unsigned'),
-                (8,interval '-1 hour','D:\Temp\other\example.exe','unsigned'),
-                (9,interval '-24 hours','D:\Temp\edge.exe','unsigned'),
+                (8,interval '15 minutes','D:\Temp\other\example.exe','unsigned'),
+                (9,interval '-23 hours','D:\Temp\edge.exe','unsigned'),
                 (10,interval '-15 minutes','D:\Temp\edge.exe','unsigned'),
                 (11,interval '-1 hour','D:\Temp\signed\example.exe','signed')
             ) launch(id,age,path,signature);
@@ -204,7 +205,7 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
             """, ct, historyStart, to, sample.Number("domain_id"), sample.Text("host_name"), method);
 
         string query = "?period=custom&from=" + Uri.EscapeDataString(from.ToString("O"))
-            + "&to=" + Uri.EscapeDataString(to.ToString("O")) + "&limit=50";
+            + "&to=" + Uri.EscapeDataString(reportTo.ToString("O")) + "&limit=50";
         var context = WorkstationWorkspaceTests.Context(query);
         await using (var db = await fixture.Pg.OpenAsync(ct))
         {
@@ -224,8 +225,8 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
             {
                 Assert.Equal("writable_program", fact.Fact);
                 Assert.Equal(@"D:\Temp\other\example.exe", fact.Object);
-                Assert.Equal(to.AddHours(-1), fact.First);
-                Assert.Equal(to.AddHours(-1), fact.Last);
+                Assert.Equal(to.AddMinutes(15), fact.First);
+                Assert.Equal(to.AddMinutes(15), fact.Last);
                 Assert.Equal(1L, fact.Count);
             });
         }
@@ -330,21 +331,52 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
         }
 
         // Explain the production candidate SQL with the full seven-day fixture window.
-        var candidateSql = plans.First(plan => plan.Text("Query Text")?.Contains("candidate.drive_type", StringComparison.Ordinal) == true)
-            .Text("Query Text")!.Replace("$1", "@p0", StringComparison.Ordinal).Replace("$2", "@p1", StringComparison.Ordinal)
-            .Replace("$3", "@p2", StringComparison.Ordinal).Replace("$4", "@p3", StringComparison.Ordinal);
         var scopes = new JsonArray(new JsonObject
         {
             ["station_key"] = sample.Text("station_id"), ["domain_id"] = sample.Number("domain_id"),
             ["server_id"] = sample.Number("server_id").ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["source_id"] = sample.Text("source_instance_id"), ["channel"] = "Security", ["identities"] = false
         });
-        var explain = Assert.IsType<string>(await Ws.Scalar(db, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + candidateSql,
+        var explain = Assert.IsType<string>(await Ws.Scalar(db, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + WorkstationActivityReader.FleetCandidates,
             ct, scopes, from, to, boundary));
-        var plan = JsonNode.Parse(explain)![0]!["Plan"]!;
-        output.WriteLine($"FleetCandidates rows={plan["Actual Rows"]}, shared blocks={Blocks(plan)}");
-        foreach (var node in Nodes(plan).Where(node => node.Text("Relation Name")?.StartsWith("event_cold_facts", StringComparison.Ordinal) == true))
-            output.WriteLine($"{node.Text("Node Type")} {node.Text("Relation Name")} rows={node["Actual Rows"]} blocks={Blocks(node)}");
+        var execution = JsonNode.Parse(explain)![0]!;
+        var plan = execution["Plan"]!;
+        var coldScans = Nodes(plan).Where(node => node.Text("Relation Name")?.StartsWith("event_cold_facts", StringComparison.Ordinal) == true).ToArray();
+        output.WriteLine($"FleetCandidates EXPLAIN (ANALYZE, BUFFERS): {execution["Execution Time"]} ms, rows={plan["Actual Rows"]}, "
+            + $"shared hit={plan.Number("Shared Hit Blocks")}, shared read={plan.Number("Shared Read Blocks")}, cold rows={coldScans.Sum(Examined)}");
+        foreach (var node in coldScans)
+            output.WriteLine($"{node.Text("Node Type")} {node.Text("Relation Name")} rows={Examined(node)} loops={node["Actual Loops"]} blocks={Blocks(node)}");
+        Assert.Equal(3d, plan["Actual Rows"]!.GetValue<double>());
+        Assert.Equal(0d, coldScans.Sum(Examined));
+        Assert.Equal(0L, coldScans.Sum(Blocks));
+
+        // Retire a day, then widen the configured hot retention over that day.
+        var retiredLaunch = to.AddMinutes(15);
+        string retiredPartition = "event_hot_d" + to.ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
+        string retiredEnd = to.AddDays(1).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        await Ws.Exec(owner, $$"""
+            drop table {{retiredPartition}};
+            create table {{retiredPartition}} (like event_hot including defaults including constraints);
+            insert into {{retiredPartition}}(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                values(32000000,@p0,4688,@p1,@p2,@p3,'{}',
+                    jsonb_build_object('NewProcessName','D:\Temp\retired.exe','ProcessSignatureStatus','unsigned'));
+            alter table {{retiredPartition}} owner to adlog_storage_owner;
+            alter table event_hot attach partition {{retiredPartition}} for values from ('{{upper}} 00:00:00+00') to ('{{retiredEnd}} 00:00:00+00');
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                select event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields from {{retiredPartition}};
+            drop table {{retiredPartition}};
+            """, ct, retiredLaunch, sample.Number("domain_id"), sample.Text("host_name"), method);
+        Assert.Equal(false, await Ws.Scalar(owner, "select exists (select 1 from event_hot where time_created_utc>=@p0 and time_created_utc<@p1)", ct, to, to.AddDays(1)));
+
+        string mixedQuery = query.Replace(Uri.EscapeDataString(to.ToString("O")), Uri.EscapeDataString(to.AddHours(1).ToString("O")), StringComparison.Ordinal);
+        var mixed = await WorkstationActivityReader.ReadPageAsync(db, WorkstationWorkspaceTests.Context(mixedQuery), [sample],
+            boundary.AddDays(-4), ct, highOnly: true);
+        Assert.Equal(new (string Fact, string Severity, string? Object, DateTimeOffset First, DateTimeOffset Last, long Count)[]
+        {
+            ("writable_program", "high", @"D:\Temp\retired.exe", retiredLaunch, retiredLaunch, 1L),
+            ("writable_program", "high", @"D:\Temp\new.exe", to.AddMinutes(-2), to.AddMinutes(-1), 2L)
+        }, Assert.Single(mixed).Value.Notable.Select(finding =>
+            (finding.Fact, finding.Severity, finding.Object, finding.First, finding.Last, finding.Count)));
     }
 
     [Fact]

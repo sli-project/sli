@@ -196,8 +196,10 @@ internal static partial class WorkstationActivityReader
         static string Principal(string field) =>
             $"coalesce({Present($"event.method#>>'{{$principals,{field}}}'")},{Present($"event.fields->>'{field}'")}," +
             $"{Present($"event.method->>'{field}'")})";
+        // First-launch lookup includes history before the report period.
+        string fleetScope = highOnly ? ScopeRows + "," + FleetColdDays("@p3") + "," : "";
         string sql = $$"""
-            with {{(highOnly ? ScopeRows + "," : "")}} source as not materialized (
+            with {{fleetScope}} source as not materialized (
                 select {{ActivityColumns}}
                 from ({{sourceSql}}) scoped
             ),

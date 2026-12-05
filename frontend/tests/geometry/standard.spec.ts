@@ -664,6 +664,18 @@ test('Problems start screen keeps its geometry and filters the queue from a visi
   await expect(page.getByRole('table', { name: 'Проблемы' })).toBeVisible();
   const chart = page.locator('[data-problems-trend]');
   const header = chart.locator('[data-trend-heading]');
+  const axisSpacing = () => chart.locator('.sli-ds-chart__canvas svg').evaluate(svg => {
+    const left = svg.getBoundingClientRect().left;
+    const labels = [...svg.querySelectorAll('text')].filter(text => /^\d+$/.test(text.textContent ?? '') &&
+      text.getBoundingClientRect().right - left < 36);
+    const positions = labels.map(label => label.getBoundingClientRect().top).sort((a, b) => a - b);
+    return {
+      count: labels.length,
+      gap: Math.min(...positions.slice(1).map((top, index) => top - positions[index])),
+      lineHeight: Math.max(...labels.map(label =>
+        parseFloat(getComputedStyle(label).lineHeight) || label.getBoundingClientRect().height)),
+    };
+  });
   const criticalSegment = () => chart.locator('.sli-ds-chart__canvas svg').evaluate(node => {
     const rect = [...node.querySelectorAll('path, rect')].map(shape => ({ fill: getComputedStyle(shape).fill, box: shape.getBoundingClientRect() }))
       .find(({ fill, box }) => fill === 'rgb(167, 13, 66)' && box.height >= 3 && box.height < 8 && box.width > 8)?.box;
@@ -676,13 +688,20 @@ test('Problems start screen keeps its geometry and filters the queue from a visi
     const legendHeight = await chart.locator('.sli-ds-chart__canvas').evaluate(node => node.getBoundingClientRect().height);
     await expect.poll(async () => (await criticalSegment())?.height ?? 0).toBeGreaterThanOrEqual(4);
     const segmentHeight = (await criticalSegment())!.height;
+    const severityAxis = await axisSpacing();
     await page.getByRole('button', { name: 'По виду' }).click();
     await expect(chart.getByText('Sign-in after repeated password attempts', { exact: true })).toBeVisible();
     expect((await header.boundingBox())!.height).toBe(height);
     expect(await chart.locator('.sli-ds-chart__canvas').evaluate(node => node.getBoundingClientRect().height)).toBe(legendHeight);
+    const kindAxis = await axisSpacing();
+    for (const { count, gap, lineHeight } of [severityAxis, kindAxis]) {
+      expect(count).toBeGreaterThanOrEqual(4);
+      expect(count).toBeLessThanOrEqual(5);
+      expect(gap).toBeGreaterThanOrEqual(lineHeight);
+    }
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     expect(overflow).toBeLessThanOrEqual(1);
-    console.log(`Problems ${width}px: horizontal overflow ${overflow}px, chart header ${height}px in both modes, critical segment ${segmentHeight}px.`);
+    console.log(`Problems ${width}px: horizontal overflow ${overflow}px, chart header ${height}px in both modes, critical segment ${segmentHeight}px, minimum Y-axis label gap ${Math.min(severityAxis.gap, kindAxis.gap).toFixed(2)}px (line height ${Math.max(severityAxis.lineHeight, kindAxis.lineHeight).toFixed(2)}px).`);
     await page.getByRole('button', { name: 'По важности' }).click();
     if (width === 1456) {
       await expect(page.getByRole('table', { name: 'Отклонения инфраструктуры' })).toBeVisible();

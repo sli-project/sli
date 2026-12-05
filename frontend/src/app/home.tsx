@@ -52,9 +52,11 @@ function WeakSpots({ data, zone, fetching, retry }: {
       [actual, at ? formatDateTime(at, zone, { withYear: false }) : null].filter(Boolean).join(" · ") || EMPTY_VALUE },
 
   ];
-  return <div data-home-block="weakSpots"><Panel title={title} action={<>{data.href && link(data.href, t("home.adState"))}<Button variant="ghost" aria-expanded={expanded}
-    aria-label={t(expanded ? "home.collapsePanel" : "home.expandPanel", { title })}
-    onClick={() => setExpanded(!expanded)}>{expanded ? "−" : "+"}</Button></>}>
+  return <div data-home-block="weakSpots"><Panel title={title} action={<>
+    <Button variant="ghost" aria-expanded={expanded} aria-label={t(expanded ? "home.collapsePanel" : "home.expandPanel", { title })}
+      icon={expanded ? "chevron-down" : "chevron-right"} onClick={() => setExpanded(!expanded)}/>
+    {data.href && link(data.href, t("home.adState"))}
+  </>}>
     {expanded && data.items.length > 0 && <DataTable caption={title} columns={columns} rows={data.items.slice(0, 8)} rowKey={({ id }) => id}
       density="compact" stickyHeader={false} showFooter={false}/>}
     {expanded && <MoreRows items={data.items.length} total={data.total} href={data.href}/>}
@@ -90,9 +92,9 @@ function Changes({ data, zone }: { data: NonNullable<HomePeriod["changes"]>; zon
   const title = t("home.changes");
   return <div data-home-block="changes"><Panel title={title}
     action={<>
-      {data.href && <span data-home-panel-action>{link(data.href, t("home.domainChanges"))}</span>}
       <Button variant="ghost" aria-expanded={expanded} aria-label={t(expanded ? "home.collapsePanel" : "home.expandPanel", { title })}
-        onClick={() => setExpanded(!expanded)}>{expanded ? "−" : "+"}</Button>
+        icon={expanded ? "chevron-down" : "chevron-right"} onClick={() => setExpanded(!expanded)}/>
+      {data.href && link(data.href, t("home.domainChanges"))}
     </>}>
     {expanded && <DataTable caption={title} rows={data.items.slice(0, 8)} rowKey={(row) => String(data.items.indexOf(row))}
       density="compact" stickyHeader={false} showFooter={false} columns={[
