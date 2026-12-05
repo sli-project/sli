@@ -67,6 +67,19 @@ function renderQueue(data = (params: URLSearchParams) => {
   return reads;
 }
 
+it("keeps the problem link and its complete details in one cell", async () => {
+  renderQueue(() => page([{ ...problem, queue_attack: { ...problem.queue_attack, address_count: 23,
+    first: "2026-11-21T00:00:00Z", last: "2026-11-21T18:01:00Z", successful_sign_in_count: 0 } }]));
+  const link = await screen.findByRole("link", { name: "Password spray" });
+  const cell = link.closest("td")!;
+  const full = "Addresses: 23 · Attempts: 64 · 18 hr 1 min · Successful sign-ins from these addresses: 0";
+  const details = within(cell).getByText("· " + full);
+  expect(cell.title).toBe(full);
+  expect(details.getAttribute("title")).toBe(full);
+  expect(details.closest("tr")).toBe(link.closest("tr"));
+  expect(within(screen.getByRole("table")).getAllByRole("row")).toHaveLength(2);
+});
+
 it("expands repeat rows in place and opens exact evidence", async () => {
   const user = userEvent.setup();
   renderQueue();

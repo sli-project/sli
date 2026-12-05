@@ -436,19 +436,26 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   const columns: TableColumn<Problem>[] = [
     ...(canManage ? [{ key: "select", label: "", width: "var(--sli-space-10)", render: (row: Problem) => <Checkbox aria-label={t("problems.queue.selectNumber", { id: row.id })} checked={checked.includes(row.id)} disabled={checked.length >= 200 && !checked.includes(row.id)} onClick={(event) => event.stopPropagation()} onChange={(event) => setChecked((old) => event.target.checked ? [...old, row.id] : old.filter((id) => id !== row.id))}/> }] : []),
     { key: "severity", label: t("problems.queue.severity"), sortable: true, width: "calc(var(--sli-space-10) * 2 + var(--sli-space-6))", render: (row) => <SeverityBadge severity={row.severity}/> },
-    { key: "title", label: t("problems.queue.title"), wrap: true, render: (row) => <div>
-      <div data-problems-queue-title>
-      {fold && row.cohort && row.occurrences > 1 ? <Button variant="ghost" aria-expanded={expanded === row.id} aria-label={t(expanded === row.id ? "problems.queue.collapse" : "problems.queue.expand", { id: row.id })} onClick={(event) => { event.stopPropagation(); setExpanded(expanded === row.id ? null : row.id); }}>{expanded === row.id ? "⌄" : "›"}</Button> : null}
-      <a data-problem-link={row.id} title={row.title} href={problemHref(row.id)} onClick={(event) => {
-        event.stopPropagation();
-        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-        event.preventDefault(); select(row.id);
-      }}>{row.title}</a>
-      {fold && row.cohort && row.occurrences > 1 && (!row.isAttack || row.occurrences !== row.evidence) ? <span>×{formatNumber(row.occurrences)}</span> : null}
-      </div>
-      {row.attack ? passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true })
-        : startScreen && row.description && row.description !== row.title ? <div>{row.description}</div> : null}
-    </div> },
+    { key: "title", label: t("problems.queue.title"), render: (row) => {
+      const detail = row.attack ? passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true })
+        : startScreen && row.description !== row.title ? row.description : "";
+      const grouped = fold && row.cohort && row.occurrences > 1;
+      return <>
+        {grouped ? <Button variant="ghost" aria-expanded={expanded === row.id} aria-label={t(expanded === row.id ? "problems.queue.collapse" : "problems.queue.expand", { id: row.id })} onClick={(event) => { event.stopPropagation(); setExpanded(expanded === row.id ? null : row.id); }}>{expanded === row.id ? "⌄" : "›"}</Button> : null}
+        <a data-problem-link={row.id} title={row.title} href={problemHref(row.id)} onClick={(event) => {
+          event.stopPropagation();
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault(); select(row.id);
+        }}>{row.title}</a>
+        {grouped && (!row.isAttack || row.occurrences !== row.evidence) ? <> ×{formatNumber(row.occurrences)}</> : null}
+        {detail ? <span className="sli-ds-muted" title={detail} ref={(node) => {
+          const cell = node?.closest("td");
+          if (!cell) return;
+          cell.title = detail;
+          return () => cell.removeAttribute("title");
+        }}> · {detail}</span> : null}
+      </>;
+    } },
     { key: "entities", label: t("problems.queue.object"), width: "11.5%", render: (row) => queueValues(row.objects, row.objectCount) },
     { key: "actor", label: t(rows.some((row) => row.isAttack) ? "problems.queue.sources" : "problems.queue.actor"), width: "calc(var(--sli-space-10) * 4)", render: (row) => queueValues(row.actors, row.addressCount, 1) },
     { key: "last_seen_utc", label: t("problems.queue.latest"), width: "11%", sortable: true, wrap: true, render: (row) => timeLabel(row.last, timeZone, true) },
@@ -581,6 +588,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
       }}}
       state={denied ? "denied" : list.isLoading ? "loading" : error ? "error" : "ok"}
       busy={list.isFetching && !list.isLoading} stateView={denied ? <ReportDenied reportKey={definition.key} reason={startScreen && domain ? t("home.domainDenied") : undefined}/> : error ? <StateView state="error" detail={t("problems.queue.loadFailed")} onRetry={() => void list.refetch()}/> : undefined}
+      compactOverview={startScreen && Boolean(trend.data) && !visibility.hidden && !home.onboarding}
       metrics={startScreen && <>
         {home.onboarding}
         <ProblemsTrend data={trend.data} zone={timeZone} hidden={visibility.hidden} toggle={visibility.toggle}

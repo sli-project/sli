@@ -176,10 +176,8 @@ function resultLabel(value: string) {
 
 function eventName(row: JournalRow) {
   if (row.failedLogonCount) {
-    const source = row.address || row.workstation;
     const attempts = journalText(`attempts.${plural(row.count, { one: "one", few: "few", many: "many" }) as "one" | "few" | "many"}`, { count: formatNumber(row.count) });
-    return source ? journalText("unknown_account_attempts_source", { attempts, source })
-      : journalText("unknown_account_attempts", { attempts });
+    return journalText("unknown_account_attempts", { attempts });
   }
   const title = row.title || journalText("unknown_type");
   return row.summary ? `${journalText("summary")} · ${title}` : title;
