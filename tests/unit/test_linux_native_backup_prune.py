@@ -3,6 +3,7 @@ import json
 import sys
 from contextlib import nullcontext
 from datetime import datetime, timezone
+from errno import ENOSPC
 from types import SimpleNamespace
 
 import pytest
@@ -36,6 +37,29 @@ def test_copy_limit_keeps_newest_and_last_verified(tmp_path, monkeypatch):
     assert native.prune(latest, copies=2) == []
     assert latest.is_dir() and verified.is_dir()
     assert not oldest.exists() and not previous.exists()
+
+
+@pytest.mark.parametrize('copies', [3, 4])
+def test_copy_limit_rechecks_integrity_and_protects_last_verified(tmp_path, copies):
+    protected, oldest, previous, damaged, newer = [
+        write_set(tmp_path, f'20261027T0{hour}0000.000000Z') for hour in range(1, 6)]
+    backup.write_json(tmp_path / 'restore-verified.json', {'backup_id': protected.name})
+    native.prune(newer, copies=5)
+    # All three copies passed their previous check before their payload changed.
+    for path in (protected, damaged, newer):
+        result = json.loads((tmp_path / f'.{path.name}.integrity.json').read_text())
+        assert result['status'] == 'passed'
+        (path / 'data' / path.name / 'payload').write_bytes(b'synthetic-corruption')
+    latest_good = write_set(tmp_path, '20261027T060000.000000Z')
+
+    warnings = native.prune(latest_good, copies=copies)
+
+    assert all(path.is_dir() for path in (oldest, previous, latest_good, protected))
+    assert damaged.exists() == newer.exists() == (copies == 4)
+    assert {warning['backup_id'] for warning in warnings} == (
+        {protected.name} if copies == 3 else {protected.name, damaged.name, newer.name})
+    result = json.loads((tmp_path / f'.{protected.name}.integrity.json').read_text())
+    assert result['backup_id'] == protected.name and result['status'] == 'failed'
 
 
 @pytest.fixture
@@ -86,6 +110,76 @@ def capture_host(tmp_path, monkeypatch):
         openlog=lambda name: None, LOG_WARNING=4,
         syslog=lambda priority, message: journal.append((priority, message))))
     return root, data, journal
+
+
+def test_capture_removes_crash_staging_before_disk_admission(capture_host, monkeypatch):
+    root, _, _ = capture_host
+    leftover = root / '.20261030T000000.000000Z.partial'
+    leftover.mkdir()
+    (leftover / 'payload').write_bytes(b'synthetic-leftover')
+    unrelated = root / '.unrecognized.partial'
+    unrelated.mkdir()
+    checks = []
+    monkeypatch.setattr(native_backup_settings, 'selected_storage', lambda state, *, create:
+                        nullcontext((root, lambda: checks.append(leftover.exists()))))
+
+    def admit(path, *, regular):
+        assert checks and checks[0]
+        assert not leftover.exists()
+        assert unrelated.is_dir()
+
+    monkeypatch.setattr(backup, 'capture_admission', admit)
+    path = native.capture()
+    result = json.loads((root / f'.{path.name}.integrity.json').read_text())
+    assert result['backup_id'] == path.name and result['status'] == 'passed'
+
+
+def test_failed_captures_release_space_to_write_receipts(capture_host, monkeypatch):
+    root, _, _ = capture_host
+    write_json = backup.write_json
+
+    def write(path, result):
+        if path == root / 'last-result.json' and list(root.glob('.*.partial')):
+            raise OSError(ENOSPC, 'synthetic-full-volume')
+        write_json(path, result)
+
+    monkeypatch.setattr(backup, 'write_json', write)
+    monkeypatch.setattr(native, 'companion', lambda path: native.require(False, 'native_backup_data_mismatch'))
+
+    for hour in (0, 1):
+        stamp = datetime(2026, 10, 31, hour, tzinfo=timezone.utc)
+        monkeypatch.setattr(backup, 'utc_now', lambda stamp=stamp: stamp)
+        with pytest.raises(RuntimeError, match='native_backup_data_mismatch'):
+            native.capture()
+        assert not list(root.glob('.*.partial'))
+
+    for stamp in ('20261031T000000.000000Z', '20261031T010000.000000Z'):
+        result = json.loads((root / f'.{stamp}.failed.json').read_text())
+        assert result['terminal'] and result['reason_code'] == 'native_backup_data_mismatch'
+
+
+def test_failed_capture_leaves_staging_on_volume_mismatch(capture_host, monkeypatch):
+    root, _, _ = capture_host
+    volume_changed = False
+
+    def check():
+        if volume_changed:
+            raise RuntimeError('native_backup_root_mount_mismatch')
+
+    def fail(destination):
+        nonlocal volume_changed
+        volume_changed = True
+        native.require(False, 'native_backup_data_mismatch')
+
+    monkeypatch.setattr(native_backup_settings, 'selected_storage', lambda state, *, create:
+                        nullcontext((root, check)))
+    monkeypatch.setattr(native, 'companion', fail)
+
+    with pytest.raises(RuntimeError, match='native_backup_data_mismatch'):
+        native.capture()
+
+    assert (root / '.20261031T000000.000000Z.partial/data').is_dir()
+    assert not (root / 'last-result.json').exists()
 
 
 @pytest.mark.parametrize('corruption', ['payload', 'json', 'missing_manifest', 'structure', 'hardlink'])
