@@ -190,6 +190,21 @@ def test_failed_new_readback_never_prunes(storage):
     assert old.exists()
 
 
+def test_retention_keeps_three_good_sets_when_newest_sets_are_corrupt(storage):
+    good = [recovery_set(storage, f'20261017T0{hour}0000.000000Z') for hour in range(1, 4)]
+    corrupt = [recovery_set(storage, f'20261017T0{hour}0000.000000Z') for hour in (4, 5)]
+    for path in corrupt:
+        (path / 'data' / path.name / 'roles.sql').write_text('synthetic-corruption')
+
+    native.prune(good[-1], copies=3)
+
+    assert all(path.is_dir() for path in good)
+    assert all(not path.exists() for path in corrupt)
+    for path in good:
+        result = json.loads((storage / f'.{path.name}.integrity.json').read_text())
+        assert result['backup_id'] == path.name and result['status'] == 'passed'
+
+
 def test_companion_copies_only_online_secrets_and_preserves_source(tmp_path, monkeypatch):
     from deploy.linux import native_install
     config = tmp_path / 'etc'
@@ -540,6 +555,14 @@ def capture_fakes(storage, tmp_path, monkeypatch):
 def test_capture_publishes_full_set_without_claiming_restore(storage, capture_fakes, monkeypatch):
     from deploy.linux import operation_wait
 
+    leftover = storage / '.20261017T000000.000000Z.partial'
+    leftover.mkdir()
+    (leftover / 'payload').write_bytes(b'synthetic-leftover')
+
+    def admit(root, **options):
+        assert not leftover.exists()
+
+    monkeypatch.setattr(backup, 'capture_admission', admit)
     removals = []
     original = operation_wait.remove_tree
 
@@ -565,6 +588,8 @@ def test_capture_publishes_full_set_without_claiming_restore(storage, capture_fa
     assert not (storage / 'restore-verified.json').exists()
     result = json.loads((storage / 'last-result.json').read_text())
     assert result['terminal'] and result['status'] == 'backup_created'
+    integrity = json.loads((storage / f'.{path.name}.integrity.json').read_text())
+    assert integrity['status'] == 'passed'
     assert len(set(removals)) > 1 and removals[-1] == 0
 
 
@@ -629,6 +654,28 @@ def test_capture_preflight_failure_records_terminal_without_touching_previous(st
         native.capture()
     assert old.exists() and not list(storage.glob('.*.partial'))
     assert json.loads((storage / 'last-result.json').read_text())['status'] == 'failed'
+
+
+def test_repeated_capture_failures_release_staging_and_keep_receipts(storage, capture_fakes, monkeypatch):
+    def fail_after_dump(destination):
+        assert any((destination.parent / 'data').iterdir())
+        native.require(False, 'native_backup_data_mismatch')
+
+    monkeypatch.setattr(native, 'companion', fail_after_dump)
+    ids = set()
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match='native_backup_data_mismatch'):
+            native.capture()
+        result = json.loads((storage / 'last-result.json').read_text())
+        assert result['terminal'] and result['status'] == 'failed'
+        assert result['reason_code'] == 'native_backup_data_mismatch'
+        ids.add(result['backup_id'])
+        assert not list(storage.glob('.*.partial'))
+
+    assert len(ids) == 2
+    for identifier in ids:
+        receipt = json.loads((storage / f'.{identifier}.failed.json').read_text())
+        assert receipt['terminal'] and receipt['reason_code'] == 'native_backup_data_mismatch'
 
 
 def test_service_sigterm_unwinds_isolated_database_cleanup(drill_fakes, storage, monkeypatch, capsys):

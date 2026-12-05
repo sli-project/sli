@@ -366,55 +366,92 @@ def verify(path, identifier=None):
     from deploy.linux import backup
     from deploy.linux.operation_wait import InventoryProgress
 
-    manifest = json.loads((path / 'manifest.json').read_bytes())
-    require(manifest.get('schema_version') == 1 and manifest.get('status') == 'backup_created'
+    require(not path.is_symlink() and path.is_dir())
+    manifest_path = path / 'manifest.json'
+    info = manifest_path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, 'native_backup_hash_mismatch')
+    manifest = json.loads(manifest_path.read_bytes())
+    require(isinstance(manifest, dict) and manifest.get('schema_version') == 1 and manifest.get('status') == 'backup_created'
             and manifest.get('backup_id') == (identifier or path.name)
+            and isinstance(manifest.get('data_path'), str)
             and manifest.get('content_checksums') == backup.content_inventory(path, check=InventoryProgress()),
             'native_backup_hash_mismatch')
     data = path / manifest['data_path']
     require(data.parent == path / 'data' and backup.BACKUP_NAME.fullmatch(data.name))
     data_manifest = json.loads((data / 'manifest.json').read_bytes())
-    require(data_manifest.get('status') == 'success'
+    require(isinstance(data_manifest, dict) and data_manifest.get('status') == 'success'
+            and isinstance(data_manifest.get('components'), dict)
             and set(data_manifest['components']) in ({'postgres', 'files'}, set(backup.COMPONENTS))
             and data_manifest['content_checksums'] == backup.content_inventory(data, check=InventoryProgress()),
             'native_backup_data_mismatch')
     return manifest, data, data_manifest
 
 
+def integrity_receipt(path):
+    return path.with_name(f'.{path.name}.integrity.json')
+
+
+def record_integrity(path, status):
+    from deploy.linux import backup
+
+    backup.write_json(integrity_receipt(path), {
+        'schema_version': 1, 'backup_id': path.name, 'status': status,
+        'checked_at_utc': backup.utc_now().isoformat(),
+    })
+
+
 def prune(new, copies=None):
     from deploy.linux import backup, backup_policy
+    from deploy.linux.operation_wait import remove_tree
 
     # Keep the last successful drill until another restore has actually passed.
     root = new.parent
     receipt = root / 'restore-verified.json'
     protected = json.loads(receipt.read_bytes())['backup_id'] if receipt.exists() else None
-    verify(new)
     candidates = sorted(path for path in root.iterdir() if not path.is_symlink() and path.is_dir()
                         and backup.BACKUP_NAME.fullmatch(path.name))
+    good, corrupt = [], []
+    # Recheck the bytes before retention decisions. The previous receipt can
+    # predate corruption, and a failed new set must stop pruning altogether.
+    for path in [new] + [path for path in reversed(candidates) if path != new]:
+        try:
+            verify(path)
+        except (FileNotFoundError, ValueError, RecursionError, RuntimeError) as error:
+            # An interrupted or unreadable check must never authorize deletion.
+            if isinstance(error, RuntimeError) and str(error) not in {
+                'native_backup_invalid', 'native_backup_hash_mismatch', 'native_backup_data_mismatch',
+            }:
+                raise
+            record_integrity(path, 'failed')
+            if path == new:
+                raise
+            corrupt.append(path)
+        else:
+            record_integrity(path, 'passed')
+            good.append(path)
+
     if copies is None:
         daily, weekly = backup_policy.retention_settings()
-        keep = backup_policy.retained_sets(candidates, daily, weekly)
+        keep = backup_policy.retained_sets(good, daily, weekly)
     else:
-        keep = {new}
-        keep.update(path for path in candidates if path.name == protected)
-        for path in reversed(candidates):
+        keep = {path for path in good if path.name == protected}
+        for path in sorted(good, reverse=True):
             if len(keep) >= copies:
                 break
             keep.add(path)
     warnings = []
-    for path in root.iterdir():
-        if (not path.is_symlink() and path.is_dir() and backup.BACKUP_NAME.fullmatch(path.name)
-                and path not in keep and path.name < new.name and path.name != protected):
-            try:
-                verify(path)
-            except Exception:  # noqa: BLE001 - any failed old-set verification forbids deletion; never log its contents.
-                warning = {'reason_code': 'native_backup_old_set_untrusted', 'backup_id': path.name}
-                warnings.append(warning)
-                report_warning(warning)
-                continue
-            from deploy.linux.operation_wait import remove_tree
-
+    for path in corrupt:
+        if copies is not None and len(keep) >= copies and path.name != protected:
             remove_tree(path)
+            integrity_receipt(path).unlink(missing_ok=True)
+        else:
+            warning = {'reason_code': 'native_backup_old_set_untrusted', 'backup_id': path.name}
+            warnings.append(warning)
+            report_warning(warning)
+    for path in good:
+        if path not in keep and path.name < new.name and path.name != protected:
+            remove_tree(path)
+            integrity_receipt(path).unlink(missing_ok=True)
     return warnings
 
 
@@ -523,6 +560,7 @@ def capture_locked(root, *, writers_fenced=False, storage_check=None, copies=Non
     from deploy.linux import backup
     from deploy.linux import native_host as host
     from deploy.linux import native_runtime as runtime
+    from deploy.linux.operation_wait import record_success, remove_tree
 
     # The recovery-set lock is shared with drill/pruning and must also be taken
     # by the upgrade coordinator. Keep the host preflight lock short: readiness
@@ -531,6 +569,7 @@ def capture_locked(root, *, writers_fenced=False, storage_check=None, copies=Non
     staging = root / ('.' + stamp + '.partial')
     final = root / stamp
     started = time.monotonic()
+    staging_created = False
     try:
         cleanup_drills()
         with host.administrative_lock():
@@ -543,6 +582,12 @@ def capture_locked(root, *, writers_fenced=False, storage_check=None, copies=Non
             installed = runtime.document(STATE / 'installed.json')
             require(installed.get('release') == str(release) and installed.get('manifest_sha256') == digest,
                     'native_backup_registry_mismatch')
+        if storage_check is not None:
+            storage_check()
+        # The canonical lock excludes any active writer in this archive root.
+        for path in root.glob('.*.partial'):
+            if backup.BACKUP_NAME.fullmatch(path.stem[1:]) and not path.is_symlink() and path.is_dir():
+                remove_tree(path)
         local_options = {'local_copy': True} if local_copy else {}
         with environment(settings()):
             if storage_check is None:
@@ -551,6 +596,7 @@ def capture_locked(root, *, writers_fenced=False, storage_check=None, copies=Non
                 backup.capture_admission(root, regular=True, **local_options)
                 storage_check()
         ensure_directory(staging, 0o700, exist_ok=False)
+        staging_created = True
         data_root = staging / 'data'
         ensure_directory(data_root, 0o700, exist_ok=False)
         file_root = staging / 'file-source'
@@ -568,8 +614,6 @@ def capture_locked(root, *, writers_fenced=False, storage_check=None, copies=Non
         with environment(env):
             data = backup.run_backup(data_root, retention=1, components=("postgres", "files"),
                                      writers_fenced=writers_fenced, **local_options)
-        from deploy.linux.operation_wait import remove_tree
-
         remove_tree(file_root)
         companion(staging / 'companion')
         data_manifest = json.loads((data / 'manifest.json').read_bytes())
@@ -591,15 +635,14 @@ def capture_locked(root, *, writers_fenced=False, storage_check=None, copies=Non
                                           'mode': 'fenced' if writers_fenced else 'bounded_acquisition_window'},
                     'content_checksums': backup.content_inventory(staging, check=inventory_progress())}
         backup.write_json(staging / 'manifest.json', manifest)
+        verify(staging, stamp)
         if storage_check is not None:
-            verify(staging, stamp)
             manifest['finished_at_utc'] = backup.utc_now().isoformat()
             backup.write_json(staging / 'manifest.json', manifest)
             storage_check()
         staging.rename(final)
-        if storage_check is None:
-            verify(final)
-        from deploy.linux.operation_wait import record_success
+        staging_created = False
+        record_integrity(final, 'passed')
         record_success(DATA / 'backup-status/summary.json', 'capture', duration,
                        size=capture_size + manifest['size_bytes'])
         warnings = prune(final, copies) if not writers_fenced else []
@@ -616,6 +659,12 @@ def capture_locked(root, *, writers_fenced=False, storage_check=None, copies=Non
         with suppress(OSError, RuntimeError):
             if storage_check is not None:
                 storage_check()
+            else:
+                host.Host().require_backup_mount()
+            # Free the failed payload first so a full disk can accept its receipt.
+            if staging_created:
+                with suppress(OSError, RuntimeError):
+                    remove_tree(staging)
             record_capture_failure(root, stamp, error, regular=storage_check is not None)
         raise
 
