@@ -137,6 +137,27 @@ it.each(["en", "ru"] as const)("names the missing authorization in one line and 
   await waitFor(() => expect(screen.queryByText(message)).toBeNull());
 });
 
+it.each([
+  ["en", "Server certificate change", "1 of 2 agents ready", "Waiting for LAB-WS01", "LAB-WS01 does not trust"],
+  ["ru", "Смена сертификата сервера", "Готовы 1 из 2 агентов", "Ждём LAB-WS01", "LAB-WS01 не доверяет"],
+] as const)("shows the certificate change only while action or a switch is pending (%s)", async (locale, label, ready, waiting, reinstall) => {
+  setLocale(locale);
+  for (const pending of [true, false]) {
+    vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { ...operations.workers,
+      server_trust_rollover: { pending, ready_agents: 1, total_agents: 2, waiting_agents: ["LAB-WS01"] },
+    } });
+    const page = renderPage();
+    const row = within((await screen.findByText(label)).closest("tr")!);
+    expect(row.getByText(pending ? ready : new RegExp(reinstall))).toBeTruthy();
+    if (pending) expect(row.getByText(new RegExp(waiting))).toBeTruthy();
+    page.unmount();
+  }
+  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: operations.workers });
+  renderPage();
+  await screen.findByText(t("systemStatus.service.notifications"));
+  expect(screen.queryByText(label)).toBeNull();
+});
+
 it.each(["en", "ru"] as const)("shows the server certificate expiry in one services row (%s)", async (locale) => {
   setLocale(locale);
   const expiry = "2027-11-20T08:00:00Z";

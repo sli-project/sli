@@ -46,4 +46,55 @@ public static class MsiConfiguration
         using var key = root.OpenSubKey(RegistryPath, writable: true);
         key?.DeleteValue("EnrollmentToken", throwOnMissingValue: false);
     }
+
+    public static ServerCaPin? ReadNextServerCa(string? current, DateTimeOffset now)
+    {
+        using var root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        using var key = root.OpenSubKey(RegistryPath);
+        return key is null ? null : ReadNextServerCa(key, current, now);
+    }
+
+    internal static ServerCaPin? ReadNextServerCa(RegistryKey key, string? current, DateTimeOffset now)
+    {
+        if (!ServerCaPin.IsFingerprint(current)
+            || !string.Equals(current, key.GetValue("CaFingerprint") as string, StringComparison.OrdinalIgnoreCase)) return null;
+        var pin = key.GetValue("CaFingerprintNext") as string;
+        var learnedFor = key.GetValue("CaFingerprintNextFor") as string;
+        // A personalized installation may have replaced the original pin. A
+        // matching next pin also permits recovery after interrupted promotion.
+        if (!string.Equals(current, learnedFor, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(current, pin, StringComparison.OrdinalIgnoreCase)) return null;
+        return ServerCaPin.Validate(pin, key.GetValue("CaCertificateNext") as string, now);
+    }
+
+    public static bool WriteServerCa(string? current, ServerCaPin ca, bool promote)
+    {
+        using var root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        using var key = root.OpenSubKey(RegistryPath, writable: true);
+        if (key is null || !string.Equals(current, key.GetValue("CaFingerprint") as string, StringComparison.OrdinalIgnoreCase))
+            return false;
+        WriteServerCa(key, current!, ca, promote);
+        return true;
+    }
+
+    internal static void WriteServerCa(RegistryKey key, string current, ServerCaPin ca, bool promote)
+    {
+        if (!promote)
+        {
+            key.SetValue("CaCertificateNext", ca.Certificate);
+            key.SetValue("CaFingerprintNextFor", current);
+            key.SetValue("CaFingerprintNext", ca.Fingerprint);
+            key.Flush();
+            return;
+        }
+
+        // Keep the next pair until the new current pair is durable.
+        key.SetValue("CaCertificate", ca.Certificate);
+        key.SetValue("CaFingerprint", ca.Fingerprint);
+        key.Flush();
+        key.DeleteValue("CaFingerprintNext", throwOnMissingValue: false);
+        key.DeleteValue("CaCertificateNext", throwOnMissingValue: false);
+        key.DeleteValue("CaFingerprintNextFor", throwOnMissingValue: false);
+        key.Flush();
+    }
 }

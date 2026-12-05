@@ -20,7 +20,7 @@ type StatusRow = {
   id: string;
   name: string;
   nameDetails?: ReactNode;
-  state: string;
+  state: ReactNode;
   stateDetails?: ReactNode;
   checked?: string;
   facts?: Array<{ label: string; value: ReactNode }>;
@@ -177,6 +177,20 @@ export function SystemStatusPage() {
   if (certificateExpiry !== EMPTY_VALUE) services.push({ id: "server-certificate", name: t("systemStatus.serverCertificate"),
     state: t("systemStatus.serverCertificateExpiry", { date: certificateExpiry }),
     checked: checkedAt(operations.data?.generated_at_utc, timeZone) });
+  const rollover = workers?.server_trust_rollover;
+  if (rollover) {
+    const waiting = rollover.waiting_agents.join(", ");
+    const state = rollover.pending
+      ? t("systemStatus.serverCertificateReady", { ready: rollover.ready_agents, total: rollover.total_agents })
+      : rollover.waiting_agents.length > 1 ? t("systemStatus.serverCertificateReinstallMultiple", { agents: waiting })
+      : waiting ? t("systemStatus.serverCertificateReinstall", { agent: waiting })
+      : t("systemStatus.serverCertificateReinstallUnnamed");
+    services.push({
+      id: "server-certificate-change", name: t("systemStatus.serverCertificateChange"), state: <span>{state}</span>,
+      stateDetails: rollover.pending && waiting ? <div>{t("systemStatus.serverCertificateWaiting", { agents: waiting })}</div> : undefined,
+      checked: checkedAt(operations.data?.generated_at_utc, timeZone),
+    });
+  }
   const latest = sources.map((source) => source.lastData).filter((time): time is string => Boolean(time))
     .sort((a, b) => Date.parse(b) - Date.parse(a))[0];
   const sourcesReady = !setup.isError && health && health.state !== "unavailable" && !health.diagnostics;
