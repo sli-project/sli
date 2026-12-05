@@ -54,7 +54,7 @@ public sealed class WorkspaceRecentObjectsScopeTests
     }
 
     private static Task<JsonObject> Read(Rows rows, AccessReadEvaluation access) =>
-        new WorkspaceCompatibilityReader(rows, new ConfigurationBuilder().Build(), null!, null!, null!)
+        new WorkspaceCompatibilityReader(rows, new ConfigurationBuilder().Build(), null!, null!)
             .ReadAsync("/api/v1/workspace", new QueryCollection(), new("session", 1, "operator"), access, Ct);
 
     private static JsonArray Recent(JsonObject response) => response["recent_objects"]!.AsArray();

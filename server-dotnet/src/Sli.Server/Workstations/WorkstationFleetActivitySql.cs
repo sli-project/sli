@@ -10,6 +10,7 @@ internal static partial class WorkstationActivityReader
         )
         """;
     private const string Bucket = "public.workstation_program_bucket492(h.fields->>'NewProcessName')";
+    private const string ProgramOrder = $"order by {Bucket},h.time_created_utc";
     private const string ProgramPath = "h.fields->>'NewProcessName'";
     private const string Signature = "h.fields->>'ProcessSignatureStatus'";
     private const string Whitespace = """U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'""";
@@ -36,13 +37,23 @@ internal static partial class WorkstationActivityReader
         )
         """;
 
-    private static string FleetColdFacts(string source, string orderAndLimit = "") => $$"""
+    private static string FleetTimeBound(string comparison, string time, string? programBucket, bool prune = false)
+    {
+        string timeBound = $"h.time_created_utc{comparison}{time}";
+        if (programBucket is null) return timeBound;
+        string programBound = $"({Bucket},h.time_created_utc){comparison}({programBucket},{time})";
+        // PostgreSQL needs scalar time bounds to prune partitions on time_created_utc.
+        return prune ? timeBound + " and " + programBound : programBound;
+    }
+
+    private static string FleetColdFacts(string source, string orderAndLimit = "", string? programBucket = null) => $$"""
         (
-            ({{source}} and h.time_created_utc<@p3 {{orderAndLimit}})
+            ({{source}} and {{FleetTimeBound("<", "@p3", programBucket, prune: true)}}
+                {{(programBucket is null ? "" : $"and {Bucket}>={programBucket}")}} {{orderAndLimit}})
             union all
             select cold.* from cold_days d cross join lateral (
-                {{source}} and h.time_created_utc>=greatest(d.starts_at,@p3)
-                and h.time_created_utc<d.ends_at
+                {{source}} and {{FleetTimeBound(">=", "greatest(d.starts_at,@p3)", programBucket, prune: true)}}
+                and {{FleetTimeBound("<", "d.ends_at", programBucket, prune: true)}}
                 {{orderAndLimit}} offset 0
             ) cold
         )
@@ -77,15 +88,15 @@ internal static partial class WorkstationActivityReader
         return $$"""replace(replace(upper(replace(replace({{key}},U&'\0131',chr(1)),U&'\017F',chr(2)) collate pg_catalog.pg_c_utf8),chr(1),U&'\0131'),chr(2),U&'\017F')""";
     }
 
-    private static string FleetProcesses(string table, string columns, string selection, string orderAndLimit = "")
+    private static string FleetProcesses(string table, string columns, string selection, string orderAndLimit = "", string? programBucket = null)
     {
         string source = $$"""
             select {{columns}} from {{table}} h
             where {{FleetBinding("h")}} and {{Process}} and {{selection}}
             """;
         return table == "event_hot"
-            ? source + " and h.time_created_utc>=@p3 " + orderAndLimit
-            : FleetColdFacts(source, orderAndLimit);
+            ? source + " and " + FleetTimeBound(">=", "@p3", programBucket) + " " + orderAndLimit
+            : FleetColdFacts(source, orderAndLimit, programBucket);
     }
 
     internal static readonly string FleetCandidates = $$"""
@@ -102,19 +113,25 @@ internal static partial class WorkstationActivityReader
         """;
 
     private static string FleetProgramSelection(string alias) =>
-        $"{Bucket}={alias}.bucket and {FleetProgramKey(ProgramPath)}={alias}.program_key";
+        $"{FleetProgramKey(ProgramPath)}={alias}.program_key";
 
+    // The range bounds already confine the scan to one bucket. Keep that bucket
+    // in the ordering so a time-ordered event index cannot provide ordered input.
     private static string FleetFirstLaunch(string table) => $$"""
         ({{FleetProcesses(table, $"h.time_created_utc,h.event_id as id,{ProgramPath} as path,btrim({Signature},{Whitespace}) as signature_status",
-            "h.time_created_utc<@p2 and " + FleetProgramSelection("wanted"), "order by h.time_created_utc limit 1")}})
+            FleetTimeBound("<", "@p2", "wanted.bucket") + " and " + FleetProgramSelection("wanted"),
+            ProgramOrder + " limit 1", "wanted.bucket")}})
         """;
 
     // Medium launches of a young program can contribute to the same High finding.
-    private static string FleetPeriodLaunches(string table) => FleetProcesses(table, $"""
-        h.time_created_utc,h.event_id as id,{ProgramPath} as path,btrim({Signature},{Whitespace}) as signature_status,
-        h.fields->>'ProcessDriveType' as drive_type
-        """, "h.time_created_utc>=greatest(@p1,s.time_created_utc) and h.time_created_utc<@p2"
-        + $" and btrim({Signature},{Whitespace}) is distinct from 'signed' and " + FleetProgramSelection("s"));
+    private static string FleetPeriodLaunches(string table) => $$"""
+        ({{FleetProcesses(table, $"""
+            h.time_created_utc,h.event_id as id,{ProgramPath} as path,btrim({Signature},{Whitespace}) as signature_status,
+            h.fields->>'ProcessDriveType' as drive_type
+            """, FleetTimeBound(">=", "greatest(@p1,s.time_created_utc)", "s.bucket", prune: true) + " and "
+            + FleetTimeBound("<", "@p2", "s.bucket", prune: true) + $" and btrim({Signature},{Whitespace}) is distinct from 'signed' and "
+            + FleetProgramSelection("s"), ProgramOrder, "s.bucket")}})
+        """;
 
     private static string FleetSource(bool includeDaily) => $$"""
         with programs as materialized (

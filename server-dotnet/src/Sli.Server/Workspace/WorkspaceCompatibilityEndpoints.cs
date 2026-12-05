@@ -15,11 +15,10 @@ public interface IWorkspaceCompatibilityReader
 }
 public static class WorkspaceCompatibilityEndpoints
 {
-    public static readonly string[] Routes = ["/api/dashboard/snapshot", "/api/investigation/workspace", "/api/role-views", "/api/ui/navigation", "/api/v1/ui/route-parity", "/api/v1/workspace"];
+    public static readonly string[] Routes = ["/api/investigation/workspace", "/api/ui/navigation", "/api/v1/ui/route-parity", "/api/v1/workspace"];
     public static IServiceCollection AddWorkspaceCompatibility(this IServiceCollection services) {
         services.TryAddScoped<IWorkspaceCompatibilityReader, WorkspaceCompatibilityReader>();
-        services.TryAddScoped<DashboardSnapshotReader>(); services.TryAddScoped<LegacyInvestigationReader>();
-        services.TryAddSingleton<DashboardSnapshotCache>();
+        services.TryAddScoped<LegacyInvestigationReader>();
         services.AddHostedService<DashboardWarmupService>(); return services;
     }
     public static IEndpointRouteBuilder MapWorkspaceCompatibility(this IEndpointRouteBuilder endpoints) {
@@ -54,9 +53,7 @@ public static class WorkspaceCompatibilityEndpoints
         catch (Exception e) { if (context.Response.HasStarted) throw; await AuthResponse.UnexpectedAsync(context, e, ct, login: false); }
     }
     private static Task WriteFailureAsync(HttpContext context, AuthenticationFailure failure, CancellationToken ct) =>
-        context.Request.Path == "/api/role-views"
-            ? DomainHttp.WriteAsync(context, new { error = failure.Code }, failure.StatusCode, ct)
-            : DomainHttp.WriteFailureAsync(context, failure, ct);
+        DomainHttp.WriteFailureAsync(context, failure, ct);
 }
 
 internal static partial class LegacyWorkspaceModels

@@ -18,8 +18,6 @@
     <EmbeddedResource Include="Entities/what-where-when-vectors.json" />
     <EmbeddedResource Include="Entities/entity-security-vectors.json" />
     <EmbeddedResource Include="Workspace/reference.json" />
-    <EmbeddedResource Include="Workspace/dashboard-reference.json" />
-    <EmbeddedResource Include="Workspace/role-views-reference.json" />
     <EmbeddedResource Include="Workspace/workspace-source.json" />
     <EmbeddedResource Include="Ad/reference.json" />
     <EmbeddedResource Include="Ad/snapshot-reference.json" />

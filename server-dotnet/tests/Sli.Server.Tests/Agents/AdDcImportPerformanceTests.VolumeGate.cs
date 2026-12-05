@@ -403,10 +403,9 @@ public sealed partial class AdDcImportPerformanceTests
         await Measure("Journal account hit", journal + "&q=" + VolumeSearchAccount, -1);
         await Measure("Journal account miss", journal + "&q=volume-no-such-name", 0);
         await Measure("Journal IP", journal + "&q=" + VolumeSearchAddress, -1);
-        await Measure("Workspace overview", "/api/v1/overview", null, overview: true);
         return results;
 
-        async Task Measure(string name, string uri, int? items, bool overview = false, double median = 1, double maximum = 2, Action<JsonNode>? verify = null)
+        async Task Measure(string name, string uri, int? items, double median = 1, double maximum = 2, Action<JsonNode>? verify = null)
         {
             var samples = new List<double>();
             int timeouts = 0;
@@ -442,12 +441,7 @@ public sealed partial class AdDcImportPerformanceTests
                 }
                 Assert.True(status is >= 200 and < 300, $"{name}: HTTP {status} {text}");
                 verify?.Invoke(body!);
-                if (overview)
-                {
-                    Assert.IsType<JsonObject>(body?["metrics"]);
-                    Assert.Null(body?["metrics"]?["events_total"]);
-                }
-                else if (items is null)
+                if (items is null)
                 {
                     Assert.NotNull(body?["problems"]?["items"]);
                     if (body?["readers"] is JsonArray readers)
@@ -468,12 +462,6 @@ public sealed partial class AdDcImportPerformanceTests
                 }
             }
             samples.Sort();
-            if (overview)
-            {
-                results.Add(new(name, samples[1], samples[2], "max < 0.2 s", timeouts == 0 && samples[2] < 0.2,
-                    timeouts == 0 ? null : $"{timeouts} read timeout(s)"));
-                return;
-            }
             results.Add(new(name, samples[1], samples[2], FormattableString.Invariant($"median < {median:F1} s, max ≤ {maximum:F1} s"),
                 timeouts == 0 && samples[1] < median && samples[2] <= maximum, timeouts == 0 ? null : $"{timeouts}/3 read timeouts"));
         }
