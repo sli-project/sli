@@ -5,11 +5,12 @@ import { Button } from "./Primitives";
 
 export type PageSize = { value: number; options: number[]; onChange: (size: number) => void };
 
-export function Pager({ pageSize, label, onPrevious, onNext, busy, children }: {
+export function Pager({ pageSize, label, onPrevious, onNext, nextLabel, busy, children }: {
   pageSize?: PageSize;
   label?: ReactNode;
   onPrevious?: () => void;
   onNext?: () => void;
+  nextLabel?: string;
   busy?: boolean;
   children?: ReactNode;
 }) {
@@ -25,7 +26,8 @@ export function Pager({ pageSize, label, onPrevious, onNext, busy, children }: {
     {label != null ? <div className="sli-ds-pager__navigation">
       <Button icon="chevron-left" aria-label={t("table.previous")} disabled={busy || !onPrevious} onClick={onPrevious}/>
       <span aria-live="polite">{label}</span>
-      <Button icon="chevron-right" aria-label={t("table.next")} disabled={busy || !onNext} onClick={onNext}/>
+      {nextLabel ? onNext && <Button disabled={busy} onClick={onNext}>{nextLabel}</Button>
+        : <Button icon="chevron-right" aria-label={t("table.next")} disabled={busy || !onNext} onClick={onNext}/>}
     </div> : null}
   </div>;
 }

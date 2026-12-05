@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Npgsql;
+using Sli.Server.Agents.FileAudit;
 using Sli.Server.InstallationSetup;
 namespace Sli.Server.Workstations;
 internal static partial class WorkstationEvaluators
@@ -46,29 +47,73 @@ internal static partial class WorkstationEvaluators
         }
         catch(Exception e)when(e is FormatException or System.Text.Json.JsonException or InvalidOperationException or ArgumentException or TimeZoneNotFoundException){throw new WorkstationException("workstation_logon_policy_invalid");}
     }
-    internal static async Task<JsonObject?> LoadPolicy(NpgsqlConnection db,CancellationToken ct)=>await Ws.Scalar(db,"select value from public.platform_settings where key='workstations.logon_policy'",ct) is string raw?ValidatePolicy(raw):null;
+    internal static async Task<JsonObject?> LoadPolicy(NpgsqlConnection db,CancellationToken ct)
+    {
+        if (await Ws.Scalar(db,"select value from public.platform_settings where key='workstations.logon_policy'",ct)
+            is not string raw || string.IsNullOrWhiteSpace(raw) || raw.Trim() == "null") return null;
+        var config = ValidatePolicy(raw);
+        if (config["enabled"]?.GetValue<bool>() == true && config["policies"]!.AsArray().Count == 0)
+            config["working_time"] = await InstallationSettings.ReadWorkingTimeAsync(db, null, ct);
+        return config;
+    }
     static JsonObject? SelectPolicy(JsonObject? config,JsonObject station)
     {
         if (config?["enabled"]?.GetValueKind() == JsonValueKind.False) return null;
         var policies=config?["policies"]?.AsArray().OfType<JsonObject>().ToArray()??[];
-        return policies.FirstOrDefault(p=>p["scope"].Text("kind")=="station"&&p["scope"].Text("station_id")==station.Text("station_id"))??policies.FirstOrDefault(p=>p["scope"].Text("kind")=="ou"&&p["scope"].Number("domain_id")==station.Number("domain_id")&&Ou(p["scope"].Text("ou_path"))==Ou(station["metadata"].Text("ou_path")));
+        return policies.FirstOrDefault(p=>p["scope"].Text("kind")=="station"&&p["scope"].Text("station_id")==station.Text("station_id"))
+            ?? policies.FirstOrDefault(p=>p["scope"].Text("kind")=="ou"&&p["scope"].Number("domain_id")==station.Number("domain_id")&&Ou(p["scope"].Text("ou_path"))==Ou(station["metadata"].Text("ou_path")))
+            ?? config?["working_time"] as JsonObject;
     }
     internal static JsonObject? EvaluateLogon(JsonObject row,JsonObject station,JsonObject? config)
     {
         if(!Native(row,"logons",4624))return null;
         var body=row["observation"]!;string? type=body["facts"]?["logon_type"]?.ToString();bool known=int.TryParse(type,out int logon)&&logon is >=2 and <=13&&type==logon.ToString(CultureInfo.InvariantCulture);
         if(known&&type is not("2" or "10" or "11"))return null;
-        var policy=SelectPolicy(config,station);string? reason=!known?"logon_type_unknown":policy is null?"logon_policy_not_configured":null;
-        if(reason is not null)return new(){["outside"]=null,["quality"]=Ws.Quality("not_collected",reason),["params"]=new JsonObject()};
-        var instant=Ws.Time(row.Text("observed_at"));var local=TimeZoneInfo.ConvertTime(instant,TimeZoneInfo.FindSystemTimeZoneById(policy!.Text("timezone")!));
-        string clock=local.ToString("HH:mm",CultureInfo.InvariantCulture),start=policy.Text("start")!,end=policy.Text("end")!;var day=local.Date;
-        bool inside;
-        if(string.CompareOrdinal(start,end)<0)inside=string.CompareOrdinal(start,clock)<=0&&string.CompareOrdinal(clock,end)<0;
-        else{inside=string.CompareOrdinal(clock,start)>=0||string.CompareOrdinal(clock,end)<0;if(string.CompareOrdinal(clock,end)<0)day=day.AddDays(-1);}
-        inside&=policy!["weekdays"]!.AsArray().Any(d=>d!.GetValue<int>()==((int)day.DayOfWeek+6)%7);
-        bool outside=!inside;if(type=="11"&&!policy["include_cached_interactive"]!.GetValue<bool>())outside=false;
-        var scope=policy["scope"]!;var p=new JsonObject{["local_time"]=local.ToString(local.Ticks%TimeSpan.TicksPerSecond==0?"yyyy-MM-dd'T'HH:mm:sszzz":"yyyy-MM-dd'T'HH:mm:ss.ffffffzzz",CultureInfo.InvariantCulture),["timezone"]=policy["timezone"]!.DeepClone(),["logon_type"]=logon,["policy_version"]=config!["version"]!.DeepClone(),["policy_sha256"]=Ws.Hash(config),["window_start"]=start,["window_end"]=end,["weekdays"]=string.Join(',',policy["weekdays"]!.AsArray().Select(d=>d!.ToString())),["include_cached_interactive"]=policy["include_cached_interactive"]!.DeepClone(),["scope_kind"]=scope["kind"]!.DeepClone(),["scope_id"]=(scope["station_id"]??scope["ou_path"])?.DeepClone(),["domain_id"]=scope["domain_id"]?.DeepClone(),["scope_basis"]="current_inventory"};
-        return new(){["outside"]=outside,["quality"]=Ws.Quality("complete"),["params"]=p};
+        var policy = SelectPolicy(config, station);
+        if (!known || policy is null)
+            return new(){["outside"]=null,["quality"]=Ws.Quality("not_collected", !known ? "logon_type_unknown" : "logon_policy_not_configured"),["params"]=new JsonObject()};
+        var instant = Ws.Time(row.Text("observed_at"));
+        var zone = TimeZoneInfo.FindSystemTimeZoneById(policy.Text("timezone")!);
+        var local = TimeZoneInfo.ConvertTime(instant, zone);
+        string start = policy.Text("start")!, end = policy.Text("end")!;
+        var scope = policy["scope"];
+        bool outside;
+        if (scope is null)
+            outside = WorkingTime.Outside(Ws.Stamp(instant), body["facts"].Text("logon_user_sid") ?? "", policy, zone, out _);
+        else
+        {
+            string clock = local.ToString("HH:mm", CultureInfo.InvariantCulture);
+            var day = local.Date;
+            bool inside;
+            if (string.CompareOrdinal(start, end) < 0)
+                inside = string.CompareOrdinal(start, clock) <= 0 && string.CompareOrdinal(clock, end) < 0;
+            else
+            {
+                inside = string.CompareOrdinal(clock, start) >= 0 || string.CompareOrdinal(clock, end) < 0;
+                if (string.CompareOrdinal(clock, end) < 0) day = day.AddDays(-1);
+            }
+            outside = !inside || !policy["weekdays"]!.AsArray().Any(d => d!.GetValue<int>() == ((int)day.DayOfWeek + 6) % 7);
+        }
+        bool includeCached = policy["include_cached_interactive"]?.GetValue<bool>() ?? false;
+        if (type == "11" && !includeCached) outside = false;
+        var parameters = new JsonObject
+        {
+            ["local_time"] = local.ToString(local.Ticks % TimeSpan.TicksPerSecond == 0
+                ? "yyyy-MM-dd'T'HH:mm:sszzz" : "yyyy-MM-dd'T'HH:mm:ss.ffffffzzz", CultureInfo.InvariantCulture),
+            ["timezone"] = policy["timezone"]!.DeepClone(),
+            ["logon_type"] = logon,
+            ["policy_version"] = config!["version"]!.DeepClone(),
+            ["policy_sha256"] = Ws.Hash(config),
+            ["window_start"] = start,
+            ["window_end"] = end,
+            ["weekdays"] = string.Join(',', policy["weekdays"]!.AsArray().Select(day => day!.ToString())),
+            ["include_cached_interactive"] = includeCached,
+            ["scope_kind"] = scope?["kind"]?.DeepClone() ?? JsonValue.Create("platform"),
+            ["scope_id"] = (scope?["station_id"] ?? scope?["ou_path"])?.DeepClone(),
+            ["domain_id"] = scope?["domain_id"]?.DeepClone(),
+            ["scope_basis"] = scope is null ? "working_time" : "current_inventory",
+        };
+        return new() { ["outside"] = outside, ["quality"] = Ws.Quality("complete"), ["params"] = parameters };
     }
     static async Task LogonPolicy(NpgsqlConnection db,string stationId,JsonObject fact,JsonObject? config,CancellationToken ct)
     {

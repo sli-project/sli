@@ -41,3 +41,26 @@ export function markdown(rows) {
   return '| Пункт меню | Путь | Загрузился / что упало | Замечания по виду экрана |\n|---|---|---|---|\n'
     + rows.map(row => `| ${cell(row.label)} | ${cell(row.path)} | ${cell(row.failures.length ? row.failures.join('; ') : 'загрузился')} | ${cell([...row.labels.map(item => `${item.label} (${item.where})`), ...(row.appearance ?? [])].join('; ') || '—')} |`).join('\n') + '\n';
 }
+
+const tableViewRequests = new WeakMap();
+
+export function trackTableViews(page) {
+  const requests = new Set();
+  tableViewRequests.set(page, requests);
+  page.on('request', request => {
+    if (request.method() === 'GET' && new URL(request.url()).pathname.startsWith('/api/v1/table-views/'))
+      requests.add(request);
+  });
+  const complete = request => requests.delete(request);
+  page.on('requestfinished', complete);
+  page.on('requestfailed', complete);
+}
+
+export async function waitForTableViews(page) {
+  const requests = tableViewRequests.get(page);
+  if (!requests) return;
+  await Promise.all([...requests].map(async request => {
+    const response = await request.response();
+    await response?.finished();
+  }));
+}

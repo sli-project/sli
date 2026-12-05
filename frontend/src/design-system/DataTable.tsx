@@ -20,6 +20,7 @@ type TablePagination = {
   pageLabel?: string;
   onPrevious?: () => void;
   onNext?: () => void;
+  nextLabel?: string;
   busy?: boolean;
 };
 type Density = NonNullable<TableView["density"]>;
@@ -248,6 +249,7 @@ export function DataTable<Row>({
       </table>
     </div>
     {showFooter ? <Pager pageSize={pageSize} busy={pagination?.busy} onPrevious={pagination?.onPrevious} onNext={pagination?.onNext}
+      nextLabel={pagination?.nextLabel}
       label={pagination && (pagination.pageLabel ?? (pageSize ? t("table.page", {
         page: Math.floor((pagination.start - 1) / pageSize.value) + 1,
         total: typeof total === "number" ? Math.max(1, Math.ceil(total / pageSize.value)) : dash,

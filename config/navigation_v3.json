@@ -1,7 +1,7 @@
 {
   "contract_id": "sli.navigation.v3",
   "beta_entries": [
-    "workspace", "problems", "security-events", "events",
+    "problems", "security-events", "events",
     "ad-report", "users-report", "computers-report", "gpo-report", "file-audit", "workstations-overview",
     "admin-status", "agents", "access-center", "notifications", "operations", "admin-locale",
     "admin-plugin-ad", "admin-plugin-sigma", "plugins"
@@ -50,25 +50,6 @@
   },
   "sections": [
     {
-      "id": "overview",
-      "title": "shell.section.overview",
-      "groups": [
-        {
-          "id": "overview",
-          "title": "",
-          "entries": [
-            {
-              "id": "workspace",
-              "label": "shell.nav.workspace",
-              "path": "/",
-              "icon": "grid",
-              "always": true
-            }
-          ]
-        }
-      ]
-    },
-    {
       "id": "investigation",
       "title": "shell.section.investigation",
       "groups": [
@@ -79,7 +60,8 @@
             {
               "id": "problems",
               "label": "shell.nav.problems",
-              "path": "/report/security.problems",
+              "always": true,
+              "path": "/",
               "icon": "warning",
               "reports": [
                 "security.queue"

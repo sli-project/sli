@@ -2138,13 +2138,24 @@
         ]
       },
       {
+        "key": "show_problem_attempts",
+        "label": "Show problem attempts",
+        "kind": "choice",
+        "hidden": true,
+        "options": [
+          { "value": "on", "label": "On" },
+          { "value": "off", "label": "Off" }
+        ]
+      },
+      {
         "key": "journal_part",
         "label": "Journal response",
         "kind": "choice",
         "hidden": true,
         "options": [
           { "value": "rows", "label": "Rows" },
-          { "value": "summary", "label": "Summary" }
+          { "value": "summary", "label": "Summary" },
+          { "value": "overview", "label": "Overview" }
         ]
       },
       {
@@ -5284,6 +5295,14 @@
         "label": "Closed to (UTC)",
         "kind": "text",
         "field_categories": []
+      },
+      {
+        "key": "page",
+        "label": "Page",
+        "kind": "int",
+        "hidden": true,
+        "field_categories": [],
+        "max_length": 10
       },
       {
         "key": "created_from",

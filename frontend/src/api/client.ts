@@ -5,7 +5,7 @@ import { localizeReportCatalog, localizeReportDefinition, localizeReportResult, 
 import type { ReportCatalogV2Dto, ReportDefinitionDto, ReportResultDto, ReportStateDetails } from "./report-v2-types";
 import type { SigmaLiveRulesResponse, SigmaValidationRequest, SigmaValidationResponse, SigmaRuleScope, SigmaRuleListResponse } from "./sigma-types";
 import type { PluginSettings } from "./plugin-settings-types";
-import type { HomePeriod } from "./home-period";
+import type { HomePeriod, ProblemsTrendData } from "./home-period";
 
 export type AgentEnrollmentToken = { id: string; token: string; host_id: string; expires_at: string };
 export type AdOperationCredential = { credential_id: string; domain_id: number; label: string; username: string;
@@ -2403,6 +2403,12 @@ export const api = {
     const query = new URLSearchParams(params);
     query.set("contract", "v5");
     return request<HomePeriod>(`/api/v1/home/summary?${query}`);
+  },
+  problemsTrend: (params: URLSearchParams) => {
+    const query = new URLSearchParams(params);
+    query.set("contract", "v5");
+    query.set("section", "trend");
+    return request<ProblemsTrendData>(`/api/v1/home/summary?${query}`);
   },
   homeDecisions: (params = new URLSearchParams()) => {
     const query = new URLSearchParams(params);

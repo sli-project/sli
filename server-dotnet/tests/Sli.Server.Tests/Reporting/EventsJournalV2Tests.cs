@@ -173,8 +173,6 @@ public sealed class EventsJournalV2Tests
         var f = new Fixture(); var c = f.Context(new() { ["view"] = "all", ["q"] = "all", ["server"] = "all" }, action: export ? "export" : "view");
         if (export) await f.Reader.ExportAsync(c, Ct); else await f.Reader.QueryAsync(c, Ct);
         var (sql, values) = f.Db.Page;
-        Assert.Contains("union all\nselect null::bigint as id", sql);
-        Assert.Contains("from public.failed_logon_counts c", sql);
         Assert.Contains("lower(server.hostname)=lower(", sql);
         Assert.Contains("all", values);
         Assert.DoesNotContain("where journal_category=@", sql);

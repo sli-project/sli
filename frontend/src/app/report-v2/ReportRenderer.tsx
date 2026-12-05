@@ -104,7 +104,9 @@ function EventListError({ reportKey, onRetry }: { reportKey: string; onRetry: ()
 }
 
 /** Renders any report declared on the v2 framework (ADR 0010 §4). */
-export function ReportRenderer({ reportKey, initialSearch, ...tabs }: { reportKey: string; initialSearch?: string } & AdditionalTabs) {
+export function ReportRenderer({ reportKey, initialSearch, startScreen, ...tabs }: {
+  reportKey: string; initialSearch?: string; startScreen?: boolean;
+} & AdditionalTabs) {
   const access = useEffectiveAccess();
   const definition = useQuery({ queryKey: ["report-v2", "definition", reportKey,
     ...(reportKey === "workstations.overview" ? [access?.subject.type, access?.subject.id, access?.evaluated_at_utc] : [])],
@@ -126,10 +128,10 @@ export function ReportRenderer({ reportKey, initialSearch, ...tabs }: { reportKe
   const firstAdSource = useFirstAdSource(search, Boolean(vpnNeedsFirstDomain)
     || (AD_DOMAIN_REPORTS.has(reportKey) && definition.isSuccess
       && definition.data.default_domain_state !== "available" && !definition.data.filter_options?.domain?.length));
-  if (definition.isLoading || firstAdSource === undefined) return <ReportLayout title={t("reports.renderer.loading_title")} state="loading"/>;
+  if (definition.isLoading || firstAdSource === undefined) return <ReportLayout title={t(startScreen ? "shell.nav.problems" : "reports.renderer.loading_title")} state="loading"/>;
   if (definition.error || !definition.data) {
     const { state, detail } = errorState(definition.error);
-    if (state === "denied") return <ReportDenied reportKey={reportKey} reason={detail} page/>;
+    if (state === "denied") return <ReportDenied reportKey={reportKey} title={startScreen ? t("shell.nav.problems") : undefined} reason={detail} page/>;
     if (reportKey === "events.journal" || reportKey === "security.events.chains") {
       return <ReportLayout title={t(reportKey === "events.journal" ? "reports.v2.events.journal.title" : "reports.v2.security.events.chains.title")}
         state={state} stateView={<EventListError reportKey={reportKey} onRetry={() => void definition.refetch()}/>}/>;
@@ -150,7 +152,8 @@ export function ReportRenderer({ reportKey, initialSearch, ...tabs }: { reportKe
   }
   if (reportKey === "ad.gpo.v2" && definition.data.views.some((view) => view.component === "gpo.policy-list"))
     return <GpoPolicyReport definition={definition.data} search={initialSearch}/>;
-  if (reportKey === "security.problems" && definition.data.params.some(({ key }) => key === "queue_view")) return <ProblemsQueue definition={definition.data} initialSearch={initialSearch}/>;
+  if (reportKey === "security.problems" && (startScreen || definition.data.params.some(({ key }) => key === "queue_view")))
+    return <ProblemsQueue definition={definition.data} initialSearch={initialSearch} startScreen={startScreen}/>;
   if (reportKey === "ad.infrastructure" && definition.data.views.some((view) => view.key === "controls")) {
     return <AdStateReport definition={definition.data} initialSearch={initialSearch}/>;
   }

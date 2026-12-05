@@ -1,5 +1,6 @@
 with queue_population as materialized (
         select findings.id,cohort.key as problem_cohort,
+               __TREND_COLUMNS__
                case when cohort.key->>0='password' then
                    first_value(findings.severity) over password_priority else findings.severity end as severity,
                first_value(password.facts) over password_priority as password_facts,
