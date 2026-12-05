@@ -521,6 +521,19 @@ def fence():
     database_quiet()
 
 
+def fence_restore(journal):
+    """Fence for a checkpoint restore, including one that died with PostgreSQL stopped.
+
+    The restore stops the database on purpose and starts it again after replacing
+    configuration. A retry in that window must not wait for the database: it only
+    closes the application and lets the restore start the database itself.
+    """
+    if journal.value.get('restore_databases_stopped'):
+        stop_application()
+        return
+    fence()
+
+
 def remember_backup_schedule(journal):
     from deploy.linux import native_install as install
 
@@ -1329,7 +1342,7 @@ def restore_checkpoint(journal, *, committed_source=None):
     require(digest(metadata) == source_journal.value['file_metadata_sha256'], 'native_upgrade_metadata_mismatch')
     checkpoint = checkpoint_root(source_journal) / source_journal.value['checkpoint']
     checkpoint_receipt(source_journal)
-    fence()
+    fence_restore(journal)
     with snapshot(checkpoint.parent, checkpoint.name, temporary_root=checkpoint.parent,
                   progress=operation_wait.made_progress) as (private, _):
         require(digest(private / 'manifest.json') == source_journal.value['checkpoint_sha256'],
@@ -1338,6 +1351,9 @@ def restore_checkpoint(journal, *, committed_source=None):
         require(manifest['consistency_point']['writers_fenced'] is True)
         # Configuration has not changed contract during a SQL-only upgrade.
         # Rewrite captured bytes in place, preserving service ownership/modes.
+        # Durable before the stop: a retry after a crash must not wait for the database.
+        journal.value['restore_databases_stopped'] = True
+        journal.write()
         install.command(['systemctl', 'stop', *runtime.DATABASES])
         companion = private / 'companion'
         configuration = [(companion / 'postgresql', POSTGRES_CONFIG)]
@@ -1348,10 +1364,15 @@ def restore_checkpoint(journal, *, committed_source=None):
 
             config = json.loads((companion / 'runtime.json').read_bytes())
             restore_credentials(secret_material(companion, config), config)
+        # The checkpoint restores exactly its own secret files. Secrets that no
+        # backup carries (the local AD master key) stay in place, unread and unchanged.
+        excluded = native.excluded_secret_names()
         for source, destination in configuration:
+            ignore = excluded if destination == native.CONFIG / 'secrets' else frozenset()
             source_files = set(backup.content_inventory(source, exclude_manifest=False))
-            target_files = set(backup.content_inventory(destination, exclude_manifest=False))
-            require(source_files == target_files, 'native_upgrade_configuration_inventory_changed')
+            target_files = set(backup.content_inventory(destination, exclude_manifest=False, ignore=ignore))
+            require(source_files == target_files and not {name.split('/')[0] for name in source_files} & ignore,
+                    'native_upgrade_configuration_inventory_changed')
             for path in source.rglob('*'):
                 if path.is_file():
                     target = destination / path.relative_to(source)
@@ -1373,6 +1394,8 @@ def restore_checkpoint(journal, *, committed_source=None):
                 sync_tree(target)
         install.command(['systemctl', 'start', *runtime.DATABASES])
         wait_restore_databases()
+        journal.value.pop('restore_databases_stopped', None)
+        journal.write()
         with native.environment(native.settings()):
             restore.restore_components(data, private, data_manifest, ("postgres",), replace_existing=True)
         # Administrative roots must survive, especially this journal/checkpoint.
@@ -1459,7 +1482,7 @@ def testing_units(transaction=None):
     from deploy.linux import native_install as install
 
     for unit in ('sli-ready.service', 'sli-health.service', 'sli-dotnet-api.service',
-                 'sli-dotnet-notification-setup.service'):
+                 'sli-dotnet-notification-setup.service', 'sli-dotnet-notification-delivery.service'):
         path = VOLATILE_UNITS / (unit + '.d') / '90-sli-upgrade.conf'
         if transaction:
             ensure_directory(path.parent)
@@ -1718,7 +1741,7 @@ def recover_compatible(journal):
         print(f'native_upgrade_rollback reason_code={reason}', file=sys.stderr, flush=True)
         journal.value['recovery_in_progress'] = True
         journal.write()
-    fence()
+    fence_restore(journal)
     if journal.value['status'] != 'recovering':
         if journal.value['step'] == 'before':
             journal.complete()
@@ -1787,7 +1810,7 @@ def publish_recovery_failure(journal, error):
     fenced = False
     if not isinstance(error, DatabaseBusy):
         try:
-            fence()
+            fence_restore(journal)
             fenced = True
         except Exception:
             pass

@@ -354,7 +354,7 @@ def rollback(kit=None):
             schedule = upgrade.remember_backup_schedule(journal)
             if journal.value['status'] != 'rolled_back':
                 if not journal.value.get('checkpoint_restored'):
-                    upgrade.fence()
+                    upgrade.fence_restore(journal)
                     save_current(journal)
                     print('Restoring the pre-update copy / Восстанавливаем копию перед обновлением', flush=True)
                     upgrade.restore_checkpoint(journal, committed_source=source)

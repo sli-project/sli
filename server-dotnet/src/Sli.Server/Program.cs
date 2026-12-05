@@ -412,6 +412,7 @@ app.Use(async (context, next) =>
         await DomainHttp.WriteUnexpectedAsync(context, app.Logger, error, context.RequestAborted, route);
     }
 });
+app.UseUpgradeTestingGate(app.Configuration);
 app.UseRateLimiter();
 app.UseSliDynamicAdmission();
 app.UseReportKeyRequestGate();
@@ -573,7 +574,7 @@ if (app.Configuration["SLI_DEPLOYMENT_MODE"] == "native")
 // Native configure starts this API after database migration. A candidate tested
 // behind the upgrade fence must not publish its MSI before the durable commit.
 if (app.Configuration["SLI_DEPLOYMENT_MODE"] == "native" &&
-    app.Configuration["SLI_NATIVE_UPGRADE_TESTING"] != "1")
+    !UpgradeTestingGate.Active(app.Configuration))
 {
     try
     {

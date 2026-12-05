@@ -398,8 +398,12 @@ def size_bytes(path: Path) -> int:
     return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
 
 
-def content_inventory(path: Path, *, exclude_manifest: bool = True, check=None) -> dict:
-    """Hash regular files; refuse links and special files before publication."""
+def content_inventory(path: Path, *, exclude_manifest: bool = True, check=None, ignore=frozenset()) -> dict:
+    """Hash regular files; refuse links and special files before publication.
+
+    ``ignore`` names top-level entries that belong to someone else (for example
+    the local AD key kept beside restored secrets). They are neither read nor listed.
+    """
     if path.is_symlink() or not path.is_dir():
         raise ValueError("linux_backup_invalid_files")
     result = {}
@@ -409,6 +413,8 @@ def content_inventory(path: Path, *, exclude_manifest: bool = True, check=None) 
     for item in items:
         if check is not None:
             check()
+        if item.parent == path and item.name in ignore:
+            continue
         # Reject, rather than silently publish, a contaminated backup/companion.
         # Both canonical and runtime copies keep this inventory basename.
         if item.name == "ad_credentials_master_key":
