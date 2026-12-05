@@ -179,6 +179,28 @@ it("does not create an unconfigured schedule when saving just the zone", async (
   expect(state.saveSetting).not.toHaveBeenCalled();
 });
 
+it("renders the effective default from platform settings as editable values", async () => {
+  state.settings.mockResolvedValue({ items: [
+    { key: workingTimeKey, source: "default", value: JSON.stringify({
+      ...schedule, timezone: "Europe/Berlin", excluded_dates: [], exceptions: [],
+    }) },
+  ] });
+  renderSettings();
+  await ready();
+  for (const day of ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const) {
+    expect(screen.getByRole("button", { name: t(`platformSettings.day.${day}`) }).getAttribute("aria-pressed"))
+      .toBe(String(day !== "sat" && day !== "sun"));
+  }
+  expect(time("start").value).toBe("09:00");
+  expect(time("end").value).toBe("18:00");
+  expect(save()).toBeNull();
+  fireEvent.change(time("end"), { target: { value: "19:00" } });
+  await userEvent.click(save()!);
+  await waitFor(() => expect(save()).toBeNull());
+  expect(JSON.parse(state.saveSetting.mock.calls[0][1])).toMatchObject({ weekdays: [0, 1, 2, 3, 4],
+    start: "09:00", end: "19:00", timezone: "Europe/Berlin" });
+});
+
 it.each([true, false])("only links enabled modules that consume the schedule (enabled consumer: %s)", async enabled => {
   state.plugins.mockResolvedValue({ items: [
     { plugin_id: "sli.workstations", enabled: true }, { plugin_id: "sli.file-audit", enabled }, { plugin_id: "sli.ad", enabled: true },

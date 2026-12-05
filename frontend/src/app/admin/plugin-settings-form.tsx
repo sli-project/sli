@@ -13,7 +13,7 @@ import { PluginCheckExclusions } from "./plugin-check-exclusions";
 import { adExceptionsKey, checkSentences, fileExceptionsKey, liveSprayRule, scheduleLabel, validSetting,
   workstationLogonPolicy, workstationLogonPolicyKey } from "./plugin-settings-model";
 import { WorkstationRule } from "./plugin-workstation-rule";
-import { readWorkingTime, workingTimeHref, workingTimeKey } from "./working-time";
+import { effectiveWorkingTime, workingTimeHref, workingTimeKey } from "./working-time";
 
 const serialized = (value: unknown) => JSON.stringify(value);
 const fieldLabel = (node: SettingsSchema, fallback: string) => node["x-label"] ? t(node["x-label"] as MessageKey) : fallback;
@@ -136,7 +136,7 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
           const name = t(rule.name as MessageKey);
           const sentence = checkSentences[rule.rule_id];
           const scoped = workstation && rule.settings.includes(workstationLogonPolicyKey) && !!properties[workstationLogonPolicyKey];
-          const ruleEnabled = enabled && (!scoped || configured && policy?.enabled !== false);
+          const ruleEnabled = enabled && (!scoped || (policy?.enabled ?? configured));
           const ruleFields = Object.values(sentence?.fields ?? {})
             .filter(key => rule.settings.includes(key) && properties[key] && !properties[key]["x-secret"]);
           return <Fragment key={rule.rule_id}>
@@ -150,19 +150,23 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
             <div role="listitem" className="sli-ds-form__check">
               <div>
                 {scoped ? <WorkstationRule node={properties[workstationLogonPolicyKey]} value={current(workstationLogonPolicyKey)}
-                  disabled={disabled} onChange={value => edit(workstationLogonPolicyKey, value)}/>
+                  disabled={disabled} onChange={value => {
+                    const next = workstationLogonPolicy(value);
+                    edit(workstationLogonPolicyKey, next?.policies.length === 0 && configured && policy?.enabled === undefined
+                      ? { ...next, enabled: true } : value);
+                  }}/>
                   : sentence && ruleFields.length === Object.keys(sentence.fields).length
                     ? t(sentence.sentence).split(/\{(\w+)\}/).map((part, index) => index % 2 ? numberField(sentence.fields[part]) : part)
                     : name}
-                {rule.core_settings.includes(workingTimeKey) ? <WorkingHours active={active}/> : null}
+                {rule.core_settings.includes(workingTimeKey) || scoped && !configured ? <WorkingHours active={active}/> : null}
               </div>
               <div className="sli-ds-form__resets">{resetFields(ruleFields)}</div>
               <span/>
-              <Switch label={name} checked={ruleEnabled} disabled={disabled || !scoped || !configured}
+              <Switch label={name} checked={ruleEnabled} disabled={disabled || !scoped}
                 onChange={scoped ? next => {
-                  if (policy && (next || window.confirm(t("pluginPage.confirmDisable", { name })))) {
-                    const updated = { ...policy };
-                    if (next && workstationLogonPolicy(saved(workstationLogonPolicyKey))?.enabled === undefined) delete updated.enabled;
+                  if (next || window.confirm(t("pluginPage.confirmDisable", { name }))) {
+                    const updated = { ...(policy ?? { version: 0, policies: [] }) };
+                    if (next && configured && workstationLogonPolicy(saved(workstationLogonPolicyKey))?.enabled === undefined) delete updated.enabled;
                     else updated.enabled = next;
                     edit(workstationLogonPolicyKey, updated);
                   }
@@ -210,7 +214,7 @@ function WorkingHours({ active }: { active: boolean }) {
   const settings = useQuery({ queryKey: ["platform-settings"], queryFn: api.platformSettings, enabled: active, retry: false });
   if (settings.isError) return <span className="sli-ds-form__context">{t("pluginPage.hoursFailed")}</span>;
   if (!settings.data) return null;
-  const schedule = readWorkingTime(settings.data.items.find(item => item.key === workingTimeKey)?.value);
+  const schedule = effectiveWorkingTime(settings.data.items);
   return <a className="sli-ds-form__context" href={workingTimeHref}>{schedule
     ? t("pluginPage.checks.workingTime", { schedule: scheduleLabel(schedule) })
     : t("pluginPage.checks.noWorkingTime")}</a>;

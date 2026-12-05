@@ -4,14 +4,18 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Npgsql;
 using Sli.Server.Compatibility;
 using Sli.Server.Agents.Registry;
+using Sli.Server.Agents.SnapshotPublication;
+using Sli.Server.Semantic;
 
 namespace Sli.Server.InstallationSetup;
 
 public static class InstallationSettings
 {
     public static readonly IReadOnlyDictionary<string, JsonObject> Specs = Load();
+    internal const string WorkingTimeKey = "security.working_time";
     internal const string AdPasswordMaxAgeKey = "ad.password_max_age_days";
     internal static int AdPasswordMaxAgeDays => int.Parse(Specs[AdPasswordMaxAgeKey]["default"]!.GetValue<string>(), CultureInfo.InvariantCulture);
 
@@ -51,7 +55,7 @@ public static class InstallationSettings
                 return zone;
             throw new InstallationException("invalid_server_timezone");
         }
-        if (key == "security.working_time") return WorkingTime(value);
+        if (key == WorkingTimeKey) return WorkingTime(value);
         if (key == "workstations.logon_policy") return LogonPolicy(value);
         if (key == "ad.service_account_exceptions") return Json(Exceptions(value));
         if (key == "file_audit.excluded_accounts")
@@ -141,6 +145,37 @@ public static class InstallationSettings
             ? true : Fail(out time);
         static bool Fail(out DateTimeOffset t) { t = default; return false; }
     }
+    internal static bool UsesDefaultWorkingTime(string? value) => string.IsNullOrWhiteSpace(value) || value.Trim() == "null";
+
+    internal static string ResolveWorkingTime(string? value, string? platformZone)
+    {
+        if (!UsesDefaultWorkingTime(value)) return WorkingTime(value!);
+        var calendar = JsonNode.Parse(Specs[WorkingTimeKey]["default"]!.GetValue<string>())!.AsObject();
+        calendar["timezone"] = AdSnapshotSchedule.FindIanaZone(platformZone ?? "")?.Id ?? AdSnapshotSchedule.HostZone;
+        return WorkingTime(calendar.ToJsonString());
+    }
+
+    private const string WorkingTimeSql = """
+        select (select value from public.platform_settings where key='security.working_time') as calendar,
+               (select value from public.platform_settings where key='server.timezone') as timezone
+        """;
+
+    internal static async Task<JsonObject> ReadWorkingTimeAsync(ISemanticSession session, CancellationToken ct)
+    {
+        var row = (await session.QueryAsync(WorkingTimeSql, ct)).FirstOrDefault();
+        return JsonNode.Parse(ResolveWorkingTime(row?["calendar"]?.GetValue<string>(),
+            row?["timezone"]?.GetValue<string>()))!.AsObject();
+    }
+
+    internal static async Task<JsonObject> ReadWorkingTimeAsync(NpgsqlConnection db, NpgsqlTransaction? tx, CancellationToken ct)
+    {
+        await using var command = new NpgsqlCommand(WorkingTimeSql, db, tx);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        await reader.ReadAsync(ct);
+        return JsonNode.Parse(ResolveWorkingTime(reader.IsDBNull(0) ? null : reader.GetString(0),
+            reader.IsDBNull(1) ? null : reader.GetString(1)))!.AsObject();
+    }
+
     public static string WorkingTime(string raw)
     {
         try
