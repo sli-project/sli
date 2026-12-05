@@ -6,6 +6,7 @@ using Sli.Agent.Core;
 using Sli.Server.Agents.Ingress;
 using Sli.Server.Agents.Consumer;
 using Sli.Server.Agents.Control;
+using Sli.Server.InstallationSetup;
 using Sli.Server.Storage.Direct;
 
 namespace Sli.Server.Agents.FileAudit;
@@ -147,6 +148,7 @@ public static class FileAuditInboxConsumer
         await Run("select sli_plugin_file_audit.store_collection(@agent,@packet,@projection)",
             ("projection", new JsonObject { ["observations"] = new JsonArray(observations), ["actions"] = actions }));
         var actionRows = actions.OfType<JsonObject>().ToArray();
+        var calendar = actionRows.Length == 0 ? null : await InstallationSettings.ReadWorkingTimeAsync(db, tx, ct);
         var ruleResults = new Dictionary<string,JsonNode>(StringComparer.Ordinal);
         var seconds = policy.Number("mass_operation_seconds");
         foreach (var hour in actionRows.GroupBy(row => AgentAdDcUtc.Parse(Text(row["observed_at"])).UtcTicks / TimeSpan.TicksPerHour))
@@ -162,7 +164,7 @@ public static class FileAuditInboxConsumer
             }
             var currentIds = hour.Select(row => Text(row["action_id"])).ToHashSet(StringComparer.Ordinal);
             var evaluation = FileAuditActivityRules.Evaluate(context["actions"]!.AsArray(), policy.Value,
-                envelope.AgentId, envelope.SourceInstanceId, context["snapshots"]!.AsArray(), null);
+                envelope.AgentId, envelope.SourceInstanceId, context["snapshots"]!.AsArray(), calendar);
             int resultCount = 0;
             foreach (var result in evaluation.Results.OfType<JsonObject>())
             {
