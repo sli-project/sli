@@ -47,6 +47,24 @@ def test_only_the_exact_author_address_is_exempt():
     assert findings("frontend/src/new.tsx", '"email": "someone@gmail.com"') == ["frontend/src/new.tsx:1:embedded_host"]
 
 
+def test_ad_control_catalog_allows_only_the_exact_public_reference_urls():
+    catalog = "server-dotnet/src/Sli.Server/Ad/control-templates.json"
+    benchmark = "https://www.cisecurity.org/benchmark/microsoft_windows_server"
+    support = (
+        "https://support.microsoft.com/en-us/topic/2020-2023-and-2024-ldap-channel-binding-and-"
+        "ldap-signing-requirements-for-windows-kb4520412-ef185fb8-00f7-167d-744c-f299a66fc00a"
+    )
+    for url in (benchmark, support):
+        reference = f'      "url": "{url}",'
+        assert findings(catalog, reference) == []
+        assert findings(catalog, f'      "url": "{url}/tenant",') == [f"{catalog}:1:embedded_host"]
+        assert findings(catalog, f'      "host": "{url}",') == [f"{catalog}:1:embedded_host"]
+        assert findings("server-dotnet/src/new.json", reference) == ["server-dotnet/src/new.json:1:embedded_host"]
+    assert findings(catalog, '      "url": "https://www.cisecurity.org.tenant.test.evil/path",') == [
+        f"{catalog}:1:embedded_host",
+    ]
+
+
 def test_template_urls_query_values_and_url_validation_patterns_are_not_hosts():
     assert findings("frontend/src/new.tsx", '`http://localhost${path}`') == []
     assert findings("frontend/src/new.tsx", '"?return_to=https://outside.invalid&key=value"') == []
