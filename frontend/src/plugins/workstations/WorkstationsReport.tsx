@@ -25,6 +25,7 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
   const { formatDateTime } = useDateFormatters();
   const session = JSON.stringify([access?.subject.type, access?.subject.id, access?.evaluated_at_utc]);
   const preference = `sli.workstations.page-size:${access?.subject.type ?? "unknown"}:${access?.subject.id ?? "unknown"}`;
+  const softwarePagePreference = `sli.workstations.software.page-size:${access?.subject.type ?? "unknown"}:${access?.subject.id ?? "unknown"}`;
   const [search, setSearch] = useState(() => {
     const value = initialSearch(providedSearch ?? window.location.search);
     let stored: string | null = null;
@@ -154,7 +155,7 @@ export function WorkstationsReport({ definition, initialSearch: providedSearch }
   };
   if (stationId && allowed) return <WorkstationWorkspace key={`${session}:${stationId}`} definition={definition} stationId={stationId}
     initialStation={opened?.session === session && opened.station.station_id === stationId ? opened.station : undefined}
-    search={activeSearch} session={session} timeZone={timeZone} canInstall={canInstall} update={update} onBack={() => {
+    search={activeSearch} session={session} timeZone={timeZone} canInstall={canInstall} softwarePagePreference={softwarePagePreference} update={update} onBack={() => {
       const href = fleetReturnHref(activeSearch);
       window.history.pushState(window.history.state, "", href);
       setSearch(new URL(href, window.location.origin).searchParams);
