@@ -29,6 +29,7 @@ public sealed class AgentLoggingTests
         var logger = host.Services.GetRequiredService<ILogger<AgentWorker>>();
         Assert.True(logger.IsEnabled(LogLevel.Warning));
         Assert.False(logger.IsEnabled(LogLevel.Information));
+        Assert.True(host.Services.GetRequiredService<ILogger<AgentRuntime>>().IsEnabled(LogLevel.Warning));
     }
 
     [WindowsFact]

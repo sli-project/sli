@@ -4,6 +4,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json.Nodes;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Sli.Agent.Core;
 using Sli.Agent.Protocol;
@@ -26,7 +27,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     INpsEventSource? npsEventSource = null, IRadiusTailSource? radiusSource = null, Func<JsonObject>? protectionReader = null,
     Func<CancellationToken, LocalSmbCatalog>? localShareReader = null,
     Func<CancellationToken, Task<JsonObject?>>? hardwareReader = null,
-    Func<CancellationToken, Task<JsonArray>>? softwareReader = null) : IDisposable
+    Func<CancellationToken, Task<JsonArray>>? softwareReader = null, ILogger<AgentRuntime>? logger = null) : IDisposable
 {
     private readonly AgentOptions _options = options.Value;
     private readonly IDurableFiles _files = CreateFiles();
@@ -659,7 +660,9 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         async Task<(JsonArray, DateTimeOffset)> ReadWithTimeAsync(CancellationToken token)
         {
             var read = softwareReader is not null ? softwareReader(token)
-                : OperatingSystem.IsWindows() ? WorkstationSoftwareReader.ReadAsync(token) : Task.FromResult(new JsonArray());
+                : OperatingSystem.IsWindows() ? WorkstationSoftwareReader.ReadAsync(token,
+                    warning => logger?.LogWarning("Workstation AppX inventory: {Warning}", warning))
+                : Task.FromResult(new JsonArray());
             return (await read.ConfigureAwait(false), clock.GetUtcNow());
         }
     }

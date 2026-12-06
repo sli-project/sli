@@ -19,7 +19,7 @@ public static class WorkstationSoftwareReader
     private const string ProfileListPath = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
 
     [SupportedOSPlatform("windows")]
-    public static Task<JsonArray> ReadAsync(CancellationToken ct) => Task.Run(() =>
+    public static Task<JsonArray> ReadAsync(CancellationToken ct, Action<string>? warn = null) => Task.Run(() =>
     {
         try
         {
@@ -31,7 +31,7 @@ public static class WorkstationSoftwareReader
                 users.GetSubKeyNames,
                 ReadRegistry,
                 sid => WorkstationAppxReader.FindPackagesForUser(sid, ct),
-                Environment.Is64BitOperatingSystem, ct);
+                Environment.Is64BitOperatingSystem, ct, warn);
         }
         catch (Exception error) when (IsRegistryFailure(error))
         {
@@ -42,7 +42,7 @@ public static class WorkstationSoftwareReader
 
     internal static JsonArray Read(Func<string[]> profiles, Func<string[]> loadedHives,
         Func<string?, bool, IEnumerable<RegistrySoftware>> registry,
-        Func<string, IEnumerable<AppxSoftware>> appx, bool is64Bit, CancellationToken ct)
+        Func<string, AppxReadResult> appx, bool is64Bit, CancellationToken ct, Action<string>? warn = null)
     {
         var observations = new JsonArray();
         var known = profiles().Where(WorkstationSoftware.IsUserSid).ToHashSet(StringComparer.Ordinal);
@@ -58,35 +58,40 @@ public static class WorkstationSoftwareReader
                 : Scope("user:" + sid, "not_collected", []));
         }
 
+        var appxWarnings = new List<string>();
         foreach (var sid in known)
         {
             ct.ThrowIfCancellationRequested();
             var scope = "appx:" + sid;
-            try
+            var result = appx(sid);
+            if (result.Failure is { } failure)
             {
-                var packages = appx(sid).Where(package => !package.Framework && !package.Resource && !package.SystemSigned)
-                    .OrderByDescending(package => package.Version)
-                    .ThenBy(package => package.Bundle)
-                    .ThenBy(package => package.Location, StringComparer.Ordinal)
-                    .ThenBy(package => package.DisplayName, StringComparer.Ordinal)
-                    .ThenBy(package => package.Publisher, StringComparer.Ordinal)
-                    .DistinctBy(package => package.Family, StringComparer.OrdinalIgnoreCase);
-                var entries = new JsonArray(packages.Select(package => new JsonObject
+                appxWarnings.Add($"scope={sid} step={failure.Step} exception={failure.ExceptionType} hresult=0x{failure.HResult:X8} skipped={result.Skipped}");
+                if (failure.Step != "package")
                 {
-                    ["id"] = package.Family,
-                    ["name"] = package.DisplayName,
-                    ["package_name"] = package.Name,
-                    ["version"] = package.Version.ToString(),
-                    ["publisher"] = package.Publisher,
-                    ["location"] = package.Location,
-                }).ToArray());
-                observations.Add(Scope(scope, "complete", entries));
+                    observations.Add(Scope(scope, "failed", []));
+                    continue;
+                }
             }
-            catch (Exception error) when (error is not OperationCanceledException)
+            var packages = result.Packages.Where(package => !package.Framework && !package.Resource && !package.SystemSigned)
+                .OrderByDescending(package => package.Version)
+                .ThenBy(package => package.Bundle)
+                .ThenBy(package => package.Location, StringComparer.Ordinal)
+                .ThenBy(package => package.DisplayName, StringComparer.Ordinal)
+                .ThenBy(package => package.Publisher, StringComparer.Ordinal)
+                .DistinctBy(package => package.Family, StringComparer.OrdinalIgnoreCase);
+            var entries = new JsonArray(packages.Select(package => new JsonObject
             {
-                observations.Add(Scope(scope, "failed", []));
-            }
+                ["id"] = package.Family,
+                ["name"] = package.DisplayName,
+                ["package_name"] = package.Name,
+                ["version"] = package.Version.ToString(),
+                ["publisher"] = package.Publisher,
+                ["location"] = package.Location,
+            }).ToArray());
+            observations.Add(Scope(scope, "complete", entries));
         }
+        if (appxWarnings.Count > 0) warn?.Invoke(string.Join("; ", appxWarnings));
         return observations;
 
         IEnumerable<JsonObject> RegistryEntries(string? sid, bool is64BitView)
