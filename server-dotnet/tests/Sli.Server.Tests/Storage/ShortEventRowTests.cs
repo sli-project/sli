@@ -98,20 +98,27 @@ public sealed class ShortEventRowTests
         Assert.Null(Project(Native(4720, channel: "Application")));
     }
 
-    [Fact]
-    public void Successful_logon_identifies_the_logged_on_account_and_origin()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Successful_logon_identifies_the_logged_on_account_and_origin(bool workstation)
     {
-        var result = Assert.IsType<ShortEventRow>(Project(Native(4624, new() {
+        var native = Native(4624, new() {
             ["SubjectUserSid"] = SubjectSid, ["TargetUserSid"] = TargetSid,
             ["TargetDomainName"] = "example.test", ["IpAddress"] = "192.0.2.17",
-            ["LogonType"] = "3", ["AuthenticationPackageName"] = "Kerberos", ["TargetLogonId"] = "0x123"
-        })));
+            ["LogonType"] = "3", ["AuthenticationPackageName"] = "Kerberos", ["TargetLogonId"] = "0x123",
+            ["TargetLinkedLogonId"] = "0x456", ["ElevatedToken"] = "%%1842"
+        });
+        var result = Assert.IsType<ShortEventRow>(ShortEventRow.Create(91, 7, native,
+            Direct4624Projection.Create(native), workstation: workstation));
         Assert.Equal(TargetSid, result.Actor);
         Assert.Equal(Computer, result.Target);
         Assert.Equal("192.0.2.17", result.Source);
         Assert.Equal(7, result.DomainId);
         Assert.Equal("3", result.Fields["LogonType"]);
         Assert.Equal("0x123", result.Fields["TargetLogonId"]);
+        Assert.Equal("0x456", result.Fields["TargetLinkedLogonId"]);
+        Assert.Equal("%%1842", result.Fields["ElevatedToken"]);
     }
 
     [Fact]
