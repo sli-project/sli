@@ -3,9 +3,9 @@ set local lock_timeout='5s';
 select pg_advisory_xact_lock(hashtext('sli_workstation_program_daily562'));
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
-       or not exists(select 1 from public.schema_migrations where version=566 and name='workstation_program_backfill')
-       or exists(select 1 from public.schema_migrations where version>566) then
-        raise exception 'workstation_program_backfill566_rollback_preflight' using errcode='55000';
+       or not exists(select 1 from public.schema_migrations where version=567 and name='workstation_program_backfill')
+       or exists(select 1 from public.schema_migrations where version>567) then
+        raise exception 'workstation_program_backfill567_rollback_preflight' using errcode='55000';
     end if;
 end $$;
 set local role adlog_storage_owner;
@@ -156,7 +156,7 @@ end $$;
 
 -- Any in-progress summary still lacks a completion marker. Migration 562
 -- will rebuild that day from the retained facts before marking it complete.
-drop table public.workstation_program_backfill566;
-delete from public.schema_migrations where version=566 and name='workstation_program_backfill';
+drop table public.workstation_program_backfill567;
+delete from public.schema_migrations where version=567 and name='workstation_program_backfill';
 reset role;
 commit;

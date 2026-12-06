@@ -1,0 +1,292 @@
+using System.Diagnostics;
+using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using NpgsqlTypes;
+using Sli.Agent.Core;
+using Sli.Agent.Protocol;
+using Sli.Server.Agents.Control;
+using Sli.Server.Agents.Ingress;
+using Sli.Server.Infrastructure;
+using Sli.Server.Tests.Reporting;
+using Sli.Server.Workstations;
+using Xunit;
+using AgentIdentity = Sli.Server.Agents.AgentIdentity;
+
+namespace Sli.Server.Tests.Workstations;
+
+public sealed class WorkstationSoftwareInventoryTests(ITestOutputHelper output)
+{
+    private static readonly Guid Agent = new("56600000-0000-4000-8000-000000000001");
+    private static readonly Guid Source = new("56600000-0000-4000-8000-000000000002");
+    private const string User = "user:S-1-5-21-100000001-200000002-300000003-1001";
+    private const string OtherUser = "user:S-1-5-21-100000001-200000002-300000003-1002";
+    private const string Host = "ws-software.example.test";
+    private static readonly string Route = $"/api/v2/reports/workstations.overview/rows/{Agent:D}/software";
+
+    private sealed class Connections(SqlPostgresFixture fixture) : IPostgresConnectionFactory
+    {
+        public Task<NpgsqlConnection> OpenAsync(CancellationToken ct) => fixture.Pg.OpenAsync(ct, "adlog_user");
+    }
+
+    private static async Task<(long Domain, long Server, JsonObject Policy)> SeedAsync(NpgsqlConnection owner, CancellationToken ct)
+    {
+        var policy = AgentModuleAssignmentRules.NormalizeWorkstation(new JsonObject { ["policy_revision"] = "1" }, true);
+        long domain = (long)(await Ws.Scalar(owner, "select id from public.domains where fqdn='example.test'", ct))!;
+        long server = (long)(await Ws.Scalar(owner,
+            "insert into servers(domain_id,hostname,fqdn,role) values(@p0,@p1,@p1,'workstation') returning id", ct, domain, Host))!;
+        await using var seed = new NpgsqlCommand("""
+            update plugin_installations_v1 set desired_activation='enabled_manual',component_runtime='running' where plugin_id='sli.workstations';
+            insert into sli_agents(id,host_id,key_fingerprint,registration_host_name,policy_revision,assigned_modules,last_seen)
+            values(@agent,@source,repeat('a',64),@host,1,
+                jsonb_build_array(jsonb_build_object('module_id','sli.workstations','enabled',true,'config',@policy)),now());
+            """, owner);
+        seed.Parameters.AddWithValue("host", Host);
+        seed.Parameters.AddWithValue("agent", Agent);
+        seed.Parameters.AddWithValue("source", Source);
+        seed.Parameters.AddWithValue("policy", NpgsqlDbType.Jsonb, policy.ToJsonString());
+        await seed.ExecuteNonQueryAsync(ct);
+        Assert.True((bool)(await Ws.Scalar(owner, "select public.set_workstation_journal_grant412(@p0,true)", ct, Agent))!);
+        return (domain, server, policy);
+    }
+
+    private static JsonObject Entry(string key, string version, string name = "Example Software") =>
+        new() { ["id"] = key, ["view"] = "64", ["name"] = name, ["version"] = version,
+            ["publisher"] = "Example Publisher", ["location"] = @"C:\Example\Software", ["source_date"] = "20261206" };
+
+    private static JsonObject Scope(string name, params JsonObject[] entries) => new()
+    {
+        ["scope"] = name, ["status"] = "complete", ["entries"] = new JsonArray(entries)
+    };
+
+    private static Task<ReportFixture.Host> StartCardAsync(SqlPostgresFixture fixture) =>
+        ReportFixture.Start(WorkstationWorkspaceTests.AuthorizedFacts(journal: false),
+            workstationRoutes: true, connections: new Connections(fixture));
+
+    private static async Task<JsonObject> ReadAsync(ReportFixture.Host host, string query, CancellationToken ct)
+    {
+        using var response = await host.Client.GetAsync(Route + query, ct);
+        var body = await ReportFixture.Body(response);
+        Assert.True(response.StatusCode == HttpStatusCode.OK, body.ToJsonString());
+        return body;
+    }
+
+    private static JsonArray Items(JsonObject result) => result["items"]!.AsArray();
+
+    [Fact]
+    public async Task SignedSnapshotsCompareCompleteScopesAndKeepEachReviewIndependent()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var (_, _, policy) = await SeedAsync(owner, ct);
+        await using var host = await StartCardAsync(fixture);
+        var start = DateTimeOffset.UtcNow.AddMinutes(-20);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var certificate = new CertificateRequest("CN=synthetic", key, HashAlgorithmName.SHA256).CreateSelfSigned(start.AddDays(-1), start.AddDays(1));
+        var service = new AgentPacketService(TimeProvider.System,
+            AgentInboxLimits.FromEnvironment(_ => null) with { FreeDiskBytes = () => 1_000_000_000_000 },
+            new AgentIngressDiagnostics(fixture.Pg.Root, NullLogger<AgentIngressDiagnostics>.Instance, TimeProvider.System));
+        var identity = new AgentIdentity(Agent, Source, new string('a', 64), "active");
+        var selected = WorkstationPolicy.Parse(policy);
+        var signer = new EcdsaPacketSigner(key);
+        long sequence = 0;
+        Sample SampleAt(int minute, params JsonObject[] scopes) => Assert.Single(
+            WorkstationSoftware.Collect(new JsonArray(scopes), null, Source.ToString("D"), selected, null, start.AddMinutes(minute))!.Samples);
+        SignedPacket Packet(Sample sample)
+        {
+            var at = Iso8601.ParseUtc(sample.Payload["header"].Text("observed_at_utc"));
+            return Packets.Make(signer, Agent.ToString("D"), ++sequence, sample, at);
+        }
+        async Task<string?> Receive(SignedPacket packet)
+        {
+            await using var db = await fixture.Pg.OpenAsync(ct, "adlog_user");
+            await using var tx = await db.BeginTransactionAsync(ct);
+            var result = await service.ReceiveAsync(db, tx, identity, certificate, packet.ToJson(), ct);
+            await tx.CommitAsync(ct);
+            return result.Text("status");
+        }
+        Task<string?> Send(Sample sample) => Receive(Packet(sample));
+
+        JsonObject Stable() => Entry("stable", "1", "Example Utility");
+        var first = Packet(SampleAt(1, Scope("machine", Entry("product", "1"), Stable()), Scope(User), Scope(OtherUser, Entry("product", "1"))));
+        Assert.Equal("committed", await Receive(first));
+        Assert.Equal(3, Items(await ReadAsync(host, "", ct)).Count);
+        Assert.Empty(Items(await ReadAsync(host, "?mode=changes", ct)));
+
+        var part1 = SampleAt(2, Scope("machine", Entry("product", "2")));
+        var part2 = SampleAt(2, Scope(User, Entry("product", "1")));
+        var part3 = SampleAt(2, Scope("machine", Stable()));
+        static void Part(Sample sample, int index)
+        {
+            var payload = sample.Payload["records"]![0]!["payload"]!.AsObject();
+            payload["part"] = index;
+            payload["parts"] = 3;
+        }
+        Part(part1, 1);
+        Part(part2, 2);
+        Part(part3, 3);
+        Assert.Equal("committed", await Send(part2));
+        Assert.Equal("committed", await Send(part2));
+        Assert.Equal("committed", await Send(part3));
+        Assert.Equal(3, Items(await ReadAsync(host, "", ct)).Count);
+        Assert.Equal("committed", await Send(part1));
+        Assert.Equal(4, Items(await ReadAsync(host, "", ct)).Count);
+        var latest = await ReadAsync(host, "?mode=changes", ct);
+        Assert.Equal(2, Items(latest).Count);
+        var appeared = Items(latest)[0]!;
+        Assert.Equal("appeared", appeared.Text("kind"));
+        Assert.Equal(User, appeared.Text("scope"));
+        Assert.Equal(User[5..], appeared["source"].Text("profile_name"));
+        Assert.Null(appeared["before"]);
+        Assert.Equal("1", Items(latest)[1]!["before"].Text("version"));
+        Assert.Equal("2", Items(latest)[1]!["after"].Text("version"));
+
+        string review = Route + "/changes/" + appeared.Text("change_id") + "/review";
+        async Task<HttpResponseMessage> Review(bool reviewed) =>
+            await host.Client.PostAsync(review, new StringContent(reviewed ? """{"reviewed":true}""" : """{"reviewed":false}""",
+                Encoding.UTF8, "application/json"), ct);
+        using (var denied = await Review(true)) Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        host.Auth.Role = "operator";
+        var originalFacts = host.Facts.Value;
+        host.Facts.Value = WorkstationWorkspaceTests.AuthorizedFacts(deniedAgent: Agent.ToString("D"));
+        using (var outsideScope = await Review(true)) Assert.Equal(HttpStatusCode.NotFound, outsideScope.StatusCode);
+        host.Facts.Value = originalFacts;
+        using (var accepted = await Review(true))
+            Assert.True(accepted.StatusCode == HttpStatusCode.OK, (await ReportFixture.Body(accepted)).ToJsonString());
+        using (var repeated = await Review(true)) Assert.Equal(HttpStatusCode.OK, repeated.StatusCode);
+        Assert.Equal("reviewed", Items(await ReadAsync(host, "?mode=changes", ct))[0].Text("review_state"));
+        Assert.Equal(1L, await Ws.Scalar(owner, """
+            select count(*) from access_audit_v4 where action='workstation_software_review_changed' and actor_id=7
+                and details_json->>'reviewed'='true'
+            """, ct));
+        using (var reset = await Review(false)) Assert.Equal(HttpStatusCode.OK, reset.StatusCode);
+        Assert.Equal("not_reviewed", Items(await ReadAsync(host, "?mode=changes&scope=user", ct))[0].Text("review_state"));
+        using (var reviewed = await Review(true)) Assert.Equal(HttpStatusCode.OK, reviewed.StatusCode);
+
+        var unavailable = Scope(OtherUser);
+        unavailable["status"] = "not_collected";
+        Assert.Equal("committed", await Send(SampleAt(3, Scope("machine", Stable()), Scope(User, Entry("product", "2")), unavailable)));
+        latest = await ReadAsync(host, "?mode=changes&search=Example%20Publisher", ct);
+        Assert.Equal(2, Items(latest).Count);
+        var changed = Items(latest)[0]!;
+        Assert.Equal("version_changed", changed.Text("kind"));
+        Assert.Equal("not_reviewed", changed.Text("review_state"));
+        Assert.NotEqual(appeared.Text("change_id"), changed.Text("change_id"));
+        var disappeared = Items(latest)[1]!;
+        Assert.Equal("not_found", disappeared.Text("kind"));
+        Assert.Equal("machine", disappeared.Text("scope"));
+        Assert.Null(disappeared["after"]);
+        var inventory = await ReadAsync(host, "?scope=user&search=Example%20Software", ct);
+        Assert.Equal(2, Items(inventory).Count);
+        Assert.Contains(Items(inventory), row => row.Text("scope") == OtherUser && row?["entry"].Text("version") == "1");
+        var profile = inventory["scopes"]!.AsArray().Single(row => row.Text("scope") == OtherUser)!;
+        Assert.Equal("not_collected", profile.Text("status"));
+        Assert.Equal(Iso8601.Truncate(start.AddMinutes(1)), DateTimeOffset.Parse(profile.Text("successful_at_utc")!));
+        Assert.Equal(Iso8601.Truncate(start.AddMinutes(3)), DateTimeOffset.Parse(profile.Text("attempted_at_utc")!));
+        var unchangedEntry = await Ws.Scalar(owner,
+            "select xmin::text from workstation_software_entries566 where scope=@p0", ct, User);
+
+        Assert.Equal("duplicate", await Receive(first));
+        Assert.Equal("committed", await Send(SampleAt(1, Scope("machine", Entry("product", "1")))));
+        Assert.Equal("committed", await Send(SampleAt(4, Scope("machine", Stable()), Scope(User, Entry("product", "2")))));
+        Assert.Empty(Items(await ReadAsync(host, "?mode=changes", ct)));
+        Assert.Equal(3, Items(await ReadAsync(host, "?mode=changes&window=unreviewed", ct)).Count);
+        Assert.Equal(unchangedEntry, await Ws.Scalar(owner,
+            "select xmin::text from workstation_software_entries566 where scope=@p0", ct, User));
+        Assert.Equal(0L, await Ws.Scalar(owner, "select count(*) from public.sli_agent_packet_inbox", ct));
+    }
+
+    [Fact]
+    public async Task UpgradeAndRetentionUseTheInstalledPredecessorAndRestrictedWorker()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var migrations = MigrationDirectory.Read();
+        var (version, _, migration) = migrations.Single(item => item.Name == "workstation_software");
+        int predecessor = migrations.Last(item => item.Version < version).Version;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: predecessor);
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        Assert.Equal(version, await Ws.Scalar(owner, "select max(version) from public.schema_migrations", ct));
+        await Ws.Exec(owner, """
+            insert into workstation_software_changes566(server_id,domain_id,source_id,scope,entry_id,kind,previous_at,checked_at,reviewed_at,reviewed_by)
+            values(1,1,gen_random_uuid(),'machine','reviewed','appeared',now()-interval '90 days',now()-interval '89 days',
+                now(),'session:7'),
+                (1,1,gen_random_uuid(),'machine','open','appeared',now()-interval '90 days',now()-interval '89 days',null,null);
+            insert into workstation_software_parts566 values(1,1,gen_random_uuid(),now()-interval '10 days',1,2,now()-interval '10 days','[]');
+            """, ct);
+        const string prune = "select public.prune_workstation_software566(now()-interval '30 days',now()-interval '7 days',100)";
+        await using var web = await fixture.Pg.OpenAsync(ct, "adlog_user");
+        Assert.Equal("42501", (await Assert.ThrowsAsync<PostgresException>(() => Ws.Scalar(web, prune, ct))).SqlState);
+        await using var worker = new NpgsqlConnection(fixture.Dsn("sli_storage_lifecycle_delete_login"));
+        await worker.OpenAsync(ct);
+        await Ws.Exec(worker, "set role adlog_storage_lifecycle_delete", ct);
+        Assert.Equal("42501", (await Assert.ThrowsAsync<PostgresException>(() =>
+            Ws.Scalar(worker, "select count(*) from workstation_software_changes566", ct))).SqlState);
+        Assert.Equal(2L, await Ws.Scalar(worker, prune, ct));
+        Assert.Equal("open", await Ws.Scalar(owner, "select entry_id from workstation_software_changes566", ct));
+        Assert.Equal(0L, await Ws.Scalar(owner, "select count(*) from workstation_software_parts566", ct));
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        Assert.Equal(predecessor, await Ws.Scalar(owner, "select max(version) from public.schema_migrations", ct));
+    }
+
+    [Fact]
+    public async Task BothCardModesPageWithinBudgetOnAFiftyStationInventory()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var (domain, server, _) = await SeedAsync(owner, ct);
+        await using (var seed = new NpgsqlCommand("""
+            insert into workstation_software_checks566
+            select @server+s,@domain,case when s=0 then @source else gen_random_uuid() end,
+                now(),now(),now(),now()-interval '4 hours' from generate_series(0,49) s;
+            insert into workstation_software_scopes566
+            select server_id,domain_id,source_id,'machine','complete',checked_at,checked_at,previous_at
+            from workstation_software_checks566;
+            insert into workstation_software_changes566(server_id,domain_id,source_id,scope,entry_id,kind,after_entry,previous_at,checked_at)
+            select c.server_id,c.domain_id,c.source_id,'machine',n::text,'appeared',
+                jsonb_build_object('id',n::text,'name','Example '||lpad(n::text,3,'0'),'publisher','Example Publisher',
+                    'version','1','view','64','location',repeat('x',512),'source_date',null,'msi',null),
+                previous_at,checked_at from workstation_software_checks566 c cross join generate_series(1,140) n;
+            insert into workstation_software_entries566
+            select server_id,domain_id,source_id,scope,entry_id,after_entry,id from workstation_software_changes566;
+            analyze workstation_software_changes566;
+            analyze workstation_software_entries566;
+            """, owner))
+        {
+            WorkstationSoftwareInventory.BindStation(seed, server, domain, Source);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+        await using var host = await StartCardAsync(fixture);
+        foreach (string mode in new[] { "all", "changes" })
+        {
+            var timer = Stopwatch.StartNew();
+            var page = await ReadAsync(host, $"?mode={mode}&page=2&limit=25&filter=appeared&scope=machine&search=example%20publisher", ct);
+            var elapsed = timer.Elapsed;
+            output.WriteLine($"{mode} on 7,000 entries over 50 stations: {elapsed.TotalMilliseconds:F1} ms");
+            // 3 s target, with at least 30% headroom at the asserted boundary.
+            Assert.True(elapsed <= TimeSpan.FromMilliseconds(2100), $"{mode}: {elapsed}");
+            Assert.Equal(25, Items(page).Count);
+            Assert.Equal(140, page.Number("total"));
+            Assert.Equal(140, page["counts"].Number("not_reviewed"));
+            Assert.Equal("Example 026", Items(page)[0]!["entry"].Text("name"));
+            Assert.Equal(512, Items(page)[0]!["entry"].Text("location")!.Length);
+        }
+        var noMatch = await ReadAsync(host, "?scope=appx&search=elsewhere", ct);
+        Assert.Empty(Items(noMatch));
+        Assert.Equal(0, noMatch.Number("total"));
+        var filtered = await ReadAsync(host, "?filter=version_changed&limit=200", ct);
+        Assert.Empty(Items(filtered));
+        Assert.Equal(140, filtered["counts"].Number("appeared"));
+        using var invalid = await host.Client.GetAsync(Route + "?limit=17", ct);
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+    }
+}

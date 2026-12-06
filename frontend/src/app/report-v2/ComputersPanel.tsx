@@ -27,6 +27,7 @@ type StoredLogonRow = {
   user_name: string | undefined;
   logon_type: string | undefined;
   source: string | undefined;
+  logon_count: number;
   repeat_count: number;
   source_event_id: string | undefined;
 };
@@ -349,6 +350,7 @@ function StoredLogons({ computer, params, timeZone, outsideAd }: { computer: str
   const rows: StoredLogonRow[] = page.items.map((row) => ({
     row_id: String(row.row_id), observed_at_utc: text(row.observed_at_utc), first_seen_utc: text(row.first_seen_utc), user_name: text(row.user_name),
     user_display_name: text(row.user_display_name), logon_type: text(row.logon_type), source: text(row.source),
+    logon_count: Number(row.logon_count ?? row.repeat_count ?? 1),
     repeat_count: Number(row.repeat_count ?? 1), source_event_id: id(row.source_event_id),
     event_ids: Array.isArray(row.source_event_ids) ? [...new Set(row.source_event_ids.map(id).filter((value): value is string => Boolean(value)))] : [],
   }));
@@ -366,7 +368,7 @@ function StoredLogons({ computer, params, timeZone, outsideAd }: { computer: str
   };
   const account: TableColumn<StoredLogonRow> = { key: "user_name",
     label: t(outsideAd ? "reports.v2.ad.computer-logons.detail.columns.user.label" : "reports.computers.account"), render: (row) => <>
-      {row.user_name ?? dash()}{row.repeat_count > 1 ? " ×" + formatNumber(row.repeat_count) : null}</> };
+      {row.user_name ?? dash()}{row.logon_count > 1 ? " ×" + formatNumber(row.logon_count) : null}</> };
   const columns: TableColumn<StoredLogonRow>[] = [
     { key: "observed_at_utc", label: t("reports.v2.ad.computer-logons.detail.columns.time.label"), render: (row) =>
       row.first_seen_utc && row.first_seen_utc !== row.observed_at_utc
