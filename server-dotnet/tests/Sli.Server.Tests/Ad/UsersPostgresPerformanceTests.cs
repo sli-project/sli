@@ -16,7 +16,88 @@ public sealed class UsersPostgresPerformanceTests
 {
     private const int StandSizedAccounts = 168;
     private const string SidPrefix = "S-1-5-21-100000001-200000002-300000003-";
-    private static readonly string[] Tabs = ["checks", "privileged", "changes", "all", "disabled_active"];
+    private static readonly string[] Tabs = ["checks", "privileged", "changes", "all"];
+
+    [Fact]
+    public async Task Disabled_accounts_stay_under_budget_with_two_million_unrelated_failures()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 435);
+        var day = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1), TimeSpan.Zero);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await using (var seed = new NpgsqlCommand("""
+            insert into servers(id,domain_id,hostname,fqdn,role)
+            values(900001,1,'dc01','dc01.example.test','domain_controller');
+            select create_event_storage_partitions((@day at time zone 'UTC')::date-13,(@day at time zone 'UTC')::date-2);
+            select create_event_storage_partitions((@day at time zone 'UTC')::date,(@day at time zone 'UTC')::date);
+            -- Seed historical rows before attaching the partition so PostgreSQL builds its regular indexes in bulk.
+            create table fixture_hot_failures (like event_hot including defaults including constraints including generated);
+            insert into fixture_hot_failures(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select n,@day-interval '1 day'+n*interval '0.04 seconds',4625,1,
+                   'EXAMPLE\unrelated-'||(n%2000),'192.0.2.1','dc01.example.test',
+                   '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","LogonType":"3"}',
+                   '{"Status":"0xC000006E","SubStatus":"0xC000006A"}','{}'
+            from generate_series(1,2000000) n;
+            select set_config('sli.fixture_day',@day::text,true);
+            do $$ declare day timestamptz := current_setting('sli.fixture_day')::timestamptz; begin
+                execute format('alter table event_hot attach partition fixture_hot_failures for values from (%L) to (%L)',
+                    day-interval '1 day',day);
+            end $$;
+            insert into event_cold_daily(day,grouping_key,event_kind,domain_id,actor,source,computer,method,outcome,event_count,first_seen_utc,last_seen_utc)
+            select (@day at time zone 'UTC')::date-1,sha256(n::text::bytea),4625,1,
+                   'EXAMPLE\unrelated-'||n,'192.0.2.1','dc01.example.test',
+                   '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","LogonType":"3"}',
+                   '{"Status":"0xC000006E","SubStatus":"0xC000006A"}',1000,
+                   @day-interval '1 day'+(n+2000)*interval '0.04 seconds',
+                   @day-interval '1 day'+(1998000+n)*interval '0.04 seconds'
+            from generate_series(0,1999) n;
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+            values (2000001,@day+interval '1 hour',4725,1,'EXAMPLE\synthetic-admin',@sid,null,'dc01.example.test',
+                    '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}'),
+                   (2000002,@day+interval '2 hours',4624,1,@sid,null,'192.0.2.2','dc01.example.test',
+                    '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","LogonType":"3"}','{}','{}');
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+            select event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields
+            from event_hot where event_id=2000001 and time_created_utc=@day+interval '1 hour';
+            analyze event_hot;
+            """, db) { CommandTimeout = 0 })
+        {
+            seed.Parameters.AddWithValue("day",day);
+            seed.Parameters.AddWithValue("sid",SidPrefix+"1001");
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>
+            { ["ConnectionStrings:Sli"] = fixture.Pg.ConnectionString }).Build();
+        var store = new AdV2Store(new PostgresConnectionFactory(config), config);
+        var end = day.AddDays(1);
+        await PostCollectionPostgres.Sql(db,"set jit=off; set join_collapse_limit=1",ct);
+        var violations = new List<string>();
+        foreach (int days in new[] { 7, 30 })
+        {
+            var start = end.AddDays(-days);
+            var request = new AdV2Request("ad.users.v2", "view", null, [1],
+                Obj(new { period = new { from_utc = Iso(start), to_utc = Iso(end) } }),
+                "disabled_active", null, false, 50, null, "UTC");
+            var timer = Stopwatch.StartNew();
+            var result = await store.ReadAsync(request, _ => true, ct);
+            timer.Stop();
+            var row = Assert.Single(result["collections"]!["disabled_active"]!.AsArray());
+            Assert.Equal(1, row.Int("successful_count"));
+            Assert.Equal(0, row.Int("refused_count"));
+
+            var plan = Assert.Single(await ReadAsync(db, "explain (analyze, timing off, format json) "
+                + AdDisabledAccountActivity.Sql(new(start,end), config, detail: false), ct, new long[] { 1 }, start, end, ""));
+            var timings = JsonNode.Parse(plan.Text("QUERY PLAN")!)![0]!;
+            double planning = timings["Planning Time"]!.GetValue<double>();
+            double execution = timings["Execution Time"]!.GetValue<double>();
+            TestContext.Current.TestOutputHelper!.WriteLine(FormattableString.Invariant(
+                $"{days} days | {timer.Elapsed.TotalMilliseconds:F1} ms report | {planning:F1} ms planning | {execution:F1} ms execution"));
+            if (planning > 150 || timer.Elapsed.TotalSeconds >= 3)
+                violations.Add(FormattableString.Invariant($"{days} days | {timer.Elapsed.TotalMilliseconds:F1} ms report | {planning:F1} ms planning"));
+        }
+        Assert.Empty(violations);
+    }
 
     [Fact]
     public async Task Users_tabs_stay_within_budget_on_a_busy_domain()
@@ -71,12 +152,11 @@ public sealed class UsersPostgresPerformanceTests
                             test.TestOutputHelper.WriteLine(plan.ToJsonString());
                 }
                 Assert.NotEqual("error", result.Text("state"));
-                var page = tab == "disabled_active" ? result["collections"]![tab] : result["items"];
-                Assert.NotEmpty(page!.AsArray());
+                Assert.NotEmpty(result["items"]!.AsArray());
                 if (tab == "all")
                 {
                     Assert.Equal(accounts, result["coverage"].Int("population"));
-                    Assert.Equal(50, page.AsArray().Count);
+                    Assert.Equal(50, result["items"]!.AsArray().Count);
                 }
             }
         }

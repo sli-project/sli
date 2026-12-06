@@ -4214,6 +4214,14 @@
       "fields": []
     },
     {
+      "event_id": 6272,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "NPS granted access",
+      "layer": "fact",
+      "fields": []
+    },
+    {
       "event_id": 7036,
       "channel": "System",
       "provider": "Service Control Manager",

@@ -9,10 +9,13 @@ internal static class ProblemCohorts
     internal static string PasswordFacts(string alias) =>
         $"case when {alias}.rule_code in ('semantic.qw.password-brute-force','semantic.qw.password-spray') " +
         $"then public.password_problem_facts395({alias}.id,{alias}.rule_code) end";
-    internal static string Queue(string population, string where, string status, string accepted, string partition = "", bool owners = false, bool usePasswordProjection = false, bool useQueueRead = false, bool useStoredRows = false, string trendColumns = "") => Sql(useQueueRead ? "queue-stored-groups" : "queue-groups", usePasswordProjection, useStoredRows)
+    internal static string Queue(string population, string where, string status, string accepted, string partition = "", bool owners = false, bool usePasswordProjection = false, bool useQueueRead = false, bool useStoredRows = false, bool activity = false) => Sql(useQueueRead ? "queue-stored-groups" : "queue-groups", usePasswordProjection, useStoredRows)
         .Replace("__POPULATION__", population).Replace("__WHERE__", where).Replace("__STATUS__", status).Replace("__ACCEPTED__", accepted)
-        .Replace("__PARTITION__", partition).Replace("__TREND_COLUMNS__", trendColumns)
-        .Replace("__GROUP_FILTER__", trendColumns.Length > 0 ? "where status in ('new','confirmed','repeated')" : "")
+        .Replace("__ACTIVITY_COLUMNS__", activity ?
+            "findings.rule_code,findings.last_seen_utc::timestamptz as activity_last,min(findings.created_at) over (partition by cohort.key__PARTITION__) as first_created," : "")
+        .Replace("__PARTITION__", partition)
+        .Replace("__ACTIVITY_STATS__", activity ? "rule_code,view_key,owner,min(created_at) over cohort as first_created," : "")
+        .Replace("__ACTIVITY_GROUP__", activity ? "rule_code,view_key,owner,first_created," : "")
         .Replace("__PASSWORD_QUIET_SECONDS__", Semantic.Detections.PasswordAttacks.QuietSeconds.ToString(CultureInfo.InvariantCulture)).Replace("__ASSIGNEE__", owners ? "findings.assigned_to" : "null::text")
         .Replace("__COHORT__", useStoredRows ? "" : Sql(useQueueRead ? "queue-stored-cohort" : "queue-cohort", usePasswordProjection));
     internal static string Sql(string name, bool usePasswordProjection = false, bool useStoredRows = false) {

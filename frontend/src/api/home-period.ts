@@ -7,7 +7,8 @@ export type ProblemsTrendData = {
   bucket: "hour" | "day";
   from: string;
   to: string;
-  items: (TrendCounts & { at: string; kinds: Record<string, number> })[];
+  items: (TrendCounts & { at: string; kinds: Record<string, number>;
+    new_by_severity: TrendCounts; new_by_kind: Record<string, number> })[];
   kinds: { key: string; label: string }[];
   open_by_severity: TrendCounts;
 };

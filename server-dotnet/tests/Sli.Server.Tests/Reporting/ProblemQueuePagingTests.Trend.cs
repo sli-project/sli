@@ -12,7 +12,7 @@ namespace Sli.Server.Tests.Reporting;
 public sealed partial class ProblemQueuePagingTests
 {
     [Fact]
-    public async Task TrendBucketsCountCreatedFindingsAndCountersFollowTheScopedOpenQueue()
+    public async Task ActivityBucketsMatchTheScopedQueueAndHighlightNewProblems()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -20,14 +20,20 @@ public sealed partial class ProblemQueuePagingTests
         await using var owner = await fixture.Pg.OpenAsync(ct);
         await SeedPopulation(owner, ct);
         await PostCollectionPostgres.Sql(owner, """
-            update findings set created_at='2026-10-01T00:00:00Z';
-            update findings set created_at='2026-11-23T00:00:00Z'::timestamptz + ((id-1)/2)*interval '1 day' + ((id-1)%2)*interval '1 hour',
-                severity=case (id-1)%4 when 0 then 'critical' when 1 then 'high' when 2 then 'medium' else 'low' end,
-                rule_code=case when id<=4 then 'semantic.qw.kerberoasting' when id<=7 then 'semantic.qw.asrep-roasting'
-                    when id<=9 then 'semantic.qw.security-log-cleared' when id<=11 then 'semantic.qw.audit-disabled'
-                    when id<=13 then 'semantic.qw.disabled-account-logon' else 'semantic.qw.account-decoy' end
-            where id between 1 and 14;
-            update findings set created_at='2026-11-29T00:05:00Z' where id in (210,211,213,214);
+            update finding_event_copies337 set time_created_utc='2026-11-26T00:00:00Z';
+            update findings set created_at='2026-11-26T00:00:00Z',first_seen_utc='2026-11-26T00:00:00Z',last_seen_utc='2026-11-26T00:00:00Z';
+            update findings set rule_code='semantic.qw.password-spray' where id=1;
+            update findings set created_at='2026-11-29T01:00:00Z',last_seen_utc='2026-11-29T01:00:00Z' where id=2;
+            update findings set status='confirmed',updated_at='2026-11-29T01:10:00Z' where id=3;
+            update findings set last_seen_utc='2026-11-29T01:20:00Z' where id=211;
+            update findings set last_seen_utc='2026-11-29T02:45:00Z' where id in (1,4);
+            update finding_event_copies337 set time_created_utc='2026-11-29T02:45:00Z' where finding_id=4;
+            update finding_event_copies337 set time_created_utc='2026-11-29T01:00:00Z' where finding_id in (2,208,210,212,213,214);
+            select public.create_failed_logon_partitions535('2026-11-29');
+            insert into public.failed_logon_counts(hour,domain_id,server_id,computer,event_kind,source,finding_id,attempts,first_at,last_at,samples)
+            select hour,d.id,1,'dc01',4625,'192.0.2.28',1,100,hour+interval '10 minutes',hour+interval '45 minutes','[]'
+            from domains d cross join (values ('2026-11-29T00:00:00Z'::timestamptz),('2026-11-29T02:00:00Z'::timestamptz)) h(hour)
+            where d.fqdn='example.test';
             """, ct);
         await using var command = new NpgsqlCommand("select id from domains where fqdn='example.test'", owner);
         long domain = Convert.ToInt64(await command.ExecuteScalarAsync(ct));
@@ -41,33 +47,43 @@ public sealed partial class ProblemQueuePagingTests
             return new("v5", null, "UTC", "custom", end, window, window, window, true) { Section = "trend", FoldTrend = fold, Language = "en" };
         }
 
-        var trend = await repository.TrendAsync(Request(7), access, ct);
-        Assert.Equal("day", trend["bucket"]!.ToString());
-        var buckets = trend["items"]!.AsArray();
-        Assert.Equal(7, buckets.Count);
         string[] severities = ["critical", "high", "medium", "low"];
-        Assert.Equal(14, buckets.Sum(row => severities.Sum(key => row![key]!.GetValue<long>())));
-        Assert.Equal(new long[] { 1, 1, 0, 0 }, severities.Select(key => buckets[0]![key]!.GetValue<long>()));
-        Assert.Equal(new long[] { 0, 0, 1, 1 }, severities.Select(key => buckets[1]![key]!.GetValue<long>()));
-        var kinds = trend["kinds"]!.AsArray();
-        Assert.Equal(6, kinds.Count);
-        Assert.Equal("Other", kinds[^1]!["label"]!.ToString());
-        Assert.Equal(14, buckets.Sum(row => row!["kinds"]!.AsObject().Sum(kind => kind.Value!.GetValue<long>())));
-
-        var hours = await repository.TrendAsync(Request(1, fold: false), access, ct);
-        Assert.Equal("hour", hours["bucket"]!.ToString());
-        Assert.Equal(24, hours["items"]!.AsArray().Count);
-        Assert.Equal(1, hours["items"]![0]!["critical"]!.GetValue<long>());
-        Assert.Equal(1, hours["items"]![1]!["critical"]!.GetValue<long>());
         var reader = new SecurityProblemsReader(repository, new NoEvidence());
-        foreach (bool folded in new[] { true, false })
+        foreach (bool folded in new[] { false, true })
         {
-            var context = Context(new() { ["queue_view"] = "open", ["fold"] = folded ? "true" : "false" }) with
+            var trend = await repository.TrendAsync(Request(1, folded), access, ct);
+            Assert.Equal("hour", trend["bucket"]!.ToString());
+            var buckets = trend["items"]!.AsArray();
+            Assert.Equal(24, buckets.Count);
+            long Total(JsonNode? row) => severities.Sum(key => row![key]!.GetValue<long>());
+            Assert.Equal(new long[] { 1, 1, 2, 0 }, buckets.Take(4).Select(Total));
+            Assert.Equal(folded ? 0L : 1L, Total(buckets[1]!["new_by_severity"]));
+            Assert.Equal(0L, Total(buckets[0]!["new_by_severity"]));
+            Assert.Equal(0L, Total(buckets[2]!["new_by_severity"]));
+            Assert.Equal(1L, buckets[0]!["kinds"]!.AsObject().Sum(kind => kind.Value!.GetValue<long>()));
+
+            var filters = new JsonObject { ["queue_view"] = "open", ["fold"] = folded ? "true" : "false" };
+            var context = Context(filters) with
             { Access = access.Decision, DomainIds = [domain], FieldAccess = fields => access.Fields(fields.ToArray()) };
             var queue = await reader.QueryAsync(context, ct);
-            var actual = (folded ? trend : hours)["open_by_severity"]!.AsObject().Sum(row => row.Value!.GetValue<long>());
-            Assert.Equal(queue["series"]!["queue_counts"]!["open"]!.GetValue<long>(), actual);
+            Assert.Equal(queue["series"]!["queue_counts"]!["open"]!.GetValue<long>(), Total(trend["open_by_severity"]));
+
+            for (int hour = 0; hour < 4; hour++)
+            {
+                filters["activity_from"] = HomeSummaryQuery.Iso(buckets[hour]!["at"]!.GetValue<DateTimeOffset>());
+                filters["activity_to"] = HomeSummaryQuery.Iso(buckets[hour + 1]!["at"]!.GetValue<DateTimeOffset>());
+                var filtered = await reader.QueryAsync(context, ct);
+                Assert.Equal(Total(buckets[hour]), filtered["filtered_count"]!.GetValue<long>());
+                var ids = filtered["items"]!.AsArray().Select(row => row!["id"]!.GetValue<long>()).ToArray();
+                if (hour is 0 or 2) Assert.Contains(1L, ids);
+                else Assert.DoesNotContain(1L, ids);
+                if (hour == 1) Assert.Equal(new[] { folded ? 4L : 2L }, ids);
+            }
         }
+        var days = await repository.TrendAsync(Request(7, fold: false), access, ct);
+        Assert.Equal("day", days["bucket"]!.ToString());
+        Assert.Equal(3L, days["items"]![6]!["high"]!.GetValue<long>());
+        Assert.Equal(1L, days["items"]![6]!["new_by_severity"]!["high"]!.GetValue<long>());
         var denied = await Assert.ThrowsAsync<ProblemException>(() => repository.TrendAsync(Request(7) with { Domain = domain + 1 }, access, ct));
         Assert.Equal(403, denied.Status);
     }

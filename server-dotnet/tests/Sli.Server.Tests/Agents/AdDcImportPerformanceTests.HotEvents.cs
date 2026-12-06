@@ -142,8 +142,12 @@ public sealed partial class AdDcImportPerformanceTests
                 string indexes = Assert.IsType<string>(await indexDefinitions.ExecuteScalarAsync(token));
                 await using var build = new NpgsqlCommand(indexes, db) { CommandTimeout = 0 };
                 await build.ExecuteNonQueryAsync(token);
-                await PostCollectionPostgres.Sql(db, $"analyze public.{stage}", token);
             });
+
+        // Drain bulk writes before sampling the leaves so ANALYZE does not
+        // compete with the concurrent loads and index builds.
+        await using (var checkpoint = new NpgsqlCommand("checkpoint", owner) { CommandTimeout = 0 })
+            await checkpoint.ExecuteNonQueryAsync(ct);
 
         for (int offset = 0; offset < days; offset++)
         {
@@ -164,6 +168,7 @@ public sealed partial class AdDcImportPerformanceTests
                 """, owner) { CommandTimeout = 0 };
             await attach.ExecuteNonQueryAsync(ct);
             Assert.Equal(originalIndexes, Assert.IsType<long>(await indexes.ExecuteScalarAsync(ct)));
+            await PostCollectionPostgres.Sql(owner, $"analyze public.{leaf}", ct);
         }
         await using var analyze = new NpgsqlCommand("analyze public.event_hot", owner) { CommandTimeout = 0 };
         await analyze.ExecuteNonQueryAsync(ct);
