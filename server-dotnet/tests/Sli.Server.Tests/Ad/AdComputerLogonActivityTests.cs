@@ -151,6 +151,7 @@ public sealed class AdComputerLogonActivityTests(ITestOutputHelper output)
 
         await PostCollectionPostgres.Sql(db, "insert into event_hot select 201,time_created_utc,event_kind,domain_id,computer,method,fields,outcome,source_sha256,actor,target,source from event_hot where event_id=102", ct);
         var grouped = Assert.Single((await Read(detail))["items"]!.AsArray());
+        Assert.Equal(2L, grouped.Int("logon_count"));
         Assert.Equal(2L, grouped.Int("repeat_count"));
         Assert.Equal([201L, 102L], grouped!["source_event_ids"]!.AsArray().Select(value => value!.GetValue<long>()));
         var noEvidence = Assert.Single((await Read(detail with { Principal = new("", 0, "operator") }))["items"]!.AsArray());
@@ -316,6 +317,7 @@ public sealed class AdComputerLogonActivityTests(ITestOutputHelper output)
         var historical = Assert.Single((await Read(detail))["items"]!.AsArray());
         Assert.Equal(@"USER-ПК\user", historical.Text("user_name"));
         Assert.Null(historical!["user_display_name"]);
+        Assert.Equal(100L, historical.Int("logon_count"));
         Assert.Equal(100, historical.Int("repeat_count"));
         Assert.Equal("2", historical.Text("logon_type"));
         Assert.Equal("2026-11-10T00:31:41Z", historical.Text("first_seen_utc"));
@@ -398,6 +400,7 @@ public sealed class AdComputerLogonActivityTests(ITestOutputHelper output)
         Assert.Equal(14, observations.Select(row => row.Text("row_id")).Distinct().Count());
         Assert.Equal(new long[] { 74, 73 }, observations[^2]!["source_event_ids"]!.AsArray().Select(id => id!.GetValue<long>()));
         Assert.Equal(new long[] { 72, 71 }, observations[^1]!["source_event_ids"]!.AsArray().Select(id => id!.GetValue<long>()));
+        Assert.Equal(1L, observations[^1].Int("logon_count"));
         Assert.Equal(2, observations[^1].Int("repeat_count"));
         Assert.Equal("2026-12-03T04:03:08.000021Z", observations[^1].Text("observed_at_utc"));
     }
