@@ -226,6 +226,8 @@ public sealed record FindingQuery(string? Status, string? Severity, string? Sear
     public string? RuleCode { get; init; }
     public string? CreatedFrom { get; init; }
     public string? CreatedTo { get; init; }
+    public DateTimeOffset? ActivityFrom { get; init; }
+    public DateTimeOffset? ActivityTo { get; init; }
     public string? Population { get; init; }
     public bool PageQueue { get; init; }
     public bool Compact { get; init; }

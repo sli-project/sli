@@ -13,8 +13,9 @@ import { formatNumber } from "../shared/format";
 echarts.use([LineChart, BarChart, HeatmapChart, ScatterChart, GridComponent, TooltipComponent, LegendComponent, VisualMapComponent, SVGRenderer]);
 
 /** One named series of points; `x` is an ISO time (timeseries) or a category. */
-export type ChartSeries = { name: string; points: Array<{ x: string; y: number | null }>; style?: "bar" | "line" | "dashed" };
-type ChartBuckets = { labels: string[]; totals: number[]; critical: number[]; selected: number; bySeverity?: boolean };
+export type ChartSeries = { name: string; points: Array<{ x: string; y: number | null; highlight?: number }>; style?: "bar" | "line" | "dashed" };
+type ChartBuckets = { labels: string[]; totals: number[]; critical: number[]; selected: number; bySeverity?: boolean;
+  activityTooltip?: (total: number, highlighted: number) => string };
 type ChartMarker = { at: string; label: string; severity: "critical" | "high" | "medium" | "low" };
 const markerSymbols = { critical: "rect", high: "diamond", medium: "triangle", low: "circle" };
 export type HeatmapData = { xLabels: string[]; yLabels: string[]; cells: Array<{ x: number; y: number; value: number }> };
@@ -85,8 +86,15 @@ export function buildChartOption(spec: ChartSpec, colors: { text: string; muted:
     };
   }
   if (spec.buckets) {
-    const { labels, totals, critical, selected, bySeverity } = spec.buckets;
+    const { labels, totals, critical, selected, bySeverity, activityTooltip } = spec.buckets;
     const palette = (bySeverity ? colors.severity : undefined) ?? colors.palette;
+    const segments = spec.series.flatMap(({ name, points }, index) => {
+      const color = palette[index % palette.length];
+      return activityTooltip ? [
+        { name, color, opacity: 1, counts: points.map(({ highlight }) => highlight ?? 0) },
+        { name, color, opacity: 0.42, counts: points.map(({ y, highlight }) => (y ?? 0) - (highlight ?? 0)) },
+      ] : [{ name, color, opacity: 1, counts: points.map(({ y }) => y ?? 0) }];
+    });
     const grid = { left: 36, right: 12, top: 36, bottom: 20, containLabel: false };
     const plotHeight = 140 - grid.top - grid.bottom;
     const steps = 5;
@@ -102,23 +110,34 @@ export function buildChartOption(spec: ChartSpec, colors: { text: string; muted:
       max = interval * steps;
       // Floor small segments before stacking so they remain visible and clickable.
       const floor = 4 * max / plotHeight;
-      values = spec.series.map(({ points }) => points.map(({ y }) => y ? Math.max(y, floor) : 0));
+      values = segments.map(({ counts }) => counts.map((count) => count ? Math.max(count, floor) : 0));
       stackHeights = totals.map((_, index) => values.reduce((sum, series) => sum + series[index], 0));
       maximum = Math.max(...stackHeights);
     } while (maximum > max);
     return {
       ...base, color: palette, grid,
+      tooltip: activityTooltip ? { ...base.tooltip, formatter: (params: unknown) => {
+        const index = (Array.isArray(params) ? params[0] : params)?.dataIndex;
+        if (typeof index !== "number") return "";
+        const added = spec.series.reduce((sum, { points }) => sum + (points[index]?.highlight ?? 0), 0);
+        const details = spec.series.flatMap(({ name, points }) => {
+          const point = points[index];
+          return point?.y ? [`${name} · ${activityTooltip(point.y, point.highlight ?? 0)}`] : [];
+        });
+        return [labels[index], activityTooltip(totals[index], added), ...details].join("\n");
+      } } : base.tooltip,
       legend: { ...legend, show: true, type: "scroll", top: 0, textStyle: { color: colors.muted },
         data: spec.series.map(({ name }) => ({ name, icon: "rect" })), selectedMode: false },
       xAxis: { type: "category", data: labels, ...axisStyle, triggerEvent: true },
       yAxis: { type: "value", ...axisStyle, min: 0, max, interval,
         axisLabel: { ...axisStyle.axisLabel, showMinLabel: false, lineHeight: 16 } },
-      series: [...spec.series.map(({ name, points }, seriesIndex) => ({
+      series: [...segments.map(({ name, color, opacity, counts }, seriesIndex) => ({
         type: "bar", name, stack: "total", barMaxWidth: 32, barMinHeight: 4,
-        data: points.map(({ y }, index) => y ? { value: values[seriesIndex][index],
-          tooltip: { valueFormatter: () => formatNumber(y) },
-          itemStyle: selected < 0 ? undefined : index === selected
-            ? { borderColor: colors.text, borderWidth: 1 } : { opacity: colors.bucketDimOpacity },
+        itemStyle: { color },
+        data: counts.map((count, index) => count ? { value: values[seriesIndex][index],
+          tooltip: { valueFormatter: () => formatNumber(count) },
+          itemStyle: { opacity: opacity * (selected >= 0 && index !== selected ? colors.bucketDimOpacity ?? 1 : 1),
+            ...(index === selected ? { borderColor: colors.text, borderWidth: 1 } : {}) },
         } : null),
       })), {
         type: "scatter", z: 5, symbolSize: 1, itemStyle: { color: "transparent" }, tooltip: { show: false },

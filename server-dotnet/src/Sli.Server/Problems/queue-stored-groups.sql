@@ -2,7 +2,6 @@ with queue_candidates as materialized (
     -- Source episodes and the queue reuse the same admitted candidates.
     select findings.id,findings.rule_code,findings.severity,findings.repeat_count,findings.evidence_count,
         findings.first_seen_utc,findings.last_seen_utc,findings.created_at,
-        __TREND_COLUMNS__
         (__STATUS__) as status,(__ACCEPTED__) as risk_accepted,__ASSIGNEE__ as assignee,
         case (__STATUS__) when 'deferred' then 1 when 'active' then 2 when 'review' then 2
             when 'closed' then 3 when 'false_positive' then 3 else 4 end as queue_state,
@@ -15,7 +14,6 @@ with queue_candidates as materialized (
     select candidate.*,password_projection[1] as facts,password_projection[2] as aliases,
         __ORIGINAL_COHORT__ as original_cohort
     from queue_candidates candidate
-    __GROUP_FILTER__
 ), queue_account_minutes as (
     select id,jsonb_build_array('password-account-minute',encode(sha256(convert_to(
             jsonb_build_array(domain_ids[1],casefold(account collate pg_catalog.pg_unicode_fast),
@@ -99,6 +97,7 @@ with queue_candidates as materialized (
     -- The full-partition window and representative selection use the same order.
     select distinct on (problem_cohort,view_key,owner) id,problem_cohort,status,risk_accepted,assignee,severity_label,
         aliases as password_aliases,facts as representative_facts,
+        __ACTIVITY_STATS__
         count(*) over cohort as member_count,
         sum(occurrences) over cohort as occurrence_count,
         min(first_seen_utc) over cohort as first_seen_utc,
@@ -119,6 +118,7 @@ with queue_candidates as materialized (
         status_rank,severity_rank,account_source desc,queue_ranked_members.last_seen_utc desc,id desc
 ), queue_groups as (
     select id,problem_cohort,status,risk_accepted,assignee as queue_assignee,
+        __ACTIVITY_GROUP__
         case when member_count>1 and (password_cohort or source_facts is not null) then
             (select (preferred).severity from unnest(preferred_password)
                 choice(rank int,seen timestamptz,finding_id bigint,preferred public.problem_queue_password443))
