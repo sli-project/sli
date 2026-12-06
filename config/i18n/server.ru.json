@@ -631,6 +631,8 @@
   "reports.v2.security.problems.params.closed_from.label": "Закрыто с (UTC)",
   "reports.v2.security.problems.params.closed_to.label": "Закрыто до (UTC)",
   "reports.v2.security.problems.params.created_to.label": "Создано до (UTC, исключительно)",
+  "reports.v2.security.problems.params.activity_from.label": "Начало периода",
+  "reports.v2.security.problems.params.activity_to.label": "Конец периода",
   "reports.v2.security.problems.intent.question": "Какие опубликованные проблемы требуют решения аналитика в выбранном срезе?",
   "reports.v2.security.problems.intent.denominator": "Применимые принятые правила × разрешённые объекты × окна обработки; число проблем не является знаменателем.",
   "reports.v2.security.problems.intent.freshness_expectation": "Время публикации результатов проверки показывается отдельно от времени исходных событий и загрузки данных.",

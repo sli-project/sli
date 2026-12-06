@@ -33,6 +33,8 @@ const problemBuckets = Array.from({ length: 7 }, (_, index) => ({
   at: `2026-11-${String(4 + index).padStart(2, '0')}T00:00:00Z`,
   critical: index === 0 ? 1 : 0, high: index === 0 ? 38 : 3 + index, medium: 2, low: 1,
   kinds: { kind1: index === 0 ? 1 : 0, kind2: index === 0 ? 37 : 3 + index, kind3: 1, kind4: 1, kind5: 1, other: 1 },
+  new_by_severity: { critical: index === 0 ? 1 : 0, high: 1, medium: 0, low: 0 },
+  new_by_kind: index === 0 ? { kind1: 1, kind2: 1 } : { kind2: 1 },
 }));
 const userReviewReason = { key: 'locked_out', label: 'Учётная запись заблокирована', severity: 'high' };
 const userDeviationLabel = 'Заблокирована';
@@ -263,12 +265,13 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
             if (preferences.problemsStart) {
               result.items.forEach((item, index) => {
                 item.severity = index === 0 ? 'critical' : index === 6 ? 'medium' : index === 7 ? 'low' : 'high';
-                item.created_at = `2026-11-${String(4 + Math.max(0, index - 1)).padStart(2, '0')}T02:00:00Z`;
+                item.last_seen_utc = `2026-11-${String(4 + Math.max(0, index - 1)).padStart(2, '0')}T02:00:00Z`;
+                item.created_at = index === 1 ? '2026-11-03T02:00:00Z' : item.last_seen_utc;
               });
-              const from = searchParams.get('created_from');
-              const to = searchParams.get('created_to');
-              if (from && to) result.items = result.items.filter(item => Date.parse(String(item.created_at)) >= Date.parse(from)
-                && Date.parse(String(item.created_at)) < Date.parse(to));
+              const from = searchParams.get('activity_from');
+              const to = searchParams.get('activity_to');
+              if (from && to) result.items = result.items.filter(item => Date.parse(String(item.last_seen_utc)) >= Date.parse(from)
+                && Date.parse(String(item.last_seen_utc)) < Date.parse(to));
               result.filtered_count = result.items.length;
               const total = problemBuckets.filter(item => !from || !to ||
                 (Date.parse(item.at) >= Date.parse(from) && Date.parse(item.at) < Date.parse(to)))
@@ -676,6 +679,7 @@ test('Problems shows at least 16 complete rows at 1920 × 844', async ({ page },
       items: Array.from({ length: 24 }, (_, hour) => ({
         at: new Date(Date.UTC(2026, 10, 10, hour)).toISOString(),
         critical: hour === 0 ? 1 : 0, high: 2, medium: 0, low: 0, kinds: {},
+        new_by_severity: { critical: hour === 0 ? 1 : 0, high: 1, medium: 0, low: 0 }, new_by_kind: {},
       })),
     } }));
   await page.setViewportSize({ width: 1920, height: 844 });
@@ -754,9 +758,13 @@ test('Problems start screen keeps its geometry and filters the queue from a visi
       await page.mouse.move(0, 0);
       await page.screenshot({ path: info.outputPath('problems-start-data-1456.png'), fullPage: true });
       const segment = (await criticalSegment())!;
-      const request = page.waitForRequest(url => url.url().includes('created_from=2026-11-04'));
+      const request = page.waitForRequest(req => {
+        const url = new URL(req.url());
+        return url.pathname === '/api/v2/reports/security.problems/data'
+          && url.searchParams.get('activity_from') === '2026-11-04T00:00:00Z';
+      });
       await page.mouse.click(segment.x, segment.y);
-      expect(new URL((await request).url()).searchParams.get('created_to')).toBe('2026-11-05T00:00:00Z');
+      expect(new URL((await request).url()).searchParams.get('activity_to')).toBe('2026-11-05T00:00:00Z');
       await expect(page.getByRole('button', { name: '04.11 ×' })).toBeVisible();
       await expect(page.getByRole('table', { name: 'Проблемы' }).locator('tbody > tr')).toHaveCount(2);
       await page.mouse.move(0, 0);

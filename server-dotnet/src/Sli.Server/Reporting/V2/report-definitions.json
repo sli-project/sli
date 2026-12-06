@@ -5319,6 +5319,22 @@
         "hidden": true,
         "field_categories": [],
         "max_length": 256
+      },
+      {
+        "key": "activity_from",
+        "label": "Period start",
+        "kind": "text",
+        "hidden": true,
+        "field_categories": [],
+        "max_length": 64
+      },
+      {
+        "key": "activity_to",
+        "label": "Period end",
+        "kind": "text",
+        "hidden": true,
+        "field_categories": [],
+        "max_length": 64
       }
     ],
     "columns": [

@@ -262,13 +262,22 @@ public sealed class AdComputerLogonActivityTests(ITestOutputHelper output)
                 timings.Add(started.Elapsed);
                 output.WriteLine($"{days}-day first page, only with logons={onlyObserved}, took {started.Elapsed.TotalMilliseconds:F1} ms.");
                 var stations = result["items"]!.AsArray();
-                Assert.Equal(5, stations.Count);
-                Assert.Contains(stations, row => row.Text("display_name") == "USER-ПК");
-                Assert.All(stations, row =>
+                var workgroupStations = stations.Where(row => row!["outside_ad"]!.GetValue<bool>()).ToArray();
+                var adStations = stations.Where(row => !row!["outside_ad"]!.GetValue<bool>()).ToArray();
+                Assert.Equal(onlyObserved ? [] : new[] { "server:11", "server:12", "server:13" },
+                    adStations.Select(row => row.Text("computer_key")).Order(StringComparer.Ordinal));
+                Assert.All(adStations, row =>
                 {
-                    Assert.True(row!["outside_ad"]!.GetValue<bool>());
+                    Assert.Equal(1, row.Int("domain_id"));
+                    Assert.Equal("not_collected", row.Text("observation_state"));
+                    Assert.Null(row!["login_count"]);
+                });
+                Assert.Equal(5, workgroupStations.Length);
+                Assert.Contains(workgroupStations, row => row.Text("display_name") == "USER-ПК");
+                Assert.All(workgroupStations, row =>
+                {
                     Assert.Equal("observed", row.Text("observation_state"));
-                    Assert.Null(row["domain_name"]);
+                    Assert.Null(row!["domain_name"]);
                     Assert.Null(row["dns_host_name"]);
                     Assert.Equal(days * 1998 + (days == 30 && row.Text("computer_key") == "server:21" ? 2 : 0), row.Int("login_count"));
                 });

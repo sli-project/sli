@@ -39,13 +39,18 @@ export function ProblemsTrend({ data, zone, hidden, toggle, onBucket, selected, 
   </Button>;
   if (hidden) return <div>{visibility}</div>;
   if (!data) return failed ? <div role="alert">{t("problems.trend.loadFailed")} <Button onClick={retry}>{t("state.retry")}</Button></div> : null;
-  const title = t(data.bucket === "hour" ? "problems.trend.titleByHour" : "problems.trend.titleByDay");
+  const title = t(data.bucket === "hour" ? "problems.trend.activeByHour" : "problems.trend.activeByDay");
   const series = choices.map(({ key, label }) => ({ name: label,
-    points: data.items.map((item) => ({ x: item.at, y: bySeverity ? item[key as TrendSeverity] : item.kinds[key] ?? 0 })),
+    points: data.items.map((item) => ({ x: item.at,
+      y: bySeverity ? item[key as TrendSeverity] : item.kinds[key] ?? 0,
+      highlight: bySeverity ? item.new_by_severity[key as TrendSeverity] : item.new_by_kind[key] ?? 0 })),
   }));
   const labels = data.items.map(({ at }) => data.bucket === "hour"
     ? formatDateTime(at, zone, { timeOnly: true }) : formatDateTime(at, zone, { withTime: false, withYear: false }));
   const totals = data.items.map((item) => trendSeverities.reduce((total, key) => total + item[key], 0));
+  const activityTooltip = (active: number, added: number) => t("problems.trend.activityTooltip", {
+    active: formatNumber(active), new: formatNumber(added),
+  });
   return <section data-problems-trend aria-label={title}>
     <div className="sli-ds-header__actions" data-trend-heading>
       <h2>{title}</h2>
@@ -56,7 +61,7 @@ export function ProblemsTrend({ data, zone, hidden, toggle, onBucket, selected, 
     </div>
     <div data-trend-body>
       <Chart title={title} height={140} onBucketClick={onBucket} spec={{ kind: "timeseries", stacked: true, bars: true, series,
-        buckets: { labels, totals, critical: data.items.map((item) => item.critical), selected, bySeverity } }}/>
+        buckets: { labels, totals, critical: data.items.map((item) => item.critical), selected, bySeverity, activityTooltip } }}/>
       <div data-trend-counters role="group" aria-label={t("problems.queue.view.open")}>
         {trendSeverities.map((key) => {
           const label = t(`problems.trend.count.${key}`, { count: formatNumber(data.open_by_severity[key]) });
