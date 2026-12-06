@@ -3,11 +3,19 @@ using System.Runtime.Versioning;
 
 namespace Sli.Agent.Windows;
 
+internal sealed record AppxReadFailure(string Step, string ExceptionType, int HResult)
+{
+    internal static AppxReadFailure From(string step, Exception error) => new(step, error.GetType().Name, error.HResult);
+}
+
+internal sealed record AppxReadResult(IReadOnlyList<AppxSoftware> Packages, int Skipped, AppxReadFailure? Failure);
+
 // Minimal in-process WinRT binding. .NET's portable target does not project
 // these types. Slots and interface IDs follow the public Windows SDK headers.
-[SupportedOSPlatform("windows")]
 internal static class WorkstationAppxReader
 {
+    private const uint RoInitMultithreaded = 1;
+    private const int ChangedMode = unchecked((int)0x80010106); // RPC_E_CHANGED_MODE
     private const int FirstMethod = 6; // IUnknown and IInspectable occupy slots 0–5.
     private const int SystemSignature = 4; // PackageSignatureKind.System
     private static readonly Guid PackageManagerId = new("9a7d4b65-5e8f-4fc7-a2e5-7f6925cb8b53");
@@ -15,51 +23,164 @@ internal static class WorkstationAppxReader
     private static readonly Guid Package4Id = new("65aed1ae-b95b-450c-882b-6255187f397e");
     private static readonly Guid StorageItemId = new("4207a996-ca2f-42f7-bde8-8b10457a7f30");
 
-    internal static IReadOnlyList<AppxSoftware> FindPackagesForUser(string sid, CancellationToken ct)
+    [SupportedOSPlatform("windows")]
+    internal static AppxReadResult FindPackagesForUser(string sid, CancellationToken ct)
     {
-        Check(RoInitialize(1)); // RO_INIT_MULTITHREADED. The reader runs on a worker thread.
         try
         {
-            using var name = new HString("Windows.Management.Deployment.PackageManager");
-            Check(RoActivateInstance(name.Handle, out var instance));
-            using var activation = new Reference(instance);
-            using var manager = activation.Query(PackageManagerId);
-            using var user = new HString(sid);
-            // IPackageManager::FindPackagesByUserSecurityId projects as FindPackagesForUser(sid).
-            Check(manager.Method<FindForUser>(FirstMethod + 6)(manager.Handle, user.Handle, out var collection));
-            using var packages = new Reference(collection);
-            using var iterator = packages.ReferenceAt(FirstMethod); // IIterable<Package>::First
-            var result = new List<AppxSoftware>();
-            var hasCurrent = iterator.BooleanAt(FirstMethod + 1);
-            while (hasCurrent)
+            return ReadInMta(() => ReadPackages(Activate, manager => Find(manager, sid), Iterate, ReadPackage, ct));
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            return new([], 0, AppxReadFailure.From("activate", error));
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    internal static T ReadInMta<T>(Func<T> read, Func<int>? initialize = null, Action? uninitialize = null)
+    {
+        initialize ??= () => RoInitialize(RoInitMultithreaded);
+        uninitialize ??= RoUninitialize;
+        var result = initialize();
+        if (result != ChangedMode) return ReadInitialized(result);
+
+        // Keep all WinRT interfaces on the thread that initializes the apartment.
+        var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var worker = new Thread(() =>
+        {
+            try { completion.SetResult(ReadInitialized(initialize())); }
+            catch (Exception error) { completion.SetException(error); }
+        }) { IsBackground = true };
+        worker.SetApartmentState(ApartmentState.MTA);
+        worker.Start();
+        return completion.Task.GetAwaiter().GetResult();
+
+        T ReadInitialized(int status)
+        {
+            Check(status);
+            try { return read(); }
+            finally { uninitialize(); } // Both S_OK and S_FALSE require RoUninitialize.
+        }
+    }
+
+    internal static AppxReadResult ReadPackages<TManager, TCollection, TPackage>(Func<TManager> activate,
+        Func<TManager, TCollection> find, Func<TCollection, IEnumerable<TPackage>> iterate,
+        Func<TPackage, AppxSoftware?> readPackage, CancellationToken ct)
+        where TManager : IDisposable where TCollection : IDisposable
+    {
+        var step = "activate";
+        var skipped = 0;
+        AppxReadFailure? firstPackageFailure = null;
+        var packages = new List<AppxSoftware>();
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            using var manager = activate();
+            step = "find";
+            using var collection = find(manager);
+            step = "iterate";
+            foreach (var package in iterate(collection))
             {
                 ct.ThrowIfCancellationRequested();
-                using var package = iterator.ReferenceAt(FirstMethod); // IIterator<Package>::Current
-                if (ReadPackage(package) is { } product) result.Add(product);
-                hasCurrent = iterator.BooleanAt(FirstMethod + 2); // MoveNext
+                try
+                {
+                    if (readPackage(package) is { } product) packages.Add(product);
+                }
+                catch (Exception error) when (error is not OperationCanceledException)
+                {
+                    skipped++;
+                    firstPackageFailure ??= AppxReadFailure.From("package", error);
+                }
             }
-            return result;
         }
-        finally { RoUninitialize(); }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            return new([], skipped, AppxReadFailure.From(step, error));
+        }
+        return new(packages, skipped, firstPackageFailure);
+    }
+
+    private static Reference Activate()
+    {
+        using var name = new HString("Windows.Management.Deployment.PackageManager");
+        Check(RoActivateInstance(name.Handle, out var instance));
+        using var activation = new Reference(instance);
+        return activation.Query(PackageManagerId);
+    }
+
+    private static Reference Find(Reference manager, string sid)
+    {
+        using var user = new HString(sid);
+        // IPackageManager::FindPackagesByUserSecurityId projects as FindPackagesForUser(sid).
+        Check(manager.Method<FindForUser>(FirstMethod + 6)(manager.Handle, user.Handle, out var collection));
+        return new Reference(collection);
+    }
+
+    private static IEnumerable<Reference> Iterate(Reference packages)
+    {
+        using var iterator = packages.ReferenceAt(FirstMethod); // IIterable<Package>::First
+        var hasCurrent = iterator.BooleanAt(FirstMethod + 1); // IIterator<Package>::HasCurrent
+        while (hasCurrent)
+        {
+            using (var package = iterator.ReferenceAt(FirstMethod)) // IIterator<Package>::Current
+                yield return package;
+            hasCurrent = iterator.BooleanAt(FirstMethod + 2); // MoveNext
+        }
     }
 
     private static AppxSoftware? ReadPackage(Reference package)
     {
-        if (package.BooleanAt(FirstMethod + 2)) return null; // IPackage::IsFramework
-        using var metadata = package.Query(Package2Id);
-        if (metadata.BooleanAt(FirstMethod + 4)) return null; // IPackage2::IsResourcePackage
-        using var signature = package.Query(Package4Id);
-        Check(signature.Method<GetInteger>(FirstMethod)(signature.Handle, out var kind));
-        if (kind == SystemSignature) return null;
+        if (Optional(() => package.BooleanAt(FirstMethod + 2))) return null; // IPackage::IsFramework
+        using var metadata = Optional(() => package.Query(Package2Id));
+        if (Optional(() => metadata?.BooleanAt(FirstMethod + 4)) == true) return null; // IPackage2::IsResourcePackage
 
-        using var id = package.ReferenceAt(FirstMethod); // IPackage::Id
-        Check(id.Method<GetVersion>(FirstMethod + 1)(id.Handle, out var version));
-        using var folder = package.ReferenceAt(FirstMethod + 1); // IPackage::InstalledLocation
-        using var item = folder.Query(StorageItemId);
-        return new AppxSoftware(id.StringAt(FirstMethod + 7), id.StringAt(FirstMethod),
-            metadata.StringAt(FirstMethod), new Version(version.Major, version.Minor, version.Build, version.Revision),
-            metadata.StringAt(FirstMethod + 1), item.StringAt(FirstMethod + 6), // IStorageItem::Path
-            Bundle: metadata.BooleanAt(FirstMethod + 5));
+        Reference? id = null;
+        try
+        {
+            return ReadPackage(ReadIdentity, () => id!.StringAt(FirstMethod),
+                () => metadata?.StringAt(FirstMethod), () => metadata?.StringAt(FirstMethod + 1),
+                ReadLocation, IsSystemSigned, () => metadata?.BooleanAt(FirstMethod + 5) == true);
+        }
+        finally { id?.Dispose(); }
+
+        (string Family, Version Version) ReadIdentity()
+        {
+            id = package.ReferenceAt(FirstMethod); // IPackage::Id
+            Check(id.Method<GetVersion>(FirstMethod + 1)(id.Handle, out var version));
+            return (id.StringAt(FirstMethod + 7), new Version(version.Major, version.Minor, version.Build, version.Revision));
+        }
+
+        string ReadLocation()
+        {
+            using var folder = package.ReferenceAt(FirstMethod + 1); // IPackage::InstalledLocation
+            using var item = folder.Query(StorageItemId);
+            return item.StringAt(FirstMethod + 6); // IStorageItem::Path
+        }
+
+        bool IsSystemSigned()
+        {
+            using var signature = package.Query(Package4Id);
+            Check(signature.Method<GetInteger>(FirstMethod)(signature.Handle, out var kind));
+            return kind == SystemSignature;
+        }
+    }
+
+    internal static AppxSoftware? ReadPackage(Func<(string Family, Version Version)> identity, Func<string> name,
+        Func<string?> displayName, Func<string?> publisher, Func<string?> location, Func<bool> systemSigned, Func<bool> bundle)
+    {
+        if (Optional(systemSigned)) return null;
+        var (family, version) = identity();
+        if (string.IsNullOrWhiteSpace(family)) throw new COMException("Package family name is empty.");
+        var packageName = Optional(name);
+        return new(family, string.IsNullOrWhiteSpace(packageName) ? family : packageName,
+            Optional(displayName), version, Optional(publisher), Optional(location),
+            Bundle: Optional(bundle));
+    }
+
+    private static T? Optional<T>(Func<T> read)
+    {
+        try { return read(); }
+        catch (Exception error) when (error is not OperationCanceledException) { return default; }
     }
 
     private static void Check(int result)
