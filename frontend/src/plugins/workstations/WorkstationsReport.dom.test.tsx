@@ -2,6 +2,8 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import serverEn from "../../../../config/i18n/server.en.json";
+import serverRu from "../../../../config/i18n/server.ru.json";
 import definitions from "../../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import * as app from "../../app/App";
@@ -178,10 +180,11 @@ it.each([
   vi.mocked(fetch).mockImplementation(async (input, options) => {
     const response = await respond(input, options);
     if (!String(input).includes("detail_part=events")) return response;
+    const catalog = new Headers(options?.headers).get("Accept-Language") === "en" ? serverEn : serverRu;
     const result = await response.json() as StationDetailResult;
     result.detail!.events.items = [
       { id: 213, event_id: 4625, channel: "Security", time_created_utc: from, journal_result: "failure", participant: "S-1-0-0",
-        station_event: { account: "WORKSTATION\\example-user", source_local: true, logon_type: "2", failure_reason: refusal.split(": ")[1] } },
+        station_event: { account: "WORKSTATION\\example-user", source_local: true, logon_type: "2", failure_reason: catalog["workstations.event.failure.incorrect_password"] } },
       { id: 214, event_id: 4625, channel: "Security", time_created_utc: from, journal_result: "failure", participant: "S-1-0-0",
         station_event: { source: "192.0.2.5", logon_type: "3", failure_status: "0xC0000022" } },
     ];

@@ -46,8 +46,9 @@ describe("API message resolution", () => {
     setLocale(locale);
     const server = serverCatalogs[locale];
     for (const [code, text] of Object.entries(server)) {
-      // Home period facts arrive as formatted text, just like notification text.
-      if (code.startsWith("notifications.message.") || code.startsWith("notifications.bot.") || code.startsWith("home.period.problem.")) {
+      // These catalog entries arrive as text already localized by the server.
+      if (code.startsWith("notifications.message.") || code.startsWith("notifications.bot.")
+        || code.startsWith("home.period.problem.") || code.startsWith("workstations.event.failure.")) {
         expect(Object.hasOwn(ru, code) || Object.hasOwn(en, code), code).toBe(false);
         continue;
       }
