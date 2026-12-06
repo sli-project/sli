@@ -25,7 +25,8 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     Action<string,string>? filePathCheck = null, Func<string,bool>? fileAccountCheck = null,
     INpsEventSource? npsEventSource = null, IRadiusTailSource? radiusSource = null, Func<JsonObject>? protectionReader = null,
     Func<CancellationToken, LocalSmbCatalog>? localShareReader = null,
-    Func<CancellationToken, Task<JsonObject?>>? hardwareReader = null) : IDisposable
+    Func<CancellationToken, Task<JsonObject?>>? hardwareReader = null,
+    Func<CancellationToken, Task<JsonArray>>? softwareReader = null) : IDisposable
 {
     private readonly AgentOptions _options = options.Value;
     private readonly IDurableFiles _files = CreateFiles();
@@ -49,6 +50,10 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     private CancellationTokenSource? _hardwareCancellation;
     private DateTimeOffset? _nextHardwareRead;
     private string? _hardwareHost;
+    private Task<(JsonArray Observations, DateTimeOffset CheckedAt)>? _softwareRead;
+    private CancellationTokenSource? _softwareCancellation;
+    private DateTimeOffset? _nextSoftwareRead;
+    private string? _softwareHost;
     private IWindowsAudit? _audit = audit;
     private SnapshotCapture? _snapshots;
     private FileAuditManager? _fileAudit;
@@ -314,7 +319,8 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 var result = await _delivery.DeliverOnceAsync(
                     limit: Math.Max(0, policy.Control.RateLimitPerMinute - _attempts.Count),
                     cancellationToken: cancellationToken, deferFileAudit: fileAuditDeferred,
-                    fileAuditDisabledByPolicy: fileAuditDisabledByPolicy).ConfigureAwait(false);
+                    fileAuditDisabledByPolicy: fileAuditDisabledByPolicy,
+                    deferWorkstationSoftware: !SoftwareAssigned(policy, assignment)).ConfigureAwait(false);
                 for (var i = 0; i < result.Attempted; i++) _attempts.Enqueue(now);
                 if (isolateFileAudit && result.FileAuditGapOnly)
                 {
@@ -421,6 +427,8 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 _lastCapturePolicy = capturePolicy;
             }
             bool capturedHardware = false;
+            bool capturedSoftware = false;
+            bool softwareAssigned = SoftwareAssigned(policy, assignment);
             if (state == "active")
             {
                 if (policy.AdDc is null && policy.Workstations is { } hardwareConfig
@@ -436,6 +444,18 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     catch (QueueFullException exception) { error = exception.Code; }
                 }
                 else StopHardwareRead();
+                if (softwareAssigned && policy.Workstations is { } softwareConfig && (softwareReader is not null || OperatingSystem.IsWindows()))
+                {
+                    try
+                    {
+                        var count = await CaptureSoftwareAsync(sourceHostId, WorkstationPolicy.Parse(softwareConfig),
+                            Position(WorkstationsModule.ModuleId), cancellationToken);
+                        captured += count;
+                        capturedSoftware = count > 0;
+                    }
+                    catch (QueueFullException exception) { error = exception.Code; }
+                }
+                else StopSoftwareRead();
                 foreach (var (moduleId, npsPolicy) in policy.NpsModules)
                 {
                     var signature = CanonicalJson.Serialize(npsPolicy.Value);
@@ -515,7 +535,11 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 }
                 catch (QueueFullException exception) { error = exception.Code; }
             }
-            else StopHardwareRead();
+            else
+            {
+                StopHardwareRead();
+                StopSoftwareRead();
+            }
             // Give the ordinary capture of every module first use of the shared durable queue.
             if (captureMoreDc is not null && error is null)
             {
@@ -527,13 +551,15 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             }
             // A new check-in still authorizes every burst. Failed delivery and the owner's rate limit
             // retain normal backoff; a healthy DC backlog or newly captured packet needs no idle poll.
-            if (_hardwareRead is { IsCompleted: false }) IntervalSeconds = Math.Min(IntervalSeconds, 1);
-            ContinueImmediately = state == "active" && (policy.AdDc is not null || policy.FileAuditActivity || capturedHardware)
+            if (_hardwareRead is { IsCompleted: false } || _softwareRead is { IsCompleted: false })
+                IntervalSeconds = Math.Min(IntervalSeconds, 1);
+            ContinueImmediately = state == "active" && (policy.AdDc is not null || policy.FileAuditActivity || capturedHardware || softwareAssigned)
                 && error is null && !failed
                 && _attempts.Count < policy.Control.RateLimitPerMinute
-                && (capturedHardware || policy.AdDc is not null && DcCatchUpPending
+                && (capturedHardware || capturedSoftware || policy.AdDc is not null && DcCatchUpPending
                     || _queue.Pending().Any(packet => policy.AdDc is not null && packet.Envelope.ModuleId == AdDcModule.ModuleId
-                        || policy.FileAuditActivity && !fileAuditDeferred && packet.Envelope.ModuleId == FileAuditModule.ModuleId));
+                        || policy.FileAuditActivity && !fileAuditDeferred && packet.Envelope.ModuleId == FileAuditModule.ModuleId
+                        || softwareAssigned && WorkstationSoftware.IsPacket(packet.Envelope, packet.Payload)));
             _continueDcCatchUp = ContinueImmediately && eventActive && policy.AdDc is not null && DcCatchUpPending;
         }
         catch (Exception exception) when (exception is AgentException or ProtocolException)
@@ -592,6 +618,61 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         _nextHardwareRead = null;
     }
 
+    private static bool SoftwareAssigned(AgentPolicy policy, JsonObject assignment) =>
+        policy.AdDc is null && policy.Workstations is not null
+        && assignment[WorkstationSoftware.Capability] is JsonValue feature && feature.TryGetValue<bool>(out var enabled) && enabled;
+
+    private async Task<int> CaptureSoftwareAsync(string host, WorkstationPolicy policy, CapturedPosition? position, CancellationToken ct)
+    {
+        if (_softwareHost != host)
+        {
+            StopSoftwareRead();
+            _softwareHost = host;
+        }
+        var now = clock.GetUtcNow();
+        var sent = _queue!.WorkstationSoftwareSent();
+        bool pending = _queue.Pending().Any(packet => WorkstationSoftware.IsPacket(packet.Envelope, packet.Payload));
+        bool refreshDue = !pending && _softwareRead is null && sent is { } last && now - last.At >= TimeSpan.FromHours(4);
+        if ((_nextSoftwareRead is null || now >= _nextSoftwareRead || refreshDue) && _softwareRead is not { IsCompleted: false })
+        {
+            StopSoftwareRead(resetSchedule: false);
+            _nextSoftwareRead = now + TimeSpan.FromHours(1);
+            _softwareCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            _softwareRead = ReadWithTimeAsync(_softwareCancellation.Token);
+        }
+        if (_softwareRead is not { IsCompleted: true }) return 0;
+        (JsonArray Observations, DateTimeOffset CheckedAt) reading;
+        try { reading = await _softwareRead; }
+        catch
+        {
+            StopSoftwareRead(resetSchedule: false);
+            throw;
+        }
+        // Keep reading on schedule during delivery backpressure. Only one batch
+        // can be in flight, so retain the most recent read until delivery catches up.
+        if (pending) return 0;
+        var batch = WorkstationSoftware.Collect(reading.Observations, sent, host, policy, position, reading.CheckedAt);
+        int captured = batch is null ? 0 : _queue.CaptureWorkstationSoftware(_identity!.Signer, _identity.AgentId, batch, reading.CheckedAt);
+        StopSoftwareRead(resetSchedule: false);
+        return captured;
+
+        async Task<(JsonArray, DateTimeOffset)> ReadWithTimeAsync(CancellationToken token)
+        {
+            var read = softwareReader is not null ? softwareReader(token)
+                : OperatingSystem.IsWindows() ? WorkstationSoftwareReader.ReadAsync(token) : Task.FromResult(new JsonArray());
+            return (await read.ConfigureAwait(false), clock.GetUtcNow());
+        }
+    }
+
+    private void StopSoftwareRead(bool resetSchedule = true)
+    {
+        _softwareCancellation?.Cancel();
+        _softwareCancellation?.Dispose();
+        _softwareCancellation = null;
+        _softwareRead = null;
+        if (resetSchedule) _nextSoftwareRead = null;
+    }
+
     private string ProbeRights(AgentPolicy policy, IEventLogSource? source, string hostId)
     {
         if (policy.RightsProbeRequest is null || source is null) return "unavailable";
@@ -629,7 +710,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     }
 
     private void OpenQueue() =>
-        _queue ??= new FilePacketQueue(QueuePath, _files, _options.SpoolMaxBytes, _options.SpoolMaxAgeSeconds);
+        _queue ??= new FilePacketQueue(QueuePath, _files, _options.SpoolMaxBytes, _options.SpoolMaxAgeSeconds, clock);
 
     private void ArchiveIdentity(HostIdentityStore store)
     {
@@ -642,6 +723,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         _delivery = null;
         _snapshots?.Cancel(clearFailures: true);
         StopHardwareRead();
+        StopSoftwareRead();
         _lastCapture = null;
         _lastFileCapture = null;
         _fileModule = null;
@@ -839,6 +921,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     public void Dispose()
     {
         StopHardwareRead();
+        StopSoftwareRead();
         _snapshots?.Dispose();
         _fileAuditCatalog?.Dispose();
         _fileAuditReport.Dispose();

@@ -51,22 +51,22 @@ public sealed class WorkstationProgramDailyPostgresTests
     }
 
     [Fact]
-    public async Task Migration_564_applies_to_563_and_rolls_back_without_losing_completed_days()
+    public async Task Migration_566_applies_to_565_and_rolls_back_without_losing_completed_days()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 563);
+        await fixture.StartAsync(ct, throughVersion: 565);
         await using var db = await fixture.Pg.OpenAsync(ct);
-        string up = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/564_workstation_program_backfill.sql");
-        Assert.Equal(563, await Ws.Scalar(db, "select max(version) from schema_migrations", ct));
+        string up = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/566_workstation_program_backfill.sql");
+        Assert.Equal(565, await Ws.Scalar(db, "select max(version) from schema_migrations", ct));
         await Ws.Exec(db, "insert into workstation_program_days562 values(current_date-1,1)", ct);
         await fixture.Pg.ApplyFileAsync(up, null, ct);
-        Assert.Equal(564, await Ws.Scalar(db, "select max(version) from schema_migrations", ct));
+        Assert.Equal(566, await Ws.Scalar(db, "select max(version) from schema_migrations", ct));
         Assert.Equal(true, await Ws.Scalar(db, """
             select pg_get_userbyid(relowner)='adlog_storage_owner'
                 and not has_table_privilege('adlog_user',oid,'SELECT')
                 and not has_table_privilege('sli_job_publisher_light',oid,'SELECT,INSERT,UPDATE,DELETE')
-            from pg_class where oid='public.workstation_program_backfill564'::regclass
+            from pg_class where oid='public.workstation_program_backfill566'::regclass
             """, ct));
         await Ws.Exec(db, "set session authorization sli_job_publisher_light", ct);
         var denied = await Assert.ThrowsAsync<PostgresException>(
@@ -74,15 +74,15 @@ public sealed class WorkstationProgramDailyPostgresTests
         Assert.Equal("workstation_program_backfill_denied", denied.MessageText);
         await Ws.Exec(db, "reset session authorization", ct);
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(up, ".rollback.sql"), null, ct);
-        Assert.Equal(563, await Ws.Scalar(db, "select max(version) from schema_migrations", ct));
+        Assert.Equal(565, await Ws.Scalar(db, "select max(version) from schema_migrations", ct));
         Assert.Equal(1L, await Ws.Scalar(db, "select count(*) from workstation_program_days562", ct));
-        Assert.Equal(true, await Ws.Scalar(db, "select to_regclass('public.workstation_program_backfill564') is null", ct));
+        Assert.Equal(true, await Ws.Scalar(db, "select to_regclass('public.workstation_program_backfill566') is null", ct));
         await fixture.Pg.ApplyFileAsync(up, null, ct);
         await Ws.Exec(db, """
-            insert into workstation_program_backfill564 values(current_date-2,2,now(),1);
+            insert into workstation_program_backfill566 values(current_date-2,2,now(),1);
             select public.trim_workstation_program_days562(1);
             """, ct);
-        Assert.Equal(0L, await Ws.Scalar(db, "select count(*) from workstation_program_backfill564", ct));
+        Assert.Equal(0L, await Ws.Scalar(db, "select count(*) from workstation_program_backfill566", ct));
         Assert.Equal(1L, await Ws.Scalar(db, "select count(*) from workstation_program_days562", ct));
     }
 

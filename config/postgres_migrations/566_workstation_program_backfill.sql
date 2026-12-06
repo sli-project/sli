@@ -3,20 +3,20 @@ set local lock_timeout='5s';
 select pg_advisory_xact_lock(hashtext('sli_workstation_program_daily562'));
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
-       or not exists(select 1 from public.schema_migrations where version=563 and name='short_event_write_plans')
-       or exists(select 1 from public.schema_migrations where version>=564) then
-        raise exception 'workstation_program_backfill564_preflight' using errcode='55000';
+       or not exists(select 1 from public.schema_migrations where version=565 and name='spray_campaign_deltas')
+       or exists(select 1 from public.schema_migrations where version>=566) then
+        raise exception 'workstation_program_backfill566_preflight' using errcode='55000';
     end if;
 end $$;
 set local role adlog_storage_owner;
 
-create table public.workstation_program_backfill564 (
+create table public.workstation_program_backfill566 (
     day date primary key,
     generation bigint not null,
     last_at timestamptz not null,
     last_id bigint not null
 );
-revoke all on public.workstation_program_backfill564 from public;
+revoke all on public.workstation_program_backfill566 from public;
 
 -- A scalar expression lets PostgreSQL inline the normalization in the slice.
 create or replace function public.workstation_program_dimensions562(fields jsonb,method jsonb,actor text) returns jsonb
@@ -73,7 +73,7 @@ begin
             and h.method->>'$server_id' is not null and h.method#>>'{$origin,source_instance_id}' is not null
             -- Before the cursor, a late insert will never be read by the
             -- backfill. After it, the next slice will add the event.
-            and not exists(select 1 from public.workstation_program_backfill564 b
+            and not exists(select 1 from public.workstation_program_backfill566 b
                 join public.short_event_generation524 g on g.generation=b.generation and not g.retired
                 where b.day=(h.time_created_utc at time zone 'UTC')::date
                 and (h.time_created_utc,h.event_id)>(b.last_at,b.last_id))
@@ -143,7 +143,7 @@ begin
         end if;
     end loop;
     if picked_day is null or not pg_try_advisory_xact_lock(562,picked_day-date '2000-01-01') then return null; end if;
-    select b.last_at,b.last_id into cursor_at,cursor_id from public.workstation_program_backfill564 b
+    select b.last_at,b.last_id into cursor_at,cursor_id from public.workstation_program_backfill566 b
         where b.day=picked.day and b.generation=picked.generation;
     if not found then
         -- 562 already captured some live inserts. Rebuild those counts
@@ -224,9 +224,9 @@ begin
     using day_start,day_end,cursor_at,cursor_id,slice_size,picked_day;
     if coalesce(read_count,0)<slice_size then
         insert into public.workstation_program_days562 values(picked.day,picked.generation);
-        delete from public.workstation_program_backfill564 where day=picked.day;
+        delete from public.workstation_program_backfill566 where day=picked.day;
     else
-        insert into public.workstation_program_backfill564 values(picked.day,picked.generation,cursor_at,cursor_id)
+        insert into public.workstation_program_backfill566 values(picked.day,picked.generation,cursor_at,cursor_id)
         on conflict(day) do update set generation=excluded.generation,last_at=excluded.last_at,last_id=excluded.last_id;
     end if;
     return picked.day;
@@ -245,11 +245,11 @@ begin
     end if;
     if not pg_try_advisory_xact_lock(562,2147483647) then return; end if;
     cutoff:=(now() at time zone 'UTC')::date-p_days;
-    delete from public.workstation_program_backfill564 where day<cutoff;
+    delete from public.workstation_program_backfill566 where day<cutoff;
     delete from public.workstation_program_daily562 where day<cutoff;
     delete from public.workstation_program_days562 where day<cutoff;
 end $$;
 
-insert into public.schema_migrations(version,name) values(564,'workstation_program_backfill');
+insert into public.schema_migrations(version,name) values(566,'workstation_program_backfill');
 reset role;
 commit;
