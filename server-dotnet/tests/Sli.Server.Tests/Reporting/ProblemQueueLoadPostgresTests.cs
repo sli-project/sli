@@ -175,6 +175,38 @@ public sealed class ProblemQueueLoadPostgresTests(ITestOutputHelper output)
             Assert.DoesNotContain(body["problems"]!["items"]!.AsArray(),
                 row => row!["id"]!.GetValue<long>() is 210 or 211 or 213 or 214 or 227);
         }, 12_000, 0, ct);
+        await using var trendReader = await fixture.Pg.OpenAsync(ct, "adlog_user");
+        await PostCollectionPostgres.Sql(trendReader, "set jit=off; set " + ProblemRepository.QueueWorkMem, ct);
+        var end = DateTimeOffset.UtcNow;
+        var trendQuery = new FindingQuery(null, null, null, null, null, null, null, null, PageSize, false) {
+            QueueView = "open", QueueList = true, PageQueue = true, GroupQueue = true
+        };
+        foreach (int days in new[] { 1, 30 })
+        {
+            var from = end.AddDays(-days);
+            var step = days == 1 ? TimeSpan.FromHours(1) : TimeSpan.FromDays(1);
+            var (_, statement, args) = ProblemRepository.FindingsQueries(trendQuery, useQueueRead: true,
+                useStoredRows: true, trend: true, countedAttempts: true);
+            args["activity_from"] = from;
+            args["activity_to"] = end;
+            args["bucket_starts"] = Enumerable.Range(0, days == 1 ? 24 : days).Select(i => from + step * i).ToArray();
+            await using var explain = Command(trendReader, "explain (analyze,buffers,format json) " + statement, args);
+            var plan = JsonNode.Parse((string)(await explain.ExecuteScalarAsync(ct))!)![0]!;
+            double planMs = plan["Planning Time"]!.GetValue<double>();
+            double executionMs = plan["Execution Time"]!.GetValue<double>();
+            var path = $"?contract=v5&section=trend&period={(days == 1 ? "24h" : "30d")}";
+            var timer = Stopwatch.StartNew();
+            var trend = await HomeSummaryEndpointTests.ReadFixtureHome(config, database, problems, path, ct);
+            timer.Stop();
+            output.WriteLine($"Trend {days}d: {timer.Elapsed.TotalMilliseconds:F1} ms server, {planMs:F1} ms planning, {executionMs:F1} ms SQL execution");
+            if (planMs + executionMs > 150)
+                foreach (var node in PlanNodes(plan["Plan"]!).OrderByDescending(node => (node["Actual Total Time"]?.GetValue<double>() ?? 0)
+                    * (node["Actual Loops"]?.GetValue<int>() ?? 0)).Take(20))
+                    output.WriteLine($"{node["Node Type"]} {node["Subplan Name"]} {node["Relation Name"]} {node["Index Name"]} {node["Actual Total Time"]} ms x {node["Actual Loops"]}, {SharedBlocks(node)} blocks, {node["Actual Rows"]} rows");
+            Assert.Equal(days == 1 ? 24 : days, trend["items"]!.AsArray().Count);
+            Assert.InRange(planMs + executionMs, 0, 150);
+            Assert.InRange(timer.Elapsed.TotalMilliseconds, 0, 1000);
+        }
         Assert.Multiple(queueBudget, homeBudget, browserBudget);
         await fixture.AssertNoSqlErrorsAsync(ct);
     }

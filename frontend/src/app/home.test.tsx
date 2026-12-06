@@ -50,14 +50,16 @@ const example = {
 const period = "?domain=7&period=custom&from=2026-11-21T02:00:00Z&to=2026-11-22T02:00:00Z";
 const trend = {
   bucket: "hour", from: example.from, to: example.to,
-  items: [{ at: example.from, critical: 1, high: 0, medium: 0, low: 0, kinds: { kind1: 1 } },
-    { at: "2026-11-21T03:00:00Z", critical: 2, high: 0, medium: 0, low: 0, kinds: { kind1: 2 } }],
+  items: [{ at: example.from, critical: 1, high: 0, medium: 0, low: 0, kinds: { kind1: 1 },
+    new_by_severity: { critical: 1, high: 0, medium: 0, low: 0 }, new_by_kind: { kind1: 1 } },
+    { at: "2026-11-21T03:00:00Z", critical: 2, high: 0, medium: 0, low: 0, kinds: { kind1: 2 },
+      new_by_severity: { critical: 1, high: 0, medium: 0, low: 0 }, new_by_kind: { kind1: 1 } }],
   kinds: [{ key: "kind1", label: "Security log cleared" }],
   open_by_severity: { critical: 1, high: 0, medium: 0, low: 0 },
 } satisfies ProblemsTrendData;
 const definition = {
   key: "security.problems", title: "Security problems", filter_options: { domain: [{ value: "7", label: "example.test" }] },
-  params: ["queue_view", "created_from", "created_to", "closed_from", "closed_to", "page", "q"].map((key) => ({ key })),
+  params: ["queue_view", "activity_from", "activity_to", "created_from", "created_to", "closed_from", "closed_to", "page", "q"].map((key) => ({ key })),
 } as unknown as ReportDefinitionDto;
 const queue = {
   contract_id: "sli.report-result.v2", report_key: "security.problems", state: "ok",
@@ -103,11 +105,11 @@ it("filters the queue from the bar and removes the filter with the chip", async 
   expect(Number(other.style.opacity)).toBeLessThan(1);
   expect(bar.style.opacity).toBe(fullOpacity);
   const search = new URLSearchParams(window.location.search);
-  expect(search.get("created_from")).toBe(trend.from);
-  expect(search.get("created_to")).toBe(trend.items[1].at);
-  await waitFor(() => expect(vi.mocked(api.reportV2Data).mock.calls.at(-1)?.[1].get("created_from")).toBe(trend.from));
+  expect(search.get("activity_from")).toBe(trend.from);
+  expect(search.get("activity_to")).toBe(trend.items[1].at);
+  await waitFor(() => expect(vi.mocked(api.reportV2Data).mock.calls.at(-1)?.[1].get("activity_from")).toBe(trend.from));
   fireEvent.click(chip);
-  expect(new URLSearchParams(window.location.search).has("created_from")).toBe(false);
+  expect(new URLSearchParams(window.location.search).has("activity_from")).toBe(false);
   expect(other.style.opacity).toBe(fullOpacity);
   fireEvent.click(bar);
   expect(other.style.opacity).not.toBe(fullOpacity);
@@ -146,7 +148,7 @@ it("filters the open queue from a severity counter", async () => {
   fireEvent.click(await screen.findByRole("button", { name: /Critical 1/ }));
   await waitFor(() => expect(vi.mocked(api.reportV2Data).mock.calls.at(-1)?.[1].get("severity")).toBe("critical"));
   expect(new URLSearchParams(window.location.search).get("queue_view")).toBe("open");
-  expect(new URLSearchParams(window.location.search).get("created_from")).toBe(trend.from);
+  expect(new URLSearchParams(window.location.search).has("activity_from")).toBe(false);
 });
 
 it("remembers hidden charts across visits for the signed-in user", async () => {

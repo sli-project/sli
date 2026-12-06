@@ -5319,6 +5319,22 @@
         "hidden": true,
         "field_categories": [],
         "max_length": 256
+      },
+      {
+        "key": "activity_from",
+        "label": "Period start",
+        "kind": "text",
+        "hidden": true,
+        "field_categories": [],
+        "max_length": 64
+      },
+      {
+        "key": "activity_to",
+        "label": "Period end",
+        "kind": "text",
+        "hidden": true,
+        "field_categories": [],
+        "max_length": 64
       }
     ],
     "columns": [
@@ -6768,61 +6784,42 @@
         "columns": [
           {
             "key": "name",
-            "label": "Пользователь",
-            "path": "display_name",
+            "label": "Account",
             "kind": "text",
-            "link": "/app/entities/{entity_id}"
+            "path": "account_label"
           },
           {
             "key": "disabled_at",
-            "label": "Отключение (4725)",
+            "label": "Disabled",
             "kind": "datetime",
             "path": "disabled_at"
           },
           {
-            "key": "activity_at",
-            "label": "Последующая активность",
-            "kind": "datetime",
-            "path": "activity_at"
-          },
-          {
-            "key": "activity_type",
-            "label": "Тип активности",
-            "kind": "code",
-            "path": "activity_type"
-          },
-          {
-            "key": "delay_minutes",
-            "label": "Задержка, мин",
+            "key": "successful_count",
+            "label": "Successful after disable",
             "kind": "number",
-            "path": "delay_minutes"
+            "path": "successful_count"
           },
           {
-            "key": "source_id",
-            "label": "Источник",
-            "kind": "code",
-            "path": "source_id"
+            "key": "refused_count",
+            "label": "Refused after disable",
+            "kind": "number",
+            "path": "refused_count"
           },
           {
-            "key": "logon_type",
-            "label": "Тип входа",
-            "kind": "code",
-            "path": "logon_type"
+            "key": "last_attempt_at",
+            "label": "Last attempt",
+            "kind": "datetime",
+            "path": "last_attempt_at"
           },
           {
-            "key": "evidence",
-            "label": "События",
-            "kind": "list",
-            "path": "evidence"
-          },
-          {
-            "key": "quality",
-            "label": "Качество",
-            "kind": "state",
-            "path": "quality"
+            "key": "last_source",
+            "label": "From",
+            "kind": "text",
+            "path": "last_source"
           }
         ],
-        "title": "Отключены, но активны"
+        "title": "Disabled accounts: activity"
       }
     ],
     "detail": {
@@ -13597,6 +13594,21 @@
           { "value": "activity", "label": "Activity" },
           { "value": "events", "label": "Events" }
         ]
+      },
+      {
+        "key": "activity_page",
+        "label": "Activity page",
+        "kind": "text",
+        "field_categories": [],
+        "max_length": 24,
+        "hidden": true
+      },
+      {
+        "key": "activity_limit",
+        "label": "Activity page size",
+        "kind": "int",
+        "field_categories": [],
+        "hidden": true
       },
       {
         "key": "program",

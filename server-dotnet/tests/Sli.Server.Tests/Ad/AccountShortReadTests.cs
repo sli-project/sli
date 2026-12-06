@@ -70,7 +70,6 @@ public sealed class AccountShortReadTests(AccountShortReadTests.Database databas
             facts_json=new {} }));
         var expected = AdUsersActivity.Shape(legacy,new(){[(1,Sid)]=user},new(){[(1,Group)]=group},[],60,1);
         Assert.True(JsonNode.DeepEquals(expected,actual),actual.ToJsonString());
-        Assert.Equal(2,actual["disabled_active"]!.AsArray().Count);
         Assert.Single(actual["temporary_memberships"]!.AsArray());
         await fixture.AssertNoSqlErrorsAsync(ct);
     }
@@ -105,10 +104,6 @@ public sealed class AccountShortReadTests(AccountShortReadTests.Database databas
         var clipped=await AdAuthenticationHistory.ReadAsync(db,7,[10],at.AddMinutes(150),at.AddMinutes(210),ct);
         Assert.Null(Assert.Single(clipped.Events)["event_count"]);
         Assert.Equal(at.AddHours(3),clipped.Events[0].Time("time_created_utc"));
-        var (clippedSql,clippedArgs)=AdUsersActivity.EventSql([9],[4725,4624],new(at,at.AddMinutes(150)));
-        var clippedRows=await AdJson.ReadAsync(db,clippedSql,ct,clippedArgs);
-        var clippedActivity=AdUsersActivity.Shape(clippedRows,new(){[(9,Sid)]=Obj(new{entityId=1,enabled=false})},[],[],60,1);
-        Assert.Empty(clippedActivity["disabled_active"]!.AsArray()); // the only known later logon is outside the requested window
         var hot=await AdAuthenticationHistory.ReadAsync(db,7,[10],boundary,boundary.AddDays(1),ct);
         Assert.Equal(206,Assert.Single(hot.Events).Int("id")); // boundary day is counted only once
 
@@ -120,7 +115,6 @@ public sealed class AccountShortReadTests(AccountShortReadTests.Database databas
         var(sql,args)=AdUsersActivity.EventSql([7],[4624,4725,4728,4729],new(at,boundary));
         var rows=await AdJson.ReadAsync(db,sql,ct,args);
         var activity=AdUsersActivity.Shape(rows,new(){[(7,Sid)]=user},new(){[(7,Group)]=Obj(new{id="group:2",name="Synthetic group"})},[],1440,1);
-        Assert.Equal(2,activity["disabled_active"]!.AsArray().Count); // two distinct daily source groups
         var membership=Assert.Single(activity["temporary_memberships"]!.AsArray())!;
         Assert.Null(membership["activity_count"]); // the other group crosses removal; its exact interval count was not retained
         Assert.Empty(membership["activity_evidence"]!.AsArray());

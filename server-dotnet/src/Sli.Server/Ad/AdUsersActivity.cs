@@ -70,11 +70,11 @@ internal static class AdUsersActivity
     {
         bool Interpreted(JsonObject row)=>row.Text("processing_status")=="normalized"||row.Text("read_representation") is "short_event" or "daily_summary";
         var ordered=events.GroupBy(AdAccountEvents.Identity).Select(g=>g.Last()).OrderBy(e=>e.Time("time_created_utc")).ThenBy(e=>e.Int("id")).ToArray();
-        var auth=new Dictionary<(long,string),List<JsonObject>>();var lifecycle=new Dictionary<(long,string),List<JsonObject>>();var membership=new Dictionary<(long,string,string),List<JsonObject>>();int unknown=0;
+        var auth=new Dictionary<(long,string),List<JsonObject>>();var membership=new Dictionary<(long,string,string),List<JsonObject>>();int unknown=0;
         foreach(var e in ordered.Where(Interpreted))
         {
             int code=(int)e.Int("event_id");string? sid=e.Text(code==6272?"subject_user_sid":"target_user_sid");long domain=e.Int("domain_id");
-            string? expected=code switch{4624=>"authentication.session.created",6272=>"remote_access.authentication.allowed",4722=>"directory.account.enabled",4725=>"directory.account.disabled",_=>Pairs.ContainsKey(code)?"group.member.added":MembershipIds.Contains(code)?"group.member.removed":null};
+            string? expected=code switch{4624=>"authentication.session.created",6272=>"remote_access.authentication.allowed",_=>Pairs.ContainsKey(code)?"group.member.added":MembershipIds.Contains(code)?"group.member.removed":null};
             if(expected is null||e.Text("semantic_type")!=expected)continue;
             if(MembershipIds.Contains(code))
             {
@@ -86,22 +86,11 @@ internal static class AdUsersActivity
             else
             {
                 if(sid is null||!identities.ContainsKey((domain,sid))){unknown++;continue;}
-                var target=code is 4624 or 6272?auth:lifecycle;var key=(domain,sid);
-                if(!target.TryGetValue(key,out var list))target[key]=list=[];list.Add(e);
+                var key=(domain,sid);
+                if(!auth.TryGetValue(key,out var list))auth[key]=list=[];list.Add(e);
             }
         }
-        var disabled=new List<JsonObject>();var temporary=new List<(JsonObject Row,(long,string,string) Key)>();
-        foreach(var(key,changes)in lifecycle)
-        {
-            var user=identities[key];var last=changes[^1];if(AdInventoryRows.Bool(user["enabled"])!=false||last.Int("event_id")!=4725)continue;
-            var at=last.Time("time_created_utc");
-            foreach(var e in auth.GetValueOrDefault(key,[]).Where(e=>(e["day"] is null?e.Time("time_created_utc"):e.Time("last_seen_utc"))>at)) {
-                var stamp=e.Time("time_created_utc");if(stamp<=at)stamp=e.Time("last_seen_utc");
-                var row=Obj(new{id=e["id"] is null?null:e.Int("id").ToString(CultureInfo.InvariantCulture),entity_id=user.Int("entityId"),display_name=user.Text("displayName"),disabled_at=AdInventoryRows.PythonIso(at),activity_at=AdInventoryRows.PythonIso(stamp),activity_type=e.Int("event_id").ToString(CultureInfo.InvariantCulture),delay_minutes=Math.Round((stamp-at).TotalMinutes,2),source_id=e.Int("server_id"),logon_type=e.Text("logon_type"),evidence=e["id"] is null?new[]{last.Int("id")}:new[]{last.Int("id"),e.Int("id")},quality="exact_sid"});
-                if(e["day"] is not null)foreach(string field in new[]{"day","event_count","first_seen_utc","last_seen_utc"})row[field]=field=="event_count"&&e.Time("first_seen_utc")<=at?null:e[field]?.DeepClone();
-                disabled.Add(row);
-            }
-        }
+        var temporary=new List<(JsonObject Row,(long,string,string) Key)>();
         foreach(var(key,changes)in membership)
         {
             var user=identities[(key.Item1,key.Item2)];var group=groups[(key.Item1,key.Item3)];
@@ -123,7 +112,7 @@ internal static class AdUsersActivity
             }
         }
         var counts=temporary.GroupBy(t=>t.Key).ToDictionary(g=>g.Key,g=>g.Count());foreach(var(row,key)in temporary)row["repeats"]=counts[key];
-        return Obj(new{disabled_active=disabled,temporary_memberships=temporary.Where(t=>counts[t.Key]>=minRepeats).Select(t=>t.Row),unknown_identity_events=unknown,unprocessed_events=ordered.Count(e=>!Interpreted(e))});
+        return Obj(new{temporary_memberships=temporary.Where(t=>counts[t.Key]>=minRepeats).Select(t=>t.Row),unknown_identity_events=unknown,unprocessed_events=ordered.Count(e=>!Interpreted(e))});
     }
     internal static IEnumerable<JsonObject> Users(IEnumerable<JsonObject> sources) =>
         sources.SelectMany(source => (source["snapshot"]?["users"] as JsonArray ?? []).OfType<JsonObject>());
@@ -131,19 +120,19 @@ internal static class AdUsersActivity
         sources.SelectMany(source => (source["snapshot"]?["metadata"]?["watch_groups"] as JsonArray ?? []).OfType<JsonObject>());
     internal static JsonObject Current(IEnumerable<JsonObject> sources) =>
         Obj(new { users = Users(sources), metadata = new { observed_at = sources.FirstOrDefault().Text("observed_at_utc"), watch_groups = WatchGroups(sources) } });
-    internal static Task<JsonObject> LoadAsync(NpgsqlConnection db,JsonObject current,long[] domains,JsonObject parameters,bool disabled,CancellationToken ct,IConfiguration? config=null) =>
+    internal static Task<JsonObject> LoadAsync(NpgsqlConnection db,JsonObject current,long[] domains,JsonObject parameters,CancellationToken ct,IConfiguration? config=null) =>
         LoadAsync(db, (current["users"] as JsonArray ?? []).OfType<JsonObject>(),
-            (current["metadata"]?["watch_groups"] as JsonArray ?? []).OfType<JsonObject>(), domains, parameters, disabled, ct, config);
+            (current["metadata"]?["watch_groups"] as JsonArray ?? []).OfType<JsonObject>(), domains, parameters, ct, config);
     internal static async Task<JsonObject> LoadAsync(NpgsqlConnection db, IEnumerable<JsonObject> accounts,
-        IEnumerable<JsonObject> watchGroups, long[] domains, JsonObject parameters, bool disabled, CancellationToken ct, IConfiguration? config = null,
+        IEnumerable<JsonObject> watchGroups, long[] domains, JsonObject parameters, CancellationToken ct, IConfiguration? config = null,
         bool includeUnmatchedLogonCount = true)
     {
         var(period,minutes,repeats)=Window(parameters);
-        var empty=Obj(new{disabled_active=new object[0],temporary_memberships=new object[0],unknown_identity_events=0,unprocessed_events=0,state="partial",truncated=false,window=period.Bounds});
+        var empty=Obj(new{temporary_memberships=new object[0],unknown_identity_events=0,unprocessed_events=0,state="partial",truncated=false,window=period.Bounds});
         if(domains.Length==0)return empty;
         var users=accounts.Where(u=>u.Int("entityId")>0).ToDictionary(u=>u.Int("entityId"));
         var groups=watchGroups.Where(g=>g.Text("id")?.StartsWith("group:")==true&&AdInventoryRows.Bool(g["watchGroup"])==true).GroupBy(g=>long.Parse(g.Text("id")![6..],CultureInfo.InvariantCulture)).ToDictionary(g=>g.Key,g=>g.First());
-        if(users.Count==0||!disabled&&groups.Count==0)return empty;
+        if(users.Count==0||groups.Count==0)return empty;
         await Read(db,"savepoint ad_users_activity",ct);
         try
         {
@@ -153,16 +142,14 @@ internal static class AdUsersActivity
                 """,ct,users.Keys.Concat(groups.Keys).Distinct().ToArray(),domains);
             var exact=aliases.Where(a=>a.Text("sid") is not null).GroupBy(a=>(a.Int("domain_id"),a.Text("sid")!)).Where(g=>g.Select(a=>a.Int("entity_id")).Distinct().Count()==1).ToDictionary(g=>g.Key,g=>g.First().Int("entity_id"));
             var identities=exact.Where(p=>users.ContainsKey(p.Value)).ToDictionary(p=>p.Key,p=>users[p.Value]);var watched=exact.Where(p=>groups.ContainsKey(p.Value)).ToDictionary(p=>p.Key,p=>groups[p.Value]);
-            if(identities.Count==0||!disabled&&watched.Count==0)return empty;
-            var (eventSql, eventArgs) = EventSql(domains, disabled ? [4722, 4725] : MembershipIds, period, config);
+            if(identities.Count==0||watched.Count==0)return empty;
+            var (eventSql, eventArgs) = EventSql(domains, MembershipIds, period, config);
             var events = await Read(db, eventSql, ct, eventArgs);
             // Only these exact accounts can contribute logon evidence. Count unresolved
             // logons independently so narrowing the evidence read preserves coverage.
-            var relevant = events.Where(e => disabled
-                    ? e.Int("event_id") == 4725
-                    : Pairs.ContainsKey((int)e.Int("event_id")) && watched.ContainsKey((e.Int("domain_id"), e.Text("target") ?? "")))
-                .Select(e => (e.Int("domain_id"), Sid: e.Text(disabled ? "target_user_sid" : "membership_member_sid") ?? ""))
-                .Where(key => identities.TryGetValue(key, out var user) && (!disabled || AdInventoryRows.Bool(user["enabled"]) == false))
+            var relevant = events.Where(e => Pairs.ContainsKey((int)e.Int("event_id")) && watched.ContainsKey((e.Int("domain_id"), e.Text("target") ?? "")))
+                .Select(e => (e.Int("domain_id"), Sid: e.Text("membership_member_sid") ?? ""))
+                .Where(key => identities.ContainsKey(key))
                 .ToHashSet();
             if (relevant.Count > 0)
             {
@@ -173,7 +160,7 @@ internal static class AdUsersActivity
             long? unknownLogons = includeUnmatchedLogonCount
                 ? await UnknownLogonsAsync(db, domains, period, identities.Keys, config, ct) : null;
             var anchors=events.Where(e=>Pairs.ContainsKey((int)e.Int("event_id"))&&e.Text("normalized_event_id") is not null).Select(e=>Guid.Parse(e.Text("normalized_event_id")!)).ToArray();
-            var candidates=new Dictionary<long,JsonObject>();if(!disabled&&anchors.Length>0)
+            var candidates=new Dictionary<long,JsonObject>();if(anchors.Length>0)
             {
                 var rows=await Read(db,"""
                     select distinct on(anchor.source_event_id) anchor.source_event_id as add_id,c.candidate_id,c.evidence_count,c.confidence
@@ -213,10 +200,9 @@ internal static class AdUsersActivity
     }
     internal static async Task<JsonObject> QueryAsync(NpgsqlConnection db,AdV2Request request,List<JsonObject> sources,Func<IEnumerable<string>,bool> fields,CancellationToken ct,IConfiguration? config=null)
     {
-        string[] required=request.Tab=="disabled_active"?["technical","security"]:["technical","security","privilege"];
-        if(!fields(required))return AdV2Store.Result(request.Key,"denied");
+        if(!fields(["technical","security","privilege"]))return AdV2Store.Result(request.Key,"denied");
         if(!sources.Any(s=>s["snapshot"] is not null))return AdV2Store.Result(request.Key,"not_collected");
-        var current=Current(sources);var data=await LoadAsync(db,current,request.Domains,request.Params,request.Tab=="disabled_active",ct,config);
+        var current=Current(sources);var data=await LoadAsync(db,current,request.Domains,request.Params,ct,config);
         var result=AdV2Store.Result(request.Key,"partial",coverage:AdV2Store.Coverage(sources));ApplyCoverage(result,data,true);result["window"]=data["window"]!.DeepClone();
         foreach(string key in new[]{"state","truncated","unknown_identity_events","unprocessed_events"})result["coverage"]![key]=data[key]!.DeepClone();
         if(data.Text("state")=="unavailable")return result;
@@ -226,14 +212,14 @@ internal static class AdUsersActivity
         {
             var safe=(JsonObject)users[row.Int("entity_id")].DeepClone();AdInventoryRows.RedactUser(safe,fields);
             if(!AdInventoryRows.Matches(request with{Tab="users",Params=filters},safe,AdInventoryRows.User(safe,current["metadata"]!.Text("observed_at")??Iso(DateTimeOffset.UtcNow)),true))continue;
-            if(request.Params.Text("group") is {} group&&row.Text("group_id")!=group||request.Params.Text("activity_type") is {} type&&row.Text("activity_type")!=type)continue;
+            if(request.Params.Text("group") is {} group&&row.Text("group_id")!=group)continue;
             row["domain_id"]=safe["domainId"]?.DeepClone();
             row["domain_name"]=safe["domainName"]?.DeepClone();
             row["sam"]=safe["samAccountName"]?.DeepClone();
             row["enabled"]=safe["enabled"]?.DeepClone();
             selected.Add(row);
         }
-        selected=selected.OrderByDescending(r=>r.Text("added_at")??r.Text("activity_at"),StringComparer.Ordinal).ThenByDescending(r=>r.Text("id"),StringComparer.Ordinal).ToList();
+        selected=selected.OrderByDescending(r=>r.Text("added_at"),StringComparer.Ordinal).ThenByDescending(r=>r.Text("id"),StringComparer.Ordinal).ToList();
         AdV2Store.Page(result,request,selected);
         var page = result["items"]!;
         result["items"] = new JsonArray();

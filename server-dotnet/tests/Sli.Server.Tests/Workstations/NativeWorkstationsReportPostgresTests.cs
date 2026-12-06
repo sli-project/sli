@@ -92,11 +92,12 @@ public sealed class NativeWorkstationsReportPostgresTests
         TestContext.Current.TestOutputHelper!.WriteLine($"Workstation activity detail, 63,000 process events: {watch.Elapsed.TotalMilliseconds:F0} ms");
         string log = await fixture.Pg.DiagnosticsAsync(ct);
         var reads = System.Text.RegularExpressions.Regex.Matches(log,
-            @"duration: (\d+(?:\.\d+)?) ms\s+execute [^:]+: with source as");
-        if (reads.Count >= 2)
-            TestContext.Current.TestOutputHelper.WriteLine($"PostgreSQL workstation activity query: {reads[^1].Groups[1].Value} ms");
+            @"duration: (\d+(?:\.\d+)?) ms\s+execute [^:]+: with (?:source|cold_days) as");
+        foreach (var read in reads.Cast<System.Text.RegularExpressions.Match>().TakeLast(5))
+            TestContext.Current.TestOutputHelper.WriteLine($"PostgreSQL workstation activity query: {read.Groups[1].Value} ms");
         Assert.True(response.StatusCode == HttpStatusCode.OK, card.ToJsonString());
         Assert.Equal("ok", card.Text("state"));
+        Assert.Null(card["detail"]!["failed_parts"]);
         Assert.Equal(63000L, card["detail"]!["activity"]!["programs"]!.AsArray()
             .Where(row => row.Text("name")!.StartsWith("app-", StringComparison.Ordinal))
             .Sum(row => row!["count"]!.GetValue<long>()));
@@ -110,6 +111,17 @@ public sealed class NativeWorkstationsReportPostgresTests
         Assert.True(fleet.Text("state") == "ok", fleet.ToJsonString());
         Assert.Equal("WS-WORKSPACE-205.example.test", fleet["items"]![0].Text("display_name"));
         Assert.Equal(1, fleet["items"]![0]!["high_count"]!.GetValue<int>());
+        string pagedRoute = route + "/rows/" + sample.Text("station_id") + "/detail?" + filter + "&detail_part=activity&activity_limit=100";
+        using var firstPageResponse = await host.Client.GetAsync(pagedRoute + "&activity_page=0", ct);
+        using var nextPageResponse = await host.Client.GetAsync(pagedRoute + "&activity_page=programs:100", ct);
+        var firstPage = (await ReportFixture.Body(firstPageResponse))["detail"]!;
+        var nextPage = (await ReportFixture.Body(nextPageResponse))["detail"]!;
+        var rankedPrograms = card["detail"]!["activity"]!["programs"]!.AsArray();
+        Assert.Equal(rankedPrograms.Count, firstPage["activity_totals"].Number("programs"));
+        Assert.Equal(rankedPrograms.Take(100).Select(row => row.Text("name")),
+            firstPage["activity"]!["programs"]!.AsArray().Select(row => row.Text("name")));
+        Assert.Equal(rankedPrograms.Skip(100).Take(100).Select(row => row.Text("name")),
+            nextPage["activity"]!["programs"]!.AsArray().Select(row => row.Text("name")));
         Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"Activity detail took {watch.Elapsed.TotalMilliseconds:F0} ms.");
     }
 
@@ -249,7 +261,10 @@ public sealed class NativeWorkstationsReportPostgresTests
         foreach (int limit in new[] { 25, 50, 100, 200 })
         {
             var page = await Get("/api/v2/reports/workstations.overview/data?" + filter + "&limit=" + limit);
-            Assert.Equal("ok", page["state"]!.ToString());
+            if (page.Text("state") != "ok")
+                TestContext.Current.TestOutputHelper!.WriteLine(string.Join('\n', (await fixture.Pg.DiagnosticsAsync(ct)).Split('\n')
+                    .Where(line => line.Contains("ERROR:", StringComparison.Ordinal)).TakeLast(3)));
+            Assert.True(page.Text("state") == "ok", page.ToJsonString());
             Assert.Equal(limit, page["items"]!.AsArray().Count);
             Assert.Equal(NativeWorkstationsReportFixture.Count, page["filtered_count"]!.GetValue<int>());
             Assert.True(page["has_more"]!.GetValue<bool>());

@@ -1050,21 +1050,6 @@
           "key": "min_repeats",
           "label": "Минимум кратких включений",
           "kind": "int"
-        },
-        {
-          "key": "activity_type",
-          "label": "Тип активности",
-          "kind": "choice",
-          "options": [
-            {
-              "value": "4624",
-              "label": "Успешная аутентификация Windows (4624)"
-            },
-            {
-              "value": "6272",
-              "label": "Разрешение NPS (6272)"
-            }
-          ]
         }
       ],
       "columns": [
@@ -1558,61 +1543,42 @@
           "columns": [
             {
               "key": "name",
-              "label": "Пользователь",
-              "path": "display_name",
+              "label": "Account",
               "kind": "text",
-              "link": "/app/entities/{entity_id}"
+              "path": "account_label"
             },
             {
               "key": "disabled_at",
-              "label": "Отключение (4725)",
+              "label": "Disabled",
               "kind": "datetime",
               "path": "disabled_at"
             },
             {
-              "key": "activity_at",
-              "label": "Последующая активность",
-              "kind": "datetime",
-              "path": "activity_at"
-            },
-            {
-              "key": "activity_type",
-              "label": "Тип активности",
-              "kind": "code",
-              "path": "activity_type"
-            },
-            {
-              "key": "delay_minutes",
-              "label": "Задержка, мин",
+              "key": "successful_count",
+              "label": "Successful after disable",
               "kind": "number",
-              "path": "delay_minutes"
+              "path": "successful_count"
             },
             {
-              "key": "source_id",
-              "label": "Источник",
-              "kind": "code",
-              "path": "source_id"
+              "key": "refused_count",
+              "label": "Refused after disable",
+              "kind": "number",
+              "path": "refused_count"
             },
             {
-              "key": "logon_type",
-              "label": "Тип входа",
-              "kind": "code",
-              "path": "logon_type"
+              "key": "last_attempt_at",
+              "label": "Last attempt",
+              "kind": "datetime",
+              "path": "last_attempt_at"
             },
             {
-              "key": "evidence",
-              "label": "События",
-              "kind": "list",
-              "path": "evidence"
-            },
-            {
-              "key": "quality",
-              "label": "Качество",
-              "kind": "state",
-              "path": "quality"
+              "key": "last_source",
+              "label": "From",
+              "kind": "text",
+              "path": "last_source"
             }
           ],
-          "title": "Отключены, но активны"
+          "title": "Disabled accounts: activity"
         },
         {
           "kind": "table",
@@ -1856,9 +1822,6 @@
         "technical",
         "security",
         "privilege"
-      ],
-      "activity_type": [
-        "security"
       ]
     },
     "column_fields": {
@@ -2301,31 +2264,19 @@
           "technical",
           "security"
         ],
-        "activity_at": [
+        "successful_count": [
           "technical",
           "security"
         ],
-        "activity_type": [
+        "refused_count": [
           "technical",
           "security"
         ],
-        "delay_minutes": [
+        "last_attempt_at": [
           "technical",
           "security"
         ],
-        "source_id": [
-          "technical",
-          "security"
-        ],
-        "logon_type": [
-          "technical",
-          "security"
-        ],
-        "evidence": [
-          "technical",
-          "security"
-        ],
-        "quality": [
+        "last_source": [
           "technical",
           "security"
         ]
@@ -3408,33 +3359,33 @@
         "user_role": "Security investigator",
         "question": "Какие входы на выбранные компьютеры наблюдались за период?",
         "action": "Inspect exact logon evidence and account context for an investigation.",
-        "scope": "One server-resolved granted domain, selected computers and bounded observation window.",
+        "scope": "Selected AD domains and permitted workgroup computers in a bounded observation window.",
         "exclusions": "Logons are not work duration; DC 4624 alone does not prove workstation interactive use.",
         "sources": [
-          "Canonical: retained Windows Security 4624 records in the granted domain and window."
+          "Canonical: workstation Windows Security 4624 events and retained daily summaries."
         ],
         "freshness_expectation": "Отчёт показывает сохранённые события за заданный период.",
         "rights": "ad.computer-logons view grant with computer_logon_observation and the server-resolved domain scope.",
         "field_classes": [
           "computer_logon_observation"
         ],
-        "coverage": "Retained individual logon events.",
+        "coverage": "Retained individual logon events and daily counts.",
         "completeness": "Counts reflect the retained events; collection continuity is unverified.",
         "denominator": "Сохранённые входы на выбранные компьютеры за заданный период.",
-        "retention": "The report follows hot event retention.",
+        "retention": "The report follows workstation journal event retention.",
         "provenance": "Destination computer, target account, client workstation and address, source event ID, domain and observation time.",
         "primary_archetype": "timeline",
         "product_archetype": "investigation-evidence",
-        "deterministic_policy": "Count retained 4624 events by uniquely matched AD workstation destination. Each observation identifies its original event.",
-        "result_limits": "Server-resolved report domain and declared period/page bounds apply.",
+        "deterministic_policy": "Count retained 4624 observations by the registered workstation destination.",
+        "result_limits": "Granted domains and declared period and page bounds apply.",
         "fallback": "A successful query with no matching events returns an empty result.",
         "acceptance_lanes": {
           "product_user": "Observed logons answer the selected computer/window question without estimating work duration.",
-          "authorization": "computer_logon_observation grants resolve to the configured report domain and constrain detail.",
+          "authorization": "The computer_logon_observation grant limits both selected AD domains and workgroup stations, including detail.",
           "deterministic_interpretation": "Counts refer to destination computers; client workstations and addresses describe the source.",
           "api_view_model": "Workstation and observation pages preserve filters, cursors and the UTC window.",
           "ui_honest_states": "The report distinguishes an empty query from a read failure or denied access.",
-          "evidence_audit": "Every observation identifies its original event."
+          "evidence_audit": "Exact observations can identify their original event. Retained summaries preserve counts and time ranges."
         },
         "qualification": {
           "status": "not_applicable",
@@ -3502,6 +3453,12 @@
           "kind": "text",
           "path": "display_name",
           "sortable": true
+        },
+        {
+          "key": "domain",
+          "label": "Домен",
+          "kind": "text",
+          "path": "domain_name"
         },
         {
           "key": "count",
@@ -3590,7 +3547,7 @@
     "required_fields": [
       "computer_logon_observation"
     ],
-    "scope": "delegated",
+    "scope": "domain",
     "param_fields": {
       "period": [],
       "domain_id": [],

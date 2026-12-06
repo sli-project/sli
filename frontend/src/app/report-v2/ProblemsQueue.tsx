@@ -185,8 +185,17 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   const [initial] = useState(() => new URLSearchParams(initialSearch ?? window.location.search));
   const [localSearch, setLocalSearch] = useState<string>();
   const route = new URLSearchParams(router?.history.location.search ?? localSearch ?? initialSearch ?? window.location.search);
+  const activityFrom = route.get("activity_from") ?? (route.get("trend_bucket") === "1" ? route.get("created_from") : null);
+  const activityTo = route.get("activity_to") ?? (route.get("trend_bucket") === "1" ? route.get("created_to") : null);
+  const activityBucket = Boolean(activityFrom && activityTo);
+  const clearBucket = () => {
+    route.delete("activity_from"); route.delete("activity_to"); route.delete("trend_anchor");
+    if (route.get("trend_bucket") === "1") {
+      route.delete("created_from"); route.delete("created_to"); route.delete("trend_bucket");
+    }
+  };
   const openEntity = route.get("population") === "open" ? route.get("entity_id") : null;
-  const view: View = views.find((item) => item === route.get("queue_view"))
+  const view: View = activityBucket ? "open" : views.find((item) => item === route.get("queue_view"))
     ?? (route.get("queue") === "in_work" || route.get("status") === "active" ? "active"
       : route.get("risk") === "accepted" ? "deferred"
       : ["closed", "false_positive"].includes(route.get("status") ?? "") ? "resolved"
@@ -204,7 +213,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   const period = workspace?.period ?? localPeriod;
   const [refreshAt, setRefreshAt] = useState(() => new Date(Math.floor(Date.now() / 1000) * 1000));
   const [priorPeriod, setPriorPeriod] = useState<PeriodValue | null>(null);
-  const historicalLink = ["created_from", "created_to", "closed_from", "closed_to"].some((key) => route.has(key));
+  const historicalLink = activityBucket || ["created_from", "created_to", "closed_from", "closed_to"].some((key) => route.has(key));
   const { preset, from, to } = period;
   const savedAnchor = Date.parse(route.get("trend_anchor") ?? "");
   const periodFields = useMemo(() => workspacePeriodSearch(queuePath, { preset, from, to }, timeZone,
@@ -249,6 +258,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     changeFilter("queue_view", chosen);
   };
   const changeFilter = (key: string, value: string) => {
+    if (["q", "queue_assignee", "severity", "queue_view"].includes(key)) clearBucket();
     if (value) route.set(key, value);
     else route.delete(key);
     if (key === "queue_assignee") route.delete("queue");
@@ -264,8 +274,13 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   if (search && definition.params.some(({ key }) => key === "q")) params.set("q", search);
   if (!fold) params.set("fold", "false");
   for (const key of ["entity_id", "cohort", "rule_code", "created_from", "created_to", "closed_from", "closed_to", "show_suppressed", "risk"]) {
+    if (activityBucket) break;
     const value = route.get(key);
     if (value && value !== "accepted" && definition.params.some((param) => param.key === key)) params.set(key, value);
+  }
+  if (activityBucket && activityFrom && activityTo) {
+    params.set("activity_from", activityFrom);
+    params.set("activity_to", activityTo);
   }
   setOpenEntityScope(params, openEntity);
   if (!historicalLink && periodFields?.time_from && periodFields.time_to) {
@@ -289,6 +304,8 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     enabled: Boolean(representative?.cohort), queryFn: ({ pageParam }) => {
       const params = new URLSearchParams(base);
       params.set("cohort", representative!.cohort);
+      params.delete("activity_from");
+      params.delete("activity_to");
       params.set("limit", "200");
       params.delete("page");
       if (pageParam) params.set("cursor", pageParam);
@@ -353,23 +370,21 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     queryFn: () => api.problemsTrend(trendParams!), retry: false, staleTime: 30_000,
     enabled: startEnabled && !visibility.hidden && trendParams !== null,
   });
-  const bucketIndex = trend.data?.items.findIndex((item, index, items) => Date.parse(item.at) === Date.parse(route.get("created_from") ?? "")
-    && Date.parse(items[index + 1]?.at ?? trend.data!.to) === Date.parse(route.get("created_to") ?? "")) ?? -1;
+  const bucketIndex = trend.data?.items.findIndex((item, index, items) => Date.parse(item.at) === Date.parse(activityFrom ?? "")
+    && Date.parse(items[index + 1]?.at ?? trend.data!.to) === Date.parse(activityTo ?? "")) ?? -1;
   const changeBucket = (index: number) => {
     if (index < 0 || index === bucketIndex) {
-      route.delete("created_from");
-      route.delete("created_to");
-      route.delete("trend_bucket"); route.delete("trend_anchor");
+      clearBucket();
     } else if (trend.data) {
       const bucket = trendBucket(trend.data, index, timeZone);
-      route.set("created_from", bucket.from);
-      route.set("created_to", bucket.to);
-      route.set("trend_bucket", "1");
+      clearBucket();
+      for (const key of ["created_from", "created_to", "closed_from", "closed_to", "entity_id", "population", "cohort", "rule_code",
+        "show_suppressed", "risk", "q", "queue_assignee", "queue", "severity"]) route.delete(key);
+      route.set("activity_from", bucket.from);
+      route.set("activity_to", bucket.to);
+      route.set("queue_view", "open");
       if (period.preset !== "custom") route.set("trend_anchor", trend.data.to);
     }
-    route.set("queue_view", view);
-    route.delete("closed_from");
-    route.delete("closed_to");
     route.delete("page");
     writeSearch(route);
     clearRows();
@@ -558,9 +573,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     && !incomplete && (trend.data ? trendSeverities.every((key) => trend.data!.open_by_severity[key] === 0) : asCount(counts.open) === 0);
   const changePeriod = (value: PeriodValue) => {
     if (value.preset === "custom" && (!value.from || !value.to)) return;
-    if (bucketIndex >= 0 || route.get("trend_bucket") === "1") {
-      route.delete("created_from"); route.delete("created_to"); route.delete("trend_bucket"); route.delete("trend_anchor");
-    }
+    clearBucket();
     route.delete("page");
     writeSearch(route);
     router?.history.flush();
@@ -594,8 +607,8 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
         <ProblemsTrend data={trend.data} zone={timeZone} hidden={visibility.hidden} toggle={visibility.toggle}
           onBucket={changeBucket} selected={bucketIndex} severity={severity} onSeverity={counter}
           failed={trend.isError} retry={() => void trend.refetch()}/>
-        {(bucketIndex >= 0 || route.get("trend_bucket") === "1") && route.get("created_from") &&
-          <div><FilterChip onClick={() => changeBucket(-1)}>{formatDateTime(route.get("created_from")!, timeZone,
+        {activityBucket && activityFrom &&
+          <div><FilterChip onClick={() => changeBucket(-1)}>{formatDateTime(activityFrom, timeZone,
             { withYear: false, withTime: trend.data?.bucket === "hour" })} ×</FilterChip></div>}
       </>}
       tabs={controls}>
