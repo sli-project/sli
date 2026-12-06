@@ -29,8 +29,9 @@ public sealed partial class AdDcImportPerformanceTests
         using var certificate = new CertificateRequest("CN=synthetic", key, HashAlgorithmName.SHA256)
             .CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
         await SeedAsync(owner, fixture.Pg.Root, certificate, ct);
-        double median = await MeasureHotEventPacketsAsync(owner, fixture.Dsn("adlog_user"),
+        var measurements = await MeasureHotEventPacketsAsync(owner, fixture.Dsn("adlog_user"),
             fixture.Dsn("sli_storage_login"), day, 1000, ct);
+        double median = measurements.Order().ElementAt(measurements.Length / 2);
         Assert.True(median <= 100, FormattableString.Invariant($"HotEvents median was {median:F1} ms."));
     }
 
@@ -147,8 +148,8 @@ public sealed partial class AdDcImportPerformanceTests
         }
     }
 
-    private async Task<double> MeasureHotEventPacketsAsync(NpgsqlConnection owner, string appDsn, string workerDsn,
-        DateTime day, int firstRecord, CancellationToken ct)
+    private async Task<double[]> MeasureHotEventPacketsAsync(NpgsqlConnection owner, string appDsn, string workerDsn,
+        DateTime day, int firstRecord, CancellationToken ct, Func<int, VolumeEvent>? eventFactory = null, int samples = 21)
     {
         string catalog = Path.Combine(PostCollectionPostgres.Repository(), "config/event_catalog.json");
         await using var storage = DirectAdDcRuntime.TryCreate(
@@ -160,10 +161,11 @@ public sealed partial class AdDcImportPerformanceTests
         await using var appSource = new NpgsqlDataSourceBuilder(appDsn).UseLoggerFactory(logging).Build();
         await using var app = await appSource.OpenConnectionAsync(ct);
 
-        Packet MakePacket(int first, int count) => Sample(first, count, eventXml: record => new VolumeEvent(
+        Func<int, VolumeEvent> makeEvent = eventFactory ?? (record => new VolumeEvent(
             record % 19 == 0 ? 4624 : record % 17 == 0 ? 4769 : 4625,
             day.AddHours(20).AddMilliseconds(record), $"fixture-packet-user-{record % 121:D3}",
-            $"192.0.2.{record % 233 + 1}", AccountId: record % 121 + 1).Xml(record));
+            $"192.0.2.{record % 233 + 1}", AccountId: record % 121 + 1));
+        Packet MakePacket(int first, int count) => Sample(first, count, eventXml: record => makeEvent(record).Xml(record));
         int packetRows = Enumerable.Range(20, 29).MinBy(count =>
             Math.Abs(CanonicalJson.Length(MakePacket(firstRecord, count).Payload) - 42 * 1024));
 
@@ -187,7 +189,7 @@ public sealed partial class AdDcImportPerformanceTests
             return elapsed;
         }
 
-        const int warmup = 3, samples = 21;
+        const int warmup = 3;
         var measurements = new List<double>(samples);
         for (int index = 0; index < warmup + samples; index++)
         {
@@ -197,10 +199,10 @@ public sealed partial class AdDcImportPerformanceTests
             double elapsed = await Import(packet);
             if (index >= warmup) measurements.Add(elapsed);
         }
-        measurements.Sort();
-        double median = measurements[samples / 2];
-        output.WriteLine(FormattableString.Invariant($"HotEvents including commit: median {median:F1} ms, p90 {measurements[18]:F1} ms, {packetRows} events per packet."));
-        return median;
+        double[] sorted = measurements.Order().ToArray();
+        double median = sorted[samples / 2];
+        output.WriteLine(FormattableString.Invariant($"HotEvents including commit: median {median:F1} ms, p90 {sorted[(int)Math.Ceiling(samples * 0.9) - 1]:F1} ms, {packetRows} events per packet."));
+        return measurements.ToArray();
     }
 
     private static async Task LoadHotEventHistoryAsync(SqlPostgresFixture fixture, NpgsqlConnection owner, DateTime lastDay, CancellationToken ct)

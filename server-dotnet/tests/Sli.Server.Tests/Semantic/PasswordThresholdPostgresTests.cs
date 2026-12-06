@@ -16,7 +16,7 @@ using Xunit;
 namespace Sli.Server.Tests.Semantic;
 
 [Collection("Semantic producer environment")]
-public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
+public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper output)
 {
     [Theory]
     [InlineData(false, false)]
@@ -2088,11 +2088,11 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
     private static string Title(JsonObject facts, string rule, string locale, bool queue = false) => ProblemJson.Text(ProblemPresentation.RuleMessage(
         new() { ["rule_code"] = "semantic." + rule, ["presentation_facts"] = facts.DeepClone() }, "title", locale, queueTitle: queue)["text"]);
 
-    private static PasswordProducerRuntime Runtime(SqlPostgresFixture fixture) => PasswordProducerRuntime.Create(
+    internal static PasswordProducerRuntime Runtime(SqlPostgresFixture fixture) => PasswordProducerRuntime.Create(
         name => name == "ADLOG_SEMANTIC_WORKER_DSN" ? fixture.Dsn("sli_semantic_login") : null,
         _ => throw new InvalidOperationException());
 
-    private static async Task<PasswordScope> Scope(NpgsqlConnection db, CancellationToken ct, string sourceInstance = "")
+    internal static async Task<PasswordScope> Scope(NpgsqlConnection db, CancellationToken ct, string sourceInstance = "")
     {
         await using var source = new NpgsqlCommand("""
             select source::text from public.default_detection_sources() where source#>>'{scope,plugin_id}'='sli.windows.ad-dc'
@@ -2102,7 +2102,7 @@ public sealed class PasswordThresholdPostgresTests(ITestOutputHelper output)
         return PasswordScope.Read(JsonNode.Parse((string)(await source.ExecuteScalarAsync(ct))!)!["scope"]);
     }
 
-    private static async Task Pass(PasswordProducerRuntime runtime, NpgsqlConnection worker, PasswordScope scope, string rule, DateTimeOffset now, CancellationToken ct)
+    internal static async Task Pass(PasswordProducerRuntime runtime, NpgsqlConnection worker, PasswordScope scope, string rule, DateTimeOffset now, CancellationToken ct)
     {
         int jobs = await DetectionProducer.RunPasswordThreshold(worker, scope, rule, now, ct);
         await Publish(runtime, worker, jobs, ct);
