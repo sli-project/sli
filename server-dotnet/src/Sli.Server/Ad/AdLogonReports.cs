@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
 using Sli.Server.Access;
+using Sli.Server.Storage.EventReports;
 using Sli.Server.Storage.Lifecycle;
 using Npgsql;
 using static Sli.Server.Ad.AdJson;
@@ -67,7 +68,7 @@ internal static class AdLogonReports
         """;
 
     // Keep account extraction above the storage filters and evaluate it once per candidate.
-    internal const string StoredMatching = StoredScope + """
+    private static readonly string Matching = $$"""
         , candidates as (
             select e.event_id,e.time_created_utc,e.first_seen_utc,e.entity_id,e.server_id::bigint as source_server_id,
                    e.domain_id,e.method->>'$channel' as channel,e.event_count,e.grouping_key,
@@ -82,9 +83,8 @@ internal static class AdLogonReports
                    coalesce(nullif(nullif(e.method#>>'{$principals,WorkstationName}', '-'), ''),
                             nullif(nullif(e.method#>>'{$principals,Workstation}', '-'), '')) as workstation,
                    nullif(nullif(e.method#>>'{$principals,IpAddress}', '-'), '') as address,
-                   e.logon_type,e.aliases,e.source
+                   e.logon_type,e.aliases,e.source,e.fields,e.method
             from bound e
-            where $7 or e.logon_type in ('2', '7', '10', '11')
             offset 0
         ), logons as (
             select e.event_id,e.time_created_utc,e.first_seen_utc,e.entity_id,e.source_server_id,
@@ -93,43 +93,88 @@ internal static class AdLogonReports
                    e.logon_type,
                    coalesce(nullif(concat_ws(' / ',
                        case when lower(rtrim(e.workstation,'.') collate pg_catalog.pg_unicode_fast)=any(e.aliases)
-                            then null else e.workstation end, e.address), ''), e.source) as source
+                            then null else e.workstation end, e.address), ''), e.source) as source,
+                   ($7 or e.logon_type in ('2', '7', '10', '11')
+                       and right(e.account, 1)<>'$'
+                       and lower(split_part(e.account, chr(92), -1)) not in
+                           ('system', 'local service', 'network service', 'anonymous', 'anonymous logon')
+                       and lower(split_part(coalesce(principal.qualifier,e.account), chr(92), 1)) not in
+                           ('virtual users', 'window manager', 'font driver host')) as included,
+                   {{StationLogonPairs.Fields("e", "coalesce(principal.qualifier || chr(92) || e.account, e.account)")}}
             from candidates e
             cross join lateral (
                 select case when strpos(e.account,chr(92))=0 and strpos(e.account,'@')=0 then e.account_domain end as qualifier
             ) principal
-            where $7 or (
-                right(e.account, 1)<>'$'
-                and lower(split_part(e.account, chr(92), -1)) not in
-                    ('system', 'local service', 'network service', 'anonymous', 'anonymous logon')
-                and lower(split_part(coalesce(principal.qualifier,e.account), chr(92), 1)) not in
-                    ('virtual users', 'window manager', 'font driver host')
-            )
+        ), filtered as not materialized (
+            select *, included and ($6='' or strpos(lower(user_name), lower($6))>0
+                or strpos(lower(user_display_name), lower($6))>0) as matches
+            from logons
         ), matching as (
-            select * from logons
-            where ($6='' or strpos(lower(user_name), lower($6))>0 or strpos(lower(user_display_name), lower($6))>0)
+            select * from filtered where matches
         )
         """;
 
-    // Check collection only for stations on the requested page with no matching logons.
-    private const string StoredStations = StoredMatching + """
-        , counts as (
-            select entity_id,sum(event_count)::bigint as login_count,max(time_created_utc) as last_observed_logon_at_utc
-            from matching group by entity_id
+    internal static readonly string StoredMatching = StoredScope + Matching;
+
+    private const string DetailPairs = """
+        , pair_entries as not materialized (
+            select source_server_id as station_key,event_id as id,time_created_utc as stamp,
+                   target_logon_id,linked_logon_id,source_instance,pair_principals,pair_account,logon_type,pair_source
+            from matching where event_id is not null
+        )
+        """ + StationLogonPairs.FromEntries;
+
+    // Presence and matched counts come from the same scan of each station's journal.
+    private static readonly string StoredStations = StoredMatching + """
+        , counted as materialized (
+            select entity_id,source_server_id,time_created_utc,event_count,event_id,matches,
+                   target_logon_id,linked_logon_id,logon_type,
+                   case when target_logon_id is not null and linked_logon_id is null then user_name end as fallback_account
+            from filtered
+        ), pair_entries as not materialized (
+            select source_server_id as station_key,event_id as id,time_created_utc as stamp,
+                   target_logon_id,linked_logon_id,logon_type,fallback_account
+            from counted where matches and event_id is not null
+        )
+        """ + StationLogonPairs.CandidateTimes + """
+        , pair_input as (
+            select p.station_key,p.id,p.stamp,p.target_logon_id,p.linked_logon_id,p.logon_type,
+                   e.method#>>'{$origin,source_instance_id}' as source_instance,
+                   e.method->'$principals' as pair_principals,p.fallback_account as pair_account,e.source as pair_source
+            from possible_pairs p cross join lateral (
+                select journal.method,journal.source from (
+                    select 0 as tier,h.method,null::text as source
+                    from public.event_hot h where h.event_id=p.id and h.time_created_utc=p.stamp and p.stamp>=$8
+                    union all
+                    select 1,f.method,f.source
+                    from public.event_cold_facts f where f.event_id=p.id and f.time_created_utc=p.stamp
+                ) journal order by tier limit 1
+            ) e
+        )
+        """ + StationLogonPairs.Sql + """
+        , paired_counts as (
+            select station_key,count(*)::bigint as paired_count from logon_pairs group by station_key
+        ), station_counts as (
+            select entity_id,source_server_id,(sum(event_count) filter (where matches))::bigint as event_count,
+                   max(time_created_utc) filter (where matches) as last_observed_logon_at_utc
+            from counted group by entity_id,source_server_id
+        ), counts as (
+            select entity_id,sum(event_count-coalesce(paired_count,0))::bigint as login_count,
+                   max(last_observed_logon_at_utc) as last_observed_logon_at_utc
+            from station_counts left join paired_counts on station_key=source_server_id group by entity_id
         ), workstations as (
             select s.entity_id, case when s.entity_id>0 then s.entity_id::text else 'server:'||(-s.entity_id)::text end as computer_key,
                    case when not s.outside_ad then s.domain_id end as domain_id,
                    s.domain_name,s.outside_ad,s.display_name,s.dns_host_name,
                    'workstation' as computer_type, lower(coalesce(s.display_name, '')) collate "C" as sort_name,
-                   c.login_count,c.last_observed_logon_at_utc,
+                   c.login_count,c.last_observed_logon_at_utc,c.entity_id is not null as received,
                    count(*) over () as total
             from stations s left join counts c using (entity_id)
-            where (not $9 and $6='') or c.entity_id is not null
+            where (not $9 and $6='') or c.login_count is not null
         )
         select page.*,
                case when page.login_count is not null then 'observed'
-                    when page.entity_id not in (select entity_id from destinations) then 'not_collected'
-                    when page.entity_id in (select distinct entity_id from bound) then 'empty_unverified'
+                    when page.received then 'empty_unverified'
                     else 'not_collected' end as observation_state
         from (
         """;
@@ -240,8 +285,7 @@ internal static class AdLogonReports
             station.domain_id, station.entity_id, station.aliases, station.outside_ad,
             server_id = serverId.ToString(CultureInfo.InvariantCulture)
         })).ToArray();
-        // Previously issued detail cursors used digest-based row IDs and a different order.
-        string kind = detail ? "station-event-observations" : "workstations";
+        string kind = detail ? "station-sign-in-observations" : "workstations";
         string binding = AdCursors.LogonBinding(kind, Obj(new
         {
             domains, workgroup = request.WorkgroupDomains.Order(), boundary = Iso(boundary), from = Iso(start), to = Iso(end), search, user, includeService,
@@ -253,23 +297,32 @@ internal static class AdLogonReports
         string sql;
         if (detail)
         {
-            // Collapse only exact repeats. Large bursts stay individually navigable and keep the response bounded.
-            sql = StoredMatching + """
+            // Collapse exact repeats after pairing. Large bursts stay individually navigable.
+            sql = StoredMatching + DetailPairs + """
                 , repeats as (
-                    select *,
+                    select m.*,p.older_id as linked_event_id,
                            count(*) over (partition by time_created_utc, user_name, user_display_name, logon_type,
-                                      source, source_server_id, domain_id, channel) as total_repeats
-                    from matching where grouping_key is null
+                                      source, source_server_id, domain_id, channel, target_logon_id) as total_repeats
+                    from matching m
+                    left join logon_pairs p on p.station_key=m.source_server_id and p.id=m.event_id and p.stamp=m.time_created_utc
+                    where grouping_key is null and not exists (
+                        select 1 from logon_pairs old where old.station_key=m.source_server_id
+                            and old.older_id=m.event_id and old.older_stamp=m.time_created_utc
+                    )
                 ), exact_observations as (
                     select encode(sha256(convert_to('event:'||max(event_id)::text,'UTF8')),'hex') as row_id,
                            max(event_id) as source_event_id,
                            time_created_utc as observed_at_utc, user_name, user_display_name, logon_type, source,
-                           source_server_id, domain_id, channel, count(*) as repeat_count,
-                           case when count(*)>1 then array_agg(event_id order by event_id desc) end as source_event_ids,
+                           source_server_id, domain_id, channel, count(*)+count(linked_event_id) as repeat_count,
+                           case when count(*)>1 or count(linked_event_id)>0 then array(
+                               select evidence_id
+                               from unnest(array_agg(event_id)||array_agg(linked_event_id)) evidence_id
+                               where evidence_id is not null order by evidence_id desc
+                           ) end as source_event_ids,
                            null::timestamptz as first_seen_utc
                     from repeats
                     group by time_created_utc, user_name, user_display_name, logon_type, source,
-                             source_server_id, domain_id, channel,
+                             source_server_id, domain_id, channel, target_logon_id,
                              case when total_repeats>25 or user_name is null then event_id end
                 )
                 , observed as (
@@ -332,6 +385,7 @@ internal static class AdLogonReports
         {
             row.Remove("total");
             row.Remove("sort_name");
+            row.Remove("received");
             if (!detail)
             {
                 if (row.Text("observation_state") == "empty_unverified") row["login_count"] = 0L;

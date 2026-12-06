@@ -2112,6 +2112,20 @@
           "max_length": 256
         },
         {
+          "name": "TargetLinkedLogonId",
+          "sources": [
+            "TargetLinkedLogonId"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "ElevatedToken",
+          "sources": [
+            "ElevatedToken"
+          ],
+          "max_length": 256
+        },
+        {
           "name": "ProcessName",
           "sources": [
             "ProcessName"

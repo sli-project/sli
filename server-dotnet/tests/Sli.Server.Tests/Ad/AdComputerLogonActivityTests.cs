@@ -339,5 +339,66 @@ public sealed class AdComputerLogonActivityTests(ITestOutputHelper output)
         Assert.Equal("2026-11-30T00:33:19Z", previous.Text("observed_at_utc"));
         Assert.NotEqual(newest.Text("row_id"), previous.Text("row_id"));
         await Assert.ThrowsAsync<KeyNotFoundException>(() => Read(detail with { WorkgroupDomains = [] }));
+        await CheckSplitTokenLogons(db, request, ct);
+    }
+
+    private static async Task CheckSplitTokenLogons(NpgsqlConnection db, AdV2Request request, CancellationToken ct)
+    {
+        await PostCollectionPostgres.Sql(db, """
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,fields,outcome,source)
+            select id,'2026-12-03T04:03:08Z'::timestamptz+elapsed*interval '1 microsecond',4624,3,'USER-ПК',
+                   jsonb_build_object('$server_id',21,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
+                       '$principals',jsonb_build_object('TargetDomainName','user-ПК','TargetUserName','user',
+                           'WorkstationName',workstation,'IpAddress',address)),
+                   jsonb_build_object('TargetLogonId',token,'TargetLinkedLogonId',linked), '{"LogonType":"2"}'::jsonb,
+                   coalesce(address,workstation)
+            from (values
+                (71,       0,'0x11',null,    'USER-ПК',null),
+                (72,      21,'0x12',null,    'USER-ПК',null),
+                (73, 4000000,'0x21','0X22',  'USER-ПК','192.0.2.21'),
+                (74, 7000000,'0x22','0x021', 'USER-ПК','192.0.2.22'),
+                (75, 9000000,'0x31',null,    'USER-ПК','192.0.2.21'),
+                (76,14000000,'0x32',null,    'USER-ПК','192.0.2.21'),
+                (77,18000000,'0x41',null,    'CLIENT1','192.0.2.21'),
+                (78,18000021,'0x42',null,    'CLIENT2','192.0.2.21'),
+                (79,22000000,'0x51',null,    'CLIENT1','192.0.2.21'),
+                (80,22000021,'0x52',null,    'CLIENT1','192.0.2.22'),
+                (81,26000000,'0x61','0x0',   'CLIENT1','192.0.2.21'),
+                (82,26000021,'0x62','0x0',   'CLIENT1','192.0.2.21'),
+                (83,30000000,'0x71','0x72',  'CLIENT1','192.0.2.21'),
+                (84,30000021,'0x72','0x73',  'CLIENT1','192.0.2.21'),
+                (85,34000000,'0x81',null,    'CLIENT1','192.0.2.21'),
+                (86,35000000,'0x82',null,    'CLIENT1','192.0.2.21')
+            ) as fixture(id,elapsed,token,linked,workstation,address);
+            insert into event_cold_facts select * from event_hot where event_id=71;
+            delete from event_hot where event_id=71;
+            """, ct);
+        var parameters = Obj(new { period = new
+        {
+            from_utc = "2026-12-01T00:00:00Z", to_utc = "2026-12-31T00:00:00Z"
+        }, user = @"USER-ПК\user", q = "USER-ПК" });
+        var boundary = DateTimeOffset.Parse("2026-12-03T04:03:08.000010Z");
+        Task<JsonObject> Read(AdV2Request input) => AdLogonReports.ReadStoredAsync(db, input, [], [], ct, boundary);
+        var stations = await Read(request with { Params = parameters });
+        Assert.Equal(14, Assert.Single(stations["items"]!.AsArray()).Int("login_count"));
+
+        var detail = request with { Action = "detail", Row = "server:21", Params = parameters, Limit = 3 };
+        var observations = new List<JsonNode?>();
+        string? cursor = null;
+        do
+        {
+            var page = await Read(detail with { Cursor = cursor });
+            Assert.Equal(14, page.Int("filtered_count"));
+            observations.AddRange(page["items"]!.AsArray());
+            cursor = page.Text("next_cursor");
+        } while (cursor is not null && observations.Count < 14);
+        Assert.Null(cursor);
+        Assert.Equal(new long[] { 86, 85, 84, 83, 82, 81, 80, 79, 78, 77, 76, 75, 74, 72 },
+            observations.Select(row => row.Int("source_event_id")));
+        Assert.Equal(14, observations.Select(row => row.Text("row_id")).Distinct().Count());
+        Assert.Equal(new long[] { 74, 73 }, observations[^2]!["source_event_ids"]!.AsArray().Select(id => id!.GetValue<long>()));
+        Assert.Equal(new long[] { 72, 71 }, observations[^1]!["source_event_ids"]!.AsArray().Select(id => id!.GetValue<long>()));
+        Assert.Equal(2, observations[^1].Int("repeat_count"));
+        Assert.Equal("2026-12-03T04:03:08.000021Z", observations[^1].Text("observed_at_utc"));
     }
 }

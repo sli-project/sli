@@ -37,7 +37,8 @@ internal sealed record EventStorageMeaning(int Version, EventStorageCommon Commo
             result.Events.Any(e => e.EventId <= 0 || string.IsNullOrWhiteSpace(e.Channel) ||
                 string.IsNullOrWhiteSpace(e.Provider) || string.IsNullOrWhiteSpace(e.Kind) ||
                 e.Layer is not ("fact" or "summary" or "not_collected") ||
-                e.Fields.Length > 4 || e.Fields.Any(f => string.IsNullOrWhiteSpace(f.Name) ||
+                e.Fields.Length > (e is { EventId: 4624, Channel: "Security", Provider: "Microsoft-Windows-Security-Auditing" } ? 6 : 4) ||
+                e.Fields.Any(f => string.IsNullOrWhiteSpace(f.Name) ||
                     f.Sources.Length == 0 || f.MaxLength < 1 || f.MaxLength > (e.Operations.Count>0 ? 4096 : 1024)) ||
                 e.Operations.Values.Any(layer=>layer is not ("hot" or "fact" or "summary")) ||
                 e.ReplicationRights.Any(g => !Guid.TryParseExact(g, "D", out _))) ||
