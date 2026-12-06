@@ -37,11 +37,11 @@ public sealed partial class ProblemRepository
         await DirectRuntimeAuthorization.LoadAsync(db, tx, clock.GetUtcNow().UtcDateTime, ct);
         query = await IncludeQueueWorkgroup(tx, query, access, ct);
         query = query with { QueueAssigneesVisible = await QueueAssignmentVisible(tx, query, ct) };
-        var (stored, queueRead, passwordProjection) = await QueueProjections(tx, query, ct);
+        var (stored, queueRead, passwordProjection, countedAttempts) = await QueueProjections(tx, query, ct);
         var (_, sql, args) = FindingsQueries(query, usePasswordProjection: passwordProjection,
-            useQueueRead: queueRead, useStoredRows: stored, trend: true);
-        args["trend_from"] = window.From;
-        args["trend_to"] = window.To;
+            useQueueRead: queueRead, useStoredRows: stored, trend: true, countedAttempts: countedAttempts);
+        args["activity_from"] = window.From;
+        args["activity_to"] = window.To;
         args["bucket_starts"] = starts;
         var data = await One(tx, sql, args, ct) ?? throw new InvalidOperationException("problem_trend_missing");
         await tx.CommitAsync(ct);
@@ -67,6 +67,9 @@ public sealed partial class ProblemRepository
             item["at"] = starts[index];
             item["kinds"] = JsonSerializer.SerializeToNode(rows.GroupBy(row => keys.GetValueOrDefault(TrendKind(row), "other"))
                 .ToDictionary(group => group.Key, group => group.Sum(row => ProblemJson.Long(row["count"]))));
+            item["new_by_severity"] = CountsBySeverity(rows, "trend_severity", "new_count");
+            item["new_by_kind"] = JsonSerializer.SerializeToNode(rows.GroupBy(row => keys.GetValueOrDefault(TrendKind(row), "other"))
+                .ToDictionary(group => group.Key, group => group.Sum(row => ProblemJson.Long(row["new_count"]))));
             items.Add(item);
         }
         return new() { ["bucket"] = hourly ? "hour" : "day", ["items"] = items, ["kinds"] = labels,
@@ -94,17 +97,40 @@ public sealed partial class ProblemRepository
             ? ProblemJson.Text(ProblemPresentation.RuleMessage(new() { ["rule_code"] = rule }, "title", language)["text"]) : "";
     }
 
-    private static JsonObject CountsBySeverity(IEnumerable<JsonObject> rows, string field)
+    private static JsonObject CountsBySeverity(IEnumerable<JsonObject> rows, string field, string countField = "count")
     {
         var counts = JsonSerializer.SerializeToNode(TrendSeverities.ToDictionary(severity => severity, _ => 0L))!.AsObject();
         foreach (var row in rows)
         {
             string severity = ProblemJson.Text(row[field]);
             if (!TrendSeverities.Contains(severity)) severity = "low";
-            counts[severity] = counts[severity]!.GetValue<long>() + ProblemJson.Long(row["count"]);
+            counts[severity] = counts[severity]!.GetValue<long>() + ProblemJson.Long(row[countField]);
         }
         return counts;
     }
+
+    private static string ActivityMembers(bool queueRead) => queueRead ? """
+        queue_group_members member join queue_groups on
+            (member.problem_cohort,member.view_key,member.owner)=(queue_groups.problem_cohort,queue_groups.view_key,queue_groups.owner)
+        """ : "queue_population member join queue_groups using(queue_cursor_id)";
+
+    // An index probe can stop at the first event in a bucket, even for findings with many witnesses.
+    private static string ActivityInRange(string member, string last, bool countedAttempts,
+        string from = "@activity_from", string to = "@activity_to") => $"""
+        (exists(select 1 from public.finding_event_copies337 event
+            where event.finding_id={member}.id and event.time_created_utc>={from} and event.time_created_utc<{to})
+        {(countedAttempts ? $"""
+        or ({member}.rule_code in ('semantic.qw.password-brute-force','semantic.qw.password-spray') and exists(
+            select 1 from public.failed_logon_counts attempt
+            where attempt.finding_id={member}.id and attempt.finding_id>0
+                and attempt.hour>=date_trunc('hour',{from}::timestamptz,'UTC') and attempt.hour<{to}
+                and ((attempt.first_at>={from} and attempt.first_at<{to}) or (attempt.last_at>={from} and attempt.last_at<{to}))))
+        """ : "")}
+        or ({last}>={from} and {last}<{to}
+            and ({member}.rule_code in ('semantic.qw.password-brute-force','semantic.qw.password-spray')
+                or (select event.time_created_utc from public.finding_event_copies337 event where event.finding_id={member}.id
+                    order by event.time_created_utc limit 1) is null)))
+        """;
 
     private static async Task<FindingQuery> IncludeQueueWorkgroup(NpgsqlTransaction tx, FindingQuery query, ProblemAccess access, CancellationToken ct)
     {
@@ -122,16 +148,18 @@ public sealed partial class ProblemRepository
         (await One(tx, "select active_operator_count>=2 as visible from (" + HomePeriodSql.OperatorContext + ") operators",
             new() { ["session"] = false, ["user"] = 0L }, ct))?["visible"]?.GetValue<bool>() == true;
 
-    private static async Task<(bool Stored, bool QueueRead, bool PasswordProjection)> QueueProjections(NpgsqlTransaction tx, FindingQuery query, CancellationToken ct)
+    private static async Task<(bool Stored, bool QueueRead, bool PasswordProjection, bool CountedAttempts)> QueueProjections(NpgsqlTransaction tx, FindingQuery query, CancellationToken ct)
     {
-        if (!query.QueueList) return (false, false, false);
+        if (!query.QueueList) return (false, false, false, false);
         var projections = await One(tx, """
             select to_regclass('public.problem_queue_visible543') is not null as stored_rows,
                    to_regclass('public.problem_queue_visible443') is not null as queue_read,
-                   to_regprocedure('public.password_queue_presentation399(bigint,text)') is not null as password_projection
+                   to_regprocedure('public.password_queue_presentation399(bigint,text)') is not null as password_projection,
+                   to_regclass('public.failed_logon_counts') is not null as counted_attempts
             """, null, ct);
         bool stored = CanReadStoredRows(query) && ProblemJson.Bool(projections?["stored_rows"]);
         return (stored, IsQueueList(query) && ProblemJson.Bool(projections?["queue_read"]),
-            !stored && (query.GroupQueue || StoredPasswordCohort(query)) && ProblemJson.Bool(projections?["password_projection"]));
+            !stored && (query.GroupQueue || StoredPasswordCohort(query)) && ProblemJson.Bool(projections?["password_projection"]),
+            ProblemJson.Bool(projections?["counted_attempts"]));
     }
 }

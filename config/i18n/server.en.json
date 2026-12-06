@@ -631,6 +631,8 @@
   "reports.v2.security.problems.params.closed_from.label": "Closed from (UTC)",
   "reports.v2.security.problems.params.closed_to.label": "Closed before (UTC)",
   "reports.v2.security.problems.params.created_to.label": "Created before (UTC, exclusive)",
+  "reports.v2.security.problems.params.activity_from.label": "Period start",
+  "reports.v2.security.problems.params.activity_to.label": "Period end",
   "reports.v2.security.problems.intent.question": "Which published problems need an analyst decision in the selected scope?",
   "reports.v2.security.problems.intent.denominator": "Applicable accepted rules × authorized subjects × processing windows; finding count is not the denominator.",
   "reports.v2.security.problems.intent.freshness_expectation": "Check result publication time is shown separately from source event time and data loading time.",

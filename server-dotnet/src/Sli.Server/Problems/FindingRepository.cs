@@ -191,7 +191,7 @@ public sealed partial class ProblemRepository
         then 'critical' else findings.severity end
         """;
     // Keep the Home caller signature without selecting a retired event source.
-    internal static (string Page, string Summary, Dictionary<string, object?> Arguments) FindingsQueries(FindingQuery query, bool populationOnly = false, bool shortEvents = true, bool usePasswordProjection = false, bool useQueueRead = false, bool useStoredRows = false, bool trend = false)
+    internal static (string Page, string Summary, Dictionary<string, object?> Arguments) FindingsQueries(FindingQuery query, bool populationOnly = false, bool shortEvents = true, bool usePasswordProjection = false, bool useQueueRead = false, bool useStoredRows = false, bool trend = false, bool countedAttempts = false)
     {
         useStoredRows &= CanReadStoredRows(query);
         useQueueRead = useStoredRows || useQueueRead && IsQueueList(query);
@@ -281,7 +281,15 @@ public sealed partial class ProblemRepository
             || string.IsNullOrEmpty(query.Status) && string.IsNullOrEmpty(query.Risk)))
             clauses.Add($"({EffectiveStatus}) in ('new','confirmed','repeated','active','review') and not ({Accepted})");
         if (query.ExcludeDeferred) clauses.Add("not exists(select 1 from finding_queue_deferrals deferred where deferred.finding_id=findings.id and deferred.until_at>statement_timestamp() and findings.status in ('new','confirmed','repeated'))");
-        if (trend) clauses.Add($"(({queueState})='open' or (findings.created_at>=@trend_from and findings.created_at<@trend_to))");
+        bool activityFilter = query.ActivityFrom is not null && query.ActivityTo is not null;
+        if (trend || activityFilter) clauses.Add($"({queueState})='open'");
+        if (activityFilter)
+        {
+            args["activity_from"] = query.ActivityFrom;
+            args["activity_to"] = query.ActivityTo;
+            if (!query.GroupQueue)
+                clauses.Add(ActivityInRange("findings", "findings.last_seen_utc::timestamptz", countedAttempts));
+        }
         // In the queue, apply status and risk filters before classifying event
         // witnesses. In particular, closed findings should not incur suppression
         // and domain checks just because an exception is active for their rule.
@@ -315,9 +323,7 @@ public sealed partial class ProblemRepository
             prefix = ProblemCohorts.Queue(population, where, effectiveStatus, Accepted,
                 query.QueueView is null ? "" : $", ({queueState}), (({effectiveStatus})='false_positive')" +
                     (query.QueueAssigneesVisible ? ", coalesce(findings.assigned_to,'')" : ""),
-                query.QueueAssigneesVisible, usePasswordProjection, useQueueRead, useStoredRows,
-                trend ? $"findings.rule_code as trend_kind,{presentationSeverity} as trend_severity," +
-                    (useQueueRead ? "" : "findings.created_at,") : "");
+                query.QueueAssigneesVisible, usePasswordProjection, useQueueRead, useStoredRows, trend || activityFilter);
             if (!useQueueRead)
                 prefix = "with queue_findings as materialized (select * from findings_active)," + prefix[5..];
             if (passwordMembers)
@@ -350,23 +356,48 @@ public sealed partial class ProblemRepository
         }
         if (trend)
         {
-            string admitted = query.GroupQueue
-                ? (useQueueRead ? "queue_candidates" : "queue_population")
-                : $"(select findings.created_at,findings.rule_code as trend_kind,{presentationSeverity} as trend_severity,({effectiveStatus}) as status {population}{where}) admitted";
             string counters = query.GroupQueue ? "queue_groups" : "trend_findings";
-            string openSeverity = query.GroupQueue ? "severity" : "trend_severity";
-            return ("", (query.GroupQueue ? prefix + "," : "with ") + $"""
-                trend_findings as (select created_at,trend_kind,trend_severity,status from {admitted}),
-                buckets as (
-                    select width_bucket(created_at,@bucket_starts::timestamptz[]) as bucket,trend_kind,trend_severity,count(*) as count
-                    from trend_findings where created_at>=@trend_from and created_at<@trend_to group by 1,2,3
+            string start = query.GroupQueue ? prefix : $"""
+                with trend_findings as materialized (
+                    select findings.id,findings.created_at as first_created,findings.rule_code,
+                        {presentationSeverity} as severity,findings.last_seen_utc::timestamptz as activity_last
+                    {population}{where}
+                )
+                """;
+            string members = query.GroupQueue ? ActivityMembers(useQueueRead) : "trend_findings member";
+            string groupId = query.GroupQueue ? "queue_groups.id" : "member.id";
+            return ("", start + $"""
+                , bucket_ranges as (
+                    select number,starts,lead(starts,1,@activity_to) over (order by number) as ends
+                    from unnest(@bucket_starts::timestamptz[]) with ordinality as axis(starts,number)
+                ), active_buckets as (
+                    select distinct {groupId} as id,bucket.number
+                    from {members} cross join bucket_ranges bucket
+                    where {ActivityInRange("member", query.GroupQueue && useQueueRead ? "member.last_seen_utc" : "member.activity_last",
+                        countedAttempts, "bucket.starts", "bucket.ends")}
+                ), buckets as (
+                    select active.number as bucket,f.rule_code as trend_kind,f.severity as trend_severity,count(*) as count,
+                        count(*) filter (where f.first_created>=@activity_from and f.first_created<@activity_to
+                            and width_bucket(f.first_created,@bucket_starts::timestamptz[])=active.number) as new_count
+                    from active_buckets active join {counters} f using(id) group by 1,2,3
                 ), open_counts as (
-                    select {openSeverity} as severity,count(*) as count from {counters}
-                    where status in ('new','confirmed','repeated') group by 1
+                    select severity,count(*) as count from {counters} group by 1
                 )
                 select coalesce((select jsonb_agg(to_jsonb(buckets)) from buckets),'[]'::jsonb) as buckets,
                     coalesce((select jsonb_agg(to_jsonb(open_counts)) from open_counts),'[]'::jsonb) as open_counts
                 """, args);
+        }
+        if (activityFilter && query.GroupQueue)
+        {
+            prefix += $"""
+                , active_queue_groups as materialized (
+                    select distinct queue_groups.id from {ActivityMembers(useQueueRead)}
+                    where {ActivityInRange("member", useQueueRead ? "member.last_seen_utc" : "member.activity_last", countedAttempts)}
+                )
+                """;
+            const string active = "queue_groups.id in (select id from active_queue_groups)";
+            where += " and " + active;
+            summaryWhere = " where " + active;
         }
         if (populationOnly) return (prefix, "", args);
         string pageWhere = where;
@@ -464,7 +495,7 @@ public sealed partial class ProblemRepository
             """;
         string groupedOwner = query.QueueAssigneesVisible ? ", queue_assignee" : "";
         string rawOwner = query.QueueAssigneesVisible ? ", findings.assigned_to" : "";
-        string summary = query.GroupQueue ? $"{prefix} select severity,status,risk_accepted{groupedOwner},count(*) as count,sum(occurrence_count) as occurrences from queue_groups group by severity,status,risk_accepted{groupedOwner}" :
+        string summary = query.GroupQueue ? $"{prefix} select severity,status,risk_accepted{groupedOwner},count(*) as count,sum(occurrence_count) as occurrences from queue_groups{(activityFilter ? summaryWhere : "")} group by severity,status,risk_accepted{groupedOwner}" :
             $"{prefix} select findings.severity,({effectiveStatus}) as status,({Accepted}) as risk_accepted{rawOwner},count(*) as count {summaryPopulation}{summaryWhere} group by findings.severity,({effectiveStatus}),({Accepted}){rawOwner}";
         return (page, summary, args);
     }
@@ -479,14 +510,14 @@ public sealed partial class ProblemRepository
         query = await IncludeQueueWorkgroup(tx, query, access, ct);
         query = query with { QueueAssigneesVisible = await QueueAssignmentVisible(tx, query, ct) };
         bool showAssignment = query.QueueAssigneesVisible;
-        var (useStoredRows, useQueueRead, usePasswordProjection) = await QueueProjections(tx, query, ct);
+        var (useStoredRows, useQueueRead, usePasswordProjection, countedAttempts) = await QueueProjections(tx, query, ct);
         if ((useStoredRows || useQueueRead) && (query.GroupQueue || StoredPasswordCohort(query))) await Execute(tx, "set local " + QueueWorkMem, new(), ct);
-        var (page, summarySql, args) = FindingsQueries(query, usePasswordProjection: usePasswordProjection, useQueueRead: useQueueRead, useStoredRows: useStoredRows);
+        var (page, summarySql, args) = FindingsQueries(query, usePasswordProjection: usePasswordProjection, useQueueRead: useQueueRead, useStoredRows: useStoredRows, countedAttempts: countedAttempts);
         JsonArray rows, summary;
         if (query.GroupQueue) {
             // Page and counters share the same classified population and
             // statement snapshot. Do not evaluate every finding twice.
-            string prefix = FindingsQueries(query, populationOnly: true, usePasswordProjection: usePasswordProjection, useQueueRead: useQueueRead, useStoredRows: useStoredRows).Page;
+            string prefix = FindingsQueries(query, populationOnly: true, usePasswordProjection: usePasswordProjection, useQueueRead: useQueueRead, useStoredRows: useStoredRows, countedAttempts: countedAttempts).Page;
             var bundle = await One(tx, prefix + $"""
                 select (select coalesce(jsonb_agg(to_jsonb(item)),'[]'::jsonb) from ({page[prefix.Length..]}) item) as items,
                     (select coalesce(jsonb_agg(to_jsonb(counter)),'[]'::jsonb) from ({summarySql[prefix.Length..]}) counter) as summary
