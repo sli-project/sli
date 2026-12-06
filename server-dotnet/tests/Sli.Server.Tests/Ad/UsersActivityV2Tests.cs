@@ -33,27 +33,137 @@ public sealed class UsersActivityV2Tests
     }
     static JsonObject Shape(IEnumerable<JsonObject> events, JsonObject? user = null, Dictionary<long, JsonObject>? candidates = null, int repeats = 1) =>
         AdUsersActivity.Shape(events, new() { [(1, Sid)] = user ?? User() }, new() { [(1, GroupSid)] = Group() }, candidates ?? [], 60, repeats);
-    static long[][] Evidence(JsonObject data, string key) => data[key]!.AsArray().Select(r => r!["evidence"]!.AsArray().Select(n => long.Parse(n!.ToString())).ToArray()).ToArray();
 
     [Fact]
-    public void DisabledRequiresObservedDisableExactDomainAndLaterSuccessfulAuthentication()
+    public async Task DisabledAccountsAndRefusalsAreVisibleBeforeTheFirstSnapshot()
     {
-        var events = new[] { Event(1,4725,10),Event(2,4624,9),Event(3,4624,10),Event(4,4624,11),Event(5,6272,12),Event(6,6272,13),Event(7,4624,14),Event(8,4624,15),Event(9,4624,16) };
-        events[5]["subject_user_sid"] = null; events[6]["domain_id"] = 2; events[7]["processing_status"] = "ignored"; events[8]["semantic_type"] = "event.unknown";
-        var data = Shape([.. events, events[3]]);
-        Assert.Equal(new long[][] { [1,4], [1,5] }, Evidence(data,"disabled_active"));
-        Assert.Equal(2, data.Int("unknown_identity_events")); Assert.Equal(1, data.Int("unprocessed_events"));
-        Assert.Equal(1, data["disabled_active"]![0].Int("delay_minutes"));
-        var enabled = User(); enabled["enabled"] = true; Assert.Empty(Shape(events,enabled)["disabled_active"]!.AsArray());
-        var changed = User(); changed["whenChanged"] = Iso(At); Assert.Empty(Shape([Event(1,4624,11)],changed)["disabled_active"]!.AsArray());
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(Ct, throughVersion: 435);
+        await using var db = await fixture.Pg.OpenAsync(Ct);
+        await using var seed = new NpgsqlCommand("""
+            insert into servers(id,domain_id,hostname,fqdn,role)
+            values(900001,1,'dc01','dc01.example.test','domain_controller'),
+                  (900002,1,'dc02','dc02.example.test','domain_controller');
+            select create_event_storage_partitions(@at::date,@at::date);
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+            select n,@at+seconds*interval '1 second',kind,1,
+                   case when kind in (4720,4722,4725) then 'EXAMPLE\synthetic-admin' else sid end,
+                   case when kind in (4720,4722,4725) then sid end,
+                   ip,'dc01.example.test',
+                   jsonb_build_object('$server_id',recorder,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
+                      'LogonType','3','$principals',jsonb_strip_nulls(jsonb_build_object(
+                        case when kind=6272 then 'SubjectUserSid' else 'TargetUserSid' end,sid,
+                        case when kind=6272 then 'SubjectUserName' else 'TargetUserName' end,sam,
+                        case when kind=6272 then 'SubjectDomainName' else 'TargetDomainName' end,
+                        case when kind<>4776 then 'EXAMPLE' end))),
+                   outcome::jsonb,'{}'
+            from (values (1,1,4720,@sid,'synthetic-refused',null,'{}',900001),
+                (2,2,4624,@sid,'synthetic-refused','192.0.2.1','{}',900001),
+                (3,3,4725,@sid,'synthetic-refused',null,'{}',900001),
+                (4,123,4776,null,'SYNTHETIC-REFUSED','192.0.2.2','{"Status":"0xC0000072"}',900001),
+                (5,124,4768,null,'synthetic-refused','192.0.2.2','{"ResultCode":"0x12"}',900001),
+                (6,125,4768,null,'synthetic-refused','192.0.2.2','{"ResultCode":"0x12"}',900001),
+                (7,126,4625,'S-1-0-0','synthetic-refused','127.0.0.1','{"Status":"0xC000006E","SubStatus":"0xC0000072"}',900001),
+                (8,4,4725,@sid2,'synthetic-success',null,'{}',900001),
+                (9,5,4624,@sid2,'synthetic-success','192.0.2.3','{}',900002),
+                (10,6,4725,@sid3,'synthetic-reenabled',null,'{}',900001),
+                (11,7,4722,@sid3,'synthetic-reenabled',null,'{}',900001),
+                (12,8,4725,@sid4,'synthetic-no-attempts',null,'{}',900001),
+                (13,15,4769,null,'synthetic-success@example.test','192.0.2.3','{"Status":"0x0"}',900001),
+                (14,16,4769,@sid2,'synthetic-success','192.0.2.3','{"Status":"0x7"}',900001),
+                (15,17,6272,@sid2,'synthetic-success','192.0.2.3','{}',900001),
+                (16,18,4624,@sid2,'synthetic-machine$','192.0.2.3','{}',900001))
+                v(n,seconds,kind,sid,sam,ip,outcome,recorder);
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+            select event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields
+            from event_hot where event_kind in (4722,4725) and domain_id=1
+                and time_created_utc>=@at and time_created_utc<@at+interval '1 minute';
+            insert into event_cold_daily(day,grouping_key,event_kind,domain_id,actor,source,computer,method,outcome,event_count,first_seen_utc,last_seen_utc)
+            select (@at at time zone 'UTC')::date,sha256('synthetic-null-sid'::bytea),
+                   event_kind,domain_id,actor,source,computer,method,outcome,1,time_created_utc,time_created_utc
+            from event_hot where event_id=7 and time_created_utc=@at+interval '126 seconds';
+            """,db);
+        seed.Parameters.AddWithValue("at", At);
+        seed.Parameters.AddWithValue("sid", Sid);
+        seed.Parameters.AddWithValue("sid2", Sid[..^1] + "2");
+        seed.Parameters.AddWithValue("sid3", Sid[..^1] + "3");
+        seed.Parameters.AddWithValue("sid4", Sid[..^1] + "4");
+        await seed.ExecuteNonQueryAsync(Ct);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string,string?> { ["ConnectionStrings:Sli"] = fixture.Pg.ConnectionString }).Build();
+        var store = new AdV2Store(new PostgresConnectionFactory(config), config);
+        var request = Request("disabled_active");
+        var result = await store.ReadAsync(request, _ => true, Ct);
+        Assert.Equal("ok",result.Text("state"));
+        var rows = result["collections"]!["disabled_active"]!.AsArray();
+        Assert.Equal(new[] { "synthetic-success", "synthetic-refused", "synthetic-no-attempts" }, rows.Select(row => row.Text("sam")));
+        Assert.Equal(3, rows[0].Int("successful_count"));
+        Assert.Equal(0, rows[1].Int("successful_count"));
+        Assert.Equal(4, rows[1].Int("refused_count"));
+        Assert.Equal(Iso(At.AddSeconds(3)), rows[1].Text("disabled_at"));
+        Assert.Equal(@"EXAMPLE\synthetic-admin", rows[1].Text("disabled_by"));
+        Assert.Equal(Iso(At.AddSeconds(126)), rows[1].Text("last_attempt_at"));
+        Assert.Equal("dc01.example.test", rows[1].Text("last_source"));
+        Assert.Equal(0, rows[2].Int("refused_count"));
+        Assert.Null(rows[2]!["last_attempt_at"]);
+
+        request = request with { Action = "detail", Row = rows[1].Text("id"), Limit = 2 };
+        var detail = await store.ReadAsync(request, _ => true, Ct);
+        Assert.Equal(new long[] { 4625,4768 }, detail["items"]!.AsArray().Select(row => row.Int("event")));
+        Assert.Equal("refused", detail["items"]![0].Text("outcome"));
+        Assert.Equal("3", detail["items"]![0].Text("logon_type"));
+        detail = await store.ReadAsync(request with { Cursor = detail.Text("next_cursor") }, _ => true, Ct);
+        Assert.Equal(new long[] { 4768,4776 }, detail["items"]!.AsArray().Select(row => row.Int("event")));
+        Assert.Equal("denied", (await store.ReadAsync(request, fields => !fields.Contains("security"), Ct)).Text("state"));
+
+        await using var hotUnknown = new NpgsqlCommand("""
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            values(90,@at+interval '3 minutes',4776,1,'synthetic-hot-unknown','192.0.2.4','dc01.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                '{"Status":"0xC0000072"}','{}');
+            insert into event_cold_daily(day,grouping_key,event_kind,domain_id,actor,source,computer,method,outcome,event_count,first_seen_utc,last_seen_utc)
+            select (@at at time zone 'UTC')::date,sha256('synthetic-hot-unknown'::bytea),
+                   event_kind,domain_id,actor,source,computer,method,outcome,1,time_created_utc,time_created_utc
+            from event_hot where event_id=90 and time_created_utc=@at+interval '3 minutes';
+            """,db);
+        hotUnknown.Parameters.AddWithValue("at",At);
+        await hotUnknown.ExecuteNonQueryAsync(Ct);
+        var search = Parameters();
+        search["q"] = "synthetic-hot-unknown";
+        result = await store.ReadAsync(Request("disabled_active", search), _ => true, Ct);
+        var hotAccount = Assert.Single(result["collections"]!["disabled_active"]!.AsArray());
+        Assert.Null(hotAccount!["disabled_at"]);
+        Assert.Equal(1, hotAccount.Int("refused_count"));
+
+        var coldDay = At.AddDays(-5);
+        await using var cold = new NpgsqlCommand("""
+            select create_event_storage_partitions((@day at time zone 'UTC')::date,( @day at time zone 'UTC')::date);
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+            values(100,@day,4725,1,'EXAMPLE\synthetic-admin',@sid,null,'dc01.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}');
+            insert into event_cold_daily(day,grouping_key,event_kind,domain_id,actor,source,computer,method,outcome,event_count,first_seen_utc,last_seen_utc)
+            select (@day at time zone 'UTC')::date,sha256(kind::text::bytea),kind,1,actor,
+                '192.0.2.4','dc01.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                outcome::jsonb,event_count,@day+interval '2 hours',@day+interval '3 hours'
+            from (values (4771,@sid,'{"Status":"0x12"}',2),
+                         (4776,'synthetic-unknown-disable','{"Status":"0xC0000072"}',3)) a(kind,actor,outcome,event_count);
+            """,db);
+        cold.Parameters.AddWithValue("day",coldDay);
+        cold.Parameters.AddWithValue("sid",Sid[..^1] + "5");
+        await cold.ExecuteNonQueryAsync(Ct);
+        var coldRequest = Request("disabled_active", Obj(new { period = new { from_utc = Iso(coldDay.AddHours(1)), to_utc = Iso(coldDay.AddDays(1)) } }));
+        result = await store.ReadAsync(coldRequest, _ => true, Ct);
+        rows = result["collections"]!["disabled_active"]!.AsArray();
+        Assert.Equal(2, rows.Count);
+        var known = Assert.Single(rows, row => row.Text("disabled_at") is not null);
+        Assert.Equal(Iso(coldDay), known.Text("disabled_at"));
+        Assert.Equal(2, known.Int("refused_count"));
+        var unknown = Assert.Single(rows, row => row.Text("sam") == "synthetic-unknown-disable");
+        Assert.Null(unknown!["disabled_at"]);
+        Assert.Equal(3, unknown.Int("refused_count"));
     }
-    [Fact]
-    public void ReenableAndLatestDisableDiscardOldActivity()
-    {
-        var events = new[] { Event(1,4725,1), Event(2,4624,2), Event(3,4722,3) };
-        Assert.Empty(Shape(events)["disabled_active"]!.AsArray());
-        Assert.Equal(new long[][] { [4,5] }, Evidence(Shape([..events,Event(4,4725,4),Event(5,6272,5)]),"disabled_active"));
-    }
+
     [Theory]
     [InlineData(4728,4729)] [InlineData(4732,4733)] [InlineData(4756,4757)]
     public void MembershipFamiliesCountEpisodesAndActivityWithoutCountingReplay(int add,int remove)
@@ -166,15 +276,12 @@ public sealed class UsersActivityV2Tests
             Event(4, 4729, 4), Event(5, 4624, 5), unresolved, wrongRecorder);
         var period = new AdPeriod(At, At.AddDays(1));
         await using var tx = await db.BeginTransactionAsync(Ct);
-        foreach (bool disabled in new[] { false, true })
-        {
-            int[] codes = disabled ? [4722, 4725, 4624, 6272] : [4728, 4729, 4732, 4733, 4756, 4757, 4624, 6272];
-            var events = await AdAccountEvents.ReadAsync(db, [1], codes, period, Ct, Legacy);
-            var expected = Shape(events);
-            var actual = await AdUsersActivity.LoadAsync(db, Current(), [1], Parameters(), disabled, Ct, Legacy);
-            Assert.Equal(1, actual.Int("unknown_identity_events"));
-            Assert.All(expected, field => Assert.True(JsonNode.DeepEquals(field.Value, actual[field.Key]), field.Key));
-        }
+        int[] codes = [4728, 4729, 4732, 4733, 4756, 4757, 4624, 6272];
+        var events = await AdAccountEvents.ReadAsync(db, [1], codes, period, Ct, Legacy);
+        var expected = Shape(events);
+        var actual = await AdUsersActivity.LoadAsync(db, Current(), [1], Parameters(), Ct, Legacy);
+        Assert.Equal(1, actual.Int("unknown_identity_events"));
+        Assert.All(expected, field => Assert.True(JsonNode.DeepEquals(field.Value, actual[field.Key]), field.Key));
     }
     [Fact]
     public async Task UserCardCountsLogonsOnTheApplicationCalendarWithinTheDomain()
@@ -254,7 +361,7 @@ public sealed class UsersActivityV2Tests
             insert into semantic_correlation_candidate_evidence values('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000001',0),('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000002',1);
             """,db)){command.Parameters.AddWithValue("chain",AdUsersActivity.Chain);command.Parameters.AddWithValue("at",At);await command.ExecuteNonQueryAsync(Ct);}
         await using var tx=await db.BeginTransactionAsync(Ct);
-        async Task<JsonObject> Load()=>await AdUsersActivity.LoadAsync(db,Current(),[1],Parameters(),false,Ct,Legacy);
+        async Task<JsonObject> Load()=>await AdUsersActivity.LoadAsync(db,Current(),[1],Parameters(),Ct,Legacy);
         var data=await Load();var row=Assert.Single(data["temporary_memberships"]!.AsArray())!;
         Assert.Null(row["candidate_id"]);Assert.Equal("partial",data.Text("state"));Assert.False(data["truncated"]!.GetValue<bool>());
         await PostCollectionPostgres.Sql(db,"insert into semantic_correlation_rules select rule_id,2,'shadow' from semantic_correlation_candidates",Ct);
@@ -263,30 +370,30 @@ public sealed class UsersActivityV2Tests
         Assert.Null((await Load())["temporary_memberships"]![0]!["candidate_id"]);
         await PostCollectionPostgres.Sql(db,"insert into entities_v2 values(3,1); insert into ad_context_entity_aliases select 3,alias_type,alias_value from ad_context_entity_aliases where entity_id=1",Ct);
         var current=Current();var duplicate=User();duplicate["entityId"]=3;current["users"]!.AsArray().Add(duplicate);
-        Assert.Empty((await AdUsersActivity.LoadAsync(db,current,[1],Parameters(),false,Ct,Legacy))["temporary_memberships"]!.AsArray());
+        Assert.Empty((await AdUsersActivity.LoadAsync(db,current,[1],Parameters(),Ct,Legacy))["temporary_memberships"]!.AsArray());
     }
     [Fact]
     public async Task EmptyScopeDoesNotOpenOrReadDatabase()
     {
         await using var closed=new NpgsqlConnection();
-        var data=await AdUsersActivity.LoadAsync(closed,Current(),[],Parameters(),true,Ct);
-        Assert.Empty(data["disabled_active"]!.AsArray());Assert.Equal("partial",data.Text("state"));
+        var data=await AdUsersActivity.LoadAsync(closed,Current(),[],Parameters(),Ct);
+        Assert.Empty(data["temporary_memberships"]!.AsArray());Assert.Equal("partial",data.Text("state"));
     }
     [Fact]
-    public async Task ActivityTabsFilterMetricsAndReportUnreadableSourcesHonestly()
+    public async Task TemporaryMembershipReportHandlesUnreadableSources()
     {
         await using var pg=new PostCollectionPostgres(canonicalSchema:true);await pg.StartAsync(Ct);await using var db=await pg.OpenAsync(Ct);await Schema(db);
-        await Seed(db,Event(1,4725,1),Event(2,4624,2),Event(3,4624,3));
+        await Seed(db,Event(1,4728,1),Event(2,4624,2),Event(3,4729,3));
         await using var tx=await db.BeginTransactionAsync(Ct);
         var sources=new List<JsonObject>{new(){["snapshot"]=Current(),["domain_id"]=1,["observed_at_utc"]=Iso(At)}};
-        var p=Parameters();p["activity_type"]="4624";
-        var result=await AdUsersActivity.QueryAsync(db,Request("disabled_active",p),sources,_=>true,Ct,Legacy);
+        var p=Parameters();p["group"]="group:2";
+        var result=await AdUsersActivity.QueryAsync(db,Request("temporary_memberships",p),sources,_=>true,Ct,Legacy);
         Assert.Equal("partial",result.Text("state"));Assert.Equal("not_proven",result["coverage"].Text("completeness"));
-        Assert.All(result["collections"]!["disabled_active"]!.AsArray(),row=>Assert.Equal("4624",row.Text("activity_type")));
-        Assert.Equal(2,result["metrics"]![0].Int("value"));Assert.Empty(result["items"]!.AsArray());
+        Assert.Equal(1,Assert.Single(result["collections"]!["temporary_memberships"]!.AsArray()).Int("activity_count"));
+        Assert.Equal(1,result["metrics"]![0].Int("value"));Assert.Empty(result["items"]!.AsArray());
         Assert.Equal("denied",(await AdUsersActivity.QueryAsync(db,Request("temporary_memberships"),sources,fields=>!fields.Contains("privilege"),Ct)).Text("state"));
         await PostCollectionPostgres.Sql(db,"create role fixture_activity_reader; grant usage on schema public to fixture_activity_reader; grant select on entities_v2,ad_context_entity_aliases to fixture_activity_reader; set local role fixture_activity_reader",Ct);
-        result=await AdUsersActivity.QueryAsync(db,Request("disabled_active"),sources,_=>true,Ct,Legacy);
+        result=await AdUsersActivity.QueryAsync(db,Request("temporary_memberships"),sources,_=>true,Ct,Legacy);
         Assert.Equal("error",result.Text("state"));Assert.Empty(result["metrics"]!.AsArray());
         Assert.Equal("unavailable",result["coverage"].Text("state"));
         Assert.Contains(result["limitations"]!.AsArray(),n=>n.Text("code")=="activity_unavailable");
@@ -326,7 +433,7 @@ public sealed class UsersActivityV2Tests
     public void ActivityParametersAndViewsAreAccepted(string tab)
     {
         var context = new DefaultHttpContext();
-        context.Request.QueryString = new("?tab=" + tab + "&max_minutes=60&min_repeats=2&activity_type=6272");
+        context.Request.QueryString = new("?tab=" + tab + "&max_minutes=60&min_repeats=2");
         Assert.Equal(tab, AdV2Endpoints.Parse(context.Request, "ad.users.v2", "view", [1]).Tab);
     }
     [Theory]

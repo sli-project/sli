@@ -46,6 +46,7 @@ import { UserCard } from "../../plugins/ad/UserCard";
 import { gpoReportDefinition } from "../../plugins/ad/gpo-report";
 import { GpoPolicyReport } from "../../plugins/ad/GpoPolicyReport";
 import { ComputerLogonsEmpty, ComputerPanel, computerEntityHref, computerInventoryColumns, LogonComputerName } from "./ComputersPanel";
+import { DisabledAccountActivityPanel, disabledAccountColumns } from "./DisabledAccountActivityPanel";
 import { AdStateReport } from "./AdStateReport";
 
 type Row = Record<string, unknown>;
@@ -266,6 +267,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   const view = views.find((item) => item.key === activeView) ?? views[0];
   const userReview = independentUsers && view.key === "checks";
   const userHistory = independentUsers && ["changes", "disabled_active"].includes(view.key);
+  const disabledActivity = independentUsers && view.key === "disabled_active";
   const usersEmpty = userReview ? "reports.ad.users.no_checks" : userHistory ? "reports.ad.users.list.period_empty" : "reports.ad.users.list.empty";
   const canLinkReport = (key: string) => !access || access.reports.some((report) => report.allowed
     && (report.report_key === key || report.target_path === `/app/report/${key}`));
@@ -378,22 +380,22 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     if (restoredList && baseParams !== originalListScope.current) setRestoredList(null);
   }, [baseParams, restoredList]);
   const listOffset = restoredCursor ? restoredList!.index : 0;
-  const logonWindow = useRef<{ period: FilterValues["period"]; refresh: number; from: string; to: string } | null>(null);
-  const logonPreset = computerLogons && (values.period as PeriodValue | undefined)?.preset !== "custom";
+  const pinnedWindow = useRef<{ period: FilterValues["period"]; refresh: number; from: string; to: string } | null>(null);
+  const pinPreset = (computerLogons || disabledActivity) && (values.period as PeriodValue | undefined)?.preset !== "custom";
   const data = useInfiniteQuery({
-    queryKey: ["report-v2", "data", definition.key, baseParams, restoredCursor, logonPreset ? refreshWindow : undefined],
+    queryKey: ["report-v2", "data", definition.key, baseParams, restoredCursor, pinPreset ? refreshWindow : undefined],
     queryFn: async ({ pageParam, signal }) => {
       const params = new URLSearchParams(baseParams);
-      const pinned = logonWindow.current;
-      if (logonPreset && pinned && pinned.period === values.period && pinned.refresh === refreshWindow) {
+      const pinned = pinnedWindow.current;
+      if (pinPreset && pinned && pinned.period === values.period && pinned.refresh === refreshWindow) {
         params.set("period", "custom");
         params.set("from", pinned.from);
         params.set("to", pinned.to);
       }
       if (pageParam) params.set("cursor", pageParam);
-      const result = await api.reportV2Data(definition.key, params, computerLogons ? signal : undefined);
-      if (logonPreset && !signal.aborted && result.window.from_utc && result.window.to_utc_exclusive) {
-        logonWindow.current = { period: values.period, refresh: refreshWindow, from: result.window.from_utc, to: result.window.to_utc_exclusive };
+      const result = await api.reportV2Data(definition.key, params, computerLogons || disabledActivity ? signal : undefined);
+      if (pinPreset && !signal.aborted && result.window.from_utc && result.window.to_utc_exclusive) {
+        pinnedWindow.current = { period: values.period, refresh: refreshWindow, from: result.window.from_utc, to: result.window.to_utc_exclusive };
       }
       return result;
     },
@@ -810,8 +812,8 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       refreshing: data.isFetching,
       showRefreshLabel: computersScreen || independentUsers,
       onRefresh: ready ? () => {
-        if (computersScreen) setRefreshWindow((value) => value + 1);
-        if (logonPreset) {
+        if (computersScreen || disabledActivity) setRefreshWindow((value) => value + 1);
+        if (pinPreset) {
           setUserPaging({ params: baseParams, index: 0 });
           setRestoredList(null);
         } else void data.refetch({ cancelRefetch: false });
@@ -893,14 +895,14 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
         {computerPanel ? <button type="button" className="sli-ds-chip" aria-pressed="true"
           onClick={() => setSelected(null)}>{t("reports.computers.toggle_details")}</button> : null}
       </div>
-    </div> : independentUsers ? <div className="sli-ds-report__toolbar">
+    </div> : independentUsers ? <><div className="sli-ds-report__toolbar">
       <ViewTabs views={displayedViews}/>
       <div className="sli-ds-header__actions">
         <div className="sli-ds-header__actions" ref={setUserColumnsTarget}/>
         {!userHistory ? <button type="button" className="sli-ds-button" aria-pressed={!!selected} disabled={!selected && !rows.length}
           onClick={() => selected ? setSelected(null) : selectUser(rows[0])}>{t("reports.ad.users.list.details")}</button> : null}
       </div>
-    </div> : <ViewTabs views={displayedViews}/>}
+    </div>{disabledActivity && state !== "denied" ? <p>{t("reports.v2.ad.users.v2.views.disabled_active.description")}</p> : null}</> : <ViewTabs views={displayedViews}/>}
     tabbed={views.length + (computersScreen ? linkedViews.length : 0) > 1}
     // A custom view loads its own data: an empty main table is not its state.
     state={state === "denied" || (!userReview && (view.kind === "custom" || (view.source ?? "items") !== "items") && state === "empty" && ready) ? "ok" : state === "not_collected" ? "partial" : state}
@@ -925,7 +927,10 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     sideSize={computerLogons ? "wide" : "standard"}
     side={computerLogons && !fullWidthComputerDetail ? computerPanel : undefined}
     split={independentUsers ? "inline" : undefined}
-    drawer={computersScreen ? computerReport ? computerPanel : undefined : independentUsers ? selected && !userHistory ? <UserCard key={`${selected.domain_id}:${selected.entity_id ?? selected.id}:${userDetailTab}`} selected={selected} columns={definition.columns} timeZone={timeZone}
+    drawer={computersScreen ? computerReport ? computerPanel : undefined : independentUsers ? selected && disabledActivity && first
+      ? <DisabledAccountActivityPanel key={`${selected.id}:${first.window.from_utc}:${first.window.to_utc_exclusive}`}
+        row={selected} window={first.window} timeZone={timeZone} onClose={() => setSelected(null)}/>
+      : selected && !userHistory ? <UserCard key={`${selected.domain_id}:${selected.entity_id ?? selected.id}:${userDetailTab}`} selected={selected} columns={definition.columns} timeZone={timeZone}
       initialTab={userDetailTab} historical={view.key === "privileged" && Boolean(values.as_of)}
       allowJournal={canLinkReport("events.journal")} allowProblems={canLinkReport("security.problems")}
       allowChanges={canLinkReport("security.events.chains")} onClose={() => setSelected(null)}/> : undefined
@@ -952,13 +957,16 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       ? <ReportState state={branch.state} details={{ reason: branch.reason, limitations: branch.limitations }}
         detail={branchDetail} subject={view.title || definition.title} canDiagnose={access?.capabilities.includes("operations.view") ?? false} onRetry={() => void data.refetch()}/>
       : independentUsers
-      ? rows.length ? <DataTable key={view.key} caption={view.title ?? definition.title} columns={userHistory ? tableColumns((view.columns ?? []).filter((column) =>
+      ? rows.length ? <DataTable key={view.key} caption={view.title ?? definition.title} columns={disabledActivity ? disabledAccountColumns(view.columns ?? [], timeZone)
+        : userHistory ? tableColumns((view.columns ?? []).filter((column) =>
           !["quality", "note", "evidence", "source_id"].includes(column.key)), timeZone).map((column) => column.key === "name"
             ? { ...column, render: (row: Row) => userAccountLink(row, String(column.value?.(row) ?? t("table.noValue"))) } : column)
           : userTableColumns(definition.columns, selectUser, timeZone, userReview, userReview ? String(values.check ?? "") : undefined,
             view.key === "privileged").filter((column) => !selected || !userPanelFacts.includes(column.key))}
-        rows={rows} rowKey={rowKey} sort={sort} onSort={toggleSort} onRowClick={userHistory || data.isPlaceholderData ? undefined : selectUser}
-        selectedKey={selected ? String(selected[definition.row_key]) : null} columnsControlTarget={userColumnsTarget} wrapCells="words" {...userTablePaging}
+        rows={rows} rowKey={rowKey} sort={disabledActivity ? null : sort} onSort={toggleSort}
+        onRowClick={data.isPlaceholderData || userHistory && !disabledActivity ? undefined : selectUser}
+        selectedKey={selected ? String(selected[definition.row_key]) : null} columnsControlTarget={userColumnsTarget} wrapCells="words"
+        showEmptyColumns={disabledActivity} {...userTablePaging}
         preferenceKey={definition.key} density="compact" densityOptions={["compact", "comfortable"]} inlineDensity/>
         : <p>{t(state === "not_collected" ? "reports.state.not_collected" : usersEmpty)}</p>
       : computerReport && view.key === "checks"

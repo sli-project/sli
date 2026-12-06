@@ -46,6 +46,9 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         try{return await ReadCoreAsync(request,fields,ct);}
         catch(Exception error)when(checks&&error is NpgsqlException or IOException or InvalidDataException or InvalidOperationException or System.Text.Json.JsonException or FormatException)
         {return Result(request.Key,"error",coverage:Obj(new{reason="ad_review_unavailable"}));}
+        catch(PostgresException error) when (request.Key == "ad.users.v2" && request.Tab == "disabled_active"
+            && error.SqlState is "42P01" or "42703" or "42501")
+        {return Result(request.Key,"error",coverage:Obj(new{reason="activity_unavailable"}));}
     }
     async Task<JsonObject> ReadCoreAsync(AdV2Request request, Func<IEnumerable<string>, bool> fields, CancellationToken ct)
     {
@@ -69,13 +72,15 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
             var users = await Snapshots(db, "users_v2", request.Domains, ct);
             result = await AdLogonReports.ReadStoredAsync(db, request, computers, users, ct);
         }
+        else if (request.Key == "ad.users.v2" && request.Tab == "disabled_active")
+            result = await AdDisabledAccountActivity.QueryAsync(db, request, fields, ct, configuration);
         else
         {
             bool users = request.Key == "ad.users.v2";
             var sources = await Snapshots(db, users ? "users_v2" : "computers_v6", request.Domains, ct,
                 computerDirectoryFacts: request.Key == "ad.computers.v6" && request.Tab != "changes");
             if (users && request.Action == "detail") result = await AdUserCard.ReadAsync(db, request, sources, fields, configuration, ct);
-            else if(users&&request.Tab is "disabled_active" or "temporary_memberships") result=await AdUsersActivity.QueryAsync(db,request,sources,fields,ct,configuration);
+            else if(users&&request.Tab=="temporary_memberships") result=await AdUsersActivity.QueryAsync(db,request,sources,fields,ct,configuration);
             else result = await Inventory(db, request, sources, fields, ct);
         }
         if(result.Text("state")=="error")await tx.RollbackAsync(ct);else await tx.CommitAsync(ct);return result;
@@ -203,7 +208,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
             var watchGroups = AdUsersActivity.WatchGroups(sources).ToArray();
             if (watchGroups.Length > 0)
                 activity = await AdUsersActivity.LoadAsync(db, AdUsersActivity.Users(sources), watchGroups,
-                    request.Domains, request.Params, false, ct, configuration, includeUnmatchedLogonCount: request.Tab != "all");
+                    request.Domains, request.Params, ct, configuration, includeUnmatchedLogonCount: request.Tab != "all");
         }
         var policy=AdInventoryRows.DefaultHygienePolicy.DeepClone().AsObject();var exceptions=new JsonObject();
         if(users)
