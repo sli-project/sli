@@ -11,7 +11,7 @@ export const EVENT_VIEWS = ["all", "authentication", "groups", "audit", "tasks"]
 export const ACTIVITY_TABS = ["important", "programs", "logons", "devices"] as const;
 export type ActivityTab = typeof ACTIVITY_TABS[number];
 export type ActivityPageTab = ActivityTab | "hardware";
-export type StationTab = ActivityTab | "hardware" | "events" | "collection";
+export type StationTab = ActivityTab | "hardware" | "events" | "collection" | "software";
 export const STATION_SEVERITIES = ["high", "medium", "low"] as const;
 export type StationSeverity = typeof STATION_SEVERITIES[number];
 export type EventView = typeof EVENT_VIEWS[number];
@@ -223,7 +223,7 @@ export const eventView = (search: URLSearchParams): EventView => EVENT_VIEWS.fin
 export function stationTab(search: URLSearchParams): StationTab {
   const tab = search.get("station_tab");
   return ACTIVITY_TABS.find(key => key === tab)
-    ?? (tab === "collection" || tab === "hardware" ? tab : tab === "events" || search.has("event") || search.has("event_cursor") || search.has("program") || search.has("failed_logons") ? "events" : "important");
+    ?? (tab === "collection" || tab === "hardware" || tab === "software" ? tab : tab === "events" || search.has("event") || search.has("event_cursor") || search.has("program") || search.has("failed_logons") ? "events" : "important");
 }
 
 /** Browser navigation fields never enter either native API route. The registry supplies the business allowlist. */

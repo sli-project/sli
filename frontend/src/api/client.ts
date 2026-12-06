@@ -6,6 +6,7 @@ import type { ReportCatalogV2Dto, ReportDefinitionDto, ReportResultDto, ReportSt
 import type { SigmaLiveRulesResponse, SigmaValidationRequest, SigmaValidationResponse, SigmaRuleScope, SigmaRuleListResponse } from "./sigma-types";
 import type { PluginSettings } from "./plugin-settings-types";
 import type { HomePeriod, ProblemsTrendData } from "./home-period";
+import type { SoftwareResultDto, SoftwareReviewDto } from "./workstation-software-types";
 
 export type AgentEnrollmentToken = { id: string; token: string; host_id: string; expires_at: string };
 export type AdOperationCredential = { credential_id: string; domain_id: number; label: string; username: string;
@@ -2385,6 +2386,10 @@ export const api = {
   reportsV2Catalog: () => request<ReportCatalogV2Dto>("/api/v2/reports").then(localizeReportCatalog),
   reportV2Definition: (key: string) => request<ReportDefinitionDto>(`/api/v2/reports/${encodeURIComponent(key)}`).then(localizeReportDefinition),
   reportV2Detail: (key: string, rowId: string, params: URLSearchParams, signal?: AbortSignal) => request<ReportResultDto>(`/api/v2/reports/${encodeURIComponent(key)}/rows/${encodeURIComponent(rowId)}/detail?${params.toString()}`, signal).then((result) => localizeReportResult(result, params.get("tz") ?? undefined)),
+  workstationSoftware: (station: string, params: URLSearchParams, signal?: AbortSignal) =>
+    request<SoftwareResultDto>(`/api/v2/reports/workstations.overview/rows/${encodeURIComponent(station)}/software?${params}`, signal),
+  reviewWorkstationSoftware: (station: string, change: string, reviewed: boolean) =>
+    requestJson<SoftwareReviewDto>(`/api/v2/reports/workstations.overview/rows/${encodeURIComponent(station)}/software/changes/${encodeURIComponent(change)}/review`, { reviewed }),
   reportV2Data: (key: string, params: URLSearchParams, signal?: AbortSignal) => request<ReportResultDto>(`/api/v2/reports/${encodeURIComponent(key)}/data?${params.toString()}`, signal).then((result) => localizeReportResult(result, params.get("tz") ?? undefined)),
   async exportJournalCsv(params: URLSearchParams) {
     const response = await fetch(`/api/v2/reports/events.journal/export.csv?${params}`, {
