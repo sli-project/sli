@@ -21,7 +21,7 @@ function softwareArea(row: SoftwareRow) {
 
 function checkValue(entry: SoftwareRow["current"], missing: boolean) {
   if (missing) return t("workstations.software.entry_absent");
-  return entry?.version ?? t("workstations.software.value_unknown");
+  return entry?.version ?? dash;
 }
 
 function sourceDateLabel(value: string) {
@@ -100,7 +100,7 @@ export function StationSoftware({ station, name, session, timeZone, view, setVie
     </span> : dash };
   const reviewColumn: TableColumn<SoftwareRow> = { key: "review", label: t("workstations.software.review"), width: "15%",
     render: row => row.review ? t(`workstations.software.filter_${row.review}`) : dash };
-  const version = (value: string | null | undefined, absent = false) => absent ? dash : value ?? t("workstations.software.value_unknown");
+  const version = (value: string | null | undefined, absent = false) => absent ? dash : value ?? dash;
   const columns: TableColumn<SoftwareRow>[] = changes ? [app, change,
     { key: "before", label: t("workstations.software.before"), width: "12%", render: row => version(row.previous?.version, row.kind === "appeared") },
     { key: "after", label: t("workstations.software.after"), width: "12%", render: row => version(row.current?.version, row.kind === "not_found") },

@@ -1206,7 +1206,6 @@ export const ru = {
   "workstations.software.kind_version_changed": "Версия изменена",
   "workstations.software.kind_not_found": "Запись не найдена",
   "workstations.software.entry_absent": "Запись отсутствовала",
-  "workstations.software.value_unknown": "Не получено",
   "workstations.software.previous_value": "Предыдущая проверка",
   "workstations.software.current_value": "Текущая проверка",
   "workstations.software.source": "Источник",

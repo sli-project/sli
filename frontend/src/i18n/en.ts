@@ -1210,7 +1210,6 @@ export const en: Record<MessageKey, string> = {
   "workstations.software.kind_version_changed": "Version changed",
   "workstations.software.kind_not_found": "Entry not found",
   "workstations.software.entry_absent": "Entry absent",
-  "workstations.software.value_unknown": "Not reported",
   "workstations.software.previous_value": "Previous check",
   "workstations.software.current_value": "Current check",
   "workstations.software.source": "Source",
