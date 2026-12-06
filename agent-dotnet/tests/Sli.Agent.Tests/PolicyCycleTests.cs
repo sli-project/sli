@@ -39,6 +39,7 @@ public sealed class PolicyCycleTests : IDisposable
     private Func<JsonObject>? _protectionReader;
     private Func<CancellationToken, LocalSmbCatalog>? _catalogReader;
     private Func<CancellationToken, Task<JsonObject?>>? _hardwareReader;
+    private Func<CancellationToken, Task<JsonArray>>? _softwareReader;
     private Func<JsonNode, CancellationToken, Task<HttpResponseMessage>>? _catalogReport;
     private Func<JsonNode, CancellationToken, Task<HttpResponseMessage>>? _fileAuditReport;
     private bool _catalogAdvertised;
@@ -124,7 +125,7 @@ public sealed class PolicyCycleTests : IDisposable
             }
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(result.ToJsonString(), Encoding.UTF8, "application/json") };
         })) { BaseAddress = new Uri(_options.ServerUrl) });
-    }, _source, new Audit(), _snapshotReader, _fileSource, _fileApi, (_,_) => { }, _ => true, _npsSource, _radiusSource, _protectionReader, _catalogReader, _hardwareReader);
+    }, _source, new Audit(), _snapshotReader, _fileSource, _fileApi, (_,_) => { }, _ => true, _npsSource, _radiusSource, _protectionReader, _catalogReader, _hardwareReader, _softwareReader);
 
     [Fact]
     public async Task HardwareCollectionStartsWithTheWorkstationPolicyAndSendsOnlyChangedContentDaily()
@@ -162,6 +163,60 @@ public sealed class PolicyCycleTests : IDisposable
         await Cycle(start.AddDays(2).AddMinutes(2));
         Assert.Equal(3, reads);
         Assert.Equal(new[] { "Example PC", "Replacement PC" }, Sent().Select(packet => packet.Payload["records"]![0]!["payload"]!["computer"]![0]!["model"]!.ToString()));
+    }
+
+    [Fact]
+    public async Task SoftwareReadsHourlyAndSendsChangesOrTheFourHourRefreshOnlyWithPolicy()
+    {
+        int reads = 0;
+        string name = "Example Tool";
+        _softwareReader = _ =>
+        {
+            reads++;
+            return Task.FromResult(new JsonArray(WorkstationSoftwareTests.Scope("machine", "complete",
+                WorkstationSoftwareTests.Entry("example-key", name))));
+        };
+        async Task Cycle(DateTimeOffset now)
+        {
+            _clock.Now = now;
+            Assert.Null((await Runtime().RunCycleAsync(CancellationToken.None)).ErrorCode);
+        }
+        IEnumerable<SignedPacket> Sent() => _requests.Where(request => request.Path.EndsWith("/packets", StringComparison.Ordinal))
+            .Select(request => SignedPacket.FromJson(request.Body)).Where(packet => WorkstationSoftware.IsPacket(packet.Envelope, packet.Payload));
+
+        _assignment["assigned_modules"] = new JsonArray();
+        _assignment[WorkstationSoftware.Capability] = true;
+        await Cycle(Helpers.Now);
+        Assert.Equal(0, reads);
+        Assert.Empty(Sent());
+        _assignment = Assignment();
+        var start = Helpers.Now.AddMinutes(2);
+        await Cycle(start);
+        Assert.Equal(0, reads);
+        _assignment[WorkstationSoftware.Capability] = true;
+        await Cycle(start);
+        var sentAt = start.AddMinutes(2);
+        await Cycle(sentAt);
+        Assert.Single(Sent());
+        await Cycle(start.AddMinutes(59));
+        Assert.Equal(1, reads);
+        for (var hour = 1; hour <= 4; hour++) await Cycle(start.AddHours(hour));
+        Assert.Equal(5, reads);
+        Assert.Single(Sent());
+        await Cycle(sentAt.AddHours(4));
+        await Cycle(sentAt.AddHours(4).AddMinutes(1));
+        Assert.Equal(2, Sent().Count());
+        name = "Replacement Tool";
+        await Cycle(sentAt.AddHours(5));
+        _assignment["assigned_modules"] = new JsonArray();
+        await Cycle(sentAt.AddHours(5).AddMinutes(1));
+        Assert.Equal(2, Sent().Count());
+        _assignment = Assignment();
+        _assignment[WorkstationSoftware.Capability] = true;
+        await Cycle(sentAt.AddHours(5).AddMinutes(2));
+        var packets = Sent().ToArray();
+        Assert.Equal(3, packets.Length);
+        Assert.Equal("Replacement Tool", packets[^1].Payload["records"]![0]!["payload"]!["scopes"]![0]!["entries"]![0]!["name"]!.ToString());
     }
 
     [Theory]

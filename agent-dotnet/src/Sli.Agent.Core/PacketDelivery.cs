@@ -38,7 +38,7 @@ public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transpor
 
     public async Task<DeliveryResult> DeliverOnceAsync(int batchSize = 16, int? limit = null,
         ISet<string>? batchedModules = null, CancellationToken cancellationToken = default, bool deferFileAudit = false,
-        bool fileAuditDisabledByPolicy = false)
+        bool fileAuditDisabledByPolicy = false, bool deferWorkstationSoftware = false)
     {
         var blocked = new HashSet<string>();
         var disabled = new HashSet<string>();
@@ -54,6 +54,12 @@ public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transpor
         {
             var module = packet.Envelope.ModuleId;
             if (deferFileAudit && module == FileAuditPolicy.ModuleId) continue;
+            if (deferWorkstationSoftware && WorkstationSoftware.IsPacket(packet.Envelope, packet.Payload))
+            {
+                // Later workstation packets share the same ordered sequence.
+                blocked.Add(module);
+                continue;
+            }
             if (module == FilePacketQueue.HistoryModuleId
                 && (!success || fileAuditGap || deferFileAudit || limit is { } cap && attempts >= cap - 1)) continue;
             counts[module] = counts.GetValueOrDefault(module) + 1;
