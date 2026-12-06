@@ -30,13 +30,15 @@ public sealed record DeliveryResult(bool Success, int Attempted, int Acknowledge
 /// Receipt-driven delivery (<c>sli_agent/runtime.py: deliver_once</c>). Per module the oldest packet goes first; a packet that
 /// is not exactly acknowledged blocks that module for this cycle and is sent again next time. The server treats a repeat as a duplicate.
 /// A matching module-disable refusal closes that module's queue without claiming delivery.
+/// File Audit also requires an explicit disable in the current policy.
 /// </summary>
 public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transport, IPacketSigner? signer = null)
 {
     private (string PacketId, Guid Token)? _fileAuditResend;
 
     public async Task<DeliveryResult> DeliverOnceAsync(int batchSize = 16, int? limit = null,
-        ISet<string>? batchedModules = null, CancellationToken cancellationToken = default, bool deferFileAudit = false)
+        ISet<string>? batchedModules = null, CancellationToken cancellationToken = default, bool deferFileAudit = false,
+        bool fileAuditDisabledByPolicy = false)
     {
         var blocked = new HashSet<string>();
         var disabled = new HashSet<string>();
@@ -68,13 +70,16 @@ public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transpor
                 Guid? unavailable = _fileAuditResend is { } request && request.PacketId == prepared.Envelope.PacketId
                     ? request.Token : null;
                 var receipt=await transport.PostPacketAsync(prepared, unavailable, cancellationToken).ConfigureAwait(false);
-                accepted = queue.Acknowledge(prepared,receipt);
+                bool moduleDisabled = Receipt.IsModuleDisabled(prepared.Envelope, receipt);
+                // An ingress gate can close between check-in and delivery. Keep the signed backlog until policy confirms the disable.
+                accepted = !(module == FileAuditPolicy.ModuleId && moduleDisabled && !fileAuditDisabledByPolicy)
+                    && queue.Acknowledge(prepared, receipt);
                 sequenceGap = !accepted && Receipt.IsFileAuditSequenceGap(prepared.Envelope, receipt);
                 if (module == FileAuditPolicy.ModuleId)
                     _fileAuditResend = Receipt.FileAuditResendToken(prepared.Envelope, receipt) is { } token
                         ? (prepared.Envelope.PacketId, token) : null;
                 if (accepted && Receipt.IsFinalFileAuditRejection(prepared.Envelope,receipt)) continue;
-                if(accepted && Receipt.IsModuleDisabled(prepared.Envelope,receipt)) {
+                if(accepted && moduleDisabled) {
                     disabled.Add(module); blocked.Add(module);
                     continue;
                 }
