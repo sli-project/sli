@@ -8,7 +8,7 @@ import { useDateFormatters } from "../../design-system/useDateFormatters";
 import { plural, t, type MessageKey } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { formatNumber } from "../../shared/format";
-import { ActivityTable, deviceClassLabel, notableHardware, type ActivityPaging } from "./StationActivity";
+import { ActivityTable, deviceClassLabel, EventResult, notableHardware, stationLogonTypeLabel, type ActivityPaging } from "./StationActivity";
 import { StationHardware } from "./StationHardware";
 import { ACTIVITY_TABS, appliedFilters, EVENT_VIEWS, eventHistory, eventPage, eventRows, evidenceHref, exactWindow, filterValues, fleetReturnHref,
   findingHref, journalHref, localHref, PAGE_SIZES, pageSize, patchedSearch, requestParams, resetEvents,
@@ -31,11 +31,6 @@ function EventInterval({ row, timeZone }: { row: StationEvent; timeZone: string 
   const format = (value: string | null) => formatDateTime(value, timeZone, { seconds: true });
   return <span className="sli-workstations__cell"><span>{format(row.first)}</span>
     {row.last && row.last !== row.first ? <small>— {format(row.last)}</small> : null}</span>;
-}
-
-function EventResult({ value }: { value: string | null }) {
-  return value === "success" || value === "failure" ? <span className="sli-ds-result" data-result={value}>
-    {t(`reports.v2.events.journal.result.${value}`)}</span> : <>—</>;
 }
 
 function FindingLink({ row, station, back }: { row: StationEvent; station: Station; back: string }) {
@@ -96,6 +91,8 @@ function CollectionDetails({ station }: { station: Station }) {
 
 function EventFacts({ row, station, detail, search, timeZone }: { row: StationEvent; station: Station; detail: StationDetailResult["detail"]; search: URLSearchParams; timeZone: string }) {
   const back = localHref(search), evidence = evidenceHref(row, station, back), journal = journalHref(detail, back, row);
+  const source = row.sourceLocal ? t("workstations.workspace.source_local") : row.source;
+  const logonType = stationLogonTypeLabel(row.logonType);
   const period = exactWindow(search, timeZone);
   const crossesBoundary = row.group && period && (row.first && Date.parse(row.first) < Date.parse(period.from) || row.last && Date.parse(row.last) >= Date.parse(period.to));
   return <section className="sli-workstations__event" aria-label={t("workstations.workspace.event_facts")}>
@@ -113,9 +110,10 @@ function EventFacts({ row, station, detail, search, timeZone }: { row: StationEv
       ...(row.commandLine ? [{ label: t("workstations.workspace.command_line"), value: row.commandLine }] : []),
       ...(row.deviceName ? [{ label: t("workstations.workspace.device_name"), value: row.deviceName }] : []),
       ...(row.deviceClass ? [{ label: t("workstations.workspace.device_class"), value: deviceClassLabel(row.deviceClass) }] : []),
-      { label: t("workstations.workspace.result"), value: <EventResult value={row.result}/> },
-      ...(row.logonType ? [{ label: t("workstations.workspace.logon_type"), value: row.logonType }] : []),
-      ...(row.address ? [{ label: t("workstations.workspace.address"), value: row.address }] : []),
+      { label: t("workstations.workspace.result"), value: <EventResult value={row.result} reason={row.failureReason}/> },
+      ...(row.failureStatus ? [{ label: t("workstations.workspace.failure_status"), value: row.failureStatus }] : []),
+      ...(logonType ? [{ label: t("workstations.workspace.logon_type"), value: logonType }] : []),
+      ...(source ? [{ label: t("workstations.workspace.source"), value: source }] : []),
       { label: t("workstations.workspace.channel"), value: row.channel ?? "—" },
       ...(row.computer ? [{ label: t("workstations.workspace.event_computer"), value: row.computer }] : []),
     ]}/>
@@ -235,10 +233,11 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
   };
   const back = localHref(search);
   const columns: TableColumn<StationEvent>[] = [
-    { key: "interval", label: t("workstations.workspace.interval"), render: event => <EventInterval row={event} timeZone={timeZone}/>, minWidth: "12rem" },
+    { key: "interval", label: t("workstations.workspace.interval"), width: "15%", minWidth: "12rem",
+      render: event => <EventInterval row={event} timeZone={timeZone}/> },
     { key: "importance", label: t("workstations.activity.importance"), width: "10%",
       hiddenByDefault: !rows.some(row => row.importance), render: event => <SeverityBadge severity={event.importance}/> },
-    { key: "operation", label: t("workstations.workspace.operation"), width: "28%", minWidth: "15rem", render: event => <span className="sli-workstations__cell">
+    { key: "operation", label: t("workstations.workspace.operation"), width: "20%", minWidth: "15rem", render: event => <span className="sli-workstations__cell">
       <a className="sli-ds-table__link" title={event.title ?? undefined} href={localHref(patchedSearch(search, { event: event.key }))} onClick={click => {
         click.stopPropagation(); if (click.ctrlKey || click.metaKey || click.shiftKey || click.altKey) return; click.preventDefault(); select(event);
       }}>{[eventTitle(event), fileName(event.imagePath) ?? event.deviceName].filter(Boolean).join(" · ")}</a>
@@ -246,10 +245,13 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
         name: fileName(event.parentImagePath) ?? event.parentImagePath,
       })].filter(Boolean).join(" · ")}</small>
       {event.commandLine ? <span className="sli-ds-table__cell-line"><small title={event.commandLine}>{event.commandLine}</small></span> : null}</span> },
-    { key: "account", label: t("workstations.workspace.account"), value: event => event.account ?? "—", hiddenByDefault: false },
+    { key: "account", label: t("workstations.workspace.account"), width: "18%", value: event => event.account ?? "—" },
     { key: "initiator", label: t("workstations.workspace.initiator"), value: event => event.initiator ?? "—", hiddenByDefault: !rows.some(event => event.initiator) },
-    { key: "address", label: t("workstations.workspace.address"), value: event => event.address ?? "—", hiddenByDefault: !rows.some(event => event.address) },
-    { key: "result", label: t("workstations.workspace.result"), render: event => <EventResult value={event.result}/>, hiddenByDefault: !rows.some(event => event.result) },
+    { key: "address", label: t("workstations.workspace.source"), value: event => event.sourceLocal
+      ? t("workstations.workspace.source_local") : event.source ?? "—" },
+    { key: "logon_type", label: t("workstations.workspace.logon_type"), value: event => stationLogonTypeLabel(event.logonType) ?? "—" },
+    { key: "result", label: t("workstations.workspace.result"), width: "16%", render: event => <EventResult value={event.result} reason={event.failureReason}/>,
+      hiddenByDefault: !rows.some(event => event.result) },
     { key: "count", label: t("workstations.workspace.observations"), kind: "number", value: event => event.count },
     { key: "finding", label: t("workstations.workspace.related_finding"), render: event => station ? <FindingLink row={event} station={station} back={back}/> : "—", hiddenByDefault: !rows.some(event => event.findingId) },
     { key: "channel", label: t("workstations.workspace.channel"), value: event => event.channel ?? "—", hiddenByDefault: true },

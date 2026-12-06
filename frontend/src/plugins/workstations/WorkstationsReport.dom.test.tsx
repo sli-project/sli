@@ -2,6 +2,8 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import serverEn from "../../../../config/i18n/server.en.json";
+import serverRu from "../../../../config/i18n/server.ru.json";
 import definitions from "../../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import * as app from "../../app/App";
@@ -168,6 +170,58 @@ async function openAllEvents() {
   fireEvent.click(screen.getByRole("tab", { name: t("workstations.workspace.events") }));
   return screen.findByRole("table", { name: t("workstations.workspace.station_events") });
 }
+
+it.each([
+  ["en", ["Account", "Source", "Logon type", "Result"], "local", "Interactive", "Failure: incorrect password", "Failure", "Status code"],
+  ["ru", ["Учётная запись", "Источник", "Тип входа", "Результат"], "локально", "Интерактивный", "Отказ: неверный пароль", "Отказ", "Код состояния"],
+] as const)("shows readable workstation events in %s and puts unknown codes in details", async (locale, headers, local, logonType, refusal, failure, status) => {
+  setLocale(locale);
+  const respond = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (input, options) => {
+    const response = await respond(input, options);
+    if (!String(input).includes("detail_part=events")) return response;
+    const catalog = new Headers(options?.headers).get("Accept-Language") === "en" ? serverEn : serverRu;
+    const result = await response.json() as StationDetailResult;
+    result.detail!.events.items = [
+      { id: 213, event_id: 4625, channel: "Security", time_created_utc: from, journal_result: "failure", participant: "S-1-0-0",
+        station_event: { account: "WORKSTATION\\example-user", source_local: true, logon_type: "2", failure_reason: catalog["workstations.event.failure.incorrect_password"] } },
+      { id: 214, event_id: 4625, channel: "Security", time_created_utc: from, journal_result: "failure", participant: "S-1-0-0",
+        station_event: { source: "192.0.2.5", logon_type: "3", failure_status: "0xC0000022" } },
+    ];
+    return Response.json(result);
+  });
+  mount();
+  fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
+  const table = await openAllEvents();
+  for (const header of headers) expect(within(table).getByRole("columnheader", { name: header })).toBeTruthy();
+  const localRow = within(table).getByRole("cell", { name: "WORKSTATION\\example-user" }).closest("tr")!;
+  for (const value of [local, logonType, refusal]) expect(within(localRow).getByRole("cell", { name: value })).toBeTruthy();
+  const remoteRow = within(table).getByRole("cell", { name: "192.0.2.5" }).closest("tr")!;
+  expect(within(remoteRow).getByRole("cell", { name: failure })).toBeTruthy();
+  expect(within(table).queryByText(/S-1-0-0|0xC0000022/)).toBeNull();
+  fireEvent.click(within(remoteRow).getByRole("link"));
+  expect(await screen.findByText(status)).toBeTruthy();
+  expect(screen.getByText("0xC0000022")).toBeTruthy();
+});
+
+it("shows shared logon facts on an Important group", async () => {
+  setLocale("ru");
+  const respond = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (input, options) => {
+    const response = await respond(input, options);
+    if (!String(input).includes("detail_part=activity")) return response;
+    const result = await response.json() as StationDetailResult;
+    result.detail!.activity!.notable = [{ fact: "logon_failure_burst", severity: "medium", object: "WORKSTATION\\example-user",
+      first: from, last: to, count: 10, logon: { source_local: true, logon_type: "2", result: "failure", failure_reason: "неверный пароль" } }];
+    return Response.json(result);
+  });
+  mount();
+  fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
+  const table = await screen.findByRole("table", { name: "Важное" });
+  expect(within(table).getByRole("columnheader", { name: "Учётная запись" })).toBeTruthy();
+  for (const name of ["WORKSTATION\\example-user", "локально", "Интерактивный", "Отказ: неверный пароль"])
+    expect(within(table).getByRole("cell", { name })).toBeTruthy();
+});
 
 it("clears the prior fleet failure while a retry is awaiting the server", async () => {
   setLocale("en"); mount();
