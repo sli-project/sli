@@ -35,15 +35,18 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
     private const int QuarantineRetention = 64;
     private readonly string _root;
     private readonly IDurableFiles _files;
+    private readonly TimeProvider _clock;
     private readonly FileStream _lock;
     private readonly object _gate = new();
     private Dictionary<string, ModuleState> _state = [];
+    private bool _recoverSoftwareStage = true;
 
-    public FilePacketQueue(string root, IDurableFiles files, long maxBytes, long maxAgeSeconds)
+    public FilePacketQueue(string root, IDurableFiles files, long maxBytes, long maxAgeSeconds, TimeProvider? clock = null)
     {
         if (maxBytes <= 0 || maxAgeSeconds <= 0) throw new AgentException("agent_spool_limits_invalid");
         _root = root;
         _files = files;
+        _clock = clock ?? TimeProvider.System;
         MaxBytes = maxBytes;
         files.EnsureDirectory(root);
         try
@@ -82,13 +85,17 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
         public long Quarantined { get; set; }
         public string? LastRejectionReason { get; set; }
         public string? HardwareDigest { get; set; }
+        public (string Digest, DateTimeOffset At)? SoftwareSent { get; set; }
+        public (string Digest, long LastSequence)? SoftwarePending { get; set; }
 
         public ModuleState Clone() => new() { Committed = Committed, Captured = Captured,
             GapPending = GapPending, ExpiredFromUtc = ExpiredFromUtc, ExpiredToUtc = ExpiredToUtc,
-            Quarantined = Quarantined, LastRejectionReason = LastRejectionReason, HardwareDigest = HardwareDigest };
+            Quarantined = Quarantined, LastRejectionReason = LastRejectionReason, HardwareDigest = HardwareDigest,
+            SoftwareSent = SoftwareSent, SoftwarePending = SoftwarePending };
     }
 
     private string StatePath => Path.Combine(_root, "checkpoints.json");
+    private string SoftwareStagePath => Path.Combine(_root, "workstation-software-stage.json");
 
     private string PacketPath(string packetId) => Path.Combine(_root, packetId + ".packet");
 
@@ -114,6 +121,7 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
     private List<(string Path, SignedPacket Packet)> Recover()
     {
         var state = LoadState();
+        if (_recoverSoftwareStage) RecoverWorkstationSoftware(state);
         var changed = false;
         var entries = Entries();
         var pending = new List<(string Path, SignedPacket Packet)>(entries.Count);
@@ -161,6 +169,10 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
                     Quarantined = item["quarantined"]?.GetValue<long>() ?? 0,
                     LastRejectionReason = item["last_rejection_reason"]?.GetValue<string>(),
                     HardwareDigest = item["hardware_digest"]?.GetValue<string>(),
+                    SoftwareSent = item["software_sent"] is JsonObject sent
+                        ? (sent["digest"]!.GetValue<string>(), Iso8601.ParseUtc(sent["at"]!.GetValue<string>())) : null,
+                    SoftwarePending = item["software_pending"] is JsonObject pending
+                        ? (pending["digest"]!.GetValue<string>(), pending["last_sequence"]!.GetValue<long>()) : null,
                 };
             }
             return state;
@@ -187,6 +199,10 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
                 ["last_rejection_reason"] = module.LastRejectionReason,
             };
             if (module.HardwareDigest is not null) root[moduleId]!["hardware_digest"] = module.HardwareDigest;
+            if (module.SoftwareSent is { } sent)
+                root[moduleId]!["software_sent"] = new JsonObject { ["digest"] = sent.Digest, ["at"] = Iso8601.Format(sent.At) };
+            if (module.SoftwarePending is { } pending)
+                root[moduleId]!["software_pending"] = new JsonObject { ["digest"] = pending.Digest, ["last_sequence"] = pending.LastSequence };
         }
         _files.WriteAtomic(StatePath, CanonicalJson.ToBytes(root));
     }
@@ -219,6 +235,15 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
         }
     }
 
+    public (string Digest, DateTimeOffset At)? WorkstationSoftwareSent()
+    {
+        lock (_gate)
+        {
+            Recover();
+            return _state.GetValueOrDefault(WorkstationsModule.ModuleId)?.SoftwareSent;
+        }
+    }
+
     public (long Count, string? Reason) FileAuditQuarantine()
     {
         lock (_gate)
@@ -237,15 +262,7 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
             foreach (var temporary in _files.List(_root, ".*.tmp")) _files.Delete(temporary);
             var state = _state.ToDictionary(pair => pair.Key, pair => pair.Value.Clone());
             if (!state.TryGetValue(sample.ModuleId, out var module)) state[sample.ModuleId] = module = new ModuleState();
-            var previous = module.Captured;
-            if (previous is not null)
-            {
-                if (previous.AgentId != agentId) throw new AgentException("agent_spool_identity_mismatch");
-                if (previous.SourceInstanceId != sample.SourceInstanceId || previous.Channel != sample.Channel) throw new AgentException("agent_capture_stream_changed");
-                if (previous.Generation == sample.Generation && previous.CursorAfter != sample.CursorBefore) throw new AgentException("agent_capture_cursor_mismatch");
-            }
-            if (module.GapPending && (previous?.Sequence ?? 0) == module.Committed) sample = sample with { ContinuityState = "gap" };
-            var packet = Packets.Make(signer, agentId, previous is null ? 1 : previous.Sequence + 1, sample, now);
+            var packet = MakePacket(signer, agentId, sample, now, module.Captured, module);
             var raw = Encoding.ASCII.GetBytes(packet.ToCanonical());
             if (entries.Sum(item => _files.Length(item.Path)) + raw.Length > MaxBytes) throw new QueueFullException("agent_spool_size_limit");
             _files.WriteAtomic(PacketPath(packet.Envelope.PacketId), raw);
@@ -253,6 +270,89 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
             SaveState(state); // the packet is stored before the captured cursor
             _state = state;
             return packet;
+        }
+    }
+
+    private static SignedPacket MakePacket(IPacketSigner signer, string agentId, Sample sample, DateTimeOffset now,
+        Envelope? previous, ModuleState module)
+    {
+        if (previous is not null)
+        {
+            if (previous.AgentId != agentId) throw new AgentException("agent_spool_identity_mismatch");
+            if (previous.SourceInstanceId != sample.SourceInstanceId || previous.Channel != sample.Channel) throw new AgentException("agent_capture_stream_changed");
+            if (previous.Generation == sample.Generation && previous.CursorAfter != sample.CursorBefore) throw new AgentException("agent_capture_cursor_mismatch");
+        }
+        if (module.GapPending && (previous?.Sequence ?? 0) == module.Committed) sample = sample with { ContinuityState = "gap" };
+        return Packets.Make(signer, agentId, (previous?.Sequence ?? 0) + 1, sample, now);
+    }
+
+    public int CaptureWorkstationSoftware(IPacketSigner signer, string agentId, WorkstationSoftwareBatch batch, DateTimeOffset now)
+    {
+        lock (_gate)
+        {
+            var entries = Recover();
+            if (batch.Samples.Count == 0 || entries.Any(entry => WorkstationSoftware.IsPacket(entry.Packet.Envelope, entry.Packet.Payload)))
+                return 0;
+            var module = _state.GetValueOrDefault(WorkstationsModule.ModuleId) ?? new ModuleState();
+            var previous = module.Captured;
+            var packets = new JsonArray();
+            long bytes = entries.Sum(entry => _files.Length(entry.Path));
+            foreach (var sample in batch.Samples)
+            {
+                var packet = MakePacket(signer, agentId, sample, now, previous, module);
+                if (!WorkstationSoftware.IsPacket(packet.Envelope, packet.Payload))
+                    throw new AgentException("agent_workstation_software_batch_invalid");
+                var packetJson = packet.ToJson();
+                bytes += CanonicalJson.Length(packetJson);
+                if (bytes > MaxBytes) throw new QueueFullException("agent_spool_size_limit");
+                packets.Add(packetJson);
+                previous = packet.Envelope;
+            }
+            // Publish a whole batch before exposing any of its packets. Recovery finishes
+            // the writes with the original packet IDs after an interrupted capture.
+            _recoverSoftwareStage = true;
+            _files.WriteAtomic(SoftwareStagePath, CanonicalJson.ToBytes(new JsonObject
+                { ["digest"] = batch.Digest, ["packets"] = packets }));
+            RecoverWorkstationSoftware(_state);
+            return packets.Count;
+        }
+    }
+
+    private void RecoverWorkstationSoftware(Dictionary<string, ModuleState> state)
+    {
+        if (_files.ReadAll(SoftwareStagePath) is not { } raw)
+        {
+            _recoverSoftwareStage = false;
+            return;
+        }
+        try
+        {
+            if (JsonNode.Parse(raw) is not JsonObject stage || !JsonRead.TryString(stage["digest"], out var digest)
+                || stage["packets"] is not JsonArray { Count: > 0 } rows)
+                throw new AgentException("agent_spool_corrupt");
+            var packets = rows.Select(SignedPacket.FromJson).ToArray();
+            var moduleId = WorkstationsModule.ModuleId;
+            if (!state.TryGetValue(moduleId, out var module)) state[moduleId] = module = new ModuleState();
+            var previous = packets[0].Envelope.Sequence - 1;
+            var captured = module.Captured?.Sequence ?? 0;
+            if (module.Committed > previous || (captured != previous && captured != packets[^1].Envelope.Sequence))
+                throw new AgentException("agent_spool_corrupt");
+            foreach (var packet in packets)
+            {
+                if (!WorkstationSoftware.IsPacket(packet.Envelope, packet.Payload) || packet.Envelope.Sequence != ++previous)
+                    throw new AgentException("agent_spool_corrupt");
+            }
+            foreach (var packet in packets)
+                _files.WriteAtomic(PacketPath(packet.Envelope.PacketId), Encoding.ASCII.GetBytes(packet.ToCanonical()));
+            module.Captured = packets[^1].Envelope;
+            module.SoftwarePending = (digest, module.Captured.Sequence);
+            SaveState(state);
+            _files.Delete(SoftwareStagePath);
+            _recoverSoftwareStage = false;
+        }
+        catch (Exception exception) when (exception is JsonException or ProtocolException)
+        {
+            throw new AgentException("agent_spool_corrupt");
         }
     }
 
@@ -294,6 +394,16 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
             else if (envelope.ContinuityState == "gap") module.GapPending = false;
             if (!expired && !disabled && !rejected && WorkstationHardware.IsPacket(envelope, packet.Payload))
                 module.HardwareDigest = Packets.Digest(packet.Payload["records"]![0]!["payload"]!);
+            if (module.SoftwarePending is { } software)
+            {
+                if (disabled) module.SoftwarePending = null;
+                else if (WorkstationSoftware.IsPacket(envelope, packet.Payload))
+                {
+                    if (!expired && !rejected && envelope.Sequence == software.LastSequence)
+                        module.SoftwareSent = (software.Digest, _clock.GetUtcNow());
+                    if (expired || rejected || envelope.Sequence == software.LastSequence) module.SoftwarePending = null;
+                }
+            }
             if (rejected)
             {
                 var name = envelope.Sequence.ToString("D19",CultureInfo.InvariantCulture) + "-" + envelope.PacketId + ".rejected";
