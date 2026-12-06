@@ -236,6 +236,24 @@ it("keeps identical observations on separate selectable rows for an older respon
   expect(rows.map((row) => row.getAttribute("aria-selected"))).toEqual(["false", "true"]);
 });
 
+it("shows one split-token logon with both source events and labels repeated logons", async () => {
+  const pair = { ...observation("101", "53"), logon_count: 1, repeat_count: 2, source_event_ids: [81, 72] };
+  const repeated = { ...observation("102", "37", 68), user_name: "EXAMPLE\\second",
+    logon_count: 3, repeat_count: 4, source_event_ids: [68, 59, 48, 37] };
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([pair, repeated]));
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ComputerPanel row={{ ...workstation, computer_key: "host-1-cGMtdGVzdA" }} logons
+      logonParams="period=7d" onClose={() => {}} timeZone="UTC"/>
+  </QueryClientProvider>);
+  const table = await screen.findByRole("table");
+  const pairRow = within(table).getByRole("row", { name: /EXAMPLE\\test/ });
+  expect(within(pairRow).getByRole("cell", { name: "EXAMPLE\\test" })).toBeTruthy();
+  expect(within(table).getByRole("cell", { name: "EXAMPLE\\second ×3" })).toBeTruthy();
+  fireEvent.click(within(pairRow).getByRole("button", { name: "Открыть события (2)" }));
+  expect(screen.getByRole("link", { name: "#81" })).toBeTruthy();
+  expect(screen.getByRole("link", { name: "#72" })).toBeTruthy();
+});
+
 it("shows grouped stored logons and pages them independently of the computer list", async () => {
   const grouped = { ...observation("101", "53"), user_display_name: "Alice Morgan",
     logon_type: "3", source: "SOURCE-PC / 192.0.2.21", repeat_count: 4, source_event_ids: [81, 72, 68, 59] };
