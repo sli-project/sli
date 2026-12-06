@@ -551,6 +551,36 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
             state.Parameters.AddWithValue("current", currentId);
             if (await state.ExecuteScalarAsync(ct) is not 2L) failures.Add("DC registration statuses were not exchanged");
         }
+        var softwareAgent = Guid.Parse("56600000-0000-4000-8000-000000000011");
+        var softwareSource = Guid.Parse("56600000-0000-4000-8000-000000000012");
+        var softwareChange = Guid.Parse("56600000-0000-4000-8000-000000000013");
+        await using (var software = new NpgsqlCommand("""
+            update plugin_installations_v1 set desired_activation='enabled_manual',component_runtime='running'
+                where plugin_id='sli.workstations';
+            insert into servers(domain_id,hostname,fqdn,role)
+                select id,'sql-workstation.example.test','sql-workstation.example.test','workstation'
+                from domains where fqdn='example.test';
+            insert into sli_agents(id,host_id,key_fingerprint,registration_host_name,status,assigned_modules)
+                values(@agent,@source,repeat('b',64),'sql-workstation.example.test','active',
+                    '[{"module_id":"sli.workstations","enabled":true,"config":{"policy_revision":"1"}}]');
+            select public.set_workstation_journal_grant412(@agent,true);
+            insert into workstation_software_changes566(id,server_id,domain_id,source_id,scope,entry_id,kind,
+                after_entry,previous_at,checked_at)
+                select @change,server_id,domain_id,@source,'machine','synthetic-software','appeared',
+                    '{"name":"Synthetic software","version":"1"}',now()-interval '1 day',now()
+                from public.workstation_journal_scope412(@agent,null,null);
+            """, admin))
+        {
+            software.Parameters.AddWithValue("agent", softwareAgent);
+            software.Parameters.AddWithValue("source", softwareSource);
+            software.Parameters.AddWithValue("change", softwareChange);
+            await software.ExecuteNonQueryAsync(ct);
+        }
+        var softwareReview = await Check(
+            $"/api/v2/reports/workstations.overview/rows/{softwareAgent:D}/software/changes/{softwareChange:D}/review",
+            new { reviewed = true });
+        if (softwareReview?["review_state"]?.GetValue<string>() != "reviewed") failures.Add("The software change was not marked reviewed");
+
         // Finish writes with the original owner session before testing first login.
         await Check("/api/auth/logout", new { });
         client.DefaultRequestHeaders.Remove("Cookie");
