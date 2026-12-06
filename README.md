@@ -2,7 +2,7 @@
 
 [Русская версия](README.ru.md)
 
-> **Status: in development.** SLI is not ready for use yet. The first beta is planned for **8 December 2026**.
+> **Status: in development.** SLI is not ready for use yet. The first beta is planned for **17 December 2026**.
 
 SLI collects and analyses Windows security events and Active Directory data.
 The .NET server handles ingestion, access control, reports and alerts. The first
