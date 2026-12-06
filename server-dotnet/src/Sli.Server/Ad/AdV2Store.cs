@@ -467,7 +467,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         if(request.QualifyNames)foreach(var row in rows)row["display_name"]=row.Text("domain_name")+"\\"+row.Text("display_name");
         var setting = (await AdJson.ReadAsync(db, "select value from platform_settings where key=$1", ct,
             InstallationSettings.AdPasswordMaxAgeKey)).SingleOrDefault();
-        int days = setting is null ? InstallationSettings.AdPasswordMaxAgeDays : int.Parse(
+        int? days = setting is null ? null : int.Parse(
             InstallationSettings.Normalize(InstallationSettings.AdPasswordMaxAgeKey, setting.Text("value")!), CultureInfo.InvariantCulture);
         var observations = rows.Take(5000).ToArray();
         var controls = AdInfrastructure.Compose(observations, request.Params, days);

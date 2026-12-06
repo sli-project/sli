@@ -78,9 +78,9 @@ it("translates infrastructure controls, conditions and context labels by codes, 
   const rows = localized.items;
   const html = renderToStaticMarkup(<DataTable caption="Controls" rows={rows} rowKey={(row) => String(row.control_id)} columns={tableColumns([{ key: "label", label: "Control", kind: "text", path: "label" }, { key: "expected", label: "Expected", kind: "text", path: "expected_condition" }])}/>);
   expect(html).toContain("LDAP signing requirement");
-  expect(html).toContain("LDAP signing must be required");
+  expect(html).toContain("Require signing");
   expect(html).toContain("Organization requirement is not specified");
-  expect(html).toContain(">Passed</td>");
+  expect(html).toContain(">Controller is registered in DNS</td>");
   expect(html).toContain("The value must equal 0");
   expect(html).toContain("Successful replication within 24 hours");
   expect(html).not.toMatch(/[А-Яа-яЁё]/);

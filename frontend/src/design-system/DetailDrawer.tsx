@@ -5,7 +5,7 @@ import { Button } from "./Primitives";
 /** Side panel for a selected row or entity; traps focus and closes on Escape. */
 export function DetailDrawer({ open, title, subtitle, eyebrow, headerActions, onClose, children, footer, size, inline: inlineRequested = false, inlineDialog = false, inlineKeyboard = true, responsive = false, expanded = false }: {
   open: boolean;
-  title: string;
+  title: ReactNode;
   subtitle?: ReactNode;
   eyebrow?: ReactNode;
   headerActions?: ReactNode;

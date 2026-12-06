@@ -4,49 +4,91 @@
     "category": "domain_controllers",
     "label": "Advertising контроллера домена",
     "expected_condition": "Объявлен",
-    "authority": "collector_diagnostic"
+    "authority": "collector_diagnostic",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Learn: dcdiag",
+      "url": "https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/dcdiag",
+      "excerpt": "DCDiag.exe analyzes the state of domain controllers (DC) in a forest or enterprise and reports any problems to help in troubleshooting."
+    }
   },
   "domain_controller:connectivity_state": {
     "control_id": "dc.connectivity",
     "category": "domain_controllers",
     "label": "Связность контроллера домена",
     "expected_condition": "Отвечает",
-    "authority": "collector_diagnostic"
+    "authority": "collector_diagnostic",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Learn: dcdiag",
+      "url": "https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/dcdiag",
+      "excerpt": "DCDiag.exe analyzes the state of domain controllers (DC) in a forest or enterprise and reports any problems to help in troubleshooting."
+    }
   },
   "domain_controller:services_state": {
     "control_id": "dc.services",
     "category": "domain_controllers",
     "label": "Обязательные службы контроллера домена",
     "expected_condition": "Работают",
-    "authority": "collector_diagnostic"
+    "authority": "collector_diagnostic",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Learn: dcdiag",
+      "url": "https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/dcdiag",
+      "excerpt": "DCDiag.exe analyzes the state of domain controllers (DC) in a forest or enterprise and reports any problems to help in troubleshooting."
+    }
   },
   "domain_controller:sysvol_state": {
     "control_id": "dc.sysvol",
     "category": "domain_controllers",
     "label": "Доступность SYSVOL",
     "expected_condition": "Доступен",
-    "authority": "collector_diagnostic"
+    "authority": "collector_diagnostic",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Learn: dcdiag",
+      "url": "https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/dcdiag",
+      "excerpt": "DCDiag.exe analyzes the state of domain controllers (DC) in a forest or enterprise and reports any problems to help in troubleshooting."
+    }
   },
   "domain_controller:netlogon_state": {
     "control_id": "dc.netlogon",
     "category": "domain_controllers",
     "label": "Доступность NETLOGON",
     "expected_condition": "Доступен",
-    "authority": "collector_diagnostic"
+    "authority": "collector_diagnostic",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Learn: dcdiag",
+      "url": "https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/dcdiag",
+      "excerpt": "DCDiag.exe analyzes the state of domain controllers (DC) in a forest or enterprise and reports any problems to help in troubleshooting."
+    }
   },
   "domain_controller:dns_state": {
     "control_id": "dc.dns",
     "category": "dns",
     "label": "DNS контроллера домена",
-    "expected_condition": "Пройдено",
-    "authority": "collector_diagnostic"
+    "expected_condition": "Контроллер зарегистрирован в DNS",
+    "authority": "collector_diagnostic",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Learn: Verify that SRV DNS records have been created",
+      "url": "https://learn.microsoft.com/en-us/troubleshoot/windows-server/networking/verify-srv-dns-records-have-been-created",
+      "excerpt": "Active Directory creates its SRV records in the following folders"
+    }
   },
   "domain_controller:replication_state": {
     "control_id": "dc.replication",
     "category": "replication",
     "label": "Состояние репликации",
     "expected_condition": "Метаданные соседей репликации доступны",
-    "authority": "collector_diagnostic"
+    "authority": "collector_diagnostic",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Learn: Diagnose AD replication failures",
+      "url": "https://learn.microsoft.com/en-us/troubleshoot/windows-server/active-directory/diagnose-replication-failures",
+      "excerpt": "Read the replication status in the repadmin /showrepl output."
+    }
   },
   "domain_controller:operating_system": {
     "control_id": "dc.operating_system",
@@ -59,153 +101,262 @@
     "control_id": "dc.operating_system_version",
     "category": "domain_controllers",
     "label": "Версия операционной системы",
-    "expected_condition": "Требование организации не задано",
+    "expected_condition": "—",
     "authority": "not_defined"
   },
   "domain:domain_mode": {
     "control_id": "domain.functional_level",
     "category": "policies",
     "label": "Функциональный уровень домена",
-    "expected_condition": "Не ниже Windows Server 2012 R2",
-    "authority": "report_rule_v1"
+    "expected_condition": "Высший уровень, который поддерживают контроллеры домена",
+    "authority": "microsoft",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Learn: Active Directory Domain Services Functional Levels",
+      "url": "https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/active-directory-functional-levels",
+      "excerpt": "Windows Server 2019 and Windows Server 2022 use Windows Server 2016 as the most recent functional level."
+    }
   },
   "domain:forest_mode": {
     "control_id": "forest.functional_level",
     "category": "policies",
     "label": "Функциональный уровень леса",
-    "expected_condition": "Не ниже Windows Server 2012 R2",
-    "authority": "report_rule_v1"
+    "expected_condition": "Высший уровень, который поддерживают контроллеры леса",
+    "authority": "microsoft",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Learn: Active Directory Domain Services Functional Levels",
+      "url": "https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/active-directory-functional-levels",
+      "excerpt": "Windows Server 2019 and Windows Server 2022 use Windows Server 2016 as the most recent functional level."
+    }
   },
   "domain:recycle_bin_enabled": {
     "control_id": "domain.recycle_bin",
     "category": "policies",
     "label": "Active Directory Recycle Bin",
-    "expected_condition": "Требование организации не задано",
+    "expected_condition": "—",
     "authority": "not_defined"
   },
   "domain:machine_account_quota": {
     "control_id": "domain.machine_account_quota",
     "category": "policies",
     "label": "MachineAccountQuota",
-    "expected_condition": "Требование не задано",
+    "expected_condition": "—",
     "authority": "not_defined"
   },
   "domain:ldap_signing_requirement": {
     "control_id": "domain.ldap_signing",
     "category": "policies",
     "label": "Требование подписывания LDAP",
-    "expected_condition": "Правило отчёта v1: подписывание LDAP должно быть обязательным",
-    "authority": "report_rule_v1"
+    "expected_condition": "Требовать подпись",
+    "authority": "microsoft",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Learn: Domain controller: LDAP server signing requirements",
+      "url": "https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2012-r2-and-2012/jj852234(v=ws.11)",
+      "excerpt": "It is advisable to set Domain controller: LDAP server signing requirements to Require signature."
+    }
   },
   "domain:ldap_channel_binding_requirement": {
     "control_id": "domain.ldap_channel_binding",
     "category": "policies",
     "label": "Требование LDAP channel binding",
-    "expected_condition": "Правило отчёта v1: значение не должно быть Never",
-    "authority": "report_rule_v1"
+    "expected_condition": "Всегда",
+    "authority": "microsoft",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Support KB4520412",
+      "url": "https://support.microsoft.com/en-us/topic/2020-2023-and-2024-ldap-channel-binding-and-ldap-signing-requirements-for-windows-kb4520412-ef185fb8-00f7-167d-744c-f299a66fc00a",
+      "excerpt": "Microsoft recommends administrators make the hardening changes described in ADV190023."
+    }
   },
   "replication_link:replication_state": {
     "control_id": "replication.state",
     "category": "replication",
     "label": "Состояние репликации",
     "expected_condition": "Сборщик должен вернуть passed",
-    "authority": "collector_diagnostic"
+    "authority": "collector_diagnostic",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Learn: Diagnose AD replication failures",
+      "url": "https://learn.microsoft.com/en-us/troubleshoot/windows-server/active-directory/diagnose-replication-failures",
+      "excerpt": "Read the replication status in the repadmin /showrepl output."
+    }
   },
   "replication_link:last_replication_result": {
     "control_id": "replication.result_code",
     "category": "replication",
     "label": "Код последней репликации",
     "expected_condition": "Значение должно быть равно 0",
-    "authority": "collector_diagnostic"
+    "authority": "collector_diagnostic",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Learn: Diagnose AD replication failures",
+      "url": "https://learn.microsoft.com/en-us/troubleshoot/windows-server/active-directory/diagnose-replication-failures",
+      "excerpt": "Read the replication status in the repadmin /showrepl output."
+    }
   },
   "replication_link:consecutive_failure_count": {
     "control_id": "replication.consecutive_failures",
     "category": "replication",
     "label": "Последовательные ошибки репликации",
     "expected_condition": "Значение должно быть равно 0",
-    "authority": "collector_diagnostic"
+    "authority": "collector_diagnostic",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Learn: Diagnose AD replication failures",
+      "url": "https://learn.microsoft.com/en-us/troubleshoot/windows-server/active-directory/diagnose-replication-failures",
+      "excerpt": "Read the replication status in the repadmin /showrepl output."
+    }
   },
   "replication_link:last_replication_success_utc": {
     "control_id": "replication.last_success_freshness",
     "category": "replication",
     "label": "Свежесть успешной репликации",
-    "expected_condition": "Правило отчёта v1: успешная репликация не старше 24 часов",
-    "authority": "report_rule_v1"
+    "expected_condition": "Успешная репликация за последние 24 часа",
+    "authority": "report_rule_v1",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Learn: Diagnose AD replication failures",
+      "url": "https://learn.microsoft.com/en-us/troubleshoot/windows-server/active-directory/diagnose-replication-failures",
+      "excerpt": "Read the replication status in the repadmin /showrepl output."
+    }
   },
   "password_policy:password_min_length": {
     "control_id": "password.minimum_length",
     "category": "policies",
     "label": "Минимальная длина пароля",
-    "expected_condition": "≥ 12 знаков",
-    "authority": "report_rule_v1"
+    "expected_condition": "≥ 14 знаков",
+    "authority": "cis",
+    "basis": {
+      "source": "cis",
+      "title": "CIS Microsoft Windows Server 2022 Benchmark",
+      "url": "https://www.cisecurity.org/benchmark/microsoft_windows_server",
+      "excerpt": "Ensure 'Minimum password length' is set to '14 or more character(s)'"
+    },
+    "alternative": {
+      "source": "microsoft",
+      "title": "Microsoft Learn: Minimum password length",
+      "url": "https://learn.microsoft.com/en-us/windows/security/threat-protection/security-policy-settings/minimum-password-length",
+      "excerpt": "Set minimum password length to at least a value of 8."
+    }
   },
   "password_policy:password_history_length": {
     "control_id": "password.history_length",
     "category": "policies",
     "label": "История паролей",
-    "expected_condition": "≥ 12 паролей",
-    "authority": "report_rule_v1"
+    "expected_condition": "≥ 24 пароля",
+    "authority": "microsoft",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Learn: Enforce password history",
+      "url": "https://learn.microsoft.com/en-us/windows/security/threat-protection/security-policy-settings/enforce-password-history",
+      "excerpt": "Set Enforce password history to 24."
+    }
   },
   "password_policy:password_min_age": {
     "control_id": "password.minimum_age",
     "category": "policies",
     "label": "Минимальный возраст пароля",
     "expected_condition": "≥ 1 день",
-    "authority": "report_rule_v1"
+    "authority": "cis",
+    "basis": {
+      "source": "cis",
+      "title": "CIS Microsoft Windows Server 2022 Benchmark",
+      "url": "https://www.cisecurity.org/benchmark/microsoft_windows_server",
+      "excerpt": "Ensure 'Minimum password age' is set to '1 or more day(s)'"
+    }
   },
   "password_policy:password_max_age": {
     "control_id": "password.maximum_age",
     "category": "policies",
     "label": "Максимальный возраст пароля",
-    "authority": "report_rule_v1"
+    "authority": "cis",
+    "expected_condition": "1–365 дней",
+    "basis": {
+      "source": "cis",
+      "title": "CIS Microsoft Windows Server 2022 Benchmark",
+      "url": "https://www.cisecurity.org/benchmark/microsoft_windows_server",
+      "excerpt": "Ensure 'Maximum password age' is set to '365 or fewer days, but not 0'"
+    }
   },
   "password_policy:password_properties": {
     "control_id": "password.properties",
     "category": "policies",
     "label": "Свойства парольной политики",
     "expected_condition": "Включена",
-    "authority": "report_rule_v1"
+    "authority": "cis",
+    "basis": {
+      "source": "cis",
+      "title": "CIS Microsoft Windows Server 2022 Benchmark",
+      "url": "https://www.cisecurity.org/benchmark/microsoft_windows_server",
+      "excerpt": "Ensure 'Password must meet complexity requirements' is set to 'Enabled'"
+    }
   },
   "password_policy:lockout_threshold": {
     "control_id": "password.lockout_threshold",
     "category": "policies",
     "label": "Порог блокировки",
-    "expected_condition": "5–10 попыток",
-    "authority": "report_rule_v1"
+    "expected_condition": "От 1 до 5 попыток",
+    "authority": "cis",
+    "basis": {
+      "source": "cis",
+      "title": "CIS Microsoft Windows Server 2022 Benchmark",
+      "url": "https://www.cisecurity.org/benchmark/microsoft_windows_server",
+      "excerpt": "Ensure 'Account lockout threshold' is set to '5 or fewer invalid logon attempt(s), but not 0'"
+    },
+    "alternative": {
+      "source": "microsoft",
+      "title": "Microsoft Learn: Account lockout threshold",
+      "url": "https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/security-policy-settings/account-lockout-threshold",
+      "excerpt": "recommend a value of 10 could be an acceptable starting point for your organization."
+    }
   },
   "password_policy:lockout_duration": {
     "control_id": "password.lockout_duration",
     "category": "policies",
     "label": "Длительность блокировки",
     "expected_condition": "≥ 15 минут или ручная разблокировка",
-    "authority": "report_rule_v1"
+    "authority": "cis",
+    "basis": {
+      "source": "cis",
+      "title": "CIS Microsoft Windows Server 2022 Benchmark",
+      "url": "https://www.cisecurity.org/benchmark/microsoft_windows_server",
+      "excerpt": "Ensure 'Account lockout duration' is set to '15 or more minute(s)'"
+    }
   },
   "password_policy:lockout_observation_window": {
     "control_id": "password.lockout_observation_window",
     "category": "policies",
     "label": "Окно наблюдения блокировки",
     "expected_condition": "≥ 15 минут",
-    "authority": "report_rule_v1"
+    "authority": "cis",
+    "basis": {
+      "source": "cis",
+      "title": "CIS Microsoft Windows Server 2022 Benchmark",
+      "url": "https://www.cisecurity.org/benchmark/microsoft_windows_server",
+      "excerpt": "Ensure 'Reset account lockout counter after' is set to '15 or more minute(s)'"
+    }
   },
   "domain_trust:trust_direction": {
     "control_id": "trust.direction",
     "category": "trusts",
     "label": "Направление доверия",
-    "expected_condition": "Требование организации не задано",
+    "expected_condition": "—",
     "authority": "not_defined"
   },
   "domain_trust:trust_type": {
     "control_id": "trust.type",
     "category": "trusts",
     "label": "Тип доверия",
-    "expected_condition": "Требование организации не задано",
+    "expected_condition": "—",
     "authority": "not_defined"
   },
   "domain_trust:trust_attributes": {
     "control_id": "trust.attributes",
     "category": "trusts",
     "label": "Атрибуты доверия",
-    "expected_condition": "Требование организации не задано",
+    "expected_condition": "—",
     "authority": "not_defined"
   }
 }

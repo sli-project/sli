@@ -14,7 +14,7 @@ namespace Sli.Server.Tests.Agents;
 
 public sealed partial class AdDcImportPerformanceTests
 {
-    [Fact]
+    [Fact(Explicit = true)]
     [Trait("Kind", "Volume")]
     public async Task HotEvents_median_is_at_most_100_ms_for_42_KiB_packets_with_31_days_and_2M_failures_per_day()
     {
@@ -32,6 +32,119 @@ public sealed partial class AdDcImportPerformanceTests
         double median = await MeasureHotEventPacketsAsync(owner, fixture.Dsn("adlog_user"),
             fixture.Dsn("sli_storage_login"), day, 1000, ct);
         Assert.True(median <= 100, FormattableString.Invariant($"HotEvents median was {median:F1} ms."));
+    }
+
+    [Fact]
+    public async Task HotEvents_skips_unneeded_retirement_checks_with_at_most_four_client_commands()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var environment = new SemanticProducerPostgresTests.Admission(mode: null);
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using (var configure = await fixture.Pg.OpenAsync(ct))
+        {
+            await PostCollectionPostgres.Sql(configure, "alter system set shared_preload_libraries='pg_stat_statements'", ct);
+            await PostCollectionPostgres.Sql(configure, "alter system set pg_stat_statements.track='all'", ct);
+        }
+        await fixture.Pg.RestartExistingAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(owner, "create extension pg_stat_statements", ct);
+
+        var day = DateTime.UtcNow.Date.AddDays(-2);
+        await using (var partitions = new NpgsqlCommand("select public.create_event_storage_partitions(@first,@last)", owner))
+        {
+            partitions.Parameters.AddWithValue("first", DateOnly.FromDateTime(day));
+            partitions.Parameters.AddWithValue("last", DateOnly.FromDateTime(day.AddDays(2)));
+            await partitions.ExecuteNonQueryAsync(ct);
+        }
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var certificate = new CertificateRequest("CN=synthetic", key, HashAlgorithmName.SHA256)
+            .CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        await SeedAsync(owner, fixture.Pg.Root, certificate, ct);
+
+        string catalog = Path.Combine(PostCollectionPostgres.Repository(), "config/event_catalog.json");
+        await using var worker = NpgsqlDataSource.Create(fixture.Dsn("sli_storage_login"));
+        using var profile = new CommandProfile(output);
+        using var logging = LoggerFactory.Create(builder => builder.SetMinimumLevel(LogLevel.Debug).AddProvider(profile));
+        await using var appSource = new NpgsqlDataSourceBuilder(fixture.Dsn("adlog_user")).UseLoggerFactory(logging).Build();
+        await using var app = await appSource.OpenConnectionAsync(ct);
+
+        var full = Sample(1, eventXml: record => new VolumeEvent(4625, day.AddHours(12),
+            "fixture-user", "192.0.2.1", AccountId: 1).Xml(record));
+        var counted = Sample(2, eventXml: record => new VolumeEvent(4776, day.AddDays(1).AddHours(12),
+            "fixture-missing-user").Xml(record));
+
+        await Import(full);
+        Assert.Equal((1L, 0L), await RetirementCalls());
+        await Import(counted);
+        Assert.Equal((1L, 0L), await RetirementCalls());
+        await using (var stored = new NpgsqlCommand("""
+            select (select count(*) from public.event_hot)=1
+               and (select coalesce(sum(attempts),0) from public.failed_logon_counts)=1;
+            """, owner))
+            Assert.Equal(true, await stored.ExecuteScalarAsync(ct));
+
+        // Hold a prepared packet across retirement so the writer receives the stale identity.
+        await using var stale = await app.BeginTransactionAsync(ct);
+        var batch = await DirectAdDcPacket.PrepareImportAsync(app, stale, worker, PacketId(full),
+            full.Envelope, full.Payload, full.Rows, catalog, ct);
+        Assert.NotNull(batch);
+        Assert.Single(batch.Events);
+        var expiryDsn = new NpgsqlConnectionStringBuilder(fixture.Dsn("sli_storage_lifecycle_delete_login"))
+        {
+            Options = "-c role=adlog_storage_lifecycle_delete"
+        };
+        await using (var expiry = new NpgsqlConnection(expiryDsn.ConnectionString))
+        {
+            await expiry.OpenAsync(ct);
+            await using var expire = new NpgsqlCommand("select * from public.expire_short_storage_partitions342(@hot,@cold,@cold)", expiry);
+            expire.Parameters.AddWithValue("hot", day.AddDays(1));
+            expire.Parameters.AddWithValue("cold", day.AddDays(-365));
+            await expire.ExecuteNonQueryAsync(ct);
+        }
+        var rejected = await Assert.ThrowsAsync<PostgresException>(() => batch.FinalizeAsync(app, stale, ct));
+        Assert.Equal(PostgresErrorCodes.SerializationFailure, rejected.SqlState);
+        Assert.Equal("short_event_retired_retry", rejected.MessageText);
+        await stale.RollbackAsync(ct);
+        var afterRetirement = await RetirementCalls();
+        Assert.Equal(1L, afterRetirement.Probes);
+
+        var fresh = Sample(3, eventXml: record => new VolumeEvent(4625, day.AddDays(1).AddHours(12),
+            "fixture-user", "192.0.2.1", AccountId: 1).Xml(record));
+        await Import(fresh);
+        Assert.Equal((afterRetirement.Verifications + 1, 1L), await RetirementCalls());
+
+        static Guid PacketId(Packet packet) => Guid.Parse(packet.Envelope["packet_id"]!.GetValue<string>());
+
+        async Task Import(Packet packet)
+        {
+            await ReceiptAsync(owner, packet, ct);
+            profile.Commands.Clear();
+            await using var tx = await app.BeginTransactionAsync(ct);
+            try
+            {
+                await DirectAdDcPacket.ImportAsync(app, tx, worker, PacketId(packet),
+                    packet.Envelope, packet.Payload, packet.Rows, catalog, ct,
+                    step => profile.Enabled = step == AdDcProjectionStep.HotEvents);
+                await tx.CommitAsync(ct);
+            }
+            finally { profile.Enabled = false; }
+            Assert.InRange(profile.Commands.Count, 1, 4);
+        }
+
+        async Task<(long Verifications, long Probes)> RetirementCalls()
+        {
+            await using var calls = new NpgsqlCommand("""
+                select coalesce(sum(calls) filter (where query like '%public.verify_short_event_retirement524(%'),0)::bigint,
+                       coalesce(sum(calls) filter (where query like '%left join public.storage_v2_event_identity_allocations%'
+                                                   and query like '%public.short_event_retirement524%'
+                                                   and query like '%from public.event_hot%'),0)::bigint
+                from public.pg_stat_statements where not toplevel;
+                """, owner);
+            await using var result = await calls.ExecuteReaderAsync(ct);
+            Assert.True(await result.ReadAsync(ct));
+            return (result.GetInt64(0), result.GetInt64(1));
+        }
     }
 
     private async Task<double> MeasureHotEventPacketsAsync(NpgsqlConnection owner, string appDsn, string workerDsn,

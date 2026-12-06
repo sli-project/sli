@@ -102,12 +102,14 @@ it.each(["list", "drawer"] as const)("resolves a problem from the legacy %s in t
 it.each(["ru", "en"] as const)("renders the AD infrastructure list without data-state clutter (%s)", async (locale) => {
   setLocale(locale);
   const raw = { ...definition, ...adDefinitions["ad.infrastructure"].declaration } as unknown as ReportDefinitionDto;
+  const requirement = locale === "ru" ? "Код = 0" : "Code = 0";
+  const basis = { title: "Synthetic check reference", url: "https://example.test/check", excerpt: "A successful check returns zero." };
   const body = page({ report_key: raw.key, state: "partial", coverage: { completeness: "not_proven" },
     items: [
       { id: 1, label: "Synthetic missing check", entity_name: "dc01.example.test", entity_type: "domain_controller", actual_value: "not_collected", actual_text: "Данные не собраны", qualification: "not_evaluated" },
-      { id: 2, label: "Synthetic successful check", actual_value: 0, actual_text: "0", qualification: "passed", basis: "Synthetic methodological caveat" },
+      { id: 2, label: "Synthetic successful check", entity_name: "dc01.example.test", actual_value: 0, actual_text: "0", expected_condition: requirement, qualification: "passed", basis },
       { id: 3, label: "Synthetic value only", actual_value: false, actual_text: "Нет", qualification: "policy_not_defined" },
-      { id: 4, label: "Synthetic result only", actual_value: null, actual_text: null, qualification: "failed" },
+      { id: 4, label: "Synthetic result only", actual_value: null, actual_text: null, qualification: "failed", basis: "Synthetic methodological caveat" },
     ], metrics: [
       { key: "failed", label: "Synthetic zero metric", value: 0 },
       { key: "not_evaluated", label: "Synthetic unknown metric", value: 9 },
@@ -120,17 +122,28 @@ it.each(["ru", "en"] as const)("renders the AD infrastructure list without data-
   const { container } = renderReport(raw.key);
   const table = await screen.findByRole("table");
   expect(within(table).getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(locale === "ru"
-    ? ["Проверка", "Объект", "Факт", "Ожидается"]
-    : ["Check", "Object", "Actual", "Expected"]);
+    ? ["Проверка", "Объект", "Факт", "Требование"]
+    : ["Check", "Object", "Fact", "Requirement"]);
   expect(within(table).getByText("Synthetic missing check")).toBeTruthy();
-  expect(table.querySelector("details")).toBeNull();
   expect(within(table).getByText("Synthetic value only")).toBeTruthy();
   expect(within(table).getByText("Synthetic result only")).toBeTruthy();
   expect(screen.queryByText("Synthetic methodological caveat")).toBeNull();
-  expect(screen.queryByText(t("reports.passport.more"))).toBeNull();
   expect(window.location.search).not.toContain("spn_collisions_only");
-  expect(within(within(table).getByText("Synthetic successful check").closest("tr")!).getByRole("cell", { name: "0" })).toBeTruthy();
-  expect(container.querySelector('.sli-ds-metrics')).toBeNull();
+  const check = within(table).getByRole("button", { name: "Synthetic successful check" });
+  const row = within(check.closest("tr")!);
+  expect(row.getByRole("cell", { name: "0" })).toBeTruthy();
+  expect(row.getByRole("cell", { name: requirement })).toBeTruthy();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("link", { name: basis.title })).toBeNull();
+
+  await userEvent.click(check);
+
+  const panel = screen.getByRole("dialog", { name: "Synthetic successful check · dc01.example.test" });
+  expect(table.contains(panel)).toBe(false);
+  expect(within(panel).getByText(requirement)).toBeTruthy();
+  expect(within(panel).getByRole("link", { name: basis.title }).getAttribute("href")).toBe(basis.url);
+  expect(table.querySelector("details, tr[data-detail]")).toBeNull();
+  expect(container.querySelector(".sli-ds-state--banner, .sli-ds-callout, .sli-ds-badge, .sli-ds-metrics")).toBeNull();
   for (const text of ["Synthetic zero metric", "Synthetic unknown metric", "Synthetic passed metric", "Synthetic limitation", t("reports.passport.more")]) expect(screen.queryByText(text)).toBeNull();
   expect(screen.queryByRole("group", { name: t("reports.renderer.quick_scenarios") })).toBeNull();
   expect(screen.getByRole("searchbox", { name: t("reports.ad.state.search") })).toBeTruthy();

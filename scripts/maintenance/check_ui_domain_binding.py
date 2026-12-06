@@ -36,6 +36,12 @@ PUBLIC_HOSTS = {
     "api.openai.com", "api.telegram.org", "learn.microsoft.com",
     "schemas.microsoft.com", "manifests.microsoft.com", "www.w3.org", "raw.githubusercontent.com",
 }
+AD_CONTROL_CATALOG = "server-dotnet/src/Sli.Server/Ad/control-templates.json"
+AD_CONTROL_REFERENCE_URLS = {
+    "https://support.microsoft.com/en-us/topic/2020-2023-and-2024-ldap-channel-binding-and-"
+    "ldap-signing-requirements-for-windows-kb4520412-ef185fb8-00f7-167d-744c-f299a66fc00a",
+    "https://www.cisecurity.org/benchmark/microsoft_windows_server",
+}
 # The project author's public contact address, listed exactly (not its mail domain).
 AUTHOR_ADDRESSES = ("softaiengineering@gmail.com",)
 NON_HOST_IDENTIFIERS = {
@@ -86,6 +92,10 @@ def findings(path: str, source: str) -> list[str]:
         identifiers = NON_HOST_IDENTIFIERS.get(path, set())
         if path.endswith(".cs"):
             identifiers = identifiers | {"ASP.NET", "SS.US"}
+        if path == AD_CONTROL_CATALOG:
+            reference = re.fullmatch(r'\s*"url"\s*:\s*"([^"]+)"\s*,?\s*', line)
+            if reference and reference[1] in AD_CONTROL_REFERENCE_URLS:
+                hosts.discard(urlsplit(reference[1]).hostname)
         if any(host not in identifiers and not allowed_host(host) for host in hosts):
             result.append(f"{path}:{number}:embedded_host")
     return result
