@@ -16,6 +16,7 @@ public static class WorkstationEndpoints
     }
     public static IEndpointRouteBuilder MapWorkstationReports(this IEndpointRouteBuilder endpoints)
     {
+        WorkstationSoftwareEndpoints.Map(endpoints);
         // The native workspace owns overview. Retained family readers and their
         // independent history adapters remain deliberately unavailable.
         foreach(string key in WorkstationReportContract.Keys.Where(key=>key!="workstations.overview"))

@@ -64,9 +64,13 @@ public static class AgentClientControlEndpoints
                 result=await service.CheckInAsync(db,tx,agent,ct);
                 await ReportServerTrustAsync(agent,result);
                 if (result["assigned_modules"] is JsonArray modules && modules.OfType<JsonObject>().Any(module =>
-                        module["module_id"]?.ToString() == WorkstationsModule.ModuleId && module["enabled"]?.GetValue<bool>() == true)
-                    && await WorkstationHardwareInventory.AvailableAsync(db,tx,ct))
-                    result[WorkstationHardware.Capability] = true;
+                        module["module_id"]?.ToString() == WorkstationsModule.ModuleId && module["enabled"]?.GetValue<bool>() == true))
+                {
+                    if (await WorkstationHardwareInventory.AvailableAsync(db,tx,ct))
+                        result[WorkstationHardware.Capability] = true;
+                    if (await WorkstationSoftwareInventory.AvailableAsync(db,tx,ct))
+                        result[WorkstationSoftware.Capability] = true;
+                }
                 catalogAgent=agent.Id;
             }
             await tx.CommitAsync(ct);

@@ -29,6 +29,17 @@
 .sli-workstations__local-state { margin: 0; color: var(--sli-text-muted); font-size: var(--sli-text-sm); }
 .sli-workstations__context { display: flex; gap: var(--sli-space-3); flex-wrap: wrap; align-items: center; justify-content: space-between; color: var(--sli-text-muted); font-size: var(--sli-text-sm); }
 .sli-workstations__path { overflow-wrap: anywhere; }
+.sli-workstations [data-workstation-software] .sli-workstations__status { flex-wrap: wrap; column-gap: var(--sli-space-4); }
+.sli-workstations [data-workstation-software] .sli-ds-filters[data-layout="inline"] > .sli-ds-filters__fields { display: flex; flex: 1 1 auto; flex-wrap: wrap; align-items: center; }
+.sli-workstations [data-workstation-software] .sli-ds-filters__fields > [data-kind="text"] { flex: 0 1 var(--sli-drawer-width); }
+.sli-workstations [data-workstation-software] .sli-ds-filters__fields > [data-kind="select"] { flex: 0 1 auto; }
+.sli-workstations [data-workstation-software] .sli-ds-table table { table-layout: fixed; }
+.sli-workstations [data-workstation-software] .sli-ds-table th { white-space: normal; overflow-wrap: anywhere; }
+.sli-workstations [data-workstation-software] .sli-ds-table__detail { padding-block: var(--sli-space-2); }
+.sli-workstations [data-workstation-software] .sli-ds-facts > :has(.sli-workstations__path) { grid-column: 1 / -1; }
+.sli-workstations [data-workstation-software] [data-change="appeared"] { color: var(--sli-warning); }
+.sli-workstations [data-workstation-software] [data-change="version_changed"] { color: var(--sli-accent); }
+.sli-workstations [data-workstation-software] [data-change="not_found"] { color: color-mix(in srgb, var(--sli-danger) 75%, var(--sli-text-muted)); }
 .sli-workstations--station .sli-ds-filters__fields { grid-template-columns: minmax(22rem, 1.5fr) minmax(13rem, 1fr); }
 .sli-workstations__event, .sli-workstations__collection { display: grid; gap: var(--sli-space-4); min-width: 0; }
 .sli-workstations__event h2, .sli-workstations__collection h2 { font-size: var(--sli-text-lg); margin: 0 0 var(--sli-space-3); }

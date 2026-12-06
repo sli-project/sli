@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto } from "../../api/report-v2-types";
 import { ReportDenied } from "../../app/report-v2/ReportDenied";
@@ -10,6 +10,8 @@ import { formatDateTime } from "../../shared/date-time";
 import { formatNumber } from "../../shared/format";
 import { ActivityTable, deviceClassLabel, EventResult, notableHardware, stationLogonTypeLabel, type ActivityPaging } from "./StationActivity";
 import { StationHardware } from "./StationHardware";
+import { StationSoftware } from "./StationSoftware";
+import { initialSoftwareView, stationSoftwareKey } from "./software-model";
 import { ACTIVITY_TABS, appliedFilters, EVENT_VIEWS, eventHistory, eventPage, eventRows, evidenceHref, exactWindow, filterValues, fleetReturnHref,
   findingHref, journalHref, localHref, PAGE_SIZES, pageSize, patchedSearch, requestParams, resetEvents,
   shortPath, sourceText, stationOS, stationRows, stationTab, WORKSTATIONS_KEY, type ActivityPageTab,
@@ -123,16 +125,27 @@ function EventFacts({ row, station, detail, search, timeZone }: { row: StationEv
   </section>;
 }
 
-export function WorkstationWorkspace({ definition, stationId, initialStation, search, session, timeZone, canInstall, update, onBack }: {
+export function WorkstationWorkspace({ definition, stationId, initialStation, search, session, timeZone, canInstall, softwarePagePreference, update, onBack }: {
   definition: ReportDefinitionDto; stationId: string; initialStation?: Station; search: URLSearchParams; session: string; timeZone: string;
   canInstall: boolean;
+  softwarePagePreference: string;
   update: (patch: Record<string, string | null>, replace?: boolean) => void; onBack: () => void;
 }) {
   const { formatDateTime: format } = useDateFormatters();
   const tab = stationTab(search);
+  const client = useQueryClient();
+  const [softwareView, setSoftwareView] = useState(() => {
+    try { return { ...initialSoftwareView, limit: pageSize(localStorage.getItem(softwarePagePreference)) }; }
+    catch { return initialSoftwareView; }
+  });
+  useEffect(() => {
+    if (tab === "software") {
+      try { localStorage.setItem(softwarePagePreference, String(softwareView.limit)); } catch { /* Optional preference. */ }
+    }
+  }, [tab, softwarePagePreference, softwareView.limit]);
   const params = requestParams(search, timeZone, definition, "activity");
   const activityScope = params?.toString();
-  const activityTab = tab !== "events" && tab !== "collection" ? tab : null;
+  const activityTab = tab !== "events" && tab !== "collection" && tab !== "software" ? tab : null;
   const [activityPage, setActivityPage] = useState<{ scope: string | undefined; tab: ActivityPageTab; offset: number; size: number }>();
   const currentPage = activityPage && activityPage.scope === activityScope && activityPage.tab === activityTab ? activityPage : null;
   const activityOffset = currentPage?.offset ?? 0;
@@ -269,20 +282,28 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
     programs: activityTotals?.programs ?? activity?.programs.length,
     logons: activityTotals?.logons ?? activity?.logons.length, devices: activityTotals?.devices ?? activity?.devices.length };
   const retryEvents = () => search.get("event_cursor") ? update(resetEvents) : void eventsQuery.refetch();
-  const refresh = () => tab === "events" ? retryEvents() : void query.refetch();
+  const refresh = () => {
+    if (tab === "events") retryEvents();
+    else if (tab === "software" && state === "ok") void client.invalidateQueries({ queryKey: stationSoftwareKey(session, stationId) });
+    else void query.refetch();
+  };
   const changeTab = (value: string) => {
     setActivityPage(undefined);
     update({ station_tab: value, program: null, failed_logons: null, ...resetEvents });
   };
-  const showFilters = tabbed && !selected;
+  const showFilters = tabbed && !selected && tab !== "software";
   const showCategory = tab === "events" && !program && !failures;
+  const activityTabs = ACTIVITY_TABS.map(key => ({ key, label: t(`workstations.activity.${key}`),
+    count: failedParts?.includes(key) || counts[key] == null ? undefined : key === "important"
+      ? t(`workstations.activity.count_high_${plural(counts[key], { one: "one", few: "few", other: "other" }) as "one" | "few" | "other"}`, { count: formatNumber(counts[key]) })
+      : formatNumber(counts[key]) }));
   return <div className="sli-workstations sli-workstations--station"><Tabs items={[
-    ...ACTIVITY_TABS.map(key => ({ key, label: t(`workstations.activity.${key}`),
-      count: failedParts?.includes(key) || counts[key] == null ? undefined : key === "important"
-        ? t(`workstations.activity.count_high_${plural(counts[key], { one: "one", few: "few", other: "other" }) as "one" | "few" | "other"}`, { count: formatNumber(counts[key]) })
-        : formatNumber(counts[key]) })),
+    activityTabs[0],
+    { key: "software", label: t("workstations.software.tab") },
+    ...activityTabs.slice(2),
     { key: "hardware", label: t("workstations.hardware.tab") },
     { key: "events", label: t("workstations.workspace.events") },
+    activityTabs[1],
   ]} active={tab === "collection" ? "important" : tab} onChange={changeTab}>
     <ReportLayout title={title} tabbed={tabbed} state={state} busy={primary.isFetching && Boolean(station)}
       controls={showFilters ? { period: { value: values.period as PeriodValue, presets: ["24h", "7d", "30d", "custom"], precision: "datetime-local",
@@ -290,7 +311,7 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
       meta={header ? <>
         {header.domain_name ? <span>{header.domain_name}</span> : null}
         {os.name || os.version ? <span>{[os.name, os.version].filter(Boolean).join(" ")}</span> : null}
-        {header.last_seen ? <span>{t("workstations.workspace.last_contact")}: {format(header.last_seen)}</span> : null}
+        {header.last_seen && tab !== "software" ? <span>{t("workstations.workspace.last_contact")}: {format(header.last_seen)}</span> : null}
       </> : null}
       actions={<><a className="sli-ds-button" href={backHref} onClick={event => {
         if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return; event.preventDefault(); onBack();
@@ -321,6 +342,8 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
           <Button disabled={query.isFetching} onClick={refresh}>{t("state.retry")}</Button>
         </div>
         : tab === "hardware" ? <StationHardware hardware={hardware} timeZone={timeZone} paging={activityPaging}/>
+        : tab === "software" ? <StationSoftware station={stationId} name={title} session={session} timeZone={timeZone}
+          view={softwareView} setView={setSoftwareView}/>
         : <>
           {tab === "events" && !selected && (journal || program || failures) ? <div className="sli-workstations__context">
             {journal && !selected ? <a href={journal}>{t("workstations.workspace.open_journal")}</a> : null}

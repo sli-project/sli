@@ -265,6 +265,24 @@ internal sealed partial class LifecycleRuntime : ILifecycleSession
             } while (count == pageSize);
             result["workstation_hardware_changes_deleted"] = deleted;
         }
+        await using var softwareReady = new NpgsqlCommand(
+            "select to_regprocedure('public.prune_workstation_software566(timestamptz,timestamptz,integer)') is not null", db);
+        if (await softwareReady.ExecuteScalarAsync(ct) is true)
+        {
+            await using var prune = new NpgsqlCommand("select public.prune_workstation_software566(@cold,@parts,@batch)", db);
+            int pageSize = Math.Clamp(batch, 1, 1000);
+            prune.Parameters.AddWithValue("cold", day.AddDays(-cold));
+            prune.Parameters.AddWithValue("parts", day.AddDays(-7));
+            prune.Parameters.AddWithValue("batch", pageSize);
+            long count, deleted = 0;
+            do
+            {
+                await EnsureLocksAsync(ct);
+                count = (long)(await prune.ExecuteScalarAsync(ct))!;
+                deleted += count;
+            } while (count >= pageSize);
+            result["workstation_software_rows_deleted"] = deleted;
+        }
         if (processHot)
             await PruneHotProcessingAsync(db, hotCutoff, result, progress,
                 processingBudget - System.Diagnostics.Stopwatch.GetElapsedTime(started), ct);

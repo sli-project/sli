@@ -396,6 +396,28 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
     private static bool Id(string? value) => Guid.TryParseExact(value, "D", out var id) && id != Guid.Empty;
     private static bool StationId(string value) => Id(value) || value.StartsWith("ws:ad:", StringComparison.Ordinal)
         && long.TryParse(value.AsSpan(6), NumberStyles.None, CultureInfo.InvariantCulture, out long id) && id > 0;
+
+    internal static async Task<JsonObject> ResolveStationAsync(NpgsqlConnection db, NpgsqlTransaction tx, AccessFacts subject,
+        string rowId, CancellationToken ct)
+    {
+        if (!StationId(rowId)) throw new ReportRequestException("workstation_not_found", 404);
+        if (Id(rowId)) rowId = Guid.Parse(rowId).ToString("D");
+        var access = new ReportEligibility().Compose(subject, new CapabilityComposer().Compose(subject));
+        WorkstationReportContract.Admit(access, Key);
+        var scope = WorkstationAgentScope.Build(subject, access, reportKey: Key, workspace: true);
+        await using var command = new NpgsqlCommand(Population + $$"""
+
+            select jsonb_build_object('station_id',a.station_id,'server_id',a.server_id,'domain_id',a.domain_id,
+                'ad_domain_id',a.ad_domain_id,'source_instance_id',a.source_instance_id,'last_seen',a.last_seen)::text
+            from bound a where {{scope.Sql}} and (a.station_id=@station or a.agent_key=@station)
+            limit 2
+            """, db, tx);
+        command.Parameters.AddWithValue("station", rowId);
+        foreach (var parameter in scope.Parameters) command.Parameters.Add(parameter);
+        var rows = await Ws.Rows(command, ct);
+        return rows.Count == 1 ? rows[0] : throw new ReportRequestException("workstation_not_found", 404);
+    }
+
     internal static void Validate(ReportQueryContext c, string? rowId)
     {
         if (rowId is not null && !StationId(rowId)) throw new ReportRequestException("workstation_not_found", 404);

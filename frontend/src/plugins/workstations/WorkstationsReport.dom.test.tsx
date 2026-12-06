@@ -9,9 +9,11 @@ import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-t
 import * as app from "../../app/App";
 import { localeRuntime, setLocale, t } from "../../i18n";
 import { TimeZoneContext } from "../../shared/time-zone";
+import { chooseOption } from "../../../tests/select-option";
 import { WorkstationsPage } from "./route";
 import { WORKSTATIONS_KEY, type StationActivity, type StationDetailResult } from "./model";
 import { hardwareFixture } from "./WorkstationHardware.fixture";
+import { profileScope, softwareFixture, softwarePath } from "./WorkstationSoftware.fixture";
 
 const definition = { ...definitions.find(item => item.key === WORKSTATIONS_KEY), filter_options: {} } as unknown as ReportDefinitionDto;
 const source = "00000000-0000-4000-8000-000000000001";
@@ -223,6 +225,155 @@ it("shows shared logon facts on an Important group", async () => {
     expect(within(table).getByRole("cell", { name })).toBeTruthy();
 });
 
+function mockSoftware(initial: { canReview?: boolean; notCollected?: boolean; extraRows?: number; error?: boolean } = {}) {
+  const fallback = vi.mocked(fetch).getMockImplementation()!;
+  const state = { ...initial, reviewed: false };
+  const reads: URLSearchParams[] = [], writes: { path: string; reviewed: boolean }[] = [];
+  vi.mocked(fetch).mockImplementation(async (input, options) => {
+    const url = new URL(String(input), window.location.origin);
+    if (!url.pathname.includes("/software")) return fallback(input, options);
+    if (url.pathname.endsWith("/review")) {
+      expect(options?.method).toBe("POST");
+      const { reviewed } = JSON.parse(String(options?.body));
+      writes.push({ path: url.pathname, reviewed });
+      state.reviewed = reviewed;
+      return Response.json({ change_id: url.pathname.split("/").at(-2), review_state: reviewed ? "reviewed" : "not_reviewed",
+        reviewed_at_utc: reviewed ? to : null, reviewed_by: reviewed ? "local" : null });
+    }
+    reads.push(url.searchParams);
+    return state.error ? Response.json({ error: "workstation_software_unavailable" }, { status: 503 })
+      : Response.json(softwareFixture(url.searchParams, state));
+  });
+  return { state, reads, writes };
+}
+
+async function openInstalledSoftware() {
+  const link = await screen.findByRole("link", { name: "WS-WORKSPACE-001" });
+  fireEvent.click(link);
+  fireEvent.click(await screen.findByRole("tab", { name: "Installed software" }));
+}
+
+const installedSoftwareTable = () => screen.findByRole("table", { name: "Installed software" });
+
+it("shows independent software inventory and change views using the server's filters and counts", async () => {
+  setLocale("en");
+  const { reads } = mockSoftware();
+  mount();
+  await openInstalledSoftware();
+  let table = await installedSoftwareTable();
+  expect(within(table).getAllByRole("columnheader").map(cell => cell.textContent)).toEqual([
+    "Application / publisher", "Version", "Area", "Change", "Review status",
+  ]);
+  expect(screen.getAllByRole("tab").map(tab => tab.textContent?.replace(/\s+\d.*$/, ""))).toEqual([
+    "Important", "Installed software", "Logons", "Devices", "Hardware", "All events", "Launch history",
+  ]);
+  expect(screen.getByRole("button", { name: "All applications 3" })).toBeTruthy();
+  expect(within(table).getByText("Microsoft Store · Example User")).toBeTruthy();
+  expect(within(table).getByText("All users")).toBeTruthy();
+  expect(screen.getByText(/^Last software check: /)).toBeTruthy();
+  expect(reads.at(-1)?.toString()).toBe("mode=all&window=latest&filter=all&scope=&search=&page=1&limit=50");
+
+  fireEvent.click(screen.getByRole("radio", { name: "Changes" }));
+  table = await installedSoftwareTable();
+  expect(within(table).getAllByRole("columnheader").map(cell => cell.textContent)).toEqual([
+    "Application / publisher", "Change", "Before", "After", "Area", "Review status",
+  ]);
+  expect(within(table).getByText("Entry not found")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Not found 1" }));
+  table = await installedSoftwareTable();
+  expect(within(table).getAllByRole("row")).toHaveLength(2);
+  expect(reads.at(-1)?.get("filter")).toBe("not_found");
+  fireEvent.click(screen.getByRole("radio", { name: "All unreviewed" }));
+  await waitFor(() => expect(reads.at(-1)?.get("window")).toBe("unreviewed"));
+  fireEvent.click(await screen.findByRole("button", { name: "All changes 3" }));
+  await installedSoftwareTable();
+  await chooseOption(screen.getByRole("button", { name: /Area/ }), profileScope);
+  const search = screen.getByRole("searchbox", { name: "Name, publisher, version, profile" });
+  fireEvent.change(search, { target: { value: "Example User" } });
+  await waitFor(() => expect(Object.fromEntries(reads.at(-1)!)).toMatchObject({
+    mode: "changes", window: "unreviewed", scope: profileScope, search: "Example User", page: "1", limit: "50",
+  }));
+});
+
+it("expands the whole row and refreshes review state and counts after marking and clearing", async () => {
+  setLocale("en");
+  const { writes } = mockSoftware();
+  mount();
+  await openInstalledSoftware();
+  const table = await installedSoftwareTable();
+  fireEvent.click(within(table).getByRole("button", { name: /Example Editor/ }));
+  const details = within(table).getByText(softwarePath).closest("td") as HTMLTableCellElement;
+  expect(softwarePath).toHaveLength(300);
+  expect(details.colSpan).toBe(5);
+  expect(within(details).getByText("1.9")).toBeTruthy();
+  expect(within(details).getByText("2.1")).toBeTruthy();
+  expect(within(details).getByText("Registry (64-bit view) · Profile Example User")).toBeTruthy();
+  expect(within(details).getByText("Date from source")).toBeTruthy();
+  fireEvent.click(within(details).getByRole("button", { name: "Mark as reviewed" }));
+  const clear = await within(details).findByRole("button", { name: "Remove review mark" });
+  expect(writes[0]).toEqual({ path: `/api/v2/reports/${WORKSTATIONS_KEY}/rows/${stationId}/software/changes/00000000-0000-4000-8000-000000000051/review`, reviewed: true });
+  expect(within(table).getByText("Reviewed")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Unreviewed 1" })).toBeTruthy();
+  await waitFor(() => expect((clear as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(clear);
+  expect(await within(details).findByRole("button", { name: "Mark as reviewed" })).toBeTruthy();
+  expect(writes[1].reviewed).toBe(false);
+  expect(screen.getByRole("button", { name: "Unreviewed 2" })).toBeTruthy();
+});
+
+it("keeps the window, filters, page size, page and expanded row after changing tabs", async () => {
+  setLocale("en");
+  const { reads } = mockSoftware({ canReview: false, extraRows: 27 });
+  mount();
+  await openInstalledSoftware();
+  await installedSoftwareTable();
+  fireEvent.click(screen.getByRole("radio", { name: "Changes" }));
+  await installedSoftwareTable();
+  fireEvent.click(screen.getByRole("radio", { name: "All unreviewed" }));
+  await installedSoftwareTable();
+  fireEvent.click(screen.getByRole("button", { name: "Versions changed 28" }));
+  await installedSoftwareTable();
+  fireEvent.click(screen.getByRole("radio", { name: "25" }));
+  await installedSoftwareTable();
+  fireEvent.click(screen.getByRole("button", { name: "Next" }));
+  let table = await installedSoftwareTable();
+  expect(within(table).getAllByRole("row")).toHaveLength(4);
+  fireEvent.click(within(table).getByRole("button", { name: /Example Extra 26/ }));
+  expect(within(table).getByText("Check interval")).toBeTruthy();
+  expect(within(table).queryByRole("button", { name: "Mark as reviewed" })).toBeNull();
+  fireEvent.click(screen.getByRole("tab", { name: /^Launch history/ }));
+  expect(await screen.findByRole("table", { name: "Launch history" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("tab", { name: "Installed software" }));
+  table = await installedSoftwareTable();
+  expect(within(table).getByRole("button", { name: /Example Extra 26/ }).getAttribute("aria-expanded")).toBe("true");
+  expect(Object.fromEntries(reads.at(-1)!)).toMatchObject({ mode: "changes", window: "unreviewed", filter: "version_changed", page: "2", limit: "25" });
+});
+
+it("names the software load error and returns the empty inventory message after retry", async () => {
+  setLocale("en");
+  const { state } = mockSoftware({ error: true, notCollected: true });
+  mount();
+  await openInstalledSoftware();
+  expect((await screen.findByRole("alert")).textContent).toContain("Could not load installed software for WS-WORKSPACE-001.");
+  state.error = false;
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  const table = await installedSoftwareTable();
+  expect(within(table).getByText("The agent has not sent a software inventory yet.")).toBeTruthy();
+  expect(screen.getByText("Last software check: —")).toBeTruthy();
+});
+
+it("opens launch history for a legacy programs deep link", async () => {
+  setLocale("en");
+  const url = new URL(window.location.href);
+  url.searchParams.set("station", stationId);
+  url.searchParams.set("station_tab", "programs");
+  window.history.replaceState(null, "", url);
+  mount();
+  expect(within(await screen.findByRole("table", { name: "Launch history" })).getByRole("button", { name: "notepad.exe" })).toBeTruthy();
+  expect(screen.getByRole("tab", { name: /^Launch history/ }).getAttribute("aria-selected")).toBe("true");
+  expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).includes("/software"))).toBe(false);
+});
+
 it("clears the prior fleet failure while a retry is awaiting the server", async () => {
   setLocale("en"); mount();
   const title = t("workstations.overview.stations");
@@ -275,8 +426,8 @@ it("shows ordinary developer tools without severity and lists every executable p
   setLocale("en"); developerPrograms = true; mount();
   fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
   expect(await screen.findByRole("tab", { name: "Important 0 high" })).toBeTruthy();
-  fireEvent.click(await screen.findByRole("tab", { name: "Programs 1" }));
-  const programs = await screen.findByRole("table", { name: "Programs" });
+  fireEvent.click(await screen.findByRole("tab", { name: "Launch history 1" }));
+  const programs = await screen.findByRole("table", { name: "Launch history" });
   const program = within(programs).getByRole("row", { name: /example\.exe/ });
   expect(within(programs).queryByRole("columnheader", { name: "Importance" })).toBeNull();
   expect(within(program).getByText("548")).toBeTruthy();
@@ -301,7 +452,7 @@ it("shows the hardware tab and history independently of journal access, with a m
   expect(ranked.map(row => within(row).getAllByRole("cell")[1].textContent)).toEqual([
     "Disk added", "Memory · Changed", "BIOS/UEFI · Version changed",
   ]);
-  expect(screen.getAllByRole("tab").map(tab => tab.textContent).slice(-3)).toEqual(["Devices", "Hardware", "All events"]);
+  expect(screen.getAllByRole("tab").map(tab => tab.textContent).slice(-4)).toEqual(["Devices", "Hardware", "All events", "Launch history"]);
   fireEvent.click(screen.getByRole("tab", { name: "Hardware" }));
   const history = await screen.findByRole("table", { name: "Hardware changes" });
   expect(screen.getAllByText("Hardware changes")).toHaveLength(1);
@@ -324,8 +475,8 @@ it("shows a single inventory message before the agent sends any hardware", async
 it("opens program details and requests the selected program's events from there", async () => {
   setLocale("en"); mount();
   fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
-  fireEvent.click(await screen.findByRole("tab", { name: "Programs 1" }));
-  const programs = await screen.findByRole("table", { name: "Programs" });
+  fireEvent.click(await screen.findByRole("tab", { name: "Launch history 1" }));
+  const programs = await screen.findByRole("table", { name: "Launch history" });
   expect(within(programs).queryByRole("columnheader", { name: t("workstations.workspace.process_path") })).toBeNull();
   fireEvent.click(within(programs).getByRole("button", { name: "notepad.exe" }));
   const drawer = screen.getByRole("dialog", { name: "notepad.exe" });
@@ -535,7 +686,7 @@ it("paints Important without a journal request and keeps the same activity while
   const activityRequests = () => requests.filter(url => url.pathname.endsWith("/detail") && url.searchParams.get("detail_part") === "activity");
   expect(activityRequests()).toHaveLength(1);
   expect(requests.filter(url => url.searchParams.get("detail_part") === "events")).toHaveLength(0);
-  fireEvent.click(screen.getByRole("tab", { name: "Программы 1" }));
+  fireEvent.click(screen.getByRole("tab", { name: "История запусков 1" }));
   expect(await screen.findByRole("cell", { name: "alex" })).toBeTruthy();
   fireEvent.click(screen.getByRole("tab", { name: t("workstations.workspace.events") }));
   await screen.findByRole("table", { name: t("workstations.workspace.station_events") });
@@ -553,7 +704,7 @@ it("shows the grouped AppData launches, named interactive logons, and a scoped f
   expect(within(screen.getByRole("dialog")).getByText(/ms-playwright/)).toBeTruthy();
   expect(within(important).getByText("27 наблюдений")).toBeTruthy();
   expect(within(important).queryByText("Высокая")).toBeNull();
-  fireEvent.click(screen.getByRole("tab", { name: /^Программы/ }));
+  fireEvent.click(screen.getByRole("tab", { name: /^История запусков/ }));
   expect(await screen.findByText("USER-ПК\\user")).toBeTruthy();
   expect(screen.getByText("55")).toBeTruthy();
   fireEvent.click(screen.getByRole("tab", { name: /^Входы/ }));
@@ -612,7 +763,7 @@ it("keeps the station name while the card is pending and names a failed card", a
   expect(within(error).getByRole("button", { name: t("state.retry") })).toBeTruthy();
 });
 
-it("names the failed Programs tab while keeping the Logons and Hardware data available", async () => {
+it("names the failed Launch history tab while keeping the Logons and Hardware data available", async () => {
   setLocale("en"); standShaped = true; withHardware = true; mount();
   const fetchFixture = vi.mocked(fetch).getMockImplementation()!;
   let failPrograms = true;
@@ -625,9 +776,9 @@ it("names the failed Programs tab while keeping the Logons and Hardware data ava
     return Response.json(body);
   });
   fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
-  fireEvent.click(await screen.findByRole("tab", { name: /^Programs/ }));
+  fireEvent.click(await screen.findByRole("tab", { name: /^Launch history/ }));
   const error = await screen.findByRole("alert");
-  expect(error.textContent).toContain("Could not load programs for WS-WORKSPACE-001.");
+  expect(error.textContent).toContain("Could not load launch history for WS-WORKSPACE-001.");
   expect(within(error).getByRole("button", { name: t("state.retry") })).toBeTruthy();
   fireEvent.click(screen.getByRole("tab", { name: /^Logons/ }));
   expect(await screen.findByText("USER-ПК\\user")).toBeTruthy();
@@ -635,14 +786,14 @@ it("names the failed Programs tab while keeping the Logons and Hardware data ava
   fireEvent.click(screen.getByRole("tab", { name: "Hardware" }));
   expect(await screen.findByText(/No hardware changes in the selected period/i)).toBeTruthy();
   expect(screen.queryByRole("alert")).toBeNull();
-  fireEvent.click(screen.getByRole("tab", { name: "Programs" }));
+  fireEvent.click(screen.getByRole("tab", { name: "Launch history" }));
   failPrograms = false;
   fireEvent.click(within(await screen.findByRole("alert")).getByRole("button", { name: t("state.retry") }));
   expect(await screen.findByRole("button", { name: "bash.exe" })).toBeTruthy();
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-it("requests the next Programs page and keeps the complete tab count", async () => {
+it("requests the next Launch history page and keeps the complete tab count", async () => {
   setLocale("en"); mount();
   const fetchFixture = vi.mocked(fetch).getMockImplementation()!;
   vi.mocked(fetch).mockImplementation(async (input, options) => {
@@ -660,7 +811,7 @@ it("requests the next Programs page and keeps the complete tab count", async () 
     return Response.json(body);
   });
   fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
-  fireEvent.click(await screen.findByRole("tab", { name: "Programs 51" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Launch history 51" }));
   expect(await screen.findByRole("button", { name: "program-0.exe" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: t("table.next") }));
   expect(await screen.findByRole("button", { name: "program-50.exe" })).toBeTruthy();
