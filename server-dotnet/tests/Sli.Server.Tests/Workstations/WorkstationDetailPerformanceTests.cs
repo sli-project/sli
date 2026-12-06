@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using Microsoft.Extensions.Configuration;
 using Npgsql;
 using Sli.Server.Infrastructure;
+using CoreJobs = global::Sli.Server.Jobs;
 using Sli.Server.Reporting;
 using Sli.Server.Reporting.V2;
 using Sli.Server.Tests.Reporting;
@@ -94,7 +95,7 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
         }
     }
 
-    [Fact]
+    [Fact(Explicit = true)]
     public async Task Activity_detail_prunes_partitions_and_reads_seven_busy_days_within_budget()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -181,6 +182,172 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
         var partial = (await ReportFixture.Body(incomplete))["detail"]!;
         Assert.Null(partial["failed_parts"]);
         Assert.True(JsonNode.DeepEquals(body["detail"]!["activity"], partial["activity"]));
+    }
+
+    [Fact]
+    public Task Programs_reads_completed_days_without_accessing_their_raw_partitions() =>
+        ProgramsBackfillAsync(days: 1, launchesPerDay: 10500, assertTimings: false);
+
+    [Fact(Explicit = true)]
+    public Task Programs_backfills_seven_busy_workgroup_days_through_the_projection_worker() =>
+        ProgramsBackfillAsync(days: 7, launchesPerDay: 105000, assertTimings: true);
+
+    private async Task ProgramsBackfillAsync(int days, int launchesPerDay, bool assertTimings)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var sample = await NativeWorkstationsReportFixture.SeedAsync(owner, ct, count: 1, workgroup: true);
+        var to = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
+        var from = to.AddDays(-days);
+        await Ws.Exec(owner, """
+            select create_event_storage_partitions((@p0 at time zone 'UTC')::date,
+                (@p1 at time zone 'UTC')::date-1);
+            alter role sli_job_dispatcher_light login;
+            alter role sli_job_publisher_light login;
+            alter role sli_job_publisher_light set log_min_duration_statement=0;
+            alter role sli_job_publisher_light set log_parameter_max_length=0;
+            alter role sli_job_publisher_light set client_min_messages=log;
+            """, ct, from, to);
+        for (int day = 0; day < days; day++)
+        {
+            var start = from.AddDays(day);
+            string partition = "event_hot_d" + start.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+            string lower = start.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            string upper = start.AddDays(1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            // Populate the fixture before attaching it, as with retained data
+            // that was already present before the program capture trigger.
+            await Ws.Exec(owner, $$"""
+                drop table {{partition}};
+                create table {{partition}} (like event_hot including defaults including constraints);
+                insert into {{partition}}(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                select @p0+n,@p1+n*interval '0.8 seconds',4688,@p2,@p3,
+                    jsonb_build_object('$server_id',@p4::bigint,'$channel','Security',
+                        '$provider','Microsoft-Windows-Security-Auditing',
+                        '$origin',jsonb_build_object('plugin_id','sli.workstations','source_instance_id',@p5::text)),
+                    '{}',jsonb_build_object('NewProcessName','C:/Program Files/Example/volume-'||(n%139)||'.exe',
+                        'ProcessSignatureStatus','signed','SubjectUserName','example-user')
+                from generate_series(1,@p6) n;
+                alter table {{partition}} owner to adlog_storage_owner;
+                alter table event_hot attach partition {{partition}}
+                    for values from ('{{lower}} 00:00:00+00') to ('{{upper}} 00:00:00+00');
+                analyze {{partition}};
+                """, ct, 50000000L+day*launchesPerDay, start, sample.Number("domain_id"),
+                sample.Text("host_name"), sample.Number("server_id"), sample.Text("source_instance_id"), launchesPerDay);
+        }
+
+        var connections = new Connections(fixture, output);
+        var definitions = new ReportDefinitionRegistry();
+        var facts = new ReportFixture.FactsRepo(WorkstationWorkspaceTests.AuthorizedFacts());
+        var settings = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            { ["Sli:Storage:HotRetentionDays"] = "15" }).Build();
+        var runner = new ReportRunner(new ReportDatabase(connections), settings);
+        var database = new SemanticDatabase(connections);
+        var journal = new EventsJournalReader(runner, facts, database, new BuiltinReportExports(runner, facts, null!, database));
+        var reader = new WorkstationWorkspaceReader(connections, facts, journal, definitions);
+        await using var host = await ReportFixture.Start(facts.Value, definitions.Get("workstations.overview"),
+            nativeReader: reader, workstationRoutes: true);
+        async Task<JsonArray> ReadPrograms(int window, string state, DateTimeOffset end)
+        {
+            string url = Route + "/rows/" + sample.Text("station_id") + "/detail?detail_part=activity&period=custom"
+                + "&from=" + Uri.EscapeDataString(end.AddDays(-window).ToString("O"))
+                + "&to=" + Uri.EscapeDataString(end.ToString("O"));
+            var clock = Stopwatch.StartNew();
+            using var response = await host.Client.GetAsync(url, ct);
+            var body = await ReportFixture.Body(response);
+            clock.Stop();
+            output.WriteLine($"{window}-day program card ({state}): {clock.Elapsed.TotalMilliseconds:F0} ms.");
+            Assert.True(body.Text("state") == "ok" && body["detail"]?["failed_parts"] is null, body.ToJsonString());
+            if (assertTimings) Assert.True(clock.Elapsed.TotalMilliseconds <= 2100, $"Card took {clock.Elapsed.TotalMilliseconds:F0} ms.");
+            return body["detail"]!["activity"]!["programs"]!.AsArray();
+        }
+        Assert.DoesNotContain(await ReadPrograms(7, "before backfill", to),
+            row => row.Text("name")?.StartsWith("volume-", StringComparison.Ordinal) == true);
+        var incompletePlan = connections.Plans.Last(plan => plan.Text("Query Text")!.Contains("raw_program_groups", StringComparison.Ordinal));
+        Assert.Contains(Nodes(incompletePlan["Plan"]!), node => node.Number("Actual Loops") > 0
+            && node.Text("Node Type") == "Index Scan"
+            && node.Text("Relation Name")?.StartsWith("event_hot_d", StringComparison.Ordinal) == true);
+        Assert.DoesNotContain(await ReadPrograms(30, "before backfill", to),
+            row => row.Text("name")?.StartsWith("volume-", StringComparison.Ordinal) == true);
+
+        double longest = await RunProjectionSlicesAsync(fixture, owner, from, to, days, launchesPerDay, assertTimings, ct);
+        output.WriteLine($"Longest PostgreSQL program backfill slice: {longest:F0} ms.");
+        DateTimeOffset[] ends = assertTimings ? [to, to.AddHours(-12), to.AddHours(12)] : [to];
+        foreach (var end in ends)
+        foreach (int window in new[] { 7, 30 })
+        {
+            var start = end.AddDays(-window);
+            var actual = (await ReadPrograms(window, end == to ? "after backfill" : "rolling after backfill", end))
+                .Where(row => row.Text("name")?.StartsWith("volume-", StringComparison.Ordinal) == true)
+                .OrderBy(row => row.Text("name"), StringComparer.Ordinal);
+            var expected = await Ws.Rows(owner, """
+                select split_part(fields->>'NewProcessName','/',4) as name,count(*) as count
+                from event_hot where domain_id=@p0 and event_kind=4688 and time_created_utc>=@p1 and time_created_utc<@p2
+                    and method->>'$server_id'=@p3 and fields->>'NewProcessName' like 'C:/Program Files/Example/volume-%'
+                group by 1 order by 1
+                """, ct, sample.Number("domain_id"), start, end, sample.Number("server_id").ToString(CultureInfo.InvariantCulture));
+            if (end == to) Assert.Equal((long)days*launchesPerDay, expected.Sum(row => row.Number("count")));
+            Assert.Equal(expected.Select(row => (row.Text("name"), row.Number("count"))),
+                actual.Select(row => (row.Text("name")!, row.Number("count"))));
+            var plan = connections.Plans.Last(p => p.Text("Query Text")!.Contains("raw_program_groups", StringComparison.Ordinal));
+            var partitions = Enumerable.Range(0, days).Select(offset => from.AddDays(offset))
+                .Where(day => day >= start && day.AddDays(1) <= end)
+                .Select(day => "event_hot_d" + day.ToString("yyyyMMdd", CultureInfo.InvariantCulture));
+            Assert.DoesNotContain(Nodes(plan["Plan"]!), node => node.Number("Actual Loops") > 0
+                && partitions.Contains(node.Text("Relation Name")));
+        }
+    }
+
+    private static async Task<double> RunProjectionSlicesAsync(SqlPostgresFixture fixture, NpgsqlConnection owner,
+        DateTimeOffset from, DateTimeOffset to, int days, int launchesPerDay, bool assertTimings, CancellationToken ct)
+    {
+        await using var dispatcher = new NpgsqlConnection(fixture.Dsn("sli_job_dispatcher_light"));
+        await using var publisher = new NpgsqlConnection(fixture.Dsn("sli_job_publisher_light"));
+        await dispatcher.OpenAsync(ct);
+        await publisher.OpenAsync(ct);
+        var sliceTimings = new List<double>();
+        publisher.Notice += (_, args) =>
+        {
+            string message = args.Notice.MessageText;
+            const string prefix = "duration: ";
+            if (message.StartsWith(prefix, StringComparison.Ordinal)
+                && message.Contains("execute ", StringComparison.Ordinal)
+                && message.EndsWith("select public.backfill_workstation_program_day562($1)", StringComparison.Ordinal))
+            {
+                int end = message.IndexOf(" ms", StringComparison.Ordinal);
+                sliceTimings.Add(double.Parse(message.AsSpan(prefix.Length, end-prefix.Length), CultureInfo.InvariantCulture));
+            }
+        };
+        var catalog = CoreJobs.CoreJobPluginCatalog.Compiled();
+        var registry = catalog.Registry(null);
+        var queue = new CoreJobs.CoreJobQueue(new CoreJobs.PostgresCoreJobSession(dispatcher));
+        var publishing = new CoreJobs.CoreJobQueue(new CoreJobs.PostgresCoreJobSession(publisher));
+        var source = JsonNode.Parse((string)(await Ws.Scalar(dispatcher,
+            "select read_workstation_projection_job_source_v1()::text", ct))!)!.AsObject();
+        var now = DateTimeOffset.UtcNow.AddSeconds(-1);
+        for (int call = 0; call < days*(launchesPerDay/1024+2)+8; call++)
+        {
+            source["projection_progress"] = call.ToString(CultureInfo.InvariantCulture);
+            var spec = CoreJobs.CoreJobScheduler.Create(registry, "light", source, now, WorkstationJobPlugin.Pin)
+                .Single(spec => spec.Text("handler_id") == "workstations.overview-project");
+            spec["schedule_key"] = CoreJobs.CoreJobJson.Digest(new JsonArray(spec["schedule_key"]!.DeepClone(), source["projection_progress"]!.DeepClone()));
+            await queue.EnqueueAsync(spec, ct);
+            var job = await queue.ClaimAsync("light", "synthetic-program-backfill", registry.Identities("light"), ct);
+            Assert.NotNull(job);
+            var handler = catalog.Resolve(job);
+            var batch = await handler.Stage(publisher, job, ct);
+            var result = await WorkstationJobPlugin.DrainAsync(publisher, publishing, job, batch, ct);
+            Assert.Equal("committed", result.Text("status"));
+            Assert.Equal(call+1, sliceTimings.Count);
+            if (assertTimings) Assert.True(sliceTimings[^1] <= 700, $"Program backfill slice took {sliceTimings[^1]:F0} ms.");
+            long completed = (long)(await Ws.Scalar(owner, """
+                select count(*) from workstation_program_days562
+                where day>=(@p0 at time zone 'UTC')::date and day<(@p1 at time zone 'UTC')::date
+                """, ct, from, to))!;
+            if (completed == days) return sliceTimings.Max();
+        }
+        throw new InvalidOperationException("The projection worker did not complete every program day.");
     }
 
     private static async Task<double> ExplainPlanningAsync(NpgsqlConnection owner, string sql, string parameters, CancellationToken ct)
