@@ -26,6 +26,7 @@
     <EmbeddedResource Include="Ad/changes-reference.json" />
     <EmbeddedResource Include="Ad/computer-comparison-batch-reference.json" />
     <EmbeddedResource Include="Ad/control-reference.json" />
+    <EmbeddedResource Include="Ad/disabled-account-events.json" />
     <EmbeddedResource Include="Reporting/report-locale-vectors.json" />
     <EmbeddedResource Include="Compatibility/legacy-source.json" />
     <EmbeddedResource Include="Compatibility/db-status-reference.json" />
