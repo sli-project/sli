@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using Npgsql;
 using Sli.Server.Entities;
 using Sli.Server.Reporting.V2;
+using Sli.Server.Storage.EventReports;
 
 namespace Sli.Server.Workstations;
 
@@ -334,14 +335,31 @@ internal static partial class WorkstationActivityReader
             """;
         bool includeProgramFirst = (detailPart is null or "programs") && !logonsOnly;
         bool includeDeviceFirst = (detailPart is null or "devices") && !logonsOnly;
+        bool pairLogons = !highOnly && (detailPart is null or "logons");
+        string pairFields = pairLogons ? ", " + StationLogonPairs.Fields("event",
+            "coalesce(p.account_sid, case when p.account_name is not null then concat_ws(chr(92), p.account_domain, p.account_name) end)") : "";
+        string pairSql = pairLogons ? """
+            , pair_entries as not materialized (
+                select station_key,id,last_seen_utc as stamp,target_logon_id,linked_logon_id,
+                       source_instance,pair_principals,pair_account,logon_type,pair_source
+                from observations
+                where id is not null and first_seen_utc>=@p1 and event_id=4624
+                  and channel='Security' and provider_name='Microsoft-Windows-Security-Auditing'
+                  and logon_type in ('2','10','11','12')
+            )
+            """ + StationLogonPairs.FromEntries : "";
+        string duplicate = pairLogons ? """
+            exists (select 1 from logon_pairs p where p.station_key=o.station_key
+                and p.older_id=o.id and p.older_stamp=o.first_seen_utc)
+            """ : "false";
         string readObservations = highOnly ? "select * from observations\n" + FleetPresence(from < boundary) : $$"""
             {{(includeProgramFirst ? programFirst : "")}}
             {{(includeDeviceFirst ? deviceFirst : "")}}
-            select * from observations where first_seen_utc>=@p1
-            {{(includeProgramFirst ? "union all select * from first_process union all select * from first_program_starts" : "")}}
-            {{(includeDeviceFirst ? "union all select * from previous_devices" : "")}}
+            select o.*,{{duplicate}} as linked_logon_duplicate from observations o where first_seen_utc>=@p1
+            {{(includeProgramFirst ? "union all select *,false from first_process union all select *,false from first_program_starts" : "")}}
+            {{(includeDeviceFirst ? "union all select *,false from previous_devices" : "")}}
             """;
-        bool logonDetails = !highOnly && !logonsOnly && detailPart is null or "logons";
+        bool logonDetails = !highOnly && !logonsOnly && (detailPart is null or "logons");
         string logonFields = logonDetails ? $$"""
             ,case when event.identities and event_id in (4624,4625)
                 then left(coalesce({{Principal("WorkstationName")}},{{Principal("Workstation")}}),256) end as source_workstation,
@@ -380,7 +398,7 @@ internal static partial class WorkstationActivityReader
                        coalesce(outcome->>'LogonType',method->>'LogonType',fields->>'LogonType') as logon_type,
                        fields->>'DeviceId' as device_id,coalesce(fields->>'ClassName',fields->>'ClassId') as device_class,
                        coalesce(method#>>'{$principals,TargetSid}',method#>>'{$principals,TargetUserSid}') as group_sid,
-                       method#>>'{$principals,TargetDomainName}' as target_domain{{logonFields}}
+                       method#>>'{$principals,TargetDomainName}' as target_domain{{logonFields}}{{pairFields}}
                 from (select * from activity_source{{(groupLaunches ? " union all select * from launch_history" : "")}}) event
                 cross join lateral (
                     select {{Principal("TargetUserName")}} as target_name, {{Principal("SubjectUserName")}} as subject_name,
@@ -407,7 +425,7 @@ internal static partial class WorkstationActivityReader
                            end as account_sid
                     offset 0
                 ) p
-            )
+            ){{pairSql}}
             {{readObservations}}
             """;
 
@@ -417,19 +435,26 @@ internal static partial class WorkstationActivityReader
             sql = "set local enable_sort=off;\n" + sql;
         await using var command = Ws.Command(db, sql, args);
         await using (var reader = await command.ExecuteReaderAsync(ct))
+        {
+            int sourceWorkstation = logonDetails ? reader.GetOrdinal("source_workstation") : -1;
+            int status = logonDetails ? reader.GetOrdinal("status") : -1;
+            int substatus = logonDetails ? reader.GetOrdinal("substatus") : -1;
+            int linkedDuplicate = pairLogons ? reader.GetOrdinal("linked_logon_duplicate") : -1;
             while (await reader.ReadAsync(ct))
             {
                 string key = reader.GetString(0);
                 if (!histories.TryGetValue(key, out var history)) histories[key] = history = [];
-                history.Add(Observation(reader, logonDetails));
+                history.Add(Observation(reader, sourceWorkstation, status, substatus, linkedDuplicate));
             }
+        }
         if (!highOnly)
             foreach (var row in scope)
                 histories.TryAdd(row.station_key, []);
         return histories;
     }
 
-    private static StationObservation Observation(NpgsqlDataReader row, bool logonDetails) =>
+    private static StationObservation Observation(NpgsqlDataReader row, int sourceWorkstation, int status, int substatus,
+        int linkedDuplicate) =>
         new(row.IsDBNull(1) ? null : row.GetInt64(1), Clean(row, 2), row.GetInt32(3),
             Clean(row, 4) ?? "", Clean(row, 5) ?? "", row.GetFieldValue<DateTimeOffset>(6), row.GetFieldValue<DateTimeOffset>(7), row.GetInt64(8))
         {
@@ -439,8 +464,9 @@ internal static partial class WorkstationActivityReader
             DriveType = Clean(row, 12),
             LogonType = Clean(row, 18), DeviceId = Clean(row, 19), DeviceClass = Clean(row, 20),
             GroupSid = Clean(row, 21), TargetDomain = Clean(row, 22),
-            SourceWorkstation = logonDetails ? Clean(row, 23) : null,
-            FailureStatus = logonDetails ? WorkstationEventDetails.FailureCode(Clean(row, 24), Clean(row, 25)) : null,
+            SourceWorkstation = sourceWorkstation >= 0 ? Clean(row, sourceWorkstation) : null,
+            FailureStatus = status >= 0 ? WorkstationEventDetails.FailureCode(Clean(row, status), Clean(row, substatus)) : null,
+            IsLinkedLogonDuplicate = linkedDuplicate >= 0 && row.GetBoolean(linkedDuplicate),
         };
 
     private static string? Clean(JsonObject row, string field) =>

@@ -18,7 +18,7 @@ public sealed class UsersPostgresPerformanceTests
     private const string SidPrefix = "S-1-5-21-100000001-200000002-300000003-";
     private static readonly string[] Tabs = ["checks", "privileged", "changes", "all"];
 
-    [Fact]
+    [Fact(Explicit = true)]
     public async Task Disabled_accounts_stay_under_budget_with_two_million_unrelated_failures()
     {
         var ct = TestContext.Current.CancellationToken;

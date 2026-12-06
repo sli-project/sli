@@ -18,6 +18,7 @@ internal sealed record StationObservation(long? Id, string? SummaryKey, int Code
     internal string? SourceWorkstation { get; init; }
     internal uint? FailureStatus { get; init; }
     internal string? LogonType { get; init; }
+    internal bool IsLinkedLogonDuplicate { get; init; }
     internal string? DeviceId { get; init; }
     internal string? DeviceClass { get; init; }
     internal string? GroupSid { get; init; }
@@ -261,7 +262,7 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
                     failures.Select(row => row.Id).OfType<long>().ToArray(),
                     failures.Select(row => row.SummaryKey).OfType<string>().ToArray()));
                 return new StationLogon(group.First().Account, group.Key.LogonType, group.Min(row => row.First), group.Max(row => row.Last),
-                    group.Sum(row => row.Count), failures.Sum(row => row.Count),
+                    group.Where(row => !row.IsLinkedLogonDuplicate).Sum(row => row.Count), failures.Sum(row => row.Count),
                     group.Select(row => row.Source ?? (row.Code == 4624 && row.LogonType is "2" or "11" ? host : null))
                         .OfType<string>().Where(source => source.Length > 0).Distinct(Names).Order(Names).ToArray(), failureKey);
             })

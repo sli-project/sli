@@ -24,6 +24,84 @@ public sealed class NativeWorkstationsReportPostgresTests
     }
 
     [Fact]
+    public async Task Linked_workstation_logons_keep_readable_details_and_fleet_severity()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var sample = await NativeWorkstationsReportFixture.SeedAsync(owner, ct, count: 2);
+        var start = new DateTimeOffset((DateTime)(await Ws.Scalar(owner, """
+            select time_created_utc + interval '10 seconds' from event_cold_facts where event_id=@p0
+            """, ct, NativeWorkstationsReportFixture.ExactEvent + 1))!);
+        await Ws.Exec(owner, """
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select e.event_id+v.ordinal,@p0+v.ordinal*interval '10 milliseconds',v.kind,e.domain_id,e.computer,
+                jsonb_set(e.method,'{$principals}',jsonb_build_object('TargetUserName',v.account,
+                    'TargetDomainName','EXAMPLE','WorkstationName','EXAMPLE-CLIENT','IpAddress','192.0.2.52')),
+                '{}'::jsonb,jsonb_strip_nulls(jsonb_build_object('LogonType','10','TargetLogonId',v.token,
+                    'TargetLinkedLogonId',v.linked,'Status',v.status,'SubStatus',v.substatus))
+            from event_cold_facts e cross join (values
+                (30,4624,'paired-user','0x11','0x12',null,null),
+                (31,4624,'paired-user','0x12','0x11',null,null),
+                (32,4625,'failed-user',null,null,'0xc000006d','0xc000006a'),
+                (33,4719,null,null,null,null,null)
+            ) v(ordinal,kind,account,token,linked,status,substatus) where e.event_id=@p1
+            """, ct, start, NativeWorkstationsReportFixture.ExactEvent + 1);
+
+        var connections = new Connections(fixture);
+        var definitions = new ReportDefinitionRegistry();
+        var facts = new ReportFixture.FactsRepo(WorkstationWorkspaceTests.AuthorizedFacts());
+        var runner = new ReportRunner(new ReportDatabase(connections));
+        var database = new SemanticDatabase(connections);
+        var journal = new EventsJournalReader(runner, facts, database, new BuiltinReportExports(runner, facts, null!, database));
+        var reader = new WorkstationWorkspaceReader(connections, facts, journal, definitions);
+        await using var host = await ReportFixture.Start(facts.Value, definitions.Get("workstations.overview"),
+            nativeReader: reader, workstationRoutes: true);
+        host.Client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("en");
+        string filter = $"period=custom&from={Uri.EscapeDataString(start.ToString("O"))}"
+            + $"&to={Uri.EscapeDataString(start.AddSeconds(1).ToString("O"))}&domain={sample["domain_id"]}";
+        const string route = "/api/v2/reports/workstations.overview";
+        string detailUrl = $"{route}/rows/{sample["station_id"]}/detail?{filter}";
+        async Task<JsonNode> Get(string url)
+        {
+            using var response = await host.Client.GetAsync(url, ct);
+            var body = await ReportFixture.Body(response);
+            Assert.True(response.IsSuccessStatusCode && body.Text("state") == "ok", body.ToJsonString());
+            return body;
+        }
+
+        // The full card reads the combined layout. The activity card uses the dedicated logons query.
+        foreach (string part in new[] { "", "&detail_part=activity" })
+        {
+            var detail = (await Get(detailUrl + part))["detail"]!;
+            Assert.Null(detail["failed_parts"]);
+            var logons = detail["activity"]!["logons"]!.AsArray();
+            var paired = Assert.Single(logons, row => row.Text("account") == @"EXAMPLE\paired-user");
+            Assert.Equal(1L, paired!.Number("count"));
+            var failed = Assert.Single(logons, row => row.Text("account") == @"EXAMPLE\failed-user");
+            Assert.Equal(1L, failed!.Number("failures"));
+        }
+
+        foreach (string view in new[] { "all", "authentication" })
+        {
+            var events = (await Get(detailUrl + "&detail_part=events&view=" + view))["detail"]!["events"]!;
+            Assert.Equal("ok", events.Text("state"));
+            var rows = events["items"]!.AsArray();
+            var success = Assert.Single(rows, row => row.Number("event_id") == 4624)!;
+            Assert.Equal("EXAMPLE-CLIENT", success.Text("journal_workstation"));
+            Assert.Equal("192.0.2.52", success["station_event"].Text("source"));
+            var failure = Assert.Single(rows, row => row.Number("event_id") == 4625)!;
+            Assert.Equal("incorrect password", failure["station_event"].Text("failure_reason"));
+        }
+
+        var fleet = (await Get(route + "/data?" + filter))["items"]!.AsArray();
+        var station = Assert.Single(fleet, row => row.Text("station_id") == sample.Text("station_id"));
+        Assert.Equal(1, station!["high_count"]!.GetValue<int>());
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Fact]
     public async Task Workstation_detail_at_daily_process_volume_and_fleet_rank_across_pages()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -44,13 +122,17 @@ public sealed class NativeWorkstationsReportPostgresTests
                     'SubjectUserName','alex','SubjectDomainName','WS-WORKSPACE-001','ProcessSignatureStatus','signed')
             from servers cross join generate_series(1,63000) n where hostname=@host;
             insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
-            select 9270000+n,@at-n*interval '30 seconds',case when n<=42 then 4625 else 4624 end,domain_id,hostname,
+            select 9270000+n,case when n=44 then @at-interval '1290 seconds'+interval '21 microseconds'
+                                 else @at-n*interval '30 seconds' end,
+                case when n<=42 then 4625 else 4624 end,domain_id,hostname,
                 jsonb_build_object('$server_id',id,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
                     '$origin',jsonb_build_object('plugin_id','sli.workstations','source_instance_id',@source),
                     '$principals',jsonb_build_object('TargetUserName','-'))
                     || case when n=1 then '{"TargetUserName":"alex"}'::jsonb else '{}'::jsonb end,
                 '{}'::jsonb,jsonb_build_object('TargetUserName',case when n=1 then null when n%3=0 then 'sam' else 'alex' end,
-                    'TargetDomainName','WS-WORKSPACE-001','LogonType','2')
+                    'TargetDomainName','WS-WORKSPACE-001','LogonType','2',
+                    'TargetLogonId',case n when 43 then '0x11' when 44 then '0x12' when 46 then '0x21' when 47 then '0x22' end,
+                    'TargetLinkedLogonId',case n when 46 then '0x22' when 47 then '0x21' end)
             from servers cross join generate_series(1,2406) n where hostname=@host;
             insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
             select 9290001,@at-interval '3 minutes',7045,domain_id,hostname,
@@ -106,7 +188,7 @@ public sealed class NativeWorkstationsReportPostgresTests
         Assert.Null(program.Text("severity"));
         var logons = card["detail"]!["activity"]!["logons"]!.AsArray().Where(row => row.Text("type") == "2").ToArray();
         Assert.Equal(new[] { @"WS-WORKSPACE-001\alex", @"WS-WORKSPACE-001\sam" }, logons.Select(row => row.Text("account")).Order());
-        Assert.Equal(2406L, logons.Sum(row => row!["count"]!.GetValue<long>()));
+        Assert.Equal(2404L, logons.Sum(row => row!["count"]!.GetValue<long>()));
         Assert.Equal(42L, logons.Sum(row => row!["failures"]!.GetValue<long>()));
         Assert.True(fleet.Text("state") == "ok", fleet.ToJsonString());
         Assert.Equal("WS-WORKSPACE-205.example.test", fleet["items"]![0].Text("display_name"));
