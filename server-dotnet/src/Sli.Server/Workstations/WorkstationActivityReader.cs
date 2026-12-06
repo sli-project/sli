@@ -341,6 +341,13 @@ internal static partial class WorkstationActivityReader
             {{(includeProgramFirst ? "union all select * from first_process union all select * from first_program_starts" : "")}}
             {{(includeDeviceFirst ? "union all select * from previous_devices" : "")}}
             """;
+        bool logonDetails = !highOnly && !logonsOnly && detailPart is null or "logons";
+        string logonFields = logonDetails ? $$"""
+            ,case when event.identities and event_id in (4624,4625)
+                then left(coalesce({{Principal("WorkstationName")}},{{Principal("Workstation")}}),256) end as source_workstation,
+             case when event_id=4625 then left(coalesce({{Present("fields->>'Status'")}},outcome->>'Status'),16) end as status,
+             case when event_id=4625 then left(coalesce({{Present("fields->>'SubStatus'")}},outcome->>'SubStatus'),16) end as substatus
+            """ : "";
         string sql = $$"""
             with {{fleetScope}} source as not materialized (
                 select {{ActivityColumns}}
@@ -373,7 +380,7 @@ internal static partial class WorkstationActivityReader
                        coalesce(outcome->>'LogonType',method->>'LogonType',fields->>'LogonType') as logon_type,
                        fields->>'DeviceId' as device_id,coalesce(fields->>'ClassName',fields->>'ClassId') as device_class,
                        coalesce(method#>>'{$principals,TargetSid}',method#>>'{$principals,TargetUserSid}') as group_sid,
-                       method#>>'{$principals,TargetDomainName}' as target_domain
+                       method#>>'{$principals,TargetDomainName}' as target_domain{{logonFields}}
                 from (select * from activity_source{{(groupLaunches ? " union all select * from launch_history" : "")}}) event
                 cross join lateral (
                     select {{Principal("TargetUserName")}} as target_name, {{Principal("SubjectUserName")}} as subject_name,
@@ -414,7 +421,7 @@ internal static partial class WorkstationActivityReader
             {
                 string key = reader.GetString(0);
                 if (!histories.TryGetValue(key, out var history)) histories[key] = history = [];
-                history.Add(Observation(reader));
+                history.Add(Observation(reader, logonDetails));
             }
         if (!highOnly)
             foreach (var row in scope)
@@ -422,7 +429,7 @@ internal static partial class WorkstationActivityReader
         return histories;
     }
 
-    private static StationObservation Observation(NpgsqlDataReader row) =>
+    private static StationObservation Observation(NpgsqlDataReader row, bool logonDetails) =>
         new(row.IsDBNull(1) ? null : row.GetInt64(1), Clean(row, 2), row.GetInt32(3),
             Clean(row, 4) ?? "", Clean(row, 5) ?? "", row.GetFieldValue<DateTimeOffset>(6), row.GetFieldValue<DateTimeOffset>(7), row.GetInt64(8))
         {
@@ -432,6 +439,8 @@ internal static partial class WorkstationActivityReader
             DriveType = Clean(row, 12),
             LogonType = Clean(row, 18), DeviceId = Clean(row, 19), DeviceClass = Clean(row, 20),
             GroupSid = Clean(row, 21), TargetDomain = Clean(row, 22),
+            SourceWorkstation = logonDetails ? Clean(row, 23) : null,
+            FailureStatus = logonDetails ? WorkstationEventDetails.FailureCode(Clean(row, 24), Clean(row, 25)) : null,
         };
 
     private static string? Clean(JsonObject row, string field) =>

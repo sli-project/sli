@@ -79,7 +79,8 @@ export function stationRows(items: Row[]): Station[] {
 export type StationEvent = {
   key: string; id: string | null; code: string | null; title: string | null; first: string | null; last: string | null;
   count: number | null; group: boolean; expandable: boolean; account: string | null; initiator: string | null;
-  computer: string | null; address: string | null; result: string | null; channel: string | null; logonType: string | null;
+  computer: string | null; source: string | null; sourceLocal: boolean; result: string | null; channel: string | null;
+  logonType: string | null; failureReason: string | null; failureStatus: string | null;
   imagePath: string | null; parentImagePath: string | null; commandLine: string | null;
   deviceName: string | null; deviceClass: string | null;
   findingId: string | null; severity: string | null; importance: StationSeverity | null; evidenceAvailable: boolean;
@@ -104,22 +105,28 @@ export function eventRows(items: Row[]): StationEvent[] {
     const group = row.journal_expandable === true || total !== null && total > 1 || Boolean(summary && day);
     const findingId = positiveId(row.journal_finding_id);
     const code = scalar(row.event_id), details = record(row.workstation_event);
+    const stationEvent = record(row.station_event);
     const process = code === "4688", device = code === "6416";
+    const account = sourceText(stationEvent.account ?? (row.station_event == null
+      ? (process ? details.account : null) ?? (record(messages.participant).code === "events.participant_unknown" ? null : row.participant)
+      : null));
+    const initiator = sourceText(process ? details.initiator : row.on_behalf);
     return { key, id, code,
       title: record(messages.title_text).code === "events.unknown_type" ? null : sourceText(row.title_text),
       first: timestamp(row.first_seen_utc) ?? time,
       last: timestamp(row.last_seen_utc) ?? time, count: total,
       group, expandable: row.journal_expandable === true,
-      account: (process ? sourceText(details.account) : null)
-        ?? (record(messages.participant).code === "events.participant_unknown" ? null : sourceText(row.participant)),
-      initiator: process ? sourceText(details.initiator) : sourceText(row.on_behalf),
-      computer: sourceText(row.journal_computer), address: sourceText(row.ip_address),
+      account: account?.trim().toUpperCase() === "S-1-0-0" ? null : account,
+      initiator: initiator?.trim().toUpperCase() === "S-1-0-0" || (row.station_event != null && initiator === account) ? null : initiator,
+      computer: sourceText(row.journal_computer), source: sourceText(stationEvent.source ?? (row.station_event == null ? row.ip_address : null)),
+      sourceLocal: stationEvent.source_local === true,
       imagePath: process ? sourceText(details.image_path) : null,
       parentImagePath: process ? sourceText(details.parent_image_path) : null,
       commandLine: process ? sourceText(details.command_line) : null,
       deviceName: device ? sourceText(details.device_name) : null,
       deviceClass: device ? sourceText(details.device_class) : null,
-      result: sourceText(row.journal_result), channel: sourceText(row.channel), logonType: scalar(row.logon_type),
+      result: sourceText(row.journal_result), channel: sourceText(row.channel), logonType: scalar(stationEvent.logon_type),
+      failureReason: sourceText(stationEvent.failure_reason), failureStatus: sourceText(stationEvent.failure_status),
       findingId, severity: findingId && ["critical", "high", "medium", "low"].includes(String(row.journal_severity)) ? String(row.journal_severity) : null,
       importance: STATION_SEVERITIES.find(severity => severity === row.station_importance) ?? null,
       evidenceAvailable: row.journal_evidence_available === true && !group && id !== null,
@@ -136,6 +143,7 @@ export type StationFact = ActivityInterval & {
     | "security_log_cleared" | "new_program" | "new_usb_storage" | "logon_failure_burst" | "remote_logon"
     | "service_installed" | "local_account_created";
   severity: StationSeverity; object: string | null; count: number; key?: string; programs?: string[] | null;
+  logon?: { source?: string | null; source_local?: boolean; logon_type?: string | null; result: "success" | "failure"; failure_reason?: string | null } | null;
 };
 export type StationProgram = ActivityInterval & { name: string; path: string; paths?: string[]; writable: boolean; count: number; users: string[]; severity?: StationSeverity | null };
 export type StationLogon = { account: string | null; type: string | null; first?: string; last: string; count: number; failures: number; sources?: string[]; failure_key?: string | null };

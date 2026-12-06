@@ -15,6 +15,8 @@ internal sealed record StationObservation(long? Id, string? SummaryKey, int Code
     internal string? AccountSid { get; init; }
     internal string? ProcessUser { get; init; }
     internal string? Source { get; init; }
+    internal string? SourceWorkstation { get; init; }
+    internal uint? FailureStatus { get; init; }
     internal string? LogonType { get; init; }
     internal string? DeviceId { get; init; }
     internal string? DeviceClass { get; init; }
@@ -26,7 +28,9 @@ internal sealed record StationFact(string Fact, string Severity, string? Object,
 {
     public string? Key { get; init; }
     public string[]? Programs { get; init; }
+    internal StationFactLogon? Logon { get; init; }
 }
+internal sealed record StationFactLogon(string? Source, bool SourceLocal, string? LogonType, string Result, uint? FailureStatus);
 internal sealed record StationProgram(string Name, string Path, bool Writable, DateTimeOffset First, DateTimeOffset Last, long Count, string[] Users, string? Severity)
 {
     public string[] Paths { get; init; } = [];
@@ -57,7 +61,18 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
     internal int Priority(long? id, string? summaryKey) => importance.GetValueOrDefault((id, summaryKey));
     internal string? Importance(long? id, string? summaryKey) => Severity(Priority(id, summaryKey));
     internal static string? Severity(int priority) => priority switch { High => "high", Medium => "medium", Low => "low", _ => null };
-    internal JsonNode ToJson() => JsonSerializer.SerializeToNode(new { Notable, Programs, Logons, Devices }, Json)!;
+    internal JsonNode ToJson(bool english = false)
+    {
+        var result = JsonSerializer.SerializeToNode(new { Notable, Programs, Logons, Devices }, Json)!;
+        for (int i = 0; i < Notable.Length; i++)
+            if (Notable[i].Logon is { } logon)
+                result["notable"]![i]!["logon"] = JsonSerializer.SerializeToNode(new
+                {
+                    logon.Source, logon.SourceLocal, logon.LogonType, logon.Result,
+                    FailureReason = WorkstationEventDetails.FailureReason(logon.FailureStatus, english)
+                }, Json);
+        return result;
+    }
 
     internal static WorkstationActivity Rank(IEnumerable<StationObservation> observations, DateTimeOffset from, DateTimeOffset to, string host)
     {
@@ -74,14 +89,37 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
         var facts = new Dictionary<(string Fact, int Priority, string? Key), StationFact>();
         var evidencePaths = new Dictionary<(string Fact, int Priority, string? Key), HashSet<string>>();
         var importance = new Dictionary<(long?, string?), int>();
+        StationFactLogon Logon(StationObservation row, string result)
+        {
+            var workstation = row.SourceWorkstation;
+            var (source, local) = WorkstationEventDetails.Source(Names.Equals(row.Source, workstation) ? null : row.Source,
+                workstation, host);
+            return new(source, local, row.LogonType, result, row.FailureStatus);
+        }
         void Flag(StationObservation row, string fact, int priority, string? value, string? key = null, string? path = null)
         {
             var identity = (fact, priority, (key ?? value)?.ToUpperInvariant());
+            var logon = fact switch
+            {
+                "remote_logon" => Logon(row, "success"),
+                "logon_failure_burst" => Logon(row, "failure"),
+                _ => null
+            };
             if (facts.TryGetValue(identity, out var old))
+            {
+                if (old.Logon is { } previous && logon is not null)
+                    logon = logon with
+                    {
+                        Source = Names.Equals(previous.Source, logon.Source) ? previous.Source : null,
+                        SourceLocal = previous.SourceLocal && logon.SourceLocal,
+                        LogonType = previous.LogonType == logon.LogonType ? logon.LogonType : null,
+                        FailureStatus = previous.FailureStatus == logon.FailureStatus ? logon.FailureStatus : null
+                    };
                 facts[identity] = old with { First = row.First < old.First ? row.First : old.First,
-                    Last = row.Last > old.Last ? row.Last : old.Last, Count = old.Count + row.Count };
+                    Last = row.Last > old.Last ? row.Last : old.Last, Count = old.Count + row.Count, Logon = logon };
+            }
             else
-                facts.Add(identity, new(fact, Severity(priority)!, value, row.First, row.Last, row.Count));
+                facts.Add(identity, new(fact, Severity(priority)!, value, row.First, row.Last, row.Count) { Logon = logon });
             if (path is not null)
             {
                 if (!evidencePaths.TryGetValue(identity, out var paths)) evidencePaths.Add(identity, paths = new(Names));

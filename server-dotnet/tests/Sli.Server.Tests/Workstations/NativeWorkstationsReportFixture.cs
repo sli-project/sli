@@ -76,7 +76,8 @@ internal static class NativeWorkstationsReportFixture
         var failedLogon = (JsonObject)security.DeepClone();
         failedLogon["$principals"] = new JsonObject
         {
-            ["TargetUserName"] = "user", ["TargetDomainName"] = "EXAMPLE",
+            ["TargetUserSid"] = "S-1-0-0", ["TargetUserName"] = "user", ["TargetDomainName"] = "EXAMPLE",
+            ["IpAddress"] = "192.0.2.41", ["WorkstationName"] = "OTHER",
             ["SubjectUserName"] = "operator", ["SubjectDomainName"] = "EXAMPLE"
         };
         var service = Method("System", "Service Control Manager", Source.ToString("D"));
@@ -128,8 +129,8 @@ internal static class NativeWorkstationsReportFixture
             insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
                 values(@event,@now-interval '5 minutes',7045,@domain,'EXAMPLE\operator',null,null,@host,@service,'{}',
                     '{"ServiceName":"Workspace service","ImagePath":"C:\\Program Files\\Workspace\\service.exe"}'),
-                    (@event+1,@repeat_window+interval '1 minute',4625,@domain,'EXAMPLE\operator','EXAMPLE\user','192.0.2.41',@host,@failed_logon,'{"Status":"0xc000006d"}','{"LogonType":"3"}'),
-                    (@event+2,@repeat_window+interval '2 minutes',4625,@domain,'EXAMPLE\operator','EXAMPLE\user','192.0.2.41',@host,@failed_logon,'{"Status":"0xc000006d"}','{"LogonType":"3"}'),
+                    (@event+1,@repeat_window+interval '1 minute',4625,@domain,'S-1-0-0','EXAMPLE\user','192.0.2.41',@host,@failed_logon,'{}','{"LogonType":"3","Status":"0xc000006d","SubStatus":"0xc000006a","AuthenticationPackageName":"Negotiate"}'),
+                    (@event+2,@repeat_window+interval '2 minutes',4625,@domain,'S-1-0-0','EXAMPLE\user','192.0.2.41',@host,@failed_logon,'{}','{"LogonType":"3","Status":"0xc000006d","SubStatus":"0xc000006a","AuthenticationPackageName":"Negotiate"}'),
                     (@event+3,@now-interval '2 minutes',7045,@domain,'OTHER-SOURCE',null,null,@host,@other,'{}','{}'),
                     (@event+4,@repeat_window+interval '4 minutes 1 second',4688,@domain,@sid,null,null,@host,@process,'{}',@process_fields),
                     (@event+5,@repeat_window+interval '4 minutes 12 seconds',4688,@domain,@sid,null,null,@host,@process,'{}',@process_fields),

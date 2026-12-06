@@ -324,7 +324,8 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         var detail = new JsonObject
         {
             ["station"] = station.DeepClone(), ["events"] = events, ["hardware"] = hardware,
-            ["activity"] = part != "events" && Ws.Text(events, "state") is "ok" or "empty" ? activity?.ToJson() : null,
+            ["activity"] = part != "events" && Ws.Text(events, "state") is "ok" or "empty"
+                ? activity?.ToJson(DomainHttp.SelectEnglish(c.Language)) : null,
             ["related"] = new JsonObject
             {
                 ["journal"] = new JsonObject

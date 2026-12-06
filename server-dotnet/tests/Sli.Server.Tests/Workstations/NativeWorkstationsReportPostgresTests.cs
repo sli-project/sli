@@ -311,7 +311,10 @@ public sealed class NativeWorkstationsReportPostgresTests
         foreach (string unavailable in new[] { "online", "defender_state", "process_count", "usb_count", "ip_address" })
             Assert.Null(station[unavailable]);
         var events = body["detail"]!["events"]!;
-        Assert.Equal("ok", events["state"]!.ToString());
+        if (events.Text("state") != "ok")
+            TestContext.Current.TestOutputHelper!.WriteLine(string.Join('\n', (await fixture.Pg.DiagnosticsAsync(ct)).Split('\n')
+                .Where(line => line.Contains("ERROR:", StringComparison.Ordinal)).TakeLast(3)));
+        Assert.True(events.Text("state") == "ok", events.ToJsonString());
         Assert.Equal(46L, events["journal_event_count"]!.GetValue<long>());
         var rows = events["items"]!.AsArray();
         Assert.Equal(8, rows.Count);
@@ -328,6 +331,12 @@ public sealed class NativeWorkstationsReportPostgresTests
         var repeated = Assert.Single(rows, row => row!["event_id"]!.GetValue<int>() == 4625 && row["journal_expandable"]?.GetValue<bool>() == true)!;
         Assert.Equal(2L, repeated["event_count"]!.GetValue<long>());
         Assert.False(repeated["journal_evidence_available"]!.GetValue<bool>());
+        var repeatedDetails = repeated["station_event"]!;
+        Assert.Equal(@"EXAMPLE\user", repeatedDetails.Text("account"));
+        Assert.Equal("192.0.2.41", repeatedDetails.Text("source"));
+        Assert.Equal("3", repeatedDetails.Text("logon_type"));
+        Assert.Equal("неверный пароль", repeatedDetails.Text("failure_reason"));
+        Assert.Equal("success", daily.Text("journal_result"));
         var processes = rows.Where(row => row!["event_id"]!.GetValue<int>() == 4688).ToArray();
         Assert.Equal(4, processes.Length);
         var starts = Assert.Single(processes, row => row!["journal_expandable"]!.GetValue<bool>())!;
@@ -341,6 +350,8 @@ public sealed class NativeWorkstationsReportPostgresTests
         Assert.Single(processes, row => row!["workstation_event"]!["command_line"] is null);
         var resolved = Assert.Single(processes, row => row!["id"]!.GetValue<long>() == NativeWorkstationsReportFixture.ExactEvent + 9);
         Assert.EndsWith(@"\directory-user", resolved!["workstation_event"].Text("account"), StringComparison.Ordinal);
+        Assert.Equal(@"WS-WORKSPACE-001\user", resolved["station_event"].Text("account"));
+        Assert.Null(resolved["station_event"]!["logon_type"]);
         Assert.Equal(@"WS-WORKSPACE-001\user", resolved["workstation_event"].Text("initiator"));
         var device = Assert.Single(rows, row => row!["event_id"]!.GetValue<int>() == 6416)!["workstation_event"]!;
         Assert.Equal("DiskDrive", device.Text("device_class"));
@@ -374,6 +385,10 @@ public sealed class NativeWorkstationsReportPostgresTests
         Assert.Equal("low", exact.Text("station_importance"));
         Assert.Equal("medium", daily.Text("station_importance"));
         Assert.Equal("medium", Assert.Single(rows, row => row!["event_id"]!.GetValue<int>() == 6416).Text("station_importance"));
+        var importantLogon = Assert.Single(activity["notable"]!.AsArray(), row => row.Text("fact") == "remote_logon")!["logon"]!;
+        Assert.Equal("192.0.2.41", importantLogon.Text("source"));
+        Assert.Equal("10", importantLogon.Text("logon_type"));
+        Assert.Equal("success", importantLogon.Text("result"));
         Assert.DoesNotContain("OTHER-SOURCE", activity.ToJsonString());
 
         var programPage = await Get(detailPath + "&event_limit=2&program="
@@ -422,6 +437,53 @@ public sealed class NativeWorkstationsReportPostgresTests
                 Assert.EndsWith(@"\editor.exe", row!["workstation_event"].Text("image_path"), StringComparison.Ordinal);
                 Assert.Null(row["workstation_event"]!["command_line"]);
             });
+
+        // The compact events route reads the same principal/fields shape as the retained hot rows.
+        await using (var addLogons = new NpgsqlCommand("""
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+            select e.event_id+v.ordinal,e.time_created_utc+v.ordinal*interval '1 second',v.kind,
+                e.domain_id,'S-1-0-0',null,null,e.computer,
+                jsonb_set(e.method,'{$principals}',jsonb_build_object('TargetUserSid',v.sid,'TargetUserName',v.name,
+                    'TargetDomainName','example-ПК','SubjectUserName','operator','WorkstationName',split_part(e.computer,'.',1),'IpAddress',null)),
+                '{}'::jsonb,jsonb_strip_nulls(jsonb_build_object('LogonType','2','Status','0xc000006d','SubStatus',v.substatus,
+                    'AuthenticationPackageName','Negotiate'))
+            from event_cold_facts e cross join (values
+                (20,4625,'S-1-0-0','example-user','0xc000006a'),
+                (21,4625,'S-1-0-0','disabled-user','0xc0000072'),
+                (22,4624,'S-1-0-0','example-user',null),
+                (23,4625,'S-1-5-21-100000001-200000002-300000003-4040',null,'0xc0000022')
+            ) v(ordinal,kind,sid,name,substatus) where e.event_id=@base_event
+            """, owner))
+        {
+            addLogons.Parameters.AddWithValue("base_event", NativeWorkstationsReportFixture.ExactEvent + 1);
+            Assert.Equal(4, await addLogons.ExecuteNonQueryAsync(ct));
+        }
+        var readable = (await Get(detailPath + "&detail_part=events&event_limit=200"))["detail"]!["events"]!["items"]!.AsArray()
+            .OfType<JsonObject>().ToArray();
+        JsonNode Readable(string account, int code = 4625)
+        {
+            var matches = readable.Where(row => row.Number("event_id") == code && row["station_event"].Text("account") == account).ToArray();
+            if (matches.Length != 1)
+                Assert.Fail($"Expected one {code} for {account}. Observed "
+                    + string.Join(", ", readable.Select(row => $"{row["event_id"]}/{row["station_event"].Text("account")}")));
+            return matches[0];
+        }
+        var local = Readable(@"example-ПК\example-user")["station_event"]!;
+        Assert.Equal(@"example-ПК\example-user", local.Text("account"));
+        Assert.True(local["source_local"]!.GetValue<bool>());
+        Assert.Equal("2", local.Text("logon_type"));
+        Assert.Equal("неверный пароль", local.Text("failure_reason"));
+        Assert.Equal("учётная запись отключена", Readable(@"example-ПК\disabled-user")["station_event"].Text("failure_reason"));
+        Assert.Equal("success", Readable(@"example-ПК\example-user", 4624).Text("journal_result"));
+        var sidOnly = Readable("S-1-5-21-100000001-200000002-300000003-4040")["station_event"]!;
+        Assert.Equal("S-1-5-21-100000001-200000002-300000003-4040", sidOnly.Text("account"));
+        Assert.Equal("0xC0000022", sidOnly.Text("failure_status"));
+        Assert.Null(sidOnly["failure_reason"]);
+        host.Client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("en");
+        var english = (await Get(detailPath + "&detail_part=events&event_limit=200"))["detail"]!["events"]!["items"]!.AsArray();
+        Assert.Contains(english, row => row!["station_event"].Text("failure_reason") == "incorrect password");
+        host.Client.DefaultRequestHeaders.AcceptLanguage.Clear();
+
         Authorize(WorkstationWorkspaceTests.AuthorizedFacts(journal: false));
         var stationOnly = await Get(detailPath);
         Assert.Equal("denied", stationOnly["detail"]!["events"]!["state"]!.ToString());

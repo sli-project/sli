@@ -331,6 +331,32 @@ internal static partial class JournalPage
                     'device_class',left(coalesce(event.fields->>'ClassName',event.fields->>'ClassId'),512))) end
             end
             """ : "null::jsonb";
+        string stationEvent = stationActivity && security ? $$"""
+            jsonb_strip_nulls(jsonb_build_object(
+                'account',{{(accounts ? """
+                    left(case when native.native_code in (4624,4625,4634,4647,4648,4672)
+                        then coalesce(principals.target_name,principals.target_sid,
+                            case when principals.target ~* '^S-1-[0-9]+(-[0-9]+)+$'
+                                or strpos(principals.target,chr(92))>0 or strpos(principals.target,'@')>0 then principals.target end,
+                            case when principals.subject_name is null and principals.subject_sid is null
+                                and principals.actor ~* '^S-1-[0-9]+(-[0-9]+)+$' then principals.actor end)
+                        else coalesce(principals.subject_name,principals.subject_sid,principals.actor)
+                    end,256)
+                    """ : "null::text")}},
+                'workstation',{{(accounts ? """
+                    left(coalesce(source_fields.workstation,
+                        nullif(nullif(nullif(btrim(event.fields->>'WorkstationName'),''),'-'),'—')),256)
+                    """ : "null::text")}},
+                'address',{{(accounts ? $"coalesce({AddressValue("inputs.ip", "btrim(event.fields->>'IpAddress')", "inputs.client", "inputs.network")},address.value)" : "null::text")}},
+                'recorder',{{(accounts ? "left(coalesce(nullif(server.hostname,''),origin.computer),256)" : "null::text")}},
+                'logon_type',case when event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing'
+                    and event.event_id in (4624,4625,4634,4647,4648,4672)
+                    then left(coalesce(nullif(btrim(event.fields->>'LogonType'),''),event.outcome->>'LogonType',event.method->>'LogonType'),8) end,
+                'status',case when event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing' and event.event_id=4625
+                    then left(coalesce(nullif(btrim(event.fields->>'Status'),''),event.outcome->>'Status'),16) end,
+                'substatus',case when event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing' and event.event_id=4625
+                    then left(coalesce(nullif(btrim(event.fields->>'SubStatus'),''),event.outcome->>'SubStatus'),16) end))
+            """ : "null::jsonb";
         // Keep recorded execution details in the group key without returning them to the card.
         string earlierProcessContext = accounts && options.Before.HasValue ? """
             case when event.event_id=4688 and event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing'
@@ -379,6 +405,7 @@ internal static partial class JournalPage
                            when 4672 then event.fields->>'SubjectLogonId'
                            end from '^0[xX]([0-9a-fA-F]+)$')),'0'),'') as logon_session,
                        {category} as journal_category,{outcome} as journal_result,{workstationFields} as workstation_event,
+                       {stationEvent} as station_event,
                        {earlierProcessContext} as journal_process_context,
                        ({(pairActions ? searchMatch : "true")}) is true as journal_search_match
                 {ScopedSource(name)}
@@ -926,6 +953,8 @@ internal static partial class JournalPage
                 workstationDetails["stored_account"] = storedRow["journal_account"]?.DeepClone();
                 item["_workstation_event"] = workstationDetails;
             }
+            if (storedRow["station_event"] is JsonObject stationDetails)
+                item["_station_event"] = stationDetails.DeepClone();
             if (identity && security && technical)
             {
                 item["_journal_origin"] = new JsonObject
@@ -1377,7 +1406,12 @@ internal static partial class JournalPage
                              server_id::text,{Fold("journal_computer")},
                              case when pairs.privileged then 'privileged' else event_id::text end,
                              {Fold("coalesce(journal_account_sid,journal_account)")},
-                             coalesce(journal_address,pairs.companion_address),journal_logon_type,journal_result,journal_status,journal_substatus]
+                             coalesce(journal_address,pairs.companion_address),journal_logon_type,journal_result,journal_status,journal_substatus
+                             {(workstation ? """
+                             ,lower(station_event->>'account'),station_event->>'address',
+                             case when station_event->>'address' in ('127.0.0.1','::1') then lower(station_event->>'workstation') end,
+                             station_event->>'logon_type',lower(station_event->>'status'),lower(station_event->>'substatus')
+                             """ : "")}]
                        when id is not null and nullif(journal_service_name,'') is not null
                         and journal_service_change<>jsonb_build_object()::text
                    then array[(floor(extract(epoch from time_created_utc)/600))::text,domain_id::text,
