@@ -87,7 +87,7 @@ internal static class ReportFixture
         public HttpClient Client => client; public Reader Reader => reader; public FactsRepo Facts => facts; public Auth Auth => auth;
         public async ValueTask DisposeAsync() { client.Dispose(); await host.StopAsync(); host.Dispose(); }
     }
-    internal static async Task<Host> Start(AccessFacts? facts = null, ReportDefinition? definition = null, IReportCatalogProvider? catalog = null, bool withReader = true, Reader? suppliedReader = null, Metadata? metadata = null, IReportV2Reader? nativeReader = null, ILoggerProvider? logger = null, bool workstationRoutes = false)
+    internal static async Task<Host> Start(AccessFacts? facts = null, ReportDefinition? definition = null, IReportCatalogProvider? catalog = null, bool withReader = true, Reader? suppliedReader = null, Metadata? metadata = null, IReportV2Reader? nativeReader = null, ILoggerProvider? logger = null, bool workstationRoutes = false, Sli.Server.Infrastructure.IPostgresConnectionFactory? connections = null)
     {
         var repo=new FactsRepo(facts??Facts()); var reader=suppliedReader??new Reader(); var auth=new Auth {Role=repo.Value.Role};
         var config=new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>{{"Sli:AuthRequired","true"}}).Build();
@@ -97,6 +97,7 @@ internal static class ReportFixture
             if (logger is not null) services.AddSingleton(logger);
             services.AddSingleton(new AuthRequestPolicy(config)); services.AddSingleton(new TransportGate(config));
             services.AddSingleton<IPrincipalAuthenticator>(auth); services.AddSingleton<IAccessFactsRepository>(repo);
+            if (connections is not null) services.AddSingleton(connections);
             services.AddSingleton<IReportDefinitionRegistry>(new Definitions(definition??Definition()));
             services.AddSingleton<IReportCatalogProvider>(catalog??new ReportRuleCatalog(new PluginGenerationReader(null)));
             services.AddSingleton<IReportV2Metadata>(metadata??new Metadata());
