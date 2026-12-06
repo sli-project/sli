@@ -5,6 +5,7 @@ using System.Net;
 using Sli.Server.Access;
 using Sli.Server.Access.Administration;
 using Sli.Server.Ad;
+using Sli.Server.Domains;
 using Sli.Server.Semantic;
 using Sli.Server.Storage.EventReports;
 using Sli.Server.Entities;
@@ -121,6 +122,10 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
                 row.Remove("_journal_failed_logon_finding");
                 var workstationEvent = row["_workstation_event"] as JsonObject;
                 row.Remove("_workstation_event");
+                var stationDetails = row["_station_event"] as JsonObject;
+                row.Remove("_station_event");
+                if (stationDetails is { } details)
+                    row["station_event"] = WorkstationEventDetails.Present(details, DomainHttp.SelectEnglish(c.Language));
                 if (workstationEvent is not null && Integer(row["event_id"], out long workstationCode))
                     row["workstation_event"] = PresentWorkstationEvent(row, workstationEvent, workstationCode, false);
                 var members = row["_journal_members"] as JsonArray;
@@ -150,6 +155,9 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
                     || !Integer(origin["domain_id"], out long domain) || !Integer(origin["server_id"], out long server)) continue;
                 var ids = new HashSet<long>();
                 bool exact = CanReadExact(domain, server, identity.Channel);
+                if (exact && journal.SourcePlugin == "sli.workstations" && domain == journal.Domain
+                    && row["station_event"] is JsonObject stationEvent && stationEvent.Text("account").StartsWith("S-1-", StringComparison.OrdinalIgnoreCase))
+                    workstationAccounts.Add((stationEvent, stationEvent.Text("account")));
                 if (exact && workstationEvent is not null)
                 {
                     var presented = PresentWorkstationEvent(row, workstationEvent, identity.EventId, true);

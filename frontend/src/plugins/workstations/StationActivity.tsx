@@ -47,6 +47,17 @@ export function deviceClassLabel(value: string | null) {
     ? t(`workstations.activity.device_${deviceClasses[key as keyof typeof deviceClasses]}`) : value ?? "—";
 }
 const logonTypes = ["2", "3", "4", "5", "7", "8", "9", "10", "11", "12", "13"] as const;
+export function stationLogonTypeLabel(value: string | null) {
+  const type = logonTypes.find(code => code === value);
+  if (type === "8" || type === "10") return t(`workstations.workspace.logon_type_${type}`);
+  return type ? t(`reports.v2.events.journal.logon_type.${type}`) : null;
+}
+
+export function EventResult({ value, reason }: { value: string | null; reason?: string | null }) {
+  return value === "success" || value === "failure" ? <span className="sli-ds-result" data-result={value}>
+    {value === "failure" && reason ? t("workstations.workspace.failure_reason", { reason })
+      : t(`reports.v2.events.journal.result.${value}`)}</span> : <>—</>;
+}
 const labelledCount = (count: number, kind: "observations" | "failed") => {
   const form = plural(count, { one: "one", few: "few", many: "many", other: "many" }) as "one" | "few" | "many";
   return t(`workstations.activity.${kind}_${form}`, { count: formatNumber(count) });
@@ -79,18 +90,35 @@ export function ActivityTable({ tab, activity, hardware = [], search, timeZone, 
       const rows = [...facts, ...hardware.map(row => ({ ...row, name: row.object, action: "hardware" as const, paths: [] as string[] }))].sort((a, b) => STATION_SEVERITIES.indexOf(a.severity) - STATION_SEVERITIES.indexOf(b.severity)
         || Date.parse(b.last) - Date.parse(a.last));
       const selected = rows.find(row => row.id === expanded);
+      const logon = (row: (typeof rows)[number]) => "logon" in row ? row.logon : null;
+      const logonSource = (row: (typeof rows)[number]) => logon(row)?.source_local
+        ? t("workstations.workspace.source_local") : sourceText(logon(row)?.source);
+      const selectedLogon = selected ? logon(selected) : null;
       const action = selected?.action === "service_installed"
         ? selected.name && t("workstations.activity.action_service_installed", { service: selected.name, time: time(selected.last) })
         : selected && t(`workstations.activity.action_${selected.action}`);
       const toggle = (id: string) => setExpanded(current => current === id ? null : id);
       const expand = (id: string, label: string) => <Button variant="ghost" aria-expanded={expanded === id}
         onClick={event => { event.stopPropagation(); toggle(id); }}>{label}</Button>;
+      const logonColumns: TableColumn<(typeof rows)[number]>[] = rows.some(row => logon(row)) ? [
+        { key: "account", label: t("workstations.workspace.account"), width: "16%",
+          render: row => logon(row) && row.name ? expand(row.id, row.name) : "—" },
+        { key: "source", label: t("workstations.workspace.source"), value: row => logonSource(row) ?? "—" },
+        { key: "logon_type", label: t("workstations.workspace.logon_type"), width: "11%",
+          value: row => stationLogonTypeLabel(logon(row)?.logon_type ?? null) ?? "—" },
+        { key: "result", label: t("workstations.workspace.result"), width: "16%", render: row =>
+          <EventResult value={logon(row)?.result ?? null} reason={sourceText(logon(row)?.failure_reason)}/> },
+      ] : [];
       return <div className={selected ? "sli-ds-report__side" : undefined} data-size={selected ? "standard" : undefined}>
         <div className="sli-ds-report__list"><DataTable {...common} rows={rows} rowKey={row => row.id}
           selectedKey={expanded} onRowClick={row => toggle(row.id)} columns={[
-        { key: "importance", label: t("workstations.activity.importance"), width: "11%", render: row => <SeverityBadge severity={row.severity}/> },
-        { key: "fact", label: t("workstations.activity.fact"), render: row => row.name ? row.title : expand(row.id, row.title) },
-        { key: "object", label: t("workstations.activity.object"), render: row => row.name ? expand(row.id, row.name) : null },
+        { key: "importance", label: t("workstations.activity.importance"), width: logonColumns.length ? "8%" : "11%",
+          render: row => <SeverityBadge severity={row.severity}/> },
+        { key: "fact", label: t("workstations.activity.fact"), width: logonColumns.length ? "16%" : undefined,
+          render: row => row.name ? row.title : expand(row.id, row.title) },
+        ...(rows.some(row => !logon(row)) ? [{ key: "object", label: t("workstations.activity.object"),
+          render: (row: (typeof rows)[number]) => !logon(row) && row.name ? expand(row.id, row.name) : null }] : []),
+        ...logonColumns,
         ...interval,
         { key: "count", label: t("workstations.workspace.observations"), width: "10%", align: "end",
           render: row => labelledCount(row.count, "observations") },
@@ -98,6 +126,11 @@ export function ActivityTable({ tab, activity, hardware = [], search, timeZone, 
         {selected ? <DetailDrawer open inline inlineDialog title={selected.title} subtitle={selected.name}
           onClose={() => setExpanded(null)}>
           <FactList facts={[
+            ...(selectedLogon ? [
+              { label: t("workstations.workspace.source"), value: logonSource(selected) ?? "—" },
+              { label: t("workstations.workspace.logon_type"), value: stationLogonTypeLabel(selectedLogon.logon_type ?? null) ?? "—" },
+              { label: t("workstations.workspace.result"), value: <EventResult value={selectedLogon.result} reason={sourceText(selectedLogon.failure_reason)}/> },
+            ] : []),
             ...(selected.paths.length ? [{ label: t("workstations.activity.paths"), value:
               <ul>{[...new Set(selected.paths)].map(path => <li key={path} className="sli-workstations__path">{path}</li>)}</ul> }] : []),
             ...(selected.changes.length ? [{ label: t("workstations.hardware.history"), value:

@@ -59,6 +59,7 @@ internal static partial class JournalPage
         bool accounts = security && fields.Contains("subject_user_name") && fields.Contains("target_user_name");
         bool workstation = technical && options.SourcePlugin == "sli.workstations";
         bool stationActivity = workstation && options.ServerId is not null;
+        bool stationDetails = stationActivity && security;
         bool canGroup = (identity || stationActivity) && accounts && technical;
         if (options.Finding is not null && !canGroup) throw new ReportException("report_field_access_denied", 403);
         bool groupRepeats = canGroup && options.Before is null
@@ -256,6 +257,12 @@ internal static partial class JournalPage
                 ? $"and c.finding_id={sql.Parameter(linked.Id)} and (c.server_id::text||':Security')=any({sql.Parameter(linked.Origins)})" : "";
             sources = [..sources, EntityShortSql.FailedLogonCounts(from, to, onlyFinding, indexedSearch)];
         }
+        // The hot copy has the same storage key as its cold fact. Bound the
+        // station probe to this window so PostgreSQL prunes the hot partitions.
+        if (stationPage && findingSource is null)
+            sources = sources.Select(part => part.Replace("hot.event_id=h.event_id and hot.time_created_utc>=",
+                $"hot.event_id=h.event_id and hot.time_created_utc=h.time_created_utc and hot.time_created_utc>={from} and hot.time_created_utc<{to} and hot.time_created_utc>=",
+                StringComparison.Ordinal)).ToArray();
         string source = string.Join("\nunion all\n", sources.Select(part => $"({part})"));
         string where = scope + (sql.Predicates.Count == 0 ? "" :
             (scope.Length > 0 ? " and " : " where ") + string.Join(" and ", sql.Predicates.Select(p => "(" + p + ")")));
@@ -331,6 +338,33 @@ internal static partial class JournalPage
                     'device_class',left(coalesce(event.fields->>'ClassName',event.fields->>'ClassId'),512))) end
             end
             """ : "null::jsonb";
+        string stationCode = accounts ? "native.native_code" : """
+            case when event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing' then event.event_id end
+            """;
+        string stationFields = stationDetails ? $$"""
+            ,{{(accounts ? """
+                left(case when native.native_code in (4624,4625,4634,4647,4648,4672)
+                    then coalesce(principals.target_name,principals.target_sid,
+                        case when principals.target ~* '^S-1-[0-9]+(-[0-9]+)+$'
+                            or strpos(principals.target,chr(92))>0 or strpos(principals.target,'@')>0 then principals.target end,
+                        case when principals.subject_name is null and principals.subject_sid is null
+                            and principals.actor ~* '^S-1-[0-9]+(-[0-9]+)+$' then principals.actor end)
+                    else coalesce(principals.subject_name,principals.subject_sid,principals.actor)
+                end,256)
+                """ : "null::text")}} as station_account,
+            {{(accounts ? """
+                left(coalesce(source_fields.workstation,
+                    nullif(nullif(nullif(btrim(event.fields->>'WorkstationName'),''),'-'),'—')),256)
+                """ : "null::text")}} as station_workstation,
+            {{(accounts ? "coalesce(address.recorded,address.value)" : "null::text")}} as station_address,
+            {{(accounts ? "left(coalesce(nullif(server.hostname,''),origin.computer),256)" : "null::text")}} as station_recorder,
+            case when {{stationCode}} in (4624,4625,4634,4647,4648,4672)
+                then left(coalesce(nullif(btrim(event.fields->>'LogonType'),''),event.outcome->>'LogonType',event.method->>'LogonType'),8) end as station_logon_type,
+            case when {{stationCode}}=4625
+                then left(coalesce(nullif(btrim(event.fields->>'Status'),''),event.outcome->>'Status'),16) end as station_status,
+            case when {{stationCode}}=4625
+                then left(coalesce(nullif(btrim(event.fields->>'SubStatus'),''),event.outcome->>'SubStatus'),16) end as station_substatus
+            """ : "";
         // Keep recorded execution details in the group key without returning them to the card.
         string earlierProcessContext = accounts && options.Before.HasValue ? """
             case when event.event_id=4688 and event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing'
@@ -381,10 +415,11 @@ internal static partial class JournalPage
                        {category} as journal_category,{outcome} as journal_result,{workstationFields} as workstation_event,
                        {earlierProcessContext} as journal_process_context,
                        ({(pairActions ? searchMatch : "true")}) is true as journal_search_match
+                       {stationFields}
                 {ScopedSource(name)}
                 cross join lateral (select coalesce(nullif(event.computer,''),server.hostname) as computer) origin
                 {SubjectJoin(accounts, workstation)}
-                {ConnectionJoin(accounts)}
+                {ConnectionJoin(accounts, stationDetails)}
                 {rowFilter}
             """;
         string statement = $"""
@@ -926,6 +961,13 @@ internal static partial class JournalPage
                 workstationDetails["stored_account"] = storedRow["journal_account"]?.DeepClone();
                 item["_workstation_event"] = workstationDetails;
             }
+            if (stationDetails)
+            {
+                var stationEvent = new JsonObject();
+                foreach (string field in new[] { "account", "workstation", "address", "recorder", "logon_type", "status", "substatus" })
+                    if (storedRow["station_" + field] is { } value) stationEvent[field] = value.DeepClone();
+                item["_station_event"] = stationEvent;
+            }
             if (identity && security && technical)
             {
                 item["_journal_origin"] = new JsonObject
@@ -1377,7 +1419,12 @@ internal static partial class JournalPage
                              server_id::text,{Fold("journal_computer")},
                              case when pairs.privileged then 'privileged' else event_id::text end,
                              {Fold("coalesce(journal_account_sid,journal_account)")},
-                             coalesce(journal_address,pairs.companion_address),journal_logon_type,journal_result,journal_status,journal_substatus]
+                             coalesce(journal_address,pairs.companion_address),journal_logon_type,journal_result,journal_status,journal_substatus
+                             {(workstation ? """
+                             ,array[lower(station_account),station_address,
+                                 case when station_address in ('127.0.0.1','::1') then lower(station_workstation) end,
+                                 station_logon_type,lower(station_status),lower(station_substatus)]::text
+                             """ : "")}]
                        when id is not null and nullif(journal_service_name,'') is not null
                         and journal_service_change<>jsonb_build_object()::text
                    then array[(floor(extract(epoch from time_created_utc)/600))::text,domain_id::text,
@@ -1413,10 +1460,16 @@ internal static partial class JournalPage
             and pg_input_is_valid({{value}},'inet') then {{value}}::inet end
         """;
 
-    private static string ConnectionJoin(bool accounts) => LocalAccountJoin(accounts) + "\n" + (accounts ? $"""
+    private static string ConnectionJoin(bool accounts, bool stationDetails) => LocalAccountJoin(accounts) + "\n" + (accounts ? $"""
         {AddressInputs}
         cross join lateral (
-            select {AddressValue("inputs.ip", "inputs.client", "inputs.network", StoredAddressFallback)} as value offset 0
+            {(stationDetails ? $"""
+                select {AddressText($"coalesce(canonical.ip,{ValidatedAddress("inputs.client")},{ValidatedAddress("inputs.network")},{ValidatedAddress(StoredAddressFallback)})")} as value,
+                    case when canonical.ip is null then {AddressText(ValidatedAddress("btrim(event.fields->>'IpAddress')"))} end as recorded
+                from (select {ValidatedAddress("inputs.ip")} as ip offset 0) canonical offset 0
+                """ : $"""
+                select {AddressValue("inputs.ip", "inputs.client", "inputs.network", StoredAddressFallback)} as value offset 0
+                """)}
         ) address
         """ : """
         cross join lateral (select null::text as workstation) source_fields
@@ -1458,9 +1511,11 @@ internal static partial class JournalPage
              then inputs.stored end
         """;
 
-    private static string AddressValue(string ip, string client, string network, string stored) => $"""
-        regexp_replace(host(coalesce({ValidatedAddress(ip)},{ValidatedAddress(client)},{ValidatedAddress(network)},
-            {ValidatedAddress(stored)})),'^::ffff:([0-9.]+)$','\1')
+    private static string AddressValue(string ip, string client, string network, string stored) =>
+        AddressText($"coalesce({ValidatedAddress(ip)},{ValidatedAddress(client)},{ValidatedAddress(network)},{ValidatedAddress(stored)})");
+
+    private static string AddressText(string value) => $"""
+        regexp_replace(host({value}),'^::ffff:([0-9.]+)$','\1')
         """;
 
     private static string SubjectJoin(bool accounts, bool workstation)

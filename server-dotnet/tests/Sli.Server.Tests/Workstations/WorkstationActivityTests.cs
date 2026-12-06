@@ -17,6 +17,28 @@ public sealed class WorkstationActivityTests
         WorkstationActivity.Rank(rows, Start, Start.AddHours(1), "WS-EXAMPLE.example.test");
 
     [Fact]
+    public void Important_sign_in_group_displays_only_details_shared_by_every_event()
+    {
+        var attempts = Enumerable.Range(1, 10).Select(i => Event(4625, 0, i) with
+        {
+            Account = @"WS-EXAMPLE\example-user", LogonType = "2",
+            Source = i % 2 == 0 ? "::1" : null, SourceWorkstation = "ws-example", FailureStatus = 0xc000006a
+        }).ToArray();
+        var local = Read(attempts).ToJson()["notable"]![0]!["logon"]!;
+        Assert.True(local["source_local"]!.GetValue<bool>());
+        Assert.Equal("2", local["logon_type"]!.GetValue<string>());
+        Assert.Equal("неверный пароль", local["failure_reason"]!.GetValue<string>());
+
+        attempts[^1] = attempts[^1] with { Source = "192.0.2.5", LogonType = "3", FailureStatus = 0xc0000072 };
+        var mixed = Read(attempts).ToJson()["notable"]![0]!["logon"]!;
+        Assert.False(mixed["source_local"]!.GetValue<bool>());
+        Assert.Null(mixed["source"]);
+        Assert.Null(mixed["logon_type"]);
+        Assert.Null(mixed["failure_reason"]);
+        Assert.Equal("failure", mixed["result"]!.GetValue<string>());
+    }
+
+    [Fact]
     public void Verified_programs_in_installed_locations_have_no_severity_and_keep_the_first_seen_time()
     {
         const string path = @"C:\Users\example\AppData\Local\Programs\Example\editor.exe";
