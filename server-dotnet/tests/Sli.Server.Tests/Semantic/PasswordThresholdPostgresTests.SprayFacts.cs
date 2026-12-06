@@ -111,13 +111,13 @@ public sealed partial class PasswordThresholdPostgresTests
     }
 
     [Fact]
-    public async Task Migration_565_applies_after_the_564_install_boundary_and_can_be_rolled_back_and_reapplied()
+    public async Task Migration_565_applies_after_the_563_install_boundary_and_can_be_rolled_back_and_reapplied()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 564);
+        await fixture.StartAsync(ct, throughVersion: 563);
         await using var owner = await fixture.Pg.OpenAsync(ct);
-        int predecessor = MigrationDirectory.Read().Where(item => item.Version <= 564).Max(item => item.Version);
+        const int predecessor = 563;
         await using var latest = new NpgsqlCommand("select max(version) from public.schema_migrations", owner);
         Assert.Equal(predecessor, await latest.ExecuteScalarAsync(ct));
 

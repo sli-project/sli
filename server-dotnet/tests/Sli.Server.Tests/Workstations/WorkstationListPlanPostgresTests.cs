@@ -545,6 +545,20 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
         var activity = await Read("Station activity", "&detail_part=activity", 65000, 300000);
         Assert.Equal(270000L, activity["activity"]!["programs"]!.AsArray().Sum(row => row!.Number("count")));
         Assert.Equal(1, activity["station"]!.Number("high_count"));
+
+        // The oldest launch is outside the seven-day request's raw fallback.
+        // Project the retained day so that its first launch is still visible.
+        var oldestDay = DateOnly.FromDateTime(from.UtcDateTime);
+        await Ws.Exec(owner, "select public.register_short_event_partition524(@p0,'public.ws29_hot_0'::regclass)", ct, oldestDay);
+        bool completed = false;
+        for (int slice = 0; slice < 10 && !completed; slice++)
+        {
+            Assert.Equal(true, await Ws.Scalar(owner, "select public.backfill_workstation_program_day562(60)=@p0", ct, oldestDay));
+            completed = await Ws.Scalar(owner,
+                "select exists(select 1 from public.workstation_program_coverage562 where day=@p0)", ct, oldestDay) is true;
+        }
+        Assert.True(completed, "The oldest fixture day was not projected.");
+
         var recent = await Read("Seven days of activity with 23 prior days", "&detail_part=activity", 22000, 75000, to.AddDays(-7));
         var repeat = Assert.Single(recent["activity"]!["programs"]!.AsArray(), row => row.Text("name") == "repeat.exe")!;
         Assert.Equal(2, repeat["paths"]!.AsArray().Count);

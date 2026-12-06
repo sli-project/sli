@@ -53,22 +53,16 @@ internal static partial class WorkstationActivityReader
         return days.ToArray();
     }
 
-    private static string DetailColdDays(string filter) => $$"""
+    private const string DetailColdDays = """
         cold_days as materialized (
             select d::timestamp at time zone 'UTC' as starts_at, (d+1)::timestamp at time zone 'UTC' as ends_at
-            from unnest(@p4::date[]) as d where true {{filter}}
+            from unnest(@p4::date[]) as d
         )
         """;
 
-    private static string DetailColdFacts(string source, bool includeOlder, bool includeRecent, bool programs)
+    private static string DetailColdFacts(string source, bool includeOlder, bool includeRecent)
     {
-        string older = programs ? $$"""
-            select facts.* from raw_program_archive g cross join lateral (
-                {{source}} and h.time_created_utc<@p3
-                and h.time_created_utc>=lower(g.span) and h.time_created_utc<upper(g.span)
-                offset 0
-            ) facts
-            """ : source + " and h.time_created_utc<@p3";
+        string older = source + " and h.time_created_utc<@p3";
         if (!includeRecent) return older;
         return $$"""
         (
@@ -83,75 +77,65 @@ internal static partial class WorkstationActivityReader
         """;
     }
 
-    private static string DetailProgramHotFacts(string source) => $$"""
-        select launches.* from raw_program_days d cross join lateral (
-            {{source}}
-            and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at
-            offset 0
-        ) launches
+    private const string ProgramRawStart = """
+        greatest(date_trunc('day',@p1 at time zone 'UTC')-interval '1 day',
+                 date_trunc('day',@p2 at time zone 'UTC')-interval '30 days')
         """;
 
-    private static string DetailRawFirstLaunch(string hot, string cold, bool recentCold, bool matchingProgram)
+    private static string DetailProgramCoverage(string hot, string cold, Func<string, string> groupLaunches)
     {
-        string first = matchingProgram ? ProgramOrder + " limit 1" : "order by h.time_created_utc limit 1";
-        string Bounds(string start, string end) =>
-            $"and h.time_created_utc>={start} and h.time_created_utc<{end}" +
-            (matchingProgram ? $" and ({Bucket},h.time_created_utc)>=(wanted.bucket,{start})" +
-                $" and ({Bucket},h.time_created_utc)<(wanted.bucket,{end})" : "");
-        string recent = recentCold ? $$"""
-            union all
-            select launch.* from cold_days d cross join lateral (
-                {{cold}} and h.time_created_utc>=@p3
-                {{Bounds("d.starts_at", "d.ends_at")}}
-                {{first}}
-            ) launch where d.starts_at<@p1
-            """ : "";
-        return $$"""
-            select launch.* from raw_program_history g cross join lateral (
-                {{hot}} and h.time_created_utc>=@p3
-                {{Bounds("lower(g.span)", "upper(g.span)")}}
-                {{first}}
-            ) launch
-            union all
-            select launch.* from raw_program_archive g cross join lateral (
-                {{cold}} and h.time_created_utc<@p3
-                {{Bounds("lower(g.span)", "upper(g.span)")}}
-                {{(matchingProgram ? "and exists(select 1 from first_launch where first_seen_utc<@p3)" : "")}}
-                {{first}}
-            ) launch where lower(g.span)<@p1
-            {{recent}}
-            order by first_seen_utc,id limit 1
+        // Full covered days use their summaries. A rolling window can cut
+        // through a covered day, so probe just the requested portion at
+        // either edge. An over-budget probe contributes stored variants.
+        string raw = $$"""
+            select station_key,identities,id,first_seen_utc,actor,method,fields from (
+                select page.*,count(*) over () as page_count from (
+                    ({{hot}} and not d.cold
+                        and h.time_created_utc>=greatest(@p3,({{ProgramRawStart}}) at time zone 'UTC')
+                        and h.time_created_utc<@p2
+                        and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at
+                        order by h.time_created_utc,h.event_id limit d.probe_limit+1)
+                    union all
+                    ({{cold}} and d.cold
+                        and h.time_created_utc>=({{ProgramRawStart}}) at time zone 'UTC' and h.time_created_utc<@p2
+                        and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at
+                        order by h.time_created_utc,h.event_id limit d.probe_limit+1)
+                ) page
+            ) bounded where page_count<=d.probe_limit
             """;
-    }
-
-    // A daily aggregate cannot be split at an intraday report boundary.
-    private const string ProgramCoverage = """
-        covered_days as materialized (
-            select day from public.workstation_program_coverage562
-            where day<(@p2 at time zone 'UTC')::date
-            and (day<(@p1 at time zone 'UTC')::date or day::timestamp at time zone 'UTC'>=@p1)
-            and (retired or day>=(@p3 at time zone 'UTC')::date)
+        return $$"""
+        program_summaries as materialized (
+            select s.day,s.first_at,s.last_at,s.variants
+            from public.workstation_program_daily562 s
+            where s.station_key=@p0->>'program_station_key'
+              and s.first_at<@p2
         ), raw_program_days as materialized (
-            select d at time zone 'UTC' as starts_at, (d+interval '1 day') at time zone 'UTC' as ends_at
-            from generate_series(@p3 at time zone 'UTC',date_trunc('day',@p2 at time zone 'UTC'),interval '1 day') d
+            select d::date as day,
+                case when c.day is null then d at time zone 'UTC'
+                    else greatest(@p1,d at time zone 'UTC') end as starts_at,
+                least(@p2,(d+interval '1 day') at time zone 'UTC') as ends_at,
+                d at time zone 'UTC'<@p3 or d::date=any(@p4::date[]) as cold,
+                c.day is not null as clipped_summary,
+                case when c.day is null then 10000 else 131072 end as probe_limit
+            from generate_series({{ProgramRawStart}},
+                date_trunc('day',@p2 at time zone 'UTC'),interval '1 day') d
+            left join public.workstation_program_coverage562 c
+                on c.day=d::date and (c.retired or d at time zone 'UTC'>=@p3)
             where d at time zone 'UTC'<@p2
-            and d::date <> all(array(select day from covered_days))
-        ), raw_program_archive as materialized (
-            select span
-            from unnest(tstzmultirange(tstzrange('-infinity',least(@p3,@p2),'[)'))
-                - coalesce((select range_agg(tstzrange(day::timestamp at time zone 'UTC',
-                    (day+1)::timestamp at time zone 'UTC','[)')) from covered_days
-                    where day<(@p3 at time zone 'UTC')::date), '{}'::tstzmultirange)) g(span)
-        ), raw_program_history as materialized (
-            select span
-            from unnest(tstzmultirange(tstzrange(least(@p3,@p1),@p1,'[)'))
-                - coalesce((select range_agg(tstzrange(day::timestamp at time zone 'UTC',
-                    (day+1)::timestamp at time zone 'UTC','[)')) from covered_days
-                    where day>=(@p3 at time zone 'UTC')::date), '{}'::tstzmultirange)) g(span)
+              and (c.day is null
+                or exists (select 1 from program_summaries s where s.day=d::date
+                    and (s.first_at<@p1 and s.last_at>=@p1 or s.last_at>=@p2)))
+        ), raw_program_groups as materialized (
+            select d.day,d.clipped_summary,launches.* from raw_program_days d cross join lateral (
+                {{groupLaunches(raw)}}
+            ) launches
+        ), raw_program_complete as (
+            select distinct day,clipped_summary from raw_program_groups
         )
         """;
+    }
 
-    private static string DetailProgramActivity(string rawGroups, string programFields) => $$"""
+    private static string DetailProgramActivity(string programFields) => $$"""
         select @p0->>'station_key',(@p0->'channels'->>'Security')::boolean,
             id,4688,'Security','Microsoft-Windows-Security-Auditing',first_at,last_at,launch_count,''::text,
             dimensions->>'actor',null::text,null::text,'{}'::jsonb,'{}'::jsonb,
@@ -171,17 +155,17 @@ internal static partial class WorkstationActivityReader
                 select public.workstation_program_dimensions562(
                     {{programFields}},jsonb_build_object('$principals',principals),actor) as dimensions,
                     id,first_seen_utc,last_seen_utc,event_count
-                from ({{rawGroups}}) raw
+                from raw_program_groups raw
                 union all
                 select case when (@p0->'channels'->>'Security')::boolean then v.dimensions
                     else v.dimensions-array['actor','target_name','target_domain','target_sid','subject_name','subject_domain','subject_sid']
                     end,v.id,v.first_at,v.last_at,v.launch_count
-                from public.workstation_program_daily562 s
-                join covered_days c on c.day=s.day
+                from program_summaries s
                 cross join lateral jsonb_to_recordset(s.variants) as v(
                     dimensions jsonb,id bigint,first_at timestamptz,last_at timestamptz,launch_count bigint)
-                where s.station_key=@p0->>'program_station_key'
-                    and (s.first_at>=@p1 or v.first_at=s.first_at)
+                where not exists(select 1 from raw_program_complete r where r.day=s.day
+                    and (not r.clipped_summary or v.first_at>=@p1))
+                    and (v.first_at<@p1 or v.last_at<@p2)
             ) variants(dimensions,id,first_at,last_at,launch_count)
             group by dimensions,(first_at>=@p1)
         ) programs
