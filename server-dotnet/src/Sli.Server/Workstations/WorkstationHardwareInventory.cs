@@ -21,14 +21,13 @@ internal static class WorkstationHardwareInventory
         return await command.ExecuteScalarAsync(ct) is true;
     }
 
-    internal static JsonObject Validate(Envelope envelope, JsonObject packet, WorkstationPolicy policy, Guid host)
+    internal static JsonObject ValidateSnapshot(Envelope envelope, JsonObject packet, WorkstationPolicy policy, Guid host)
     {
         CollectionPacket.Validate(packet);
         var header = packet["header"]!.AsObject();
         var records = packet["records"]!.AsArray();
         var hostId = host.ToString("D");
-        if (!WorkstationHardware.IsPacket(envelope, packet)
-            || envelope.Channel != "workstations" || envelope.PayloadContract != CollectionPacket.Contract
+        if (envelope.Channel != "workstations" || envelope.PayloadContract != CollectionPacket.Contract
             || envelope.ModuleVersion != WorkstationsModule.ModuleVersion || envelope.PolicyRevision != policy.Revision
             || envelope.SourceInstanceId != hostId || envelope.Generation != hostId
             || Ws.Text(header, "source") != hostId || Ws.Text(header, "generation") != hostId
@@ -38,9 +37,16 @@ internal static class WorkstationHardwareInventory
             || header["cursor"] is not JsonObject { Count: 0 } || packet["context"] is not JsonObject { Count: 0 }
             || Ws.Text(packet["continuity"]!.AsObject(), "status") != "not_proven"
             || records.Count != 1 || records[0] is not JsonObject record || Ws.Text(record, "format") != "snapshot_json"
-            || record["payload"] is not JsonObject inventory || !WorkstationHardware.IsValid(inventory))
+            || record["payload"] is not JsonObject inventory)
             throw new ProtocolException("agent_workstations_packet_invalid");
         return inventory;
+    }
+
+    internal static JsonObject Validate(Envelope envelope, JsonObject packet, WorkstationPolicy policy, Guid host)
+    {
+        var inventory = ValidateSnapshot(envelope, packet, policy, host);
+        return WorkstationHardware.IsPacket(envelope, packet) && WorkstationHardware.IsValid(inventory)
+            ? inventory : throw new ProtocolException("agent_workstations_packet_invalid");
     }
 
     internal static JsonArray Diff(JsonObject before, JsonObject after)

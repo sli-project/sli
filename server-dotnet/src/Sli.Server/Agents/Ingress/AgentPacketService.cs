@@ -120,7 +120,7 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
         bool transportGap=summary?["expiry_pending"]?.GetValue<bool>() == true && Follows(envelope,previous);
         if (transportGap && envelope.ContinuityState != "gap") return Reject("agent_reset_invalid");
         bool markedTransportGap = transportGap || aheadOfTip && envelope.ContinuityState == "gap";
-        JsonArray? rows=null; SnapshotPrepared? snapshot=null; JsonObject? workstationCurrent=null, hardware=null;
+        JsonArray? rows=null; SnapshotPrepared? snapshot=null; JsonObject? workstationCurrent=null, hardware=null, software=null;
         if (envelope.ModuleId == "sli.heartbeat")
         {
             if (envelope.SourceInstanceId != identity.HostId.ToString("D") || !HeartbeatValidator.IsValid(identity.HostId,envelope.Channel,envelope.Generation,envelope.ModuleVersion,envelope.PolicyRevision,payload,transportGap ? "not_proven" : envelope.ContinuityState,envelope.FilteredCount,envelope.LostCount)) return Reject("agent_heartbeat_invalid");
@@ -206,6 +206,12 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
                     if (workstationScope is null || !await WorkstationHardwareInventory.AvailableAsync(connection, transaction, ct))
                         return Reject("agent_workstation_inventory_unavailable", "retry_later");
                     hardware = WorkstationHardwareInventory.Validate(envelope, payload, selected, state.SourceHost ?? identity.HostId);
+                }
+                else if (WorkstationSoftware.IsPacket(envelope, payload))
+                {
+                    if (workstationScope is null || !await WorkstationSoftwareInventory.AvailableAsync(connection, transaction, ct))
+                        return Reject("agent_workstation_inventory_unavailable", "retry_later");
+                    software = WorkstationSoftwareInventory.Validate(envelope, payload, selected, state.SourceHost ?? identity.HostId);
                 }
                 else
                 {
@@ -345,9 +351,13 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
         if ((fileAudit || workstationScope is not null) && markedTransportGap) receipt["transport_gap"]=true;
         if (sequenceGap is not null && fileAudit) receipt["sequence_gap"]=sequenceGap.DeepClone();
         string? quota=snapshot is null
-            ? await AgentInboxQuota.CheckAsync(connection,transaction,envelope,payload,hardware is null ? rows : new JsonArray(),receipt,limits,diagnostics,ct)
+            ? await AgentInboxQuota.CheckAsync(connection,transaction,envelope,payload,hardware is null && software is null ? rows : new JsonArray(),receipt,limits,diagnostics,ct)
             : await SnapshotIngress.CheckQuotaAsync(connection,transaction,snapshot,receipt,limits,ct);
         if (quota is not null) return Reject(quota,"retry_later");
+        if (software is not null
+            && !await WorkstationSoftwareInventory.StoreAsync(connection, transaction, workstationScope!,
+                Guid.Parse(envelope.SourceInstanceId), now, software, ct))
+            return Reject("agent_workstations_packet_invalid");
         await ledger.StoreAsync(envelope,payload,rows,receipt,ct);
         if (hardware is not null)
             await WorkstationHardwareInventory.StoreAsync(connection, transaction, workstationScope!, Guid.Parse(envelope.SourceInstanceId),
@@ -358,7 +368,7 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
         {
             var gapContext = envelope.ModuleId switch
             {
-                WorkstationsModule.ModuleId when hardware is null => payload["context"]?["workstations"],
+                WorkstationsModule.ModuleId when hardware is null && software is null => payload["context"]?["workstations"],
                 FileAuditPolicy.ModuleId => payload["context"],
                 _ => null,
             };
