@@ -106,7 +106,6 @@ public sealed class WorkstationJobPlugin:ICoreJobPlugin
             await W.Scalar(db,"select public.publish_workstation_inventory_v1(@p0,@p1,@p2,@p3,@p4::jsonb,@p5)",ct,[..Fence(job),W.Text(input,"source_sha256"),page["rows"]!,page["next_cursor"]?.ToString()]);return;
         }
         await PublishProjectionBatch(db,job,result,ct);
-        if(await ProgramsAvailable(db,ct))await MaintainPrograms(db,ct);
     }
     internal static async Task<JsonObject> DrainAsync(NpgsqlConnection db,CoreJobQueue queue,JsonObject job,JsonObject first,CancellationToken ct,
         Func<int,Task>? committed=null,Func<Task>? publishing=null)
@@ -117,11 +116,6 @@ public sealed class WorkstationJobPlugin:ICoreJobPlugin
         {
             ct.ThrowIfCancellationRequested();
             if(!await EnabledAsync(db,ct))throw new WorkstationException("agent_plugin_disabled");
-            if(pages==0&&await ProgramsAvailable(db,ct))
-                await queue.ApplyBatchAsync(job,batch,async token=> {
-                    await SetFence(db,job,token);
-                    await MaintainPrograms(db,token);
-                },ct);
             int preparation=0;
             Dictionary<string,int> identities=[];
             // Registration takes the exclusive consumer lock also used by the
@@ -145,6 +139,27 @@ public sealed class WorkstationJobPlugin:ICoreJobPlugin
             if(committed is not null)await committed(outcome.Processed);
             if(preparation+outcome.Progress==0)break;
             batch=await StageProjection(db,job,ct);
+        }
+        if(await ProgramsAvailable(db,ct))
+        {
+            // A deferred program slice must not delay or roll back overview publication.
+            foreach (string function in new[] { "backfill_workstation_program_day562", "trim_workstation_program_days562" })
+            {
+                try
+                {
+                    await queue.ApplyBatchAsync(job,batch,async token=> {
+                        await SetFence(db,job,token);
+                        int timeout = (int)Math.Min(W.Number(job["budget"],"statement_timeout_ms"), 1000);
+                        await W.Scalar(db,"select set_config('statement_timeout',@p0,true)",token,
+                            timeout.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                        await W.Scalar(db,"select public."+function+"(@p0)",token,await Days(db,token));
+                    },ct);
+                }
+                catch (PostgresException error) when (error.SqlState is "55P03" or "57014" && !ct.IsCancellationRequested)
+                {
+                    Console.Error.WriteLine($"workstation_program_maintenance_deferred {function} {error.SqlState}");
+                }
+            }
         }
         var result=Outcome(false);result["pages"]=pages;result["processed"]=processed;
         return new(){["status"]=await queue.PublishAsync(job,result,_=>Task.CompletedTask,ct),["pages"]=pages,["processed"]=processed};
@@ -237,13 +252,6 @@ public sealed class WorkstationJobPlugin:ICoreJobPlugin
     {var setting=await W.Scalar(db,"select value from public.platform_settings where key='workstations.evidence_retention_days'",ct);return RetentionDays(setting is string s?s:Environment.GetEnvironmentVariable("SLI_WORKSTATION_EVIDENCE_RETENTION_DAYS") is {Length:>0} v?v:"90");}
     static async Task<bool> ProgramsAvailable(NpgsqlConnection db,CancellationToken ct) =>
         await W.Scalar(db,"select to_regclass('public.workstation_program_daily562') is not null",ct) is true;
-    static async Task MaintainPrograms(NpgsqlConnection db,CancellationToken ct)
-    {
-        int days=await Days(db,ct);
-        await W.Scalar(db,"select public.backfill_workstation_program_day562(@p0)",ct,days);
-        // The legacy retention schedule may be disabled in primary history mode.
-        await W.Scalar(db,"select public.trim_workstation_program_days562(@p0)",ct,days);
-    }
     static DateTimeOffset RetentionNow(JsonObject job)
     {if(W.Text(job,"source_instance_id")!="workstations:history")throw new WorkstationException("workstation_retention_input_invalid");return W.Time(W.Text(job,"available_at_utc"));}
     static async Task<JsonObject> StageRetention(NpgsqlConnection db,JsonObject job,CancellationToken ct)
