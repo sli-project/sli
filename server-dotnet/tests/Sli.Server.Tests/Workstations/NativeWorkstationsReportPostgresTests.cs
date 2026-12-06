@@ -44,13 +44,17 @@ public sealed class NativeWorkstationsReportPostgresTests
                     'SubjectUserName','alex','SubjectDomainName','WS-WORKSPACE-001','ProcessSignatureStatus','signed')
             from servers cross join generate_series(1,63000) n where hostname=@host;
             insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
-            select 9270000+n,@at-n*interval '30 seconds',case when n<=42 then 4625 else 4624 end,domain_id,hostname,
+            select 9270000+n,case when n=44 then @at-interval '1290 seconds'+interval '21 microseconds'
+                                 else @at-n*interval '30 seconds' end,
+                case when n<=42 then 4625 else 4624 end,domain_id,hostname,
                 jsonb_build_object('$server_id',id,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
                     '$origin',jsonb_build_object('plugin_id','sli.workstations','source_instance_id',@source),
                     '$principals',jsonb_build_object('TargetUserName','-'))
                     || case when n=1 then '{"TargetUserName":"alex"}'::jsonb else '{}'::jsonb end,
                 '{}'::jsonb,jsonb_build_object('TargetUserName',case when n=1 then null when n%3=0 then 'sam' else 'alex' end,
-                    'TargetDomainName','WS-WORKSPACE-001','LogonType','2')
+                    'TargetDomainName','WS-WORKSPACE-001','LogonType','2',
+                    'TargetLogonId',case n when 43 then '0x11' when 44 then '0x12' when 46 then '0x21' when 47 then '0x22' end,
+                    'TargetLinkedLogonId',case n when 46 then '0x22' when 47 then '0x21' end)
             from servers cross join generate_series(1,2406) n where hostname=@host;
             insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
             select 9290001,@at-interval '3 minutes',7045,domain_id,hostname,
@@ -106,7 +110,7 @@ public sealed class NativeWorkstationsReportPostgresTests
         Assert.Null(program.Text("severity"));
         var logons = card["detail"]!["activity"]!["logons"]!.AsArray().Where(row => row.Text("type") == "2").ToArray();
         Assert.Equal(new[] { @"WS-WORKSPACE-001\alex", @"WS-WORKSPACE-001\sam" }, logons.Select(row => row.Text("account")).Order());
-        Assert.Equal(2406L, logons.Sum(row => row!["count"]!.GetValue<long>()));
+        Assert.Equal(2404L, logons.Sum(row => row!["count"]!.GetValue<long>()));
         Assert.Equal(42L, logons.Sum(row => row!["failures"]!.GetValue<long>()));
         Assert.True(fleet.Text("state") == "ok", fleet.ToJsonString());
         Assert.Equal("WS-WORKSPACE-205.example.test", fleet["items"]![0].Text("display_name"));
