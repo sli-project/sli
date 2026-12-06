@@ -313,7 +313,8 @@ internal static class AdLogonReports
                     select encode(sha256(convert_to('event:'||max(event_id)::text,'UTF8')),'hex') as row_id,
                            max(event_id) as source_event_id,
                            time_created_utc as observed_at_utc, user_name, user_display_name, logon_type, source,
-                           source_server_id, domain_id, channel, count(*)+count(linked_event_id) as repeat_count,
+                           source_server_id, domain_id, channel, count(*) as logon_count,
+                           count(*)+count(linked_event_id) as repeat_count,
                            case when count(*)>1 or count(linked_event_id)>0 then array(
                                select evidence_id
                                from unnest(array_agg(event_id)||array_agg(linked_event_id)) evidence_id
@@ -331,7 +332,7 @@ internal static class AdLogonReports
                     select encode(sha256(convert_to('daily:' || ((first_seen_utc at time zone 'UTC')::date-date '2000-01-01')::text
                          || ':' || encode(grouping_key,'hex'),'UTF8')),'hex'),
                          null,time_created_utc,user_name,user_display_name,logon_type,source,
-                         source_server_id,domain_id,channel,event_count,null,first_seen_utc
+                         source_server_id,domain_id,channel,event_count,event_count,null,first_seen_utc
                     from matching where grouping_key is not null
                 ), observations as (
                     select *,count(*) over () as total from observed
