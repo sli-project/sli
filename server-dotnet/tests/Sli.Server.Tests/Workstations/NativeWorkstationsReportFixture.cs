@@ -19,7 +19,7 @@ internal static class NativeWorkstationsReportFixture
     internal static readonly Guid Source = new("41800000-0000-4000-8000-000000000001");
     internal const string Host = "WS-WORKSPACE-001.example.test";
 
-    internal static async Task<JsonObject> SeedAsync(NpgsqlConnection owner, CancellationToken ct, int count = Count)
+    internal static async Task<JsonObject> SeedAsync(NpgsqlConnection owner, CancellationToken ct, int count = Count, bool workgroup = false)
     {
         var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         var repeatWindow = now.AddSeconds(-(now.ToUnixTimeSeconds() % 600)).AddMinutes(-10);
@@ -34,9 +34,16 @@ internal static class NativeWorkstationsReportFixture
                 else command.Parameters.AddWithValue(name, value);
             await command.ExecuteNonQueryAsync(ct);
         }
-        await using var domainQuery = new NpgsqlCommand("select id from public.domains where fqdn='example.test'", owner);
+        if (workgroup)
+            await Execute("""
+                insert into public.domains(forest_id,fqdn)
+                select forest_id,'workstations.invalid' from public.domains where fqdn='example.test'
+                    and not exists(select 1 from public.domains where fqdn='workstations.invalid')
+                """);
+        await using var domainQuery = new NpgsqlCommand("select id from public.domains where fqdn=@fqdn", owner);
+        domainQuery.Parameters.AddWithValue("fqdn", workgroup ? "workstations.invalid" : "example.test");
         long domain = Convert.ToInt64(await domainQuery.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
-        if (domain <= 0) throw new InvalidOperationException("The workstation fixture requires the migrated example.test domain.");
+        if (domain <= 0) throw new InvalidOperationException("The workstation fixture domain is unavailable.");
         await Execute("""
             update plugin_installations_v1 set desired_activation='enabled_manual',component_runtime='running'
                 where plugin_id='sli.workstations';
@@ -52,10 +59,19 @@ internal static class NativeWorkstationsReportFixture
                     case when n=1 then 2 else 1 end,1,
                     jsonb_build_array(jsonb_build_object('module_id','sli.workstations','enabled',true,'config',@policy::jsonb))
                 from generate_series(1,@count) n;
-            select public.set_workstation_journal_grant412(id,true) from sli_agents where id::text like '41700000-0000-4000-8000-%';
             update sli_agents set rights_probe='{"windows_product_type":"WinNT","windows_product":{"name":"Windows 11 Pro","version":"10.0.26100"}}'
                 where id=@agent;
             """, ("domain", domain), ("count", count), ("now", now.UtcDateTime), ("policy", policy), ("agent", Agent));
+        if (workgroup)
+            await Execute("""
+                insert into public.workstation_journal_grants412
+                    (agent_id,source_id,server_id,domain_id,computer,registered_name,alias,config,enabled)
+                select a.id,a.host_id,s.id,s.domain_id,s.fqdn,a.registration_host_name,s.hostname,@policy::jsonb,true
+                from public.servers s join public.sli_agents a on a.registration_host_name=s.fqdn
+                where s.domain_id=@domain and a.id::text like '41700000-0000-4000-8000-%'
+                """, ("domain", domain), ("policy", policy));
+        else
+            await Execute("select public.set_workstation_journal_grant412(id,true) from sli_agents where id::text like '41700000-0000-4000-8000-%'");
         await using (var bindings = new NpgsqlCommand("""
             select count(*) from sli_agents a
             cross join lateral public.workstation_journal_scope412(a.id,null,null) binding

@@ -15,7 +15,7 @@ public sealed partial class AdDcImportPerformanceTests
         var ct = TestContext.Current.CancellationToken;
         using var environment = new SemanticProducerPostgresTests.Admission();
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 564);
+        await fixture.StartAsync(ct, throughVersion: 563);
         await using (var configure = await fixture.Pg.OpenAsync(ct))
         {
             await PostCollectionPostgres.Sql(configure, "alter system set shared_preload_libraries='pg_stat_statements'", ct);
