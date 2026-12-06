@@ -764,6 +764,8 @@
     "config/postgres_migrations/567_workstation_program_backfill.rollback.sql": "ef5ba9268663efed64b61d137bcc2cbb363b51f7b729a6b6523c3b64542cc216",
     "config/postgres_migrations/567_workstation_program_backfill.sql": "5bcd2bb5a1148c84362223840071d7d1792235e56dfd218faa312c1d8de22d71",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
+    "config/postgres_migrations/568_spray_publication_plans.rollback.sql": "7151f197aad476c1150b9b1c40b6dbba58283ec47c3250c9f70a6e19991454c5",
+    "config/postgres_migrations/568_spray_publication_plans.sql": "14cc02a5e2050a20006458af665e9a2ddde8cb7a3f5128259fcd5e03d726ba83",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
 }

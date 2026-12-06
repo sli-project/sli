@@ -33,6 +33,22 @@ public sealed partial class PasswordThresholdPostgresTests
         var midnight = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-2), TimeSpan.Zero);
         await OpenCampaignOnDc(fixture, owner, runtime, worker, agent, server, host, 1, midnight.AddSeconds(-45), ct);
         long first = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct)).Id;
+        await using (var proof = new NpgsqlCommand("""
+            with original as (
+                select document_json#>'{evidence_refs,0}' as ref
+                from public.semantic_qw_signals where document_json->>'rule_id'='qw.password-spray'
+            ), variants as (
+                select 1 as position,ref from original
+                union all select 2,jsonb_set(ref,'{sha256}',to_jsonb(repeat('0',64))) from original
+                union all select 3,jsonb_set(ref,'{scope,source_generation}',to_jsonb('unbound'::text)) from original
+            )
+            select array_agg(public.qw_signal_evidence_allowed_v228(
+                    jsonb_build_object('evidence_refs',jsonb_build_array(ref)),false) order by position)
+                || array_agg(public.qw_signal_evidence_allowed_v228(
+                    jsonb_build_object('evidence_refs',jsonb_build_array(ref)),true) order by position)
+            from variants;
+            """, worker))
+            Assert.Equal(new[] { true, true, false, true, false, false }, (bool[])(await proof.ExecuteScalarAsync(ct))!);
 
         var random = new Random(565);
         string retired = midnight.AddDays(-1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
@@ -138,16 +154,48 @@ public sealed partial class PasswordThresholdPostgresTests
         Assert.Equal(565, await latest.ExecuteScalarAsync(ct));
     }
 
+    [Fact]
+    public async Task Previous_maximum_accepts_the_spray_publication_migration_and_rollback()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 567);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        int predecessor = MigrationDirectory.Read().Where(item => item.Version < 568).Max(item => item.Version);
+        string migration = MigrationDirectory.Read(568).Single(item => item.Version == 568).Path;
+        await using var latest = new NpgsqlCommand("select max(version) from public.schema_migrations", owner);
+        Assert.Equal(predecessor, await latest.ExecuteScalarAsync(ct));
+
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        Assert.Equal(568, await latest.ExecuteScalarAsync(ct));
+        await using var acl = new NpgsqlCommand("""
+            select has_function_privilege('adlog_semantic_worker','public.publish_password_threshold_facts418(bigint,uuid)','execute')
+                and has_function_privilege('adlog_semantic_worker','public.password_threshold_pass539(jsonb,text,timestamptz,boolean)','execute')
+                and not has_function_privilege('adlog_semantic_worker','public.password_spray_pass568(jsonb,text,timestamptz,boolean)','execute')
+                and not has_function_privilege('adlog_semantic_worker','public.password_spray_campaign_facts568(bigint,boolean)','execute')
+                and not has_table_privilege('adlog_semantic_worker','public.spray_publication_restore568','select');
+            """, owner);
+        Assert.Equal(true, await acl.ExecuteScalarAsync(ct));
+
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        Assert.Equal(predecessor, await latest.ExecuteScalarAsync(ct));
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        Assert.Equal(568, await latest.ExecuteScalarAsync(ct));
+        Assert.Equal(true, await acl.ExecuteScalarAsync(ct));
+    }
+
     private static async Task AssertRecountAsync(NpgsqlConnection owner, long id, long attempts, CancellationToken ct)
     {
         await using var check = new NpgsqlCommand("""
-            select password_threshold_facts418, public.password_campaign_facts444(id,true)
+            select password_threshold_facts418, public.password_campaign_facts444(id,true),
+                public.password_spray_campaign_facts568(id,false)
             from public.findings where id=@id
             """, owner);
         check.Parameters.AddWithValue("id", id);
         await using var row = await check.ExecuteReaderAsync(ct);
         Assert.True(await row.ReadAsync(ct));
         Assert.Equal(row.GetString(1), row.GetString(0));
+        Assert.Equal(row.GetString(1), row.GetString(2));
         Assert.Equal(attempts, System.Text.Json.Nodes.JsonNode.Parse(row.GetString(0))!.AsObject()["attempts"]!.GetValue<long>());
     }
 }
