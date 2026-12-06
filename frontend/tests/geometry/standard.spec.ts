@@ -881,14 +881,15 @@ test('measurement detects a banner and paragraph above the table', async ({ page
 });
 
 for (const locale of ['ru', 'en']) {
-  for (const width of [1920, 2560]) {
+  for (const width of [1440, 1920, 2560]) {
     test('AD state details at ' + width + ' (' + locale + ')', async ({ page }, testInfo) => {
-      await page.setViewportSize({ width, height: 1080 });
+      await page.setViewportSize({ width, height: width === 1440 ? 900 : 1080 });
       const { unexpected } = await installStandardFixtures(page, 0, 1, { locale, theme: 'dark' });
       const russian = locale === 'ru';
-      const title = russian ? 'Порог блокировки' : 'Lockout threshold';
-      const value = russian ? '21 попытка' : '21 attempts';
-      const condition = russian ? '5–10 попыток' : '5–10 attempts';
+      const title = 'DNS';
+      const host = 'dc01.example.test';
+      const value = russian ? 'Нет записи в DNS' : 'Not in DNS';
+      const condition = russian ? 'Контроллер зарегистрирован в DNS' : 'Controller is registered in DNS';
       const definition = definitions.get('ad.infrastructure')!;
       const reportPath = '/api/v2/reports/ad.infrastructure';
       const spn = 'HTTP/service.example.test';
@@ -899,77 +900,79 @@ for (const locale of ['ru', 'en']) {
       await page.route(url => url.pathname === reportPath + '/data' && url.searchParams.get('tab') === 'spn_collisions',
         route => route.fulfill({ json: { ...resultFor(definition, 0), state: 'ok', collections: { spn_collisions: owners } } }));
       const current = {
-        row_id: '7:password.lockout_threshold', control_id: 'password.lockout_threshold', entity_id: 7,
-        entity_type: 'password_policy', label: title, domain_id: 1, domain_name: 'example.test', domain_entity_id: 17,
-        actual_value: 21, expected_condition: '5–10 попыток', qualification: 'failed', observed_at_utc: observed,
-        authority: 'report_rule_v1', source_section: 'domain_posture',
+        row_id: '7:dc.dns', control_id: 'dc.dns', entity_id: 7, entity_name: host,
+        entity_type: 'domain_controller', label: title, domain_id: 1, domain_name: 'example.test',
+        actual_value: 'failed', expected_condition: condition, qualification: 'failed', observed_at_utc: observed,
+        authority: 'collector_diagnostic', source_section: 'domain_health', category: 'dns',
+        basis: { source: 'microsoft', title: 'Microsoft Learn: Verify that SRV DNS records have been created',
+          url: 'https://learn.microsoft.com/en-us/troubleshoot/windows-server/networking/verify-srv-dns-records-have-been-created',
+          excerpt: 'Active Directory creates its SRV records in the following folders' },
+        finding: russian ? 'DNS не возвращает запись _ldap._tcp.dc._msdcs.example.test для dc01.example.test.'
+          : 'DNS does not return the _ldap._tcp.dc._msdcs.example.test record for dc01.example.test.',
+        threat: russian ? 'Компьютеры домена не находят контроллер: вход в домен и групповые политики не работают.'
+          : 'Domain computers cannot find the controller, so domain sign-in and Group Policy do not work.',
+        action: russian ? 'На dc01 выполните nltest /dsregdns, затем проверьте запись: nslookup -type=SRV _ldap._tcp.dc._msdcs.example.test.'
+          : 'On dc01, run nltest /dsregdns, then check the record with nslookup -type=SRV _ldap._tcp.dc._msdcs.example.test.',
       };
       const ldap = {
-        ...current, row_id: '17:domain.ldap_signing', control_id: 'domain.ldap_signing', label: 'Требование подписывания LDAP',
+        row_id: '17:domain.ldap_signing', control_id: 'domain.ldap_signing',
+        label: russian ? 'Требование подписывания LDAP' : 'LDAP signing requirement',
         entity_type: 'domain', entity_id: 17, entity_name: 'example.test', actual_value: 'not_collected', category: 'policies',
-        expected_condition: 'Подписывание обязательно', qualification: 'not_evaluated',
+        expected_condition: russian ? 'Требовать подпись' : 'Require signing', qualification: 'not_evaluated',
       };
+      const passed = [
+        { control_id: 'dc.connectivity', label: russian ? 'Связность контроллера домена' : 'Controller connectivity',
+          actual_value: 'passed', expected_condition: russian ? 'Отвечает' : 'Responding' },
+        { control_id: 'dc.services', label: russian ? 'Обязательные службы' : 'Required services',
+          actual_value: 'passed', expected_condition: russian ? 'Работают' : 'Running' },
+        { control_id: 'dc.operating_system', label: russian ? 'Операционная система контроллера' : 'Controller operating system',
+          actual_value: 'Windows Server 2022', actual_text: 'Windows Server 2022', expected_condition: russian ? 'Поддерживается' : 'Supported' },
+      ].map(check => ({ ...check, row_id: '7:' + check.control_id, entity_type: 'domain_controller',
+        entity_name: host, entity_id: 7, category: 'domain_controllers', qualification: 'passed' }));
       await page.route(url => url.pathname === reportPath + '/data' && url.searchParams.get('tab') === 'controls',
-        route => route.fulfill({ json: { ...resultFor(definition, 0), state: 'ok', items: [current, ldap], filtered_count: 2 } }));
-      await page.route(url => url.pathname.startsWith(reportPath + '/rows/'), async route => {
-        const params = new URL(route.request().url()).searchParams;
-        expect(params.get('domain')).toBe('1');
-        const terminal = params.has('cursor');
-        await route.fulfill({ json: { ...resultFor(definition, 0), state: terminal ? 'empty' : 'ok', items: terminal ? [] : [
-          { row_id: 1, actual_value: 21, observed_at_utc: observed },
-        ], has_more: true, next_cursor: '1' } });
-      });
+        route => route.fulfill({ json: { ...resultFor(definition, 0), state: 'ok',
+          items: [current, ldap, ...passed], filtered_count: passed.length + 2 } }));
 
       await page.goto('/app/report/ad.infrastructure?domain=1');
       const parameter = page.getByRole('button', { name: title, exact: true });
+      const scroll = page.locator('main .sli-ds-table__scroll').first();
+      await expect(parameter).toBeVisible();
+      const fullWidth = (await scroll.boundingBox())!.width;
       await parameter.press('Enter');
       await expect(parameter).toHaveAttribute('aria-expanded', 'true');
-      const details = page.locator('tr[data-detail]');
-      const history = details.getByRole('table', {
-        name: (russian ? 'История значения' : 'Value history') + ' · ' + title + ' · example.test', exact: true,
-      });
+      const details = page.getByRole('dialog', { name: title + ' · ' + host });
       const parameterRow = parameter.locator('xpath=ancestor::tr');
-      await expect(parameterRow.getByRole('link', { name: 'example.test' })).toHaveAttribute('href', /\/app\/entities\/17\?/);
+      await expect(parameterRow.getByRole('cell', { name: value, exact: true })).toBeVisible();
       await expect(parameterRow.getByRole('cell', { name: condition, exact: true })).toBeVisible();
-      await expect(details.getByText(condition, { exact: true })).toHaveCount(0);
-      await expect(history.getByRole('cell', { name: value })).toBeVisible();
-      const more = details.getByRole('button', { name: russian ? 'Показать ещё' : 'Show more' });
-      await more.click();
-      await expect(more).toBeHidden();
-      await expect(history.getByRole('cell', { name: value })).toBeVisible();
-
-      const scroll = page.locator('main .sli-ds-table__scroll').first();
+      await expect(details.getByText(condition, { exact: true })).toBeVisible();
+      await expect(details.getByRole('link', { name: current.basis.title })).toHaveAttribute('href', current.basis.url);
+      await expect(page.locator('tr[data-detail]')).toHaveCount(0);
       expect(await scroll.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
       const listBounds = (await scroll.boundingBox())!;
-      const historyBounds = (await history.boundingBox())!;
-      expect(historyBounds.x).toBeGreaterThanOrEqual(listBounds.x);
-      expect(historyBounds.x + historyBounds.width).toBeLessThanOrEqual(listBounds.x + listBounds.width + 1);
-      const areaName = russian ? 'Тип объекта' : 'Object type';
-      const area = page.getByRole('group', { name: russian ? 'Результат' : 'Result' }).getByText(areaName, { exact: true });
-      const control = (await page.getByRole('button', { name: new RegExp(areaName + '$') }).boundingBox())!;
-      expect(control.x + control.width).toBeLessThanOrEqual(listBounds.x + listBounds.width + 1);
-      expect(await area.evaluate(element => {
-        const range = new Range();
-        range.selectNodeContents(element);
-        return range.getClientRects().length;
-      })).toBe(1);
-      const screenshot = testInfo.outputPath('ad-state-observation.png');
+      const panelBounds = (await details.boundingBox())!;
+      expect(listBounds.width).toBeLessThan(fullWidth);
+      expect(panelBounds.x).toBeGreaterThanOrEqual(listBounds.x + listBounds.width);
+      expect(Math.abs(panelBounds.y - listBounds.y)).toBeLessThanOrEqual(1);
+      expect(panelBounds.x + panelBounds.width).toBeLessThanOrEqual(width + 1);
+      expect(await details.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+      const screenshot = testInfo.outputPath('ad-state-dns.png');
       await page.screenshot({ path: screenshot });
-      await testInfo.attach('ad-state-observation.png', { path: screenshot, contentType: 'image/png' });
+      await testInfo.attach('ad-state-dns.png', { path: screenshot, contentType: 'image/png' });
 
-      await parameter.press('Enter');
+      await page.keyboard.press('Escape');
       await expect(parameter).toHaveAttribute('aria-expanded', 'false');
-      await expect(history).toHaveCount(0);
+      await expect(details).toHaveCount(0);
 
       const ldapCheck = page.getByRole('button', { name: russian ? ldap.label : 'LDAP signing requirement', exact: true });
-      const ldapCondition = russian ? ldap.expected_condition : 'LDAP signing must be required';
+      const ldapCondition = russian ? ldap.expected_condition : 'Require signing';
       const ldapRow = ldapCheck.locator('xpath=ancestor::tr');
       await expect(ldapRow.getByRole('cell', { name: ldapCondition, exact: true })).toBeVisible();
       await expect(ldapRow.getByRole('cell', { name: russian ? 'Не собрано' : 'Not collected', exact: true })).toBeVisible();
       await ldapCheck.press('Enter');
       await expect(ldapCheck).toHaveAttribute('aria-expanded', 'true');
-      await expect(details.getByText(ldapCondition, { exact: true })).toHaveCount(0);
-      await expect(details.getByRole('table')).toHaveCount(0);
+      const ldapPanel = page.getByRole('dialog');
+      await expect(ldapPanel.getByText(ldapCondition, { exact: true })).toBeVisible();
+      await expect(ldapPanel.getByRole('heading', { name: russian ? 'Что сделать' : 'What to do' })).toHaveCount(0);
 
       if (russian && width === 1920) {
         await page.getByRole('tab', { name: 'Коллизии SPN 2', exact: true }).click();

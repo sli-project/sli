@@ -41,7 +41,7 @@ public sealed class AdInventoryTests
         var bundle=JsonNode.Parse(stream)!["families"]!["ad_context_base"]!.AsObject();bundle["observed_at_utc"]="2026-11-01T00:00:00";
         Assert.Throws<FormatException>(()=>AdContextBundle.Normalize(bundle));
     }
-    [Fact] public void Infrastructure_controls_preserve_observations_without_basis()
+    [Fact] public void Infrastructure_controls_preserve_observations_alongside_requirements()
     {
         using var stream=typeof(AdInventoryTests).Assembly.GetManifestResourceStream("Sli.Server.Tests.Ad.control-reference.json")!;
         var reference=JsonNode.Parse(stream)!;
@@ -49,13 +49,131 @@ public sealed class AdInventoryTests
         Assert.NotEmpty(actual);
         foreach (var row in actual)
         {
-            Assert.False(row.ContainsKey("basis"));
-            Assert.False(row["presentation_messages"]!.AsObject().ContainsKey("basis"));
             var expected=reference["rows"]!.AsArray().Single(r=>r!["row_id"]!.ToString()==row["row_id"]!.ToString());
             foreach (string field in new[] { "actual_value", "object_context", "observed_at_utc" })
                 Assert.True(JsonNode.DeepEquals(expected![field],row[field]),field);
         }
     }
+    [Fact]
+    public void Infrastructure_requirements_publish_a_source_for_each_sourced_check()
+    {
+        foreach (var (_, _, template) in AdInfrastructure.ControlTemplates())
+        {
+            if (template.Text("authority") == "not_defined" || template.Text("control_id") == "dc.operating_system")
+            {
+                Assert.Null(template["basis"]);
+                continue;
+            }
+            var basis = Assert.IsType<JsonObject>(template["basis"]);
+            Assert.Contains(basis.Text("source"), new[] { "microsoft", "cis" });
+            Assert.StartsWith("https://", basis.Text("url"));
+            Assert.False(string.IsNullOrWhiteSpace(basis.Text("title")));
+            Assert.False(string.IsNullOrWhiteSpace(basis.Text("excerpt")));
+        }
+    }
+
+    [Theory]
+    [InlineData(20, "failed")]
+    [InlineData(5, "passed")]
+    [InlineData(0, "failed")]
+    public void Lockout_uses_the_cis_attempt_range(int threshold, string outcome)
+    {
+        var entity = HealthEntity(1, "password_policy", "example.test", new() { ["lockout_threshold"] = threshold });
+        var row = Assert.Single(AdInfrastructure.Compose([entity], new()));
+        Assert.Equal(outcome, row.Text("qualification"));
+        Assert.Equal(outcome == "failed", row["finding"] is not null);
+    }
+
+    [Theory]
+    [InlineData(0, "failed")]
+    [InlineData(400, "failed")]
+    [InlineData(90, "passed")]
+    public void Maximum_password_age_is_capped_by_cis_even_with_a_looser_setting(int age, string outcome)
+    {
+        var entity = HealthEntity(1, "password_policy", "example.test", new()
+        {
+            ["password_max_age"] = TimeSpan.FromDays(age).ToString("c"),
+        });
+        Assert.Equal(outcome, Assert.Single(AdInfrastructure.Compose([entity], new(), 500)).Text("qualification"));
+    }
+
+    [Fact]
+    public void Channel_binding_when_supported_fails_the_always_requirement()
+    {
+        var entity = HealthEntity(1, "domain", "example.test", new() { ["ldap_channel_binding_requirement"] = "when_supported" });
+        Assert.Equal("failed", Assert.Single(AdInfrastructure.Compose([entity], new())).Text("qualification"));
+    }
+
+    [Theory]
+    [InlineData("2025,2025", 7, 2025, "failed")]
+    [InlineData("2016,2019,2022", 7, 2016, "passed")]
+    [InlineData("2012 R2,2022", 6, 2012, "passed")]
+    [InlineData("2012 R2,2025", 6, null, "not_evaluated")]
+    [InlineData("Unknown,2022", 7, null, "not_evaluated")]
+    public void Functional_levels_follow_the_highest_common_dc_level(string versions, int level, int? expected, string outcome)
+    {
+        var domain = HealthEntity(1, "domain", "example.test", new() { ["domain_mode"] = level, ["forest_mode"] = level });
+        var controllers = versions.Split(',').Select((version, index) => HealthEntity(index + 2, "ad_computer",
+            $"dc{index}.example.test", new() { ["infrastructure_role"] = "domain_controller", ["operating_system"] = $"Windows Server {version}" }));
+        var rows = AdInfrastructure.Compose([domain, ..controllers], new());
+        foreach (string control in new[] { "domain.functional_level", "forest.functional_level" })
+        {
+            var row = Assert.Single(rows, item => item.Text("control_id") == control);
+            Assert.Equal(outcome, row.Text("qualification"));
+            if (expected is not null) Assert.Contains(expected.Value.ToString(), row.Text("expected_condition")!);
+        }
+    }
+
+    [Fact]
+    public void Failed_dns_names_the_controller_and_domain_in_both_languages()
+    {
+        var dc = HealthEntity(1, "ad_computer", "dc01.example.test", new()
+        {
+            ["infrastructure_role"] = "domain_controller",
+            ["dns_host_name"] = "dc01.example.test",
+            ["dns_state"] = "failed",
+        });
+        var row = Assert.Single(AdInfrastructure.Compose([dc], new()));
+        Assert.Equal("failed", row.Text("qualification"));
+        foreach (bool english in new[] { true, false })
+        {
+            var payload = new JsonObject { ["report_key"] = "ad.infrastructure", ["items"] = new JsonArray(row.DeepClone()) };
+            var localized = Sli.Server.Reporting.V2.ReportPresentation.Apply(payload, english)["items"]![0]!.AsObject();
+            Assert.Contains("dc01.example.test", localized.Text("finding")!);
+            Assert.Contains("_ldap._tcp.dc._msdcs.example.test", localized.Text("finding")!);
+            Assert.False(string.IsNullOrWhiteSpace(localized.Text("threat")));
+            Assert.Contains("dc01", localized.Text("action")!);
+            Assert.Contains("_ldap._tcp.dc._msdcs.example.test", localized.Text("action")!);
+            Assert.Contains("nltest /dsregdns", localized.Text("action")!);
+            Assert.Equal(english ? "Not in DNS" : "Нет записи в DNS", localized.Text("actual_text"));
+        }
+    }
+
+    static JsonObject HealthEntity(int id, string kind, string name, JsonObject attributes) => new()
+    {
+        ["entity_id"] = id, ["entity_type"] = kind, ["domain_id"] = 1, ["domain_name"] = "example.test",
+        ["display_name"] = name, ["observed_at_utc"] = "2026-11-29T06:06:00Z",
+        ["source_section"] = kind == "ad_computer" ? "domain_health" : "domain_posture",
+        ["record"] = new JsonObject { ["attributes"] = attributes }.ToJsonString(),
+    };
+
+    [Fact]
+    public void Failed_replication_names_both_controllers_without_directory_paths()
+    {
+        var link = HealthEntity(1, "replication_link", "Replication link", new()
+        {
+            ["source_dc"] = "CN=NTDS Settings,CN=DC01,CN=Servers,DC=example,DC=test",
+            ["destination_dc"] = "CN=NTDS Settings,CN=DC02,CN=Servers,DC=example,DC=test",
+            ["last_replication_result"] = 1722,
+        });
+        var row = Assert.Single(AdInfrastructure.Compose([link], new()));
+        foreach (string field in new[] { "finding", "action" })
+        {
+            Assert.Contains("DC01 → DC02", row.Text(field));
+            Assert.DoesNotContain("CN=", row.Text(field));
+        }
+    }
+
     [Fact] public void Infrastructure_csv_omits_basis_and_preserves_values_and_escaping()
     {
         var rows=new JsonArray(new JsonObject {

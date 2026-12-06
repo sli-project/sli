@@ -2,13 +2,12 @@ import { Select } from "../../design-system/Select";
 import { useEffect, useMemo, useState } from "react";
 import { useInfiniteQuery, useQueries } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
-import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
-import { DataTable, FactList, Icon, ReportLayout, SeverityBadge, StateView, TabList, Tabs, type TableColumn } from "../../design-system";
-import { plural, t, type MessageKey } from "../../i18n";
+import type { ReportDefinitionDto } from "../../api/report-v2-types";
+import { DataTable, DetailDrawer, Icon, ReportLayout, SeverityBadge, TabList, Tabs, type TableColumn } from "../../design-system";
+import { getLocale, plural, t, type MessageKey } from "../../i18n";
 import { formatNumber, EMPTY_VALUE } from "../../shared/format";
 import { useTimeZone } from "../../shared/time-zone";
-import { formatDateTime } from "../../shared/date-time";
-import { computerRole } from "../../plugins/ad/ComputerChecks";
+import { adRequirementExcerptTranslations } from "../../i18n/ru";
 import { safeInvestigationReturnTo } from "../investigation-context";
 import { preserveNavigationView } from "../navigation";
 import { useEffectiveAccess } from "../App";
@@ -45,13 +44,9 @@ const objectName = (row: Row) => {
   const name = text(row.entity_type === "password_policy" ? row.domain_name : row.entity_name);
   return name ? name.split(/\s*(?:→|->)\s*/).map(controllerName).join(" → ") : EMPTY_VALUE;
 };
-const expected = (row: Row) => row.authority === "not_defined" || group(row) === "policy_not_defined" ? copy("no_requirement")
+const expected = (row: Row) => row.authority === "not_defined" || group(row) === "policy_not_defined" ? EMPTY_VALUE
   : text(row.expected_condition)?.replace(/^(?:Правило отчёта|Report rule) v1:\s*/i, "") || undefined;
 const entityId = (entity: unknown) => /^[1-9]\d*$/.test(String(entity)) ? String(entity) : null;
-const source = (row: Row) => !observed(row) ? "" : typeof row.fact_source === "string" ? text(row.fact_source) ?? ""
-  : row.authority === "collector_diagnostic" && row.entity_type === "domain_controller" ? copy("diagnostics")
-  : row.source_section === "domain_health" && row.entity_type === "replication_link" ? copy("replication")
-  : row.source_section === "domain_posture" || row.source_section === "domain_health" ? copy("directory_source") : "";
 const inApp = (path: string) => withReturnTo(path, `${window.location.pathname}${window.location.search}`);
 
 function entityLink(name: string, entity: unknown) {
@@ -60,12 +55,6 @@ function entityLink(name: string, entity: unknown) {
 
 function objectLink(row: Row) {
   return entityLink(objectName(row), row.entity_type === "password_policy" ? row.domain_entity_id : row.entity_id);
-}
-
-function controllerEvents(row: Row) {
-  const host = row.entity_type === "domain_controller" && typeof row.object_context === "object" && row.object_context !== null
-    ? (row.object_context as Row).dns_host_name : undefined;
-  return typeof host === "string" && host ? <a href={inApp(reportHref("events.journal", { server: host.slice(0, 256), domain: String(row.domain_id ?? "") }))}>{copy("object_events")}</a> : null;
 }
 
 function problemLink(row: Row) {
@@ -77,51 +66,19 @@ function Failure({ subject, retry }: { subject: string; retry: () => void }) {
   return <div role="alert">{copy("load_failed", { subject })}{" "}<button type="button" className="sli-ds-button" onClick={retry}>{t("state.retry")}</button></div>;
 }
 
-const historyUnavailable = ["error", "denied", "unavailable", "processing"];
-
-function ParameterHistory({ row, reportKey, params }: { row: Row; reportKey: string; params: string }) {
-  const history = useInfiniteQuery({ queryKey: ["report-v2", reportKey, "history", id(row), params, row.observed_at_utc],
-    initialPageParam: null as string | null,
-    getNextPageParam: (last: ReportResultDto, _pages, _cursor, cursors) => last.items.length > 0 && last.has_more
-      && last.next_cursor && !cursors.includes(last.next_cursor) ? last.next_cursor : null,
-    queryFn: async ({ pageParam }) => {
-      const query = new URLSearchParams(params);
-      if (pageParam) query.set("cursor", pageParam);
-      const page = await api.reportV2Detail(reportKey, id(row), query);
-      if (historyUnavailable.includes(page.state)) throw new Error(page.state);
-      return page;
-    }, retry: false, staleTime: 60_000, refetchOnWindowFocus: false });
-  const items = history.data?.pages.flatMap((page) => page.items) ?? [];
-  const title = copy("history_title", { parameter: label(row), object: objectName(row) });
-  const columns: TableColumn<Row>[] = [
-    { key: "observed_at_utc", label: copy("since"), kind: "datetime", width: "var(--sli-field-min-width)" },
-    { key: "actual_text", label: copy("value"), width: "var(--sli-field-max-width)", render: (item) => item === items[0] ? <strong>{valueText(item, row)}</strong> : valueText(item, row) },
-  ];
-  if (!history.isPending && !history.isError && !items.length) return null;
-  return <section className="sli-ds-table__detail">
-    <h3>{title}</h3>
-    {history.isPending ? <StateView state="loading" compact skeleton="table"/>
-      : history.isError && !items.length ? <Failure subject={copy("history_subject")} retry={() => void history.refetch()}/>
-      : <DataTable caption={title} columns={columns} rows={items}
-        rowKey={(item) => String(item.row_id ?? item.observed_at_utc)} stickyHeader={false} showFooter={Boolean(history.hasNextPage) && !history.isFetchNextPageError}
-        hasMore={history.hasNextPage && !history.isFetchNextPageError} loadingMore={history.isFetchingNextPage}
-        onLoadMore={() => void history.fetchNextPage()} emptyContent={EMPTY_VALUE}/>}
-    {history.isFetchNextPageError ? <Failure subject={copy("history_subject")} retry={() => void history.fetchNextPage()}/> : null}
-  </section>;
-}
-
 function quantity(unit: "characters" | "passwords" | "attempts" | "days" | "minutes", count: number) {
   const form = plural(count, { one: "one", few: "few", many: "many", other: "many" });
   return copy(`${unit}.${form}`, { count: formatNumber(count) });
 }
 
-function valueText(item: Row, parameter = item): string {
+function valueText(item: Row): string {
   const value = item.actual_value;
   if (!observed(item)) return copy("not_collected");
   if (value === "not_required") return copy("not_required");
   if (value === "single_controller") return copy("single_controller");
   const number = typeof value === "number" ? value : typeof value === "string" && /^\d+$/.test(value) ? Number(value) : null;
-  switch (parameter.control_id) {
+  switch (item.control_id) {
+    case "dc.dns": if (value === "passed" || value === "failed") return copy(value === "passed" ? "dns_registered" : "dns_missing"); break;
     case "dc.advertising": if (value === "passed") return copy("advertised"); break;
     case "dc.connectivity": if (value === "passed") return copy("responding"); break;
     case "dc.services": if (value === "passed" || value === "failed") return copy(value === "passed" ? "running" : "service_check_failed"); break;
@@ -133,9 +90,9 @@ function valueText(item: Row, parameter = item): string {
       const duration = /^(?:(\d+)\.)?(\d{2}):(\d{2}):(\d{2})$/.exec(String(value));
       if (!duration) break;
       const minutes = Number(duration[1] ?? 0) * 1440 + Number(duration[2]) * 60 + Number(duration[3]) + Number(duration[4]) / 60;
-      if (minutes === 0 && parameter.control_id === "password.maximum_age") return copy("never_expires");
-      if (minutes === 0 && parameter.control_id === "password.lockout_duration") return copy("manual_unlock");
-      return minutes % 1440 === 0 && parameter.control_id.toString().endsWith("age") ? quantity("days", minutes / 1440) : quantity("minutes", minutes);
+      if (minutes === 0 && item.control_id === "password.maximum_age") return copy("never_expires");
+      if (minutes === 0 && item.control_id === "password.lockout_duration") return copy("manual_unlock");
+      return minutes % 1440 === 0 && item.control_id.toString().endsWith("age") ? quantity("days", minutes / 1440) : quantity("minutes", minutes);
     }
     case "password.properties": return number === null ? EMPTY_VALUE : copy(number % 2 === 1 ? "enabled" : "disabled");
     case "domain.functional_level": case "forest.functional_level": {
@@ -147,51 +104,59 @@ function valueText(item: Row, parameter = item): string {
   return String(item.actual_text ?? EMPTY_VALUE).slice(0, 512);
 }
 
-function CheckFacts({ row, reportKey, params }: { row: Row; reportKey: string; params: string }) {
-  const { timeZone } = useTimeZone();
-  const context = row.object_context as Row | undefined;
-  const timestamp = (value: unknown) => typeof value === "string" && Number.isFinite(Date.parse(value))
-    ? formatDateTime(value, timeZone) : undefined;
-  const controller = row.entity_type === "domain_controller";
-  const roleOwners = row.entity_type === "domain" ? [...new Set([
-    "pdc_emulator", "rid_master", "infrastructure_master", "schema_master", "domain_naming_master",
-  ].flatMap((key) => controllerName(context?.[key]) ?? []))] : [];
-  const safeContext = Array.isArray(row.context) ? row.context.flatMap((item: Row) =>
-    row.entity_type === "replication_link" && ["source_dc", "destination_dc"].includes(String(item.code))
-      && text(item.label) && controllerName(item.value) ? [{ label: text(item.label)!, value: controllerName(item.value) }] : []) : [];
-  const raw = Array.isArray(row.context) ? row.context.flatMap((item: Row) =>
-    ["distinguished_name", "naming_context"].includes(String(item.code)) && text(item.label) && text(item.value)
-      ? [{ label: text(item.label)!, value: text(item.value) }] : []) : [];
-  return <>
-    <FactList facts={[
-      { label: copy("observed"), value: observed(row) ? timestamp(row.observed_at_utc) : null },
-      ...(controller ? [
-        { label: t("reports.ad.computers.role"), value: computerRole("domain_controller") },
-        { label: copy("site"), value: text(context?.site_name) },
-      ] : []),
-      ...(roleOwners.length ? [{ label: copy(roleOwners.length === 1 ? "role_owner" : "role_owners"), value: roleOwners.join(", ") }] : []),
-      ...safeContext,
-      { label: copy("last_attempt"), value: timestamp(context?.last_replication_attempt_utc) },
-    ].filter(({ value }) => value != null)}/>
-    {controller && entityId(row.entity_id)
-      ? <div className="sli-ds-list__actions">{entityLink(objectName(row), row.entity_id)}{controllerEvents(row)}</div> : controllerEvents(row)}
-    {observed(row) ? <ParameterHistory row={row} reportKey={reportKey} params={params}/> : null}
-    {raw.length ? <details><summary>{t("reports.computers.raw_data")}</summary><FactList facts={raw}/></details> : null}
-  </>;
+function ResultSign({ row }: { row: Row }) {
+  const status = group(row);
+  const color = status === "failed" ? "var(--sli-danger)" : status === "passed" ? "var(--sli-success)" : "var(--sli-text-muted)";
+  const sign = { failed: "✕", passed: "✓", policy_not_defined: "–", not_evaluated: "?" }[status];
+  return <span aria-hidden="true" title={outcome(row)} style={{ color }}>{sign}</span>;
 }
 
-function Parameters({ rows, initialOpen, filters, setFilters, reportKey, params }: {
-  reportKey: string; params: string; rows: Row[]; initialOpen?: string; filters: ParameterFilters; setFilters: (filters: ParameterFilters) => void;
+function RequirementSource({ source, alternative = false }: { source: unknown; alternative?: boolean }) {
+  if (!source || typeof source !== "object") return null;
+  const { title, url, excerpt } = source as Row;
+  if (typeof url !== "string" || !url.startsWith("https://") || typeof title !== "string" || typeof excerpt !== "string") return null;
+  const translation = getLocale() === "ru" ? adRequirementExcerptTranslations.get(excerpt) : undefined;
+  const link = <a className="sli-ds-link" href={url} target="_blank" rel="noopener noreferrer">{title}</a>;
+  return <div className="sli-ds-muted">
+    {alternative ? <>{link}{" · "}</> : <>{link}<br/></>}
+    «{excerpt}»{translation ? <> ({translation})</> : null}
+  </div>;
+}
+
+function CheckPanel({ row, close }: { row: Row; close: () => void }) {
+  const status = group(row);
+  const requirement = expected(row);
+  const name = objectName(row);
+  const controller = status === "failed" && row.entity_type === "domain_controller" ? entityId(row.entity_id) : null;
+  const returnUrl = new URL(window.location.href);
+  returnUrl.searchParams.set("row_id", id(row));
+  const sectionHeading = { margin: "0 0 var(--sli-space-1)", color: "var(--sli-text-muted)", fontSize: "var(--sli-text-sm)" };
+  return <DetailDrawer open inline inlineDialog onClose={close} title={<><ResultSign row={row}/>{" "}{label(row)} · {name}</>}
+    footer={controller ? <a className="sli-ds-link" href={withReturnTo(`/app/entities/${controller}`, returnUrl.pathname + returnUrl.search)}>{copy("controller_card", { name })}</a> : undefined}>
+    {status === "failed" ? ([["finding", "what_found"], ["threat", "what_risk"], ["action", "what_action"]] as const).map(([field, heading]) => {
+      const value = text(row[field]);
+      return value ? <section key={field} style={{ overflowWrap: "anywhere" }}><h3 style={sectionHeading}>{copy(heading)}</h3>{value}</section> : null;
+    }) : status !== "passed" ? <div>{valueText(row)}</div> : null}
+    {requirement && status !== "policy_not_defined" ? <section style={{ overflowWrap: "anywhere" }}>
+      <h3 style={sectionHeading}>{copy("expected")}</h3>
+      <div>{requirement}</div>
+      <RequirementSource source={row.basis}/>
+      <RequirementSource source={row.alternative} alternative/>
+    </section> : null}
+  </DetailDrawer>;
+}
+
+function Parameters({ rows, selectedId, setSelectedId, filters, setFilters }: {
+  rows: Row[]; selectedId?: string; setSelectedId: (id?: string) => void;
+  filters: ParameterFilters; setFilters: (filters: ParameterFilters) => void;
 }) {
   const access = useEffectiveAccess();
   const canEditThreshold = !access?.preview && (access?.platform_owner === true || (access?.subject.coarse_role === "admin"
     && access.capabilities.includes("operations.view") && access.capabilities.includes("access.manage")));
   const [pageSize, setPageSize] = useState(50);
-  const [requestedPage, setPage] = useState(0);
-  const updateFilters = (next: ParameterFilters) => { setPage(0); setExpanded(undefined); setFilters(next); };
-  const [expanded, setExpanded] = useState<string | undefined>(initialOpen);
+  const [requestedPage, setPage] = useState<number>();
+  const updateFilters = (next: ParameterFilters) => { setPage(0); setSelectedId(); setFilters(next); };
   const { result, query, category: filterCategory, objectType } = filters;
-  const open = (row: Row) => setExpanded((current) => current === id(row) ? undefined : id(row));
   const search = query.trim().toLocaleLowerCase();
   const matching = rows.filter((row) => (!filterCategory || category(row) === filterCategory)
     && (!objectType || row.entity_type === objectType)
@@ -201,21 +166,22 @@ function Parameters({ rows, initialOpen, filters, setFilters, reportKey, params 
     .flatMap((status) => matching.filter((row) => group(row) === status)
       .sort((a, b) => objectName(a).localeCompare(objectName(b)) || label(a).localeCompare(label(b)) || id(a).localeCompare(id(b))));
   const columns: TableColumn<Row>[] = [
-    { key: "label", label: copy("check"), render: (row) => <button type="button" className="sli-ds-table__disclosure" aria-description={outcome(row)} aria-expanded={expanded === id(row)}
+    { key: "label", label: copy("check"), render: (row) => <button type="button" className="sli-ds-table__disclosure" aria-description={outcome(row)} aria-expanded={selectedId === id(row)}
       onClick={(event) => { event.stopPropagation(); open(row); }}>
-      <span aria-hidden="true" title={outcome(row)} style={{ color: row.qualification === "failed"
-        ? "var(--sli-danger)" : row.qualification === "passed" ? "var(--sli-success)" : "var(--sli-text-muted)" }}>
-        {row.qualification === "failed" ? "✕" : row.qualification === "passed" ? "✓" : row.qualification === "policy_not_defined" ? "–" : "?"}</span>{label(row)}</button> },
-    { key: "object", label: copy("object"), render: (row) => <span>{objectLink(row)}</span> },
+      <ResultSign row={row}/>{label(row)}</button> },
+    { key: "object", label: copy("object"), width: "var(--sli-field-min-width)", render: (row) => <span>{objectLink(row)}</span> },
     { key: "actual", label: copy("actual"), render: (row) => <span>{valueText(row)}</span> },
     { key: "expected", label: copy("expected"), render: (row) => <>
       <span>{expected(row) ?? copy("no_requirement")}</span>
-      {canEditThreshold && row.control_id === "password.maximum_age" && row.authority === "report_rule_v1" ? <> <a
+      {canEditThreshold && row.control_id === "password.maximum_age" && group(row) !== "policy_not_defined" ? <> <a
         href={adSettingsHref("ad.password_max_age_days")} onClick={(event) => event.stopPropagation()}>{copy("edit_threshold")}</a></> : null}
     </> },
-    { key: "source", label: copy("source"), render: source },
   ];
-  const page = Math.min(requestedPage, Math.max(0, Math.ceil(visible.length / pageSize) - 1));
+  const selectedIndex = visible.findIndex((row) => id(row) === selectedId);
+  const selectedRow = visible[selectedIndex];
+  const page = Math.min(requestedPage ?? Math.max(0, Math.floor(selectedIndex / pageSize)), Math.max(0, Math.ceil(visible.length / pageSize) - 1));
+  const close = () => { setPage(page); setSelectedId(); };
+  const open = (row: Row) => { if (selectedId === id(row)) close(); else setSelectedId(id(row)); };
   const start = page * pageSize;
   const pageRows = visible.slice(start, start + pageSize);
   const all = [{ value: "", label: copy("filter.all") }];
@@ -232,13 +198,17 @@ function Parameters({ rows, initialOpen, filters, setFilters, reportKey, params 
       <div className="sli-ds-table__toolbar-choice"><span>{copy("object_type")}</span><Select label={copy("object_type")} value={objectType} onChange={(value) => updateFilters({ ...filters, objectType: value })}
         options={all.concat(objectTypes.filter((key) => rows.some((row) => row.entity_type === key)).map((key) => ({ value: key, label: copy(`area.${key}`) })))}/></div>
     </div>
-    <DataTable caption={copy("tab.controls")} columns={columns} rows={pageRows} columnSample={visible} rowKey={id} total={visible.length}
-      pageSize={{ value: pageSize, options: [25, 50, 100, 200], onChange: (size) => { setPageSize(size); setPage(0); } }}
-      pagination={{ start: start + 1, onPrevious: page > 0 ? () => setPage(page - 1) : undefined,
-        onNext: start + pageSize < visible.length ? () => setPage(page + 1) : undefined,
+    <div className={selectedRow ? "sli-ds-report__side" : undefined} data-size={selectedRow ? "standard" : undefined}>
+      <div className="sli-ds-report__list">
+        <DataTable caption={copy("tab.controls")} columns={columns} rows={pageRows} columnSample={visible} rowKey={id} total={visible.length}
+      pageSize={{ value: pageSize, options: [25, 50, 100, 200], onChange: (size) => { setPageSize(size); setPage(0); setSelectedId(); } }}
+      pagination={{ start: start + 1, onPrevious: page > 0 ? () => { setPage(page - 1); setSelectedId(); } : undefined,
+        onNext: start + pageSize < visible.length ? () => { setPage(page + 1); setSelectedId(); } : undefined,
         pageLabel: t("table.range", { from: formatNumber(pageRows.length ? start + 1 : 0), to: formatNumber(start + pageRows.length), total: formatNumber(visible.length) }) }}
-      emptyContent={copy("no_checks")} pageScroll wrapCells="all" selectedKey={expanded} onRowClick={open}
-      rowDetail={(row) => expanded === id(row) ? <div className="sli-ds-table__detail"><CheckFacts row={row} reportKey={reportKey} params={params}/></div> : null}/>
+      emptyContent={copy("no_checks")} pageScroll wrapCells="all" selectedKey={selectedId} onRowClick={open}/>
+      </div>
+      {selectedRow ? <CheckPanel row={selectedRow} close={close}/> : null}
+    </div>
   </>;
 }
 
@@ -261,7 +231,8 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
   const views = tabs.flatMap((key) => definition.views.filter((view) => view.key === key));
   const [selected, select] = useState(() => new URLSearchParams(initialSearch ?? window.location.search).get("tab") ?? "controls");
   const active = views.find((view) => view.key === selected) ?? views[0];
-  const initialOpen = typeof values.row_id === "string" ? values.row_id : undefined;
+  const selectedCheck = typeof values.row_id === "string" ? values.row_id : undefined;
+  const selectCheck = (row_id?: string) => setValues((current) => ({ ...current, row_id }));
   const history = active.key === "changes" || active.key === "privileged_changes";
   const [period, setPeriod] = useState(() => new URLSearchParams(initialSearch ?? window.location.search).get("period") ?? "24h");
   const [initialPeriod] = useState(() => new URLSearchParams(initialSearch ?? window.location.search));
@@ -306,8 +277,7 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
   });
   const current = history ? { ...changeHistory, data: changeHistory.data?.pages[0] } : ordinary;
   const controls = (byTab.controls?.data?.items ?? []).filter((row) =>
-    !(row.control_id === "domain.ldap_channel_binding" && !observed(row))
-    && !(row.control_id === "domain.machine_account_quota" && group(row) === "policy_not_defined"));
+    !(row.control_id === "domain.ldap_channel_binding" && !observed(row)));
   const spns = [...new Map((byTab.spn_collisions?.data?.collections?.spn_collisions ?? []).flatMap((row) => {
     const entity = entityId(row.entity_id);
     const name = row.normalized_spn ?? row.spn;
@@ -328,8 +298,6 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
   const denied = active.access?.allowed === false || current.data?.state === "denied" || current.error instanceof ApiResponseError && [401, 403].includes(current.error.status);
   const failed = current.isError || current.data?.state === "error";
   const exportParams = queryParams(active.key);
-  const detailParams = queryParams("controls");
-  for (const key of ["view", "tab", "limit"]) detailParams.delete(key);
   const domain = String(values.domain ?? values.domain_id ?? "") || undefined;
   const domains = paramOptions(sourceDefinition, "domain");
   const domainField = domains.length ? <Select label={copy("domain")} value={domain ?? ""} options={[{ value: "", label: copy("filter.all") }, ...domains]}
@@ -415,7 +383,7 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
         dataAsOf: !failed && typeof current.data?.coverage.observed_at_utc === "string" ? current.data.coverage.observed_at_utc : undefined,
       }}
       actions={definition.export && ready && !denied && !failed && (active.key !== "controls" || filters.category !== "other") ? <a className="sli-ds-button" href={`/api/v2/reports/${definition.key}/export.csv?${exportParams}`} download><Icon name="download"/>{t("reports.renderer.export_csv")}</a> : null}>
-      {active.key === "controls" ? <Parameters key={domain} rows={controls} reportKey={definition.key} params={detailParams.toString()} filters={filters} setFilters={setFilters} initialOpen={initialOpen}/> : <>
+      {active.key === "controls" ? <Parameters key={domain} rows={controls} filters={filters} setFilters={setFilters} selectedId={selectedCheck} setSelectedId={selectCheck}/> : <>
         {history ? <div className="sli-ds-table__toolbar">
           <Select label={copy("tab.changes")} value={active.key} onChange={select} options={views
             .filter((view) => ["changes", "privileged_changes"].includes(view.key) && view.access?.allowed !== false)

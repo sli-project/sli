@@ -1,6 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
-using Sli.Server.InstallationSetup;
+using System.Text.RegularExpressions;
 using static Sli.Server.Ad.AdJson;
 
 namespace Sli.Server.Ad;
@@ -102,39 +102,127 @@ internal static class AdInfrastructure
         }
     }
 
-    static bool? MatchesCondition(string field, JsonNode? value, JsonObject attrs, DateTimeOffset observed, int passwordMaxAgeDays)
+    static bool? MatchesCondition(string field, JsonNode? value, JsonObject attrs, DateTimeOffset observed, int passwordMaxAgeDays, int? functionalLevel)
     {
         if (value is null) return null;
         long? number = long.TryParse(value.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var integer) && integer >= 0 ? integer : null;
         TimeSpan? duration = TimeSpan.TryParseExact(value.ToString(), "c", CultureInfo.InvariantCulture, out var interval) && interval >= TimeSpan.Zero ? interval : null;
         return field switch
         {
-            "password_min_length" => number is {} length ? length >= 12 : null,
-            "password_history_length" => number is {} history ? history >= 12 : null,
+            "password_min_length" => number is {} length ? length >= 14 : null,
+            "password_history_length" => number is {} history ? history >= 24 : null,
             "password_min_age" => duration is {} minAge ? minAge.TotalDays >= 1 : null,
-            "password_max_age" => duration is {} maxAge ? maxAge.TotalDays > 0 && maxAge.TotalDays <= passwordMaxAgeDays : null,
+            "password_max_age" => duration is {} maxAge ? maxAge.TotalDays >= 1 && maxAge.TotalDays <= passwordMaxAgeDays : null,
             "password_properties" => number is {} properties ? (properties & 1) == 1 : null,
-            "lockout_threshold" => number is {} threshold ? threshold is >= 5 and <= 10 : null,
+            "lockout_threshold" => number is {} threshold ? threshold is >= 1 and <= 5 : null,
             "lockout_duration" => duration is {} lockout ? lockout == TimeSpan.Zero || lockout.TotalMinutes >= 15 : null,
             "lockout_observation_window" => duration is {} window ? window.TotalMinutes >= 15 : null,
-            "domain_mode" or "forest_mode" => number is {} level && level is <= 7 or 10 ? level >= 6 : null,
+            "domain_mode" or "forest_mode" => number is >= 0 and <= 7 or 10 && functionalLevel is {} required && number <= required ? number == required : null,
             "operating_system" => AdComputerPosture.SupportEnd(value.ToString(), attrs.Text("operating_system_version")) is {} end
                 && observed != default ? observed.Date <= end.Date : null,
             _ => null
         };
     }
 
+    static readonly string[] FunctionalVersions = ["2000", "2003", "2003", "2008", "2008 R2", "2012", "2012 R2", "2016"];
+    static readonly Regex ServerRelease = new(@"\bWindows (?:NT )?Server (2025|2022|2019|2016|2012 R2|2012|2008 R2|2008|2003(?: R2)?|2000)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+
+    static int? HighestCommonLevel(IEnumerable<JsonNode?> controllers)
+    {
+        var maximums = controllers.Select(attrs => ServerRelease.Match(attrs.Text("operating_system") ?? "").Groups[1].Value.ToUpperInvariant() switch
+        {
+            "2025" => 10,
+            "2022" or "2019" or "2016" => 7,
+            "2012 R2" => 6,
+            "2012" => 5,
+            "2008 R2" => 4,
+            "2008" => 3,
+            "2003" or "2003 R2" => 2,
+            "2000" => 0,
+            _ => -1,
+        }).ToArray();
+        if (maximums.Length == 0 || maximums.Contains(-1)) return null;
+        int lowestMaximum = maximums.Min();
+        // Server 2025 only supports 2016 and newer functional levels.
+        return lowestMaximum < 7 && maximums.Contains(10) ? null : lowestMaximum;
+    }
+
+    static void AddFinding(JsonObject row, JsonObject attrs, JsonObject messages, int maxAgeDays, int? functionalLevel)
+    {
+        string control = row.Text("control_id")!;
+        string ObjectText(string? value) => string.IsNullOrWhiteSpace(value)
+            ? "—" : new string(value.Trim().Where(c => !char.IsControl(c)).Take(253).ToArray());
+        string ControllerName(string? value)
+        {
+            string name = ObjectText(value);
+            const string ntds = "CN=NTDS Settings,";
+            if (name.StartsWith(ntds, StringComparison.OrdinalIgnoreCase)) name = name[ntds.Length..];
+            return name.StartsWith("CN=", StringComparison.OrdinalIgnoreCase) ? name[3..].Split(',', 2)[0] : name;
+        }
+        string domain = ObjectText(row.Text("domain_name"));
+        string? ldapController = attrs.Text("ldap_policy_dc");
+        string controller = ControllerName(attrs.Text("dns_host_name") ?? ldapController ?? row.Text("entity_name"));
+        string name = row.Text("entity_type") switch
+        {
+            "password_policy" => domain,
+            "domain_controller" => controller,
+            "replication_link" when attrs.Text("source_dc") is {} source && attrs.Text("destination_dc") is {} destination =>
+                $"{ControllerName(source)} → {ControllerName(destination)}",
+            "replication_link" => string.Join(" → ", ObjectText(row.Text("entity_name")).Split([" -> ", " → "], StringSplitOptions.None).Select(ControllerName)),
+            _ => ObjectText(row.Text("entity_name")),
+        };
+        string shortName = controller.Split('.', 2)[0];
+        var arguments = Obj(new
+        {
+            name, domain, controller, shortName, days = maxAgeDays, value = row.Text("actual_value"),
+            level = functionalLevel is null ? null : functionalLevel == 10 ? "2025" : FunctionalVersions[functionalLevel.Value],
+        });
+        bool dnsDomainKnown = Regex.IsMatch(domain, @"\A[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\z",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+        bool disabled = control == "password.lockout_threshold" && row.Text("actual_value") == "0";
+        bool neverExpires = control == "password.maximum_age" && TimeSpan.TryParseExact(row.Text("actual_value"), "c",
+            CultureInfo.InvariantCulture, out var age) && age == TimeSpan.Zero;
+        long attempts = 0;
+        bool exactMultiple = control == "password.lockout_threshold" && long.TryParse(row.Text("actual_value"), out attempts)
+            && attempts is 10 or 15 or 20;
+        if (exactMultiple) arguments["multiple"] = attempts / 5;
+        foreach (string field in new[] { "finding", "threat", "action" })
+        {
+            string variant = (control, field) switch
+            {
+                ("dc.dns", "finding" or "action") when !dnsDomainKnown => "_without_domain",
+                ("domain.ldap_signing" or "domain.ldap_channel_binding", "finding") when string.IsNullOrWhiteSpace(ldapController) => "_without_controller",
+                ("password.lockout_threshold", "finding" or "threat") when disabled => "_disabled",
+                ("password.lockout_threshold", "threat") when exactMultiple => "_multiple",
+                ("password.maximum_age", "finding") when neverExpires => "_never",
+                _ => "",
+            };
+            if (AdPresentation.Message($"reports.v2.ad.infrastructure.controls.{control}.{field}{variant}", arguments) is not { } message) continue;
+            messages[field] = message;
+            row[field] = message["text"]!.DeepClone();
+        }
+    }
+
     public static List<JsonObject> Compose(IReadOnlyList<JsonObject> entities, JsonObject parameters, int? passwordMaxAgeDays = null)
     {
-        int days = passwordMaxAgeDays ?? InstallationSettings.AdPasswordMaxAgeDays;
+        int days = Math.Min(passwordMaxAgeDays ?? 365, 365);
         var rows = new List<JsonObject>();
         var controllers = entities.Where(entity => entity.Text("entity_type") == "ad_computer"
                 && entity.Text("source_section") == "domain_health")
             .Select(entity => (Entity: entity, Attributes: JsonNode.Parse(entity.Text("record")!)?["attributes"]))
             .Where(controller => controller.Attributes.Text("infrastructure_role") == "domain_controller")
             .ToLookup(controller => controller.Entity.Int("domain_id"));
-        var domainEntities = entities.Where(entity => entity.Text("entity_type") == "domain")
-            .DistinctBy(entity => entity.Int("domain_id")).ToDictionary(entity => entity.Int("domain_id"), entity => entity.Int("entity_id"));
+        var domains = entities.Where(entity => entity.Text("entity_type") == "domain")
+            .GroupBy(entity => entity.Int("domain_id"))
+            .ToDictionary(group => group.Key, group => group.First());
+        var forestNames = domains.ToDictionary(pair => pair.Key,
+            pair => JsonNode.Parse(pair.Value.Text("record")!)?["attributes"].Text("forest_name"));
+        var forests = forestNames.Where(pair => !string.IsNullOrWhiteSpace(pair.Value))
+            .ToLookup(pair => pair.Value!, pair => pair.Key, StringComparer.OrdinalIgnoreCase);
+        var domainLevels = controllers.ToDictionary(group => group.Key, group => HighestCommonLevel(group.Select(dc => dc.Attributes)));
+        var forestLevels = forests.ToDictionary(group => group.Key, group => group.Any(domain => !controllers.Contains(domain))
+            ? null : HighestCommonLevel(group.SelectMany(domain => controllers[domain]).Select(dc => dc.Attributes)), StringComparer.OrdinalIgnoreCase);
         foreach (var entity in entities)
         {
             var record = JsonNode.Parse(entity.Text("record")!)!; var attrs = record["attributes"]!.AsObject(); string kind = entity.Text("entity_type")!;
@@ -152,10 +240,18 @@ internal static class AdInfrastructure
                 if (canonical?.ContainsKey(field) == true) continue;
                 var actual = attrs.Text(field) == "not_collected" ? null : attrs[field];
                 string? value = actual?.ToString();
+                var domainId = entity.Int("domain_id");
+                int? functionalLevel = field switch
+                {
+                    "domain_mode" => domainLevels.GetValueOrDefault(domainId),
+                    "forest_mode" when forestNames.GetValueOrDefault(domainId) is { Length: > 0 } forest => forestLevels.GetValueOrDefault(forest),
+                    "forest_mode" when domains.Count == 1 => domainLevels.GetValueOrDefault(domainId),
+                    _ => null,
+                };
                 string qualification = template.Text("authority") == "not_defined" ? "policy_not_defined" : field switch
                 {
                     "ldap_signing_requirement" => value == "require_signing" ? "passed" : value == "not_required" ? "failed" : "not_evaluated",
-                    "ldap_channel_binding_requirement" => value is "always" or "when_supported" ? "passed" : value == "never" ? "failed" : "not_evaluated",
+                    "ldap_channel_binding_requirement" => value == "always" ? "passed" : value is "when_supported" or "never" ? "failed" : "not_evaluated",
                     "last_replication_result" or "consecutive_failure_count" =>
                         long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var code)
                             ? code == 0 ? "passed" : "failed" : "not_evaluated",
@@ -164,7 +260,7 @@ internal static class AdInfrastructure
                     "last_replication_success_utc" => AdInventoryRows.Date(actual) is {} stamp ? entity.Time("observed_at_utc") - stamp > TimeSpan.FromHours(24) ? "failed" : "passed" : "not_evaluated",
                     "password_min_length" or "password_history_length" or "password_min_age" or "password_max_age" or "password_properties"
                     or "lockout_threshold" or "lockout_duration" or "lockout_observation_window"
-                    or "domain_mode" or "forest_mode" or "operating_system" => MatchesCondition(field, actual, attrs, AdInventoryRows.Date(entity["observed_at_utc"]) ?? default, days)
+                    or "domain_mode" or "forest_mode" or "operating_system" => MatchesCondition(field, actual, attrs, AdInventoryRows.Date(entity["observed_at_utc"]) ?? default, days, functionalLevel)
                         switch { true => "passed", false => "failed", _ => "not_evaluated" },
                     _ => string.IsNullOrEmpty(value) || new[] { "unknown", "unavailable", "timeout", "not_collected", "not_evaluated", "partial" }.Contains(value.ToLowerInvariant()) ? "not_evaluated" : value.Equals("passed", StringComparison.OrdinalIgnoreCase) ? "passed" : "failed"
                 };
@@ -178,9 +274,9 @@ internal static class AdInfrastructure
                     row["entity_name"] = dcHost;
                     row["entity_id"] = candidates.Length == 1 ? candidates[0].Entity["entity_id"]?.DeepClone() : null;
                 }
-                if (kind == "password_policy" && domainEntities.TryGetValue(entity.Int("domain_id"), out var domainEntity)) row["domain_entity_id"] = domainEntity;
+                if (kind == "password_policy" && domains.TryGetValue(domainId, out var domainEntity)) row["domain_entity_id"] = domainEntity.Int("entity_id");
                 SetObservedValue(row, actual);
-                row["qualification"] = qualification; row["authority_text"] = template.Text("authority") switch { "collector_diagnostic" => "Проверка контроллера", "report_rule_v1" => "Правило отчёта", _ => "Политика организации не задана" };
+                row["qualification"] = qualification; row["authority_text"] = template.Text("authority") switch { "collector_diagnostic" => "Проверка контроллера", "report_rule_v1" => "Правило отчёта", "cis" or "microsoft" => row["basis"].Text("title"), _ => "Политика организации не задана" };
                 var context=new JsonObject();foreach(var node in Metadata["_CONTROL_CONTEXT_FIELDS"]?[kind] as JsonArray??[]){string key=node!.ToString();if(attrs[key] is not null)context[key]=attrs[key]!.DeepClone();}row["object_context"]=context;
                 row["context"] = Array(context.Select(p=>
                 {var item=Obj(new{code=p.Key,label=Metadata["CONTEXT_LABELS"]?.Text(p.Key)??p.Key,value=TextValue(p.Value)});var messages=new JsonObject();if(AdPresentation.Message("reports.v2.ad.infrastructure.context_labels."+p.Key) is {} label)messages["label"]=label;if((AdInventoryRows.Bool(p.Value) is not null||p.Key is "trust_type" or "trust_direction")&&ValueCode(p.Value) is {} code&&AdPresentation.Message(code) is {} msg)messages["value"]=msg;if(messages.Count>0)item["presentation_messages"]=messages;return item;}));
@@ -189,8 +285,22 @@ internal static class AdInfrastructure
                 var messages= row["presentation_messages"] as JsonObject ?? new();foreach(var(target,code)in new[]{("label","controls."+row.Text("control_id")+".label"),("expected_condition","controls."+(unset?"policy_unset":zero?"zero.expected":row.Text("control_id")+".expected")),("authority_text","authority."+row.Text("authority"))})if(AdPresentation.Message("reports.v2.ad.infrastructure."+code) is {} message)messages[target]=message;
                 if (field == "password_max_age")
                 {
-                    row["expected_condition"] = $"≤ {days} дней";
+                    row["expected_condition"] = $"1–{days} дней";
                     messages["expected_condition"] = AdPresentation.Message("reports.v2.ad.infrastructure.controls.password.maximum_age.expected", Obj(new { days }));
+                }
+                if (unset) messages.Remove("expected_condition");
+                if (functionalLevel is {} level)
+                {
+                    string version = level == 10 ? "2025" : FunctionalVersions[level];
+                    row["expected_condition"] = $"Windows Server {version}";
+                    messages.Remove("expected_condition");
+                }
+                if (qualification == "failed") AddFinding(row, attrs, messages, days, functionalLevel);
+                if (field == "dns_state" && (qualification is "passed" or "failed"))
+                {
+                    var message = AdPresentation.Message($"reports.v2.ad.infrastructure.controls.dc.dns.fact.{qualification}")!;
+                    messages["actual_text"] = message;
+                    row["actual_text"] = message["text"]!.DeepClone();
                 }
                 if (qualification is "passed" or "failed" && FactSource(kind, field, attrs) is { } source &&
                     AdPresentation.Message("reports.v2.ad.infrastructure.sources." + source) is { } sourceMessage)
