@@ -333,10 +333,38 @@ const logons: ReportDefinitionDto = { ...definition, key: "ad.computer-logons", 
   views: [{ key: "table", kind: "table" }],
   row_key: "computer_key",
   columns: [{ key: "name", label: "Компьютер", kind: "text", path: "display_name" },
+    { key: "domain", label: "Домен", kind: "text", path: "domain_name" },
     { key: "count", label: "Входов за период", kind: "number", path: "login_count" },
     { key: "last", label: "Последний вход", kind: "datetime", path: "last_observed_logon_at_utc" },
     { key: "observation_state", label: "Наблюдения", kind: "state", path: "observation_state" }],
 };
+
+it.each(["en", "ru"] as const)("shows a local account with either domain scope in %s", async (locale) => {
+  setLocale(locale);
+  const definition = { ...logons, default_domain_id: 8,
+    filter_options: { domain: [{ value: "8", label: "example.test" }, { value: "9", label: "second.example.test" }] } };
+  const station = { computer_key: "server:21", outside_ad: true, display_name: "TEST-PC21", login_count: 5 };
+  respondTo = (url) => url.pathname.endsWith("/detail")
+    ? page({ report_key: logons.key, state: "ok", items: [{ row_id: "daily", user_name: "TEST-PC21\\local-user", repeat_count: 5,
+      first_seen_utc: "2026-11-10T00:00:00Z", observed_at_utc: "2026-11-10T00:05:00Z" }] })
+    : url.pathname.endsWith("/data")
+      ? page({ report_key: logons.key, state: "ok", items: [station], coverage: {},
+        window: { from_utc: "2026-11-01T00:00:00Z", to_utc_exclusive: "2026-12-01T00:00:00Z" } })
+      : definition;
+  window.history.replaceState(null, "", "/app/report/ad.computers.v6?nav_view=logons&domain=9");
+  show({ reportKey: logons.key });
+  const row = await screen.findByRole("row", { name: /TEST-PC21/ });
+  const label = locale === "en" ? "Not in a domain" : "Вне домена";
+  expect(within(row).getByRole("cell", { name: label })).toBeTruthy();
+  expect(requests[0].get("domain")).toBe("9");
+  fireEvent.click(row);
+  const local = await screen.findByRole("row", { name: /local-user/ });
+  expect(within(local).getByRole("cell", { name: /TEST-PC21\\local-user ×5/ })).toBeTruthy();
+  expect(within(local).queryByRole("link")).toBeNull();
+  await chooseOption(screen.getByRole("button", { name: /second.example.test/ }), "");
+  await waitFor(() => expect(requests.at(-1)?.has("domain")).toBe(false));
+  expect(await screen.findByRole("cell", { name: label })).toBeTruthy();
+});
 
 it("pins the first logon window and restores the station after a source event", async () => {
   const key = logons.key;

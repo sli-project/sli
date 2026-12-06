@@ -8,6 +8,7 @@ using Npgsql;
 using Sli.Server.Access;
 using Sli.Server.Infrastructure;
 using Sli.Server.InstallationSetup;
+using Sli.Server.Storage.EventReports;
 using static Sli.Server.Ad.AdJson;
 
 namespace Sli.Server.Ad;
@@ -49,7 +50,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
     }
     async Task<JsonObject> ReadCoreAsync(AdV2Request request, Func<IEnumerable<string>, bool> fields, CancellationToken ct)
     {
-        if (request.Domains.Length == 0) return Empty(request);
+        if (request.Domains.Length == 0 && request.WorkgroupDomains.Length == 0) return Empty(request);
         await using var db = await connections.OpenAsync(ct); await using var tx = await db.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
         await using (var command = new NpgsqlCommand("set transaction read only", db, tx)) await command.ExecuteNonQueryAsync(ct);
         JsonObject result;
@@ -65,9 +66,9 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         else if (request.Key == "ad.new-logon-pairs") result = await AdLogonPairs.ReadAsync(db, request, configuration, ct);
         else if (request.Key == "ad.computer-logons")
         {
-            var computers = await Snapshots(db, "computers_v6", request.Domains, ct, computerDirectoryFacts: true);
-            var users = await Snapshots(db, "users_v2", request.Domains, ct);
-            result = await AdLogonReports.ReadStoredAsync(db, request, computers, users, ct);
+            var computers = request.Domains.Length == 0 ? [] : await Snapshots(db, "computers_v6", request.Domains, ct, computerDirectoryFacts: true);
+            var users = request.Domains.Length == 0 ? [] : await Snapshots(db, "users_v2", request.Domains, ct);
+            result = await AdLogonReports.ReadStoredAsync(db, request, computers, users, ct, EventReadService.ShortBoundary(configuration));
         }
         else
         {
