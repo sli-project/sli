@@ -11,22 +11,25 @@ internal static class AdDisabledAccountActivity
     private const string Channel = """
         h.method->>'$channel'='Security' and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
         """;
-    private const string Refused = """
-        (h.event_kind in (4625,4776) and (
-            lower(h.outcome->>'Status') in ('0xc0000072','c0000072')
-            or lower(h.outcome->>'SubStatus') in ('0xc0000072','c0000072')))
-        or (h.event_kind in (4768,4771) and
+    private const string DisabledNtStatus = "('0xc0000072','0xC0000072','0Xc0000072','0XC0000072','c0000072','C0000072')";
+    private static readonly string Refused = $"""
+        case when h.event_kind in (4625,4776) then
+            h.outcome->>'Status' in {DisabledNtStatus} or h.outcome->>'SubStatus' in {DisabledNtStatus}
+        when h.event_kind in (4768,4771) then
             lower(coalesce(h.outcome->>'ResultCode',h.outcome->>'FailureCode',h.outcome->>'Status'))
-                ~ '^(0x)?0*12$')
+                ~ '^(0x)?0*12$'
+        else false end
         """;
     private const string Successful = """
         h.event_kind in (4624,6272) or (h.event_kind=4769 and
             lower(coalesce(h.outcome->>'Status',h.outcome->>'ResultCode',h.outcome->>'FailureCode'))
                 ~ '^(0x)?0+$')
         """;
-    private const string NullTargetSid = "coalesce(lower(h.method#>>'{$principals,TargetUserSid}')='s-1-0-0',false)";
+    private const string NullTargetSid = """
+        coalesce(lower(coalesce(h.method#>>'{$principals,TargetUserSid}',h.method#>>'{$principals,TargetSid}'))='s-1-0-0',false)
+        """;
 
-    private static string Source(AdPeriod period, DateTimeOffset cutoff, string predicate)
+    private static string Source(AdPeriod period, DateTimeOffset cutoff)
     {
         string boundary = $"timestamptz '{Iso(cutoff)}'";
         string Keys(string fields) => $"""
@@ -40,34 +43,38 @@ internal static class AdDisabledAccountActivity
             where h.domain_id=any($1) and {Channel}
                 and h.time_created_utc{comparison}{boundary} and h.time_created_utc<$3
                 and h.time_created_utc >= $2
-                and ({predicate}) {Keys("h.fields")}
+                and (({Successful}) or (({Refused}) and not {NullTargetSid})) {Keys("h.fields")}
             """;
         var sources = new List<string>();
         if (period.End > cutoff) sources.Add(Exact("event_hot", ">="));
         if (period.Start < cutoff) sources.Add(Exact("event_cold_facts", "<"));
         // Older summary kinds preserve group bounds and counts, but have no per-event timestamp.
         if (period.Start < cutoff)
-            sources.Add(Daily(predicate, $"and h.day<({boundary} at time zone 'UTC')::date {Keys("'{}'::jsonb")}"));
+            sources.Add(Daily($"""
+                ({Successful}) and ({Channel}) and {DailyOverlap}
+                and h.day<({boundary} at time zone 'UTC')::date {Keys("'{}'::jsonb")}
+                """));
         return string.Join("\nunion all\n", sources);
     }
 
-    private static string Daily(string predicate, string filter = "") => $"""
+    private static string Daily(string predicate) => $"""
         select encode(h.grouping_key,'hex') as event_key,h.event_kind,h.domain_id,
                h.first_seen_utc as first_at,h.last_seen_utc as last_at,h.event_count,h.actor,h.target,h.source,h.computer,h.method,h.outcome
         from event_cold_daily h
-        where h.domain_id=any($1) and {Channel}
-            and h.day between ($2 at time zone 'UTC')::date and ($3 at time zone 'UTC')::date
-            and h.last_seen_utc >= $2 and h.first_seen_utc < $3
-            and ({predicate}) {filter}
+        where h.domain_id=any($1)
+            and h.day between ($2 at time zone 'UTC')::date and (($3-interval '1 microsecond') at time zone 'UTC')::date
+            and ({predicate})
         """;
 
-    private static string NullSidRefusals(AdPeriod period, DateTimeOffset cutoff)
+    private const string DailyOverlap = "h.last_seen_utc >= $2 and h.first_seen_utc < $3";
+
+    private static string DailyRefusals(AdPeriod period, DateTimeOffset cutoff)
     {
         string boundary = $"timestamptz '{Iso(cutoff)}'";
         string hot = $"""
             select h.event_id::text,h.event_kind,h.domain_id,h.time_created_utc,h.time_created_utc,
                    1::bigint,h.actor,h.target,h.source,h.computer,h.method,h.outcome
-            from null_sid_refusals r cross join lateral (
+            from matched_refusals r cross join lateral (
                 select h.* from event_hot h
                 where h.domain_id=r.domain_id and h.event_kind=r.event_kind
                   and h.time_created_utc >= {boundary} and h.time_created_utc >= $2 and h.time_created_utc < $3
@@ -75,11 +82,11 @@ internal static class AdDisabledAccountActivity
                   and h.method=r.method and h.outcome=r.outcome
                   and (h.actor,h.target,h.source,h.computer) is not distinct from (r.actor,r.target,r.source,r.computer)
                 offset 0
-            ) h where r.last_at >= {boundary}
+            ) h where r.last_at >= {boundary} and r.null_target_sid
             """;
         string cold = $"""
             select event_key,event_kind,domain_id,first_at,last_at,event_count,actor,target,source,computer,method,outcome
-            from null_sid_refusals where last_at < {boundary}
+            from matched_refusals where last_at < {boundary}
             """;
         return "\nunion all\n" + (period.End <= cutoff ? cold
             : period.Start >= cutoff ? hot : hot + "\nunion all\n" + cold);
@@ -109,7 +116,7 @@ internal static class AdDisabledAccountActivity
             coalesce(nullif(btrim(p.data->>p.name_field),'-'),
                 case when p.legacy not ilike 's-1-%' then nullif(btrim(p.legacy),'-') end) as account,
             coalesce(nullif(btrim(p.data->>p.sid_field),'-'),
-                case when e.event_kind in (4722,4725) then nullif(btrim(p.data->>'TargetSid'),'-') end,
+                case when e.event_kind<>6272 then nullif(btrim(p.data->>'TargetSid'),'-') end,
                 case when p.legacy ilike 's-1-%' then btrim(p.legacy) end) as sid) identity
         cross join lateral (select
             case when identity.sid ~* '^s-1-[0-9]+(-[0-9]+)+$' and lower(identity.sid)<>'s-1-0-0' then lower(identity.sid) end as sid,
@@ -147,10 +154,9 @@ internal static class AdDisabledAccountActivity
                 from event_cold_facts h where h.domain_id=any($1) and {Channel}
                     and h.event_kind in (4722,4725) and h.time_created_utc<$3
             ),
-            -- Authentication summaries are written in the same transaction as their hot rows.
-            -- Only the NTSTATUS establishes disablement in the absence of a lifecycle event.
-            raw_refused as materialized ({Daily(Refused)}),
             lifecycle as materialized ({Principals("raw_lifecycle")}),
+            -- Find candidate refusals once. Inspect the outcome before the channel and exact group bounds.
+            raw_refused as materialized ({Daily($"case when ({Refused}) then ({Channel}) and {DailyOverlap} else false end")}),
             refusals as materialized ({Principals("raw_refused")}),
             known_names as materialized (
                 select domain_id,sid,realm,name_key from lifecycle where sid is not null and name_key is not null
@@ -168,7 +174,7 @@ internal static class AdDisabledAccountActivity
                 select distinct on (domain_id,account_key) domain_id,account_key,event_kind,last_at,disabled_by
                 from lifecycle_keys order by domain_id,account_key,last_at desc,event_key::bigint desc
             ), refused_accounts as (
-                select distinct domain_id,account_key from refusal_keys where event_kind in (4625,4776)
+                select distinct domain_id,account_key from refusal_keys
             ), account_names as (
                 select distinct on (domain_id,account_key) domain_id,account_key,sam,realm
                 from (select domain_id,account_key,sam,realm,last_at from lifecycle_keys where event_kind=4725
@@ -194,15 +200,14 @@ internal static class AdDisabledAccountActivity
                     join accounts a on a.domain_id=k.domain_id and a.account_key=k.sid
                 union select 'name:'||k.name_key from known_names k
                     join accounts a on a.domain_id=k.domain_id and a.account_key=k.sid
-            ), null_sid_refusals as materialized (
-                -- The entity index keys a Windows Null SID as a SID. Use the matching compact group
-                -- and its source range to recover individual hot events for those names.
-                select h.* from refusal_keys h
+            ), matched_refusals as materialized (
+                -- Reuse the cold summaries after identity resolution. For retained hot data,
+                -- the matching summary also locates events indexed under the shared Windows Null SID.
+                select h.*,{NullTargetSid} as null_target_sid from refusal_keys h
                 join accounts a on a.domain_id=h.domain_id and a.account_key=h.account_key
-                where {NullTargetSid}
             ), raw_attempts as materialized (
-                {Source(period, cutoff, $"({Successful}) or (({Refused}) and not {NullTargetSid})")}
-                {NullSidRefusals(period, cutoff)}
+                {Source(period, cutoff)}
+                {DailyRefusals(period, cutoff)}
             ),
             parsed_attempts as materialized ({Principals("raw_attempts")}),
             resolved_attempts as ({ResolveNames("parsed_attempts")}),
@@ -214,7 +219,7 @@ internal static class AdDisabledAccountActivity
                     (coalesce(name_key,'') not like '%$' and coalesce(sid,'') not in ('s-1-5-18','s-1-5-19','s-1-5-20'))
             ), earliest_refusal as (
                 select domain_id,account_key,min(case when first_at >= $2 then first_at else last_at end) as refused_at
-                from attempts where event_kind in (4625,4776)
+                from attempts where outcome='refused'
                     and (first_at >= $2 or last_at < $3) group by domain_id,account_key
             ), activity as (
                 select a.id, e.event_key,e.event_kind,e.outcome,e.address,e.method->>'LogonType' as logon_type,
