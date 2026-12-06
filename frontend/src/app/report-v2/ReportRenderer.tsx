@@ -231,7 +231,8 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     if (computerReport && initial.view === "changes") initial.view = "all";
     if (computerLogons) {
       const period = initial.period as PeriodValue | undefined;
-      if (!period || period.preset === "custom" && (!period.from || !period.to)) initial.period = { preset: "30d" };
+      if (!period || period.preset === "custom" && (!period.from || !period.to))
+        initial.period = defaultValues(definition).period ?? { preset: "30d" };
       if (initial.with_logons === undefined) initial.with_logons = "yes";
     }
     return initial;
@@ -330,10 +331,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     resetValues.time_to = values.time_to;
   }
   const viewDenied = view.access?.allowed === false;
-  const requestedDomain = values.domain ?? values.domain_id;
-  const logonDomainMismatch = computerLogons && Boolean(requestedDomain) && definition.default_domain_id != null
-    && String(requestedDomain) !== String(definition.default_domain_id);
-  const ready = !logonDomainMismatch && valuesReady(definition, values, activeView);
+  const ready = valuesReady(definition, values, activeView);
 
   useEffect(() => {
     if (computersScreen) return;
@@ -586,8 +584,11 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
           const value = columnValue(column, row);
           return value == null || typeof value === "string" && ["", "-", "—"].includes(value.trim());
         }))), timeZone), rows).map((column) =>
-      definition.key === "security.problems" && column.key === "title"
-        ? { ...column, minWidth: "var(--sli-field-max-width)" } : column), [definition, view.key, timeZone, rows]);
+      computerLogons && column.key === "domain"
+        ? { ...column,
+          render: (row: Row) => row.outside_ad === true ? t("reports.computers.not_in_domain") : column.render?.(row) }
+        : definition.key === "security.problems" && column.key === "title"
+        ? { ...column, minWidth: "var(--sli-field-max-width)" } : column), [definition, computerLogons, view.key, timeZone, rows]);
 
   const columns = canManageProblems ? declaredColumns.map((column) =>
     column.key === "status" ? { ...column, render: (row: Row) => <>
@@ -598,12 +599,6 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   let state: ResultState = "ok";
   let stateDetail: string | undefined;
   if (viewDenied) { state = "denied"; stateDetail = accessReason(view.access); }
-  else if (logonDomainMismatch) {
-    state = "unavailable";
-    stateDetail = t("reports.computers.logons_other_domain", {
-      domain: definition.filter_options?.domain?.find((option) => option.value === String(definition.default_domain_id))?.label ?? "",
-    });
-  }
   else if (!ready) { state = "empty"; stateDetail = t("reports.renderer.required_conditions"); }
   else if (data.isLoading || userReview && data.isPlaceholderData) state = "loading";
   else if (data.error) {
@@ -795,9 +790,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     domain={String(values.domain ?? values.domain_id ?? "") || undefined} showDomain={!independentUsers}
     domainPicker={computerDomainField?.kind === "select" ? <Select label={computerDomainField.label}
       value={String(values.domain ?? values.domain_id ?? "")}
-      options={computerLogons && definition.default_domain_id != null
-        ? computerDomainField.options.filter((option) => option.value !== "")
-        : computerDomainField.options.some((option) => option.value === "") ? computerDomainField.options
+      options={computerDomainField.options.some((option) => option.value === "") ? computerDomainField.options
           : [{ value: "", label: t("reports.filters.all_domains") }, ...computerDomainField.options]}
       onChange={(domain) => { setSelected(null); setValues({ ...values, domain: domain || undefined, domain_id: undefined, scope: domain ? undefined : "all" }); }}/> : undefined}
     controls={state === "denied" ? undefined : {

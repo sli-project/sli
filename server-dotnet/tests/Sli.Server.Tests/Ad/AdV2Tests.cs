@@ -120,10 +120,21 @@ public sealed partial class AdV2Tests
     sealed class Store:IAdV2Store
     {
         public int Reads;
-        public bool MissingReportDomain;
+        public bool IncludeWorkgroup;
         public AdV2Request? LastRequest;
         public Exception? DomainFailure;
-        public Task<IReadOnlyList<JsonObject>> DomainsAsync(DomainGrant g,CancellationToken ct)=>DomainFailure is {} error ? throw error : Task.FromResult<IReadOnlyList<JsonObject>>([new JsonObject { ["id"] = 1L, ["display_name"] = "example.test", ["is_report_domain"] = !MissingReportDomain, ["report_domain_id"] = MissingReportDomain ? null : JsonValue.Create(1L), ["is_preferred"] = !MissingReportDomain }]);
+        public Task<IReadOnlyList<JsonObject>> DomainsAsync(DomainGrant g, CancellationToken ct)
+        {
+            if (DomainFailure is {} error) throw error;
+            List<JsonObject> domains = [new() { ["id"] = 1L, ["display_name"] = "example.test", ["is_report_domain"] = true, ["report_domain_id"] = 1L, ["is_preferred"] = true }];
+            if (IncludeWorkgroup)
+            {
+                domains.Add(new() { ["id"] = 2L, ["display_name"] = "second.example.test" });
+                domains.Add(new() { ["id"] = 3L, ["display_name"] = Sli.Server.Agents.Ingress.WorkstationJournalAdmission.InstallerDomain, ["is_archived"] = true });
+            }
+            return Task.FromResult<IReadOnlyList<JsonObject>>(domains.Where(d => !IncludeWorkgroup
+                || g.Kind == DomainGrantKind.All || g.DomainIds.Contains(d["id"]!.GetValue<long>())).ToArray());
+        }
         public Task<JsonObject> ReadAsync(AdV2Request r,Func<IEnumerable<string>,bool> fields,CancellationToken ct)
         {
             Reads++; LastRequest=r;
@@ -193,18 +204,26 @@ public sealed partial class AdV2Tests
         var context=new DefaultHttpContext();context.Request.QueryString=new("?domain_id=2");
         Assert.Throws<AdAccessException>(()=>AdV2Endpoints.Parse(context.Request,"ad.users.v2","view",[1]));
     }
-    [Fact]
-    public async Task ComputerLogonsWithoutReportDomainReturnsSpecificLimitationBeforeData()
+    [Theory]
+    [InlineData("domain=2", true)]
+    [InlineData("scope=all", true)]
+    [InlineData("domain=2", false)]
+    [InlineData("scope=all", false)]
+    public async Task ComputerLogonsIncludeOnlyPermittedWorkgroupScope(string filter, bool workgroupAllowed)
     {
-        var store = new Store { MissingReportDomain = true };
-        using var host = await Host(store, facts: new ScopedFacts()); using var client = host.GetTestClient();
-        using var response = await client.GetAsync("/api/v2/reports/ad.computer-logons/data?period=custom&from=2026-08-01T00:00:00Z&to=2026-09-01T00:00:00Z", Ct);
+        var store = new Store { IncludeWorkgroup = true };
+        using var host = await Host(store, facts: new ScopedFacts(ids: workgroupAllowed ? [1, 2, 3] : [1, 2]));
+        using var client = host.GetTestClient();
+        const string endpoint = "/api/v2/reports/ad.computer-logons";
+        using var response = await client.GetAsync(endpoint + "/data?" + filter, Ct);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        var payload = JsonNode.Parse(await response.Content.ReadAsStringAsync(Ct))!.AsObject();
-        Assert.Equal("error", payload["state"]!.ToString()); Assert.Empty(payload["items"]!.AsArray());
-        var limitation = Assert.Single(payload["limitations"]!.AsArray())!;
-        Assert.Equal("report_domain_not_configured", limitation["code"]!.ToString());
-        Assert.Contains("Настройки платформы", limitation["text"]!.ToString()); Assert.Equal(0, store.Reads);
+        Assert.Equal(filter == "scope=all" ? [1L, 2L] : [2L], store.LastRequest!.Domains);
+        Assert.Equal(workgroupAllowed ? [3L] : [], store.LastRequest.WorkgroupDomains);
+        using var declaration = await client.GetAsync(endpoint, Ct);
+        var options = JsonNode.Parse(await declaration.Content.ReadAsStringAsync(Ct))!["filter_options"]!["domain"]!.AsArray();
+        Assert.Equal(new[] { "1", "2" }, options.Select(option => option!["value"]!.ToString()));
+        using var directNamespace = await client.GetAsync(endpoint + "/data?domain=3", Ct);
+        Assert.Equal(HttpStatusCode.Forbidden, directNamespace.StatusCode);
     }
     [Theory][InlineData("ad.users.v2")][InlineData("ad.computers.v6")][InlineData("ad.infrastructure")][InlineData("ad.computer-logons")][InlineData("ad.new-logon-pairs")]
     public async Task Scoped_nonowner_can_read_only_the_granted_domain_and_field_set(string key)
