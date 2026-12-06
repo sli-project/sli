@@ -7,7 +7,7 @@ import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-t
 import { localeRuntime, setLocale, t } from "../../i18n";
 import { ReportRenderer } from "./ReportRenderer";
 
-const titles = { checks: "Требуют проверки", privileged: "Привилегированные", changes: "Изменения", all: "Все учётки", disabled_active: "Отключены, но активны" };
+const titles = { checks: "Требуют проверки", privileged: "Привилегированные", changes: "Изменения", all: "Все учётки", disabled_active: "Активность отключённых учётных записей" };
 const visibleTitles = Object.values(titles);
 const definition: ReportDefinitionDto = {
   key: "ad.users.v2", section: "reports/identity", title: "Пользователи", description: "", archetype: "inventory-status",
@@ -27,7 +27,15 @@ const definition: ReportDefinitionDto = {
     { key: "privilege_basis", label: "Основание привилегий", path: "privilege_basis", kind: "list" }],
   views: Object.entries(titles).map(([key, title]) => ({ key, title, kind: "table", source: key === "checks" || key === "changes" ? key : "items",
     ...(key === "changes" ? { columns: [{ key: "name", path: "display_name", label: "Пользователь", kind: "text" as const },
-      { key: "change", path: "label", label: "Изменение", kind: "text" as const }] } : {}) })),
+      { key: "change", path: "label", label: "Изменение", kind: "text" as const }] } : {}),
+    ...(key === "disabled_active" ? { source: key, columns: [
+      { key: "name", path: "account_label", label: "Учётная запись", kind: "text" as const },
+      { key: "disabled_at", path: "disabled_at", label: "Отключена", kind: "datetime" as const },
+      { key: "successful_count", path: "successful_count", label: "Успешных после отключения", kind: "number" as const },
+      { key: "refused_count", path: "refused_count", label: "Отклонённых после отключения", kind: "number" as const },
+      { key: "last_attempt_at", path: "last_attempt_at", label: "Последняя попытка", kind: "datetime" as const },
+      { key: "last_source", path: "last_source", label: "Откуда", kind: "text" as const },
+    ] } : {}) })),
   row_key: "id", detail: "fields", export: true, limits: { default: 50, max: 500 }, presets: [], row_links: [], filter_options: {},
 };
 const calls: URLSearchParams[] = [];
@@ -374,13 +382,52 @@ it("keeps the account table visible until a same-domain filter response arrives"
   expect(screen.queryByRole("link", { name: "synthetic-1" })).toBeNull();
 });
 
-it("counts disabled-account observations as records and names the empty period", async () => {
+it("counts disabled accounts and names the empty period", async () => {
   window.history.replaceState(null, "", "/app/report/ad.users.v2?tab=disabled_active&domain=8");
   mock(() => Response.json(page("disabled_active", { items: [], filtered_count: 0, state: "empty" })));
   show();
-  await screen.findByRole("tab", { name: "Отключены, но активны 0" });
+  await screen.findByRole("tab", { name: titles.disabled_active + " 0" });
+  expect(screen.getByText("Учётные записи, отключённые за период, и все попытки войти ими после отключения — успешные и отклонённые.")).toBeTruthy();
+  expect(screen.queryByText(/Отключены в последнем снимке AD/)).toBeNull();
   expect(screen.getByText(t("reports.ad.users.list.period_empty"))).toBeTruthy();
   expect(screen.queryByRole("button", { name: t("reports.ad.users.list.details") })).toBeNull();
+});
+
+it("shows the disable and opens the paged attempt panel with the list's domain and period", async () => {
+  const id = "8:00000000000000000000000000000001";
+  const from = "2026-11-20T00:00:00Z", to = "2026-11-27T00:00:00Z";
+  const row = { id, domain_id: 8, account_label: "synthetic-refused", disabled_at: "2026-11-23T09:07:20Z",
+    disabled_by: "synthetic-admin", successful_count: 0, refused_count: 4, last_attempt_at: "2026-11-23T09:09:28Z",
+    last_source: "dc01.example.test" };
+  window.history.replaceState(null, "", "/app/report/ad.users.v2?tab=disabled_active&domain=8");
+  mock(() => Response.json(page("disabled_active", { items: [], collections: { disabled_active: [row] },
+    window: { from_utc: from, to_utc_exclusive: to } })));
+  const listFetch = globalThis.fetch;
+  const detail = vi.fn((url: URL) => Response.json(page("disabled_active", url.searchParams.has("cursor") ? {
+    items: [{ id: "2", event: 4776, outcome: "refused", observed_at: row.last_attempt_at }],
+  } : { items: [{ id: "3", event: 4625, outcome: "refused", observed_at: row.last_attempt_at,
+    address: row.last_source, logon_type: "3" }], has_more: true, next_cursor: "25" })));
+  vi.stubGlobal("fetch", (input: RequestInfo | URL, init: RequestInit) => String(input).includes("/rows/")
+    ? detail(new URL(String(input), window.location.origin)) : listFetch(input, init));
+  show();
+  const table = await screen.findByRole("table", { name: titles.disabled_active });
+  expect(within(table).getAllByRole("columnheader").map((header) => header.textContent)).toEqual([
+    "Учётная запись", "Отключена", "Успешных после отключения", "Отклонённых после отключения", "Последняя попытка", "Откуда",
+  ]);
+  expect(within(table).getByText(row.disabled_by)).toBeTruthy();
+  expect(within(table).getByText("0")).toBeTruthy();
+  expect(within(table).getByText("4")).toBeTruthy();
+  fireEvent.click(within(table).getByRole("row", { name: /synthetic-refused/ }));
+  const panel = within(await screen.findByRole("dialog", { name: row.account_label }));
+  expect(await panel.findByText("4625")).toBeTruthy();
+  expect(panel.getByText("Отклонено")).toBeTruthy();
+  expect(panel.getByText(row.last_source)).toBeTruthy();
+  expect(detail.mock.calls[0][0].searchParams.get("domain")).toBe("8");
+  expect(detail.mock.calls[0][0].searchParams.get("from")).toBe(from);
+  expect(detail.mock.calls[0][0].searchParams.get("to")).toBe(to);
+  fireEvent.click(panel.getByRole("button", { name: t("table.next") }));
+  expect(await panel.findByText("4776")).toBeTruthy();
+  expect(detail.mock.calls[1][0].searchParams.get("cursor")).toBe("25");
 });
 
 it("opens the account panel beside the table and leaves out the facts the panel shows", async () => {

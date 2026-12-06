@@ -29,10 +29,11 @@ public sealed partial class AgentIngressDiagnostics(string dataDirectory, ILogge
     {
         HashSet<string> codes=["agent_inbox_disk_bytes_limit","agent_inbox_disk_unavailable","agent_delivery_rejected","agent_receipt_invalid","agent_transport_failed","agent_packet_invalid",
             "agent_sequence_gap","agent_sequence_replayed","agent_sequence_conflict","agent_packet_id_conflict","agent_cursor_mismatch",
-            "agent_identity_mismatch","agent_stream_identity_changed","agent_reset_invalid","agent_replay_window","agent_packet_expired","agent_history_pending",
-            "agent_source_not_bound","agent_module_not_assigned","agent_module_unsupported","agent_heartbeat_invalid",
-            "agent_collection_packet_invalid","agent_workstations_packet_invalid","agent_workstations_rate_limit",
-            "agent_file_audit_packet_invalid","agent_nps_packet_invalid","agent_snapshot_chunk_invalid","agent_snapshot_cycle_conflict","agent_snapshot_chunk_conflict"];
+            "agent_identity_mismatch","agent_identity_computer_conflict","agent_stream_identity_changed","agent_reset_invalid","agent_replay_window","agent_packet_expired","agent_history_pending",
+            "agent_source_not_bound","agent_module_not_assigned","agent_module_unsupported","module_disabled","agent_heartbeat_invalid",
+            "agent_collection_packet_invalid","agent_workstations_packet_invalid","agent_workstations_rate_limit","agent_workstation_inventory_unavailable",
+            Receipt.FileAuditInvalid,"file_audit_plugin_unavailable","agent_nps_packet_invalid","agent_radius_accounting_paused",
+            "agent_snapshot_policy_invalid","agent_snapshot_chunk_invalid","agent_snapshot_cycle_conflict","agent_snapshot_chunk_conflict"];
         foreach (string kind in new[]{"inbox_","snapshot_"}) foreach(string name in UsageFields) codes.Add("agent_"+kind+name+"_limit");
         return codes;
     }

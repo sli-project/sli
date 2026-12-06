@@ -17,6 +17,21 @@ namespace Sli.Server.Tests.Reporting;
 // Behaviour vectors from tests/reporting/test_security_queue_field_policy.py.
 public sealed class SecurityQueueFieldPolicyTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Disabled_account_queue_shows_the_account_and_requires_technical_access_for_the_source(bool technical)
+    {
+        var facts = Facts(technical ? ["security", "identity_basic", "technical"] : ["security", "identity_basic"]);
+        var access = new ProblemAccess(new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts)));
+        var finding = new JsonObject { ["id"] = 7, ["rule_code"] = "semantic.qw.disabled-account-logon",
+            ["status"] = "new", ["target"] = "EXAMPLE\\disabled-fixture", ["source"] = "DC01", ["evidence_count"] = 1 };
+        var row = ProblemPresentation.Finding(finding, access, "en", queue: true);
+        Assert.Equal("EXAMPLE\\disabled-fixture", row["entity_text"]?.ToString());
+        Assert.Equal(technical ? "DC01" : null, row["actor_text"]?.ToString());
+        Assert.Equal("1", row["evidence_total"]?.ToString());
+    }
+
     const string Report = "/api/v2/reports/security.problems";
     const string Detail = Report + "/rows/7/detail";
     static string Queue(bool legacy) => legacy ? "/api/findings?source=semantic-production" : Report + "/data";

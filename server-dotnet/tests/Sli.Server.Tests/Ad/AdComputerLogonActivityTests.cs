@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Diagnostics;
 using Microsoft.AspNetCore.Http;
 using Npgsql;
 using Sli.Server.Ad;
@@ -32,6 +33,8 @@ public sealed class AdComputerLogonActivityTests(ITestOutputHelper output)
         await pg.StartAsync(ct);
         await using var db = await pg.OpenAsync(ct);
         await PostCollectionPostgres.Sql(db, """
+            create table domains (id bigint primary key, fqdn text);
+            insert into domains values (1, 'example.test'), (2, 'second.example.test');
             create table servers (id bigint primary key, domain_id bigint, hostname text, fqdn text, role text);
             insert into servers values
                 (9, 1, 'LAB-DC01', 'lab-dc01.example.test', 'domain_controller'),
@@ -40,10 +43,14 @@ public sealed class AdComputerLogonActivityTests(ITestOutputHelper output)
                 (12, 1, 'LAB-WS02', 'lab-ws02.example.test', 'workstation');
             create table event_hot (
                 event_id bigint, time_created_utc timestamptz, event_kind int, domain_id bigint,
-                computer text, method jsonb, fields jsonb, outcome jsonb, source_sha256 bytea
+                computer text, method jsonb, fields jsonb, outcome jsonb, source_sha256 bytea, actor text, target text, source text
             ) partition by range(time_created_utc);
             create table event_hot_fixture partition of event_hot default;
-            insert into event_hot
+            create table event_cold_facts (like event_hot);
+            create table event_cold_daily (day date, grouping_key bytea, domain_id bigint, event_kind int,
+                computer text, method jsonb, outcome jsonb, event_count bigint, first_seen_utc timestamptz,
+                last_seen_utc timestamptz, actor text, target text, source text);
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,fields,outcome,source_sha256)
             select id, stamp::timestamptz, kind, domain, computer,
                    jsonb_build_object('$server_id', server, '$channel', 'Security', '$provider', 'Microsoft-Windows-Security-Auditing',
                        '$principals', jsonb_build_object('TargetUserName', account, 'TargetDomainName', 'EXAMPLE',
@@ -99,7 +106,8 @@ public sealed class AdComputerLogonActivityTests(ITestOutputHelper output)
         var request = new AdV2Request("ad.computer-logons", "view", null, [1],
             Obj(new { period = new { from_utc = "2026-11-01T00:00:00Z", to_utc = "2026-11-04T00:00:00Z" } }),
             "table", null, false, 1, null, "UTC");
-        Task<JsonObject> Read(AdV2Request input) => AdLogonReports.ReadStoredAsync(db, input, [inventory], [users], ct);
+        var boundary = DateTimeOffset.Parse("2026-10-31T00:00:00Z");
+        Task<JsonObject> Read(AdV2Request input) => AdLogonReports.ReadStoredAsync(db, input, [inventory], [users], ct, boundary);
         var first = await Read(request);
         Assert.Equal(3, first.Int("filtered_count"));
         var station = Assert.Single(first["items"]!.AsArray());
@@ -140,7 +148,7 @@ public sealed class AdComputerLogonActivityTests(ITestOutputHelper output)
         observedOnly["with_logons"] = "yes";
         Assert.Equal(1, (await Read(request with { Params = observedOnly })).Int("filtered_count"));
 
-        await PostCollectionPostgres.Sql(db, "insert into event_hot select 201,time_created_utc,event_kind,domain_id,computer,method,fields,outcome,source_sha256 from event_hot where event_id=102", ct);
+        await PostCollectionPostgres.Sql(db, "insert into event_hot select 201,time_created_utc,event_kind,domain_id,computer,method,fields,outcome,source_sha256,actor,target,source from event_hot where event_id=102", ct);
         var grouped = Assert.Single((await Read(detail))["items"]!.AsArray());
         Assert.Equal(2L, grouped.Int("repeat_count"));
         Assert.Equal([201L, 102L], grouped!["source_event_ids"]!.AsArray().Select(value => value!.GetValue<long>()));
@@ -154,10 +162,10 @@ public sealed class AdComputerLogonActivityTests(ITestOutputHelper output)
             insert into servers values(13, 1, 'TEST-ПК', 'test-pc.example.test', 'workstation');
             insert into event_hot
             select 10000+n,time_created_utc,event_kind,domain_id,'TEST-ПК',
-                jsonb_set(method,'{$server_id}','13'),fields,outcome,source_sha256
+                jsonb_set(method,'{$server_id}','13'),fields,outcome,source_sha256,actor,target,source
             from event_hot cross join generate_series(1,3000) n where event_id=102;
             insert into event_hot
-            select 50000+n,time_created_utc,4625,domain_id,computer,method,fields,outcome,source_sha256
+            select 50000+n,time_created_utc,4625,domain_id,computer,method,fields,outcome,source_sha256,actor,target,source
             from event_hot cross join generate_series(1,100000) n where event_id=102;
             create index event_hot_fixture_report_coverage on event_hot(domain_id,event_kind,time_created_utc)
                 where source_sha256 is not null;
@@ -174,12 +182,12 @@ public sealed class AdComputerLogonActivityTests(ITestOutputHelper output)
         Assert.Single(standaloneDetail["items"]!.AsArray());
         Assert.True(standaloneDetail["has_more"]!.GetValue<bool>());
 
-        await using var plan = new NpgsqlCommand("explain (analyze, buffers, format json) " + AdLogonReports.StoredScope
+        await using var plan = new NpgsqlCommand("explain (analyze, buffers, format json) " + AdLogonReports.StoredMatching
             + " select count(*) from matching", db);
         foreach (object parameter in new object[] { new long[] { 1 }, request.Params["period"]!.Time("from_utc"),
             request.Params["period"]!.Time("to_utc"),
-            """[{"entity_id":-13,"domain_id":1,"display_name":"TEST-ПК","aliases":["test-пк","test-pc.example.test"]}]""",
-            "[]", "", false })
+            """{"destinations":{"1:13":{"entity_id":-13,"server_id":13,"outside_ad":false,"aliases":["test-пк","test-pc.example.test"]}}}""",
+            "{}", "", false, boundary })
             plan.Parameters.Add(new NpgsqlParameter { Value = parameter });
         var explain = (string)(await plan.ExecuteScalarAsync(ct))!;
         var summary = JsonNode.Parse(explain)![0]!;
@@ -187,5 +195,101 @@ public sealed class AdComputerLogonActivityTests(ITestOutputHelper output)
         long buffers = root.Int("Shared Hit Blocks") + root.Int("Shared Read Blocks");
         output.WriteLine($"Computer logon lookup visited {buffers} PostgreSQL buffers in {summary["Execution Time"]} ms.");
         Assert.True(buffers is >= 1 and <= 2000, explain);
+
+        await CheckWorkgroupHistory(db, ct);
+    }
+
+    private async Task CheckWorkgroupHistory(NpgsqlConnection db, CancellationToken ct)
+    {
+        await using var seed = new NpgsqlCommand("""
+            insert into domains values (3, 'workstations.invalid');
+            insert into servers
+            select id,3,'TEST-PC'||id,'test-pc'||id||'.workstations.invalid','workstation'
+            from generate_series(21,25) id;
+            create temporary table workgroup_fixture (like event_hot);
+            insert into workgroup_fixture
+            select 1000000 + station*100000 + day*2000 + logon,
+                   '2026-11-01T00:00:00Z'::timestamptz + make_interval(days => day, secs => logon),
+                   4624,3,'TEST-PC'||station||'.example.test',
+                   jsonb_build_object('$server_id',station,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
+                       '$origin',jsonb_build_object('plugin_id','sli.workstations'),
+                       '$principals',jsonb_build_object('TargetDomainName','TEST-PC'||station,
+                           'TargetUserName',case logon when 1 then 'machine$' else 'local-user' end,
+                           'TargetUserSid','S-1-5-21-100000001-200000002-300000003-1101')),
+                   '{}'::jsonb,jsonb_build_object('LogonType',case logon when 2 then '3' else '2' end,
+                       'TargetLogonId',least(logon,1901)),
+                   decode(repeat('ab',32),'hex'),null,null,null
+            from generate_series(21,25) station
+            cross join generate_series(0,29) day cross join generate_series(1,2000) logon;
+            insert into event_cold_daily
+            select (time_created_utc at time zone 'UTC')::date,
+                   sha256(convert_to(jsonb_build_array(computer,method,outcome)::text,'UTF8')),
+                   domain_id,event_kind,computer,method,outcome,count(*),min(time_created_utc),max(time_created_utc),null,null,null
+            from workgroup_fixture
+            group by (time_created_utc at time zone 'UTC')::date,domain_id,event_kind,computer,method,outcome;
+            insert into event_hot select * from workgroup_fixture where time_created_utc>='2026-11-17T00:00:00Z';
+            analyze event_hot_fixture;
+            analyze event_cold_daily;
+            """, db) { CommandTimeout = 0 };
+        await seed.ExecuteNonQueryAsync(ct);
+        var period = Obj(new { period = new { from_utc = "2026-11-01T00:00:00Z", to_utc = "2026-12-01T00:00:00Z" },
+            with_logons = "yes" });
+        var request = new AdV2Request("ad.computer-logons", "view", null, [1], period, "table", null, false, 50, null, "UTC")
+        {
+            WorkgroupDomains = [3]
+        };
+        var boundary = DateTimeOffset.Parse("2026-11-17T00:00:00Z");
+        var conflictingName = JsonNode.Parse("""
+            {"domain_id":3,"snapshot":{"users":[{"sid":"S-1-5-21-100000001-200000002-300000003-1101","displayName":"Other identity"}]}}
+            """)!.AsObject();
+        Task<JsonObject> Read(AdV2Request input) => AdLogonReports.ReadStoredAsync(db, input, [], [conflictingName], ct, boundary);
+        var started = Stopwatch.StartNew();
+        var result = await Read(request);
+        started.Stop();
+        output.WriteLine($"30-day first page with five stations and 300,000 logons took {started.Elapsed.TotalMilliseconds:F1} ms.");
+        var stations = result["items"]!.AsArray();
+        Assert.Equal(5, stations.Count);
+        Assert.All(stations, row =>
+        {
+            Assert.True(row!["outside_ad"]!.GetValue<bool>());
+            Assert.Null(row["domain_name"]);
+            Assert.Null(row["dns_host_name"]);
+            Assert.Equal(30 * 1998, row.Int("login_count"));
+        });
+        await using var plan = new NpgsqlCommand("explain (analyze, buffers, summary, format json) "
+            + AdLogonReports.StoredStations + " order by sort_name, entity_id limit $10", db);
+        var planStations = Enumerable.Range(21, 5).Select(id => new
+        {
+            entity_id = -id, domain_id = 3, display_name = "TEST-PC" + id, outside_ad = true
+        }).ToArray();
+        var planDestinations = planStations.ToDictionary(station => $"3:{-station.entity_id}", station => new
+        {
+            station.entity_id, station.outside_ad, server_id = -station.entity_id,
+            aliases = new[] { station.display_name.ToLowerInvariant() }
+        });
+        var planScope = Obj(new { stations = planStations, destinations = planDestinations }).ToJsonString();
+        foreach (object parameter in new object[] { new long[] { 1, 3 }, period["period"]!.Time("from_utc"),
+            period["period"]!.Time("to_utc"), planScope, "{}", "", false, boundary, true, 51 })
+            plan.Parameters.Add(new NpgsqlParameter { Value = parameter });
+        var explain = (string)(await plan.ExecuteScalarAsync(ct))!;
+        var summary = JsonNode.Parse(explain)![0]!;
+        var planningMs = summary["Planning Time"]!.GetValue<double>();
+        output.WriteLine($"PostgreSQL first-page plan {planningMs:F3} ms, execution {summary["Execution Time"]} ms.");
+        Assert.InRange(planningMs, 0, 150);
+        Assert.True(started.Elapsed < TimeSpan.FromSeconds(3), explain);
+        Assert.Equal(5, (await Read(request with { Domains = [1, 2] })).Int("filtered_count"));
+        Assert.Empty((await Read(request with { WorkgroupDomains = [] }))["items"]!.AsArray());
+        var historicalPeriod = Obj(new { period = new { from_utc = "2026-11-10T00:00:00Z", to_utc = "2026-11-11T00:00:00Z" },
+            user = "TEST-PC21\\local-user" });
+        var detail = request with { Action = "detail", Row = "server:21", Params = historicalPeriod, Limit = 1 };
+        var historical = Assert.Single((await Read(detail))["items"]!.AsArray());
+        Assert.Equal(@"TEST-PC21\local-user", historical.Text("user_name"));
+        Assert.Null(historical!["user_display_name"]);
+        Assert.Equal(100, historical.Int("repeat_count"));
+        Assert.Equal("2", historical.Text("logon_type"));
+        Assert.Equal("2026-11-10T00:31:41Z", historical.Text("first_seen_utc"));
+        Assert.Equal("2026-11-10T00:33:20Z", historical.Text("observed_at_utc"));
+        Assert.Null(historical["source_event_id"]);
+        await Assert.ThrowsAsync<KeyNotFoundException>(() => Read(detail with { WorkgroupDomains = [] }));
     }
 }

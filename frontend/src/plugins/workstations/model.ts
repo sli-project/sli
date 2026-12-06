@@ -10,6 +10,7 @@ export const PAGE_SIZES = [25, 50, 100, 200];
 export const EVENT_VIEWS = ["all", "authentication", "groups", "audit", "tasks"] as const;
 export const ACTIVITY_TABS = ["important", "programs", "logons", "devices"] as const;
 export type ActivityTab = typeof ACTIVITY_TABS[number];
+export type ActivityPageTab = ActivityTab | "hardware";
 export type StationTab = ActivityTab | "hardware" | "events" | "collection";
 export const STATION_SEVERITIES = ["high", "medium", "low"] as const;
 export type StationSeverity = typeof STATION_SEVERITIES[number];
@@ -142,6 +143,9 @@ export type StationDevice = ActivityInterval & { class: string | null; name: str
 export type StationActivity = { notable: StationFact[]; programs: StationProgram[]; logons: StationLogon[]; devices: StationDevice[] };
 export type StationDetailResult = ReportResultDto & { detail?: {
   station: Row; events: StationEvents; activity?: StationActivity | null; hardware?: StationHardware | null;
+  failed_parts?: ActivityPageTab[];
+  activity_totals?: Partial<Record<ActivityPageTab, number>>;
+  important_hardware_changes?: StationHardware["changes"];
   related: { journal: { allowed: boolean; params?: Record<string, unknown> }; problems: { allowed: boolean } };
 } };
 

@@ -308,10 +308,13 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 while (_attempts.TryPeek(out var attempted) && now - attempted >= TimeSpan.FromMinutes(1)) _attempts.Dequeue();
                 bool isolateFileAudit = state == "active" && policy.AdDc is not null;
                 fileAuditDeferred = isolateFileAudit && now < _fileAuditRetryAfter;
+                bool fileAuditDisabledByPolicy = assignment["assigned_modules"]!.AsArray().OfType<JsonObject>().Any(item =>
+                    item["module_id"]!.GetValue<string>() == FileAuditPolicy.ModuleId && !item["enabled"]!.GetValue<bool>());
                 _delivery ??= new PacketDelivery(_queue, http, _identity.Signer);
                 var result = await _delivery.DeliverOnceAsync(
                     limit: Math.Max(0, policy.Control.RateLimitPerMinute - _attempts.Count),
-                    cancellationToken: cancellationToken, deferFileAudit: fileAuditDeferred).ConfigureAwait(false);
+                    cancellationToken: cancellationToken, deferFileAudit: fileAuditDeferred,
+                    fileAuditDisabledByPolicy: fileAuditDisabledByPolicy).ConfigureAwait(false);
                 for (var i = 0; i < result.Attempted; i++) _attempts.Enqueue(now);
                 if (isolateFileAudit && result.FileAuditGapOnly)
                 {

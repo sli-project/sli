@@ -14,7 +14,7 @@ const requestKeys = new Set([
 
 function assertRequest(params, path) {
   for (const key of params.keys())
-    assert.ok(requestKeys.has(key) || (path.endsWith('/detail') && (key === 'detail_part' || key === 'failed_logons')),
+    assert.ok(requestKeys.has(key) || (path.endsWith('/detail') && (key === 'detail_part' || key === 'failed_logons' || key === 'activity_page' || key === 'activity_limit')),
       `Workstation API received an undeclared or UI-only parameter: ${key}`);
 }
 

@@ -87,7 +87,8 @@ internal sealed partial class SemanticProduction
                         {
                             var liveSession = new SemanticSession(connection, live, diagnostics: sourceDiagnostics);
                             await liveSession.ExecuteAsync("set local statement_timeout=0;set local lock_timeout=0", ct);
-                            accountJobs += await DisabledAccount(sourceSession?.Invoke(liveSession) ?? liveSession, source["scope"]!.AsObject(), ct);
+                            accountJobs += await DisabledAccount(sourceSession?.Invoke(liveSession) ?? liveSession,
+                                source["scope"]!.AsObject(), ct, source.Text("host_name"));
                             await live.CommitAsync(ct);
                         }
                         bool more;
@@ -156,7 +157,7 @@ internal sealed partial class SemanticProduction
                 {
                     if (!accountsAlreadyRun)
                     {
-                        added += await DisabledAccount(session, scope, ct);
+                        added += await DisabledAccount(session, scope, ct, source.Text("host_name"));
                         added += (await RunDefaultAccounts(session, scope, ct)).Jobs;
                     }
                 }
@@ -392,32 +393,5 @@ internal sealed partial class SemanticProduction
             if (matches) return (rule.Text("severity") ?? entry.Text("severity") ?? "info") is "important" ? "medium" : rule.Text("severity") ?? entry.Text("severity") ?? "info";
         }
         return entry.Text("severity") is "important" ? "medium" : entry.Text("severity") ?? "info";
-    }
-    private static async Task<int> DisabledAccount(ISemanticSession session, JsonObject scope, CancellationToken ct)
-    {
-        var definition = Definition("qw.disabled-account-logon", scope); if (!await AdmitDefault(session, definition, ct)) return 0;
-        var rows = await session.QueryAsync("select * from public.read_default_password_events($1::jsonb)", ct, scope); if (rows.Count > 10000) throw new InvalidDataException("password_window_truncated"); var groups = new Dictionary<(string Entity, long Bucket), List<JsonNode>>();
-        foreach (var row in rows.DistinctBy(x => x.Number("source_event_id")))
-        {
-            int id = (int)row.Number("event_id"); if (id is not (4625 or 4776)) continue;
-            string payload = row.Text("source_xml")!;
-            var compact = payload.StartsWith('{') ? Detections.DetectionNative.ShortDocument(Password.PasswordScope.Read(scope),
-                row.Number("source_event_id"), id, SigmaProjection.At(row!, "occurred_at_utc"), payload) : null;
-            var ev = compact is null ? SigmaEvent.Map(payload) : null;
-            var at = compact is null ? ev!.At : SigmaProjection.At(compact, "occurred_at_utc");
-            var fields = compact is null ? ev!.Fields : compact["fields"]!.AsObject();
-            if (at > DateTimeOffset.UtcNow) continue;
-            bool Code(string key) => fields.Text(key) is { } code && uint.TryParse(code.Replace("0x", "", StringComparison.OrdinalIgnoreCase), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint n) && n == 0xc0000072;
-            if (!(Code("Status") || Code("SubStatus"))) continue;
-            string name = UnicodeCaseFold.TrimAndFold(fields.Text("TargetUserName") ?? ""); if (name is "" or "-" or "n/a") continue;
-            string entity = Digest(new JsonArray(UnicodeCaseFold.TrimAndFold(fields.Text("TargetDomainName") ?? ""), name)); var key = (entity, at.ToUnixTimeSeconds() / 300);
-            if (!groups.TryGetValue(key, out var group)) groups[key] = group = new(); var member = row!.DeepClone().AsObject(); member["at"] = SemanticJson.Stamp(at); group.Add(member);
-        }
-        int jobs = 0; foreach (var (key, group) in groups)
-        {
-            var refs = new JsonArray(group.OrderBy(x => x.Number("source_event_id")).Select(x => (JsonNode)Reference(scope, "core_event", x.Number("source_event_id").ToString(CultureInfo.InvariantCulture), x.Text("sha256")!)).ToArray());
-            for (int offset = 0; offset < refs.Count; offset += 256) jobs += await EnqueueQW(session, Signal(definition, Digest(JsonValue.Create(key.Entity)), Digest(new JsonArray("qw.disabled-account-logon", key.Entity, key.Bucket)), group.Max(x => SigmaProjection.At(x, "at")), DateTimeOffset.UtcNow, SemanticJson.Array(refs.Skip(offset).Take(256)), total: refs.Count), ct);
-        }
-        return jobs;
     }
 }

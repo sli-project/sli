@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto } from "../../api/report-v2-types";
@@ -8,11 +8,12 @@ import { useDateFormatters } from "../../design-system/useDateFormatters";
 import { plural, t, type MessageKey } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { formatNumber } from "../../shared/format";
-import { ActivityTable, deviceClassLabel, notableHardware } from "./StationActivity";
+import { ActivityTable, deviceClassLabel, notableHardware, type ActivityPaging } from "./StationActivity";
 import { StationHardware } from "./StationHardware";
 import { ACTIVITY_TABS, appliedFilters, EVENT_VIEWS, eventHistory, eventPage, eventRows, evidenceHref, exactWindow, filterValues, fleetReturnHref,
   findingHref, journalHref, localHref, PAGE_SIZES, pageSize, patchedSearch, requestParams, resetEvents,
-  shortPath, sourceText, stationOS, stationRows, stationTab, WORKSTATIONS_KEY, type Station, type StationDetailResult, type StationEvent } from "./model";
+  shortPath, sourceText, stationOS, stationRows, stationTab, WORKSTATIONS_KEY, type ActivityPageTab,
+  type Station, type StationDetailResult, type StationEvent } from "./model";
 
 export function CollectionIndicator({ station, decorative = false }: { station: Station; decorative?: boolean }) {
   const label = t(`workstations.workspace.collection_${station.collection_state}`);
@@ -132,6 +133,16 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
   const { formatDateTime: format } = useDateFormatters();
   const tab = stationTab(search);
   const params = requestParams(search, timeZone, definition, "activity");
+  const activityScope = params?.toString();
+  const activityTab = tab !== "events" && tab !== "collection" ? tab : null;
+  const [activityPage, setActivityPage] = useState<{ scope: string | undefined; tab: ActivityPageTab; offset: number; size: number }>();
+  const currentPage = activityPage && activityPage.scope === activityScope && activityPage.tab === activityTab ? activityPage : null;
+  const activityOffset = currentPage?.offset ?? 0;
+  const activitySize = currentPage?.size ?? pageSize("50", definition.limits.max);
+  if (params && definition.params.some(param => param.key === "activity_page")) {
+    params.set("activity_page", activityTab && activityOffset ? `${activityTab}:${activityOffset}` : "0");
+    params.set("activity_limit", String(activitySize));
+  }
   const eventParams = requestParams(search, timeZone, definition, "events");
   const query = useQuery({ queryKey: [WORKSTATIONS_KEY, session, "station", stationId, params?.toString()],
     queryFn: ({ signal }) => api.reportV2Detail(WORKSTATIONS_KEY, stationId, params!, signal) as Promise<StationDetailResult>,
@@ -167,7 +178,23 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
   const activityDetail = !denied && query.data?.access?.allowed !== false && query.data?.state === "ok" ? query.data.detail : undefined;
   const activity = activityDetail && ["ok", "empty"].includes(activityDetail.events?.state) ? activityDetail.activity : null;
   const hardware = activityDetail?.hardware;
-  const hardwareFacts = useMemo(() => notableHardware(hardware?.changes ?? []), [hardware]);
+  const failedParts = activityDetail?.failed_parts;
+  const failedTab = activityTab && failedParts?.includes(activityTab) ? activityTab : null;
+  const hardwareChanges = activityDetail?.important_hardware_changes ?? hardware?.changes;
+  const hardwareFacts = useMemo(() => notableHardware(hardwareChanges ?? []), [hardwareChanges]);
+  const activityTotals = activityDetail?.activity_totals;
+  const activityTotal = activityTab ? activityTotals?.[activityTab] : undefined;
+  const moveActivityPage = (offset: number, size: number) => {
+    if (activityTab) setActivityPage({ scope: activityScope, tab: activityTab, offset, size });
+  };
+  const activityPaging: ActivityPaging | undefined = activityTotal == null ? undefined : {
+    total: activityTotal,
+    pageSize: { value: activitySize, options: PAGE_SIZES.filter(value => value <= definition.limits.max),
+      onChange: size => moveActivityPage(0, size) },
+    pagination: { start: activityOffset + 1, busy: query.isFetching,
+      onPrevious: activityOffset ? () => moveActivityPage(Math.max(0, activityOffset - activitySize), activitySize) : undefined,
+      onNext: activityOffset + activitySize < activityTotal ? () => moveActivityPage(activityOffset + activitySize, activitySize) : undefined },
+  };
   const program = sourceText(search.get("program"));
   const failures = search.get("failed_logons");
   const selected = tab === "events" ? search.get("event") : null;
@@ -237,15 +264,19 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
   const agentMissing = header?.agent_key === null;
   const tabbed = Boolean(header) && !agentMissing && !denied && tab !== "collection";
   const counts = { important: station?.high_count ?? cachedStation?.high_count,
-    programs: activity?.programs.length, logons: activity?.logons.length, devices: activity?.devices.length };
+    programs: activityTotals?.programs ?? activity?.programs.length,
+    logons: activityTotals?.logons ?? activity?.logons.length, devices: activityTotals?.devices ?? activity?.devices.length };
   const retryEvents = () => search.get("event_cursor") ? update(resetEvents) : void eventsQuery.refetch();
   const refresh = () => tab === "events" ? retryEvents() : void query.refetch();
-  const changeTab = (value: string) => update({ station_tab: value, program: null, failed_logons: null, ...resetEvents });
+  const changeTab = (value: string) => {
+    setActivityPage(undefined);
+    update({ station_tab: value, program: null, failed_logons: null, ...resetEvents });
+  };
   const showFilters = tabbed && !selected;
   const showCategory = tab === "events" && !program && !failures;
   return <div className="sli-workstations sli-workstations--station"><Tabs items={[
     ...ACTIVITY_TABS.map(key => ({ key, label: t(`workstations.activity.${key}`),
-      count: counts[key] == null ? undefined : key === "important"
+      count: failedParts?.includes(key) || counts[key] == null ? undefined : key === "important"
         ? t(`workstations.activity.count_high_${plural(counts[key], { one: "one", few: "few", other: "other" }) as "one" | "few" | "other"}`, { count: formatNumber(counts[key]) })
         : formatNumber(counts[key]) })),
     { key: "hardware", label: t("workstations.hardware.tab") },
@@ -283,7 +314,11 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
         <p role="status">{t("workstations.workspace.agent_missing_on_station", { name: title })}</p>
         {canInstall ? <a className="sli-ds-button" href="/app/agents?register=1">{t("workstations.overview.install_agent")}</a> : null}
       </div> : tab === "collection" ? <CollectionDetails station={station}/>
-        : tab === "hardware" ? <StationHardware hardware={hardware} timeZone={timeZone}/>
+        : failedTab ? <div role="alert">
+          {t(`workstations.workspace.${failedTab}_error`, { name: title })}{" "}
+          <Button disabled={query.isFetching} onClick={refresh}>{t("state.retry")}</Button>
+        </div>
+        : tab === "hardware" ? <StationHardware hardware={hardware} timeZone={timeZone} paging={activityPaging}/>
         : <>
           {tab === "events" && !selected && (journal || program || failures) ? <div className="sli-workstations__context">
             {journal && !selected ? <a href={journal}>{t("workstations.workspace.open_journal")}</a> : null}
@@ -292,7 +327,7 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
             {failures && !selected ? <Button onClick={() => update({ failed_logons: null, view: "all", ...resetEvents })}>
               {t("workstations.activity.clear_failures")}</Button> : null}</div> : null}
           {tab === "important" && (activity || hardwareFacts.length > 0)
-            ? <ActivityTable tab={tab} activity={activity} hardware={hardwareFacts} search={search} timeZone={timeZone} stationName={title} update={update}/>
+            ? <ActivityTable tab={tab} activity={activity} hardware={hardwareFacts} search={search} timeZone={timeZone} stationName={title} update={update} paging={activityPaging}/>
             : eventsState === "denied" ? <p role="status" className="sli-workstations__local-state">{t("workstations.workspace.events_denied")}</p>
             : eventsState === "error" && tab === "events" ? <div role="alert">
               {program ? t("workstations.workspace.program_events_error", { program: shortPath(program), name: title })
@@ -301,7 +336,7 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
             </div>
             : eventsState === "error" || eventsState === "loading" ? <StateView state={eventsState} onRetry={refresh}/>
             : eventsState === "not_collected" ? <p role="status" className="sli-workstations__local-state">{t("workstations.workspace.events_unavailable")}</p>
-            : tab !== "events" ? activity ? <ActivityTable key={tab} tab={tab} activity={activity} search={search} timeZone={timeZone} stationName={title} update={update}/>
+            : tab !== "events" ? activity ? <ActivityTable key={tab} tab={tab} activity={activity} search={search} timeZone={timeZone} stationName={title} update={update} paging={activityPaging}/>
               : <StateView state="error" onRetry={() => void query.refetch()}/>
             : selected ? row ? <EventFacts row={row} station={station} detail={eventDetail ?? detail} search={search} timeZone={timeZone}/>
               : <p role="status" className="sli-workstations__local-state">{t("workstations.workspace.event_missing")}</p>

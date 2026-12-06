@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Http.Timeouts;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
 using Sli.Server.Access;
+using Sli.Server.Agents.Ingress;
 using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle;
 using Sli.Server.Domains;
@@ -20,6 +21,7 @@ public sealed record AdV2Request(string Key, string Action, string? Row, long[] 
     public bool QualifyNames {get;init;}
     internal AccessFacts? Facts {get;init;}
     internal AccessDecision? Access {get;init;}
+    internal long[] WorkgroupDomains { get; init; } = [];
 }
 public interface IAdV2Store
 {
@@ -65,6 +67,7 @@ public static class AdV2Endpoints
             var catalog=services.GetRequiredService<IReportCatalogProvider>();var captured=catalog.Capture();
             var facts = await services.GetRequiredService<IAccessFactsRepository>().LoadAsync(principal, ct); var caps = new CapabilityComposer().Compose(facts); var access = new ReportEligibility().Compose(facts, caps);
             var definition = Definitions[key]!.AsObject(); string accessKey = definition.Text("access_key")!;
+            bool computerLogons = key == "ad.computer-logons";
             var report = access.Reports.FirstOrDefault(r => r.ReportKey == accessKey && r.Allowed);
             if (report is null) throw new AdAccessException("report_access_denied");
             bool Available()=>catalog.Recheck(captured).Rules.Any(r=>r.RegistryKey==key&&r.OwnerId=="sli.ad"&&!r.DeclarationOnly);
@@ -87,7 +90,7 @@ public static class AdV2Endpoints
             if (selectedId is {} requested)
             {
                 if (grant.Kind != DomainGrantKind.All && !grant.DomainIds.Contains(requested)) throw new AdAccessException("domain_scope_denied");
-                grant = DomainGrant.Scoped([requested]);
+                if (!computerLogons) grant = DomainGrant.Scoped([requested]);
             }
             var store = services.GetRequiredService<IAdV2Store>();
             IReadOnlyList<JsonObject> domains;
@@ -95,20 +98,37 @@ public static class AdV2Endpoints
             catch (Exception error) when (key == "ad.new-logon-pairs" && error is not (UnauthorizedAccessException or AdAccessException or OperationCanceledException or PostgresException { SqlState: "42501" }))
             { await DomainHttp.WriteAsync(c, AdLogonPairs.Failure(error, "domain_context_unavailable"), 200, ct); return; }
             if(!Available()){await DomainHttp.WriteAsync(c,new{error="report_plugin_unavailable"},503,ct);return;}
+            long[] workgroupDomains = [];
+            if (computerLogons)
+            {
+                // Resolve the archived workgroup namespace from the original
+                // grant. An AD picker value can narrow only the AD part.
+                workgroupDomains = domains.Where(d => AdInventoryRows.Bool(d["is_archived"]) == true
+                    && d.Text("display_name") == WorkstationJournalAdmission.InstallerDomain).Select(d => d.Int("id")).ToArray();
+                domains = domains.Where(d => d.Text("display_name") != WorkstationJournalAdmission.InstallerDomain
+                    && (selectedId is {} id ? d.Int("id") == id : AdInventoryRows.Bool(d["is_archived"]) != true)).ToArray();
+            }
             if (selectedId is not null && domains.Count == 0) throw new AdAccessException("domain_scope_denied");
             if(definition.Text("scope")!="delegated"&&!c.Request.Query.ContainsKey("domain")&&!c.Request.Query.ContainsKey("domain_id"))domains=domains.Where(d=>AdInventoryRows.Bool(d["is_archived"])!=true).ToArray();
             long[] ids = domains.Select(d => d.Int("id")).ToArray();
-            bool Fields(IEnumerable<string> required) => ids.Length > 0 && ResourceAccessDecisions.ReportAction(access, accessKey, grantAction, ids.Select(id => (IReadOnlyList<AccessResource>)new AccessResource[] { new("domain", id) }).ToArray(), core.Concat(required).ToHashSet()).Allowed;
+            long[] reportIds = [..ids, ..workgroupDomains];
+            bool Fields(IEnumerable<string> required) => reportIds.Length > 0 && ResourceAccessDecisions.ReportAction(access, accessKey, grantAction, reportIds.Select(id => (IReadOnlyList<AccessResource>)new AccessResource[] { new("domain", id) }).ToArray(), core.Concat(required).ToHashSet()).Allowed;
+            int? logonRetentionDays = computerLogons ? AdLogonReports.RetentionDays(services.GetRequiredService<IConfiguration>()) : null;
             ProjectDeclaration(declaration, definition, Fields);
             if (action == "declaration")
             {
-                if (key == "ad.computer-logons") domains = domains.Where(d => AdInventoryRows.Bool(d["is_report_domain"]) == true).ToArray();
+                if (logonRetentionDays is int days && declaration["params"]!.AsArray().FirstOrDefault(p => p.Text("key") == "period") is JsonObject period)
+                {
+                    period["max_days"] = days;
+                    period["presets"] = Array(Strings(period["presets"]).Where(p => p == "custom" || int.Parse(p[..^1], CultureInfo.InvariantCulture) <= days));
+                    if (days < 30) period["default"] = "7d";
+                }
                 declaration["filter_options"] = Obj(new { domain = domains.Select(d => new { value = d.Int("id").ToString(CultureInfo.InvariantCulture), label = d.Text("display_name") }) });
-                var chosen=key == "ad.computer-logons" ? domains.SingleOrDefault() : domains.FirstOrDefault(d=>AdInventoryRows.Bool(d["is_archived"])!=true&&AdInventoryRows.Bool(d["is_preferred"])==true)??domains.Where(d=>AdInventoryRows.Bool(d["is_archived"])!=true&&AdInventoryRows.Date(d["observed_at_utc"]) is {} at&&at<=DateTimeOffset.UtcNow).OrderByDescending(d=>AdInventoryRows.Date(d["observed_at_utc"])).ThenBy(d=>d.Int("id")).FirstOrDefault();
+                var chosen=computerLogons ? domains.SingleOrDefault(d => AdInventoryRows.Bool(d["is_report_domain"]) == true) : domains.FirstOrDefault(d=>AdInventoryRows.Bool(d["is_archived"])!=true&&AdInventoryRows.Bool(d["is_preferred"])==true)??domains.Where(d=>AdInventoryRows.Bool(d["is_archived"])!=true&&AdInventoryRows.Date(d["observed_at_utc"]) is {} at&&at<=DateTimeOffset.UtcNow).OrderByDescending(d=>AdInventoryRows.Date(d["observed_at_utc"])).ThenBy(d=>d.Int("id")).FirstOrDefault();
                 declaration["default_domain_id"] = chosen?["id"]?.DeepClone(); declaration["default_domain_state"] = chosen is not null ? "available" : "unknown";
                 await DomainHttp.WriteAsync(c, Sli.Server.Reporting.V2.ReportPresentation.Apply(declaration, DomainHttp.SelectEnglish(c.Request.Headers.AcceptLanguage.ToString())), 200, ct); return;
             }
-            var request = Parse(c.Request, key, action, ids) with {Principal=principal,Facts=facts,Access=access,QualifyNames=!c.Request.Query.ContainsKey("domain")&&!c.Request.Query.ContainsKey("domain_id")};
+            var request = Parse(c.Request, key, action, ids, logonRetentionDays) with {Principal=principal,Facts=facts,Access=access,WorkgroupDomains=workgroupDomains,QualifyNames=!c.Request.Query.ContainsKey("domain")&&!c.Request.Query.ContainsKey("domain_id")};
             if(definition.Text("scope")=="delegated")
             {
                 var selected=domains.FirstOrDefault(d=>AdInventoryRows.Bool(d["is_report_domain"])==true);
@@ -119,14 +139,14 @@ public static class AdV2Endpoints
                 }
                 request=request with{Domains=[selected.Int("id")]};
             }
-            bool SelectedFields(IEnumerable<string> required) => request.Domains.Length == 0
+            bool SelectedFields(IEnumerable<string> required) => computerLogons && reportIds.Length > 0 ? Fields(required) : request.Domains.Length == 0
                 ? eligible.Any(g => core.Concat(required).All(g.FieldCategories.Contains))
                 : ResourceAccessDecisions.ReportAction(access, accessKey, grantAction, request.Domains.Select(id => (IReadOnlyList<AccessResource>)new AccessResource[] { new("domain", id) }).ToArray(), core.Concat(required).ToHashSet()).Allowed;
             foreach (string parameter in c.Request.Query.Keys)
                 if (definition["param_fields"]?[parameter] is {} required && !SelectedFields(Strings(required))) throw new AdAccessException("report_field_categories_not_allowed");
             if (!SelectedFields(Strings(definition["view_fields"]?[request.Tab])) || request.Sort is not null && !SelectedFields(Strings(definition["column_fields"]?[request.Sort]))) throw new AdAccessException("report_field_categories_not_allowed");
             if(!Available()){await DomainHttp.WriteAsync(c,new{error="report_plugin_unavailable"},503,ct);return;}
-            var result = request.Domains.Length == 0 ? AdV2Store.Empty(request) : await store.ReadAsync(request, SelectedFields, ct);
+            var result = request.Domains.Length == 0 && workgroupDomains.Length == 0 ? AdV2Store.Empty(request) : await store.ReadAsync(request, SelectedFields, ct);
             ct.ThrowIfCancellationRequested();
             if(!Available()){await DomainHttp.WriteAsync(c,new{error="report_plugin_unavailable"},503,ct);return;}
             AdV2Result.Finish(result);
@@ -134,7 +154,7 @@ public static class AdV2Endpoints
             Redact(result, definition, SelectedFields, reviewAccounts ? "all" : request.Tab);
             if(request.Tab=="checks"&&key is "ad.users.v2" or "ad.computers.v6")AdReviewChecks.Localize(result,DomainHttp.SelectEnglish(c.Request.Headers.AcceptLanguage.ToString()));
             bool selectedDomain=c.Request.Query.ContainsKey("domain")||c.Request.Query.ContainsKey("domain_id");
-            result["domain_scope"] = Obj(new { mode = selectedDomain ? "domain" : "accessible", domain_id = selectedDomain&&request.Domains.Length==1 ? (long?)request.Domains[0] : null, domain_ids = request.Domains,state=request.Domains.Length>0?"available":"no_domains" });
+            result["domain_scope"] = Obj(new { mode = selectedDomain ? "domain" : "accessible", domain_id = selectedDomain&&request.Domains.Length==1 ? (long?)request.Domains[0] : null, domain_ids = request.Domains,state=request.Domains.Length>0||workgroupDomains.Length>0?"available":"no_domains" });
             result["domains"] = Array(domains.Where(d => request.Domains.Contains(d.Int("id"))).Select(d=>new JsonObject{["id"]=d["id"]?.DeepClone(),["display_name"]=d["display_name"]?.DeepClone(),["is_archived"]=AdInventoryRows.Bool(d["is_archived"])==true,["freshness"]=new JsonObject{["observed_at_utc"]=d["observed_at_utc"]?.DeepClone()}}));
             if (action == "export")
             {
@@ -159,7 +179,7 @@ public static class AdV2Endpoints
         catch (OperationCanceledException) when (hostDeadline.IsCancellationRequested) { await DomainHttp.WriteAsync(c, new { error = "report_read_timeout", state = "unavailable" }, 503, c.RequestAborted); }
         catch (Exception e) { if (c.Response.HasStarted) throw; await AuthResponse.UnexpectedAsync(c, e, ct, login: false); }
     }
-    public static AdV2Request Parse(HttpRequest request, string key, string action, long[] domains)
+    public static AdV2Request Parse(HttpRequest request, string key, string action, long[] domains, int? logonRetentionDays = null)
     {
         var d = Definitions[key]!["declaration"]!; var q = request.Query; string? First(string k) => q[k].FirstOrDefault();
         long? selected = SelectDomain(q);
@@ -169,7 +189,13 @@ public static class AdV2Endpoints
             || tab == "computers" && key == "ad.computers.v6");
         bool userDetail = key == "ad.users.v2" && action == "detail";
         string[] reserved = ["cursor", "limit", "sort", "direction", "tz", "tab", ..(names.Contains("period")?new[]{"from","to"}:System.Array.Empty<string>())];
-        if (key == "ad.computer-logons") names.Add("domain"); // The shared Computers workspace uses the existing validated domain alias.
+        if (key == "ad.computer-logons")
+        {
+            names.Add("domain");
+            names.Add("scope");
+            if (q.ContainsKey("scope") && (q["scope"].Count != 1 || First("scope") != "all" || selected is not null))
+                throw new AdInputException("domain_scope_invalid");
+        }
         if (entityScoped) names.Add("entity_id");
         if (userDetail) names.Add("include_activity");
         string? unknown = q.Keys.Except(names.Concat(reserved)).Order(StringComparer.Ordinal).FirstOrDefault();
@@ -185,9 +211,10 @@ public static class AdV2Endpoints
                 var end = DateTimeOffset.UtcNow; DateTimeOffset start;
                 if (preset == "custom")
                 {
-                    try { var period = AdPeriod.Parse(First("from"), First("to"), zone, "report", (int)(param.Int("max_days") is > 0 and var max ? max : 365)); start = period.Start; end = period.End; } catch (AdInputException e) { throw new AdInputException(e.Message == "report_period_too_wide" ? e.Message : "report_period_invalid"); }
+                    try { var period = AdPeriod.Parse(First("from"), First("to"), zone, "report", logonRetentionDays ?? (int)(param.Int("max_days") is > 0 and var max ? max : 365)); start = period.Start; end = period.End; } catch (AdInputException e) { throw new AdInputException(e.Message == "report_period_too_wide" ? e.Message : "report_period_invalid"); }
                 }
                 else start = end.AddDays(preset switch { "24h" => -1, "7d" => -7, "30d" => -30, "90d" => -90, _ => throw new AdInputException("report_period_invalid") });
+                if (preset != "custom" && logonRetentionDays is int days && start < end.AddDays(-days)) start = end.AddDays(-days);
                 if (param.Int("max_days") > 0 && (end - start).TotalDays > param.Int("max_days")) throw new AdInputException("report_period_too_wide");
                 p[name] = Obj(new { preset, from_utc = Iso(start), to_utc = Iso(end) }); continue;
             }

@@ -185,6 +185,14 @@ internal sealed partial class SemanticProduction
         var campaign = passwordThreshold || rule == "semantic.qw.audit-disabled"
             ? await CampaignFingerprint(session, job, ct) : null;
         if (campaign is not null) fingerprint = campaign;
+        int? disabledAttempts = null;
+        long disabledBucket = p.At.ToUnixTimeSeconds() / 300;
+        if (rule == "semantic." + DisabledAccountRule)
+        {
+            await session.QueryAsync("select pg_advisory_xact_lock(hashtextextended($1,0))", ct,
+                $"{DisabledAccountRule}:{p.Partition}:{disabledBucket}");
+            (target, source, disabledAttempts) = await DisabledFindingFacts(session, sid, ct);
+        }
         bool kerberos = p.Policy.Source == "qw_signal" && Detections.IdentityAttacks.IsRoasting(p.Policy.Selector);
         if (kerberos) fingerprint = await KerberosFindingFingerprint(session, p, sid, ct) ?? fingerprint;
         await session.QueryAsync("select pg_advisory_xact_lock(hashtextextended($1,0))", ct, fingerprint);
@@ -237,6 +245,7 @@ internal sealed partial class SemanticProduction
         }
         var evidence = (await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding11, ct, id, id)).Single()!;
         if (evidence.Number("count") <= 0) throw new InvalidOperationException("finding_without_exact_evidence");
+        int findingEvidenceCount = disabledAttempts ?? (int)evidence.Number("count");
         int? repeats = dcRepeats ?? (rule == "semantic.qw.agent-tamper"
             ? Math.Max(0, (int)evidence.Number("count") - 1) : (int?)null);
         string? severity = passwordSeverity ??
@@ -247,13 +256,15 @@ internal sealed partial class SemanticProduction
                     updated_at=now() where id=$2
                 """, ct, findingLast, id);
         else
-            await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding12, ct, scenario.Text("title"), severity, scenario.Number("confidence_score") / 100.0, findingFirst, findingLast, actor, target, source, scenario.Text("explanation"), scenario.Text("explanation"), "Review the linked evidence and validate the security impact.", (int)evidence.Number("count"), evidence["max_event_id"] is null ? null : evidence.Number("max_event_id"), id, repeats);
-        await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding13, ct, sid, id, job, fingerprint, (int)evidence.Number("count"));
+            await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding12, ct, scenario.Text("title"), severity, scenario.Number("confidence_score") / 100.0, findingFirst, findingLast, actor, target, source, scenario.Text("explanation"), scenario.Text("explanation"), "Review the linked evidence and validate the security impact.", findingEvidenceCount, evidence["max_event_id"] is null ? null : evidence.Number("max_event_id"), id, repeats);
+        await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding13, ct, sid, id, job, fingerprint, findingEvidenceCount);
         var publication = (await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding14, ct, sid)).Single()!;
         bool canonicalPublication = publication.Number("finding_id") == id && publication.Text("finding_fingerprint") == fingerprint;
         if (campaign is null && !canonicalPublication)
             throw new InvalidDataException("finding_publication_replay_conflict");
         if (created.Count > 0) await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding15, ct, id);
+        if (rule == "semantic." + DisabledAccountRule)
+            await MergeDisabledDuplicates(session, p.Partition, disabledBucket, ct);
         bool legacyModule = rule is "semantic.qw.nps-denials" or "semantic.qw.file-decoy" or "semantic.qw.file-acl-broad-write";
         if (finding.Flag("transition_admission") && !legacyModule)
         {

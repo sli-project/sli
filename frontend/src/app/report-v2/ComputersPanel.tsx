@@ -23,6 +23,7 @@ type StoredLogonRow = {
   event_ids: string[];
   row_id: string;
   observed_at_utc: string | undefined;
+  first_seen_utc: string | undefined;
   user_name: string | undefined;
   logon_type: string | undefined;
   source: string | undefined;
@@ -319,7 +320,7 @@ function Observations({ row, params }: { row: Row; params: string }) {
   </>;
 }
 
-function StoredLogons({ computer, params, timeZone }: { computer: string; params: string; timeZone: string }) {
+function StoredLogons({ computer, params, timeZone, outsideAd }: { computer: string; params: string; timeZone: string; outsideAd: boolean }) {
   const [pageSize, setPageSize] = useState(50);
   const [index, setIndex] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
@@ -346,7 +347,7 @@ function StoredLogons({ computer, params, timeZone }: { computer: string; params
   if (!page?.items.length) return <ComputerLogonsEmpty state={page?.coverage.observation_state ?? page?.state}/>;
 
   const rows: StoredLogonRow[] = page.items.map((row) => ({
-    row_id: String(row.row_id), observed_at_utc: text(row.observed_at_utc), user_name: text(row.user_name),
+    row_id: String(row.row_id), observed_at_utc: text(row.observed_at_utc), first_seen_utc: text(row.first_seen_utc), user_name: text(row.user_name),
     user_display_name: text(row.user_display_name), logon_type: text(row.logon_type), source: text(row.source),
     repeat_count: Number(row.repeat_count ?? 1), source_event_id: id(row.source_event_id),
     event_ids: Array.isArray(row.source_event_ids) ? [...new Set(row.source_event_ids.map(id).filter((value): value is string => Boolean(value)))] : [],
@@ -363,11 +364,15 @@ function StoredLogons({ computer, params, timeZone }: { computer: string; params
     const link = eventHref(row.source_event_id);
     return link ? <a href={link} onClick={(event) => event.stopPropagation()}>#{row.source_event_id}</a> : dash();
   };
+  const account: TableColumn<StoredLogonRow> = { key: "user_name",
+    label: t(outsideAd ? "reports.v2.ad.computer-logons.detail.columns.user.label" : "reports.computers.account"), render: (row) => <>
+      {row.user_name ?? dash()}{row.repeat_count > 1 ? " ×" + formatNumber(row.repeat_count) : null}</> };
   const columns: TableColumn<StoredLogonRow>[] = [
-    { key: "observed_at_utc", label: t("reports.v2.ad.computer-logons.detail.columns.time.label"), render: (row) => formatTime(row.observed_at_utc) },
-    { key: "user_display_name", label: t("reports.v2.ad.computer-logons.detail.columns.user.label") },
-    { key: "user_name", label: t("reports.computers.account"), render: (row) => <>
-      {row.user_name ?? dash()}{row.repeat_count > 1 ? " ×" + formatNumber(row.repeat_count) : null}</> },
+    { key: "observed_at_utc", label: t("reports.v2.ad.computer-logons.detail.columns.time.label"), render: (row) =>
+      row.first_seen_utc && row.first_seen_utc !== row.observed_at_utc
+        ? `${formatTime(row.first_seen_utc)} – ${formatTime(row.observed_at_utc)}` : formatTime(row.observed_at_utc) },
+    ...(outsideAd ? [] : [{ key: "user_display_name", label: t("reports.v2.ad.computer-logons.detail.columns.user.label") }]),
+    account,
     { key: "source_event_id", label: t("reports.computers.source_event"), render: eventCell },
   ];
   if (new Set(rows.map((row) => row.logon_type)).size > 1) columns.push({
@@ -414,7 +419,7 @@ export function ComputerPanel({ row, logons, logonParams, period, onClose, timeZ
   const computer = logons ? text(row.computer_key) : undefined;
   if (computer) return <DetailDrawer open inline inlineKeyboard={false} title={name} onClose={onClose}
     headerActions={entityHref ? <a className="sli-ds-button" data-variant="ghost" aria-label={t("reports.computers.expand")} href={entityHref}>↗</a> : undefined}>
-    <StoredLogons key={JSON.stringify([computer, logonParams])} computer={computer} params={logonParams} timeZone={timeZone}/>
+    <StoredLogons key={JSON.stringify([computer, logonParams])} computer={computer} params={logonParams} timeZone={timeZone} outsideAd={row.outside_ad === true}/>
   </DetailDrawer>;
   const changesPeriod = new URLSearchParams(logonParams);
   changesPeriod.delete("tz");

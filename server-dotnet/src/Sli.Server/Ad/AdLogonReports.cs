@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
 using Sli.Server.Access;
+using Sli.Server.Storage.Lifecycle;
 using Npgsql;
 using static Sli.Server.Ad.AdJson;
 
@@ -8,65 +9,126 @@ namespace Sli.Server.Ad;
 
 internal static class AdLogonReports
 {
-    // A workstation journal record belongs to its registered destination. The
-    // workstation field in a DC record is a client hint and never a logon destination.
+    internal static int RetentionDays(IConfiguration configuration) => Math.Min(365,
+        LifecycleConfiguration.EventRetentionDays(key => configuration[key], "ColdRetentionDays", 365)
+        ?? throw new InvalidOperationException("storage_retention_days_invalid"));
+
+    // The registered journal server is the destination. A DC's client hint
+    // never assigns an event to a workstation. Daily groups follow the same
+    // whole-UTC-day split and full-group window as the workstation card.
     internal const string StoredScope = """
 
         with stations as (
-            select * from jsonb_to_recordset($4::jsonb)
-                as station(entity_id bigint, domain_id bigint, display_name text, dns_host_name text, aliases text[])
-        ), destinations as materialized (
-            select station.entity_id, station.domain_id, station.aliases, server.id as source_server_id,
-                   server.id::text as source_key, host.name
-            from stations station join public.servers server on server.domain_id=station.domain_id and server.role='workstation'
-            cross join lateral unnest(station.aliases) host(name)
-            where host.name in (lower(rtrim(server.hostname,'.') collate pg_catalog.pg_unicode_fast),
-                                lower(rtrim(server.fqdn,'.') collate pg_catalog.pg_unicode_fast))
-        ), names as (
-            select * from jsonb_to_recordset($5::jsonb) as principal(domain_id bigint, sid text, display_name text)
+            select * from jsonb_to_recordset($4::jsonb->'stations') as station(entity_id bigint, domain_id bigint,
+                display_name text, dns_host_name text, domain_name text, outside_ad boolean)
+        ), stored as (
+            select e.event_id,e.time_created_utc,null::timestamptz as first_seen_utc,e.domain_id,e.computer,
+                   e.method,e.fields,e.outcome,e.source_sha256,1::bigint as event_count,null::bytea as grouping_key,
+                   null::text as actor,null::text as target,null::text as source
+            from public.event_hot e
+            where e.domain_id=any($1) and e.time_created_utc>=greatest($2,$8) and e.time_created_utc<$3
+              and e.event_kind=4624 and e.source_sha256 is not null
+            union all
+            select e.event_id,e.time_created_utc,null,e.domain_id,e.computer,
+                   e.method,e.fields,e.outcome,e.source_sha256,1,null,e.actor,e.target,e.source
+            from public.event_cold_facts e
+            where e.domain_id=any($1) and e.time_created_utc>=$2 and e.time_created_utc<$3 and e.event_kind=4624
+              and e.source_sha256 is not null
+              and (e.time_created_utc<$8 or not exists (
+                  select 1 from public.event_hot h
+                  where h.time_created_utc=e.time_created_utc and h.event_id=e.event_id and h.time_created_utc>=$8
+              ))
+            union all
+            select null,d.last_seen_utc,d.first_seen_utc,d.domain_id,d.computer,
+                   d.method,null,d.outcome,null,d.event_count,d.grouping_key,d.actor,d.target,d.source
+            from public.event_cold_daily d
+            where d.domain_id=any($1) and d.day>=($2 at time zone 'UTC')::date
+              and d.day<=($3 at time zone 'UTC')::date and d.day<($8 at time zone 'UTC')::date
+              and d.first_seen_utc>=$2 and d.last_seen_utc<$3 and d.event_kind=4624
+              and d.method#>>'{$origin,plugin_id}'='sli.workstations'
         ), logons as (
-            select e.event_id, e.time_created_utc, destination.entity_id, destination.source_server_id,
-                   e.domain_id, e.method->>'$channel' as channel,
-                   e.source_sha256,
-                   names.display_name as user_display_name,
-                   case when principal.account is null or principal.account_domain is null or strpos(principal.account, chr(92))>0
+            select e.event_id,e.time_created_utc,e.first_seen_utc,(destination.binding->>'entity_id')::bigint as entity_id,
+                   (destination.binding->>'server_id')::bigint as source_server_id,
+                   e.domain_id,e.method->>'$channel' as channel,e.source_sha256,e.event_count,e.grouping_key,
+                   case when not (destination.binding->>'outside_ad')::boolean
+                        then $5::jsonb->>(e.domain_id::text||':'||upper(e.method#>>'{$principals,TargetUserSid}'))
+                   end as user_display_name,
+                   case when principal.account is null or principal.account_domain is null
+                             or strpos(principal.account, chr(92))>0 or strpos(principal.account,'@')>0
                         then principal.account else principal.account_domain || chr(92) || principal.account end as user_name,
                    coalesce(e.outcome->>'LogonType', e.fields->>'LogonType', e.method->>'LogonType') as logon_type,
-                   nullif(concat_ws(' / ',
-                       case when lower(rtrim(principal.workstation,'.') collate pg_catalog.pg_unicode_fast) = any(destination.aliases)
-                            then null else principal.workstation end, principal.address), '') as source
-            from public.event_hot e
-            join destinations destination on destination.domain_id=e.domain_id
-                and destination.source_key=e.method->>'$server_id'
-                and lower(rtrim(e.computer,'.') collate pg_catalog.pg_unicode_fast)=destination.name
+                   coalesce(nullif(concat_ws(' / ',
+                       case when (destination.binding->'aliases') ? lower(rtrim(principal.workstation,'.') collate pg_catalog.pg_unicode_fast)
+                            then null else principal.workstation end, principal.address), ''), e.source) as source
+            from stored e
+            cross join lateral (
+                select $4::jsonb->'destinations'->(e.domain_id::text||':'||(e.method->>'$server_id')) as binding
+                offset 0
+            ) destination
             cross join lateral (select
-                nullif(nullif(e.method#>>'{$principals,TargetUserName}', '-'), '') as account,
+                coalesce(nullif(nullif(e.method#>>'{$principals,TargetUserName}', '-'), ''),
+                         nullif(nullif(e.fields->>'TargetUserName','-'),''),
+                         case when strpos(e.target,chr(92))>0 or strpos(e.target,'@')>0 then e.target end,
+                         case when e.actor !~* '^S-1-' then e.actor end) as account,
                 nullif(nullif(e.method#>>'{$principals,TargetDomainName}', '-'), '') as account_domain,
                 coalesce(nullif(nullif(e.method#>>'{$principals,WorkstationName}', '-'), ''),
                          nullif(nullif(e.method#>>'{$principals,Workstation}', '-'), '')) as workstation,
                 nullif(nullif(e.method#>>'{$principals,IpAddress}', '-'), '') as address
+                offset 0
             ) principal
-            left join names on names.domain_id=e.domain_id and names.sid=upper(e.method#>>'{$principals,TargetUserSid}')
-            where e.domain_id=any($1) and e.time_created_utc >= $2 and e.time_created_utc < $3
-              and e.event_kind=4624 and e.source_sha256 is not null
+            where destination.binding is not null
+              and ((destination.binding->'aliases') ? lower(rtrim(e.computer,'.') collate pg_catalog.pg_unicode_fast)
+                   or (destination.binding->>'outside_ad')::boolean
+                      and (destination.binding->'aliases') ? lower(split_part(e.computer,'.',1) collate pg_catalog.pg_unicode_fast))
               and lower(e.method->>'$channel')='security'
               and lower(e.method->>'$provider')='microsoft-windows-security-auditing'
-        ), matching as (
-            select * from logons
-            where ($6='' or strpos(lower(user_name), lower($6))>0 or strpos(lower(user_display_name), lower($6))>0)
-              and ($7 or (
-                  logon_type in ('2', '7', '10', '11')
-                  and right(user_name, 1)<>'$'
-                  and lower(split_part(user_name, chr(92), -1)) not in
-                      ('system', 'local service', 'network service', 'anonymous', 'anonymous logon')
-                  and lower(split_part(user_name, chr(92), 1)) not in
-                      ('virtual users', 'window manager', 'font driver host')
-              ))
+            offset 0
         )
         """;
 
+    private const string MatchingFilter = """
+        ($6='' or strpos(lower(user_name), lower($6))>0 or strpos(lower(user_display_name), lower($6))>0)
+        and ($7 or (
+            logon_type in ('2', '7', '10', '11')
+            and right(user_name, 1)<>'$'
+            and lower(split_part(user_name, chr(92), -1)) not in
+                ('system', 'local service', 'network service', 'anonymous', 'anonymous logon')
+            and lower(split_part(user_name, chr(92), 1)) not in
+                ('virtual users', 'window manager', 'font driver host')
+        ))
+        """;
+
+    internal const string StoredMatching = StoredScope + $"""
+        , matching as (select * from logons where {MatchingFilter})
+        """;
+
+    // The station aggregate sorts only IDs, timestamps, counts and a flag.
+    // Event JSON and account formatting are expensive to repeat inside it.
+    internal const string StoredStations = StoredScope + $"""
+        , count_input as materialized (
+            select entity_id,time_created_utc,event_count,{MatchingFilter} as matches_filter
+            from logons
+        ), counts as (
+            select entity_id, coalesce(sum(event_count) filter (where matches_filter),0)::bigint as login_count,
+                   max(time_created_utc) filter (where matches_filter) as last_observed_logon_at_utc
+            from count_input group by entity_id
+        ), workstations as (
+            select s.entity_id, case when s.entity_id>0 then s.entity_id::text else 'server:'||(-s.entity_id)::text end as computer_key,
+                   case when not s.outside_ad then s.domain_id end as domain_id,
+                   s.domain_name,s.outside_ad,s.display_name,s.dns_host_name,
+                   'workstation' as computer_type, lower(coalesce(s.display_name, '')) collate "C" as sort_name,
+                   c.login_count,c.last_observed_logon_at_utc,
+                   case when c.login_count>0 then 'observed'
+                        when c.entity_id is not null then 'empty_unverified' else 'not_collected' end as observation_state,
+                   count(*) over () as total
+            from stations s left join counts c using (entity_id)
+            where (not $9 and $6='') or c.login_count>0
+        )
+        select * from workstations
+        """;
+
     internal static async Task<JsonObject> ReadStoredAsync(NpgsqlConnection db, AdV2Request request,
-        List<JsonObject> sources, List<JsonObject> users, CancellationToken ct)
+        List<JsonObject> sources, List<JsonObject> users, CancellationToken ct, DateTimeOffset boundary)
     {
         var period = request.Params["period"]!;
         DateTimeOffset start = period.Time("from_utc"), end = period.Time("to_utc");
@@ -96,37 +158,53 @@ internal static class AdLogonReports
         static IEnumerable<string> Aliases(JsonObject row) => new[] { row.Text("display_name"), row.Text("dns_host_name") }
             .Where(value => !string.IsNullOrWhiteSpace(value))
             .Select(value => value!.Trim().TrimEnd('.').ToLowerInvariant()).Where(value => value.Length > 0).Distinct();
+        var domains = request.Domains.Concat(request.WorkgroupDomains).Distinct().Order().ToArray();
+        var workgroup = request.WorkgroupDomains.ToHashSet();
         var registeredStations = await ReadAsync(db, """
-            select id as server_id,domain_id,hostname as display_name,fqdn as dns_host_name
-            from servers where domain_id=any($1) and role='workstation' order by id
-            """, ct, request.Domains);
+            select s.id as server_id,s.domain_id,s.hostname as display_name,s.fqdn as dns_host_name,d.fqdn as domain_name
+            from public.servers s join public.domains d on d.id=s.domain_id
+            where s.domain_id=any($1) and s.role='workstation' order by s.id
+            """, ct, domains);
         var byAlias = inventory.SelectMany(row => Aliases(row).Select(alias => (row, alias)))
             .ToLookup(pair => (pair.row.Int("domain_id"), pair.alias), pair => pair.row);
         var stationsById = inventory.Where(IsWorkstation).GroupBy(row => row.Int("entity_id"))
             .Where(group => group.Count() == 1).ToDictionary(group => group.Key, group => group.Single());
+        var bindings = new Dictionary<long, List<JsonObject>>();
         foreach (var registered in registeredStations)
         {
-            var matches = Aliases(registered).SelectMany(alias => byAlias[(registered.Int("domain_id"), alias)]).Distinct().ToArray();
-            if (matches is [var directory] && directory.Int("entity_id") > 0 && directory.Text("computer_type") is "workstation" or "unknown")
-                stationsById[directory.Int("entity_id")] = directory;
-            else if (matches.Length == 0)
+            long domain = registered.Int("domain_id");
+            var matches = Aliases(registered).SelectMany(alias => byAlias[(domain, alias)]).Distinct().ToArray();
+            long id;
+            if (!workgroup.Contains(domain) && matches is [var directory] && directory.Int("entity_id") > 0
+                && directory.Text("computer_type") is "workstation" or "unknown")
             {
-                long id = -registered.Int("server_id");
+                id = directory.Int("entity_id");
+                stationsById[id] = directory;
+            }
+            else
+            {
+                id = -registered.Int("server_id");
                 registered["entity_id"] = id;
                 stationsById[id] = registered;
-                inventory.Add(registered);
             }
+            if (!bindings.TryGetValue(id, out var servers)) bindings[id] = servers = [];
+            servers.Add(registered);
         }
-        var aliases = inventory.SelectMany(row => Aliases(row).Select(alias => (row.Int("domain_id"), alias)))
-            .GroupBy(key => key).Where(group => group.Count() == 1).Select(group => group.Key).ToHashSet();
-        var stations = stationsById.Values.Where(row => detail ? row.Int("entity_id") == entity
-            : search.Length == 0 || Aliases(row).Any(alias => alias.Contains(search, StringComparison.OrdinalIgnoreCase)))
-            .Select(row => new
+        var stations = stationsById.Values.Select(row =>
+        {
+            long id = row.Int("entity_id"), domain = row.Int("domain_id");
+            var servers = bindings.GetValueOrDefault(id) ?? [];
+            bool outsideAd = workgroup.Contains(domain);
+            return new
             {
-                entity_id = row.Int("entity_id"), domain_id = row.Int("domain_id"),
-                display_name = row.Text("display_name"), dns_host_name = row.Text("dns_host_name"),
-                aliases = Aliases(row).Where(alias => aliases.Contains((row.Int("domain_id"), alias))).ToArray()
-            }).ToArray();
+                entity_id = id, domain_id = domain, display_name = row.Text("display_name"),
+                dns_host_name = outsideAd ? null : row.Text("dns_host_name"),
+                domain_name = outsideAd ? null : row.Text("domain_name") ?? servers.FirstOrDefault()?.Text("domain_name"),
+                outside_ad = outsideAd, aliases = Aliases(row).Concat(servers.SelectMany(Aliases)).Distinct().ToArray(),
+                server_ids = servers.Select(server => server.Int("server_id")).ToArray()
+            };
+        }).Where(row => detail ? row.entity_id == entity
+            : search.Length == 0 || row.aliases.Any(alias => alias.Contains(search, StringComparison.OrdinalIgnoreCase))).ToArray();
         if (detail && stations.Length != 1) throw new KeyNotFoundException();
         if (stations.Length == 0 && inventoryState is "not_collected" or "processing" or "error")
             return BuildResult(inventoryState, []);
@@ -134,35 +212,52 @@ internal static class AdLogonReports
         var names = users.SelectMany(source => ((JsonArray?)source["snapshot"]?["users"] ?? []).OfType<JsonObject>()
             .Where(row => row.Text("sid") is not null && row.Text("displayName") is not null)
             .Select(row => new { domain_id = source.Int("domain_id"), sid = row.Text("sid")!.ToUpperInvariant(), display_name = row.Text("displayName") }))
-            .GroupBy(row => (row.domain_id, row.sid)).Where(group => group.Count() == 1).Select(group => group.Single());
+            .GroupBy(row => (row.domain_id, row.sid)).Where(group => group.Count() == 1).Select(group => group.Single())
+            .ToDictionary(row => FormattableString.Invariant($"{row.domain_id}:{row.sid}"), row => row.display_name);
+        var destinations = stations.SelectMany(station => station.server_ids.Select(serverId => new
+        {
+            key = FormattableString.Invariant($"{station.domain_id}:{serverId}"),
+            station.entity_id, station.aliases, station.outside_ad, server_id = serverId
+        })).ToDictionary(destination => destination.key, destination => destination);
         string kind = detail ? "station-observations" : "workstations";
         string binding = AdCursors.LogonBinding(kind, Obj(new
         {
-            domains = request.Domains.Order(), from = Iso(start), to = Iso(end), search, user, includeService,
+            domains, workgroup = request.WorkgroupDomains.Order(), boundary = Iso(boundary), from = Iso(start), to = Iso(end), search, user, includeService,
             onlyObserved, request.Row, request.Descending
         }));
         var after = request.Cursor is null ? null : AdCursors.LogonDecode(request.Cursor, kind, binding);
-        object[] args = [request.Domains, start, end, Array(stations).ToJsonString(), Array(names).ToJsonString(), user, includeService];
+        object[] args = [domains, start, end, Obj(new { stations, destinations }).ToJsonString(), Obj(names).ToJsonString(), user, includeService, boundary];
         string sql;
         if (detail)
         {
             // Collapse only exact repeats. Large bursts stay individually navigable and keep the response bounded.
-            sql = StoredScope + """
+            sql = StoredMatching + """
                 , repeats as (
                     select *, encode(sha256(source_sha256 || convert_to(event_id::text,'UTF8')),'hex') as observation_key,
                            count(*) over (partition by time_created_utc, user_name, user_display_name, logon_type,
                                       source, source_server_id, domain_id, channel) as total_repeats
-                    from matching
-                ), observations as (
+                    from matching where grouping_key is null
+                ), exact_observations as (
                     select max(observation_key) as row_id, max(event_id) as source_event_id,
                            time_created_utc as observed_at_utc, user_name, user_display_name, logon_type, source,
                            source_server_id, domain_id, channel, count(*) as repeat_count,
                            case when count(*)>1 then array_agg(event_id order by event_id desc) end as source_event_ids,
-                           count(*) over () as total
+                           null::timestamptz as first_seen_utc
                     from repeats
                     group by time_created_utc, user_name, user_display_name, logon_type, source,
                              source_server_id, domain_id, channel,
                              case when total_repeats>25 or user_name is null then event_id end
+                )
+                , observed as (
+                    select * from exact_observations
+                    union all
+                    select encode(sha256(convert_to('daily:' || ((first_seen_utc at time zone 'UTC')::date-date '2000-01-01')::text
+                         || ':' || encode(grouping_key,'hex'),'UTF8')),'hex'),
+                         null,time_created_utc,user_name,user_display_name,logon_type,source,
+                         source_server_id,domain_id,channel,event_count,null,first_seen_utc
+                    from matching where grouping_key is not null
+                ), observations as (
+                    select *,count(*) over () as total from observed
                 )
                 select * from observations
                 """;
@@ -171,38 +266,19 @@ internal static class AdLogonReports
                 if (after.Text("row_id") is not { Length: 64 } key || !key.All(char.IsAsciiHexDigit)
                     || AdInventoryRows.Date(after["observed_at_utc"]) is not { } time)
                     throw new AdInputException("invalid_cursor");
-                sql += " where (observed_at_utc, row_id)<($8,$9)";
+                sql += " where (observed_at_utc, row_id)<($9,$10)";
                 args = [..args, time, key];
             }
             sql += " order by observed_at_utc desc, row_id desc";
         }
         else
         {
-            sql = StoredScope + """
-                , counts as (
-                    select entity_id, count(*) as login_count, max(time_created_utc) as last_observed_logon_at_utc
-                    from matching group by entity_id
-                ), received as (
-                    select distinct entity_id from logons
-                ), workstations as (
-                    select s.entity_id, case when s.entity_id>0 then s.entity_id::text else 'server:'||(-s.entity_id)::text end as computer_key,
-                           s.domain_id, s.display_name, s.dns_host_name,
-                           'workstation' as computer_type, lower(coalesce(s.display_name, '')) collate "C" as sort_name,
-                           case when received.entity_id is not null then coalesce(c.login_count,0) end as login_count,
-                           c.last_observed_logon_at_utc,
-                           case when c.login_count>0 then 'observed'
-                                when received.entity_id is not null then 'empty_unverified' else 'not_collected' end as observation_state,
-                           count(*) over () as total
-                    from stations s left join counts c using (entity_id) left join received using (entity_id)
-                    where (not $8 and $6='') or c.login_count>0
-                )
-                select * from workstations
-                """;
+            sql = StoredStations;
             args = [..args, onlyObserved];
             if (after is not null)
             {
                 if (after.Int("entity_id") == 0 || after["sort_name"] is null) throw new AdInputException("invalid_cursor");
-                sql += request.Descending ? " where (sort_name, entity_id)<($9,$10)" : " where (sort_name, entity_id)>($9,$10)";
+                sql += request.Descending ? " where (sort_name, entity_id)<($10,$11)" : " where (sort_name, entity_id)>($10,$11)";
                 args = [..args, after["sort_name"]!.GetValue<string>(), after.Int("entity_id")];
             }
             sql += request.Descending ? " order by sort_name desc, entity_id desc" : " order by sort_name, entity_id";

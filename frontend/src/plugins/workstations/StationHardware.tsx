@@ -3,6 +3,7 @@ import { DataTable, FactList, type TableColumn } from "../../design-system";
 import { t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { formatNumber } from "../../shared/format";
+import type { ActivityPaging } from "./StationActivity";
 import { hardwareChangeValues, hardwareField, hardwareSection, hardwareValue, type HardwareChange, type HardwareField,
   type HardwareRow, type HardwareSection, type StationHardware as Inventory } from "./hardware-model";
 
@@ -24,7 +25,9 @@ function HardwareTable({ section, rows, fields, extra = [] }: { section: Hardwar
       compact density="compact" stickyHeader={false} showFooter={false}/></div>;
 }
 
-export function StationHardware({ hardware, timeZone }: { hardware: Inventory | null | undefined; timeZone: string }) {
+export function StationHardware({ hardware, timeZone, paging }: {
+  hardware: Inventory | null | undefined; timeZone: string; paging?: ActivityPaging;
+}) {
   const historyHeading = useId();
   if (!hardware) return <p role="status" className="sli-workstations__local-state">{t("workstations.hardware.not_received")}</p>;
   const i = hardware.inventory;
@@ -60,9 +63,9 @@ export function StationHardware({ hardware, timeZone }: { hardware: Inventory | 
           { key: "disk", label: t("workstations.hardware.volume_disk"), value: row => row.disk_id ? hardwareValue(diskModels.get(row.disk_id), "model", "disk") : "" },
         ] : []}/>
     </section> : null}
-    {hardware.changes.length ? <section><h2 id={historyHeading}>{t("workstations.hardware.history")}</h2><DataTable<HardwareChange>
+    {(paging?.total ?? hardware.changes.length) > 0 ? <section><h2 id={historyHeading}>{t("workstations.hardware.history")}</h2><DataTable<HardwareChange>
       labelledBy={historyHeading} rows={hardware.changes} rowKey={row => row.id}
-      compact density="compact" localPagination columns={[
+      compact density="compact" localPagination={!paging} {...paging} columns={[
         { key: "time", label: t("workstations.hardware.time"), minWidth: "10rem", value: row => formatDateTime(row.time, timeZone, { seconds: true }) },
         { key: "kind", label: t("workstations.hardware.change"), value: row => t(`workstations.hardware.${row.kind}`) },
         { key: "component", label: t("workstations.hardware.component"), value: row => [hardwareSection(row.section), row.component,

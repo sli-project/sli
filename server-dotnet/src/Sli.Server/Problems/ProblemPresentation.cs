@@ -549,6 +549,10 @@ public static class ProblemPresentation
             linked["status_message"] = M("investigations.caseStatus." + caseStatus);
         if (queue) {
             var parameters = RuleParameters(finding, access, language);
+            if (rule == "semantic.qw.disabled-account-logon") {
+                row["actor_text"] = access.Fields("identity_basic", "technical") ? parameters["source"]?.DeepClone() : null;
+                messages.Remove("actor_text");
+            }
             if (IsPasswordFinding(rule)) {
                 var source = access.Fields("identity_basic", "technical") &&
                     System.Net.IPAddress.TryParse(ProblemJson.Text(parameters["source"]), out _) ? parameters["source"] : null;
