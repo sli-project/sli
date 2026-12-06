@@ -755,6 +755,8 @@
     "config/postgres_migrations/561_notification_dropped_reports_reserve.sql": "4d1c525c52bbc8f282fc8a43dcff3e21d1e551e2d854087fd2935aab701ec68c",
     "config/postgres_migrations/562_workstation_program_daily.rollback.sql": "2d2722c5ea089f66f16e65e0521391bbbe2c25618bfa573fde580ae7725e42e4",
     "config/postgres_migrations/562_workstation_program_daily.sql": "640fcd1e62bf929fd70ebb61f1e3d0bee07e9ac8c48ace959912ce4769dccd8d",
+    "config/postgres_migrations/563_short_event_write_plans.rollback.sql": "8317470ef61125ac07254255d540c0e4fc7b1a3be9b997b61925866948c3e221",
+    "config/postgres_migrations/563_short_event_write_plans.sql": "4f7f666f046ef15a944793b9d65b762561765e956144fc15f904214a490e378b",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

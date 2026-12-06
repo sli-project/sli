@@ -7,6 +7,49 @@ namespace Sli.Server.Tests.Storage;
 public sealed class ShortEventReplayPostgresTests
 {
     [Fact]
+    public async Task Base_at_562_accepts_563_and_full_and_counted_packets_remain_idempotent()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 562);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        string migration = MigrationDirectory.Read(563).Single(item => item.Version == 563).Path;
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+
+        var agent = ShortEventAdmissionPostgresTests.Agent;
+        const long server = 900001;
+        await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, agent, agent, server, 1, "dc.example.test", "Security", ct);
+        var at = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var full = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: at, eventKinds: [4624, 4625],
+            registered: (agent, agent, server, 1));
+        var counted = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: at, eventKinds: [4776, 4776],
+            registered: (agent, agent, server, 1), sequence: 2, firstRecordId: 3, packetId: Guid.NewGuid(),
+            nativeAccounts: ["fixture-missing-a", "fixture-missing-b"], nativeAddresses: ["-", "-"],
+            nativeTargetSids: ["S-1-0-0", "S-1-0-0"], nativeCredentialStatus: "0xc0000064");
+
+        async Task CheckReplay()
+        {
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, full, ct);
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, counted, ct);
+            await using var read = new NpgsqlCommand("""
+                select (select count(*) from event_hot)=2
+                    and (select bool_and(h.source_sha256=a.normalized_hash and h.event_record_id=a.event_record_id)
+                         from event_hot h join storage_v2_event_identity_allocations a on a.id=h.event_id)
+                    and (select coalesce(sum(attempts),0) from failed_logon_counts)=2;
+                """, owner);
+            Assert.Equal(true, await read.ExecuteScalarAsync(ct));
+        }
+
+        await CheckReplay();
+        await CheckReplay();
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        await CheckReplay();
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await CheckReplay();
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Fact]
     public async Task Base_at_362_accepts_365_and_replay_attests_legacy_rows_without_counting_them_twice()
     {
         var ct=TestContext.Current.CancellationToken;
