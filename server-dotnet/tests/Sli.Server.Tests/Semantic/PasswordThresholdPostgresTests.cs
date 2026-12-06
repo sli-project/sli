@@ -156,14 +156,16 @@ public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper out
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Future_failures_survive_the_unrelated_higher_id(bool liveFirst)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Future_failures_survive_the_unrelated_higher_id(bool liveFirst, bool spray)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: liveFirst ? 538 : null);
-        string? migration = liveFirst ? MigrationDirectory.Read(539).Single(item => item.Version == 539).Path : null;
+        await fixture.StartAsync(ct, throughVersion: liveFirst && !spray ? 538 : null);
+        string? migration = liveFirst && !spray ? MigrationDirectory.Read(539).Single(item => item.Version == 539).Path : null;
         if (migration is not null) await fixture.Pg.ApplyFileAsync(migration, null, ct);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var now = DateTimeOffset.UtcNow.AddMinutes(-2);
@@ -174,15 +176,17 @@ public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper out
         await using var runtime = Runtime(fixture);
         await using var worker = await runtime.OpenAsync(ct);
         var scope = await Scope(worker, ct);
+        string rule = spray ? PasswordAttacks.Spray : PasswordAttacks.Brute;
         Task<int> Run(DateTimeOffset at, bool live = false) =>
-            DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Brute, at, ct, live);
+            DetectionProducer.RunPasswordThreshold(worker, scope, rule, at, ct, live);
         Assert.Equal(0, await Run(now.AddSeconds(-1)));
 
         var input = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
             registered: (ShortEventAdmissionPostgresTests.Agent, ShortEventAdmissionPostgresTests.Agent, 900001, 1),
             packetId: Guid.NewGuid(), sequence: 2, firstRecordId: 101,
             eventKinds: Enumerable.Repeat(4625, 21).ToArray(),
-            nativeAccounts: [..Enumerable.Repeat("clock-a", 20), "clock-b"],
+            nativeAccounts: [..Enumerable.Range(0, 20).Select(i => spray ? $"clock-a-{i}" : "clock-a"), "clock-b"],
+            nativeAddresses: spray ? [..Enumerable.Repeat("192.0.2.11", 20), "192.0.2.12"] : null,
             nativeTimestamps: [..Enumerable.Repeat(D.Stamp(now.AddSeconds(30)), 20), D.Stamp(now)]);
         await ShortEventAdmissionPostgresTests.WriteAsync(fixture, input, ct);
         Assert.Equal(0, await Run(now, liveFirst));
@@ -198,8 +202,13 @@ public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper out
         await Run(mature, !liveFirst);
         Assert.Equal(0, await Run(mature, liveFirst));
         Assert.Equal(0, await Run(mature, !liveFirst));
-        var finding = Assert.Single(await Findings(owner, PasswordAttacks.Brute, ct));
-        Assert.Equal("clock-a", finding.Facts.Text("account"));
+        var finding = Assert.Single(await Findings(owner, rule, ct));
+        if (spray)
+        {
+            Assert.Equal("192.0.2.11", finding.Facts.Text("source"));
+            Assert.Equal(20, finding.Facts.Number("account_count"));
+        }
+        else Assert.Equal("clock-a", finding.Facts.Text("account"));
         Assert.Equal(20, finding.Facts.Number("attempts"));
         await using var jobs = new NpgsqlCommand("select count(*) from semantic_risk_evaluation_jobs", owner);
         Assert.Equal(1L, await jobs.ExecuteScalarAsync(ct));
