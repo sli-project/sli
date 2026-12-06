@@ -73,6 +73,45 @@ public sealed class AgentIngressDiagnosticsTests
         Assert.DoesNotContain("untrusted-data",log.Messages[3]);
     }
 
+    public static IEnumerable<TheoryDataRow<string, string>> ReceiptRefusals()
+    {
+        foreach (string code in new[]
+        {
+            "module_disabled", "agent_identity_mismatch", "agent_identity_computer_conflict", "agent_sequence_conflict",
+            "agent_packet_expired", "agent_packet_id_conflict", "agent_replay_window", "agent_reset_invalid",
+            "agent_heartbeat_invalid", "agent_module_not_assigned", "agent_source_not_bound", "agent_module_unsupported",
+            "agent_collection_packet_invalid", "agent_snapshot_policy_invalid", "agent_snapshot_chunk_invalid",
+            "agent_snapshot_cycle_conflict", "agent_snapshot_chunk_conflict", "agent_workstations_packet_invalid",
+            Receipt.FileAuditInvalid, "agent_nps_packet_invalid", "agent_stream_identity_changed", "agent_sequence_replayed",
+            "agent_cursor_mismatch"
+        }) yield return new("rejected", code);
+
+        foreach (string code in new[]
+        {
+            "file_audit_plugin_unavailable", "agent_radius_accounting_paused", "agent_workstation_inventory_unavailable",
+            Receipt.FileAuditInvalid, "agent_sequence_gap", "agent_workstations_rate_limit", "agent_history_pending",
+            "agent_inbox_disk_bytes_limit", "agent_inbox_disk_unavailable"
+        }) yield return new("retry_later", code);
+
+        foreach (string kind in new[] { "inbox", "snapshot" })
+            foreach (string usage in new[] { "agent_count", "agent_bytes", "module_count", "module_bytes", "global_count", "global_bytes", "storage_bytes" })
+                yield return new("retry_later", $"agent_{kind}_{usage}_limit");
+    }
+
+    [Theory]
+    [MemberData(nameof(ReceiptRefusals))]
+    public void IngressReceiptRefusalLogsItsOwnCode(string status, string code)
+    {
+        var log = new MemoryLogger();
+        var diagnostics = new AgentIngressDiagnostics(Path.GetTempPath(), log, new Clock());
+        var envelope = Envelope();
+        var identity = new AgentIdentity(Guid.Parse(envelope.AgentId), Guid.NewGuid(), new string('a', 64), "active");
+        var receipt = AgentReceipt.Make(envelope, status, code, null);
+
+        Assert.True(diagnostics.RejectionAfterCommit(identity, envelope, receipt));
+        Assert.Contains($"receipt_status={status} error_code={code} ", Assert.Single(log.Messages));
+    }
+
     [Fact]
     public void RejectionLimiterCapsGlobalWindowAndRecoversAfterInterval()
     {

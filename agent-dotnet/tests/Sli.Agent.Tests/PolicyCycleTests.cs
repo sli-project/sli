@@ -544,6 +544,69 @@ public sealed class PolicyCycleTests : IDisposable
         Assert.Null(drained.ErrorCode); Assert.Equal(0,drained.Pending); Assert.Equal(reads,source.Reads);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(null)]
+    [InlineData(false)]
+    public async Task FileAuditModuleRefusalRequiresPolicyConfirmationToDiscardTheQueue(bool? enabled)
+    {
+        var assignment = new JsonObject
+        {
+            ["module_id"] = FileAuditModule.ModuleId, ["enabled"] = enabled ?? true,
+            ["config"] = FileAuditManagerTests.Config()
+        };
+        _assignment["assigned_modules"] = enabled is null ? new JsonArray() : new JsonArray(assignment);
+        _assignment["collection_policy"]!["rate_limit_per_minute"] = 10;
+        _assignment["collection_policy"]!["state"] = enabled == false ? "active" : "drain";
+        _moduleDisabled = true;
+        using var key = Helpers.NewKey();
+        var signer = Helpers.Signer(key);
+        var path = Path.Combine(_options.StateDir, "queue");
+        Directory.CreateDirectory(path);
+        // Start with the durable checkpoint for the packet already acknowledged by the server.
+        var prior = Packets.Make(signer, Helpers.AgentId, 5400,
+            Helpers.Sample("5399", "5400", FileAuditModule.ModuleId), Helpers.Now);
+        File.WriteAllText(Path.Combine(path, "checkpoints.json"), new JsonObject
+        {
+            [FileAuditModule.ModuleId] = new JsonObject { ["committed"] = 5400, ["captured"] = prior.Envelope.ToJson() }
+        }.ToJsonString());
+        var queued = new List<SignedPacket>();
+        using (var queue = Helpers.Queue(path))
+        {
+            for (int sequence = 5401; sequence <= 5408; sequence++)
+                queued.Add(queue.Capture(signer, Helpers.AgentId,
+                    Helpers.Sample((sequence - 1).ToString(), sequence.ToString(), FileAuditModule.ModuleId), Helpers.Now));
+        }
+        IEnumerable<SignedPacket> Posted() => _requests.Where(r => r.Path == AgentHttpClient.PacketsPath)
+            .Select(r => SignedPacket.FromJson(r.Body));
+
+        var refused = await Runtime().RunCycleAsync(CancellationToken.None);
+        Assert.Equal(5401L, Assert.Single(Posted()).Envelope.Sequence);
+        if (enabled == false)
+        {
+            Assert.False(refused.CollectionActive);
+            Assert.Equal(0, refused.Captured);
+            Assert.Equal(0, refused.Pending);
+            _runtime!.Dispose(); _runtime = null;
+            using var queue = Helpers.Queue(path);
+            var resumed = queue.Capture(signer, Helpers.AgentId, Helpers.Sample("5408", "5409", FileAuditModule.ModuleId), Helpers.Now);
+            Assert.Equal(5409L, resumed.Envelope.Sequence);
+            Assert.Equal("gap", resumed.Envelope.ContinuityState);
+            return;
+        }
+
+        Assert.True(refused.DeliveryFailed);
+        Assert.Equal(8, refused.Pending);
+        _runtime!.Dispose(); _runtime = null;
+        _requests.Clear();
+        _moduleDisabled = false;
+        _assignment["assigned_modules"] = new JsonArray(assignment.DeepClone());
+        var recovered = await Runtime().RunCycleAsync(CancellationToken.None);
+        Assert.False(recovered.DeliveryFailed);
+        Assert.Equal(0, recovered.Pending);
+        Assert.Equal(queued.Select(p => p.ToCanonical()), Posted().Select(p => p.ToCanonical()));
+    }
+
     private void ConfigureSingleRecordAdCapture()
     {
         _assignment["assigned_modules"] = new JsonArray(new JsonObject
