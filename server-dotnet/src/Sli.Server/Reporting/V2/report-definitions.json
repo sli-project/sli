@@ -13599,6 +13599,21 @@
         ]
       },
       {
+        "key": "activity_page",
+        "label": "Activity page",
+        "kind": "text",
+        "field_categories": [],
+        "max_length": 24,
+        "hidden": true
+      },
+      {
+        "key": "activity_limit",
+        "label": "Activity page size",
+        "kind": "int",
+        "field_categories": [],
+        "hidden": true
+      },
+      {
         "key": "program",
         "label": "Программа",
         "kind": "text",

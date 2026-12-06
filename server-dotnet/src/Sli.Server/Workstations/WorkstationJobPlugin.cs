@@ -106,6 +106,7 @@ public sealed class WorkstationJobPlugin:ICoreJobPlugin
             await W.Scalar(db,"select public.publish_workstation_inventory_v1(@p0,@p1,@p2,@p3,@p4::jsonb,@p5)",ct,[..Fence(job),W.Text(input,"source_sha256"),page["rows"]!,page["next_cursor"]?.ToString()]);return;
         }
         await PublishProjectionBatch(db,job,result,ct);
+        if(await ProgramsAvailable(db,ct))await MaintainPrograms(db,ct);
     }
     internal static async Task<JsonObject> DrainAsync(NpgsqlConnection db,CoreJobQueue queue,JsonObject job,JsonObject first,CancellationToken ct,
         Func<int,Task>? committed=null,Func<Task>? publishing=null)
@@ -116,6 +117,11 @@ public sealed class WorkstationJobPlugin:ICoreJobPlugin
         {
             ct.ThrowIfCancellationRequested();
             if(!await EnabledAsync(db,ct))throw new WorkstationException("agent_plugin_disabled");
+            if(pages==0&&await ProgramsAvailable(db,ct))
+                await queue.ApplyBatchAsync(job,batch,async token=> {
+                    await SetFence(db,job,token);
+                    await MaintainPrograms(db,token);
+                },ct);
             int preparation=0;
             Dictionary<string,int> identities=[];
             // Registration takes the exclusive consumer lock also used by the
@@ -229,6 +235,15 @@ public sealed class WorkstationJobPlugin:ICoreJobPlugin
     {value=value.Trim();if(value.Length==0||!value.All(c=>c is >= '0' and <= '9')||!int.TryParse(value,out int n)||n is <1 or >3650)throw new WorkstationException("workstation_retention_days_invalid");return n;}
     static async Task<int> Days(NpgsqlConnection db,CancellationToken ct)
     {var setting=await W.Scalar(db,"select value from public.platform_settings where key='workstations.evidence_retention_days'",ct);return RetentionDays(setting is string s?s:Environment.GetEnvironmentVariable("SLI_WORKSTATION_EVIDENCE_RETENTION_DAYS") is {Length:>0} v?v:"90");}
+    static async Task<bool> ProgramsAvailable(NpgsqlConnection db,CancellationToken ct) =>
+        await W.Scalar(db,"select to_regclass('public.workstation_program_daily562') is not null",ct) is true;
+    static async Task MaintainPrograms(NpgsqlConnection db,CancellationToken ct)
+    {
+        int days=await Days(db,ct);
+        await W.Scalar(db,"select public.backfill_workstation_program_day562(@p0)",ct,days);
+        // The legacy retention schedule may be disabled in primary history mode.
+        await W.Scalar(db,"select public.trim_workstation_program_days562(@p0)",ct,days);
+    }
     static DateTimeOffset RetentionNow(JsonObject job)
     {if(W.Text(job,"source_instance_id")!="workstations:history")throw new WorkstationException("workstation_retention_input_invalid");return W.Time(W.Text(job,"available_at_utc"));}
     static async Task<JsonObject> StageRetention(NpgsqlConnection db,JsonObject job,CancellationToken ct)
@@ -248,6 +263,7 @@ public sealed class WorkstationJobPlugin:ICoreJobPlugin
         try
         {
             await SetFence(db,job,ct);days=await Days(db,ct);if(days!=W.Number(result,"retention_days"))throw new WorkstationException("workstation_retention_plan_changed");
+            if(await ProgramsAvailable(db,ct))await W.Scalar(db,"select public.trim_workstation_program_days562(@p0)",ct,days);
             var rows=await W.Rows(db,"select observation.*,pg_column_size(observation) as purge_row_bytes from sli_plugin_workstations.observations observation where family in ('processes','usb') and observed_at<@p0 and observation.id=any(@p1) and not exists(select 1 from sli_plugin_workstations.observation_holds h where h.observation_id=observation.id) order by observed_at,id for update skip locked limit @p2",ct,now.AddDays(-days),candidates.Select(p=>p.Key).ToArray(),limit);
             selected=rows.Count;if(rows.Count!=candidates.Count)throw new WorkstationException("workstation_retention_plan_changed");
             foreach(var row in rows)

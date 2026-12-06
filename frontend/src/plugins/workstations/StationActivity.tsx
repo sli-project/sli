@@ -1,4 +1,4 @@
-import { useState, type MouseEvent } from "react";
+import { useState, type ComponentProps, type MouseEvent } from "react";
 import { Button, DataTable, DetailDrawer, FactList, SeverityBadge, type TableColumn } from "../../design-system";
 import { plural, t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
@@ -8,6 +8,7 @@ import { localHref, patchedSearch, resetEvents, shortPath, sourceText, STATION_S
   type StationActivity, type StationDevice, type StationLogon, type StationProgram, type StationSeverity } from "./model";
 
 type ChangeSearch = (patch: Record<string, string | null>) => void;
+export type ActivityPaging = Pick<ComponentProps<typeof DataTable>, "total" | "pagination" | "pageSize">;
 type HardwareFact = ActivityInterval & { id: string; severity: StationSeverity; title: string; object: string; count: number; changes: HardwareChange[] };
 
 export function notableHardware(changes: HardwareChange[]): HardwareFact[] {
@@ -51,9 +52,9 @@ const labelledCount = (count: number, kind: "observations" | "failed") => {
   return t(`workstations.activity.${kind}_${form}`, { count: formatNumber(count) });
 };
 
-export function ActivityTable({ tab, activity, hardware = [], search, timeZone, stationName, update }: {
+export function ActivityTable({ tab, activity, hardware = [], search, timeZone, stationName, update, paging }: {
   tab: ActivityTab; activity: StationActivity | null | undefined; hardware?: HardwareFact[]; search: URLSearchParams;
-  timeZone: string; stationName: string; update: ChangeSearch;
+  timeZone: string; stationName: string; update: ChangeSearch; paging?: ActivityPaging;
 }) {
   const [expanded, setExpanded] = useState<string | null>(null);
   const [selectedProgram, setSelectedProgram] = useState<string | null>(null);
@@ -64,7 +65,7 @@ export function ActivityTable({ tab, activity, hardware = [], search, timeZone, 
     { key: "first", label: t("workstations.activity.first"), render: row => time(row.first), minWidth: "10rem" },
     { key: "last", label: t("workstations.activity.last"), render: row => time(row.last), minWidth: "10rem" },
   ];
-  const common = { caption, compact: true, density: "compact" as const, localPagination: true, emptyContent };
+  const common = { caption, compact: true, density: "compact" as const, localPagination: !paging, emptyContent, ...paging };
   switch (tab) {
     case "important": {
       const facts = (activity?.notable ?? []).map(row => {

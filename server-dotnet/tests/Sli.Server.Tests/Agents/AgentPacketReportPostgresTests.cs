@@ -233,7 +233,7 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         await using var afterRollback = await retained.ExecuteReaderAsync(ct);
         Assert.True(await afterRollback.ReadAsync(ct));
         Assert.True(afterRollback.GetBoolean(0));
-        Assert.Equal(7L, afterRollback.GetInt64(1));
+        Assert.Equal(8L, afterRollback.GetInt64(1));
         Assert.Equal(3L, afterRollback.GetInt64(2));
     }
 
@@ -818,6 +818,7 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         using var stationCertificate = certificate;
         using var station = client(stationCertificate);
         var at = now.AddMinutes(-2);
+        if (at.TimeOfDay == new TimeSpan(23, 59, 59)) at = at.AddSeconds(-1);
         if (retire) at = at.AddDays(-3);
         string prefix = "arg<&";
         string command = prefix + new string('x', WorkstationsModule.ProcessCommandLineMaxBytes * 2);
@@ -851,6 +852,7 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
             await VerifyWorkstationPartitionLockOrderAsync(fixture, owner, consumer, ct);
             return;
         }
+        await VerifyProgramSummary(1);
 
         string period = $"period=custom&from={at.AddMinutes(-1).UtcDateTime:O}&to={at.AddMinutes(1).UtcDateTime:O}";
         const string joinedStation = "ws-domain.example.test";
@@ -905,7 +907,8 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         Assert.Equal(command[..WorkstationsModule.ProcessCommandLineMaxBytes], await stored.ExecuteScalarAsync(ct));
 
         var resumedCollector = new WorkstationsModule(host.ToString("D"), policy, new PackagedWorkstationLog([
-            Native(4624, 5, """<Data Name="TargetUserName">fixture-user</Data><Data Name="LogonType">2</Data>""")
+            Native(4624, 5, """<Data Name="TargetUserName">fixture-user</Data><Data Name="LogonType">2</Data>"""),
+            Native(4688, 6, """<Data Name="NewProcessName">fixture.exe</Data>""", at.AddSeconds(1))
         ]));
         var resumed = Assert.IsType<Sample>(resumedCollector.Collect(
             new CapturedPosition(sample.Generation, sample.CursorAfter), now, security).Sample);
@@ -931,6 +934,43 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         Assert.True(Receipt.IsDeliveryProof(afterGap.Envelope, await PostAsync(station, afterGap, ct)));
         run = await consumer.RunOnceAsync(10, ct);
         Assert.True(run.Imported == 1, string.Join(", ", run.PendingReasons));
+        await VerifyProgramSummary(2);
+        await using (var expire = new NpgsqlCommand("""
+            insert into public.workstation_program_daily562
+                select station_key,day-91,program_key,bucket,first_at-interval '91 days',
+                    last_at-interval '91 days',launch_count,variants
+                from public.workstation_program_daily562 where split_part(station_key,':',3)=@source;
+            select public.trim_workstation_program_days562(90)
+            """, owner))
+        {
+            expire.Parameters.AddWithValue("source", host.ToString("D"));
+            await expire.ExecuteNonQueryAsync(ct);
+        }
+        await VerifyProgramSummary(2);
+        await using (var replay = new NpgsqlCommand("update sli_agent_packet_inbox set imported_at=null where packet_id=@packet", owner))
+        {
+            replay.Parameters.AddWithValue("packet", Guid.Parse(afterGap.Envelope.PacketId));
+            Assert.Equal(1, await replay.ExecuteNonQueryAsync(ct));
+        }
+        run = await consumer.RunOnceAsync(10, ct);
+        Assert.True(run.Imported == 1, string.Join(", ", run.PendingReasons));
+        await VerifyProgramSummary(2);
+
+        async Task VerifyProgramSummary(long expectedCount)
+        {
+            await using var check = new NpgsqlCommand("""
+                select launch_count,first_at,last_at,variants::text from public.workstation_program_daily562
+                where split_part(station_key,':',3)=@source
+                """, owner);
+            check.Parameters.AddWithValue("source", host.ToString("D"));
+            await using var rows = await check.ExecuteReaderAsync(ct);
+            Assert.True(await rows.ReadAsync(ct));
+            Assert.Equal(expectedCount, rows.GetInt64(0));
+            Assert.Equal(at, rows.GetFieldValue<DateTimeOffset>(1));
+            Assert.Equal(at.AddSeconds(expectedCount - 1), rows.GetFieldValue<DateTimeOffset>(2));
+            Assert.DoesNotContain("CommandLine", rows.GetString(3), StringComparison.Ordinal);
+            Assert.False(await rows.ReadAsync(ct));
+        }
 
         // The historical rollback through 442 requires ASCII registration names.
         // Retained events and their source identifiers remain in the fixture.

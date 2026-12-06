@@ -183,9 +183,11 @@ internal sealed class PostCollectionPostgres(bool canonicalSchema = false, strin
         return ProcessAsync("psql", ct, "-X", "-q", "-w", "-v", "ON_ERROR_STOP=1", "-h", settings.Host!, "-p", settings.Port.ToString(System.Globalization.CultureInfo.InvariantCulture),
             "-U", role ?? settings.Username!, "-d", settings.Database!, "-f", path);
     }
-    internal async Task<NpgsqlConnection> OpenAsync(CancellationToken ct, string? role = null)
+    internal async Task<NpgsqlConnection> OpenAsync(CancellationToken ct, string? role = null, bool includeErrorDetail = false)
     {
-        var db = new NpgsqlConnection(dsn); await db.OpenAsync(ct);
+        var db = new NpgsqlConnection(includeErrorDetail
+            ? new NpgsqlConnectionStringBuilder(dsn) { IncludeErrorDetail = true }.ConnectionString : dsn);
+        await db.OpenAsync(ct);
         try {
             await using (var check = new NpgsqlCommand("select id from sli_p04_test_owner", db))
                 if (await check.ExecuteScalarAsync(ct) is not Guid id || id != identity) throw new InvalidOperationException("Isolated PostgreSQL ownership mismatch");

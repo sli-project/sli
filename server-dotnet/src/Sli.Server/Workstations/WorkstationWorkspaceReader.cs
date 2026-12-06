@@ -180,13 +180,17 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         JsonObject? station = null;
         JsonObject? hardware = null;
         WorkstationActivity? activity = null;
+        var failedParts = new List<string>();
         string? eventCursor = null;
         try
         {
             await using var db = await connections.OpenAsync(ct);
             await using var tx = await db.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
-            await Ws.Exec(db, "set transaction read only; set local statement_timeout='5000ms'; set local jit=off", ct);
-            bool hardwareAvailable = part != "events" && await WorkstationHardwareInventory.AvailableAsync(db, tx, ct);
+            const string setup = "set transaction read only; set local statement_timeout='5000ms'; set local jit=off";
+            // The activity queries prune declarative partitions by time. Avoid
+            // checking the storage constraints again on each retained partition.
+            await Ws.Exec(db, part == "activity" ? setup + "; set local constraint_exclusion=off" : setup, ct);
+            bool hardwareAvailable = part is null && await WorkstationHardwareInventory.AvailableAsync(db, tx, ct);
             string basis = Population + ", selected as materialized (select a.* from bound a where " + selected.Sql + ") ";
             string pageSql = basis + ", page as materialized (select * from selected where @p0::text is null or station_id>@p0 order by station_id limit @p1) ";
             List<JsonObject> rows;
@@ -265,11 +269,40 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
                 if (part != "activity" && station["journal_available"]!.GetValue<bool>()
                     && Ws.Text(c.Params, "event_cursor") is { Length: > 0 } token)
                     eventCursor = ReportCursor.Decode(token, Binding(c, "events", station));
-                if (hardwareAvailable) hardware = await WorkstationHardwareInventory.ReadAsync(db, tx, c, station, ct);
-                if (station["journal_available"]!.GetValue<bool>() && (part != "events" || c.Params["failed_logons"] is not null))
-                    activity = await WorkstationActivityReader.ReadAsync(db, c, station, journal.ShortRetentionBoundary, ct,
-                        aggregateLaunches: part == "activity", logonsOnly: part == "events");
-                if (part == "activity" && activity is { HasObservations: true })
+                if (part == "activity")
+                {
+                    // Keep one read-only snapshot. A PostgreSQL statement error aborts
+                    // only its savepoint, leaving the other card parts readable.
+                    async Task ReadPart(string key, Func<Task> read)
+                    {
+                        const string savepoint = "workstation_card_part";
+                        await tx.SaveAsync(savepoint, ct);
+                        try { await read(); }
+                        catch (PostgresException) when (!ct.IsCancellationRequested)
+                        {
+                            await tx.RollbackAsync(savepoint, ct);
+                            failedParts.Add(key);
+                        }
+                        // The next savepoint shadows this one. Commit releases them
+                        // together without a separate round trip for each read.
+                    }
+                    await ReadPart("hardware", async () =>
+                    {
+                        if (await WorkstationHardwareInventory.AvailableAsync(db, tx, ct))
+                            hardware = await WorkstationHardwareInventory.ReadAsync(db, tx, c, station, ct);
+                    });
+                    if (station["journal_available"]!.GetValue<bool>())
+                        activity = await WorkstationActivityReader.ReadDetailAsync(db, c, station, journal.ShortRetentionBoundary, ReadPart, ct);
+                }
+                else
+                {
+                    if (hardwareAvailable) hardware = await WorkstationHardwareInventory.ReadAsync(db, tx, c, station, ct);
+                    if (station["journal_available"]!.GetValue<bool>() && (part != "events" || c.Params["failed_logons"] is not null))
+                        activity = await WorkstationActivityReader.ReadAsync(db, c, station, journal.ShortRetentionBoundary, ct,
+                            logonsOnly: part == "events");
+                }
+                if (part == "activity" && activity is { HasObservations: true }
+                    && failedParts.All(key => key == "hardware"))
                 {
                     int highCount = activity.Notable.Count(fact => fact.Severity == "high");
                     station["high_count"] = highCount;
@@ -288,7 +321,7 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         var events = part == "activity" && station["journal_available"]!.GetValue<bool>()
             ? ReportResult.Create("events.journal", activity is null ? "not_collected" : "empty")
             : await EventsAsync(c, station, activity, eventCursor, ct);
-        result["detail"] = new JsonObject
+        var detail = new JsonObject
         {
             ["station"] = station.DeepClone(), ["events"] = events, ["hardware"] = hardware,
             ["activity"] = part != "events" && Ws.Text(events, "state") is "ok" or "empty" ? activity?.ToJson() : null,
@@ -303,7 +336,53 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
                 ["problems"] = new JsonObject { ["allowed"] = CanReadProblems(access, station) }
             }
         };
+        if (failedParts.Count > 0) detail["failed_parts"] = JsonSerializer.SerializeToNode(failedParts);
+        if (Ws.Text(c.Params, "activity_page") is { } activityPage)
+            PageActivity(detail, activityPage, c.Params["activity_limit"] is null ? c.Paging.Limit : (int)Ws.Number(c.Params, "activity_limit"));
+        result["detail"] = detail;
         return result;
+    }
+
+    private static void PageActivity(JsonObject detail, string page, int limit)
+    {
+        var parts = page.Split(':');
+        int Offset(string tab) => parts.Length == 2 && parts[0] == tab
+            ? int.Parse(parts[1], CultureInfo.InvariantCulture) : 0;
+
+        var totals = new JsonObject();
+        detail["activity_totals"] = totals;
+        var activity = detail["activity"] as JsonObject;
+        foreach (string tab in new[] { "programs", "logons", "devices" })
+        {
+            if (activity?[tab] is not JsonArray rows) continue;
+            totals[tab] = rows.Count;
+            activity[tab] = Ws.Array(rows.OfType<JsonObject>().Skip(Offset(tab)).Take(limit));
+        }
+
+        var hardware = detail["hardware"] as JsonObject;
+        var changes = hardware?["changes"] as JsonArray ?? [];
+        if (hardware is not null)
+        {
+            totals["hardware"] = changes.Count;
+            hardware["changes"] = Ws.Array(changes.OfType<JsonObject>().Skip(Offset("hardware")).Take(limit));
+        }
+
+        // Important is ordered across event facts and groups of matching hardware changes.
+        // Page the merged order before sending each group's evidence to the drawer.
+        var notable = activity?["notable"] as JsonArray ?? [];
+        var hardwareGroups = changes.OfType<JsonObject>().Where(row => row.Text("severity") is "medium" or "low")
+            .GroupBy(row => (Section: row.Text("section"), Component: row.Text("component_id"), Field: row.Text("field"),
+                Kind: row.Text("kind"), Severity: row.Text("severity")))
+            .Select(group => (Fact: (JsonObject?)null, Changes: (IEnumerable<JsonObject>)group, group.Key.Severity,
+                Last: group.Max(row => Ws.Time(row.Text("time")).ToUnixTimeMilliseconds())));
+        var important = notable.OfType<JsonObject>().Select(row => (Fact: (JsonObject?)row, Changes: Enumerable.Empty<JsonObject>(),
+                Severity: row.Text("severity"), Last: Ws.Time(row.Text("last")).ToUnixTimeMilliseconds()))
+            .Concat(hardwareGroups).ToArray();
+        totals["important"] = important.Length;
+        var visible = important.OrderBy(row => row.Severity switch { "high" => 0, "medium" => 1, _ => 2 })
+            .ThenByDescending(row => row.Last).Skip(Offset("important")).Take(limit).ToArray();
+        if (activity is not null) activity["notable"] = Ws.Array(visible.Select(row => row.Fact).OfType<JsonObject>());
+        detail["important_hardware_changes"] = Ws.Array(visible.SelectMany(row => row.Changes));
     }
 
     private async Task<Dictionary<string, int>> HighCountsAsync(NpgsqlConnection db, ReportQueryContext context,
@@ -330,6 +409,17 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
             throw new ReportRequestException("report_parameter_invalid:failed_logons");
         if (c.Params["detail_part"] is not null && rowId is null)
             throw new ReportRequestException("report_parameter_invalid:detail_part");
+        if (Ws.Text(c.Params, "activity_page") is { } page)
+        {
+            var parts = page.Split(':');
+            if (rowId is null || Ws.Text(c.Params, "detail_part") != "activity" || (page != "0"
+                && (parts.Length != 2 || parts[0] is not ("important" or "programs" or "logons" or "devices" or "hardware")
+                    || !int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out _))))
+                throw new ReportRequestException("report_parameter_invalid:activity_page");
+        }
+        if (c.Params["activity_limit"] is not null && (c.Params["activity_page"] is null
+            || Ws.Number(c.Params, "activity_limit") is < 1 or > 200))
+            throw new ReportRequestException("report_parameter_invalid:activity_limit");
         if (c.Params["event_limit"] is { } limit && (!int.TryParse(limit.ToString(), out int size) || size is < 1 or > 200))
             throw new ReportRequestException("report_limit_invalid");
         if (c.Paging.Limit is < 1 or > 200) throw new ReportRequestException("report_limit_invalid");
