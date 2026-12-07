@@ -12,6 +12,7 @@ using Sli.Agent.Protocol;
 using Sli.Server.Agents.Control;
 using Sli.Server.Agents.Ingress;
 using Sli.Server.Infrastructure;
+using Sli.Server.Tests.Ad;
 using Sli.Server.Tests.Reporting;
 using Sli.Server.Workstations;
 using Xunit;
@@ -26,6 +27,7 @@ public sealed class WorkstationSoftwareInventoryTests(ITestOutputHelper output)
     private const string User = "user:S-1-5-21-100000001-200000002-300000003-1001";
     private const string OtherUser = "user:S-1-5-21-100000001-200000002-300000003-1002";
     private const string Host = "ws-software.example.test";
+    private const string LocalProfile = @"ws-software.example.test\profile-user";
     private static readonly string Route = $"/api/v2/reports/workstations.overview/rows/{Agent:D}/software";
 
     private sealed class Connections(SqlPostgresFixture fixture) : IPostgresConnectionFactory
@@ -77,6 +79,27 @@ public sealed class WorkstationSoftwareInventoryTests(ITestOutputHelper output)
 
     private static JsonArray Items(JsonObject result) => result["items"]!.AsArray();
 
+    [Theory]
+    [InlineData("control-character")]
+    [InlineData("oversized")]
+    [InlineData("wrong-scope-count")]
+    public void RejectsInvalidProfileMetadataOnSignedPackets(string fault)
+    {
+        var policy = WorkstationPolicy.Parse(new JsonObject());
+        var now = DateTimeOffset.UtcNow;
+        var scope = Scope(User, Entry("product", "1"));
+        scope["profile_name"] = LocalProfile;
+        var sample = Assert.Single(WorkstationSoftware.Collect(new JsonArray(scope), null, Source.ToString("D"), policy, null, now)!.Samples);
+        var labels = sample.Payload["continuity"]![WorkstationSoftware.ProfileNamesExtension]!.AsArray();
+        if (fault == "wrong-scope-count") labels.Add("extra profile");
+        else labels[0] = fault == "oversized" ? new string('x', 257) : "example\u0001profile";
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var packet = Packets.Make(new EcdsaPacketSigner(key), Agent.ToString("D"), 1, sample, now);
+        var envelope = PacketVerifier.Verify(packet.ToJson(), key);
+        var rejected = Assert.Throws<ProtocolException>(() => WorkstationSoftwareInventory.Validate(envelope, packet.Payload, policy, Source));
+        Assert.Equal("agent_workstations_packet_invalid", rejected.Code);
+    }
+
     [Fact]
     public async Task SignedSnapshotsCompareCompleteScopesAndKeepEachReviewIndependent()
     {
@@ -84,7 +107,7 @@ public sealed class WorkstationSoftwareInventoryTests(ITestOutputHelper output)
         await using var fixture = new SqlPostgresFixture();
         await fixture.StartAsync(ct);
         await using var owner = await fixture.Pg.OpenAsync(ct);
-        var (_, _, policy) = await SeedAsync(owner, ct);
+        var (domain, _, policy) = await SeedAsync(owner, ct);
         await using var host = await StartCardAsync(fixture);
         var start = DateTimeOffset.UtcNow.AddMinutes(-20);
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -114,35 +137,60 @@ public sealed class WorkstationSoftwareInventoryTests(ITestOutputHelper output)
         Task<string?> Send(Sample sample) => Receive(Packet(sample));
 
         JsonObject Stable() => Entry("stable", "1", "Example Utility");
-        var first = Packet(SampleAt(1, Scope("machine", Entry("product", "1"), Stable()), Scope(User), Scope(OtherUser, Entry("product", "1"))));
+        var legacy = SampleAt(1, Scope("machine", Entry("product", "1"), Stable()), Scope(User), Scope(OtherUser, Entry("product", "1")));
+        Assert.False(legacy.Payload["continuity"]!.AsObject().ContainsKey(WorkstationSoftware.ProfileNamesExtension));
+        var first = Packet(legacy);
         Assert.Equal("committed", await Receive(first));
-        Assert.Equal(3, Items(await ReadAsync(host, "", ct)).Count);
+        var initial = await ReadAsync(host, "", ct);
+        Assert.Equal(3, Items(initial).Count);
+        Assert.Equal(OtherUser[5..], Assert.Single(Items(initial), row => row.Text("scope") == OtherUser)!["source"].Text("profile_name"));
+        Assert.Equal(DBNull.Value, await Ws.Scalar(owner,
+            "select profile_name from workstation_software_scopes566 where scope=@p0", ct, OtherUser));
         Assert.Empty(Items(await ReadAsync(host, "?mode=changes", ct)));
 
         var part1 = SampleAt(2, Scope("machine", Entry("product", "2")));
-        var part2 = SampleAt(2, Scope(User, Entry("product", "1")));
+        var localScope = Scope(User, Entry("product", "1"));
+        localScope["profile_name"] = LocalProfile;
+        var part2 = SampleAt(2, localScope);
         var part3 = SampleAt(2, Scope("machine", Stable()));
-        static void Part(Sample sample, int index)
+        var matching = Scope(User);
+        matching["profile_name"] = LocalProfile;
+        var part4 = SampleAt(2, matching);
+        var legacyPart = SampleAt(2, Scope(User));
+        static void Part(Sample sample, int index, int count)
         {
             var payload = sample.Payload["records"]![0]!["payload"]!.AsObject();
             payload["part"] = index;
-            payload["parts"] = 3;
+            payload["parts"] = count;
         }
-        Part(part1, 1);
-        Part(part2, 2);
-        Part(part3, 3);
+        Part(part1, 1, 5);
+        Part(part2, 2, 5);
+        Part(part3, 3, 5);
+        Part(part4, 4, 5);
+        Part(legacyPart, 5, 5);
+        Assert.Equal("committed", await Send(legacyPart));
+        Assert.Equal(false, await Ws.Scalar(owner,
+            "select scopes->0 ? 'profile_name' from workstation_software_parts566 where part=5", ct));
         Assert.Equal("committed", await Send(part2));
         Assert.Equal("committed", await Send(part2));
         Assert.Equal("committed", await Send(part3));
-        Assert.Equal(3, Items(await ReadAsync(host, "", ct)).Count);
         Assert.Equal("committed", await Send(part1));
+        Assert.Equal(3, Items(await ReadAsync(host, "", ct)).Count);
+        Assert.Equal("committed", await Send(part4));
         Assert.Equal(4, Items(await ReadAsync(host, "", ct)).Count);
         var latest = await ReadAsync(host, "?mode=changes", ct);
         Assert.Equal(2, Items(latest).Count);
         var appeared = Items(latest)[0]!;
         Assert.Equal("appeared", appeared.Text("kind"));
         Assert.Equal(User, appeared.Text("scope"));
-        Assert.Equal(User[5..], appeared["source"].Text("profile_name"));
+        Assert.Equal(LocalProfile, appeared["source"].Text("profile_name"));
+        Assert.Equal(LocalProfile, Assert.Single(latest["scopes"]!.AsArray(), row => row.Text("scope") == User).Text("profile_name"));
+        Assert.Equal(LocalProfile, await Ws.Scalar(owner,
+            "select profile_name from workstation_software_scopes566 where scope=@p0", ct, User));
+        await StoreDirectoryProfileAsync(owner, domain, start, ct);
+        var named = await ReadAsync(host, "?scope=" + Uri.EscapeDataString(User), ct);
+        Assert.Equal("Example Directory User", Assert.Single(Items(named))!["source"].Text("profile_name"));
+        Assert.Equal("Example Directory User", Assert.Single(named["scopes"]!.AsArray(), row => row.Text("scope") == User).Text("profile_name"));
         Assert.Null(appeared["before"]);
         Assert.Equal("1", Items(latest)[1]!["before"].Text("version"));
         Assert.Equal("2", Items(latest)[1]!["after"].Text("version"));
@@ -200,6 +248,86 @@ public sealed class WorkstationSoftwareInventoryTests(ITestOutputHelper output)
         Assert.Equal(unchangedEntry, await Ws.Scalar(owner,
             "select xmin::text from workstation_software_entries566 where scope=@p0", ct, User));
         Assert.Equal(0L, await Ws.Scalar(owner, "select count(*) from public.sli_agent_packet_inbox", ct));
+
+        var beforeConflict = await ReadAsync(host, "?scope=" + Uri.EscapeDataString(User), ct);
+        var candidate = Scope(User, Entry("product", "3"));
+        candidate["profile_name"] = LocalProfile;
+        var conflicting = Scope(User, Entry("extra", "1"));
+        conflicting["profile_name"] = @"ws-software.example.test\other-profile";
+        var conflictingFirst = SampleAt(5, candidate);
+        var conflictingLast = SampleAt(5, conflicting);
+        Part(conflictingFirst, 1, 2);
+        Part(conflictingLast, 2, 2);
+        Assert.Equal("committed", await Send(conflictingFirst));
+        Assert.Equal("rejected", await Send(conflictingLast));
+        var afterConflict = await ReadAsync(host, "?scope=" + Uri.EscapeDataString(User), ct);
+        Assert.Equal(beforeConflict.Text("last_check_utc"), afterConflict.Text("last_check_utc"));
+        Assert.True(JsonNode.DeepEquals(beforeConflict["items"], afterConflict["items"]));
+    }
+
+    private static async Task StoreDirectoryProfileAsync(NpgsqlConnection db, long domain, DateTimeOffset observed, CancellationToken ct)
+    {
+        var run = await NewLogonPairsNativeFixture.StoreRunAsync(db, domain, observed, ct);
+        await using var command = new NpgsqlCommand("""
+            insert into ad_context_sections(run_id,section_name,status,record_count) values(@run,'directory_accounts','complete',1);
+            insert into storage_v2_entity_type(value) values('ad_user') on conflict do nothing;
+            insert into entities_v2(entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+                select id,'example-software-profile','Example Directory User',@domain,sha256('software-profile'::bytea)
+                from storage_v2_entity_type where value='ad_user';
+            insert into ad_context_entity_aliases(entity_id,domain_id,alias_type,alias_value,normalized_value,first_seen_utc,last_seen_utc,source_run_id)
+                select id,domain_id,'object_sid',@sid,lower(@sid),@observed,@observed,@run
+                from entities_v2 where natural_key='example-software-profile';
+            insert into ad_context_entity_versions(entity_id,source_section,valid_from_utc,last_observed_at_utc,content_sha256,attributes_json,source_run_id)
+                select id,'directory_accounts',@observed,@observed,sha256('software-profile'::bytea),
+                    '{"identity":{"kind":"ad_user"},"attributes":{"display_name":"Example Directory User","sam_account_name":"example-directory-user"}}',@run
+                from entities_v2 where natural_key='example-software-profile';
+            """, db);
+        command.Parameters.AddWithValue("domain", domain);
+        command.Parameters.AddWithValue("run", run);
+        command.Parameters.AddWithValue("sid", User[5..]);
+        command.Parameters.AddWithValue("observed", observed.UtcDateTime);
+        await command.ExecuteNonQueryAsync(ct);
+    }
+
+    [Fact]
+    public async Task ProfileNameMigrationUpgradesThePreviousBaselineAndRollsBackWithoutDeletingScopes()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var migrations = MigrationDirectory.Read();
+        var (version, _, migration) = migrations.Single(item => item.Name == "workstation_software_profile_names");
+        int predecessor = migrations.Last(item => item.Version < version).Version;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: predecessor);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        async Task<bool> AvailableAsync()
+        {
+            await using var tx = await owner.BeginTransactionAsync(ct);
+            return await WorkstationSoftwareInventory.AvailableAsync(owner, tx, ct);
+        }
+        Assert.False(await AvailableAsync());
+        await Ws.Scalar(owner, """
+            insert into workstation_software_scopes566(server_id,domain_id,source_id,scope,status,attempted_at)
+            values(1,1,@p0,@p1,'complete',now())
+            """, ct, Source, User);
+        Assert.Equal(predecessor, await Ws.Scalar(owner, "select max(version) from public.schema_migrations", ct));
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        Assert.True(await AvailableAsync());
+        Assert.Equal(version, await Ws.Scalar(owner, "select max(version) from public.schema_migrations", ct));
+        Assert.Equal(DBNull.Value, await Ws.Scalar(owner, "select profile_name from workstation_software_scopes566", ct));
+        Assert.Equal(LocalProfile, await Ws.Scalar(owner,
+            "update workstation_software_scopes566 set profile_name=@p0 returning profile_name", ct, LocalProfile));
+        var longName = Assert.ThrowsAsync<PostgresException>(() => Ws.Scalar(owner,
+            "update workstation_software_scopes566 set profile_name=repeat('x',257) returning profile_name", ct));
+        Assert.Equal(PostgresErrorCodes.CheckViolation, (await longName).SqlState);
+
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        Assert.False(await AvailableAsync());
+        Assert.Equal(predecessor, await Ws.Scalar(owner, "select max(version) from public.schema_migrations", ct));
+        Assert.Equal(User, await Ws.Scalar(owner, "select scope from workstation_software_scopes566", ct));
+        Assert.Equal(false, await Ws.Scalar(owner, """
+            select exists(select 1 from information_schema.columns where table_schema='public'
+                and table_name='workstation_software_scopes566' and column_name='profile_name')
+            """, ct));
     }
 
     [Fact]

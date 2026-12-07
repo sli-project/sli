@@ -12,6 +12,31 @@ namespace Sli.Agent.Tests;
 
 public sealed class WorkstationSoftwareReaderTests(ITestOutputHelper output)
 {
+    [Theory]
+    [InlineData(" ws-profile.example.test\\sample-user ", @"C:\Users\example-profile\", @"ws-profile.example.test\sample-user", false)]
+    [InlineData(null, @"C:\Users\example-profile\", "example-profile", true)]
+    [InlineData(null, null, null, true)]
+    public void ReportsTheAccountOrProfileFolderForBothUserScopes(string? translated, string? path, string? expected, bool readsFolder)
+    {
+        const string sid = WorkstationSoftwareTests.Sid;
+        var warnings = new List<string>();
+        int folderReads = 0;
+        var observations = WorkstationSoftwareReader.Read(() => [sid], () => [], (_, _) => [],
+            _ => new([], 0, null), is64Bit: false, CancellationToken.None, warnings.Add,
+            translateProfile: value => { Assert.Equal(sid, value); return translated; },
+            profileImagePath: value => { Assert.Equal(sid, value); folderReads++; return path; });
+
+        Assert.Equal(readsFolder ? 1 : 0, folderReads);
+        Assert.Empty(warnings);
+        var scopes = observations.OfType<JsonObject>().Where(scope => scope["scope"]!.GetValue<string>() != "machine").ToArray();
+        Assert.Equal(2, scopes.Length);
+        Assert.All(scopes, scope =>
+        {
+            Assert.True(scope.ContainsKey("profile_name"));
+            Assert.Equal(expected, scope["profile_name"]?.GetValue<string>());
+        });
+    }
+
     [Fact]
     public void ReadsDistinctRegistryViewsAndLoadedUsersAndFiltersAppx()
     {

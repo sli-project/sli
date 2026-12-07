@@ -37,6 +37,44 @@ public sealed class WorkstationSoftwareTests(ITestOutputHelper output)
         Assert.Equal(row["id"]!.ToString(), changed["scopes"]![0]!["entries"]![0]!["id"]!.ToString());
     }
 
+    [Fact]
+    public void ProfileNamesAreNormalizedWithoutChangingTheInventoryDigest()
+    {
+        var station = "user:" + Sid;
+        var observations = new JsonArray(Scope(station, "not_collected"));
+        var oldDigest = Packets.Digest(observations);
+        observations[0]!["profile_name"] = "  ws-profile.example.test\\user\u0000\u202E  ";
+        var now = Helpers.Now;
+        var policy = WorkstationPolicy.Parse(new());
+        Assert.Null(WorkstationSoftware.Collect(observations, (oldDigest, now.AddHours(-1)), Helpers.HostId, policy, null, now));
+
+        var refreshed = WorkstationSoftware.Collect(observations, (oldDigest, now.AddHours(-4)), Helpers.HostId, policy, null, now)!;
+        Assert.Equal(oldDigest, refreshed.Digest);
+        var packet = Assert.Single(refreshed.Samples).Payload;
+        var snapshot = packet["records"]![0]!["payload"]!.AsObject();
+        Assert.True(WorkstationSoftware.IsValid(snapshot));
+        Assert.Equal(@"ws-profile.example.test\user", packet["continuity"]![WorkstationSoftware.ProfileNamesExtension]?[0]?.GetValue<string>());
+        Assert.Equal(observations[0]!["scope"]!.GetValue<string>(), snapshot["scopes"]![0]!["scope"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void ProfileNamesUseTheCharacterLimitAndLeaveTheLegacyInventoryShapeIntact()
+    {
+        var name = new string('я', 256);
+        var scope = Scope("appx:" + Sid, "complete");
+        scope["profile_name"] = name + "extra";
+        var packet = Assert.Single(WorkstationSoftware.Collect(new JsonArray(scope), null, Helpers.HostId,
+            WorkstationPolicy.Parse(new()), null, Helpers.Now)!.Samples).Payload;
+        Assert.Equal(name, packet["continuity"]![WorkstationSoftware.ProfileNamesExtension]?[0]?.GetValue<string>());
+        var snapshot = packet["records"]![0]!["payload"]!.AsObject();
+        var received = snapshot["scopes"]![0]!.AsObject();
+        Assert.True(WorkstationSoftware.IsValid(snapshot));
+        received["profile_name"] = name;
+        Assert.False(WorkstationSoftware.IsValid(snapshot));
+        received.Remove("profile_name");
+        CollectionPacket.Validate(packet);
+    }
+
     [Theory]
     [InlineData("extra")]
     [InlineData("order")]
@@ -74,7 +112,9 @@ public sealed class WorkstationSoftwareTests(ITestOutputHelper output)
     public void SplitsAndSignsAllRowsWithinTheTransportCap()
     {
         var entries = Enumerable.Range(0, 300).Select(i => Entry($"key-{i}", $"Example Tool {i}")).ToArray();
-        var scopes = new JsonArray(Scope("machine", "complete", entries), Scope("appx:" + Sid, "failed"));
+        var profile = Scope("user:" + Sid, "complete", entries);
+        profile["profile_name"] = @"ws-profile.example.test\user";
+        var scopes = new JsonArray(profile, Scope("appx:" + Sid, "failed"));
         var payloads = WorkstationSoftware.Build(scopes, Helpers.Now);
         Assert.True(payloads.Count > 1);
         Assert.Equal(Enumerable.Range(1, payloads.Count), payloads.Select(p => p["part"]!.GetValue<int>()));
@@ -99,6 +139,14 @@ public sealed class WorkstationSoftwareTests(ITestOutputHelper output)
             Assert.Equal("bookmark", packet.Envelope.CursorBefore.Strategy);
             Assert.Equal("not_proven", packet.Envelope.ContinuityState);
             Assert.Equal(packet.Envelope.ObservedAtUtc, packet.Payload["header"]!["observed_at_utc"]!.ToString());
+            var snapshot = packet.Payload["records"]![0]!["payload"]!.AsObject();
+            var scope = Assert.Single(snapshot["scopes"]!.AsArray())!.AsObject();
+            var continuity = packet.Payload["continuity"]!.AsObject();
+            if (scope["scope"]!.GetValue<string>() == "user:" + Sid)
+                Assert.Equal(@"ws-profile.example.test\user", continuity[WorkstationSoftware.ProfileNamesExtension]?[0]?.GetValue<string>());
+            else Assert.False(continuity.ContainsKey(WorkstationSoftware.ProfileNamesExtension));
+            var extensionBytes = CanonicalJson.Length(continuity) - CanonicalJson.Length(new JsonObject { ["status"] = "not_proven" });
+            Assert.InRange(CanonicalJson.Length(snapshot) + extensionBytes, 1, WorkstationSoftware.MaxBytes);
             var bytes = packet.ToCanonical().Length;
             Assert.InRange(bytes, 1, Packets.MaxPacketBytes);
             largestPacket = Math.Max(largestPacket, bytes);

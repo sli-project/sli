@@ -11,7 +11,12 @@ internal static class WorkstationSoftwareInventory
 {
     internal static async Task<bool> AvailableAsync(NpgsqlConnection db, NpgsqlTransaction tx, CancellationToken ct)
     {
-        await using var command = new NpgsqlCommand("select to_regclass('public.workstation_software_checks566') is not null", db, tx);
+        await using var command = new NpgsqlCommand("""
+            select to_regclass('public.workstation_software_checks566') is not null and exists(
+                select 1 from pg_catalog.pg_attribute
+                where attrelid=to_regclass('public.workstation_software_scopes566')
+                  and attname='profile_name' and not attisdropped)
+            """, db, tx);
         return await command.ExecuteScalarAsync(ct) is true;
     }
 
@@ -21,6 +26,24 @@ internal static class WorkstationSoftwareInventory
         if (!WorkstationSoftware.IsPacket(envelope, packet) || !WorkstationSoftware.IsValid(snapshot)
             || Iso8601.ParseUtc(snapshot.Text("checked_at_utc")) > Iso8601.ParseUtc(envelope.ObservedAtUtc))
             throw new ProtocolException("agent_workstations_packet_invalid");
+        var continuity = packet["continuity"]!.AsObject();
+        if (!continuity.ContainsKey(WorkstationSoftware.ProfileNamesExtension)) return snapshot;
+        var scopes = snapshot["scopes"]!.AsArray();
+        if (continuity[WorkstationSoftware.ProfileNamesExtension] is not JsonArray labels || labels.Count != scopes.Count
+            || WorkstationSoftware.SnapshotLength(snapshot, labels) > WorkstationSoftware.MaxBytes)
+            throw new ProtocolException("agent_workstations_packet_invalid");
+
+        snapshot = (JsonObject)snapshot.DeepClone();
+        scopes = snapshot["scopes"]!.AsArray();
+        for (var i = 0; i < labels.Count; i++)
+        {
+            if (labels[i] is null) continue;
+            var scope = scopes[i]!.AsObject();
+            if (scope.Text("scope") == "machine" || !JsonRead.TryString(labels[i], out var label)
+                || WorkstationSoftware.CleanProfileName(label) != label)
+                throw new ProtocolException("agent_workstations_packet_invalid");
+            scope["profile_name"] = label;
+        }
         return snapshot;
     }
 
@@ -124,7 +147,9 @@ internal static class WorkstationSoftwareInventory
         foreach (var group in parts.GroupBy(part => part.Text("scope"), StringComparer.Ordinal))
         {
             var status = group.First().Text("status");
-            if (group.Any(part => part.Text("status") != status) || status != "complete" && group.Count() > 1) return null;
+            var profileName = group.Select(part => part.Text("profile_name")).FirstOrDefault(name => name is not null);
+            if (group.Any(part => part.Text("status") != status || part.Text("profile_name") is { } name && name != profileName)
+                || status != "complete" && group.Count() > 1) return null;
             var entries = new JsonArray();
             var ids = new HashSet<string>(StringComparer.Ordinal);
             foreach (var entry in group.SelectMany(part => part["entries"]!.AsArray()))
@@ -132,15 +157,15 @@ internal static class WorkstationSoftwareInventory
                 if (!ids.Add(entry.Text("id")!)) return null;
                 entries.Add(entry!.DeepClone());
             }
-            scopes.Add(new JsonObject { ["scope"] = group.Key, ["status"] = status, ["entries"] = entries });
+            scopes.Add(new JsonObject { ["scope"] = group.Key, ["status"] = status, ["entries"] = entries, ["profile_name"] = profileName });
         }
         return scopes;
     }
 
     private const string ApplySql = """
         with observed as materialized (
-            select s.scope,s.status,s.entries,old.successful_at,old.previous_at
-            from jsonb_to_recordset(@scopes) s(scope text,status text,entries jsonb)
+            select s.scope,s.status,s.entries,s.profile_name,old.successful_at,old.previous_at
+            from jsonb_to_recordset(@scopes) s(scope text,status text,entries jsonb,profile_name text)
             left join public.workstation_software_scopes566 old
                 on old.server_id=@server and old.domain_id=@domain and old.source_id=@source and old.scope=s.scope
         ), incoming as (
@@ -179,13 +204,14 @@ internal static class WorkstationSoftwareInventory
                 and d.after_entry is null
         ), scopes as (
             insert into public.workstation_software_scopes566
-                (server_id,domain_id,source_id,scope,status,attempted_at,successful_at,previous_at)
+                (server_id,domain_id,source_id,scope,status,attempted_at,successful_at,previous_at,profile_name)
             select @server,@domain,@source,scope,status,@checked,
                 case when status='complete' then @checked else successful_at end,
-                case when status='complete' then successful_at else previous_at end
+                case when status='complete' then successful_at else previous_at end,profile_name
             from observed
             on conflict(server_id,domain_id,source_id,scope) do update set status=excluded.status,
-                attempted_at=excluded.attempted_at,successful_at=excluded.successful_at,previous_at=excluded.previous_at
+                attempted_at=excluded.attempted_at,successful_at=excluded.successful_at,previous_at=excluded.previous_at,
+                profile_name=excluded.profile_name
         ), compared as (
             select min(successful_at) as previous_at from observed where status='complete'
         )

@@ -62,9 +62,9 @@ internal static class WorkstationSoftwareReader
         ), scopes as materialized (
             select s.scope,s.status,s.attempted_at,s.successful_at,s.previous_at,
                 s.attempted_at=s.latest_check as included_in_last_check,
-                names.profile_name,nullif(split_part(s.scope,':',2),'') as profile_sid
+                coalesce(names.profile_name,s.profile_name) as profile_name,nullif(split_part(s.scope,':',2),'') as profile_sid
             from (
-                select s.scope,s.status,s.attempted_at,s.successful_at,s.previous_at,l.checked_at as latest_check
+                select s.scope,s.status,s.attempted_at,s.successful_at,s.previous_at,s.profile_name,l.checked_at as latest_check
                 from public.workstation_software_scopes566 s cross join latest l
                 where s.server_id=@server and s.domain_id=@domain and s.source_id=@source
             ) s
