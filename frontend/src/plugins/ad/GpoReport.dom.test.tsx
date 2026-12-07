@@ -7,6 +7,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { localeRuntime, setLocale } from "../../i18n";
 import { ReportRenderer } from "../../app/report-v2/ReportRenderer";
 import type { PolicyRow } from "./GpoPolicyCard";
+import { projectedSettings as displayLegacySettingRows, type Setting } from "./gpo-settings";
 import gpoDeclaration from "../../../../server-dotnet/src/Sli.Server/Gpo/declaration.json";
 
 const older = "2026-11-21T12:00:00Z";
@@ -40,7 +41,7 @@ const details = {
       value_display: "LOCAL SERVICE\nNETWORK SERVICE" },
     { id: "masked", side: "computer", setting_name: "Protected setting", category: "Security", value_display: "значение скрыто" },
     { id: "theme", side: "user", setting_name: "Theme", category: "Desktop", value_display: "Enabled" },
-  ],
+  ] satisfies Setting[],
   links: [{ id: "link", scope_name: "Workstations", scope_type: "ou", path: "example.test → Workstations",
     scope_dn: "OU=Workstations,DC=example,DC=test", inherited: true, order: 1, enabled: true, enforced: false,
     wmi_name: "Windows servers", wmi_state: "observed", wmi_queries: ["root\\cimv2: SELECT * FROM Win32_OperatingSystem"] }],
@@ -69,7 +70,8 @@ const nextSnapshot = "10000000-0000-0000-0000-000000000002";
 let latestSnapshot: string;
 let expiredSnapshot: string | undefined;
 let inventoryPolicies: PolicyRow[];
-let projectedSettings: typeof details.settings | undefined;
+let projectedSettings: Setting[] | undefined;
+let visibleSettingRows: Setting[] | undefined;
 let inventoryState: "partial" | "error";
 let aces: Array<Record<string, unknown>> | undefined;
 let cardLinks: Array<Record<string, unknown>> | undefined;
@@ -82,6 +84,7 @@ beforeEach(() => {
   expiredSnapshot = undefined;
   inventoryPolicies = policies;
   projectedSettings = undefined;
+  visibleSettingRows = undefined;
   inventoryState = "partial";
   aces = undefined;
   cardLinks = undefined;
@@ -95,22 +98,26 @@ beforeEach(() => {
     const snapshotList = url.searchParams.has("snapshots");
     const before = url.searchParams.get("before_snapshot");
     const exact = url.searchParams.get("snapshot");
+    const supportsVisible = visibleSettingRows !== undefined;
+    const requestsVisible = url.searchParams.get("visible_settings") === "1";
+    if (requestsVisible && !supportsVisible) return Response.json({ error: "report_parameter_unknown:visible_settings" }, { status: 400 });
     if (exact && url.searchParams.get("domain") !== "7") return Response.json({ error: "denied" }, { status: 403 });
     if (exact && (exact === expiredSnapshot || ![inventorySnapshot, nextSnapshot].includes(exact))) {
       return Response.json({ error: "missing" }, { status: 404 });
     }
     const observedAt = (exact ?? latestSnapshot) === inventorySnapshot ? older : newer;
     const selected = (exact ?? latestSnapshot) === nextSnapshot ? {
-      ...details, setting_rows: undefined, settings: [{ ...details.settings[0], value_display: "1200 seconds" }],
+      ...details, setting_rows: undefined, visible_setting_rows: undefined, settings: [{ ...details.settings[0], value_display: "1200 seconds" }],
       links: [{ ...details.links[0], scope_name: "New Workstations" }],
       versions: [{ ...snapshot, computer_directory_version: 12, computer_sysvol_version: 11 }],
-    } : { ...details, aces, links: cardLinks ?? details.links, setting_rows: projectedSettings, versions: [
+    } : { ...details, aces, links: cardLinks ?? details.links, setting_rows: projectedSettings,
+      visible_setting_rows: requestsVisible ? visibleSettingRows : undefined, versions: [
       id === "updated" || id === policies[1].guid ? { ...policies[1], observed_at: older } : { ...snapshot, observed_at: older },
     ] };
     const data = { contract_id: "sli.report-result.v2", report_key: "ad.gpo.v2", state: id ? "partial" : inventoryState,
       items: (id ? policies.filter((row) => row.id === id || row.guid === id) : inventoryPolicies).map(row => ({
         ...row, link_count: id ? (row.id === "linked" ? 1 : row.link_count) : row.link_count,
-        setting_count: row.id === "linked" ? (selected.setting_rows ?? selected.settings).length : row.setting_count,
+        setting_count: row.id === "linked" ? (selected.visible_setting_rows ?? selected.setting_rows ?? selected.settings).length : row.setting_count,
       })),
       collections: linked ? { linked_scopes: details.links.map((row) => ({ ...row, gpo_guid: policies[0].guid, gpo_name: policies[0].display_name })) }
         : !id ? url.searchParams.get("tab") === "changes" ? { changes } : {} : history ? { changes: id === "unobserved" ? [] : changes } :
@@ -124,7 +131,9 @@ beforeEach(() => {
         policy_history_state: history ? id === "unobserved" ? "empty" : "ok" : undefined },
       limitations: [{ code: "fixture", text: "Removed collection explanation" }],
     };
-    return new Response(JSON.stringify(url.pathname.endsWith("/data") ? data : { ...gpoDeclaration.declaration, filter_options: {} }),
+    return new Response(JSON.stringify(url.pathname.endsWith("/data") ? data : {
+      ...gpoDeclaration.declaration, filter_options: {}, visible_settings: supportsVisible ? true : undefined,
+    }),
       { headers: { "Content-Type": "application/json" } });
   }));
 });
@@ -206,9 +215,21 @@ it("links the inventory name by GUID and keeps its filtered list address", async
 });
 
 it("opens a settings count on the counted observation with both components visible", async () => {
-  projectedSettings = [details.settings[0], { ...details.settings[2], setting_name: auditGuid, value_display: "3" }, details.settings.at(-1)!];
+  visibleSettingRows = [
+    { id: "setting-name", side: "computer", category: "SecurityOptions", path: "SecurityOptions/SystemAccessPolicyName",
+      setting_name: "ForceLogoffWhenHourExpire", value_display: "1" },
+    { id: "purpose", side: "computer", category: "EFSRecovery Agent", setting_name: "Purpose", value_display: "1.3.6.1.4.1.311.10.3.4.1" },
+    details.settings.at(-1)!,
+  ];
+  projectedSettings = [
+    { ...visibleSettingRows[0], setting_name: "SystemAccessPolicyName", value_display: "ForceLogoffWhenHourExpire" },
+    { ...visibleSettingRows[0], id: "setting-value", path: "SecurityOptions/SettingNumber", setting_name: "SettingNumber" },
+    ...visibleSettingRows.slice(1),
+  ];
   renderReport();
   const link = await screen.findByRole("link", { name: "Linked policy: 3 settings" });
+  const exportLink = screen.getByRole("link", { name: "Export CSV" });
+  expect(new URL((exportLink as HTMLAnchorElement).href).searchParams.get("visible_settings")).toBe("1");
   const address = link.getAttribute("href")!;
   const detail = new URL(address, window.location.origin);
   expect(detail.searchParams.get("snapshot")).toBe(inventorySnapshot);
@@ -216,12 +237,15 @@ it("opens a settings count on the counted observation with both components visib
 
   openAddress(address);
   const table = await screen.findByRole("table", { name: "Settings" });
+  expect(requests.find((request) => request.searchParams.get("snapshot") === inventorySnapshot)?.searchParams.get("visible_settings")).toBe("1");
+  expect(screen.getByRole("tab", { name: "Settings 3" })).toBeTruthy();
   expect(within(table).getAllByRole("row")).toHaveLength(4);
   expect(within(table).getByRole("button", { name: "Theme" })).toBeTruthy();
-  expect(within(table).getByRole("button", { name: "Timeout" })).toBeTruthy();
-  expect(within(table).getByText("600 seconds")).toBeTruthy();
-  expect(within(table).getByRole("button", { name: "Audit Logon" })).toBeTruthy();
-  expect(within(table).getByText("Success and failure")).toBeTruthy();
+  expect(within(table).getByRole("row", { name: /Force sign-out.*Enabled/ })).toBeTruthy();
+  expect(within(table).getByRole("row", { name: /Certificate purpose.*Encrypting File System/ })).toBeTruthy();
+  fireEvent.click(within(table).getByRole("button", { name: /Force sign-out/ }));
+  expect(new URL(window.location.href).searchParams.get("setting")).toBe("setting-name");
+  expect(screen.getByRole("button", { name: "Computer 2" })).toBeTruthy();
   const user = screen.getByRole("button", { name: "User 1" });
   fireEvent.click(user);
   expect(within(table).getAllByRole("row")).toHaveLength(2);
@@ -602,7 +626,7 @@ it("uses Windows parameter labels and the same count for known group lists", asy
   setLocale("ru");
   const names = ["Expiration Date", "Issued To", "Options", "Allow New CAs", "Require UPNNaming Constraints", "Trust Third Party CAs"];
   projectedSettings = [
-    ...names.map((setting_name, index) => ({ id: String(index), side: "computer", category: "EFSRecovery Agent", setting_name })),
+    ...names.map<Setting>((setting_name, index) => ({ id: String(index), side: "computer", category: "EFSRecovery Agent", setting_name })),
     { id: "group-right", side: "computer", category: "User Rights Assignment", setting_name: "SeBackupPrivilege",
       value_display: "BUILTIN\\Backup Operators\nNT AUTHORITY\\Authenticated Users\nEveryone" },
   ];
@@ -634,6 +658,62 @@ it("displays named security settings and omits certificate blobs, masked values 
   expect(table.getByRole("row", { name: /Certificate purpose.*Encrypting File System/ })).toBeTruthy();
   expect(table.queryByRole("columnheader", { name: "Path" })).toBeNull();
   expect(table.queryByText(/Setting Number|02000000|1\.3\.6\.1|Hidden/)).toBeNull();
+});
+
+it.each(["legacy", "current"])("renders the same normalized settings with a %s server", async (apiVersion) => {
+  const blob = "0123456789abcdef".repeat(3);
+  const setting = (id: string, category: string, setting_name: string, value_display?: string, path?: string): Setting =>
+    ({ id, side: "computer", category, setting_name, value_display, path });
+  const complexity = setting("complexity-off", "Account Policy", "PasswordComplexity", "0", "Security/PasswordComplexity");
+  const duration = setting("duration", "Account Policy", "LockoutDuration", "1", "Security/LockoutDuration");
+  const purpose = setting("purpose", "EFSRecovery Agent", "Purpose", "2.999.1000.1.1");
+  const audit = setting("unknown-audit", "AuditSetting", "10000000-0000-0000-0000-000000000001", "4");
+  const option = setting("option-name", "SecurityOptions", "ExampleOption", undefined, "SecurityOptions/SystemAccessPolicyName");
+  const expected = [audit, complexity, duration, purpose, option];
+  projectedSettings = [audit, { ...audit, id: "audit-duplicate", setting_name: "10000000-0000-0000-0000-000000000002" },
+    complexity, { ...complexity, id: "complexity-duplicate", value_display: "false" },
+    duration, { ...duration, id: "duration-duplicate", value_display: "01" },
+    purpose, { ...purpose, id: "purpose-duplicate", setting_name: "purpose", value_display: "2.999.1000.1.2" },
+    { ...option, setting_name: "SystemAccessPolicyName", value_display: "ExampleOption" },
+    setting("option-value", "SecurityOptions", "SettingString", blob, "SecurityOptions/SettingString"),
+  ];
+  if (apiVersion === "current") {
+    visibleSettingRows = expected;
+    expect(displayLegacySettingRows(projectedSettings).map(row => row.id)).toEqual(expected.map(row => row.id));
+  }
+
+  openDetails();
+  expect(await screen.findByRole("tab", { name: "Settings 5" })).toBeTruthy();
+  const table = within(screen.getByRole("table", { name: "Settings" }));
+  expect(table.getAllByRole("row")).toHaveLength(6);
+  expect(table.getByRole("row", { name: /Password must meet complexity.*Disabled/ })).toBeTruthy();
+  expect(table.getByRole("row", { name: /Account lockout duration.*1 min/ })).toBeTruthy();
+  expect(table.getByRole("button", { name: "Audit subcategory" })).toBeTruthy();
+  expect(table.getByRole("button", { name: "Certificate purpose" })).toBeTruthy();
+  fireEvent.click(table.getByRole("button", { name: "Example Option" }));
+  expect(new URL(window.location.href).searchParams.get("setting")).toBe("option-name");
+  expect(table.queryByText(blob, { exact: false })).toBeNull();
+});
+
+it.each([
+  ["en", false, 1], ["ru", false, 2], ["en", true, 1], ["ru", true, 1],
+] as const)("negotiates the EFS count with locale %s and visible support %s", async (language, negotiated, cards) => {
+  setLocale(language);
+  const efsPurpose = { id: "literal", side: "computer", category: "EFSRecovery Agent", setting_name: "Purpose",
+    path: "EFSRecovery Agent/Purpose", value_display: "Encrypting File System" } satisfies Setting;
+  const oidPurpose = { ...efsPurpose, value_display: "1.3.6.1.4.1.311.10.3.4.1" };
+  projectedSettings = [efsPurpose, { ...oidPurpose, id: "oid" }];
+  if (negotiated) visibleSettingRows = [oidPurpose];
+
+  renderReport();
+  const expectedListCount = negotiated ? 1 : 2;
+  const link = await screen.findByRole("link", { name: language === "en"
+    ? `Linked policy: ${expectedListCount} settings` : `Linked policy: настройки (${expectedListCount})` });
+  openAddress(link.getAttribute("href")!);
+  expect(await screen.findByRole("tab", { name: `${language === "en" ? "Settings" : "Настройки"} ${cards}` })).toBeTruthy();
+  const dataRequests = requests.filter((request) => request.pathname.endsWith("/data"));
+  expect(dataRequests).toHaveLength(2);
+  expect(dataRequests.every((request) => request.searchParams.has("visible_settings") === negotiated)).toBe(true);
 });
 
 it("collapses only the complete default ACL and exposes an observed permission exception", async () => {

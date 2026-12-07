@@ -53,11 +53,12 @@ internal static class GpoInventory
         return versions;
     }
 
-    internal static JsonObject ListRow(JsonObject policy, JsonObject snapshot, IEnumerable<JsonObject> settings)
+    internal static JsonObject ListRow(JsonObject policy, JsonObject snapshot, IEnumerable<JsonObject> settings, bool visibleSettings = false)
     {
         var row=Row(policy);
         foreach(var version in Versions(policy)) row[version.Key]=version.Value?.DeepClone();
-        ProjectSettingCounts(row, policy, snapshot, GpoSettings.RowsFor(settings));
+        var rows = GpoSettings.RowsFor(settings);
+        ProjectSettingCounts(row, policy, snapshot, visibleSettings ? GpoSettings.VisibleRows(rows.ToArray()) : rows);
         row["unlinked"]=policy.Rows("reasons").Any(reason=>reason.Text("code")=="unlinked");
         if(row.Number("link_count")==0&&!row.True("unlinked")) row["link_count"]=null;
         return row;

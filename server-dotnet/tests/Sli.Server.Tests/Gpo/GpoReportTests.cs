@@ -227,6 +227,118 @@ public sealed class GpoReportTests
         };
     }
     [Fact]
+    public async Task Inventory_counts_the_visible_rows_of_the_pinned_policy_card()
+    {
+        var snapshot = ReviewSnapshot();
+        var snapshotId = Guid.Parse("10000000-0000-0000-0000-000000000001");
+        snapshot["settings"] = new JsonArray(
+            Setting("name", "computer", "SecurityOptions", "SystemAccessPolicyName", "ForceLogoffWhenHourExpire"),
+            Setting("value", "computer", "SecurityOptions", "SettingNumber", "1"),
+            Setting("purpose", "computer", "EFSRecovery Agent", "Purpose", "1.3.6.1.4.1.311.10.3.4.1"),
+            Setting("binary", "computer", "EFSRecovery Agent", "Data", new string('0', 64)),
+            Setting("masked", "computer", "Account Policy", "Protected", "значение скрыто"),
+            Setting("duplicate", "computer", "EFSRecovery Agent", "Purpose", "1.3.6.1.4.1.311.10.3.4.1"),
+            Setting("theme", "user", "Desktop", "Theme", "Blue"));
+        var store = new Store { Pair = new JsonObject { ["state"] = "available", ["current"] = snapshot, ["domain_id"] = 1, ["snapshot_id"] = snapshotId.ToString() } };
+        store.Snapshots.Add((1, "synthetic-policy", new GpoPolicySnapshot(snapshotId, Stamp("2026-10-07T00:00:00Z"), snapshot.Copy())));
+        var request = Request(tab: "gpos") with { VisibleSettings = true };
+        var ct = TestContext.Current.CancellationToken;
+
+        var inventoryData = await GpoReport.QueryAsync(store, [1], request, ct);
+        var inventory = Assert.Single(inventoryData.Rows("items"));
+        var card = await GpoPolicyCard.ExactAsync(store, store,
+            request with { PolicyId = "synthetic-policy", DomainId = 1, ExactSnapshot = snapshotId }, ct);
+
+        Assert.Equal(3, inventory.Number("setting_count"));
+        Assert.Equal(2, inventory.Number("computer_setting_count"));
+        Assert.Equal(1, inventory.Number("user_setting_count"));
+        Assert.Null(inventory["settings"]);
+        Assert.Null(inventory["setting_rows"]);
+        Assert.Null(inventory["visible_setting_rows"]);
+        Assert.Equal(inventoryData["coverage"].Text("snapshot_id"), card["coverage"].Text("snapshot_id"));
+        var cardPolicy = Assert.Single(card.Rows("items"));
+        foreach (var count in new[] { "setting_count", "computer_setting_count", "user_setting_count" })
+            Assert.Equal(inventory.Number(count), cardPolicy.Number(count));
+        var collections = card["collections"];
+        var rows = collections.Rows("visible_setting_rows").ToArray();
+        Assert.Equal(new[] { "name", "purpose", "theme" }, rows.Select(row => row.Text("id")));
+        Assert.Equal("ForceLogoffWhenHourExpire", rows[0].Text("setting_name"));
+        Assert.Equal("1", rows[0].Text("value_display"));
+        Assert.Equal(7, collections.Rows("settings").Count());
+        var legacyRequest = request with { VisibleSettings = false };
+        var legacyInventory = await GpoReport.QueryAsync(store, [1], legacyRequest, ct);
+        var legacyCard = await GpoPolicyCard.ExactAsync(store, store,
+            legacyRequest with { PolicyId = "synthetic-policy", DomainId = 1, ExactSnapshot = snapshotId }, ct);
+        Assert.Equal(7, Assert.Single(legacyInventory.Rows("items")).Number("setting_count"));
+        Assert.Equal(7, Assert.Single(legacyCard.Rows("items")).Number("setting_count"));
+        Assert.Null(legacyCard["collections"]?["visible_setting_rows"]);
+        Assert.True(JsonNode.DeepEquals(legacyCard["collections"]?["setting_rows"], collections?["setting_rows"]));
+
+        static JsonObject Setting(string id, string side, string category, string name, string value) => new()
+        {
+            ["id"] = id, ["gpo_id"] = "synthetic-policy", ["side"] = side, ["category"] = category,
+            ["path"] = $"{category}/{name}", ["setting_name"] = name, ["value_display"] = value,
+        };
+    }
+
+    [Fact]
+    public async Task Visible_counts_deduplicate_formatted_values_and_omit_binary_option_values()
+    {
+        var snapshot = ReviewSnapshot();
+        snapshot["settings"] = JsonNode.Parse("""
+            [
+              {"id":"complexity-off","gpo_id":"synthetic-policy","side":"computer","category":"Account Policy","setting_name":"PasswordComplexity","path":"Security/PasswordComplexity","value_display":"0"},
+              {"id":"complexity-duplicate","gpo_id":"synthetic-policy","side":"computer","category":"Account Policy","setting_name":"PasswordComplexity","path":"Security/PasswordComplexity","value_display":"false"},
+              {"id":"duration","gpo_id":"synthetic-policy","side":"computer","category":"Account Policy","setting_name":"LockoutDuration","path":"Security/LockoutDuration","value_display":"1"},
+              {"id":"duration-duplicate","gpo_id":"synthetic-policy","side":"computer","category":"Account Policy","setting_name":"LockoutDuration","path":"Security/LockoutDuration","value_display":"01"},
+              {"id":"purpose","gpo_id":"synthetic-policy","side":"computer","category":"EFSRecovery Agent","setting_name":"Purpose","value_display":"2.999.1000.1.1"},
+              {"id":"purpose-duplicate","gpo_id":"synthetic-policy","side":"computer","category":"EFSRecovery Agent","setting_name":"purpose","value_display":"2.999.1000.1.2"},
+              {"id":"unknown-audit","gpo_id":"synthetic-policy","side":"computer","category":"AuditSetting","setting_name":"SubcategoryGuid","value_display":"10000000-0000-0000-0000-000000000001","audit_mode":"4"},
+              {"id":"audit-duplicate","gpo_id":"synthetic-policy","side":"computer","category":"AuditSetting","setting_name":"SubcategoryGuid","value_display":"10000000-0000-0000-0000-000000000002","audit_mode":"4"},
+              {"id":"option-name","gpo_id":"synthetic-policy","side":"computer","category":"SecurityOptions","setting_name":"SystemAccessPolicyName","path":"SecurityOptions/SystemAccessPolicyName","value_display":"ExampleOption"},
+              {"id":"option-value","gpo_id":"synthetic-policy","side":"computer","category":"SecurityOptions","setting_name":"SettingString","path":"SecurityOptions/SettingString","value_display":"0123456789abcdef0123456789abcdef0123456789abcdef"}
+            ]
+            """);
+        var store = new Store { Pair = new JsonObject { ["state"] = "available", ["current"] = snapshot, ["domain_id"] = 1 } };
+        var request = Request(tab: "gpos") with { VisibleSettings = true };
+        var ct = TestContext.Current.CancellationToken;
+        var inventory = Assert.Single((await GpoReport.QueryAsync(store, [1], request, ct)).Rows("items"));
+        var card = await GpoReport.QueryAsync(store, [1], request with { PolicyId = "synthetic-policy" }, ct);
+
+        Assert.Equal(5, inventory.Number("setting_count"));
+        var legacy = card["collections"].Rows("setting_rows").ToArray();
+        Assert.Equal(10, legacy.Length);
+        Assert.Equal("SettingString", Assert.Single(legacy, row => row.Text("id") == "option-value").Text("setting_name"));
+        var visible = card["collections"].Rows("visible_setting_rows").ToArray();
+        Assert.Equal(new[] { "unknown-audit", "complexity-off", "duration", "purpose", "option-name" }, visible.Select(row => row.Text("id")));
+        var option = Assert.Single(visible, row => row.Text("id") == "option-name");
+        Assert.Equal("ExampleOption", option.Text("setting_name"));
+        Assert.Null(option["value_display"]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Efs_purpose_alias_keeps_the_first_visible_setting(bool literalFirst)
+    {
+        const string oid = "1.3.6.1.4.1.311.10.3.4.1";
+        var literal = Purpose("label", "Encrypting File System");
+        var identifier = Purpose("identifier", oid);
+        var settings = GpoSettings.RowsFor(literalFirst ? [literal, identifier] : [identifier, literal]).ToArray();
+
+        var visible = Assert.Single(GpoSettings.VisibleRows(settings));
+        Assert.Equal(literalFirst ? "label" : "identifier", visible.Text("id"));
+        Assert.Equal(oid, visible.Text("value_display"));
+        Assert.Equal("Encrypting File System", literal.Text("value_display"));
+
+        static JsonObject Purpose(string id, string value) => new()
+        {
+            ["id"] = id, ["side"] = "computer", ["category"] = "EFSRecovery Agent",
+            ["setting_name"] = "Purpose", ["path"] = "EFSRecovery Agent/Purpose", ["value_display"] = value,
+        };
+    }
+
+    [Fact]
     public async Task Mixed_audit_leaves_preserve_unpaired_names_without_counting_known_aliases_twice()
     {
         var snapshot = ReviewSnapshot();

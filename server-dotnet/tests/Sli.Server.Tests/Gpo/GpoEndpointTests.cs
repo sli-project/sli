@@ -143,6 +143,8 @@ public sealed class GpoEndpointTests
         var store=new GpoReportTests.Store();using var host=await Host(store,role:role);using var client=host.GetTestClient();using var response=await client.GetAsync(Prefix+"/data?view=all",TestContext.Current.CancellationToken);Assert.Equal(HttpStatusCode.OK,response.StatusCode);Assert.Equal(new long[]{1},store.Domains);
     }
     [Theory] [InlineData("/data?tab=unknown","report_tab_invalid")] [InlineData("/export.csv?view=wrong","report_parameter_invalid:view")]
+    [InlineData("/data?tab=gpos&visible_settings=no","report_parameter_invalid:visible_settings")]
+    [InlineData("/data?tab=changes&visible_settings=1","report_parameter_invalid:visible_settings")]
     public async Task Invalid_request_does_not_read_snapshots(string suffix,string error)
     {
         var store=new GpoReportTests.Store();using var host=await Host(store);using var client=host.GetTestClient();using var response=await client.GetAsync(Prefix+suffix,TestContext.Current.CancellationToken);Assert.Equal(HttpStatusCode.BadRequest,response.StatusCode);Assert.Contains(error,await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));Assert.Equal(0,store.Reads);
@@ -172,6 +174,37 @@ public sealed class GpoEndpointTests
         Assert.Contains("Непроверенные сведения",csv);Assert.Contains("Вопросы назначения",csv);
         Assert.DoesNotContain("Ошибка обязательного источника",csv);Assert.Contains("Связи не наблюдались",csv);Assert.DoesNotContain("Включённая часть без настроек",csv);
         Assert.Equal(2,csv.TrimStart('\uFEFF').Split("\r\n",StringSplitOptions.RemoveEmptyEntries).Length);
+    }
+
+    [Theory]
+    [InlineData(false, 2)]
+    [InlineData(true, 1)]
+    public async Task Setting_count_negotiation_applies_to_data_and_csv(bool visible, int expected)
+    {
+        var snapshot = GpoReportTests.ReviewSnapshot();
+        snapshot["settings"] = JsonNode.Parse("""
+            [
+              {"id":"literal","gpo_id":"synthetic-policy","side":"computer","category":"EFSRecovery Agent","setting_name":"Purpose","path":"EFSRecovery Agent/Purpose","value_display":"Encrypting File System"},
+              {"id":"oid","gpo_id":"synthetic-policy","side":"computer","category":"EFSRecovery Agent","setting_name":"Purpose","path":"EFSRecovery Agent/Purpose","value_display":"1.3.6.1.4.1.311.10.3.4.1"}
+            ]
+            """);
+        var store = new GpoReportTests.Store { Pair = new JsonObject { ["state"] = "available", ["current"] = snapshot } };
+        using var host = await Host(store);
+        using var client = host.GetTestClient();
+        var ct = TestContext.Current.CancellationToken;
+        var definition = JsonNode.Parse(await client.GetStringAsync(Prefix, ct));
+        Assert.True(definition.True("visible_settings"));
+
+        string query = "?tab=gpos&view=all" + (visible ? "&visible_settings=1" : "");
+        var data = JsonNode.Parse(await client.GetStringAsync(Prefix + "/data" + query, ct));
+        var row = Assert.Single(data.Rows("items"));
+        Assert.Equal(expected, row.Number("setting_count"));
+        Assert.Null(row["visible_setting_rows"]);
+        var csv = (await client.GetStringAsync(Prefix + "/export.csv" + query, ct)).TrimStart('\uFEFF').Split("\r\n");
+        var declaration = Metadata["declaration"];
+        var view = declaration.Rows("views").Single(view => view.Text("key") == "gpos");
+        var columns = (view["columns"] ?? declaration?["columns"]).Rows().ToArray();
+        Assert.Equal(expected.ToString(), csv[1].Split(',')[System.Array.FindIndex(columns, column => column.Text("path") == "setting_count")]);
     }
     [Fact] public async Task Unsupported_scope_never_becomes_all_domains()
     {

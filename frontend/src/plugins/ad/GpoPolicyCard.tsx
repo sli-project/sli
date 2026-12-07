@@ -12,6 +12,8 @@ import { GpoSnapshotComparison, type Versions } from "./GpoSnapshotComparison";
 import { ReportDenied } from "../../app/report-v2/ReportDenied";
 import { GpoChangePeriod, groupPolicyLinks, PolicyCardLinks, periods, sides, type GpoPeriod, type LinkRow, type Side } from "./GpoPolicyTables";
 
+export type GpoDefinition = ReportDefinitionDto & { visible_settings?: boolean };
+
 export type PolicyRow = Versions & {
   id: string;
   guid?: string;
@@ -34,7 +36,8 @@ type Ace = Permission & { rights?: string[]; ace_index?: number; access_mask?: n
 export type Change = { id: string; object_id: string; object_type: string; field: string; kind: string; name?: string;
   observed_at?: string; before_value?: string | null; after_value?: string | null; related_object_id?: string;
   before_sha256?: string; after_sha256?: string };
-type CardCollections = { settings?: Setting[]; setting_rows?: Setting[]; links?: LinkRow[]; permissions?: Permission[]; aces?: Ace[]; versions?: Versions[]; changes?: Change[] };
+type CardCollections = { settings?: Setting[]; setting_rows?: Setting[]; visible_setting_rows?: Setting[];
+  links?: LinkRow[]; permissions?: Permission[]; aces?: Ace[]; versions?: Versions[]; changes?: Change[] };
 export const policyTabs = ["settings", "links", "rights", "versions", "changes"] as const;
 export type PolicyTab = typeof policyTabs[number];
 
@@ -99,7 +102,7 @@ const changeLabels: Record<string, MessageKey> = {
 };
 
 export function GpoPolicyCard({ definition, domain, initial, backHref }: {
-  definition: ReportDefinitionDto; domain: string; initial: URLSearchParams; backHref: string;
+  definition: GpoDefinition; domain: string; initial: URLSearchParams; backHref: string;
 }) {
   const guid = initial.get("policy");
   const policyId = guid ?? initial.get("policy_id");
@@ -121,9 +124,11 @@ export function GpoPolicyCard({ definition, domain, initial, backHref }: {
     setPeriod(nextPeriod);
   };
   const policyParams = { domain, policy_id: policyId ?? "" };
+  const visibleSettings = definition.visible_settings === true;
   const detail = useQuery({
-    queryKey: ["report-v2", "gpo-policy", domain, policyId, snapshot],
-    queryFn: () => api.reportV2Data(definition.key, new URLSearchParams({ tab: "gpos", view: "all", ...policyParams, ...(snapshot ? { snapshot } : {}) })),
+    queryKey: ["report-v2", "gpo-policy", domain, policyId, snapshot, visibleSettings],
+    queryFn: () => api.reportV2Data(definition.key, new URLSearchParams({ tab: "gpos", view: "all", ...policyParams,
+      ...(snapshot ? { snapshot } : {}), ...(visibleSettings ? { visible_settings: "1" } : {}) })),
     enabled,
     staleTime: 60_000, retry: false, refetchOnWindowFocus: false,
   });
@@ -134,8 +139,11 @@ export function GpoPolicyCard({ definition, domain, initial, backHref }: {
   const exact = typeof selectedSnapshot === "string" && (!snapshot || selectedSnapshot === snapshot)
     && String(detail.data?.coverage.domain_id) === domain;
   const fields = detail.data?.collections as CardCollections | undefined;
-  const settings = useMemo(() => fields?.setting_rows ? projectedSettings(fields.setting_rows)
-    : displaySettings(fields?.settings ?? []), [fields]);
+  const settings = useMemo(() => {
+    if (fields?.visible_setting_rows) return fields.visible_setting_rows.map(displaySetting);
+    if (!fields?.setting_rows) return displaySettings(fields?.settings ?? []);
+    return projectedSettings(fields.setting_rows);
+  }, [fields]);
   const links = useMemo(() => groupPolicyLinks(fields?.links ?? []), [fields]);
   const history = useQuery({
     queryKey: ["report-v2", "gpo-policy-history", domain, policyId, selectedSnapshot, period],

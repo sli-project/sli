@@ -20,11 +20,12 @@ internal sealed record GpoRequest(string View,string Query,string? Tab,string? S
     internal bool ListPolicySnapshots { get; init; }
     internal (Guid Before, Guid After)? ComparePolicySnapshots { get; init; }
     internal Guid? ExactSnapshot { get; init; }
+    internal bool VisibleSettings { get; init; }
 
     internal static GpoRequest Parse(IQueryCollection query,DateTimeOffset now)
     {
         string First(string key)=>query[key].FirstOrDefault()?.Trim()??"";
-        var known=new HashSet<string>{"period","view","q","from","to","cursor","limit","sort","direction","tz","tab","policy_id","domain","snapshots","before_snapshot","after_snapshot","snapshot"};
+        var known=new HashSet<string>{"period","view","q","from","to","cursor","limit","sort","direction","tz","tab","policy_id","domain","snapshots","before_snapshot","after_snapshot","snapshot","visible_settings"};
         string? unknown=query.Keys.Except(known).Order(StringComparer.Ordinal).FirstOrDefault();if(unknown is not null) throw new ArgumentException("report_parameter_unknown:"+unknown);
         string zone=First("tz");if(zone.Length==0) zone="UTC";TimeZoneInfo timezone;
         try { timezone=TimeZoneInfo.FindSystemTimeZoneById(zone); }catch(Exception e) when(e is TimeZoneNotFoundException or InvalidTimeZoneException) { throw new ArgumentException("report_timezone_invalid"); }
@@ -89,10 +90,14 @@ internal sealed record GpoRequest(string View,string Query,string? Tab,string? S
                 throw new ArgumentException("report_parameter_invalid:snapshot");
             exactSnapshot = id;
         }
+        bool visibleSettings = query.ContainsKey("visible_settings");
+        if (visibleSettings && (tab != "gpos" || listSnapshots || compareSnapshots || query["visible_settings"].Count != 1 || First("visible_settings") != "1"))
+            throw new ArgumentException("report_parameter_invalid:visible_settings");
         return new(view,First("q"),tab.Length==0?null:tab,sort.Length==0?null:sort,direction,limit,First("cursor"),zone,from,to)
         {
             PolicyId = policyId.Length > 0 ? policyId : null, DomainId = domainId,
             ListPolicySnapshots = listSnapshots, ComparePolicySnapshots = snapshots, ExactSnapshot = exactSnapshot,
+            VisibleSettings = visibleSettings,
         };
     }
 }
@@ -159,6 +164,7 @@ public static class GpoEndpoints
             if(declaration)
             {
                 var body=Metadata["declaration"]!.AsObject().Copy();body["access"]=AccessSummary();foreach(var v in body.Rows("views")) v["access"]=new JsonObject { ["allowed"]=true };body["detail"]!["access"]=new JsonObject { ["allowed"]=true };body["filter_options"]=new JsonObject();
+                body["visible_settings"] = true;
                 await DomainHttp.WriteAsync(c,body,200,ct);return;
             }
             var request=GpoRequest.Parse(c.Request.Query,DateTimeOffset.UtcNow);

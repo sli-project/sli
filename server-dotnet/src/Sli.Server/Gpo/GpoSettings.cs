@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Sli.Gpo.SnapshotModel;
 using static Sli.Server.Gpo.GpoJson;
 using static Sli.Server.Gpo.GpoPolicyCard;
@@ -8,10 +10,172 @@ namespace Sli.Server.Gpo;
 internal static class GpoSettings
 {
     private const string Masked = "значение скрыто";
+    private const string EfsPurposeOid = "1.3.6.1.4.1.311.10.3.4.1";
     private static readonly Dictionary<string, Guid> AuditGuidsByName = Metadata["audit_subcategories"]!.AsObject().ToDictionary(
         entry => entry.Value.Text("name"),
         entry => Guid.Parse($"0cce{entry.Key}-69ae-11d9-bed3-505054503030"),
         StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<Guid> KnownAuditGuids = AuditGuidsByName.Values.ToHashSet();
+    private const RegexOptions SettingPattern = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking;
+    private static readonly JsonNode SettingPresentation = Metadata["setting_presentation"]!;
+    private static readonly Regex SecurityOptionsCategory = new(@"^security\s*options$", SettingPattern);
+    private static readonly Regex HexBlob = new(@"\A(?:0x)?(?:[a-f0-9]{2}[\s:-]*){16,}\z", SettingPattern);
+    private static readonly Regex EncodedBlob = new(@"\A[a-z0-9+/=\s]{32,}\z", SettingPattern);
+    private static readonly Regex Sid = new(@"\AS-[0-9]+(?:-[0-9]+)+\z", SettingPattern);
+    private static readonly Regex DistinguishedName = new(@"\A(?:CN|OU|DC)=", SettingPattern);
+    private static readonly Regex Oid = new(@"\A[0-9]+(?:\.[0-9]+)+\z", SettingPattern);
+    private static readonly Regex RegistryKeyName = new(@"\Akey\s*(?:name|path)\z", SettingPattern);
+    private static readonly Regex SecurityValueName = new(@"\Asetting\s*(?:number|boolean|string)\z", SettingPattern);
+    private static readonly Regex RegistryHive = new(@"\A(?:hklm|hkey_local_machine|hkcu|hkey_current_user|machine|user)\\", SettingPattern);
+    private static readonly Regex CamelCase = new(@"([a-z0-9])([A-Z])", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+
+    internal static IEnumerable<JsonObject> VisibleRows(IReadOnlyList<JsonObject> rows)
+    {
+        var securityOptions = new Dictionary<JsonObject, JsonObject?>();
+        foreach (var group in rows.Where(row => SecurityOptionsCategory.IsMatch(row.Text("category")))
+                     .GroupBy(row => (row.Text("side"), Extension: row["extension"]?.ToString(), OptionParent(row))))
+        {
+            var leaves = group.ToLookup(row => SettingKey(Leaf(row)));
+            if (leaves.Contains("keyname") || leaves.Contains("keypath")) continue;
+            var names = leaves["systemaccesspolicyname"].ToArray();
+            var values = leaves["settingnumber"].Concat(leaves["settingboolean"]).Concat(leaves["settingstring"]).ToArray();
+            foreach (var name in names)
+            {
+                var option = name.Copy();
+                option["setting_name"] = name["value_display"]?.DeepClone();
+                option["value_display"] = Hidden(Value(name)) ? JsonValue.Create(Masked)
+                    : names.Length == 1 && values.Length == 1 ? values[0]["value_display"]?.DeepClone() : null;
+                if (IsBinary(option)) option["value_display"] = null;
+                securityOptions.Add(name, option);
+            }
+            foreach (var value in values) securityOptions.Add(value, null);
+        }
+
+        return rows.Where(row => !IsBinary(row))
+            .Select(row => securityOptions.GetValueOrDefault(row, row))
+            .OfType<JsonObject>()
+            .Where(row => !Hidden(Value(row)))
+            .Select(NormalizeEfsPurpose)
+            .DistinctBy(VisibleIdentity);
+    }
+
+    private static JsonObject NormalizeEfsPurpose(JsonObject row)
+    {
+        if (Value(row) != "Encrypting File System" || SettingKey(row.Text("setting_name")) != "purpose") return row;
+        var normalized = row.Copy();
+        normalized["value_display"] = EfsPurposeOid;
+        return normalized;
+    }
+
+    private static string OptionParent(JsonObject row)
+    {
+        string path = row["source_xml_path"]?.ToString() ?? row.Text("path");
+        int separator = path.LastIndexOf('/');
+        return separator >= 0 && separator < path.Length - 1 ? path[..separator] : path;
+    }
+
+    private static bool IsBinary(JsonObject row)
+    {
+        string value = Value(row);
+        if (value.Length == 0) return false;
+        string category = row.Text("category");
+        return HexBlob.IsMatch(value.Trim()) || Leaf(row) is "data" or "rawdata" or "binary"
+            && (category.Contains("efs", StringComparison.OrdinalIgnoreCase)
+                || category.Contains("certificate", StringComparison.OrdinalIgnoreCase) || EncodedBlob.IsMatch(value));
+    }
+
+    private static (string Side, string Category, string Name, string Path, string Value, string Principals) VisibleIdentity(JsonObject row)
+    {
+        // Compare presentation semantics without depending on the browser's locale.
+        string side = row.Text("side");
+        string category = row.Text("category");
+        string name = row.Text("setting_name");
+        string path = row.Text("path");
+        string rawValue = Value(row);
+        string value = Sid.IsMatch(rawValue) || DistinguishedName.IsMatch(rawValue.Trim()) ? "" : rawValue;
+        if (Hidden(name)) name = "";
+        if (Hidden(path)) path = "";
+        if (category == "AuditSetting")
+        {
+            // Audit names and GUIDs can name the same subcategory in different source extensions.
+            if (AuditIdentity(name) is Guid guid) name = KnownAuditGuids.Contains(guid) ? guid.ToString("D") : "";
+            else name = name.Trim();
+            string mode = value.Trim().ToLowerInvariant() switch
+            {
+                "0" or "not configured" => "0", "1" or "success" => "1", "2" or "failure" => "2",
+                "3" or "success and failure" or "success, failure" or "successandfailure" => "3",
+                "4" or "no auditing" or "none" => "4", _ => value,
+            };
+            return (side, LabelKey("audit.category"), name, "", mode, "");
+        }
+
+        string key = SettingKey(name);
+        string context = SettingKey(category) + SettingKey(path);
+        string categoryLabel = category.Length == 0 ? LabelKey("settings") : CamelCase.Replace(category, "$1 $2");
+        string nameLabel = CamelCase.Replace(name, "$1 $2");
+        var known = SettingPresentation["security"]![key];
+        string certificate = SettingPresentation["certificate"]!.Text(key);
+        if (key == "options" && (context.Contains("efs") || context.Contains("certificat") || context.Contains("publickey")))
+            certificate = "reports.gpo.security.certificate_options";
+        bool securityOption = SecurityOptionsCategory.IsMatch(category);
+        bool isKeyName = securityOption && RegistryKeyName.IsMatch(name);
+        bool kerberos = category.Contains("kerberos", StringComparison.OrdinalIgnoreCase)
+            || key is "maxclockskew" or "maxrenewage" or "maxserviceage" or "maxticketage" or "ticketvalidateclient";
+        string principals = "";
+        if (category == "Registry" || isKeyName)
+        {
+            if (isKeyName) (path, value) = (value, "");
+            known = SettingPresentation["registry"]![RegistryHive.Replace(path, "").ToLowerInvariant()];
+            categoryLabel = LabelKey("registry");
+            string leaf = path.Split('\\')[^1];
+            nameLabel = name.Length != 0 && !RegistryKeyName.IsMatch(name) && !name.Contains('\\') ? name
+                : leaf.Length != 0 ? leaf : LabelKey("registry_setting");
+        }
+        else if (category == "Account Policy")
+        {
+            known = SettingPresentation["account"]![name] ?? known;
+            categoryLabel = LabelKey(kerberos ? "security.kerberos" : "account_policy");
+        }
+        else if (category == "User Rights Assignment")
+        {
+            categoryLabel = LabelKey("user_rights");
+            path = "";
+            principals = string.Join('\n', rawValue.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Distinct());
+        }
+        else if (context.Contains("efs") || context.Contains("encryptingfilesystem")) categoryLabel = LabelKey("security.efs");
+        else if (kerberos) categoryLabel = LabelKey("security.kerberos");
+        else if (securityOption)
+        {
+            categoryLabel = LabelKey("security_options");
+            if (SecurityValueName.IsMatch(name)) nameLabel = LabelKey("value");
+        }
+        else if (name.ToLowerInvariant() is "" or "name" or "value" or "boolean" or "string" or "number" or "sid")
+            nameLabel = string.Join(" / ", path.Split('/', StringSplitOptions.RemoveEmptyEntries).Select(part => CamelCase.Replace(part, "$1 $2")));
+
+        if (known?[0] is { } label) nameLabel = "\0" + label.Text();
+        else if (certificate.Length != 0) nameLabel = "\0" + certificate;
+        if (nameLabel.Length == 0) nameLabel = categoryLabel;
+        if (key == "purpose" && Oid.IsMatch(value))
+            value = value == EfsPurposeOid ? LabelKey("security.efs") : "";
+        string format = known?[1].Text() ?? (name.Equals("Boolean", StringComparison.OrdinalIgnoreCase) ? "flag" : "");
+        return (side, categoryLabel, nameLabel, path, FormatValueKey(value, format), principals);
+    }
+
+    private static string SettingKey(string value) => string.Concat(value.Where(character => !char.IsWhiteSpace(character) && character is not ('_' or '-'))).ToLowerInvariant();
+    private static string LabelKey(string key) => "\0reports.gpo." + key;
+
+    private static string FormatValueKey(string value, string format)
+    {
+        if (format is "flag" or "inverted")
+            return value.ToLowerInvariant() switch
+            {
+                "true" or "1" => LabelKey(format == "inverted" ? "configured_disabled" : "configured_enabled"),
+                "false" or "0" => LabelKey(format == "inverted" ? "configured_enabled" : "configured_disabled"),
+                _ => value,
+            };
+        return format.Length != 0 && long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out long quantity)
+            && quantity <= 9_007_199_254_740_991 ? $"\0{format}/{quantity.ToString(CultureInfo.InvariantCulture)}" : value;
+    }
 
     internal static IEnumerable<JsonObject> RowsFor(IEnumerable<JsonObject> settings)
     {
