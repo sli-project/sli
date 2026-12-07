@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import serverEn from "../../../../config/i18n/server.en.json";
 import serverRu from "../../../../config/i18n/server.ru.json";
@@ -225,7 +226,7 @@ it("shows shared logon facts on an Important group", async () => {
     expect(within(table).getByRole("cell", { name })).toBeTruthy();
 });
 
-function mockSoftware(initial: { canReview?: boolean; notCollected?: boolean; extraRows?: number; error?: boolean } = {}) {
+function mockSoftware(initial: { canReview?: boolean; notCollected?: boolean; extraRows?: number; error?: boolean; profileName?: string } = {}) {
   const fallback = vi.mocked(fetch).getMockImplementation()!;
   const state = { ...initial, reviewed: false };
   const reads: URLSearchParams[] = [], writes: { path: string; reviewed: boolean }[] = [];
@@ -254,6 +255,23 @@ async function openInstalledSoftware() {
 }
 
 const installedSoftwareTable = () => screen.findByRole("table", { name: "Installed software" });
+
+it("shows the workstation account name in the software area and area filter", async () => {
+  setLocale("ru");
+  const profileName = "ws-profile.example.test\\user";
+  const profileLabel = `Профиль ${profileName}`;
+  const { reads } = mockSoftware({ profileName });
+  mount();
+  fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Установленное ПО" }));
+  const table = await screen.findByRole("table", { name: "Установленное ПО" });
+  expect(within(table).getByRole("columnheader", { name: "Область" })).toBeTruthy();
+  expect(within(table).getByText(profileLabel).closest("td")).toBeTruthy();
+
+  await userEvent.click(screen.getByRole("button", { name: /Область/ }));
+  await userEvent.click(await screen.findByRole("option", { name: profileLabel }));
+  await waitFor(() => expect(reads.at(-1)?.get("scope")).toBe(profileScope));
+});
 
 it("shows independent software inventory and change views using the server's filters and counts", async () => {
   setLocale("en");

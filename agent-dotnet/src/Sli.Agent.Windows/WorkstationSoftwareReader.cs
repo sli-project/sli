@@ -1,5 +1,6 @@
 using System.Runtime.Versioning;
 using System.Security;
+using System.Security.Principal;
 using System.Text.Json.Nodes;
 using Microsoft.Win32;
 using Sli.Agent.Core;
@@ -31,7 +32,11 @@ public static class WorkstationSoftwareReader
                 users.GetSubKeyNames,
                 ReadRegistry,
                 sid => WorkstationAppxReader.FindPackagesForUser(sid, ct),
-                Environment.Is64BitOperatingSystem, ct, warn);
+                Environment.Is64BitOperatingSystem, ct, warn, TranslateProfile, sid =>
+                {
+                    using var profile = machine.OpenSubKey(ProfileListPath + "\\" + sid);
+                    return profile?.GetValue("ProfileImagePath") as string;
+                });
         }
         catch (Exception error) when (IsRegistryFailure(error))
         {
@@ -42,7 +47,8 @@ public static class WorkstationSoftwareReader
 
     internal static JsonArray Read(Func<string[]> profiles, Func<string[]> loadedHives,
         Func<string?, bool, IEnumerable<RegistrySoftware>> registry,
-        Func<string, AppxReadResult> appx, bool is64Bit, CancellationToken ct, Action<string>? warn = null)
+        Func<string, AppxReadResult> appx, bool is64Bit, CancellationToken ct, Action<string>? warn = null,
+        Func<string, string?>? translateProfile = null, Func<string, string?>? profileImagePath = null)
     {
         var observations = new JsonArray();
         var known = profiles().Where(WorkstationSoftware.IsUserSid).ToHashSet(StringComparer.Ordinal);
@@ -50,12 +56,17 @@ public static class WorkstationSoftwareReader
         var machine = is64Bit ? RegistryEntries(null, true).Concat(RegistryEntries(null, false)) : RegistryEntries(null, false);
         observations.Add(RegistryScope("machine", machine));
 
+        var names = new Dictionary<string, string?>(StringComparer.Ordinal);
         foreach (var sid in loaded.Union(known))
         {
             ct.ThrowIfCancellationRequested();
-            observations.Add(loaded.Contains(sid)
+            var profileName = ProfileName(sid, translateProfile, profileImagePath);
+            names.Add(sid, profileName);
+            var scope = loaded.Contains(sid)
                 ? RegistryScope("user:" + sid, RegistryEntries(sid, is64Bit))
-                : Scope("user:" + sid, "not_collected", []));
+                : Scope("user:" + sid, "not_collected", []);
+            scope["profile_name"] = profileName;
+            observations.Add(scope);
         }
 
         var appxWarnings = new List<string>();
@@ -69,7 +80,9 @@ public static class WorkstationSoftwareReader
                 appxWarnings.Add($"scope={sid} step={failure.Step} exception={failure.ExceptionType} hresult=0x{failure.HResult:X8} skipped={result.Skipped}");
                 if (failure.Step != "package")
                 {
-                    observations.Add(Scope(scope, "failed", []));
+                    var failed = Scope(scope, "failed", []);
+                    failed["profile_name"] = names[sid];
+                    observations.Add(failed);
                     continue;
                 }
             }
@@ -89,7 +102,9 @@ public static class WorkstationSoftwareReader
                 ["publisher"] = package.Publisher,
                 ["location"] = package.Location,
             }).ToArray());
-            observations.Add(Scope(scope, "complete", entries));
+            var collected = Scope(scope, "complete", entries);
+            collected["profile_name"] = names[sid];
+            observations.Add(collected);
         }
         if (appxWarnings.Count > 0) warn?.Invoke(string.Join("; ", appxWarnings));
         return observations;
@@ -113,6 +128,26 @@ public static class WorkstationSoftwareReader
                 };
             }
         }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static string? TranslateProfile(string sid)
+    {
+        try { return new SecurityIdentifier(sid).Translate(typeof(NTAccount)).Value; }
+        catch (Exception error) when (error is IdentityNotMappedException or UnauthorizedAccessException or SecurityException
+            || error.GetType() == typeof(SystemException)) { return null; }
+    }
+
+    private static string? ProfileName(string sid, Func<string, string?>? translateProfile, Func<string, string?>? profileImagePath)
+    {
+        var translated = WorkstationSoftware.CleanProfileName(translateProfile?.Invoke(sid));
+        if (translated is not null) return translated;
+        try
+        {
+            var path = profileImagePath?.Invoke(sid)?.Replace('\\', '/').TrimEnd('/');
+            return WorkstationSoftware.CleanProfileName(Path.GetFileName(path));
+        }
+        catch (Exception error) when (IsRegistryFailure(error)) { return null; }
     }
 
     private static JsonObject RegistryScope(string scope, IEnumerable<JsonObject> entries)

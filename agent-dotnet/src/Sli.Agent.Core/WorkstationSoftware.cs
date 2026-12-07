@@ -12,9 +12,11 @@ public static partial class WorkstationSoftware
 {
     public const string Channel = "workstation-software";
     public const string Capability = "workstation_software_v1";
+    public const string ProfileNamesExtension = "workstation_profile_names";
     // Leave room in the signed packet for the collection header, envelope and bookmarks.
     public const int MaxBytes = WorkstationHardware.MaxBytes;
     private const int TextLimit = 512;
+    private const int ProfileNameLimit = 256;
     private static readonly string[] TextFields = ["name", "version", "publisher", "location", "source_date"];
 
     [GeneratedRegex(@"\AS-1-5-21-(0|[1-9][0-9]{0,9})-(0|[1-9][0-9]{0,9})-(0|[1-9][0-9]{0,9})-(0|[1-9][0-9]{0,9})\z", RegexOptions.CultureInvariant)]
@@ -23,11 +25,15 @@ public static partial class WorkstationSoftware
     public static bool IsUserSid(string sid) => InteractiveSid().IsMatch(sid)
         && sid.Split('-').Skip(4).All(value => uint.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out _));
 
-    public static IReadOnlyList<JsonObject> Build(JsonArray observations, DateTimeOffset checkedAt) =>
-        Split(BuildScopes(observations), checkedAt);
-
-    private static JsonArray BuildScopes(JsonArray observations)
+    public static IReadOnlyList<JsonObject> Build(JsonArray observations, DateTimeOffset checkedAt)
     {
+        var scopes = BuildScopes(observations, out var profiles);
+        return Split(scopes, profiles, checkedAt).Select(part => part.Snapshot).ToArray();
+    }
+
+    private static JsonArray BuildScopes(JsonArray observations, out Dictionary<string, string?> profiles)
+    {
+        profiles = new(StringComparer.Ordinal);
         var scopes = new SortedDictionary<string, JsonObject>(StringComparer.Ordinal);
         foreach (var source in observations.OfType<JsonObject>())
         {
@@ -56,23 +62,32 @@ public static partial class WorkstationSoftware
                     rows.TryAdd(id, row);
                 }
             }
-            scopes.TryAdd(scope, Scope(scope, status, new JsonArray(rows.Values.ToArray())));
+            if (scopes.TryAdd(scope, Scope(scope, status, new JsonArray(rows.Values.ToArray()))) && scope != "machine")
+                profiles.Add(scope, JsonRead.TryString(source["profile_name"], out var profile) ? CleanProfileName(profile) : null);
         }
         return new JsonArray(scopes.Values.ToArray());
     }
 
-    private static IReadOnlyList<JsonObject> Split(JsonArray scopes, DateTimeOffset checkedAt)
+    public static int SnapshotLength(JsonObject snapshot, JsonArray? profileNames) => CanonicalJson.Length(snapshot)
+        + (profileNames is null ? 0 : ProfileNamesExtension.Length + 4 + CanonicalJson.Length(profileNames));
+
+    private static IReadOnlyList<(JsonObject Snapshot, JsonArray? ProfileNames)> Split(JsonArray scopes,
+        Dictionary<string, string?> profiles, DateTimeOffset checkedAt)
     {
         if (scopes.Count == 0) return [];
         var timestamp = Iso8601.Format(checkedAt);
         var snapshot = new JsonObject { ["checked_at_utc"] = timestamp, ["scopes"] = scopes.DeepClone() };
-        if (CanonicalJson.Length(snapshot) <= MaxBytes) return [snapshot];
+        JsonArray? labels = new JsonArray(scopes.OfType<JsonObject>().Select(scope =>
+            JsonValue.Create(profiles.GetValueOrDefault(scope["scope"]!.GetValue<string>()))).ToArray());
+        if (labels.All(label => label is null)) labels = null;
+        if (SnapshotLength(snapshot, labels) <= MaxBytes) return [(snapshot, labels)];
 
-        var packets = new List<JsonObject>();
+        var packets = new List<(JsonObject Snapshot, JsonArray? ProfileNames)>();
         foreach (var item in scopes.OfType<JsonObject>())
         {
             var name = item["scope"]!.GetValue<string>();
             var status = item["status"]!.GetValue<string>();
+            var partLabels = profiles.GetValueOrDefault(name) is { } label ? new JsonArray(JsonValue.Create(label)) : null;
             var entries = new JsonArray();
             JsonObject Part(string partStatus, JsonArray rows) => new()
             {
@@ -83,7 +98,7 @@ public static partial class WorkstationSoftware
                 ["parts"] = int.MaxValue,
             };
             var packet = Part(status, entries);
-            int emptyBytes = CanonicalJson.Length(packet);
+            int emptyBytes = SnapshotLength(packet, partLabels);
             int bytes = emptyBytes;
             int start = packets.Count;
             foreach (var row in item["entries"]!.AsArray())
@@ -98,7 +113,7 @@ public static partial class WorkstationSoftware
                 }
                 if (bytes + rowBytes + (entries.Count == 0 ? 0 : 1) > MaxBytes)
                 {
-                    packets.Add(packet);
+                    packets.Add((packet, partLabels));
                     entries = [];
                     packet = Part(status, entries);
                     bytes = emptyBytes;
@@ -106,18 +121,18 @@ public static partial class WorkstationSoftware
                 bytes += rowBytes + (entries.Count == 0 ? 0 : 1);
                 entries.Add(row!.DeepClone());
             }
-            packets.Add(packet);
+            packets.Add((packet, partLabels));
         }
         if (packets.Count == 1)
         {
-            packets[0].Remove("part");
-            packets[0].Remove("parts");
+            packets[0].Snapshot.Remove("part");
+            packets[0].Snapshot.Remove("parts");
             return packets;
         }
         for (int i = 0; i < packets.Count; i++)
         {
-            packets[i]["part"] = i + 1;
-            packets[i]["parts"] = packets.Count;
+            packets[i].Snapshot["part"] = i + 1;
+            packets[i].Snapshot["parts"] = packets.Count;
         }
         return packets;
     }
@@ -173,32 +188,41 @@ public static partial class WorkstationSoftware
 
     private static bool IsDigest(string text) => text.Length == 64 && text.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
 
-    private static string? Clean(JsonNode? value)
+    private static string? Clean(JsonNode? value) => JsonRead.TryString(value, out var text) ? CleanText(text) : null;
+
+    public static string? CleanProfileName(string? value) => value is null ? null : CleanText(value, ProfileNameLimit);
+
+    private static string? CleanText(string text, int? characterLimit = null)
     {
-        if (!JsonRead.TryString(value, out var text)) return null;
         var cleaned = new StringBuilder();
         foreach (var rune in text.EnumerateRunes())
         {
             if (Rune.GetUnicodeCategory(rune) is not (UnicodeCategory.Control or UnicodeCategory.Format))
                 cleaned.Append(rune.ToString());
         }
-        var bounded = WorkstationsModule.BoundedUtf8(cleaned.ToString().Trim(), TextLimit).TrimEnd();
+        var trimmed = cleaned.ToString().Trim();
+        var bounded = (characterLimit is { } limit
+            ? string.Concat(trimmed.EnumerateRunes().Take(limit))
+            : WorkstationsModule.BoundedUtf8(trimmed, TextLimit)).TrimEnd();
         return bounded.Length == 0 ? null : bounded;
     }
 
     public static WorkstationSoftwareBatch? Collect(JsonArray observations, (string Digest, DateTimeOffset At)? lastSent,
         string host, WorkstationPolicy policy, CapturedPosition? position, DateTimeOffset observed)
     {
-        var scopes = BuildScopes(observations);
+        var scopes = BuildScopes(observations, out var profiles);
         if (scopes.Count == 0) return null;
+        // Hash the original scope and entry fields before adding the profile labels to the signed payload.
         var digest = Packets.Digest(scopes);
         if (lastSent is { } sent && digest == sent.Digest && observed - sent.At < TimeSpan.FromHours(4)) return null;
 
         var cursor = position?.CursorAfter ?? Cursor.Start("bookmark");
-        var samples = Split(scopes, observed).Select(snapshot =>
+        var samples = Split(scopes, profiles, observed).Select(part =>
         {
             var packet = CollectionPacket.Make(host, Channel, host, new JsonObject(),
-                [new("snapshot_json", null, snapshot)], "not_proven", new JsonObject(), observed);
+                [new("snapshot_json", null, part.Snapshot)], "not_proven", new JsonObject(), observed);
+            // The v1 continuity object allows signed metadata. Keep the inventory shape readable by older servers.
+            if (part.ProfileNames is { } labels) packet["continuity"]![ProfileNamesExtension] = labels.DeepClone();
             return new Sample(WorkstationsModule.ModuleId, host, "workstations", host, cursor, cursor, packet,
                 ModuleVersion: WorkstationsModule.ModuleVersion, PolicyRevision: policy.Revision);
         }).ToArray();

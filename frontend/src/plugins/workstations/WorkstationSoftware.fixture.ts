@@ -14,15 +14,16 @@ const row: SoftwareItemDto = {
 };
 const removed = { ...installed, name: "Example Removed Tool", version: "4.0", location: null };
 
-export function softwareFixture(params: URLSearchParams, options: { canReview?: boolean; reviewed?: boolean; notCollected?: boolean; extraRows?: number } = {}): SoftwareResultDto {
+export function softwareFixture(params: URLSearchParams, options: { canReview?: boolean; reviewed?: boolean; notCollected?: boolean; extraRows?: number; profileName?: string } = {}): SoftwareResultDto {
   const changes = params.get("mode") === "changes";
   const reviewed = options.reviewed ?? false;
   const scope = params.get("scope");
   const search = params.get("search")?.toLowerCase();
   const filter = params.get("filter");
+  const profileName = options.profileName ?? row.source.profile_name;
   const limit = Number(params.get("limit") ?? 50), page = Number(params.get("page") ?? 1);
   const inventory: SoftwareItemDto[] = [
-    { ...row, review_state: reviewed ? "reviewed" : "not_reviewed" },
+    { ...row, source: { ...row.source, profile_name: profileName }, review_state: reviewed ? "reviewed" : "not_reviewed" },
     { ...row, scope: "machine", entry_id: "tool", change_id: "00000000-0000-4000-8000-000000000052", kind: "appeared",
       entry: { ...installed, name: "Example Tool" }, before: null, after: installed,
       source: { type: "registry", registry_view: "32", profile_name: null } },
@@ -48,7 +49,7 @@ export function softwareFixture(params: URLSearchParams, options: { canReview?: 
   return { state: options.notCollected ? "not_collected" : filtered.length ? "ok" : "empty",
     agent_last_contact_utc: "2026-12-06T14:45:00Z", last_check_utc: options.notCollected ? null : row.checked_at_utc,
     previous_comparable_check_utc: options.notCollected ? null : row.previous_check_utc,
-    scopes: options.notCollected ? [] : [{ scope: profileScope, profile_name: "Example User" }],
+    scopes: options.notCollected ? [] : [{ scope: profileScope, profile_name: profileName }],
     counts, total: filtered.length, can_review: options.canReview ?? true,
     items: filtered.slice((page - 1) * limit, page * limit) };
 }
