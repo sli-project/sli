@@ -1,3 +1,4 @@
+import { setting_presentation as settingPresentation } from "../../../../server-dotnet/src/Sli.Server/Gpo/declaration.json";
 import { getLocale, t, type MessageKey } from "../../i18n";
 import { formatNumber } from "../../shared/format";
 import { auditMode, auditPath, auditSubcategory } from "./gpo-audit-setting";
@@ -10,53 +11,9 @@ type KnownSetting = [MessageKey, DisplayFormat, MessageKey?];
 
 const efsRecoveryPurposeOid = [1, 3, 6, 1, 4, 1, 311, 10, 3, 4, 1].join(".");
 
-const registryPolicies: Record<string, KnownSetting> = {
-  "system\\currentcontrolset\\control\\lsa\\nolmhash": ["reports.gpo.registry.no_lm_hash", "flag"],
-  "system\\currentcontrolset\\control\\lsa\\scenoapplylegacyauditpolicy": ["reports.gpo.registry.use_audit_subcategories", "flag"],
-  "software\\microsoft\\windows\\currentversion\\policies\\system\\inactivitytimeoutsecs": ["reports.gpo.registry.inactivity_timeout", "seconds", "reports.gpo.registry.inactivity_timeout_description"],
-  "software\\policies\\microsoft\\windowsfirewall\\domainprofile\\enablefirewall": ["reports.gpo.registry.domain_firewall", "flag"],
-  "software\\policies\\microsoft\\windows nt\\terminal services\\fdenytsconnections": ["reports.gpo.registry.remote_desktop", "inverted"],
-  "software\\policies\\microsoft\\windows\\personalization\\nolockscreencamera": ["reports.gpo.registry.lock_screen_camera", "flag"],
-  "software\\policies\\microsoft\\windows\\windowsupdate\\au\\noautorebootwithloggedonusers": ["reports.gpo.registry.suppress_restart", "flag"],
-  "software\\policies\\microsoft\\windows\\powershell\\scriptblocklogging\\enablescriptblocklogging": ["reports.gpo.registry.script_block_logging", "flag", "reports.gpo.registry.script_block_logging_description"],
-  "system\\currentcontrolset\\services\\lanmanserver\\parameters\\enablesecuritysignature": ["reports.gpo.registry.server_sign_if_agreed", "flag"],
-  "system\\currentcontrolset\\services\\lanmanserver\\parameters\\requiresecuritysignature": ["reports.gpo.registry.server_sign_always", "flag"],
-  "system\\currentcontrolset\\services\\lanmanworkstation\\parameters\\enablesecuritysignature": ["reports.gpo.registry.client_sign_if_agreed", "flag"],
-  "system\\currentcontrolset\\services\\lanmanworkstation\\parameters\\requiresecuritysignature": ["reports.gpo.registry.client_sign_always", "flag"],
-};
-
-const accountPolicies: Record<string, KnownSetting> = {
-  MinimumPasswordLength: ["reports.gpo.account.minimum_password_length", "characters"],
-  MinimumPasswordAge: ["reports.gpo.account.minimum_password_age", "day"],
-  MaximumPasswordAge: ["reports.gpo.account.maximum_password_age", "day"],
-  PasswordHistorySize: ["reports.gpo.account.password_history", "passwords"],
-  PasswordComplexity: ["reports.gpo.account.password_complexity", "flag"],
-  LockoutBadCount: ["reports.gpo.account.account_lockout_threshold", "attempts"],
-  LockoutDuration: ["reports.gpo.account.account_lockout_duration", "minute"],
-  ResetLockoutCount: ["reports.gpo.account.reset_lockout_counter", "minute"],
-};
-
-const securitySettings: Record<string, KnownSetting> = {
-  forcelogoffwhenhourexpire: ["reports.gpo.security.logoff", "flag"],
-  lsaanonymousnamelookup: ["reports.gpo.security.anonymous_lookup", "flag"],
-  maxclockskew: ["reports.gpo.security.clock_skew", "minute"],
-  maxrenewage: ["reports.gpo.security.renew_age", "day"],
-  maxserviceage: ["reports.gpo.security.service_age", "minute"],
-  maxticketage: ["reports.gpo.security.ticket_age", "hour"],
-  ticketvalidateclient: ["reports.gpo.security.validate_client", "flag"],
-  allowefs: ["reports.gpo.security.allow_efs", "flag"],
-};
-const certificateSettings: Record<string, MessageKey> = {
-  purpose: "reports.gpo.security.certificate_purpose",
-  issuedby: "reports.gpo.security.certificate_issuer",
-  issuedto: "reports.gpo.security.certificate_subject",
-  expirationdate: "reports.gpo.security.certificate_expiration",
-  allownewcas: "reports.gpo.security.allow_new_cas",
-  requireupnnamingconstraints: "reports.gpo.security.require_upn_constraints",
-  trustthirdpartycas: "reports.gpo.security.trust_third_party_cas",
-  keylen: "reports.gpo.security.key_length",
-  cachetimeout: "reports.gpo.security.cache_timeout",
-};
+const { registry: registryPolicies, account: accountPolicies, security: securitySettings } =
+  settingPresentation as unknown as Record<"registry" | "account" | "security", Record<string, KnownSetting>>;
+const certificateSettings = settingPresentation.certificate as Record<string, MessageKey>;
 
 const userRights: Record<string, MessageKey> = {
   SeServiceLogonRight: "reports.gpo.right.service_logon",

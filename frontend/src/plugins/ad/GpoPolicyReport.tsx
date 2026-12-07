@@ -1,7 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
-import type { ReportDefinitionDto } from "../../api/report-v2-types";
 import { Button, DataTable, DetailDrawer, FilterChip, ReportLayout, TabList, TabPanel, Tabs, type TableColumn } from "../../design-system";
 import { Icon } from "../../design-system/Icon";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
@@ -10,7 +9,7 @@ import { t } from "../../i18n";
 import { withReturnTo } from "../../app/report-v2/legacy";
 import { ReportDenied } from "../../app/report-v2/ReportDenied";
 import { FirstAdSource, isEmptyFirstAdReportResult, useFirstAdSource } from "../../app/first-ad-source";
-import { GpoPolicyCard, PolicyChanges, policyTabs, type Change, type PolicyRow, type PolicyTab } from "./GpoPolicyCard";
+import { GpoPolicyCard, PolicyChanges, policyTabs, type Change, type GpoDefinition, type PolicyRow, type PolicyTab } from "./GpoPolicyCard";
 import { hasMismatch } from "./GpoSnapshotComparison";
 import { GpoChangePeriod, PolicyLinks, PolicyParts, periods, sides, type GpoPeriod, type LinkRow } from "./GpoPolicyTables";
 import { boundedGpoText } from "./gpo-settings";
@@ -26,7 +25,8 @@ const isUnlinked = (row: PolicyRow) => row.unlinked === true && row.link_count =
 const deviation = (row: PolicyRow) => (row.reason_count ?? Number(hasMismatch(row))) > 0;
 const filterViews = ["all", "attention", "unlinked", "version_mismatch", "unlinked_version_mismatch"] as const;
 const queryOptions = { staleTime: 60_000, retry: false, refetchOnWindowFocus: false };
-const inventoryParams = (domain: string) => new URLSearchParams({ tab: "gpos", view: "all", ...(domain ? { domain } : {}) });
+const inventoryParams = (domain: string, visibleSettings: boolean) => new URLSearchParams({ tab: "gpos", view: "all",
+  ...(domain ? { domain } : {}), ...(visibleSettings ? { visible_settings: "1" } : {}) });
 const reportAddress = (params: URLSearchParams) => params.size ? reportPath + "?" + params.toString() : reportPath;
 
 function backAddress(params: URLSearchParams, domain: string) {
@@ -38,7 +38,7 @@ function backAddress(params: URLSearchParams, domain: string) {
   return reportAddress(domain ? new URLSearchParams({ domain }) : new URLSearchParams());
 }
 
-export function GpoPolicyReport({ definition, search }: { definition: ReportDefinitionDto; search?: string }) {
+export function GpoPolicyReport({ definition, search }: { definition: GpoDefinition; search?: string }) {
   const params = new URLSearchParams(search ?? window.location.search);
   const domain = params.get("domain") ?? params.get("domain_id") ?? "";
   const denied = definition.access?.allowed === false || definition.views.find((view) => view.key === "gpos")?.access?.allowed === false;
@@ -49,7 +49,7 @@ export function GpoPolicyReport({ definition, search }: { definition: ReportDefi
   return <PolicyInventory key={domain} definition={definition} domain={domain} initial={params}/>;
 }
 
-function PolicyInventory({ definition, domain, initial }: { definition: ReportDefinitionDto; domain: string; initial: URLSearchParams }) {
+function PolicyInventory({ definition, domain, initial }: { definition: GpoDefinition; domain: string; initial: URLSearchParams }) {
   const { formatDateTime } = useDateFormatters();
   const [tab, setTab] = useState<InventoryTab>(() => tabs.find((key) => key === initial.get("tab")) ?? "gpos");
   const [period, setPeriod] = useState<GpoPeriod>(() => periods.find((key) => key === initial.get("period")) ?? "30d");
@@ -66,10 +66,11 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
   const restoreLink = useRef<HTMLAnchorElement>(null);
   const restored = useRef(false);
   const list = useRef<HTMLDivElement>(null);
+  const visibleSettings = definition.visible_settings === true;
   const data = useQuery({
     ...queryOptions,
-    queryKey: ["report-v2", "gpo-inventory", domain],
-    queryFn: () => api.reportV2Data(definition.key, inventoryParams(domain)),
+    queryKey: ["report-v2", "gpo-inventory", domain, visibleSettings],
+    queryFn: () => api.reportV2Data(definition.key, inventoryParams(domain, visibleSettings)),
   });
   const policies = (data.data?.items ?? []) as PolicyRow[];
   const snapshotDomain = data.data?.coverage.domain_id;
@@ -198,7 +199,7 @@ function PolicyInventory({ definition, domain, initial }: { definition: ReportDe
   const denied = data.data?.state === "denied" || data.error instanceof ApiResponseError && [401, 403].includes(data.error.status);
   if (denied) return <ReportDenied reportKey={definition.key} page/>;
   const failed = active.isError || active.data?.state === "error";
-  const exportParams = inventoryParams(effectiveDomain);
+  const exportParams = inventoryParams(effectiveDomain, visibleSettings);
   exportParams.set("view", view);
   exportParams.set("sort", sortKeys[sort]);
   exportParams.set("direction", direction);

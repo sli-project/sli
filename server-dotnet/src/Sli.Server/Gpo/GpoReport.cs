@@ -71,7 +71,7 @@ internal static class GpoReport
         var listed=GpoInventory.Filter(snapshot,request.View,request.Query,request.Tab=="gpos");
         var settingsByPolicy = request.Tab == "gpos" ? snapshot.Rows("settings").ToLookup(row => row.Text("gpo_id")) : null;
         var items = listed.Items.OfType<JsonObject>().Select(policy => settingsByPolicy is null ? GpoInventory.Row(policy)
-            : GpoInventory.ListRow(policy, snapshot, settingsByPolicy[policy.Text("id")])).ToArray();
+            : GpoInventory.ListRow(policy, snapshot, settingsByPolicy[policy.Text("id")], request.VisibleSettings)).ToArray();
         if(request.Sort is not null)
         {
             string path=Metadata["declaration"].Rows("columns").Single(c=>c.Text("key")==request.Sort).Text("path");var present=items.Where(i=>i[path] is not null&&i.Text(path).Length>0);

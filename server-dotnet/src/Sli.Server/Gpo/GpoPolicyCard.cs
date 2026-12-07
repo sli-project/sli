@@ -35,7 +35,8 @@ internal static class GpoPolicyCard
             if (setting.TryGetPropertyValue("audit_mode", out var mode)
                 && (mode is not JsonValue value || !value.TryGetValue<string>(out var mask) || mask is not ("0" or "1" or "2" or "3" or "4")))
                 setting.Remove("audit_mode");
-        var settingRows = Array(GpoSettings.RowsFor(rawSettings));
+        var settingRows = GpoSettings.RowsFor(rawSettings).ToArray();
+        var countedSettings = request.VisibleSettings ? GpoSettings.VisibleRows(settingRows).ToArray() : settingRows;
         var rawLinks = snapshot.Rows("links").Where(row => row.Text("gpo_id") == policyId).ToArray();
         var permissions = Select("permissions", "trustee_name", "trustee_sid", "permission", "denied", "inherited");
         var current = Observation(snapshot, policy);
@@ -52,10 +53,11 @@ internal static class GpoPolicyCard
         var links = linkPaths is null ? new JsonArray() : Links(linkPaths, rawLinks, policy);
         var data = historyRequested ? new JsonObject() : new JsonObject
         {
-            ["settings"] = settings, ["setting_rows"] = settingRows,
+            ["settings"] = settings, ["setting_rows"] = Array(settingRows),
             ["links"] = links, ["permissions"] = permissions, ["versions"] = versions,
             ["aces"] = Aces(snapshot, policyId, permissions),
         };
+        if (request.VisibleSettings && !historyRequested) data["visible_setting_rows"] = Array(countedSettings);
         var coverage = new JsonObject { ["observed_at_utc"] = snapshot["observed_at"]?.DeepClone() };
         var items = historyRequested && exact is null ? null : new JsonArray(Project(policy, "id", "display_name", "guid", "gpo_status"));
         if (items?[0] is JsonObject item)
@@ -64,7 +66,7 @@ internal static class GpoPolicyCard
             item["owner_sid"] = Bounded(policy["owner"]?["sid"]);
             item["unlinked"] = GpoInventory.Reasons(policy, snapshot).OfType<JsonObject>().Any(reason => reason.Text("code") == "unlinked");
             item["link_count"] = rawLinks.Length > 0 || item.True("unlinked") ? JsonValue.Create(rawLinks.Length) : null;
-            GpoInventory.ProjectSettingCounts(item, policy, snapshot, settingRows.OfType<JsonObject>());
+            GpoInventory.ProjectSettingCounts(item, policy, snapshot, countedSettings);
         }
         coverage["domain_id"] = domain;
         coverage["snapshot_id"] = exact is null ? pair["snapshot_id"]?.DeepClone() : JsonValue.Create(exact.Id.ToString("D"));
