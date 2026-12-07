@@ -10,6 +10,7 @@ using Sli.Agent.Service;
 using Sli.Agent.Windows;
 using Sli.Agent.Tests.Support;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace Sli.Agent.Tests;
 
@@ -21,6 +22,7 @@ public sealed class PolicyCycleTests : IDisposable
     private readonly List<(string Path, JsonNode? Body)> _requests = [];
     private readonly Source _source = new();
     private readonly AgentOptions _options;
+    private readonly ITestOutputHelper _output;
     private JsonObject _assignment = Assignment();
     private bool _receiptLost;
     private bool _moduleDisabled;
@@ -44,8 +46,9 @@ public sealed class PolicyCycleTests : IDisposable
     private Func<JsonNode, CancellationToken, Task<HttpResponseMessage>>? _fileAuditReport;
     private bool _catalogAdvertised;
 
-    public PolicyCycleTests()
+    public PolicyCycleTests(ITestOutputHelper output)
     {
+        _output = output;
         _options = new AgentOptions { ServerUrl = "https://core.example.test/", StateDir = Path.Combine(_directory, "state"), TokenFile = Path.Combine(_directory, "token") };
         File.WriteAllText(_options.TokenFile, new string('t', 43));
         File.SetLastWriteTimeUtc(_options.TokenFile, Helpers.Now.UtcDateTime);
@@ -126,6 +129,257 @@ public sealed class PolicyCycleTests : IDisposable
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(result.ToJsonString(), Encoding.UTF8, "application/json") };
         })) { BaseAddress = new Uri(_options.ServerUrl) });
     }, _source, new Audit(), _snapshotReader, _fileSource, _fileApi, (_,_) => { }, _ => true, _npsSource, _radiusSource, _protectionReader, _catalogReader, _hardwareReader, _softwareReader);
+
+    private void UseWorkstationBacklog(int count, int eventDataLength = 0)
+    {
+        var eventData = new string('x', eventDataLength);
+        _source.ReadOverride = (channel, progress, limit) =>
+        {
+            if (channel != "Security") return new SourceBatch([]);
+            var start = checked((int)(progress.RecordId ?? 0));
+            return new SourceBatch(Enumerable.Range(start + 1, Math.Min(limit, count - start)).Select(id => new EventRow(
+                $"<Event xmlns='{EventXml.Namespace}'><System><Provider Name='Microsoft-Windows-Security-Auditing'/>"
+                + $"<EventID>4624</EventID><EventRecordID>{id}</EventRecordID><Channel>Security</Channel>"
+                + "<Computer>workstation.example.test</Computer><TimeCreated SystemTime='2026-10-07T00:00:00Z'/>"
+                + $"</System><EventData><Data Name='ExampleData'>{eventData}</Data></EventData></Event>", $"bookmark-{id}")).ToList());
+        };
+    }
+
+    [Fact]
+    public async Task WorkstationDrainsTwentyThousandEventsWithoutWaitingExceptAtTheDefaultRateLimit()
+    {
+        const int eventCount = 20000;
+        const int packetsPerMinute = 120;
+        _assignment["collection_policy"] = new JsonObject();
+        _assignment["assigned_modules"]![0]!["config"] = new JsonObject();
+        _protectionReader = ProtectionSnapshot.Unavailable;
+        UseWorkstationBacklog(eventCount, eventDataLength: 700);
+        var runtime = Runtime();
+        var packetsSent = 0;
+        var minuteStart = 0;
+        var started = _clock.Now;
+        for (var cycleNumber = 1; ; cycleNumber++)
+        {
+            Assert.InRange(cycleNumber, 1, 1000);
+            var requestStart = _requests.Count;
+            var status = await runtime.RunCycleAsync(CancellationToken.None);
+            Assert.Null(status.ErrorCode);
+            Assert.False(status.DeliveryFailed);
+            var requests = _requests.Skip(requestStart).ToList();
+            Assert.Equal("/api/v1/agent/identity", requests.First(r => r.Path != "/api/v1/agent/enroll").Path);
+            packetsSent += requests.Count(r => r.Path == AgentHttpClient.PacketsPath);
+            var sentThisMinute = packetsSent - minuteStart;
+            Assert.InRange(sentThisMinute, 0, packetsPerMinute);
+            if (runtime.ContinueImmediately)
+            {
+                Assert.True(sentThisMinute < packetsPerMinute);
+                continue;
+            }
+            if (sentThisMinute < packetsPerMinute) break;
+            minuteStart = packetsSent;
+            _clock.Now += Backoff.Delay(runtime.IntervalSeconds, failures: 0);
+        }
+
+        var delivered = _requests.Where(r => r.Path == AgentHttpClient.PacketsPath)
+            .SelectMany(r => r.Body!["payload"]!["records"]!.AsArray())
+            .Select(record => record!["record_id"]!.GetValue<long>()).ToArray();
+        Assert.Equal(Enumerable.Range(1, eventCount).Select(id => (long)id), delivered);
+        Assert.Contains(_requests, r => r.Path == AgentHttpClient.PacketsPath
+            && r.Body!["payload"]!["header"]!["channel"]!.GetValue<string>() == "System");
+
+        // Charge the final partial minute as a full window for the policy-paced drain rate.
+        var windows = _clock.Now - started + TimeSpan.FromMinutes(1);
+        var perHour = delivered.Length / windows.TotalHours;
+        _output.WriteLine("{0} events in {1} packets over {2} default-policy minute windows: {3:F0} events/hour",
+            delivered.Length, packetsSent, windows.TotalMinutes, perHour);
+        Assert.True(perHour >= 30000);
+    }
+
+    [Fact]
+    public async Task WorkstationDeliveryFailureWaitsForBackoffAndRetriesTheSamePacket()
+    {
+        _assignment["collection_policy"] = new JsonObject { ["interval_seconds"] = 180 };
+        UseWorkstationBacklog(900);
+        var runtime = Runtime();
+        Assert.Null((await runtime.RunCycleAsync(CancellationToken.None)).ErrorCode);
+        Assert.True(runtime.ContinueImmediately);
+
+        _receiptLost = true;
+        var failure = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.True(failure.DeliveryFailed);
+        Assert.False(runtime.ContinueImmediately);
+        var attempt = Assert.Single(_requests, r => r.Path == AgentHttpClient.PacketsPath);
+
+        _clock.Now += Backoff.Delay(runtime.IntervalSeconds, failures: 1, jitter: () => 0, errorCode: failure.ErrorCode);
+        _receiptLost = false;
+        var retried = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.False(retried.DeliveryFailed);
+        Assert.Null(retried.ErrorCode);
+        Assert.True(runtime.ContinueImmediately);
+        var retry = _requests.Where(r => r.Path == AgentHttpClient.PacketsPath).Skip(1).First();
+        Assert.Equal(CanonicalJson.Serialize(attempt.Body), CanonicalJson.Serialize(retry.Body));
+    }
+
+    [Fact]
+    public async Task WorkstationResumesAfterTheRateWindowBeforeItsLongCollectionInterval()
+    {
+        _assignment["collection_policy"] = new JsonObject
+        {
+            ["interval_seconds"] = 180, ["batch_size"] = 2, ["rate_limit_per_minute"] = 2,
+        };
+        UseWorkstationBacklog(11);
+        var runtime = Runtime();
+
+        var first = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(first.ErrorCode);
+        Assert.Equal(2, first.Captured);
+        Assert.True(runtime.ContinueImmediately);
+        var limited = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(limited.ErrorCode);
+        Assert.Equal(2, limited.Captured);
+        Assert.Equal(2, _requests.Count(r => r.Path == AgentHttpClient.PacketsPath));
+        Assert.False(runtime.ContinueImmediately);
+
+        Assert.Equal(180, runtime.IntervalSeconds);
+        _clock.Now += Backoff.Delay(runtime.IntervalSeconds, failures: 0);
+        Assert.Equal(Helpers.Now.AddMinutes(1), _clock.Now);
+        var resumed = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(resumed.ErrorCode);
+        Assert.Equal(2, resumed.Captured);
+        Assert.Equal(4, _requests.Count(r => r.Path == AgentHttpClient.PacketsPath));
+    }
+
+    [Fact]
+    public async Task IdleWorkstationKeepsTheCollectionIntervalWithAnEmptyObservationQueued()
+    {
+        var runtime = Runtime();
+        var initial = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(initial.ErrorCode);
+        Assert.Equal(1, initial.Pending);
+        Assert.False(runtime.ContinueImmediately);
+        Assert.Equal(1, _source.Reads);
+
+        _clock.Now = _clock.Now.AddSeconds(runtime.IntervalSeconds - 1);
+        var early = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(early.ErrorCode);
+        Assert.False(runtime.ContinueImmediately);
+        Assert.Equal(1, _source.Reads);
+
+        _clock.Now = _clock.Now.AddSeconds(1);
+        var scheduled = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(scheduled.ErrorCode);
+        Assert.False(runtime.ContinueImmediately);
+        Assert.Equal(2, _source.Reads);
+    }
+
+    [Fact]
+    public async Task WorkstationSendsItsFinalEventPacketBeforeReturningToTheInterval()
+    {
+        UseWorkstationBacklog(1);
+        var runtime = Runtime();
+        var captured = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(captured.ErrorCode);
+        Assert.Equal(1, captured.Pending);
+        Assert.True(runtime.ContinueImmediately);
+
+        var delivered = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(delivered.ErrorCode);
+        Assert.Equal(0, delivered.Pending);
+        Assert.False(runtime.ContinueImmediately);
+        Assert.Equal(1, _source.Reads);
+        var packet = Assert.Single(_requests, r => r.Path == AgentHttpClient.PacketsPath);
+        Assert.Equal(1L, packet.Body!["payload"]!["records"]![0]!["record_id"]!.GetValue<long>());
+    }
+
+    [Fact]
+    public async Task WorkstationDoesNotImmediatelyRetryEventsBlockedByDeferredSoftware()
+    {
+        _assignment["collection_policy"] = new JsonObject();
+        _assignment[WorkstationSoftware.Capability] = true;
+        _softwareReader = _ => Task.FromResult(new JsonArray(WorkstationSoftwareTests.Scope("machine", "complete",
+            WorkstationSoftwareTests.Entry("example-key", "Example Tool"))));
+        var runtime = Runtime();
+        var inventory = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(inventory.ErrorCode);
+        Assert.Equal(2, inventory.Pending);
+
+        _assignment[WorkstationSoftware.Capability] = false;
+        UseWorkstationBacklog(900);
+        _clock.Now = _clock.Now.AddSeconds(runtime.IntervalSeconds);
+        var blocked = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(blocked.ErrorCode);
+        Assert.True(blocked.Pending > 1);
+        Assert.False(runtime.ContinueImmediately);
+        var delivered = Assert.Single(_requests, r => r.Path == AgentHttpClient.PacketsPath);
+        Assert.Empty(delivered.Body!["payload"]!["records"]!.AsArray());
+    }
+
+    [Theory]
+    [InlineData(32, 700, false)]
+    [InlineData(1, 18000, true)]
+    public async Task WorkstationYieldsTheFreedSpoolToInventoryAfterSpoolPressure(int batchSize, int eventDataLength, bool inventoryHitsLimit)
+    {
+        _assignment["collection_policy"] = new JsonObject { ["batch_size"] = batchSize, ["spool_max_bytes"] = 65536 };
+        _assignment[WorkstationHardware.Capability] = true;
+        var hardware = new TaskCompletionSource<JsonObject?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _hardwareReader = _ => hardware.Task;
+        UseWorkstationBacklog(900, eventDataLength);
+        var runtime = Runtime();
+
+        var full = await runtime.RunCycleAsync(CancellationToken.None);
+        if (inventoryHitsLimit)
+        {
+            Assert.Null(full.ErrorCode);
+            Assert.True(runtime.ContinueImmediately);
+        }
+        var field = new string('x', 128);
+        hardware.SetResult(WorkstationHardware.Build(new JsonObject
+        {
+            ["memory_module"] = new JsonArray(Enumerable.Range(0, 64).Select(index => (JsonNode?)new JsonObject
+            {
+                ["id"] = $"memory-module-{index}", ["slot"] = field, ["manufacturer"] = field, ["serial"] = field,
+            }).ToArray()),
+        }));
+        if (inventoryHitsLimit) full = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Equal("agent_spool_size_limit", full.ErrorCode);
+        Assert.Equal(1, full.Pending);
+        Assert.False(runtime.ContinueImmediately);
+        Assert.Equal(inventoryHitsLimit ? 60 : 1, runtime.IntervalSeconds);
+
+        _clock.Now += Backoff.Delay(runtime.IntervalSeconds, failures: 0);
+        var inventory = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(inventory.ErrorCode);
+        Assert.Equal(1, inventory.Captured);
+        Assert.Null((await runtime.RunCycleAsync(CancellationToken.None)).ErrorCode);
+        Assert.Contains(_requests, r => r.Path == AgentHttpClient.PacketsPath
+            && r.Body!["payload"]!["header"]!["channel"]!.GetValue<string>() == WorkstationHardware.Channel);
+    }
+
+    [Fact]
+    public async Task WorkstationReadErrorWaitsForTheIntervalWhileAnotherChannelHasBacklog()
+    {
+        _assignment["collection_policy"] = new JsonObject { ["interval_seconds"] = 180 };
+        _assignment["assigned_modules"]![0]!["config"] = new JsonObject();
+        _protectionReader = ProtectionSnapshot.Unavailable;
+        UseWorkstationBacklog(900);
+        var read = _source.ReadOverride!;
+        _source.ReadOverride = (channel, progress, limit) => channel == "System" ? throw new EventLogReadException() : read(channel, progress, limit);
+        var runtime = Runtime();
+
+        Assert.Null((await runtime.RunCycleAsync(CancellationToken.None)).ErrorCode);
+        Assert.True(runtime.ContinueImmediately);
+        var gap = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(gap.ErrorCode);
+        Assert.Equal(1, gap.Captured);
+        Assert.False(runtime.ContinueImmediately);
+
+        _clock.Now = _clock.Now.AddSeconds(1);
+        var early = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(early.ErrorCode);
+        Assert.Equal(0, early.Captured);
+        Assert.Contains(_requests, r => r.Path == AgentHttpClient.PacketsPath
+            && r.Body!["payload"]!["context"]!["workstations"]!["read_error"]?.GetValue<string>() == "agent_workstations_read_failed");
+    }
 
     [Fact]
     public async Task HardwareCollectionStartsWithTheWorkstationPolicyAndSendsOnlyChangedContentDaily()
