@@ -46,6 +46,8 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     private string? _dcCatchUpChannel;
     private bool _continueDcCatchUp;
     private int _dcRotationRemaining;
+    private readonly HashSet<string> _workstationCatchUpChannels = new(StringComparer.Ordinal);
+    private bool _yieldWorkstationCaptureForInventory;
     private DateTimeOffset _fileAuditRetryAfter;
     private Task<JsonObject?>? _hardwareRead;
     private CancellationTokenSource? _hardwareCancellation;
@@ -350,10 +352,17 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             if (fileResult?.Report is { } fileReport)
                 _fileAuditReport.Start(fileReport, http, fileAuditReadDiagnostics, cancellationToken);
             var eventActive = state == "active" && source is not null && (policy.AdDc is not null || policy.Workstations is not null);
+            var workstationEventsActive = eventActive && policy.Workstations is not null;
             active = eventActive || state == "active" && (policy.Snapshots.Count > 0 || policy.FileAudit is not null || policy.NpsModules.Count > 0);
             var capturePolicy = CanonicalJson.Serialize(new JsonObject { ["dc"] = policy.AdDc?.DeepClone(), ["ws"] = policy.Workstations?.DeepClone() });
+            if (!workstationEventsActive || _lastCapturePolicy != capturePolicy) _workstationCatchUpChannels.Clear();
+            // Let inventory retry once before workstation events refill the freed spool.
+            var yieldWorkstationCapture = workstationEventsActive && _yieldWorkstationCaptureForInventory;
+            _yieldWorkstationCaptureForInventory = false;
+            bool workstationNeedsInterval = false;
             Action? captureMoreDc = null;
-            if (eventActive && (_lastCapture is null || _lastCapturePolicy != capturePolicy || policy.AdDc is not null && DcCatchUpPending
+            if (eventActive && !yieldWorkstationCapture && (_lastCapture is null || _lastCapturePolicy != capturePolicy || policy.AdDc is not null && DcCatchUpPending
+                || _workstationCatchUpChannels.Count > 0
                 || clock.GetUtcNow() - _lastCapture >= TimeSpan.FromSeconds(IntervalSeconds)))
             {
                 var hostId = sourceHostId;
@@ -368,6 +377,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     _dcCatchUpChannel = null;
                     _dcRotationRemaining = 0;
                 }
+                // Workstation bursts start at the signed cursor's next channel so other logs get a turn.
                 var channel = dc is not null && _lastCapturePolicy == capturePolicy ? _dcCatchUpChannel : null;
                 var extendDc = dc is not null && channel is not null && _lastCapture is not null && wasContinuingDc && !failed && error is null;
                 var regularLimit = Math.Min(16, policy.Control.BatchSize);
@@ -399,6 +409,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                                 _dcCatchUpChannel = null;
                                 _dcRotationRemaining = 0;
                             }
+                            else _workstationCatchUpChannels.Clear();
                             channel = null;
                             break;
                         }
@@ -411,12 +422,23 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                             _dcCatchUpChannel = channel;
                             _dcRotationRemaining = channel is null ? Math.Max(0, _dcRotationRemaining - 1) : 0;
                         }
+                        else if (channel is not null) _workstationCatchUpChannels.Add(channel);
+                        else
+                        {
+                            workstationNeedsInterval = result.Sample.Payload["context"]?["workstations"]?["read_error"] is not null;
+                            if (JsonRead.TryString(result.Sample.Payload["header"]?["channel"], out var workstationChannel))
+                                _workstationCatchUpChannels.Remove(workstationChannel);
+                        }
                         if (channel is null && _dcRotationRemaining == 0) break;
                     }
                 }
 
                 try { CaptureEventPackets(regularBudget); }
-                catch (QueueFullException exception) { error = exception.Code; }
+                catch (QueueFullException exception)
+                {
+                    error = exception.Code;
+                    workstationNeedsInterval = workstationEventsActive;
+                }
                 if (extendDc && channel is not null && error is null)
                 {
                     var remainingRate = policy.Control.RateLimitPerMinute - _attempts.Count;
@@ -427,6 +449,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 _lastCapture = clock.GetUtcNow();
                 _lastCapturePolicy = capturePolicy;
             }
+            bool capturedWorkstationEvents = workstationEventsActive && captured > 0;
             bool capturedHardware = false;
             bool capturedSoftware = false;
             bool softwareAssigned = SoftwareAssigned(policy, assignment);
@@ -442,7 +465,12 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                             Position(WorkstationsModule.ModuleId), cancellationToken);
                         if (capturedHardware) captured++;
                     }
-                    catch (QueueFullException exception) { error = exception.Code; }
+                    catch (QueueFullException exception)
+                    {
+                        error = exception.Code;
+                        workstationNeedsInterval = true;
+                        _yieldWorkstationCaptureForInventory = capturedWorkstationEvents;
+                    }
                 }
                 else StopHardwareRead();
                 if (softwareAssigned && policy.Workstations is { } softwareConfig && (softwareReader is not null || OperatingSystem.IsWindows()))
@@ -454,7 +482,12 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                         captured += count;
                         capturedSoftware = count > 0;
                     }
-                    catch (QueueFullException exception) { error = exception.Code; }
+                    catch (QueueFullException exception)
+                    {
+                        error = exception.Code;
+                        workstationNeedsInterval = true;
+                        _yieldWorkstationCaptureForInventory = capturedWorkstationEvents;
+                    }
                 }
                 else StopSoftwareRead();
                 foreach (var (moduleId, npsPolicy) in policy.NpsModules)
@@ -551,16 +584,31 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 }
             }
             // A new check-in still authorizes every burst. Failed delivery and the owner's rate limit
-            // retain normal backoff; a healthy DC backlog or newly captured packet needs no idle poll.
+            // retain normal backoff.
+            if (workstationNeedsInterval) _workstationCatchUpChannels.Clear();
             if (_hardwareRead is { IsCompleted: false } || _softwareRead is { IsCompleted: false })
                 IntervalSeconds = Math.Min(IntervalSeconds, 1);
-            ContinueImmediately = state == "active" && (policy.AdDc is not null || policy.FileAuditActivity || capturedHardware || softwareAssigned)
+            if (state == "active" && (workstationEventsActive || policy.AdDc is not null || policy.FileAuditActivity || capturedHardware || softwareAssigned)
                 && error is null && !failed
-                && _attempts.Count < policy.Control.RateLimitPerMinute
-                && (capturedHardware || capturedSoftware || policy.AdDc is not null && DcCatchUpPending
-                    || _queue.Pending().Any(packet => policy.AdDc is not null && packet.Envelope.ModuleId == AdDcModule.ModuleId
+                && _attempts.Count < policy.Control.RateLimitPerMinute)
+            {
+                ContinueImmediately = capturedHardware || capturedSoftware || policy.AdDc is not null && DcCatchUpPending;
+                if (!ContinueImmediately)
+                {
+                    var pending = _queue.Pending();
+                    // Deferred software blocks delivery of the following workstation sequence.
+                    var workstationCanContinue = workstationEventsActive && !workstationNeedsInterval && (softwareAssigned
+                        || !pending.Any(packet => WorkstationSoftware.IsPacket(packet.Envelope, packet.Payload)));
+                    ContinueImmediately = workstationCanContinue && _workstationCatchUpChannels.Count > 0
+                        || pending.Any(packet => policy.AdDc is not null && packet.Envelope.ModuleId == AdDcModule.ModuleId
                         || policy.FileAuditActivity && !fileAuditDeferred && packet.Envelope.ModuleId == FileAuditModule.ModuleId
-                        || softwareAssigned && WorkstationSoftware.IsPacket(packet.Envelope, packet.Payload)));
+                        || softwareAssigned && WorkstationSoftware.IsPacket(packet.Envelope, packet.Payload)
+                        // Empty observations stay on the normal collection interval.
+                        || workstationCanContinue && packet.Envelope.ModuleId == WorkstationsModule.ModuleId
+                            && (packet.Envelope.RecordCount > 0 || packet.Envelope.FilteredCount > 0 || packet.Envelope.LostCount > 0)
+                            && (packet.Payload["context"] as JsonObject)?["workstations"] is JsonObject);
+                }
+            }
             _continueDcCatchUp = ContinueImmediately && eventActive && policy.AdDc is not null && DcCatchUpPending;
         }
         catch (Exception exception) when (exception is AgentException or ProtocolException)
