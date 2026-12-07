@@ -172,7 +172,7 @@ public sealed partial class AdDcImportPerformanceTests
         }
     }
 
-    internal sealed class VolumeIngest : IAsyncDisposable
+    internal sealed partial class VolumeIngest : IAsyncDisposable
     {
         private readonly ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         private readonly WriteSqlPostgresTests.Certificates certificates = new();
@@ -243,17 +243,19 @@ public sealed partial class AdDcImportPerformanceTests
                     services.AddSingleton(certificates.Ca);
                 }));
             // Inject only the transport certificate. The endpoint authenticates it and verifies the packet signature.
-            client = new HttpClient(app.Server.CreateHandler(context =>
-            {
-                context.Features.Get<IHttpRequestFeature>()!.RawTarget = context.Request.Path;
-                context.Connection.ClientCertificate = peer;
-            })) { BaseAddress = new Uri("https://localhost"), Timeout = Timeout.InfiniteTimeSpan };
+            client = VolumeClient(peer);
             storage = DirectAdDcRuntime.TryCreate(
                 name => name == "ADLOG_STORAGE_V2_WORKER_DSN" ? fixture.Dsn("sli_storage_login") : null,
                 _ => throw new InvalidOperationException(), Path.Combine(root, "config/event_catalog.json"));
             Assert.NotNull(storage);
             consumer = new AgentWorkstationInboxConsumer(app.Services.GetRequiredService<IPostgresConnectionFactory>(), storage);
         }
+
+        private HttpClient VolumeClient(X509Certificate2 certificate) => new(app!.Server.CreateHandler(context =>
+        {
+            context.Features.Get<IHttpRequestFeature>()!.RawTarget = context.Request.Path;
+            context.Connection.ClientCertificate = certificate;
+        })) { BaseAddress = new Uri("https://localhost"), Timeout = Timeout.InfiniteTimeSpan };
 
         internal async Task WriteAsync(IReadOnlyList<VolumeEvent> events, string channel, CancellationToken ct,
             NpgsqlConnection? replayOwner = null)
