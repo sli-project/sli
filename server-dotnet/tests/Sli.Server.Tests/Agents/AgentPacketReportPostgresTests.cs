@@ -765,13 +765,10 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         Assert.Equal(new long[] { 3, 2, 1, 4, 1, 0, 3 }, Enumerable.Range(0, counts.FieldCount).Select(counts.GetInt64));
     }
 
-    private static async Task ExercisePackagedWorkstationAsync(SqlPostgresFixture fixture, NpgsqlConnection owner,
-        AgentWorkstationInboxConsumer consumer, Sli.Server.Agents.Certificates.AgentIssuingCa ca,
-        Func<X509Certificate2, HttpClient> client, HttpClient analyst, DateTimeOffset now, CancellationToken ct, bool retire = false)
+    internal static async Task<(Guid Agent, Guid Host, X509Certificate2 Certificate, WorkstationPolicy Policy)>
+        EnrollPackagedWorkstationAsync(SqlPostgresFixture fixture, NpgsqlConnection owner,
+            Sli.Server.Agents.Certificates.AgentIssuingCa ca, ECDsa key, string hostName, CancellationToken ct)
     {
-        const string hostName = "WS-ENROLLED-ПК";
-        const string security = "Security";
-        const string provider = "Microsoft-Windows-Security-Auditing";
         var host = Guid.NewGuid();
         var token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
         await using (var grant = new NpgsqlCommand("""
@@ -786,7 +783,6 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
 
         await using var db = new NpgsqlConnection(fixture.Dsn("adlog_user"));
         await db.OpenAsync(ct);
-        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var auth = new AgentIdentityService(ca);
         Guid agent;
         X509Certificate2 certificate;
@@ -815,6 +811,18 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
             Assert.True(policy.FamilyEnabled("usb"));
             await tx.CommitAsync(ct);
         }
+        return (agent, host, certificate, policy);
+    }
+
+    private static async Task ExercisePackagedWorkstationAsync(SqlPostgresFixture fixture, NpgsqlConnection owner,
+        AgentWorkstationInboxConsumer consumer, Sli.Server.Agents.Certificates.AgentIssuingCa ca,
+        Func<X509Certificate2, HttpClient> client, HttpClient analyst, DateTimeOffset now, CancellationToken ct, bool retire = false)
+    {
+        const string hostName = "WS-ENROLLED-ПК";
+        const string security = "Security";
+        const string provider = "Microsoft-Windows-Security-Auditing";
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var (agent, host, certificate, policy) = await EnrollPackagedWorkstationAsync(fixture, owner, ca, key, hostName, ct);
         using var stationCertificate = certificate;
         using var station = client(stationCertificate);
         var at = now.AddMinutes(-2);
