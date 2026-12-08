@@ -1,10 +1,12 @@
 """Recorded synthetic .NET API contracts. No network, AD, or product imports."""
 import base64
 import copy
+import gzip
 import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from types import SimpleNamespace
@@ -116,19 +118,25 @@ def test_delivery_is_for_new_semantic_problem_not_a_test_message(responses):
 
 def _decode_encoded_command(cmd):
     encoded = cmd[cmd.index("-EncodedCommand") + 1]
+    assert len(encoded) < 32767
     return base64.b64decode(encoded).decode("utf-16-le")
 
 
-def _assert_readline_launcher_and_payload(cmd, payload, attack_number):
+def _assert_gzip_launcher(cmd, attack_number):
     launcher = _decode_encoded_command(cmd)
-    assert "[Console]::In.ReadLine()" in launcher
-    assert "ReadToEnd()" not in launcher
-    assert payload.endswith(b"\n")
-    body = payload[:-1]
-    assert b"\n" not in body and b"\r" not in body
-    script = base64.b64decode(body, validate=True).decode("utf-8")
+    assert "IO.Compression.GzipStream" in launcher
+    assert "IO.StreamReader" in launcher
+    assert "& ([scriptblock]::Create($s))" in launcher
+    assert "ReadLine" not in launcher
+    match = re.search(r"FromBase64String\('([A-Za-z0-9+/=]+)'\)", launcher)
+    assert match is not None
+    raw_gz = base64.b64decode(match.group(1), validate=True)
+    script = gzip.decompress(raw_gz).decode("utf-8")
     assert f"Invoke-LabExerciseAttack {attack_number} $inventory" in script
-    return script
+    inv_match = re.search(r"FromBase64String\('([A-Za-z0-9+/=]+)'\)", script)
+    assert inv_match is not None
+    embedded_inventory = json.loads(base64.b64decode(inv_match.group(1), validate=True).decode("utf-8"))
+    return script, embedded_inventory
 
 
 def test_attack_runner_passes_key_path_without_reading_and_strips_token(monkeypatch):
@@ -144,14 +152,16 @@ def test_attack_runner_passes_key_path_without_reading_and_strips_token(monkeypa
     call = popen.call_args
     assert call.args[0][0] == "ssh" and "nonexistent-synthetic-identity" in call.args[0]
     assert "StrictHostKeyChecking=yes" in call.args[0]
+    assert "ServerAliveInterval=15" in call.args[0] and "ServerAliveCountMax=3" in call.args[0]
+    assert call.kwargs["stdin"] is subprocess.DEVNULL
     assert not any(key.casefold() in {"sli_operator_token", "psmodulepath"} for key in call.kwargs["env"])
-    payload = process.communicate.call_args.args[0]
-    assert b"synthetic-private-token" not in payload
-    script = _assert_readline_launcher_and_payload(call.args[0], payload, 9)
+    assert process.communicate.call_args.args == ()
+    assert "input" not in process.communicate.call_args.kwargs
+    script, _ = _assert_gzip_launcher(call.args[0], 9)
     assert "synthetic-private-token" not in script
 
 
-def test_attack_runner_local_uses_readline_launcher_and_single_line_base64(monkeypatch):
+def test_attack_runner_local_uses_gzip_launcher_and_trims_inventory(monkeypatch):
     process = MagicMock()
     process.__enter__.return_value = process
     process.returncode = 0
@@ -159,11 +169,43 @@ def test_attack_runner_local_uses_readline_launcher_and_single_line_base64(monke
     popen = Mock(return_value=process)
     monkeypatch.setattr(lab.subprocess, "Popen", popen)
     args = SimpleNamespace(ssh_target=None, identity_file=None, token_env="SLI_OPERATOR_TOKEN")
-    assert lab.run_attack(4, args, {"domain": "example.test", "note": "проверка"})["executed"]
-    cmd = popen.call_args.args[0]
+    full_inventory = json.loads((HERE.parent / "lab-data.json").read_text("utf-8-sig"))
+    assert len(full_inventory["users"]) > 15
+    assert lab.run_attack(4, args, full_inventory)["executed"]
+    call = popen.call_args
+    cmd = call.args[0]
     assert cmd[0] == "powershell.exe"
-    script = _assert_readline_launcher_and_payload(cmd, process.communicate.call_args.args[0], 4)
+    assert call.kwargs["stdin"] is subprocess.DEVNULL
+    assert process.communicate.call_args.args == ()
+    assert "input" not in process.communicate.call_args.kwargs
+    script, embedded = _assert_gzip_launcher(cmd, 4)
     assert "Assert-LabDomain" in script
+    assert set(embedded) == {"domain", "netbios", "marker", "users"}
+    assert len(embedded["users"]) == 15
+    assert all(u["enabled"] and not u["service"] and "display_name" in u for u in embedded["users"])
+
+
+def test_attack_runner_trims_disabled_and_service_users_before_limit(monkeypatch):
+    process = MagicMock()
+    process.__enter__.return_value = process
+    process.returncode = 0
+    process.communicate.return_value = (b'{"executed":true,"restored":true,"reason":"","match_values":["LAB-DC01"]}', b'')
+    popen = Mock(return_value=process)
+    monkeypatch.setattr(lab.subprocess, "Popen", popen)
+    args = SimpleNamespace(ssh_target=None, identity_file=None, token_env="SLI_OPERATOR_TOKEN")
+    users = [
+        {"sam": "lab.u000", "enabled": False, "service": False, "marker": "SLI-LAB-SYNTHETIC", "display_name": "Disabled"},
+        {"sam": "lab.svc1", "enabled": True, "service": True, "marker": "SLI-LAB-SYNTHETIC", "display_name": "Service"},
+        *[
+            {"sam": f"lab.u{i:03d}", "enabled": True, "service": False, "marker": "SLI-LAB-SYNTHETIC", "display_name": f"User {i}"}
+            for i in range(1, 20)
+        ],
+    ]
+    inventory = {"schema_version": 1, "domain": "example.test", "netbios": "LAB", "marker": "SLI-LAB-SYNTHETIC", "departments": ["A"], "users": users}
+    assert lab.run_attack(1, args, inventory)["executed"]
+    _, embedded = _assert_gzip_launcher(popen.call_args.args[0], 1)
+    assert set(embedded) == {"domain", "netbios", "marker", "users"}
+    assert [u["sam"] for u in embedded["users"]] == [f"lab.u{i:03d}" for i in range(1, 16)]
 
 
 def test_attack_runner_kills_hung_process_after_timeout(monkeypatch):

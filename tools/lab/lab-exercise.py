@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import html
 import ipaddress
 import json
@@ -246,20 +247,43 @@ class Api:
             params["cursor"] = cursor
 
 
+def _trim_inventory(inventory):
+    users = [
+        user for user in (inventory.get("users") or [])
+        if isinstance(user, dict) and user.get("enabled") and not user.get("service")
+    ][:15]
+    return {
+        "domain": inventory.get("domain"),
+        "netbios": inventory.get("netbios"),
+        "marker": inventory.get("marker"),
+        "users": users,
+    }
+
+
 def run_attack(number, args, inventory):
     common = (HERE / "lab-common.ps1").read_text("utf-8-sig")
     attacks = (HERE / "lab-exercise-attack.ps1").read_text("utf-8-sig")
-    data = base64.b64encode(json.dumps(inventory, ensure_ascii=True).encode()).decode()
+    data = base64.b64encode(
+        json.dumps(_trim_inventory(inventory), ensure_ascii=True, separators=(",", ":")).encode()
+    ).decode()
     script = ("[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)\n" + common + "\n" + attacks +
               "\ntry {\n$inventory = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + data +
               "')) | ConvertFrom-Json\nInvoke-LabExerciseAttack " + str(number) +
               " $inventory | ConvertTo-Json -Depth 6 -Compress\n} catch { "
               "'{\"executed\":false,\"restored\":true,\"reason\":\"attack_failed\",\"match_values\":[]}' }\n")
-    # Read a single base64 line instead of ReadToEnd(): Win32-OpenSSH does not reliably deliver stdin EOF.
-    launcher = ("$line = [Console]::In.ReadLine(); if ([string]::IsNullOrEmpty($line)) { exit 1 }; "
-                "$b = [Convert]::FromBase64String($line); & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($b)))")
+    compressed = base64.b64encode(gzip.compress(script.encode("utf-8"), mtime=0)).decode()
+    # Pass the gzip-compressed script in -EncodedCommand with stdin closed:
+    # Win32-OpenSSH 9.5 on LAB-DC01 hangs on large stdin ReadToEnd()/ReadLine().
+    launcher = (
+        f"$m=New-Object IO.MemoryStream(,[Convert]::FromBase64String('{compressed}'));"
+        "$g=New-Object IO.Compression.GzipStream($m,[IO.Compression.CompressionMode]::Decompress);"
+        "$r=New-Object IO.StreamReader($g,[Text.Encoding]::UTF8);"
+        "$s=$r.ReadToEnd();$r.Dispose();$g.Dispose();$m.Dispose();"
+        "& ([scriptblock]::Create($s))"
+    )
     encoded = base64.b64encode(launcher.encode("utf-16-le")).decode()
-    payload = base64.b64encode(script.encode("utf-8")) + b"\n"
+    if len(encoded) >= 32000:
+        raise ExerciseError("attack_failed")
     command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
     if args.ssh_target:
         if not re.fullmatch(r"(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9][A-Za-z0-9.-]*", args.ssh_target):
@@ -276,20 +300,18 @@ def run_attack(number, args, inventory):
     child_env = {key: value for key, value in os.environ.items()
                  if key.casefold() not in {args.token_env.casefold(), "psmodulepath"}}
     try:
-        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, env=child_env) as process:
             deadline = time.monotonic() + ATTACK_TIMEOUT_SECONDS
-            first = True
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     process.kill()
                     raise ExerciseError("attack_failed")
                 try:
-                    stdout, _ = process.communicate(payload if first else None, timeout=min(10, remaining))
+                    stdout, _ = process.communicate(timeout=min(10, remaining))
                     break
                 except subprocess.TimeoutExpired:
-                    first = False
                     if time.monotonic() >= deadline:
                         process.kill()
                         raise ExerciseError("attack_failed") from None
