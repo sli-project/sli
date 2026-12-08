@@ -58,6 +58,8 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
         try { raw = await runner.ExecuteAsync(new(c.Principal, subject, c.Access.Capabilities, projection), "events.explorer", Math.Min(c.Paging.Limit, 200), null, "view", filters, ct, journal); }
         catch (ReportException e) { throw new ReportRequestException(e.Message, e.Status); }
         var rows = raw.Objects("items");
+        bool linksResolved = raw.Flag("_journal_links_resolved");
+        raw.Remove("_journal_links_resolved");
         // Dependencies belong to one projected row, never a union of grant branches.
         var identities = rows.Select(Identity).Where(i => i.HasValue).Select(i => i!.Value).ToHashSet();
         var titles = new Dictionary<(string Key, long EventId, string Channel), JsonObject>();
@@ -120,6 +122,8 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
                 }
                 var countedFinding = row["_journal_failed_logon_finding"];
                 row.Remove("_journal_failed_logon_finding");
+                var resolvedFinding = row["_journal_finding_id"];
+                row.Remove("_journal_finding_id");
                 var workstationEvent = row["_workstation_event"] as JsonObject;
                 row.Remove("_workstation_event");
                 var stationDetails = row["_station_event"] as JsonObject;
@@ -181,6 +185,11 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
                             && Integer(member[1], out long memberServer) && CanReadExact(domain, memberServer, identity.Channel))
                             ids.Add(memberId);
                 if (exact && journal.Finding is { } linkedFinding) row["journal_finding_id"] = linkedFinding.Id;
+                else if (linksResolved)
+                {
+                    if (Integer(resolvedFinding, out long resolvedId) && resolvedId > 0)
+                        row["journal_finding_id"] = resolvedId;
+                }
                 else if (ids.Count > 0) evidence.Add(row, ids);
             }
             if (workstationAccounts.Count > 0 && journal.Domain is { } workstationDomain)

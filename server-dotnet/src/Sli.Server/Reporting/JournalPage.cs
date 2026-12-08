@@ -24,6 +24,7 @@ internal sealed record JournalOptions(bool Collapse, long? Expand, long? Before,
     internal string[]? StationPageChannels { get; init; }
     internal StationFailureRows? WorkstationFailures { get; init; }
     internal bool PageOnly { get; init; }
+    internal bool JitDisabled { get; init; }
     internal JournalPart Part { get; init; }
     internal bool IncludePeriodMetadata { get; init; }
     internal bool SourceExport { get; init; }
@@ -258,8 +259,8 @@ internal static partial class JournalPage
             sources = [..sources, EntityShortSql.FailedLogonCounts(from, to, onlyFinding, indexedSearch)];
         }
         // The hot copy has the same storage key as its cold fact. Bound the
-        // station probe to this window so PostgreSQL prunes the hot partitions.
-        if (stationPage && findingSource is null)
+        // probe to this window so PostgreSQL prunes the hot partitions.
+        if (pageOnly && findingSource is null)
             sources = sources.Select(part => part.Replace("hot.event_id=h.event_id and hot.time_created_utc>=",
                 $"hot.event_id=h.event_id and hot.time_created_utc=h.time_created_utc and hot.time_created_utc>={from} and hot.time_created_utc<{to} and hot.time_created_utc>=",
                 StringComparison.Ordinal)).ToArray();
@@ -274,7 +275,8 @@ internal static partial class JournalPage
             """;
 
         // Prefer indexed time windows and avoid compiling the per-row expressions.
-        await db.QueryAsync("set local jit=off", [], ct);
+        if (!options.JitDisabled)
+            await db.QueryAsync("set local jit=off", [], ct);
         if (summaryOnly && options.Finding is not null && options.View == "failures" && search.Length == 0)
         {
             // These totals count source events. Cursor paging does not need
@@ -586,72 +588,100 @@ internal static partial class JournalPage
                 """;
             population = "journal_overview_window";
         }
+        // Exact totals and column variation require a separate full-period read.
+        bool metadata = options.Overview is null && !pageOnly && options.Expand is null && options.Before is null;
+        bool includeTotals = metadata && security;
         if (pairActions) statement += searchKinds?.Length == 1 ? NoPairs : PairMatches(servicePage, population);
-        bool haveProblemCandidates = false;
+        HashSet<(long Server, string Channel)>? allowedOrigins = null;
+        HashSet<string>? originChannels = null;
+        Dictionary<long, int>? nonOpenFindings = null;
+        bool hideChecked = false;
+        bool anyOpenFindings = false;
         if (hideAccess is not null)
         {
             long[]? domains;
             try { domains = new ProblemAccess(hideAccess).Scope("security.queue").Domains(); }
             catch (ProblemException) { domains = []; }
+            hideChecked = true;
             if (domains is null || domains.Length > 0)
             {
-                var origins = await db.QueryAsync("""
-                    select server.id as server_id,server.domain_id,channel.value as channel
-                    from servers server cross join storage_v2_channel channel
-                    """, [], ct);
+                string domainFilter = domains is null ? "null" : "@p0";
+                var lookup = (await db.QueryAsync($"""
+                    select
+                        (select coalesce(jsonb_agg(jsonb_build_object(
+                            'server_id',server.id,'domain_id',server.domain_id,'channel',channel.value)),'[]'::jsonb)
+                         from servers server cross join storage_v2_channel channel) as origins,
+                        (select coalesce(jsonb_agg(jsonb_build_object(
+                            'id',findings.id,
+                            'priority',case findings.severity when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end,
+                            'open',({ProblemRepository.EffectiveStatus}) in ('new','confirmed','repeated','active','review'))),'[]'::jsonb)
+                         from findings_active findings
+                         left join lateral (
+                             select state,expires_at from semantic_suppressions
+                             where finding_id=findings.id and kind='risk_acceptance' order by id desc limit 1
+                         ) risk on true
+                         where {EventsJournalReader.ProblemLinkVisibility(domainFilter)}) as findings
+                    """, domains is null ? [] : [domains], ct)).Single();
+                var origins = lookup.Array("origins").OfType<JsonObject>().ToArray();
+                originChannels = origins.Select(row => row.Text("channel")).ToHashSet(StringComparer.Ordinal);
                 var allowed = origins.Where(row => EventsJournalReader.CanReadExact(hideAccess,
                     row.Number("domain_id"), row.Number("server_id"), row.Text("channel")))
                     .Select(row => (Server: row.Number("server_id"), Channel: row.Text("channel"))).ToArray();
-                if (allowed.Length > 0)
+                allowedOrigins = allowed.ToHashSet();
+                var visibleFindings = lookup.Array("findings").OfType<JsonObject>().ToArray();
+                long[] openFindingIds = visibleFindings.Where(row => row.Flag("open"))
+                    .Select(row => row.Number("id")).ToArray();
+                anyOpenFindings = openFindingIds.Length > 0;
+                nonOpenFindings = visibleFindings.Where(row => !row.Flag("open"))
+                    .ToDictionary(row => row.Number("id"), row => (int)row.Number("priority"));
+                if (allowed.Length > 0 && openFindingIds.Length > 0)
                 {
-                    haveProblemCandidates = true;
+                    string openIds = sql.Parameter(openFindingIds);
                     string scopeIds = sql.Parameter(allowed.Select(origin => origin.Server).ToArray());
                     string scopeChannels = sql.Parameter(allowed.Select(origin => origin.Channel).ToArray());
-                    string domainFilter = domains is null ? "null" : sql.Parameter(domains);
                     statement += $"""
-                        , linked_candidates as materialized (
-                            select distinct event.id,copy.finding_id
+                        , open_problem_evidence as materialized (
+                            select distinct event.id
                             from candidates event
                             join unnest({scopeIds}::bigint[],{scopeChannels}::text[]) allowed(server_id,channel)
                                 on (allowed.server_id,allowed.channel)=(event.server_id,event.channel)
-                            join finding_event_details337 copy on copy.event_db_id=event.id and copy.time_created_utc=event.time_created_utc
-                            where copy.time_created_utc>={from} and copy.time_created_utc<{to}
+                            where exists (
+                                select 1 from finding_event_copies337 copy
+                                where copy.finding_id=any({openIds}::bigint[])
+                                  and copy.time_created_utc>={from} and copy.time_created_utc<{to}
+                                  and copy.time_created_utc=event.time_created_utc
+                                  and copy.event_id=event.id
+                            )
                             {(servicePage ? pairActions
                                 ? "and (event.journal_service or event.id in (select companion_id from pairs where primary_service))"
                                 : "and event.journal_service" : "")}
                         ),
-                        open_findings as materialized (
-                            select findings.id from (select distinct finding_id from linked_candidates) linked
-                            join findings_active findings on findings.id=linked.finding_id
-                            left join lateral (
-                                select state,expires_at from semantic_suppressions
-                                where finding_id=findings.id and kind='risk_acceptance' order by id desc limit 1
-                            ) risk on true
-                            where ({ProblemRepository.EffectiveStatus}) in ('new','confirmed','repeated','active','review')
-                              and {EventsJournalReader.ProblemLinkVisibility(domainFilter)}
+                        hidden_events as materialized (
+                            select distinct id from (
+                                select id from open_problem_evidence
+                                {(pairActions ? """
+                                union all
+                                select pairs.companion_id
+                                from pairs join open_problem_evidence evidence on evidence.id=pairs.primary_id
+                                union all
+                                select pairs.primary_id
+                                from pairs join open_problem_evidence evidence on evidence.id=pairs.companion_id
+                                """ : "")}
+                            ) hidden
                         ),
-                        open_problem_evidence as materialized (
-                            select distinct linked.id from linked_candidates linked
-                            join open_findings findings on findings.id=linked.finding_id
-                        ),
-                        hidden_events as (
-                            select id from open_problem_evidence
-                            {(pairActions ? """
-                            union all
-                            select pairs.companion_id
-                            from pairs join open_problem_evidence evidence on evidence.id=pairs.primary_id
-                            union all
-                            select pairs.primary_id
-                            from pairs join open_problem_evidence evidence on evidence.id=pairs.companion_id
-                            """ : "")}
-                        ),
-                        admitted as materialized (
+                        admitted as {(includeTotals ? "materialized " : "not materialized ")}(
                             select * from candidates event
                             where not exists(select 1 from hidden_events hidden where hidden.id=event.id)
                         )
                         """;
                     population = "admitted";
                 }
+            }
+            else
+            {
+                allowedOrigins = [];
+                originChannels = [];
+                nonOpenFindings = [];
             }
         }
         string serviceColumn = pairActions ? "action_service" : "journal_service";
@@ -704,7 +734,8 @@ internal static partial class JournalPage
                 """ : "";
             statement += $"""
                 , classified as not materialized (
-                    select candidate.*,coalesce(pairs.primary_service,candidate.journal_service) as action_service
+                    select candidate.*,coalesce(pairs.primary_service,candidate.journal_service) as action_service,
+                           pairs.companion_id is not null as is_companion
                     from {population} candidate left join pairs on pairs.companion_id=candidate.id
                     {pairedSearch}
                 ),
@@ -784,11 +815,8 @@ internal static partial class JournalPage
         }
         if (overview is null)
             after = sql.Predicates.Count > 0 ? "where " + string.Join(" and ", sql.Predicates) : "";
-        // Exact totals and column variation require a separate full-period read.
-        bool metadata = options.Overview is null && !pageOnly && options.Expand is null && options.Before is null;
         string counts = "null::jsonb";
         string eventCount = "null::numeric";
-        bool includeTotals = metadata && security;
         if (includeTotals)
         {
             // Counts cover the admitted candidates before grouping or applying the page cursor.
@@ -808,7 +836,8 @@ internal static partial class JournalPage
             eventCount = $"(select coalesce(sum(event_count),0) from candidates {categoryWhere})";
         string priority = options.Before.HasValue ? "journal_account_match desc," : "";
         bool pairedRows = pairActions && options.Expand is null && !options.SourceExport;
-        bool includeMembers = pairedRows && options.Finding is null;
+        bool noVisibleFindingLinks = hideChecked && (nonOpenFindings is null || nonOpenFindings.Count == 0);
+        bool includeMembers = pairedRows && options.Finding is null && (stationActivity || !noVisibleFindingLinks);
         string memberLookup = includeMembers ? $"""
             , page_actions as (
                 {(groupRepeats ? """
@@ -824,7 +853,6 @@ internal static partial class JournalPage
                 select anchor_id,jsonb_agg(jsonb_build_array(member.id,server_id) order by member.id,server_id) as members
                 from page_actions cross join lateral unnest(array[id,companion_id]) member(id)
                 where member.id is not null
-                {(haveProblemCandidates && !stationActivity ? "and member.id in (select id from linked_candidates)" : "")}
                 group by anchor_id
             )
             """ : "";
@@ -878,7 +906,7 @@ internal static partial class JournalPage
         statement += "\n" + (overview is not null ? OverviewResultSql(includeMembers) : summaryOnly ? "select meta.* from meta" : $"""
             select meta.*,(
                 select coalesce(jsonb_agg(
-                    (to_jsonb(page)-array['repeat_key','group_anchor','journal_account_sid','journal_account_match','journal_service','action_service','journal_search_match','journal_process','journal_parent_process','journal_process_context','journal_service_change','journal_status','journal_substatus','companion_time','previous_rank','action_key','bucket','service_boundary'])
+                    (to_jsonb(page)-array['repeat_key','group_anchor','journal_account_sid','journal_account_match','journal_service','action_service','is_companion','journal_search_match','journal_process','journal_parent_process','journal_process_context','journal_service_change','journal_status','journal_substatus','companion_time','previous_rank','action_key','bucket','service_boundary'])
                     {(includeMembers ? "||jsonb_build_object('_journal_members',page_members.members)" : "")}
                     {(identity && options.Finding is not null ? """
                     ||jsonb_build_object('event_link_available',
@@ -918,7 +946,77 @@ internal static partial class JournalPage
         }
         bool more = (overviewNext is not null || rows.Length > limit) && security && !options.Before.HasValue &&
             (identity || rows[limit - 1]["day"] is not null);
-        var items = Nodes(rows.Take(limit).Select(storedRow =>
+        var pageRows = rows.Take(limit).ToArray();
+        Dictionary<JsonObject, long>? resolvedLinks = null;
+        bool linksResolved = false;
+        if (hideChecked && identity && security && technical)
+        {
+            bool noVisibleFindings = !anyOpenFindings && (nonOpenFindings is null || nonOpenFindings.Count == 0);
+            bool allRowsCovered = noVisibleFindings || pageRows.All(storedRow =>
+                storedRow["journal_problem"] is not null || storedRow.Flag("journal_failed_logon_count")
+                || storedRow["id"] is null
+                || originChannels!.Contains(storedRow.Text("channel"))
+                || !EventsJournalReader.CanReadExact(hideAccess!, storedRow.Number("domain_id"), storedRow.Number("server_id"), storedRow.Text("channel")));
+            if (allRowsCovered)
+            {
+                linksResolved = true;
+                if (nonOpenFindings is { Count: > 0 })
+                {
+                    var rowEvidence = new Dictionary<JsonObject, HashSet<long>>(ReferenceEqualityComparer.Instance);
+                    foreach (var storedRow in pageRows)
+                    {
+                        if (storedRow["journal_problem"] is not null || storedRow.Flag("journal_failed_logon_count")
+                            || storedRow["id"] is null) continue;
+                        long id = storedRow.Number("id");
+                        long serverId = storedRow.Number("server_id");
+                        string channel = storedRow.Text("channel");
+                        var ids = new HashSet<long>();
+                        if (id > 0 && allowedOrigins!.Contains((serverId, channel))) ids.Add(id);
+                        if (storedRow["_journal_members"] is JsonArray members)
+                            foreach (var member in members.OfType<JsonArray>())
+                                if (member.Count == 2 && member[0] is not null && member[1] is not null)
+                                {
+                                    long memberId = member[0]!.GetValue<long>();
+                                    long memberServer = member[1]!.GetValue<long>();
+                                    if (memberId > 0 && allowedOrigins!.Contains((memberServer, channel))) ids.Add(memberId);
+                                }
+                        if (ids.Count > 0) rowEvidence.Add(storedRow, ids);
+                    }
+                    if (rowEvidence.Count > 0)
+                    {
+                        long[] eventIds = rowEvidence.Values.SelectMany(group => group).Distinct().ToArray();
+                        long[] candidateFindingIds = nonOpenFindings.Keys.ToArray();
+                        var copyLinks = await db.QueryAsync("""
+                            select distinct event_id,finding_id
+                            from finding_event_copies337
+                            where event_id=any(@p0) and finding_id=any(@p1)
+                            """, [eventIds, candidateFindingIds], ct);
+                        var bestByEvent = new Dictionary<long, (long Id, int Priority)>();
+                        foreach (var link in copyLinks)
+                        {
+                            long linkedEventId = link.Number("event_id");
+                            long findingId = link.Number("finding_id");
+                            if (!nonOpenFindings.TryGetValue(findingId, out int findingPriority)) continue;
+                            if (!bestByEvent.TryGetValue(linkedEventId, out var current)
+                                || findingPriority < current.Priority
+                                || (findingPriority == current.Priority && findingId > current.Id))
+                                bestByEvent[linkedEventId] = (findingId, findingPriority);
+                        }
+                        if (bestByEvent.Count > 0)
+                        {
+                            resolvedLinks = new Dictionary<JsonObject, long>(ReferenceEqualityComparer.Instance);
+                            foreach (var (storedRow, group) in rowEvidence)
+                            {
+                                var winner = group.Where(bestByEvent.ContainsKey).Select(id => bestByEvent[id])
+                                    .DefaultIfEmpty().MinBy(link => (link.Priority, -link.Id));
+                                if (winner.Id > 0) resolvedLinks.Add(storedRow, winner.Id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        var items = Nodes(pageRows.Select(storedRow =>
         {
             if (storedRow["journal_problem"] is not null) return storedRow.Copy();
             var sourceRow = storedRow.Copy();
@@ -981,6 +1079,8 @@ internal static partial class JournalPage
                     item["_journal_members"] = members.DeepClone();
                 item["journal_action"] = storedRow["journal_action"]?.DeepClone();
                 item["journal_source_count"] = storedRow["source_count"]?.DeepClone();
+                if (resolvedLinks is not null && resolvedLinks.TryGetValue(storedRow, out long resolvedFindingId))
+                    item["_journal_finding_id"] = resolvedFindingId;
             }
             if (accounts)
             {
@@ -1014,6 +1114,7 @@ internal static partial class JournalPage
             ["histogram"] = overviewMetadata?["histogram"]?.DeepClone(),
         };
         if (options.Overview is null) response["filtered_count"] = meta["filtered_count"]?.DeepClone();
+        if (linksResolved) response["_journal_links_resolved"] = true;
         return response;
     }
 
@@ -1088,9 +1189,13 @@ internal static partial class JournalPage
             if (searchKinds is not null) filter += $" and c.event_kind=any({Value(searchKinds)})";
             if (options.Finding is { } linked)
                 filter += $" and c.finding_id={Value(linked.Id)} and (c.server_id::text||':Security')=any({Value(linked.Origins)})";
-            string source = EntityShortSql.FailedLogonCounts("@p0", "@p1", filter);
-            countedSeek = $",(select max(time_created_utc) from ({source}) counts)";
-            countedWitnesses = $" union all select time_created_utc from ({source}) counts";
+            string countedRange = $"""
+                from public.failed_logon_counts c
+                where c.hour>=date_trunc('hour',@p0::timestamptz,'UTC') and c.hour<@p1::timestamptz
+                  and c.last_at>=@p0::timestamptz and c.last_at<@p1::timestamptz {filter}
+                """;
+            countedSeek = $",(select c.last_at {countedRange} order by c.last_at desc limit 1)";
+            countedWitnesses = $" union all select c.last_at as time_created_utc {countedRange}";
         }
         string eligibility = filters.Count > 0 ? "and " + string.Join(" and ", filters) : "";
         bool programPage = stationPage && options.StationProgram is { Length: > 0 } && expand is null;
@@ -1168,14 +1273,16 @@ internal static partial class JournalPage
         while (rows.Count < take && upper > start)
         {
             seekValues[1] = upper;
-            // Station feeds normally have recent rows. Size the initial seek
-            // for a single day and retry the full range only for a sparse feed.
-            seekValues[0] = stationPage && options.StationProgram is null && upper - start > TimeSpan.FromDays(1)
-                ? upper.AddDays(-1) : start;
+            // Feeds normally have recent rows. Probe the latest day first and
+            // fall back to the remaining older range only for sparse periods.
+            bool probeRecentDay = !textWindowSeek && !programPage && options.StationProgram is null
+                && upper - start > TimeSpan.FromDays(1);
+            seekValues[0] = probeRecentDay ? upper.AddDays(-1) : start;
             var bounds = textWindowSeek ? await ReadTextWindowAsync()
                 : (await db.QueryAsync(seek, seekValues, ct)).Single();
-            if (bounds["window_event"] is null && (DateTimeOffset)seekValues[0]! > start)
+            if (!textWindowSeek && bounds["window_event"] is null && probeRecentDay)
             {
+                seekValues[1] = seekValues[0];
                 seekValues[0] = start;
                 bounds = (await db.QueryAsync(seek, seekValues, ct)).Single();
             }
@@ -1433,7 +1540,7 @@ internal static partial class JournalPage
                    end
                    """ : "null::text[]")} as action_key
             from selected left join pairs on pairs.primary_id=selected.id
-            where not exists(select 1 from pairs companion where companion.companion_id=selected.id)
+            where not selected.is_companion
         )
         , bucketed as (
             select keyed_actions.*,(floor(extract(epoch from time_created_utc)/600))::bigint as bucket

@@ -85,6 +85,12 @@ internal sealed class PostCollectionPostgres(bool canonicalSchema = false, strin
     internal async Task RestartExistingAsync(CancellationToken ct)
     {
         int port = new NpgsqlConnectionStringBuilder(dsn).Port;
+        // Flush dirty buffers before pg_ctl's 10-second fast stop under parallel CI load.
+        await using (var db = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(dsn) { Timeout = 10, CommandTimeout = 0 }.ConnectionString))
+        {
+            await db.OpenAsync(ct);
+            await Sql(db, "checkpoint", ct);
+        }
         await StopAsync("fast", ct);
         await StartPostmasterAsync(port, ct);
     }

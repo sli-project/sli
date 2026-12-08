@@ -1,4 +1,5 @@
 using Npgsql;
+using NpgsqlTypes;
 
 namespace Sli.Server.Workstations;
 
@@ -7,49 +8,45 @@ internal static partial class WorkstationActivityReader
     private static async Task<DateOnly[]> ReadDetailColdDaysAsync(
         NpgsqlConnection db, DateTimeOffset boundary, DateTimeOffset to, CancellationToken ct)
     {
-        // Each probe exposes a constant partition range at planning time.
-        // An outer day join would plan a parametrized scan of every child.
+        // Each probe binds scalar UTC day bounds directly so PostgreSQL prunes
+        // event_hot partitions at plan time without expanding every child.
         int count = (int)Math.Ceiling((to - boundary).TotalDays);
         if (count <= 0) return [];
-        string sql;
-        object?[] args;
+        var days = new List<DateOnly>();
         if (count <= 31)
         {
-            const int daysPerStatement = 8;
+            const int daysPerStatement = 4;
             var firstDay = DateOnly.FromDateTime(boundary.UtcDateTime);
-            var dates = Enumerable.Range(0, count).Select(firstDay.AddDays).ToArray();
-            var statements = new List<string>();
-            foreach (var indexes in Enumerable.Range(1, count).Reverse().Chunk(daysPerStatement))
+            await using var batch = new NpgsqlBatch(db) { Timeout = 0 };
+            foreach (var chunk in Enumerable.Range(0, count).Chunk(daysPerStatement).Reverse())
             {
-                string probes = string.Join("\nunion all\n", indexes.Select(index =>
+                string probes = string.Join("\nunion all\n", Enumerable.Range(0, chunk.Length).Select(i => $$"""
+                    select (@p{{i}} at time zone 'UTC')::date where not exists (
+                        select 1 from event_hot h
+                        where h.time_created_utc>=@p{{i}}
+                        and h.time_created_utc<@p{{i + 1}})
+                    """));
+                var command = new NpgsqlBatchCommand($"with detail_cold_probes(day) as ({probes}) select day from detail_cold_probes");
+                for (int i = 0; i <= chunk.Length; i++)
                 {
-                    string day = $"(@p0::date[])[{index}]";
-                    return $$"""
-                        select {{day}} where not exists (
-                            select 1 from event_hot h
-                            where h.time_created_utc>={{day}}::timestamp at time zone 'UTC'
-                            and h.time_created_utc<({{day}}+1)::timestamp at time zone 'UTC')
-                        """;
-                }));
-                statements.Add($"with detail_cold_probes(day) as ({probes}) select day from detail_cold_probes");
+                    var bound = new DateTimeOffset(firstDay.AddDays(chunk[0] + i).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc), TimeSpan.Zero);
+                    command.Parameters.Add(new NpgsqlParameter("p" + i, NpgsqlDbType.TimestampTz) { Value = bound });
+                }
+                batch.BatchCommands.Add(command);
             }
-            sql = string.Join(";\n", statements);
-            args = [dates];
+            await using var rows = await batch.ExecuteReaderAsync(ct);
+            do
+            {
+                while (await rows.ReadAsync(ct)) days.Add(rows.GetFieldValue<DateOnly>(0));
+            } while (await rows.NextResultAsync(ct));
+            return days.ToArray();
         }
-        else
-        {
-            // Keep query size fixed for reports spanning older or future dates.
-            sql = $"with {FleetColdDays("@p0", "@p1", "detail_cold_probes", boundary: "@p0")} " +
-                "select (starts_at at time zone 'UTC')::date from detail_cold_probes";
-            args = [boundary, to];
-        }
-        await using var cmd = Ws.Command(db, sql, args);
-        await using var rows = await cmd.ExecuteReaderAsync(ct);
-        var days = new List<DateOnly>();
-        do
-        {
-            while (await rows.ReadAsync(ct)) days.Add(rows.GetFieldValue<DateOnly>(0));
-        } while (await rows.NextResultAsync(ct));
+        // Keep query size fixed for reports spanning older or future dates.
+        string sql = $"with {FleetColdDays("@p0", "@p1", "detail_cold_probes", boundary: "@p0")} " +
+            "select (starts_at at time zone 'UTC')::date from detail_cold_probes";
+        await using var cmd = Ws.Command(db, sql, boundary, to);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) days.Add(reader.GetFieldValue<DateOnly>(0));
         return days.ToArray();
     }
 
