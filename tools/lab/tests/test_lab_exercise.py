@@ -1,4 +1,5 @@
 """Recorded synthetic .NET API contracts. No network, AD, or product imports."""
+import base64
 import copy
 import importlib.util
 import json
@@ -113,6 +114,23 @@ def test_delivery_is_for_new_semantic_problem_not_a_test_message(responses):
         assert not lab.delivery_accepted(changed, 41, START, set())
 
 
+def _decode_encoded_command(cmd):
+    encoded = cmd[cmd.index("-EncodedCommand") + 1]
+    return base64.b64decode(encoded).decode("utf-16-le")
+
+
+def _assert_readline_launcher_and_payload(cmd, payload, attack_number):
+    launcher = _decode_encoded_command(cmd)
+    assert "[Console]::In.ReadLine()" in launcher
+    assert "ReadToEnd()" not in launcher
+    assert payload.endswith(b"\n")
+    body = payload[:-1]
+    assert b"\n" not in body and b"\r" not in body
+    script = base64.b64decode(body, validate=True).decode("utf-8")
+    assert f"Invoke-LabExerciseAttack {attack_number} $inventory" in script
+    return script
+
+
 def test_attack_runner_passes_key_path_without_reading_and_strips_token(monkeypatch):
     monkeypatch.setenv("SLI_OPERATOR_TOKEN", "synthetic-private-token")
     process = MagicMock()
@@ -127,7 +145,43 @@ def test_attack_runner_passes_key_path_without_reading_and_strips_token(monkeypa
     assert call.args[0][0] == "ssh" and "nonexistent-synthetic-identity" in call.args[0]
     assert "StrictHostKeyChecking=yes" in call.args[0]
     assert not any(key.casefold() in {"sli_operator_token", "psmodulepath"} for key in call.kwargs["env"])
-    assert b"synthetic-private-token" not in process.communicate.call_args.args[0]
+    payload = process.communicate.call_args.args[0]
+    assert b"synthetic-private-token" not in payload
+    script = _assert_readline_launcher_and_payload(call.args[0], payload, 9)
+    assert "synthetic-private-token" not in script
+
+
+def test_attack_runner_local_uses_readline_launcher_and_single_line_base64(monkeypatch):
+    process = MagicMock()
+    process.__enter__.return_value = process
+    process.returncode = 0
+    process.communicate.return_value = (b'{"executed":true,"restored":true,"reason":"","match_values":["LAB-DC01"]}', b'')
+    popen = Mock(return_value=process)
+    monkeypatch.setattr(lab.subprocess, "Popen", popen)
+    args = SimpleNamespace(ssh_target=None, identity_file=None, token_env="SLI_OPERATOR_TOKEN")
+    assert lab.run_attack(4, args, {"domain": "example.test", "note": "проверка"})["executed"]
+    cmd = popen.call_args.args[0]
+    assert cmd[0] == "powershell.exe"
+    script = _assert_readline_launcher_and_payload(cmd, process.communicate.call_args.args[0], 4)
+    assert "Assert-LabDomain" in script
+
+
+def test_attack_runner_kills_hung_process_after_timeout(monkeypatch):
+    clock = fake_clock(monkeypatch)
+    process = MagicMock()
+    process.__enter__.return_value = process
+
+    def hang(input_bytes=None, timeout=None):
+        clock[0] += timeout
+        raise lab.subprocess.TimeoutExpired(cmd="ssh", timeout=timeout)
+
+    process.communicate.side_effect = hang
+    monkeypatch.setattr(lab.subprocess, "Popen", Mock(return_value=process))
+    args = SimpleNamespace(ssh_target="Administrator@192.0.2.10", identity_file=Path("nonexistent-synthetic-identity"), token_env="SLI_OPERATOR_TOKEN")
+    with pytest.raises(lab.ExerciseError, match="^attack_failed$"):
+        lab.run_attack(9, args, {"domain": "example.test"})
+    process.kill.assert_called_once_with()
+    assert clock[0] == lab.ATTACK_TIMEOUT_SECONDS
 
 
 def test_process_error_never_exposes_process_diagnostics(monkeypatch):

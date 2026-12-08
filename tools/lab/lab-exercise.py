@@ -23,6 +23,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 HERE = Path(__file__).resolve().parent
 WINDOW_SECONDS = 300  # Acceptance criterion, never a service execution limit.
+ATTACK_TIMEOUT_SECONDS = 180
 QUEUE = "/api/v2/reports/security.problems/data"
 WORKSPACE = "/api/v1/notification-channels/workspace"
 ATTACKS = (
@@ -254,9 +255,11 @@ def run_attack(number, args, inventory):
               "')) | ConvertFrom-Json\nInvoke-LabExerciseAttack " + str(number) +
               " $inventory | ConvertTo-Json -Depth 6 -Compress\n} catch { "
               "'{\"executed\":false,\"restored\":true,\"reason\":\"attack_failed\",\"match_values\":[]}' }\n")
-    # Read the whole script before executing it; no shell interpolation of input.
-    launcher = "[Console]::InputEncoding = New-Object Text.UTF8Encoding($false); & ([scriptblock]::Create([Console]::In.ReadToEnd()))"
+    # Read a single base64 line instead of ReadToEnd(): Win32-OpenSSH does not reliably deliver stdin EOF.
+    launcher = ("$line = [Console]::In.ReadLine(); if ([string]::IsNullOrEmpty($line)) { exit 1 }; "
+                "$b = [Convert]::FromBase64String($line); & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($b)))")
     encoded = base64.b64encode(launcher.encode("utf-16-le")).decode()
+    payload = base64.b64encode(script.encode("utf-8")) + b"\n"
     command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
     if args.ssh_target:
         if not re.fullmatch(r"(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9][A-Za-z0-9.-]*", args.ssh_target):
@@ -264,7 +267,9 @@ def run_attack(number, args, inventory):
         if not args.identity_file:
             raise ExerciseError("ssh_identity_required")
         command = ["ssh", "-i", str(args.identity_file), "-o", "BatchMode=yes", "-o",
-                   "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10", args.ssh_target] + command
+                   "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10",
+                   "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+                   args.ssh_target] + command
     # The attack process and SSH do not need the SLI token.
     # A curator may launch Python from pwsh 7. Its module path breaks the
     # Windows PowerShell 5.1 security module; let 5.1 build its own defaults.
@@ -273,13 +278,21 @@ def run_attack(number, args, inventory):
     try:
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, env=child_env) as process:
+            deadline = time.monotonic() + ATTACK_TIMEOUT_SECONDS
             first = True
             while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    process.kill()
+                    raise ExerciseError("attack_failed")
                 try:
-                    stdout, _ = process.communicate(script.encode("utf-8") if first else None, timeout=10)
+                    stdout, _ = process.communicate(payload if first else None, timeout=min(10, remaining))
                     break
                 except subprocess.TimeoutExpired:
                     first = False
+                    if time.monotonic() >= deadline:
+                        process.kill()
+                        raise ExerciseError("attack_failed") from None
                     print(f"Атака {number}: имитация выполняется; ожидаю возврата состояния LAB", file=sys.stderr, flush=True)
             if process.returncode:
                 raise ExerciseError("attack_failed")
