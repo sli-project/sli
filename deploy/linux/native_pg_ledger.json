@@ -763,11 +763,13 @@
     "config/postgres_migrations/566_workstation_software.sql": "6eeed8c5ed9937415f34358315a6d494eae75cab32c5b015445203faef935ee8",
     "config/postgres_migrations/567_workstation_program_backfill.rollback.sql": "ef5ba9268663efed64b61d137bcc2cbb363b51f7b729a6b6523c3b64542cc216",
     "config/postgres_migrations/567_workstation_program_backfill.sql": "5bcd2bb5a1148c84362223840071d7d1792235e56dfd218faa312c1d8de22d71",
-    "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_migrations/568_spray_publication_plans.rollback.sql": "7151f197aad476c1150b9b1c40b6dbba58283ec47c3250c9f70a6e19991454c5",
     "config/postgres_migrations/568_spray_publication_plans.sql": "14cc02a5e2050a20006458af665e9a2ddde8cb7a3f5128259fcd5e03d726ba83",
     "config/postgres_migrations/569_workstation_software_profile_names.rollback.sql": "cd6c290ee2b228a8df38b926cf00f513d10507626a8d0f739bb2b3f898c36243",
     "config/postgres_migrations/569_workstation_software_profile_names.sql": "166ba27cf03ef7c8741493176293541415df91a99cb070df56ade5faf9042b3f",
+    "config/postgres_migrations/570_short_event_batch_admission.rollback.sql": "8a77117e6967d351c4ba1ecf0321266b3323d026e89d69331ff2af0e93fed34a",
+    "config/postgres_migrations/570_short_event_batch_admission.sql": "a191708ee6056bfc21065dc8c04be658052bf28ba64cbef81e68c7d1627fedf7",
+    "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
 }
