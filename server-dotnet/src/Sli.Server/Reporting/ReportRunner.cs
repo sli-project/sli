@@ -25,7 +25,8 @@ public sealed class ReportRunner(IReportDatabase database, IConfiguration? confi
         await using var db = await database.OpenAsync(false, ct);
         if (journal is { PageOnly: true } or { Overview: not null })
         {
-            await db.QueryAsync("set transaction isolation level repeatable read; set local jit=off", [], ct);
+            await db.QueryAsync("set transaction isolation level repeatable read", [], ct);
+            await db.QueryAsync("set local jit=off", [], ct);
             journal = journal with { JitDisabled = true };
         }
         if (key == "ad.users.v2") await ReportDomain.ResolveIdAsync(db, ct);
