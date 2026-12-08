@@ -176,46 +176,126 @@ def test_cleanup_failure_stops_following_attacks(responses, monkeypatch):
     assert not restored and row["reason"] == "cleanup_unverified"
 
 
+def v3_home_payload(*, state="ok", total=7):
+    groups = [{
+        "key": "semantic.qw.password-brute-force:41",
+        "title": "Подбирают пароль учётной записи",
+        "title_message": None,
+        "severity": "high",
+        "total": total or 0,
+        "occurrence_count": 1,
+        "new_count": None,
+        "last_seen_utc": "2026-11-16T10:00:12+00:00",
+        "assigned_to": None,
+        "assignee_state": "unassigned",
+        "unassigned_count": 1,
+        "day": "2026-11-16",
+        "identity_state": "lookup_complete",
+        "objects": [],
+        "object_count": 0,
+        "href": "/app/reports/security.problems?domain=7&population=open&rule_code=semantic.qw.password-brute-force",
+    }] if total else []
+    return {
+        "contract_id": "sli.home-summary.v3",
+        "time_zone": "UTC",
+        "state": state,
+        "groups": groups,
+        "total": total,
+        "new_count": None,
+        "previous_login_at": None,
+        "updated_at_utc": "2026-11-16T09:59:00+00:00",
+        "remaining_groups": (total - len(groups)) if total is not None else None,
+        "remaining_problems": (total - len(groups)) if total is not None else None,
+        "href": "/app/reports/security.problems?domain=7&population=open",
+        "warnings": [],
+        "agent_link_warning": None,
+    }
+
+
+@pytest.mark.parametrize(("mode_args", "expect_attacks"), [
+    (["--quiet-only"], False),
+    (["--local"], True),
+])
 @pytest.mark.parametrize(("state", "total", "within_ten", "exit_code"), [
     ("empty", 0, True, 0),
     ("ok", 10, True, 0),
     ("ok", 11, False, 1),
+    ("partial", None, None, 1),
     ("partial", 7, None, 1),
     ("stale", 7, None, 1),
     ("denied", None, None, 1),
     ("error", None, None, 1),
 ])
-def test_quiet_only_uses_domain_home_total_without_running_attacks(
-        state, total, within_ten, exit_code, monkeypatch, tmp_path, capsys):
+def test_quiet_only_and_full_drill_use_domain_home_total_v3(
+        mode_args, expect_attacks, state, total, within_ten, exit_code, monkeypatch, tmp_path, capsys):
     api = Mock()
-    api.get.return_value = {"contract_id": "sli.home-summary.v3", "state": state,
-                            "total": total, "groups": [], "remaining_problems": total}
+    api.get.return_value = v3_home_payload(state=state, total=total)
     monkeypatch.setattr(lab, "Api", Mock(return_value=api))
     monkeypatch.setenv("SLI_OPERATOR_TOKEN", "synthetic-token")
     attack = Mock(side_effect=AssertionError("attack must not run"))
     monkeypatch.setattr(lab, "run_attack", attack)
+    if expect_attacks:
+        exercise_mock = Mock(side_effect=lambda _api, item, _args, _inventory: (
+            lab.result_row(item, found=True, minutes=0.5, title="Тестовая проблема", telegram="accepted", count=1),
+            True,
+        ))
+    else:
+        exercise_mock = Mock(side_effect=AssertionError("exercise must not run"))
+    monkeypatch.setattr(lab, "exercise", exercise_mock)
     assert lab.main(["--api-url", "https://example.test", "--domain-id", "7",
-                     "--results", str(tmp_path), "--quiet-only"]) == exit_code
+                     "--results", str(tmp_path), *mode_args]) == exit_code
     api.get.assert_called_once_with("/api/v1/home/summary", {"contract": "v3", "domain_id": 7, "tz": "UTC"})
-    attack.assert_not_called()
+    if expect_attacks:
+        assert exercise_mock.call_count == len(lab.ATTACKS)
+    else:
+        attack.assert_not_called()
+        exercise_mock.assert_not_called()
     report = json.loads((tmp_path / "lab-exercise.json").read_text("utf-8"))
     assert report["quiet"]["problem_count"] == total
     assert report["quiet"]["within_ten"] is within_ten
-    assert report["attacks"] == []
+    assert report["complete"] is True
+    assert len(report["attacks"]) == (len(lab.ATTACKS) if expect_attacks else 0)
     printed_total = "—" if total is None else str(total)
     assert f"проблем на главной — {printed_total}" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("mode_args", [["--quiet-only"], ["--local"]])
 @pytest.mark.parametrize("payload", [
-    {"state": "ok", "total": True},
-    {"state": "ok", "total": -1},
-    {"state": "ok", "total": None},
-    {"state": "empty", "total": 1},
-    {"state": "partial"},
+    {"contract_id": "sli.home-summary.v2", "problems_found": {"state": "ok", "count": 7}},
+    {"contract_id": "sli.home-summary.v3", "state": "ok", "groups": []},
+])
+def test_quiet_only_and_full_drill_reject_invalid_home_contract(mode_args, payload, monkeypatch, tmp_path, capsys):
+    api = Mock()
+    api.get.return_value = payload
+    monkeypatch.setattr(lab, "Api", Mock(return_value=api))
+    monkeypatch.setenv("SLI_OPERATOR_TOKEN", "synthetic-token")
+    exercise_mock = Mock(side_effect=AssertionError("exercise must not run on invalid home contract"))
+    monkeypatch.setattr(lab, "exercise", exercise_mock)
+    assert lab.main(["--api-url", "https://example.test", "--domain-id", "7",
+                     "--results", str(tmp_path), *mode_args]) == 2
+    exercise_mock.assert_not_called()
+    assert not (tmp_path / "lab-exercise.json").exists()
+    assert "lab_exercise_failed: api_contract_invalid" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("payload", [
+    None,
+    [],
+    {"contract_id": "sli.home-summary.v2", "problems_found": {"state": "ok", "count": 7}},
+    {"contract_id": "sli.home-summary.v3", "state": "ok", "total": True},
+    {"contract_id": "sli.home-summary.v3", "state": "ok", "total": -1},
+    {"contract_id": "sli.home-summary.v3", "state": "ok", "total": None},
+    {"contract_id": "sli.home-summary.v3", "state": "ok", "total": 0},
+    {"contract_id": "sli.home-summary.v3", "state": "empty", "total": 1},
+    {"contract_id": "sli.home-summary.v3", "state": "denied", "total": 0},
+    {"contract_id": "sli.home-summary.v3", "state": "error", "total": 0},
+    {"contract_id": "sli.home-summary.v3", "state": "unknown", "total": 0},
+    {"contract_id": "sli.home-summary.v3", "state": "partial"},
+    {"contract_id": "sli.home-summary.v3", "state": "ok", "total": 1, "groups": ["invalid"]},
 ])
 def test_quiet_only_rejects_malformed_home_total(payload):
     with pytest.raises(lab.ExerciseError, match="^api_contract_invalid$"):
-        lab.quiet_home_snapshot({"contract_id": "sli.home-summary.v3", **payload}, START.isoformat())
+        lab.quiet_home_snapshot(payload, START.isoformat())
 
 
 def test_markdown_json_escape_untrusted_titles_and_exclude_raw_responses(responses, tmp_path):

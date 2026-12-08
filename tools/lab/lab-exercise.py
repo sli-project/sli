@@ -97,7 +97,7 @@ def quiet_snapshot(home, observed_at):
 
 
 def quiet_home_snapshot(home, observed_at):
-    if home.get("contract_id") != "sli.home-summary.v3" or "total" not in home:
+    if not isinstance(home, dict) or home.get("contract_id") != "sli.home-summary.v3" or "total" not in home:
         raise ExerciseError("api_contract_invalid")
     count = home["total"]
     state = home.get("state")
@@ -105,7 +105,11 @@ def quiet_home_snapshot(home, observed_at):
         raise ExerciseError("api_contract_invalid")
     if count is not None and (type(count) is not int or count < 0):
         raise ExerciseError("api_contract_invalid")
-    if (state == "ok" and not count) or (state == "empty" and count != 0):
+    if (state == "ok" and not count) or (state == "empty" and count != 0) or (
+            state in ("denied", "error") and count is not None):
+        raise ExerciseError("api_contract_invalid")
+    if "groups" in home and (
+            not isinstance(home["groups"], list) or any(not isinstance(row, dict) for row in home["groups"])):
         raise ExerciseError("api_contract_invalid")
     return {"observed_at_utc": observed_at, "problem_count": count,
             "within_ten": count <= 10 if state in ("ok", "empty") else None}
@@ -379,8 +383,7 @@ def main(argv=None):
             raise ExerciseError("ssh_identity_required")
         api = Api(args.api_url, token)
         home = api.get("/api/v1/home/summary", {"contract": "v3", "domain_id": args.domain_id, "tz": "UTC"})
-        snapshot = quiet_home_snapshot if args.quiet_only else quiet_snapshot
-        report = {"schema_version": 1, "quiet": snapshot(home, utc_now()), "attacks": [], "complete": args.quiet_only}
+        report = {"schema_version": 1, "quiet": quiet_home_snapshot(home, utc_now()), "attacks": [], "complete": args.quiet_only}
         write_results(args.results, report)
         if not args.quiet_only:
             inventory = json.loads((HERE / "lab-data.json").read_text("utf-8-sig"))
