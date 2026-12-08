@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import html
 import ipaddress
 import json
@@ -23,6 +24,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 HERE = Path(__file__).resolve().parent
 WINDOW_SECONDS = 300  # Acceptance criterion, never a service execution limit.
+ATTACK_TIMEOUT_SECONDS = 180
 QUEUE = "/api/v2/reports/security.problems/data"
 WORKSPACE = "/api/v1/notification-channels/workspace"
 ATTACKS = (
@@ -245,18 +247,43 @@ class Api:
             params["cursor"] = cursor
 
 
+def _trim_inventory(inventory):
+    users = [
+        user for user in (inventory.get("users") or [])
+        if isinstance(user, dict) and user.get("enabled") and not user.get("service")
+    ][:15]
+    return {
+        "domain": inventory.get("domain"),
+        "netbios": inventory.get("netbios"),
+        "marker": inventory.get("marker"),
+        "users": users,
+    }
+
+
 def run_attack(number, args, inventory):
     common = (HERE / "lab-common.ps1").read_text("utf-8-sig")
     attacks = (HERE / "lab-exercise-attack.ps1").read_text("utf-8-sig")
-    data = base64.b64encode(json.dumps(inventory, ensure_ascii=True).encode()).decode()
+    data = base64.b64encode(
+        json.dumps(_trim_inventory(inventory), ensure_ascii=True, separators=(",", ":")).encode()
+    ).decode()
     script = ("[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)\n" + common + "\n" + attacks +
               "\ntry {\n$inventory = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + data +
               "')) | ConvertFrom-Json\nInvoke-LabExerciseAttack " + str(number) +
               " $inventory | ConvertTo-Json -Depth 6 -Compress\n} catch { "
               "'{\"executed\":false,\"restored\":true,\"reason\":\"attack_failed\",\"match_values\":[]}' }\n")
-    # Read the whole script before executing it; no shell interpolation of input.
-    launcher = "[Console]::InputEncoding = New-Object Text.UTF8Encoding($false); & ([scriptblock]::Create([Console]::In.ReadToEnd()))"
+    compressed = base64.b64encode(gzip.compress(script.encode("utf-8"), mtime=0)).decode()
+    # Pass the gzip-compressed script in -EncodedCommand with stdin closed:
+    # Win32-OpenSSH 9.5 on LAB-DC01 hangs on large stdin ReadToEnd()/ReadLine().
+    launcher = (
+        f"$m=New-Object IO.MemoryStream(,[Convert]::FromBase64String('{compressed}'));"
+        "$g=New-Object IO.Compression.GzipStream($m,[IO.Compression.CompressionMode]::Decompress);"
+        "$r=New-Object IO.StreamReader($g,[Text.Encoding]::UTF8);"
+        "$s=$r.ReadToEnd();$r.Dispose();$g.Dispose();$m.Dispose();"
+        "& ([scriptblock]::Create($s))"
+    )
     encoded = base64.b64encode(launcher.encode("utf-16-le")).decode()
+    if len(encoded) >= 32000:
+        raise ExerciseError("attack_failed")
     command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
     if args.ssh_target:
         if not re.fullmatch(r"(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9][A-Za-z0-9.-]*", args.ssh_target):
@@ -264,22 +291,30 @@ def run_attack(number, args, inventory):
         if not args.identity_file:
             raise ExerciseError("ssh_identity_required")
         command = ["ssh", "-i", str(args.identity_file), "-o", "BatchMode=yes", "-o",
-                   "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10", args.ssh_target] + command
+                   "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10",
+                   "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+                   args.ssh_target] + command
     # The attack process and SSH do not need the SLI token.
     # A curator may launch Python from pwsh 7. Its module path breaks the
     # Windows PowerShell 5.1 security module; let 5.1 build its own defaults.
     child_env = {key: value for key, value in os.environ.items()
                  if key.casefold() not in {args.token_env.casefold(), "psmodulepath"}}
     try:
-        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, env=child_env) as process:
-            first = True
+            deadline = time.monotonic() + ATTACK_TIMEOUT_SECONDS
             while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    process.kill()
+                    raise ExerciseError("attack_failed")
                 try:
-                    stdout, _ = process.communicate(script.encode("utf-8") if first else None, timeout=10)
+                    stdout, _ = process.communicate(timeout=min(10, remaining))
                     break
                 except subprocess.TimeoutExpired:
-                    first = False
+                    if time.monotonic() >= deadline:
+                        process.kill()
+                        raise ExerciseError("attack_failed") from None
                     print(f"Атака {number}: имитация выполняется; ожидаю возврата состояния LAB", file=sys.stderr, flush=True)
             if process.returncode:
                 raise ExerciseError("attack_failed")
