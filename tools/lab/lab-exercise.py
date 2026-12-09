@@ -55,10 +55,19 @@ REASONS = {
     "problem_time_unverified": "API SLI не подтвердил время публикации проблемы",
     "window_exceeded": "Проблема появилась позже 5 минут",
 }
+DIAGNOSTIC_MESSAGES = {
+    "InvalidOperationException": "Operation could not be completed",
+    "TimeoutException": "Operation timed out",
+    "UnauthorizedAccessException": "Access denied",
+}
 
 
 class ExerciseError(Exception):
     """Only fixed diagnostic codes may leave a network/process boundary."""
+
+    def __init__(self, reason, *, diagnostics=None):
+        super().__init__(reason)
+        self.diagnostics = diagnostics or {}
 
 
 def stamp(value):
@@ -247,6 +256,28 @@ def safe_title(value, token=""):
     return " ".join(text.split())[:512]
 
 
+def stderr_diagnostics(stderr):
+    if not stderr:
+        return {}
+    errors = []
+    for line in stderr[:16384].splitlines():
+        try:
+            data = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        stage, kind = data.get("stage"), data.get("exception_type")
+        if stage not in ("preflight", "execution", "cleanup", "transport") or not isinstance(kind, str):
+            continue
+        if kind in DIAGNOSTIC_MESSAGES:
+            # Free-form process output can contain credentials or private host data.
+            errors.append({"stage": stage, "exception_type": kind, "message": DIAGNOSTIC_MESSAGES[kind]})
+            if len(errors) == 8:
+                break
+    return {"stderr_present": True, "stage_errors": errors}
+
+
 def markdown(report):
     def cell(value):
         return html.escape(str(value), quote=False).replace("|", "&#124;").replace("`", "&#96;")
@@ -254,17 +285,28 @@ def markdown(report):
     quiet = report["quiet"]
     outcome = {True: "да", False: "нет", None: "—"}[quiet["within_ten"]]
     count = quiet["problem_count"] if quiet["problem_count"] is not None else "—"
-    lines = [f"Тихое состояние ({quiet['observed_at_utc']}): проблем на главной — {count}; ≤10 — {outcome}.",
-             "", "| Атака | Найдена | Минут | Заголовок проблемы | Telegram¹ | Итог |",
-             "|---|---|---|---|---|---|"]
+    lines = [f"Тихое состояние ({quiet['observed_at_utc']}): проблем на главной — {count}; ≤10 — {outcome}."]
+    if "dc_clock_offset_seconds" in report:
+        offset = report["dc_clock_offset_seconds"]
+        value = "—" if offset is None else f"{offset:+d}" if offset else "0"
+        lines += ["", f"Смещение часов (контроллер − исполнитель), с — {value}."]
+    lines += ["", "| Атака | Найдена | Минут | Заголовок проблемы | Telegram¹ | Итог |",
+              "|---|---|---|---|---|---|"]
     labels = {"accepted": "да", "not_configured": "не настроен", "unverified": "—"}
     for row in report["attacks"]:
         delivery = labels[row["telegram"]]
         if row.get("telegram_minutes") is not None:
             delivery += f" ({row['telegram_minutes']:.2f} мин)"
+        outcome = REASONS[row["reason"]]
+        errors = row.get("stage_errors", [])
+        if errors:
+            outcome += " (" + ", ".join(f"{error['stage']} / {error['exception_type']} / {error['message']}"
+                                        for error in errors) + ")"
+        elif row.get("stderr_present"):
+            outcome += " (есть вывод ошибок)"
         values = [f"{row['attack']}. {row['name']}", "да" if row["found"] else "нет",
                   "—" if row["minutes"] is None else f"{row['minutes']:.2f}", row["title"] or "—",
-                  delivery, REASONS[row["reason"]]]
+                  delivery, outcome]
         lines.append("| " + " | ".join(cell(value) for value in values) + " |")
     lines += ["", "¹ «Да» — Telegram принял сообщение по данным API SLI; прочтение получателем не проверяется."]
     return "\n".join(lines) + "\n"
@@ -377,6 +419,7 @@ def run_attack(number, args, inventory):
     # Windows PowerShell 5.1 security module; let 5.1 build its own defaults.
     child_env = {key: value for key, value in os.environ.items()
                  if key.casefold() not in {args.token_env.casefold(), "psmodulepath"}}
+    diagnostics = {}
     try:
         with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, env=child_env) as process:
@@ -387,29 +430,31 @@ def run_attack(number, args, inventory):
                     process.kill()
                     raise ExerciseError("attack_failed")
                 try:
-                    stdout, _ = process.communicate(timeout=min(10, remaining))
+                    stdout, stderr = process.communicate(timeout=min(10, remaining))
                     break
                 except subprocess.TimeoutExpired:
                     if time.monotonic() >= deadline:
                         process.kill()
                         raise ExerciseError("attack_failed") from None
                     print(f"Атака {number}: имитация выполняется; ожидаю возврата состояния LAB", file=sys.stderr, flush=True)
+            diagnostics = stderr_diagnostics(stderr)
             if process.returncode:
-                raise ExerciseError("attack_failed")
+                raise ExerciseError("attack_failed", diagnostics=diagnostics)
         result = json.loads(stdout.decode("utf-8-sig").strip())
         if (type(result.get("executed")) is not bool or type(result.get("restored")) is not bool or
                 result.get("reason") not in {"", "attack_failed", "cleanup_failed", "lab_simulation_busy"} or
                 not isinstance(result.get("match_values"), list) or
                 any(not isinstance(v, str) or len(v) > 2048 for v in result["match_values"])):
-            raise ExerciseError("attack_failed")
-        return result
+            raise ExerciseError("attack_failed", diagnostics=diagnostics)
+        return {"executed": result["executed"], "restored": result["restored"],
+                "reason": result["reason"], "match_values": result["match_values"], **diagnostics}
     except (OSError, ValueError, AttributeError):
-        raise ExerciseError("attack_failed") from None
+        raise ExerciseError("attack_failed", diagnostics=diagnostics) from None
 
 
 def exercise(api, attack, args, inventory):
     params = {"domain": args.domain_id, "queue_view": "open", "fold": "false", "limit": 200, "tz": "UTC", "tab": "table"}
-    offset_seconds = getattr(args, "dc_clock_offset_seconds", 0)
+    offset_seconds = getattr(args, "dc_clock_offset_seconds", None) or 0
     dc_offset = timedelta(seconds=offset_seconds)
     baseline = {row["id"]: row for row in api.pages(QUEUE, params)}
     telegram, delivery_baseline = None, set()
@@ -423,13 +468,14 @@ def exercise(api, attack, args, inventory):
     deadline = began + WINDOW_SECONDS
     try:
         attempt = run_attack(attack[0], args, inventory)
-    except ExerciseError:
+    except ExerciseError as error:
         # A lost SSH connection does not prove that remote cleanup completed.
-        return result_row(attack, reason="cleanup_unverified"), False
+        return {**result_row(attack, reason="cleanup_unverified"), **error.diagnostics}, False
+    diagnostics = {key: attempt[key] for key in ("stderr_present", "stage_errors") if key in attempt}
     if not attempt["restored"]:
-        return result_row(attack, reason="cleanup_failed"), False
+        return {**result_row(attack, reason="cleanup_failed"), **diagnostics}, False
     if not attempt["executed"]:
-        return result_row(attack, reason=attempt["reason"] or "attack_failed"), True
+        return {**result_row(attack, reason=attempt["reason"] or "attack_failed"), **diagnostics}, True
     row = result_row(attack, telegram="not_configured" if telegram is False else "unverified", reason="not_found")
     last_error = None
     observed = {}
@@ -507,7 +553,7 @@ def main(argv=None):
     target.add_argument("--local", dest="on_dc", action="store_true", help="Run in Windows PowerShell 5.1 on LAB-DC01")
     parser.add_argument("--identity-file", type=Path, help="SSH key path (passed to SSH, never read by this script)")
     parser.add_argument("--poll-seconds", default=10, type=int, choices=range(1, 31), metavar="1..30")
-    parser.add_argument("--dc-clock-offset-seconds", type=int, default=0,
+    parser.add_argument("--dc-clock-offset-seconds", type=int,
                         help="Measured DC UTC minus runner UTC in seconds, used for report correlation")
     args = parser.parse_args(argv)
     report = None
@@ -522,6 +568,8 @@ def main(argv=None):
         api = Api(args.api_url, token)
         home = api.get("/api/v1/home/summary", {"contract": "v3", "domain_id": args.domain_id, "tz": "UTC"})
         report = {"schema_version": 1, "quiet": quiet_home_snapshot(home, utc_now()), "attacks": [], "complete": args.quiet_only}
+        if not args.quiet_only:
+            report["dc_clock_offset_seconds"] = args.dc_clock_offset_seconds
         write_results(args.results, report)
         if not args.quiet_only:
             inventory = json.loads((HERE / "lab-data.json").read_text("utf-8-sig"))

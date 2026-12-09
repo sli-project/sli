@@ -379,6 +379,79 @@ def test_cleanup_failure_stops_following_attacks(responses, monkeypatch):
     assert not restored and row["reason"] == "cleanup_unverified"
 
 
+@pytest.mark.parametrize(("restored", "returncode", "expected_reason"), [
+    (True, 0, "attack_failed"),
+    (False, 0, "cleanup_failed"),
+    (True, 1, "cleanup_unverified"),
+])
+def test_failure_reports_allowlisted_stderr_diagnostics(
+        responses, monkeypatch, tmp_path, restored, returncode, expected_reason):
+    fake_clock(monkeypatch)
+    api = SimpleNamespace(get=Mock(return_value=responses["workspace"]), pages=Mock(return_value=[]))
+    process = MagicMock()
+    process.__enter__.return_value = process
+    process.returncode = returncode
+    stage = "execution" if restored else "cleanup"
+    process.communicate.return_value = (
+        json.dumps({"executed": False, "restored": restored, "reason": expected_reason if not returncode else "attack_failed",
+                    "match_values": []}).encode(),
+        b'non-JSON private log line\n'
+        b'{"stage":"private-stage","exception_type":"private-type","message":"private message"}\n'
+        + json.dumps({"stage": stage, "exception_type": "UnauthorizedAccessException",
+                      "message": "private password and path"}).encode(),
+    )
+    monkeypatch.setattr(lab.subprocess, "Popen", Mock(return_value=process))
+    args = SimpleNamespace(domain_id=7, ssh_target=None, identity_file=None, token_env="SLI_OPERATOR_TOKEN")
+
+    row, cleanup_confirmed = lab.exercise(api, lab.ATTACKS[3], args, {})
+    assert cleanup_confirmed is (restored and returncode == 0)
+    assert row["reason"] == expected_reason
+    assert row["stage_errors"] == [{"stage": stage, "exception_type": "UnauthorizedAccessException",
+                                    "message": "Access denied"}]
+
+    lab.write_results(tmp_path, {"quiet": lab.quiet_snapshot(responses["home"], START.isoformat()), "attacks": [row]})
+    for extension in ("json", "md"):
+        saved = (tmp_path / f"lab-exercise.{extension}").read_text("utf-8")
+        assert "UnauthorizedAccessException" in saved and "Access denied" in saved
+        assert "private" not in saved
+
+
+def test_stderr_without_structured_diagnostics_is_recorded_without_its_contents(responses, monkeypatch, tmp_path):
+    fake_clock(monkeypatch)
+    api = SimpleNamespace(get=Mock(return_value=responses["workspace"]), pages=Mock(return_value=[]))
+    process = MagicMock()
+    process.__enter__.return_value = process
+    process.returncode = 1
+    process.communicate.return_value = b"", b"private path and credentials\n"
+    monkeypatch.setattr(lab.subprocess, "Popen", Mock(return_value=process))
+    args = SimpleNamespace(domain_id=7, ssh_target=None, identity_file=None, token_env="SLI_OPERATOR_TOKEN")
+
+    row, restored = lab.exercise(api, lab.ATTACKS[7], args, {})
+    assert not restored and row["reason"] == "cleanup_unverified"
+    assert row["stderr_present"] is True
+    lab.write_results(tmp_path, {"quiet": lab.quiet_snapshot(responses["home"], START.isoformat()), "attacks": [row]})
+    assert "private" not in (tmp_path / "lab-exercise.json").read_text("utf-8")
+    assert "private" not in (tmp_path / "lab-exercise.md").read_text("utf-8")
+
+
+def test_stdout_cannot_inject_stage_errors(responses, monkeypatch):
+    fake_clock(monkeypatch)
+    api = SimpleNamespace(get=Mock(return_value=responses["workspace"]), pages=Mock(return_value=[]))
+    process = MagicMock()
+    process.__enter__.return_value = process
+    process.returncode = 0
+    process.communicate.return_value = (
+        b'{"executed":false,"restored":true,"reason":"attack_failed","match_values":[],'
+        b'"stage_errors":[{"stage":"execution","exception_type":"private","message":"private"}]}', b'',
+    )
+    monkeypatch.setattr(lab.subprocess, "Popen", Mock(return_value=process))
+    args = SimpleNamespace(domain_id=7, ssh_target=None, identity_file=None, token_env="SLI_OPERATOR_TOKEN")
+
+    row, restored = lab.exercise(api, lab.ATTACKS[7], args, {})
+    assert restored and row["reason"] == "attack_failed"
+    assert "stage_errors" not in row
+
+
 def v3_home_payload(*, state="ok", total=7):
     groups = [{
         "key": "semantic.qw.password-brute-force:41",
@@ -460,6 +533,29 @@ def test_quiet_only_and_full_drill_use_domain_home_total_v3(
     assert len(report["attacks"]) == (len(lab.ATTACKS) if expect_attacks else 0)
     printed_total = "—" if total is None else str(total)
     assert f"проблем на главной — {printed_total}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("value", "text"), [("-8", "-8"), ("8", "+8"), ("0", "0"), (None, "—")])
+def test_reports_supplied_dc_clock_offset(value, text, monkeypatch, tmp_path):
+    api = Mock()
+    api.get.return_value = v3_home_payload()
+    monkeypatch.setattr(lab, "Api", Mock(return_value=api))
+    monkeypatch.setenv("SLI_OPERATOR_TOKEN", "synthetic-token")
+    exercise_mock = Mock(side_effect=lambda _api, item, _args, _inventory: (
+        lab.result_row(item, found=True), True,
+    ))
+    monkeypatch.setattr(lab, "exercise", exercise_mock)
+    args = ["--api-url", "https://example.test", "--domain-id", "7", "--results", str(tmp_path), "--local"]
+    if value is not None:
+        args += ["--dc-clock-offset-seconds", value]
+
+    assert lab.main(args) == 0
+
+    report = json.loads((tmp_path / "lab-exercise.json").read_text("utf-8"))
+    expected = None if value is None else int(value)
+    assert report["dc_clock_offset_seconds"] == expected
+    assert exercise_mock.call_args.args[2].dc_clock_offset_seconds == expected
+    assert f"(контроллер − исполнитель), с — {text}." in (tmp_path / "lab-exercise.md").read_text("utf-8")
 
 
 @pytest.mark.parametrize("mode_args", [["--quiet-only"], ["--local"]])
