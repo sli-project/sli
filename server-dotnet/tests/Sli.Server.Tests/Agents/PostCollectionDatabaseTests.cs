@@ -128,6 +128,13 @@ public sealed class PostCollectionDatabaseTests
             domain.Parameters.AddWithValue("sid", config["domain_sid"]!.GetValue<string>());
             domain.Parameters.AddWithValue("dns", config["domain_dns"]!.GetValue<string>()); await domain.ExecuteNonQueryAsync(ct);
         }
+        if (module == SnapshotPolicy.Ad)
+        {
+            var group = vector["families"]!["ad_context_base"]!["records"]!.AsArray().First(record =>
+                (string?)record?["identity"]?["kind"] == "ad_group" && record["identity"]!["object_sid"] is not null);
+            await PostCollectionPostgres.SeedEventSidAsync(db, config["domain_dns"]!.GetValue<string>(),
+                group!["identity"]!["object_sid"]!.GetValue<string>(), ct);
+        }
         await SeedAsync(db, agent, healthy, module, config, vector["families"]!.AsObject().ToDictionary(p => p.Key, p => p.Value!.AsObject()), slot, ct);
         // Missing chunks keep five older cycles pending; the final slot is not due yet.
         foreach (int hours in new[] { -5, -4, -3, -2, -1, 1 }) {
@@ -229,14 +236,20 @@ public sealed class PostCollectionDatabaseTests
         foreach (var family in changedFamilies.Where(p => p.Key != "computers_v6")) { family.Value["run_id"] = Guid.NewGuid().ToString(); family.Value.Remove("bundle_sha256"); }
         await SeedAsync(admin, failedAgent, failed, SnapshotPolicy.Ad, policy, changedFamilies, "2026-10-06T11:00:00+00:00", ct);
         await PostCollectionPostgres.Sql(admin, "create function p04_refuse_users() returns trigger language plpgsql as $$begin raise exception 'synthetic-private-failure'; end$$; create trigger p04_fail before insert on users_report_v2_snapshots for each row execute function p04_refuse_users()", ct);
-        var pending = await AdSnapshotPublisher.ProcessAsync(worker, failed, ct);
-        Assert.Equal("agent_ad_publication_failed", pending.PendingReason);
+        var pending = await scanner.RunOnceAsync(pg.ConnectionString, ct);
+        Assert.Equal(1, pending.PendingReasons["agent_ad_publication_failed"]);
+        var issue = Assert.Single(scanner.AdPublicationFailures());
+        Assert.Equal(policy["domain_dns"]!.GetValue<string>(), (string?)issue!["domain"]);
+        Assert.Equal("inventory", (string?)issue["stage"]);
         await using (var check = new NpgsqlCommand($"select transport_state,publication_state,(select count(*) from ad_context_runs) from sli_agent_snapshot_cycles where cycle_id='{failed:D}'", admin)) {
             await using var r = await check.ExecuteReaderAsync(ct); Assert.True(await r.ReadAsync(ct)); Assert.Equal("complete", r.GetString(0)); Assert.Equal("pending", r.GetString(1)); Assert.Equal(5L, r.GetInt64(2));
         }
         await PostCollectionPostgres.Sql(admin, "drop trigger p04_fail on users_report_v2_snapshots", ct);
+        Assert.Equal(0, (await scanner.RunOnceAsync(pg.ConnectionString, ct)).Scanned);
+        Assert.Single(scanner.AdPublicationFailures());
         var retry = await scanner.RunOnceAsync(pg.ConnectionString, ct);
-        Assert.Equal(1, retry.Scanned); Assert.Empty(retry.PendingReasons);
+        Assert.False(retry.PendingReasons.ContainsKey("agent_ad_publication_failed"));
+        Assert.Empty(scanner.AdPublicationFailures());
         await using (var check = new NpgsqlCommand($"select publication_state from sli_agent_snapshot_cycles where cycle_id='{failed:D}'", admin)) Assert.Equal("published", await check.ExecuteScalarAsync(ct));
 
         var gpo = Fixture("gpo-publication-source-vector.json"); Guid gpoCycle = Guid.NewGuid();

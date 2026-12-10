@@ -43,7 +43,8 @@ public sealed class SqlPostgresTemplate : IAsyncDisposable
 }
 
 // Same clean-install path as ReadSqlPostgresTests. No substitute tables or grants.
-internal sealed class SqlPostgresFixture(bool nativeJobAddress = false, string nativeJobHost = "127.0.0.2", int maxConnections = 100) : IAsyncDisposable
+internal sealed class SqlPostgresFixture(bool nativeJobAddress = false, string nativeJobHost = "127.0.0.2", int maxConnections = 100,
+    bool nativeEmptyDomain = false) : IAsyncDisposable
 {
     internal readonly PostCollectionPostgres Pg = nativeJobAddress
         ? new(canonicalSchema: true, host: nativeJobHost, fixedPort: 5432, database: "sli", maxConnections: maxConnections)
@@ -71,7 +72,7 @@ internal sealed class SqlPostgresFixture(bool nativeJobAddress = false, string n
     }
     internal async Task StartAsync(CancellationToken ct, int? throughVersion = null)
     {
-        if (throughVersion is not null) {
+        if (throughVersion is not null || nativeEmptyDomain) {
             await InstallAsync(ct, throughVersion);
             return;
         }
@@ -92,10 +93,21 @@ internal sealed class SqlPostgresFixture(bool nativeJobAddress = false, string n
         foreach (var migration in migrations.Where(m => m.Version <= version)) Assert.Equal(manifest["migrations"]![migration.Version.ToString()]!.GetValue<string>(), Hash(migration.Path));
         await Pg.ApplyFileAsync(Path.Combine(baseline, "roles.sql"), null, ct);
         string rendered = Path.Combine(Pg.Root, "baseline.sql");
-        await File.WriteAllTextAsync(rendered, File.ReadAllText(Path.Combine(baseline, "baseline.sql")).Replace(manifest["domain_placeholder"]!.GetValue<string>(), "example.test"), ct);
+        string placeholder = manifest["domain_placeholder"]!.GetValue<string>();
+        string schema = File.ReadAllText(Path.Combine(baseline, "baseline.sql")).Replace("\r\n", "\n");
+        string runtimeGrants = Path.Combine(root, "deploy/linux/runtime_grants.sql");
+        if (nativeEmptyDomain) {
+            // Native install leaves both directory tables empty without resetting their sequences.
+            schema = Regex.Replace(schema, @"(?m)^(COPY public\.(?:domains|forests) \([^\n]*\) FROM stdin;\n)"
+                + @"[0-9]+\t(?:[0-9]+\t)?" + Regex.Escape(placeholder) + @"\t[^\n]+\n", "$1");
+            await PostCollectionPostgres.Sql(db, "create role sli_migration login noinherit", ct);
+        }
+        await File.WriteAllTextAsync(rendered, schema.Replace(placeholder, nativeEmptyDomain ? "example.invalid" : "example.test"), ct);
         await Pg.ApplyFileAsync(rendered, null, ct);
+        if (nativeEmptyDomain) await Pg.ApplyFileAsync(runtimeGrants, null, ct);
         await PostCollectionPostgres.Sql(db, "insert into auth_users(username,password_hash,role) values('platform-owner','synthetic-unusable-hash','admin')", ct);
         await Pg.ApplyMigrationsAsync(migrations.Where(m => m.Version > version).Select(m => m.Path), ct);
+        if (nativeEmptyDomain) await Pg.ApplyFileAsync(runtimeGrants, null, ct);
         var installed = new List<int>();
         await using (var ledger = new NpgsqlCommand("select version from schema_migrations where version>=9 order by version", db))
         await using (var rows = await ledger.ExecuteReaderAsync(ct)) while (await rows.ReadAsync(ct)) installed.Add(rows.GetInt32(0));

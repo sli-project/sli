@@ -105,15 +105,20 @@ internal static class AdContextStore
             if (aliases.TryGetValue(("object_sid", sid), out var bySid)) { Require(bySid.Kind == kind && (byGuid.Id == 0 || byGuid.Id == bySid.Id)); result[key] = bySid.Id; continue; }
             // A renamed record may reuse a GUID even before a SID is available.
             if (byGuid.Id != 0) { Require(byGuid.Kind == kind); result[key] = byGuid.Id; continue; }
+            // Event-derived SIDs can be stored under a different entity kind
+            // before the directory publishes its authoritative aliases.
             await using var c = Command(db, tx, """
-                select e.id,t.value from entities_v2 e join storage_v2_entity_type t on t.id=e.entity_type_id
+                select e.id from entities_v2 e join storage_v2_entity_type t on t.id=e.entity_type_id
                 left join entity_details_v2 d on d.entity_id=e.id
-                where (t.value=@kind and e.natural_key=@key) or (e.domain_id=@domain and @sid<>'' and lower(d.attributes_json->>'sid')=@sid)
+                where t.value=@kind and (e.natural_key=@key or
+                    (e.domain_id=@domain and @sid<>'' and lower(d.attributes_json->>'sid')=@sid))
                 order by (e.natural_key=@key) desc,e.id limit 2
                 """, ("kind", kind), ("key", key), ("domain", domain), ("sid", sid));
-            var matches = new List<(long Id, string Kind)>(); await using var reader = await c.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct)) matches.Add((Convert.ToInt64(reader.GetValue(0)), reader.GetString(1)));
-            if (matches.Count == 1) { Require(matches[0].Kind == kind); result[key] = matches[0].Id; }
+            await using var reader = await c.ExecuteReaderAsync(ct);
+            if (await reader.ReadAsync(ct)) {
+                long candidate = Convert.ToInt64(reader.GetValue(0));
+                if (!await reader.ReadAsync(ct)) result[key] = candidate;
+            }
         }
         return result;
     }

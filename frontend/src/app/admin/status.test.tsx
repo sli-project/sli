@@ -137,6 +137,24 @@ it.each(["en", "ru"] as const)("names the missing authorization in one line and 
   await waitFor(() => expect(screen.queryByText(message)).toBeNull());
 });
 
+it.each(["en", "ru"] as const)("shows an AD publication failure for its domain and clears it after recovery (%s)", async (locale) => {
+  setLocale(locale);
+  const observed = "2026-11-14T01:05:00Z";
+  const worker = { worker_name: "post_collection", label: "Post-collection", state: "active", status: "idle",
+    details: { ad_publication_failures: [{ domain: "example.test", stage: "directory_import", observed_at_utc: observed }] } };
+  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { status: "ok", items: [worker] } });
+  renderPage();
+  const message = t("systemStatus.adPublication.directoryImport");
+  const line = await screen.findByText(message);
+  const row = within(line.closest("tr")!);
+  expect(row.getByText(`${t("systemStatus.service.ad")} · example.test`)).toBeTruthy();
+  expect(row.getByText(formatDateTime(observed, "UTC", { withYear: false }))).toBeTruthy();
+  expect(screen.getAllByText(message)).toHaveLength(1);
+  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { status: "ok", items: [{ ...worker, details: {} }] } });
+  await clients[clients.length - 1].invalidateQueries({ queryKey: ["operations-workers"] });
+  await waitFor(() => expect(screen.queryByText(message)).toBeNull());
+});
+
 it.each([
   ["en", "Server certificate change", "1 of 2 agents ready", "Waiting for LAB-WS01", "LAB-WS01 does not trust"],
   ["ru", "Смена сертификата сервера", "Готовы 1 из 2 агентов", "Ждём LAB-WS01", "LAB-WS01 не доверяет"],
