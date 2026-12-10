@@ -86,6 +86,7 @@ public sealed partial class PasswordThresholdPostgresTests
                 select enabled from public.semantic_policy_admission where policy_id like 'default:qw.password-success:%'
                 """, owner);
             Assert.Equal(true, await enabled.ExecuteScalarAsync(ct));
+            await fixture.RollbackAfterAsync(574, ct);
             await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
             Assert.Equal(false, await enabled.ExecuteScalarAsync(ct));
             await fixture.Pg.ApplyFileAsync(migration, null, ct);
