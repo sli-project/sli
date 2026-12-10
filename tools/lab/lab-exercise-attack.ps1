@@ -2,16 +2,62 @@
    No credentials are accepted, read from disk, or written to the result. #>
 #Requires -Version 5.1
 
+function Write-ExerciseStageError([string]$Stage, $ErrorRecord) {
+    # One JSON line on stderr: stage name, exception type and fixed codes only.
+    # Never the message text: directory/LDAP errors can contain private data.
+    $exception = $ErrorRecord
+    if ($ErrorRecord -is [Management.Automation.ErrorRecord]) { $exception = $ErrorRecord.Exception }
+    $outer = $exception
+    while ($exception -is [Management.Automation.MethodInvocationException] -and $exception.InnerException) {
+        $exception = $exception.InnerException
+    }
+    $type = $exception.GetType().FullName
+    $entry = [ordered]@{ stage = $Stage; exception_type = $type }
+    $text = [string]$outer.Message
+    if ($outer -is [Management.Automation.RuntimeException] -and $text -cmatch '^(?:exercise|lab)_[a-z0-9_]{1,60}$') {
+        $entry.code = $text
+    }
+    if ($exception -is [ComponentModel.Win32Exception]) { $entry.native_error = $exception.NativeErrorCode }
+    elseif ($type -ceq 'System.DirectoryServices.Protocols.LdapException') { $entry.native_error = $exception.ErrorCode }
+    elseif ($type -ceq 'System.DirectoryServices.Protocols.DirectoryOperationException' -and $exception.Response) {
+        $entry.native_error = [int]$exception.Response.ResultCode
+    }
+    if ($exception.HResult) { $entry.hresult = $exception.HResult }
+    [Console]::Error.WriteLine(($entry | ConvertTo-Json -Compress))
+}
+
+function Get-ExerciseAuditSetting([string]$Csv) {
+    # auditpol /r: Machine Name,Policy Target,Subcategory,Subcategory GUID,
+    # Inclusion Setting,Exclusion Setting[,Setting Value]. Windows Server 2019
+    # has no Setting Value column, so read the Inclusion Setting text.
+    $rows = @($Csv -split "`r?`n" | Where-Object { $_.Trim() } | ConvertFrom-Csv)
+    if ($rows.Count -ne 1) { throw 'exercise_audit_read_failed' }
+    $values = @($rows[0].PSObject.Properties | ForEach-Object { [string]$_.Value })
+    if ($values.Count -lt 5) { throw 'exercise_audit_read_failed' }
+    switch ($values[4].Trim()) {
+        'No Auditing' { return 0 }
+        'Success' { return 1 }
+        'Failure' { return 2 }
+        'Success and Failure' { return 3 }
+    }
+    $last = $values[-1].Trim()
+    if ($last -cmatch '^[0-3]$') { return [int]$last }
+    throw 'exercise_audit_read_failed'
+}
+
 function Invoke-LabExerciseAttack([int]$Number, $Inventory) {
-    Assert-LabAdministrator
-    $domain = Assert-LabDomain
-    if ($env:COMPUTERNAME -cne 'LAB-DC01' -or $domain.DomainMode -eq $null -or
-        $Inventory.domain -cne $domain.DNSRoot -or $Inventory.netbios -cne $domain.NetBIOSName -or
-        $Inventory.marker -cne $script:LabMarker) { throw 'exercise_lab_required' }
+    try {
+        Assert-LabAdministrator
+        $domain = Assert-LabDomain
+        if ($env:COMPUTERNAME -cne 'LAB-DC01' -or $domain.DomainMode -eq $null -or
+            $Inventory.domain -cne $domain.DNSRoot -or $Inventory.netbios -cne $domain.NetBIOSName -or
+            $Inventory.marker -cne $script:LabMarker) { throw 'exercise_lab_required' }
+    } catch { Write-ExerciseStageError 'preflight' $_; throw }
     $mutex = New-Object Threading.Mutex($false, 'Global\SLI-Lab-Day')
     $locked = $false
     $created = New-Object Collections.ArrayList
     $result = @{ executed = $false; restored = $true; reason = 'attack_failed'; match_values = @() }
+    $stage = 'preflight'
     try {
         try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
         if (-not $locked) { $result.reason = 'lab_simulation_busy'; return $result }
@@ -33,7 +79,12 @@ function Invoke-LabExerciseAttack([int]$Number, $Inventory) {
             $null = $created.Add($user)
             Set-ADAccountControl -Identity $user -DoesNotRequirePreAuth ([bool]$NoPreauth)
             if ($Spns.Count -gt 0) {
-                Set-ADUser -Identity $user -ServicePrincipalNames @{ Add = $Spns } -KerberosEncryptionType RC4
+                # The AD module rejects PSObject-wrapped strings from a bound array
+                # (ParameterBindingValidationException); pass each SPN as a plain string.
+                foreach ($spn in $Spns) {
+                    Set-ADUser -Identity $user -ServicePrincipalNames @{ Add = [string]$spn.PSObject.BaseObject }
+                }
+                Set-ADUser -Identity $user -KerberosEncryptionType RC4
             }
             return @{ User = $user; Password = $password; Sam = $sam }
         }
@@ -50,7 +101,8 @@ function Invoke-LabExerciseAttack([int]$Number, $Inventory) {
                 $connection.Bind()
                 if (-not $Success) { throw 'exercise_failed_logon_succeeded' }
             } catch [DirectoryServices.Protocols.LdapException] {
-                if ($Success -or $_.Exception.ErrorCode -ne 49) { throw 'exercise_bind_failed' }
+                # Rethrow the original: its type and LDAP result code are reported, never its text.
+                if ($Success -or $_.Exception.ErrorCode -ne 49) { throw }
             } finally { $connection.Dispose(); $password = $null }
         }
         function Request-ExerciseTickets($Account, [string[]]$Spns) {
@@ -87,43 +139,59 @@ public static class SliLabExerciseLogon {
         }
         switch ($Number) {
             { $_ -in 1, 2, 3 } {
+                # The server counts a brute force from 20 failures per account in 10 minutes.
                 $count = if ($Number -in 2, 3) { 15 } else { 1 }
-                $attempts = if ($Number -in 2, 3) { 1 } else { 12 }
+                $attempts = if ($Number -in 2, 3) { 1 } else { 25 }
                 for ($i = 0; $i -lt $count; $i++) {
+                    $stage = 'create_user'
                     $account = New-ExerciseUser $i
+                    $stage = 'failed_bind'
                     for ($j = 0; $j -lt $attempts; $j++) { Invoke-ExerciseBind $account $false }
                     if ($Number -eq 3 -and $i -eq ($count - 1)) {
+                        $stage = 'unlock'
                         Unlock-ADAccount -Identity $account.User
+                        $stage = 'success_bind'
                         Invoke-ExerciseBind $account $true
                     }
                 }
             }
             4 {
+                $stage = 'create_user'
                 $requester = New-ExerciseUser 0
                 $spns = @()
                 for ($i = 1; $i -le 10; $i++) {
                     $spn = 'HTTP/lab-exercise-' + [guid]::NewGuid().ToString('N') + '.' + $domain.DNSRoot
+                    $stage = 'create_service_user'
                     $null = New-ExerciseUser $i -Spns @($spn)
                     $spns += $spn
                 }
+                $stage = 'service_ticket'
                 Request-ExerciseTickets $requester $spns
             }
             5 {
+                $stage = 'create_user'
                 $account = New-ExerciseUser 0 -NoPreauth
+                $stage = 'service_ticket'
                 Request-ExerciseTickets $account @('ldap/' + $domain.PDCEmulator)
             }
             6 {
+                $stage = 'create_user'
                 $account = New-ExerciseUser 0
+                $stage = 'group_add'
                 $group = Get-ADGroup ($domain.DomainSID.Value + '-512')
                 try { Add-ADGroupMember $group $account.User }
                 finally {
                     try { Remove-ADGroupMember $group $account.User -Confirm:$false }
-                    catch { $result.restored = $false; throw 'exercise_group_restore_failed' }
+                    catch {
+                        Write-ExerciseStageError 'group_restore' $_
+                        $result.restored = $false; throw 'exercise_group_restore_failed'
+                    }
                 }
             }
             7 {
                 # Exercise the detector's System/104 branch. Never clear Security:
                 # exported events cannot be restored to the active Security log.
+                $stage = 'log_create'
                 $log = 'LX' + [guid]::NewGuid().ToString('N').Substring(0, 20)
                 if (Get-WinEvent -ListLog $log -ErrorAction SilentlyContinue) {
                     throw 'exercise_log_collision'
@@ -133,42 +201,54 @@ public static class SliLabExerciseLogon {
                     New-EventLog -LogName $log -Source $log
                     $registered = $true
                     Write-EventLog -LogName $log -Source $log -EventId 1 -EntryType Information -Message 'SLI LAB exercise'
+                    $stage = 'log_clear'
                     $clear = Invoke-LabProcess (Join-Path $env:WINDIR 'System32\wevtutil.exe') @('cl', $log)
                     if ($clear.ExitCode -ne 0) { throw 'exercise_log_clear_failed' }
                 } finally {
                     if ($registered -or (Get-WinEvent -ListLog $log -ErrorAction SilentlyContinue)) {
                         try { Remove-EventLog -LogName $log }
-                        catch { $result.restored = $false; throw 'exercise_log_restore_failed' }
+                        catch {
+                            Write-ExerciseStageError 'log_restore' $_
+                            $result.restored = $false; throw 'exercise_log_restore_failed'
+                        }
                     }
                 }
             }
             8 {
+                $stage = 'audit_read'
                 $guid = '{0cce9215-69ae-11d9-bed3-505054503030}'
                 $get = Invoke-LabProcess (Join-Path $env:WINDIR 'System32\auditpol.exe') @('/get', "/subcategory:$guid", '/r')
                 if ($get.ExitCode -ne 0) { throw 'exercise_audit_read_failed' }
-                $rows = @($get.Stdout | ConvertFrom-Csv)
-                if ($rows.Count -ne 1) { throw 'exercise_audit_read_failed' }
-                $setting = [int](@($rows[0].PSObject.Properties)[-1].Value)
+                $setting = Get-ExerciseAuditSetting ([string]$get.Stdout)
                 if ($setting -lt 1 -or $setting -gt 3) { throw 'exercise_audit_already_disabled' }
+                $stage = 'audit_disable'
                 try { Invoke-LabAudit $guid 'disable' 'disable' }
                 finally {
                     try {
                         $success = if ($setting -band 1) { 'enable' } else { 'disable' }
                         $failure = if ($setting -band 2) { 'enable' } else { 'disable' }
                         Invoke-LabAudit $guid $success $failure
-                    } catch { $result.restored = $false; throw 'exercise_audit_restore_failed' }
+                    } catch {
+                        Write-ExerciseStageError 'audit_restore' $_
+                        $result.restored = $false; throw 'exercise_audit_restore_failed'
+                    }
                 }
             }
             9 {
+                $stage = 'agent_stop'
                 $service = Get-Service -Name SLIAgentNet
                 if ($service.Status -ne 'Running') { throw 'exercise_agent_not_running' }
                 try { Stop-Service -Name SLIAgentNet }
                 finally {
                     try { Start-Service -Name SLIAgentNet }
-                    catch { $result.restored = $false; throw 'exercise_agent_restore_failed' }
+                    catch {
+                        Write-ExerciseStageError 'agent_restore' $_
+                        $result.restored = $false; throw 'exercise_agent_restore_failed'
+                    }
                 }
             }
             10 {
+                $stage = 'task_register'
                 $task = 'SLI-Lab-Exercise-' + [guid]::NewGuid().ToString('N')
                 $registered = $false
                 try {
@@ -179,7 +259,10 @@ public static class SliLabExerciseLogon {
                 } finally {
                     if ($registered) {
                         try { Unregister-ScheduledTask -TaskName $task -Confirm:$false }
-                        catch { $result.restored = $false; throw 'exercise_task_restore_failed' }
+                        catch {
+                            Write-ExerciseStageError 'task_restore' $_
+                            $result.restored = $false; throw 'exercise_task_restore_failed'
+                        }
                     }
                 }
                 $result.match_values += $task
@@ -189,7 +272,8 @@ public static class SliLabExerciseLogon {
         $result.executed = $true
         $result.reason = ''
     } catch {
-        # Do not include exception messages: directory/LDAP errors can contain private data.
+        # The stage and exception type go to stderr; the message text never leaves the DC.
+        Write-ExerciseStageError $stage $_
         $result.reason = 'attack_failed'
     } finally {
         if ($created.Count -gt 0) { $result.match_values = @() }
@@ -199,7 +283,10 @@ public static class SliLabExerciseLogon {
                 $owned = Get-ADUser -Identity $user.ObjectGUID -Properties Description
                 Assert-LabOwned $owned
                 Remove-ADUser -Identity $owned -Confirm:$false
-            } catch { $result.restored = $false; $result.reason = 'cleanup_failed' }
+            } catch {
+                Write-ExerciseStageError 'cleanup' $_
+                $result.restored = $false; $result.reason = 'cleanup_failed'
+            }
         }
         if ($locked) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
