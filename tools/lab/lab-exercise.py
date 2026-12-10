@@ -73,7 +73,7 @@ STAGES = frozenset({
 })
 EXCEPTION_TYPE = re.compile(r"[A-Za-z_][A-Za-z0-9_.`+]{0,159}")
 STAGE_CODE = re.compile(r"(?:exercise|lab)_[a-z0-9_]{1,60}")
-ISO_TIME = re.compile(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:[.,](\d{1,9}))?(Z|[+-]\d{2}:?\d{2})", re.I)
+ISO_TIME = re.compile(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:[.,](\d{1,9}))?(Z|[+-]\d{2}(?::?\d{2})?)", re.I)
 DIAGNOSTIC_MESSAGES = {
     "InvalidOperationException": "Operation could not be completed",
     "TimeoutException": "Operation timed out",
@@ -96,12 +96,13 @@ def contract_error(check):
 
 def stamp(value, check="timestamp"):
     # Any ISO-8601 offset and 1-9 fraction digits: the API sends +00:00 and +07:00
-    # rows with 5 or 6 digits, which Python 3.10 fromisoformat() rejects.
+    # rows with 5 or 6 digits, which Python 3.10 fromisoformat() rejects, and some
+    # rows in PostgreSQL text form ("2026-12-10 14:07:22.249528+07").
     match = ISO_TIME.fullmatch(value.strip()) if isinstance(value, str) else None
     if match is None:
         raise contract_error(check)
     day, clock, fraction, zone = match.groups()
-    zone = "+00:00" if zone.upper() == "Z" else zone if ":" in zone else zone[:3] + ":" + zone[3:]
+    zone = "+00:00" if zone.upper() == "Z" else zone if ":" in zone else zone[:3] + ":" + (zone[3:] or "00")
     try:
         result = datetime.fromisoformat(f"{day}T{clock}.{(fraction or '')[:6].ljust(6, '0')}{zone}")
     except ValueError:

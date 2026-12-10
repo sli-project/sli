@@ -648,12 +648,14 @@ DRILL_START = lab.stamp("2026-12-10T01:29:00Z")
     ("2026-12-10T01:29:16Z", "2026-12-10T01:29:16+00:00"),
     ("2026-12-10T01:29:16.1234567Z", "2026-12-10T01:29:16.123456+00:00"),
     ("2026-12-10T01:29:16.5-0300", "2026-12-10T04:29:16.500000+00:00"),
+    # A live semantic.qw.audit-disabled row on the stand, 10.12.
+    ("2026-12-10 14:07:22.249528+07", "2026-12-10T07:07:22.249528+00:00"),
 ])
 def test_stamp_accepts_any_offset_and_fraction_length(value, expected):
     assert lab.stamp(value).isoformat() == expected
 
 
-@pytest.mark.parametrize("value", ["2026-12-10T01:29:16", "private-value", None, 7, "2026-13-10T01:29:16Z"])
+@pytest.mark.parametrize("value", ["2026-12-10T01:29:16", "2026-12-10T01:29:16+7", "private-value", None, 7, "2026-13-10T01:29:16Z"])
 def test_stamp_rejection_names_the_field_not_the_value(value):
     with pytest.raises(lab.ExerciseError) as error:
         lab.stamp(value, "row.last_seen_utc")
