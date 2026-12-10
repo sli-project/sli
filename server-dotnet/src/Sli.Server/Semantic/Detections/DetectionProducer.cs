@@ -210,7 +210,8 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                 select to_regprocedure('public.write_password_threshold_pass517(jsonb,text,bigint,text,jsonb)') is not null as batched,
                        to_regprocedure('public.password_threshold_pass519(jsonb,text,timestamptz,boolean)') is not null as lanes,
                        to_regprocedure('public.password_threshold_pass539(jsonb,text,timestamptz,boolean)') is not null as windowed,
-                       to_regclass('public.failed_logon_cleanup535') is not null as failed_logon_counts
+                       to_regclass('public.failed_logon_cleanup535') is not null as failed_logon_counts,
+                       to_regprocedure('public.verify_password_success574(bigint,jsonb)') is not null as standalone_success
                 """, ct)).Single();
             bool batched = schema.Flag("batched"), lanes = schema.Flag("lanes");
             bool windowed = schema.Flag("windowed");
@@ -308,8 +309,10 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                         if (page.Count < pageSize) break;
                     }
                 }
+                var successes = new List<JsonObject>();
                 var signals = PasswordAttacks.Evaluate(scope, rule, policy, rows, cursor, active, now,
-                    prioritizeLive: batched, excludeUnknown: schema.Flag("failed_logon_counts"), continuity: continuity, freshIds: freshIds);
+                    prioritizeLive: batched, excludeUnknown: schema.Flag("failed_logon_counts"), continuity: continuity, freshIds: freshIds,
+                    publishSuccess: schema.Flag("standalone_success") ? successes.Add : null);
                 if (live) signals = signals.Where(signal => D.Time(signal["occurred_at_utc"]) >= now - PasswordAttacks.LiveWindow);
                 // The episode locks are shared with the live lane only for its short commit.
                 // Losing a whole history pass to a one-second wait would cost far more.
@@ -342,6 +345,16 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                         else foreach (var signal in batch) jobs += await EnqueueResolved(sql, signal, ct);
                     }
                     else jobs += await Enqueue(sql, batch[0], ct);
+                }
+                if (live) successes.RemoveAll(signal => D.Time(signal["occurred_at_utc"]) < now - PasswordAttacks.LiveWindow);
+                if (successes.Count > 0 && await Admit(sql, PasswordAttacks.PolicyDefinition(scope, PasswordAttacks.Success, policy), ct))
+                {
+                    foreach (var batch in successes.Chunk(64))
+                    {
+                        foreach (var signal in batch) PasswordAttacks.ValidateSuccess(signal);
+                        await ResolveThresholdBatch(sql, batch, ct);
+                        jobs += await EnqueueThresholdBatch(sql, batch, ct);
+                    }
                 }
             }
             if (live && (windows.Count > 0 || windowed && pass.Flag("advanced")))

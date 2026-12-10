@@ -12,6 +12,7 @@ internal sealed record SemanticProposal(SemanticPolicy Policy, string SourceId, 
 {
     internal JsonObject? DcCatalogEvidence { get; init; }
     internal JsonObject? PasswordThresholdFacts { get; init; }
+    internal JsonObject? PasswordSuccess { get; init; }
     internal string Contribution => HashText($"risk-policy:{Policy.Id}:{Policy.Version}:{Policy.Source}:{SourceId}");
     internal string Step => HashText($"policy-step:risk-policy:{Policy.Id}:{Policy.Version}:{Policy.Source}:{SourceId}");
     internal string Identity => SemanticJson.Hash(new JsonObject { ["scenario_kind"] = Policy.Kind, ["result_class"] = Policy.Result, ["partition_key"] = Partition, ["strict_keys"] = Strict.Copy(), ["merge_window_seconds"] = Policy.Window });
@@ -25,8 +26,10 @@ internal sealed partial class SemanticProduction
     private const string PasswordThresholdSignal = """
         select 1 from public.semantic_qw_signals signal
         where signal.signal_id=job.qw_signal_id
-          and signal.document_json->>'rule_id' in ('qw.password-brute-force','qw.password-spray')
-          and signal.document_json->'password_threshold_context' is not null
+          and (signal.document_json->>'rule_id' in ('qw.password-brute-force','qw.password-spray')
+                and signal.document_json->'password_threshold_context' is not null
+            or signal.document_json->>'rule_id'='qw.password-success'
+                and signal.document_json->'password_success_context' is not null)
         """;
     private const string FreshPasswordThreshold = """
         coalesce(signal.document_json->>'processing_mode','live')='live'
@@ -37,7 +40,7 @@ internal sealed partial class SemanticProduction
         and job.created_at >= now()-interval '5 minutes' and (
             job.source_kind='qw_signal' and exists (
                 select 1 from public.semantic_qw_signals signal where signal.signal_id=job.qw_signal_id
-                and signal.document_json->>'rule_id' in ('qw.password-brute-force','qw.password-spray',
+                and signal.document_json->>'rule_id' in ('qw.password-brute-force','qw.password-spray','qw.password-success',
                     'qw.disabled-account-logon','qw.privileged-group-addition','qw.kerberoasting','qw.asrep-roasting',
                     'qw.audit-disabled','qw.security-log-cleared')
                 and (signal.document_json->>'occurred_at_utc')::timestamptz >= now()-interval '5 minutes'
@@ -274,7 +277,7 @@ internal sealed partial class SemanticProduction
     internal static async Task<SemanticProposal> Proposal(ISemanticSession session, SemanticPolicy policy, string id, string mode, CancellationToken ct, JsonObject? dcEvidence = null)
     {
         JsonArray evidence = new(), native = new(), coverage = new(); var strict = new JsonObject(); DateTimeOffset at; string partition, identity = "exact"; bool confirmed = false; int completeness = 100; string parser = "good", timeQuality = "good", conclusion = "observed";
-        JsonObject? passwordFacts = null;
+        JsonObject? passwordFacts = null, passwordSuccess = null;
         if (policy.Source is "canonical_action" or "correlation_candidate")
         {
             bool action = policy.Source == "canonical_action";
@@ -355,6 +358,13 @@ internal sealed partial class SemanticProduction
                     passwordFacts = facts;
                     if (document.Text("effective_severity") == "critical") policy = policy with { Risk = "critical", Raw = 80, Points = 80 };
                 }
+                if (document.Text("rule_id") == Detections.PasswordAttacks.Success)
+                {
+                    if (policy.Risk != "critical" || policy.Kind != policy.Selector || policy.Expected != 2 ||
+                        policy.Window != Detections.PasswordAttacks.QuietSeconds)
+                        throw new InvalidDataException("password_success_policy_mismatch");
+                    passwordSuccess = Detections.PasswordAttacks.ValidateSuccess(document);
+                }
                 if (document.Text("rule_id") == "qw.agent-tamper")
                 {
                     Detections.AttackPrecursors.Validate(document);
@@ -395,7 +405,7 @@ internal sealed partial class SemanticProduction
         }
         var factors = new JsonObject { ["identity_resolution"] = identity, ["state_confirmed"] = confirmed, ["multi_source_confirmed"] = false, ["sequence_completeness"] = completeness, ["time_quality"] = timeQuality, ["parser_quality"] = parser };
         return new(policy, id, at, partition, strict, factors, evidence.Select(x => Guid.Parse(x.Text("normalized_event_id")!)).ToArray(), native, coverage, conclusion)
-            { DcCatalogEvidence = dcEvidence, PasswordThresholdFacts = passwordFacts };
+            { DcCatalogEvidence = dcEvidence, PasswordThresholdFacts = passwordFacts, PasswordSuccess = passwordSuccess };
     }
     internal static string CandidateIdentityResolution(JsonArray evidence, string[] strictRoles)
     {

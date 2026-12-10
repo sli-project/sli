@@ -177,7 +177,7 @@ public static class DetectionSignal
     }
     internal static void ValidateEnvelope(JsonObject signal)
     {
-        string[] contexts=["identity_context","attack_context","password_threshold_context"];
+        string[] contexts=["identity_context","attack_context","password_threshold_context",PasswordAttacks.SuccessContext];
         string[] keys=["kind","rule_id","rule_version","rule_sha256","policy_revision","evaluation_mode","entity_key","episode_key","occurred_at_utc","received_at_utc","evidence_refs","base_severity","effective_severity","severity_reasons","quality","conclusion_state","evidence_total",..contexts];
         D.Require(!signal.Select(p=>p.Key).Except(keys).Any()&&contexts.Count(key=>signal[key]!=null)==1,"detection_signal_invalid");
         var refs=signal["evidence_refs"]!.AsArray().Select(DetectionRef.Read).ToArray();

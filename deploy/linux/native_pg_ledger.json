@@ -775,6 +775,8 @@
     "config/postgres_migrations/572_problem_autoclose_grants.sql": "10fd73aeba1cba01fbb2bb1543f5a057c804b3c798516b32304b260143975767",
     "config/postgres_migrations/573_password_kerberos_failures.rollback.sql": "336f297b82146bb20f15e817deb0414c03305482cdf71ac3f310bf3c64e7b465",
     "config/postgres_migrations/573_password_kerberos_failures.sql": "1454cdcb7abd22972b6bb5703113c52a6ebae6e29fd30d80807e91f9cea6f3c3",
+    "config/postgres_migrations/574_password_success_problem.rollback.sql": "e55e07fe6282c43c67f292e5b634f05eeafe3a67e935d7c046b119feeef54670",
+    "config/postgres_migrations/574_password_success_problem.sql": "234690dc310231ed9d466ad1eb4d87f172276889fc21701f936ca2bb49022f9c",
     "config/postgres_migrations/575_problem_repeat_notifications.rollback.sql": "0edb0d660a9a26342bdc2f8a58ed219b44e6afec4f32c1ca3a190ab6cb2dd910",
     "config/postgres_migrations/575_problem_repeat_notifications.sql": "d7598e542e03eae36c39d2edc746095526e9a247d17c99a6086afce91264553a",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",

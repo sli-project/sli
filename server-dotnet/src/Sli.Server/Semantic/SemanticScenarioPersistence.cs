@@ -213,6 +213,11 @@ internal sealed partial class SemanticProduction
             target = dcEvidence.Text("name");
             source = dcEvidence.Text("host");
         }
+        if (p.PasswordSuccess is { } success)
+        {
+            target = success.Text("account");
+            source = success.Text("source");
+        }
         var campaign = passwordThreshold || rule == "semantic.qw.audit-disabled"
             ? await CampaignFingerprint(session, job, ct) : null;
         if (campaign is not null) fingerprint = campaign;
@@ -279,6 +284,11 @@ internal sealed partial class SemanticProduction
                 if (newRepeatEvents is not null && reference.Text("storage_kind") == "core_event" && linked.Single().Flag("added"))
                     newRepeatEvents.Add(long.Parse(reference.Text("native_id")!, System.Globalization.CultureInfo.InvariantCulture));
             }
+            if (p.PasswordSuccess is not null && !(await session.QueryAsync("""
+                select public.verify_password_success574($1,document_json) as proven
+                from public.semantic_qw_signals where signal_id=$2
+                """, ct, id, p.SourceId)).Single().Flag("proven"))
+                throw new InvalidDataException("password_success_witness_mismatch");
         }
         foreach (var pair in strict)
         {
