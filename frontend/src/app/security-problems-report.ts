@@ -1,4 +1,4 @@
-import { t } from "../i18n";
+import { plural, t } from "../i18n";
 import { EMPTY_VALUE } from "../shared/format";
 import { resolveMessage } from "../i18n/messages";
 import type { SecurityProblemFinding } from "../api/client";
@@ -44,6 +44,17 @@ export function historyNoteLabel(value: string | null | undefined): string {
     return t("security.problems.history.semantic_scenario");
   }
   return String(value ?? "").trim();
+}
+
+export function automaticClosureReason(note: unknown): string {
+  const match = typeof note === "string" ? /^problem_autoclose:([1-9][0-9]{0,2})$/u.exec(note) : null;
+  if (!match || Number(match[1]) > 365) return "";
+  const count = Number(match[1]);
+  const days = plural(count, {
+    one: t("operations.days.one", { count }), few: t("operations.days.few", { count }),
+    many: t("operations.days.many", { count }), other: t("operations.days.other", { count }),
+  });
+  return t("problems.queue.autoClosed", { days });
 }
 
 function actorLabel(value: string | null | undefined): string {

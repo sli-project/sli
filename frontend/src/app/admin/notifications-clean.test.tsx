@@ -10,6 +10,7 @@ const mock = vi.hoisted(() => ({ workspace: vi.fn(), telegram: vi.fn() }));
 vi.mock("../../api/client", async (original) => {
   const actual = await original<typeof import("../../api/client")>();
   return { ...actual, api: { ...actual.api, notificationWorkspace: (...args: unknown[]) => mock.workspace(...args),
+    platformSettings: async () => ({ items: [] }),
     telegramSetup: (...args: unknown[]) => mock.telegram(...args), smtpSetupStatus: async () => ({
       host: "mail.example.test", port: 587, username: "fixture", sender: "sender@example.test", secret_set: true,
       self_user_id: 2, needs_save: false, recipients: [{ user_id: 2, mailbox: "recipient@example.test" }],

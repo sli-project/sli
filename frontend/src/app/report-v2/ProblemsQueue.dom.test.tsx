@@ -322,6 +322,18 @@ it("submits a classified decision and shows who changed state", async () => {
   expect(within(panel).getByText("reviewer")).toBeTruthy();
 });
 
+it("shows the automatic closure reason in the closed problem's decision history", async () => {
+  const closed = { ...problem, status: "closed", status_history: [{
+    id: 7, old_status: "active", new_status: "closed", changed_by: "SLI",
+    changed_at: "2026-11-22T11:55:00Z", note: "problem_autoclose:14",
+  }] };
+  renderQueue(() => page([closed]));
+  await userEvent.click(await screen.findByRole("link", { name: /Password spray/ }));
+  const panel = await problemPage("Password spray · 192.0.2.28 · 12 accounts · 64 attempts");
+  expect(await within(panel).findByText("Closed automatically: no new events for 14 days")).toBeTruthy();
+  expect(within(panel).getByText("SLI")).toBeTruthy();
+});
+
 it("assigns the selected findings to the chosen user", async () => {
   const user = userEvent.setup();
   const decide = vi.spyOn(api, "decideProblems").mockResolvedValue({ status: "ok", changed: 2 });

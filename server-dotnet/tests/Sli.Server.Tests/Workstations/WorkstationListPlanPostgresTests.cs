@@ -404,8 +404,14 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
             alter table event_hot attach partition ws_fleet_volume_hot for values from ('{{lower}} 00:00:00+00') to ('{{upper}} 00:00:00+00');
             insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
                 select event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields from ws_fleet_volume_hot;
+            -- Keep the historical lookup selective even when its day lands in a separate cold month.
+            -- A time-only scan on this station would walk these unrelated launches before finding old.exe.
             insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
-                values(1,@p0-interval '4 days',4688,@p2,@p3,@p4,'{}',
+                select 30000000+n,@p0-interval '4 days'+n*interval '1 second',4688,@p2,@p3,@p4,'{}',
+                    jsonb_build_object('NewProcessName','C:\Program Files\Example\background.exe','ProcessSignatureStatus','signed')
+                from generate_series(1,4096) n;
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                values(1,@p0-interval '4 days'+interval '2 hours',4688,@p2,@p3,@p4,'{}',
                     jsonb_build_object('NewProcessName','D:\Temp\old.exe','ProcessSignatureStatus','signed'));
             select public.advance_hot_processing_retention548(@p0-interval '1 day');
             select * from public.expire_short_storage_partitions342(@p0-interval '1 day',
@@ -440,7 +446,7 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
             Assert.All(coldFirstLookups, node =>
             {
                 output.WriteLine($"First launch at boundary {configuredBoundary:O}: {node.Text("Node Type")} "
-                    + $"{node.Text("Relation Name")}, {Examined(node)} rows, {Blocks(node)} blocks");
+                    + $"{node.Text("Relation Name")} rows={Examined(node)} blocks={Blocks(node)} condition={node.Text("Index Cond")}");
                 AssertBucketSeek(node);
             });
         }

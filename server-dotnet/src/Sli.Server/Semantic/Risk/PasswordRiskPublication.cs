@@ -97,11 +97,13 @@ internal static class PasswordRiskPublication
             insert into public.finding_status_history(finding_id,old_status,new_status,changed_by)
             values(@finding,'closed','repeated','semantic-worker')
             """,ct,("finding",finding));
-        await sql.Execute("""
+        var updated=await sql.Rows("""
             update public.findings set title=@title,severity=case when severity='critical' then severity else @risk end,
-              confidence=greatest(confidence,@confidence),first_seen_utc=least(first_seen_utc,@first),last_seen_utc=greatest(last_seen_utc,@last),
+              confidence=greatest(confidence,@confidence),first_seen_utc=least(first_seen_utc,@first),
+              last_seen_utc=case when last_seen_utc::timestamptz>=@last::timestamptz then last_seen_utc else @last end,
               summary=@explanation,why_it_matters=@explanation,recommended_action='Review the linked evidence and validate the security impact.',
               evidence_count=@count,last_evidence_event_id=@last_event::bigint,updated_at=now() where id=@finding
+            returning status
             """,ct,("title",RiskJson.String(scenario,"title")),("risk",severity),("confidence",RiskJson.Int(scenario,"confidence_score")/100.0),("first",RiskJson.String(scenario,"first_seen_utc")),("last",RiskJson.String(scenario,"last_seen_utc")),("explanation",RiskJson.String(scenario,"explanation")),("count",count),("last_event",evidence[0]["max_event_id"]==null?null:RiskJson.Long(evidence[0],"max_event_id")),("finding",finding));
         await sql.Execute("""
             insert into public.semantic_finding_publications(scenario_id,finding_id,first_job_id,finding_fingerprint,published_evidence_count)
@@ -113,12 +115,14 @@ internal static class PasswordRiskPublication
             insert into public.finding_status_history(finding_id,old_status,new_status,changed_by,note)
             values(@finding,null,'new','semantic-worker','created from enabled semantic scenario')
             """,ct,("finding",finding));
+        string previousStatus = RiskJson.String(findings[0], "status");
+        bool repeated = reopened.Count > 0 || previousStatus == "closed" && RiskJson.String(updated.Single(), "status") == "repeated";
         if(findings[0]["transition_admission"]?.GetValue<bool>()!=true)
             await sql.Rows("select public.enqueue_qw_finding_notifications(@scenario) as enqueued",ct,("scenario",sid));
         else if (findings[0]["resume_admission"]?.GetValue<bool>() == true && ProblemNotification.IsResumption(
-            created.Count > 0, reopened.Count > 0, RiskJson.String(findings[0], "status"), findings[0]["last_seen_utc"]?.ToString(), work.Proposal.At))
+            created.Count > 0, repeated, previousStatus, findings[0]["last_seen_utc"]?.ToString(), work.Proposal.At))
             await sql.Rows("select public.enqueue_problem_notification530(@scenario,@job,true) as enqueued", ct, ("scenario", sid), ("job", work.Lease.Id));
-        else if(ProblemNotification.IsTransition(created.Count>0,reopened.Count>0,RiskJson.String(findings[0],"status"),
+        else if(ProblemNotification.IsTransition(created.Count>0,repeated,previousStatus,
             RiskJson.String(findings[0],"severity"),severity))
             await sql.Rows("select public.enqueue_problem_notification423(@scenario,@job) as enqueued",ct,("scenario",sid),("job",work.Lease.Id));
         await SupersedeFinding(sql,sid,finding,ct);return finding;

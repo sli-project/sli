@@ -10,6 +10,7 @@ internal interface ILifecycleSession : IAsyncDisposable
     Task<JsonObject> ExpirePartitionsAsync(DateTime now, int batch, CancellationToken ct,
         TimeSpan? processingBudget = null, Action<JsonObject>? progress = null);
     Task PruneJournalHoursAsync(DateTime now, CancellationToken ct) => Task.CompletedTask;
+    Task CloseInactiveProblemsAsync(DateTime started, Action<long> progress, CancellationToken ct) => Task.CompletedTask;
     Task PruneAccountCheckRowsAsync(Action<JsonObject, bool> progress, CancellationToken ct);
     Task<bool> TryLockAsync(string name, CancellationToken ct);
     Task EnsureLocksAsync(CancellationToken ct);
@@ -32,6 +33,7 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
     internal const string DatabaseUsageFile = "storage-database-usage.json";
     internal const string DailyIngestFile = "storage-inbox-ingest.json";
     private static readonly TimeSpan DatabaseUsageInterval = TimeSpan.FromHours(6);
+    private const string ProblemAutoCloseRun = "problem-autoclose-last.json";
     JsonObject? progress;
     void ReportProgress(string phase, JsonObject result)
     {
@@ -152,6 +154,9 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
         DateTime nextFullCycle = DateTime.MinValue;
         DateTime nextDatabaseMeasurement = DateTime.MinValue;
         DateTime nextIngestMeasurement = DateTime.MinValue;
+        DateTime nextProblemAutoClose = DateTime.TryParse(files.Read(ProblemAutoCloseRun)?["started_at_utc"]?.ToString(),
+            CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal, out var lastProblemAutoClose)
+            ? lastProblemAutoClose.AddHours(1) : DateTime.MinValue;
         int interval = Math.Min(InboxIntervalSeconds, options.IntervalSeconds);
         await session.HeartbeatAsync("starting", "startup", interval, prior ?? new JsonObject(), ct);
         while (!ct.IsCancellationRequested) {
@@ -176,6 +181,18 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
                 {
                     nextDatabaseMeasurement = started + DatabaseUsageInterval;
                     await CaptureDatabaseUsageAsync(ct);
+                }
+                if (started >= nextProblemAutoClose)
+                {
+                    nextProblemAutoClose = started.AddHours(1);
+                    files.Write(ProblemAutoCloseRun, new JsonObject { ["started_at_utc"] = LifecycleJson.Iso(started) });
+                    var autoClose = new JsonObject { ["problems_closed"] = 0L };
+                    ReportProgress("problem_autoclose", autoClose);
+                    await session.CloseInactiveProblemsAsync(started, count =>
+                    {
+                        autoClose["problems_closed"] = count;
+                        ReportProgress("problem_autoclose", autoClose);
+                    }, ct);
                 }
                 result = await CycleAsync(options, ct, output, inboxOnly);
             }

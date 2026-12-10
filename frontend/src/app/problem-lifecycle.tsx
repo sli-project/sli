@@ -9,6 +9,7 @@ import { useOverlays } from "../design-system";
 import { ProblemCaseActions } from "./problem-case-actions";
 import { ProblemRiskAcceptance } from "./problem-risk-acceptance";
 import { ProblemNotification } from "./problem-notification";
+import { automaticClosureReason } from "./security-problems-report";
 
 type Row = Record<string, unknown>;
 type HistoryEntry = { id: number; changed_at?: string | null; new_status?: string | null; changed_by?: string | null; note?: string | null };
@@ -75,6 +76,10 @@ function historyActor(value: unknown): string {
 }
 
 function historyNote(entry: HistoryEntry): string {
+  if (entry.changed_by === "SLI" && entry.new_status === "closed") {
+    const reason = automaticClosureReason(entry.note);
+    if (reason) return reason;
+  }
   if (entry.note === "risk_acceptance_expired") return t("reports.risk.expired");
   if (entry.note === "risk_acceptance_revoked") return t("reports.risk.revoked");
   if (entry.changed_by === "system" && entry.note === "created from event") return t("reports.problemLifecycle.createdFromEvent");
