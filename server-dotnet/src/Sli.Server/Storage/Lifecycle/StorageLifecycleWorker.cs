@@ -154,7 +154,9 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
         DateTime nextFullCycle = DateTime.MinValue;
         DateTime nextDatabaseMeasurement = DateTime.MinValue;
         DateTime nextIngestMeasurement = DateTime.MinValue;
-        DateTime nextProblemAutoClose = DateTime.TryParse(files.Read(ProblemAutoCloseRun)?["started_at_utc"]?.ToString(),
+        // Older workers recorded attempts, including failures. Resume only from a confirmed sweep.
+        const string successfulSweep = "last_successful_started_at_utc";
+        DateTime nextProblemAutoClose = DateTime.TryParse(files.Read(ProblemAutoCloseRun)?[successfulSweep]?.ToString(),
             CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal, out var lastProblemAutoClose)
             ? lastProblemAutoClose.AddHours(1) : DateTime.MinValue;
         int interval = Math.Min(InboxIntervalSeconds, options.IntervalSeconds);
@@ -168,6 +170,7 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
             using var pulseStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var pulse = PulseAsync(interval, prior ?? new JsonObject(), pulseStop.Token);
             JsonObject result;
+            bool autoCloseIncomplete = false;
             try
             {
                 if (refreshJournalHours is not null)
@@ -184,8 +187,7 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
                 }
                 if (started >= nextProblemAutoClose)
                 {
-                    nextProblemAutoClose = started.AddHours(1);
-                    files.Write(ProblemAutoCloseRun, new JsonObject { ["started_at_utc"] = LifecycleJson.Iso(started) });
+                    autoCloseIncomplete = true;
                     var autoClose = new JsonObject { ["problems_closed"] = 0L };
                     ReportProgress("problem_autoclose", autoClose);
                     await session.CloseInactiveProblemsAsync(started, count =>
@@ -193,6 +195,9 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
                         autoClose["problems_closed"] = count;
                         ReportProgress("problem_autoclose", autoClose);
                     }, ct);
+                    files.Write(ProblemAutoCloseRun, new JsonObject { [successfulSweep] = LifecycleJson.Iso(started) });
+                    nextProblemAutoClose = started.AddHours(1);
+                    autoCloseIncomplete = false;
                 }
                 result = await CycleAsync(options, ct, output, inboxOnly);
             }
@@ -216,6 +221,7 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
             result["result_digest"] = LifecycleJson.Hash(result).ToLowerInvariant();
             files.Write("storage-lifecycle-last.json", result); output((JsonObject)result.DeepClone());
             int wait = status == "partial" ? 0 : status == "blocked" ? 300 : interval;
+            if (autoCloseIncomplete) wait = Math.Min(wait, 300);
             // Queue-only cycles must also wake for the next full cycle when it falls between polls.
             if (nextFullCycle > ended) wait = Math.Min(wait, (int)Math.Ceiling((nextFullCycle - ended).TotalSeconds));
             await session.HeartbeatAsync(status == "ok" ? result["warning_reason"] is null ? "idle" : "warning" : status,

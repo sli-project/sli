@@ -270,6 +270,100 @@ def postgres(tmp_path):
         yield query
 
 
+def test_native_571_upgrade_restores_problem_auto_close(tmp_path, postgres):
+    from deploy.linux import native_pg_migrate as subject
+    from scripts.maintenance import existing_postgres_bootstrap as bootstrap
+
+    def execute(body, *, database="sli", user="postgres"):
+        result = postgres(body, database=database, user=user)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    migrations = bootstrap.forward_migration_inventory(ROOT / "config/postgres_migrations")
+    baseline = bootstrap.load_baseline(ROOT / "config/postgres_baseline", migrations)
+    rendered = bootstrap.render_baseline_schema(baseline, "example.test", tmp_path / "baseline.sql",
+                                                seed_report_domain=False)
+    execute("""
+        create role sli_migration login noinherit;
+        create role adlog_user login noinherit;
+        create database sli owner sli_migration;
+    """, database="postgres")
+    linux = ROOT / "deploy/linux"
+    grants = (linux / "runtime_grants.sql").read_text(encoding="utf-8")
+    execute("\n".join(("begin;", baseline.roles_path.read_text(encoding="utf-8"),
+                       rendered.read_text(encoding="utf-8"), grants,
+                       (linux / "default_semantic_policy.sql").read_text(encoding="utf-8"), "commit;")))
+    execute("\n".join("discard all;\n" + item.path.read_text(encoding="utf-8") for item in migrations
+                      if baseline.version < item.version <= 570))
+    execute(grants)
+
+    release = tmp_path / "release"
+    (release / "config/postgres_migrations").mkdir(parents=True)
+    (release / "deploy/linux").mkdir(parents=True)
+    shutil.copyfile(ROOT / "config/postgres_schema_v8.sql", release / "config/postgres_schema_v8.sql")
+    for item in migrations:
+        if item.version <= 571:
+            shutil.copyfile(item.path, release / "config/postgres_migrations" / item.path.name)
+    manifest = release / "deploy/linux/native_pg_ledger.json"
+    manifest.write_text(json.dumps(inventory.build_manifest(release)))
+    # Use the production package SQL, including its session-wide SET ROLE wrapper.
+    execute(subject.upgrade_sql(release))
+    assert execute("select max(version) from public.schema_migrations;") == "571"
+    execute("""
+        create role fixture_lifecycle login noinherit;
+        grant adlog_storage_lifecycle_worker to fixture_lifecycle;
+        insert into public.findings(fingerprint,rule_code,title,status,severity,last_seen_utc)
+        values ('synthetic:inactive','synthetic.rule','Inactive fixture','new','high',(now()-interval '15 days')::text),
+               ('synthetic:current','synthetic.rule','Current fixture','new','high',now()::text);
+    """)
+    finding = execute("select id from public.findings where fingerprint='synthetic:inactive';")
+    sweep = "set role adlog_storage_lifecycle_worker; select closed_count from public.close_inactive_problems571(0,now());"
+    denied = postgres("\\set VERBOSITY verbose\n" + sweep, database="sli", user="fixture_lifecycle")
+    assert denied.returncode != 0 and "42501: permission denied for table findings" in denied.stderr
+
+    for path in (ROOT / "config/postgres_migrations").glob("572_problem_autoclose_grants*.sql"):
+        shutil.copyfile(path, release / "config/postgres_migrations" / path.name)
+    manifest.write_text(json.dumps(inventory.build_manifest(release)))
+    execute(subject.upgrade_sql(release))
+    assert execute("select name from public.schema_migrations where version=572 and sha256 is not null;") == (
+        "problem_autoclose_grants"
+    )
+    assert execute(sweep, user="fixture_lifecycle") == "1"
+    assert execute("""
+        select f.id,f.status,q.status,q.status_reason,h.changed_by
+        from public.findings f join public.problem_queue_rows q using(id)
+        join public.finding_status_history h on h.finding_id=f.id and h.new_status='closed'
+        where f.fingerprint='synthetic:inactive' and h.note=f.status_reason;
+    """) == f"{finding}|closed|closed|problem_autoclose:14|SLI"
+    assert execute("select status from public.findings where fingerprint='synthetic:current';") == "new"
+    execute("""
+        set role adlog_semantic_worker;
+        insert into public.findings(fingerprint,rule_code,title,status,severity,last_seen_utc)
+        values ('synthetic:inactive','synthetic.rule','Inactive fixture','new','high',now()::text)
+        on conflict(fingerprint) do update set last_seen_utc=excluded.last_seen_utc;
+    """)
+    assert execute("""
+        select f.id,f.status,q.status,f.closed_at is null,f.status_reason is null
+        from public.findings f join public.problem_queue_rows q using(id)
+        where f.fingerprint='synthetic:inactive';
+    """) == f"{finding}|repeated|repeated|t|t"
+    rollback = release / "config/postgres_migrations/572_problem_autoclose_grants.rollback.sql"
+    execute(rollback.read_text(encoding="utf-8"))
+    assert execute("select max(version) from public.schema_migrations;") == "571"
+    assert execute("""
+        select has_column_privilege('adlog_storage_owner','public.findings','status_reason','UPDATE'),
+               has_column_privilege('adlog_storage_owner','public.finding_status_history','finding_id','SELECT'),
+               has_column_privilege('adlog_storage_owner','public.finding_status_history','note','SELECT');
+    """) == "f|f|f"
+
+    # A grant that predates 572 must survive its rollback.
+    execute("set role sli_migration; grant select(note) on public.finding_status_history to adlog_storage_owner;")
+    execute(subject.upgrade_sql(release))
+    execute(rollback.read_text(encoding="utf-8"))
+    assert execute("select has_column_privilege('adlog_storage_owner',"
+                   "'public.finding_status_history','note','SELECT');") == "t"
+
+
 def test_native_407_upgrade_uses_index_to_copy_exact_finding_evidence(tmp_path, postgres):
     from deploy.linux import native_pg_migrate as subject
     from scripts.maintenance import existing_postgres_bootstrap as bootstrap

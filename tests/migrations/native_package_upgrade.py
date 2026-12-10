@@ -48,7 +48,7 @@ def seed(connection, *, exercise_backfill):
     """)
 
 
-def verify_acl(connection):
+def verify_acl(connection, *, autoclose_granted):
     assert connection.execute("""
         select c.relname, pg_get_userbyid(c.relowner)
         from pg_class c where c.oid in ('public.findings'::regclass,'public.finding_status_history'::regclass)
@@ -56,7 +56,7 @@ def verify_acl(connection):
     """).fetchall() == [("finding_status_history", "sli_migration"), ("findings", "sli_migration")]
     assert connection.execute("""
         select has_column_privilege('adlog_storage_owner','public.findings','status_reason','UPDATE')
-    """).fetchone() == (False,)
+    """).fetchone() == (autoclose_granted,)
 
 
 def verify_backfill(connection):
@@ -316,14 +316,14 @@ os.execve(sys.executable, [sys.executable, '-B', '-m', 'deploy.linux.entrypoint'
                 previous_version,
             )
             verify_ledger(connection, previous)
-            verify_acl(connection)
+            verify_acl(connection, autoclose_granted=False)
             if previous_version == 442:
                 verify_postgres_drain(connection, credentials)
             exercise_backfill = previous_version < 421
             seed(connection, exercise_backfill=exercise_backfill)
             native_pg_migrate.migrate(ROOT)
             verify_ledger(connection, ROOT)
-            verify_acl(connection)
+            verify_acl(connection, autoclose_granted=True)
             if exercise_backfill:
                 verify_backfill(connection)
             verify_problem_queue(connection, exercise_backfill=exercise_backfill)
