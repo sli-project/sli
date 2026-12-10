@@ -669,8 +669,12 @@ def test_package_prepare_handles_health_and_foreign_locks(preparation, tmp_path,
     info = lock.stat()
     monkeypatch.setattr(host, 'ADMINISTRATIVE_LOCK', lock, raising=False)
     monkeypatch.setattr(host, 'ROOT_UID', info.st_uid)
-    monkeypatch.setattr(host.os, 'O_NOFOLLOW', getattr(os, 'O_NOFOLLOW', 0), raising=False)
-    monkeypatch.setattr(host.os, 'fstat', lambda fd: SimpleNamespace(st_uid=info.st_uid, st_mode=stat.S_IFREG | 0o600))
+    # Emulate POSIX lock metadata without replacing fstat for other files.
+    monkeypatch.setattr(host, 'os', SimpleNamespace(
+        O_CREAT=os.O_CREAT, O_RDWR=os.O_RDWR, O_NOFOLLOW=getattr(os, 'O_NOFOLLOW', 0),
+        open=os.open, close=os.close, getpid=os.getpid,
+        fstat=lambda fd: SimpleNamespace(st_uid=info.st_uid, st_mode=stat.S_IFREG | 0o600),
+    ))
     attempts = iter((False, False, True))
     process = tmp_path / 'proc/123'
     process.mkdir(parents=True)
