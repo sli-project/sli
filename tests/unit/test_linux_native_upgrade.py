@@ -56,7 +56,8 @@ def operation(tmp_path, monkeypatch):
     monkeypatch.setattr(native, 'DRILLS', tmp_path)
     monkeypatch.setattr(install, 'trusted', lambda path: path.read_bytes())
     monkeypatch.setattr(runtime, 'trusted', lambda path: path.read_bytes())
-    monkeypatch.setattr(upgrade, 'preflight', lambda: (Path('/accepted/old'), recovery))
+    monkeypatch.setattr(upgrade, 'preflight', lambda **kw: (Path('/accepted/old'), recovery))
+    monkeypatch.setattr(upgrade, 'pause_administration', lambda restore: None)
     monkeypatch.setattr(install, 'wait_health', lambda: None)
     monkeypatch.setattr(backup, 'size_bytes', lambda path: 1)
     monkeypatch.setattr(upgrade.shutil, 'disk_usage', lambda path: SimpleNamespace(free=100 * 1024**3))
@@ -949,7 +950,7 @@ def test_reconcile_reenters_previous_committed_package_and_validates_handoff(rec
                     pytest.fail('reconcile must hold the operation lock for readback')
             checked.add(argv[-1])
             version = a.rejected if failure == 'dotnet' and argv[-1] == 'sli-server-dotnet' else a.previous
-            return SimpleNamespace(stdout='install ok installed\t' + version)
+            return SimpleNamespace(returncode=0, stdout='install ok installed\t' + version)
         assert argv[0] == 'systemctl'
         return SimpleNamespace(returncode=0)
 

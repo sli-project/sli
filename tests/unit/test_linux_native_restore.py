@@ -15,6 +15,25 @@ from deploy.linux import native_restore as restore, sli_secrets
 from deploy.linux.sli_core.ca import IssuingCA
 
 
+def test_rollback_uses_complete_cached_kit_or_exact_repository_versions(tmp_path, monkeypatch):
+    packages = ('sli', 'sli-host', 'sli-rollback-hold', 'sli-server-dotnet')
+    version = '1.0-1~deb13'
+    archives = {name: tmp_path / f'{name}_{version}_amd64.deb' for name in packages}
+    monkeypatch.setattr(restore, 'APT_ARCHIVES', tmp_path)
+    monkeypatch.setattr(restore.install, 'trusted_path', lambda path: path)
+
+    def metadata(argv):
+        name = Path(argv[2]).name.split('_')[0]
+        return f'Package: {name}\nVersion: {version}\nArchitecture: amd64\n'.encode()
+
+    monkeypatch.setattr(restore.native, 'command', metadata)
+    for path in list(archives.values())[:-1]:
+        path.touch()
+    assert restore.rollback_packages(version, None) == {name: f'{name}={version}' for name in packages}
+    archives['sli-server-dotnet'].touch()
+    assert restore.rollback_packages(version, None) == {name: str(path) for name, path in archives.items()}
+
+
 def issuing_ca(material):
     return IssuingCA(x509.load_pem_x509_certificate(material['agent_root_certificate']),
                      x509.load_pem_x509_certificate(material['agent_issuer_certificate']),

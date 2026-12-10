@@ -117,6 +117,7 @@ FAILURE_MESSAGES = {
     'linux_restore_invalid_postgres_database_acl': 'The checkpoint has no readable PostgreSQL database privileges.',
     'linux_restore_postgres_database_acl_failed': 'PostgreSQL did not restore the checkpoint database privileges.',
     'native_upgrade_package_recovery_failed': 'The interrupted package state could not be finalized; check package manager diagnostics and retry resume-package.',
+    'native_upgrade_package_install_failed': 'APT failed to install the candidate packages. Fix the reported APT error and rerun bash ./install-beta-kit.',
     'native_upgrade_service_failed': 'The upgrade service failed; inspect journalctl -u sli-upgrade-* and resume the transaction.',
 }
 
@@ -309,15 +310,20 @@ def runtime_inventory(root, sealed=None):
 
 
 @contextmanager
-def operation_lock(root):
+def operation_lock(root, *, wait=False, name='.backup.lock'):
     import fcntl
 
-    descriptor = os.open(root / '.backup.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    descriptor = os.open(root / name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError('native_upgrade_operation_busy') from None
+        if wait:
+            from deploy.linux.native_host import acquire_administrative_flock
+
+            acquire_administrative_flock(descriptor, wait=True, busy='native_upgrade_operation_busy')
+        else:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError('native_upgrade_operation_busy') from None
         yield
     finally:
         os.close(descriptor)
@@ -546,10 +552,20 @@ def remember_backup_schedule(journal):
     return journal.value['backup_schedule']
 
 
-def preflight():
+def pause_administration(restore):
+    from deploy.linux import native_install as install
+
+    units = ('sli-health.timer', 'sli-backup-settings.service')
+    active = [unit for unit in units if unit_state(unit).get('ActiveState') in {'active', 'activating'}]
+    if active:
+        restore.callback(install.command, ['systemctl', 'start', *active])
+    stop_units(units)
+
+
+def preflight(*, wait=False):
     from deploy.linux import native_host as host, native_runtime as runtime, native_install as install, native_backup as native
 
-    with host.administrative_lock():
+    with host.administrative_lock(wait=True) if wait else host.administrative_lock():
         host.Host().receipt()
         host.validate_identity()
         root, manifest, manifest_digest = runtime.release()
@@ -769,12 +785,14 @@ def prepare(candidate, transaction, *, target_version=None, previous_version=Non
     if run_service('prepare', transaction, arguments):
         return Journal(TRANSACTIONS / transaction).value
     path = TRANSACTIONS / transaction
-    # The same lock is used by capture, pruning and restore. Never hold the short
-    # host readiness lock while restoring a disposable drill.
-    with operation_lock(native.ROOT):
+    # Backup settings and TLS take the operation lock before the host lock.
+    # Preserve that order and let any in-flight operation finish first.
+    with operation_lock(native.ROOT, wait=True), ExitStack() as restore_admin:
         native.cleanup_drills()
         cleanup_checkpoints()
-        root, recovery = preflight()
+        if not reuse_existing:
+            pause_administration(restore_admin)
+        root, recovery = preflight(wait=True)
         require(root.name != candidate, 'native_upgrade_same_release')
         if not path.exists():
             runtime.no_transaction()
@@ -822,6 +840,7 @@ def prepare(candidate, transaction, *, target_version=None, previous_version=Non
                 'native_upgrade_intent_mismatch')
         require(value['status'] in {'preflight', 'fenced', 'checkpoint_verified'}, 'native_upgrade_recovery_required')
         failure_phase = 'native_upgrade_fence_failed'
+        restore_admin.pop_all()  # From this point the journal owns service recovery.
         try:
             with install.setup_deadline():
                 remember_backup_schedule(journal)
@@ -1034,6 +1053,14 @@ def package_transaction(version):
     return journal
 
 
+def package_reconciled(journal):
+    from deploy.linux import native_runtime as runtime
+
+    result = runtime.document(journal.path / 'result.json')
+    return (journal.value.get('services_restored') is True and result.get('status') == 'rolled_back'
+            and result.get('terminal') is True and result.get('package_reconciliation_required') is False)
+
+
 def purge_old_release_packages(version):
     """Prune immutable payloads after the kit's APT transaction has exited."""
     packages = []
@@ -1114,14 +1141,13 @@ def pending_package_recovery(version):
     return journal if newer.returncode == 0 else None
 
 
-def run_package_recovery(package, version, journal):
+def run_kit_coordinator(package, version, old, action, *arguments):
     from deploy.linux import native_install as install
 
-    old, manifest, manifest_digest = install.inventory(journal.value['previous'])
+    old, manifest, manifest_digest = install.inventory(old)
     seal = install.trusted(RECOVERY / old.name / 'recovery.json')
     saved = json.loads(seal)
-    require(hashlib.sha256(seal).hexdigest() == journal.value['recovery_sha256']
-            and saved.get('python') == manifest['python'] and saved.get('manifest_sha256') == manifest_digest,
+    require(saved.get('python') == manifest['python'] and saved.get('manifest_sha256') == manifest_digest,
             'native_upgrade_recovery_mismatch')
     metadata = subprocess.run(['/usr/bin/dpkg-deb', '--showformat=${Package}\n${Version}\n', '--show', str(package)],
                               check=True, capture_output=True, text=True, timeout=10).stdout.splitlines()
@@ -1135,10 +1161,48 @@ def run_package_recovery(package, version, journal):
         root = Path(staging) / 'opt/sli/releases' / release
         require(package_metadata(root)['version'] == version, 'native_upgrade_package_mismatch')
         script = install.trusted_path(root / 'deploy/linux/native_upgrade.py')
-        result = subprocess.run([manifest['python'], '-I', '-B', str(script),
-                                 'finish-package-recovery', version, journal.path.name],
-                                env=install.environment(), check=False)
-        require(result.returncode == 0, 'native_upgrade_recovery_pending')
+        return subprocess.run([manifest['python'], '-I', '-B', str(script), action, version, *arguments],
+                              env=install.environment(), check=False).returncode
+
+
+def run_package_recovery(package, version, journal):
+    old = journal.value['previous']
+    require(digest(RECOVERY / old / 'recovery.json') == journal.value['recovery_sha256'],
+            'native_upgrade_recovery_mismatch')
+    result = run_kit_coordinator(package, version, old, 'finish-package-recovery', journal.path.name)
+    require(result == 0, 'native_upgrade_recovery_pending')
+
+
+def install_kit_upgrade(version, package, *packages):
+    from deploy.linux import native_preinstall, native_runtime as runtime
+
+    require(re.fullmatch(r'[0-9][a-zA-Z0-9.+~]*-[0-9]+~deb13', version), 'native_upgrade_package_invalid')
+    require(packages and package in packages
+            and all(re.fullmatch(r'\./[A-Za-z0-9][A-Za-z0-9.+_~-]*\.deb', name) for name in packages),
+            'native_upgrade_package_invalid')
+    with operation_lock(Path('/run'), name='sli-beta-kit.lock'):
+        old = runtime.release()[0] if native_preinstall.recovery_required() else None
+        upgrading = old is not None and package_metadata(old)['version'] != version
+        status = 1
+        try:
+            if upgrading:
+                status = run_kit_coordinator(Path(package), version, old.name, 'prepare-package')
+                if status:
+                    return status
+            status = 1  # Preserve recovery when launching APT raises an exception.
+            status = subprocess.run(
+                ['/usr/bin/apt-get', '--assume-yes', '-o', 'APT::Get::allow-Downgrades=false',
+                 '-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold',
+                 'install', '--no-remove', '--fix-broken', *packages], check=False,
+                env=dict(os.environ, DEBIAN_FRONTEND='noninteractive')).returncode
+            return status
+        finally:
+            if status and upgrading:
+                journal = latest_package_transaction(version)
+                if journal is not None and journal.value['previous'] == old.name:
+                    recovery = run_kit_coordinator(Path(package), version, old.name, 'recover-package-install')
+                    if recovery == 0:
+                        print('Correct the reported error and retry with bash ./install-beta-kit.', file=sys.stderr)
 
 
 def check_package_space(version, package=None):
@@ -1181,6 +1245,8 @@ def prepare_package(version):
         if journal.value['status'] == 'aborted_before_checkpoint':
             if not journal.value.get('services_restored'):
                 resume_package(version)
+        elif journal.value['status'] == 'rolled_back' and package_reconciled(journal):
+            pass  # The kit restored the previous packages. Start a fresh attempt.
         elif journal.value['status'] != 'committed':
             require(journal.value['status'] == 'checkpoint_verified' and journal.value['step'] == 'after',
                     'native_upgrade_reconciliation_required')
@@ -1740,6 +1806,7 @@ def recover_compatible(journal):
     require(journal.value['status'] != 'committed'
             and not any(event['phase'] == 'committed' for event in journal.value.get('events', [])),
             'native_upgrade_committed_no_rollback')
+    prepared_only = journal.value['status'] == 'checkpoint_verified'
     remember_backup_schedule(journal)
     if not journal.value.get('recovery_in_progress'):
         reason = failure_code(RuntimeError(journal.value.get('failure_reason_code', '')))
@@ -1758,7 +1825,10 @@ def recover_compatible(journal):
         restore_checkpoint(journal)
         journal.value['checkpoint_restored'] = True
         journal.write()
-    switch(root, manifest, manifest_digest, recovery / 'installed.json')
+    if prepared_only:
+        require(runtime.release()[0] == root, 'native_upgrade_intent_mismatch')
+    else:
+        switch(root, manifest, manifest_digest, recovery / 'installed.json')
     restore_helpers(recovery, bool(journal.value.get('reuse_existing')))
     # Restore the saved vendor definitions. Local overrides were never changed.
     for path in (recovery / 'units').iterdir():
@@ -1920,7 +1990,42 @@ def _configure_package(journal, release):
         activate(journal, install.inventory(release))
 
 
-def reconcile(version):
+def recover_package_install(version):
+    """The kit calls this after APT has released its package manager locks."""
+    from deploy.linux import native_backup as native, native_runtime as runtime
+
+    with operation_lock(native.ROOT):
+        journal = latest_package_transaction(version)
+        if (journal is None or journal.value['status'] == 'committed'
+                or any(event['phase'] == 'committed' for event in journal.value.get('events', []))):
+            return
+        if journal.value['status'] == 'aborted_before_checkpoint':
+            if not journal.value.get('services_restored'):
+                require(runtime.release()[0].name == journal.value['previous'], 'native_upgrade_intent_mismatch')
+                restart_aborted_prepare(journal)
+            return
+        if journal.value['status'] != 'rolled_back':
+            if 'failure_reason_code' not in journal.value:
+                record_failure(journal, RuntimeError('native_upgrade_package_install_failed'))
+            recover_compatible(journal)
+        elif package_reconciled(journal):
+            return
+        elif not journal.value.get('services_restored'):
+            finish_rollback(journal)
+    try:
+        reconcile(version, after_failed_apt=True)
+    except Exception:
+        # Downgrading partially unpacked packages may itself stop the .NET
+        # target. Recheck it even when package reconciliation failed.
+        with operation_lock(native.ROOT):
+            current = package_transaction(version)
+            require(current.path == journal.path and runtime.release()[0].name == current.value['previous'],
+                    'native_upgrade_reconciliation_required')
+            finish_rollback(current)
+        raise
+
+
+def reconcile(version, *, after_failed_apt=False):
     """Operator command after APT exits; never called by maintainer scripts."""
     from deploy.linux import native_install as install, native_runtime as runtime, native_backup as native
     from deploy.linux.native_restore import rollback_packages
@@ -1940,17 +2045,30 @@ def reconcile(version):
         result_path = journal.path / 'result.json'
         result = install.trusted(result_path)
 
+        def installed(name):
+            value = subprocess.run(['dpkg-query', '-W', '-f=${Status}\t${Version}', name],
+                                   capture_output=True, text=True, check=False, timeout=10)
+            return value.returncode == 0 and value.stdout == 'install ok installed\t' + previous
+
         # Serialize operator actions with the setup lock. dpkg and APT's
         # maintainer scripts need to take the canonical operation lock themselves.
         operation.close()
         # dpkg must merge its interrupted write journal before APT will run.
         # The rejected candidate's postinst deliberately returns 1 at rolled_back;
         # it cannot replay SQL. Fatal dpkg errors must stop before starting APT.
-        repaired = subprocess.run(['dpkg', '--configure', 'sli'], capture_output=True, check=False, timeout=1200)
-        require(repaired.returncode in {0, 1}, 'native_upgrade_package_recovery_failed')
         try:
-            install.command(['apt-get', '-y', '--allow-downgrades', '--no-remove', 'install',
-                             *packages.values()], timeout=1200)
+            dpkg_options = ['--force-confdef', '--force-confold'] if after_failed_apt else []
+            dpkg_target = '--pending' if after_failed_apt else 'sli'
+            repaired = subprocess.run(['dpkg', *dpkg_options, '--configure', dpkg_target],
+                                      env=dict(os.environ, DEBIAN_FRONTEND='noninteractive') if after_failed_apt else None,
+                                      capture_output=True, check=False, timeout=1200)
+            require(repaired.returncode in {0, 1}, 'native_upgrade_package_recovery_failed')
+            if not (after_failed_apt and repaired.returncode == 0 and all(installed(name) for name in packages)):
+                options = ['--fix-broken', '-o', 'Dpkg::Options::=--force-confdef',
+                           '-o', 'Dpkg::Options::=--force-confold'] if after_failed_apt else []
+                env = dict(install.environment(), DEBIAN_FRONTEND='noninteractive') if after_failed_apt else None
+                install.command(['apt-get', '-y', '--allow-downgrades', '--no-remove', *options,
+                                 'install', *packages.values()], timeout=1200, env=env)
         finally:
             operation.enter_context(operation_lock(native.ROOT))
             current = package_transaction(version)
@@ -1960,11 +2078,11 @@ def reconcile(version):
             require(root == accepted and current_digest == manifest_digest, 'native_upgrade_registry_mismatch')
             require(package_metadata(root)['version'] == previous, 'native_upgrade_package_mismatch')
             install.undo_legacy_backup_enable(schedule)
-        for name in packages:
-            value = subprocess.run(['dpkg-query', '-W', '-f=${Status}\t${Version}', name],
-                                   capture_output=True, text=True, check=True, timeout=10).stdout
-            require(value == 'install ok installed\t' + previous, 'native_upgrade_package_mismatch')
-        install.wait_health()
+        require(all(installed(name) for name in packages), 'native_upgrade_package_mismatch')
+        if after_failed_apt:
+            finish_rollback(current)  # Package scripts may have stopped the restored units.
+        else:
+            install.wait_health()
         publish(current, 'rolled_back', accepted_release=accepted.name,
                 package_reconciliation_required=False, services_restored=True)
 
@@ -2066,7 +2184,8 @@ def launch(candidate, transaction, *, action='prepare', arguments=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('launch', 'prepare', 'dispatch', 'check-package-space',
-                                         'finish-package-recovery',
+                                         'finish-package-recovery', 'install-kit-upgrade',
+                                         'recover-package-install',
                                          'prepare-package', 'check-package',
                                          'configure-package', 'reconcile', 'resume-package', 'reuse-existing',
                                          'check-reuse', 'rollback', 'purge-old-release-packages'))
@@ -2095,6 +2214,8 @@ def main(argv=None):
             if args.action == 'check-package-space':
                 check_package_space(*args.arguments)
                 return 0
+            if args.action == 'install-kit-upgrade':
+                return install_kit_upgrade(*args.arguments)
             if args.action == 'finish-package-recovery':
                 finish_package_recovery(*args.arguments)
                 return 0
@@ -2127,6 +2248,7 @@ def main(argv=None):
                 options['reuse_existing'] = True
             {'prepare': prepare, 'prepare-package': prepare_package, 'check-package': check_package,
              'configure-package': configure_package, 'reconcile': reconcile,
+             'recover-package-install': recover_package_install,
              'resume-package': resume_package, 'reuse-existing': reuse_existing}[args.action](*args.arguments, **options)
     except Exception as error:  # noqa: BLE001 - allowlisted diagnostics only; no private exception text
         code = failure_code(error)

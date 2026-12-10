@@ -19,6 +19,7 @@ from deploy.linux.update_checkpoint import snapshot
 
 NOTIFICATION_FILES = frozenset({'telegram.json', 'smtp.json', 'smtp.ready',
                                 'notification_telegram_token', 'notification_smtp_password'})
+APT_ARCHIVES = Path('/var/cache/apt/archives')
 
 
 def private_source(source):
@@ -313,11 +314,15 @@ def rollback_packages(version, kit):
                    'native_upgrade_package_invalid')
     packages = ('sli', 'sli-host', 'sli-rollback-hold', 'sli-server-dotnet')
     if kit is None:
-        return {package: f'{package}={version}' for package in packages}
-    kit = kit.absolute()
-    native.require(kit.is_dir() and kit.resolve() == kit, 'native_upgrade_previous_packages_unavailable')
+        paths = [APT_ARCHIVES / f'{name}_{version}_amd64.deb' for name in packages]
+        if not all(path.is_file() for path in paths):
+            return {package: f'{package}={version}' for package in packages}
+    else:
+        kit = kit.absolute()
+        native.require(kit.is_dir() and kit.resolve() == kit, 'native_upgrade_previous_packages_unavailable')
+        paths = kit.glob('*.deb')
     matches = {}
-    for path in kit.glob('*.deb'):
+    for path in paths:
         install.trusted_path(path)
         metadata = native.command(['dpkg-deb', '-f', str(path), 'Package', 'Version', 'Architecture']).decode()
         fields = dict(line.split(': ', 1) for line in metadata.splitlines() if ': ' in line)

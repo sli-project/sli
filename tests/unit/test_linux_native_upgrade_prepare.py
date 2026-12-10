@@ -12,7 +12,7 @@ import pytest
 
 from deploy.linux import backup, native_backup as native, native_install as install
 from deploy.linux import native_package, native_preinstall as preinstall, native_runtime as runtime, native_upgrade as upgrade
-from deploy.linux import native_pg_migrate, operation_wait
+from deploy.linux import native_host as host, native_pg_migrate, operation_wait
 
 VERSION = '2.0-1~deb13'
 TX = 'a' * 32
@@ -20,6 +20,7 @@ READ_BACKUP_SCHEDULE = install.backup_schedule
 START_CHECKED = upgrade.start_checked
 FENCE = upgrade.fence
 STOP_APPLICATION = upgrade.stop_application
+PAUSE_ADMINISTRATION = upgrade.pause_administration
 
 
 def make_integrity_receipt(journal):
@@ -627,12 +628,13 @@ def preparation(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, 'STATE', tmp_path / 'state')
     monkeypatch.setattr(runtime, 'release', lambda: (Path('/accepted/old'), {}, 'digest'))
     monkeypatch.setattr(upgrade, 'package_metadata', lambda root: {'version': '1.0-1~deb13'})
-    monkeypatch.setattr(upgrade, 'preflight', lambda: (Path('/accepted/old'), recovery))
-    monkeypatch.setattr(upgrade, 'operation_lock', lambda root: nullcontext())
+    monkeypatch.setattr(upgrade, 'preflight', lambda **kw: (Path('/accepted/old'), recovery))
+    monkeypatch.setattr(upgrade, 'operation_lock', lambda root, **kw: nullcontext())
+    monkeypatch.setattr(upgrade, 'pause_administration', lambda restore: None)
     monkeypatch.setattr(upgrade, 'sync_tree', lambda root: None)
     monkeypatch.setattr(upgrade, 'os', SimpleNamespace(O_RDONLY=0, O_DIRECTORY=0, open=lambda *a: 99,
                                                      fsync=lambda fd: None, close=lambda fd: None,
-                                                     geteuid=lambda: 0, umask=lambda mode: None))
+                                                     geteuid=lambda: 0, umask=lambda mode: None, environ=os.environ))
     monkeypatch.setattr(upgrade, 'ensure_directory', lambda path, *a, **kw: path.mkdir(
         parents=True, exist_ok=kw.get('exist_ok', True)))
     monkeypatch.setattr(install, 'atomic', atomic)
@@ -658,6 +660,127 @@ def preparation(tmp_path, monkeypatch):
 
 def fail_fence():
     raise runtime.RuntimeErrorCode('native_writers_still_running')
+
+
+@pytest.mark.parametrize('sli_owner', [True, False])
+def test_package_prepare_handles_health_and_foreign_locks(preparation, tmp_path, monkeypatch, capsys, sli_owner):
+    lock = tmp_path / 'host.lock'
+    lock.touch(mode=0o600)
+    info = lock.stat()
+    monkeypatch.setattr(host, 'ADMINISTRATIVE_LOCK', lock, raising=False)
+    monkeypatch.setattr(host, 'ROOT_UID', info.st_uid)
+    monkeypatch.setattr(host.os, 'O_NOFOLLOW', getattr(os, 'O_NOFOLLOW', 0), raising=False)
+    monkeypatch.setattr(host.os, 'fstat', lambda fd: SimpleNamespace(st_uid=info.st_uid, st_mode=stat.S_IFREG | 0o600))
+    attempts = iter((False, False, True))
+    process = tmp_path / 'proc/123'
+    process.mkdir(parents=True)
+    argv = (b'/opt/sli/runtimes/beta-fixture/bin/python3.14\0-B\0-m\0deploy.linux.native_runtime\0health\0'
+            if sli_owner else b'/usr/bin/flock\0/run/sli-native-host.lock\0')
+    (process / 'cmdline').write_bytes(argv)
+    monkeypatch.setattr(host, 'PROC', process.parent)
+
+    def flock(fd, mode):
+        if not next(attempts):
+            raise BlockingIOError
+
+    monkeypatch.setattr(host, 'fcntl', SimpleNamespace(flock=flock, LOCK_EX=2, LOCK_NB=4))
+    monkeypatch.setattr(host, 'flock_owner', lambda info: 123, raising=False)
+    monkeypatch.setattr(host.time, 'sleep', lambda seconds: preparation.events.append('wait'))
+    original = upgrade.preflight
+
+    def preflight(*, wait=False):
+        with host.administrative_lock(wait=wait):
+            preparation.events.append('lock-acquired')
+            return original()
+
+    monkeypatch.setattr(upgrade, 'preflight', preflight)
+    monkeypatch.setattr(upgrade, 'pause_administration', PAUSE_ADMINISTRATION)
+    monkeypatch.setattr(upgrade, 'unit_state', lambda unit: {'LoadState': 'loaded', 'ActiveState': 'active'})
+    monkeypatch.setattr(upgrade, 'stop_units', lambda units: preparation.events.append(('stop', units)))
+    if not sli_owner:
+        with pytest.raises(host.HostError, match='^native_host_busy$'):
+            upgrade.prepare_package(VERSION)
+        assert preparation.events == [
+            ('stop', ('sli-health.timer', 'sli-backup-settings.service')),
+            ['systemctl', 'start', 'sli-health.timer', 'sli-backup-settings.service'],
+        ]
+        assert not list(preparation.transactions.iterdir())
+        return
+    upgrade.prepare_package(VERSION)
+    assert preparation.events[:4] == [
+        ('stop', ('sli-health.timer', 'sli-backup-settings.service')), 'wait', 'wait', 'lock-acquired',
+    ]
+    assert 'PID 123' in capsys.readouterr().out
+    assert upgrade.package_transaction(VERSION).value['status'] == 'checkpoint_verified'
+
+
+def test_failed_kit_apt_restores_previous_runtime_and_configures_packages(reuse_transaction, monkeypatch):
+    from deploy.linux import native_setup
+
+    tx = reuse_transaction
+    monkeypatch.setattr(install, 'wait_health', lambda: None)
+    monkeypatch.setattr(native_setup, 'setup_lock', nullcontext)
+    upgrade.prepare_package(VERSION)
+    previous = runtime.release()[0]
+    packages = dict.fromkeys(('sli', 'sli-host', 'sli-rollback-hold', 'sli-server-dotnet'),
+                             ('install ok unpacked', VERSION))
+
+    def run(argv, **kwargs):
+        if argv[0] == 'dpkg-query':
+            return SimpleNamespace(returncode=0, stdout='\t'.join(packages[argv[-1]]))
+        assert argv == ['dpkg', '--force-confdef', '--force-confold', '--configure', '--pending']
+        assert kwargs['env']['DEBIAN_FRONTEND'] == 'noninteractive'
+        return SimpleNamespace(returncode=1)
+
+    def command(argv, **kwargs):
+        tx.events.append(argv)
+        if argv[0] == 'apt-get':
+            assert runtime.release()[0] == previous
+            assert upgrade.package_transaction(VERSION).value['services_restored'] is True
+            assert '--fix-broken' in argv
+            for name, version in (arg.split('=') for arg in argv[argv.index('install') + 1:]):
+                packages[name] = ('install ok installed', version)
+
+    monkeypatch.setattr(upgrade.subprocess, 'run', run)
+    monkeypatch.setattr(install, 'command', command)
+    upgrade.recover_package_install(VERSION)
+
+    assert runtime.release()[0] == previous
+    assert set(packages.values()) == {('install ok installed', '1.0-1~deb13')}
+    assert 'switch-old' not in tx.events and 'restore-checkpoint' not in tx.events
+    assert tx.events[-1] == ['systemctl', 'enable', '--now', 'sli.target']
+    assert upgrade.package_reconciled(upgrade.package_transaction(VERSION))
+    upgrade.prepare_package(VERSION)
+    assert upgrade.package_transaction(VERSION).value['status'] == 'checkpoint_verified'
+
+
+@pytest.mark.parametrize('failure', ['prepare', 'apt', None])
+def test_kit_prepares_before_apt_and_recovers_on_failure(preparation, monkeypatch, failure, capsys):
+    calls = []
+    monkeypatch.setattr(preinstall, 'recovery_required', lambda: True)
+    monkeypatch.setattr(upgrade, 'latest_package_transaction', lambda version: SimpleNamespace(value={'previous': 'old'}))
+
+    def coordinator(package, version, old, action):
+        assert version == VERSION and old == 'old'
+        calls.append(action)
+        return int(failure == 'prepare' and action == 'prepare-package')
+
+    def apt(argv, **kwargs):
+        assert argv[0] == '/usr/bin/apt-get' and argv[-1] == './release.deb'
+        assert kwargs['env']['DEBIAN_FRONTEND'] == 'noninteractive'
+        calls.append('apt-install')
+        return SimpleNamespace(returncode=100 if failure == 'apt' else 0)
+
+    monkeypatch.setattr(upgrade, 'run_kit_coordinator', coordinator)
+    monkeypatch.setattr(upgrade.subprocess, 'run', apt)
+    assert upgrade.install_kit_upgrade(VERSION, './release.deb', './release.deb') == {None: 0, 'prepare': 1, 'apt': 100}[failure]
+    expected = ['prepare-package']
+    if failure != 'prepare':
+        expected.append('apt-install')
+    if failure:
+        expected.append('recover-package-install')
+        assert 'bash ./install-beta-kit' in capsys.readouterr().err
+    assert calls == expected
 
 
 def test_other_unfinished_transaction_blocks_prepare(preparation):
@@ -715,7 +838,7 @@ def test_prepare_package_creates_transaction_after_legacy_cache(preparation, sea
         (cache / 'native_preinstall.cpython-313.pyc').write_bytes(b'legacy-bytecode')
     monkeypatch.setattr(upgrade.os, 'access', lambda *args: True, raising=False)
     monkeypatch.setattr(upgrade.os, 'X_OK', os.X_OK, raising=False)
-    def preflight():
+    def preflight(**kwargs):
         recovery, _ = upgrade.verify_recovery('old')
         return Path('/accepted/old'), recovery
     monkeypatch.setattr(upgrade, 'preflight', preflight)
@@ -865,7 +988,7 @@ def test_nonterminal_abort_cannot_open_readiness(preparation):
 
 
 def test_preflight_failure_without_intent_tells_operator_to_retry_apt(preparation, monkeypatch, capsys):
-    monkeypatch.setattr(upgrade, 'preflight', lambda: (_ for _ in ()).throw(RuntimeError('native_backup_secret_missing')))
+    monkeypatch.setattr(upgrade, 'preflight', lambda **kw: (_ for _ in ()).throw(RuntimeError('native_backup_secret_missing')))
     assert upgrade.main(['prepare-package', VERSION]) == 1
     output = capsys.readouterr().err
     assert 'reason_code=native_backup_secret_missing' in output
@@ -890,7 +1013,7 @@ def reuse_transaction(preparation, tmp_path, monkeypatch):
         old if name == 'old' else new, dict(manifest), name + '-digest'))
     monkeypatch.setattr(upgrade, 'package_metadata', lambda root: {
         'version': '1.0-1~deb13' if root == old else VERSION})
-    monkeypatch.setattr(upgrade, 'preflight', lambda: (current[0], tmp_path / 'recovery/old'))
+    monkeypatch.setattr(upgrade, 'preflight', lambda **kw: (current[0], tmp_path / 'recovery/old'))
     monkeypatch.setattr(upgrade, 'validate_reuse_receipt', lambda root: preparation.events.append('receipt'))
     monkeypatch.setattr(upgrade, 'migration_required', lambda *a: True)
     monkeypatch.setattr(native_pg_migrate, 'migrate', lambda root: preparation.events.append(['migrate', str(root)]))

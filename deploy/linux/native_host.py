@@ -81,6 +81,14 @@ SYSTEMD_PATH = re.compile(r"/(?:etc|usr/lib)/systemd/system/(?:" + SYSTEMD_FILE 
 BACKUP_DROP_IN = "80-sli-backup-mount.conf"
 BACKUP_DROP_IN_BODY = "[Unit]\nBindsTo=var-backups-sli.mount\nAfter=var-backups-sli.mount\n"
 ROOT_UID = 0
+ADMINISTRATIVE_LOCK = Path('/run/sli-native-host.lock')
+PROC = Path('/proc')
+ADMINISTRATIVE_SCRIPT = re.compile(
+    r'(?:/usr/lib/sli/|/opt/sli/releases/[a-z0-9.+-]+/deploy/linux/'
+    r'|/var/lib/sli/recovery/(?:[a-z0-9.+-]+/(?:release/deploy/linux/)?'
+    r'|\.kit-recovery-[a-z0-9_]+/opt/sli/releases/[a-z0-9.+-]+/deploy/linux/))'
+    r'native_(?:host|runtime|backup|backup_settings|restore|install|setup|upgrade)\.py')
+ADMINISTRATIVE_MODULES = {'deploy.linux.native_runtime', 'deploy.linux.native_backup'}
 BOOTSTRAP_MARKER = Path(POSTGRES_DATA_DIRECTORY) / ".sli-bootstrap.json"
 COLD_TABLESPACE = "sli_temp_hdd"
 COLD_TABLES = ("sli_agent_packet_inbox", "event_source_representations_v2",
@@ -291,17 +299,77 @@ def check_ports():
                                      "before retrying, or use another host") from None
 
 
-@contextmanager
-def administrative_lock():
-    fd = os.open("/run/sli-native-host.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+def flock_owner(info):
+    for row in (PROC / 'locks').read_text().splitlines():
+        fields = row.split()
+        if len(fields) < 8 or fields[1:4] != ['FLOCK', 'ADVISORY', 'WRITE']:
+            continue
+        major, minor, inode = fields[5].split(':')
+        if (int(major, 16), int(minor, 16), int(inode)) == (
+                os.major(info.st_dev), os.minor(info.st_dev), info.st_ino):
+            return int(fields[4])
+    return None
+
+
+def sli_lock_owner(pid):
+    if pid <= 0 or pid == os.getpid():
+        return False
+    proc = PROC / str(pid)
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600:
-            raise HostError("native_host_lock_invalid")
+        if proc.stat().st_uid != ROOT_UID:
+            return False
+        argv = proc.joinpath('cmdline').read_bytes().decode('ascii', errors='replace').split('\0')
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    if len(argv) < 4:
+        return False
+    if argv[1:3] == ['-B', '-m']:
+        # Health and backup are re-executed as modules by their host launchers.
+        return (re.fullmatch(r'/opt/sli/runtimes/[a-z0-9.+-]+/bin/python3(?:\.14)?', argv[0]) is not None
+                and argv[3] in ADMINISTRATIVE_MODULES)
+    return (Path(argv[0]).name in {'python3', 'python3.14'} and argv[1:3] == ['-I', '-B']
+            and ADMINISTRATIVE_SCRIPT.fullmatch(argv[3]) is not None)
+
+
+def acquire_administrative_flock(fd, *, wait, busy):
+    last_report = None
+    while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
         except BlockingIOError:
-            raise HostError("native_host_busy") from None
+            if not wait:
+                raise HostError(busy) from None
+        info = os.fstat(fd)
+        pid = flock_owner(info)
+        if pid is None or not sli_lock_owner(pid):
+            # The holder could have exited between flock and the proc lookup.
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if flock_owner(info) != pid:
+                    continue
+                raise HostError(busy) from None
+        from deploy.linux.operation_wait import made_progress
+
+        now = time.monotonic()
+        if last_report is None or pid != last_report[0] or now - last_report[1] >= 15:
+            print(f'Waiting for SLI administrative operation (PID {pid}). / '
+                  f'Ожидаем завершения операции SLI (PID {pid}).', flush=True)
+            last_report = (pid, now)
+        made_progress()
+        time.sleep(1)
+
+
+@contextmanager
+def administrative_lock(*, wait=False):
+    fd = os.open(ADMINISTRATIVE_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != ROOT_UID or stat.S_IMODE(info.st_mode) != 0o600:
+            raise HostError("native_host_lock_invalid")
+        acquire_administrative_flock(fd, wait=wait, busy='native_host_busy')
         yield
     finally:
         os.close(fd)
