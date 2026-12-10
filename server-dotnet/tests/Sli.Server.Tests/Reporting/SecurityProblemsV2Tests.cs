@@ -73,11 +73,11 @@ public sealed partial class SecurityProblemsV2Tests
     }
 
     [Theory]
-    [InlineData("en", "dc_scheduled_task_created")]
-    [InlineData("ru", "dc_scheduled_task_created")]
-    [InlineData("en", "dc_service_installed")]
-    [InlineData("ru", "dc_service_installed")]
-    public void DomainControllerFindingsKeepObservedFactsWithoutGenericAdvice(string locale, string rule)
+    [InlineData("en", "dc_scheduled_task_created", "Verify the task owner, trigger and command. Disable unauthorized tasks.")]
+    [InlineData("ru", "dc_scheduled_task_created", "Проверьте владельца, триггер и команду задачи. Отключите несанкционированные задачи.")]
+    [InlineData("en", "dc_service_installed", null)]
+    [InlineData("ru", "dc_service_installed", null)]
+    public void DomainControllerFindingsKeepObservedFactsAndUseLocalizedCatalogActions(string locale, string rule, string? next)
     {
         var source = O("""{"id":42,"severity":"high","target":"fixture-object","actor":"fixture-admin","evidence":[{"event_db_id":17,"hostname":"fixture-dc"}]}""");
         source["rule_code"] = $"semantic.security.{rule}";
@@ -87,17 +87,27 @@ public sealed partial class SecurityProblemsV2Tests
         Assert.Contains("fixture-admin", what);
         Assert.Equal(17, row["evidence"]![0]!["event_db_id"]!.GetValue<int>());
         Assert.Equal("fixture-dc", row["evidence"]![0]!["hostname"]!.ToString());
-        foreach (string field in new[] { "why_text", "next_text", "why_code", "next_step_code", "why_it_matters", "recommended_action" })
+        foreach (string field in new[] { "why_text", "why_code", "why_it_matters" })
         {
             Assert.True(row.ContainsKey(field));
             Assert.Null(row[field]);
         }
         Assert.False(row["presentation_messages"]!.AsObject().ContainsKey("why_text"));
-        Assert.False(row["presentation_messages"]!.AsObject().ContainsKey("next_text"));
+        Assert.Equal(next, (string?)row["next_text"]);
+        Assert.Equal(next, (string?)row["recommended_action"]);
+
+        var cardContext = Context(new() { ["id"] = 42 }) with { Language = locale };
+        var page = SecurityProblemsReader.Render(cardContext, new() { ["state"] = "available", ["items"] = new JsonArray(source) });
+        var card = page["items"]![0]!.AsObject();
+        Assert.True(card.ContainsKey("next_text"));
+        Assert.Equal(next, (string?)card["next_text"]);
+        var messages = card["presentation_messages"]!.AsObject();
+        Assert.Equal(next is not null, messages.ContainsKey("next_text"));
+        Assert.Equal(next, (string?)messages["next_text"]?["text"]);
         var home = HomePresentation.Finding(source, locale);
         Assert.Contains("fixture-object", home["what"]!.ToString());
         Assert.Null(home["why"]);
-        Assert.Null(home["next_step"]);
+        Assert.Equal(next, (string?)home["next_step"]);
     }
 
     [Fact]

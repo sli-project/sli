@@ -515,6 +515,7 @@
   "security.problems.presentation.dc_scheduled_task_what": "Windows зарегистрировала новую задачу «{target}».",
   "security.problems.presentation.dc_scheduled_task_what_with_actor": "Пользователь {actor} зарегистрировал задачу «{target}».",
   "security.problems.presentation.dc_scheduled_task_what_without_object": "Windows зарегистрировала новую задачу.",
+  "security.problems.presentation.dc_scheduled_task_next": "Проверьте владельца, триггер и команду задачи. Отключите несанкционированные задачи.",
   "security.problems.presentation.dc_service_installed_title": "На контроллере домена появилась новая служба",
   "security.problems.presentation.dc_service_installed_what": "Windows зарегистрировала установку службы «{target}».",
   "security.problems.presentation.dc_service_installed_what_with_actor": "Пользователь {actor} установил службу «{target}».",
