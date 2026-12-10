@@ -160,12 +160,13 @@ def test_prepare_and_host_agree_with_real_manifest(
     monkeypatch.setattr(native_backup, 'DRILLS', source / 'restore-check')
     monkeypatch.setattr(native_upgrade, 'TRANSACTIONS', tmp_path / 'transactions')
     monkeypatch.setattr(native_upgrade, 'systemd_available', lambda: False)
-    monkeypatch.setattr(native_upgrade, 'operation_lock', lambda p: nullcontext())
+    monkeypatch.setattr(native_upgrade, 'operation_lock', lambda p, *, wait=False: nullcontext())
+    monkeypatch.setattr(native_upgrade, 'unit_state', lambda unit: {'LoadState': 'not-found', 'ActiveState': 'inactive'})
     recovery = tmp_path / 'recovery'
     recovery.mkdir()
     seal = recovery / 'recovery.json'
     seal.write_text('{}')
-    monkeypatch.setattr(native_upgrade, 'preflight', lambda: (Path('/old'), recovery))
+    monkeypatch.setattr(native_upgrade, 'preflight', lambda *, wait=False: (Path('/old'), recovery))
     monkeypatch.setattr(native_install, 'trusted', lambda path: seal.read_bytes() if path == seal else pytest.fail(str(path)))
     monkeypatch.setattr(native_preinstall, 'recovery_required', lambda: True)
     monkeypatch.setattr(native_runtime, 'release', lambda: (Path('/old'), {}, ''))

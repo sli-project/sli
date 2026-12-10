@@ -286,6 +286,7 @@ def test_aborted_prepare_cleans_checkpoint_only_after_services_return(preparatio
 def test_operation_collects_abandoned_drill_before_admission(cleanup_host, monkeypatch, operation):
     work = abandoned()
     def fail(*a, **k):
+        assert not work.exists()
         raise RuntimeError('admission_failed')
     monkeypatch.setattr(backup, 'backup_lock', lambda root: nullcontext())
     if operation == 'capture':
@@ -293,6 +294,7 @@ def test_operation_collects_abandoned_drill_before_admission(cleanup_host, monke
         selected.mkdir()
         monkeypatch.setattr(settings, 'read_policy',
                             lambda: {'enabled': True, 'identity': {'uuid': 'fixture-volume'}})
+        monkeypatch.setattr(settings, 'capture_activity', nullcontext)
         monkeypatch.setattr(settings, 'selected_storage',
                             lambda state, *, create: nullcontext((selected, lambda: None)))
         monkeypatch.setattr(native_host, 'administrative_lock', nullcontext)
@@ -300,7 +302,8 @@ def test_operation_collects_abandoned_drill_before_admission(cleanup_host, monke
         action = native.capture
     elif operation == 'prepare':
         monkeypatch.setattr(upgrade, 'systemd_available', lambda: False)
-        monkeypatch.setattr(upgrade, 'operation_lock', lambda root: nullcontext())
+        monkeypatch.setattr(upgrade, 'operation_lock', lambda root, *, wait=False: nullcontext())
+        monkeypatch.setattr(upgrade, 'unit_state', lambda unit: {'LoadState': 'not-found', 'ActiveState': 'inactive'})
         monkeypatch.setattr(upgrade, 'preflight', fail)
         action = lambda: upgrade.prepare('new', TX)
     else:

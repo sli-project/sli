@@ -56,7 +56,8 @@ def operation(tmp_path, monkeypatch):
     monkeypatch.setattr(native, 'DRILLS', tmp_path)
     monkeypatch.setattr(install, 'trusted', lambda path: path.read_bytes())
     monkeypatch.setattr(runtime, 'trusted', lambda path: path.read_bytes())
-    monkeypatch.setattr(upgrade, 'preflight', lambda: (Path('/accepted/old'), recovery))
+    monkeypatch.setattr(upgrade, 'preflight', lambda **kw: (Path('/accepted/old'), recovery))
+    monkeypatch.setattr(upgrade, 'pause_administration', lambda restore: None)
     monkeypatch.setattr(install, 'wait_health', lambda: None)
     monkeypatch.setattr(backup, 'size_bytes', lambda path: 1)
     monkeypatch.setattr(upgrade.shutil, 'disk_usage', lambda path: SimpleNamespace(free=100 * 1024**3))
@@ -770,8 +771,12 @@ def test_failed_apt_returns_error_restores_old_runtime_and_never_retries(activat
     assert journal.value['status'] == 'rolled_back'
     result = json.loads((a.operation.path / 'result.json').read_text())
     assert result['package_reconciliation_required'] is True
-    assert 'switch-old' in a.operation.events
+    assert result['accepted_release'] == a.old.name
+    assert result['terminal'] and result['services_restored']
+    assert ('switch-new' in a.operation.events) is (failure != 'inventory')
+    assert ('switch-old' in a.operation.events) is (failure != 'inventory')
     assert 'helpers-restored' in a.operation.events
+    assert calls.count('health') == (2 if failure == 'inventory' else 3)
     before = list(a.operation.events)
     with pytest.raises(RuntimeError, match='reconciliation_required'):
         upgrade.configure_package('new', '2.0-1~deb13')
@@ -949,7 +954,7 @@ def test_reconcile_reenters_previous_committed_package_and_validates_handoff(rec
                     pytest.fail('reconcile must hold the operation lock for readback')
             checked.add(argv[-1])
             version = a.rejected if failure == 'dotnet' and argv[-1] == 'sli-server-dotnet' else a.previous
-            return SimpleNamespace(stdout='install ok installed\t' + version)
+            return SimpleNamespace(returncode=0, stdout='install ok installed\t' + version)
         assert argv[0] == 'systemctl'
         return SimpleNamespace(returncode=0)
 
@@ -1002,10 +1007,13 @@ def test_reconcile_finalizes_interrupted_dpkg_before_apt(reconciliation, monkeyp
         if argv[0] == 'dpkg':
             assert argv == ['dpkg', '--configure', 'sli']
             finalized.append(True)
-            return SimpleNamespace(returncode=configure_exit)
-        return SimpleNamespace(stdout='install ok installed\t1.0-1~deb13')
+            return subprocess.CompletedProcess(argv, configure_exit)
+        assert argv[0] == 'dpkg-query'
+        assert a.events and a.events[-1][0] == 'apt-get'
+        return subprocess.CompletedProcess(argv, 0, stdout='install ok installed\t' + a.previous)
 
     def command(argv, **kwargs):
+        assert argv[0] == 'apt-get'
         assert finalized, 'APT refuses an interrupted dpkg write journal'
         a.events.append(argv)
 

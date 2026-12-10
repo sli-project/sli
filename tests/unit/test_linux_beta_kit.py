@@ -404,7 +404,8 @@ def test_kit_installer_matches_the_packaged_source(tmp_path):
 @pytest.mark.skipif(os.name != 'posix' or not shutil.which('bash'), reason='Linux shell tools required')
 @pytest.mark.parametrize('scenario', ['valid', 'newer_vendor', 'apt_failure', 'unlisted', 'tampered', 'invalid_name', 'duplicate',
                                       'fresh_native', 'upgrade_space_ok', 'upgrade_space_shortfall',
-                                      'upgrade_setup_failure', 'upgrade_purge_failure'])
+                                      'upgrade_setup_failure', 'upgrade_purge_failure', 'upgrade_apt_failure',
+                                      'upgrade_prepare_failure'])
 def test_install_helper_uses_the_verified_package_set(tmp_path, scenario):
     source = kit.ROOT / 'deploy/linux/install-beta-kit'
     assert source.is_file(), 'The Debian beta kit needs a standalone install helper'
@@ -420,8 +421,11 @@ def test_install_helper_uses_the_verified_package_set(tmp_path, scenario):
     lines = [f'{kit.sha256(path)}  {path.name}\n' for path in (script, deb, manifest)]
     if native:
         host = extracted / 'sli-host_1.0-1~deb13_all.deb'
-        host.write_bytes(b'synthetic host package')
-        lines.append(f'{kit.sha256(host)}  {host.name}\n')
+        hold = extracted / 'sli-rollback-hold_1.0-1~deb13_amd64.deb'
+        dotnet = extracted / 'sli-server-dotnet_1.0-1~deb13_amd64.deb'
+        for package in (host, hold, dotnet):
+            package.write_bytes(b'synthetic mutable package')
+            lines.append(f'{kit.sha256(package)}  {package.name}\n')
         releases = []
         for name in ('candidate_1.0-1~deb13', 'previous_0.9-1~deb13'):
             release = extracted / f'sli-release-{name}_amd64.deb'
@@ -457,9 +461,15 @@ if [[ " $* " == *' check-package-space '* ]]; then
         echo 'native_upgrade_insufficient_space required=3000 bytes free=2000 bytes' >&2
         exit 1
     fi
-elif [[ " $* " == *' install '* ]]; then
+elif [[ " $* " == *' install-kit-upgrade '* ]]; then
+    test -f "$RUNNING" || exit 2
+    if [[ $SCENARIO == upgrade_prepare_failure || $SCENARIO == upgrade_apt_failure ]]; then
+        echo 'Retry with bash ./install-beta-kit' >&2
+        exit 1
+    fi
+elif [[ " $* " == *' apt-get '* && " $* " == *' install '* ]]; then
     rm -f -- "$RUNNING"
-    if [[ $SCENARIO == apt_failure ]]; then exit 1; fi
+    if [[ $SCENARIO == apt_failure || $SCENARIO == upgrade_apt_failure ]]; then exit 1; fi
 elif [[ $1 == /usr/sbin/sli-setup && $SCENARIO == upgrade_setup_failure ]]; then
     exit 1
 elif [[ " $* " == *' purge-old-release-packages '* && $SCENARIO == upgrade_purge_failure ]]; then
@@ -477,11 +487,12 @@ if [[ $1 == --extract ]]; then mkdir -p -- "$3/usr/lib/sli"; exit; fi
 case "$2:$3" in
     ./tzdata*:Package) echo tzdata;; ./tzdata*:Version) echo 2026c;; ./tzdata*:Architecture) echo all;;
     ./sli-host*:Package) echo sli-host;; ./sli_*.deb:Package) echo sli;;
+    ./sli-rollback-hold*:Package) echo sli-rollback-hold;; ./sli-server-dotnet*:Package) echo sli-server-dotnet;;
     ./sli-release-candidate*:Package) echo sli-release-candidate;;
     ./sli-release-previous*:Package) echo sli-release-previous;;
     ./sli-release-candidate*:Version) echo '1.0-1~deb13';;
     ./sli-release-previous*:Version) echo '0.9-1~deb13';;
-    ./sli-host*:Version|./sli_*.deb:Version) echo '1.0-1~deb13';;
+    ./sli-host*:Version|./sli_*.deb:Version|./sli-rollback-hold*:Version|./sli-server-dotnet*:Version) echo '1.0-1~deb13';;
     *:Package) echo sli-example;; *:Version) echo 1.0;; *:Architecture) echo amd64;; *) exit 1;;
 esac
 ''', encoding='utf-8', newline='\n')
@@ -521,14 +532,26 @@ fi
         if scenario in {'upgrade_space_ok', 'upgrade_purge_failure'}:
             assert calls.pop() == '/usr/sbin/sli-native-upgrade purge-old-release-packages 1.0-1~deb13'
         expected_packages = './' + deb.name
+        cache_call = []
         if native:
-            expected_packages += ''.join(f' ./{package.name}' for package in (host, *releases))
-        assert calls == [
-            'apt-get update', 'env DEBIAN_FRONTEND=noninteractive apt-get --assume-yes '
-            '-o APT::Get::allow-Downgrades=false -o Dpkg::Options::=--force-confdef '
-            f'-o Dpkg::Options::=--force-confold install --no-remove --fix-broken {expected_packages}',
-            '/usr/sbin/sli-setup --port 9443',
-        ]
+            expected_packages += ''.join(f' ./{package.name}' for package in (host, hold, dotnet, *releases))
+            cached = ' '.join(f'./{package.name}' for package in (deb, host, hold, dotnet))
+            cache_call = [f'install -m 0644 -t /var/cache/apt/archives -- {cached}']
+        if scenario.startswith('upgrade_'):
+            assert calls[1].endswith(f' install-kit-upgrade 1.0-1~deb13 ./{releases[0].name} {expected_packages}')
+            install_call = calls[1]
+        else:
+            install_call = ('env DEBIAN_FRONTEND=noninteractive apt-get --assume-yes '
+                            '-o APT::Get::allow-Downgrades=false -o Dpkg::Options::=--force-confdef '
+                            f'-o Dpkg::Options::=--force-confold install --no-remove --fix-broken {expected_packages}')
+        assert calls == ['apt-get update', install_call] + cache_call + ['/usr/sbin/sli-setup --port 9443']
+    elif scenario in {'upgrade_apt_failure', 'upgrade_prepare_failure'}:
+        assert run.returncode == 1
+        assert running.is_file()
+        assert 'bash ./install-beta-kit' in run.stderr
+        calls = apt_calls.read_text(encoding='utf-8').splitlines()
+        assert len(calls) == 3
+        assert f' install-kit-upgrade 1.0-1~deb13 ./{releases[0].name} ' in calls[-1]
     elif scenario == 'apt_failure':
         assert run.returncode != 0
         assert '/usr/sbin/sli-setup' not in apt_calls.read_text(encoding='utf-8')
