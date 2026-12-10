@@ -3,9 +3,12 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Configuration;
 using Npgsql;
 using Sli.Agent.Core;
 using Sli.Agent.Protocol;
+using Sli.Agent.Windows;
+using Sli.Server.Ad;
 using Sli.Server.Agents.Certificates;
 using Sli.Server.Agents.ClientControl;
 using Sli.Server.Agents.Consumer;
@@ -107,23 +110,43 @@ public sealed class PasswordDomainAutoPostgresTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task First_native_install_publishes_users_computers_and_evaluated_ad_controls(bool retained) =>
+        VerifyDcProvisioningAsync("first_install", retained);
+
+    [Theory]
     [InlineData("enrollment")]
     [InlineData("startup")]
     [InlineData("identity_report")]
     [InlineData("known_domain")]
     [InlineData("legacy_fqdn")]
     [InlineData("stand_upgrade")]
-    public async Task Dc_source_and_snapshot_policy_are_provisioned_and_retained_packets_import(string path)
+    public Task Dc_source_and_snapshot_policy_are_provisioned_and_retained_packets_import(string path) =>
+        VerifyDcProvisioningAsync(path, retained: false);
+
+    private static async Task VerifyDcProvisioningAsync(string path, bool retained)
     {
         var ct = TestContext.Current.CancellationToken;
+        bool freshInstall = path == "first_install";
+        bool enrolledWithDomain = path is "enrollment" or "first_install";
         const string hostname = "LAB-DC01";
         string computer = path == "legacy_fqdn" ? "LAB-DC01.example.test" : hostname;
         const string sid = "S-1-5-21-100000001-200000002-300000003";
         var host = Guid.NewGuid();
         using var environment = new SemanticProducerPostgresTests.Admission();
-        await using var fixture = new SqlPostgresFixture();
+        await using var fixture = new SqlPostgresFixture(nativeEmptyDomain: freshInstall);
         await fixture.StartAsync(ct);
         await using var owner = await fixture.Pg.OpenAsync(ct);
+        if (freshInstall)
+        {
+            await using var empty = new NpgsqlCommand("select not exists(select 1 from domains) and not exists(select 1 from ad_context_runs)", owner);
+            Assert.Equal(true, await empty.ExecuteScalarAsync(ct));
+            await PostCollectionPostgres.Sql(owner, """
+                insert into platform_settings(key,value,updated_by) values('server.timezone','UTC','fixture')
+                on conflict(key) do update set value=excluded.value
+                """, ct);
+        }
         await PostCollectionPostgres.Sql(owner, "update plugin_installations_v1 set desired_activation='enabled_manual' where plugin_id='sli.ad'", ct);
         if (path == "known_domain")
             await PostCollectionPostgres.Sql(owner, "update domains set domain_sid='S-1-5-21-100000001-200000002-300000003' where fqdn='example.test'", ct);
@@ -162,7 +185,7 @@ public sealed class PasswordDomainAutoPostgresTests
             grant.Parameters.AddWithValue("id", Guid.NewGuid());
             grant.Parameters.AddWithValue("hash", Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.ASCII.GetBytes(token))));
             await grant.ExecuteNonQueryAsync(ct);
-            var request = path == "enrollment" ? report.DeepClone().AsObject() : new JsonObject {
+            var request = enrolledWithDomain ? report.DeepClone().AsObject() : new JsonObject {
                 ["machine_role"] = "domain_controller", ["reported_hostname"] = computer };
             request["token"] = token;
             request["csr_pem"] = csr.CreateSigningRequestPem();
@@ -185,7 +208,7 @@ public sealed class PasswordDomainAutoPostgresTests
                 """, owner);
             Assert.Equal(true, await before.ExecuteScalarAsync(ct));
         }
-        int packets = path switch { "enrollment" => 1, "stand_upgrade" => 2, _ => 3 };
+        int packets = enrolledWithDomain ? 1 : path == "stand_upgrade" ? 2 : 3;
         await using (var tx = await owner.BeginTransactionAsync(ct))
         {
             for (int i = 1; i <= packets; i++)
@@ -202,7 +225,7 @@ public sealed class PasswordDomainAutoPostgresTests
             _ => throw new InvalidOperationException(), Path.Combine(PostCollectionPostgres.Repository(), "config/event_catalog.json"));
         Assert.NotNull(runtime);
         var consumer = new AgentWorkstationInboxConsumer(connections, runtime);
-        if (path != "enrollment")
+        if (!enrolledWithDomain)
         {
             var held = await consumer.RunOnceAsync(1, ct);
             Assert.Equal(0, held.Imported);
@@ -304,14 +327,14 @@ public sealed class PasswordDomainAutoPostgresTests
             Assert.Equal(hostname, row.GetString(1));
             Assert.Equal(sid, row.GetString(2));
             Assert.Equal(1L, row.GetInt64(3));
-            Assert.Equal(path == "enrollment" ? 2L : 3L, row.GetInt64(4));
+            Assert.Equal(enrolledWithDomain ? 2L : 3L, row.GetInt64(4));
             Assert.Equal("2", row.GetString(5));
             Assert.Equal(path == "startup" ? 0L : 1L, row.GetInt64(6));
             Assert.False(await row.ReadAsync(ct));
         }
-        if (path is "enrollment" or "stand_upgrade") await PublishFirstSnapshot();
+        if (enrolledWithDomain || path == "stand_upgrade") await PublishFirstSnapshot();
         int imported = 0;
-        if (path != "enrollment")
+        if (!enrolledWithDomain)
         {
             var result = await consumer.RunOnceAsync(1, ct);
             Assert.Equal(1, result.Imported);
@@ -365,12 +388,15 @@ public sealed class PasswordDomainAutoPostgresTests
 
         async Task PublishFirstSnapshot()
         {
+            const string groupSid = sid + "-512";
+            // A controller event can mention a group SID before its directory identity is known.
+            long? eventEntity = freshInstall ? await PostCollectionPostgres.SeedEventSidAsync(owner, "example.test", groupSid, ct) : null;
             using var cert = X509Certificate2.CreateFromPem((string)enrolled["certificate_pem"]!);
             var vector = JsonNode.Parse(File.ReadAllText(Path.Combine(PostCollectionPostgres.Repository(),
                 "server-dotnet/tests/Sli.Server.Tests/Agents/ad-publication-source-vector.json"))
                 .Replace("directory.invalid", "example.test").Replace("DC=directory,DC=invalid", "DC=example,DC=test")
                 .Replace("host.invalid", "lab-dc01.example.test").Replace("object-10001", "lab-dc01"))!;
-            var now = Iso8601.ParseUtc("2026-10-08T12:00:00+00:00");
+            var now = Iso8601.ParseUtc(freshInstall ? "2026-10-08T15:12:15.213468Z" : "2026-10-08T12:00:00Z");
             var clock = new SnapshotClock(now);
             var ingress = new AgentPacketService(clock, new AgentInboxLimits(4096, 268435456, 32768, 2147483648,
                 65536, 4294967296, 17179869184), new AgentIngressDiagnostics(fixture.Pg.Root,
@@ -385,7 +411,8 @@ public sealed class PasswordDomainAutoPostgresTests
                 var policy = SnapshotPolicy.Parse(SnapshotPolicy.Ad, assignment["config"]!.AsObject());
                 var state = stream.Begin(policy, now)!;
                 cycle = Guid.Parse((string)state["cycle_id"]!);
-                var families = policy.Families.ToDictionary(family => family, family =>
+                var families = freshInstall ? AdSnapshotModule.Normalize(FirstDomainCapture(), policy, now)
+                    : policy.Families.ToDictionary(family => family, family =>
                 {
                     var data = vector["families"]![family]!.AsObject();
                     data.Remove("bundle_sha256");
@@ -405,20 +432,103 @@ public sealed class PasswordDomainAutoPostgresTests
                 Assert.True(sequence > 0);
                 await tx.CommitAsync(ct);
             }
-            await using var worker = new NpgsqlConnection(fixture.Dsn("sli_context_login"));
-            await worker.OpenAsync(ct);
-            await PostCollectionPostgres.Sql(worker, "set role adlog_context_worker", ct);
-            var publication = await AdSnapshotPublisher.ProcessAsync(worker, cycle, ct);
-            Assert.True(publication.PublicationState == "published", publication.PendingReason);
+            string workerDsn = fixture.Dsn("sli_context_login");
+            DateTime? completedBeforePublication = null;
+            if (retained)
+            {
+                // The predecessor committed transport completion and rolled back publication.
+                await using var worker = new NpgsqlConnection(workerDsn);
+                await worker.OpenAsync(ct);
+                await PostCollectionPostgres.Sql(worker, "set role adlog_context_worker", ct);
+                await using var tx = await worker.BeginTransactionAsync(ct);
+                var transport = await SnapshotTransportReader.ReadAsync(worker, tx, cycle, ct, SnapshotPolicy.Ad);
+                Assert.True(transport?.PublicationPending);
+                await tx.CommitAsync(ct);
+                await using var transportCheck = new NpgsqlCommand("select completed_at from sli_agent_snapshot_cycles where cycle_id=@cycle and published_at is null", owner);
+                transportCheck.Parameters.AddWithValue("cycle", cycle);
+                completedBeforePublication = Assert.IsType<DateTime>(await transportCheck.ExecuteScalarAsync(ct));
+            }
+            var publication = await new SnapshotCycleConsumer().RunOnceAsync(workerDsn, ct);
+            Assert.True(publication.PendingReasons.Count == 0, string.Join(", ", publication.PendingReasons.Keys));
+            await using (var published = new NpgsqlCommand("""
+                select c.published_at,c.completed_at,(select count(*) from ad_snapshot_projection_receipts p
+                    where p.manifest_id=c.manifest_id and p.status='completed')
+                from sli_agent_snapshot_cycles c where c.cycle_id=@cycle and c.publication_state='published'
+                """, owner))
+            {
+                published.Parameters.AddWithValue("cycle", cycle);
+                await using var row = await published.ExecuteReaderAsync(ct);
+                Assert.True(await row.ReadAsync(ct));
+                Assert.False(row.IsDBNull(0));
+                if (completedBeforePublication is not null) Assert.Equal(completedBeforePublication.Value, row.GetDateTime(1));
+                Assert.Equal(3L, row.GetInt64(2));
+            }
             await ReconcileSources();
-            await using var check = new NpgsqlCommand("""
+            if (freshInstall)
+            {
+                await using var domain = new NpgsqlCommand("select id from domains where fqdn='example.test'", owner);
+                long domainId = Assert.IsType<long>(await domain.ExecuteScalarAsync(ct));
+                await using (var identityCheck = new NpgsqlCommand("""
+                    select kind.value,alias.entity_id,exists(
+                        select 1 from entities_v2 e join storage_v2_entity_type t on t.id=e.entity_type_id
+                        join entity_details_v2 details on details.entity_id=e.id
+                        where e.id=@event and t.value='ad_user' and e.domain_id=@domain
+                          and e.display_name='Synthetic event identity' and details.attributes_json->>'sid'=@sid)
+                    from ad_context_entity_aliases alias join entities_v2 entity on entity.id=alias.entity_id
+                    join storage_v2_entity_type kind on kind.id=entity.entity_type_id
+                    where alias.domain_id=@domain and alias.alias_type='object_sid' and alias.normalized_value=lower(@sid)
+                    """, owner))
+                {
+                    identityCheck.Parameters.AddWithValue("domain", domainId);
+                    identityCheck.Parameters.AddWithValue("sid", groupSid);
+                    identityCheck.Parameters.AddWithValue("event", eventEntity!.Value);
+                    await using var row = await identityCheck.ExecuteReaderAsync(ct);
+                    Assert.True(await row.ReadAsync(ct));
+                    Assert.Equal("ad_group", row.GetString(0));
+                    Assert.NotEqual(eventEntity.Value, Convert.ToInt64(row.GetValue(1)));
+                    Assert.True(row.GetBoolean(2));
+                    Assert.False(await row.ReadAsync(ct));
+                }
+                var store = new AdV2Store(connections, new ConfigurationBuilder().Build());
+                Task<JsonObject> Report(string key, string tab) => store.ReadAsync(new AdV2Request(key, "view", null,
+                    [domainId], new(), tab, null, false, 50, null, "UTC"), _ => true, ct);
+                Assert.NotEmpty((await Report("ad.users.v2", "users"))["items"]!.AsArray());
+                Assert.NotEmpty((await Report("ad.computers.v6", "computers"))["items"]!.AsArray());
+                Assert.Contains((await Report("ad.infrastructure", "controls"))["items"]!.AsArray(),
+                    row => (string?)row?["qualification"] == "passed");
+            }
+            await using var inventoryCheck = new NpgsqlCommand("""
                 select (select count(*) from servers where lower(fqdn)='lab-dc01.example.test'),
                        (select count(*) from computers_v6_source_snapshots)
                 """, owner);
-            await using var row = await check.ExecuteReaderAsync(ct);
-            Assert.True(await row.ReadAsync(ct));
-            Assert.Equal(1L, row.GetInt64(0));
-            Assert.Equal(1L, row.GetInt64(1));
+            await using var inventory = await inventoryCheck.ExecuteReaderAsync(ct);
+            Assert.True(await inventory.ReadAsync(ct));
+            Assert.Equal(1L, inventory.GetInt64(0));
+            Assert.Equal(1L, inventory.GetInt64(1));
+        }
+
+        JsonObject FirstDomainCapture()
+        {
+            var scenarios = JsonNode.Parse(File.ReadAllText(Path.Combine(PostCollectionPostgres.Repository(),
+                "agent-dotnet/tests/vectors/snapshot-scenarios.json"))
+                .Replace("host.directory.invalid", "lab-dc01.example.test").Replace("dc-a.invalid", "lab-dc01.example.test")
+                .Replace("directory.invalid", "example.test").Replace("DC=directory,DC=invalid", "DC=example,DC=test"))!.AsArray();
+            var raw = scenarios.Single(s => (string?)s?["name"] == "ad-default")!["raw"]!.AsObject();
+            var objects = raw["objects"]!.AsArray();
+            var admins = objects.Single(obj => (string?)obj?["properties"]?["name"] == "object-512")!["properties"]!.AsObject();
+            admins["member;range=0-*"]!.AsArray().RemoveAt(1);
+            var domain = objects.Single(obj => (string?)obj?["kind"] == "domain")!["properties"]!;
+            domain["objectsid"] = sid;
+            domain["distinguishedname"] = "DC=example,DC=test";
+            raw["replication"] = new JsonArray();
+            raw["health"]![0]!["checks"]!["replication_state"] = "single_controller";
+            raw["ldap_posture"] = new JsonObject { ["ldap_signing_requirement"] = "require_signing", ["dc"] = "lab-dc01.example.test" };
+            objects.Add(new JsonObject { ["kind"] = "domain_controller", ["properties"] = new JsonObject {
+                ["name"] = "NTDS Settings", ["objectclass"] = new JsonArray("top", "nTDSDSA"),
+                ["objectguid"] = Guid.NewGuid().ToString("D"),
+                ["distinguishedname"] = "CN=NTDS Settings,CN=LAB-DC01,CN=Servers,CN=Synthetic,CN=Sites,CN=Configuration,DC=example,DC=test"
+            } });
+            return raw;
         }
     }
 

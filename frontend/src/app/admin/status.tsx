@@ -7,7 +7,7 @@ import { EMPTY_VALUE } from "../../shared/format";
 import { formatDate, formatDateTime } from "../../shared/date-time";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { downloadOperationsExport } from "../operations-actions";
-import { statusAdDcImportIssue, statusAuditChecks, statusPasswordRules, statusServices, statusSourceHosts, statusSources } from "./status-view";
+import { statusAdDcImportIssue, statusAdPublicationIssues, statusAuditChecks, statusPasswordRules, statusServices, statusSourceHosts, statusSources } from "./status-view";
 import { RestoreAgentAction } from "./agent-restore-action";
 import { useAgentSetup } from "./agent-state";
 import { daysLabel } from "./disk-forecast";
@@ -173,6 +173,7 @@ export function SystemStatusPage() {
   });
   const importIssue = statusAdDcImportIssue(workers?.items ?? []);
   if (importIssue) services.push({ id: "import", name: t("systemStatus.collect.events"), state: importIssue });
+  services.push(...statusAdPublicationIssues(workers?.items ?? [], timeZone));
   const certificateExpiry = formatDate(workers?.server_certificate_expires_at_utc, timeZone);
   if (certificateExpiry !== EMPTY_VALUE) services.push({ id: "server-certificate", name: t("systemStatus.serverCertificate"),
     state: t("systemStatus.serverCertificateExpiry", { date: certificateExpiry }),

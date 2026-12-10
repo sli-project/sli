@@ -29,6 +29,25 @@ internal sealed class PostCollectionPostgres(bool canonicalSchema = false, strin
     }
     internal static string Repository([CallerFilePath] string path = "") => Path.GetFullPath(Path.Combine(Path.GetDirectoryName(path)!, "../../../.."));
 
+    internal static async Task<long> SeedEventSidAsync(NpgsqlConnection db, string dns, string sid, CancellationToken ct)
+    {
+        await using var seed = new NpgsqlCommand("""
+            with kind as (
+                insert into storage_v2_entity_type(value) values('ad_user')
+                on conflict(value) do update set value=excluded.value returning id
+            ), observed as (
+                insert into entities_v2(entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+                select kind.id,'sid:' || @sid,'Synthetic event identity',d.id,sha256('event identity'::bytea)
+                from kind cross join domains d where d.fqdn=@dns returning id
+            )
+            insert into entity_details_v2(entity_id,attributes_json,source_details_sha256)
+            select id,jsonb_build_object('sid',@sid),sha256('event details'::bytea) from observed returning entity_id
+            """, db);
+        seed.Parameters.AddWithValue("dns", dns);
+        seed.Parameters.AddWithValue("sid", sid);
+        return Convert.ToInt64(await seed.ExecuteScalarAsync(ct) ?? throw new InvalidOperationException("Fixture domain is missing"));
+    }
+
     private async Task ProcessAsync(string name, CancellationToken ct, params string[] args)
     {
         var info = new ProcessStartInfo(Path.Combine(bin, name + (OperatingSystem.IsWindows() ? ".exe" : ""))) {

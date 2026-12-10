@@ -10,7 +10,13 @@ namespace Sli.Server.Agents.SnapshotPublication;
 public sealed class SnapshotCycleConsumer
 {
     private (DateTime Slot, Guid Id)? after;
+    private readonly Dictionary<Guid, SnapshotPublicationFailure> adFailures = new();
+    private volatile SnapshotPublicationFailure[] latestAdFailures = [];
     internal JsonObject? Cursor { get; private set; }
+    internal JsonArray AdPublicationFailures() => new(latestAdFailures
+        .Select(failure => (JsonNode)new JsonObject { ["domain"] = failure.Domain, ["stage"] = failure.Stage,
+            ["observed_at_utc"] = failure.ObservedAt.ToString("O") })
+        .ToArray());
     public async Task<PostCollectionBatch> RunOnceAsync(string connectionString, CancellationToken ct)
     {
         var connection = new NpgsqlConnectionStringBuilder(connectionString) { CommandTimeout = 0, Pooling = false, Multiplexing = false };
@@ -46,17 +52,38 @@ public sealed class SnapshotCycleConsumer
                     _ => throw new ProtocolException("agent_snapshot_cycle_invalid")
                 };
                 if (cycle.PendingTransport && result.TransportComplete) completed++;
+                if (result.Failure is { } failure) adFailures[cycle.Id] = failure;
+                else adFailures.Remove(cycle.Id);
                 reason = result.PendingReason;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (ProtocolException e) { reason = SafeReason(e.Code); }
-            catch (Exception) { reason = "agent_snapshot_cycle_invalid"; }
+            catch (ProtocolException error) {
+                adFailures.Remove(cycle.Id);
+                reason = SafeReason(error.Code);
+                if (reason == "agent_snapshot_cycle_invalid")
+                    SnapshotPublicationFailure.Log(cycle.Module == "sli.ad-snapshot" ? "ad" : "gpo", "cycle", error);
+            }
+            catch (Exception error) {
+                SnapshotPublicationFailure.Log(cycle.Module == "sli.ad-snapshot" ? "ad" : "gpo", "cycle", error);
+                reason = "agent_snapshot_cycle_invalid";
+            }
             if (reason is not null) reasons[reason] = reasons.GetValueOrDefault(reason) + 1;
             // Advance only after the transaction has ended, including deferred cycles.
             after = (cycle.Slot, cycle.Id);
             Cursor = new() { ["slot_start_utc"] = cycle.Slot.ToString("O"), ["cycle_id"] = cycle.Id.ToString("D") };
         }
         if (cycles.Count == 0) { after = null; Cursor = null; }
+        if (adFailures.Count > 0)
+        {
+            await using var pending = new NpgsqlCommand("select cycle_id from sli_agent_snapshot_cycles where cycle_id=any(@ids) and publication_state='pending'", db);
+            pending.Parameters.AddWithValue("ids", adFailures.Keys.ToArray());
+            var retained = new HashSet<Guid>();
+            await using var reader = await pending.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct)) retained.Add(reader.GetGuid(0));
+            foreach (var id in adFailures.Keys.Where(id => !retained.Contains(id)).ToArray()) adFailures.Remove(id);
+        }
+        latestAdFailures = adFailures.Values.OrderByDescending(failure => failure.ObservedAt)
+            .DistinctBy(failure => failure.Domain, StringComparer.Ordinal).ToArray();
         // Snapshot processing also runs against the predecessor during rollback.
         await using var inventory = new NpgsqlCommand("select to_regprocedure('public.advance_workstation_ad_inventory436()') is not null", db);
         if (await inventory.ExecuteScalarAsync(ct) is true)

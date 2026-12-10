@@ -3,7 +3,10 @@ using Sli.Agent.Protocol;
 
 namespace Sli.Server.Agents.SnapshotPublication;
 
-public sealed record GpoPublicationResult(bool TransportComplete, string PublicationState, string? PendingReason);
+public sealed record GpoPublicationResult(bool TransportComplete, string PublicationState, string? PendingReason)
+{
+    internal SnapshotPublicationFailure? Failure { get; init; }
+}
 
 // One cycle per worker transaction; no scheduler or HTTP surface.
 public static class GpoSnapshotPublisher

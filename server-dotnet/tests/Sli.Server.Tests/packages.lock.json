@@ -114,6 +114,11 @@
         "resolved": "10.0.13",
         "contentHash": "a+EovgC1fBnwdlQ6cn3j4JFBfKqiFaFvoAhjisOoSvazLAcIznaBzPQP0oYnvccmeXfqUH1KebVZOxSeH6rMaw=="
       },
+      "System.Security.Cryptography.ProtectedData": {
+        "type": "Transitive",
+        "resolved": "10.0.0",
+        "contentHash": "qy6C3gQRTrfhFfuiIYU1jNwWfFdJpBVo1BARW7jgMm1zTEm3LRzLLyOLJGaAuKE+nZCGkEP71y4rj9NWjqLGdQ=="
+      },
       "xunit.analyzers": {
         "type": "Transitive",
         "resolved": "2.2.0",
@@ -185,16 +190,23 @@
       "sli.agent.core": {
         "type": "Project",
         "dependencies": {
-          "Sli.Agent.Protocol": "[0.2.2, )"
+          "Sli.Agent.Protocol": "[0.3.5, )"
         }
       },
       "sli.agent.protocol": {
         "type": "Project"
       },
+      "sli.agent.windows": {
+        "type": "Project",
+        "dependencies": {
+          "Sli.Agent.Core": "[0.3.5, )",
+          "System.Security.Cryptography.ProtectedData": "[10.0.0, )"
+        }
+      },
       "sli.gpo.snapshotmodel": {
         "type": "Project",
         "dependencies": {
-          "Sli.Agent.Protocol": "[0.2.2, )"
+          "Sli.Agent.Protocol": "[0.3.5, )"
         }
       },
       "sli.server": {
@@ -204,8 +216,8 @@
           "Isopoh.Cryptography.Argon2": "[2.0.0, 2.0.0]",
           "MailKit": "[4.18.2, 4.18.2]",
           "Npgsql": "[10.0.3, 10.0.3]",
-          "Sli.Agent.Core": "[0.2.2, )",
-          "Sli.Agent.Protocol": "[0.2.2, )",
+          "Sli.Agent.Core": "[0.3.5, )",
+          "Sli.Agent.Protocol": "[0.3.5, )",
           "Sli.Gpo.SnapshotModel": "[1.0.0, )",
           "System.CommandLine": "[2.0.14, 2.0.14]",
           "System.IO.Hashing": "[10.0.14, 10.0.14]"

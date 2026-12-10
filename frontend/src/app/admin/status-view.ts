@@ -110,6 +110,27 @@ export function statusAdDcImportIssue(workers: RuntimeWorker[]) {
   return typeof issue === "string" && Object.hasOwn(adDcImportIssues, issue) ? t(adDcImportIssues[issue]) : null;
 }
 
+const adPublicationStages: Record<string, MessageKey> = {
+  admission: "systemStatus.adPublication.admission",
+  validation: "systemStatus.adPublication.validation",
+  domain_binding: "systemStatus.adPublication.domainBinding",
+  directory_import: "systemStatus.adPublication.directoryImport",
+  inventory: "systemStatus.adPublication.inventory",
+  manifest: "systemStatus.adPublication.manifest",
+  report_updates: "systemStatus.adPublication.reportUpdates",
+};
+
+export function statusAdPublicationIssues(workers: RuntimeWorker[], timeZone: string) {
+  const failures = workers.find((worker) => worker.worker_name === "post_collection")?.details?.ad_publication_failures;
+  if (!Array.isArray(failures)) return [];
+  return failures.flatMap((failure) => {
+    const { domain, stage, observed_at_utc: observed } = failure ?? {};
+    if (typeof domain !== "string" || typeof stage !== "string" || !Object.hasOwn(adPublicationStages, stage)) return [];
+    return [{ id: `ad-publication-${domain}`, name: `${t("systemStatus.service.ad")} · ${domain}`, state: t(adPublicationStages[stage]),
+      checked: formatDateTime(typeof observed === "string" ? observed : null, timeZone, { withYear: false }) }];
+  });
+}
+
 function missingAudit(agent: AgentCollectionHealth["items"][number]) {
   const audit = agent.windows_audit;
   if (!audit || audit.policy_revision !== agent.policy_revision || ["disabled", "paused"].includes(agent.state)) return [];

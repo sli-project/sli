@@ -54,6 +54,7 @@
     <EmbeddedResource Include="Semantic/Fixtures/native-reference.json" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="../../src/Sli.Server/Sli.Server.csproj" />
+    <ProjectReference Include="../../../agent-dotnet/src/Sli.Agent.Windows/Sli.Agent.Windows.csproj" />
     <PackageReference Include="Npgsql" />
     <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
     <PackageReference Include="xunit.v3" />

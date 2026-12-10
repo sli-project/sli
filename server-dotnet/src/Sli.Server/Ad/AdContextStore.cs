@@ -35,7 +35,7 @@ internal static class AdContextStore
         var exactIndex=exact.ToDictionary(e=>(e.Text("natural_key")!,e.Text("kind")!));
         var importedGuids=new Dictionary<string,JsonObject>(StringComparer.OrdinalIgnoreCase);
         var legacyRows=await ReadAsync(db,"select entity.id as entity_id,entity.domain_id,kind.value as kind,lower(details.attributes_json->>'sid') as sid from entities_v2 entity join entity_details_v2 details on details.entity_id=entity.id join storage_v2_entity_type kind on kind.id=entity.entity_type_id where entity.domain_id=$1 and lower(details.attributes_json->>'sid')=any($2)",ct,domain,entities.Select(r=>r["identity"]!.Text("object_sid")?.ToLowerInvariant()).Where(s=>s is not null).Distinct().ToArray());
-        var legacyIndex=legacyRows.GroupBy(r=>r.Text("sid")!).Where(g=>g.Count()==1).ToDictionary(g=>g.Key,g=>g.Single());
+        var legacyIndex=legacyRows.GroupBy(r=>(r.Text("sid")!,r.Text("kind")!)).Where(g=>g.Count()==1).ToDictionary(g=>g.Key,g=>g.Single());
         foreach (var record in entities)
         {
             var identity = record["identity"]!; string key = record.Text("record_key")!, guid = identity.Text("object_guid")!, kind = identity.Text("kind")!;
@@ -44,7 +44,7 @@ internal static class AdContextStore
             var found = bySid ?? exactIndex.GetValueOrDefault((key,kind));
             if (found is null && identity.Text("object_sid") is {} sid)
             {
-                found=legacyIndex.GetValueOrDefault(sid.ToLowerInvariant());
+                found=legacyIndex.GetValueOrDefault((sid.ToLowerInvariant(),kind));
             }
             long? existing = found is null ? null : found.Int(found["entity_id"] is null ? "id" : "entity_id");
             if (found is not null) AdContextBundle.Require(found.Int("domain_id") == domain && found.Text("kind") == kind && (byGuid is null || byGuid.Int("entity_id") == existing), "agent_ad_identity_conflict");
