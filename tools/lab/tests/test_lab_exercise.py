@@ -943,3 +943,51 @@ def test_report_prints_on_a_cp1251_console(monkeypatch, tmp_path):
     code = lab.main(["--api-url", "https://example.test", "--domain-id", "2", "--results", str(tmp_path), "--quiet-only"])
     stream.flush()
     assert code != 2 and "≤10" in (tmp_path / "lab-exercise.md").read_text("utf-8")
+
+
+def _down(kind):
+    failure = {"exception_type": "ConnectionRefusedError", "api_attempts": 4} if kind == "refused" else \
+        {"http_status": kind, "api_attempts": 4 if kind in lab.TRANSIENT_HTTP else 1}
+    return lab.ExerciseError("api_unavailable", diagnostics={"api_error": failure})
+
+
+def test_attack_waits_for_a_restarting_stand_before_it_runs(responses, monkeypatch):
+    # 10.12: stand upgrades refused connections for ~20-50 minutes mid-drill.
+    clock = fake_clock(monkeypatch)
+    row = {**responses["live_queue"]["items"][0], "last_seen_utc": (START + timedelta(seconds=605)).isoformat()}
+
+    def pages(path, params, deadline=None):
+        if path != lab.QUEUE:
+            return []
+        if lab.time.monotonic() < 600:
+            raise _down("refused")
+        return [row] if deadline is not None and lab.time.monotonic() >= 650 else []
+    api = SimpleNamespace(token="synthetic-token", get=Mock(return_value={"channels": []}), pages=pages)
+    attack = _attack(ASREP)
+    monkeypatch.setattr(lab, "run_attack", attack)
+    result, restored = lab.exercise(api, lab.ATTACKS[4], SimpleNamespace(domain_id=2, poll_seconds=10), {})
+    assert attack.called and restored and result["api_wait_seconds"] == 600
+    assert result["problem_id"] == 101409 and clock[0] >= 650
+    text = lab.markdown({"quiet": {"observed_at_utc": "", "problem_count": 0, "within_ten": True}, "attacks": [result]})
+    assert "API ждали перед атакой 10 мин" in text
+
+
+@pytest.mark.parametrize("kind", [403, 401])
+def test_refused_access_is_not_waited_for(monkeypatch, kind):
+    clock = fake_clock(monkeypatch)
+    api = SimpleNamespace(token="synthetic-token", pages=Mock(side_effect=_down(kind)))
+    attack = _attack(ASREP)
+    monkeypatch.setattr(lab, "run_attack", attack)
+    result, restored = lab.exercise(api, lab.ATTACKS[4], SimpleNamespace(domain_id=2, poll_seconds=10), {})
+    assert not attack.called and restored and clock[0] == 0
+    assert result["reason"] == "api_unavailable" and "api_wait_seconds" not in result
+
+
+def test_stand_down_for_the_whole_wait_skips_the_attack(monkeypatch):
+    clock = fake_clock(monkeypatch)
+    api = SimpleNamespace(token="synthetic-token", pages=Mock(side_effect=_down(503)))
+    attack = _attack(ASREP)
+    monkeypatch.setattr(lab, "run_attack", attack)
+    result, restored = lab.exercise(api, lab.ATTACKS[4], SimpleNamespace(domain_id=2, poll_seconds=10), {})
+    assert not attack.called and restored and clock[0] == lab.API_OUTAGE_WAIT_SECONDS
+    assert result["reason"] == "api_unavailable" and result["api_error"]["http_status"] == 503

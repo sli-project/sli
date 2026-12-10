@@ -30,6 +30,10 @@ TELEGRAM_WAIT_SECONDS = 120  # After the problem appears, wait this long for the
 ATTACK_TIMEOUT_SECONDS = 180
 API_RETRY_DELAYS = (2, 4, 8)  # Three retries of a transient API failure.
 TRANSIENT_HTTP = frozenset({408, 425, 429, 500, 502, 503, 504})
+# Before an attack nothing on LAB has changed, so an unreachable stand is waited
+# for. Stand upgrades on 10.12 held the API down for up to 51 minutes.
+API_OUTAGE_WAIT_SECONDS = 3600
+API_OUTAGE_POLL_SECONDS = 30
 CLOSED_STATUSES = frozenset({"closed", "resolved", "dismissed", "false_positive"})
 QUEUE = "/api/v2/reports/security.problems/data"
 FINDINGS = "/api/findings"
@@ -384,6 +388,8 @@ def describe_failure(row):
         parts.append(f"Telegram: {row['telegram_check']}")
     if not parts and row.get("stderr_present") and row["reason"] in {"attack_failed", "cleanup_failed", "cleanup_unverified"}:
         parts.append("есть вывод ошибок")
+    if row.get("api_wait_seconds"):
+        parts.append(f"API ждали перед атакой {row['api_wait_seconds'] // 60} мин")
     if row.get("security_backup_path"):
         parts.append(f"резервная копия журнала: {row['security_backup_path']}")
     return parts
@@ -611,16 +617,42 @@ def _row_failure(row, error):
     return row
 
 
+def stand_down(error):
+    """True for a connection failure or transient HTTP status, not for a refusal or bad data."""
+    failure = error.diagnostics.get("api_error") or {}
+    return str(error) == "api_unavailable" and (
+        "exception_type" in failure or failure.get("http_status") in TRANSIENT_HTTP)
+
+
+def read_baseline(api, params, number):
+    """Open queue before the attack; waits out a stand restart. Returns (rows by id, seconds waited)."""
+    began = time.monotonic()
+    while True:
+        try:
+            rows = api.pages(QUEUE, params)
+            return {row["id"]: row for row in rows if type(row.get("id")) is int}, int(time.monotonic() - began)
+        except ExerciseError as error:
+            waited = time.monotonic() - began
+            if not stand_down(error) or waited >= API_OUTAGE_WAIT_SECONDS:
+                raise
+            print(f"Атака {number}: API SLI недоступен, жду перед атакой ({int(waited)} с / "
+                  f"{API_OUTAGE_WAIT_SECONDS} с)", file=sys.stderr, flush=True)
+            time.sleep(API_OUTAGE_POLL_SECONDS)
+
+
 def exercise(api, attack, args, inventory):
     params = {"domain": args.domain_id, "queue_view": "open", "fold": "false", "limit": 200, "tz": "UTC", "tab": "table"}
     offset_seconds = getattr(args, "dc_clock_offset_seconds", None) or 0
     poll_seconds = getattr(args, "poll_seconds", 10)
     dc_offset = timedelta(seconds=offset_seconds)
     try:
-        baseline = {row["id"]: row for row in api.pages(QUEUE, params) if type(row.get("id")) is int}
+        baseline, api_wait_seconds = read_baseline(api, params, attack[0])
     except ExerciseError as error:
         # Nothing has run on LAB yet, so the state is intact.
-        return _row_failure(result_row(attack), error), True
+        row = _row_failure(result_row(attack), error)
+        if stand_down(error):
+            row["api_wait_seconds"] = API_OUTAGE_WAIT_SECONDS
+        return row, True
     telegram, delivery_baseline, telegram_check = None, set(), None
     try:
         telegram = telegram_configured(api.get(WORKSPACE))
@@ -656,6 +688,8 @@ def exercise(api, attack, args, inventory):
         row["telegram_check"] = telegram_check
     if diagnostics.get("security_backup_path"):
         row["security_backup_path"] = diagnostics["security_backup_path"]
+    if api_wait_seconds:
+        row["api_wait_seconds"] = api_wait_seconds
     last_error = None
     observed = {}
     rejected = {}
