@@ -377,7 +377,7 @@ class Watch:
         self.previous = None
         self.reported = self.started
 
-    def check(self, progress=None, *, components=()):
+    def check(self, progress=None, *, components=(), component_reasons=None):
         now = time.monotonic()
         if progress is not None:
             growing = (progress > self.previous if type(progress) in {int, float}
@@ -391,8 +391,13 @@ class Watch:
                   'usual_seconds': int(self.usual), 'last_progress_seconds_ago': int(now - self.progress_at),
                   'limit_seconds': int(self.limit)}
         if components:
-            detail['unready_components'] = [name for name in components
-                                            if re.fullmatch(r'[a-z][a-z0-9_-]{0,63}', name)][:64]
+            names = [name for name in components if re.fullmatch(r'[a-z][a-z0-9_-]{0,63}', name)][:64]
+            detail['unready_components'] = names
+            if component_reasons:
+                reasons = {name: component_reasons[name] for name in names
+                           if re.fullmatch(r'[a-z][a-z0-9_]{0,63}', component_reasons.get(name) or '')}
+                if reasons:
+                    detail['unready_component_reasons'] = reasons
         # Expected duration is diagnostic. Only confirmed silence cancels work.
         code = 'operation_stalled' if now - self.progress_at >= self.stall else None
         detail['reason_code'] = code or 'operation_progress'

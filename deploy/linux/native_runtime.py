@@ -748,12 +748,16 @@ def process_start(pid):
 
 
 def healthy_service(service):
-    from deploy.linux.healthcheck import native_healthy
+    return service_health(service)[0]
+
+
+def service_health(service, **probe_settings):
+    from deploy.linux.healthcheck import native_health
 
     try:
         first = systemd(service)
         if (first["LoadState"], first["ActiveState"], first["SubState"]) != ("loaded", "active", "running"):
-            return False
+            return False, None
         pid = int(first["MainPID"])
         start = int(first["ExecMainStartTimestampMonotonic"]) / 1_000_000
         require(pid > 0 and start > 0 and re.fullmatch(r"[a-f0-9]{32}", first["InvocationID"])
@@ -772,10 +776,13 @@ def healthy_service(service):
             status_path = RUN / service / "heartbeat.json"
         elif service == "notification-setup":
             status_path = RUN / service / "control.sock"
-        success = native_healthy(SERVICES[service][1], process_pid=pid, started_at=stamp, status_path=status_path)
-        return success and first == systemd(service) and proc_start == process_start(pid)
-    except Exception:  # noqa: BLE001 - fixed success/failure only
-        return False
+        healthy, failure = native_health(SERVICES[service][1], process_pid=pid, started_at=stamp,
+                                         status_path=status_path, **probe_settings)
+        if (healthy or failure) and first == systemd(service) and proc_start == process_start(pid):
+            return healthy, failure
+    except Exception:  # noqa: BLE001 - never expose probe exception text
+        pass
+    return False, None
 
 
 def no_transaction(*, agents_reconfigure=False):
@@ -803,15 +810,17 @@ def no_transaction(*, agents_reconfigure=False):
                     "native_transaction_pending")
 
 
-def observe(root, installed):
+def observe(root, installed, *, postgres_password=None):
     import psycopg
 
     from deploy.linux.installed_state import native_pointers_match
     from deploy.linux.native_host import credential
     from deploy.linux.native_plugins import verify_registry
 
+    if postgres_password is None:
+        postgres_password = credential("postgres_password")
     with psycopg.connect(host="127.0.0.1", port=5432, dbname="sli", user="postgres",
-                         password=credential("postgres_password"), connect_timeout=3,
+                         password=postgres_password, connect_timeout=3,
                          options="-c statement_timeout=3000 -c default_transaction_read_only=on") as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         pg_version = conn.execute("SHOW server_version").fetchone()[0]
@@ -885,7 +894,7 @@ def observe_when_available(root, installed):
             time.sleep(30)
 
 
-def ready():
+def ready(*, postgres_password=None):
     from deploy.linux import native_host as host
     from deploy.linux.installed_state import native_ledger_matches
     from deploy.linux.native_pg_inventory import verify_ledger
@@ -900,7 +909,11 @@ def ready():
                 "native_registry_mismatch")
         require(all(installed.get(key) == manifest.get(key) for key in ("migration_ledger", "plugins", "roles")),
                 "native_inventory_mismatch")
-        pg, ch, ledger = observe_when_available(root, installed)
+        # The upgrade waiter owns retries when it supplies the coordinator credential.
+        if postgres_password is None:
+            pg, ch, ledger = observe_when_available(root, installed)
+        else:
+            pg, ch, ledger = observe(root, installed, postgres_password=postgres_password)
         require(pg == manifest["postgres_version"], "native_database_version_mismatch")
         require(str(pg).startswith("18."),
                 "native_database_version_mismatch")
@@ -915,6 +928,7 @@ def ready():
 
 def health():
     ready()
+    from deploy.linux.healthcheck import NATIVE_PG_DSN
     from deploy.linux import native_host as host
     from deploy.linux import native_install as install
 
@@ -924,7 +938,7 @@ def health():
     directory = os.environ["CREDENTIALS_DIRECTORY"]
     # This invocation's systemd credential still contains the previous CA after a switch.
     ca = str(install.trusted_path(install.SECRETS / 'tls_ca')) if tls_result == 'switched' else directory + '/tls_ca'
-    os.environ.update(ADLOG_PG_DSN="host=127.0.0.1 port=5432 dbname=sli user=adlog_user",
+    os.environ.update(ADLOG_PG_DSN=NATIVE_PG_DSN,
                       ADLOG_PG_PASSWORD_FILE=directory + "/runtime_password",
                       SLI_TLS_CA_FILE=ca, SLI_HEALTH_URL=config["health_url"])
     host.credential("runtime_password")  # Validate the delivered credential before connecting.

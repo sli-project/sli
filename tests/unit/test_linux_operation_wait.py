@@ -457,23 +457,99 @@ def test_api_readiness_survives_old_sixty_second_limit(monkeypatch):
     assert clock[0] == 180
 
 
-def test_workers_timeout_names_unready_component_without_exception_text(monkeypatch, capsys):
-    from deploy.linux import native_install as install, native_runtime as runtime
-    clock = [0.0]
+@pytest.mark.parametrize(('allow_failed', 'storage_state', 'ready', 'continues'), [
+    (True, 'failed', True, True),
+    (True, 'dead', True, False),
+    (True, 'mixed', True, False),
+    (True, 'stale', True, False),
+    (True, 'failed', False, False),
+    (False, 'failed', True, False),
+    (False, 'unsafe_reason', True, False),
+])
+def test_wait_health_reports_only_the_unready_worker(monkeypatch, capsys, allow_failed, storage_state, ready, continues):
+    import psycopg
+
+    from deploy.linux import healthcheck, native_install as install, native_runtime as runtime
+
+    clock = [100.0]
+    readiness_checks = []
     monkeypatch.setattr(operation.time, 'monotonic', lambda: clock[0])
     monkeypatch.setattr(operation.time, 'sleep', lambda seconds: clock.__setitem__(0, clock[0] + seconds))
     monkeypatch.setattr(operation, 'readiness_history', lambda: None)
-    def unavailable(*args, **kwargs):
+    monkeypatch.setattr(operation, 'stall_seconds', lambda **kwargs: 60)
+    for variable in ('ADLOG_PG_DSN', 'ADLOG_PG_PASSWORD_FILE', 'SLI_TLS_CA_FILE', 'SLI_HEALTH_URL'):
+        monkeypatch.delenv(variable, raising=False)
+    url = 'https://example.test/api/health/ready'
+    monkeypatch.setattr(runtime, 'configuration', lambda: {'health_url': url})
+    monkeypatch.setattr(runtime, 'selected', lambda _: (
+        'api', 'post-collection', 'semantic', 'entity-state', 'storage-lifecycle', 'ad-snapshot-manifest-coordinator'))
+    monkeypatch.setattr(install, 'trusted', lambda _: b'synthetic')
+
+    def unavailable(argv, **kwargs):
+        assert argv == ['systemctl', 'start', 'sli-health.service']
         raise RuntimeError('private text must stay private')
+
+    def systemd(service):
+        dead = (service, storage_state) in {('storage-lifecycle', 'dead'), ('semantic', 'mixed')}
+        return {'LoadState': 'loaded', 'ActiveState': 'failed' if dead else 'active', 'SubState': 'running',
+                'MainPID': '0' if dead else '42', 'ExecMainStartTimestampMonotonic': '95000000',
+                'InvocationID': 'a' * 32, 'NRestarts': '0'}
+
+    def open_api(address, *, context, timeout):
+        assert address == url
+        return nullcontext(SimpleNamespace(status=200))
+
+    def execute(sql, params):
+        if params[0] == 'storage_lifecycle':
+            assert storage_state != 'dead'
+            row = None if storage_state == 'stale' else (
+                'failed', 'private heartbeat text\nforged line' if storage_state == 'unsafe_reason'
+                else 'purge_permission_denied')
+        else:
+            row = ('idle', None)
+        return SimpleNamespace(fetchone=lambda: row)
+
+    def connect(dsn, **kwargs):
+        assert psycopg.conninfo.conninfo_to_dict(dsn)['user'] == 'adlog_user'
+        return nullcontext(SimpleNamespace(execute=execute))
+
+    def check_readiness(*, postgres_password):
+        assert postgres_password == 'synthetic'
+        readiness_checks.append(clock[0])
+        if not ready:
+            raise RuntimeError('private readiness error')
+
     monkeypatch.setattr(install, 'command', unavailable)
-    monkeypatch.setattr(runtime, 'configuration', lambda: {})
-    monkeypatch.setattr(runtime, 'selected', lambda _: ('api', 'entity-state'))
-    monkeypatch.setattr(runtime, 'healthy_service', lambda name: name == 'api')
+    monkeypatch.setattr(runtime, 'systemd', systemd)
+    monkeypatch.setattr(runtime, 'process_start', lambda pid: 95.0)
+    monkeypatch.setattr(runtime, 'ready', check_readiness)
+    monkeypatch.setattr(healthcheck.ssl, 'create_default_context', lambda **kwargs: object())
+    monkeypatch.setattr(healthcheck, 'urlopen', open_api)
+    monkeypatch.setattr(psycopg, 'connect', connect)
+    if continues:
+        install.wait_health(allow_failed_workers=allow_failed)
+        assert clock[0] == 100 and readiness_checks == [100]
+        warning = capsys.readouterr().err.splitlines()
+        assert warning == ['native_upgrade_previous_worker_failed component=storage-lifecycle '
+                           'reason_code=purge_permission_denied']
+        return
+
     with pytest.raises(RuntimeError, match='native_install_workers_unhealthy'):
-        install.wait_health()
+        install.wait_health(allow_failed_workers=allow_failed)
+    assert clock[0] == 160
+    assert bool(readiness_checks) == (allow_failed and storage_state == 'failed')
     diagnostic = capsys.readouterr().err
-    assert 'entity-state' in diagnostic and 'operation' in diagnostic
-    assert 'private text' not in diagnostic
+    reports = [json.loads(line[line.index('{'):]) for line in diagnostic.splitlines()]
+    assert [report['reason_code'] for report in reports] == ['operation_progress', 'operation_stalled']
+    expected = ['semantic', 'storage-lifecycle'] if storage_state == 'mixed' else ['storage-lifecycle']
+    for report in reports:
+        assert report['unready_components'] == expected
+        if storage_state in {'failed', 'mixed', 'unsafe_reason'}:
+            reason = 'worker_heartbeat_failed' if storage_state == 'unsafe_reason' else 'purge_permission_denied'
+            assert report['unready_component_reasons'] == {'storage-lifecycle': reason}
+        else:
+            assert 'unready_component_reasons' not in report
+    assert 'private' not in diagnostic and 'forged line' not in diagnostic
 
 
 def test_shrinking_file_is_not_progress(monkeypatch):

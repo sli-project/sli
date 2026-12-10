@@ -21,6 +21,7 @@ START_CHECKED = upgrade.start_checked
 FENCE = upgrade.fence
 STOP_APPLICATION = upgrade.stop_application
 PAUSE_ADMINISTRATION = upgrade.pause_administration
+WAIT_HEALTH = install.wait_health
 
 
 def make_integrity_receipt(journal):
@@ -49,6 +50,31 @@ def test_new_prepare_verifies_integrity_without_drill(preparation, monkeypatch):
     assert 'databases_stopped' not in receipt and not (root / 'restore-verified.json').exists()
     result = json.loads((journal.path / 'result.json').read_text())
     assert result['checkpoint_verification'] == 'integrity'
+
+
+def test_package_prepare_proceeds_past_live_failed_worker(preparation, monkeypatch, capsys):
+    events = preparation.events
+    command = install.command
+
+    def systemctl(argv, **kwargs):
+        if argv == ['systemctl', 'start', 'sli-health.service']:
+            raise install.UnitCommandFailure('sli-health.service', 1, 'Health check failed.')
+        return command(argv, **kwargs)
+
+    monkeypatch.setattr(install, 'wait_health', WAIT_HEALTH)
+    monkeypatch.setattr(install, 'command', systemctl)
+    monkeypatch.setattr(install, 'worker_health_failures', lambda _: {'storage-lifecycle': 'purge_permission_denied'})
+    monkeypatch.setattr(install, 'trusted', lambda path: b'synthetic' if path.name == 'postgres_password' else path.read_bytes())
+    monkeypatch.setattr(runtime, 'ready', lambda **kwargs: events.append('old-readiness-verified'))
+    monkeypatch.setattr(operation_wait, 'readiness_history', lambda: None)
+    monkeypatch.setattr(install.time, 'sleep', lambda _: pytest.fail('healthy old processes should not wait'))
+
+    upgrade.prepare_package(VERSION)
+
+    assert upgrade.package_transaction(VERSION).value['status'] == 'checkpoint_verified'
+    assert events.index('old-readiness-verified') < events.index('fence')
+    warning = capsys.readouterr().err.splitlines()
+    assert sum('component=storage-lifecycle reason_code=purge_permission_denied' in line for line in warning) == 1
 
 
 def test_integrity_prepare_resume_keeps_mode_and_checkpoint(preparation, monkeypatch):
@@ -644,7 +670,7 @@ def preparation(tmp_path, monkeypatch):
     monkeypatch.setattr(native, 'DRILLS', tmp_path)
     monkeypatch.setattr(backup, 'size_bytes', lambda path: 1)
     monkeypatch.setattr(upgrade.shutil, 'disk_usage', lambda path: SimpleNamespace(free=100 * 1024**3))
-    monkeypatch.setattr(install, 'wait_health', lambda: None)
+    monkeypatch.setattr(install, 'wait_health', lambda **kwargs: None)
     monkeypatch.setattr(install, 'backup_schedule', lambda: 'disabled')
     monkeypatch.setattr(upgrade, 'fence', lambda: events.append('fence'))
     monkeypatch.setattr(upgrade, 'stop_application', lambda: events.append('stop-application'))
@@ -722,7 +748,7 @@ def test_failed_kit_apt_restores_previous_runtime_and_configures_packages(reuse_
     from deploy.linux import native_setup
 
     tx = reuse_transaction
-    monkeypatch.setattr(install, 'wait_health', lambda: None)
+    monkeypatch.setattr(install, 'wait_health', lambda **kwargs: None)
     monkeypatch.setattr(native_setup, 'setup_lock', nullcontext)
     upgrade.prepare_package(VERSION)
     previous = runtime.release()[0]
@@ -1108,7 +1134,7 @@ def test_rollback_waits_for_worker_backend_after_units_stop(reuse_transaction, m
     clock = [0]
     stopped_at = [None]
     polls = []
-    monkeypatch.setattr(install, 'wait_health', lambda: None)
+    monkeypatch.setattr(install, 'wait_health', lambda **kwargs: None)
     upgrade.prepare_package(VERSION)
     monkeypatch.setattr(install, 'setup_deadline', nullcontext)
     monkeypatch.setattr(upgrade, 'fence', FENCE)
@@ -1184,7 +1210,7 @@ def test_new_package_ignores_legacy_receipt_for_already_reconciled_rollback(prep
 def test_new_package_finishes_verified_previous_recovery_before_install(reuse_transaction, monkeypatch, problem):
     new_version = '3.0-1~deb13'
     events = reuse_transaction.events
-    monkeypatch.setattr(install, 'wait_health', lambda: None)
+    monkeypatch.setattr(install, 'wait_health', lambda **kwargs: None)
     upgrade.prepare_package(VERSION)
     journal = upgrade.package_transaction(VERSION)
     recovery_root = journal.path.parent.parent / 'recovery'
@@ -1301,7 +1327,7 @@ def test_package_upgrade_api_readiness_controls_checkpoint_restore(
         return nullcontext(SimpleNamespace(status=200))
 
     monkeypatch.setattr(install, 'setup_deadline', nullcontext)
-    monkeypatch.setattr(install, 'wait_health', lambda: None)
+    monkeypatch.setattr(install, 'wait_health', lambda **kwargs: None)
     upgrade.prepare_package(VERSION)
     monkeypatch.setattr(upgrade, 'start_checked', START_CHECKED)
     monkeypatch.setattr(install, 'wait_health', lambda *, check_services: check_services())
@@ -1418,7 +1444,7 @@ def test_upgrade_preserves_backup_schedule_and_captures_checkpoint(
 
 def test_legacy_stopped_timer_stays_disabled_on_package_roll_back(
         reuse_transaction, backup_schedule_fixture, monkeypatch):
-    monkeypatch.setattr(install, 'wait_health', lambda: None)
+    monkeypatch.setattr(install, 'wait_health', lambda **kwargs: None)
     upgrade.prepare_package(VERSION)
     journal = upgrade.package_transaction(VERSION)
     journal.value.pop('backup_schedule', None)

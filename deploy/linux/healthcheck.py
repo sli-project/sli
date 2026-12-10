@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import ssl
 from datetime import datetime, timezone
 from urllib.request import urlopen
@@ -17,6 +18,7 @@ WORKER_MAX_AGES = {
     "storage_lifecycle": 43230,
     "ad_snapshot_manifest_coordinator": 630,
 }
+NATIVE_PG_DSN = "host=127.0.0.1 port=5432 dbname=sli user=adlog_user"
 
 
 WARNING_REASONS = frozenset({
@@ -57,8 +59,7 @@ def native_postgres_dsn():
 
 
 def native_healthy(service: str, *, process_pid: int, started_at: datetime, status_path: Path | None = None) -> bool:
-    return _healthy(service, process_pid=process_pid, started_at=started_at, status_path=status_path,
-                    postgres_dsn=native_postgres_dsn)
+    return native_health(service, process_pid=process_pid, started_at=started_at, status_path=status_path)[0]
 
 
 def radius_healthy(row, service, process_pid, started_at):
@@ -72,64 +73,59 @@ def radius_healthy(row, service, process_pid, started_at):
             and 0 <= age <= 120 and (started_at is None or stamp >= started_at))
 
 
-def _healthy(service, *, process_pid, started_at, status_path, postgres_dsn):
+def native_health(service, *, process_pid, started_at, status_path=None,
+                  postgres_dsn=native_postgres_dsn, health_url=None, tls_ca=None):
+    """Return health and a reason code for a current heartbeat reporting failure."""
     try:
         if service == "notification-delivery":
             from deploy.linux.notification_health import delivery_healthy
 
-            return delivery_healthy(process_pid=process_pid, started_at=started_at, status_path=status_path)
+            return delivery_healthy(process_pid=process_pid, started_at=started_at, status_path=status_path), None
         if service == "notification-setup":
             from deploy.linux.notification_health import healthy as setup_healthy
 
-            return setup_healthy("setup", status_path=status_path)
+            return setup_healthy("setup", status_path=status_path), None
         if service.startswith("executor-"):
             profile = service.removeprefix("executor-")
             row = json.loads((status_path or Path(f"/tmp/sli-executor-{profile}.json")).read_text("utf-8"))
             stamp = datetime.fromisoformat(row["at_utc"])
             age = (datetime.now(timezone.utc) - stamp).total_seconds()
             return (row["profile"] == profile and row["pid"] == process_pid and 0 <= age <= 120
-                    and (started_at is None or stamp >= started_at))
+                    and (started_at is None or stamp >= started_at)), None
         if service == "api":
-            context = ssl.create_default_context(cafile=os.environ["SLI_TLS_CA_FILE"])
-            with urlopen(os.environ["SLI_HEALTH_URL"], context=context, timeout=5) as response:
-                return response.status == 200
+            context = ssl.create_default_context(cafile=tls_ca or os.environ["SLI_TLS_CA_FILE"])
+            with urlopen(health_url or os.environ["SLI_HEALTH_URL"], context=context, timeout=5) as response:
+                return response.status == 200, None
         if service == "radius-session-observation":
-            return status_path is not None and radius_healthy(
-                json.loads(status_path.read_text("utf-8")), service, process_pid, started_at)
+            return (status_path is not None and radius_healthy(
+                json.loads(status_path.read_text("utf-8")), service, process_pid, started_at)), None
         max_age = WORKER_MAX_AGES[service]
         import psycopg
 
         with psycopg.connect(postgres_dsn(), connect_timeout=3,
                              options="-c statement_timeout=3000") as connection:
-            if service == "storage_lifecycle":
-                row = connection.execute(
-                    """SELECT status, details_json->>'last_cycle_reason'
-                        FROM public.runtime_worker_heartbeats
-                        WHERE worker_name = %s
-                          AND heartbeat_at > now() - make_interval(secs =>
-                              LEAST(%s, GREATEST(120, expected_interval_seconds * 2 + 30)))
-                          AND heartbeat_at <= now() AND process_pid = %s
-                          AND (%s::timestamptz IS NULL OR heartbeat_at >= %s)
-                    """, (service, max_age, process_pid, started_at, started_at),
-                ).fetchone()
-                if not row or row[0] not in {"running", "idle", "warning"}:
-                    return False
-                if row[0] == "warning":
-                    reason = row[1] if isinstance(row[1], str) and row[1] in WARNING_REASONS else (
-                        "storage_lifecycle_condition_pending")
-                    print(f"warning: storage_lifecycle: {reason}")
-                return True
             row = connection.execute(
-                """SELECT EXISTS (
-                    SELECT 1 FROM public.runtime_worker_heartbeats
-                    WHERE worker_name = %s AND status IN ('running', 'idle', 'warning')
+                """SELECT status, COALESCE(details_json->>'last_cycle_reason',
+                                           details_json->>'reason_code', details_json->>'reason')
+                    FROM public.runtime_worker_heartbeats
+                    WHERE worker_name = %s
                       AND heartbeat_at > now() - make_interval(secs =>
                           LEAST(%s, GREATEST(120, expected_interval_seconds * 2 + 30)))
                       AND heartbeat_at <= now()
                       AND process_pid = %s
                       AND (%s::timestamptz IS NULL OR heartbeat_at >= %s)
-                )""", (service, max_age, process_pid, started_at, started_at),
+                """, (service, max_age, process_pid, started_at, started_at),
             ).fetchone()
-            return bool(row and row[0])
-    except Exception:  # noqa: BLE001 - health probes expose only success/failure
-        return False
+        if not row:
+            return False, None
+        status, reason = row
+        if status == "failed":
+            code = reason if isinstance(reason, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason) else (
+                "worker_heartbeat_failed")
+            return False, code
+        if service == "storage_lifecycle" and status == "warning":
+            code = reason if reason in WARNING_REASONS else "storage_lifecycle_condition_pending"
+            print(f"warning: storage_lifecycle: {code}")
+        return status in {"running", "idle", "warning"}, None
+    except Exception:  # noqa: BLE001 - never expose probe exception text
+        return False, None

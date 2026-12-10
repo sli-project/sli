@@ -1043,9 +1043,9 @@ def test_health_retries_when_a_worker_restarts_after_a_successful_probe(monkeypa
     monkeypatch.setattr(install.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(install.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
     monkeypatch.setattr(install, "command", lambda *args, **kwargs: None)
-    monkeypatch.setattr(runtime, "configuration", lambda: {})
+    monkeypatch.setattr(runtime, "configuration", lambda: {"health_url": "https://example.test/ready"})
     monkeypatch.setattr(runtime, "selected", lambda config: ("api",))
-    monkeypatch.setattr(runtime, "healthy_service", lambda service: False)
+    monkeypatch.setattr(runtime, "service_health", lambda service, **settings: (False, None))
 
     def check_services():
         checks.append(clock[0])
