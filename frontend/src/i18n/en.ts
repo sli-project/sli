@@ -3366,6 +3366,7 @@ export const en: Record<MessageKey, string> = {
   "security.problems.presentation.dc_scheduled_task_what": "Windows recorded a new scheduled task named {target}.",
   "security.problems.presentation.dc_scheduled_task_what_with_actor": "{actor} registered the scheduled task {target}.",
   "security.problems.presentation.dc_scheduled_task_what_without_object": "Windows recorded a new scheduled task.",
+  "security.problems.presentation.dc_scheduled_task_next": "Verify the task owner, trigger and command. Disable unauthorized tasks.",
   "security.problems.presentation.dc_service_installed_title": "New service on a domain controller",
   "security.problems.presentation.dc_service_installed_what": "Windows recorded the installation of the service {target}.",
   "security.problems.presentation.dc_service_installed_what_with_actor": "{actor} installed the service {target}.",
