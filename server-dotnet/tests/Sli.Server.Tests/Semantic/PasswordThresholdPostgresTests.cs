@@ -1152,7 +1152,7 @@ public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper out
         var result = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
         Assert.Equal(16L, result.Facts.Number("attempts"));
         Assert.Equal(13L, result.Facts.Number("account_count"));
-        Assert.Equal("fixture-common", D.Text(result.Facts["accounts"]![0]).ToLowerInvariant());
+        Assert.Equal("fixture-second", D.Text(result.Facts["accounts"]![0]));
         await using var counts = new NpgsqlCommand("select sum(attempts)::bigint from public.failed_logon_counts", owner);
         Assert.Equal(8L, await counts.ExecuteScalarAsync(ct));
         await using var rows = new NpgsqlCommand("select count(*) from public.event_hot where event_kind in (4625,4776)", owner);

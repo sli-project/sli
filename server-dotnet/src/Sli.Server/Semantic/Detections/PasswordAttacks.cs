@@ -55,6 +55,7 @@ internal static class PasswordAttacks
     {
         internal long Id => long.Parse(Row.Ref.NativeId, CultureInfo.InvariantCulture);
         internal bool Success => Row.EventId == 4624;
+        internal bool Kerberos => Row.EventId == 4771;
         internal long Second => Row.At.ToUnixTimeSeconds();
     }
 
@@ -83,11 +84,14 @@ internal static class PasswordAttacks
         return name is "" or "-" or "system" or "local service" or "network service" || name.EndsWith('$') ? null : name;
     }
 
-    internal static string? Client(string value)
+    internal static string? Client(string value) => Client(value, allowLoopback: false);
+
+    private static string? Client(string value, bool allowLoopback)
     {
         if (!PasswordNative.StrictIp(value, out var address, out _)) return null;
         if (address!.IsIPv4MappedToIPv6) address = address.MapToIPv4();
-        return IPAddress.IsLoopback(address) || address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any)
+        if (IPAddress.IsLoopback(address)) return allowLoopback ? "::1" : null;
+        return address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any)
             ? null : PasswordNative.CanonicalAddress(address);
     }
 
@@ -97,7 +101,7 @@ internal static class PasswordAttacks
         long domain = D.Number(row.Fields?["domain_id"]) ?? 0;
         string account = domain.ToString(CultureInfo.InvariantCulture) + '\0' + UnicodeCaseFold.Fold(name);
         long id = long.Parse(row.Ref.NativeId, CultureInfo.InvariantCulture);
-        return new(row, account, name, domain, Clean(row.Get("TargetDomainName")), Client(row.Get("IpAddress")),
+        return new(row, account, name, domain, Clean(row.Get("TargetDomainName")), Client(row.Get("IpAddress"), allowLoopback: true),
             freshIds?.Contains(id) ?? id > cursor);
     }
 
@@ -124,19 +128,19 @@ internal static class PasswordAttacks
         IReadOnlyDictionary<string, SprayContinuity>? continuity = null, IReadOnlySet<long>? freshIds = null)
     {
         bool spray = rule == Spray;
-        var events = rows.Select(row => Normalize(row, cursor, freshIds)).OfType<Event>();
-        if (!spray) events = events.ToArray();
-        var successes = spray ? null : events.Where(e => e.DomainId > 0 && e.Success && e.New && e.Address is not null)
+        var events = rows.Select(row => Normalize(row, cursor, freshIds)).OfType<Event>()
+            .Where(e => !e.Kerberos || D.Number(e.Row.Fields?["Status"]) == 0x18).ToArray();
+        var successes = events.Where(e => e.DomainId > 0 && e.Success && e.New)
             .Select(e => (Event: e, Name: SuccessName(e))).Where(e => e.Name is not null)
             .ToLookup(e => (e.Event.DomainId, e.Name), e => e.Event);
-        if (spray) events = events.Where(e => e.Address is not null && e.Row.EventId is 4624 or 4625);
-        else events = BruteEvents(events.Where(e => !e.Success && e.DomainId > 0 && !e.Name.EndsWith('$') &&
-            (!excludeUnknown || !NoSuchUser(e.Row.EventId, D.Number(e.Row.Fields?["Status"]),
-                D.Number(e.Row.Fields?["SubStatus"])))), policy.WindowSeconds);
-        IEnumerable<(string Key, IEnumerable<Event> Events)> groups = events
+        var failures = spray
+            ? DeduplicateKerberos(events.Where(e => e.Address is not null && e.Row.EventId is 4625 or 4771))
+            : BruteEvents(DeduplicateKerberos(events.Where(e => !e.Success && e.DomainId > 0 && !e.Name.EndsWith('$') &&
+                (!excludeUnknown || !UnknownAccount(e)))), policy.WindowSeconds);
+        IEnumerable<(string Key, IEnumerable<Event> Events)> groups = failures
             .GroupBy(e => spray ? e.Address! : e.Account)
-            .Select(group => (group.Key, successes is null ? (IEnumerable<Event>)group :
-                group.Concat(successes[(group.First().DomainId, SuccessName(group.First()))])));
+            .Select(group => (group.Key, successes.Count == 0 ? group : group.Concat(group
+                .Select(e => (e.DomainId, Name: SuccessName(e))).Distinct().SelectMany(account => successes[account]))));
         // Warm a live entity with its own history. Processing its late window
         // separately would split episodes or count the overlap twice.
         if (prioritizeLive) groups = groups.OrderByDescending(group => group.Events.Any(e => e.New && e.Row.At >= now - LiveWindow));
@@ -156,6 +160,7 @@ internal static class PasswordAttacks
             var reportedDomains = new List<string>(20);
             var members = new Dictionary<string, string>(StringComparer.Ordinal);
             var memberAttempts = new Dictionary<string, long>(StringComparer.Ordinal);
+            var memberFirstSeen = new Dictionary<string, DateTimeOffset?>(StringComparer.Ordinal);
             string memberKey = spray ? "account_members" : "address_members";
             string sampleKey = spray ? "accounts" : "addresses";
             var accounts = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -164,24 +169,29 @@ internal static class PasswordAttacks
             Event? successfulLogon = null;
             Event? failedLogon = null;
             Event? last = null;
-            int fresh = 0, primary = 0;
+            int fresh = 0, primary = 0, kerberos = 0;
             bool changed = false;
             var span = TimeSpan.FromSeconds(policy.WindowSeconds);
             var quiet = TimeSpan.FromSeconds(spray ? 2 * policy.WindowSeconds : QuietSeconds);
-            IEnumerable<Event> Counted() => !spray && primary > 0 ? window.Where(e => e.Row.EventId == 4625) : window;
+            IEnumerable<Event> Counted() => !spray && primary > 0 ? window.Where(e => e.Row.EventId != 4776) : window;
 
             void RestoreMembers(JsonObject? facts)
             {
                 members.Clear();
                 memberAttempts.Clear();
+                memberFirstSeen.Clear();
                 var savedMembers = (facts?[memberKey] ?? facts?[sampleKey]) as JsonArray ?? [];
                 var savedCounts = facts?["account_attempts"] as JsonArray;
+                var savedFirst = facts?["account_first_seen"] as JsonArray;
                 for (int i = 0; i < savedMembers.Count; i++)
                 {
                     string name = D.Text(savedMembers[i]);
                     string key = spray ? UnicodeCaseFold.Fold(name) : name;
                     if (members.TryAdd(key, name) && spray)
+                    {
                         memberAttempts.Add(key, savedCounts is not null && i < savedCounts.Count ? D.Number(savedCounts[i]) ?? 1 : 1);
+                        memberFirstSeen.Add(key, savedFirst is not null && i < savedFirst.Count && savedFirst[i] is { } at ? D.Time(at) : null);
+                    }
                 }
             }
             RestoreMembers(episode?.Facts);
@@ -194,6 +204,9 @@ internal static class PasswordAttacks
                 {
                     string key = UnicodeCaseFold.Fold(e.Name);
                     memberAttempts[key] = memberAttempts.GetValueOrDefault(key) + 1;
+                    if (memberFirstSeen.TryGetValue(key, out var firstSeen) && firstSeen is { } seen)
+                        memberFirstSeen[key] = e.Row.At < seen ? e.Row.At : seen;
+                    else memberFirstSeen.TryAdd(key, e.Row.At);
                 }
                 if (reportedDomains.Count < 20 && e.ReportedDomain is not ("" or "-") && !reportedDomains.Contains(e.ReportedDomain))
                     reportedDomains.Add(e.ReportedDomain);
@@ -216,15 +229,20 @@ internal static class PasswordAttacks
                 facts["reported_domains"] = D.Array(priorDomains.Concat(reportedDomains).Distinct(StringComparer.Ordinal).Take(20),
                     value => JsonValue.Create(value));
                 if (!spray) facts["domain_id"] = last!.DomainId;
-                if (spray) facts["source"] = last!.Address;
+                if (spray) facts["source"] = key;
                 else facts["account"] = current.Facts["account"]?.DeepClone() ?? JsonValue.Create(window.LastOrDefault()?.Name ?? last!.Name);
                 string countKey = spray ? "account_count" : "address_count";
                 facts[countKey] = Math.Max(checked((int)(D.Number(current.Facts[countKey]) ?? 0)), members.Count);
-                var memberOrder = spray ? members.Keys.OrderByDescending(key => memberAttempts[key]).ThenBy(key => key, StringComparer.Ordinal).ToArray()
+                var memberOrder = spray ? members.Keys.OrderByDescending(key => memberFirstSeen[key]).ThenByDescending(key => memberAttempts[key])
+                    .ThenBy(key => key, StringComparer.Ordinal).ToArray()
                     : members.Keys.ToArray();
                 facts[sampleKey] = D.Array(memberOrder.Take(20), key => JsonValue.Create(members[key]));
                 facts[memberKey] = D.Array(memberOrder, key => JsonValue.Create(members[key]));
-                if (spray) facts["account_attempts"] = D.Array(memberOrder, key => JsonValue.Create(memberAttempts[key]));
+                if (spray)
+                {
+                    facts["account_attempts"] = D.Array(memberOrder, key => JsonValue.Create(memberAttempts[key]));
+                    facts["account_first_seen"] = D.Array(memberOrder, key => memberFirstSeen[key] is { } at ? JsonValue.Create(D.Stamp(at)) : null);
+                }
                 var context = new JsonObject { ["policy"] = policy.Document, ["facts"] = facts };
                 string severity = !spray && current.Successful ? "critical" : "high";
                 IEnumerable<Event> retained = firstRefs.Concat(recentRefs);
@@ -260,14 +278,16 @@ internal static class PasswordAttacks
                     window.Dequeue();
                     if (expired.New) fresh--;
                     if (expired.Row.EventId == 4625) primary--;
+                    if (expired.Kerberos) kerberos--;
                     if (--accounts[expired.Account] == 0) accounts.Remove(expired.Account);
                 }
                 if (e.Success)
                 {
-                    if (!e.New || episode is null || successfulLogon is not null || e.Address is null || SuccessName(e) is not { } name
-                        || !spray && !members.ContainsKey(e.Address)) continue;
+                    if (!e.New || episode is null || successfulLogon is not null || SuccessName(e) is not { } name) continue;
                     failedLogon = Counted().FirstOrDefault(f => f.Row.At >= episode.First && f.Row.At < e.Row.At
-                        && f.Address == e.Address && f.DomainId == e.DomainId && SuccessName(f) == name);
+                        && f.DomainId == e.DomainId && SuccessName(f) == name &&
+                        (f.Kerberos ? f.Row.Ref.Scope == e.Row.Ref.Scope : e.Address is not null &&
+                            f.Address == e.Address && (spray || members.ContainsKey(e.Address))));
                     if (failedLogon is null) continue;
                     episode = episode with { Successful = true, Last = Max(e.Row.At, episode.Last) };
                     last = e; successfulLogon = e; changed = true;
@@ -277,10 +297,11 @@ internal static class PasswordAttacks
                 window.Enqueue(e);
                 if (e.New) fresh++;
                 if (e.Row.EventId == 4625) primary++;
+                if (e.Kerberos) kerberos++;
                 accounts[e.Account] = accounts.GetValueOrDefault(e.Account) + 1;
                 if (episode is null)
                 {
-                    int count = !spray && primary > 0 ? primary : window.Count;
+                    int count = !spray && primary > 0 ? primary + kerberos : window.Count;
                     if (fresh == 0 || (spray ? accounts.Count < policy.SprayAccounts : count < policy.BruteAttempts)) continue;
                     var qualifying = Counted().ToArray();
                     if (!qualifying.Any(f => f.New)) continue;
@@ -316,6 +337,42 @@ internal static class PasswordAttacks
         4771 => status == 0x6,
         _ => false
     };
+
+    private static bool UnknownAccount(Event e) => NoSuchUser(e.Row.EventId, D.Number(e.Row.Fields?["Status"]),
+        D.Number(e.Row.Fields?["SubStatus"]));
+
+    private static IEnumerable<Event> DeduplicateKerberos(IEnumerable<Event> failures)
+    {
+        var events = failures.ToArray();
+        var kerberos = events.Where(e => e.Kerberos && e.Address is not null).ToLookup(e =>
+            (e.Row.Ref.Scope, e.Account, e.Address));
+        if (kerberos.Count == 0) return events;
+
+        var duplicates = new HashSet<long>();
+        var counted = new HashSet<long>();
+        var otherFailures = events.Where(e => e.Address is not null && e.Row.EventId is 4625 or 4776 && !UnknownAccount(e) &&
+            (e.Row.EventId != 4776 || D.Number(e.Row.Fields?["Status"]) is long status && status != 0));
+        foreach (var group in otherFailures.GroupBy(e => (e.Row.Ref.Scope, e.Account, e.Address, e.Row.EventId)))
+        {
+            var candidates = kerberos[(group.Key.Scope, group.Key.Account, group.Key.Address)]
+                .OrderBy(e => e.Row.At).ThenBy(e => e.Id).ToArray();
+            if (candidates.Length == 0) continue;
+
+            // Match each native record once per Windows event kind. Prefer
+            // the Kerberos witness and preserve an attempt counted in an earlier pass.
+            int next = 0;
+            var tolerance = TimeSpan.FromSeconds(3);
+            foreach (var other in group.OrderBy(e => e.Row.At).ThenBy(e => e.Id))
+            {
+                while (next < candidates.Length && candidates[next].Row.At < other.Row.At - tolerance) next++;
+                if (next == candidates.Length || candidates[next].Row.At > other.Row.At + tolerance) continue;
+                duplicates.Add(other.Id);
+                if (!other.New) counted.Add(candidates[next].Id);
+                next++;
+            }
+        }
+        return events.Where(e => !duplicates.Contains(e.Id)).Select(e => counted.Contains(e.Id) ? e with { New = false } : e);
+    }
 
     private static IEnumerable<Event> BruteEvents(IEnumerable<Event> events, int windowSeconds)
     {
@@ -363,24 +420,28 @@ internal static class PasswordAttacks
         long? domain = D.Number(facts["domain_id"]);
         var members = facts[spray ? "account_members" : "address_members"] as JsonArray;
         var memberAttempts = facts["account_attempts"] as JsonArray;
+        var memberFirstSeen = facts["account_first_seen"] as JsonArray;
         int memberField = members is null ? 0 : 1;
         bool legacy = facts.Count == 9 && reported is null && domain is null;
         bool newFacts = reported is { Count: <= 20 } && reported.All(value => D.Text(value) is { Length: > 0 } text && Clean(text) == text) &&
-            (spray ? facts.Count == 10 + memberField + (memberAttempts is null ? 0 : 1) && domain is null : facts.Count == 11 + memberField && domain > 0 &&
+            (spray ? facts.Count == 10 + memberField + (memberAttempts is null ? 0 : 1) + (memberFirstSeen is null ? 0 : 1) && domain is null :
+                facts.Count == 11 + memberField && domain > 0 &&
                 SemanticProposal.HashText(domain.Value.ToString(CultureInfo.InvariantCulture) + '\0' + UnicodeCaseFold.Fold(subject)) ==
                 D.Text(signal["entity_key"]));
         bool validMembers = members is null || members.Count <= total && names.Select(D.Text).SequenceEqual(members.Take(20).Select(D.Text)) &&
-            members.All(value => D.Text(value) is { Length: > 0 } text && (spray ? Clean(text) == text : Client(text) == text)) &&
+            members.All(value => D.Text(value) is { Length: > 0 } text && (spray ? Clean(text) == text : Client(text, allowLoopback: true) == text)) &&
             members.Select(value => spray ? UnicodeCaseFold.Fold(D.Text(value)) : D.Text(value)).Distinct(StringComparer.Ordinal).Count() == members.Count;
         bool validAttempts = memberAttempts is null || spray && members?.Count == memberAttempts.Count &&
             memberAttempts.All(value => D.Number(value) is > 0 and var count && count <= attempts) &&
             memberAttempts.Sum(value => (decimal)(D.Number(value) ?? 0)) <= attempts;
-        D.Require(context.Count == 2 && (legacy || newFacts) && facts["version"]!.GetValue<int>() == 1 &&
+        bool validFirstSeen = memberFirstSeen is null || spray && members?.Count == memberFirstSeen.Count &&
+            memberFirstSeen.All(value => value is null || D.Time(value) >= D.Time(facts["first"]) && D.Time(value) <= D.Time(facts["last_failure"]));
+        D.Require(context.Count == 2 && (legacy || newFacts) && facts["version"]!.GetValue<int>() == 1 && validFirstSeen &&
             JsonNode.DeepEquals(DetectionSignal.Execution(signal), Execution(scope, rule, policy)) &&
             scope.PluginId == "sli.windows.ad-dc" && scope.CollectionScopeId == "" && refs.Length <= 50 && refs.All(r => r.Kind == "core_event") &&
             attempts >= (spray ? policy.SprayAccounts : policy.BruteAttempts) && names.Count == Math.Min(total, 20) && validMembers && validAttempts &&
             total >= 0 && total <= attempts && names.All(n => Clean(D.Text(n)) is { Length: > 0 }) && subject.Length > 0 && Clean(subject) == subject &&
-            (!spray || Client(subject) == subject && D.Hash(JsonValue.Create(subject)) == D.Text(signal["entity_key"])) &&
+            (!spray || Client(subject, allowLoopback: true) == subject && D.Hash(JsonValue.Create(subject)) == D.Text(signal["entity_key"])) &&
             D.Time(facts["first"]) <= D.Time(facts["last_failure"]) && D.Time(facts["last_failure"]) <= D.Time(facts["last"]) &&
             D.Time(facts["last"]) == D.Time(signal["occurred_at_utc"]) && D.Text(signal["base_severity"]) == severity &&
             D.Text(signal["effective_severity"]) == severity && D.Text(signal["quality"]) == "good", "password_threshold_signal_invalid");
