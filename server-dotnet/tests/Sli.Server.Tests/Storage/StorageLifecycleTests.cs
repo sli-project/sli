@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using Npgsql;
 using Sli.Server.Storage.Lifecycle;
 using Xunit;
 
@@ -29,10 +30,11 @@ public sealed class StorageLifecycleTests
         internal Func<Task<long>> DatabaseSize = () => Task.FromResult(1024L);
         internal int DatabaseSizeReads;
         internal List<DateTime> AutoCloseRuns = [];
+        internal Func<Task> AutoClose = () => Task.CompletedTask;
         public Task CloseInactiveProblemsAsync(DateTime started, Action<long> progress, CancellationToken ct)
         {
             AutoCloseRuns.Add(started);
-            return Task.CompletedTask;
+            return AutoClose();
         }
         public async Task<(long Bytes, long? HotBytes, DateTime? OldestHot)> ReadDatabaseSizeAsync(CancellationToken ct)
         {
@@ -205,6 +207,10 @@ public sealed class StorageLifecycleTests
     public async Task Problem_auto_close_runs_hourly_across_worker_restarts()
     {
         using var state = new State();
+        state.Files.Write("problem-autoclose-last.json", new JsonObject
+        {
+            ["started_at_utc"] = LifecycleJson.Iso(Now.AddMinutes(-1))
+        });
         var session = new Session();
         var ct = TestContext.Current.CancellationToken;
         async Task Run(DateTime now) => Assert.Equal(0, await new StorageLifecycleWorker(session, state.Files, () => now)
@@ -214,6 +220,41 @@ public sealed class StorageLifecycleTests
         await Run(Now.AddMinutes(15));
         await Run(Now.AddHours(1));
         Assert.Equal(new[] { Now, Now.AddHours(1) }, session.AutoCloseRuns);
+    }
+
+    [Fact]
+    public async Task Failed_auto_close_is_reported_and_retried_on_the_next_cycle()
+    {
+        using var state = new State();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        DateTime clock = Now;
+        var session = new Session();
+        session.AutoClose = () => session.AutoCloseRuns.Count == 1
+            ? Task.FromException(new PostgresException("fixture permission denied", "ERROR", "ERROR", "42501"))
+            : Task.CompletedTask;
+        var output = new List<JsonObject>();
+        var worker = new StorageLifecycleWorker(session, state.Files, () => clock, delay: (wait, _) =>
+        {
+            clock += wait;
+            if (output.Count == 2) stop.Cancel();
+            return Task.CompletedTask;
+        });
+
+        Assert.Equal(0, await worker.RunAsync(new(), result =>
+        {
+            output.Add(result);
+            if (output.Count == 1)
+            {
+                var failure = state.Files.Read("storage-lifecycle-last.json")!;
+                Assert.Equal("failed", LifecycleJson.Text(failure, "status"));
+                Assert.Equal("problem_autoclose", LifecycleJson.Text(failure, "active_phase"));
+                Assert.Equal("purge_permission_denied", LifecycleJson.Text(failure, "reason"));
+            }
+        }, stop.Token));
+        Assert.Equal(new[] { Now, Now.AddMinutes(5) }, session.AutoCloseRuns);
+        Assert.Equal("ok", LifecycleJson.Text(output[1], "status"));
+        Assert.Contains(session.Beats, beat => beat.Status == "failed" && beat.Phase == "error"
+            && LifecycleJson.Text(beat.Details, "reason") == "purge_permission_denied");
     }
 
     [Fact]
