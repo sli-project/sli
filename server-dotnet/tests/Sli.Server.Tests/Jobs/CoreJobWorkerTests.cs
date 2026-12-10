@@ -74,6 +74,31 @@ public class CoreJobWorkerTests
     }
 
     [Fact]
+    public async Task Draining_plugin_does_not_schedule_or_claim_work()
+    {
+        var runtime = Directory.CreateTempSubdirectory("sli-worker-runtime-");
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(runtime.FullName, "sli.remote-access", "draining.json"));
+            var clock = new Clock();
+            var session = new Session(clock, enqueue: false);
+            int schedules = 0;
+            await using var worker = new CoreJobWorker(Catalog());
+            await worker.RunAsync("light", true, TestContext.Current.CancellationToken,
+                _ => Task.FromResult<ICoreJobSession>(session),
+                (_, _, _, _) => { schedules++; return Task.CompletedTask; },
+                (_, _, _, _, _) => throw new Exception("draining plugin must not start children"),
+                key => key == "SLI_PLUGIN_RUNTIME_DIR" ? runtime.FullName : EnvironmentSetting(key),
+                clock, (_, _) => throw new Exception("one cycle should not sleep"));
+
+            Assert.Equal(0, schedules);
+            Assert.Empty(session.Claims);
+            Assert.True(session.Disposed);
+        }
+        finally { runtime.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task Concurrent_heartbeats_of_one_profile_never_fail_or_leave_partial_files()
     {
         // Parallel workers of the same profile share the heartbeat path.

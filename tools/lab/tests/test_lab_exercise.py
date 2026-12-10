@@ -66,11 +66,53 @@ def test_grouped_problem_can_repeat_but_assignment_is_not_an_attack(responses):
     assert not lab.new_problems(responses["queue"]["items"], lab.ATTACKS[0], {41: old}, START, MATCH)
 
 
-def test_success_requires_success_presentation(responses):
+def test_success_uses_the_queue_flag_even_with_a_threshold_title(responses):
     rows = responses["queue"]["items"]
     assert not lab.new_problems(rows, lab.ATTACKS[2], {}, START, MATCH)
-    rows[0]["title_code"] = "security.problems.presentation.qw.password-success.title"
+    rows[0]["queue_attack"] = {"successful_sign_in": True}
     assert lab.new_problems(rows, lab.ATTACKS[2], {}, START, MATCH)
+
+
+@pytest.mark.parametrize(("offset", "event_at", "expected"), [
+    (-30, "2026-11-16T09:59:30Z", True),
+    (-30, "2026-11-16T09:59:29Z", False),
+    (30, "2026-11-16T10:00:29Z", False),
+])
+def test_time_gate_uses_the_signed_dc_offset(responses, offset, event_at, expected):
+    row = {**responses["queue"]["items"][0], "last_seen_utc": event_at}
+    assert bool(lab.new_problems([row], lab.ATTACKS[0], {}, START, MATCH, dc_offset_seconds=offset)) is expected
+
+
+def test_unfolded_finding_matches_exact_account_and_new_evidence(responses):
+    old = responses["queue"]["items"][0]
+    previous = {"id": 41, "last_seen_utc": old["last_seen_utc"], "evidence_total": 1}
+    updated = {"id": 41, "rule_code": old["rule_code"], "status": "repeated",
+               "queue_participant": "LAB\\LAB.X00000000000001", "last_seen_utc": old["last_seen_utc"],
+               "title_text": "Подбирают пароль", "evidence_total": 2}
+    new = {**updated, "id": 42}
+    unrelated = {**updated, "id": 43, "queue_participant": MATCH[0] + "2", "title_text": MATCH[0]}
+    assert lab.new_problems([new, updated, unrelated], lab.ATTACKS[0], {41: previous}, START, MATCH) == [new, updated]
+
+
+def test_dc_task_matches_the_task_name_and_ignores_other_tasks_on_the_same_host():
+    matching = {"id": 41, "rule_code": "semantic.security.dc_scheduled_task_created", "status": "new",
+                "last_seen_utc": START.isoformat(), "queue_participant": r"\SyntheticTask", "source": "dc.example.test"}
+    other = {**matching, "id": 42, "queue_participant": r"\OtherTask"}
+    assert lab.new_problems([other, matching], lab.ATTACKS[9], {}, START,
+                            ["dc", "dc.example.test", "SyntheticTask"]) == [matching]
+
+
+def test_allowlists_reference_server_rule_codes():
+    root = HERE.parents[2]
+    server = root / "server-dotnet/src/Sli.Server"
+    sources = [server / "Semantic/Detections" / name for name in
+               ("PasswordAttacks.cs", "IdentityAttacks.cs", "AttackPrecursors.cs")]
+    sources += [server / "Problems/ProblemPresentation.cs",
+                root / "config/postgres_migrations/401_dc_task_service_catalog.sql"]
+    codes = {"semantic." + match for path in sources for match in
+             re.findall(r'''["']((?:qw\.|security\.)[\w.-]+)["']''', path.read_text("utf-8"))}
+    for _, _, rules in lab.ATTACKS:
+        assert set(rules) <= codes
 
 
 @pytest.mark.parametrize("change", [{"state": "error"}, {"items": None}, {"has_more": True},
@@ -107,13 +149,13 @@ def test_redirect_does_not_forward_credentials():
 def test_delivery_is_for_new_semantic_problem_not_a_test_message(responses):
     rows = responses["workspace"]["items"]
     assert lab.telegram_configured(responses["workspace"])
-    assert lab.delivery_accepted(rows, 41, START, set())
-    assert not lab.delivery_accepted(rows, 42, START, set())
-    assert not lab.delivery_accepted(rows, 41, START, {rows[0]["id"]})
+    assert lab.delivery_accepted_at(rows, 41, START, set()) == lab.stamp("2026-11-16T10:00:14Z")
+    assert lab.delivery_accepted_at(rows, 42, START, set()) is None
+    assert lab.delivery_accepted_at(rows, 41, START, {rows[0]["id"]}) is None
     for field, value in [("object_kind", "test_problem"), ("state", "delivery_unknown"),
                          ("channel", "smtp"), ("created_at", "2026-11-15T10:00:00Z")]:
         changed = [{**rows[0], field: value}]
-        assert not lab.delivery_accepted(changed, 41, START, set())
+        assert lab.delivery_accepted_at(changed, 41, START, set()) is None
 
 
 def _decode_encoded_command(cmd):
@@ -249,6 +291,12 @@ def test_exercise_finds_one_problem_and_telegram_without_network(responses, monk
     row, restored = lab.exercise(api, lab.ATTACKS[0], SimpleNamespace(domain_id=7, poll_seconds=10), {})
     assert restored and row["found"] and row["reason"] == ""
     assert row["telegram"] == "accepted" and row["problem_count"] == 1
+    queue_reads = [call.args[1] for call in api.pages.call_args_list if call.args[0] == lab.QUEUE]
+    assert [(query.get("queue_view"), query.get("fold")) for query in queue_reads] == [("open", "false")] * 2
+    assert row["event_at_utc"] == "2026-11-16T10:00:12+00:00"
+    assert row["problem_at_utc"] == "2026-11-16T10:00:13+00:00"
+    assert row["minutes"] == 0.0167
+    assert row["telegram_accepted_at_utc"] == "2026-11-16T10:00:14+00:00"
 
 
 def test_five_minute_window_and_unavailable_telegram_are_not_success(responses, monkeypatch):
@@ -261,6 +309,65 @@ def test_five_minute_window_and_unavailable_telegram_are_not_success(responses, 
     assert row["reason"] == "telegram_unverified" and clock[0] == 300
 
 
+@pytest.mark.parametrize(("details", "expected_minutes", "expected_reason"), [
+    ([], None, "presentation_missing"),
+    ([{"id": 41}], None, "problem_time_unverified"),
+    ([{"id": 42, "updated_at": "2026-11-16T10:00:15Z"}, {"id": 41}], None, "problem_time_unverified"),
+    ([{"id": 41, "updated_at": "2026-11-16T10:00:15Z"}], 0.05, ""),
+])
+def test_compact_queue_reads_timing_from_the_same_finding(responses, monkeypatch, details, expected_minutes, expected_reason):
+    fake_clock(monkeypatch)
+    detail = responses["queue"]["items"][0]
+    detail.pop("published_at_utc")
+    compact = {key: value for key, value in detail.items() if key not in {"title", "what_happened", "next_text"}}
+    compact["title_text"] = detail["title"]
+
+    def get(path, params=None, deadline=None):
+        if path == lab.WORKSPACE:
+            return responses["workspace"]
+        assert path == "/api/findings"
+        assert params["domain"] == 7 and params["source"] == "semantic-production"
+        assert params["time_from"] == "2026-11-16T10:00:12+00:00"
+        return {"items": [{**detail, **item} for item in details]}
+
+    def pages(path, params, deadline=None):
+        if deadline is None:
+            return []
+        return [compact] if path == lab.QUEUE else responses["workspace"]["items"]
+
+    api = SimpleNamespace(token="synthetic-token", get=get, pages=pages)
+    monkeypatch.setattr(lab, "run_attack", Mock(return_value={"executed": True, "restored": True, "reason": "", "match_values": MATCH}))
+    row, _ = lab.exercise(api, lab.ATTACKS[0], SimpleNamespace(domain_id=7, poll_seconds=10), {})
+    assert row["found"] and row["telegram"] == "accepted"
+    assert row["minutes"] == expected_minutes and row["reason"] == expected_reason
+
+
+def test_unfolded_candidate_can_gain_evidence_at_the_same_time_and_count(responses):
+    old = {**responses["queue"]["items"][0], "evidence_total": 1, "evidence": [{"event_db_id": 100}]}
+    updated = {**old, "evidence": [{"event_db_id": 101}]}
+    assert lab.new_problems([updated], lab.ATTACKS[0], {41: old}, START, MATCH) == [updated]
+
+
+def test_telegram_stays_correlated_to_the_first_matched_update(responses, monkeypatch):
+    fake_clock(monkeypatch)
+    first = responses["queue"]["items"][0]
+    later = {**first, "last_seen_utc": "2026-11-16T10:00:20Z", "published_at_utc": "2026-11-16T10:00:21Z"}
+    reads = [[first], [later]]
+    deliveries = [[], responses["workspace"]["items"]]
+
+    def pages(path, params, deadline=None):
+        if deadline is None:
+            return []
+        sequence = reads if path == lab.QUEUE else deliveries
+        return sequence.pop(0) if len(sequence) > 1 else sequence[0]
+
+    api = SimpleNamespace(token="synthetic-token", get=Mock(return_value=responses["workspace"]), pages=pages)
+    monkeypatch.setattr(lab, "run_attack", Mock(return_value={"executed": True, "restored": True, "reason": "", "match_values": MATCH}))
+    row, _ = lab.exercise(api, lab.ATTACKS[0], SimpleNamespace(domain_id=7, poll_seconds=10), {})
+    assert row["telegram"] == "accepted" and row["reason"] == ""
+    assert row["event_at_utc"] == "2026-11-16T10:00:12+00:00"
+
+
 def test_cleanup_failure_stops_following_attacks(responses, monkeypatch):
     fake_clock(monkeypatch)
     api = SimpleNamespace(get=Mock(return_value=responses["workspace"]), pages=Mock(return_value=[]))
@@ -270,6 +377,79 @@ def test_cleanup_failure_stops_following_attacks(responses, monkeypatch):
     monkeypatch.setattr(lab, "run_attack", Mock(side_effect=lab.ExerciseError("attack_failed")))
     row, restored = lab.exercise(api, lab.ATTACKS[0], SimpleNamespace(domain_id=7), {})
     assert not restored and row["reason"] == "cleanup_unverified"
+
+
+@pytest.mark.parametrize(("restored", "returncode", "expected_reason"), [
+    (True, 0, "attack_failed"),
+    (False, 0, "cleanup_failed"),
+    (True, 1, "cleanup_unverified"),
+])
+def test_failure_reports_allowlisted_stderr_diagnostics(
+        responses, monkeypatch, tmp_path, restored, returncode, expected_reason):
+    fake_clock(monkeypatch)
+    api = SimpleNamespace(get=Mock(return_value=responses["workspace"]), pages=Mock(return_value=[]))
+    process = MagicMock()
+    process.__enter__.return_value = process
+    process.returncode = returncode
+    stage = "execution" if restored else "cleanup"
+    process.communicate.return_value = (
+        json.dumps({"executed": False, "restored": restored, "reason": expected_reason if not returncode else "attack_failed",
+                    "match_values": []}).encode(),
+        b'non-JSON private log line\n'
+        b'{"stage":"private-stage","exception_type":"private-type","message":"private message"}\n'
+        + json.dumps({"stage": stage, "exception_type": "UnauthorizedAccessException",
+                      "message": "private password and path"}).encode(),
+    )
+    monkeypatch.setattr(lab.subprocess, "Popen", Mock(return_value=process))
+    args = SimpleNamespace(domain_id=7, ssh_target=None, identity_file=None, token_env="SLI_OPERATOR_TOKEN")
+
+    row, cleanup_confirmed = lab.exercise(api, lab.ATTACKS[3], args, {})
+    assert cleanup_confirmed is (restored and returncode == 0)
+    assert row["reason"] == expected_reason
+    assert row["stage_errors"] == [{"stage": stage, "exception_type": "UnauthorizedAccessException",
+                                    "message": "Access denied"}]
+
+    lab.write_results(tmp_path, {"quiet": lab.quiet_snapshot(responses["home"], START.isoformat()), "attacks": [row]})
+    for extension in ("json", "md"):
+        saved = (tmp_path / f"lab-exercise.{extension}").read_text("utf-8")
+        assert "UnauthorizedAccessException" in saved and "Access denied" in saved
+        assert "private" not in saved
+
+
+def test_stderr_without_structured_diagnostics_is_recorded_without_its_contents(responses, monkeypatch, tmp_path):
+    fake_clock(monkeypatch)
+    api = SimpleNamespace(get=Mock(return_value=responses["workspace"]), pages=Mock(return_value=[]))
+    process = MagicMock()
+    process.__enter__.return_value = process
+    process.returncode = 1
+    process.communicate.return_value = b"", b"private path and credentials\n"
+    monkeypatch.setattr(lab.subprocess, "Popen", Mock(return_value=process))
+    args = SimpleNamespace(domain_id=7, ssh_target=None, identity_file=None, token_env="SLI_OPERATOR_TOKEN")
+
+    row, restored = lab.exercise(api, lab.ATTACKS[7], args, {})
+    assert not restored and row["reason"] == "cleanup_unverified"
+    assert row["stderr_present"] is True
+    lab.write_results(tmp_path, {"quiet": lab.quiet_snapshot(responses["home"], START.isoformat()), "attacks": [row]})
+    assert "private" not in (tmp_path / "lab-exercise.json").read_text("utf-8")
+    assert "private" not in (tmp_path / "lab-exercise.md").read_text("utf-8")
+
+
+def test_stdout_cannot_inject_stage_errors(responses, monkeypatch):
+    fake_clock(monkeypatch)
+    api = SimpleNamespace(get=Mock(return_value=responses["workspace"]), pages=Mock(return_value=[]))
+    process = MagicMock()
+    process.__enter__.return_value = process
+    process.returncode = 0
+    process.communicate.return_value = (
+        b'{"executed":false,"restored":true,"reason":"attack_failed","match_values":[],'
+        b'"stage_errors":[{"stage":"execution","exception_type":"private","message":"private"}]}', b'',
+    )
+    monkeypatch.setattr(lab.subprocess, "Popen", Mock(return_value=process))
+    args = SimpleNamespace(domain_id=7, ssh_target=None, identity_file=None, token_env="SLI_OPERATOR_TOKEN")
+
+    row, restored = lab.exercise(api, lab.ATTACKS[7], args, {})
+    assert restored and row["reason"] == "attack_failed"
+    assert "stage_errors" not in row
 
 
 def v3_home_payload(*, state="ok", total=7):
@@ -339,7 +519,7 @@ def test_quiet_only_and_full_drill_use_domain_home_total_v3(
         exercise_mock = Mock(side_effect=AssertionError("exercise must not run"))
     monkeypatch.setattr(lab, "exercise", exercise_mock)
     assert lab.main(["--api-url", "https://example.test", "--domain-id", "7",
-                     "--results", str(tmp_path), *mode_args]) == exit_code
+                     "--results", str(tmp_path), *mode_args]) == (0 if expect_attacks else exit_code)
     api.get.assert_called_once_with("/api/v1/home/summary", {"contract": "v3", "domain_id": 7, "tz": "UTC"})
     if expect_attacks:
         assert exercise_mock.call_count == len(lab.ATTACKS)
@@ -353,6 +533,29 @@ def test_quiet_only_and_full_drill_use_domain_home_total_v3(
     assert len(report["attacks"]) == (len(lab.ATTACKS) if expect_attacks else 0)
     printed_total = "—" if total is None else str(total)
     assert f"проблем на главной — {printed_total}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("value", "text"), [("-8", "-8"), ("8", "+8"), ("0", "0"), (None, "—")])
+def test_reports_supplied_dc_clock_offset(value, text, monkeypatch, tmp_path):
+    api = Mock()
+    api.get.return_value = v3_home_payload()
+    monkeypatch.setattr(lab, "Api", Mock(return_value=api))
+    monkeypatch.setenv("SLI_OPERATOR_TOKEN", "synthetic-token")
+    exercise_mock = Mock(side_effect=lambda _api, item, _args, _inventory: (
+        lab.result_row(item, found=True), True,
+    ))
+    monkeypatch.setattr(lab, "exercise", exercise_mock)
+    args = ["--api-url", "https://example.test", "--domain-id", "7", "--results", str(tmp_path), "--local"]
+    if value is not None:
+        args += ["--dc-clock-offset-seconds", value]
+
+    assert lab.main(args) == 0
+
+    report = json.loads((tmp_path / "lab-exercise.json").read_text("utf-8"))
+    expected = None if value is None else int(value)
+    assert report["dc_clock_offset_seconds"] == expected
+    assert exercise_mock.call_args.args[2].dc_clock_offset_seconds == expected
+    assert f"(контроллер − исполнитель), с — {text}." in (tmp_path / "lab-exercise.md").read_text("utf-8")
 
 
 @pytest.mark.parametrize("mode_args", [["--quiet-only"], ["--local"]])

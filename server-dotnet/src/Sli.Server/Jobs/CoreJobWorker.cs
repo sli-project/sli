@@ -14,7 +14,7 @@ public sealed class CoreJobWorker(CoreJobPluginCatalog catalog) : IAsyncDisposab
         if (childConnection is not null) await childConnection.DisposeAsync();
     }
     private static string? Env(string key) => Environment.GetEnvironmentVariable(key);
-    private static string? DirectorySetting(string key) => string.IsNullOrWhiteSpace(Env(key)) ? null : Env(key)!.Trim();
+    private static string? DirectorySetting(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
     internal static bool Enabled(JsonNode identity, Func<string, string?> environment,
         IReadOnlySet<string>? enabledPlugins = null, Func<string, bool>? installed = null) => identity.Text("plugin_id") switch
     {
@@ -81,7 +81,9 @@ public sealed class CoreJobWorker(CoreJobPluginCatalog catalog) : IAsyncDisposab
         do
         {
             if (stopping.IsCancellationRequested) return 0;
-            var registry = catalog.Registry(DirectorySetting("SLI_PLUGIN_RUNTIME_DIR"));
+            string? runtimeRoot = DirectorySetting(environment("SLI_PLUGIN_RUNTIME_DIR"));
+            string? lockRoot = DirectorySetting(environment("SLI_PLUGIN_LOCK_DIR"));
+            var registry = catalog.Registry(runtimeRoot);
             var identities = new JsonArray(registry.Identities(profile).Where(x => catalog.Contains(x!) && Enabled(x!, environment,
                 installed: _ => Installed(x!, PackageRoot(), catalog))).Select(x => x!.DeepClone()).ToArray());
             WriteHeartbeat(profile, identities.Count != 0);
@@ -97,7 +99,7 @@ public sealed class CoreJobWorker(CoreJobPluginCatalog catalog) : IAsyncDisposab
                     {
                         foreach (string owner in identities.Select(x => x!.Text("plugin_id")).Distinct())
                         {
-                            try { admissions.Add(owner, CoreJobAdmission.Enter(owner, DirectorySetting("SLI_PLUGIN_RUNTIME_DIR"), DirectorySetting("SLI_PLUGIN_LOCK_DIR"))); }
+                            try { admissions.Add(owner, CoreJobAdmission.Enter(owner, runtimeRoot, lockRoot)); }
                             catch (InvalidOperationException e) when (e.Message == "plugin_update_draining") { continue; }
                             if (owner == "sli.remote-access" && profile == "light" && !radiusLocked)
                             {
@@ -168,12 +170,13 @@ public sealed class CoreJobWorker(CoreJobPluginCatalog catalog) : IAsyncDisposab
     public async Task<JsonObject> ChildAsync(string profile, string purpose, JsonObject job, CancellationToken ct)
     {
         if (purpose is not ("handler" or "publisher")) throw new CoreJobContractException("executor_purpose_invalid");
-        var registry = catalog.Registry(DirectorySetting("SLI_PLUGIN_RUNTIME_DIR"));
+        string? runtimeRoot = DirectorySetting(Env("SLI_PLUGIN_RUNTIME_DIR"));
+        var registry = catalog.Registry(runtimeRoot);
         registry.Resolve(job);
         if(job.Text("plugin_id")=="sli.workstations"&&!Enabled(job,Env))throw new CoreJobContractException("agent_plugin_disabled");
         if (job.Text("resource_profile") != profile) throw new CoreJobContractException("executor_profile_invalid");
         CoreJobProcess.Limits(job["budget"]!.AsObject());
-        using var admission = CoreJobAdmission.Enter(job.Text("plugin_id"), DirectorySetting("SLI_PLUGIN_RUNTIME_DIR"), DirectorySetting("SLI_PLUGIN_LOCK_DIR"));
+        using var admission = CoreJobAdmission.Enter(job.Text("plugin_id"), runtimeRoot, DirectorySetting(Env("SLI_PLUGIN_LOCK_DIR")));
         var implementation = catalog.Resolve(job);
         var settings = CoreJobIdentity.Settings(profile, purpose == "handler" ? "executor" : "publisher", Env, CoreJobIdentity.ReadSecret, child: true);
         settings.Options = $"-c statement_timeout=0 -c idle_in_transaction_session_timeout=0 -c lock_timeout={job["budget"]!["lock_timeout_ms"]!.Integer()} -c search_path=pg_catalog,public";

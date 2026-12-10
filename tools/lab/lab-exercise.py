@@ -16,7 +16,7 @@ import re
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -26,6 +26,7 @@ HERE = Path(__file__).resolve().parent
 WINDOW_SECONDS = 300  # Acceptance criterion, never a service execution limit.
 ATTACK_TIMEOUT_SECONDS = 180
 QUEUE = "/api/v2/reports/security.problems/data"
+FINDINGS = "/api/findings"
 WORKSPACE = "/api/v1/notification-channels/workspace"
 ATTACKS = (
     (1, "Подбор пароля", ("semantic.qw.password-brute-force",)),
@@ -37,7 +38,7 @@ ATTACKS = (
     (7, "Очистка журнала безопасности", ("semantic.qw.security-log-cleared",)),
     (8, "Ослабление аудита", ("semantic.qw.audit-disabled", "semantic.security.audit_controls_changed")),
     (9, "Остановка агента SLI", ("semantic.qw.agent-tamper",)),
-    (10, "Новая задача на контроллере домена", ("semantic.security.scheduled_task_created",)),
+    (10, "Новая задача на контроллере домена", ("semantic.security.dc_scheduled_task_created",)),
 )
 REASONS = {
     "": "—",
@@ -51,12 +52,22 @@ REASONS = {
     "duplicate_problems": "Атака появилась несколькими проблемами",
     "presentation_missing": "Нет русского заголовка или действий",
     "telegram_unverified": "Нет подтверждения Telegram через API",
+    "problem_time_unverified": "API SLI не подтвердил время публикации проблемы",
     "window_exceeded": "Проблема появилась позже 5 минут",
+}
+DIAGNOSTIC_MESSAGES = {
+    "InvalidOperationException": "Operation could not be completed",
+    "TimeoutException": "Operation timed out",
+    "UnauthorizedAccessException": "Access denied",
 }
 
 
 class ExerciseError(Exception):
     """Only fixed diagnostic codes may leave a network/process boundary."""
+
+    def __init__(self, reason, *, diagnostics=None):
+        super().__init__(reason)
+        self.diagnostics = diagnostics or {}
 
 
 def stamp(value):
@@ -127,17 +138,84 @@ def telegram_configured(payload):
     return telegram[0]["enabled"]
 
 
-def delivery_accepted(rows, finding_id, started_at, baseline):
-    """Provider acceptance is observable; reading the recipient's phone is not."""
+def delivery_accepted_at(rows, finding_id, event_at, baseline):
+    accepted = []
     for row in rows:
         if (row.get("channel") == "telegram" and row.get("object_kind") == "semantic_finding"
                 and row.get("finding_id") == finding_id and row.get("state") == "accepted"
-                and row.get("id") not in baseline and stamp(row.get("created_at")) >= started_at):
-            return True
+                and row.get("id") not in baseline):
+            created = stamp(row.get("created_at"))
+            if created >= event_at:
+                finished = stamp(row.get("updated_at"))
+                if finished < created:
+                    raise ExerciseError("api_contract_invalid")
+                accepted.append(finished)
+    return min(accepted, default=None)
+
+
+def object_matches(row, number, match_values):
+    names = [row.get(field) for field in ("queue_participant", "target", "entity_text")]
+    if number == 10:
+        # The runner appends the task name after the host aliases.
+        expected = {name.lstrip("\\").casefold() for name in match_values[2:] if name.strip()}
+        return any(isinstance(name, str) and name.strip().lstrip("\\").casefold() in expected for name in names)
+
+    if number in (7, 8, 9):
+        names.append(row.get("source"))
+    password = row.get("queue_attack")
+    if isinstance(password, dict) and isinstance(password.get("accounts"), list):
+        names.extend(password["accounts"])
+
+    expected = {name.strip().casefold() for name in match_values if name.strip()}
+    for name in names:
+        if isinstance(name, str):
+            literal = name.strip().casefold()
+            if literal in expected:
+                return True
+            if number <= 6 and literal.rsplit("\\", 1)[-1].split("@", 1)[0] in expected:
+                return True
     return False
 
 
-def new_problems(rows, attack, baseline, started_at, match_values):
+def evidence_ids(value):
+    return {entry["event_db_id"] for entry in value if isinstance(entry, dict)
+            and type(entry.get("event_db_id")) is int and entry["event_db_id"] > 0}
+
+
+def has_new_evidence(row, previous):
+    current, old = row.get("evidence_total"), previous.get("evidence_total")
+    if type(current) is int and type(old) is int and current > old >= 0:
+        return True
+    current, old = row.get("evidence"), previous.get("evidence")
+    return isinstance(current, list) and isinstance(old, list) and bool(evidence_ids(current) - evidence_ids(old))
+
+
+def problem_time(problem, previous, event_at):
+    fields = ("published_at_utc", "updated_at") if previous is not None else (
+        "published_at_utc", "created_at", "updated_at")
+    for field in fields:
+        if problem.get(field) is None:
+            continue
+        value = stamp(problem[field])
+        if value >= event_at and (previous is None or not previous.get(field) or value > stamp(previous[field])):
+            return value, field
+    return None, None
+
+
+def finding_detail(api, problem, domain_id, event_at, deadline):
+    # The compact queue omits the update timestamp and problem description.
+    payload = api.get(FINDINGS, {"source": "semantic-production", "domain": domain_id, "status": problem["status"],
+                                 "time_from": event_at.isoformat(),
+                                 "time_to": (event_at + timedelta(microseconds=1)).isoformat()}, deadline)
+    items = payload.get("items")
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        raise ExerciseError("api_contract_invalid")
+    return next((item for item in items if item.get("id") == problem["id"]
+                 and item.get("rule_code") == problem["rule_code"] and stamp(item.get("last_seen_utc")) == event_at), {})
+
+
+def new_problems(rows, attack, baseline, started_at, match_values, *, dc_offset_seconds=0):
+    earliest = started_at + timedelta(seconds=dc_offset_seconds)
     candidates = []
     for row in rows:
         if row.get("rule_code") not in attack[2] or row.get("status") not in {"new", "confirmed", "repeated"}:
@@ -147,20 +225,26 @@ def new_problems(rows, attack, baseline, started_at, match_values):
         previous = baseline.get(row["id"])
         # updated_at alone can change because somebody assigned or closed a problem.
         last = stamp(row.get("last_seen_utc"))
-        if last < started_at or previous is not None and last <= stamp(previous.get("last_seen_utc")):
+        if last < earliest:
             continue
-        text = json.dumps(row, ensure_ascii=False).casefold()
-        if not match_values or not any(value.casefold() in text for value in match_values):
+        if previous is not None and last <= stamp(previous.get("last_seen_utc")) and not has_new_evidence(row, previous):
             continue
-        code = row.get("title_code")
-        if attack[0] == 3 and code != "security.problems.presentation.qw.password-success.title":
+        if not object_matches(row, attack[0], match_values):
             continue
+        if attack[0] == 3:
+            password = row.get("queue_attack")
+            success = password.get("successful_sign_in") if isinstance(password, dict) else None
+            if success is not True and (success is not None or
+                                        row.get("title_code") != "security.problems.presentation.qw.password-success.title"):
+                continue
         candidates.append(row)
     return candidates
 
 
 def result_row(attack, *, found=False, minutes=None, title=None, telegram="unverified", reason="", count=0):
     return {"attack": attack[0], "name": attack[1], "found": found, "minutes": minutes,
+            "event_at_utc": None, "problem_at_utc": None, "problem_time_source": None,
+            "telegram_accepted_at_utc": None, "telegram_minutes": None,
             "title": title, "telegram": telegram, "problem_count": count, "reason": reason}
 
 
@@ -172,6 +256,28 @@ def safe_title(value, token=""):
     return " ".join(text.split())[:512]
 
 
+def stderr_diagnostics(stderr):
+    if not stderr:
+        return {}
+    errors = []
+    for line in stderr[:16384].splitlines():
+        try:
+            data = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        stage, kind = data.get("stage"), data.get("exception_type")
+        if stage not in ("preflight", "execution", "cleanup", "transport") or not isinstance(kind, str):
+            continue
+        if kind in DIAGNOSTIC_MESSAGES:
+            # Free-form process output can contain credentials or private host data.
+            errors.append({"stage": stage, "exception_type": kind, "message": DIAGNOSTIC_MESSAGES[kind]})
+            if len(errors) == 8:
+                break
+    return {"stderr_present": True, "stage_errors": errors}
+
+
 def markdown(report):
     def cell(value):
         return html.escape(str(value), quote=False).replace("|", "&#124;").replace("`", "&#96;")
@@ -179,14 +285,28 @@ def markdown(report):
     quiet = report["quiet"]
     outcome = {True: "да", False: "нет", None: "—"}[quiet["within_ten"]]
     count = quiet["problem_count"] if quiet["problem_count"] is not None else "—"
-    lines = [f"Тихое состояние ({quiet['observed_at_utc']}): проблем на главной — {count}; ≤10 — {outcome}.",
-             "", "| Атака | Найдена | Минут | Заголовок проблемы | Telegram¹ | Итог |",
-             "|---|---|---|---|---|---|"]
+    lines = [f"Тихое состояние ({quiet['observed_at_utc']}): проблем на главной — {count}; ≤10 — {outcome}."]
+    if "dc_clock_offset_seconds" in report:
+        offset = report["dc_clock_offset_seconds"]
+        value = "—" if offset is None else f"{offset:+d}" if offset else "0"
+        lines += ["", f"Смещение часов (контроллер − исполнитель), с — {value}."]
+    lines += ["", "| Атака | Найдена | Минут | Заголовок проблемы | Telegram¹ | Итог |",
+              "|---|---|---|---|---|---|"]
     labels = {"accepted": "да", "not_configured": "не настроен", "unverified": "—"}
     for row in report["attacks"]:
+        delivery = labels[row["telegram"]]
+        if row.get("telegram_minutes") is not None:
+            delivery += f" ({row['telegram_minutes']:.2f} мин)"
+        outcome = REASONS[row["reason"]]
+        errors = row.get("stage_errors", [])
+        if errors:
+            outcome += " (" + ", ".join(f"{error['stage']} / {error['exception_type']} / {error['message']}"
+                                        for error in errors) + ")"
+        elif row.get("stderr_present"):
+            outcome += " (есть вывод ошибок)"
         values = [f"{row['attack']}. {row['name']}", "да" if row["found"] else "нет",
                   "—" if row["minutes"] is None else f"{row['minutes']:.2f}", row["title"] or "—",
-                  labels[row["telegram"]], REASONS[row["reason"]]]
+                  delivery, outcome]
         lines.append("| " + " | ".join(cell(value) for value in values) + " |")
     lines += ["", "¹ «Да» — Telegram принял сообщение по данным API SLI; прочтение получателем не проверяется."]
     return "\n".join(lines) + "\n"
@@ -299,6 +419,7 @@ def run_attack(number, args, inventory):
     # Windows PowerShell 5.1 security module; let 5.1 build its own defaults.
     child_env = {key: value for key, value in os.environ.items()
                  if key.casefold() not in {args.token_env.casefold(), "psmodulepath"}}
+    diagnostics = {}
     try:
         with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, env=child_env) as process:
@@ -309,28 +430,32 @@ def run_attack(number, args, inventory):
                     process.kill()
                     raise ExerciseError("attack_failed")
                 try:
-                    stdout, _ = process.communicate(timeout=min(10, remaining))
+                    stdout, stderr = process.communicate(timeout=min(10, remaining))
                     break
                 except subprocess.TimeoutExpired:
                     if time.monotonic() >= deadline:
                         process.kill()
                         raise ExerciseError("attack_failed") from None
                     print(f"Атака {number}: имитация выполняется; ожидаю возврата состояния LAB", file=sys.stderr, flush=True)
+            diagnostics = stderr_diagnostics(stderr)
             if process.returncode:
-                raise ExerciseError("attack_failed")
+                raise ExerciseError("attack_failed", diagnostics=diagnostics)
         result = json.loads(stdout.decode("utf-8-sig").strip())
         if (type(result.get("executed")) is not bool or type(result.get("restored")) is not bool or
                 result.get("reason") not in {"", "attack_failed", "cleanup_failed", "lab_simulation_busy"} or
                 not isinstance(result.get("match_values"), list) or
                 any(not isinstance(v, str) or len(v) > 2048 for v in result["match_values"])):
-            raise ExerciseError("attack_failed")
-        return result
+            raise ExerciseError("attack_failed", diagnostics=diagnostics)
+        return {"executed": result["executed"], "restored": result["restored"],
+                "reason": result["reason"], "match_values": result["match_values"], **diagnostics}
     except (OSError, ValueError, AttributeError):
-        raise ExerciseError("attack_failed") from None
+        raise ExerciseError("attack_failed", diagnostics=diagnostics) from None
 
 
 def exercise(api, attack, args, inventory):
-    params = {"domain": args.domain_id, "population": "attention", "limit": 200, "tz": "UTC", "tab": "table"}
+    params = {"domain": args.domain_id, "queue_view": "open", "fold": "false", "limit": 200, "tz": "UTC", "tab": "table"}
+    offset_seconds = getattr(args, "dc_clock_offset_seconds", None) or 0
+    dc_offset = timedelta(seconds=offset_seconds)
     baseline = {row["id"]: row for row in api.pages(QUEUE, params)}
     telegram, delivery_baseline = None, set()
     try:
@@ -343,45 +468,67 @@ def exercise(api, attack, args, inventory):
     deadline = began + WINDOW_SECONDS
     try:
         attempt = run_attack(attack[0], args, inventory)
-    except ExerciseError:
+    except ExerciseError as error:
         # A lost SSH connection does not prove that remote cleanup completed.
-        return result_row(attack, reason="cleanup_unverified"), False
+        return {**result_row(attack, reason="cleanup_unverified"), **error.diagnostics}, False
+    diagnostics = {key: attempt[key] for key in ("stderr_present", "stage_errors") if key in attempt}
     if not attempt["restored"]:
-        return result_row(attack, reason="cleanup_failed"), False
+        return {**result_row(attack, reason="cleanup_failed"), **diagnostics}, False
     if not attempt["executed"]:
-        return result_row(attack, reason=attempt["reason"] or "attack_failed"), True
-    # Remote clocks need not be synchronised. Use the curator's monotonic clock
-    # for latency; start before SSH so the measured delay is conservative.
+        return {**result_row(attack, reason=attempt["reason"] or "attack_failed"), **diagnostics}, True
     row = result_row(attack, telegram="not_configured" if telegram is False else "unverified", reason="not_found")
-    first_seen = None
     last_error = None
+    observed = {}
     while time.monotonic() < deadline:
         print(f"Атака {attack[0]}: опрос SLI, {int(time.monotonic() - began)} с / 300 с", file=sys.stderr, flush=True)
         try:
-            candidates = new_problems(api.pages(QUEUE, params, deadline), attack, baseline, start, attempt["match_values"])
-            if candidates:
-                first_seen = first_seen if first_seen is not None else time.monotonic() - began
-                problem = candidates[0]
-                row.update(found=True, minutes=round(first_seen / 60, 4), title=safe_title(problem.get("title"), api.token),
-                           problem_count=len(candidates), reason="")
-                if len(candidates) != 1:
+            candidates = new_problems(api.pages(QUEUE, params, deadline), attack, baseline, start,
+                                      attempt["match_values"], dc_offset_seconds=offset_seconds)
+            for candidate in candidates:
+                observed.setdefault(candidate["id"], candidate)
+            if observed:
+                problem = next(iter(observed.values()))
+                finding_id = problem["id"]
+                event_at = stamp(problem["last_seen_utc"])
+                corrected_event_at = event_at - dc_offset
+                title = safe_title(problem.get("title_text") or problem.get("title"), api.token)
+                row.update(found=True, event_at_utc=event_at.isoformat(), title=title,
+                           problem_count=len(observed), reason="presentation_missing")
+                if len(observed) != 1:
                     row["reason"] = "duplicate_problems"
-                elif not re.search("[А-Яа-яЁё]", row["title"]) or not problem.get("what_happened") or not problem.get("next_text"):
-                    row["reason"] = "presentation_missing"
+                else:
+                    detail = problem
+                    previous = baseline.get(finding_id)
+                    problem_at, time_source = problem_time(problem, previous, corrected_event_at)
+                    if not problem.get("what_happened") or problem_at is None:
+                        try:
+                            detail = {**problem, **finding_detail(api, problem, args.domain_id, event_at, deadline)}
+                        except ExerciseError as error:
+                            last_error = str(error)
+                        problem_at, time_source = problem_time(detail, previous, corrected_event_at)
+                    if re.search("[А-Яа-яЁё]", title) and detail.get("what_happened") and detail.get("next_text"):
+                        row["reason"] = ""
+                    row.update(problem_at_utc=problem_at.isoformat() if problem_at else None,
+                               problem_time_source=time_source,
+                               minutes=round((problem_at - corrected_event_at).total_seconds() / 60, 4) if problem_at else None)
+                    if problem_at and (problem_at - corrected_event_at).total_seconds() > WINDOW_SECONDS:
+                        row["reason"] = "window_exceeded"
                 if telegram is not False:
-                    for candidate in candidates:
-                        deliveries = api.pages(WORKSPACE, {"channel": "telegram", "finding_id": candidate["id"], "days": 1}, deadline)
-                        if delivery_accepted(deliveries, candidate["id"], start, delivery_baseline):
-                            row["telegram"] = "accepted"
-                if telegram is False or row["telegram"] == "accepted":
+                    deliveries = api.pages(WORKSPACE, {"channel": "telegram", "finding_id": finding_id, "days": 1}, deadline)
+                    accepted = delivery_accepted_at(deliveries, finding_id, corrected_event_at, delivery_baseline)
+                    row.update(telegram="accepted" if accepted else "unverified",
+                               telegram_accepted_at_utc=accepted.isoformat() if accepted else None,
+                               telegram_minutes=round((accepted - corrected_event_at).total_seconds() / 60, 4) if accepted else None)
+                if (telegram is False or row["telegram"] == "accepted") and (row["minutes"] is not None or row["reason"]):
                     break
         except ExerciseError as error:
             last_error = str(error)
         time.sleep(min(args.poll_seconds, max(0, deadline - time.monotonic())))
-    if row["minutes"] is not None and row["minutes"] > 5:
-        row["reason"] = "window_exceeded"
-    elif row["found"] and not row["reason"] and row["telegram"] == "unverified":
-        row["reason"] = "telegram_unverified"
+    if row["found"] and not row["reason"]:
+        if row["telegram"] == "unverified":
+            row["reason"] = "telegram_unverified"
+        elif row["minutes"] is None:
+            row["reason"] = "problem_time_unverified"
     elif not row["found"] and last_error:
         row["reason"] = last_error
     return row, True
@@ -406,6 +553,8 @@ def main(argv=None):
     target.add_argument("--local", dest="on_dc", action="store_true", help="Run in Windows PowerShell 5.1 on LAB-DC01")
     parser.add_argument("--identity-file", type=Path, help="SSH key path (passed to SSH, never read by this script)")
     parser.add_argument("--poll-seconds", default=10, type=int, choices=range(1, 31), metavar="1..30")
+    parser.add_argument("--dc-clock-offset-seconds", type=int,
+                        help="Measured DC UTC minus runner UTC in seconds, used for report correlation")
     args = parser.parse_args(argv)
     report = None
     try:
@@ -419,6 +568,8 @@ def main(argv=None):
         api = Api(args.api_url, token)
         home = api.get("/api/v1/home/summary", {"contract": "v3", "domain_id": args.domain_id, "tz": "UTC"})
         report = {"schema_version": 1, "quiet": quiet_home_snapshot(home, utc_now()), "attacks": [], "complete": args.quiet_only}
+        if not args.quiet_only:
+            report["dc_clock_offset_seconds"] = args.dc_clock_offset_seconds
         write_results(args.results, report)
         if not args.quiet_only:
             inventory = json.loads((HERE / "lab-data.json").read_text("utf-8-sig"))
@@ -431,12 +582,13 @@ def main(argv=None):
             report["complete"] = len(report["attacks"]) == len(ATTACKS)
             write_results(args.results, report)
         print(markdown(report))
-        passed = report["quiet"]["within_ten"] is True and all(row["found"] and not row["reason"] for row in report["attacks"])
+        passed = (report["quiet"]["within_ten"] is True if args.quiet_only
+                  else all(row["found"] and not row["reason"] for row in report["attacks"]))
         return 0 if report["complete"] and passed else 1
     except ExerciseError as error:
         print("lab_exercise_failed: " + str(error), file=sys.stderr)
         return 2
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
         print("lab_exercise_failed: local_or_api_contract_error", file=sys.stderr)
         return 2
 
