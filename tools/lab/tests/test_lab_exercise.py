@@ -819,12 +819,32 @@ def test_missing_problem_is_polled_for_fifteen_minutes(responses, monkeypatch):
     assert result["reason"] == "not_found" and not result["found"] and clock[0] == lab.POLL_LIMIT_SECONDS
 
 
-def test_log_clear_without_problem_says_why(responses, monkeypatch):
+def test_security_log_clear_reports_the_backup_path(responses, monkeypatch):
+    # Owner decision 10.12: attack 7 clears the real Security log after a disk backup.
     fake_clock(monkeypatch)
-    monkeypatch.setattr(lab, "run_attack", _attack(TASK[:2]))
+    backup = "C:\\SLI-Lab\\security-backup\\Security-20261210T050000000Z.evtx"
+    monkeypatch.setattr(lab, "run_attack", Mock(return_value={
+        "executed": True, "restored": True, "reason": "", "match_values": TASK[:2],
+        "started_at_utc": None, "security_backup_path": backup}))
     result, _ = lab.exercise(_poll_api(responses, 10 ** 6, []), lab.ATTACKS[6],
                              SimpleNamespace(domain_id=2, poll_seconds=10), {})
-    assert result["reason"] == "security_log_not_cleared"
+    # No security-log-cleared problem appeared, so the reason is the plain not_found.
+    assert result["reason"] == "not_found" and result["security_backup_path"] == backup
+
+
+def test_run_attack_keeps_only_a_string_backup_path(monkeypatch):
+    def fake_popen(command, **kwargs):
+        payload = json.dumps({"executed": True, "restored": True, "reason": "", "match_values": ["LAB-DC01"],
+                              "started_at_utc": None, "security_backup_path": ["not", "a", "string"]})
+        process = MagicMock()
+        process.__enter__.return_value = process
+        process.returncode = 0
+        process.communicate.return_value = (payload.encode(), b"")
+        return process
+    monkeypatch.setattr(lab.subprocess, "Popen", fake_popen)
+    args = SimpleNamespace(ssh_target=None, identity_file=None, token_env="SLI_OPERATOR_TOKEN", on_dc=True)
+    attempt = lab.run_attack(7, args, {"marker": "SLI-LAB-SYNTHETIC", "users": []})
+    assert "security_backup_path" not in attempt
 
 
 def test_api_failure_during_polling_keeps_status_and_attempts(responses, monkeypatch):

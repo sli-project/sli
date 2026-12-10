@@ -60,13 +60,11 @@ REASONS = {
     "telegram_unverified": "Нет подтверждения Telegram через API",
     "window_exceeded": "Проблема появилась позже 5 минут",
     "open_problem_not_updated": "Открытая проблема по этому объекту уже была и не обновилась",
-    "security_log_not_cleared": ("Учения очищают временный журнал, а правило SLI ждёт очистки журнала Security "
-                                 "(событие 1102); журнал Security не очищается до решения владельца"),
 }
 # Stage names written by lab-exercise-attack.ps1. Anything else on stderr is ignored.
 STAGES = frozenset({
     "preflight", "execution", "cleanup", "transport", "create_user", "create_service_user", "failed_bind", "unlock",
-    "success_bind", "service_ticket", "group_add", "group_restore", "log_create", "log_clear", "log_restore",
+    "success_bind", "service_ticket", "group_add", "group_restore", "log_backup", "log_clear",
     "audit_read", "audit_disable", "audit_restore", "agent_stop", "agent_restore", "task_register", "task_restore",
 })
 EXCEPTION_TYPE = re.compile(r"[A-Za-z_][A-Za-z0-9_.`+]{0,159}")
@@ -386,6 +384,8 @@ def describe_failure(row):
         parts.append(f"Telegram: {row['telegram_check']}")
     if not parts and row.get("stderr_present") and row["reason"] in {"attack_failed", "cleanup_failed", "cleanup_unverified"}:
         parts.append("есть вывод ошибок")
+    if row.get("security_backup_path"):
+        parts.append(f"резервная копия журнала: {row['security_backup_path']}")
     return parts
 
 
@@ -588,8 +588,10 @@ def run_attack(number, args, inventory):
             started = stamp(started, "attack.started_at_utc").isoformat() if started is not None else None
         except ExerciseError:
             started = None
+        backup = result.get("security_backup_path")
+        extra = {"security_backup_path": backup} if isinstance(backup, str) and 0 < len(backup) <= 2048 else {}
         return {"executed": result["executed"], "restored": result["restored"], "started_at_utc": started,
-                "reason": result["reason"], "match_values": result["match_values"], **diagnostics}
+                "reason": result["reason"], "match_values": result["match_values"], **extra, **diagnostics}
     except (OSError, ValueError, AttributeError):
         raise ExerciseError("attack_failed", diagnostics=diagnostics) from None
 
@@ -637,7 +639,8 @@ def exercise(api, attack, args, inventory):
     except ExerciseError as error:
         # A lost SSH connection does not prove that remote cleanup completed.
         return {**result_row(attack, reason="cleanup_unverified"), **error.diagnostics}, False
-    diagnostics = {key: attempt[key] for key in ("stderr_present", "stage_errors") if key in attempt}
+    diagnostics = {key: attempt[key] for key in ("stderr_present", "stage_errors", "security_backup_path")
+                   if key in attempt}
     if not attempt["restored"]:
         return {**result_row(attack, reason="cleanup_failed"), **diagnostics}, False
     if not attempt["executed"]:
@@ -651,6 +654,8 @@ def exercise(api, attack, args, inventory):
     row = result_row(attack, telegram="not_configured" if telegram is False else "unverified", reason="not_found")
     if telegram_check:
         row["telegram_check"] = telegram_check
+    if diagnostics.get("security_backup_path"):
+        row["security_backup_path"] = diagnostics["security_backup_path"]
     last_error = None
     observed = {}
     rejected = {}
@@ -734,8 +739,6 @@ def exercise(api, attack, args, inventory):
         _row_failure(row, last_error)
     elif rejected:
         row["reason"] = "api_contract_invalid"
-    elif attack[0] == 7:
-        row["reason"] = "security_log_not_cleared"
     elif stale := open_unchanged(last_rows, attack, attempt["match_values"]):
         row.update(reason="open_problem_not_updated", open_problem_id=stale[0])
     return row, True

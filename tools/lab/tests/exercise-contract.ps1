@@ -77,19 +77,37 @@ function Invoke-LabAudit {
 $result = Invoke-LabExerciseAttack 8 $inventory
 Assert-Test (-not $result.executed -and $result.restored -and $script:AuditCalls[-1] -eq 'enable/disable') 'exact_audit_setting_restored'
 
-function Clear-EventLog { throw 'must_never_clear_a_log' }
-function Get-WinEvent { param($ListLog, $ErrorAction); return $null }
-function New-EventLog { param($LogName, $Source) }
-function Write-EventLog { param($LogName, $Source, $EventId, $EntryType, $Message) }
-$script:RemovedLog = ''
-function Remove-EventLog { param($LogName); $script:RemovedLog = $LogName }
+# Attack 7 (owner decision 10.12): back up Security to disk, verify, then clear it.
+$env:SystemDrive = Join-Path ([IO.Path]::GetTempPath()) ('sli-lab-contract-' + [guid]::NewGuid().ToString('N'))
+$script:ExportedBackup = ''
+$script:ClearCall = ''
 function Invoke-LabProcess {
     param($File, $Arguments)
-    Assert-Test ($Arguments[0] -ceq 'cl' -and $Arguments[1] -cmatch '^LX[0-9a-f]{20}$') 'only_temporary_log_cleared'
+    if ($Arguments[0] -ceq 'epl') {
+        Assert-Test ($Arguments[1] -ceq 'Security') 'security_log_exported'
+        $script:ExportedBackup = $Arguments[2]
+        Set-Content -LiteralPath $Arguments[2] -Value 'evtx' -NoNewline
+        return @{ ExitCode = 0 }
+    }
+    Assert-Test ($Arguments[0] -ceq 'cl' -and $Arguments[1] -ceq 'Security') 'security_log_cleared'
+    Assert-Test ($script:ExportedBackup -and (Test-Path -LiteralPath $script:ExportedBackup)) 'backup_before_clear'
+    $script:ClearCall = 'cl Security'
     return @{ ExitCode = 0 }
 }
 $result = Invoke-LabExerciseAttack 7 $inventory
-Assert-Test ($result.executed -and $result.restored -and $script:RemovedLog -cmatch '^LX[0-9a-f]{20}$') 'temporary_log_removed_security_preserved'
+Assert-Test ($result.executed -and $result.restored -and $script:ClearCall -eq 'cl Security') 'security_cleared_after_backup'
+Assert-Test ($result.security_backup_path -eq $script:ExportedBackup -and (Test-Path -LiteralPath $result.security_backup_path)) 'backup_path_reported'
+Remove-Item -LiteralPath $script:ExportedBackup -Force -ErrorAction SilentlyContinue
+# An empty or missing backup aborts before the Security log is cleared.
+$script:ClearCall = ''
+function Invoke-LabProcess {
+    param($File, $Arguments)
+    if ($Arguments[0] -ceq 'epl') { return @{ ExitCode = 0 } }  # leaves no file
+    $script:ClearCall = 'cl Security'
+    return @{ ExitCode = 0 }
+}
+$result = Invoke-LabExerciseAttack 7 $inventory
+Assert-Test (-not $result.executed -and $result.restored -and $script:ClearCall -eq '') 'no_clear_when_backup_missing'
 $inventory.domain = 'other.example.test'
 $before = $script:Created
 $rejected = $false

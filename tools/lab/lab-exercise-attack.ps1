@@ -189,30 +189,28 @@ public static class SliLabExerciseLogon {
                 }
             }
             7 {
-                # Exercise the detector's System/104 branch. Never clear Security:
-                # exported events cannot be restored to the active Security log.
-                $stage = 'log_create'
-                $log = 'LX' + [guid]::NewGuid().ToString('N').Substring(0, 20)
-                if (Get-WinEvent -ListLog $log -ErrorAction SilentlyContinue) {
-                    throw 'exercise_log_collision'
-                }
-                $registered = $false
-                try {
-                    New-EventLog -LogName $log -Source $log
-                    $registered = $true
-                    Write-EventLog -LogName $log -Source $log -EventId 1 -EntryType Information -Message 'SLI LAB exercise'
-                    $stage = 'log_clear'
-                    $clear = Invoke-LabProcess (Join-Path $env:WINDIR 'System32\wevtutil.exe') @('cl', $log)
-                    if ($clear.ExitCode -ne 0) { throw 'exercise_log_clear_failed' }
-                } finally {
-                    if ($registered -or (Get-WinEvent -ListLog $log -ErrorAction SilentlyContinue)) {
-                        try { Remove-EventLog -LogName $log }
-                        catch {
-                            Write-ExerciseStageError 'log_restore' $_
-                            $result.restored = $false; throw 'exercise_log_restore_failed'
-                        }
-                    }
-                }
+                # Owner decision 10.12: clear the real Security log each drill so the
+                # domain controller writes event 1102 and the server's
+                # security-log-cleared rule fires. Export the log to disk and verify
+                # the file first; abort before clearing if the backup fails. A cleared
+                # Security log cannot be restored, so the on-disk backup is the safety.
+                $wevtutil = Join-Path $env:WINDIR 'System32\wevtutil.exe'
+                $stage = 'log_backup'
+                $backupDir = Join-Path $env:SystemDrive 'SLI-Lab\security-backup'
+                New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+                $backupFile = Join-Path $backupDir ('Security-' + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ') + '.evtx')
+                $export = Invoke-LabProcess $wevtutil @('epl', 'Security', $backupFile)
+                if ($export.ExitCode -ne 0) { throw 'exercise_security_backup_failed' }
+                $backup = Get-Item -LiteralPath $backupFile -ErrorAction SilentlyContinue
+                if (-not $backup -or $backup.Length -le 0) { throw 'exercise_security_backup_failed' }
+                $result.security_backup_path = $backupFile
+                # Keep only the ten newest backups.
+                Get-ChildItem -LiteralPath $backupDir -Filter 'Security-*.evtx' -ErrorAction SilentlyContinue |
+                    Sort-Object LastWriteTimeUtc -Descending | Select-Object -Skip 10 |
+                    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+                $stage = 'log_clear'
+                $clear = Invoke-LabProcess $wevtutil @('cl', 'Security')
+                if ($clear.ExitCode -ne 0) { throw 'exercise_security_clear_failed' }
             }
             8 {
                 $stage = 'audit_read'
