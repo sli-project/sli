@@ -773,6 +773,8 @@
     "config/postgres_migrations/571_problem_autoclose.sql": "239c700be4a730974362aee0d42391995c07b8e7db3a6c97ccad810460aff63a",
     "config/postgres_migrations/572_problem_autoclose_grants.rollback.sql": "2f79d60b01249ed34a31e76f161e58b5fcb6e45dc3114fc23e53823c6f77ad4f",
     "config/postgres_migrations/572_problem_autoclose_grants.sql": "10fd73aeba1cba01fbb2bb1543f5a057c804b3c798516b32304b260143975767",
+    "config/postgres_migrations/573_password_kerberos_failures.rollback.sql": "336f297b82146bb20f15e817deb0414c03305482cdf71ac3f310bf3c64e7b465",
+    "config/postgres_migrations/573_password_kerberos_failures.sql": "1454cdcb7abd22972b6bb5703113c52a6ebae6e29fd30d80807e91f9cea6f3c3",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
