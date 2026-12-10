@@ -670,7 +670,28 @@ def wait_api(config, *, startup_timeout=None):
             delay = min(delay * 2, 4)
 
 
-def wait_health(*, check_services=None):
+def worker_health_failures(runtime):
+    from psycopg.conninfo import make_conninfo
+
+    from deploy.linux.healthcheck import NATIVE_PG_DSN
+
+    def postgres_dsn():
+        password = trusted(SECRETS / 'runtime_password').decode('utf-8').rstrip('\r\n')
+        return make_conninfo(NATIVE_PG_DSN, password=password)
+
+    config = runtime.configuration()
+    failures = {}
+    for service in runtime.selected(config):
+        healthy, reason = runtime.service_health(service, postgres_dsn=postgres_dsn, health_url=config['health_url'],
+                                                 tls_ca=str(SECRETS / 'tls_ca'))
+        if not healthy:
+            failures[service] = reason
+    return failures
+
+
+def wait_health(*, check_services=None, allow_failed_workers=False):
+    from deploy.linux import native_runtime as runtime
+
     operation = operations()
     watch = operation.Watch('workers_ready', minimum=3600, history=operation.readiness_history(), native=True)
     while True:
@@ -681,14 +702,30 @@ def wait_health(*, check_services=None):
             watch.success()
             return
         except (RuntimeError, subprocess.TimeoutExpired) as error:
-            from deploy.linux import native_runtime as runtime
+            failures = {}
+            previous_workers_failed = False
             try:
-                pending = tuple(service for service in runtime.selected(runtime.configuration())
-                                if not runtime.healthy_service(service)) or ('health',)
-            except Exception:  # noqa: BLE001 - component names only, never configuration or SQL prose
-                pending = ('workers',)
+                failures = worker_health_failures(runtime)
+                if (allow_failed_workers and check_services is None and isinstance(error, RuntimeError)
+                        and failures and all(failures.values())):
+                    # The installed health unit can reject a failed heartbeat. Recheck its
+                    # host, database, and release gates before accepting only that failure.
+                    password = trusted(SECRETS / 'postgres_password').decode('utf-8').rstrip('\r\n')
+                    runtime.ready(postgres_password=password)
+                    previous_workers_failed = True
+            except operation.OperationTimeout:
+                raise
+            except Exception:  # noqa: BLE001 - never expose configuration or SQL prose
+                pass
+            if previous_workers_failed:
+                watch.success()
+                for service, reason in failures.items():
+                    print(f'native_upgrade_previous_worker_failed component={service} reason_code={reason}',
+                          file=sys.stderr, flush=True)
+                return
+            pending = tuple(failures)
             try:
-                watch.check(pending, components=pending)
+                watch.check(pending or ('health',), components=pending, component_reasons=failures)
             except RuntimeError:
                 if isinstance(error, UnitCommandFailure):
                     if str(error) != 'native_install_command_failed':

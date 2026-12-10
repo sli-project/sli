@@ -154,13 +154,13 @@ def test_agent_issuer_is_opt_in_and_only_given_to_api(config):
                                          ("ExecMainStartTimestampMonotonic", "0")])
 def test_health_rejects_crash_loop_and_inactive_unit_before_probe(identity, monkeypatch, field, value):
     identity[field] = value
-    monkeypatch.setattr(healthcheck, "native_healthy", lambda *a, **kw: pytest.fail("must not probe"))
+    monkeypatch.setattr(healthcheck, "native_health", lambda *a, **kw: pytest.fail("must not probe"))
     assert not native.healthy_service("api")
 
 
 def test_health_rejects_reused_pid_before_probe(identity, monkeypatch):
     monkeypatch.setattr(native, "process_start", lambda pid: 80.0)
-    monkeypatch.setattr(healthcheck, "native_healthy", lambda *a, **kw: pytest.fail("must not probe"))
+    monkeypatch.setattr(healthcheck, "native_health", lambda *a, **kw: pytest.fail("must not probe"))
     assert not native.healthy_service("semantic")
 
 
@@ -171,26 +171,27 @@ def test_health_rejects_reused_pid_before_probe(identity, monkeypatch):
     ("remote-access", Path("/run/sli/remote-access/plugin-radius-session-observation.json"))])
 def test_health_binds_probe_to_main_pid_and_current_start(identity, monkeypatch, service, path):
     calls = []
-    monkeypatch.setattr(healthcheck, "native_healthy", lambda *a, **kw: calls.append((a, kw)) or True)
+    monkeypatch.setattr(healthcheck, "native_health", lambda *a, **kw: calls.append((a, kw)) or (True, None))
     assert native.healthy_service(service)
     params = calls[0][1]
     assert params["process_pid"] == 42 and params["status_path"] == path
     assert 4.9 < (datetime.now(timezone.utc) - params["started_at"]).total_seconds() < 5.1
 
 
-def test_health_rechecks_identity_after_probe(identity, monkeypatch):
+@pytest.mark.parametrize("probe", [(True, None), (False, "worker_heartbeat_failed")])
+def test_health_rechecks_identity_after_probe(identity, monkeypatch, probe):
     def changed(*args, **kwargs):
         identity["InvocationID"] = "b" * 32
-        return True
-    monkeypatch.setattr(healthcheck, "native_healthy", changed)
-    assert not native.healthy_service("semantic")
+        return probe
+    monkeypatch.setattr(healthcheck, "native_health", changed)
+    assert native.service_health("semantic") == (False, None)
 
 
 def test_old_restarts_do_not_permanently_reject_recovered_worker(identity, monkeypatch):
     identity.update(NRestarts="5", ExecMainStartTimestampMonotonic="1000000")
     monkeypatch.setattr(native.time, "monotonic", lambda: 500.0)
     monkeypatch.setattr(native, "process_start", lambda pid: 1.0)
-    monkeypatch.setattr(healthcheck, "native_healthy", lambda *a, **kw: True)
+    monkeypatch.setattr(healthcheck, "native_health", lambda *a, **kw: (True, None))
     assert native.healthy_service("semantic")
 
 
@@ -218,7 +219,7 @@ def test_native_remote_heartbeat_cannot_bypass_main_pid(tmp_path):
 def test_db_health_uses_native_pid_and_start_as_sql_parameters(monkeypatch):
     import psycopg
     captured = []
-    conn = SimpleNamespace(execute=lambda sql, params: captured.append((sql, params)) or SimpleNamespace(fetchone=lambda: (True,)))
+    conn = SimpleNamespace(execute=lambda sql, params: captured.append((sql, params)) or SimpleNamespace(fetchone=lambda: ("idle", None)))
     monkeypatch.setenv("ADLOG_PG_DSN", "synthetic")
     monkeypatch.delenv("ADLOG_PG_DSN_FILE", raising=False)
     monkeypatch.delenv("ADLOG_PG_PASSWORD", raising=False)
@@ -260,6 +261,20 @@ def test_ready_checks_inventory_without_migrating(accepted, monkeypatch):
     from deploy.linux import migrate
     monkeypatch.setattr(migrate, "migrate", lambda: pytest.fail("ready must never migrate"))
     assert native.ready()
+
+
+def test_upgrade_readiness_still_rejects_live_ledger_drift(accepted, monkeypatch):
+    live_ledger = deepcopy(accepted.ledger)
+
+    def observe(root, installed, *, postgres_password):
+        assert postgres_password == 'synthetic'
+        return '18.6', [], live_ledger
+
+    monkeypatch.setattr(native, 'observe', observe)
+    assert native.ready(postgres_password='synthetic')
+    live_ledger[0]['name'] = 'different'
+    with pytest.raises(ValueError, match='ledger_mismatch'):
+        native.ready(postgres_password='synthetic')
 
 
 def test_ready_directory_storage_accepts_readonly_sandbox(accepted, tmp_path, monkeypatch):

@@ -808,7 +808,7 @@ def prepare(candidate, transaction, *, target_version=None, previous_version=Non
                 install.command(['systemctl', 'start', *runtime.DATABASES])
                 check_reused_databases(candidate)
             else:
-                install.wait_health()
+                install.wait_health(allow_failed_workers=True)
             check_checkpoint_space()
             stamp = datetime.now(timezone.utc).isoformat()
             intent = {'schema_version': 1, 'transaction': transaction, 'status': 'preflight'}

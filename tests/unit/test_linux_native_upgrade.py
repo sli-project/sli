@@ -58,7 +58,7 @@ def operation(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, 'trusted', lambda path: path.read_bytes())
     monkeypatch.setattr(upgrade, 'preflight', lambda **kw: (Path('/accepted/old'), recovery))
     monkeypatch.setattr(upgrade, 'pause_administration', lambda restore: None)
-    monkeypatch.setattr(install, 'wait_health', lambda: None)
+    monkeypatch.setattr(install, 'wait_health', lambda **kwargs: None)
     monkeypatch.setattr(backup, 'size_bytes', lambda path: 1)
     monkeypatch.setattr(upgrade.shutil, 'disk_usage', lambda path: SimpleNamespace(free=100 * 1024**3))
     monkeypatch.setattr(upgrade, 'fence', lambda: events.append('fence'))
@@ -304,7 +304,7 @@ def test_another_operation_and_disk_admission_leave_runtime_untouched(operation,
 
 
 def test_unhealthy_old_runtime_is_not_stopped(operation, monkeypatch):
-    monkeypatch.setattr(install, 'wait_health', lambda: (_ for _ in ()).throw(RuntimeError('unhealthy')))
+    monkeypatch.setattr(install, 'wait_health', lambda **kwargs: (_ for _ in ()).throw(RuntimeError('unhealthy')))
     with pytest.raises(RuntimeError, match='unhealthy'):
         upgrade.prepare('new', TX)
     assert not operation.path.exists() and not operation.events
