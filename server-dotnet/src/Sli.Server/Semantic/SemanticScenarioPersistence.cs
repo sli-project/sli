@@ -250,13 +250,15 @@ internal sealed partial class SemanticProduction
             ? Math.Max(0, (int)evidence.Number("count") - 1) : (int?)null);
         string? severity = passwordSeverity ??
             (campaign is not null && finding.Text("severity") == "critical" ? "critical" : scenario.Text("risk_class"));
-        if (campaign is not null && rule == "semantic.qw.audit-disabled" && created.Count == 0)
-            await session.QueryAsync("""
-                update public.findings set last_seen_utc=greatest(last_seen_utc::timestamptz,$1::timestamptz),
+        var updated = campaign is not null && rule == "semantic.qw.audit-disabled" && created.Count == 0
+            ? await session.QueryAsync("""
+                update public.findings set last_seen_utc=greatest(last_seen_utc::timestamptz,$1::timestamptz)::text,
                     updated_at=now() where id=$2
-                """, ct, findingLast, id);
-        else
-            await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding12, ct, scenario.Text("title"), severity, scenario.Number("confidence_score") / 100.0, findingFirst, findingLast, actor, target, source, scenario.Text("explanation"), scenario.Text("explanation"), "Review the linked evidence and validate the security impact.", findingEvidenceCount, evidence["max_event_id"] is null ? null : evidence.Number("max_event_id"), id, repeats);
+                returning status
+                """, ct, findingLast, id)
+            : await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding12, ct, scenario.Text("title"), severity, scenario.Number("confidence_score") / 100.0, findingFirst, findingLast, actor, target, source, scenario.Text("explanation"), scenario.Text("explanation"), "Review the linked evidence and validate the security impact.", findingEvidenceCount, evidence["max_event_id"] is null ? null : evidence.Number("max_event_id"), id, repeats);
+        string previousStatus = finding.Text("status")!;
+        bool reopened = previousStatus == "closed" && updated.SingleOrDefault().Text("status") == "repeated";
         await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding13, ct, sid, id, job, fingerprint, findingEvidenceCount);
         var publication = (await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding14, ct, sid)).Single()!;
         bool canonicalPublication = publication.Number("finding_id") == id && publication.Text("finding_fingerprint") == fingerprint;
@@ -274,10 +276,10 @@ internal sealed partial class SemanticProduction
             else if (canonicalPublication && (p.Policy.Source == "qw_signal" || p.DcCatalogEvidence is not null))
             {
                 bool resumed = finding.Flag("resume_admission") && Notifications.ProblemNotification.IsResumption(
-                    created.Count > 0, false, finding.Text("status")!, finding.Text("last_seen_utc"), p.At);
+                    created.Count > 0, reopened, previousStatus, finding.Text("last_seen_utc"), p.At);
                 if (resumed)
                     await session.QueryAsync("select public.enqueue_problem_notification530($1,$2,true) as enqueued", ct, sid, job);
-                else if (Notifications.ProblemNotification.IsTransition(created.Count > 0, false, finding.Text("status")!, finding.Text("severity")!, severity!))
+                else if (Notifications.ProblemNotification.IsTransition(created.Count > 0, reopened, previousStatus, finding.Text("severity")!, severity!))
                     await session.QueryAsync("select public.enqueue_problem_notification423($1,$2) as enqueued", ct, sid, job);
             }
         }
@@ -311,9 +313,15 @@ internal sealed partial class SemanticProduction
                 (select f.fingerprint from semantic_security_scenarios s
                  join semantic_finding_publications p using(scenario_id) join findings f on f.id=p.finding_id
                  where s.scenario_kind in ('qw.kerberoasting','qw.asrep-roasting') and s.scenario_kind=$2
-                   and s.partition_key=$3 and s.strict_keys_json->>'entity'=$4 and f.status not in ('closed','false_positive')
+                   and s.partition_key=$3 and s.strict_keys_json->>'entity'=$4
+                   and (f.status not in ('closed','false_positive') or
+                       (f.status='closed' and f.status_reason like 'problem_autoclose:%'
+                        and $5::timestamptz>coalesce(f.last_seen_utc::timestamptz,f.updated_at)
+                        and exists (select 1 from finding_status_history h
+                            where h.finding_id=f.id and h.new_status='closed' and h.changed_by='SLI'
+                              and h.note=f.status_reason and h.changed_at=f.closed_at::timestamptz)))
                  order by s.last_seen_utc desc,s.scenario_id limit 1)) as fingerprint
-            """, ct, scenario, proposal.Policy.Kind, proposal.Partition, entity)).Single().Text("fingerprint");
+            """, ct, scenario, proposal.Policy.Kind, proposal.Partition, entity, proposal.At.UtcDateTime)).Single().Text("fingerprint");
     }
     private static async Task RecordScenarioIdentitySupersessions(ISemanticSession session, Guid scenario, CancellationToken ct)
     {

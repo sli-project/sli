@@ -769,6 +769,8 @@
     "config/postgres_migrations/569_workstation_software_profile_names.sql": "166ba27cf03ef7c8741493176293541415df91a99cb070df56ade5faf9042b3f",
     "config/postgres_migrations/570_short_event_batch_admission.rollback.sql": "8a77117e6967d351c4ba1ecf0321266b3323d026e89d69331ff2af0e93fed34a",
     "config/postgres_migrations/570_short_event_batch_admission.sql": "a191708ee6056bfc21065dc8c04be658052bf28ba64cbef81e68c7d1627fedf7",
+    "config/postgres_migrations/571_problem_autoclose.rollback.sql": "1064f623717246db43142ef80d37713f60743981e8f8d6e6d1dc0a846969a4b2",
+    "config/postgres_migrations/571_problem_autoclose.sql": "239c700be4a730974362aee0d42391995c07b8e7db3a6c97ccad810460aff63a",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

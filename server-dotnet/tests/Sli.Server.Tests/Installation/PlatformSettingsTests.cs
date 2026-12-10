@@ -17,6 +17,38 @@ public sealed class PlatformSettingsTests
     static bool Audit(string sql) => sql.Contains("insert into access_audit_v4", StringComparison.Ordinal);
 
     [Theory]
+    [InlineData("1", 200)]
+    [InlineData("365", 200)]
+    [InlineData("off", 200)]
+    [InlineData("0", 400)]
+    [InlineData("366", 400)]
+    [InlineData("14.5", 400)]
+    public async Task ProblemAutoCloseDefaultsToFourteenAndAuditsValidChanges(string value, int status)
+    {
+        const string key = "security.problem_autoclose_days";
+        await using var f = new InstallationFixture { Owner = false };
+        await f.StartAsync();
+        var initial = await f.SendAsync("GET", Prefix);
+        Assert.Equal("14", T(Setting(initial.Body, key)["value"]));
+        Assert.Equal("default", T(Setting(initial.Body, key)["source"]));
+        var result = await f.SendAsync("POST", Prefix + "/" + key, new JsonObject { ["value"] = value }.ToJsonString());
+        Assert.Equal(status, result.Status);
+        if (status == 200) AssertChange(f.Database, key, "14", value);
+        else Assert.Empty(f.Database.Settings);
+    }
+
+    [Fact]
+    public async Task OperatorCannotReadOrChangeProblemAutoCloseSetting()
+    {
+        const string key = "security.problem_autoclose_days";
+        await using var f = new InstallationFixture { Owner = false, Principal = new("session", 1, "operator", "alice") };
+        await f.StartAsync();
+        Assert.DoesNotContain((await f.SendAsync("GET", Prefix)).Body["items"]!.AsArray(), item => T(item?["key"]) == key);
+        Assert.Equal(403, (await f.SendAsync("POST", Prefix + "/" + key, """{"value":"off"}""")).Status);
+        Assert.Empty(f.Database.Settings);
+    }
+
+    [Theory]
     [InlineData("6", 400)]
     [InlineData("7", 200)]
     [InlineData("365", 200)]

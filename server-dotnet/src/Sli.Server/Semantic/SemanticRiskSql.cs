@@ -238,6 +238,7 @@ internal static class SemanticRiskSql
                       recommended_action=$11,evidence_count=$12,
                       last_evidence_event_id=$13,updated_at=now()
                 where id=$14
+                returning status
         """;
     internal const string publish_enabled_scenario_finding13 = """
         insert into semantic_finding_publications(

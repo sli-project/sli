@@ -16,6 +16,7 @@ import { ProblemsTrend, trendBucket, trendSeverities, useTrendVisibility } from 
 import { ReportDenied } from "./ReportDenied";
 import { FirstAdSource, isEmptyFirstAdReportResult, useFirstAdSource } from "../first-ad-source";
 import { statusLabel } from "../problem-lifecycle";
+import { automaticClosureReason } from "../security-problems-report";
 import { SecurityProblemAclEvidence } from "../security-problem-acl-evidence";
 import { passwordAttackSummary } from "../password-attack-facts";
 import { defaultWorkspacePeriod, readWorkspacePeriod, useWorkspacePeriod, workspacePeriodPresets, workspacePeriodSearch } from "../workspace-period";
@@ -146,6 +147,10 @@ function timeLabel(value: string, zone: string, compact = false) {
 
 function historyAction(entry: RecordRow, zone: string) {
   const rawNote = asText(entry.note);
+  if (entry.new_status === "closed" && entry.changed_by === "SLI") {
+    const reason = automaticClosureReason(rawNote);
+    if (reason) return reason;
+  }
   if (entry.new_status === "closed" && (entry.changed_by === "SLI" || entry.changed_by === "system" || entry.changed_by === "semantic-worker")) {
     if (rawNote === "password_rule_replaced420") return t("problems.queue.ruleReplaced");
     if (/^(?:password_rule_merged420|problem_campaign_merged444):[0-9]+$/u.test(rawNote)) return t("problems.queue.problemMerged");

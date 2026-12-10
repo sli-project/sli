@@ -34,7 +34,7 @@ public sealed partial class InstallationService(IInstallationDatabase database, 
         if (path == "/api/v1/setup/domain-controllers" && get) return await ControllersAsync(ct);
         if (path.StartsWith("/api/v1/setup/domain-controllers", StringComparison.Ordinal) && !get)
             return Item(await ControllerWriteAsync(path, body, actor, address, ct));
-        if (path == "/api/v1/platform-settings" && get) return new JsonObject { ["items"] = await SettingsAsync(ct) };
+        if (path == "/api/v1/platform-settings" && get) return new JsonObject { ["items"] = await SettingsAsync(ct, actor.Role == "admin") };
         if (path == "/api/v1/operations/storage-retention" && get)
         {
             var values = new JsonObject();
@@ -44,6 +44,8 @@ public sealed partial class InstallationService(IInstallationDatabase database, 
         if (path.StartsWith("/api/v1/platform-settings/", StringComparison.Ordinal) && !get)
         {
             string key = Uri.UnescapeDataString(path["/api/v1/platform-settings/".Length..]).Trim('/');
+            if (key == InstallationSettings.ProblemAutoCloseKey && actor.Role != "admin")
+                throw new InstallationException("insufficient_permissions", 403);
             if (StorageRetentionKeys.Contains(key) && facts?.IsOwner != true)
                 throw new InstallationException("platform_owner_required", 403);
             await SettingWriteAsync(key, Field(body, "value"), actor, address, null, ct);
