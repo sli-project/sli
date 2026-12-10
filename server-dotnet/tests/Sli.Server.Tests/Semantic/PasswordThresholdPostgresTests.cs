@@ -1880,7 +1880,7 @@ public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper out
         await using var worker = await runtime.OpenAsync(ct);
         var detection = await new DetectionProducer(new(), new()).RunOnceAsync(worker, ct, refreshImport: false);
         Assert.Equal(0, detection.Failed);
-        Assert.Equal(2, detection.Jobs);
+        Assert.Equal(3, detection.Jobs);
         await Publish(runtime, worker, detection.Jobs, ct);
 
         var findings = await Findings(owner, PasswordAttacks.Brute, ct);
@@ -1893,7 +1893,21 @@ public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper out
         var fallback = Assert.Single(findings, f => f.Severity == "high");
         Assert.Equal(20, fallback.Facts.Number("attempts"));
         Assert.Empty(await Findings(owner, PasswordAttacks.Spray, ct));
-        output.WriteLine("Brute force: 25 failures across 4 addresses plus success => critical. NTLM-only 20 => high. 19 with same-second NTLM duplicates and 9 spray accounts => no findings.");
+
+        await using var success = new NpgsqlCommand("""
+            select f.target, f.source, f.severity, array(
+                select c.event_kind from finding_event_copies337 c where c.finding_id=f.id
+                order by c.time_created_utc, c.event_id)
+            from findings f where f.rule_code=@rule
+            """, owner);
+        success.Parameters.AddWithValue("rule", "semantic." + PasswordAttacks.Success);
+        await using var result = await success.ExecuteReaderAsync(ct);
+        Assert.True(await result.ReadAsync(ct));
+        Assert.Equal("case-target", result.GetString(0));
+        Assert.Equal("192.0.2.4", result.GetString(1));
+        Assert.Equal("critical", result.GetString(2));
+        Assert.Equal(new[] { 4625, 4624 }, result.GetFieldValue<int[]>(3));
+        Assert.False(await result.ReadAsync(ct));
     }
 
     [Fact]
