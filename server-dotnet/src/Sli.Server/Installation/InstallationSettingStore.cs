@@ -67,11 +67,12 @@ public sealed partial class InstallationService
             ["value"] = value, ["source"] = source, ["environment"] = environment,
             ["updated_by"] = row?["updated_by"]?.DeepClone(), ["updated_at"] = row?["updated_at"]?.DeepClone(), ["stored_value"] = row?["value"]?.DeepClone() };
     }
-    public async Task<JsonArray> SettingsAsync(CancellationToken ct)
+    public async Task<JsonArray> SettingsAsync(CancellationToken ct, bool includeAdminSettings = true)
     {
         var items = new JsonArray();
         foreach (string key in InstallationSettings.Specs.Keys)
         {
+            if (!includeAdminSettings && key == InstallationSettings.ProblemAutoCloseKey) continue;
             var item = await ResolveAsync(key, ct); item.Remove("stored_value"); items.Add(item);
         }
         var report = items.OfType<JsonObject>().Single(i => Text(i["key"]) == "reports.domain_fqdn");

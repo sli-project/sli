@@ -28,6 +28,12 @@ public sealed class StorageLifecycleTests
         internal Action<JsonObject>? OnHeartbeat;
         internal Func<Task<long>> DatabaseSize = () => Task.FromResult(1024L);
         internal int DatabaseSizeReads;
+        internal List<DateTime> AutoCloseRuns = [];
+        public Task CloseInactiveProblemsAsync(DateTime started, Action<long> progress, CancellationToken ct)
+        {
+            AutoCloseRuns.Add(started);
+            return Task.CompletedTask;
+        }
         public async Task<(long Bytes, long? HotBytes, DateTime? OldestHot)> ReadDatabaseSizeAsync(CancellationToken ct)
         {
             DatabaseSizeReads++;
@@ -193,6 +199,21 @@ public sealed class StorageLifecycleTests
         Assert.All(samples.Take(24), bytes => Assert.Equal(1024L, bytes));
         Assert.Equal(0L, samples[^1]);
         Assert.Equal(LifecycleJson.Iso(Now.AddHours(6)), state.Files.Read("storage-database-usage.json")!["observed_at_utc"]!.ToString());
+    }
+
+    [Fact]
+    public async Task Problem_auto_close_runs_hourly_across_worker_restarts()
+    {
+        using var state = new State();
+        var session = new Session();
+        var ct = TestContext.Current.CancellationToken;
+        async Task Run(DateTime now) => Assert.Equal(0, await new StorageLifecycleWorker(session, state.Files, () => now)
+            .RunAsync(new(Once: true), _ => { }, ct));
+
+        await Run(Now);
+        await Run(Now.AddMinutes(15));
+        await Run(Now.AddHours(1));
+        Assert.Equal(new[] { Now, Now.AddHours(1) }, session.AutoCloseRuns);
     }
 
     [Fact]

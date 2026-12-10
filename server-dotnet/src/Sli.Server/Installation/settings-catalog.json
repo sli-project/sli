@@ -20,6 +20,13 @@
     "default": "14"
   },
   {
+    "key": "security.problem_autoclose_days",
+    "label": "Close a problem when no new events for",
+    "description": "Close inactive problems after 1 to 365 days, or use off to disable automatic closure.",
+    "environment": "",
+    "default": "14"
+  },
+  {
     "key": "ad.snapshot_history_days",
     "label": "Хранение истории изменений AD/GPO, дней",
     "description": "Компактные изменения снимков в ClickHouse; допустимо от 7 до 3650 дней.",

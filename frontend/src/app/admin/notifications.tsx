@@ -1,12 +1,14 @@
 import { Checkbox } from "../../design-system/Checkbox";
 import { Select } from "../../design-system/Select";
-import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api, ApiResponseError } from "../../api/client";
 import type { NotificationChannel, NotificationDelivery, NotificationKind, NotificationRuleKind, NotificationSeverity, NotificationStatus, NotificationSubscription, NotificationWorkspace, SmtpSetup } from "../../api/notification-types";
 import { Button, DataTable, DetailDrawer, FactList, PageHeader, StateView, TabList, TabPanel, Tabs, useDateFormatters, useOverlays, type TableColumn } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
+import { formatDateTime } from "../../shared/date-time";
 import { EMPTY_VALUE } from "../../shared/format";
+import { useTimeZone } from "../../shared/time-zone";
 import { SmtpSetupPanel, smtpStatusValid } from "./smtp-setup";
 import { TelegramSetupPanel, telegramStatusOptions, telegramStatusView, telegramDestination } from "./telegram-setup";
 import { resultLabel } from "./channel-test";
@@ -92,7 +94,10 @@ export function NotificationsPage() {
               onRowClick={(item) => setEditing(item.kind)} caption={t("notify.channels")} showEmptyColumns/>
             {!data.channels.some((item) => item.state === "configured") ? <p role="status">{t("notify.connectChannel")}</p> : null}
           </>
-            : tab === "rules" ? <NotificationRules data={data} destination={destination} onEdit={setBinding} onSave={refresh}/>
+            : tab === "rules" ? <>
+              <ProblemAutoCloseSetting/>
+              <NotificationRules data={data} destination={destination} onEdit={setBinding} onSave={refresh}/>
+            </>
               : <NotificationJournal data={data} items={items} days={days} channel={channel} status={status} setDays={setDays} setChannel={setChannel} setStatus={setStatus}
                 collapse={collapse} setCollapse={setCollapse}
                 onOpen={setDelivery} hasMore={query.hasNextPage} loadingMore={query.isFetchingNextPage} loadMore={() => void query.fetchNextPage()}/>}
@@ -110,6 +115,65 @@ export function NotificationsPage() {
         onEdit={(kind) => { setEditing(kind); setDelivery(null); }}/> : null}
     </> : null}
   </section>;
+}
+
+function ProblemAutoCloseSetting() {
+  const key = "security.problem_autoclose_days";
+  const queryKey = ["platform-settings"];
+  const query = useQuery({ queryKey, queryFn: api.platformSettings, retry: false });
+  const client = useQueryClient();
+  const { timeZone } = useTimeZone();
+  const setting = query.data?.items.find(item => item.key === key);
+  const [draft, setDraft] = useState<{ days: string; never: boolean }>();
+  const [savedAt, setSavedAt] = useState<Date>();
+  const days = draft?.days ?? (setting?.value === "off" ? "14" : setting?.value ?? "");
+  const never = draft?.never ?? setting?.value === "off";
+  const valid = /^[0-9]+$/u.test(days) && Number(days) >= 1 && Number(days) <= 365;
+  const value = never ? "off" : valid ? String(Number(days)) : null;
+  const save = useMutation({
+    mutationFn: (next: string) => api.updatePlatformSetting(key, next),
+    onSuccess: ({ item }) => {
+      client.setQueryData<typeof query.data>(queryKey, current => current && {
+        items: current.items.map(row => row.key === key ? item : row),
+      });
+      setDraft(undefined);
+      setSavedAt(new Date());
+    },
+  });
+  if (query.isError) return query.error instanceof ApiResponseError && query.error.status === 403 ? null :
+    <div role="alert">{t("notify.autoclose.loadFailed")} <Button onClick={() => void query.refetch()}>{t("state.retry")}</Button></div>;
+  if (!setting) return null;
+  const edit = (patch: { days: string; never: boolean }) => {
+    setDraft(patch);
+    setSavedAt(undefined);
+    save.reset();
+  };
+  return <form className="sli-ds-form" data-layout="aligned" noValidate onSubmit={event => {
+    event.preventDefault();
+    if (value !== null && value !== setting.value && !save.isPending) save.mutate(value);
+  }}>
+    <div className="sli-ds-form__row">
+      <label htmlFor="problem-autoclose-days">{t("notify.autoclose.label")}</label>
+      <div className="sli-ds-form__inline">
+        <div className="sli-ds-field sli-ds-form__inline-number">
+          <input id="problem-autoclose-days" type="number" min={1} max={365} step={1} value={days}
+            disabled={never || save.isPending} aria-invalid={!never && !valid}
+            aria-describedby="problem-autoclose-description"
+            onChange={event => edit({ days: event.target.value, never })}/>
+          <span>{t("operations.retention.days")}</span>
+        </div>
+        <Checkbox checked={never} disabled={save.isPending} onChange={event => edit({ days, never: event.target.checked })}>
+          {t("notify.autoclose.never")}
+        </Checkbox>
+        <span id="problem-autoclose-description" className="sli-ds-muted">{t("notify.autoclose.default")}</span>
+      </div>
+      <Button type="submit" variant="primary" disabled={value === null || value === setting.value || save.isPending}>
+        {t("operations.settings.save")}
+      </Button>
+      {save.isError ? <span role="alert" className="sli-ds-field__error">{t("notify.autoclose.saveFailed")}</span> : null}
+      {savedAt ? <span role="status">{t("operations.settings.saved", { time: formatDateTime(savedAt, timeZone, { timeOnly: true }) })}</span> : null}
+    </div>
+  </form>;
 }
 
 function NotificationRules({ data, destination, onEdit, onSave }: { data: NotificationWorkspace; destination: (item: NotificationSubscription) => string; onEdit: (item: NotificationSubscription) => void; onSave: () => Promise<void> }) {

@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { NotificationWorkspace } from "../../api/notification-types";
-import { ApiResponseError } from "../../api/client";
+import { api, ApiResponseError } from "../../api/client";
 import { OverlayProvider } from "../../design-system";
 import { localeRuntime, setLocale, t } from "../../i18n";
 
@@ -39,6 +39,41 @@ function fixture(): NotificationWorkspace {
 function mount(client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })) {
   return render(<QueryClientProvider client={client}><OverlayProvider><NotificationsPage/></OverlayProvider></QueryClientProvider>);
 }
+
+it.each([
+  ["en", "Close a problem when no new events for", "Never"],
+  ["ru", "Закрывать проблему, если нет новых событий", "Не закрывать"],
+] as const)("shows the server's default and saves days or disables closing in %s", async (locale, label, neverLabel) => {
+  setLocale(locale);
+  const key = "security.problem_autoclose_days";
+  let value = "14";
+  mock.list.mockResolvedValue({ ...fixture(), can_configure: false });
+  vi.spyOn(api, "platformSettings").mockImplementation(async () => ({ items: [{ key, value, source: "database" }] } as Awaited<ReturnType<typeof api.platformSettings>>));
+  const saveSetting = vi.spyOn(api, "updatePlatformSetting").mockImplementation(async (_key, next) => {
+    value = next;
+    return { item: { key, value } } as Awaited<ReturnType<typeof api.updatePlatformSetting>>;
+  });
+  const view = mount();
+  fireEvent.click(await screen.findByRole("tab", { name: t("notify.rules") }));
+  const days = await screen.findByRole("spinbutton", { name: label });
+  expect(days).toHaveProperty("value", "14");
+  fireEvent.change(days, { target: { value: "366" } });
+  const save = screen.getByRole("button", { name: t("operations.settings.save") });
+  expect(save).toHaveProperty("disabled", true);
+  fireEvent.change(days, { target: { value: "21" } });
+  fireEvent.click(save);
+  await waitFor(() => expect(saveSetting).toHaveBeenLastCalledWith(key, "21"));
+  const never = screen.getByRole("checkbox", { name: neverLabel });
+  await waitFor(() => expect(never).toHaveProperty("disabled", false));
+  fireEvent.click(never);
+  expect(days).toHaveProperty("disabled", true);
+  fireEvent.click(save);
+  await waitFor(() => expect(saveSetting).toHaveBeenLastCalledWith(key, "off"));
+  view.unmount();
+  mount();
+  fireEvent.click(await screen.findByRole("tab", { name: t("notify.rules") }));
+  expect(await screen.findByRole("checkbox", { name: neverLabel })).toHaveProperty("checked", true);
+});
 
 function telegramFixture() {
   const data = fixture();
@@ -352,6 +387,7 @@ it.each(["ru", "en"] as const)("connects Telegram and waits for worker acceptanc
 
 beforeEach(() => {
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
+  vi.spyOn(api, "platformSettings").mockResolvedValue({ items: [] });
   mock.list.mockResolvedValue(fixture()); mock.update.mockResolvedValue({}); mock.save.mockResolvedValue({});
   mock.test.mockResolvedValue({ item: fixture().items[0] });
   mock.telegram.mockResolvedValue({ secret_set: false, chat_bound: false, chat_name: null });
