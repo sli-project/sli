@@ -377,7 +377,10 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
         await fixture.StartAsync(ct);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var sample = await NativeWorkstationsReportFixture.SeedAsync(owner, ct, count: 2);
-        var to = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-2), TimeSpan.Zero);
+        // Span a month boundary with copied launches on both sides, so the cold
+        // partition containing the first launch also has substantial history.
+        var now = DateTimeOffset.UtcNow;
+        var to = new DateTimeOffset(now.Year, now.Month, 4, 0, 0, 0, TimeSpan.Zero).AddMonths(-1);
         var from = to.AddDays(-7);
         var boundary = from.AddDays(-1);
         var method = new JsonObject
@@ -420,6 +423,7 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
         await using var db = await connections.OpenAsync(ct);
         foreach (var configuredBoundary in new[] { boundary, boundary.AddDays(-4) })
         {
+            plans.Clear();
             // Extending retention can move the boundary before an already retired day.
             var result = await WorkstationActivityReader.ReadPageAsync(db, WorkstationWorkspaceTests.Context(query), [sample],
                 configuredBoundary, ct, highOnly: true);
@@ -428,13 +432,18 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
             var finding = Assert.Single(station.Value.Notable);
             Assert.Equal(("writable_program", "high", @"D:\Temp\new.exe", to.AddMinutes(-2), to.AddMinutes(-1), 2L),
                 (finding.Fact, finding.Severity, finding.Object, finding.First, finding.Last, finding.Count));
+            var coldFirstLookups = plans.SelectMany(plan => Nodes(plan["Plan"]!))
+                .Where(node => node.Text("Subplan Name") == "CTE programs").SelectMany(Nodes)
+                .Where(node => node.Text("Relation Name")?.StartsWith("event_cold_facts", StringComparison.Ordinal) == true
+                    && (node["Actual Rows"]?.GetValue<double>() ?? 0) > 0).ToArray();
+            Assert.NotEmpty(coldFirstLookups);
+            Assert.All(coldFirstLookups, node =>
+            {
+                output.WriteLine($"First launch at boundary {configuredBoundary:O}: {node.Text("Node Type")} "
+                    + $"{node.Text("Relation Name")}, {Examined(node)} rows, {Blocks(node)} blocks");
+                AssertBucketSeek(node);
+            });
         }
-        var coldFirstLookups = plans.SelectMany(plan => Nodes(plan["Plan"]!))
-            .Where(node => node.Text("Subplan Name") == "CTE programs").SelectMany(Nodes)
-            .Where(node => node.Text("Relation Name")?.StartsWith("event_cold_facts", StringComparison.Ordinal) == true
-                && (node["Actual Rows"]?.GetValue<double>() ?? 0) > 0).ToArray();
-        Assert.NotEmpty(coldFirstLookups);
-        Assert.All(coldFirstLookups, AssertBucketSeek);
 
         // Explain the production candidate SQL with the full seven-day fixture window.
         var scopes = new JsonArray(new JsonObject
