@@ -115,6 +115,7 @@ public sealed class SemanticCompletenessSnapshotCaptureTests
             else if (sql.Contains("from semantic_correlation_candidate_evidence evidence", StringComparison.Ordinal))
             {
                 Assert.Equal(new object?[] { "dc-1", SourceId }, values);
+                Assert.Contains("source.time_created_utc=n.occurred_at_utc", sql, StringComparison.Ordinal);
                 row = new() { ["server_name"] = "dc-1", ["channel_name"] = "Security", ["event_id"] = 4624, ["provider_name"] = "Microsoft-Windows-Security-Auditing" };
             }
             else if (sql.Contains("from collection_channel_state", StringComparison.Ordinal))

@@ -115,21 +115,36 @@ internal sealed partial class SemanticProduction
         string claim = (candidates is null ? SemanticProductionSql.RiskClaim0 : SemanticProductionSql.RiskClaimById)
             .Replace(SemanticProductionSql.RiskRetryEligibility,
                 $"({filter}) and {SemanticProductionSql.RiskRetryEligibility}", StringComparison.Ordinal);
-        for (int i = 0; i < (candidates?.Count ?? maxJobs); i++)
+        bool recoverAgentEpisodes = !development && !fileEpisodesOnly && !freshPasswordsOnly
+            && !passwordHistoryOnly && !freshDetectionsOnly && !dcCatalogOnly;
+        int candidateIndex = 0;
+        for (int i = 0; i < maxJobs; i++)
         {
             if (Stopping) break;
-            ct.ThrowIfCancellationRequested(); JsonNode? job;
+            ct.ThrowIfCancellationRequested(); JsonNode? job = null;
             await using (var tx = await db.BeginTransactionAsync(ct))
             {
-                object[] parameters = candidates is null ? [1, Guid.NewGuid(), 300]
-                    : [1, Guid.NewGuid(), 300, Guid.Parse(candidates[i].Text("job_id")!)];
-                var rows = await new SemanticSession(db, tx).QueryAsync("with leased as(" + claim + ") select * from leased", ct, parameters);
-                job = rows.FirstOrDefault();
+                var session = new SemanticSession(db, tx);
+                var leaseToken = Guid.NewGuid();
+                if (recoverAgentEpisodes)
+                {
+                    var recovered = await session.QueryAsync("with leased as(" + SemanticProductionSql.RiskRecoverAgentEpisodes
+                        + ") select * from leased", ct, 1, leaseToken, 300);
+                    job = recovered.FirstOrDefault();
+                    recoverAgentEpisodes = job is not null;
+                }
+                if (job is null && (candidates is null || candidateIndex < candidates.Count))
+                {
+                    object[] parameters = candidates is null ? [1, leaseToken, 300]
+                        : [1, leaseToken, 300, Guid.Parse(candidates[candidateIndex++].Text("job_id")!)];
+                    var rows = await session.QueryAsync("with leased as(" + claim + ") select * from leased", ct, parameters);
+                    job = rows.FirstOrDefault();
+                }
                 await tx.CommitAsync(ct);
             }
             if (job is null)
             {
-                if (candidates is null) break;
+                if (candidates is null || candidateIndex >= candidates.Count) break;
                 continue;
             }
             claimed++;
@@ -343,8 +358,7 @@ internal sealed partial class SemanticProduction
                 if (document.Text("rule_id") == "qw.agent-tamper")
                 {
                     Detections.AttackPrecursors.Validate(document);
-                    // Each event contributes evidence to the same rule/computer problem.
-                    // Keep event identity out of the problem identity.
+                    // Keep the host identity stable so persistence can find its active episode.
                     strict["episode"] = document["entity_key"].Copy();
                     if (document["attack_context"].Text("host") is { Length: > 0 } host) strict["target_entity"] = host;
                 }

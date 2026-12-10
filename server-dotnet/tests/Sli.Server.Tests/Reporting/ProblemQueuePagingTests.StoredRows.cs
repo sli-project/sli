@@ -81,4 +81,32 @@ public sealed partial class ProblemQueuePagingTests
         Assert.True(JsonNode.DeepEquals(projected, await ReadQueue()), "Queue fields changed after reapplying the migration.");
         await fixture.AssertNoSqlErrorsAsync(ct);
     }
+
+    [Fact]
+    public async Task Audit_repeat_with_postgres_text_timestamps_is_returned_in_utc()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await SeedPopulation(owner, ct);
+        await PostCollectionPostgres.Sql(owner, """
+            update findings set rule_code='semantic.qw.audit-disabled',
+                first_seen_utc='2026-10-10 14:00:00+07',
+                last_seen_utc='2026-10-10 14:07:22.249528+07' where id=1
+            """, ct);
+
+        var access = ProblemLifecycleTests.Access("security.queue", fields: ["security", "identity_basic", "technical", "raw_evidence"]);
+        var repository = new ProblemRepository(new ReaderConnections(fixture), TimeProvider.System);
+        var query = SecurityProblemsReader.Input(Context()) with { QueueList = true, QueueView = "all",
+            GroupQueue = false, Limit = 250, Population = null, Domains = null };
+        foreach (var input in new[] { query, query with { FindingId = 1 } })
+        {
+            var raw = await repository.FindingsAsync(input, access, ct);
+            var stored = Assert.Single(raw["items"]!.AsArray().OfType<JsonObject>(), row => row["id"]!.GetValue<long>() == 1);
+            var api = ProblemPresentation.Finding(stored, access, "en", queue: true);
+            Assert.Equal("2026-10-10T07:00:00+00:00", api["first_seen_utc"]?.ToString());
+            Assert.Equal("2026-10-10T07:07:22.249528+00:00", api["last_seen_utc"]?.ToString());
+        }
+    }
 }
