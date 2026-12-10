@@ -636,8 +636,8 @@ def test_powershell_restores_state_with_mocked_ad_and_services():
 
 # --- Live API rows (stand b955db49, 10.12) and the 10.12 drill failures ---------
 
-ASREP = ["lab.x2174e434549143", "S-1-5-21-1-2-3-1701", "CN=lab.x2174e434549143,CN=Users,DC=demo,DC=example"]
-GROUP = ["lab.x1e54ef475bb844", "S-1-5-21-1-2-3-1702", "CN=lab.x1e54ef475bb844,CN=Users,DC=demo,DC=example"]
+ASREP = ["lab.x2174e434549143", "S-1-5-21-100000000-200000000-300000000-1701", "CN=lab.x2174e434549143,CN=Users,DC=demo,DC=example"]
+GROUP = ["lab.x1e54ef475bb844", "S-1-5-21-100000000-200000000-300000000-1702", "CN=lab.x1e54ef475bb844,CN=Users,DC=demo,DC=example"]
 TASK = ["LAB-DC01", "LAB-DC01.demo.example", "SLI-Lab-Exercise-62937744e8a549e4ad81280962b6ed35"]
 DRILL_START = lab.stamp("2026-12-10T01:29:00Z")
 
@@ -695,7 +695,7 @@ def test_dc_clock_behind_the_runner_is_corrected(responses):
 def test_open_brute_force_problem_counts_only_when_it_advanced_and_names_the_drill_account(responses):
     current = copy.deepcopy(responses["live_queue"]["items"][3])
     previous = {**current, "last_seen_utc": "2026-12-10T08:40:00+07:00", "evidence_total": 50}
-    drill = ["lab.x0123456789abcd", "S-1-5-21-1-2-3-1703", "CN=lab.x0123456789abcd,CN=Users,DC=demo,DC=example"]
+    drill = ["lab.x0123456789abcd", "S-1-5-21-100000000-200000000-300000000-1703", "CN=lab.x0123456789abcd,CN=Users,DC=demo,DC=example"]
     start = lab.stamp("2026-12-10T01:45:00Z")
     # Background attempts on Administrator advance the problem; that alone is not the drill.
     assert not lab.new_problems([current], lab.ATTACKS[0], {1688: previous}, start, drill)
@@ -757,7 +757,7 @@ def test_api_unavailable_records_status_or_class_only(monkeypatch, failures, exp
 def test_stage_errors_from_the_attack_script_keep_codes_not_text():
     stderr = b"\n".join([
         b'#< CLIXML',
-        b'<Objs Version="1.1.0.1"><Obj S="progress">private progress</Obj></Objs>',
+        b'<Objs><Obj S="progress">private progress</Obj></Objs>',
         json.dumps({"stage": "create_service_user",
                     "exception_type": "System.Management.Automation.ParameterBindingValidationException",
                     "hresult": -2146233087, "message": "private"}).encode(),
