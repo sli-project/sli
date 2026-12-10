@@ -75,7 +75,16 @@ public static class NotificationMessage
         string rule = ProblemJson.Text(finding["rule_code"]);
         var facts = new List<string>();
         var parameters = ProblemPresentation.RuleParameters(finding, access, language);
-        var lines = new List<string> { Headline(finding, row, parameters, language, resumed: job.Resumed) };
+        string LocalTime(DateTimeOffset at) =>
+            TimeZoneInfo.ConvertTime(at, zone ?? TimeZoneInfo.Local).ToString("dd.MM HH:mm", CultureInfo.InvariantCulture);
+        bool hasEvidenceTime = ProblemJson.Stamp(finding["notification_evidence_at"], out var evidence);
+        string headline = Headline(finding, row, parameters, language, resumed: job.Resumed);
+        if (job.Reason == "repeat")
+        {
+            if (!hasEvidenceTime) throw new FormatException();
+            headline = M("repeat", new() { ["title"] = headline, ["time"] = LocalTime(evidence) });
+        }
+        var lines = new List<string> { headline };
         string what = Line(ProblemJson.Text(row["what_happened"]), 384);
         bool process = ProblemPresentation.IsSigmaProcessFinding(rule);
         if ((process || Semantic.Detections.IdentityAttacks.IsRoasting(rule.StartsWith("semantic.", StringComparison.Ordinal) ? rule[9..] : rule)) && what.Length > 0)
@@ -100,11 +109,9 @@ public static class NotificationMessage
                 ? Math.Max(ProblemJson.Long(finding["evidence_count"]), ProblemJson.Long(parameters["count"]))
                 : 1 + Math.Max(0, ProblemJson.Long(row["repeat_count"]));
         if (count > 0) Fact("count", count.ToString(CultureInfo.InvariantCulture));
-        string LocalTime(DateTimeOffset at) =>
-            TimeZoneInfo.ConvertTime(at, zone ?? TimeZoneInfo.Local).ToString("dd.MM HH:mm", CultureInfo.InvariantCulture);
-        if (ProblemJson.Stamp(finding["notification_evidence_at"], out var evidence))
+        if (hasEvidenceTime)
         {
-            Fact("event", LocalTime(evidence));
+            if (job.Reason != "repeat") Fact("event", LocalTime(evidence));
             Fact("detected", LocalTime(job.Created));
         }
         else

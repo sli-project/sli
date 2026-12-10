@@ -811,6 +811,7 @@
   "notifications.message.system.recovered": "Восстановлено: {title}",
   "notifications.message.system.reminder": "Сбой продолжается: {title}",
   "notifications.message.resumed": "Возобновилось: {title}",
+  "notifications.message.repeat": "Повторно: {title} · {time}",
   "notifications.message.info": "Информационная",
   "notifications.message.account": "Учётная запись: {value}",
   "notifications.message.source": "Источник: {value}",

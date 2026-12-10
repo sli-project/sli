@@ -811,6 +811,7 @@
   "notifications.message.system.recovered": "Recovered: {title}",
   "notifications.message.system.reminder": "Still failing: {title}",
   "notifications.message.resumed": "Resumed: {title}",
+  "notifications.message.repeat": "Repeated: {title} · {time}",
   "notifications.message.info": "Informational",
   "notifications.message.account": "Account: {value}",
   "notifications.message.source": "Source: {value}",
