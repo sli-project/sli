@@ -27,6 +27,7 @@ public sealed record PasswordThresholdPolicy(int SprayAccounts = 10, int BruteAt
 internal static class PasswordAttacks
 {
     internal const string Brute = "qw.password-brute-force", Spray = "qw.password-spray";
+    internal const string Success = "qw.password-success", SuccessContext = "password_success_context";
     internal const int QuietSeconds = 1800;
     internal static readonly TimeSpan LiveWindow = TimeSpan.FromMinutes(5);
     internal static bool IsRule(string? rule) => rule is Brute or Spray;
@@ -35,7 +36,7 @@ internal static class PasswordAttacks
     internal static JsonObject Execution(PasswordScope scope, string rule, PasswordThresholdPolicy policy)
     {
         policy.Validate();
-        D.Require(IsRule(rule), "password_threshold_rule_invalid");
+        D.Require(IsRule(rule) || rule == Success, "password_threshold_rule_invalid");
         var definition = new JsonObject { ["version"] = "sli.password-threshold.1", ["rule_id"] = rule, ["policy"] = policy.Document };
         return new() { ["version"] = "sli.qw.execution.v1", ["kind"] = "threshold", ["rule_id"] = rule,
             ["rule_version"] = 1, ["rule_sha256"] = D.Hash(definition), ["scope"] = scope.Document };
@@ -43,6 +44,16 @@ internal static class PasswordAttacks
 
     internal static JsonObject PolicyDefinition(PasswordScope scope, string rule, PasswordThresholdPolicy policy)
     {
+        if (rule == Success)
+        {
+            const string message = "security.problems.presentation.qw.password-success";
+            return new() { ["type"] = "scenario_policy", ["source_selector"] = new JsonObject { ["rule_id"] = rule, ["execution"] = Execution(scope, rule, policy) },
+                ["scenario_kind"] = rule, ["result_class"] = "security_incident", ["merge_window_seconds"] = QuietSeconds,
+                ["expected_evidence_count"] = 2, ["title"] = DetectionMessages.Text(message + ".title", english: true),
+                ["explanation"] = DetectionMessages.Text(message + ".summary", english: true),
+                ["risk"] = new JsonObject { ["class"] = "critical", ["raw_score"] = "80", ["display_points"] = 80,
+                    ["rationale"] = DetectionMessages.Text(message + ".summary", english: true) } };
+        }
         string prefix = "security.problems.presentation." + (rule == Spray ? "spray" : "brute");
         return new() { ["type"] = "scenario_policy", ["source_selector"] = new JsonObject { ["rule_id"] = rule, ["execution"] = Execution(scope, rule, policy) },
             ["scenario_kind"] = rule, ["result_class"] = "security_incident", ["merge_window_seconds"] = QuietSeconds,
@@ -125,14 +136,16 @@ internal static class PasswordAttacks
     internal static IEnumerable<JsonObject> Evaluate(PasswordScope scope, string rule, PasswordThresholdPolicy policy,
         IReadOnlyList<DetectionRow> rows, long cursor, IReadOnlyDictionary<string, Episode> active, DateTimeOffset now,
         bool prioritizeLive = false, bool excludeUnknown = true,
-        IReadOnlyDictionary<string, SprayContinuity>? continuity = null, IReadOnlySet<long>? freshIds = null)
+        IReadOnlyDictionary<string, SprayContinuity>? continuity = null, IReadOnlySet<long>? freshIds = null,
+        Action<JsonObject>? publishSuccess = null)
     {
         bool spray = rule == Spray;
         var events = rows.Select(row => Normalize(row, cursor, freshIds)).OfType<Event>()
             .Where(e => !e.Kerberos || D.Number(e.Row.Fields?["Status"]) == 0x18).ToArray();
-        var successes = events.Where(e => e.DomainId > 0 && e.Success && e.New)
+        var successes = events.Where(e => e.DomainId > 0 && e.Success && (e.New || publishSuccess is not null))
             .Select(e => (Event: e, Name: SuccessName(e))).Where(e => e.Name is not null)
             .ToLookup(e => (e.Event.DomainId, e.Name), e => e.Event);
+        var publishedSuccesses = new HashSet<long>();
         var failures = spray
             ? DeduplicateKerberos(events.Where(e => e.Address is not null && e.Row.EventId is 4625 or 4771))
             : BruteEvents(DeduplicateKerberos(events.Where(e => !e.Success && e.DomainId > 0 && !e.Name.EndsWith('$') &&
@@ -283,12 +296,23 @@ internal static class PasswordAttacks
                 }
                 if (e.Success)
                 {
-                    if (!e.New || episode is null || successfulLogon is not null || SuccessName(e) is not { } name) continue;
-                    failedLogon = Counted().FirstOrDefault(f => f.Row.At >= episode.First && f.Row.At < e.Row.At
+                    if (episode is null || SuccessName(e) is not { } name || !e.New && (publishSuccess is null || fresh == 0)) continue;
+                    if (successfulLogon is not null && (publishSuccess is null || publishedSuccesses.Contains(e.Id))) continue;
+                    var witness = Counted().FirstOrDefault(f => f.Row.At >= episode.First && f.Row.At < e.Row.At
                         && f.DomainId == e.DomainId && SuccessName(f) == name &&
                         (f.Kerberos ? f.Row.Ref.Scope == e.Row.Ref.Scope : e.Address is not null &&
                             f.Address == e.Address && (spray || members.ContainsKey(e.Address))));
-                    if (failedLogon is null) continue;
+                    if (witness is null) continue;
+                    if (publishSuccess is not null && !UnknownAccount(witness) && (e.Address ?? witness.Address) is { } address && publishedSuccesses.Add(e.Id))
+                    {
+                        var context = new JsonObject { ["policy"] = policy.Document, ["account"] = name, ["source"] = address, ["domain_id"] = e.DomainId,
+                            ["success_ref"] = e.Row.Ref.Document };
+                        publishSuccess(DetectionSignal.Create(Success, "threshold", D.Text(Execution(scope, Success, policy)["rule_sha256"]),
+                            D.Hash(new JsonArray(e.DomainId, name)), D.Hash(e.Row.Ref.Document), [witness.Row.Ref, e.Row.Ref],
+                            e.Row.At, now, "critical", SuccessContext, context));
+                    }
+                    if (!e.New || successfulLogon is not null) continue;
+                    failedLogon = witness;
                     episode = episode with { Successful = true, Last = Max(e.Row.At, episode.Last) };
                     last = e; successfulLogon = e; changed = true;
                     continue;
@@ -326,6 +350,25 @@ internal static class PasswordAttacks
             }
             if (changed) yield return Emit();
         }
+    }
+
+    internal static JsonObject ValidateSuccess(JsonObject signal)
+    {
+        DetectionSignal.ValidateEnvelope(signal);
+        var context = signal[SuccessContext]!.AsObject();
+        var policy = PasswordThresholdPolicy.Read(context["policy"]);
+        var refs = signal["evidence_refs"]!.AsArray().Select(DetectionRef.Read).ToArray();
+        var success = DetectionRef.Read(context["success_ref"]);
+        string account = D.Text(context["account"]), source = D.Text(context["source"]);
+        D.Require(D.Text(signal["rule_id"]) == Success && context.Count == 5 && refs.Length == 2 && refs.Contains(success) &&
+            refs.All(reference => reference.Kind == "core_event") && success.Scope.PluginId == "sli.windows.ad-dc" &&
+            success.Scope.CollectionScopeId == "" && D.Hash(success.Document) == D.Text(signal["episode_key"]) &&
+            JsonNode.DeepEquals(DetectionSignal.Execution(signal), Execution(success.Scope, Success, policy)) &&
+            account.Length > 0 && Clean(account) == account && Client(source, allowLoopback: true) == source &&
+            D.Number(context["domain_id"]) is > 0 and var domain && D.Hash(new JsonArray(domain, account)) == D.Text(signal["entity_key"]) &&
+            D.Text(signal["base_severity"]) == "critical" && D.Text(signal["effective_severity"]) == "critical" &&
+            D.Text(signal["quality"]) == "good", "password_success_signal_invalid");
+        return context;
     }
 
     private static DateTimeOffset Max(DateTimeOffset a, DateTimeOffset b) => a > b ? a : b;

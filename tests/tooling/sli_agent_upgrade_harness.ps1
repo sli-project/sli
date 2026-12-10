@@ -2,6 +2,8 @@
 param([string]$SourcePath, [string]$TestRoot)
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) { throw 'requires_powershell_51' }
+# Use inbox modules even when pytest inherits a PowerShell 7 module path.
+$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
 $tokens = $null
 $errors = $null
 $installerAst = [Management.Automation.Language.Parser]::ParseFile($SourcePath, [ref]$tokens, [ref]$errors)

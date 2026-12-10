@@ -305,6 +305,12 @@ public static class ProblemPresentation
         bool threshold = password && finding["presentation_facts"]?["version"] is not null;
         if (password && !threshold && ProblemJson.Bool(finding["presentation_facts"]?["password_success"])) rule = "semantic.qw.password-success";
         var parameters = RuleParameters(finding, access, language);
+        if (ProblemJson.Text(finding["rule_code"]) == "semantic.qw.password-success" && suffix is ("title" or "what"))
+        {
+            string key = suffix == "title" ? parameters["account"] is null ? "title" :
+                parameters["source"] is null ? "title_account" : "title_named" : "summary";
+            return Message("security.problems.presentation.qw.password-success." + key, language, parameters);
+        }
         if (threshold && suffix == "title")
         {
             bool spray = rule == "semantic.qw.password-spray";

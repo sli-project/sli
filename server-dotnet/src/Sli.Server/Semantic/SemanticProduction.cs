@@ -186,6 +186,28 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
         await using var ownedPump = keepPump ? null : new SemanticOutboxPump(runtime, settings, mode, limit, repairDigest, queueRate, ct, work);
         var pump = ownedPump ?? await ContinuousPumpAsync(ct);
         await pump.Ready;
+        Detections.DetectionBatch? liveBatch = null;
+        JsonObject? livePasswordRisk = null;
+        async Task<Detections.DetectionBatch?> Detect(bool live, JsonArray? sources = null) {
+            if (Stopping) return null;
+            await using var detectorDb = await runtime.OpenAsync(ct);
+            return await new Detections.DetectionProducer(new(), new()) { Work = work, Runtime = runtime }
+                .RunOnceAsync(detectorDb, ct, discovered: sources, refreshImport: false, live: live);
+        }
+        if (mode == SemanticRuntimeSettings.FindingsMode && !Stopping)
+        {
+            step = "expire_semantic_suppressions_v160";
+            await using (var tx = await db.BeginTransactionAsync(ct))
+            { await new SemanticSession(db, tx).QueryAsync("select expire_semantic_suppressions_v160()", ct); await tx.CommitAsync(ct); }
+            step = "live_detections";
+            liveBatch = await work.Run(step, () => Detect(live: true), ct);
+            if (liveBatch is { Jobs: > 0 })
+            {
+                // Commit new password problems before backfill, default rules and Sigma.
+                step = "fresh_password_risk";
+                livePasswordRisk = await Stage(step, db, connection => ProcessRisk(connection, ct, freshPasswordsOnly: true), ct);
+            }
+        }
         step = "producer_backfill";
         var backfill = repairDigest is null && !Stopping ? await SemanticProducerBackfill.RunAsync(db,mode,SemanticProducerBackfill.WindowSize,ct) : new JsonObject { ["status"]=repairDigest is null ? "skipped" : "repair_only",["scanned"]=0,["queued"]=0 };
         step = "import_summary";
@@ -195,17 +217,6 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
 
         if (mode == SemanticRuntimeSettings.FindingsMode && !Stopping)
         {
-            step = "expire_semantic_suppressions_v160";
-            await using (var tx = await db.BeginTransactionAsync(ct))
-            { await new SemanticSession(db, tx).QueryAsync("select expire_semantic_suppressions_v160()", ct); await tx.CommitAsync(ct); }
-            async Task<Detections.DetectionBatch?> Detect(bool live, JsonArray? sources = null) {
-                if (Stopping) return null;
-                await using var detectorDb = await runtime.OpenAsync(ct);
-                return await new Detections.DetectionProducer(new(), new()) { Work = work, Runtime = runtime }
-                    .RunOnceAsync(detectorDb, ct, discovered: sources, refreshImport: false, live: live);
-            }
-            step = "live_detections";
-            var liveBatch = await work.Run(step, () => Detect(live: true), ct);
             var discovered = independent ? null : liveBatch?.DefaultSources;
             step = "default_detections"; result["detections"] = await Stage(step, db, async connection =>
                 (await ProcessDefaultDetections(connection, ct, drainAccounts: false, discovered: discovered)).Result, ct);
@@ -232,9 +243,9 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
             }, ct) ?? EmptyStage(); result["password_risk"] = passwordRisk;
             step = "risk"; var risk = await Stage("risk", db, connection => ProcessRisk(connection, ct, backlogOnly: true), ct);
             foreach (string counter in new[] { "claimed", "completed", "failed", "published" })
-                risk[counter] = risk.Number(counter) + fileRisk.Number(counter) + freshRisk.Number(counter) + passwordHistoryRisk.Number(counter);
+                risk[counter] = risk.Number(counter) + fileRisk.Number(counter) + freshRisk.Number(counter) + passwordHistoryRisk.Number(counter) + livePasswordRisk.Number(counter);
             if (risk["modes"] is JsonObject modes)
-                modes["enabled"] = modes.Number("enabled") + fileRisk["modes"].Number("enabled") + freshRisk["modes"].Number("enabled") + passwordHistoryRisk["modes"].Number("enabled");
+                modes["enabled"] = modes.Number("enabled") + fileRisk["modes"].Number("enabled") + freshRisk["modes"].Number("enabled") + passwordHistoryRisk["modes"].Number("enabled") + (livePasswordRisk?["modes"]).Number("enabled");
             result["risk"] = risk; result["risk_queued"] = risk["queued"].Copy(); result["findings_created"] = risk.Number("published") + passwordRisk.Number("published");
             if (result["password_producer"].Number("completed") > 0 && result["password_producer"].Number("failed") == 0)
             {
