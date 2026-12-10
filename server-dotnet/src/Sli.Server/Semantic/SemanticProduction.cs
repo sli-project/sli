@@ -333,7 +333,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
     }
     internal static async Task Fail(ISemanticSession session, string table, string statusColumn, JsonNode job, CancellationToken ct, Exception error, SemanticProcessingStep step)
     {
-        int attempt = (int)job.Number("attempt_count"); bool lockWait = LockWait(error);
+        int attempt = (int)job.Number("attempt_count"); bool lockWait = attempt <= job.Number("max_attempts") && LockWait(error);
         // A lock wait did no work. Yield without consuming the failure budget.
         var rows = await Change(session, $"update {table} set {statusColumn}=$1,available_at=now()+($2*interval '1 second'),attempt_count=case when $6 then greatest(attempt_count-1,0) else attempt_count end,lease_token=null,lease_until=null,last_error_code=case when $6 then 'semantic_lock_wait' else 'semantic_processing_failed' end,last_error_detail=$5,updated_at=now() where job_id=$3 and {statusColumn}='leased' and lease_token=$4 returning job_id", ct,
             lockWait ? "queued" : attempt >= job.Number("max_attempts") ? "quarantined" : "failed", lockWait ? 1 : Math.Min(3600, 30 * (1 << Math.Min(Math.Max(attempt - 1, 0), 7))), Guid.Parse(job.Text("job_id")!), Guid.Parse(job.Text("lease_token")!), SemanticProcessingFailure.Describe(error, step), lockWait);

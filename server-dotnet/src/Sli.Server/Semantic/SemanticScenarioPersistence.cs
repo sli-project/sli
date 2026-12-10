@@ -26,17 +26,33 @@ internal sealed partial class SemanticProduction
         await session.QueryAsync("select pg_advisory_xact_lock(hashtextextended($1,0))", ct, p.Identity);
         byte[] identity = Convert.FromHexString(p.Identity), contribution = Convert.FromHexString(p.Contribution), step = Convert.FromHexString(p.Step);
         var replay = (await session.QueryAsync("select * from semantic_risk_contributions where contribution_key=$1", ct, contribution)).FirstOrDefault();
+        bool hostEpisode = p.Policy.Source == "qw_signal" && p.Policy.Selector == "qw.agent-tamper";
         JsonNode? existing;
         if (replay is not null)
         {
             VerifyContribution(replay, p);
             existing = (await session.QueryAsync("select * from semantic_security_scenarios where scenario_id=$1 for update", ct, Guid.Parse(replay.Text("scenario_id")!))).Single();
         }
+        else if (hostEpisode)
+        {
+            existing = (await session.QueryAsync("""
+                select s.* from semantic_security_scenarios s
+                where s.identity_key=$1 and s.scenario_status in ('open','under_review')
+                  and s.first_seen_utc >= $2 - interval '24 hours'
+                  and s.last_seen_utc <= $2 + interval '24 hours'
+                  and not exists (
+                    select 1 from semantic_finding_publications p join findings f on f.id=p.finding_id
+                    where p.scenario_id=s.scenario_id and f.status='closed'
+                      and $2 >= coalesce(f.closed_at::timestamptz,f.updated_at)
+                  )
+                order by s.last_seen_utc desc,s.scenario_id for update of s limit 1
+                """, ct, identity, p.At)).FirstOrDefault();
+        }
         else existing = (await session.QueryAsync("select * from semantic_security_scenarios where identity_key=$1 and(scenario_status in('open','under_review') or $2) and($3 or(first_seen_utc >= $4-($5*interval '1 second') and last_seen_utc<=$4+($5*interval '1 second'))) order by last_seen_utc desc,scenario_id for update limit 1", ct,
             identity, p.Policy.Source is "qw_signal" or "detection_match", p.Policy.Source == "qw_signal", p.At, p.Policy.Window)).FirstOrDefault();
         if (existing is null)
         {
-            byte[] scenarioKey = p.Policy.Source == "qw_signal" ? identity : SHA256.HashData([.. identity, .. contribution]);
+            byte[] scenarioKey = p.Policy.Source == "qw_signal" && !hostEpisode ? identity : SHA256.HashData([.. identity, .. contribution]);
             Guid scenarioId = AuthAudit.Uuid5("adlog:semantic-scenario:" + Convert.ToHexStringLower(scenarioKey));
             var score = PasswordRiskProposal.Assess(p.Policy.Raw, p.Policy.Points, p.Policy.Hard, p.Policy.Risk, p.Factors, CoverageStatus(p.Coverage));
             await session.QueryAsync(SemanticRiskSql.select_scenario0, ct, scenarioId, p.Policy.Kind, p.Policy.Result, identity, scenarioKey, p.Partition, p.Strict, p.Policy.Window, p.Policy.Title, p.Policy.Explanation, p.At, p.At, score.Risk, score.Raw, score.Display, score.HardCritical, score.Confidence, score.Score, score.Factors, score.Coverage);
@@ -125,7 +141,22 @@ internal sealed partial class SemanticProduction
         if (p.Policy.Source is "canonical_action" or "correlation_candidate")
         {
             bool action = p.Policy.Source == "canonical_action";
-            measurements = await session.QueryAsync($"select distinct coalesce(source.computer,$1) as server_name,source.channel as channel_name,source.event_id,source.provider_name from {(action ? "canonical_action_evidence" : "semantic_correlation_candidate_evidence")} evidence join normalized_events n using(normalized_event_id) join public.semantic_event_source355 source on source.id=n.source_event_id where evidence.{(action ? "canonical_action_id" : "candidate_id")}=$2 order by server_name,channel_name,source.event_id,provider_name limit 64", ct, p.Partition, Guid.Parse(p.SourceId));
+            // Drive the source lookup from the linked event so PostgreSQL can
+            // prune source partitions using its timestamp at execution time.
+            measurements = await session.QueryAsync($"""
+                select distinct coalesce(source.computer,$1) as server_name,source.channel as channel_name,
+                    source.event_id,source.provider_name
+                from {(action ? "canonical_action_evidence" : "semantic_correlation_candidate_evidence")} evidence
+                join normalized_events n using(normalized_event_id)
+                join lateral (
+                    select source.computer,source.channel,source.event_id,source.provider_name
+                    from public.semantic_event_source355 source
+                    where source.id=n.source_event_id and source.time_created_utc=n.occurred_at_utc
+                    offset 0
+                ) source on true
+                where evidence.{(action ? "canonical_action_id" : "candidate_id")}=$2
+                order by server_name,channel_name,source.event_id,provider_name limit 64
+                """, ct, p.Partition, Guid.Parse(p.SourceId));
         }
         else if (p.Policy.Source == "control_health") measurements.Add(new JsonObject { ["server_name"] = p.Partition, ["channel_name"] = "Security" });
         var required = measurements.Select(x => x.Text("server_name") + "|" + x.Text("channel_name")).Distinct().ToArray(); var available = new List<string>(); var ages = new List<int>();
@@ -252,10 +283,12 @@ internal sealed partial class SemanticProduction
             (campaign is not null && finding.Text("severity") == "critical" ? "critical" : scenario.Text("risk_class"));
         var updated = campaign is not null && rule == "semantic.qw.audit-disabled" && created.Count == 0
             ? await session.QueryAsync("""
-                update public.findings set last_seen_utc=greatest(last_seen_utc::timestamptz,$1::timestamptz)::text,
+                -- The findings columns store text. Compare instants first, then write ISO UTC.
+                update public.findings set last_seen_utc=
+                    (to_jsonb(greatest(last_seen_utc::timestamptz,$1::timestamptz) at time zone 'UTC') #>> '{}') || '+00:00',
                     updated_at=now() where id=$2
                 returning status
-                """, ct, findingLast, id)
+                """, ct, SigmaProjection.At(scenario, "last_seen_utc"), id)
             : await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding12, ct, scenario.Text("title"), severity, scenario.Number("confidence_score") / 100.0, findingFirst, findingLast, actor, target, source, scenario.Text("explanation"), scenario.Text("explanation"), "Review the linked evidence and validate the security impact.", findingEvidenceCount, evidence["max_event_id"] is null ? null : evidence.Number("max_event_id"), id, repeats);
         string previousStatus = finding.Text("status")!;
         bool reopened = previousStatus == "closed" && updated.SingleOrDefault().Text("status") == "repeated";

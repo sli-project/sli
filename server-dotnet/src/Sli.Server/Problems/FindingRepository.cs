@@ -20,6 +20,7 @@ public sealed partial class ProblemRepository
             order by case severity when 'critical' then 1 when 'high' then 2 when 'medium' then 3 when 'low' then 4 else 5 end,
               coalesce(last_seen_utc,updated_at::text) desc limit @limit
             """, new() { ["q"] = "%" + query + "%", ["limit"] = Math.Clamp(limit, 1, 1000) }, ct);
+        foreach (var row in rows.OfType<JsonObject>()) NormalizeSeenTimes(row);
         var summary = await Rows(tx, "select severity,status,count(*) as count from findings_active group by severity,status", null, ct);
         await AttachDetails(tx, rows, ct);
         await AttachKerberosFacts(tx, rows.OfType<JsonObject>().ToArray(), ct);
@@ -42,6 +43,7 @@ public sealed partial class ProblemRepository
             update findings set status=@status,assigned_to=@assignee,status_reason=@reason,closed_at=@closed::timestamptz,updated_at=now()
             where id=@id returning to_jsonb(findings.*)
             """, args, ct) ?? throw new InvalidOperationException("finding_update_missing");
+        NormalizeSeenTimes(updated);
         if (change.Audit)
         {
             args["old"] = ProblemJson.Text(current["status"]) is { Length: > 0 } old ? old : "new";
@@ -55,6 +57,13 @@ public sealed partial class ProblemRepository
         updated["status_history"] = await Rows(tx, "select id,finding_id,old_status,new_status,changed_at,changed_by,note from finding_status_history where finding_id=@id order by id desc limit 50", args, ct);
         await tx.CommitAsync(ct);
         return new() { ["status"] = "ok", ["backend"] = "postgres", ["changed"] = change.Changed, ["finding"] = updated };
+    }
+    private static void NormalizeSeenTimes(JsonObject finding)
+    {
+        foreach (string field in new[] { "first_seen_utc", "last_seen_utc" })
+            if (finding[field] is JsonValue value && DateTimeOffset.TryParse(value.ToString(), CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal, out var timestamp))
+                finding[field] = ProblemJson.Iso(timestamp);
     }
     private static Task<JsonArray> AuditRows(NpgsqlTransaction tx, long id, long? before, bool page, CancellationToken ct) => Rows(tx, """
         select id,action,actor,occurred_at,details from semantic_control_audit
@@ -530,6 +539,7 @@ public sealed partial class ProblemRepository
             summary = await Rows(tx, summarySql, args, ct);
         }
         bool more = rows.Count > query.Limit; if (more) rows.RemoveAt(query.Limit);
+        foreach (var row in rows.OfType<JsonObject>()) NormalizeSeenTimes(row);
         if ((usePasswordProjection || useStoredRows) && query.QueueView is not null && !query.Compact)
             foreach (var row in rows.OfType<JsonObject>())
                 if (row["queue_attack_aliases"] is null) row.Remove("queue_attack_aliases");

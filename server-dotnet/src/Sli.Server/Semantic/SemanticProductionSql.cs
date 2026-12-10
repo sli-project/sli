@@ -350,7 +350,8 @@ internal static class SemanticProductionSql
         )
         update semantic_risk_evaluation_jobs job
         set evaluation_status='leased',
-            attempt_count=case when attempt_count<max_attempts then attempt_count+1 else max_attempts end,
+            attempt_count=case when job.evaluation_status='quarantined' or attempt_count<max_attempts
+                then attempt_count+1 else attempt_count end,
             lease_token=$2,lease_until=now()+($3 * interval '1 second'),
             heartbeat_at=now(),updated_at=now(),
             last_error_code=null,last_error_detail=null
@@ -359,6 +360,25 @@ internal static class SemanticProductionSql
         """;
     internal const string RiskClaim0 = "with " + RiskPolicyModes + "), candidates as ("
         + RiskCandidatePage + RiskOrder + " for update of job skip locked limit $1" + RiskLease;
+    // The previous host-lifetime identity could exhaust attempts against the
+    // scenario time guard. Allow one extra lease and keep its attempt number
+    // across a worker restart so a real failure stays quarantined.
+    internal const string RiskRecoverAgentEpisodes = "with " + RiskPolicyModes + "), candidates as (" + """
+        select job.job_id from semantic_risk_evaluation_jobs job
+        where job.evaluation_status='quarantined' and job.attempt_count=job.max_attempts
+          and job.source_kind='qw_signal' and job.evaluation_mode='enabled'
+          and job.last_error_code='semantic_processing_failed'
+          and job.last_error_detail='{"code":"semantic_processing_failed","step":"risk","sql_state":"23514"}'
+          and exists (
+              select 1 from effective_policy policy
+              join semantic_risk_policies definition using(policy_id,policy_version)
+              where policy.policy_id=job.policy_id and policy.policy_version=job.policy_version
+                and policy.mode='enabled' and policy.admitted
+                and definition.definition_json#>>'{source_selector,rule_id}'='qw.agent-tamper'
+          )
+        order by job.available_at,job.created_at,job.job_id
+        for update of job skip locked limit $1
+        """ + RiskLease;
     internal const string RiskClaimById = "with " + RiskPolicyModes + " " + RiskPolicyForJob + "), candidates as ("
         + $"""
         select job.job_id from semantic_risk_evaluation_jobs job
