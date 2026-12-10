@@ -299,7 +299,8 @@ public static class ProblemPresentation
             };
             return text.Length > 0 ? new JsonObject { ["text"] = text, ["rendered"] = true } : new();
         }
-        if (IsDcCatalogFinding(rule) && suffix is "why" or "next") return new();
+        if (IsDcCatalogFinding(rule) && (suffix == "why" || suffix == "next" && !HasRuleMessage(rule, suffix, language)))
+            return new();
         bool password = IsPasswordFinding(rule);
         bool threshold = password && finding["presentation_facts"]?["version"] is not null;
         if (password && !threshold && ProblemJson.Bool(finding["presentation_facts"]?["password_success"])) rule = "semantic.qw.password-success";
