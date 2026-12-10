@@ -1,5 +1,7 @@
 using System.Text.Json.Nodes;
 using Npgsql;
+using Sli.Server.Problems;
+using Sli.Server.Semantic;
 using Sli.Server.Semantic.Detections;
 using Sli.Server.Semantic.Password;
 using Sli.Server.Tests.Agents;
@@ -10,6 +12,150 @@ namespace Sli.Server.Tests.Semantic;
 
 public sealed partial class PasswordThresholdPostgresTests
 {
+    [Theory]
+    [InlineData(15, 15)]
+    [InlineData(25, 1)]
+    [InlineData(0, 1)]
+    [InlineData(1, 1)]
+    public async Task Successful_sign_in_publishes_one_account_problem_only_after_qualified_guessing(int failures, int accounts)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var start = DateTimeOffset.UtcNow.AddMinutes(-1);
+        const string target = "synthetic-success-target";
+        bool hasOpenSpray = accounts == 15;
+        if (hasOpenSpray)
+        {
+            var previous = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: start.AddMinutes(-2),
+                eventKinds: Enumerable.Repeat(4771, 10).ToArray(), nativeKerberosStatus: "0x18",
+                nativeAccounts: Enumerable.Range(0, 10).Select(i => $"synthetic-previous-{i}").ToArray(),
+                nativeAddresses: Enumerable.Repeat("::1", 10).ToArray());
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, previous, ct);
+        }
+        var agent = ShortEventAdmissionPostgresTests.Agent;
+        var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            eventKinds: [.. Enumerable.Repeat(4771, failures), 4624],
+            nativeTimestamps: Enumerable.Range(0, failures + 1).Select(i => D.Stamp(start.AddMilliseconds(100 * i))).ToArray(),
+            nativeAccounts: [.. Enumerable.Range(0, failures).Select(i => i % accounts == accounts - 1 ? target : $"synthetic-member-{i}"), target],
+            nativeAddresses: [.. Enumerable.Repeat("::1", failures), "192.0.2.9"],
+            nativeTargetSids: [.. Enumerable.Range(0, failures).Select(i => $"S-1-5-21-100000001-200000002-300000003-{1001 + i % accounts}"),
+                $"S-1-5-21-100000001-200000002-300000003-{1000 + accounts}"],
+            registered: hasOpenSpray ? (agent, agent, 900001, 1) : null,
+            sequence: hasOpenSpray ? 2 : 1, firstRecordId: hasOpenSpray ? 11 : 1, packetId: Guid.NewGuid(),
+            nativeKerberosStatus: "0x18");
+        if (!hasOpenSpray) await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+        await PostCollectionPostgres.Sql(owner, "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var scope = await Scope(worker, ct);
+        if (hasOpenSpray)
+        {
+            await Pass(runtime, worker, scope, PasswordAttacks.Spray, start.AddMinutes(-1), ct);
+            Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+        }
+        foreach (string rule in PasswordAttacks.Rules)
+            await Pass(runtime, worker, scope, rule, DateTimeOffset.UtcNow, ct);
+        foreach (string rule in PasswordAttacks.Rules)
+            await Pass(runtime, worker, scope, rule, DateTimeOffset.UtcNow, ct);
+
+        await using var query = new NpgsqlCommand("""
+            select target, source, severity, (select count(distinct c.event_kind) from public.finding_event_copies337 c
+                where c.finding_id=f.id and c.event_kind in (4771,4624))
+            from public.findings f where rule_code='semantic.qw.password-success'
+            """, owner);
+        await using var result = await query.ExecuteReaderAsync(ct);
+        Assert.Equal(failures > 1, await result.ReadAsync(ct));
+        if (failures <= 1) return;
+        Assert.Equal(target, result.GetString(0));
+        Assert.Equal("192.0.2.9", result.GetString(1));
+        Assert.Equal("critical", result.GetString(2));
+        Assert.Equal(2, result.GetInt64(3));
+        var finding = new JsonObject { ["rule_code"] = "semantic.qw.password-success", ["target"] = result.GetString(0), ["source"] = result.GetString(1) };
+        Assert.Equal($"{target} signed in from 192.0.2.9 after password guessing",
+            ProblemPresentation.RuleMessage(finding, "title", "en", queueTitle: true).Text("text"));
+        Assert.False(await result.ReadAsync(ct));
+
+        if (hasOpenSpray)
+        {
+            await result.CloseAsync();
+            string migration = MigrationDirectory.Read(574).Single(item => item.Version == 574).Path;
+            await using var enabled = new NpgsqlCommand("""
+                select enabled from public.semantic_policy_admission where policy_id like 'default:qw.password-success:%'
+                """, owner);
+            Assert.Equal(true, await enabled.ExecuteScalarAsync(ct));
+            await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+            Assert.Equal(false, await enabled.ExecuteScalarAsync(ct));
+            await fixture.Pg.ApplyFileAsync(migration, null, ct);
+            Assert.Equal(true, await enabled.ExecuteScalarAsync(ct));
+        }
+    }
+
+    [Fact]
+    public async Task Live_Kerberos_brute_force_reaches_Home_while_backfill_waits()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        const string account = "synthetic-brute-timing";
+        var start = DateTimeOffset.UtcNow.AddMinutes(-2);
+        var revoked = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: start,
+            eventKinds: Enumerable.Repeat(4771, 5).ToArray(), nativeKerberosStatus: "0x12",
+            nativeAccounts: Enumerable.Repeat(account, 5).ToArray());
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, revoked, ct);
+        await PostCollectionPostgres.Sql(owner, "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var scope = await Scope(worker, ct);
+        foreach (string rule in PasswordAttacks.Rules)
+            Assert.Equal(0, await DetectionProducer.RunPasswordThreshold(worker, scope, rule, start.AddSeconds(1), ct));
+
+        var agent = ShortEventAdmissionPostgresTests.Agent;
+        var failures = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: start.AddMilliseconds(200),
+            registered: (agent, agent, 900001, 1), sequence: 2, firstRecordId: 6, packetId: Guid.NewGuid(),
+            eventKinds: Enumerable.Repeat(4771, 20).ToArray(), nativeKerberosStatus: "0x18",
+            nativeAccounts: Enumerable.Repeat(account, 20).ToArray());
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, failures, ct);
+
+        await using var blocker = await fixture.Pg.OpenAsync(ct);
+        await using var blocked = await blocker.BeginTransactionAsync(ct);
+        await PostCollectionPostgres.Sql(blocker, "lock table public.semantic_producer_coverage in access exclusive mode", ct);
+        var production = new SemanticProduction(runtime, new(true, true, false, true, true, true), SemanticRuntimeSettings.FindingsMode, 16);
+        Task<JsonObject> cycle = production.RunOnceAsync(worker, ct);
+        DateTimeOffset? observed = null;
+        try
+        {
+            await using var query = new NpgsqlCommand("""
+                select exists(select 1 from public.findings f
+                    join public.home_published_findings424(array(select id from public.findings)) h on h.finding_id=f.id
+                    where f.rule_code='semantic.qw.password-brute-force' and f.target=@account
+                        and f.password_threshold_facts418->>'attempts'='20')
+                """, owner);
+            query.Parameters.AddWithValue("account", account);
+            while (!cycle.IsCompleted && DateTimeOffset.UtcNow - start < TimeSpan.FromMinutes(4))
+            {
+                if (await query.ExecuteScalarAsync(ct) is true)
+                {
+                    observed = DateTimeOffset.UtcNow;
+                    break;
+                }
+                await Task.Delay(100, ct);
+            }
+        }
+        finally
+        {
+            await blocked.RollbackAsync(ct);
+            Assert.Equal(0, (await cycle).Number("failed"));
+        }
+        Assert.NotNull(observed);
+        double seconds = (observed.Value - start).TotalSeconds;
+        output.WriteLine($"Home publication lag with two minutes of pre-worker age: {seconds:F2}s");
+        Assert.InRange(seconds, 0, 240);
+    }
+
     [Theory]
     [InlineData(4625)]
     [InlineData(4776)]
@@ -214,6 +360,29 @@ public sealed partial class PasswordThresholdPostgresTests
                 nativeAddresses: Enumerable.Repeat(address, 10).ToArray());
             await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
         }
+    }
+
+    [Fact]
+    public async Task Migration_574_applies_at_573_and_rolls_back()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 573);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        string migration = MigrationDirectory.Read(574).Single(item => item.Version == 574).Path;
+        await using var latest = new NpgsqlCommand("select max(version) from public.schema_migrations", owner);
+        Assert.Equal(573, await latest.ExecuteScalarAsync(ct));
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        Assert.Equal(574, await latest.ExecuteScalarAsync(ct));
+        await using var acl = new NpgsqlCommand("""
+            select has_function_privilege('adlog_semantic_worker','public.verify_password_success574(bigint,jsonb)','execute')
+                and not has_function_privilege('adlog_user','public.verify_password_success574(bigint,jsonb)','execute')
+            """, owner);
+        Assert.Equal(true, await acl.ExecuteScalarAsync(ct));
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        Assert.Equal(573, await latest.ExecuteScalarAsync(ct));
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        Assert.Equal(574, await latest.ExecuteScalarAsync(ct));
     }
 
     [Fact]

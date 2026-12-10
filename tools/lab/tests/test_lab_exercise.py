@@ -68,10 +68,13 @@ def test_grouped_problem_can_repeat_but_assignment_is_not_an_attack(responses):
     assert not lab.new_problems(responses["queue"]["items"], lab.ATTACKS[0], {41: old}, START, MATCH)
 
 
-def test_success_uses_the_queue_flag_even_with_a_threshold_title(responses):
+def test_success_matches_the_named_success_problem_instead_of_the_threshold_problem(responses):
     rows = responses["queue"]["items"]
     assert not lab.new_problems(rows, lab.ATTACKS[2], {}, START, MATCH)
     rows[0]["queue_attack"] = {"successful_sign_in": True}
+    assert not lab.new_problems(rows, lab.ATTACKS[2], {}, START, MATCH)
+    rows[0]["rule_code"] = "semantic.qw.password-success"
+    assert not lab.new_problems(rows, lab.ATTACKS[2], {}, START, ["another-synthetic-account"])
     assert lab.new_problems(rows, lab.ATTACKS[2], {}, START, MATCH)
 
 

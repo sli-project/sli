@@ -41,7 +41,7 @@ WORKSPACE = "/api/v1/notification-channels/workspace"
 ATTACKS = (
     (1, "Подбор пароля", ("semantic.qw.password-brute-force",)),
     (2, "Подбор по многим учётным записям", ("semantic.qw.password-spray",)),
-    (3, "Успешный вход после перебора", ("semantic.qw.password-brute-force", "semantic.qw.password-spray")),
+    (3, "Успешный вход после перебора", ("semantic.qw.password-success",)),
     (4, "Kerberoasting", ("semantic.qw.kerberoasting",)),
     (5, "AS-REP", ("semantic.qw.asrep-roasting",)),
     (6, "Добавление в привилегированную группу", ("semantic.qw.privileged-group-addition", "semantic.security.privileged_group_member_added")),
@@ -284,12 +284,6 @@ def new_problems(rows, attack, baseline, started_at, match_values, *, dc_offset_
             continue
         if not object_matches(row, attack[0], match_values):
             continue
-        if attack[0] == 3:
-            password = row.get("queue_attack")
-            success = password.get("successful_sign_in") if isinstance(password, dict) else None
-            if success is not True and (success is not None or
-                                        row.get("title_code") != "security.problems.presentation.qw.password-success.title"):
-                continue
         candidates.append(row)
     return candidates
 
