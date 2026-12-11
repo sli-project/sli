@@ -2813,6 +2813,7 @@ export const ru = {
   "security.problems.presentation.privilege_next_without_names": "1) Проверьте, кто изменил состав группы и было ли это запланировано. 2) Если нет, удалите добавленную учётную запись и смените пароль того, кто её добавил.",
   "security.problems.presentation.identity_limitation": "Наблюдаемое поведение требует проверки и не доказывает участие ИИ. Полнота аудита зависит от источников.",
   "security.problems.presentation.brute_title": "Подбор пароля к одной учётной записи",
+  "security.problems.presentation.guess_address_title": "Подбор пароля с адреса {address}: учётных записей — {accounts}",
   "security.problems.presentation.brute_threshold_title": "Подбор пароля к учётной записи {account} · {address_quantity} · {attempt_quantity}",
   "security.problems.presentation.brute_threshold_title_account": "Подбор пароля к учётной записи {account} · {attempt_quantity}",
   "security.problems.presentation.password_reported_domains": "Домены, указанные при попытках входа: {domains}.",

@@ -78,7 +78,7 @@ function queueValues(values: string[], total: number | null, visible = 2) {
   </span>;
 }
 
-function problemRow(row: RecordRow) {
+function problemRow(row: RecordRow, guessMember = false) {
   const attack = record(row.queue_attack);
   const isAttack = Object.keys(attack).length > 0;
   const accounts = distinctNames(attack.accounts);
@@ -96,8 +96,11 @@ function problemRow(row: RecordRow) {
   const rawTitle = displayText(row.title_text, record(messages.title_text).code) || t("problems.queue.title");
   const brute = rule === "semantic.qw.password-brute-force";
   const sourceAttack = attack.source_attack === true;
+  const guessGroup = attack.guess_address_group === true;
   const spray = sourceAttack || rule === "semantic.qw.password-spray";
-  const title = spray ? t("problems.queue.sprayTitle")
+  const title = guessGroup ? sources[0] && accountCount !== null
+    ? t("security.problems.presentation.guess_address_title", { address: sources[0], accounts: formatNumber(accountCount) })
+    : rawTitle : spray ? t("problems.queue.sprayTitle")
     : brute ? (attack.successful_sign_in === true ? t("problems.queue.bruteSuccessTitle") : t("security.problems.presentation.brute_title")) : rawTitle;
   const readableCount = Math.max(accounts.length, accountCount ?? 0);
   const addressCount = asCount(attack.address_count);
@@ -105,7 +108,7 @@ function problemRow(row: RecordRow) {
   const cardTitle = [title, spray && sourceAddress,
     spray && readableCount > 0 && t(`problems.queue.attackAccounts.${quantityForm(readableCount)}`, { count: formatNumber(readableCount) }),
     spray && attempts !== null && t(`problems.queue.attackAttempts.${quantityForm(attempts)}`, { count: formatNumber(attempts) }),
-    brute && !sourceAttack && accounts.length === 1 && accounts[0],
+    brute && !sourceAttack && !guessGroup && accounts.length === 1 && accounts[0],
   ].filter(Boolean).join(" · ");
   const participant = hostText(row.queue_participant);
   const group = hostText(row.queue_group);
@@ -116,7 +119,7 @@ function problemRow(row: RecordRow) {
   const parameters = record(what.params);
   const first = asText(row.first_seen_utc), last = asText(row.last_seen_utc);
   return {
-    id: Number(row.id), state: stateOf(asText(row.status)), severity: row.severity, title, cardTitle,
+    id: Number(row.id), state: stateOf(asText(row.status)), severity: row.severity, title, cardTitle, guessGroup, guessMember,
     objects: accounts.length ? accounts : entities.length ? entities : [entity].filter((value) => value && !technicalIdentity.test(value)),
     actors: sources.length ? sources : [sourceAddress].filter(Boolean),
     objectCount: accounts.length ? readableCount : null, addressCount, sourceCounts,
@@ -303,26 +306,29 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   } });
   const result = list.data;
   const showAssignment = ownerAllowed && result?.series?.show_assignment === true;
-  const rows = (result?.items ?? []).map(problemRow);
+  const rows = (result?.items ?? []).map((row) => problemRow(row));
   const representative = rows.find((row) => row.id === expanded);
+  const memberParams = (row: Problem, cursor?: string | null) => {
+    const params = new URLSearchParams(base);
+    params.set("cohort", row.cohort);
+    params.delete("activity_from");
+    params.delete("activity_to");
+    params.set("limit", "200");
+    params.delete("page");
+    if (cursor) params.set("cursor", cursor);
+    const state = row.state;
+    params.set("queue_view", state === "new" ? "open" : state === "closed" || state === "false_positive" ? "resolved" : state);
+    if (state === "closed" || state === "false_positive") params.set("status", state);
+    if (showAssignment) params.set("queue_assignee", row.assignee || "-");
+    return params;
+  };
   const members = useInfiniteQuery({ queryKey: ["report-v2", "data", definition.key, "members", base, representative?.cohort, representative?.state, representative?.assignee], retry: false,
-    enabled: Boolean(representative?.cohort), queryFn: ({ pageParam }) => {
-      const params = new URLSearchParams(base);
-      params.set("cohort", representative!.cohort);
-      params.delete("activity_from");
-      params.delete("activity_to");
-      params.set("limit", "200");
-      params.delete("page");
-      if (pageParam) params.set("cursor", pageParam);
-      const state = representative!.state;
-      params.set("queue_view", state === "new" ? "open" : state === "closed" || state === "false_positive" ? "resolved" : state);
-      if (state === "closed" || state === "false_positive") params.set("status", state);
-      if (showAssignment) params.set("queue_assignee", representative!.assignee || "-");
-      return api.reportV2Data(definition.key, params);
-    }, initialPageParam: null as string | null, getNextPageParam: (page) => page.has_more ? page.next_cursor : null });
-  const expandedRows = members.data?.pages.flatMap((page) => page.items.map(problemRow)).filter((member) => member.id !== expanded && member.state === representative?.state) ?? [];
+    enabled: Boolean(representative?.cohort), queryFn: ({ pageParam }) => api.reportV2Data(definition.key, memberParams(representative!, pageParam)),
+    initialPageParam: null as string | null, getNextPageParam: (page) => page.has_more ? page.next_cursor : null });
+  const expandedRows = members.data?.pages.flatMap((page) => page.items.map((row) => problemRow(row, representative?.guessGroup)))
+    .filter((member) => (member.guessMember || member.id !== expanded) && member.state === representative?.state) ?? [];
   const visibleRows = rows.flatMap((row) => row.id !== expanded ? [row] : [row, ...expandedRows]);
-  const listed = visibleRows.find((row) => row.id === selected);
+  const listed = visibleRows.find((row) => row.id === selected && (!row.guessGroup || route.get("group") === "1"));
   const groupedDetails = route.get("group") === "1" || Boolean(fold && listed?.cohort && rows.includes(listed));
   const detailScope = groupedDetails ? base : "";
   const details = useQuery({ queryKey: ["report-v2", "data", definition.key, "finding", selected, domain, timeZone, openEntity, detailScope], retry: false, enabled: selected !== null,
@@ -353,7 +359,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   const active = detailRow && listed && groupedDetails && !details.data?.grouped
     ? { ...listed, history: detailRow.history, originalIdentities: detailRow.originalIdentities }
     : detailRow ?? listed;
-  const position = visibleRows.findIndex((row) => row.id === selected);
+  const position = listed ? visibleRows.indexOf(listed) : -1;
   const denied = list.error instanceof ApiResponseError && [401, 403].includes(list.error.status) || result?.state === "denied";
   const error = list.isError || result?.state === "error";
   const firstAdSource = useFirstAdSource(initial, !startScreen && initial.size === 0 && !cursor && !domain
@@ -421,10 +427,32 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     closeModal(); setChecked([]);
     await Promise.all([client.invalidateQueries({ queryKey: ["report-v2", "data", definition.key] }), client.invalidateQueries({ queryKey: ["home"] })]);
   } });
-  const decide = (kind: "state" | "assign" | "defer", ids: number[], choose?: State) => {
+  const decide = (kind: "state" | "assign" | "defer", ids: number[], choose?: State, groupCandidates = rows) => {
     if (!canManage || !ids.length) return;
     update.reset();
-    const save = (decision: Decision) => update.mutateAsync(decision).then(() => true, () => false);
+    const groups = groupCandidates.filter((row) => row.guessGroup && ids.includes(row.id));
+    const save = async (decision: Decision) => {
+      try {
+        if (groups.length) decision.password_guess_groups = Object.fromEntries(await Promise.all(groups.map(async (row) => {
+          const ids = new Set<number>();
+          const cursors = new Set<string>();
+          let cursor: string | null = null;
+          do {
+            const page = await api.reportV2Data(definition.key, memberParams(row, cursor));
+            for (const item of page.items) if (stateOf(asText(item.status)) === row.state) ids.add(Number(item.id));
+            cursor = page.has_more ? page.next_cursor : null;
+            if (page.has_more && (!cursor || cursors.has(cursor))) throw new Error();
+            if (cursor) cursors.add(cursor);
+          } while (cursor);
+          if (!ids.has(row.id) || ids.size !== row.occurrences) throw new Error();
+          return [row.id, Array.from(ids)] as const;
+        })));
+        await update.mutateAsync(decision);
+        return true;
+      } catch {
+        return false;
+      }
+    };
     openModal({ title: t(`problems.queue.action.${kind}`), bodyOwnsForm: true, body: <DecisionForm kind={kind} choose={choose} ids={ids}
       current={ids.length === 1 && ids[0] === active?.id ? active?.assignee : undefined} zone={timeZone} onSave={save}/> });
   };
@@ -432,19 +460,21 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   listSearch.delete("id");
   listSearch.delete("problem");
   listSearch.delete("group");
-  const detailSearch = (id: number) => {
+  const detailSearch = (id: number, guessMember = false) => {
     const params = new URLSearchParams(listSearch);
     params.set("problem", String(id));
-    if (fold && rows.some((row) => row.id === id && row.cohort)) params.set("group", "1");
+    if (!guessMember && fold && rows.some((row) => row.id === id && row.cohort)) params.set("group", "1");
     return params;
   };
-  const select = (id: number | null, events = false) => {
+  const select = (id: number | null, events = false, guessMember = false) => {
     setShowEvents(events);
     setSelected(id);
-    if (id !== null) writeSearch(detailSearch(id), selected === null);
+    if (id !== null) writeSearch(detailSearch(id, guessMember), selected === null);
     else if (selected !== null) writeSearch(listSearch);
   };
-  const problemHref = (id: number) => (startScreen ? "/app/" : "/app" + queuePath) + "?" + detailSearch(id);
+  const problemHref = (row: Problem) => (startScreen ? "/app/" : "/app" + queuePath) + "?" + detailSearch(row.id, row.guessMember);
+  const openRow = (row: Problem) => row.guessGroup && row.cohort
+    ? setExpanded(expanded === row.id ? null : row.id) : select(row.id, false, row.guessMember);
   useEffect(() => {
     if (selected !== null) {
       returnToProblem.current = selected;
@@ -454,7 +484,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     }
   }, [selected, list.isLoading]);
   const columns: TableColumn<Problem>[] = [
-    ...(canManage ? [{ key: "select", label: "", width: "var(--sli-space-10)", render: (row: Problem) => <Checkbox aria-label={t("problems.queue.selectNumber", { id: row.id })} checked={checked.includes(row.id)} disabled={checked.length >= 200 && !checked.includes(row.id)} onClick={(event) => event.stopPropagation()} onChange={(event) => setChecked((old) => event.target.checked ? [...old, row.id] : old.filter((id) => id !== row.id))}/> }] : []),
+    ...(canManage ? [{ key: "select", label: "", width: "var(--sli-space-10)", render: (row: Problem) => row.guessMember && row.id === representative?.id ? null : <Checkbox aria-label={t("problems.queue.selectNumber", { id: row.id })} checked={checked.includes(row.id)} disabled={checked.length >= 200 && !checked.includes(row.id)} onClick={(event) => event.stopPropagation()} onChange={(event) => setChecked((old) => event.target.checked ? [...old, row.id] : old.filter((id) => id !== row.id))}/> }] : []),
     { key: "severity", label: t("problems.queue.severity"), sortable: true, width: "calc(var(--sli-space-10) * 2 + var(--sli-space-6))", render: (row) => <SeverityBadge severity={row.severity}/> },
     { key: "title", label: t("problems.queue.title"), render: (row) => {
       const detail = row.attack ? passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true })
@@ -462,12 +492,12 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
       const grouped = fold && row.cohort && row.occurrences > 1;
       return <>
         {grouped ? <Button variant="ghost" aria-expanded={expanded === row.id} aria-label={t(expanded === row.id ? "problems.queue.collapse" : "problems.queue.expand", { id: row.id })} onClick={(event) => { event.stopPropagation(); setExpanded(expanded === row.id ? null : row.id); }}>{expanded === row.id ? "⌄" : "›"}</Button> : null}
-        <a data-problem-link={row.id} title={row.title} href={problemHref(row.id)} onClick={(event) => {
+        <a data-problem-link={row.id} title={row.title} href={problemHref(row)} onClick={(event) => {
           event.stopPropagation();
           if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-          event.preventDefault(); select(row.id);
+          event.preventDefault(); openRow(row);
         }}>{row.title}</a>
-        {grouped && (!row.isAttack || row.occurrences !== row.evidence) ? <> ×{formatNumber(row.occurrences)}</> : null}
+        {grouped && !row.guessGroup && (!row.isAttack || row.occurrences !== row.evidence) ? <> ×{formatNumber(row.occurrences)}</> : null}
         {detail ? <span className="sli-ds-muted" title={detail} ref={(node) => {
           const cell = node?.closest("td");
           if (!cell) return;
@@ -483,7 +513,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
       if (row.evidence === null) return EMPTY_VALUE;
       const label = row.isAttack ? t("problems.queue.attemptTotal", { count: formatNumber(row.evidence) }) : eventQuantity(row.evidence);
       return <button className="sli-ds-link" type="button" aria-label={label} title={label}
-        onClick={(event) => { event.stopPropagation(); select(row.id, true); }}>{formatNumber(row.evidence)}</button>;
+        onClick={(event) => { event.stopPropagation(); if (row.guessGroup && row.cohort) openRow(row); else select(row.id, true, row.guessMember); }}>{formatNumber(row.evidence)}</button>;
     } },
     { key: "state", label: t("problems.queue.status"), width: "8%", render: (row) => stateName(row.state) },
     { key: "owner", label: t("problems.queue.owner"), width: "10.5%", value: (row) => row.assignee },
@@ -567,9 +597,9 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
       canAssign={showAssignment} canEvidence={!active.fileEpisode && typeof definition.detail === "object" && definition.detail.query_available !== false}
       showEvents={showEvents}
       canHistory={!definition.access?.hidden_categories?.some((category) => category === "raw_evidence" || category === "identity_basic")}
-      onClose={() => select(null)} previous={position > 0 ? () => select(visibleRows[position - 1].id) : undefined}
-      next={position >= 0 && position < visibleRows.length - 1 ? () => select(visibleRows[position + 1].id) : undefined}
-      onChange={(kind, choose) => decide(kind, [active.id], choose)}/>;
+      onClose={() => select(null)} previous={position > 0 ? () => select(visibleRows[position - 1].id, false, visibleRows[position - 1].guessMember) : undefined}
+      next={position >= 0 && position < visibleRows.length - 1 ? () => select(visibleRows[position + 1].id, false, visibleRows[position + 1].guessMember) : undefined}
+      onChange={(kind, choose) => decide(kind, [active.id], choose, groupedDetails ? [active] : [])}/>;
   }
 
   const context = home.context.data;
@@ -623,18 +653,18 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
       </> : <>
       <div ref={queueTable} data-problems-queue-table><DataTable caption={title}
         columns={availableColumns.map((column) => ({ ...column, hiddenByDefault: ["select", "title"].includes(column.key) ? undefined : false }))}
-        rows={visibleRows} rowKey={(row) => String(row.id)} preferenceKey={definition.key} columnsControlTarget={tableSettingsTarget}
+        rows={visibleRows} rowKey={(row) => row.guessMember ? `member-${row.id}` : String(row.id)} preferenceKey={definition.key} columnsControlTarget={tableSettingsTarget}
         settingsLabel={t("problems.queue.tableSettings")} density="compact" densityOptions={["compact", "standard"]}
-        onRowClick={(row) => select(row.id)} selectedKey={selected === null ? null : String(selected)} showFooter={false}
+        onRowClick={openRow} selectedKey={selected === null ? null : String(selected)} showFooter={false}
         sort={sort} onSort={(field) => {
           setSort((current) => ({ field, direction: current.field === field && current.direction === "desc" ? "asc" : "desc" }));
           if (route.has("page")) { route.delete("page"); writeSearch(route); }
           clearRows();
         }}
         afterRow={representative ? (row) => {
-          if (row.id === representative.id && !expandedRows.length && !members.hasNextPage)
+          if (row === representative && !expandedRows.length && !members.hasNextPage)
             return <ExpandedEvidence id={row.id} domain={domain} zone={timeZone} openEntity={openEntity} members={members.data?.pages[0]} failed={members.isError} retry={() => void members.refetch()}/>;
-          if (row.id === (expandedRows.at(-1)?.id ?? representative.id) && members.hasNextPage)
+          if (row === (expandedRows.at(-1) ?? representative) && members.hasNextPage)
             return <Button disabled={members.isFetchingNextPage} onClick={() => void members.fetchNextPage()}>{t(members.isFetchNextPageError ? "state.retry" : "table.loadMore")}</Button>;
           return null;
         } : undefined}/></div>

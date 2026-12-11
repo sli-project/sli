@@ -147,7 +147,15 @@ public sealed partial class ProblemRepository
             join finding_event_copies337 copy on copy.domain_id=rule.domain_id and copy.event_kind=4719
             where rule.kind='suppression' and rule.state='active' and rule.expires_at>statement_timestamp()
                 and rule.scope_kind='bucket')
-        then semantic_finding_suppressed_v160(findings.id,findings.rule_code) else false end
+        then case when exists (
+            -- Every retained copy must establish the same subject and domain as the active rule.
+            select 1 from semantic_suppressions rule
+            where rule.kind='suppression' and rule.state='active' and rule.expires_at>statement_timestamp()
+                and rule.semantic_type=findings.rule_code and rule.scope_kind='subject_sid'
+                and (select coalesce(bool_and(copy.domain_id=rule.domain_id
+                    and copy.subject_user_sid is not distinct from rule.scope_value),false)
+                    from finding_event_details337 copy where copy.finding_id=findings.id)
+        ) then true else semantic_finding_suppressed_v160(findings.id,findings.rule_code) end else false end
         """;
     private const string BuiltInWindowsTask = """
         case when findings.rule_code='semantic.security.dc_scheduled_task_created' then coalesce((
@@ -185,14 +193,14 @@ public sealed partial class ProblemRepository
     private static string QueueState(string status) =>
         $"case ({status}) when 'deferred' then 'deferred' when 'active' then 'active' when 'review' then 'active' when 'closed' then 'resolved' when 'false_positive' then 'resolved' else 'open' end";
     private static bool StoredPasswordCohort(FindingQuery query) =>
-        query.Cohort is {} value && ProblemCohorts.Parse(value)[0]?.ToString() is "password-source" or "password-account-minute";
+        query.Cohort is {} value && ProblemCohorts.Parse(value)[0]?.ToString() is "password-source" or "password-account-minute" or "password-guess-address";
     private static bool IsQueueList(FindingQuery query) =>
         query.QueueList && query.QueueView is not null && query.ClosedFrom is null && query.ClosedTo is null
             && (query.Cohort is null || StoredPasswordCohort(query));
     private static bool CanReadStoredRows(FindingQuery query) =>
         query.QueueList && query.QueueView is not null && (query.Cohort is null ||
             ProblemCohorts.Parse(query.Cohort)[0]?.ToString() is "finding" or "rule-object" or "rule-source" or
-                "rule-entity" or "password" or "password-source" or "password-account-minute");
+                "rule-entity" or "password" or "password-source" or "password-account-minute" or "password-guess-address");
     private const string PromotedSeverity = """
         case when findings.rule_code in ('semantic.qw.account-decoy','semantic.qw.file-decoy')
             or (findings.rule_code in ('semantic.qw.password-brute-force','semantic.qw.password-spray')

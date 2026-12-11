@@ -105,6 +105,39 @@ it("expands repeat rows in place and opens exact evidence", async () => {
   await user.click(screen.getByRole("button", { name: "Close problem" }));
 });
 
+it("opens all password guessing members and applies a group assignment across pages", async () => {
+  const user = userEvent.setup();
+  const decide = vi.spyOn(api, "decideProblems").mockResolvedValue({ status: "ok", changed: 3 });
+  const title = "Password guessing from 192.0.2.28: 3 accounts";
+  const group = {
+    ...problem, rule_code: "semantic.qw.password-brute-force", title_text: title, occurrence_count: 3,
+    problem_cohort: JSON.stringify(["password-guess-address", "a".repeat(64)]),
+    queue_attack: { ...problem.queue_attack, guess_address_group: true, account_count: 3, event_count: 66 },
+  };
+  const member = (id: number, account: string, attempts: number) => ({
+    ...group, id, problem_cohort: "", occurrence_count: attempts,
+    queue_attack: { ...group.queue_attack, guess_address_group: false, accounts: [account], account_count: 1, event_count: attempts },
+  });
+  const one = member(41, "fixture-one", 21), two = member(42, "fixture-two", 22), three = member(43, "fixture-three", 23);
+  renderQueue((params) => !params.has("cohort") ? page([group]) : params.get("cursor")
+    ? page([three], 3) : { ...page([one, two], 3), has_more: true, next_cursor: "members-next" });
+  await user.click(await screen.findByRole("link", { name: title }));
+  expect(await screen.findByText("fixture-one")).toBeTruthy();
+  expect(screen.getByText("fixture-two")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "Show more" }));
+  expect(await screen.findByText("fixture-three")).toBeTruthy();
+  expect(within(screen.getByRole("table")).getAllByRole("row")).toHaveLength(5);
+  await user.click(screen.getByRole("checkbox", { name: "Select problem #41" }));
+  await user.click(within(screen.getByRole("group", { name: "Selected problems" })).getByRole("button", { name: "Assign" }));
+  const dialog = await screen.findByRole("dialog", { name: "Assign" });
+  await user.click(await within(dialog).findByRole("button", { name: /Assignee/ }));
+  await user.click(await screen.findByRole("option", { name: "reviewer" }));
+  await user.click(within(dialog).getByRole("button", { name: "Save decision" }));
+  await waitFor(() => expect(decide).toHaveBeenCalledWith({
+    ids: [41], assignee_id: 8, password_guess_groups: { "41": [41, 42, 43] },
+  }));
+});
+
 it("keeps the grouping switch with the queue filters and restores it from the URL", async () => {
   const user = userEvent.setup();
   const reads = renderQueue();

@@ -6,12 +6,27 @@ namespace Sli.Server.Problems;
 
 public sealed record QueueDecision(long[] Ids, string? State, long? Assignee, bool Assign, DateTimeOffset? Until, string? Classification, string? Comment)
 {
+    internal Dictionary<long, long[]> PasswordGuessGroups { get; init; } = new();
+
     public static QueueDecision Parse(JsonObject body, DateTimeOffset now)
     {
         const string invalid = "invalid_queue_decision";
         var ids = ProblemJson.Array(body["ids"]);
         if (ids.Count is < 1 or > 200) throw new ProblemException(invalid);
         var findingIds = ids.Select(id => ProblemJson.Id(id, invalid, ProblemJson.SafeInteger - 1)).Distinct().Order().ToArray();
+        var groups = new Dictionary<long, long[]>();
+        if (body.TryGetPropertyValue("password_guess_groups", out var suppliedGroups))
+        {
+            if (suppliedGroups is not JsonObject groupObject || groupObject.Count > findingIds.Length) throw new ProblemException(invalid);
+            foreach (var (key, value) in groupObject)
+            {
+                if (!long.TryParse(key, NumberStyles.None, CultureInfo.InvariantCulture, out long representative) ||
+                    !findingIds.Contains(representative) || value is not JsonArray members) throw new ProblemException(invalid);
+                var memberIds = members.Select(id => ProblemJson.Id(id, invalid, ProblemJson.SafeInteger - 1)).Distinct().ToArray();
+                if (memberIds.Length < 2 || !memberIds.Contains(representative) || !groups.TryAdd(representative, memberIds))
+                    throw new ProblemException(invalid);
+            }
+        }
         string? state = body.ContainsKey("state") ? ProblemJson.StrictText(body["state"], 24, invalid) : null;
         bool assign = body.ContainsKey("assignee_id");
         long? assignee = body["assignee_id"] is {} user ? ProblemJson.Id(user, invalid) : null;
@@ -31,7 +46,7 @@ public sealed record QueueDecision(long[] Ids, string? State, long? Assignee, bo
         string? comment = body["comment"] is null ? null : ProblemJson.Text(body["comment"]).Trim();
         if (comment is not null && (comment.Length == 0 || comment.EnumerateRunes().Count() > 2000 || comment.Contains('\0')))
             throw new ProblemException(invalid);
-        return new(findingIds, state, assignee, assign, until, classification, comment);
+        return new(findingIds, state, assignee, assign, until, classification, comment) { PasswordGuessGroups = groups };
     }
 }
 
@@ -40,13 +55,15 @@ public sealed partial class ProblemRepository
     public async Task<JsonObject> QueueDecisionAsync(QueueDecision input, ProblemAccess access, Principal principal, CancellationToken ct)
     {
         var domains = access.Scope("security.queue").Domains();
-        if (input.Assign && !access.Fields("identity_basic")) throw new ProblemException("report_field_categories_not_allowed", 403);
+        if ((input.Assign || input.PasswordGuessGroups.Count > 0) && !access.Fields("identity_basic"))
+            throw new ProblemException("report_field_categories_not_allowed", 403);
         string actor = ProblemJson.Actor(principal, true).Trim();
         if (actor.Length is < 1 or > 200) throw new ProblemException("actor_required");
 
         await using var db = await connections.OpenAsync(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
-        var args = new Dictionary<string, object?> { ["ids"] = input.Ids, ["domains"] = domains, ["actor"] = actor, ["until"] = input.Until };
+        var ids = input.Ids.Union(input.PasswordGuessGroups.Values.SelectMany(members => members)).Order().ToArray();
+        var args = new Dictionary<string, object?> { ["ids"] = ids, ["domains"] = domains, ["actor"] = actor, ["until"] = input.Until };
         string? assignee = null;
         if (input.Assignee is {} user)
         {
@@ -62,7 +79,25 @@ public sealed partial class ProblemRepository
               and (@domains::bigint[] is null or semantic_finding_in_domains_v265(f.id,@domains::bigint[]))
             order by f.id for update of f
             """, args, ct);
-        if (rows.Count != input.Ids.Length) throw new ProblemException("not_found", 404);
+        if (rows.Count != ids.Length) throw new ProblemException("not_found", 404);
+        if (input.PasswordGuessGroups.Count > 0)
+        {
+            var eligible = await Rows(tx, """
+                select q.id,q.password_aliases->>'guess_address_key' as address_key,
+                    case when q.status in ('active','review') then 'active'
+                         when d.until_at>statement_timestamp() then 'deferred' else 'open' end as queue_state
+                from public.problem_queue_visible543 q left join finding_queue_deferrals d on d.finding_id=q.id
+                where q.id=any(@ids) and q.rule_code='semantic.qw.password-brute-force'
+                    and q.status in ('new','confirmed','repeated','active','review')
+                    and q.password_aliases->>'guess_address_key' is not null
+                    and q.password_facts->>'password_success' is distinct from 'true'
+                """, args, ct);
+            var keys = eligible.OfType<JsonObject>().ToDictionary(
+                row => ProblemJson.Long(row["id"]), row => (ProblemJson.Text(row["address_key"]), ProblemJson.Text(row["queue_state"])));
+            foreach (var (representative, members) in input.PasswordGuessGroups)
+                if (!keys.TryGetValue(representative, out var expected) || members.Any(id => keys.GetValueOrDefault(id) != expected))
+                    throw new ProblemException("invalid_queue_decision", 409);
+        }
         var deferrals = (await Rows(tx, "select finding_id,until_at from finding_queue_deferrals where finding_id=any(@ids)", args, ct))
             .OfType<JsonObject>().ToDictionary(row => ProblemJson.Long(row["finding_id"]));
         var now = clock.GetUtcNow();
