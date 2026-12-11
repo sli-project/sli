@@ -1,15 +1,102 @@
 """N03 artifact contracts with local fixtures and fake Debian commands."""
+import gzip
 import hashlib
 import json
+import shutil
+import subprocess
+import tarfile
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from deploy.linux import n03_runtime_control as control
 from deploy.linux import native_runtime_build as build
 
 ELF_SHARED = b'\x7fELF\x02\x01' + bytes(10) + b'\x03\x00'
 ELF_OBJECT = b'\x7fELF\x02\x01' + bytes(10) + b'\x01\x00'
+
+
+@pytest.fixture
+def runtime_dependencies():
+    # Build a small control archive with the same dependency versions as the
+    # attested binary, using the runtime build pins as the source of truth.
+    pins = json.loads((Path(__file__).resolve().parents[2] / 'deploy/linux/native_pins.json').read_text(encoding='utf-8'))
+    return pins['runtime_build']['debian_runtime']
+
+
+@pytest.fixture
+def attested_runtime(runtime_dependencies):
+    depends = ', '.join(f"{row['name']} (= {row['version']})" for row in runtime_dependencies)
+    body = (f'Package: {control.PACKAGE}\nVersion: {control.ORIGINAL_VERSION}\nArchitecture: amd64\n'
+            'Maintainer: Fixture <fixture@example.test>\nSection: python\nPriority: optional\n'
+            f'Depends: {depends}\nDescription: Runtime fixture\nInstalled-Size: 1\n').encode('ascii')
+    compressed = BytesIO()
+    with tarfile.open(fileobj=compressed, mode='w:gz') as archive:
+        root = tarfile.TarInfo('.')
+        root.type = tarfile.DIRTYPE
+        archive.addfile(root)
+        member = tarfile.TarInfo('./control')
+        member.size = len(body)
+        archive.addfile(member, BytesIO(body))
+
+    def ar_member(name, data):
+        header = f'{name:<16}{0:<12}{0:<6}{0:<6}{"100644":<8}{len(data):<10}`\n'.encode('ascii')
+        return header + data + (b'\n' if len(data) % 2 else b'')
+
+    return (b'!<arch>\n' + ar_member('debian-binary', b'2.0\n') + ar_member('control.tar.gz', compressed.getvalue())
+            + ar_member('data.tar.gz', gzip.compress(b'fixture payload')))
+
+
+@pytest.fixture
+def compatible_runtime(attested_runtime):
+    wrapper, metadata = control.repack_runtime(attested_runtime, original_sha256=hashlib.sha256(attested_runtime).hexdigest(),
+                                               libssl_floor='3.5.7-1~deb13u3')
+    _, control_offset = control.read_ar_member(wrapper, len(control.AR_MAGIC), b'debian-binary')
+    compressed, data_offset = control.read_ar_member(wrapper, control_offset, b'control.tar.gz')
+    _, original_data_offset = control.read_ar_member(attested_runtime, control_offset, b'control.tar.gz')
+    assert wrapper[data_offset:] == attested_runtime[original_data_offset:]
+    with tarfile.open(fileobj=BytesIO(compressed), mode='r:gz') as archive:
+        fields = dict(line.split(': ', 1) for line in archive.extractfile('./control').read().decode().splitlines())
+    return fields, metadata
+
+
+def test_runtime_wrapper_preserves_retained_release_dependencies(compatible_runtime):
+    fields, metadata = compatible_runtime
+    assert fields['Version'] == metadata['version'] == '3.14.6-6~deb13'
+    assert set(fields['Provides'].split(', ')) == {
+        f'{control.PACKAGE} (= {version})' for version in ('3.14.6-1~deb13', '3.14.6-3~deb13',
+                                                          '3.14.6-4~deb13', '3.14.6-5~deb13')
+    }
+
+
+@pytest.mark.skipif(not shutil.which('dpkg-checkbuilddeps'), reason='Debian dependency checker required')
+@pytest.mark.parametrize('package,version,accepted', [
+    ('libc6', '2.41-12+deb13u6', True),
+    ('libc6', '2.41-12+deb13u9', True),
+    ('libc6', '2.41-12+deb13u3', False),
+    ('zlib1g', '1:1.3.dfsg+really1.3.1-1+deb13u1', True),
+    ('zlib1g', '1:1.3.dfsg+really1.3.1-1+deb13u9', True),
+    ('zlib1g', '1:1.3.dfsg+really1.3.1-1', False),
+    ('libzstd1', '1.5.7+dfsg-1+deb13u1', True),
+    ('libzstd1', '1.5.7+dfsg-1+deb13u9', True),
+    ('libzstd1', '1.5.7+dfsg-1~deb13u1', False),
+])
+def test_runtime_dependency_resolution(tmp_path, compatible_runtime, runtime_dependencies, package, version, accepted):
+    fields, _ = compatible_runtime
+    (tmp_path / 'status').write_text(''.join(
+        f"Package: {row['name']}\nStatus: install ok installed\nArchitecture: {row['architecture']}\n"
+        f"Version: {version if row['name'] == package else row['version']}\nDescription: Fixture\n\n"
+        for row in runtime_dependencies
+    ), encoding='utf-8')
+    source = tmp_path / 'control'
+    source.write_text(f"Source: runtime-fixture\nBuild-Depends: {fields['Depends']}\n", encoding='utf-8')
+    result = subprocess.run(['dpkg-checkbuilddeps', '-I', f'--admindir={tmp_path}', source],
+                            capture_output=True, text=True)
+    assert result.returncode == (0 if accepted else 1), result.stderr
+    if not accepted:
+        assert f'{package} ' in result.stderr
 
 
 @pytest.fixture

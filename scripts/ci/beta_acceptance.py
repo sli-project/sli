@@ -10,6 +10,7 @@ import re
 import secrets
 import ssl
 import time
+from collections import deque
 from dataclasses import dataclass
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
@@ -18,6 +19,16 @@ from urllib.parse import urlencode, urlsplit
 
 HOME = "/api/v1/home/summary"
 PROBLEMS = "/api/v2/reports/security.problems/data"
+INSTALL_TAIL_LINES = 60
+CONSOLE_TAIL_LINES = 100
+LOG_TAIL_BYTES = 256 * 1024
+TERMINAL_SEQUENCE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+SENSITIVE_LOG_LINE = re.compile(
+    r"password|passwd|token|secret|key|fingerprint|https?://[^ ]*@|"
+    r"\bfirst[ -]+(?:login|sign[ -]+in)\b|authorization|cookie|credential|bearer|"
+    r"ssh-(?:rsa|ed25519|dss)|ecdsa-sha2-|\b[A-Za-z0-9+/]{64,}={0,2}(?:\s|$)",
+    re.IGNORECASE,
+)
 # Same AD hygiene rules as the installed quiet-Home acceptance harness.
 HYGIENE = {
     "qw.ad-hardening.privileged-nonexpiring",
@@ -73,6 +84,29 @@ def blank_results(reason):
 
 def elapsed_ms(started):
     return round((time.monotonic() - started) * 1000)
+
+
+def filtered_log_tail(path, line_count):
+    try:
+        with path.open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            if size > LOG_TAIL_BYTES:
+                stream.seek(size - LOG_TAIL_BYTES - 1)
+                stream.readline()  # Skip an incomplete line at the start of the window.
+            else:
+                stream.seek(0)
+            lines = deque(stream, maxlen=line_count)
+    except OSError:
+        return []
+
+    tail = []
+    for raw in lines:
+        # Remove console formatting before matching, so it cannot split a sensitive word.
+        line = TERMINAL_SEQUENCE.sub("", raw.decode("utf-8", errors="replace"))
+        line = "".join(char for char in line if char.isprintable() or char == "\t").strip()
+        if line and not SENSITIVE_LOG_LINE.search(line):
+            tail.append(line)
+    return tail
 
 
 @dataclass
@@ -316,6 +350,12 @@ def report():
         "kit_sha256": validated_env("KIT_SHA256", r"[0-9a-f]{64}"),
         "checks": {"1": checks["install"], "2": checks["login"], "6": checks["quiet"]},
     }
+    passed = all(row["status"] == "pass" for row in checks.values())
+    if not passed:
+        # The installer tail is filtered before leaving the guest. Filter both
+        # guest-controlled streams here before putting them in the artifact.
+        report_data["install_log_tail"] = filtered_log_tail(directory / "guest-install.log", INSTALL_TAIL_LINES)
+        report_data["guest_console_tail"] = filtered_log_tail(directory / "guest-console.log", CONSOLE_TAIL_LINES)
     (directory / "beta-acceptance.json").write_text(json.dumps(report_data, indent=2) + "\n", encoding="utf-8")
 
     def show(value):
@@ -340,7 +380,6 @@ def report():
             note = NOTES.get(row["reason"])
             detail = f" · {note}" if note else ""
             summary.write(f"| {title} | **{row['status'].upper()}** | {measurement}{detail} |\n")
-    passed = all(row["status"] == "pass" for row in checks.values())
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
         outputs.write(f"passed={str(passed).lower()}\n")
 
@@ -349,6 +388,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
     commands.add_parser("report")
+    tail = commands.add_parser("install-tail")
+    tail.add_argument("install_log", type=Path)
     guest = commands.add_parser("probe")
     guest.add_argument("commit")
     guest.add_argument("install_log", type=Path)
@@ -358,6 +399,9 @@ def main():
     args = parser.parse_args()
     if args.mode == "report":
         report()
+    elif args.mode == "install-tail":
+        for line in filtered_log_tail(args.install_log, INSTALL_TAIL_LINES):
+            print(line)
     else:
         print(json.dumps(probe(args.commit, args.install_log, args.phase, args.commands, args.started)))
 

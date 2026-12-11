@@ -1177,8 +1177,11 @@ def install_kit_upgrade(version, package, *packages):
     from deploy.linux import native_preinstall, native_runtime as runtime
 
     require(re.fullmatch(r'[0-9][a-zA-Z0-9.+~]*-[0-9]+~deb13', version), 'native_upgrade_package_invalid')
+    local_deb = r'\./[A-Za-z0-9][A-Za-z0-9.+_~-]*\.deb'
+    apt_candidate = r'[a-z0-9][a-z0-9+.-]+(?::[a-z0-9]+)?=(?:[0-9]+:)?[0-9][a-zA-Z0-9.+~-]*'
     require(packages and package in packages
-            and all(re.fullmatch(r'\./[A-Za-z0-9][A-Za-z0-9.+_~-]*\.deb', name) for name in packages),
+            and re.fullmatch(local_deb, package)
+            and all(re.fullmatch(local_deb, name) or re.fullmatch(apt_candidate, name) for name in packages),
             'native_upgrade_package_invalid')
     with operation_lock(Path('/run'), name='sli-beta-kit.lock'):
         old = runtime.release()[0] if native_preinstall.recovery_required() else None

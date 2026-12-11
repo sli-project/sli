@@ -85,12 +85,32 @@ def test_report_preserves_the_three_checks_when_acceptance_fails(tmp_path, monke
     checks["install"].update(status="pass", reason=None, commands=3, elapsed_ms=98_000, readiness_http=200)
     checks["quiet"].update(reason="quiet_limits", open_count=3, hygiene=2, other=1)
     (tmp_path / "guest.json").write_text(json.dumps(checks), encoding="utf-8")
+    sensitive = [
+        "PASSWORD fixture",
+        "passwd fixture",
+        "to\x1b[31mken fixture",
+        "secret fixture",
+        "Signing key fixture",
+        "CA SHA-256 fingerprint: fixture",
+        "Open https://operator:\tfixture@example.test/",
+        "First sign-in: fixture",
+    ]
+    (tmp_path / "guest-install.log").write_text(
+        "\n".join([*(f"Install line {index}" for index in range(61)), *sensitive, "Installer exited 1"]),
+        encoding="utf-8",
+    )
+    (tmp_path / "guest-console.log").write_text(
+        "\n".join([*(f"Console line {index}" for index in range(101)), *sensitive, "\x1b[32mPower down"]),
+        encoding="utf-8",
+    )
 
     beta_acceptance.report()
 
     result = json.loads((tmp_path / "beta-acceptance.json").read_text(encoding="utf-8"))
     assert result["release"] == release
     assert set(result["checks"]) == {"1", "2", "6"}
+    assert result["install_log_tail"] == [*(f"Install line {index}" for index in range(10, 61)), "Installer exited 1"]
+    assert result["guest_console_tail"] == [*(f"Console line {index}" for index in range(10, 101)), "Power down"]
     assert outputs.read_text(encoding="utf-8") == "passed=false\n"
     table = summary.read_text(encoding="utf-8")
     assert table.count("| **") == 3

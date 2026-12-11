@@ -796,14 +796,16 @@ def test_kit_prepares_before_apt_and_recovers_on_failure(preparation, monkeypatc
         return int(failure == 'prepare' and action == 'prepare-package')
 
     def apt(argv, **kwargs):
-        assert argv[0] == '/usr/bin/apt-get' and argv[-1] == './release.deb'
+        assert argv[0] == '/usr/bin/apt-get'
+        assert argv[-2:] == ['./release.deb', 'libc6:amd64=2.41-12+deb13u6']
         assert kwargs['env']['DEBIAN_FRONTEND'] == 'noninteractive'
         calls.append('apt-install')
         return SimpleNamespace(returncode=100 if failure == 'apt' else 0)
 
     monkeypatch.setattr(upgrade, 'run_kit_coordinator', coordinator)
     monkeypatch.setattr(upgrade.subprocess, 'run', apt)
-    assert upgrade.install_kit_upgrade(VERSION, './release.deb', './release.deb') == {None: 0, 'prepare': 1, 'apt': 100}[failure]
+    status = upgrade.install_kit_upgrade(VERSION, './release.deb', './release.deb', 'libc6:amd64=2.41-12+deb13u6')
+    assert status == {None: 0, 'prepare': 1, 'apt': 100}[failure]
     expected = ['prepare-package']
     if failure != 'prepare':
         expected.append('apt-install')

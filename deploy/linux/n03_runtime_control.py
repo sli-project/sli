@@ -16,9 +16,14 @@ import zlib
 
 PACKAGE = "sli-runtime-cp3146-n03-20261026"
 ORIGINAL_VERSION = "3.14.6-1~deb13"
-COMPATIBILITY_VERSION = "3.14.6-3~deb13"
+REHEARSAL_COMPATIBILITY_VERSION = "3.14.6-3~deb13"
 LIBZSTD_COMPATIBILITY_VERSION = "3.14.6-4~deb13"
 RETAINED_RELEASE_COMPATIBILITY_VERSION = "3.14.6-5~deb13"
+COMPATIBILITY_VERSION = "3.14.6-6~deb13"
+RUNTIME_VERSIONS = (
+    ORIGINAL_VERSION, REHEARSAL_COMPATIBILITY_VERSION, LIBZSTD_COMPATIBILITY_VERSION,
+    RETAINED_RELEASE_COMPATIBILITY_VERSION, COMPATIBILITY_VERSION,
+)
 ARCHITECTURE = "amd64"
 ORIGINAL_SHA256 = "46986d230f363f3af7e2fd4c4f25ee3da9ae3964982812f404f24b6d654a44d9"
 ORIGINAL_SIZE = 27_727_168
@@ -33,7 +38,7 @@ CONTROL_FIELDS = (
     "Priority", "Depends", "Description", "Installed-Size",
 )
 DEBIAN_VERSION = re.compile(r"(?:[0-9]+:)?[0-9][a-zA-Z0-9.+~]*(?:-[a-zA-Z0-9.+~]+)?")
-EXACT_DEPENDENCY = re.compile(r"([a-z0-9][a-z0-9+.-]*) \(= [0-9a-zA-Z:.+~_-]+\)")
+EXACT_DEPENDENCY = re.compile(r"([a-z0-9][a-z0-9+.-]*) \(= ([0-9a-zA-Z:.+~_-]+)\)")
 AR_MAGIC = b"!<arch>\n"
 AR_TRAILER = b"\x60\n"
 MAX_CONTROL_TAR_SIZE = 64 * 1024
@@ -93,9 +98,18 @@ def rewrite_control(compressed, libssl_floor, alternatives, version, provides):
             or not ({ORIGINAL_LIBSSL} | alternatives.keys()) <= set(dependencies)):
         raise ValueError("Unexpected runtime control dependencies")
 
-    dependencies[dependencies.index(ORIGINAL_LIBSSL)] = f"libssl3t64 (>= {libssl_floor})"
-    for historical, current in alternatives.items():
-        dependencies[dependencies.index(historical)] = f"{historical} | {current}"
+    if version == COMPATIBILITY_VERSION:
+        # Debian stable keeps the library ABI within each package name. Keep the
+        # attested version as the minimum, including for the CA trust bundle.
+        dependencies = [
+            f"{name} (>= {libssl_floor if name == 'libssl3t64' else floor})"
+            for name, floor in (match.groups() for match in matches)
+        ]
+    else:
+        # Reproduce the pinned bytes when building a historical release.
+        dependencies[dependencies.index(ORIGINAL_LIBSSL)] = f"libssl3t64 (>= {libssl_floor})"
+        for historical, current in alternatives.items():
+            dependencies[dependencies.index(historical)] = f"{historical} | {current}"
     fields["Depends"] = ", ".join(dependencies)
     fields["Version"] = version
     fields["Provides"] = provides
@@ -111,14 +125,15 @@ def rewrite_control(compressed, libssl_floor, alternatives, version, provides):
     return result.getvalue()
 
 
-def repack_runtime(original, *, original_sha256, libssl_floor, allow_libzstd_security_update=False,
-                   preserve_retained_releases=False):
+def repack_runtime(original, *, original_sha256, libssl_floor, version=COMPATIBILITY_VERSION):
     """Use a caller's trusted artifact digest and independently qualified library floor."""
     source_digest = sha256(original).hexdigest()
     if source_digest != original_sha256:
         raise ValueError("Incorrect source package SHA-256")
     if not DEBIAN_VERSION.fullmatch(libssl_floor):
         raise ValueError("Invalid Debian libssl3t64 floor")
+    if version not in RUNTIME_VERSIONS[1:]:
+        raise ValueError("Unknown runtime compatibility version")
     if not original.startswith(AR_MAGIC):
         raise ValueError("Invalid Debian package header")
 
@@ -128,14 +143,11 @@ def repack_runtime(original, *, original_sha256, libssl_floor, allow_libzstd_sec
     if format_version != b"2.0\n" or end != len(original) or not data.startswith(b"\x1f\x8b\x08"):
         raise ValueError("Unexpected Debian package format or data member")
     alternatives = REHEARSAL_ALTERNATIVES
-    version = COMPATIBILITY_VERSION
-    if allow_libzstd_security_update or preserve_retained_releases:
+    if version != REHEARSAL_COMPATIBILITY_VERSION:
         alternatives = {**alternatives, **LIBZSTD_SECURITY_ALTERNATIVE}
-        version = LIBZSTD_COMPATIBILITY_VERSION
     provided_versions = (ORIGINAL_VERSION,)
-    if preserve_retained_releases:
-        version = RETAINED_RELEASE_COMPATIBILITY_VERSION
-        provided_versions += (COMPATIBILITY_VERSION, LIBZSTD_COMPATIBILITY_VERSION)
+    if version in (RETAINED_RELEASE_COMPATIBILITY_VERSION, COMPATIBILITY_VERSION):
+        provided_versions = RUNTIME_VERSIONS[:RUNTIME_VERSIONS.index(version)]
     provides = ", ".join(f"{PACKAGE} (= {provided})" for provided in provided_versions)
     new_control = rewrite_control(control, libssl_floor, alternatives, version, provides)
 
@@ -155,7 +167,7 @@ def repack_runtime(original, *, original_sha256, libssl_floor, allow_libzstd_sec
         "data_tar_gz_sha256": sha256(data).hexdigest(),
         "provides": provides,
         "libssl3t64_minimum": libssl_floor,
-        "rehearsal_alternatives": alternatives,
+        "rehearsal_alternatives": {} if version == COMPATIBILITY_VERSION else alternatives,
     }
 
 

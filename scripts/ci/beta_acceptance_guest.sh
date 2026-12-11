@@ -58,6 +58,7 @@ run_readme() {
 }
 
 started=$(python3 -B -c 'import time; print(time.monotonic())')
+trap 'python3 -I -B "$input/beta_acceptance.py" install-tail "$install_log" >/dev/virtio-ports/beta.install-log' EXIT
 run_readme >"$install_log" 2>&1 || true
 python3 -I -B "$input/beta_acceptance.py" probe "$commit" "$install_log" "$phase" "$commands" "$started" \
     >/dev/virtio-ports/beta.acceptance
