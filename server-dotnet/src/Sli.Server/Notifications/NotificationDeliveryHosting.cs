@@ -28,6 +28,7 @@ public sealed class NotificationDeliveryWorker(NotificationDatabase database,Smt
 public sealed record NotificationDeliveryOptions(bool Once);
 public sealed class NotificationDeliveryHostedService(NotificationDeliveryWorker worker,NotificationDeliveryOptions options,IHostApplicationLifetime lifetime,ILogger<NotificationDeliveryHostedService> logger):BackgroundService
 {
+    private const int PollSeconds=3;
     public int ExitCode {get;private set;}
     // A candidate under upgrade test can still be rolled back: it sends nothing until the commit restarts it.
     static bool TestingGate=>Environment.GetEnvironmentVariable("SLI_NATIVE_UPGRADE_TESTING")=="1";
@@ -40,10 +41,11 @@ public sealed class NotificationDeliveryHostedService(NotificationDeliveryWorker
                     worked=!TestingGate&&await worker.ProcessAsync(stoppingToken);ExitCode=0;
                     string path=Environment.GetEnvironmentVariable("SLI_NOTIFICATION_STATUS_FILE")??Path.Combine(Path.GetTempPath(),"notification-delivery.json");
                     string tmp=Path.ChangeExtension(path,".tmp");await File.WriteAllTextAsync(tmp,JsonSerializer.Serialize(new {pid=Environment.ProcessId,at=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()/1000.0}),CancellationToken.None);File.Move(tmp,path,true);
+                    if(!TestingGate)Operations.OperationsWorkerObservation.RecordCycle(true,PollSeconds);
                 }
                 catch(OperationCanceledException) when(stoppingToken.IsCancellationRequested){throw;}
-                catch {ExitCode=1;logger.LogWarning("notification_delivery_cycle_failed");}
-                if(options.Once)break;if(!worked)await Task.Delay(3000,stoppingToken);
+                catch {ExitCode=1;Operations.OperationsWorkerObservation.RecordCycle(false,PollSeconds);logger.LogWarning("notification_delivery_cycle_failed");}
+                if(options.Once)break;if(!worked)await Task.Delay(TimeSpan.FromSeconds(PollSeconds),stoppingToken);
             }while(!stoppingToken.IsCancellationRequested);
         }
         catch(OperationCanceledException) when(stoppingToken.IsCancellationRequested){}

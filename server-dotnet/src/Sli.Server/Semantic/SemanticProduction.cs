@@ -428,6 +428,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
                 var result = await cycle(ct); failed = result.Number("failed") > 0 ? 1 : 0;
                 Console.WriteLine(result.ToJsonString()); busy = CycleHasWork(result);
                 await heartbeat(result.Text("status") == "ok" ? busy ? "running" : "idle" : result.Text("status")!, result);
+                Operations.OperationsWorkerObservation.RecordCycle(result.Text("status") == "ok");
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception error) {
@@ -436,6 +437,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
                 Console.Error.WriteLine(waiting ? "semantic_cycle_waiting:database_connections_exhausted:53300:next_poll"
                     : (development ? "semantic_development_cycle_failed:" : "semantic_production_cycle_failed:") + (error is WorkerFailure refusal ? refusal.Diagnostic + " " : "") + result["error"]!.ToJsonString());
                 await heartbeat(waiting ? "partial" : "error", result);
+                Operations.OperationsWorkerObservation.RecordCycle(false);
             }
             if (options.Once || stopped()) break;
             if (!busy) try { await delay(TimeSpan.FromSeconds(Math.Max(1, options.PollSeconds)), ct); }

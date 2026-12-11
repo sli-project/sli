@@ -75,6 +75,7 @@ public sealed class CoreJobWorker(CoreJobPluginCatalog catalog) : IAsyncDisposab
         ICoreJobSession? session = null;
         var scheduled = new Dictionary<string, long>();
         var scheduleInterval = TimeSpan.FromSeconds(profile == "light" ? 30 : 5);
+        const int pollSeconds = 5;
         bool radiusLocked = false;
         try
         {
@@ -146,9 +147,10 @@ public sealed class CoreJobWorker(CoreJobPluginCatalog catalog) : IAsyncDisposab
                 if (session is not null) await session.DisposeAsync();
                 session = null; radiusLocked = false;
             }
+            if (identities.Count != 0) Operations.OperationsWorkerObservation.RecordCycle(session is not null, pollSeconds);
             if (once || stopping.IsCancellationRequested) return 0;
             if (dispatched) continue;
-            try { await delay(TimeSpan.FromSeconds(5), stopping); } catch (OperationCanceledException) when (stopping.IsCancellationRequested) { return 0; }
+            try { await delay(TimeSpan.FromSeconds(pollSeconds), stopping); } catch (OperationCanceledException) when (stopping.IsCancellationRequested) { return 0; }
         } while (true);
         }
         finally { if (session is not null) await session.DisposeAsync(); }

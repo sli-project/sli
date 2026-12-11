@@ -137,17 +137,20 @@ public sealed class NotificationDeferredIntentsPostgresTests
         services.AddSingleton<IPostgresConnectionFactory>(delivery);
         services.AddOperations();
         await using var provider = services.BuildServiceProvider();
-        var observer = new SystemStatusNotifications(provider.GetRequiredService<IServiceScopeFactory>(), TimeProvider.System,
+        var clock = new StatusClock();
+        var observer = new SystemStatusNotifications(provider.GetRequiredService<IServiceScopeFactory>(), clock,
             NullLogger<SystemStatusNotifications>.Instance);
         const string warnings = "select count(*) from notification_outbox where object_kind='system_status' and system_status->>'transition'='failed'";
 
         await observer.ObserveAsync(ct);
         Assert.Equal(0, await Count(admin, warnings, ct));
 
+        clock.Now = clock.Now.AddMinutes(1);
         await PostCollectionPostgres.Sql(admin, "update notification_deferred_state560 set dropped=1", ct);
         await observer.ObserveAsync(ct);
         Assert.Equal(1, await Count(admin, warnings + " and change_key='workers:notification_delivery'", ct));
 
+        clock.Now = clock.Now.AddMinutes(1);
         await PostCollectionPostgres.Sql(admin, "revoke select(dropped) on notification_deferred_state560 from adlog_notification_worker", ct);
         await observer.ObserveAsync(ct);
         await using var read = new NpgsqlCommand("""
@@ -167,8 +170,18 @@ public sealed class NotificationDeferredIntentsPostgresTests
             grant select(dropped) on notification_deferred_state560 to adlog_notification_worker;
             update notification_deferred_state560 set dropped=0;
             """, ct);
+        clock.Now = clock.Now.AddMinutes(1);
+        await observer.ObserveAsync(ct);
+        Assert.Equal(0, await Count(admin, recoveries, ct));
+        clock.Now = clock.Now.AddMinutes(1);
         await observer.ObserveAsync(ct);
         Assert.Equal(1, await Count(admin, recoveries, ct));
+    }
+
+    private sealed class StatusClock : TimeProvider
+    {
+        internal DateTimeOffset Now = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
     }
 
     [Fact]

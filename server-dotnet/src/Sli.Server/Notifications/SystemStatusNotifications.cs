@@ -1,9 +1,12 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Npgsql;
 using NpgsqlTypes;
 using Sli.Server.Infrastructure;
 using Sli.Server.InstallationSetup;
 using Sli.Server.Operations;
+using Sli.Server.Storage.Lifecycle;
+using static Sli.Server.Operations.OpsJson;
 
 namespace Sli.Server.Notifications;
 
@@ -18,37 +21,213 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
     internal const string AgentsSql = "select * from public.notification_agent_health534";
     internal const string DomainsSql = "select * from public.notification_domains534";
     internal const string StreamsSql = "select * from public.notification_collection_health534(@requested::jsonb)";
+    private static readonly TimeSpan StatusInterval = TimeSpan.FromMinutes(1);
+    private readonly SystemStatusIncidents agents = new();
+    private readonly SystemStatusIncidents storage = new();
+    private readonly SystemStatusIncidents workers = new();
+    private readonly Dictionary<string, string> published = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DateTimeOffset?> lastWorkerFailure = new(StringComparer.Ordinal);
+    private const string StateFile = "system-status-notification-incidents.json";
+    private bool stateLoaded;
+    private string? savedState;
+    private bool counterRaised;
+    private string? workerIncidentSubject;
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1), clock);
-        do
+        using var timer = new PeriodicTimer(StatusInterval, clock);
+        try
         {
-            try { await ObserveAsync(ct); }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-            catch (Exception) { logger.LogWarning("system_status_notification_cycle_failed"); }
-        } while (await timer.WaitForNextTickAsync(ct));
+            do
+            {
+                try { await ObserveAsOwnerAsync(timer, ct); }
+                catch (Exception) when (!ct.IsCancellationRequested) { logger.LogWarning("system_status_notification_observer_unavailable"); }
+            } while (await timer.WaitForNextTickAsync(ct));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
+
+    private async Task ObserveAsOwnerAsync(PeriodicTimer timer, CancellationToken ct)
+    {
+        await using var scope = scopes.CreateAsyncScope();
+        var database = scope.ServiceProvider.GetRequiredService<IPostgresConnectionFactory>();
+        await using var db = await database.OpenAsync(ct);
+        const string lockKey = "hashtextextended('sli.system_status.notification_observer',0)";
+        await using var claim = new NpgsqlCommand($"select pg_try_advisory_lock({lockKey})", db);
+        if (await claim.ExecuteScalarAsync(ct) is not true) return;
+        try
+        {
+            published.Clear();
+            lastWorkerFailure.Clear();
+            do
+            {
+                try
+                {
+                    await using var observation = scopes.CreateAsyncScope();
+                    await ObserveAsync(observation.ServiceProvider, db, ct);
+                }
+                catch (Exception) when (!ct.IsCancellationRequested && db.State == System.Data.ConnectionState.Open)
+                {
+                    workers.InterruptRecovery();
+                    logger.LogWarning("system_status_notification_cycle_failed");
+                }
+            } while (await timer.WaitForNextTickAsync(ct));
+        }
+        finally
+        {
+            if (db.State == System.Data.ConnectionState.Open)
+            {
+                await using var release = new NpgsqlCommand($"select pg_advisory_unlock({lockKey})", db);
+                await release.ExecuteScalarAsync(CancellationToken.None);
+            }
+        }
     }
 
     internal async Task ObserveAsync(CancellationToken ct)
     {
         await using var scope = scopes.CreateAsyncScope();
         var services = scope.ServiceProvider;
-        var database = services.GetRequiredService<IPostgresConnectionFactory>();
-        await using (var db = await database.OpenAsync(ct))
+        await using var db = await services.GetRequiredService<IPostgresConnectionFactory>().OpenAsync(ct);
+        await ObserveAsync(services, db, ct);
+    }
+
+    private async Task ObserveAsync(IServiceProvider services, NpgsqlConnection db, CancellationToken ct)
+    {
         await using (var check = new NpgsqlCommand(EnabledSql, db))
-            if (await check.ExecuteScalarAsync(ct) is not true) return;
+            if (await check.ExecuteScalarAsync(ct) is not true)
+            {
+                published.Clear();
+                agents.InterruptRecovery();
+                storage.InterruptRecovery();
+                workers.InterruptRecovery();
+                return;
+            }
 
         var queries = services.GetRequiredService<IOperationsQueries>();
         var operations = services.GetRequiredService<OperationsService>();
+        var files = services.GetRequiredService<OperationsFiles>();
+        if (!stateLoaded) Restore(files);
         var observed = clock.GetUtcNow();
-        await PublishAsync(database, "agents", await AgentProblemsAsync(queries, observed, ct), observed, ct);
-        await PublishAsync(database, "storage", operations.StorageOverview()["storage"]?["status_problems"] as JsonArray, observed, ct);
-        var workers = await operations.WorkersAsync(ct, includeStatusDetails: false);
-        if (workers["status_problems"] is JsonArray workerProblems)
+        if (await AgentProblemsAsync(queries, observed, ct) is { } agentProblems)
+            await PublishAsync(db, files, "agents", agents.Observe(agentProblems, observed, StatusInterval), observed, ct);
+        else agents.InterruptRecovery();
+
+        var disk = operations.StorageOverview()["storage"];
+        if (disk?["status_problems"] is JsonArray diskProblems && disk["places"] is JsonArray places)
         {
-            SystemStatusProblems.AddNotificationCounterProblem(workerProblems, await operations.NotificationIntentsDroppedAsync(ct));
-            await PublishAsync(database, "workers", workerProblems, observed, ct);
+            var measured = places.OfType<JsonObject>().Where(row => row["free_bytes"] is not null)
+                .Select(row => S(row["place"])).ToHashSet(StringComparer.Ordinal);
+            await PublishAsync(db, files, "storage", storage.Observe(diskProblems, observed, StatusInterval,
+                key => measured.Contains(key) ? new(StatusInterval, observed) : new(StatusInterval, null, Unavailable: true)), observed, ct);
+        }
+        else storage.InterruptRecovery();
+
+        var workerStatus = await operations.WorkersAsync(ct, includeStatusDetails: false);
+        if (workerStatus["status_problems"] is not JsonArray workerProblems)
+        {
+            workers.InterruptRecovery();
+            return;
+        }
+
+        var items = ((JsonArray)workerStatus["items"]!).OfType<JsonObject>()
+            .ToDictionary(row => S(row["worker_name"]), StringComparer.Ordinal);
+        foreach (var component in OperationsService.Components)
+        {
+            if (component.StatusTitle is not { } title || !items.TryGetValue(component.Name, out var worker)) continue;
+            var cycle = WorkerRecovery(worker);
+            bool unseenFailure = cycle.LastFailure is { } failure && lastWorkerFailure.TryGetValue(component.Name, out var known)
+                && (known is null || failure > known);
+            if (cycle.ConsecutiveSuccesses is not null) lastWorkerFailure[component.Name] = cycle.LastFailure;
+            if ((unseenFailure || cycle.ConsecutiveSuccesses == 0)
+                && !workerProblems.Any(problem => S(problem?["row_key"]) == component.Name))
+                workerProblems.Add(new JsonObject { ["row_key"] = component.Name, ["title"] = "worker_failed", ["subject"] = title });
+        }
+        long? dropped = await operations.NotificationIntentsDroppedAsync(ct);
+        if (dropped > 0) counterRaised = true;
+        SystemStatusProblems.AddNotificationCounterProblem(workerProblems, dropped);
+
+        var open = workers.Observe(workerProblems, observed, StatusInterval, key =>
+        {
+            if (key == "notification_counter_unreadable" || key == "notification_delivery" && counterRaised)
+                return new(StatusInterval, dropped is not null ? observed : null, Unavailable: dropped is null);
+            items.TryGetValue(key, out var worker);
+            return WorkerRecovery(worker);
+        });
+        if (!open.Any(problem => S(problem?["row_key"]) == "notification_delivery")) counterRaised = false;
+        await PublishAsync(db, files, "workers", GroupWorkers(open, ref workerIncidentSubject), observed, ct);
+        Save(files);
+    }
+
+    internal static SystemStatusRecovery WorkerRecovery(JsonObject? worker)
+    {
+        var outcome = worker?["cycle_outcome"] as JsonObject;
+        var interval = TimeSpan.FromSeconds(Math.Clamp(N(outcome?["interval_seconds"], N(worker?["expected_interval_seconds"], 1)), 1, int.MaxValue));
+        if (S(worker?["state"]) != "active") return new(interval, null, Unavailable: true);
+        if (outcome is not null)
+            return new(interval, Time(outcome["completed_at"]), Time(outcome["last_failure_at"]),
+                N(outcome["consecutive_successes"]), Time(outcome["streak_started_at"]));
+        string status = S(worker?["status"]), phase = S(worker?["phase"]);
+        bool completed = status is "ok" or "success" or "published" or "replayed_existing"
+            || status == "idle" && phase is not ("initial_delay" or "lock_busy" or "acquisition_disabled")
+            || status == "running" && phase is "production_drain" or "drain";
+        return new(interval, completed ? Time(worker?["heartbeat_at"]) : null);
+    }
+
+    internal static JsonArray GroupWorkers(JsonArray rows, ref string? workerIncidentSubject)
+    {
+        // The status page lists the affected services. Overlapping service failures
+        // share a notification until every affected service has recovered.
+        var service = rows.FirstOrDefault(row => S(row?["title"]) == "worker_failed" && S(row?["row_key"]) != "notification_delivery");
+        workerIncidentSubject = service is null ? null : workerIncidentSubject ?? S(service["subject"]);
+        var result = new JsonArray(rows.Where(row => S(row?["title"]) != "worker_failed"
+            || S(row?["row_key"]) == "notification_delivery").Select(row => row!.DeepClone()).ToArray());
+        if (workerIncidentSubject is not null)
+            result.Add(new JsonObject { ["row_key"] = "worker_incident", ["title"] = "worker_failed", ["subject"] = workerIncidentSubject });
+        return result;
+    }
+
+    private void Restore(OperationsFiles files)
+    {
+        var state = files.Json("data/runtime/" + StateFile);
+        try
+        {
+            agents.Restore(state?["agents"]);
+            storage.Restore(state?["storage"]);
+            workers.Restore(state?["workers"]);
+            counterRaised = B(state?["counter_raised"]);
+            workerIncidentSubject = S(state?["worker_subject"], "") is { Length: > 0 } subject ? subject : null;
+            // Outcomes recorded while the observer was down must establish recovery again.
+            agents.InterruptRecovery();
+            storage.InterruptRecovery();
+            workers.InterruptRecovery();
+        }
+        catch (JsonException)
+        {
+            agents.Restore(null);
+            storage.Restore(null);
+            workers.Restore(null);
+            logger.LogWarning("system_status_incident_state_invalid");
+        }
+        stateLoaded = true;
+    }
+
+    private void Save(OperationsFiles files)
+    {
+        var state = new JsonObject
+        {
+            ["agents"] = agents.Snapshot(), ["storage"] = storage.Snapshot(), ["workers"] = workers.Snapshot(),
+            ["counter_raised"] = counterRaised, ["worker_subject"] = workerIncidentSubject
+        };
+        string snapshot = state.ToJsonString();
+        if (savedState == snapshot) return;
+        try
+        {
+            new LifecycleFiles(files.DataRoot).Write(StateFile, state);
+            savedState = snapshot;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            logger.LogWarning("system_status_incident_state_write_failed");
         }
     }
 
@@ -69,16 +248,20 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
         }
     }
 
-    private static async Task PublishAsync(IPostgresConnectionFactory database, string area, JsonArray? problems,
+    private async Task PublishAsync(NpgsqlConnection db, OperationsFiles files, string area, JsonArray problems,
         DateTimeOffset observed, CancellationToken ct)
     {
-        if (problems is null) return;
-        await using var db = await database.OpenAsync(ct);
+        string rows = problems.ToJsonString();
+        if (published.TryGetValue(area, out var previous) && previous == rows) return;
+        Save(files);
         await using var command = new NpgsqlCommand(PublishSql, db);
         command.Parameters.AddWithValue("area", area);
-        command.Parameters.AddWithValue("rows", NpgsqlDbType.Jsonb, problems.ToJsonString());
+        command.Parameters.AddWithValue("rows", NpgsqlDbType.Jsonb, rows);
         command.Parameters.AddWithValue("observed", observed);
-        command.Parameters.AddWithValue("reminder", ProblemNotification.ResumptionInterval);
+        // The database function retains its legacy reminder argument. The observer
+        // publishes incident transitions only, regardless of how long they last.
+        command.Parameters.AddWithValue("reminder", TimeSpan.MaxValue);
         await command.ExecuteScalarAsync(ct);
+        published[area] = rows;
     }
 }

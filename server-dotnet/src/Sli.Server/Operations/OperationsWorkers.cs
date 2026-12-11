@@ -65,7 +65,14 @@ public sealed partial class OperationsService
                 ["expected_interval_seconds"] = expected, ["heartbeat_age_seconds"] = age, ["heartbeat_at"] = heartbeat is {} time ? Stamp(time) : null,
                 ["started_at"] = started is {} launch ? Stamp(launch) : null, ["details"] = plugin || native ? new JsonObject { ["last_result"] = Copy(row["last_result"]) } : Copy(row["details_json"]) ?? new JsonObject() };
             if (native) { item["observation_source"] = "native_process_heartbeat"; item["service_outcome"] = "unknown"; }
-            if (observed is not null) item["details"]!.AsObject()["process_observation"] = Copy(observed);
+            if (observed is not null)
+            {
+                if (!includeStatusDetails && (native || N(row["process_pid"]) == N(observed["process_pid"])))
+                    item["cycle_outcome"] = Copy(observed["cycle_outcome"]);
+                var process = (JsonObject)observed.DeepClone();
+                process.Remove("cycle_outcome");
+                item["details"]!.AsObject()["process_observation"] = process;
+            }
             if (component.Name == "storage_lifecycle") AddLifecycleOutcome(item, fresh, expected, Now);
             items.Add(item);
         }
