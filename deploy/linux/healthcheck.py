@@ -44,6 +44,11 @@ WARNING_REASONS = frozenset({
     "file_audit_retention_backlog_remaining",
     "warm_backlog_remaining",
 })
+LIFECYCLE_SCHEMA_FAILURES = frozenset({
+    "inbox_retention_schema_not_ready",
+    "receipt_retention_schema_not_ready",
+    "outbox_retention_schema_not_ready",
+})
 
 
 def native_postgres_dsn():
@@ -124,6 +129,8 @@ def native_health(service, *, process_pid, started_at, status_path=None,
                 "worker_heartbeat_failed")
             return False, code
         if service == "storage_lifecycle" and status == "warning":
+            if reason in LIFECYCLE_SCHEMA_FAILURES:
+                return False, reason
             code = reason if reason in WARNING_REASONS else "storage_lifecycle_condition_pending"
             print(f"warning: storage_lifecycle: {code}")
         return status in {"running", "idle", "warning"}, None
