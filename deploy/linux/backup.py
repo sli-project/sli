@@ -446,8 +446,18 @@ def backup_files(destination: Path) -> dict:
     # Keep large file copies on the backup disk, never the helper's /tmp tmpfs.
     with snapshot(source.parent, source.name, temporary_root=destination.parent,
                   progress=operation_wait.made_progress) as (private, _):
-        operation_wait.copy_tree(private, destination)
+        operation_wait.copy_tree(private, destination, copy_function=lambda path, target: copy_data_file(path, target, private))
     return {"size_bytes": size_bytes(destination), "format": "directory"}
+
+
+def copy_data_file(source, destination, root):
+    if Path(source) != root / '.status/summary.json':
+        return operation_wait.copy2(source, destination)
+    # An older archive may contain a group- or world-readable summary.
+    with open(source, 'rb') as stream, os.fdopen(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as output:
+        operation_wait.copy_stream(stream, output)
+    operation_wait.made_progress()
+    return destination
 
 
 def publish_backup(staging: Path, final: Path) -> None:
@@ -1148,7 +1158,6 @@ def publish_summary(root: Path) -> None:
     directory.mkdir(mode=0o755, exist_ok=True)
     summary['operation_durations'] = operation_wait.read_history(directory / 'summary.json').get('operation_durations', {})
     write_json(directory / 'summary.json', summary)
-    (directory / 'summary.json').chmod(0o644)
 
 
 def capture_backup(root: Path, retention: int, selected: tuple[str, ...], *, writers_fenced: bool = False,

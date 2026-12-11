@@ -7,14 +7,16 @@ internal static class AgentReceiptSummary
 {
     // to_jsonb keeps reads compatible with installations awaiting the new column.
     internal const string LatestSql = """
-        select envelope from (
-          (select envelope from public.sli_agent_receipts where agent_id=@agent and module_id=@module order by sequence desc limit 1)
+        select envelope, received_at from (
+          (select envelope, received_at from public.sli_agent_receipts where agent_id=@agent and module_id=@module order by sequence desc limit 1)
           union all
-          select to_jsonb(a)->'receipt_summary'->@module->'last_envelope' from public.sli_agents a where id=@agent
+          select to_jsonb(a)->'receipt_summary'->@module->'last_envelope',
+                 (to_jsonb(a)->'receipt_summary'->@module->>'last_received_at')::timestamptz
+          from public.sli_agents a where id=@agent
           union all
-          select to_jsonb(a)->'packet_expiry'->@module->'expired_envelope' from public.sli_agents a where id=@agent
+          select to_jsonb(a)->'packet_expiry'->@module->'expired_envelope', null from public.sli_agents a where id=@agent
           union all
-          select runtime_resume->@module from public.sli_agents where id=@agent
+          select runtime_resume->@module, null from public.sli_agents where id=@agent
         ) tips where envelope is not null order by (envelope->>'sequence')::bigint desc limit 1
         """;
 
@@ -38,7 +40,10 @@ internal static class AgentReceiptSummary
         foreach (var row in rows) {
             long sequence = row["sequence"]!.GetValue<long>();
             if (result["last_envelope"] is not JsonObject last || sequence > last["sequence"]!.GetValue<long>())
+            {
                 result["last_envelope"] = row["envelope"]!.DeepClone();
+                result["last_received_at"] = row["received_at"]?.DeepClone();
+            }
         }
         return result;
     }

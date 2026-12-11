@@ -1570,6 +1570,7 @@ export const en: Record<MessageKey, string> = {
   "systemStatus.dataGap.gpo": "Group Policy collection interrupted",
   "systemStatus.fileAudit": "File audit",
   "systemStatus.skippedPackets": "Skipped packets {from}–{to} · {time}",
+  "systemStatus.restoreGap": "Events from {from} to {to} were not received. The server was restored from the {backup} backup.",
   "systemStatus.securityLogFull": "The Security log filled up. Some audit events may not have been recorded.",
   "systemStatus.securityLogEvents": "Security log full events",
   "shell.adminNav.computers": "Agents",

@@ -56,6 +56,21 @@ it.each(["en", "ru"] as const)("shows one File Audit gap row with the agent, exa
   expect(table.getAllByText(fact)).toHaveLength(1);
 });
 
+it.each(["en", "ru"] as const)("shows a restore gap once as text in System status (%s)", async (locale) => {
+  setLocale(locale);
+  const data = setup([agent]);
+  const name = "<b>LAB-DC01</b>";
+  data.agent_collection!.restore_gaps = [{ agent_id: agent.id, name,
+    captured_at: "2026-11-14T01:00:00Z", restored_at: "2026-11-14T01:15:00Z" }];
+  vi.mocked(api.setupStatus).mockResolvedValue(data);
+  renderPage();
+  const table = within(await screen.findByRole("table", { name: t("agents.title") }));
+  const row = within(table.getByRole("row", { name: /LAB-DC01.*01:00.*01:15/ }));
+  expect(row.getByText(name)).toBeTruthy();
+  expect(row.getByText(locale === "en" ? /server was restored from the Nov 14/ : /сервер восстановлен из копии от 14\.11/)).toBeTruthy();
+  expect(table.getAllByText(name)).toHaveLength(1);
+});
+
 it("shows actual capacity for each configured place and the action only for a problem", async () => {
   setLocale("en");
   vi.mocked(api.storageOverview).mockResolvedValue({ storage: {

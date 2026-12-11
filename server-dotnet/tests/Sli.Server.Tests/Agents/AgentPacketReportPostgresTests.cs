@@ -1111,7 +1111,7 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         return JsonNode.Parse(body)!.AsObject();
     }
 
-    internal static Sample CaptureSample(DateTimeOffset now, string source, Guid hostId)
+    internal static Sample CaptureSample(DateTimeOffset now, string source, Guid hostId, int recordId = EventRecordId)
     {
         var catalog = EventCatalog.Load();
         var policy = AgentAdDcValidator.NormalizePolicy(new JsonObject {
@@ -1122,22 +1122,22 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         string xml = $"""
             <Event xmlns="{EventXml.Namespace}"><System>
             <Provider Name="Microsoft-Windows-Security-Auditing"/><EventID>{EventKind}</EventID>
-            <EventRecordID>{EventRecordId}</EventRecordID><TimeCreated SystemTime="{Iso8601.Format(now.AddMinutes(-1))}"/>
+            <EventRecordID>{recordId}</EventRecordID><TimeCreated SystemTime="{Iso8601.Format(now.AddMinutes(-1))}"/>
             <Channel>Security</Channel><Computer>{source}</Computer></System><EventData>
             <Data Name="TargetUserSid">{ParticipantSid}</Data>
             <Data Name="TargetUserName">synthetic-replay-user</Data><Data Name="TargetDomainName">EXAMPLE</Data>
             </EventData></Event>
             """;
-        var capture = new AdDcModule(hostId.ToString("D"), AdDcConfig.Parse(policy, catalog), new SyntheticSecurityLog(xml), catalog);
+        var capture = new AdDcModule(hostId.ToString("D"), AdDcConfig.Parse(policy, catalog), new SyntheticSecurityLog(xml, recordId), catalog);
         return Assert.IsType<Sample>(capture.Collect(null, now, "Security").Sample);
     }
 
-    private sealed class SyntheticSecurityLog(string xml) : IEventLogSource
+    private sealed class SyntheticSecurityLog(string xml, int recordId) : IEventLogSource
     {
         public SourceBatch Read(string channel, ChannelProgress progress, int limit)
         {
             Assert.Equal("Security", channel);
-            return new([new(xml, $"<Bookmark Channel='Security' RecordId='{EventRecordId}' IsCurrent='true'/>")]);
+            return new([new(xml, $"<Bookmark Channel='Security' RecordId='{recordId}' IsCurrent='true'/>")]);
         }
     }
 }

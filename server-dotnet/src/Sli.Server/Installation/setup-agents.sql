@@ -6,6 +6,12 @@ with latest_audit as materialized (
     where action in ('issue','sequence_gap_accepted')
        or action='disable' and details->>'reason'='registration_replaced'
     order by target,action,id desc
+), restore_gaps as materialized (
+    select distinct on (target) target, details
+    from sli_agent_audit
+    where action='sequence_gap_accepted' and details->>'reason'='restore'
+      and occurred_at > now() - interval '336 hours'
+    order by target,id desc
 ), enrollment as materialized (
     select distinct on (issued.target) issued.target,d.fqdn,
         coalesce(nullif(btrim(v.attributes_json->'attributes'->>'dns_host_name'),''),
@@ -38,7 +44,7 @@ select a.id::text, a.host_id::text, a.instance_name, a.status, a.last_seen,
            and b.module_id='sli.windows.ad-dc' and b.password_detection_domain_id is null
            and a.status='active' and exists(select 1 from jsonb_array_elements(a.assigned_modules) m
                where m->>'module_id'=b.module_id and m->'enabled'='true'::jsonb)) as password_domain_required,
-       gap.occurred_at as last_accepted_gap_at, a.packet_expiry,
+       gap.occurred_at as last_accepted_gap_at, restored.details as restore_gap, a.packet_expiry,
        -- Stream metadata is copied from receipts. The inbox foreign key keeps
        -- those receipts present, so an ordered receipt probe covers both.
        (select r.received_at from sli_agent_receipts r
@@ -49,6 +55,7 @@ left join sli_agent_removals removal on removal.agent_id=a.id
 left join latest_audit issued_version on issued_version.target=a.id::text and issued_version.action='issue'
 left join latest_audit retired on retired.target=a.id::text and retired.action='disable'
 left join latest_audit gap on gap.target=a.id::text and gap.action='sequence_gap_accepted'
+left join restore_gaps restored on restored.target=a.id::text
 left join enrollment enrolled on enrolled.target=a.id::text
 left join lateral (
     select b.source_name from sli_agent_module_bindings b where b.agent_id=a.id and b.module_id='sli.windows.ad-dc'
