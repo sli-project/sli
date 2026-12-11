@@ -554,7 +554,9 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
         options={[{ value: "", label: t("reports.filters.all_domains") }, ...paramOptions(definition, "domain", page?.filter_options)]}
         onChange={(domain) => set({ ...values, domain, scope: domain ? undefined : "all" })}/>}
       stateView={failed ? <ErrorLine onRetry={() => void data.refetch()}/> : state === "empty"
-        ? <p role="status">{t("reports.domain_events.empty")}</p> : <></>} busy={data.isFetching && !data.isPending}
+        ? <p role="status">{t("reports.domain_events.empty")}</p>
+        : page?.state === "not_collected" ? <p role="status"><a href="/app/agents">{t("plugins.next.connect_domain_controller")}</a></p>
+        : <></>} busy={data.isFetching && !data.isPending}
       actions={definition.export ? <a className="sli-ds-button" href={exportHref} download>{labels("export_csv")}</a> : null}
       filters={<div className="sli-ds-filters" data-layout="inline"><div className="sli-ds-filters__fields">
         <Badge>{zone}</Badge>

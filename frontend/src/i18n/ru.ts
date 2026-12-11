@@ -4870,6 +4870,7 @@ export const ru = {
   "reports.ad.users.event.failure": "Отказ во входе",
   "reports.ad.users.as_of": "Состав на дату",
   "reports.ad.users.no_checks": "Нет учёток, требующих проверки",
+  "reports.ad.computers.no_checks": "Нет компьютеров, требующих проверки",
   "reports.v2.ad.users.v2.views.all.title": "Все учётки",
   "reports.v2.ad.users.v2.params.as_of.label": "Состав на дату",
   "reports.v2.ad.users.v2.params.check.label": "Проверка",

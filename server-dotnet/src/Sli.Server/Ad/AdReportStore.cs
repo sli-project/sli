@@ -54,6 +54,63 @@ public sealed class AdReportStore(IPostgresConnectionFactory connections,IEventR
         var rows = await AdJson.ReadAsync(db,sql,ct,domain,selected??DiscoveryEventIds(kind),"Security",SecurityProvider);
         return rows[0]["present"]!.GetValue<bool>();
     }
+
+    internal static async Task<bool> SecurityStreamDelivering(NpgsqlConnection db, long domain, CancellationToken ct)
+    {
+        // Resolve the registered DC before checking its domain. An ambiguous
+        // short hostname must not count as delivery for either domain.
+        var rows = await AdJson.ReadAsync(db, """
+            select exists (
+                select 1
+                from public.sli_agent_module_bindings binding
+                join public.sli_agents agent on agent.id=binding.agent_id
+                cross join lateral jsonb_array_elements(agent.assigned_modules) assignment
+                cross join lateral (
+                    select coalesce(
+                        (select details->>'server_id' from public.sli_agent_audit
+                         where target=agent.id::text and action='issue' order by id desc limit 1),
+                        (select details->>'server_id' from public.sli_agent_audit
+                         where target=agent.id::text and action='module_assign' and actor='system:agent-registration'
+                           and details->>'module_id'='sli.windows.ad-dc' and details->>'source'='agent_reported'
+                         order by id desc limit 1)) as server_id
+                ) registration
+                cross join lateral (
+                    select min(server.domain_id) as domain_id from public.servers server
+                    where server.role='domain_controller' and server.is_active and coalesce(
+                        server.id::text=registration.server_id,
+                        lower(binding.source_name) in (lower(server.hostname),lower(server.fqdn))
+                        or strpos(binding.source_name,'.')=0
+                           and lower(binding.source_name)=split_part(lower(coalesce(nullif(server.fqdn,''),server.hostname)),'.',1)
+                        or strpos(coalesce(nullif(server.fqdn,''),server.hostname),'.')=0
+                           and lower(server.hostname)=split_part(lower(binding.source_name),'.',1))
+                    having count(*)=1
+                ) dc
+                cross join lateral (
+                    select r.received_at,r.collection_read_error
+                    from public.sli_agent_stream_receipts r
+                    where r.agent_id=agent.id and r.module_id=binding.module_id
+                      and r.collection_revision=binding.policy_revision
+                      and (r.collection_channel is null)=false and coalesce(r.collection_channel,'')='Security'
+                    order by r.received_at desc,r.sequence desc limit 1
+                ) latest
+                where dc.domain_id=$1 and binding.module_id='sli.windows.ad-dc'
+                  and agent.status='active' and not agent.rights_probe ? 'identity_conflict'
+                  and coalesce(agent.collection_policy->>'state','active')='active'
+                  and assignment->>'module_id'=binding.module_id and assignment->'enabled'='true'::jsonb
+                  and coalesce(assignment#>>'{config,policy_revision}','1')=binding.policy_revision
+                  and assignment#>'{config,paused}' is distinct from 'true'::jsonb
+                  and assignment#>'{config,channels,Security}' is distinct from 'false'::jsonb
+                  and latest.collection_read_error is false
+                  and latest.received_at between statement_timestamp() - make_interval(secs => greatest(900,
+                      coalesce((agent.collection_policy->>'interval_seconds')::integer,60) * 3 * (
+                          select count(*) from unnest(array['Security','System','Directory Service']) channel
+                          where (assignment->'config'->'channels'->channel) is distinct from 'false'::jsonb)))
+                      and statement_timestamp()
+            ) as delivering
+            """, ct, domain);
+        return rows[0]["delivering"]!.GetValue<bool>();
+    }
+
     public async Task<JsonObject> ReadAsync(AdReportRequest request, bool sensitive, CancellationToken ct)
     {
         await using var db = await connections.OpenAsync(ct);

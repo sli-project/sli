@@ -96,6 +96,12 @@ public sealed class DomainChangesColdFactsTests
             insert into schema_migrations values(334,'account_decoy_restore');
             grant select,insert on schema_migrations to adlog_storage_owner;
             create table servers(id bigint primary key,domain_id bigint,hostname text,role text);
+            alter table servers add column fqdn text, add column is_active boolean not null default true;
+            create table sli_agents(id uuid primary key,status text,assigned_modules jsonb,collection_policy jsonb,rights_probe jsonb);
+            create table sli_agent_module_bindings(agent_id uuid,module_id text,source_name text,policy_revision text);
+            create table sli_agent_audit(id bigint,target text,action text,actor text,details jsonb);
+            create table sli_agent_stream_receipts(agent_id uuid,module_id text,collection_revision text,collection_channel text,
+                received_at timestamptz,sequence bigint,collection_read_error boolean);
             create table storage_v2_channel(id bigint primary key,value text);
             create table storage_v2_provider(id bigint primary key,value text);
             create table storage_v2_keywords(id bigint primary key,value text);
@@ -109,7 +115,9 @@ public sealed class DomainChangesColdFactsTests
             create table ad_context_entity_versions(entity_id bigint,source_run_id text,source_section text,valid_to_utc timestamptz,last_observed_at_utc timestamptz,attributes_json jsonb);
             create table ad_context_runs(run_id text,status text,scope_json jsonb);
             create table ad_context_evidence(id bigint,source_run_id text,locator_json jsonb);
-            insert into servers values(1,7,'dc01.example.test','domain_controller'),(2,8,'dc01.example.test','domain_controller'),(3,7,'member.example.test','member');
+            insert into servers(id,domain_id,hostname,role) values
+                (1,7,'dc01.example.test','domain_controller'),(2,8,'dc01.example.test','domain_controller'),
+                (3,7,'member.example.test','member'),(4,9,'quiet.example.test','domain_controller');
             insert into storage_v2_channel values(1,'Security');
             insert into storage_v2_provider values(1,'Microsoft-Windows-Security-Auditing');
             insert into storage_v2_keywords values(1,'AuditSuccess');
@@ -152,6 +160,30 @@ public sealed class DomainChangesColdFactsTests
         var connections = new Connections(pg.ConnectionString);
         var details = new Details(nativeData);
         var old = new AdReportStore(connections, details, Legacy);
+        var quietRequest = Request(filters: new JsonObject { ["changes_view"] = "all" }) with { Domain = 9 };
+        async Task AssertQuietState(string expected)
+        {
+            var source = await old.ReadAsync(quietRequest, false, ct);
+            var report = SecurityEventsReader.Render("security.events.chains", source);
+            Assert.Equal(expected, AdJson.Text(report, "state"));
+            Assert.Empty(report["items"]!.AsArray());
+        }
+        await PostCollectionPostgres.Sql(db, """
+            insert into sli_agents values('00000000-0000-0000-0000-000000000004','active',
+                '[{"module_id":"sli.windows.ad-dc","enabled":true,"config":{"policy_revision":"1"}}]','{}','{}');
+            insert into sli_agent_module_bindings values('00000000-0000-0000-0000-000000000004',
+                'sli.windows.ad-dc','quiet.example.test','1');
+            insert into sli_agent_stream_receipts values('00000000-0000-0000-0000-000000000004',
+                'sli.windows.ad-dc','1','System',now(),1,false);
+            """, ct);
+        await AssertQuietState("not_collected");
+        await PostCollectionPostgres.Sql(db, "update sli_agent_stream_receipts set collection_channel='Security'", ct);
+        await AssertQuietState("empty");
+        await PostCollectionPostgres.Sql(db, "update sli_agent_module_bindings set source_name='dc01.example.test'", ct);
+        await AssertQuietState("not_collected");
+        await PostCollectionPostgres.Sql(db, "update sli_agent_module_bindings set source_name='quiet.example.test'", ct);
+        await PostCollectionPostgres.Sql(db, "update sli_agent_stream_receipts set collection_read_error=true", ct);
+        await AssertQuietState("not_collected");
         var current = new AdReportStore(connections, details);
         foreach (string kind in new[] { "account", "membership","security" }) {
             var expected = await old.ReadAsync(Request(kind), false, ct);

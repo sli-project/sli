@@ -4874,6 +4874,7 @@ export const en: Record<MessageKey, string> = {
   "reports.ad.users.event.failure": "Failed logon",
   "reports.ad.users.as_of": "Membership as of",
   "reports.ad.users.no_checks": "No accounts need review",
+  "reports.ad.computers.no_checks": "No computers need review",
   "reports.v2.ad.users.v2.views.all.title": "All accounts",
   "reports.v2.ad.users.v2.params.as_of.label": "Membership as of",
   "reports.v2.ad.users.v2.params.check.label": "Check",
