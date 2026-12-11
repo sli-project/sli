@@ -352,6 +352,7 @@
   "home.period.problem.sample_accounts": "Учётные записи в сохранённых событиях: {count}",
   "home.period.problem.sample_attempts": "Сохранённые неудачные попытки: {count}",
   "security.problems.presentation.brute_title": "Подбор пароля к одной учётной записи",
+  "security.problems.presentation.guess_address_title": "Подбор пароля с адреса {address}: учётных записей — {accounts}",
   "problems.queue.sprayTitle": "Перебор учётных записей",
   "problems.queue.bruteSuccessTitle": "Вход после подбора пароля",
   "problems.trend.other": "Прочее",

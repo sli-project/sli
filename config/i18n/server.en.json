@@ -352,6 +352,7 @@
   "home.period.problem.sample_accounts": "Accounts in retained events: {count}",
   "home.period.problem.sample_attempts": "Retained failed attempts: {count}",
   "security.problems.presentation.brute_title": "Repeated password attempts against one account",
+  "security.problems.presentation.guess_address_title": "Password guessing from {address}: {accounts} accounts",
   "problems.queue.sprayTitle": "Password spray",
   "problems.queue.bruteSuccessTitle": "Sign-in after repeated password attempts",
   "problems.trend.other": "Other",

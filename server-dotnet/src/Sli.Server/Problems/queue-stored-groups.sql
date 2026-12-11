@@ -12,7 +12,10 @@ with queue_candidates as materialized (
     __WHERE__
 ), queue_projected_candidates as not materialized (
     select candidate.*,password_projection[1] as facts,password_projection[2] as aliases,
-        __ORIGINAL_COHORT__ as original_cohort
+        __ORIGINAL_COHORT__ as original_cohort,
+        case when rule_code='semantic.qw.password-brute-force' and queue_state in (1,2,4)
+            and password_projection[1]->>'password_success' is distinct from 'true'
+            then substring(password_projection[2]->>'guess_address_key' from 9) end as guess_address
     from queue_candidates candidate
 ), queue_account_minutes as (
     select id,jsonb_build_array('password-account-minute',encode(sha256(convert_to(
@@ -24,6 +27,7 @@ with queue_candidates as materialized (
         case when object_key::jsonb->>0='rule-object' then object_key::jsonb->>2 end)) as account) subject
     where cardinality(domain_ids)=1 and rule_code='semantic.qw.password-brute-force'
         and severity='medium' and facts->>'password_success' is distinct from 'true'
+        and not (queue_state in (1,2,4) and coalesce(aliases ? 'guess_address_key',false))
         and last_seen_utc is not null and account not in ('','-','—')
 ), queue_account_repeats as (
     select id,cohort from (
@@ -41,6 +45,7 @@ with queue_candidates as materialized (
             and pg_input_is_valid(coalesce(facts->>'source',facts#>>'{addresses,0}'),'inet')
             then host(coalesce(facts->>'source',facts#>>'{addresses,0}')::inet) end as source_address
     from queue_projected_candidates candidate where rule_code='semantic.qw.password-brute-force' and cardinality(domain_ids)=1
+        and not (queue_state in (1,2,4) and coalesce(aliases ? 'guess_address_key',false))
         and not exists(select 1 from queue_account_repeats repeated where repeated.id=candidate.id)
 ), queue_source_intervals as (
     select id,domain_id,source_address,queue_state,coalesce(assignee,'') as owner,first_seen_utc,last_seen_utc,
@@ -73,7 +78,12 @@ with queue_candidates as materialized (
             'UTF8')),'hex'))::text collate "C" as cohort
     from queue_source_episodes episode join queue_source_groups groups using(domain_id,source_address,queue_state,owner,episode)
 ), queue_group_members as (
-    select findings.*, coalesce(repeated.cohort,source_group.cohort,findings.original_cohort) as problem_cohort,
+    select findings.*, case when guess_address is not null then
+            jsonb_build_array('password-guess-address',
+                encode(sha256(convert_to('address:'||guess_address,'UTF8')),'hex'))::text collate "C"
+        when findings.queue_state in (1,2,4) and findings.aliases ? 'guess_address_key' and findings.facts->>'cohort_key' is null
+            then jsonb_build_array('finding',findings.id)::text
+        else coalesce(repeated.cohort,source_group.cohort,findings.original_cohort) end as problem_cohort,
         coalesce(findings.assignee,'') as owner,
         case when findings.status='false_positive' then 5 else findings.queue_state end as view_key,
         source_group.facts as source_facts,
@@ -93,9 +103,19 @@ with queue_candidates as materialized (
         when 'medium' then 3 when 'low' then 4 else 5 end as severity_rank,
         coalesce(rule_code='semantic.qw.password-brute-force' and facts->>'password_success'='true',false) as successful_brute
     from queue_group_members
+), queue_guess_facts as (
+    select problem_cohort,view_key,owner,
+        jsonb_build_object('version',1,'guess_address_group',true,'source',min(guess_address),
+            'addresses',jsonb_build_array(min(guess_address)),'address_count',1,
+            'account_count',count(*),'attempts',case when count(facts->>'attempts')=count(*) then sum((facts->>'attempts')::bigint) end,
+            'first',min(first_seen_utc),'last',max(last_seen_utc),'password_success',false,
+            'accounts',to_jsonb((array_agg(facts->>'account' order by facts->>'account' collate "C")
+                filter(where facts->>'account' is not null))[1:20])) as facts
+    from queue_ranked_members where guess_address is not null
+    group by problem_cohort,view_key,owner having count(*)>1
 ), queue_group_stats as (
     -- The full-partition window and representative selection use the same order.
-    select distinct on (problem_cohort,view_key,owner) id,problem_cohort,status,risk_accepted,assignee,severity_label,
+    select distinct on (problem_cohort,view_key,owner) id,problem_cohort,view_key,owner,status,risk_accepted,assignee,severity_label,
         aliases as password_aliases,facts as representative_facts,
         __ACTIVITY_STATS__
         count(*) over cohort as member_count,
@@ -119,16 +139,18 @@ with queue_candidates as materialized (
 ), queue_groups as (
     select id,problem_cohort,status,risk_accepted,assignee as queue_assignee,
         __ACTIVITY_GROUP__
-        case when member_count>1 and (password_cohort or source_facts is not null) then
+        case when member_count>1 and (password_cohort or source_facts is not null or guess.facts is not null) then
             (select (preferred).severity from unnest(preferred_password)
                 choice(rank int,seen timestamptz,finding_id bigint,preferred public.problem_queue_password443))
             else severity_label end as severity,
-        coalesce(source_facts,successful_facts,
+        coalesce(guess.facts,source_facts,successful_facts,
             case when member_count=1 or problem_cohort::jsonb->>0='password-account-minute' then representative_facts end,
             case when preferred_password is not null then
             (select (preferred).facts from unnest(preferred_password)
                 choice(rank int,seen timestamptz,finding_id bigint,preferred public.problem_queue_password443)) end) as password_facts,
         password_aliases,
-        occurrence_count,first_seen_utc,last_seen_utc,queue_cursor_id
-    from queue_group_stats
+        case when guess.facts is not null then member_count else occurrence_count end as occurrence_count,
+        first_seen_utc,last_seen_utc,queue_cursor_id
+    from queue_group_stats stats
+    left join queue_guess_facts guess using(problem_cohort,view_key,owner)
 )

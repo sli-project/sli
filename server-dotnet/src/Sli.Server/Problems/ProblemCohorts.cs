@@ -14,7 +14,7 @@ internal static class ProblemCohorts
         .Replace("__ACTIVITY_COLUMNS__", activity ?
             "findings.rule_code,findings.last_seen_utc::timestamptz as activity_last,min(findings.created_at) over (partition by cohort.key__PARTITION__) as first_created," : "")
         .Replace("__PARTITION__", partition)
-        .Replace("__ACTIVITY_STATS__", activity ? "rule_code,view_key,owner,min(created_at) over cohort as first_created," : "")
+        .Replace("__ACTIVITY_STATS__", activity ? "rule_code,min(created_at) over cohort as first_created," : "")
         .Replace("__ACTIVITY_GROUP__", activity ? "rule_code,view_key,owner,first_created," : "")
         .Replace("__PASSWORD_QUIET_SECONDS__", Semantic.Detections.PasswordAttacks.QuietSeconds.ToString(CultureInfo.InvariantCulture)).Replace("__ASSIGNEE__", owners ? "findings.assigned_to" : "null::text")
         .Replace("__COHORT__", useStoredRows ? "" : Sql(useQueueRead ? "queue-stored-cohort" : "queue-cohort", usePasswordProjection));
@@ -61,7 +61,7 @@ internal static class ProblemCohorts
             valid |= a.Count == 3 && a[0]?.ToString() is "rule-object" or "rule-source" && Text(a[1], 512) && Text(a[2]);
             valid |= a.Count == 3 && a[0]?.ToString() == "password" && ProblemPresentation.IsPasswordFinding(a[1]?.ToString() ?? "") &&
                 a[2]?.ToString() is { } hash && Regex.IsMatch(hash, @"\A[a-f0-9]{64}\z");
-            valid |= a.Count == 2 && a[0]?.ToString() is "password-source" or "password-account-minute" &&
+            valid |= a.Count == 2 && a[0]?.ToString() is "password-source" or "password-account-minute" or "password-guess-address" &&
                 Text(a[1], 64) && Regex.IsMatch(a[1]!.ToString(), @"\A[a-f0-9]{64}\z");
             valid |= a.Count == 4 && a[0]?.ToString() == "rule-entity" && Text(a[1], 512) && Text(a[2]) && Text(a[3]);
             bool membership = a.Count == 7 && a[0]?.ToString() == "membership";

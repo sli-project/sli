@@ -19,7 +19,7 @@ public sealed partial class ProblemQueuePagingTests
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct);
+        await fixture.StartAsync(ct, throughVersion: 575);
         await using var admin = await fixture.Pg.OpenAsync(ct);
         await SeedPopulation(admin, ct);
         await PostCollectionPostgres.Sql(admin, """
@@ -126,12 +126,12 @@ public sealed partial class ProblemQueuePagingTests
         Assert.Equal(880435, rows[0]["queue_attack"]!["event_count"]!.GetValue<long>());
         Assert.Equal(38, rows[0]["queue_attack"]!["addresses"]!.AsArray().Count);
         Assert.DoesNotContain(rows, row => row["id"]!.GetValue<long>() == 17);
-        var spray = Assert.Single(rows, row => row["queue_attack"]?["source_attack"]?.GetValue<bool>() == true);
-        Assert.Equal(14, spray["queue_attack"]!["account_count"]!.GetValue<long>());
-        Assert.Equal(15120, spray["queue_attack"]!["event_count"]!.GetValue<long>());
-        Assert.Equal("192.0.2.23", Assert.Single(spray["queue_attack"]!["addresses"]!.AsArray())!.ToString());
+        var guess = Assert.Single(rows, row => row["queue_attack"]?["guess_address_group"]?.GetValue<bool>() == true);
+        Assert.Equal(14, guess["queue_attack"]!["account_count"]!.GetValue<long>());
+        Assert.Equal(15120, guess["queue_attack"]!["event_count"]!.GetValue<long>());
+        Assert.Equal("192.0.2.23", Assert.Single(guess["queue_attack"]!["addresses"]!.AsArray())!.ToString());
         var members = context.Params.DeepClone().AsObject();
-        members["cohort"] = spray["problem_cohort"]!.ToString();
+        members["cohort"] = guess["problem_cohort"]!.ToString();
         Assert.Equal(14, (await reader.QueryAsync(context with { Params = members }, ct))["filtered_count"]!.GetValue<long>());
         var first = await reader.QueryAsync(context with { Paging = context.Paging with { Limit = 2 } }, ct);
         var next = await reader.QueryAsync(context with { Paging = context.Paging with { Limit = 2, Cursor = first["next_cursor"]!.ToString() } }, ct);
@@ -164,8 +164,8 @@ public sealed partial class ProblemQueuePagingTests
         Assert.Equal(queue["filtered_count"]!.GetValue<long>(), home["problems"]!["open_count"]!.GetValue<long>());
         Assert.Equal(rows.Select(row => row["id"]!.ToString()), home["problems"]!["items"]!.AsArray().Select(row => row!["id"]!.ToString()));
         Assert.Contains("queue_view=open", home["problems"]!["href"]!.ToString());
-        Assert.Contains("problem=" + spray["id"], home["problems"]!["items"]!.AsArray()
-            .Single(row => row!["id"]!.ToString() == spray["id"]!.ToString())!["href"]!.ToString());
+        Assert.Contains("problem=" + guess["id"], home["problems"]!["items"]!.AsArray()
+            .Single(row => row!["id"]!.ToString() == guess["id"]!.ToString())!["href"]!.ToString());
         Assert.Equal(domain, changes.Request!.Domain);
         Assert.Equal(new AdPeriod(now.AddDays(-7), now), changes.Request.Period);
         Assert.Equal("all", changes.Request.Filters["changes_view"]!.ToString());

@@ -2817,6 +2817,7 @@ export const en: Record<MessageKey, string> = {
   "security.problems.presentation.privilege_next_without_names": "1) Check who changed the group's membership and whether it was planned. 2) If it was unplanned, remove the added account and reset the password of whoever added it.",
   "security.problems.presentation.identity_limitation": "This behaviour requires review and does not prove AI involvement. Audit coverage depends on the available sources.",
   "security.problems.presentation.brute_title": "Repeated password attempts against one account",
+  "security.problems.presentation.guess_address_title": "Password guessing from {address}: {accounts} accounts",
   "security.problems.presentation.brute_threshold_title": "Password guessing against {account} · {address_quantity} · {attempt_quantity}",
   "security.problems.presentation.brute_threshold_title_account": "Password guessing against {account} · {attempt_quantity}",
   "security.problems.presentation.password_reported_domains": "Domains reported by the sign-in attempts: {domains}.",

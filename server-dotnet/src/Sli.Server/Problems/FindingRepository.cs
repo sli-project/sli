@@ -185,14 +185,14 @@ public sealed partial class ProblemRepository
     private static string QueueState(string status) =>
         $"case ({status}) when 'deferred' then 'deferred' when 'active' then 'active' when 'review' then 'active' when 'closed' then 'resolved' when 'false_positive' then 'resolved' else 'open' end";
     private static bool StoredPasswordCohort(FindingQuery query) =>
-        query.Cohort is {} value && ProblemCohorts.Parse(value)[0]?.ToString() is "password-source" or "password-account-minute";
+        query.Cohort is {} value && ProblemCohorts.Parse(value)[0]?.ToString() is "password-source" or "password-account-minute" or "password-guess-address";
     private static bool IsQueueList(FindingQuery query) =>
         query.QueueList && query.QueueView is not null && query.ClosedFrom is null && query.ClosedTo is null
             && (query.Cohort is null || StoredPasswordCohort(query));
     private static bool CanReadStoredRows(FindingQuery query) =>
         query.QueueList && query.QueueView is not null && (query.Cohort is null ||
             ProblemCohorts.Parse(query.Cohort)[0]?.ToString() is "finding" or "rule-object" or "rule-source" or
-                "rule-entity" or "password" or "password-source" or "password-account-minute");
+                "rule-entity" or "password" or "password-source" or "password-account-minute" or "password-guess-address");
     private const string PromotedSeverity = """
         case when findings.rule_code in ('semantic.qw.account-decoy','semantic.qw.file-decoy')
             or (findings.rule_code in ('semantic.qw.password-brute-force','semantic.qw.password-spray')

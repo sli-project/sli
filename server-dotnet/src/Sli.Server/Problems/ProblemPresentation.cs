@@ -94,7 +94,7 @@ public static class ProblemPresentation
     {
         var present = ProblemJson.Array(facts?["address_members"] ?? facts?["addresses"] ?? aliases?["addresses"])
             .Select(ProblemJson.Text).Append(ProblemJson.Text(facts?["source"]));
-        var observed = ProblemJson.Bool(facts?["source_attack"]) ? Enumerable.Empty<string>()
+        var observed = ProblemJson.Bool(facts?["source_attack"]) || ProblemJson.Bool(facts?["guess_address_group"]) ? Enumerable.Empty<string>()
             : ProblemJson.Array(finding["queue_attack_addresses"]).Select(ProblemJson.Text);
         var addresses = observed.Concat(present)
             .Select(value => System.Net.IPAddress.TryParse(value, out var ip)
@@ -234,6 +234,12 @@ public static class ProblemPresentation
     internal static JsonObject RuleMessage(JsonObject finding, string suffix, string language, ProblemAccess? access = null, bool queueTitle = false)
     {
         string rule = ProblemJson.Text(finding["rule_code"]);
+        if (suffix == "title" && rule == "semantic.qw.password-brute-force" &&
+            finding["presentation_facts"] is { } guess && ProblemJson.Bool(guess["guess_address_group"]) &&
+            (access is null || access.Fields("identity_basic", "technical")) &&
+            AttackAddresses(finding, guess, null).FirstOrDefault() is { } address)
+            return Message("security.problems.presentation.guess_address_title", language,
+                new() { ["address"] = address.DeepClone(), ["accounts"] = guess["account_count"]?.DeepClone() });
         if (rule == "semantic.qw.file-ransom")
         {
             var facts = finding["file_ransom_facts"];
@@ -644,6 +650,8 @@ public static class ProblemPresentation
                         && witnesses["password_success"] is JsonValue success && success.TryGetValue<bool>(out bool matched) && !matched
                         ? JsonValue.Create(0) : null
                 };
+                if (ProblemJson.Bool(witnesses?["guess_address_group"]))
+                    queueRow["queue_attack"]!["guess_address_group"] = true;
             }
         }
         return queueRow;
