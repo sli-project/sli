@@ -78,7 +78,7 @@ function queueValues(values: string[], total: number | null, visible = 2) {
   </span>;
 }
 
-function problemRow(row: RecordRow, guessMember = false) {
+function problemRow(row: RecordRow, isMember = false) {
   const attack = record(row.queue_attack);
   const isAttack = Object.keys(attack).length > 0;
   const accounts = distinctNames(attack.accounts);
@@ -118,12 +118,14 @@ function problemRow(row: RecordRow, guessMember = false) {
   const what = record(messages.what_happened);
   const parameters = record(what.params);
   const first = asText(row.first_seen_utc), last = asText(row.last_seen_utc);
+  const cohort = row.problem_cohort;
   return {
-    id: Number(row.id), state: stateOf(asText(row.status)), severity: row.severity, title, cardTitle, guessGroup, guessMember,
+    id: Number(row.id), state: stateOf(asText(row.status)), severity: row.severity, title, cardTitle, guessGroup, isMember,
     objects: accounts.length ? accounts : entities.length ? entities : [entity].filter((value) => value && !technicalIdentity.test(value)),
     actors: sources.length ? sources : [sourceAddress].filter(Boolean),
     objectCount: accounts.length ? readableCount : null, addressCount, sourceCounts,
-    assignee: asText(row.assigned_to), cohort: asText(row.problem_cohort), isAttack, fileEpisode: rule === "semantic.qw.file-ransom",
+    assignee: asText(row.assigned_to), cohort: Array.isArray(cohort) && cohort.length ? JSON.stringify(cohort) : asText(cohort),
+    isAttack, fileEpisode: rule === "semantic.qw.file-ransom",
     evidence: asCount(isAttack ? attack.event_count : row.evidence_total), occurrences: asCount(row.occurrence_count) ?? 1,
     first, last, until: asText(row.deferred_until),
     object: accounts.join(", ") || [entities.length > 1 ? entities.join(", ") : participant || entity, group]
@@ -325,11 +327,12 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   const members = useInfiniteQuery({ queryKey: ["report-v2", "data", definition.key, "members", base, representative?.cohort, representative?.state, representative?.assignee], retry: false,
     enabled: Boolean(representative?.cohort), queryFn: ({ pageParam }) => api.reportV2Data(definition.key, memberParams(representative!, pageParam)),
     initialPageParam: null as string | null, getNextPageParam: (page) => page.has_more ? page.next_cursor : null });
-  const expandedRows = members.data?.pages.flatMap((page) => page.items.map((row) => problemRow(row, representative?.guessGroup)))
-    .filter((member) => (member.guessMember || member.id !== expanded) && member.state === representative?.state) ?? [];
+  const expandedRows = members.data?.pages.flatMap((page) => page.items.map((row) => problemRow(row, true)))
+    .filter((member) => member.state === representative?.state) ?? [];
   const visibleRows = rows.flatMap((row) => row.id !== expanded ? [row] : [row, ...expandedRows]);
-  const listed = visibleRows.find((row) => row.id === selected && (!row.guessGroup || route.get("group") === "1"));
-  const groupedDetails = route.get("group") === "1" || Boolean(fold && listed?.cohort && rows.includes(listed));
+  const groupedDetails = route.get("group") === "1";
+  const detailRows = groupedDetails ? rows : visibleRows.filter((row) => row !== representative);
+  const listed = detailRows.find((row) => row.id === selected && (groupedDetails || !row.guessGroup));
   const detailScope = groupedDetails ? base : "";
   const details = useQuery({ queryKey: ["report-v2", "data", definition.key, "finding", selected, domain, timeZone, openEntity, detailScope], retry: false, enabled: selected !== null,
     queryFn: async () => {
@@ -359,7 +362,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   const active = detailRow && listed && groupedDetails && !details.data?.grouped
     ? { ...listed, history: detailRow.history, originalIdentities: detailRow.originalIdentities }
     : detailRow ?? listed;
-  const position = listed ? visibleRows.indexOf(listed) : -1;
+  const position = listed ? detailRows.indexOf(listed) : -1;
   const denied = list.error instanceof ApiResponseError && [401, 403].includes(list.error.status) || result?.state === "denied";
   const error = list.isError || result?.state === "error";
   const firstAdSource = useFirstAdSource(initial, !startScreen && initial.size === 0 && !cursor && !domain
@@ -460,21 +463,22 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   listSearch.delete("id");
   listSearch.delete("problem");
   listSearch.delete("group");
-  const detailSearch = (id: number, guessMember = false) => {
+  const detailSearch = (id: number, isMember = false) => {
     const params = new URLSearchParams(listSearch);
     params.set("problem", String(id));
-    if (!guessMember && fold && rows.some((row) => row.id === id && row.cohort)) params.set("group", "1");
+    if (!isMember && fold && rows.some((row) => row.id === id && row.cohort)) params.set("group", "1");
     return params;
   };
-  const select = (id: number | null, events = false, guessMember = false) => {
+  const select = (id: number | null, events = false, isMember = false) => {
     setShowEvents(events);
     setSelected(id);
-    if (id !== null) writeSearch(detailSearch(id, guessMember), selected === null);
+    if (id !== null) writeSearch(detailSearch(id, isMember), selected === null);
     else if (selected !== null) writeSearch(listSearch);
   };
-  const problemHref = (row: Problem) => (startScreen ? "/app/" : "/app" + queuePath) + "?" + detailSearch(row.id, row.guessMember);
-  const openRow = (row: Problem) => row.guessGroup && row.cohort
-    ? setExpanded(expanded === row.id ? null : row.id) : select(row.id, false, row.guessMember);
+  const problemHref = (row: Problem) => (startScreen ? "/app/" : "/app" + queuePath) + "?" + detailSearch(row.id, row.isMember);
+  const canExpand = (row: Problem) => fold && !row.isMember && Boolean(row.cohort) && row.occurrences > 1;
+  const openRow = (row: Problem, events = false) => canExpand(row)
+    ? setExpanded((current) => current === row.id ? null : row.id) : select(row.id, events, row.isMember);
   useEffect(() => {
     if (selected !== null) {
       returnToProblem.current = selected;
@@ -484,19 +488,21 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     }
   }, [selected, list.isLoading]);
   const columns: TableColumn<Problem>[] = [
-    ...(canManage ? [{ key: "select", label: "", width: "var(--sli-space-10)", render: (row: Problem) => row.guessMember && row.id === representative?.id ? null : <Checkbox aria-label={t("problems.queue.selectNumber", { id: row.id })} checked={checked.includes(row.id)} disabled={checked.length >= 200 && !checked.includes(row.id)} onClick={(event) => event.stopPropagation()} onChange={(event) => setChecked((old) => event.target.checked ? [...old, row.id] : old.filter((id) => id !== row.id))}/> }] : []),
+    ...(canManage ? [{ key: "select", label: "", width: "var(--sli-space-10)", render: (row: Problem) => row.isMember && row.id === representative?.id ? null : <Checkbox aria-label={t("problems.queue.selectNumber", { id: row.id })} checked={checked.includes(row.id)} disabled={checked.length >= 200 && !checked.includes(row.id)} onClick={(event) => event.stopPropagation()} onChange={(event) => setChecked((old) => event.target.checked ? [...old, row.id] : old.filter((id) => id !== row.id))}/> }] : []),
     { key: "severity", label: t("problems.queue.severity"), sortable: true, width: "calc(var(--sli-space-10) * 2 + var(--sli-space-6))", render: (row) => <SeverityBadge severity={row.severity}/> },
     { key: "title", label: t("problems.queue.title"), render: (row) => {
       const detail = row.attack ? passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true })
         : startScreen && row.description !== row.title ? row.description : "";
-      const grouped = fold && row.cohort && row.occurrences > 1;
+      const grouped = canExpand(row);
       return <>
-        {grouped ? <Button variant="ghost" aria-expanded={expanded === row.id} aria-label={t(expanded === row.id ? "problems.queue.collapse" : "problems.queue.expand", { id: row.id })} onClick={(event) => { event.stopPropagation(); setExpanded(expanded === row.id ? null : row.id); }}>{expanded === row.id ? "⌄" : "›"}</Button> : null}
+        {grouped ? <><Button variant="ghost" aria-expanded={expanded === row.id} aria-label={t(expanded === row.id ? "problems.queue.collapse" : "problems.queue.expand", { id: row.id })} onClick={(event) => { event.stopPropagation(); openRow(row); }}>{expanded === row.id ? "⌄" : "›"}</Button>
+          <button className="sli-ds-link" type="button" title={row.title} aria-expanded={expanded === row.id}
+            onClick={(event) => { event.stopPropagation(); openRow(row); }}>{row.title}</button></> :
         <a data-problem-link={row.id} title={row.title} href={problemHref(row)} onClick={(event) => {
           event.stopPropagation();
           if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
           event.preventDefault(); openRow(row);
-        }}>{row.title}</a>
+        }}>{row.title}</a>}
         {grouped && !row.guessGroup && (!row.isAttack || row.occurrences !== row.evidence) ? <> ×{formatNumber(row.occurrences)}</> : null}
         {detail ? <span className="sli-ds-muted" title={detail} ref={(node) => {
           const cell = node?.closest("td");
@@ -513,7 +519,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
       if (row.evidence === null) return EMPTY_VALUE;
       const label = row.isAttack ? t("problems.queue.attemptTotal", { count: formatNumber(row.evidence) }) : eventQuantity(row.evidence);
       return <button className="sli-ds-link" type="button" aria-label={label} title={label}
-        onClick={(event) => { event.stopPropagation(); if (row.guessGroup && row.cohort) openRow(row); else select(row.id, true, row.guessMember); }}>{formatNumber(row.evidence)}</button>;
+        onClick={(event) => { event.stopPropagation(); openRow(row, true); }}>{formatNumber(row.evidence)}</button>;
     } },
     { key: "state", label: t("problems.queue.status"), width: "8%", render: (row) => stateName(row.state) },
     { key: "owner", label: t("problems.queue.owner"), width: "10.5%", value: (row) => row.assignee },
@@ -597,8 +603,8 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
       canAssign={showAssignment} canEvidence={!active.fileEpisode && typeof definition.detail === "object" && definition.detail.query_available !== false}
       showEvents={showEvents}
       canHistory={!definition.access?.hidden_categories?.some((category) => category === "raw_evidence" || category === "identity_basic")}
-      onClose={() => select(null)} previous={position > 0 ? () => select(visibleRows[position - 1].id, false, visibleRows[position - 1].guessMember) : undefined}
-      next={position >= 0 && position < visibleRows.length - 1 ? () => select(visibleRows[position + 1].id, false, visibleRows[position + 1].guessMember) : undefined}
+      onClose={() => select(null)} previous={position > 0 ? () => select(detailRows[position - 1].id, false, detailRows[position - 1].isMember) : undefined}
+      next={position >= 0 && position < detailRows.length - 1 ? () => select(detailRows[position + 1].id, false, detailRows[position + 1].isMember) : undefined}
       onChange={(kind, choose) => decide(kind, [active.id], choose, groupedDetails ? [active] : [])}/>;
   }
 
@@ -653,7 +659,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
       </> : <>
       <div ref={queueTable} data-problems-queue-table><DataTable caption={title}
         columns={availableColumns.map((column) => ({ ...column, hiddenByDefault: ["select", "title"].includes(column.key) ? undefined : false }))}
-        rows={visibleRows} rowKey={(row) => row.guessMember ? `member-${row.id}` : String(row.id)} preferenceKey={definition.key} columnsControlTarget={tableSettingsTarget}
+        rows={visibleRows} rowKey={(row) => row.isMember ? `member-${row.id}` : String(row.id)} preferenceKey={definition.key} columnsControlTarget={tableSettingsTarget}
         settingsLabel={t("problems.queue.tableSettings")} density="compact" densityOptions={["compact", "standard"]}
         onRowClick={openRow} selectedKey={selected === null ? null : String(selected)} showFooter={false}
         sort={sort} onSort={(field) => {
@@ -662,7 +668,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
           clearRows();
         }}
         afterRow={representative ? (row) => {
-          if (row === representative && !expandedRows.length && !members.hasNextPage)
+          if (row === representative && expandedRows.length <= 1 && !members.hasNextPage)
             return <ExpandedEvidence id={row.id} domain={domain} zone={timeZone} openEntity={openEntity} members={members.data?.pages[0]} failed={members.isError} retry={() => void members.refetch()}/>;
           if (row === (expandedRows.at(-1) ?? representative) && members.hasNextPage)
             return <Button disabled={members.isFetchingNextPage} onClick={() => void members.fetchNextPage()}>{t(members.isFetchNextPageError ? "state.retry" : "table.loadMore")}</Button>;
