@@ -406,7 +406,8 @@ def test_kit_installer_matches_the_packaged_source(tmp_path):
                                       'fresh_native', 'fresh_newer_glibc', 'fresh_older_glibc', 'upgrade_newer_glibc',
                                       'upgrade_space_ok', 'upgrade_space_shortfall',
                                       'upgrade_setup_failure', 'upgrade_purge_failure', 'upgrade_apt_failure',
-                                      'upgrade_prepare_failure'])
+                                      'upgrade_prepare_failure', 'stage_keep_newer', 'stage_older', 'stage_candidate',
+                                      'stage_downgrade', 'stage_below_floor', 'stage_tampered'])
 def test_install_helper_uses_the_verified_package_set(tmp_path, scenario):
     source = kit.ROOT / 'deploy/linux/install-beta-kit'
     assert source.is_file(), 'The Debian beta kit needs a standalone install helper'
@@ -414,7 +415,8 @@ def test_install_helper_uses_the_verified_package_set(tmp_path, scenario):
     extracted.mkdir()
     script = extracted / source.name
     script.write_text(source.read_text(encoding='utf-8'), encoding='utf-8', newline='\n')
-    native = scenario.startswith(('fresh_', 'upgrade_'))
+    stage_only = scenario.startswith('stage_')
+    native = scenario.startswith(('fresh_', 'upgrade_')) or stage_only
     deb = extracted / ('sli_1.0-1~deb13_amd64.deb' if native else 'sli-example_1.0~deb13_amd64.deb')
     deb.write_bytes(b'synthetic package')
     manifest = extracted / 'manifest.json'
@@ -437,16 +439,18 @@ def test_install_helper_uses_the_verified_package_set(tmp_path, scenario):
         vendor = extracted / 'tzdata_2026c_all.deb'
         vendor.write_bytes(b'verified vendor package')
         lines.append(f'{kit.sha256(vendor)}  {vendor.name}\n')
-    elif scenario.endswith('_glibc'):
-        glibc = [(name, arch) for name, arch in (('libc6', 'amd64'), ('libc-bin', 'amd64'),
-                                                 ('libc-l10n', 'all'), ('locales', 'all'))]
-        for name, arch in glibc:
-            vendor = extracted / f'{name}_2.41-12+deb13u4_{arch}.deb'
+    elif scenario.endswith('_glibc') or (stage_only and scenario != 'stage_tampered'):
+        vendor_packages = [(name, '2.41-12+deb13u4', arch) for name, arch in (
+            ('libc6', 'amd64'), ('libc-bin', 'amd64'), ('libc-l10n', 'all'), ('locales', 'all'))]
+        if stage_only:
+            vendor_packages += [(name, '3.5.7-1~deb13u3', 'amd64') for name in ('openssl', 'libssl3t64')]
+        for name, version, arch in vendor_packages:
+            vendor = extracted / f'{name}_{version}_{arch}.deb'
             vendor.write_bytes(b'verified vendor package')
             lines.append(f'{kit.sha256(vendor)}  {vendor.name}\n')
     elif scenario == 'unlisted':
         (extracted / 'unlisted.deb').write_bytes(b'not authorized')
-    elif scenario == 'tampered':
+    elif scenario in {'tampered', 'stage_tampered'}:
         deb.write_bytes(b'changed package')
     elif scenario == 'invalid_name':
         lines.append(f'{kit.sha256(deb)}  ../{deb.name}\n')
@@ -475,6 +479,12 @@ elif [[ " $* " == *' install-kit-upgrade '* ]]; then
         echo 'Retry with bash ./install-beta-kit' >&2
         exit 1
     fi
+elif [[ " $* " == *' apt-get --simulate '* ]]; then
+    if [[ $SCENARIO == stage_downgrade ]]; then
+        echo 'Inst libc6 [2.41-12+deb13u6] (2.41-12+deb13u5 Debian:13/stable [amd64])'
+    elif [[ $SCENARIO == stage_below_floor ]]; then
+        echo 'Inst openssl:amd64 (3.5.7-1~deb13u2 Debian:13/stable [amd64])'
+    fi
 elif [[ " $* " == *' apt-get '* && " $* " == *' install '* ]]; then
     rm -f -- "$RUNNING"
     if [[ $SCENARIO == apt_failure || $SCENARIO == upgrade_apt_failure ]]; then exit 1; fi
@@ -492,12 +502,12 @@ fi
     dpkg_deb = bin_dir / 'dpkg-deb'
     dpkg_deb.write_text('''#!/usr/bin/env bash
 if [[ $1 == --extract ]]; then mkdir -p -- "$3/usr/lib/sli"; exit; fi
-if [[ $2 == ./libc* || $2 == ./locales* ]]; then
-    file=${2#./}
+if [[ $2 == ./libc* || $2 == ./locales* || $2 == ./openssl* || $2 == ./libssl* ]]; then
+    IFS=_ read -r name version arch <<< "${2#./}"
     case $3 in
-        Package) echo "${file%%_*}";;
-        Version) echo '2.41-12+deb13u4';;
-        Architecture) arch=${file##*_}; echo "${arch%.deb}";;
+        Package) echo "$name";;
+        Version) echo "$version";;
+        Architecture) echo "${arch%.deb}";;
     esac
     exit
 fi
@@ -519,31 +529,63 @@ if [[ $3 == sli-host && $SCENARIO == upgrade_* ]]; then echo installed
 elif [[ $3 == tzdata ]]; then echo 'installed 2026e'
 elif [[ $SCENARIO == upgrade_newer_glibc && ( $3 == libc* || $3 == locales ) ]]; then
     echo 'installed 2.41-12+deb13u4'
+elif [[ $SCENARIO == stage_keep_newer || $SCENARIO == stage_downgrade ]]; then
+    case $3 in
+        libc*|locales) echo 'installed 2.41-12+deb13u6';;
+        openssl:*|libssl*) echo 'installed 3.5.7-1~deb13u4';;
+        *) exit 1;;
+    esac
+elif [[ $SCENARIO == stage_older || $SCENARIO == stage_candidate ]]; then
+    case $3 in
+        libc*|locales) echo 'installed 2.41-12+deb13u3';;
+        openssl:*|libssl*) echo 'installed 3.5.7-1~deb13u2';;
+        *) exit 1;;
+    esac
 else exit 1
 fi
 """, encoding='utf-8', newline='\n')
     dpkg = bin_dir / 'dpkg'
     dpkg.write_text('''#!/usr/bin/env bash
-[[ $* == "--compare-versions 2026e gt 2026c" || $* == "--compare-versions 2.41-12+deb13u6 gt 2.41-12+deb13u4" ]]
+test "$1" = --compare-versions || exit 2
+# The fixture versions differ only by their final character.
+case $3 in
+    gt) [[ $2 > $4 ]];;
+    lt) [[ $2 < $4 ]];;
+    *) exit 2;;
+esac
 ''', encoding='utf-8', newline='\n')
     apt_cache = bin_dir / 'apt-cache'
     apt_cache.write_text('''#!/usr/bin/env bash
 set -eu
 test "$1" = policy
 grep -Fxq 'apt-get update' "$APT_CALLS"
-if [[ $SCENARIO == *_newer_glibc ]]; then
-    echo '  Candidate: 2.41-12+deb13u6'
+if [[ $SCENARIO == *_newer_glibc || $SCENARIO == stage_candidate ]]; then
+    case $2 in
+        openssl:*|libssl*) echo '  Candidate: 3.5.7-1~deb13u4';;
+        *) echo '  Candidate: 2.41-12+deb13u6';;
+    esac
 else
-    echo '  Candidate: 2.41-12+deb13u3'
+    case $2 in
+        openssl:*|libssl*) echo '  Candidate: 3.5.7-1~deb13u2';;
+        *) echo '  Candidate: 2.41-12+deb13u3';;
+    esac
 fi
 ''', encoding='utf-8', newline='\n')
     for stub in (dpkg_deb, query, dpkg, apt_cache):
         stub.chmod(0o755)
     env = dict(os.environ, PATH=f'{bin_dir}{os.pathsep}{os.environ["PATH"]}', APT_CALLS=str(apt_calls),
                SCENARIO=scenario, RUNNING=str(running))
-    run = subprocess.run(['bash', './install-beta-kit', '--port', '9443'],
+    options = ['--stage-only'] if stage_only else ['--port', '9443']
+    run = subprocess.run(['bash', './install-beta-kit', *options],
                          cwd=extracted, env=env, capture_output=True, text=True)
-    if scenario == 'upgrade_space_shortfall':
+    if scenario in {'stage_downgrade', 'stage_below_floor'}:
+        assert run.returncode == 1
+        detail = ('libc6 2.41-12+deb13u5 (installed version 2.41-12+deb13u6)' if scenario == 'stage_downgrade'
+                  else 'openssl:amd64 3.5.7-1~deb13u2 (kit minimum 3.5.7-1~deb13u3)')
+        assert run.stderr.splitlines() == [f'SLI beta kit: Cannot stage {detail}']
+        calls = apt_calls.read_text(encoding='utf-8').splitlines()
+        assert len(calls) == 2 and 'apt-get --simulate' in calls[-1]
+    elif scenario == 'upgrade_space_shortfall':
         assert run.returncode != 0
         assert 'native_upgrade_insufficient_space' in run.stderr
         assert 'required=3000 bytes free=2000 bytes' in run.stderr
@@ -553,7 +595,8 @@ fi
         assert calls[0].endswith(f' check-package-space 1.0-1~deb13 ./{releases[0].name}')
     elif scenario in {'valid', 'newer_vendor', 'fresh_native', 'fresh_newer_glibc', 'fresh_older_glibc',
                       'upgrade_newer_glibc', 'upgrade_space_ok',
-                      'upgrade_setup_failure', 'upgrade_purge_failure'}:
+                      'upgrade_setup_failure', 'upgrade_purge_failure',
+                      'stage_keep_newer', 'stage_older', 'stage_candidate'}:
         assert run.returncode == (1 if scenario == 'upgrade_setup_failure' else 0), run.stderr
         if scenario == 'newer_vendor':
             assert 'Keeping tzdata 2026e' in run.stdout
@@ -570,13 +613,17 @@ fi
             expected_packages += ''.join(f' ./{package.name}' for package in (host, hold, dotnet, *releases))
             cached = ' '.join(f'./{package.name}' for package in (deb, host, hold, dotnet))
             cache_call = [f'install -m 0644 -t /var/cache/apt/archives -- {cached}']
-        if scenario.endswith('_glibc'):
-            for name, arch in glibc:
-                if scenario.endswith('_newer_glibc'):
+        if scenario == 'stage_keep_newer':
+            assert 'Keeping libc6:amd64 2.41-12+deb13u6' in run.stdout
+            assert 'Keeping openssl:amd64 3.5.7-1~deb13u4' in run.stdout
+        elif scenario.endswith('_glibc') or stage_only:
+            for name, version, arch in vendor_packages:
+                if scenario.endswith('_newer_glibc') or scenario == 'stage_candidate':
                     query_name = name if arch == 'all' else f'{name}:{arch}'
-                    expected_packages += f' {query_name}=2.41-12+deb13u6'
+                    candidate = '3.5.7-1~deb13u4' if name in {'openssl', 'libssl3t64'} else '2.41-12+deb13u6'
+                    expected_packages += f' {query_name}={candidate}'
                 else:
-                    expected_packages += f' ./{name}_2.41-12+deb13u4_{arch}.deb'
+                    expected_packages += f' ./{name}_{version}_{arch}.deb'
         if scenario.startswith('upgrade_'):
             assert calls[1].endswith(f' install-kit-upgrade 1.0-1~deb13 ./{releases[0].name} {expected_packages}')
             install_call = calls[1]
@@ -584,7 +631,13 @@ fi
             install_call = ('env DEBIAN_FRONTEND=noninteractive apt-get --assume-yes '
                             '-o APT::Get::allow-Downgrades=false -o Dpkg::Options::=--force-confdef '
                             f'-o Dpkg::Options::=--force-confold install --no-remove --fix-broken {expected_packages}')
-        assert calls == ['apt-get update', install_call] + cache_call + ['/usr/sbin/sli-setup --port 9443']
+        expected_calls = ['apt-get update']
+        if stage_only:
+            expected_calls.append(install_call.replace('--assume-yes', '--simulate'))
+        expected_calls += [install_call] + cache_call
+        if not stage_only:
+            expected_calls.append('/usr/sbin/sli-setup --port 9443')
+        assert calls == expected_calls
     elif scenario in {'upgrade_apt_failure', 'upgrade_prepare_failure'}:
         assert run.returncode == 1
         assert running.is_file()
@@ -598,12 +651,15 @@ fi
     else:
         assert run.returncode != 0
         assert 'SLI beta kit:' in run.stderr
+        if scenario == 'stage_tampered':
+            assert 'SHA-256 verification failed' in run.stderr
         assert not apt_calls.exists()
 
 
 @pytest.mark.skipif(not all(shutil.which(name) for name in ('apt-get', 'dpkg-deb', 'bash')),
                     reason='Debian package planning tools required')
-def test_install_plan_keeps_newer_system_packages_and_installs_pinned_dependencies(tmp_path):
+@pytest.mark.parametrize('options', [[], ['--stage-only']])
+def test_install_plan_keeps_newer_system_packages_and_installs_pinned_dependencies(tmp_path, options):
     extracted = tmp_path / 'kit'
     extracted.mkdir()
     script = extracted / 'install-beta-kit'
@@ -652,7 +708,7 @@ exec "$REAL_APT" -s -o Dir::State::status="$FIXTURE_ADMIN/status" -o Dir::State=
     env = dict(os.environ, PATH=f'{bin_dir}{os.pathsep}{os.environ["PATH"]}', FIXTURE_ADMIN=str(admin),
                REAL_QUERY=shutil.which('dpkg-query'), REAL_APT=shutil.which('apt-get'))
 
-    result = subprocess.run(['bash', script], env=env, capture_output=True, text=True)
+    result = subprocess.run(['bash', script, *options], env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr + result.stdout
     assert 'Keeping tzdata 2026e-1' in result.stdout
     assert 'Keeping libfixture1:amd64 3:0.9-1' in result.stdout

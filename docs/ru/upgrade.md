@@ -159,10 +159,10 @@ sudo journalctl -u sli-backup-drill.service -f
 ссылок. Незавершённое восстановление повторяйте с тем же набором.
 
 На чистом сервере [проверьте и распакуйте архив того же комплекта](install.md#скачайте-и-проверьте-архив).
-Из распакованного комплекта установите только пакеты.
+Из каталога распакованного комплекта подготовьте пакеты для `sli-restore`.
 
 ```sh
-sha256sum --check --strict SHA256SUMS && sudo apt-get update && sudo apt-get install --no-remove ./*.deb
+bash ./install-beta-kit --stage-only
 ```
 
 Перенесите на новый сервер весь каталог, включая `manifest.json`. Сохраните

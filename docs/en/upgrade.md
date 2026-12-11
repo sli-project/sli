@@ -156,10 +156,10 @@ links and directories with no symlinks. Retry an unfinished restore with the
 same set.
 
 On a clean replacement server, [verify and unpack the exact archive](install.md#download-and-verify-the-archive).
-Stage only the packages from the unpacked kit directory.
+From the unpacked kit directory, stage the packages for `sli-restore`.
 
 ```sh
-sha256sum --check --strict SHA256SUMS && sudo apt-get update && sudo apt-get install --no-remove ./*.deb
+bash ./install-beta-kit --stage-only
 ```
 
 Copy the complete backup directory, including `manifest.json`, to the replacement
