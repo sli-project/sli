@@ -31,7 +31,7 @@
   overflow-wrap: anywhere;
 }
 
-[data-problems-queue-table] td > .sli-ds-button + a[data-problem-link] {
+[data-problems-queue-table] td > .sli-ds-button + .sli-ds-link[aria-expanded] {
   margin-inline-start: var(--sli-space-1);
 }
 

@@ -33,10 +33,10 @@ const page = (items: ReportResultDto["items"], total = items.length): ReportResu
 
 const problem = {
   id: 41, rule_code: "semantic.qw.password-spray", title_text: "Password spray", severity: "high", status: "new", entity_text: "operator.one", actor_text: "192.0.2.28",
-  problem_cohort: '["finding",41]', occurrence_count: 2, evidence_total: 64, last_seen_utc: "2026-11-22T11:52:43Z",
+  occurrence_count: 2, evidence_total: 64, last_seen_utc: "2026-11-22T11:52:43Z",
   queue_attack: { accounts: ["operator.one", "operator.two"], addresses: ["192.0.2.28"], account_count: 12, event_count: 64 },
 };
-const second = { ...problem, id: 42, rule_code: "synthetic", problem_cohort: "", title_text: "Repeated sign-in failures", occurrence_count: 1, queue_attack: null };
+const second = { ...problem, id: 42, rule_code: "synthetic", title_text: "Repeated sign-in failures", occurrence_count: 1, queue_attack: null };
 const third = { ...second, id: 43, status: "active", title_text: "Audit policy changed" };
 const evidence = { event_id: 4625, event_db_id: 712, event_record_id: 120519, evidence_id: 712, channel: "Security", hostname: "example-dc", time_created_utc: "2026-11-22T11:52:43Z" };
 
@@ -55,15 +55,15 @@ afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); });
 
 function renderQueue(data = (params: URLSearchParams) => {
   if (params.has("id")) return page([{ ...(params.get("id") === "43" ? third : problem), queue_participant: "operator.one" }]);
-  if (params.has("cohort") || params.get("fold") === "false") return page([problem, second]);
+  if (params.get("fold") === "false") return page([problem, second]);
   return page(params.get("queue_view") === "active" ? [third] : [problem, third]);
-}) {
+}, initialSearch = "domain=7") {
   vi.spyOn(api, "reportV2Definition").mockResolvedValue(definition);
   vi.spyOn(api, "riskResponsibles").mockResolvedValue({ items: [{ id: 8, username: "reviewer" }] });
   vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([evidence]));
   const reads = vi.spyOn(api, "reportV2Data").mockImplementation(async (_, params) => data(params));
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-  render(<QueryClientProvider client={client}><OverlayProvider><ReportRenderer reportKey={key} initialSearch="domain=7"/></OverlayProvider></QueryClientProvider>);
+  render(<QueryClientProvider client={client}><OverlayProvider><ReportRenderer reportKey={key} initialSearch={initialSearch}/></OverlayProvider></QueryClientProvider>);
   return reads;
 }
 
@@ -80,17 +80,14 @@ it("keeps the problem link and its complete details in one cell", async () => {
   expect(within(screen.getByRole("table")).getAllByRole("row")).toHaveLength(2);
 });
 
-it("expands repeat rows in place and opens exact evidence", async () => {
+it("opens a row without a cohort directly and shows its exact evidence", async () => {
   const user = userEvent.setup();
-  renderQueue();
+  const reads = renderQueue();
   const attack = await screen.findByRole("link", { name: "Password spray" });
-  await user.click(screen.getByRole("button", { name: "Expand repeats for #41" }));
-  await screen.findByRole("link", { name: /Repeated sign-in failures/ });
-  await user.click(screen.getByRole("button", { name: "Collapse repeats for #41" }));
-  expect(screen.queryByRole("link", { name: /Repeated sign-in failures/ })).toBeNull();
   await user.click(attack);
   const panel = await problemPage("Password spray · 192.0.2.28 · 12 accounts · 64 attempts");
   expect(await within(panel).findByText("Failed logon · 4625")).toBeTruthy();
+  expect(reads.mock.calls.some(([, params]) => params.has("cohort"))).toBe(false);
   expect(within(panel).queryByText("120519")).toBeNull();
   await user.click(within(panel).getByRole("button", { name: "Failed logon · 4625" }));
   expect(within(panel).getByText("Security")).toBeTruthy();
@@ -105,23 +102,51 @@ it("expands repeat rows in place and opens exact evidence", async () => {
   await user.click(screen.getByRole("button", { name: "Close problem" }));
 });
 
+it.each(["array", "string"])("expands a non-address group by row and title with a cohort as %s", async (format) => {
+  const user = userEvent.setup();
+  const cohort = ["rule-entity", "synthetic", "a".repeat(64), "b".repeat(64)];
+  const group = { ...second, problem_cohort: format === "string" ? JSON.stringify(cohort) : cohort, occurrence_count: 2 };
+  const other = { ...second, id: 44, title_text: "Another sign-in problem" };
+  const reads = renderQueue((params) => params.has("cohort") ? page([second, other]) : page([group]));
+  const title = await screen.findByRole("button", { name: group.title_text });
+  await user.click(within(title.closest("tr")!).getByText("operator.one"));
+  await screen.findByRole("link", { name: other.title_text });
+  expect(reads.mock.calls.find(([, params]) => params.has("cohort"))?.[1].get("cohort")).toBe(JSON.stringify(cohort));
+  await user.click(title);
+  expect(title.getAttribute("aria-expanded")).toBe("false");
+  expect(screen.queryByRole("link", { name: other.title_text })).toBeNull();
+});
+
+it("opens a row with an empty cohort directly", async () => {
+  const reads = renderQueue(() => page([{ ...problem, problem_cohort: [] }]));
+  await userEvent.click(await screen.findByRole("link", { name: "Password spray" }));
+  await problemPage("Password spray · 192.0.2.28 · 12 accounts · 64 attempts");
+  expect(reads.mock.calls.some(([, params]) => params.has("cohort"))).toBe(false);
+});
+
 it("opens all password guessing members and applies a group assignment across pages", async () => {
   const user = userEvent.setup();
   const decide = vi.spyOn(api, "decideProblems").mockResolvedValue({ status: "ok", changed: 3 });
   const title = "Password guessing from 192.0.2.28: 3 accounts";
   const group = {
     ...problem, rule_code: "semantic.qw.password-brute-force", title_text: title, occurrence_count: 3,
-    problem_cohort: JSON.stringify(["password-guess-address", "a".repeat(64)]),
+    problem_cohort: ["password-guess-address", "a".repeat(64)],
     queue_attack: { ...problem.queue_attack, guess_address_group: true, account_count: 3, event_count: 66 },
   };
   const member = (id: number, account: string, attempts: number) => ({
-    ...group, id, problem_cohort: "", occurrence_count: attempts,
+    ...group, id, problem_cohort: [], occurrence_count: attempts,
     queue_attack: { ...group.queue_attack, guess_address_group: false, accounts: [account], account_count: 1, event_count: attempts },
   });
   const one = member(41, "fixture-one", 21), two = member(42, "fixture-two", 22), three = member(43, "fixture-three", 23);
-  renderQueue((params) => !params.has("cohort") ? page([group]) : params.get("cursor")
-    ? page([three], 3) : { ...page([one, two], 3), has_more: true, next_cursor: "members-next" });
-  await user.click(await screen.findByRole("link", { name: title }));
+  const reads = renderQueue((params) => {
+    if (params.has("id")) return page([one, two, three].filter(({ id }) => String(id) === params.get("id")));
+    if (!params.has("cohort")) return page([group]);
+    return params.get("cursor") ? page([three], 3)
+      : { ...page([one, two], 3), has_more: true, next_cursor: "members-next" };
+  });
+  const groupTitle = await screen.findByRole("button", { name: title });
+  groupTitle.focus();
+  await user.keyboard("{Enter}");
   expect(await screen.findByText("fixture-one")).toBeTruthy();
   expect(screen.getByText("fixture-two")).toBeTruthy();
   await user.click(screen.getByRole("button", { name: "Show more" }));
@@ -136,6 +161,11 @@ it("opens all password guessing members and applies a group assignment across pa
   await waitFor(() => expect(decide).toHaveBeenCalledWith({
     ids: [41], assignee_id: 8, password_guess_groups: { "41": [41, 42, 43] },
   }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Assign" })).toBeNull());
+  await user.click(screen.getByText("fixture-one"));
+  await problemPage(/· fixture-one$/);
+  await waitFor(() => expect(reads.mock.calls.some(([, params]) => params.get("id") === "41" && !params.has("fold"))).toBe(true));
+  expect(new URLSearchParams(window.location.search).get("group")).toBeNull();
 });
 
 it("keeps the grouping switch with the queue filters and restores it from the URL", async () => {
@@ -277,13 +307,10 @@ it("focuses Events when the count opens a card and hides an entirely missing sou
 });
 
 it("keeps a loaded card usable when the grouped detail request fails", async () => {
-  const user = userEvent.setup();
-  const reads = renderQueue(() => page([problem]));
-  reads.mockImplementation(async (_, params) => {
+  const reads = renderQueue((params) => {
     if (params.get("id") && params.get("fold") === "true") throw new ApiResponseError(500);
     return page([problem]);
-  });
-  await user.click(await screen.findByRole("link", { name: "Password spray" }));
+  }, "domain=7&problem=41&group=1");
   await screen.findByRole("table", { name: "Events" });
   await waitFor(() => expect(reads.mock.calls.some(([, params]) => params.has("id") && !params.has("fold"))).toBe(true));
   expect(screen.queryByText(t("problems.queue.detailsFailed"))).toBeNull();
