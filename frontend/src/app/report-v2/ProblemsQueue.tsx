@@ -642,7 +642,6 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
       }}}
       state={denied ? "denied" : list.isLoading ? "loading" : error ? "error" : "ok"}
       busy={list.isFetching && !list.isLoading} stateView={denied ? <ReportDenied reportKey={definition.key} reason={startScreen && domain ? t("home.domainDenied") : undefined}/> : error ? <StateView state="error" detail={t("problems.queue.loadFailed")} onRetry={() => void list.refetch()}/> : undefined}
-      compactOverview={startScreen && Boolean(trend.data) && !visibility.hidden && !home.onboarding}
       metrics={startScreen && <>
         {home.onboarding}
         <ProblemsTrend data={trend.data} zone={timeZone} hidden={visibility.hidden} toggle={visibility.toggle}
