@@ -907,6 +907,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       : independentUsers && state === "empty" ? <p>{t(usersEmpty)}</p>
       : eventListFailure ? <EventListError reportKey={definition.key} onRetry={() => void data.refetch()}/>
       : domainEvents && state === "empty" ? domainEventsEmpty
+      : domainEvents && state === "not_collected" ? <p role="status"><a href="/app/agents">{t("plugins.next.connect_domain_controller")}</a></p>
       : computersScreen && state === "empty" && computerEmptyView ? computerEmptyView
       : computerLogons && state === "not_collected" ? <ComputerLogonsEmpty state={state}/>
       : (domainEvents || problemQueue || infrastructure || computersScreen || independentUsers) && ["partial", "stale", "processing", "not_collected"].includes(state) ? <></>

@@ -235,14 +235,24 @@ it("opens the server-filtered computer list for the count instead of the full in
   expect(requests.at(-1)?.get("domain") ?? requests.at(-1)?.get("domain_id")).toBe("8");
 });
 
-it("hides zero-count checks and checks without an assessment", () => {
+it.each([
+  ["en", "No computers need review"],
+  ["ru", "Нет компьютеров, требующих проверки"],
+] as const)("shows the checks empty phrase without a review list (%s)", async (locale, message) => {
+  setLocale(locale);
+  respond = () => page({ coverage: { affected_objects: 0, not_evaluated_count: 0 },
+    items: [{ ...check, total: 0 }, { ...check, id: "low", key: "low", severity: "low", total: 0 }] });
+  const { container } = show();
+  expect((await screen.findByText(message)).getAttribute("role")).toBe("status");
+  expect(container.querySelector(".sli-ds-review-list")).toBeNull();
+});
+
+it("hides checks without an assessment and keeps the result unknown", () => {
   const client = new QueryClient();
-  const { rerender, container } = render(<QueryClientProvider client={client}><ComputerChecks result={page({ coverage: { not_evaluated_count: 0 }, items: [{ ...check, total: 0, is_lower_bound: false }, { ...check, id: "low", key: "low", severity: "low", total: 0, is_lower_bound: false }] })} onSelect={vi.fn()} params="domain=8"/></QueryClientProvider>);
+  const { container } = render(<QueryClientProvider client={client}><ComputerChecks result={page({ items: [{ ...check, total: null }] })} onSelect={vi.fn()} params="domain=8"/></QueryClientProvider>);
   expect(screen.queryByText(check.title)).toBeNull();
-  expect(container.querySelector("[role='status']")).toBeNull();
-  expect(container.querySelector("details[open]")).toBeNull();
-  rerender(<QueryClientProvider client={client}><ComputerChecks result={page({ items: [{ ...check, total: null }] })} onSelect={vi.fn()} params="domain=8"/></QueryClientProvider>);
-  expect(container.querySelector(".sli-ds-review-list__item")).toBeNull();
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(container.querySelector(".sli-ds-review-list")).toBeNull();
   expect(computerRole("unknown")).toBe("—");
 });
 

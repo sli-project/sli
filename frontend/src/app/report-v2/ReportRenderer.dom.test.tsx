@@ -278,6 +278,10 @@ it.each((["ru", "en"] as const).flatMap(locale =>
     await waitFor(() => expect(container.querySelector(".sli-ds-report")?.getAttribute("data-state"))
       .toBe(state === "not_collected" ? "partial" : state));
     expect(screen.queryAllByText(t("reports.domain_events.empty"))).toHaveLength(state === "ok" || state === "empty" ? 1 : 0);
+    const collectionAction = state === "not_collected"
+      ? await screen.findByRole("link", { name: t("plugins.next.connect_domain_controller") })
+      : screen.queryByRole("link", { name: t("plugins.next.connect_domain_controller") });
+    expect(collectionAction?.getAttribute("href") ?? null).toBe(state === "not_collected" ? "/app/agents" : null);
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByRole("button", { name: t("state.retry") })).toBeNull();
     expect(container.querySelector('[data-state="error"]')).toBeNull();

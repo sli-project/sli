@@ -111,6 +111,11 @@ export function ComputerChecks({ result, onSelect, params, entityHref }: {
   const { formatDateTime } = useDateFormatters();
   const checks = (result?.items ?? []).filter((row) => row.section !== "not_evaluated").map(checkModel)
     .filter((check) => check.total !== 0 && (check.status !== null || check.total !== null || check.newCount !== null));
+  if (!checks.length) {
+    const noFindings = result && (result.state === "ok" || result.state === "empty"
+      || (result.state === "partial" || result.state === "stale") && result.coverage.affected_objects === 0);
+    return noFindings ? <p role="status">{t("reports.ad.computers.no_checks")}</p> : null;
+  }
   const item = (check: Check): ReviewItem => ({
     key: check.key, title: check.title, severity: check.severity,
     status: check.status ?? formatDateTime(check.observed ?? text(result?.coverage.observed_at_utc)),

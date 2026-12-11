@@ -122,7 +122,8 @@ public static class AdSecurity
         { bool success = (bits & 0x0020000000000000) != 0, failure = (bits & 0x0010000000000000) != 0; if (success != failure) return (success ? "success" : "failure", "audit_keywords"); }
         return ("unknown", null);
     }
-    public static JsonObject Compose(AdReportRequest request, IReadOnlyList<JsonObject> events, bool history, bool more, JsonObject categories)
+    public static JsonObject Compose(AdReportRequest request, IReadOnlyList<JsonObject> events, bool history, bool more, JsonObject categories,
+        bool securityStreamDelivering = false)
     {
         var items = new List<JsonObject>();
         foreach (var e in events)
@@ -178,7 +179,8 @@ public static class AdSecurity
         if (request.Filters.Text("changes_order") != "asc")
             items = items.OrderByDescending(r => r.Time("time_created_utc")).ThenByDescending(r => r.Int("event_db_id")).ThenByDescending(r => r.Text("summary_key"),StringComparer.Ordinal).ToList();
         if (items.Count > request.Limit || items.Count > 0 && !history) throw new AdInputException("security_events_collection_coverage_invalid");
-        string state = items.Count > 0 ? "available" : history ? "empty_unverified" : "not_collected";
+        string state = items.Count > 0 ? "available" : securityStreamDelivering ? "empty"
+            : history && request.Filters["changes_view"] is null ? "empty_unverified" : "not_collected";
         var payload = AdHistory.Base("security", request.Domain, request.Period!, request.Limit, false);
         payload["items"] = Array(items); payload["state"] = state; payload["has_more"] = more; payload["filters"] = request.Filters.DeepClone();
         payload["collection_coverage"] = Obj(new { state, history_event_present = history, source_completeness = "not_proven" }); payload["category_coverage"] = categories;
@@ -247,7 +249,9 @@ public static class AdSecurity
                 && row.Text("audit_delta_values") is {} deltas)
                 audit["observed_values"] = JsonNode.Parse(deltas);
         }
-        var result = Compose(request, rows.Where(r=>r["day"] is null).ToArray(), history, more, categories);
+        bool delivering = query.ChangeCounts && rows.Count == 0
+            && await AdReportStore.SecurityStreamDelivering(db, request.Domain, ct);
+        var result = Compose(request, rows.Where(r=>r["day"] is null).ToArray(), history, more, categories, delivering);
         if (counts is not null)
         {
             result["change_counts"] = new JsonObject(ChangeViews.Select(key =>
