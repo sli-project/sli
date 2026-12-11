@@ -8,7 +8,7 @@ import re
 import stat
 import sys
 import tempfile
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from deploy.linux import backup, native_backup as native, native_host as host, native_install as install
 from deploy.linux import native_runtime as runtime, native_upgrade as upgrade, operation_wait, restore_existing
@@ -138,6 +138,8 @@ def restore(source):
 def restore_verified(private, identifier, fresh):
     _, data, data_manifest = native.verify(private, identifier)
     native.require(set(data_manifest['components']) == {'postgres', 'files'}, 'native_restore_components_unsupported')
+    capture = datetime.fromisoformat(data_manifest['components']['postgres']['consistency_point']['snapshot_at_utc'])
+    native.require(capture.utcoffset() is not None, 'native_restore_capture_time_invalid')
     journal = pending('restore')
     if journal is not None:
         # Publishing installed.json can precede completion of a fresh restore.
@@ -199,7 +201,18 @@ def restore_verified(private, identifier, fresh):
             value['data_restored'] = True
             journal.write()
         accept(journal, release)
+    record_agent_restore(journal.path.name, capture)
     finish(journal, 'committed')
+
+
+def record_agent_restore(transaction, capture):
+    # Ingress is still fenced. Keep the original epoch if finish is retried.
+    with native.environment(native.settings()), backup.pg_passfile() as passfile, backup.pg_connect(passfile) as connection:
+        connection.execute('''
+            insert into public.sli_agent_restore_epochs(restore_id, captured_at)
+            values (%s, %s)
+            on conflict (restore_id) do nothing
+        ''', (UUID(transaction), capture))
 
 
 def prepare_host(journal, site):

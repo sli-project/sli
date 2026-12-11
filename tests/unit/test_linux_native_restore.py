@@ -41,7 +41,7 @@ def issuing_ca(material):
 
 
 @pytest.mark.parametrize('interrupted', [None, 'host', 'bootstrap', 'postgres', 'workers', 'files',
-                                        'migrate', 'pointer', 'receipt', 'recovery', 'accept', 'start', 'result'])
+                                        'migrate', 'pointer', 'receipt', 'recovery', 'accept', 'epoch', 'start', 'result'])
 def test_clean_restore_retries_in_order(tmp_path, monkeypatch, interrupted):
     release = tmp_path / 'releases' / 'beta1-aaaaaaaaaaaa'
     release.mkdir(parents=True)
@@ -61,10 +61,12 @@ def test_clean_restore_retries_in_order(tmp_path, monkeypatch, interrupted):
     (companion / 'site.toml').write_text('server_name = "example.test"\n')
     (companion / 'runtime.json').write_text('{}')
     (private / 'manifest.json').write_text('{}')
-    data_manifest = {'components': {'postgres': {}, 'files': {}}}
+    captured_at = '2026-11-30T22:20:00+00:00'
+    data_manifest = {'components': {'postgres': {'consistency_point': {'snapshot_at_utc': captured_at}}, 'files': {}}}
     roles = set()
     steps = []
     timestamps = set()
+    epochs = set()
 
     def step(name):
         steps.append(name)
@@ -103,7 +105,14 @@ def test_clean_restore_retries_in_order(tmp_path, monkeypatch, interrupted):
         assert installed.is_file() and 'migrate' in steps
         assert Path(restore.upgrade.os.readlink(current)) == release
         result = json.loads(next(transactions.glob('*/result.json')).read_text())
+        if result['status'] == 'committed':
+            assert len(epochs) == 1
         step('start' if result['status'] == 'committed' else 'accept')
+
+    def record_epoch(transaction, capture):
+        assert capture.isoformat() == captured_at
+        epochs.add(transaction)
+        step('epoch')
 
     monkeypatch.setattr(restore.install, 'STATE', state)
     monkeypatch.setattr(restore.install, 'CURRENT', current)
@@ -132,6 +141,7 @@ def test_clean_restore_retries_in_order(tmp_path, monkeypatch, interrupted):
     monkeypatch.setattr(restore.native, 'verify', lambda *args: ({}, private, data_manifest))
     monkeypatch.setattr(restore.native, 'configure', lambda: None)
     monkeypatch.setattr(restore, 'secret_material', lambda *args: {})
+    monkeypatch.setattr(restore, 'record_agent_restore', record_epoch)
     monkeypatch.setattr(restore.sli_secrets, 'tls_rollover_pending', lambda *args: False)
     monkeypatch.setattr(restore.restore_existing, 'restore_postgres', restore_postgres)
     monkeypatch.setattr(restore.restore_existing, 'restore_files', lambda *args, **kwargs: step('files'))
@@ -148,7 +158,7 @@ def test_clean_restore_retries_in_order(tmp_path, monkeypatch, interrupted):
     restore.restore_verified(private, private.name, not installed.exists())
 
     assert list(dict.fromkeys(steps)) == ['host', 'bootstrap', 'postgres', 'workers', 'files',
-                                         'migrate', 'pointer', 'receipt', 'recovery', 'accept', 'start', 'result']
+                                         'migrate', 'pointer', 'receipt', 'recovery', 'accept', 'epoch', 'start', 'result']
     assert steps.count('postgres') == (2 if interrupted == 'postgres' else 1)
     receipt = json.loads(installed.read_text())
     assert timestamps == {receipt.pop('installed_at_utc')}

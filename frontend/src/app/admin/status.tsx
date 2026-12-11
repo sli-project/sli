@@ -139,6 +139,17 @@ export function SystemStatusPage() {
         state: t("agents.identityConflict"), facts: [{ label: t("systemStatus.action"), value: t("agents.checkIdentity") }], action: canViewAgents ? agentLink(href) : null }] : []),
     ];
   });
+  for (const gap of health?.restore_gaps ?? []) {
+    const shortDate = { withYear: false, withTime: false };
+    const sameDay = formatDateTime(gap.captured_at, timeZone, shortDate) === formatDateTime(gap.restored_at, timeZone, shortDate);
+    const rangeTime = { withYear: false, timeOnly: sameDay };
+    agentIssues.push({ id: `${gap.agent_id}:restore-gap`, name: gap.name || t("agents.enrollmentReason.unknownComputer"),
+      checked: lastCheck, state: t("systemStatus.restoreGap", {
+        from: formatDateTime(gap.captured_at, timeZone, rangeTime),
+        to: formatDateTime(gap.restored_at, timeZone, rangeTime),
+        backup: formatDateTime(gap.captured_at, timeZone, { withYear: false }),
+      }) });
+  }
   for (const agent of health?.replaced_agents ?? []) {
     const state = agent.certificate_reissue_required ? t("agents.certificateReissueRequired", { name: agent.name })
       : agent.replacement_version ? t("agents.replacedByVersion", { version: agent.replacement_version }) : t("agents.replaced");

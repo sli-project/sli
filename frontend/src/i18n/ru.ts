@@ -1566,6 +1566,7 @@ export const ru = {
   "systemStatus.dataGap.gpo": "Пропуск в сборе групповых политик",
   "systemStatus.fileAudit": "Файловый аудит",
   "systemStatus.skippedPackets": "Пропущены пакеты {from}–{to} · {time}",
+  "systemStatus.restoreGap": "События с {from} по {to} не получены — сервер восстановлен из копии от {backup}",
   "systemStatus.securityLogFull": "Журнал Security заполнился. Часть событий аудита могла не записаться.",
   "systemStatus.securityLogEvents": "Заполнение журнала Security",
   "shell.adminNav.computers": "Агенты",

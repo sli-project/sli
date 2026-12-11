@@ -1232,6 +1232,7 @@ export type AgentCollectionCompleteness = {
 export type SystemStatusProblem = { row_key: string; title: "agent_offline" | "collection_failed" | "worker_failed" | "disk_full" | "disk_forecast"; subject: string };
 
 export type AgentCollectionHealth = {
+  restore_gaps?: Array<{ agent_id: string; name: string; captured_at: string; restored_at: string }>;
   status_problems?: SystemStatusProblem[] | null;
   connected_domain_controllers?: number;
   has_domain_controller_agent?: boolean;

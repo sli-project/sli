@@ -105,7 +105,7 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
         if (await ledger.PacketExistsAsync(envelope.PacketId,envelope.AgentId,ct)) return Reject("agent_packet_id_conflict");
         var age=now-Iso8601.ParseUtc(envelope.ObservedAtUtc);
         if (age < TimeSpan.FromMinutes(-5)) return Reject("agent_replay_window");
-        var previous=await ledger.LatestAsync(envelope,ct);
+        var (previous, tipReceivedAt)=await ledger.LatestAsync(envelope,ct);
         long lastSequence=previous?["sequence"]?.GetValue<long>() ?? 0;
         bool aheadOfTip = envelope.Sequence - 1 > lastSequence;
         bool pastReplayWindow = age > TimeSpan.FromDays(7);
@@ -286,10 +286,13 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
         string? observation=null;
         JsonObject? sequenceGap=null;
         bool confirmedUnavailable=false;
+        (DateTimeOffset CapturedAt, DateTimeOffset RestoredAt)? restore=null;
         if (aheadOfTip)
         {
             if (envelope.ModuleId == "sli.heartbeat" && (envelope.CursorAfter.Strategy != "record_id" || envelope.CursorAfter.Token != envelope.Sequence.ToString(System.Globalization.CultureInfo.InvariantCulture))) return Reject("agent_heartbeat_invalid");
-            var decision=await recovery.ObserveAsync(identity,envelope,previous,now,canResend,ct);
+            if (!pastReplayWindow && previous is not null && tipReceivedAt is { } receivedAt)
+                restore=await recovery.FindRestoreForTipAsync(receivedAt,ct);
+            var decision=await recovery.ObserveAsync(identity,envelope,previous,now,canResend,ct,restore is not null);
             observation=decision.Observation;
             if (!decision.Authorized)
             {
@@ -385,11 +388,12 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
             {
                 summary ??= new JsonObject();
                 summary["sequence_gap"]=sequenceGap.DeepClone();
+                if (restore is not null) summary["sequence_gap"]!["reason"]="restore";
                 summary["expiry_pending"]=false;
                 summary.Remove("sequence_resend");
                 await ledger.SaveSummaryAsync(envelope,summary,ct);
             }
-            await recovery.AcceptAsync(observation!,envelope,now,sequenceGap,confirmedUnavailable,ct);
+            await recovery.AcceptAsync(observation!,envelope,now,sequenceGap,confirmedUnavailable,ct,restore);
         }
         return receipt;
     }

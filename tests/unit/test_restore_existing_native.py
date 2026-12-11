@@ -1,6 +1,8 @@
 """File restore contracts on disposable trees, with POSIX ownership calls captured."""
 import hashlib
 import os
+import stat
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -94,6 +96,40 @@ def test_docker_restore_keeps_original_data_inventory(trees, monkeypatch):
     (source / "files/payload").write_bytes(b"restored")
     restore.restore_files(source, target, replace_existing=False)
     assert backup.content_inventory(target) == backup.content_inventory(source / "files")
+
+
+def test_backup_and_restore_protect_status_summary(trees, tmp_path, monkeypatch, native_file_permissions):
+    source, target = trees
+    live = tmp_path / 'live'
+    (live / '.status').mkdir(parents=True)
+    summary = live / '.status/summary.json'
+    summary.write_text('{}')
+    summary.chmod(0o644)  # Older installations can leave a public summary.
+    monkeypatch.setenv('SLI_BACKUP_FILES_ROOT', str(live))
+    monkeypatch.setenv('SLI_DEPLOYMENT_MODE', 'native')
+    monkeypatch.setattr(backup, 'backup_root', lambda: source)
+    if os.name == 'nt':
+        from deploy.linux import update_checkpoint
+        monkeypatch.setattr(update_checkpoint, 'snapshot', lambda *args, **kwargs: nullcontext((live, {})))
+    (source / 'files').rmdir()
+    modes = {}
+    open_file = os.open
+
+    def record_mode(path, flags, mode=0o777, **kwargs):
+        if not isinstance(path, int) and Path(path).name == 'summary.json' and flags & os.O_CREAT:
+            modes[Path(path)] = mode
+        return open_file(path, flags, mode, **kwargs)
+
+    monkeypatch.setattr(os, 'open', record_mode)
+    backup.backup_files(source / 'files')
+    restore.restore_files(source, target, replace_existing=False)
+
+    for root in (source / 'files', target):
+        copy = root / '.status/summary.json'
+        assert copy.read_text() == '{}'
+        assert modes[copy] == 0o600
+        if os.name == 'posix':
+            assert stat.S_IMODE(copy.stat().st_mode) == 0o600
 
 
 def test_service_state_alone_does_not_require_replacement(trees):

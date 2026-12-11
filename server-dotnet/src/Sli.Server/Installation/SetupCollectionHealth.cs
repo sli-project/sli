@@ -121,6 +121,7 @@ public static class SetupCollectionHealth
     public static JsonObject View(JsonArray agents, JsonArray streams, DateTimeOffset now, bool diagnosticsAvailable = true)
     {
         var items = new JsonArray();
+        var restoreGaps = new JsonArray();
         var connectedControllers = new HashSet<(string Kind, string Id)>();
         bool hasDomainControllerAgent = false;
         foreach (var agent in agents.OfType<JsonObject>())
@@ -230,21 +231,28 @@ public static class SetupCollectionHealth
                 ["eventlog_diagnostics"] = agent["eventlog_diagnostics"]?.DeepClone(),
                 ["href"] = "/app/agents?agent_id=" + T(agent["id"]) + "#agent-" + T(agent["id"]) });
             if (B(agent["password_domain_required"])) items[^1]!["password_domain_required"] = true;
-            if (agent["packet_expiry"]?[FileAuditPolicy.ModuleId]?["sequence_gap"] is JsonObject gap)
+            if (agent["packet_expiry"]?[FileAuditPolicy.ModuleId]?["sequence_gap"] is JsonObject gap && T(gap["reason"]) != "restore")
                 items[^1]!["file_audit_sequence_gap"] = new JsonObject {
                     ["from_sequence"] = gap["from_sequence"]?.DeepClone(), ["to_sequence"] = gap["to_sequence"]?.DeepClone(),
                     ["accepted_at"] = gap["accepted_at"]?.DeepClone(),
                 };
+            if (agent["restore_gap"] is JsonObject restored && Time(restored["captured_at"]) is { } capturedAt
+                && Time(restored["restored_at"]) is { } restoredAt && capturedAt <= restoredAt
+                && restoredAt <= now && now - restoredAt < TimeSpan.FromDays(14))
+                restoreGaps.Add(new JsonObject { ["agent_id"] = T(agent["id"]), ["name"] = name[..Math.Min(name.Length, 253)],
+                    ["captured_at"] = Iso(capturedAt), ["restored_at"] = Iso(restoredAt) });
         }
         var replaced=ConsolidateDcSources(items);
         var sorted = items.OfType<JsonObject>().OrderBy(a => string.Join('\0', Array(a["domains"]).Select(T)), StringComparer.Ordinal).ThenBy(a => T(a["name"]), StringComparer.Ordinal).ThenBy(a => T(a["id"]), StringComparer.Ordinal).ToArray();
         var active = sorted.Where(a => T(a["state"]) is not ("paused" or "disabled")).ToArray();
         string overallState = active.Any(a => T(a["state"]) == "error") ? "error" : active.Length > 0 && active.All(a => T(a["state"]) == "current") ? "current" : active.Length > 0 ? "partial" : "unknown";
-        return new() { ["state"] = overallState, ["items"] = new JsonArray(sorted.Select(a => a.DeepClone()).ToArray()),["replaced_agents"]=replaced, ["checked_at_utc"] = Iso(now),
+        var health = new JsonObject { ["state"] = overallState, ["items"] = new JsonArray(sorted.Select(a => a.DeepClone()).ToArray()),["replaced_agents"]=replaced, ["checked_at_utc"] = Iso(now),
             ["completeness"] = new JsonObject { ["state"] = sorted.Any(a => T(a["completeness"]?["state"]) == "known_gaps") ? "known_gaps" : "not_assessed" },
             ["connected_domain_controllers"] = connectedControllers.Count,
             ["has_domain_controller_agent"] = hasDomainControllerAgent,
             ["active_agents"] = active.Length, ["current_agents"] = active.Count(a => T(a["state"]) == "current") };
+        if (restoreGaps.Count != 0) health["restore_gaps"] = restoreGaps;
+        return health;
     }
     internal static JsonArray ConsolidateDcSources(JsonArray items)
     {

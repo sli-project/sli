@@ -1,11 +1,13 @@
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Sli.Agent.Protocol;
 using Sli.Server.Agents;
 using Sli.Server.Agents.Ingress;
+using Sli.Server.Infrastructure;
 using Sli.Server.InstallationSetup;
 using Xunit;
 
@@ -14,6 +16,112 @@ namespace Sli.Server.Tests.Agents;
 public sealed class AgentPacketServiceTests
 {
     private sealed class Clock(DateTimeOffset now) : TimeProvider { public override DateTimeOffset GetUtcNow() => now; }
+
+    [Fact]
+    public async Task RestoredDcResumesFromAnOlderTipAndPublishesOneTemporaryLossLine()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 577);
+        string migration = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/578_agent_restore_epoch.sql");
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+
+        var now = Iso8601.Truncate(DateTimeOffset.UtcNow);
+        var tipAt = now.AddHours(-2);
+        var agent = AdDcImportPerformanceTests.Agent;
+        var host = AdDcImportPerformanceTests.Host;
+        string source = AdDcImportPerformanceTests.Source;
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var signer = new EcdsaPacketSigner(key);
+        using var cert = new CertificateRequest("CN=dc.example.test", key, HashAlgorithmName.SHA256).CreateSelfSigned(now.AddDays(-1), now.AddDays(1));
+        string fingerprint = Convert.ToHexStringLower(SHA256.HashData(key.ExportSubjectPublicKeyInfo()));
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await AdDcImportPerformanceTests.SeedAsync(owner, fixture.Pg.Root, cert, ct, fingerprint);
+        await using var db = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await db.OpenAsync(ct);
+        var identity = new AgentIdentity(agent, host, fingerprint, "active");
+        var clock = new Clock(now);
+        var service = new AgentPacketService(clock, new AgentInboxLimits(4096,268435456,32768,2147483648,65536,4294967296,17179869184),
+            new AgentIngressDiagnostics(fixture.Pg.Root, NullLogger<AgentIngressDiagnostics>.Instance, clock));
+
+        SignedPacket Packet(long sequence, int record, DateTimeOffset observed) => Packets.Make(signer, agent.ToString("D"), sequence,
+            AgentPacketReportPostgresTests.CaptureSample(observed, source, host, record), observed);
+        async Task<JsonObject> Receive(SignedPacket packet)
+        {
+            await using var tx = await db.BeginTransactionAsync(ct);
+            var receipt = await service.ReceiveAsync(db, tx, identity, cert, packet.ToJson(), ct);
+            await tx.CommitAsync(ct);
+            return receipt;
+        }
+        async Task AddEpoch(DateTimeOffset capturedAt, DateTimeOffset restoredAt)
+        {
+            await using var command = new NpgsqlCommand("insert into sli_agent_restore_epochs values(@id,@capture,@restore)", owner);
+            command.Parameters.AddWithValue("id", Guid.NewGuid());
+            command.Parameters.AddWithValue("capture", capturedAt);
+            command.Parameters.AddWithValue("restore", restoredAt);
+            await command.ExecuteNonQueryAsync(ct);
+        }
+        static void AssertGap(JsonObject receipt)
+        {
+            Assert.Equal("retry_later", receipt["status"]!.GetValue<string>());
+            Assert.Equal("agent_sequence_gap", receipt["error_code"]!.GetValue<string>());
+        }
+
+        var tip = Packet(504, 23, tipAt);
+        // Only the old tip survives in the restored receipt ledger.
+        await using (var tx = await db.BeginTransactionAsync(ct))
+        {
+            var ledger = new AgentPacketLedger(db, tx);
+            await ledger.StoreAsync(tip.Envelope, tip.Payload, null, AgentReceipt.Make(tip.Envelope,"committed",null,tipAt), ct);
+            await tx.CommitAsync(ct);
+        }
+        await using (var receiptTime = new NpgsqlCommand("update sli_agent_receipts set received_at=@time where agent_id=@id", owner))
+        {
+            receiptTime.Parameters.AddWithValue("time", tipAt);
+            receiptTime.Parameters.AddWithValue("id", agent);
+            Assert.Equal(1, await receiptTime.ExecuteNonQueryAsync(ct));
+        }
+
+        var next = Packet(507, 26, now);
+        AssertGap(await Receive(next));
+        await AddEpoch(tipAt.AddMinutes(-1), now.AddHours(-1));
+        AssertGap(await Receive(next));
+        var captured = tipAt.AddMinutes(1);
+        var restored = now.AddMinutes(-20);
+        await AddEpoch(captured, restored);
+        Assert.Equal("committed", (await Receive(next))["status"]!.GetValue<string>());
+        Assert.Equal("duplicate", (await Receive(next))["status"]!.GetValue<string>());
+        AssertGap(await Receive(Packet(509, 28, now)));
+
+        await using (var proof = new NpgsqlCommand("""
+            select (select jsonb_array_length(event_rows) from sli_agent_packet_inbox where packet_id=@packet),
+                count(*) filter (where action='sequence_gap_accepted' and details->>'reason'='restore'),
+                count(*) filter (where action='sequence_gap_authorized')
+            from sli_agent_audit where target=@agent
+            """, db))
+        {
+            proof.Parameters.AddWithValue("packet", Guid.Parse(next.Envelope.PacketId));
+            proof.Parameters.AddWithValue("agent", agent.ToString("D"));
+            await using var reader = await proof.ExecuteReaderAsync(ct);
+            Assert.True(await reader.ReadAsync(ct));
+            Assert.Equal(1, reader.GetInt32(0));
+            Assert.Equal(1L, reader.GetInt64(1));
+            Assert.Equal(0L, reader.GetInt64(2));
+        }
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Sli"] = fixture.Dsn("adlog_user"),
+        }).Build();
+        var database = new InstallationDatabase(new PostgresConnectionFactory(config));
+        var agents = await database.ReadAsync(session => session.QueryAsync(InstallationService.Sql("setup-agents.sql"), ct), ct);
+        var gap = Assert.Single(SetupCollectionHealth.View(agents, [], now)["restore_gaps"]!.AsArray())!;
+        Assert.Equal(source, gap["name"]!.GetValue<string>());
+        Assert.Equal(restored, DateTimeOffset.Parse(gap["restored_at"]!.GetValue<string>()));
+        Assert.Equal(captured, DateTimeOffset.Parse(gap["captured_at"]!.GetValue<string>()));
+        Assert.Null(SetupCollectionHealth.View(agents, [], restored.AddDays(14))["restore_gaps"]);
+    }
 
     [Fact]
     public void Published_gaps_keep_the_missing_source_and_valid_interval()
@@ -93,7 +201,7 @@ public sealed class AgentPacketServiceTests
         var ledger=new AgentPacketLedger(db,tx);
         // An unobserved old sequence cannot authorize jumping over missing packets.
         Assert.Equal("agent_packet_expired",(await Receive(Make(6,"5",now.AddDays(-8))))["error_code"]!.GetValue<string>());
-        Assert.Equal(2L,(await ledger.LatestAsync(expired.Envelope,ct))!["sequence"]!.GetValue<long>());
+        Assert.Equal(2L,(await ledger.LatestAsync(expired.Envelope,ct)).Envelope!["sequence"]!.GetValue<long>());
         var tampered=expired.ToJson(); tampered["envelope"]!["sequence"]=3;
         await Assert.ThrowsAsync<ProtocolException>(()=>Service(now).ReceiveAsync(db,tx,identity,cert,tampered,ct));
         var wrongPayload=expired.ToJson(); wrongPayload["payload"]!["status"]="changed";
