@@ -171,9 +171,11 @@ if [[ -n $mirror_error ]]; then
 fi
 
 timeout --signal=TERM --kill-after=20s 50m qemu-system-x86_64 \
-    "${accelerator[@]}" -m 8192 -smp 4 -display none -monitor none -serial file:guest-console.log \
+    "${accelerator[@]}" -m 8192 -smp 4 -display none -monitor none -serial "file:$results/guest-console.log" \
     -device virtio-serial-pci -chardev "file,id=proof,path=$results/guest.json" \
     -device virtserialport,chardev=proof,name=beta.acceptance \
+    -chardev "file,id=install-log,path=$results/guest-install.log" \
+    -device virtserialport,chardev=install-log,name=beta.install-log \
     -drive if=none,id=os,format=qcow2,file=root.qcow2 -device virtio-blk-pci,drive=os,bootindex=1 \
     -drive file=seed.img,if=virtio,format=raw,readonly=on \
     -drive file=input.ext4,if=virtio,format=raw,readonly=on \
