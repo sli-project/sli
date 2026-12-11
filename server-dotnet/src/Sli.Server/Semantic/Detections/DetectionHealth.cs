@@ -7,11 +7,14 @@ namespace Sli.Server.Semantic.Detections;
 // applied-policy and import-backlog precedence. No network probes are used.
 public static class DetectionHealth
 {
+    internal static int ContactGraceSeconds(JsonNode? collection) =>
+        Math.Max(300, (collection?["interval_seconds"]?.GetValue<int>() ?? 60) * 3);
+
     public static JsonObject Project(JsonObject context,DateTimeOffset now)
     {
         var agent=context["agent"]!;var streams=context["streams"]!.AsArray();var collection=agent["collection_policy"];int interval=collection?["interval_seconds"]?.GetValue<int>()??60;
         DateTimeOffset? Time(JsonNode? n)=>n==null?null:D.Time(n);double? Age(JsonNode? n)=>Time(n) is {} t?Math.Max(0,(now-t).TotalSeconds):null;
-        bool online=Age(agent["last_seen"]) is {} age&&age<=Math.Max(300,interval*3),enabled=D.Text(agent["status"])=="active"&&(D.Text(collection?["state"]) is "" or "active"),applied=JsonNode.DeepEquals(agent["policy_revision"],agent["applied_policy_revision"])&&D.Text(agent["applied_collection_state"])=="active";
+        bool online=Age(agent["last_seen"]) is {} age&&age<=ContactGraceSeconds(collection),enabled=D.Text(agent["status"])=="active"&&(D.Text(collection?["state"]) is "" or "active"),applied=JsonNode.DeepEquals(agent["policy_revision"],agent["applied_policy_revision"])&&D.Text(agent["applied_collection_state"])=="active";
         var modules=new JsonArray();foreach(var assignment in agent["assigned_modules"]!.AsArray()){
             if(assignment?["enabled"]?.GetValue<bool>()!=true)continue;string module=D.Text(assignment["module_id"]);var config=assignment["config"] as JsonObject??new();string[] channels=module switch{
                 "sli.windows.ad-dc"=>new[]{"Security","System","Directory Service"}.Where(c=>config["channels"]?[c]?.GetValue<bool>()??true).ToArray(),

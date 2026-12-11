@@ -67,7 +67,7 @@ internal sealed class DetectionDiagnostics
         "read_account_decoy_events", "read_account_watch_events", "read_default_password_events",
         "read_file_decoy_observations", "read_file_ransom_results", "prepare_file_acl_portion_v265",
         "advance_file_acl_checkpoint_v265", "read_file_acl_portion_v265", "read_file_acl_result_by_id",
-        "read_t109_native", "read_t109_policy", "read_t109_agent_health", "read_t109_recent_threats",
+        "read_t109_native", "read_t109_policy", "read_t109_agent_health", "read_t109_recent_threats", "read_t109_agent_update_stops579",
         "read_identity_attack_events_v301", "read_identity_attack_snapshot_v301",
         "ensure_default_qw_policy", "resolve_finding_evidence_ref", "identity_attack_episode_v301",
         "password_source_ready_v314", "password_event_clock362", "read_password_event_window362", "password_producer_source382", "begin_password_attempt", "read_password_checkpoint_v2",
