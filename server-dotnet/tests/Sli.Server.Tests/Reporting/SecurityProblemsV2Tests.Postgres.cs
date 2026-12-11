@@ -211,8 +211,8 @@ public sealed partial class SecurityProblemsV2Tests
     public async Task HomeSqlRanksTheWholeScopedAttentionPopulationBeforeLimitAndRestoresExpiredSuppression()
     {
         await using var pg = await Pg.Start();
-        await pg.Sql("delete from findings_active where id between 91 and 98");
         await pg.Sql("""
+            delete from findings_active where id in (91,92,93,94,97);
             update semantic_suppressions
             set domain_id=7,scope_kind='subject_sid',scope_value='S-1-5-21-100000001-200000002-300000003-1001'
             where kind='suppression';
@@ -222,8 +222,12 @@ public sealed partial class SecurityProblemsV2Tests
             """);
         async Task<JsonArray> Rows(long domain) => await pg.Rows(HomeSummarySql.Problems, ("ids", new[] { domain }),
             ("from", "2026-10-01T00:00:00Z"), ("to", "2026-10-02T00:00:00Z"), ("all_statuses", false));
-        var before = await Rows(7); Assert.Equal(6, before.Count); Assert.DoesNotContain(before, r => r!["id"]!.GetValue<long>() == 99);
+        var before = await Rows(7);
+        Assert.Equal(6, before.Count);
+        // Exclude the unpublished, other-domain, risk-accepted and suppressed findings from both results.
+        Assert.DoesNotContain(before, r => r!["id"]!.GetValue<long>() is 95 or 96 or 98 or 99);
         Assert.Equal(30, before[0]!["finding_counts"]!.AsArray().Sum(r => r!["count"]!.GetValue<long>()));
+        Assert.Equal(96, Assert.Single(await Rows(8))!["id"]!.GetValue<long>());
         await pg.Sql("update findings_active set suppressed_until=now()-interval '1 second' where id=99");
         var after = await Rows(7); Assert.Equal(99, after[0]!["id"]!.GetValue<long>()); Assert.Equal(6, after.Count);
         Assert.Equal(31, after[0]!["finding_counts"]!.AsArray().Sum(r => r!["count"]!.GetValue<long>()));

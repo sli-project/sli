@@ -626,10 +626,8 @@ public sealed partial class HomeSummaryEndpointTests
         Assert.Contains("domain=7", (string?)body["action_queue"]?["items"]?[0]?["href"]);
         Assert.Equal(11, (int?)body["domains"]?[0]?["summary"]?["problems_found"]?["count"]);
         Assert.All(rows.Calls.Where(c => c.Parameters.ContainsKey("ids")), c => Assert.Equal(new long[] { 7 }, (long[])c.Parameters["ids"]!));
-        var sql = rows.Calls.First(c => c.Sql.Contains("select findings.id")).Sql;
-        Assert.Contains("is_semantic_finding_published_v1", sql);
-        Assert.Contains("then semantic_finding_suppressed_v160(findings.id,findings.rule_code)", sql);
-        Assert.Contains("not coalesce(risk.state='active'", sql); Assert.Contains("semantic_finding_in_domains_v265", sql);
+        var problemRead = Assert.Single(rows.Calls, c => c.Sql == HomeSummarySql.Problems);
+        Assert.False(Assert.IsType<bool>(problemRead.Parameters["all_statuses"]));
     }
 
     [Fact]
