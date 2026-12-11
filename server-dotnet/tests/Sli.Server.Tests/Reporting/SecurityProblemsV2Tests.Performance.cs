@@ -119,22 +119,30 @@ public sealed partial class SecurityProblemsV2Tests
         await using var db = await fixture.Pg.OpenAsync(Ct);
         await ProblemQueuePagingTests.SeedPopulation(db, Ct, pendingFinding: week ? 81 : null);
         var load = Stopwatch.StartNew();
-        await PostCollectionPostgres.Sql(db, $$"""
-            update findings set status='closed' where id>{{findings}};
-            update findings set rule_code='semantic.qw.password-spray',actor=null,target=null,source=null,
-                first_seen_utc='{{eventDay}}T10:00:00Z',last_seen_utc='{{eventDay}}T10:05:00Z',
-                evidence_count={{(week ? "case when id=80 then 9500 when id<=75 then 1900 else 2000 end" : "2000")}}
-                where id<={{findings}};
-            delete from finding_event_copies337 where finding_id<={{findings}};
-            insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,computer,
-                method,outcome,fields,source_sha256,evidence_role)
-            select f.id,f.id*10000+n,'{{eventDay}}T10:00:00Z'::timestamptz+n*interval '100 milliseconds',
-                (array[4625,4771,4776])[1+n%3],d.id,'dc01.example.test',
-                jsonb_build_object('$server_id',1,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
-                    '$principals',jsonb_build_object('TargetUserName','user-'||n,'TargetDomainName','example.test',
-                    'IpAddress','192.0.2.'||f.id)), '{}','{}',sha256((f.id*10000+n)::text::bytea),'semantic_scenario'
-            from findings f cross join domains d cross join lateral generate_series(1,f.evidence_count) n
-            where f.id<={{findings}} and d.fqdn='example.test';
+        await PostCollectionPostgres.Sql(db, $"update findings set status='closed' where id>{findings}", Ct);
+        // Bound each setup command while exercising the queue with the full retained evidence.
+        const int findingsPerBatch = 15;
+        for (int first = 1; first <= findings; first += findingsPerBatch)
+        {
+            int last = Math.Min(first + findingsPerBatch - 1, findings);
+            await PostCollectionPostgres.Sql(db, $$"""
+                update findings set rule_code='semantic.qw.password-spray',actor=null,target=null,source=null,
+                    first_seen_utc='{{eventDay}}T10:00:00Z',last_seen_utc='{{eventDay}}T10:05:00Z',
+                    evidence_count={{(week ? "case when id=80 then 9500 when id<=75 then 1900 else 2000 end" : "2000")}}
+                    where id between {{first}} and {{last}};
+                delete from finding_event_copies337 where finding_id between {{first}} and {{last}};
+                insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,computer,
+                    method,outcome,fields,source_sha256,evidence_role)
+                select f.id,f.id*10000+n,'{{eventDay}}T10:00:00Z'::timestamptz+n*interval '100 milliseconds',
+                    (array[4625,4771,4776])[1+n%3],d.id,'dc01.example.test',
+                    jsonb_build_object('$server_id',1,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
+                        '$principals',jsonb_build_object('TargetUserName','user-'||n,'TargetDomainName','example.test',
+                        'IpAddress','192.0.2.'||f.id)), '{}','{}',sha256((f.id*10000+n)::text::bytea),'semantic_scenario'
+                from findings f cross join domains d cross join lateral generate_series(1,f.evidence_count) n
+                where f.id between {{first}} and {{last}} and d.fqdn='example.test';
+                """, Ct);
+        }
+        await PostCollectionPostgres.Sql(db, """
             analyze findings;
             analyze finding_event_copies337;
             """, Ct);
