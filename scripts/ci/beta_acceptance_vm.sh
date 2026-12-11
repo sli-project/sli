@@ -64,9 +64,13 @@ qemu-img create -q -f qcow2 -F qcow2 -b "$vm/$image" root.qcow2
 qemu-img resize -q root.qcow2 40G
 
 # Restrict the guest to HTTPS-backed Debian APT reads, as in the README harness.
-python3 -B - <<'PY' &
+mirror_log="$vm/mirror.stderr"
+mirror_curl_log="$vm/mirror-curl.stderr"
+: >"$mirror_curl_log"
+python3 -B - 2>"$mirror_log" <<'PY' &
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import re
+import sys
 from shutil import copyfileobj
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlsplit
@@ -91,6 +95,7 @@ def allowed(url):
 class Redirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not allowed(newurl):
+            print("Debian mirror upstream redirect denied", file=sys.stderr)
             raise HTTPError(newurl, 403, "mirror redirect denied", headers, fp)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -108,9 +113,13 @@ class Mirror(BaseHTTPRequestHandler):
         try:
             response = build_opener(Redirect()).open(Request(url, headers=headers, method=self.command), timeout=45)
         except HTTPError as error:
+            if error.code >= 400:
+                print(f"Debian mirror upstream HTTP {error.code}", file=sys.stderr)
             self.send_error(error.code)
             return
-        except (URLError, TimeoutError):
+        except (URLError, TimeoutError) as error:
+            reason = error.reason if isinstance(error, URLError) else error
+            print(f"Debian mirror upstream request failed ({type(reason).__name__})", file=sys.stderr)
             self.send_error(502)
             return
         with response:
@@ -132,14 +141,34 @@ ThreadingHTTPServer(("127.0.0.1", 3142), Mirror).serve_forever()
 PY
 mirror_pid=$!
 trap 'kill "$mirror_pid" 2>/dev/null || true' EXIT
+
+mirror_ready=false
 for _ in {1..20}; do
-    kill -0 "$mirror_pid"
-    if curl -fsSI --max-time 5 http://127.0.0.1:3142/debian/dists/trixie/InRelease >/dev/null; then
+    kill -0 "$mirror_pid" 2>/dev/null || break
+    if curl -fsSI --max-time 5 http://127.0.0.1:3142/debian/dists/trixie/InRelease \
+        >/dev/null 2>"$mirror_curl_log"; then
+        mirror_ready=true
         break
     fi
     sleep 1
 done
-curl -fsSI --max-time 10 http://127.0.0.1:3142/debian/dists/trixie/InRelease >/dev/null
+if ! kill -0 "$mirror_pid" 2>/dev/null; then
+    mirror_error='Debian APT mirror exited before it was ready.'
+elif ! "$mirror_ready"; then
+    mirror_error='Debian APT mirror did not answer the InRelease HEAD probe successfully.'
+else
+    mirror_error=
+fi
+if [[ -n $mirror_error ]]; then
+    {
+        echo "$mirror_error"
+        echo 'Mirror stderr (if any):'
+        cat "$mirror_log"
+        echo 'Last curl error (if any):'
+        cat "$mirror_curl_log"
+    } >&2
+    exit 1
+fi
 
 timeout --signal=TERM --kill-after=20s 50m qemu-system-x86_64 \
     "${accelerator[@]}" -m 8192 -smp 4 -display none -monitor none -serial file:guest-console.log \
