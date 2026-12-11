@@ -784,7 +784,7 @@
     "config/postgres_migrations/577_password_guess_loopback.rollback.sql": "ccabe8d77212424bf2c1b037a3785c7ca3abd8c15eb7273d2596db769ccef47d",
     "config/postgres_migrations/577_password_guess_loopback.sql": "332c77bcfbdfc4a50de8e0d2b6f9e3f72c712e414573ff199dd657f0f3fe99d8",
     "config/postgres_migrations/579_agent_update_not_tamper.rollback.sql": "b2af3973199c26abdb8624beb743108a8271b3e50ef938bf6020c124e2fcce30",
-    "config/postgres_migrations/579_agent_update_not_tamper.sql": "4aee48dcda8f8ee0b6a020f7adc579b7930313bbfca507f4e13932ea45c15835",
+    "config/postgres_migrations/579_agent_update_not_tamper.sql": "236b668361c49c9607f4ae445355d1124848e9758b16d510d198a0d2002fe35d",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

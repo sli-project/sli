@@ -3,7 +3,7 @@ set local lock_timeout='5s';
 select pg_advisory_xact_lock(hashtext('sli_agent_update_not_tamper579'));
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
-       or not exists(select 1 from public.schema_migrations where version=578)
+       or not exists(select 1 from public.schema_migrations where version=577 and name='password_guess_loopback')
        or exists(select 1 from public.schema_migrations where version>=579) then
         raise exception 'agent_update_not_tamper579_preflight' using errcode='55000';
     end if;

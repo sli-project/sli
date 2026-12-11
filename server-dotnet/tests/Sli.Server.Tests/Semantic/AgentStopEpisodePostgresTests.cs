@@ -16,21 +16,23 @@ namespace Sli.Server.Tests.Semantic;
 public sealed class AgentStopEpisodePostgresTests
 {
     [Fact]
-    public async Task Database_at_578_accepts_agent_update_correlation_and_rollback()
+    public async Task Database_at_predecessor_accepts_agent_update_correlation_and_rollback()
     {
         var ct = TestContext.Current.CancellationToken;
+        const int updateCorrelationVersion = 579;
+        int predecessor = MigrationDirectory.Read().Last(row => row.Version < updateCorrelationVersion).Version;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 578);
-        string migration = MigrationDirectory.Read(579).Single(row => row.Version == 579).Path;
+        await fixture.StartAsync(ct, throughVersion: predecessor);
+        string migration = MigrationDirectory.Read(updateCorrelationVersion).Single(row => row.Version == updateCorrelationVersion).Path;
         await using var owner = await fixture.Pg.OpenAsync(ct);
         await using var version = new NpgsqlCommand("select max(version) from public.schema_migrations", owner);
-        Assert.Equal(578, await version.ExecuteScalarAsync(ct));
+        Assert.Equal(predecessor, await version.ExecuteScalarAsync(ct));
         await fixture.Pg.ApplyFileAsync(migration, null, ct);
-        Assert.Equal(579, await version.ExecuteScalarAsync(ct));
+        Assert.Equal(updateCorrelationVersion, await version.ExecuteScalarAsync(ct));
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
-        Assert.Equal(578, await version.ExecuteScalarAsync(ct));
+        Assert.Equal(predecessor, await version.ExecuteScalarAsync(ct));
         await fixture.Pg.ApplyFileAsync(migration, null, ct);
-        Assert.Equal(579, await version.ExecuteScalarAsync(ct));
+        Assert.Equal(updateCorrelationVersion, await version.ExecuteScalarAsync(ct));
         await using var grants = new NpgsqlCommand("""
             select
                 has_function_privilege('adlog_semantic_worker',
