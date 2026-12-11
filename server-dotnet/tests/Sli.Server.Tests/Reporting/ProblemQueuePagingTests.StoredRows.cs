@@ -10,6 +10,46 @@ namespace Sli.Server.Tests.Reporting;
 public sealed partial class ProblemQueuePagingTests
 {
     [Fact]
+    public async Task SubjectSuppressionChecksCopiesOutsideTheReviewSample()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await SeedPopulation(owner, ct);
+
+        var access = ProblemLifecycleTests.Access("security.queue", fields: ["security", "identity_basic"]);
+        var repository = new ProblemRepository(new ReaderConnections(fixture), TimeProvider.System);
+        var query = SecurityProblemsReader.Input(Context()) with { QueueList = true, QueueView = "all",
+            GroupQueue = false, Population = null, Domains = null, FindingId = 213 };
+        async Task<JsonArray> ReadFinding() => (await repository.FindingsAsync(query, access, ct))["items"]!.AsArray();
+        Assert.Empty(await ReadFinding());
+
+        await PostCollectionPostgres.Sql(owner, """
+            insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,computer,
+                method,outcome,fields,source_sha256,evidence_role)
+            select finding_id,n,time_created_utc+interval '1 second',event_kind,domain_id,computer,
+                method,outcome,fields,source_sha256,evidence_role
+            from finding_event_copies337 cross join generate_series(3,23) n where finding_id=213 and event_id=2;
+            insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,computer,
+                method,outcome,fields,source_sha256,evidence_role)
+            select finding_id,24,time_created_utc-interval '1 second',event_kind,domain_id,computer,
+                method #- '{$principals,SubjectUserSid}',outcome,fields,source_sha256,evidence_role
+            from finding_event_copies337 where finding_id=213 and event_id=2;
+            """, ct);
+        Assert.Equal(213, Assert.Single(await ReadFinding())!["id"]!.GetValue<long>());
+
+        await PostCollectionPostgres.Sql(owner, """
+            insert into domains(id,forest_id,fqdn) select 2,forest_id,'other.example.test' from domains where id=1;
+            update finding_event_copies337 copy set domain_id=2,method=matching.method
+            from finding_event_copies337 matching
+            where copy.finding_id=213 and copy.event_id=24 and matching.finding_id=213 and matching.event_id=2;
+            """, ct);
+        Assert.Equal(213, Assert.Single(await ReadFinding())!["id"]!.GetValue<long>());
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Fact]
     public async Task StoredQueueUpgrades535AndPreservesRenderedRowsAcrossWritesAndRollback()
     {
         var ct = TestContext.Current.CancellationToken;

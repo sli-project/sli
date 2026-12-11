@@ -147,7 +147,15 @@ public sealed partial class ProblemRepository
             join finding_event_copies337 copy on copy.domain_id=rule.domain_id and copy.event_kind=4719
             where rule.kind='suppression' and rule.state='active' and rule.expires_at>statement_timestamp()
                 and rule.scope_kind='bucket')
-        then semantic_finding_suppressed_v160(findings.id,findings.rule_code) else false end
+        then case when exists (
+            -- Every retained copy must establish the same subject and domain as the active rule.
+            select 1 from semantic_suppressions rule
+            where rule.kind='suppression' and rule.state='active' and rule.expires_at>statement_timestamp()
+                and rule.semantic_type=findings.rule_code and rule.scope_kind='subject_sid'
+                and (select coalesce(bool_and(copy.domain_id=rule.domain_id
+                    and copy.subject_user_sid is not distinct from rule.scope_value),false)
+                    from finding_event_details337 copy where copy.finding_id=findings.id)
+        ) then true else semantic_finding_suppressed_v160(findings.id,findings.rule_code) end else false end
         """;
     private const string BuiltInWindowsTask = """
         case when findings.rule_code='semantic.security.dc_scheduled_task_created' then coalesce((

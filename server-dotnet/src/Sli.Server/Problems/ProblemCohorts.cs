@@ -24,6 +24,7 @@ internal static class ProblemCohorts
         string sql = reader.ReadToEnd().Replace("__RETAINED_COHORT__", name == "legacy-queue-cohort" ? Sql("cohort") : "");
         if (name == "queue-stored-groups") {
             sql = sql.Replace("__ORDINARY_COHORT__", useStoredRows ? "findings.ordinary_cohort" : "cohort.key")
+                .Replace("__STORED_QUEUE_ROWS__", useStoredRows ? "true" : "false")
                 .Replace("__ORIGINAL_COHORT__", useStoredRows ? "ordinary_cohort" : """
                     case when password_projection[1]->>'cohort_key' is not null then
                         jsonb_build_array('password',rule_code,password_projection[1]->>'cohort_key')::text collate "C"

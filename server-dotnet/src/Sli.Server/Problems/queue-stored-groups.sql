@@ -13,7 +13,7 @@ with queue_candidates as materialized (
 ), queue_projected_candidates as not materialized (
     select candidate.*,password_projection[1] as facts,password_projection[2] as aliases,
         __ORIGINAL_COHORT__ as original_cohort,
-        case when rule_code='semantic.qw.password-brute-force' and queue_state in (1,2,4)
+        case when __STORED_QUEUE_ROWS__ and rule_code='semantic.qw.password-brute-force' and queue_state in (1,2,4)
             and password_projection[1]->>'password_success' is distinct from 'true'
             then substring(password_projection[2]->>'guess_address_key' from 9) end as guess_address
     from queue_candidates candidate
@@ -104,18 +104,19 @@ with queue_candidates as materialized (
         coalesce(rule_code='semantic.qw.password-brute-force' and facts->>'password_success'='true',false) as successful_brute
     from queue_group_members
 ), queue_guess_facts as (
-    select problem_cohort,view_key,owner,
-        jsonb_build_object('version',1,'guess_address_group',true,'source',min(guess_address),
-            'addresses',jsonb_build_array(min(guess_address)),'address_count',1,
+    -- Aggregate address members directly from admitted candidates so the ranked queue can stay inlined.
+    select guess_address,queue_state as view_key,coalesce(assignee,'') as owner,
+        jsonb_build_object('version',1,'guess_address_group',true,'source',guess_address,
+            'addresses',jsonb_build_array(guess_address),'address_count',1,
             'account_count',count(*),'attempts',case when count(facts->>'attempts')=count(*) then sum((facts->>'attempts')::bigint) end,
             'first',min(first_seen_utc),'last',max(last_seen_utc),'password_success',false,
             'accounts',to_jsonb((array_agg(facts->>'account' order by facts->>'account' collate "C")
                 filter(where facts->>'account' is not null))[1:20])) as facts
-    from queue_ranked_members where guess_address is not null
-    group by problem_cohort,view_key,owner having count(*)>1
+    from queue_projected_candidates where guess_address is not null
+    group by guess_address,queue_state,coalesce(assignee,'') having count(*)>1
 ), queue_group_stats as (
     -- The full-partition window and representative selection use the same order.
-    select distinct on (problem_cohort,view_key,owner) id,problem_cohort,view_key,owner,status,risk_accepted,assignee,severity_label,
+    select distinct on (problem_cohort,view_key,owner) id,problem_cohort,view_key,owner,guess_address,status,risk_accepted,assignee,severity_label,
         aliases as password_aliases,facts as representative_facts,
         __ACTIVITY_STATS__
         count(*) over cohort as member_count,
@@ -152,5 +153,5 @@ with queue_candidates as materialized (
         case when guess.facts is not null then member_count else occurrence_count end as occurrence_count,
         first_seen_utc,last_seen_utc,queue_cursor_id
     from queue_group_stats stats
-    left join queue_guess_facts guess using(problem_cohort,view_key,owner)
+    left join queue_guess_facts guess using(guess_address,view_key,owner)
 )
