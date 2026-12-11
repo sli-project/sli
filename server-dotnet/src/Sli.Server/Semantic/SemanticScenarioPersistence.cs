@@ -234,6 +234,11 @@ internal sealed partial class SemanticProduction
         await session.QueryAsync("select pg_advisory_xact_lock(hashtextextended($1,0))", ct, fingerprint);
         var created = await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding7, ct, fingerprint, rule, scenario.Text("title"), scenario.Text("risk_class"), scenario.Number("confidence_score") / 100.0, scenario.Text("first_seen_utc"), scenario.Text("last_seen_utc"), actor, target, source, scenario.Text("explanation"), scenario.Text("explanation"), "Review the linked evidence and validate the security impact.");
         var finding = (await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding8, ct, fingerprint)).Single()!; if (finding.Text("rule_code") != rule) throw new InvalidDataException("finding_fingerprint_conflict"); long id = finding.Number("id");
+        string previousStatus = finding.Text("status")!;
+        List<long>? newRepeatEvents = finding.Flag("repeat_admission") && created.Count == 0 &&
+            previousStatus is ("new" or "confirmed" or "repeated" or "active" or "review") &&
+            (p.DcCatalogEvidence is not null || p.Policy.Source == "qw_signal" &&
+                Notifications.ProblemNotification.IsDiscreteEventRule(p.Policy.Selector)) ? [] : null;
         if (kerberos && created.Count == 0)
         {
             if (SigmaProjection.At(finding, "first_seen_utc") < SigmaProjection.At(scenario, "first_seen_utc"))
@@ -246,10 +251,12 @@ internal sealed partial class SemanticProduction
             throw new InvalidDataException("finding_campaign_conflict");
         await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding9, ct, id, sid);
         int? dcRepeats = null;
-        if (p.DcCatalogEvidence is not null)
+        if (p.DcCatalogEvidence is { } dcOccurrence)
         {
             var proof = (await session.QueryAsync("select public.copy_dc_catalog_evidence401($1,$2) as repeats", ct, id, sid)).Single();
             dcRepeats = proof?["repeats"]?.GetValue<int>() ?? throw new InvalidDataException("dc_catalog_finding_evidence_unavailable");
+            if (dcRepeats > finding.Number("repeat_count"))
+                newRepeatEvents?.Add(dcOccurrence.Number("event_id"));
         }
         string? passwordSeverity = null;
         if (passwordThreshold)
@@ -269,7 +276,13 @@ internal sealed partial class SemanticProduction
             var native = await ScenarioNative(session, sid, ct); await VerifyNative(session, native, ct);
             foreach (var reference in native)
             {
-                var scope = reference!["scope"]!; await session.QueryAsync("select public.link_finding_evidence_ref($1,$2,$3,$4,$5,$6,$7,$8,$9) as added", ct, id, Guid.Parse(scope.Text("installation_id")!), scope.Text("plugin_id"), scope.Text("source_instance_id"), scope.Text("source_generation"), scope.Text("collection_scope_id"), reference.Text("storage_kind"), reference.Text("native_id"), reference.Text("sha256"));
+                var scope = reference!["scope"]!;
+                var linked = await session.QueryAsync("select public.link_finding_evidence_ref($1,$2,$3,$4,$5,$6,$7,$8,$9) as added",
+                    ct, id, Guid.Parse(scope.Text("installation_id")!), scope.Text("plugin_id"), scope.Text("source_instance_id"),
+                    scope.Text("source_generation"), scope.Text("collection_scope_id"), reference.Text("storage_kind"),
+                    reference.Text("native_id"), reference.Text("sha256"));
+                if (newRepeatEvents is not null && reference.Text("storage_kind") == "core_event" && linked.Single().Flag("added"))
+                    newRepeatEvents.Add(long.Parse(reference.Text("native_id")!, System.Globalization.CultureInfo.InvariantCulture));
             }
             if (p.PasswordSuccess is not null && !(await session.QueryAsync("""
                 select public.verify_password_success574($1,document_json) as proven
@@ -300,7 +313,6 @@ internal sealed partial class SemanticProduction
                 returning status
                 """, ct, SigmaProjection.At(scenario, "last_seen_utc"), id)
             : await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding12, ct, scenario.Text("title"), severity, scenario.Number("confidence_score") / 100.0, findingFirst, findingLast, actor, target, source, scenario.Text("explanation"), scenario.Text("explanation"), "Review the linked evidence and validate the security impact.", findingEvidenceCount, evidence["max_event_id"] is null ? null : evidence.Number("max_event_id"), id, repeats);
-        string previousStatus = finding.Text("status")!;
         bool reopened = previousStatus == "closed" && updated.SingleOrDefault().Text("status") == "repeated";
         await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding13, ct, sid, id, job, fingerprint, findingEvidenceCount);
         var publication = (await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding14, ct, sid)).Single()!;
@@ -320,9 +332,13 @@ internal sealed partial class SemanticProduction
             {
                 bool resumed = finding.Flag("resume_admission") && Notifications.ProblemNotification.IsResumption(
                     created.Count > 0, reopened, previousStatus, finding.Text("last_seen_utc"), p.At);
-                if (resumed)
+                bool transition = Notifications.ProblemNotification.IsTransition(created.Count > 0, reopened, previousStatus, finding.Text("severity")!, severity!);
+                bool repeated = !transition && newRepeatEvents is { Count: > 0 } &&
+                    (await session.QueryAsync("select public.enqueue_problem_repeat575($1,$2,$3,$4::timestamptz) as admitted",
+                        ct, sid, job, newRepeatEvents.ToArray(), finding.Text("last_seen_utc"))).Single().Flag("admitted");
+                if (!repeated && resumed)
                     await session.QueryAsync("select public.enqueue_problem_notification530($1,$2,true) as enqueued", ct, sid, job);
-                else if (Notifications.ProblemNotification.IsTransition(created.Count > 0, reopened, previousStatus, finding.Text("severity")!, severity!))
+                else if (transition)
                     await session.QueryAsync("select public.enqueue_problem_notification423($1,$2) as enqueued", ct, sid, job);
             }
         }

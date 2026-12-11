@@ -569,10 +569,13 @@ public sealed class DcTaskServicePublicationTests(ITestOutputHelper output)
             select to_jsonb(f)::text,
                 public.semantic_finding_in_domains_v265(f.id,array[1::bigint]),
                 public.semantic_finding_in_domains_v265(f.id,array[2::bigint]),
-                (select count(*) from public.notification_outbox j where j.publication_scenario_id=p.scenario_id
-                    and j.channel='telegram' and j.state='pending' and j.object_severity='high'
-                    and j.created_at-f.created_at between interval '0 seconds' and interval '30 seconds')
+                j.deliveries,j.seconds
             from public.findings f join public.semantic_finding_publications p on p.finding_id=f.id
+            cross join lateral (
+                select count(*) as deliveries,max(extract(epoch from o.created_at-f.created_at)) as seconds
+                from public.notification_outbox o where o.publication_scenario_id=p.scenario_id
+                    and o.channel='telegram' and o.state='pending' and o.object_severity='high'
+            ) j
             order by f.rule_code
             """, owner);
         await using var findings = await check.ExecuteReaderAsync(ct);
@@ -590,11 +593,34 @@ public sealed class DcTaskServicePublicationTests(ITestOutputHelper output)
             Assert.True(findings.GetBoolean(1));
             Assert.False(findings.GetBoolean(2));
             Assert.Equal(1, findings.GetInt64(3));
+            decimal seconds = findings.GetDecimal(4);
+            Assert.InRange(seconds, 0m, 30m);
+            output.WriteLine($"DC catalog notification for {finding.Text("rule_code")} queued after {seconds:F3} s.");
         }
         Assert.False(await findings.ReadAsync(ct));
         await findings.DisposeAsync();
 
         await CheckHomeAndProblems(fixture, ct);
+        var repeatedTask = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            eventKinds: [4698], registered: dc, packetId: Guid.NewGuid(), sequence: 4, firstRecordId: 4,
+            nativeFields: new Dictionary<string, string> {
+                ["TaskName"] = "SyntheticObservation", ["SubjectUserName"] = "synthetic-operator"
+            });
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, repeatedTask, ct);
+        Assert.Equal(1, (await SemanticProducerBackfill.RunAsync(worker, SemanticRuntimeSettings.FindingsMode, 16, ct)).Number("queued"));
+        Assert.Equal(1, (await production.ProcessOutbox(worker, ct)).Number("completed"));
+        var repeated = await production.ProcessRisk(worker, ct);
+        if (repeated.Number("failed") > 0) await fixture.AssertNoSqlErrorsAsync(ct);
+        Assert.Equal(1, repeated.Number("completed"));
+        Assert.Equal(0, repeated.Number("published"));
+        await using (var repeat = new NpgsqlCommand("""
+            select count(*) from public.notification_outbox j
+            join public.semantic_finding_publications p on p.scenario_id=j.object_id
+            join public.findings f on f.id=p.finding_id
+            where j.delivery_reason='repeat' and f.rule_code='semantic.security.dc_scheduled_task_created'
+            """, owner))
+            Assert.Equal(1L, await repeat.ExecuteScalarAsync(ct));
+
         await CheckNotificationDelivery(fixture, owner, environment, ct);
         await CheckMigrationRoundTrip(fixture, owner, ct);
     }
@@ -694,15 +720,16 @@ public sealed class DcTaskServicePublicationTests(ITestOutputHelper output)
         }
         using var fake = new CaptureTelegram();
         var worker = new TelegramWorker(database, new TelegramSender(new FakeClientFactory(fake), new TelegramRequestState()));
-        for (int i = 0; i < 2; i++)
+        for (int i = 0; i < 3; i++)
         {
             Assert.True(await worker.ProcessAsync(ct));
             await PostCollectionPostgres.Sql(owner, "update notification_channels set next_delivery_at=now() where kind='telegram'", ct);
         }
-        Assert.Equal(2, fake.Messages.Count);
+        Assert.Equal(3, fake.Messages.Count);
         Assert.Contains(fake.Messages, message => message.Contains("новая служба", StringComparison.Ordinal));
         Assert.Contains(fake.Messages, message => message.Contains("новая задача", StringComparison.Ordinal));
-        Assert.All(fake.Messages, message => Assert.StartsWith("Высокая", message));
+        Assert.Equal(2, fake.Messages.Count(message => message.StartsWith("Высокая", StringComparison.Ordinal)));
+        Assert.StartsWith("Повторно:", Assert.Single(fake.Messages, message => message.StartsWith("Повторно:", StringComparison.Ordinal)));
         Assert.False(await worker.ProcessAsync(ct));
     }
 

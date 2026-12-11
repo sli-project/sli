@@ -1768,7 +1768,7 @@ public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper out
             return (long)(await command.ExecuteScalarAsync(ct))!;
         }
         const string open = "select count(*) from findings where status='new'";
-        const string notifications = "select count(*) from notification_outbox where object_kind='semantic_finding' and state='pending'";
+        const string notifications = "select count(*) from notification_outbox where object_kind='semantic_finding' and state='pending' and delivery_reason<>'repeat'";
         const string history = "select count(*) from finding_status_history";
         var later = last.AddMinutes(21);
         Task LaterBurst() => AttackInput(Enumerable.Range(1, 18)
@@ -1809,7 +1809,15 @@ public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper out
             Assert.Equal(before, await Count(history));
             await fixture.Pg.ApplyFileAsync(path, null, ct);
         }
-        else Assert.Equal(5L, await Count(notifications));
+        else
+        {
+            Assert.Equal(5L, await Count(notifications));
+            Assert.Equal(15L, await Count("""
+                select count(*) from notification_outbox o
+                join semantic_finding_publications p on p.scenario_id=o.object_id join findings f on f.id=p.finding_id
+                where o.delivery_reason='repeat' and o.state='pending' and f.rule_code='semantic.qw.audit-disabled'
+                """));
+        }
         Assert.Equal(5L, await Count(open));
         Assert.Equal(5L, await Count("select count(*) from public.home_published_findings424(array(select id from findings where status='new'))"));
         Assert.Equal(1L, await Count("select count(*) from findings where status='new' and rule_code='semantic.qw.audit-disabled'"));

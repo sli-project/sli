@@ -183,8 +183,10 @@ internal static class SemanticRiskSql
                 returning id
         """;
     internal const string publish_enabled_scenario_finding8 = $"""
-        select id,rule_code,status,severity,first_seen_utc,last_seen_utc,{Notifications.ProblemNotification.AdmissionAvailable} as transition_admission,
-               {Notifications.ProblemNotification.ResumptionAvailable} as resume_admission from findings
+        select id,rule_code,status,severity,first_seen_utc,last_seen_utc,repeat_count,
+               {Notifications.ProblemNotification.AdmissionAvailable} as transition_admission,
+               {Notifications.ProblemNotification.ResumptionAvailable} as resume_admission,
+               {Notifications.ProblemNotification.RepeatAvailable} as repeat_admission from findings
                 where fingerprint=$1
                 for update
         """;

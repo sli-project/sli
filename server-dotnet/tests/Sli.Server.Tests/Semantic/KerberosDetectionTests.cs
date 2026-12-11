@@ -325,6 +325,64 @@ public sealed class KerberosDetectionTests
     }
 
     [Theory]
+    [InlineData(4768)]
+    [InlineData(4769)]
+    public async Task A_distinct_kerberos_burst_alerts_again_after_the_quiet_window(int kind)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var environment = new SemanticProducerPostgresTests.Admission();
+        environment.Set("SLI_PLUGIN_LOCK_DIR", Path.Combine(PostCollectionPostgres.Repository(), "config/plugin_packages/v3"));
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(owner, """
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
+            values(gen_random_uuid(),1,1,'telegram',true);
+            """, ct);
+        await using var runtime = PasswordThresholdPostgresTests.Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var production = new SemanticProduction(runtime, SemanticRuntimeSettings.Read(Environment.GetEnvironmentVariable),
+            SemanticRuntimeSettings.FindingsMode, 16);
+        var agent = ShortEventAdmissionPostgresTests.Agent;
+        var start = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()).AddMinutes(-14);
+        int count = kind == 4768 ? 1 : 5;
+        await using var outbox = new NpgsqlCommand("""
+            select array_agg(delivery_reason order by evidence_at) from notification_outbox where channel='telegram'
+            """, owner);
+
+        await Evaluate(1, start);
+        Assert.Equal(new[] { "live" }, await outbox.ExecuteScalarAsync(ct));
+        await Evaluate(2, start.AddMinutes(1));
+        Assert.Equal(new[] { "live" }, await outbox.ExecuteScalarAsync(ct));
+        await Evaluate(3, start.AddMinutes(12));
+        Assert.Equal(new[] { "live", "repeat" }, await outbox.ExecuteScalarAsync(ct));
+        await using var findings = new NpgsqlCommand("select count(*) from public.findings", owner);
+        Assert.Equal(1L, await findings.ExecuteScalarAsync(ct));
+
+        async Task Evaluate(int sequence, DateTimeOffset at)
+        {
+            var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+                eventKinds: Enumerable.Repeat(kind, count).ToArray(),
+                nativeTimestamps: Enumerable.Range(0, count).Select(i => SemanticJson.Stamp(at.AddSeconds(i))).ToArray(),
+                nativeFields: kind == 4768 ? new Dictionary<string, string> { ["Status"] = "0x0", ["PreAuthType"] = "0" } : null,
+                registered: sequence == 1 ? null : (agent, agent, 900001, 1), packetId: Guid.NewGuid(),
+                sequence: sequence, firstRecordId: (sequence - 1) * count + 1);
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+            await using (var tx = await worker.BeginTransactionAsync(ct))
+            {
+                var sql = new DetectionSql(worker, tx);
+                var sources = await sql.Rows("select source from public.default_detection_sources()", ct);
+                Assert.Equal(1, await DetectionProducer.RunIdentity(sql, Assert.Single(sources)["source"]!.AsObject(),
+                    at.AddSeconds(count), ct, kerberosLive: true));
+                await tx.CommitAsync(ct);
+            }
+            var result = await production.ProcessRisk(worker, ct);
+            if (result.Number("failed") > 0) await fixture.AssertNoSqlErrorsAsync(ct);
+            Assert.Equal(1, result.Number("completed"));
+        }
+    }
+
+    [Theory]
     [InlineData("en", "Resumed: Ticket requested for an account without pre-authentication")]
     [InlineData("ru", "Возобновилось: Запрошен билет учётной записи без проверки пароля")]
     public void ResumedDeliveryUsesTheLocalizedTitle(string language, string title)
