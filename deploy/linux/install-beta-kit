@@ -46,6 +46,7 @@ printf '%s\n' "${checksums[@]}" | sha256sum --check --strict --status - || fail 
 chmod 0755 -- "$staging"
 
 install=() releases=() rollback_packages=()
+declare -A floor_packages=()
 target_version=
 host_package=
 host_version=
@@ -85,7 +86,15 @@ for file in "${packages[@]}"; do
                             continue
                         fi ;;
                 esac
-            fi ;;
+            fi
+            # The verified kit versions are floors for the runtime's Debian
+            # dependencies and their companion packages, including glibc.
+            case $package in
+                ca-certificates|gcc-14-base|libbz2-1.0|libc6|libc-bin|libc-l10n|libffi8|libgcc-s1|\
+                libgdbm-compat4t64|libgdbm6t64|liblzma5|libncursesw6|libreadline8t64|libsqlite3-0|\
+                libssl3t64|libstdc++6|libtinfo6|libuuid1|libzstd1|locales|openssl-provider-legacy|zlib1g)
+                    floor_packages[$file]="$query $version" ;;
+            esac ;;
     esac
     install+=("$file")
 done
@@ -115,6 +124,18 @@ if [[ -n $target_version ]]; then
 fi
 
 sudo apt-get update
+# A local .deb argument forces its exact version. Prefer a newer APT
+# candidate while retaining the verified kit file as the minimum fallback.
+for index in "${!install[@]}"; do
+    file=${install[$index]}
+    [[ ${floor_packages[$file]+present} ]] || continue
+    read -r query floor <<< "${floor_packages[$file]}"
+    candidate=$(apt-cache policy "$query" | awk '$1 == "Candidate:" {print $2}')
+    if [[ $candidate =~ ^([0-9]+:)?[0-9][a-zA-Z0-9.+~-]*$ ]] &&
+        dpkg --compare-versions "$candidate" gt "$floor"; then
+        install[$index]="$query=$candidate"
+    fi
+done
 if [[ -n $upgrade ]]; then
     sudo /usr/bin/python3 -I -B "$staging/preflight/deploy/linux/native_upgrade.py" \
         install-kit-upgrade "$target_version" "$release_package" "${install[@]}"

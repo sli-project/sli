@@ -403,7 +403,8 @@ def test_kit_installer_matches_the_packaged_source(tmp_path):
 
 @pytest.mark.skipif(os.name != 'posix' or not shutil.which('bash'), reason='Linux shell tools required')
 @pytest.mark.parametrize('scenario', ['valid', 'newer_vendor', 'apt_failure', 'unlisted', 'tampered', 'invalid_name', 'duplicate',
-                                      'fresh_native', 'upgrade_space_ok', 'upgrade_space_shortfall',
+                                      'fresh_native', 'fresh_newer_glibc', 'fresh_older_glibc', 'upgrade_newer_glibc',
+                                      'upgrade_space_ok', 'upgrade_space_shortfall',
                                       'upgrade_setup_failure', 'upgrade_purge_failure', 'upgrade_apt_failure',
                                       'upgrade_prepare_failure'])
 def test_install_helper_uses_the_verified_package_set(tmp_path, scenario):
@@ -413,7 +414,7 @@ def test_install_helper_uses_the_verified_package_set(tmp_path, scenario):
     extracted.mkdir()
     script = extracted / source.name
     script.write_text(source.read_text(encoding='utf-8'), encoding='utf-8', newline='\n')
-    native = scenario == 'fresh_native' or scenario.startswith('upgrade_')
+    native = scenario.startswith(('fresh_', 'upgrade_'))
     deb = extracted / ('sli_1.0-1~deb13_amd64.deb' if native else 'sli-example_1.0~deb13_amd64.deb')
     deb.write_bytes(b'synthetic package')
     manifest = extracted / 'manifest.json'
@@ -436,6 +437,13 @@ def test_install_helper_uses_the_verified_package_set(tmp_path, scenario):
         vendor = extracted / 'tzdata_2026c_all.deb'
         vendor.write_bytes(b'verified vendor package')
         lines.append(f'{kit.sha256(vendor)}  {vendor.name}\n')
+    elif scenario.endswith('_glibc'):
+        glibc = [(name, arch) for name, arch in (('libc6', 'amd64'), ('libc-bin', 'amd64'),
+                                                 ('libc-l10n', 'all'), ('locales', 'all'))]
+        for name, arch in glibc:
+            vendor = extracted / f'{name}_2.41-12+deb13u4_{arch}.deb'
+            vendor.write_bytes(b'verified vendor package')
+            lines.append(f'{kit.sha256(vendor)}  {vendor.name}\n')
     elif scenario == 'unlisted':
         (extracted / 'unlisted.deb').write_bytes(b'not authorized')
     elif scenario == 'tampered':
@@ -484,6 +492,15 @@ fi
     dpkg_deb = bin_dir / 'dpkg-deb'
     dpkg_deb.write_text('''#!/usr/bin/env bash
 if [[ $1 == --extract ]]; then mkdir -p -- "$3/usr/lib/sli"; exit; fi
+if [[ $2 == ./libc* || $2 == ./locales* ]]; then
+    file=${2#./}
+    case $3 in
+        Package) echo "${file%%_*}";;
+        Version) echo '2.41-12+deb13u4';;
+        Architecture) arch=${file##*_}; echo "${arch%.deb}";;
+    esac
+    exit
+fi
 case "$2:$3" in
     ./tzdata*:Package) echo tzdata;; ./tzdata*:Version) echo 2026c;; ./tzdata*:Architecture) echo all;;
     ./sli-host*:Package) echo sli-host;; ./sli_*.deb:Package) echo sli;;
@@ -500,12 +517,27 @@ esac
     query.write_text("""#!/usr/bin/env bash
 if [[ $3 == sli-host && $SCENARIO == upgrade_* ]]; then echo installed
 elif [[ $3 == tzdata ]]; then echo 'installed 2026e'
+elif [[ $SCENARIO == upgrade_newer_glibc && ( $3 == libc* || $3 == locales ) ]]; then
+    echo 'installed 2.41-12+deb13u4'
 else exit 1
 fi
 """, encoding='utf-8', newline='\n')
     dpkg = bin_dir / 'dpkg'
-    dpkg.write_text('#!/usr/bin/env bash\ntest "$*" = "--compare-versions 2026e gt 2026c"\n', encoding='utf-8', newline='\n')
-    for stub in (dpkg_deb, query, dpkg):
+    dpkg.write_text('''#!/usr/bin/env bash
+[[ $* == "--compare-versions 2026e gt 2026c" || $* == "--compare-versions 2.41-12+deb13u6 gt 2.41-12+deb13u4" ]]
+''', encoding='utf-8', newline='\n')
+    apt_cache = bin_dir / 'apt-cache'
+    apt_cache.write_text('''#!/usr/bin/env bash
+set -eu
+test "$1" = policy
+grep -Fxq 'apt-get update' "$APT_CALLS"
+if [[ $SCENARIO == *_newer_glibc ]]; then
+    echo '  Candidate: 2.41-12+deb13u6'
+else
+    echo '  Candidate: 2.41-12+deb13u3'
+fi
+''', encoding='utf-8', newline='\n')
+    for stub in (dpkg_deb, query, dpkg, apt_cache):
         stub.chmod(0o755)
     env = dict(os.environ, PATH=f'{bin_dir}{os.pathsep}{os.environ["PATH"]}', APT_CALLS=str(apt_calls),
                SCENARIO=scenario, RUNNING=str(running))
@@ -519,7 +551,8 @@ fi
         calls = apt_calls.read_text(encoding='utf-8').splitlines()
         assert len(calls) == 1
         assert calls[0].endswith(f' check-package-space 1.0-1~deb13 ./{releases[0].name}')
-    elif scenario in {'valid', 'newer_vendor', 'fresh_native', 'upgrade_space_ok',
+    elif scenario in {'valid', 'newer_vendor', 'fresh_native', 'fresh_newer_glibc', 'fresh_older_glibc',
+                      'upgrade_newer_glibc', 'upgrade_space_ok',
                       'upgrade_setup_failure', 'upgrade_purge_failure'}:
         assert run.returncode == (1 if scenario == 'upgrade_setup_failure' else 0), run.stderr
         if scenario == 'newer_vendor':
@@ -529,7 +562,7 @@ fi
         calls = apt_calls.read_text(encoding='utf-8').splitlines()
         if scenario.startswith('upgrade_'):
             assert calls.pop(0).endswith(f' check-package-space 1.0-1~deb13 ./{releases[0].name}')
-        if scenario in {'upgrade_space_ok', 'upgrade_purge_failure'}:
+        if scenario in {'upgrade_space_ok', 'upgrade_newer_glibc', 'upgrade_purge_failure'}:
             assert calls.pop() == '/usr/sbin/sli-native-upgrade purge-old-release-packages 1.0-1~deb13'
         expected_packages = './' + deb.name
         cache_call = []
@@ -537,6 +570,13 @@ fi
             expected_packages += ''.join(f' ./{package.name}' for package in (host, hold, dotnet, *releases))
             cached = ' '.join(f'./{package.name}' for package in (deb, host, hold, dotnet))
             cache_call = [f'install -m 0644 -t /var/cache/apt/archives -- {cached}']
+        if scenario.endswith('_glibc'):
+            for name, arch in glibc:
+                if scenario.endswith('_newer_glibc'):
+                    query_name = name if arch == 'all' else f'{name}:{arch}'
+                    expected_packages += f' {query_name}=2.41-12+deb13u6'
+                else:
+                    expected_packages += f' ./{name}_2.41-12+deb13u4_{arch}.deb'
         if scenario.startswith('upgrade_'):
             assert calls[1].endswith(f' install-kit-upgrade 1.0-1~deb13 ./{releases[0].name} {expected_packages}')
             install_call = calls[1]
