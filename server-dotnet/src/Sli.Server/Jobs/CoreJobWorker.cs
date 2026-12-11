@@ -7,6 +7,8 @@ namespace Sli.Server.Jobs;
 
 public sealed class CoreJobWorker(CoreJobPluginCatalog catalog) : IAsyncDisposable
 {
+    private static readonly Lock HeartbeatReplacement = new();
+
     private NpgsqlConnection? childConnection;
     private string? childIdentity;
     public async ValueTask DisposeAsync()
@@ -166,7 +168,11 @@ public sealed class CoreJobWorker(CoreJobPluginCatalog catalog) : IAsyncDisposab
         // heartbeat; a shared temporary name lets one rename the other's file away.
         string temporary = $"{path}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
         File.WriteAllText(temporary, CanonicalJson.Serialize(new JsonObject { ["profile"] = profile, ["pid"] = Environment.ProcessId, ["enabled"] = enabled, ["error_code"] = failure, ["at_utc"] = DateTimeOffset.UtcNow.ToString("O") }));
-        try { File.Move(temporary, path, true); }
+        try
+        {
+            // Windows can reject overlapping replacements of the same destination.
+            lock (HeartbeatReplacement) File.Move(temporary, path, true);
+        }
         catch { File.Delete(temporary); throw; }
     }
     public async Task<JsonObject> ChildAsync(string profile, string purpose, JsonObject job, CancellationToken ct)

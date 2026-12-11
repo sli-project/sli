@@ -87,8 +87,12 @@ internal static partial class DirectEventIdentityStore
             left join storage_v2_event_identity_allocations allocation on allocation.server_id=@server and allocation.channel_id=w.channel_id
                 and allocation.event_record_id=w.event_record_id and allocation.time_created_utc=w.time_created_utc
             left join public.event_hot hot on hot.event_id=allocation.id and hot.time_created_utc=w.time_created_utc
+                and hot.time_created_utc between @first_time and @last_time
             order by w.ordinal
             """,db,tx)) {
+            // Give the planner the packet's time bounds before joining its rows.
+            lookup.Parameters.AddWithValue("first_time", inputs.Min(x => x.TimeUtc));
+            lookup.Parameters.AddWithValue("last_time", inputs.Max(x => x.TimeUtc));
             Wanted(lookup);await using var reader=await lookup.ExecuteReaderAsync(ct);
             while(await reader.ReadAsync(ct)) {
                 int ordinal=checked((int)reader.GetInt64(0)-1);
