@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Npgsql;
 using Sli.Server.Auth;
 using Sli.Server.Problems;
 using Sli.Server.Reporting.V2;
@@ -118,5 +119,98 @@ public sealed partial class ProblemQueuePagingTests
         var newGroup = Assert.Single(await Queue(context), row => row["title_text"]!.ToString() == "Password guessing from 203.0.113.4: 4 accounts");
         Assert.Equal(4, newGroup["occurrence_count"]!.GetValue<long>());
         await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Fact]
+    public async Task PasswordGuessingKeepsSeparateAccountRowsForUnusableAddresses()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 576);
+        await using var admin = await fixture.Pg.OpenAsync(ct);
+        await SeedPopulation(admin, ct);
+
+        async Task SetFirstFailure(int firstId, string address)
+        {
+            await using var seed = new NpgsqlCommand("""
+                update finding_event_copies337 set event_kind=4625,
+                    method=jsonb_set(method,'{$principals,IpAddress}',to_jsonb(@address::text))
+                where finding_id between @first_id and @first_id+1;
+                update findings f set rule_code='semantic.qw.password-brute-force',target='fixture-account-'||f.id,
+                    password_threshold_facts418=jsonb_build_object('version',1,'account','fixture-account-'||f.id,
+                        'account_count',1,'attempts',20,'addresses',jsonb_build_array(@address::text),
+                        'address_count',1,'password_success',false)
+                where f.id between @first_id and @first_id+1;
+                """, admin);
+            seed.Parameters.AddWithValue("first_id", firstId);
+            seed.Parameters.AddWithValue("address", address);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+
+        await SetFirstFailure(1, "::1");
+        await SetFirstFailure(3, "198.51.100.8");
+
+        var access = ProblemLifecycleTests.Access("security.queue", fields: ["security", "identity_basic", "technical"]);
+        var context = Context(new() { ["queue_view"] = "open", ["rule_code"] = "semantic.qw.password-brute-force" }) with
+        {
+            Access = access.Decision, DomainIds = [1], Language = "en", FieldAccess = fields => access.Fields(fields.ToArray())
+        };
+        var repository = new ProblemRepository(new ReaderConnections(fixture), TimeProvider.System);
+        var reader = new SecurityProblemsReader(repository, new NoEvidence());
+        async Task<JsonObject[]> Queue() =>
+            (await reader.QueryAsync(context, ct))["items"]!.AsArray().OfType<JsonObject>().ToArray();
+        var before = await Queue();
+        Assert.Equal(2, before.Length);
+        Assert.All(before, row => Assert.Equal(2, row["occurrence_count"]!.GetValue<long>()));
+        var publicGroup = Assert.Single(before, row =>
+            row["title_text"]!.ToString() == "Password guessing from 198.51.100.8: 2 accounts");
+
+        string migration = MigrationDirectory.Read(577).Single(item => item.Version == 577).Path;
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        var after = await Queue();
+        Assert.Equal(3, after.Length);
+        AssertAccountRow(after, 1);
+        AssertAccountRow(after, 2);
+        Assert.True(JsonNode.DeepEquals(publicGroup, Assert.Single(after, row => row["id"]!.ToString() == publicGroup["id"]!.ToString())));
+
+        int nextId = 5;
+        foreach (string address in new[] { "::1", "127.0.0.1", "127.12.34.56", "::ffff:127.0.0.1", "0.0.0.0", "::", "::ffff:0.0.0.0" })
+        {
+            await SetFirstFailure(nextId, address);
+            nextId += 2;
+        }
+        await SetFirstFailure(nextId, "fe80::1");
+        var fresh = await Queue();
+        Assert.Equal(nextId - 1, fresh.Length);
+        for (int id = 5; id < nextId; id++) AssertAccountRow(fresh, id);
+        Assert.Contains(fresh, row => row["title_text"]!.ToString() == "Password guessing from fe80::1: 2 accounts");
+
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        await SetFirstFailure(nextId + 2, "::1");
+        var restoredGroup = Assert.Single(await Queue(), row => row["id"]!.GetValue<long>() >= nextId + 2);
+        Assert.Equal(2, restoredGroup["occurrence_count"]!.GetValue<long>());
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        var reapplied = await Queue();
+        AssertAccountRow(reapplied, nextId + 2);
+        AssertAccountRow(reapplied, nextId + 3);
+
+        long userId = Assert.Single(await Rows(admin, "select id from auth_users where username='platform-owner'"))["id"]!.GetValue<long>();
+        var actor = new Principal("session", userId, "admin", "platform-owner");
+        QueueDecision Decision(string body) => QueueDecision.Parse(JsonNode.Parse(body)!.AsObject(), DateTimeOffset.UtcNow);
+        await Assert.ThrowsAsync<ProblemException>(() => repository.QueueDecisionAsync(
+            Decision("""{"ids":[1],"password_guess_groups":{"1":[1,2]},"state":"closed","classification":"fixed"}"""), access, actor, ct));
+        await repository.QueueDecisionAsync(
+            Decision("""{"ids":[1],"state":"closed","classification":"fixed"}"""), access, actor, ct);
+        var open = await Queue();
+        Assert.DoesNotContain(open, row => row["id"]!.GetValue<long>() == 1);
+        AssertAccountRow(open, 2);
+        await fixture.AssertNoSqlErrorsAsync(ct);
+
+        static void AssertAccountRow(JsonObject[] rows, int id)
+        {
+            var row = Assert.Single(rows, row => row["id"]!.GetValue<long>() == id);
+            Assert.Equal(20, row["occurrence_count"]!.GetValue<long>());
+            Assert.StartsWith($"Password guessing against fixture-account-{id} ·", row["title_text"]!.ToString());
+        }
     }
 }

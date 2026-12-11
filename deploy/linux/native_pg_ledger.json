@@ -781,6 +781,8 @@
     "config/postgres_migrations/575_problem_repeat_notifications.sql": "d7598e542e03eae36c39d2edc746095526e9a247d17c99a6086afce91264553a",
     "config/postgres_migrations/576_password_guess_address_cohort.rollback.sql": "3dc358889bb9958d02c5b8a7704c763cfdc1570a1ead271939a8f6e9f537f906",
     "config/postgres_migrations/576_password_guess_address_cohort.sql": "95859a06cfb847375c8e3be500d39e9599c2fe6c965b20d0d9e15e3d2137f84a",
+    "config/postgres_migrations/577_password_guess_loopback.rollback.sql": "ccabe8d77212424bf2c1b037a3785c7ca3abd8c15eb7273d2596db769ccef47d",
+    "config/postgres_migrations/577_password_guess_loopback.sql": "332c77bcfbdfc4a50de8e0d2b6f9e3f72c712e414573ff199dd657f0f3fe99d8",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
