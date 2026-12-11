@@ -10,12 +10,13 @@ import pytest
 
 from deploy.linux import backup, native_backup as native, native_host as host
 from deploy.linux import native_install as install, native_runtime as runtime, native_upgrade as upgrade
-from deploy.linux import native_pg_migrate
+from deploy.linux import native_pg_migrate, operation_wait
 
 TX = 'a' * 32
 REAL_FENCE = upgrade.fence
 REAL_INSTALL_COMMAND = install.command
 REAL_STOP_APPLICATION = upgrade.stop_application
+REAL_WAIT_HEALTH = install.wait_health
 
 pytestmark = pytest.mark.skipif(os.name == 'nt', reason='POSIX durable transactions, fcntl and package recovery; Linux CI')
 
@@ -381,17 +382,23 @@ def test_fence_tolerates_unloaded_ancillary_unit(monkeypatch, missing):
     assert all(argv[:2] == ['systemctl', 'stop'] for argv in calls)
 
 
-def test_candidate_failure_rolls_back_with_unloaded_units_without_resume(activation, monkeypatch):
+@pytest.mark.parametrize('failure', ['native_install_api_unready', 'native_install_workers_unhealthy'])
+def test_candidate_failure_rolls_back_with_unloaded_units_without_resume(activation, monkeypatch, failure):
     import subprocess
 
     health = []
     def start():
         health.append(1)
         if len(health) == 1:
-            raise RuntimeError('native_install_api_unready')
+            if failure == 'native_install_api_unready':
+                raise RuntimeError(failure)
+            REAL_WAIT_HEALTH()
 
     def command(argv, **kwargs):
         if argv[:2] == ['systemctl', 'stop']:
+            raise RuntimeError('native_install_command_failed')
+        if argv == ['systemctl', 'start', 'sli-health.service']:
+            assert not runtime.healthy_service('storage-lifecycle')
             raise RuntimeError('native_install_command_failed')
 
     monkeypatch.setattr(subprocess, 'run', lambda *args, **kwargs: SimpleNamespace(returncode=1,
@@ -404,7 +411,20 @@ def test_candidate_failure_rolls_back_with_unloaded_units_without_resume(activat
     monkeypatch.setattr(runtime, 'stop_writers', lambda: None)
     monkeypatch.setattr(upgrade, 'wait_restore_databases', lambda: None)
     monkeypatch.setattr(upgrade, 'database_quiet', lambda: None)
-    with pytest.raises(RuntimeError, match='native_install_api_unready'):
+    if failure == 'native_install_workers_unhealthy':
+        clock = [0.0]
+        restarting = {'LoadState': 'loaded', 'ActiveState': 'activating', 'SubState': 'auto-restart'}
+        real_systemd = runtime.systemd
+        monkeypatch.setattr(runtime, 'systemd', lambda service, **kwargs:
+                            restarting if service == 'storage-lifecycle' and not kwargs and len(health) == 1
+                            else real_systemd(service, **kwargs))
+        monkeypatch.setattr(install, 'worker_health_failures', lambda rt: {
+            'storage-lifecycle': None} if not rt.healthy_service('storage-lifecycle') else {})
+        monkeypatch.setattr(operation_wait.time, 'monotonic', lambda: clock[0])
+        monkeypatch.setattr(operation_wait.time, 'sleep', lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+        monkeypatch.setattr(operation_wait, 'readiness_history', lambda: None)
+        monkeypatch.setattr(operation_wait, 'stall_seconds', lambda **kwargs: 60)
+    with pytest.raises(RuntimeError, match=failure):
         upgrade.configure_package('new', '2.0-1~deb13')
     result = json.loads((activation.operation.path / 'result.json').read_text())
     assert result['status'] == 'rolled_back' and result['terminal'] is True

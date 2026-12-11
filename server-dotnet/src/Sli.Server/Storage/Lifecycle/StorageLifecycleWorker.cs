@@ -26,7 +26,7 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
     Func<DateTime>? utcNow = null, Func<TimeSpan, CancellationToken, Task>? delay = null,
     Func<TimeSpan, CancellationToken, Task>? heartbeatDelay = null, Func<JsonObject?>? readVolume = null,
     Func<JsonObject>? readStorageVolumes = null, Func<CancellationToken, Task<long?>>? readDailyIngest = null,
-    Func<CancellationToken, Task>? refreshJournalHours = null)
+    Func<Action<int>?, CancellationToken, Task>? refreshJournalHours = null)
 {
     internal const string LockName = "ad_log_reports_runtime_storage_lifecycle_process";
     internal const int InboxIntervalSeconds = 900;
@@ -35,10 +35,13 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
     private static readonly TimeSpan DatabaseUsageInterval = TimeSpan.FromHours(6);
     private const string ProblemAutoCloseRun = "problem-autoclose-last.json";
     JsonObject? progress;
-    void ReportProgress(string phase, JsonObject result)
+    JsonObject? confirmedProgress;
+    void ReportProgress(string phase, JsonObject result, bool advanced = true)
     {
         result["active_phase"] = phase;
-        Volatile.Write(ref progress, (JsonObject)result.DeepClone());
+        progress = (JsonObject)result.DeepClone();
+        if (advanced)
+            Volatile.Write(ref confirmedProgress, progress);
     }
     private DateTime Now => (utcNow ?? (() => DateTime.UtcNow))();
 
@@ -51,7 +54,7 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
             ["cutoff_utc"] = LifecycleJson.Iso(cutoff), ["inbox_only"] = inboxOnly };
         async Task Drain(string phase, string key, string cursor, Func<Guid, DateTime, Task<JsonObject>> run)
         {
-            ReportProgress(phase, state);
+            ReportProgress(phase, state, advanced: false);
             var after = Guid.Empty; long scanned = 0, deleted = 0, held = 0, cleared = 0;
             var afterReceivedAt = DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc);
             var reasons = new JsonObject();
@@ -61,7 +64,9 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
                 string status = LifecycleJson.Text(step, "status");
                 if (status == "blocked" && LifecycleJson.Text(step, "reason") == key + "_schema_not_ready") {
                     state[phase] = LifecycleJson.Result("skipped", key + "_schema_not_ready");
-                    state["warning_reason"] = key + "_schema_not_ready"; return;
+                    state["warning_reason"] = key + "_schema_not_ready";
+                    ReportProgress(phase, state);
+                    return;
                 }
                 if (status is not ("complete" or "partial")) throw new LifecycleBlocked(LifecycleJson.Text(step, "reason"));
                 scanned += LifecycleJson.Number(step, "selected_count"); deleted += LifecycleJson.Number(step, "deleted_count"); held += LifecycleJson.Number(step, "held_count");
@@ -71,6 +76,8 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
                 var next = Guid.Parse(LifecycleJson.Text(step, cursor));
                 var nextReceivedAt = step["last_scanned_received_at"] is { } stamp
                     ? DateTime.Parse(stamp.ToString(), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal) : afterReceivedAt;
+                if (status == "partial" && next == after && nextReceivedAt == afterReceivedAt)
+                    throw new LifecycleBlocked(key + "_cursor_did_not_advance");
                 state[phase] = step.DeepClone();
                 Add(state, key + "_batches", 1);
                 string lane = key.Replace("_retention", "");
@@ -83,7 +90,6 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
                     output?.Invoke(line);
                 }
                 if (status == "complete") { afterReceivedAt = nextReceivedAt; break; }
-                if (next == after && nextReceivedAt == afterReceivedAt) throw new LifecycleBlocked(key + "_cursor_did_not_advance");
                 after = next; afterReceivedAt = nextReceivedAt;
             }
             state[phase] = new JsonObject { ["status"] = "complete", ["selected_count"] = scanned, ["deleted_count"] = deleted, ["held_count"] = held, ["payloads_cleared"] = cleared, ["held_reasons"] = reasons, [cursor] = state[phase]?[cursor]?.DeepClone() };
@@ -93,7 +99,7 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
         // Drain the inbox at startup and independently of partition maintenance.
         await Drain("agent_inbox_retention", "inbox_retention", "last_scanned_packet_id", (a, received) => session.RetainInboxAsync(cutoff, received, a, batch, ct));
         if (!inboxOnly) {
-            ReportProgress("partition_retention", state);
+            ReportProgress("partition_retention", state, advanced: false);
             await session.EnsureLocksAsync(ct);
             var retentionTime = Now;
             state["partitions"] = await session.ExpirePartitionsAsync(retentionTime, batch, ct,
@@ -110,7 +116,7 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
         DateTime outboxCutoff = started.AddDays(-1);
         await Drain("semantic_outbox_retention", "outbox_retention", "last_scanned_job_id", (a, _) => session.RetainOutboxAsync(outboxCutoff, a, batch, ct));
         if (!inboxOnly) {
-            ReportProgress("file_audit_check_receipt_retention", state);
+            ReportProgress("file_audit_check_receipt_retention", state, advanced: false);
             long deleted = 0;
             while (true)
             {
@@ -125,7 +131,7 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
                     break;
             }
             const string accountCheckPhase = "account_check_cleanup";
-            ReportProgress(accountCheckPhase, state);
+            ReportProgress(accountCheckPhase, state, advanced: false);
             await session.PruneAccountCheckRowsAsync((cleanup, writeLine) =>
             {
                 state[accountCheckPhase] = cleanup.DeepClone();
@@ -143,7 +149,7 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
         }
         await session.EnsureLocksAsync(ct);
         state["status"] = "ok";
-        ReportProgress("completed", state);
+        ReportProgress("completed", state, advanced: false);
         return state;
     }
     internal async Task<int> RunAsync(LifecycleOptions options, Action<JsonObject> output, CancellationToken ct)
@@ -164,17 +170,27 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
         while (!ct.IsCancellationRequested) {
             DateTime started = Now;
             bool inboxOnly = started < nextFullCycle;
-            await session.HeartbeatAsync("running", "processing", interval, prior ?? new JsonObject(), ct);
-            // A long retention batch must not make an alive worker appear stale. The runtime uses a
-            // separate heartbeat connection; the lock-owning session is never shared.
+            progress = null;
+            Volatile.Write(ref confirmedProgress, null);
+            // Publish completed batches before the pass ends, using a separate
+            // connection from the one that owns the lifecycle lock.
             using var pulseStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var pulse = PulseAsync(interval, prior ?? new JsonObject(), pulseStop.Token);
+            var pulse = PulseAsync(interval, pulseStop.Token);
             JsonObject result;
             bool autoCloseIncomplete = false;
             try
             {
                 if (refreshJournalHours is not null)
-                    await refreshJournalHours(ct);
+                {
+                    const string journalPhase = "journal_hourly_refresh";
+                    var journal = new JsonObject();
+                    ReportProgress(journalPhase, journal, advanced: false);
+                    await refreshJournalHours(count =>
+                    {
+                        journal["journal_hours_refreshed"] = count;
+                        ReportProgress(journalPhase, journal);
+                    }, ct);
+                }
                 if (started >= nextIngestMeasurement)
                 {
                     nextIngestMeasurement = started.AddSeconds(InboxIntervalSeconds);
@@ -189,7 +205,7 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
                 {
                     autoCloseIncomplete = true;
                     var autoClose = new JsonObject { ["problems_closed"] = 0L };
-                    ReportProgress("problem_autoclose", autoClose);
+                    ReportProgress("problem_autoclose", autoClose, advanced: false);
                     await session.CloseInactiveProblemsAsync(started, count =>
                     {
                         autoClose["problems_closed"] = count;
@@ -203,7 +219,7 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception error) {
-                result = (JsonObject?)(Volatile.Read(ref progress)?.DeepClone()) ?? new JsonObject();
+                result = (JsonObject?)(progress?.DeepClone()) ?? new JsonObject();
                 result["status"] = "failed"; result["reason"] = LifecycleJson.Failure(error);
                 result["error"] = LifecycleJson.Failure(error); result["error_type"] = error.GetType().Name;
             }
@@ -227,14 +243,13 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
             await session.HeartbeatAsync(status == "ok" ? result["warning_reason"] is null ? "idle" : "warning" : status,
                 status == "failed" ? "error" : "sleep", wait, result, ct);
             if (options.Once) return status is "ok" or "disabled" or "partial" ? 0 : 2;
-            prior = result;
             if (wait > 0)
             {
                 var nextCycle = ended.AddSeconds(wait);
                 while (refreshJournalHours is not null && nextCycle - Now > TimeSpan.FromMinutes(1))
                 {
                     await (delay ?? Task.Delay)(TimeSpan.FromMinutes(1), ct);
-                    try { await refreshJournalHours(ct); }
+                    try { await refreshJournalHours(null, ct); }
                     catch (NpgsqlException error)
                     {
                         Console.Error.WriteLine("journal_hourly_refresh_failed:" + error.GetType().Name);
@@ -277,9 +292,21 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
             // Retention and disk measurements continue if the ingest aggregate is unavailable.
         }
     }
-    async Task PulseAsync(int interval, JsonObject prior, CancellationToken ct)
+    async Task PulseAsync(int interval, CancellationToken ct)
     {
-        try { while (true) { await (heartbeatDelay ?? Task.Delay)(TimeSpan.FromSeconds(30), ct); await session.HeartbeatAsync("running", "processing", interval, Volatile.Read(ref progress) ?? prior, ct); } }
+        JsonObject? published = null;
+        try
+        {
+            while (true)
+            {
+                await (heartbeatDelay ?? Task.Delay)(TimeSpan.FromSeconds(30), ct);
+                var current = Volatile.Read(ref confirmedProgress);
+                if (current is null || JsonNode.DeepEquals(published, current)) continue;
+                string status = current["warning_reason"] is null ? "running" : "warning";
+                await session.HeartbeatAsync(status, "processing", interval, current, ct);
+                published = current;
+            }
+        }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
     internal static void Add(JsonObject row, string key, long n) => row[key] = (row[key] is null ? 0 : LifecycleJson.Number(row, key)) + n;

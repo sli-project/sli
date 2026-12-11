@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using System.Threading.Channels;
 using Npgsql;
 using Sli.Server.Storage.Lifecycle;
 using Xunit;
@@ -26,7 +27,7 @@ public sealed class StorageLifecycleTests
         internal List<(string Status, string Phase, int Interval, JsonObject Details)> Beats = [];
         internal bool ProcessLock = true, LostLock;
         internal Func<CancellationToken, Task<JsonObject>>? Partition;
-        internal Action<JsonObject>? OnHeartbeat;
+        internal Func<CancellationToken, Task<JsonObject>>? Inbox;
         internal Func<Task<long>> DatabaseSize = () => Task.FromResult(1024L);
         internal int DatabaseSizeReads;
         internal List<DateTime> AutoCloseRuns = [];
@@ -45,7 +46,7 @@ public sealed class StorageLifecycleTests
         public Task EnsureLocksAsync(CancellationToken ct) { if (LostLock) throw new LifecycleBlocked("storage_lifecycle_lock_lost"); return Task.CompletedTask; }
         public Task ReleaseLockAsync(string name, CancellationToken ct) => Task.CompletedTask;
         public Task HeartbeatAsync(string status, string phase, int interval, JsonObject details, CancellationToken ct) {
-            Beats.Add((status, phase, interval, (JsonObject)details.DeepClone())); OnHeartbeat?.Invoke(details); return Task.CompletedTask;
+            Beats.Add((status, phase, interval, (JsonObject)details.DeepClone())); return Task.CompletedTask;
         }
         public Task<JsonObject> ExpirePartitionsAsync(DateTime now, int batch, CancellationToken ct,
             TimeSpan? processingBudget = null, Action<JsonObject>? progress = null)
@@ -55,7 +56,7 @@ public sealed class StorageLifecycleTests
             ["status"] = status, [cursor] = after.ToString(), ["selected_count"] = 1L, ["deleted_count"] = 0L,
             ["held_count"] = 1L, ["payloads_cleared"] = 0L, ["held_reasons"] = new JsonObject { ["quarantine"] = 1L }
         };
-        public Task<JsonObject> RetainInboxAsync(DateTime cutoff, DateTime afterReceivedAt, Guid after, int limit, CancellationToken ct) { Phases.Add("inbox"); InboxCalls.Add((cutoff,after,limit)); InboxReceived.Add(afterReceivedAt); return Task.FromResult(InboxResults.Count>0 ? InboxResults.Dequeue() : Page("last_scanned_packet_id",after)); }
+        public Task<JsonObject> RetainInboxAsync(DateTime cutoff, DateTime afterReceivedAt, Guid after, int limit, CancellationToken ct) { Phases.Add("inbox"); InboxCalls.Add((cutoff,after,limit)); InboxReceived.Add(afterReceivedAt); return Inbox?.Invoke(ct) ?? Task.FromResult(InboxResults.Count>0 ? InboxResults.Dequeue() : Page("last_scanned_packet_id",after)); }
         public Task<JsonObject> RetainReceiptsAsync(DateTime cutoff, Guid after, int limit, CancellationToken ct) { Phases.Add("receipts"); ReceiptCalls.Add((cutoff,after,limit)); return Task.FromResult(ReceiptResults.Count>0 ? ReceiptResults.Dequeue() : Page("last_scanned_packet_id",after)); }
         public Task<long?> PruneFileAuditCheckReceiptsAsync(int limit, CancellationToken ct)
         {
@@ -287,17 +288,62 @@ public sealed class StorageLifecycleTests
         Assert.Empty(session.Phases);
     }
     [Fact]
-    public async Task Independent_heartbeat_reports_current_phase_inside_a_pending_batch()
+    public async Task First_pass_heartbeats_require_new_completed_work()
     {
-        using var state=new State(); var session=new Session();
-        var started=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var finish=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        session.Partition=async ct=>{ started.SetResult(); await finish.Task.WaitAsync(ct); return new JsonObject(); };
-        session.OnHeartbeat=details=>{ if(details["active_phase"]?.ToString()=="partition_retention") finish.TrySetResult(); };
-        var worker=new StorageLifecycleWorker(session,state.Files,()=>Now,
-            heartbeatDelay:async (_,ct)=>{ await started.Task.WaitAsync(ct); await Task.Yield(); ct.ThrowIfCancellationRequested(); });
-        Assert.Equal(0,await worker.RunAsync(new(Once:true),_=>{},TestContext.Current.CancellationToken));
-        Assert.Contains(session.Beats,b=>b.Phase=="processing"&&b.Details["active_phase"]?.ToString()=="partition_retention");
+        using var state = new State();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var session = new Session();
+        state.Files.Write("storage-lifecycle-last.json", new JsonObject { ["status"] = "ok", ["inbox_retention_batches"] = 9 });
+        var batches = Channel.CreateUnbounded<TaskCompletionSource<JsonObject>>();
+        session.Inbox = ct =>
+        {
+            var batch = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Assert.True(batches.Writer.TryWrite(batch));
+            return batch.Task.WaitAsync(ct);
+        };
+        var ticks = Channel.CreateUnbounded<TaskCompletionSource>();
+        var worker = new StorageLifecycleWorker(session, state.Files, () => Now, heartbeatDelay: (_, ct) =>
+        {
+            var tick = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Assert.True(ticks.Writer.TryWrite(tick));
+            return tick.Task.WaitAsync(ct);
+        });
+        var run = worker.RunAsync(new(Once: true), _ => Assert.Fail("No finished cycle"), stop.Token);
+        try
+        {
+            var batch = await batches.Reader.ReadAsync(stop.Token);
+            var tick = await ticks.Reader.ReadAsync(stop.Token);
+            async Task Pulse()
+            {
+                tick.SetResult();
+                tick = await ticks.Reader.ReadAsync(stop.Token);
+            }
+
+            await Pulse();
+            Assert.Equal("starting", Assert.Single(session.Beats).Status);
+
+            batch.SetResult(Session.Page("last_scanned_packet_id", Guid.NewGuid(), "partial"));
+            batch = await batches.Reader.ReadAsync(stop.Token);
+            await Pulse();
+            var beat = session.Beats[1];
+            Assert.Equal("running", beat.Status);
+            Assert.Equal("agent_inbox_retention", LifecycleJson.Text(beat.Details, "active_phase"));
+            Assert.Equal(1L, LifecycleJson.Number(beat.Details, "inbox_retention_batches"));
+            Assert.Empty(session.ReceiptCalls);
+
+            await Pulse();
+            Assert.Equal(2, session.Beats.Count);
+
+            batch.SetResult(Session.Page("last_scanned_packet_id", Guid.NewGuid(), "partial"));
+            await batches.Reader.ReadAsync(stop.Token);
+            await Pulse();
+            Assert.Equal(2L, LifecycleJson.Number(session.Beats[2].Details, "inbox_retention_batches"));
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+        }
     }
     [Fact]
     public async Task Shutdown_cancels_pending_partition_work_without_writing_success()
