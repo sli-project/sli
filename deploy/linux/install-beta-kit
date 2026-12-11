@@ -8,6 +8,34 @@ fail() {
     exit 1
 }
 
+select_debian_package() {
+    local file=$1 query=$2 floor=$3 entry status installed candidate
+    if entry=$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$query" 2>/dev/null); then
+        read -r status installed <<< "$entry"
+        case $status in
+            installed|unpacked|half-installed|half-configured|triggers-awaited|triggers-pending)
+                if dpkg --compare-versions "$installed" gt "$floor"; then
+                    printf 'Keeping %s %s (kit version %s)\n' "$query" "$installed" "$floor"
+                    return
+                fi ;;
+        esac
+    fi
+    # A local .deb forces its exact version. Use a newer APT candidate when available.
+    candidate=$(apt-cache policy "$query" | awk '$1 == "Candidate:" {print $2}')
+    if [[ $candidate =~ ^([0-9]+:)?[0-9][a-zA-Z0-9.+~-]*$ ]] &&
+        dpkg --compare-versions "$candidate" gt "$floor"; then
+        install+=("$query=$candidate")
+    else
+        install+=("$file")
+    fi
+}
+
+stage_only=
+if [[ ${1:-} == --stage-only ]]; then
+    [[ $# -eq 1 ]] || fail '--stage-only takes no setup options'
+    stage_only=1
+fi
+
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 [[ -f SHA256SUMS && ! -L SHA256SUMS ]] || fail 'SHA256SUMS must be a regular file'
 
@@ -46,7 +74,7 @@ printf '%s\n' "${checksums[@]}" | sha256sum --check --strict --status - || fail 
 chmod 0755 -- "$staging"
 
 install=() releases=() rollback_packages=()
-declare -A floor_packages=()
+declare -A debian_packages=() kit_floors=()
 target_version=
 host_package=
 host_version=
@@ -77,28 +105,18 @@ for file in "${packages[@]}"; do
         *)
             query=$package
             [[ $arch == all ]] || query+=":$arch"
-            if entry=$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$query" 2>/dev/null); then
-                read -r status installed <<< "$entry"
-                case $status in
-                    installed|unpacked|half-installed|half-configured|triggers-awaited|triggers-pending)
-                        if dpkg --compare-versions "$installed" gt "$version"; then
-                            printf 'Keeping %s %s (kit version %s)\n' "$query" "$installed" "$version"
-                            continue
-                        fi ;;
-                esac
-            fi
-            # The verified kit versions are floors for the runtime's Debian
-            # dependencies and their companion packages, including glibc.
-            case $package in
-                ca-certificates|gcc-14-base|libbz2-1.0|libc6|libc-bin|libc-l10n|libffi8|libgcc-s1|\
-                libgdbm-compat4t64|libgdbm6t64|liblzma5|libncursesw6|libreadline8t64|libsqlite3-0|\
-                libssl3t64|libstdc++6|libtinfo6|libuuid1|libzstd1|locales|openssl-provider-legacy|zlib1g)
-                    floor_packages[$file]="$query $version" ;;
-            esac ;;
+            debian_packages[$file]="$query $version"
+            # APT reports native and architecture-independent package names without a suffix.
+            kit_floors[$query]=$version
+            kit_floors[$package]=$version ;;
     esac
-    install+=("$file")
 done
-[[ ${#install[@]} -gt 0 ]] || fail 'No packages to install'
+
+if [[ -n $stage_only ]]; then
+    for path in /opt/sli/current /var/lib/sli/state/installed.json; do
+        [[ ! -e $path && ! -L $path ]] || fail 'Use bash ./install-beta-kit to upgrade an existing installation'
+    done
+fi
 
 # An existing installation must admit the checkpoint before APT can stop it.
 # Extract the verified candidate helpers without executing any maintainer scripts.
@@ -124,26 +142,41 @@ if [[ -n $target_version ]]; then
 fi
 
 sudo apt-get update
-# A local .deb argument forces its exact version. Prefer a newer APT
-# candidate while retaining the verified kit file as the minimum fallback.
-for index in "${!install[@]}"; do
-    file=${install[$index]}
-    [[ ${floor_packages[$file]+present} ]] || continue
-    read -r query floor <<< "${floor_packages[$file]}"
-    candidate=$(apt-cache policy "$query" | awk '$1 == "Candidate:" {print $2}')
-    if [[ $candidate =~ ^([0-9]+:)?[0-9][a-zA-Z0-9.+~-]*$ ]] &&
-        dpkg --compare-versions "$candidate" gt "$floor"; then
-        install[$index]="$query=$candidate"
+for file in "${packages[@]}"; do
+    if [[ ${debian_packages[$file]+present} ]]; then
+        read -r query floor <<< "${debian_packages[$file]}"
+        select_debian_package "$file" "$query" "$floor"
+    else
+        install+=("$file")
     fi
 done
+[[ ${#install[@]} -gt 0 ]] || fail 'No packages to install'
+
+apt_install=(-o APT::Get::allow-Downgrades=false
+             -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
+             install --no-remove --fix-broken "${install[@]}")
+if [[ -n $stage_only ]]; then
+    # APT can change a dependency indirectly even when its kit file was skipped.
+    plan=$(sudo env DEBIAN_FRONTEND=noninteractive apt-get --simulate "${apt_install[@]}")
+    planned_install='^Inst[[:blank:]]+([a-z0-9+.-]+(:[a-z0-9]+)?)[[:blank:]]+(\[([^]]+)\][[:blank:]]+)?\(([^[:blank:])]+)'
+    while IFS= read -r line; do
+        [[ $line =~ $planned_install ]] || continue
+        package=${BASH_REMATCH[1]} installed=${BASH_REMATCH[4]} version=${BASH_REMATCH[5]}
+        floor=${kit_floors[$package]:-}
+        if [[ -n $installed ]] && dpkg --compare-versions "$version" lt "$installed"; then
+            fail "Cannot stage $package $version (installed version $installed)"
+        fi
+        if [[ -n $floor ]] && dpkg --compare-versions "$version" lt "$floor"; then
+            fail "Cannot stage $package $version (kit minimum $floor)"
+        fi
+    done <<< "$plan"
+fi
+
 if [[ -n $upgrade ]]; then
     sudo /usr/bin/python3 -I -B "$staging/preflight/deploy/linux/native_upgrade.py" \
         install-kit-upgrade "$target_version" "$release_package" "${install[@]}"
 else
-    sudo env DEBIAN_FRONTEND=noninteractive apt-get --assume-yes \
-        -o APT::Get::allow-Downgrades=false \
-        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
-        install --no-remove --fix-broken "${install[@]}"
+    sudo env DEBIAN_FRONTEND=noninteractive apt-get --assume-yes "${apt_install[@]}"
 fi
 # Keep the mutable packages for a subsequent offline rollback. The versioned
 # release and interpreter already stay installed through sli-rollback-hold.
@@ -151,6 +184,7 @@ if [[ ${#rollback_packages[@]} -eq 4 ]]; then
     sudo install -m 0644 -t /var/cache/apt/archives -- "${rollback_packages[@]}" ||
         printf 'SLI beta kit: Could not cache the installed packages for rollback\n' >&2
 fi
+[[ -z $stage_only ]] || exit 0
 if [[ -t 0 && -t 1 && ( $# -eq 0 || ${1:-} == --menu ) ]]; then
     LC_ALL=$setup_locale sudo /usr/sbin/sli-setup "$@"
 else
