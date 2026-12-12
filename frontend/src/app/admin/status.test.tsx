@@ -207,6 +207,20 @@ it.each(["en", "ru"] as const)("shows the server certificate expiry in one servi
   expect(screen.getAllByText(name)).toHaveLength(1);
 });
 
+it.each(["en", "ru"] as const)("shows one row for an expiring event import authorization (%s)", async (locale) => {
+  setLocale(locale);
+  const expiry = "2027-01-01T08:00:00Z";
+  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { status: "ok", items: [],
+    event_import_authorization_expiry: { expires_at_utc: expiry, expired: false } } });
+  renderPage();
+  const name = t("systemStatus.eventImportAuthorization");
+  const row = (await screen.findByText(name)).closest("tr")!;
+  expect(within(row).getByText(t("systemStatus.eventImportAuthorizationExpires", {
+    date: formatDateTime(expiry, "UTC"),
+  }))).toBeTruthy();
+  expect(screen.getAllByText(name)).toHaveLength(1);
+});
+
 it.each(["en", "ru"] as const)("shows recent event lag in the attack detection details (%s)", async (locale) => {
   setLocale(locale);
   const semantic = { worker_name: "semantic", label: "", state: "active", status: "running" };

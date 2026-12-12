@@ -189,6 +189,11 @@ export function SystemStatusPage() {
   if (certificateExpiry !== EMPTY_VALUE) services.push({ id: "server-certificate", name: t("systemStatus.serverCertificate"),
     state: t("systemStatus.serverCertificateExpiry", { date: certificateExpiry }),
     checked: checkedAt(operations.data?.generated_at_utc, timeZone) });
+  const admission = workers?.event_import_authorization_expiry;
+  const admissionExpiry = checkedAt(admission?.expires_at_utc, timeZone);
+  if (admission && admissionExpiry) services.push({ id: "event-import-authorization", name: t("systemStatus.eventImportAuthorization"),
+    state: t(admission.expired ? "systemStatus.eventImportAuthorizationExpired" : "systemStatus.eventImportAuthorizationExpires",
+      { date: admissionExpiry }), checked: checkedAt(operations.data?.generated_at_utc, timeZone) });
   const rollover = workers?.server_trust_rollover;
   if (rollover) {
     const waiting = rollover.waiting_agents.join(", ");

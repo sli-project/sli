@@ -551,7 +551,7 @@ def units(config):
 
 
 def bootstrap_event_storage(connection):
-    """Authorize the native short-event store once, while it is provably empty."""
+    """Authorize an empty event store or renew its existing native admission."""
     from psycopg import sql
 
     tables = ("event_hot", "event_cold_facts", "event_cold_daily",
@@ -564,6 +564,8 @@ def bootstrap_event_storage(connection):
             where version=372 and name='drop_legacy_events')""").fetchone()[0]:
             return
         if connection.execute("select exists(select 1 from public.storage_v2_runtime_authorizations)").fetchone()[0]:
+            if connection.execute("select to_regprocedure('public.renew_storage_v2_admission580()') is not null").fetchone()[0]:
+                connection.execute("select public.renew_storage_v2_admission580()")
             return
         for lock in ("ad_log_reports_runtime_collection_process", "ad_log_reports_runtime_collection_worker",
                      "ad_log_reports_runtime_post_collection_process"):

@@ -65,6 +65,14 @@ internal sealed class DirectRuntimeAuthorization
         return decimal.TryParse(value.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && number == 1;
     }
 
+    internal static async Task RenewIfDueAsync(NpgsqlConnection db, CancellationToken ct)
+    {
+        await using var available = new NpgsqlCommand("select to_regprocedure('public.renew_storage_v2_admission580()') is not null", db);
+        if (await available.ExecuteScalarAsync(ct) is not true) return;
+        await using var renew = new NpgsqlCommand("select public.renew_storage_v2_admission580()", db);
+        await renew.ExecuteScalarAsync(ct);
+    }
+
     internal static async Task<DirectRuntimeAuthorization?> LoadAsync(NpgsqlConnection db, NpgsqlTransaction tx, DateTime now, CancellationToken ct)
     {
         await using (var available = new NpgsqlCommand("select to_regclass('public.storage_v2_runtime_authorizations') is not null", db, tx))
