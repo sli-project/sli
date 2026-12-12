@@ -124,6 +124,7 @@ try {
     $session.Property('ENROLL_TOKEN') = 'synthetic-bootstrap'
     $session.Property('SERVER_CA') = 'synthetic-public-cert'
     $session.Property('SAVED_SERVER_URL') = ''
+    $session.Property('SERVER_URL') = 'https://agents.example.test/'
     $condition = $components['EnrollmentBootstrap'].Condition
     if ($session.EvaluateCondition($condition) -ne 1) { throw 'Personalized MSI must write its key on fresh install' }
     $session.Property('SAVED_SERVER_URL') = 'https://agents.example.test/'
@@ -132,6 +133,18 @@ try {
     if ($session.EvaluateCondition($condition) -ne 1) { throw 'Explicit recovery input must still replace the previous bootstrap' }
     $session.Property('ENROLL_TOKEN') = ''
     if ($session.EvaluateCondition($condition) -ne 0) { throw 'A tokenless package must leave the bootstrap alone' }
+    $session.Property('WIX_UPGRADE_DETECTED') = '{00000000-0000-0000-0000-000000000001}'
+    $session.Property('SERVER_CA') = 'synthetic-stale-cert'
+    $session.Property('CA_FINGERPRINT') = 'synthetic-stale-pin'
+    foreach ($name in @('Bootstrap', 'EnrollmentBootstrap')) {
+        $condition = $components[$name].Condition
+        if ($session.EvaluateCondition($condition) -ne 0) { throw "Tokenless upgrade must leave $name alone" }
+        foreach ($credential in @('ENROLL_TOKEN', 'TOKEN_FILE')) {
+            $session.Property($credential) = 'synthetic-bootstrap'
+            if ($session.EvaluateCondition($condition) -ne 1) { throw "Full enrollment must replace $name" }
+            $session.Property($credential) = ''
+        }
+    }
 }
 finally { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($session) }
 $view = $database.OpenView('SELECT `Name`, `Value`, `Component_` FROM `Registry` WHERE `Root` = 2 AND `Key` = ''SOFTWARE\SLI\AgentNet''')
@@ -141,6 +154,9 @@ while ($null -ne ($setting = $view.Fetch())) { $settings[$setting.StringData(1)]
 $null = $view.Close()
 if ($settings['StateDirectory'].Value -ne '[AgentDataFolder]state' -or $settings['StateDirectory'].Component -ne 'PrivateState') { throw 'Machine-wide state directory missing' }
 if ($settings['CaCertificate'].Value -ne '[SERVER_CA]' -or $settings['CaCertificate'].Component -ne 'Bootstrap') { throw 'The pinned site CA must persist with the connection settings' }
+foreach ($name in @('ServerUrl', 'CaBundle', 'CaFingerprint')) {
+    if ($settings[$name].Component -ne 'Bootstrap') { throw "$name must be written only during enrollment" }
+}
 if ($settings.ContainsKey('CaFingerprintNext') -or $settings.ContainsKey('CaCertificateNext') -or
     $settings.ContainsKey('CaFingerprintNextFor')) { throw 'Learned trust must remain owned by the agent service' }
 foreach ($name in @('EnrollmentToken', 'TokenFile')) {

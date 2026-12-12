@@ -16,6 +16,7 @@
     <ProjectReference Include="..\..\src\Sli.Agent.Service\Sli.Agent.Service.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <Content Include="..\..\installer\SliAgent.wxs" Link="SliAgent.wxs" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\..\config\event_storage_meanings.json" Link="event_storage_meanings.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\vectors\*.json" Link="vectors\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
