@@ -18,11 +18,21 @@ public class ReportScheduleRuntimeTests
     {var selection=ReportScheduleProjection.Select("security.problems",1,new Dictionary<long,AccessDecision>{{1,Access(scope:"{\"kind\":\"domain\",\"ids\":[1]}")}},[],J("""{"report_key":"security.problems","quality":"error","counts":{},"roots":[]}"""));Assert.Equal("denied",selection["owner_state"]!.GetValue<string>());Assert.False(selection["include_count"]!.GetValue<bool>());}
     [Fact] public void IndividualVariantDoesNotDiscloseIdentityCohorts()
     {var selection=ReportScheduleProjection.Select("security.problems",1,new Dictionary<long,AccessDecision>{{1,Access(identity:false)}},[],J("""{"report_key":"security.problems","quality":"empty","counts":{"individual":{"total":0,"has_more":false},"cohorts":{"total":0,"has_more":false}},"roots":[]}"""));Assert.Equal("individual",selection["variant"]!.GetValue<string>());Assert.True(selection["include_count"]!.GetValue<bool>());}
-    [Fact] public void DigestContainsMetadataAndEncodedBoundedFiltersOnly()
+    [Theory]
+    [InlineData(null, "open")]
+    [InlineData("all", "all")]
+    public void DigestContainsMetadataAndEncodedBoundedFiltersOnly(string? population, string expectedPopulation)
     {
         var run=J("""{"id":"00000000-0000-4000-8000-000000000001","report_key":"security.problems","filters":{"severity":"high","q":"private-data"},"timezone":"UTC","period_from":"2026-11-01T00:00:00Z","period_to":"2026-11-02T00:00:00Z","generated_at":"2026-11-02T00:00:05Z","language":"en","quality":"partial","item_count":null,"truncated":true,"delayed":false}""");
-        var job=new NotificationJob(Guid.NewGuid(),Guid.NewGuid(),1,"report_schedule",run.GetProperty("id").GetGuid(),7,1,Guid.NewGuid(),DateTime.UtcNow,null,"live",0){ReportRun=run};
+        var payload = JsonNode.Parse(run.GetRawText())!;
+        payload["filters"]!["status"] = "closed";
+        if (population is not null) payload["filters"]!["population"] = population;
+        var job=new NotificationJob(Guid.NewGuid(),Guid.NewGuid(),1,"report_schedule",run.GetProperty("id").GetGuid(),7,1,Guid.NewGuid(),DateTime.UtcNow,null,"live",0){ReportRun=J(payload.ToJsonString())};
         string text=NotificationMessage.Format(job,"https://sli.invalid",null,null);Assert.Contains("Count: unavailable",text);Assert.Contains("severity=high",text);Assert.Contains("time_from=",text);Assert.DoesNotContain("private-data",text);Assert.Contains("Security problems",text);
+        var link = new Uri(text.TrimEnd().Split('\n')[^1]);
+        var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(link.Query);
+        Assert.Equal("closed", Assert.Single(query["status"]));
+        Assert.Equal(expectedPopulation, Assert.Single(query["population"]));
     }
     [Fact] public void BothWorkersClaimReportsWithChannelIsolation()
     {Assert.Contains("'report_schedule'",SmtpWorker.ClaimSql);Assert.Contains("channel='smtp'",SmtpWorker.ClaimSql);Assert.Contains("'report_schedule'",TelegramWorker.ClaimSql);Assert.Contains("channel='telegram'",TelegramWorker.ClaimSql);}

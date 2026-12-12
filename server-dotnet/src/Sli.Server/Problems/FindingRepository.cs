@@ -258,8 +258,9 @@ public sealed partial class ProblemRepository
                 "exists(select 1 from finding_entities linked where linked.finding_id=findings.id and linked.entity_id=@entity)");
         }
         if (!string.IsNullOrEmpty(query.Status)) {
-            if (query.PageQueue && query.Status == "new") clauses.Add($"({EffectiveStatus}) in ('new','confirmed','repeated')");
-            else if (query.PageQueue && query.Status == "active") clauses.Add($"({EffectiveStatus}) in ('active','review')");
+            bool queueStatus = query.PageQueue && query.QueueView is not null;
+            if (queueStatus && query.Status == "new") clauses.Add($"({EffectiveStatus}) in ('new','confirmed','repeated')");
+            else if (queueStatus && query.Status == "active") clauses.Add($"({EffectiveStatus}) in ('active','review')");
             else { args["status"] = query.Status; clauses.Add($"({EffectiveStatus})=@status"); }
         }
         if (!string.IsNullOrEmpty(query.Severity)) {

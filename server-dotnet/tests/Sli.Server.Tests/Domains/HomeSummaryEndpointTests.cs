@@ -759,12 +759,44 @@ public sealed partial class HomeSummaryEndpointTests
     [InlineData("?contract=v2&domain_id=7&scope=domain", "domain_scope_invalid")]
     [InlineData("?contract=v2&tz=UTC&tz=UTC", "home_parameter_invalid")]
     [InlineData("?contract=v2&period=custom&from=2026-10-10&to=2026-10-01", "report_period_invalid")]
+    [InlineData("?contract=v5&period=custom&from=9999-12-30&to=9999-12-31", "report_period_invalid")]
+    [InlineData("?contract=v5&period=custom&from=0001-01-01T00:00:00Z&to=0001-01-02T00:00:00Z", "report_period_invalid")]
     public async Task InvalidQueryDoesNotRead(string query, string code)
     {
         var rows = new Rows(); var (status, body) = await Request(query, rows);
         Assert.Equal(400, status); Assert.Equal("home_parameters_invalid", (string?)body["error"]); Assert.Empty(rows.Calls);
         var context = new DefaultHttpContext(); context.Request.QueryString = new QueryString(query);
         Assert.Equal(code, Assert.Throws<HomeQueryException>(() => HomeSummaryQuery.Parse(context.Request.Query, Now)).Message);
+    }
+
+    [Theory]
+    [InlineData("2026-09-06", "2026-09-08", "America/Santiago", "2026-09-06T04:00:00Z", "2026-09-09T03:00:00Z")]
+    [InlineData("2026-10-31", "2026-10-31", "America/Havana", "2026-10-31T04:00:00Z", "2026-11-01T04:00:00Z")]
+    [InlineData("2026-09-07", "2026-09-07", "America/Santiago", "2026-09-07T03:00:00Z", "2026-09-08T03:00:00Z")]
+    public void CalendarPeriodStartsAtTheFirstExistingInstant(string from, string to, string zone, string expectedFrom, string expectedTo)
+    {
+        var request = new DefaultHttpContext().Request;
+        request.QueryString = new QueryString($"?contract=v5&period=custom&from={from}&to={to}&tz={zone}");
+        var period = HomeSummaryQuery.Parse(request.Query, Now).Period;
+        Assert.Equal(new HomeWindow(DateTimeOffset.Parse(expectedFrom), DateTimeOffset.Parse(expectedTo)), period);
+    }
+
+    [Theory]
+    [InlineData("context")]
+    [InlineData("trend")]
+    public void SubsecondHomePeriodMatchesTheQueueBounds(string section)
+    {
+        const string from = "2026-11-22T10:00:00.250Z", to = "2026-11-22T10:00:00.750Z";
+        var request = new DefaultHttpContext().Request;
+        request.QueryString = new QueryString($"?contract=v5&period=custom&from={from}&to={to}&section={section}");
+        var query = HomeSummaryQuery.Parse(request.Query, Now);
+        Assert.Equal(new HomeWindow(DateTimeOffset.Parse(from), DateTimeOffset.Parse(to)), query.Period);
+        var context = JsonSerializer.SerializeToNode(query.Context([7]))!["period"]!;
+        Assert.Equal(DateTimeOffset.Parse(from), DateTimeOffset.Parse(context["from_utc"]!.ToString()));
+        Assert.Equal(DateTimeOffset.Parse(to), DateTimeOffset.Parse(context["to_utc"]!.ToString()));
+        var filters = query.Filters("security.problems");
+        Assert.Equal(DateTimeOffset.Parse(from), DateTimeOffset.Parse(Assert.IsType<string>(filters["time_from"])));
+        Assert.Equal(DateTimeOffset.Parse(to), DateTimeOffset.Parse(Assert.IsType<string>(filters["time_to"])));
     }
 
     [Theory]
