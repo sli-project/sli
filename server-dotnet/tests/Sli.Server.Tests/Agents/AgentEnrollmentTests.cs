@@ -27,6 +27,87 @@ namespace Sli.Server.Tests.Agents;
 public class AgentEnrollmentTests
 {
     [Fact]
+    public async Task DcEnrollmentAuditsActiveCollectorsAndReclaimsInactiveSnapshotBindings()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture(nativeEmptyDomain: true);
+        await fixture.StartAsync(ct);
+        await using var db = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await db.OpenAsync(ct);
+        await using var tx = await db.BeginTransactionAsync(ct);
+        using var rootKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var root = CaRequest("CN=test root", rootKey, 1).CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(2));
+        using var issuerKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var issuer = CaRequest("CN=test issuer", issuerKey, 0).Create(root, DateTimeOffset.UtcNow.AddHours(-1), DateTimeOffset.UtcNow.AddYears(1), RandomNumberGenerator.GetBytes(16));
+        using var ca = new AgentIssuingCa(new X509Certificate2(root), issuer.CopyWithPrivateKey(issuerKey));
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?> { ["Sli:CollectionProfile"]="beta" }).Build();
+        var service = new AgentEnrollmentService(ca, new AgentIdentityService(ca), config);
+        await using var seed = new NpgsqlCommand("""
+            with forest as (insert into forests(name) values('example.test') returning id),
+            domain as (insert into domains(forest_id,fqdn,domain_sid)
+                select id,'example.test','S-1-5-21-100000001-200000002-300000003' from forest returning id)
+            insert into servers(domain_id,hostname,role)
+            select id,hostname,'domain_controller' from domain cross join
+                (values ('dc1.example.test'),('dc2.example.test'),('dc3.example.test')) hosts(hostname)
+            """, db, tx);
+        await seed.ExecuteNonQueryAsync(ct);
+
+        async Task<Guid> Enroll(string name, bool conflict = false)
+        {
+            using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var host = Guid.NewGuid();
+            var csr = new CertificateRequest($"CN={host}", key, HashAlgorithmName.SHA256);
+            string token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            await using var grant = new NpgsqlCommand("""
+                insert into sli_agent_enrollment_tokens(id,token_hash,host_id,key_fingerprint,created_at,expires_at)
+                values(@id,@hash,@host,@key,clock_timestamp(),clock_timestamp()+interval '15 minutes');
+                insert into sli_agent_audit(action,actor,target,details)
+                values('token_create','session:1',@id::text,jsonb_build_object('registration_host_name',@name::text))
+                """, db, tx);
+            grant.Parameters.AddWithValue("id", Guid.NewGuid());
+            grant.Parameters.AddWithValue("hash", Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.ASCII.GetBytes(token))));
+            grant.Parameters.AddWithValue("host", host);
+            grant.Parameters.AddWithValue("key", Convert.ToHexStringLower(SHA256.HashData(csr.PublicKey.ExportSubjectPublicKeyInfo())));
+            grant.Parameters.AddWithValue("name", name);
+            await grant.ExecuteNonQueryAsync(ct);
+            var result = await service.EnrollAsync(db, tx, new JsonObject {
+                ["token"]=token, ["csr_pem"]=csr.CreateSigningRequestPem(),
+                ["machine_role"]="domain_controller", ["reported_hostname"]=name }, ct);
+            var id = Guid.Parse(result["agent_id"]!.GetValue<string>());
+            foreach (var module in new[] { "sli.ad-snapshot", "sli.gpo-snapshot" })
+            {
+                await using var check = new NpgsqlCommand("""
+                    select exists(select 1 from sli_agent_snapshot_bindings where agent_id=@id and module_id=@module and enabled),
+                           exists(select 1 from jsonb_array_elements(assigned_modules) m where m->>'module_id'=@module),
+                           exists(select 1 from sli_agent_audit where target=@id::text and action='module_assign'
+                               and details->>'module_id'=@module and details->>'reason'='agent_snapshot_collector_conflict')
+                    from sli_agents where id=@id
+                    """, db, tx);
+                check.Parameters.AddWithValue("id", id);
+                check.Parameters.AddWithValue("module", module);
+                await using var row = await check.ExecuteReaderAsync(ct);
+                Assert.True(await row.ReadAsync(ct));
+                Assert.Equal(!conflict, row.GetBoolean(0));
+                Assert.Equal(!conflict, row.GetBoolean(1));
+                Assert.Equal(conflict, row.GetBoolean(2));
+            }
+            return id;
+        }
+
+        var first = await Enroll("dc1.example.test");
+        await using var disable = new NpgsqlCommand("update sli_agents set status='disabled' where id=@id", db, tx);
+        disable.Parameters.AddWithValue("id", first);
+        await disable.ExecuteNonQueryAsync(ct);
+        var second = await Enroll("dc1.example.test");
+        await Enroll("dc2.example.test", conflict: true);
+        await using var remove = new NpgsqlCommand(
+            "insert into sli_agent_removals(agent_id,operation_id,command_id) values(@id,gen_random_uuid(),gen_random_uuid())", db, tx);
+        remove.Parameters.AddWithValue("id", second);
+        await remove.ExecuteNonQueryAsync(ct);
+        await Enroll("dc3.example.test");
+    }
+
+    [Fact]
     public async Task Enrollment_preserves_unicode_and_audits_repeated_rejections_once()
     {
         var ct = TestContext.Current.CancellationToken;

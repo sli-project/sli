@@ -21,7 +21,17 @@ internal static class AgentSnapshotAssignment
         }
         if (enabled)
         {
-            await using var conflict=new NpgsqlCommand("select agent_id from sli_agent_snapshot_bindings where module_id=@module and domain_sid=@domain and enabled and agent_id<>@agent",db,tx);
+            // Release the unique enabled slot under the publication lock. Keep the old
+            // binding identity and policy history for late deliveries and restores.
+            await using var conflict=new NpgsqlCommand("""
+                update sli_agent_snapshot_bindings b set enabled=false
+                from sli_agents a
+                where b.agent_id=a.id and b.agent_id<>@agent and b.enabled
+                    and b.module_id=@module and b.domain_sid=@domain
+                    and (a.status<>'active' or exists(select 1 from sli_agent_removals r where r.agent_id=a.id));
+                select agent_id from sli_agent_snapshot_bindings
+                where module_id=@module and domain_sid=@domain and enabled and agent_id<>@agent
+                """,db,tx);
             conflict.Parameters.AddWithValue("module",module); conflict.Parameters.AddWithValue("domain",config["domain_sid"]!.GetValue<string>()); conflict.Parameters.AddWithValue("agent",agent);
             if (await conflict.ExecuteScalarAsync(ct) is not null) throw new AgentControlException("agent_snapshot_collector_conflict",409);
         }
