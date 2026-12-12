@@ -9,6 +9,7 @@ using NpgsqlTypes;
 using Sli.Agent.Core;
 using Sli.Agent.Protocol;
 using Sli.Server.Agents.Consumer;
+using Sli.Server.Agents.Ingress;
 using Sli.Server.Agents.SnapshotPublication;
 using Sli.Server.Agents.Radius;
 using Sli.Server.Infrastructure;
@@ -291,6 +292,113 @@ public sealed class PostCollectionDatabaseTests
             Assert.Equal(0, (await consumer.RunUnderProcessLockAsync(pg.ConnectionString, binding, 1, ct)).Scanned);
             Assert.True((await consumer.RunUnderProcessLockAsync(pg.ConnectionString, binding, 1, ct)).PendingReasons.ContainsKey("agent_disabled"));
         } finally { Environment.SetEnvironmentVariable("SLI_PLUGIN_RUNTIME_DIR", runtime); Environment.SetEnvironmentVariable("SLI_PLUGIN_LOCK_DIR", locks); }
+    }
+
+    [Theory]
+    [InlineData(SnapshotPolicy.Ad, "ad-publication-source-vector.json")]
+    [InlineData(SnapshotPolicy.Gpo, "gpo-publication-source-vector.json")]
+    public async Task ReinstalledAgentSkipsPublishedSlotAndPublishesNext(string module, string fixture)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var environment = new PluginEnvironment();
+        await using var pg = new PostCollectionPostgres();
+        await pg.StartAsync(ct);
+        await using var db = await pg.OpenAsync(ct);
+        await using var worker = await pg.OpenAsync(ct, "adlog_context_worker");
+        var vector = Fixture(fixture);
+        var config = vector["config"]!.AsObject();
+        var families = vector["families"]!.AsObject().ToDictionary(p => p.Key, p => p.Value!.AsObject());
+        Guid original = Guid.NewGuid(), first = Guid.NewGuid(), replacement = Guid.NewGuid(), next = Guid.NewGuid();
+        const string slot = "2026-10-07T23:00:00+00:00", later = "2026-10-08T11:00:00+00:00";
+        await using (var domain = new NpgsqlCommand("update domains set domain_sid=@sid,fqdn=@dns where id=7", db))
+        {
+            domain.Parameters.AddWithValue("sid", config["domain_sid"]!.GetValue<string>());
+            domain.Parameters.AddWithValue("dns", config["domain_dns"]!.GetValue<string>());
+            await domain.ExecuteNonQueryAsync(ct);
+        }
+        await SeedAsync(db, original, first, module, config, families, slot, ct);
+        var chunks = new List<JsonObject>();
+        await using (var read = new NpgsqlCommand("select payload::text from sli_agent_snapshot_chunks join sli_agent_receipts using(packet_id) order by sequence", db))
+        await using (var reader = await read.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct)) chunks.Add(JsonNode.Parse(reader.GetString(0))!.AsObject());
+        async Task Publish(Guid cycle)
+        {
+            var state = module == SnapshotPolicy.Ad
+                ? (await AdSnapshotPublisher.ProcessAsync(worker, cycle, ct)).PublicationState
+                : (await GpoSnapshotPublisher.ProcessAsync(worker, cycle, ct)).PublicationState;
+            Assert.Equal("published", state);
+        }
+        await PostCollectionPostgres.Sql(db, """
+            alter table sli_agent_receipts add column receipt jsonb;
+            alter table sli_agent_snapshot_bindings add column config jsonb, add column enabled boolean default true;
+            update sli_agent_snapshot_bindings set config=(select policy from sli_agent_snapshot_cycles);
+            create table sli_agent_snapshot_policies as select *,config->>'policy_revision' as policy_revision from sli_agent_snapshot_bindings;
+            """, ct);
+        var policy = SnapshotIngressPolicy.Parse(module, config);
+        var assignments = new JsonArray(new JsonObject { ["module_id"]=module, ["enabled"]=true, ["config"]=policy.Config.DeepClone() });
+        var before = Cursor.Start("snapshot");
+        long sequence = 0;
+        async Task Send(Guid agent, Guid cycle, string time)
+        {
+            var identity = new Sli.Server.Agents.AgentIdentity(agent, Guid.NewGuid(), new string('a',64), "active");
+            foreach (var chunk in chunks)
+            {
+                chunk["cycle_id"] = cycle.ToString("D");
+                chunk["slot_start_utc"] = time;
+                var envelope = new Envelope(Guid.NewGuid().ToString("D"), agent.ToString("D"), policy.SourceId, module,
+                    "1.0.0", policy.Revision, "snapshot", policy.SourceId, sequence+1, before, SnapshotStream.MakeCursor(chunk),
+                    module+".chunk.v1", Packets.Digest(chunk), 1, CanonicalJson.Length(chunk), time, "complete", 0, 0);
+                await using var tx = await db.BeginTransactionAsync(ct);
+                var plan = await SnapshotIngress.ValidateAsync(db, tx, identity, envelope, chunk, assignments, ct);
+                var receipt = AgentReceipt.Make(envelope, "committed", null, DateTimeOffset.UtcNow);
+                var limits = new AgentInboxLimits(1000, long.MaxValue/4, 1000, long.MaxValue/4, 1000, long.MaxValue/4, long.MaxValue/4)
+                    { FreeDiskBytes = () => long.MaxValue, SnapshotAgentBytes = time == slot ? 1 : long.MaxValue/4 };
+                Assert.Null(await SnapshotIngress.CheckQuotaAsync(db, tx, plan, receipt, limits, ct));
+                var ledger = new AgentPacketLedger(db, tx);
+                await ledger.StoreAsync(envelope, chunk, null, receipt, ct);
+                await SnapshotIngress.StoreAsync(db, tx, plan, ct);
+                var stored = await ledger.ExistingAsync(envelope, ct);
+                Assert.True(Receipt.IsDeliveryProof(envelope, stored?.Receipt));
+                await tx.CommitAsync(ct);
+                before = envelope.CursorAfter;
+                sequence++;
+            }
+        }
+        await using (var replace = new NpgsqlCommand("""
+            insert into sli_agents(id,assigned_modules) select @new,assigned_modules from sli_agents where id=@old;
+            insert into sli_agent_snapshot_bindings select @new,module_id,config,true from sli_agent_snapshot_bindings where agent_id=@old;
+            insert into sli_agent_snapshot_policies select @new,module_id,config,true,policy_revision from sli_agent_snapshot_policies where agent_id=@old;
+            """, db))
+        {
+            replace.Parameters.AddWithValue("old", original);
+            replace.Parameters.AddWithValue("new", replacement);
+            await replace.ExecuteNonQueryAsync(ct);
+        }
+        var pending = await Assert.ThrowsAsync<ProtocolException>(() => Send(replacement, Guid.NewGuid(), slot));
+        Assert.Equal("agent_snapshot_chunk_conflict", pending.Code);
+        await Publish(first);
+        var conflict = await Assert.ThrowsAsync<ProtocolException>(() => Send(original, Guid.NewGuid(), slot));
+        Assert.Equal("agent_snapshot_chunk_conflict", conflict.Code);
+        await using (var disable = new NpgsqlCommand("update sli_agents set status='disabled' where id=@old", db))
+        {
+            disable.Parameters.AddWithValue("old", original);
+            await disable.ExecuteNonQueryAsync(ct);
+        }
+        await Send(replacement, Guid.NewGuid(), slot);
+        await using (var check = new NpgsqlCommand("""
+            select cycle_id,agent_id,publication_state,(select count(*) from sli_agent_snapshot_chunks) from sli_agent_snapshot_cycles
+            """, db))
+        await using (var row = await check.ExecuteReaderAsync(ct))
+        {
+            Assert.True(await row.ReadAsync(ct));
+            Assert.Equal(first, row.GetGuid(0));
+            Assert.Equal(original, row.GetGuid(1));
+            Assert.Equal("published", row.GetString(2));
+            Assert.Equal(chunks.Count, row.GetInt64(3));
+            Assert.False(await row.ReadAsync(ct));
+        }
+        await Send(replacement, next, later);
+        await Publish(next);
     }
 
     internal static async Task SeedAsync(NpgsqlConnection db, Guid agent, Guid cycle, string module, JsonObject config, IReadOnlyDictionary<string, JsonObject> families, string slot, CancellationToken ct)

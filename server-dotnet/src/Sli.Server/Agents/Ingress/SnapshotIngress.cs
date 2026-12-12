@@ -19,6 +19,7 @@ public sealed class SnapshotPrepared
     internal Envelope Envelope { get; }
     internal JsonObject Payload { get; }
     internal SnapshotPolicy Policy { get; }
+    internal bool Superseded { get; init; }
 }
 
 public static class SnapshotIngress
@@ -72,19 +73,30 @@ public static class SnapshotIngress
             if (!JsonNode.DeepEquals(current.Config[field], selected.Config[field])) throw Reject("agent_source_not_bound");
         SnapshotChunkValidator.Validate(envelope, payload, selected, transportGap);
         await using (var held = new NpgsqlCommand("select pg_advisory_xact_lock(170,1)", connection, transaction)) await held.ExecuteNonQueryAsync(ct);
+        await using (var command = new NpgsqlCommand("""
+            select cycle_id,agent_id,publication_state from sli_agent_snapshot_cycles
+            where domain_sid=@sid and module_id=@module and slot_start_utc=@slot
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("sid", selected.Config["domain_sid"]!.GetValue<string>());
+            command.Parameters.AddWithValue("module", envelope.ModuleId);
+            command.Parameters.AddWithValue("slot", payload["slot_start_utc"]!.GetValue<string>());
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            if (await reader.ReadAsync(ct) && reader.GetGuid(0) != cycleId)
+            {
+                // A new registration catches up from the latest due slot. Only advance its receipt ledger.
+                if (reader.GetGuid(1) != agent && reader.GetString(2) == "published")
+                    return new SnapshotPrepared(envelope, payload, selected) { Superseded = true };
+                throw Reject("agent_snapshot_chunk_conflict");
+            }
+        }
         if (await ConflictAsync(connection, transaction, envelope, payload, selected, ct)) throw Reject("agent_snapshot_chunk_conflict");
         return new SnapshotPrepared(envelope, payload, selected);
     }
 
     private static async Task<bool> ConflictAsync(NpgsqlConnection db, NpgsqlTransaction tx, Envelope envelope, JsonObject payload, SnapshotPolicy policy, CancellationToken ct)
     {
-        string cycle = payload["cycle_id"]!.GetValue<string>(), family = payload["family"]!.GetValue<string>(), slot = payload["slot_start_utc"]!.GetValue<string>();
-        await using (var command = new NpgsqlCommand("select cycle_id from sli_agent_snapshot_cycles where domain_sid=@sid and module_id=@module and slot_start_utc=@slot", db, tx))
-        {
-            command.Parameters.AddWithValue("sid", policy.Config["domain_sid"]!.GetValue<string>()); command.Parameters.AddWithValue("module", envelope.ModuleId); command.Parameters.AddWithValue("slot", slot);
-            var value = await command.ExecuteScalarAsync(ct);
-            if (value is Guid existing && existing.ToString("D") != cycle) return true;
-        }
+        string cycle = payload["cycle_id"]!.GetValue<string>(), family = payload["family"]!.GetValue<string>();
         await using (var command = new NpgsqlCommand("select payload::text from sli_agent_snapshot_chunks where cycle_id=@cycle and family=@family order by chunk_index limit 1", db, tx))
         {
             command.Parameters.AddWithValue("cycle", Guid.Parse(cycle)); command.Parameters.AddWithValue("family", family);
@@ -123,23 +135,22 @@ public static class SnapshotIngress
     {
         var e = plan.Envelope;
         await using (var held = new NpgsqlCommand("select pg_advisory_xact_lock(170,1)", connection, transaction)) await held.ExecuteNonQueryAsync(ct);
-        long[] usage = new long[6];
-        await using (var command = new NpgsqlCommand("""
+        long addition = checked((plan.Superseded ? 0L : CanonicalJson.Length(plan.Payload)) + CanonicalJson.Length(e.ToJson()) + CanonicalJson.Length(receipt) + 4096);
+        if (!plan.Superseded)
+        {
+            await using var command = new NpgsqlCommand("""
             select count(*) filter(where r.agent_id=@agent),coalesce(sum(octet_length(c.payload::text)+2048) filter(where r.agent_id=@agent),0),
               count(*) filter(where r.module_id=@module),coalesce(sum(octet_length(c.payload::text)+2048) filter(where r.module_id=@module),0),
               count(*),coalesce(sum(octet_length(c.payload::text)+2048),0)
               from sli_agent_snapshot_chunks c join sli_agent_receipts r using(packet_id)
               join sli_agent_snapshot_cycles s using(cycle_id) where s.transport_state='pending'
-            """, connection, transaction))
-        {
+            """, connection, transaction);
             command.Parameters.AddWithValue("agent", Guid.Parse(e.AgentId)); command.Parameters.AddWithValue("module", e.ModuleId);
             await using var reader = await command.ExecuteReaderAsync(ct); await reader.ReadAsync(ct);
-            for (int i=0;i<6;i++) usage[i] = Convert.ToInt64(reader.GetValue(i));
+            long[] bounds = [limits.AgentCount, limits.SnapshotAgentBytes, limits.ModuleCount, limits.ModuleBytes, limits.GlobalCount, limits.GlobalBytes];
+            string[] names = ["agent_count", "agent_bytes", "module_count", "module_bytes", "global_count", "global_bytes"];
+            for (int i=0;i<6;i++) if (Convert.ToInt64(reader.GetValue(i)) > bounds[i] - (i % 2 == 1 ? addition : 1)) return "agent_snapshot_" + names[i] + "_limit";
         }
-        long addition = checked((long)CanonicalJson.Length(plan.Payload) + CanonicalJson.Length(e.ToJson()) + CanonicalJson.Length(receipt) + 4096);
-        long[] bounds = [limits.AgentCount, limits.SnapshotAgentBytes, limits.ModuleCount, limits.ModuleBytes, limits.GlobalCount, limits.GlobalBytes];
-        string[] names = ["agent_count", "agent_bytes", "module_count", "module_bytes", "global_count", "global_bytes"];
-        for (int i=0;i<6;i++) if (usage[i] > bounds[i] - (i % 2 == 1 ? addition : 1)) return "agent_snapshot_" + names[i] + "_limit";
         long current = await AgentInboxQuota.LiveStorageBytesAsync(connection, transaction,
             ["sli_agent_snapshot_chunks", "sli_agent_snapshot_cycles", "sli_agent_snapshot_policies", "sli_agent_snapshot_bindings", "sli_agent_receipts"], ct);
         if (current > limits.StorageBytes - checked(2 * addition + 65536)) return "agent_snapshot_storage_bytes_limit";
@@ -150,6 +161,7 @@ public static class SnapshotIngress
 
     public static async Task StoreAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, SnapshotPrepared plan, CancellationToken ct)
     {
+        if (plan.Superseded) return;
         var e = plan.Envelope; var payload = plan.Payload;
         await using (var cycle = new NpgsqlCommand("""
             insert into sli_agent_snapshot_cycles(cycle_id,agent_id,module_id,slot_start_utc,domain_sid,policy)
