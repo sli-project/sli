@@ -530,7 +530,8 @@ def capture_fakes(storage, tmp_path, monkeypatch):
     (data / 'drills/ignored').write_text('must not recurse')
     monkeypatch.setattr(native, 'DATA', data)
     monkeypatch.setattr(native_host, 'Host', lambda: SimpleNamespace(
-        receipt=lambda: None, require_backup_mount=lambda: None, backup_machine_id=lambda: 'synthetic-machine'))
+        receipt=lambda: None, require_backup_mount=lambda: None, backup_machine_id=lambda: 'synthetic-machine',
+        backup_trusted=lambda path: None))
     monkeypatch.setattr(native_runtime, 'no_transaction', lambda: None)
     monkeypatch.setattr(native_runtime, 'release', lambda: (Path('/accepted'), {}, 'sha'))
     monkeypatch.setattr(native_runtime, 'document', lambda path: {'release': '/accepted', 'manifest_sha256': 'sha'})

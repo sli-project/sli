@@ -108,6 +108,8 @@ FAILURE_MESSAGES = {
     'native_upgrade_previous_packages_unavailable': 'Run sudo sli-rollback with the path to the previous trusted Debian kit, or make that version available to APT.',
     'native_upgrade_rollback_package_failed': 'The previous data is restored. Check APT diagnostics and repeat sudo sli-rollback to finish installing the previous kit.',
     'native_upgrade_insufficient_space': 'There is not enough space for the checkpoint / Недостаточно места для контрольной копии.',
+    'native_restore_insufficient_space': 'There is not enough space for the snapshot and safety backup / Недостаточно места для снимка и страховочной копии.',
+    'native_restore_safety_backup_failed': 'Restore cancelled because the safety backup could not be created / Восстановление отменено, так как не удалось создать страховочную копию.',
     'native_upgrade_package_invalid': 'Invalid Debian package metadata / Некорректные метаданные пакета Debian.',
     'native_upgrade_runtime_helper_mismatch': 'The packaged runtime helper does not match the release manifest.',
     'native_upgrade_migration_interrupted': 'The migration was interrupted before durable completion; the verified checkpoint was restored to avoid replaying uncertain SQL.',
