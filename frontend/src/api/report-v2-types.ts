@@ -193,7 +193,13 @@ export type ReportResultDto = {
   journal_summary_pending?: boolean;
   journal_change_count?: number;
   histogram?: { interval: "hour" | "day"; buckets: Array<{ at: string; success: number; failure: number }> };
-  coverage: { password_detection?: PasswordDetectionCoverage; open_by_severity?: Record<string, number>; state?: string; completeness?: string; evidence_total_lower_bound?: number | null; evidence_missing_sources?: number; [key: string]: unknown };
+  coverage: {
+    security_collection?: Array<{
+      agent_present: boolean | null;
+      controllers: Array<{ hostname: string; last_security_event_utc: string | null }>;
+    }>;
+    password_detection?: PasswordDetectionCoverage; open_by_severity?: Record<string, number>; state?: string; completeness?: string; evidence_total_lower_bound?: number | null; evidence_missing_sources?: number; [key: string]: unknown;
+  };
   filter_options: Record<string, ReportOption[]>;
   limitations: Array<{ code: string; text: string; params?: Record<string, string | number | null> }>;
   window: { from_utc?: string; to_utc_exclusive?: string; to_utc?: string; local_from_date?: string | null; local_to_date?: string | null; timezone?: string | null; source_domain_id?: number | null; generated_at_utc?: string | null; nps_period_clamped?: boolean };

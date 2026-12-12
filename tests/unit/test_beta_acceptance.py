@@ -146,14 +146,14 @@ def test_incomplete_evidence_and_live_error_stay_red_without_hiding_other_rows(r
     observations["quiet"]["observed_at"] = stamp(NOW)
     observations["storage"]["samples"].pop(1)
     observations["upgrade"]["after_sha256"] = "2" * 64
-    observations["menu"]["pages"].pop("workspace")
+    observations["menu"]["pages"].pop("gpo-report")
     responses["/api/v2/reports/ad.users.v2/data"] = {"state": "error", "reason": "fixture-sensitive"}
     rows = acceptance.run_checks(get, observations, 1, AGENT)
 
     assert [passed for passed, _ in rows] == [True, False, True, False, False, False, False, False, False]
     assert "/login" in rows[1][1]
     assert "ad.users.v2" in rows[3][1]
-    assert "workspace" in rows[8][1]
+    assert "gpo-report" in rows[8][1]
     assert "fixture-sensitive" not in acceptance.table(rows)
 
 

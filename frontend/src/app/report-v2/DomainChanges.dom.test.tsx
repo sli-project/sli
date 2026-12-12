@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import definitions from "../../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import { localeRuntime, setLocale } from "../../i18n";
+import { formatDateTime } from "../../shared/date-time";
 import { TimeZoneContext } from "../../shared/time-zone";
 import { ReportRenderer } from "./ReportRenderer";
 
@@ -48,7 +49,7 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-function openReport(noValues = false) {
+function openReport(noValues = false, collection?: ReportResultDto["coverage"]) {
   const requests: URL[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input), window.location.origin);
@@ -70,14 +71,39 @@ function openReport(noValues = false) {
         has_more: false, next_cursor: null, filtered_count: items.length, metrics: [], series: {},
         filter_options: definition.filter_options, coverage: {}, limitations: [], window: windowBounds,
       };
+      if (collection) body = { ...body, state: "not_collected", items: [], filtered_count: 0, coverage: collection };
     }
     return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
   }));
   render(<QueryClientProvider client={new QueryClient()}>
-    <ReportRenderer reportKey={key}/>
+    <TimeZoneContext.Provider value={{ timeZone: "UTC", setTimeZone: () => undefined }}>
+      <ReportRenderer reportKey={key}/>
+    </TimeZoneContext.Provider>
   </QueryClientProvider>);
   return requests;
 }
+
+it.each([
+  ["System-only delivery", null],
+  ["a Security read error", "2026-11-21T02:30:20Z"],
+])("shows the controller and its last Security event after %s", async (_case, last_security_event_utc) => {
+  openReport(false, { security_collection: [{ agent_present: true, controllers: [{ hostname: "dc01.example.test", last_security_event_utc }] }] });
+  const status = await screen.findByText(/dc01\.example\.test.*Last Security event/);
+  expect(status.textContent).toContain(last_security_event_utc ? formatDateTime(last_security_event_utc, "UTC", { seconds: true }) : "—");
+  expect(screen.queryByRole("link", { name: /Install the SLI agent/ })).toBeNull();
+});
+
+it("offers to install an agent when the report confirms none is registered", async () => {
+  openReport(false, { security_collection: [{ agent_present: false, controllers: [] }] });
+  const install = await screen.findByRole("link", { name: /Install the SLI agent/ });
+  expect(install.getAttribute("href")).toBe("/app/agents");
+});
+
+it("shows the collection state without an install action when agent presence is unknown", async () => {
+  openReport(false, {});
+  expect(await screen.findByText("Data not collected")).toBeTruthy();
+  expect(screen.queryByRole("link", { name: /Install the SLI agent/ })).toBeNull();
+});
 
 it("shows the lockout interval, system initiator and an exact problem link", async () => {
   window.history.replaceState({}, "", "/app/report/security.events.chains?period=7d");
