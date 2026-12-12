@@ -81,6 +81,8 @@ public sealed partial class OperationsService
         if (!includeStatusDetails) return result;
         if (files.ServerCertificateExpiry() is { } expiry)
             result["server_certificate_expires_at_utc"] = expiry;
+        if (await EventImportAuthorizationExpiryAsync(ct) is { } admissionExpiry)
+            result["event_import_authorization_expiry"] = admissionExpiry;
         if (await ServerTrustRolloverAsync(ct) is { } rollover)
             result["server_trust_rollover"] = rollover;
         result["semantic_outbox_lag"] = await SemanticOutboxLagAsync(ct);
@@ -118,6 +120,23 @@ public sealed partial class OperationsService
                           order by registration_host_name,id limit 5)) as waiting_agents
         from agents
         """;
+
+    private async Task<JsonObject?> EventImportAuthorizationExpiryAsync(CancellationToken ct)
+    {
+        try
+        {
+            var available = await queries.ReadAsync(ArchiveRootAvailabilitySql, ct);
+            if (!B(available.FirstOrDefault()?["available"])) return null;
+            return (await queries.ReadAsync("""
+                select expires_at as expires_at_utc, expires_at<=statement_timestamp() as expired
+                from public.storage_v2_runtime_authorizations
+                where singleton and route='v2' and revoked_at is null
+                  and isfinite(authorized_at) and isfinite(expires_at)
+                  and statement_timestamp()-authorized_at >= expires_at-statement_timestamp()
+                """, ct)).SingleOrDefault() as JsonObject;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested) { return null; }
+    }
 
     private async Task<JsonObject?> ServerTrustRolloverAsync(CancellationToken ct)
     {

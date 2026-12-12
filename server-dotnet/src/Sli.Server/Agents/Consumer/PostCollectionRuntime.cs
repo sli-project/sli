@@ -6,6 +6,7 @@ using Sli.Agent.Protocol;
 using Sli.Server.Agents.Radius;
 using Sli.Server.Agents.SnapshotPublication;
 using Sli.Server.Infrastructure;
+using Sli.Server.Storage.Direct;
 
 namespace Sli.Server.Agents.Consumer;
 
@@ -23,7 +24,7 @@ internal sealed class PostCollectionRuntime(NpgsqlConnection processLock, IPostg
 
     public Task<int> RunAsync(AgentImportOptions options, CancellationToken ct) => new PostCollectionLoop(
         async token => {
-            await CheckProcessSessionAsync(token);
+            await DirectRuntimeAuthorization.RenewIfDueAsync(processLock, token);
             var result = await consumer.RunOnceAsync(PostCollectionLoop.EventBatchSize, token, CheckProcessSessionAsync);
             adDcImportIssue = consumer.DirectConfigurationIssue ?? result.PendingReasons.Keys.FirstOrDefault(AdDcProjectionFailure.IsStorageIssue);
             return new(result.Scanned, result.Imported, result.PendingReasons, result.Quarantined) { Cursor = consumer.Cursor, Skipped = result.Skipped };

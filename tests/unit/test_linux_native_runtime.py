@@ -27,6 +27,23 @@ def config():
             "bind": "127.0.0.1", "health_url": "https://127.0.0.1:8443/api/health/ready"}
 
 
+def test_storage_upgrade_renews_existing_admission():
+    old_expiry = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    expires_at = old_expiry
+
+    def execute(query, params=None):
+        nonlocal expires_at
+        if 'renew_storage_v2_admission580()' in query and query.lstrip().startswith('select public.'):
+            expires_at += timedelta(days=365)
+        elif query.lstrip().startswith('insert'):
+            pytest.fail('Upgrade tried to replace the existing authorization')
+        return SimpleNamespace(fetchone=lambda: (True,))
+
+    native.bootstrap_event_storage(SimpleNamespace(transaction=nullcontext, execute=execute))
+
+    assert expires_at > old_expiry
+
+
 @pytest.fixture
 def identity(monkeypatch):
     row = {"LoadState": "loaded", "ActiveState": "active", "SubState": "running", "MainPID": "42",
