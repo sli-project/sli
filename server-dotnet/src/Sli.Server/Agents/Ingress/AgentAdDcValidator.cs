@@ -58,8 +58,8 @@ public static class AgentAdDcValidator
         bool legacyReport=reportedChannels is not null && reportedChannels.Count==OriginalChannels.Length && OriginalChannels.All(reportedChannels.ContainsKey);
         bool legacyPolicy=enabled.Count==OriginalChannels.Length && OriginalChannels.All(enabled.ContainsKey);
         var channelOrder = legacyReport || reportedChannels is null && legacyPolicy ? OriginalChannels : Channels;
-        if(!history && reportedChannels is not null && !legacyReport && legacyPolicy) {
-            // A live packet can preserve the full cursor under a three-channel assignment.
+        if(reportedChannels is not null && !legacyReport && legacyPolicy) {
+            // A packet can preserve the full cursor under a three-channel assignment.
             enabled=enabled.DeepClone().AsObject();
             foreach(string extra in Channels.Skip(OriginalChannels.Length)) enabled[extra]=false;
         }

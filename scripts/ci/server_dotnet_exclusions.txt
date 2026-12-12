@@ -8,7 +8,6 @@ class Sli.Server.Tests.Access.AccessRuntimeTests
 class Sli.Server.Tests.Access.PrincipalAuthenticatorTests
 class Sli.Server.Tests.Access.ReportCatalogDatabaseTests
 class Sli.Server.Tests.AgentGroupDatabaseTests
-class Sli.Server.Tests.Agents.AgentAdDcDispatcherDatabaseTests
 class Sli.Server.Tests.Agents.AgentClientControlDatabaseTests
 class Sli.Server.Tests.Agents.AgentControlTests
 class Sli.Server.Tests.Agents.AgentFileAuditDatabaseTests
