@@ -9,7 +9,7 @@ public sealed class HomeQueryException(string code, int status = 400) : Exceptio
 
 public sealed record HomeWindow(DateTimeOffset From, DateTimeOffset To)
 {
-    public static string Iso(DateTimeOffset value) => value.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+    public static string Iso(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'", CultureInfo.InvariantCulture);
     public object Json() => new { from_utc = Iso(From), to_utc = Iso(To) };
 }
 
@@ -89,6 +89,24 @@ public sealed record HomeSummaryQuery(string Contract, long? Domain, string Time
         // ZoneInfo accepts IANA names, not Windows registry aliases.
         if (zoneName != "UTC" && !TimeZoneInfo.TryConvertIanaIdToWindowsId(zoneName, out _))
             throw new HomeQueryException("home_timezone_invalid");
+        DateTimeOffset DayStart(DateTime date, int dayOffset = 0)
+        {
+            try
+            {
+                var local = date.AddDays(dayOffset);
+                if (zone.IsInvalidTime(local))
+                {
+                    do { local = local.AddMinutes(1); } while (zone.IsInvalidTime(local));
+                    // IANA transitions are second-aligned. TimeZoneInfo can expose
+                    // the preceding millisecond as the end of an adjustment rule.
+                    for (var prior = local.AddSeconds(-1); !zone.IsInvalidTime(prior); prior = prior.AddSeconds(-1))
+                        local = prior;
+                }
+                var offset = zone.IsAmbiguousTime(local) ? zone.GetAmbiguousTimeOffsets(local).Max() : zone.GetUtcOffset(local);
+                return new DateTimeOffset(local, offset).ToUniversalTime();
+            }
+            catch (ArgumentException) { throw new HomeQueryException("report_period_invalid"); }
+        }
         var preset = First("period", periodSummary ? "24h" : "current");
         HomeWindow? period = null;
         var days = preset switch { "current" or "24h" => 1, "7d" => 7, "30d" => 30, "90d" => 90, _ => 0 };
@@ -105,10 +123,7 @@ public sealed record HomeSummaryQuery(string Contract, long? Domain, string Time
             {
                 var text = First(key);
                 if (calendar && DateOnly.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
-                {
-                    var local = date.AddDays(calendar && key == "to" ? 1 : 0).ToDateTime(TimeOnly.MinValue);
-                    return new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(local, zone));
-                }
+                    return DayStart(date.ToDateTime(TimeOnly.MinValue), key == "to" ? 1 : 0);
                 if (calendar || !(text.EndsWith('Z') || System.Text.RegularExpressions.Regex.IsMatch(text, @"[+-]\d\d:\d\d$"))
                     || !DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out var value))
                     throw new HomeQueryException("report_period_invalid");
@@ -119,7 +134,6 @@ public sealed record HomeSummaryQuery(string Contract, long? Domain, string Time
             if (period.To - period.From > TimeSpan.FromDays(90)) throw new HomeQueryException("report_period_too_wide");
         }
         else throw new HomeQueryException("report_period_invalid");
-        if (period is not null) period = new(DateTimeOffset.FromUnixTimeSeconds(period.From.ToUnixTimeSeconds()), DateTimeOffset.FromUnixTimeSeconds(period.To.ToUnixTimeSeconds()));
         if (periodSummary && (period is null || period.From >= period.To || period.To > now
             || period.To - period.From > TimeSpan.FromDays(contract == "v5" ? 90 : 7)))
             throw new HomeQueryException("report_period_invalid");
@@ -127,13 +141,16 @@ public sealed record HomeSummaryQuery(string Contract, long? Domain, string Time
         if (days > 0)
         {
             var end = TimeZoneInfo.ConvertTime(now, zone).Date;
-            DateTimeOffset Utc(DateTime local) => new(TimeZoneInfo.ConvertTimeToUtc(local, zone));
-            current = new(Utc(end.AddDays(-days)), Utc(end));
-            previous = new(Utc(end.AddDays(-2 * days)), current.From);
+            current = new(DayStart(end, -days), DayStart(end));
+            previous = new(DayStart(end, -2 * days), current.From);
         }
         else
         {
-            current = period!; previous = new(current.From - (current.To - current.From), current.From);
+            current = period!;
+            var duration = current.To - current.From;
+            if (current.From - DateTimeOffset.MinValue < duration)
+                throw new HomeQueryException("report_period_invalid");
+            previous = new(current.From - duration, current.From);
         }
         return new(contract, domain, zoneName, preset, now, period, current, previous, current.To <= now)
         { QueueFilter = filter, QueuePage = page, QueueLimit = limit, Section = section.Length > 0 ? section : null,

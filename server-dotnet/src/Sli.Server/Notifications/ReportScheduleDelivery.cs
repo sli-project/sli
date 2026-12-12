@@ -50,7 +50,10 @@ public static class ReportScheduleDelivery
         if(!ReportScheduleInput.Choices.TryGetValue(key,out var choices))throw new FormatException();
         var parameters=new List<KeyValuePair<string,string>>();foreach(var filter in run.GetProperty("filters").EnumerateObject())if(choices.ContainsKey(filter.Name))parameters.Add(new(filter.Name,filter.Value.GetString()!));
         string start=Stamp(run,"period_from"),end=Stamp(run,"period_to");parameters.Add(new("tz",run.GetProperty("timezone").GetString()!));
-        if(key=="security.problems"){parameters.Add(new("time_from",start));parameters.Add(new("time_to",end));}
+        if(key=="security.problems"){
+            if(!run.GetProperty("filters").TryGetProperty("population",out _))parameters.Add(new("population","open"));
+            parameters.Add(new("time_from",start));parameters.Add(new("time_to",end));
+        }
         else {parameters.Add(new("period","custom"));parameters.Add(new("from",start));parameters.Add(new("to",end));}
         string link=baseUrl.TrimEnd('/')+"/report/"+key+"?"+string.Join("&",parameters.Select(p=>Uri.EscapeDataString(p.Key)+"="+Uri.EscapeDataString(p.Value).Replace("%20","+")));
         string[] labels=run.GetProperty("language").GetString()=="ru"?["Период [от, до)","Качество","Количество","Сформировано","Усечение","Задержка","Выпуск"]:["Period [from, to)","Quality","Count","Generated","Truncated","Delayed","Run"];

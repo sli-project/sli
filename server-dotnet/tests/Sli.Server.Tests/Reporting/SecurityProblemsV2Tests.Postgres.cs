@@ -110,6 +110,54 @@ public sealed partial class SecurityProblemsV2Tests
     }
     static long Total(JsonObject page) => page["summary"]!.AsArray().Sum(r => r!["count"]!.GetValue<long>());
 
+    [Fact]
+    public async Task ReportFiltersDoNotBroadenToQueueTabs()
+    {
+        await using var pg = await Pg.Start();
+        await pg.Sql("""
+            delete from findings_active;
+            insert into findings_active(id,status) values (1,'closed'),(2,'false_positive'),(3,'active'),(4,'review');
+            """);
+        var reader = new SecurityProblemsReader(pg.Repository, pg.Evidence);
+        async Task<long[]> Ids(string filters)
+        {
+            var response = await reader.QueryAsync(Context(O(filters)) with { DomainIds = [7] }, Ct);
+            return response["items"]!.AsArray().Select(row => row!["id"]!.GetValue<long>()).Order().ToArray();
+        }
+        Assert.Equal(new long[] { 1 }, await Ids("""{"status":"closed","population":"open","fold":"false"}"""));
+        Assert.Equal(new long[] { 1, 2, 3, 4 }, await Ids("""{"population":"all","fold":"false"}"""));
+        Assert.Equal(new long[] { 3 }, await Ids("""{"status":"active","population":"open","fold":"false"}"""));
+    }
+
+    [Fact]
+    public async Task ProblemListAndTrendAgreeAtSubsecondBounds()
+    {
+        await using var pg = await Pg.Start();
+        await pg.Sql("""
+            create table finding_queue_deferrals(finding_id bigint, until_at timestamptz);
+            delete from findings_active;
+            insert into findings_active(id,last_seen_utc,created_at)
+            select id, stamp, stamp::timestamptz from (values
+                (1, '2026-10-01T10:00:00.249Z'),
+                (2, '2026-10-01T10:00:00.250Z'),
+                (3, '2026-10-01T10:00:00.749Z'),
+                (4, '2026-10-01T10:00:00.750Z')) as fixture(id,stamp);
+            """);
+        const string from = "2026-10-01T10:00:00.250Z", to = "2026-10-01T10:00:00.750Z";
+        var request = new Microsoft.AspNetCore.Http.DefaultHttpContext().Request;
+        request.QueryString = new($"?contract=v5&section=trend&fold=false&period=custom&from={from}&to={to}");
+        var query = HomeSummaryQuery.Parse(request.Query, DateTimeOffset.Parse("2026-10-02T00:00:00Z"));
+        var reader = new SecurityProblemsReader(pg.Repository, pg.Evidence);
+        var response = await reader.QueryAsync(Context(new JsonObject {
+            ["time_from"] = from, ["time_to"] = to, ["fold"] = "false"
+        }) with { DomainIds = [7] }, Ct);
+        Assert.Equal(new long[] { 2, 3 }, response["items"]!.AsArray().Select(row => row!["id"]!.GetValue<long>()).Order());
+        var chart = await pg.Repository.TrendAsync(query, Access, Ct);
+        Assert.Equal(DateTimeOffset.Parse(from), chart["from"]!.GetValue<DateTimeOffset>());
+        Assert.Equal(DateTimeOffset.Parse(to), chart["to"]!.GetValue<DateTimeOffset>());
+        Assert.Equal(2, Assert.Single(chart["items"]!.AsArray())!["low"]!.GetValue<long>());
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

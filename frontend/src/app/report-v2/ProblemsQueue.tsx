@@ -8,7 +8,7 @@ import { Button, Checkbox, DataTable, FactList, FilterChip, FilterChips, Pager, 
   type PeriodValue, type SortState, type TableColumn, useOverlays } from "../../design-system";
 import { getLocale, t } from "../../i18n";
 import { eventSemanticText } from "../../i18n/event-metadata";
-import { browserTimeZone, formatDateTime, localDateTimeToUtc } from "../../shared/date-time";
+import { browserTimeZone, formatDateTime, isValidTimeZone, localDateTimeToUtc } from "../../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../../shared/format";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { HomeContextTables, SinceLastLogin, useHomeContext } from "../home";
@@ -186,7 +186,6 @@ function setOpenEntityScope(params: URLSearchParams, entity: string | null) {
 
 export function ProblemsQueue({ definition, initialSearch, startScreen = false }: { definition: ReportDefinitionDto; initialSearch?: string; startScreen?: boolean }) {
   const { timeZone: preference } = useTimeZone();
-  const timeZone = preference === "browser" ? browserTimeZone() : preference;
   const access = useEffectiveAccess();
   const canManage = Boolean(access?.capabilities.includes("investigations.manage"));
   const ownerAllowed = definition.params.some(({ key }) => key === "queue_assignee");
@@ -204,15 +203,25 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
       route.delete("created_from"); route.delete("created_to"); route.delete("trend_bucket");
     }
   };
-  const openEntity = route.get("population") === "open" ? route.get("entity_id") : null;
+  const population = route.get("population");
+  const status = route.get("status");
+  const linkedFrom = route.get("time_from");
+  const linkedTo = route.get("time_to");
+  const linkedZone = route.get("tz");
+  const exactReport = !activityBucket && !route.has("queue_view") && !route.has("entity_id")
+    && (population !== null || (linkedFrom !== null && linkedTo !== null && (status !== null || linkedZone !== null)));
+  const timeZone = exactReport && linkedZone && isValidTimeZone(linkedZone) ? linkedZone
+    : preference === "browser" ? browserTimeZone() : preference;
+  const openEntity = population === "open" ? route.get("entity_id") : null;
   const view: View = activityBucket ? "open" : views.find((item) => item === route.get("queue_view"))
-    ?? (route.get("queue") === "in_work" || route.get("status") === "active" ? "active"
+    ?? (route.get("queue") === "in_work" || status === "active" || status === "review" ? "active"
       : route.get("risk") === "accepted" ? "deferred"
-      : ["closed", "false_positive"].includes(route.get("status") ?? "") ? "resolved"
-      : route.get("population") === "attention" || route.get("status") === "new" ? "open"
+      : status === "closed" || status === "false_positive" ? "resolved"
+      : status === "new" || status === "confirmed" || status === "repeated" || population === "attention" ? "open"
+      : exactReport ? "all"
       : ["id", "problem", "entity_id", "cohort", "created_from", "created_to"].some((key) => route.has(key)) ? "all" : "open");
   const domain = route.get("domain_id") ?? route.get("domain")
-    ?? (route.get("scope") === "all" || (!router && !startScreen) ? "" : String(definition.default_domain_id ?? ""));
+    ?? (exactReport || route.get("scope") === "all" || (!router && !startScreen) ? "" : String(definition.default_domain_id ?? ""));
   const severity = route.get("severity") ?? "";
   const owner = route.get("queue_assignee") ?? (route.get("queue") === "unassigned" ? "-" : "");
   const search = route.get("q") ?? "";
@@ -226,9 +235,11 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   const historicalLink = activityBucket || ["created_from", "created_to", "closed_from", "closed_to"].some((key) => route.has(key));
   const { preset, from, to } = period;
   const savedAnchor = Date.parse(route.get("trend_anchor") ?? "");
-  const periodFields = useMemo(() => workspacePeriodSearch(queuePath, { preset, from, to }, timeZone,
+  const chosenPeriodFields = useMemo(() => workspacePeriodSearch(queuePath, { preset, from, to }, timeZone,
     Number.isFinite(savedAnchor) && savedAnchor <= Date.now() ? new Date(savedAnchor) : refreshAt),
     [preset, from, to, savedAnchor, refreshAt, timeZone]);
+  const periodFields = exactReport && !route.has("period") && linkedFrom && linkedTo
+    ? { time_from: linkedFrom, time_to: linkedTo } : chosenPeriodFields;
   const fold = route.get("collapse") !== "off" && route.get("fold") !== "false";
   const [tableSettingsTarget, setTableSettingsTarget] = useState<HTMLDivElement | null>(null);
   const size = pageSizes.find((size) => String(size) === route.get("limit")) ?? 50;
@@ -264,11 +275,16 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   }, [initialSearch]);
   const changeView = (next: string) => {
     const chosen = views.find((item) => item === next);
-    if (!chosen || chosen === view) return;
+    if (!chosen || (chosen === view && !exactReport)) return;
     changeFilter("queue_view", chosen);
   };
   const changeFilter = (key: string, value: string) => {
     if (["q", "queue_assignee", "severity", "queue_view"].includes(key)) clearBucket();
+    if (key === "queue_view" && exactReport) {
+      route.delete("status");
+      route.delete("population");
+      if (!domain) route.set("scope", "all");
+    }
     if (value) route.set(key, value);
     else route.delete(key);
     if (key === "queue_assignee") route.delete("queue");
@@ -276,7 +292,11 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     writeSearch(route);
     clearRows();
   };
-  const params = new URLSearchParams({ queue_view: view, tz: timeZone, limit: String(size), direction: sort.direction });
+  const params = new URLSearchParams({ tz: timeZone, limit: String(size), direction: sort.direction });
+  if (exactReport) {
+    if (status) params.set("status", status);
+    if (population) params.set("population", population);
+  } else params.set("queue_view", view);
   if (sort.field !== "severity" || sort.direction !== "desc") params.set("sort", sort.field);
   if (domain) params.set("domain", domain);
   if (severity) params.set("severity", severity);
@@ -319,8 +339,10 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     params.delete("page");
     if (cursor) params.set("cursor", cursor);
     const state = row.state;
-    params.set("queue_view", state === "new" ? "open" : state === "closed" || state === "false_positive" ? "resolved" : state);
-    if (state === "closed" || state === "false_positive") params.set("status", state);
+    if (!exactReport) {
+      params.set("queue_view", state === "new" ? "open" : state === "closed" || state === "false_positive" ? "resolved" : state);
+      if (state === "closed" || state === "false_positive") params.set("status", state);
+    }
     if (showAssignment) params.set("queue_assignee", row.assignee || "-");
     return params;
   };
@@ -330,6 +352,9 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   const expandedRows = members.data?.pages.flatMap((page) => page.items.map((row) => problemRow(row, true)))
     .filter((member) => member.state === representative?.state) ?? [];
   const visibleRows = rows.flatMap((row) => row.id !== expanded ? [row] : [row, ...expandedRows]);
+  const visibleChecked = checked.filter((id) => visibleRows.some((row) => row.id === id));
+  const currentSelection = useRef(visibleChecked);
+  useEffect(() => { currentSelection.current = visibleChecked; });
   const groupedDetails = route.get("group") === "1";
   const detailRows = groupedDetails ? rows : visibleRows.filter((row) => row !== representative);
   const listed = detailRows.find((row) => row.id === selected && (groupedDetails || !row.guessGroup));
@@ -392,7 +417,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     } else if (trend.data) {
       const bucket = trendBucket(trend.data, index, timeZone);
       clearBucket();
-      for (const key of ["created_from", "created_to", "closed_from", "closed_to", "entity_id", "population", "cohort", "rule_code",
+      for (const key of ["created_from", "created_to", "closed_from", "closed_to", "entity_id", "population", "status", "cohort", "rule_code",
         "show_suppressed", "risk", "q", "queue_assignee", "queue", "severity"]) route.delete(key);
       route.set("activity_from", bucket.from);
       route.set("activity_to", bucket.to);
@@ -404,12 +429,18 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     clearRows();
   };
   const counter = (value: string) => {
+    if (exactReport) {
+      route.delete("status");
+      route.delete("population");
+      if (!domain) route.set("scope", "all");
+    }
     route.set("queue_view", "open");
     route.delete("closed_from");
     route.delete("closed_to");
     changeFilter("severity", severity === value && view === "open" ? "" : value);
   };
   const refresh = () => {
+    setChecked([]);
     if (period.preset !== "custom" && !route.has("trend_anchor")) {
       setRefreshAt(new Date(Math.floor(Date.now() / 1000) * 1000));
       setPage({ key: "", cursors: [] });
@@ -430,10 +461,10 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     closeModal(); setChecked([]);
     await Promise.all([client.invalidateQueries({ queryKey: ["report-v2", "data", definition.key] }), client.invalidateQueries({ queryKey: ["home"] })]);
   } });
-  const decide = (kind: "state" | "assign" | "defer", ids: number[], choose?: State, groupCandidates = rows) => {
+  const decide = (kind: "state" | "assign" | "defer", ids: number[], choose?: State, groupCandidates?: Problem[]) => {
     if (!canManage || !ids.length) return;
     update.reset();
-    const groups = groupCandidates.filter((row) => row.guessGroup && ids.includes(row.id));
+    const groups = (groupCandidates ?? rows).filter((row) => row.guessGroup && ids.includes(row.id));
     const save = async (decision: Decision) => {
       try {
         if (groups.length) decision.password_guess_groups = Object.fromEntries(await Promise.all(groups.map(async (row) => {
@@ -450,6 +481,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
           if (!ids.has(row.id) || ids.size !== row.occurrences) throw new Error();
           return [row.id, Array.from(ids)] as const;
         })));
+        if (!groupCandidates && decision.ids.some((id) => !currentSelection.current.includes(id))) return false;
         await update.mutateAsync(decision);
         return true;
       } catch {
@@ -488,7 +520,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     }
   }, [selected, list.isLoading]);
   const columns: TableColumn<Problem>[] = [
-    ...(canManage ? [{ key: "select", label: "", width: "var(--sli-space-10)", render: (row: Problem) => row.isMember && row.id === representative?.id ? null : <Checkbox aria-label={t("problems.queue.selectNumber", { id: row.id })} checked={checked.includes(row.id)} disabled={checked.length >= 200 && !checked.includes(row.id)} onClick={(event) => event.stopPropagation()} onChange={(event) => setChecked((old) => event.target.checked ? [...old, row.id] : old.filter((id) => id !== row.id))}/> }] : []),
+    ...(canManage ? [{ key: "select", label: "", width: "var(--sli-space-10)", render: (row: Problem) => row.isMember && row.id === representative?.id ? null : <Checkbox aria-label={t("problems.queue.selectNumber", { id: row.id })} checked={visibleChecked.includes(row.id)} disabled={visibleChecked.length >= 200 && !visibleChecked.includes(row.id)} onClick={(event) => event.stopPropagation()} onChange={(event) => setChecked(event.target.checked ? [...visibleChecked, row.id] : visibleChecked.filter((id) => id !== row.id))}/> }] : []),
     { key: "severity", label: t("problems.queue.severity"), sortable: true, width: "calc(var(--sli-space-10) * 2 + var(--sli-space-6))", render: (row) => <SeverityBadge severity={row.severity}/> },
     { key: "title", label: t("problems.queue.title"), render: (row) => {
       const detail = row.attack ? passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true })
@@ -561,11 +593,11 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
           onClick={() => select(selected === null ? rows[0].id : null)}>{t(selected === null ? "problems.queue.details" : "problems.queue.closeDetails")}</Button>
       </div>
     </form>
-    {checked.length ? <div className="sli-ds-list-toolbar" role="group" aria-label={t("problems.queue.bulk")}>
-      <span>{t("problems.queue.selected", { count: checked.length })}</span><div className="sli-ds-header__actions">
-        <Button onClick={() => decide("state", checked)}>{t("problems.queue.action.state")}</Button>
-        {showAssignment ? <Button onClick={() => decide("assign", checked)}>{t("problems.queue.action.assign")}</Button> : null}
-        <Button onClick={() => decide("defer", checked)}>{t("problems.queue.action.defer")}</Button>
+    {visibleChecked.length ? <div className="sli-ds-list-toolbar" role="group" aria-label={t("problems.queue.bulk")}>
+      <span>{t("problems.queue.selected", { count: visibleChecked.length })}</span><div className="sli-ds-header__actions">
+        <Button onClick={() => decide("state", visibleChecked)}>{t("problems.queue.action.state")}</Button>
+        {showAssignment ? <Button onClick={() => decide("assign", visibleChecked)}>{t("problems.queue.action.assign")}</Button> : null}
+        <Button onClick={() => decide("defer", visibleChecked)}>{t("problems.queue.action.defer")}</Button>
       </div>
     </div> : null}
   </> : null;
@@ -610,12 +642,18 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
 
   const context = home.context.data;
   const title = startScreen ? t("shell.nav.problems") : definition.title;
-  const noOpen = startScreen && view === "open" && !search && !owner && !severity && !historicalLink && rows.length === 0
+  const noOpen = startScreen && view === "open" && !exactReport && !search && !owner && !severity && !historicalLink && rows.length === 0
     && !incomplete && (trend.data ? trendSeverities.every((key) => trend.data!.open_by_severity[key] === 0) : asCount(counts.open) === 0);
   const changePeriod = (value: PeriodValue) => {
     if (value.preset === "custom" && (!value.from || !value.to)) return;
     clearBucket();
+    for (const key of ["created_from", "created_to", "closed_from", "closed_to"]) route.delete(key);
+    if (exactReport && !population) route.set("population", "open");
     route.delete("page");
+    if (!workspace) {
+      for (const key of ["period", "from", "to", "time_from", "time_to"]) route.delete(key);
+      for (const [key, field] of Object.entries(workspacePeriodSearch(queuePath, value, timeZone) ?? {})) route.set(key, field);
+    }
     writeSearch(route);
     router?.history.flush();
     (workspace?.setPeriod ?? setLocalPeriod)(value);

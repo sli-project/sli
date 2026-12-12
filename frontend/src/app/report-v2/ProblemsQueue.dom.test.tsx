@@ -58,7 +58,8 @@ function renderQueue(data = (params: URLSearchParams) => {
   if (params.get("fold") === "false") return page([problem, second]);
   return page(params.get("queue_view") === "active" ? [third] : [problem, third]);
 }, initialSearch = "domain=7") {
-  vi.spyOn(api, "reportV2Definition").mockResolvedValue(definition);
+  const report = definitions.find((report) => report.key === key)!;
+  vi.spyOn(api, "reportV2Definition").mockResolvedValue({ ...definition, params: report.params as ReportDefinitionDto["params"] });
   vi.spyOn(api, "riskResponsibles").mockResolvedValue({ items: [{ id: 8, username: "reviewer" }] });
   vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([evidence]));
   const reads = vi.spyOn(api, "reportV2Data").mockImplementation(async (_, params) => data(params));
@@ -406,6 +407,67 @@ it("assigns the selected findings to the chosen user", async () => {
   await user.click(await screen.findByRole("option", { name: "reviewer" }));
   await user.click(within(assignment).getByRole("button", { name: "Save decision" }));
   expect(decide).toHaveBeenLastCalledWith({ ids: [41, 43], assignee_id: 8 });
+});
+
+it("assigns only the selected row on the first page after refreshing from page two", async () => {
+  const user = userEvent.setup();
+  const decide = vi.spyOn(api, "decideProblems").mockResolvedValue({ status: "ok", changed: 1 });
+  renderQueue((params) => params.has("cursor") ? page([{ ...second, id: 51 }], 51)
+    : { ...page([{ ...second, id: 1 }], 51), has_more: true, next_cursor: "second-page" });
+  await screen.findByRole("checkbox", { name: "Select problem #1" });
+  await user.click(screen.getByRole("button", { name: "Next" }));
+  await user.click(await screen.findByRole("checkbox", { name: "Select problem #51" }));
+  await user.click(screen.getByRole("button", { name: "Refresh" }));
+  await user.click(await screen.findByRole("checkbox", { name: "Select problem #1" }));
+  expect(screen.queryByRole("checkbox", { name: "Select problem #51" })).toBeNull();
+  await user.click(within(screen.getByRole("group", { name: "Selected problems" })).getByRole("button", { name: "Assign" }));
+  const assignment = await screen.findByRole("dialog", { name: "Assign" });
+  await user.click(within(assignment).getByRole("button", { name: "Save decision" }));
+  await waitFor(() => expect(decide).toHaveBeenCalledWith({ ids: [1], assignee_id: null }));
+});
+
+it.each(["closed", "created"])("replaces a %s-date link with the chosen observation period", async (kind) => {
+  const user = userEvent.setup();
+  const reads = renderQueue(() => page([second]),
+    `domain=7&${kind}_from=2026-10-01T00:00:00Z&${kind}_to=2026-10-02T00:00:00Z`);
+  await screen.findByRole("table");
+  expect(reads.mock.lastCall?.[1].get(`${kind}_from`)).toBe("2026-10-01T00:00:00Z");
+  await user.click(screen.getByLabelText("Period · 24 hours"));
+  await user.click(screen.getByRole("radio", { name: "7 days" }));
+  await waitFor(() => {
+    const params = reads.mock.lastCall![1];
+    expect(params.has(`${kind}_from`)).toBe(false);
+    expect(params.has(`${kind}_to`)).toBe(false);
+    expect(Date.parse(params.get("time_to")!) - Date.parse(params.get("time_from")!)).toBe(7 * 86_400_000);
+  });
+});
+
+it.each([
+  ["status=closed", [1]],
+  ["population=all", [1, 2, 3, 4]],
+  ["status=active", [3]],
+  ["severity=high&tz=America%2FSantiago", [3, 4]],
+])("opens a report link with the exact selection for %s", async (filter, expectedIds) => {
+  const findings = [
+    { ...second, id: 1, status: "closed", title_text: "Closed fixture" },
+    { ...second, id: 2, status: "false_positive", title_text: "False positive fixture" },
+    { ...third, id: 3, title_text: "Active fixture" },
+    { ...third, id: 4, status: "review", title_text: "Review fixture" },
+  ];
+  const reads = renderQueue((params) => page(findings.filter((row) => {
+    if (params.has("status") && params.get("status") !== row.status) return false;
+    if (params.get("queue_view") === "resolved") return ["closed", "false_positive"].includes(row.status);
+    if (params.get("queue_view") === "active") return ["active", "review"].includes(row.status);
+    return params.get("population") === "all" || params.has("status") || !["closed", "false_positive"].includes(row.status);
+  })), `${filter}&time_from=2026-11-22T11:52:43.250Z&time_to=2026-11-22T11:52:43.750Z`);
+  await screen.findByRole("table");
+  expect(reads.mock.lastCall?.[1].has("queue_view")).toBe(false);
+  expect(Object.fromEntries(reads.mock.lastCall![1])).toMatchObject({
+    ...Object.fromEntries(new URLSearchParams(filter)),
+    time_from: "2026-11-22T11:52:43.250Z", time_to: "2026-11-22T11:52:43.750Z",
+  });
+  expect(screen.getAllByRole("checkbox", { name: /^Select problem #/ })
+    .map((row) => Number(row.getAttribute("aria-label")?.split("#").at(-1)))).toEqual(expectedIds);
 });
 
 it("sends severity ordering and page size to the server and keeps the size in the address", async () => {
