@@ -47,8 +47,11 @@ public class AgentCaFixRoundTests
         Assert.False(aki.Critical);
         Assert.NotNull(aki.KeyIdentifier);
         Assert.Equal(expected, aki.KeyIdentifier!.Value.ToArray());
-        var fixturePath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "Agents", "fixtures", "pss-root-public.cer"));
-        using var sourceFixture = X509CertificateLoader.LoadCertificateFromFile(fixturePath);
+        using var fixture = typeof(AgentCaFixRoundTests).Assembly.GetManifestResourceStream("Sli.Server.Tests.Agents.pss-root-public.cer");
+        Assert.NotNull(fixture);
+        var certificate = new byte[fixture.Length];
+        fixture.ReadExactly(certificate);
+        using var sourceFixture = X509CertificateLoader.LoadCertificate(certificate);
         Assert.Equal("aa62548d52357e3071e85a0864f243b533e994b0", Convert.ToHexStringLower(SHA1.HashData(sourceFixture.PublicKey.EncodedKeyValue.RawData)));
         if (customSki) Assert.NotEqual(issuer.Extensions.OfType<X509SubjectKeyIdentifierExtension>().Single().SubjectKeyIdentifierBytes.ToArray(), aki.KeyIdentifier.Value.ToArray());
     }

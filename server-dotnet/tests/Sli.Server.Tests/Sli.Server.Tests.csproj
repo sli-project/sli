@@ -38,6 +38,7 @@
     <EmbeddedResource Include="Semantic/producer-reference.json" />
     <EmbeddedResource Include="Semantic/detection-reference.json" />
     <EmbeddedResource Include="Semantic/remaining-reference.json" />
+    <EmbeddedResource Include="Agents/fixtures/pss-root-public.cer" LogicalName="Sli.Server.Tests.Agents.pss-root-public.cer" />
     <EmbeddedResource Include="Investigations/Fixtures/source-vectors.json" />
     <EmbeddedResource Include="Investigations/Fixtures/workspace-source.json" />
     <EmbeddedResource Include="Domains/home-computer-source.json" />
