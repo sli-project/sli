@@ -98,6 +98,7 @@ public sealed class DomainChangesColdFactsTests
             create table servers(id bigint primary key,domain_id bigint,hostname text,role text);
             alter table servers add column fqdn text, add column is_active boolean not null default true;
             create table sli_agents(id uuid primary key,status text,assigned_modules jsonb,collection_policy jsonb,rights_probe jsonb);
+            alter table sli_agents add column registration_host_name text, add column machine_role text;
             create table sli_agent_module_bindings(agent_id uuid,module_id text,source_name text,policy_revision text);
             create table sli_agent_audit(id bigint,target text,action text,actor text,details jsonb);
             create table sli_agent_stream_receipts(agent_id uuid,module_id text,collection_revision text,collection_channel text,
@@ -161,13 +162,15 @@ public sealed class DomainChangesColdFactsTests
         var details = new Details(nativeData);
         var old = new AdReportStore(connections, details, Legacy);
         var quietRequest = Request(filters: new JsonObject { ["changes_view"] = "all" }) with { Domain = 9 };
-        async Task AssertQuietState(string expected)
+        async Task<JsonNode?> AssertQuietState(string expected)
         {
             var source = await old.ReadAsync(quietRequest, false, ct);
             var report = SecurityEventsReader.Render("security.events.chains", source);
             Assert.Equal(expected, AdJson.Text(report, "state"));
             Assert.Empty(report["items"]!.AsArray());
+            return report["coverage"]?["security_collection"]?[0];
         }
+        Assert.False((await AssertQuietState("not_collected"))!["agent_present"]!.GetValue<bool>());
         await PostCollectionPostgres.Sql(db, """
             insert into sli_agents values('00000000-0000-0000-0000-000000000004','active',
                 '[{"module_id":"sli.windows.ad-dc","enabled":true,"config":{"policy_revision":"1"}}]','{}','{}');
@@ -176,14 +179,25 @@ public sealed class DomainChangesColdFactsTests
             insert into sli_agent_stream_receipts values('00000000-0000-0000-0000-000000000004',
                 'sli.windows.ad-dc','1','System',now(),1,false);
             """, ct);
-        await AssertQuietState("not_collected");
+        var systemOnly = (await AssertQuietState("not_collected"))!;
+        Assert.True(systemOnly["agent_present"]!.GetValue<bool>());
+        var quietController = Assert.Single(systemOnly["controllers"]!.AsArray())!;
+        Assert.Equal("quiet.example.test", AdJson.Text(quietController, "hostname"));
+        Assert.Null(quietController["last_security_event_utc"]);
         await PostCollectionPostgres.Sql(db, "update sli_agent_stream_receipts set collection_channel='Security'", ct);
         await AssertQuietState("empty");
         await PostCollectionPostgres.Sql(db, "update sli_agent_module_bindings set source_name='dc01.example.test'", ct);
-        await AssertQuietState("not_collected");
+        Assert.Null((await AssertQuietState("not_collected"))!["agent_present"]);
         await PostCollectionPostgres.Sql(db, "update sli_agent_module_bindings set source_name='quiet.example.test'", ct);
         await PostCollectionPostgres.Sql(db, "update sli_agent_stream_receipts set collection_read_error=true", ct);
-        await AssertQuietState("not_collected");
+        var lastSecurity = Period.Start.AddDays(-2);
+        var quietEvent = rows[0] with { EventId = 12, DomainId = 9, Layer = "fact", Time = lastSecurity.UtcDateTime,
+            Method = new JsonObject { ["$server_id"] = 4, ["$channel"] = "Security", ["$provider"] = AdReportStore.SecurityProvider }.ToJsonString() };
+        await SeedCompact(db, [quietEvent, quietEvent with { EventId = 13, Time = lastSecurity.UtcDateTime.AddDays(1),
+            Method = new JsonObject { ["$server_id"] = 4, ["$channel"] = "System" }.ToJsonString() }], ct);
+        var readError = (await AssertQuietState("not_collected"))!;
+        Assert.True(readError["agent_present"]!.GetValue<bool>());
+        Assert.Equal(lastSecurity, AdJson.Time(Assert.Single(readError["controllers"]!.AsArray()), "last_security_event_utc"));
         var current = new AdReportStore(connections, details);
         foreach (string kind in new[] { "account", "membership","security" }) {
             var expected = await old.ReadAsync(Request(kind), false, ct);

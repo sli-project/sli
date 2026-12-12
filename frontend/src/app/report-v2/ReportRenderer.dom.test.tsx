@@ -266,22 +266,26 @@ it.each((["ru", "en"] as const).flatMap(locale => ["definition", "http-error", "
   await waitFor(() => expect(fetch.mock.calls.filter(([request]) => request === failedRequest)).toHaveLength(2));
 });
 
-it.each((["ru", "en"] as const).flatMap(locale =>
-  (["ok", "empty", "not_collected", "partial", "processing", "stale"] as const).map(state => ({ locale, state }))))(
-  "keeps successful rowless domain history out of the error state ($locale / $state)", async ({ locale, state }) => {
+it.each((["ru", "en"] as const).flatMap(locale => [
+  ...(["ok", "empty", "not_collected", "partial", "processing", "stale"] as const)
+    .map(state => ({ locale, state, noAgentRegistered: false })),
+  { locale, state: "not_collected" as const, noAgentRegistered: true },
+]))(
+  "keeps successful rowless domain history out of the error state ($locale / $state / no agent confirmed: $noAgentRegistered)",
+  async ({ locale, state, noAgentRegistered }) => {
     setLocale(locale);
     const raw = { ...reportDefinitions.find(item => item.key === "security.events.chains"), filter_options: {} };
+    const coverage = noAgentRegistered ? { security_collection: [{ agent_present: false, controllers: [] }] } : {};
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => new Response(JSON.stringify(
-      String(input).includes("/data?") ? page({ report_key: "security.events.chains", state, items: [], filtered_count: 0 }) : raw,
+      String(input).includes("/data?") ? page({ report_key: "security.events.chains", state, items: [], filtered_count: 0, coverage }) : raw,
     ), { headers: { "Content-Type": "application/json" } })));
     const { container } = renderReport("security.events.chains");
     await waitFor(() => expect(container.querySelector(".sli-ds-report")?.getAttribute("data-state"))
       .toBe(state === "not_collected" ? "partial" : state));
     expect(screen.queryAllByText(t("reports.domain_events.empty"))).toHaveLength(state === "ok" || state === "empty" ? 1 : 0);
-    const collectionAction = state === "not_collected"
-      ? await screen.findByRole("link", { name: t("plugins.next.connect_domain_controller") })
-      : screen.queryByRole("link", { name: t("plugins.next.connect_domain_controller") });
-    expect(collectionAction?.getAttribute("href") ?? null).toBe(state === "not_collected" ? "/app/agents" : null);
+    expect(screen.queryAllByText(t("reports.state.not_collected"))).toHaveLength(state === "not_collected" && !noAgentRegistered ? 1 : 0);
+    const collectionAction = screen.queryByRole("link", { name: t("plugins.next.connect_domain_controller") });
+    expect(collectionAction?.getAttribute("href") ?? null).toBe(noAgentRegistered ? "/app/agents" : null);
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByRole("button", { name: t("state.retry") })).toBeNull();
     expect(container.querySelector('[data-state="error"]')).toBeNull();
