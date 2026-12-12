@@ -5,12 +5,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import sys
 import tempfile
 from uuid import UUID, uuid4
 
-from deploy.linux import backup, native_backup as native, native_host as host, native_install as install
+from deploy.linux import backup, backup_policy, native_backup as native, native_host as host, native_install as install
 from deploy.linux import native_runtime as runtime, native_upgrade as upgrade, operation_wait, restore_existing
 from deploy.linux import sli_secrets
 from deploy.linux.native_clickhouse_endpoint import parse_site
@@ -74,6 +75,51 @@ def save_current(journal):
     print(f'Previous data / Прежние данные: {point}', flush=True)
 
 
+def check_restore_space(source, snapshot_root):
+    # Old rollback checkpoints stage their private snapshot on the transaction volume.
+    safety_root = backup_policy.existing_parent(native.ROOT / 'before-restore')
+    snapshot_root = backup_policy.existing_parent(snapshot_root)
+    safety_bytes = host.Host().backup_space_estimate(native.ROOT)['capture_bytes']
+    snapshot_bytes = backup.size_bytes(source)
+    if backup_policy.device(safety_root) == backup_policy.device(snapshot_root):
+        required = ((safety_root, safety_bytes + snapshot_bytes),)
+    else:
+        required = ((safety_root, safety_bytes), (snapshot_root, snapshot_bytes))
+    for volume, size in required:
+        free = shutil.disk_usage(volume).free
+        if free < size:
+            backup_policy.report_refusal({'reason': 'insufficient_backup_disk_space', 'volume': str(volume),
+                                          'required_bytes': size, 'free_bytes': free})
+            raise RuntimeError('native_restore_insufficient_space')
+
+
+def preserve_before_replacement(journal):
+    had_safety_backup = bool(journal.value.get('safety_backup'))
+    try:
+        save_current(journal)
+    except Exception:
+        if had_safety_backup:
+            raise  # A prior attempt may already have changed the live data.
+        cancel_before_replacement(journal)
+
+
+def cancel_before_replacement(journal):
+    value = journal.value
+    release = value['candidate'] if value['kind'] == 'rollback' else value['previous']
+    value.update(status='aborted_before_checkpoint', step='after', accepted_release=release,
+                 failure_reason_code='native_restore_safety_backup_failed')
+    journal.write()
+    finish(journal, 'aborted_before_checkpoint')
+    raise RuntimeError('native_restore_safety_backup_failed') from None
+
+
+def resume_cancellation(journal):
+    if journal is not None and journal.value['status'] == 'aborted_before_checkpoint':
+        # Restarting the original services does not need a new snapshot or free space on the backup volume.
+        with upgrade.operation_lock(native.ROOT):
+            cancel_before_replacement(journal)
+
+
 def write_secret(destination, body):
     import grp
 
@@ -120,15 +166,19 @@ def secret_material(companion, config):
 
 def restore(source):
     source = source.absolute()
-    private_source(source)
     with setup_lock():
         fresh = not (install.STATE / 'installed.json').exists()
         if fresh:
             native.ensure_directory(upgrade.TRANSACTIONS, 0o700)
             native.ensure_directory(native.ROOT, 0o700, parent_mode=0o700)
-        else:
+        journal = pending('restore')
+        resume_cancellation(journal)
+        private_source(source)
+        if not fresh:
             host.Host().require_backup_mount()
         with upgrade.operation_lock(native.ROOT):
+            if not fresh and journal is None:
+                check_restore_space(source, native.ROOT)
             print('Verifying recovery set / Проверяем копию', flush=True)
             with snapshot(source.parent, source.name, temporary_root=native.ROOT,
                           progress=operation_wait.made_progress) as (private, _):
@@ -138,8 +188,7 @@ def restore(source):
 def restore_verified(private, identifier, fresh):
     _, data, data_manifest = native.verify(private, identifier)
     native.require(set(data_manifest['components']) == {'postgres', 'files'}, 'native_restore_components_unsupported')
-    capture = datetime.fromisoformat(data_manifest['components']['postgres']['consistency_point']['snapshot_at_utc'])
-    native.require(capture.utcoffset() is not None, 'native_restore_capture_time_invalid')
+    capture = snapshot_time(data_manifest)
     journal = pending('restore')
     if journal is not None:
         # Publishing installed.json can precede completion of a fresh restore.
@@ -182,7 +231,7 @@ def restore_verified(private, identifier, fresh):
             prepare_host(journal, site)
         else:
             upgrade.fence()
-            save_current(journal)
+            preserve_before_replacement(journal)
         if not value.get('data_restored'):
             if not value.get('data_applied'):
                 apply_data(data, data_manifest, config, site, material, journal)
@@ -203,6 +252,12 @@ def restore_verified(private, identifier, fresh):
         accept(journal, release)
     record_agent_restore(journal.path.name, capture)
     finish(journal, 'committed')
+
+
+def snapshot_time(data_manifest):
+    capture = datetime.fromisoformat(data_manifest['components']['postgres']['consistency_point']['snapshot_at_utc'])
+    native.require(capture.utcoffset() is not None, 'native_restore_capture_time_invalid')
+    return capture
 
 
 def record_agent_restore(transaction, capture):
@@ -303,7 +358,10 @@ def finish(journal, status, checked_runtime=None):
     schedule = None if journal.value.get('fresh') else upgrade.remember_backup_schedule(journal)
     upgrade.publish(journal, status, accepted_release=journal.value['accepted_release'])
     upgrade.start_checked(checked_runtime)
-    install.command(['systemctl', 'enable', '--now', 'sli.target'])
+    if status == 'aborted_before_checkpoint':
+        install.command(['systemctl', 'start', 'sli.target', 'sli-health.timer'])
+    else:
+        install.command(['systemctl', 'enable', '--now', 'sli.target'])
     install.start_backup_schedule(schedule)
     upgrade.publish(journal, status, accepted_release=journal.value['accepted_release'], services_restored=True)
     journal.value['services_restored'] = True
@@ -365,9 +423,10 @@ def apt_rollback(version, packages, *, download_only=False):
 
 def rollback(kit=None):
     with setup_lock():
+        journal = pending('rollback')
+        resume_cancellation(journal)
         host.Host().require_backup_mount()
         with upgrade.operation_lock(native.ROOT):
-            journal = pending('rollback')
             if journal is None:
                 runtime.no_transaction()
                 current = runtime.release()[0].name
@@ -380,24 +439,36 @@ def rollback(kit=None):
             packages = rollback_packages(version, kit)
             root, manifest, digest = install.inventory(release)
             recovery, _ = upgrade.verify_recovery(release)
-            if journal is None:
+            if journal is None or 'agent_restore_capture' not in journal.value:
                 upgrade.checkpoint_receipt(source)
-                native.verify(upgrade.checkpoint_root(source) / value['checkpoint'])
+                checkpoint = upgrade.checkpoint_root(source) / value['checkpoint']
+                _, _, data_manifest = native.verify(checkpoint)
+                captured = (snapshot_time(data_manifest).isoformat()
+                            if data_manifest['migration_ledger_max_version'] >= 578 else None)
+            if journal is None:
                 print('Checking the previous Debian kit / Проверяем предыдущий комплект Debian', flush=True)
                 apt_rollback(version, packages, download_only=True)
-                journal = begin('rollback', candidate=current, previous=release, checkpoint_transaction=source.path.name)
+                check_restore_space(checkpoint, checkpoint.parent)
+                journal = begin('rollback', candidate=current, previous=release, checkpoint_transaction=source.path.name,
+                                agent_restore_capture=captured)
+            elif 'agent_restore_capture' not in journal.value:
+                journal.value['agent_restore_capture'] = captured
+                journal.write()
             schedule = upgrade.remember_backup_schedule(journal)
+            if journal.value['status'] != 'rolled_back' and not journal.value.get('checkpoint_restored'):
+                upgrade.fence_restore(journal)
+                preserve_before_replacement(journal)
+                print('Restoring the pre-update copy / Восстанавливаем копию перед обновлением', flush=True)
+                upgrade.restore_checkpoint(journal, committed_source=source)
+            # Package scripts can start the restored release after a terminal result is published.
+            if captured := journal.value['agent_restore_capture']:
+                record_agent_restore(journal.path.name, datetime.fromisoformat(captured))
             if journal.value['status'] != 'rolled_back':
-                if not journal.value.get('checkpoint_restored'):
-                    upgrade.fence_restore(journal)
-                    save_current(journal)
-                    print('Restoring the pre-update copy / Восстанавливаем копию перед обновлением', flush=True)
-                    upgrade.restore_checkpoint(journal, committed_source=source)
                 upgrade.switch(root, manifest, digest)
                 upgrade.testing_units()
                 journal.value.update(status='rolled_back', step='after', accepted_release=release)
                 journal.write()
-                upgrade.publish(journal, 'rolled_back', accepted_release=release, package_reconciliation_required=True)
+            upgrade.publish(journal, 'rolled_back', accepted_release=release, package_reconciliation_required=True)
         # Maintainer scripts take the canonical lock themselves. They will see
         # the previous release already selected and must not prepare it again.
         print('Installing the previous packages / Устанавливаем предыдущие пакеты', flush=True)
