@@ -117,6 +117,14 @@ public sealed class HomeTrendsTests
     }
 
     [Fact]
+    public void RelativeComparisonUsesTheFirstExistingMidnightBoundary()
+    {
+        var query = Query("?contract=v2&period=24h&tz=America/Santiago", "2026-09-07T12:00:00Z");
+        Window(query.Current, "2026-09-06T04:00:00Z", "2026-09-07T03:00:00Z");
+        Window(query.Previous, "2026-09-05T04:00:00Z", "2026-09-06T04:00:00Z");
+    }
+
+    [Fact]
     public void CustomTimestampBoundsRemainExactAndExclusive()
     {
         var query = Query("?contract=v2&period=custom&from=2026-10-05T02:00:00Z&to=2026-10-07T08:30:00Z&tz=Asia/Bangkok", "2026-10-07T08:30:00Z");

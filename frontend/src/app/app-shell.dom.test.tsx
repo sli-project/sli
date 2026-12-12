@@ -599,7 +599,7 @@ describe("AppShell", () => {
   ])("shows grouped global results after %s from %s", async (method, path, period, hours) => {
     const groups = ["ad.gpo.v2", "security.problems", "events.journal"];
     state.access = { ...userAccess, capabilities: ["problem.view", "events.view"],
-      reports: groups.map((report_key) => ({ report_key, allowed: true })) };
+      reports: ["ad.gpo.v2", "security.queue", "events.explorer"].map((report_key) => ({ report_key, allowed: true })) };
     const policyGuid = "41700000-0000-4000-8000-000000000002";
     const getDefinition = (key: string) => (key === "ad.gpo.v2" ? gpoMetadata.declaration
       : reportDefinitions.find((report) => report.key === key)!) as unknown as ReportDefinitionDto;

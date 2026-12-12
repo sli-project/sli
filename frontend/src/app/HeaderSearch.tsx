@@ -52,11 +52,11 @@ export function HeaderSearch({ currentSearch, journalQuery, onHome, canSearchObj
   const timeZone = zone === "browser" ? browserTimeZone() ?? "UTC" : isValidTimeZone(zone) ? zone : "UTC";
   const period = readWorkspacePeriod(target.to, new URLSearchParams(target.search).toString(), timeZone);
   const reportTypes = [
-    { key: "ad.gpo.v2", label: "shell.search.policies", filters: { tab: "gpos", view: "all" } },
-    { key: "security.problems", label: "shell.search.problems", filters: { queue_view: "all" } },
-    { key: "events.journal", label: "shell.search.events", filters: { journal_part: "rows" } },
+    { key: "ad.gpo.v2", access: "ad.gpo.v2", label: "shell.search.policies", filters: { tab: "gpos", view: "all" } },
+    { key: "security.problems", access: "security.queue", label: "shell.search.problems", filters: { queue_view: "all" } },
+    { key: "events.journal", access: "events.explorer", label: "shell.search.events", filters: { journal_part: "rows" } },
   ] as const;
-  const reportResults = useQueries({ queries: reportTypes.map(({ key, filters }) => ({
+  const reportResults = useQueries({ queries: reportTypes.map(({ key, access, filters }) => ({
     queryKey: ["shell", "report-search", key, debounced, domain, period, timeZone],
     queryFn: async ({ signal }: { signal: AbortSignal }) => {
       const definition = await client.ensureQueryData({ queryKey: ["report-v2", "definition", key],
@@ -84,7 +84,7 @@ export function HeaderSearch({ currentSearch, journalQuery, onHome, canSearchObj
       }
       return api.reportV2Data(key, params, signal);
     },
-    enabled: showResults && term === debounced && reports.has(key),
+    enabled: showResults && term === debounced && reports.has(access),
     staleTime: 30_000,
     retry: false,
   })) });
@@ -108,7 +108,7 @@ export function HeaderSearch({ currentSearch, journalQuery, onHome, canSearchObj
       return [{ href: "/app/events/" + id + "?" + new URLSearchParams({ return_to: returnTo }), name }];
     }),
   }));
-  const queries = [...(canSearchObjects ? results : []), ...reportResults.filter((_, index) => reports.has(reportTypes[index].key))];
+  const queries = [...(canSearchObjects ? results : []), ...reportResults.filter((_, index) => reports.has(reportTypes[index].access))];
   const loading = term !== debounced || queries.some((result) => result.isLoading);
   const failed = queries.some((result) => result.isError || (result.data && result.data.state === "error"));
   const hasResults = (canSearchObjects && results.some((result) => result.data?.items.length)) ||
