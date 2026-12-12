@@ -20,6 +20,11 @@ const legacyServerMessages = new Set([
   "security.problems.presentation.audit_limitations",
   "security.problems.presentation.wording_limitation",
 ]);
+const messagesWithActorFallback = new Set([
+  "security.problems.presentation.t109.agent-tamper.next",
+  "security.problems.presentation.t109.audit-disabled.next",
+  "security.problems.presentation.t109.security-log-cleared.next",
+]);
 
 beforeEach(() => { vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined); });
 afterEach(() => { cleanup(); setLocale("ru"); localStorage.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -59,6 +64,14 @@ describe("API message resolution", () => {
       }
       expect(Object.hasOwn(ru, code), `Missing ru translation: ${code}`).toBe(true);
       expect(Object.hasOwn(en, code), `Missing en translation: ${code}`).toBe(true);
+      if (messagesWithActorFallback.has(code)) {
+        const actor = "test-admin";
+        const actorFreeCode = `${code}_without_names`;
+        expect(Object.hasOwn(server, actorFreeCode), `Missing server translation: ${actorFreeCode}`).toBe(true);
+        expect(resolveMessage({ code, params: {}, text: "other locale" }), code).toBe(server[actorFreeCode]);
+        expect(resolveMessage({ code, params: { actor }, text: "other locale" }), code).toBe(text.replace("{actor}", actor));
+        continue;
+      }
       expect(resolveMessage({ code, params: { seconds: 3 }, text: "other locale" }), code).toBe(text.replace("{seconds}", "3"));
     }
   });

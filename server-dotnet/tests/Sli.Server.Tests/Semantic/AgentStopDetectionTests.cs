@@ -37,8 +37,8 @@ public sealed class AgentStopDetectionTests
     }
 
     [Theory]
-    [InlineData("ru", "Агент SLI остановлен или отключён", "Служба агента на dc.example.test остановлена в 2026-11-13T10:00:00Z, запуск изменил example.test\\admin.", "1) Запустите службу `SLIAgentNet` на компьютере. 2) Если её останавливали не вы — проверьте «Изменения в домене» по example.test\\admin.")]
-    [InlineData("en", "The SLI agent was stopped or disabled", "The agent service on dc.example.test was stopped at 2026-11-13T10:00:00Z; startup changed by example.test\\admin.", "1) Start the `SLIAgentNet` service on the computer. 2) If you did not stop it, check Domain changes for example.test\\admin.")]
+    [InlineData("ru", "Агент SLI остановлен или отключён", "Служба агента на dc.example.test остановлена в 2026-11-13T10:00:00Z. Настройку запуска изменил example.test\\admin.", "1) Запустите службу `SLIAgentNet` на компьютере. 2) Если её останавливали не вы — проверьте «Изменения в домене» по example.test\\admin.")]
+    [InlineData("en", "The SLI agent was stopped or disabled", "The agent service on dc.example.test was stopped at 2026-11-13T10:00:00Z. example.test\\admin changed its startup setting.", "1) Start the `SLIAgentNet` service on the computer. 2) If you did not stop it, check Domain changes for example.test\\admin.")]
     public void Home_and_queue_render_catalog_text_without_adding_the_counter(string language, string title, string what, string next)
     {
         var finding = new JsonObject { ["rule_code"] = "semantic.qw.agent-tamper", ["title"] = "SLI agent service tampering", ["target"] = "dc.example.test", ["actor"] = "example.test\\admin", ["last_seen_utc"] = "2026-11-13T10:00:00Z", ["occurrence_count"] = 3 };

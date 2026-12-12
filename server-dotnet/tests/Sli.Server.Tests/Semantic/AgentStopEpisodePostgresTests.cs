@@ -15,12 +15,12 @@ namespace Sli.Server.Tests.Semantic;
 
 public sealed class AgentStopEpisodePostgresTests
 {
-    [Fact]
-    public async Task Database_at_predecessor_accepts_agent_update_correlation_and_rollback()
+    [Theory]
+    [InlineData(579, 578)]
+    [InlineData(581, 580)]
+    public async Task Database_at_predecessor_accepts_agent_update_correlation_and_rollback(int updateCorrelationVersion, int predecessor)
     {
         var ct = TestContext.Current.CancellationToken;
-        const int updateCorrelationVersion = 579;
-        int predecessor = MigrationDirectory.Read().Last(row => row.Version < updateCorrelationVersion).Version;
         await using var fixture = new SqlPostgresFixture();
         await fixture.StartAsync(ct, throughVersion: predecessor);
         string migration = MigrationDirectory.Read(updateCorrelationVersion).Single(row => row.Version == updateCorrelationVersion).Path;
@@ -35,12 +35,11 @@ public sealed class AgentStopEpisodePostgresTests
         Assert.Equal(updateCorrelationVersion, await version.ExecuteScalarAsync(ct));
         await using var grants = new NpgsqlCommand("""
             select
-                has_function_privilege('adlog_semantic_worker',
-                    'public.read_t109_agent_update_stops579(jsonb,timestamptz[])','EXECUTE')
+                has_function_privilege('adlog_semantic_worker',@function,'EXECUTE')
                 and not has_table_privilege('adlog_semantic_worker','public.sli_agent_update_offers','SELECT')
-                and not has_function_privilege('adlog_user',
-                    'public.read_t109_agent_update_stops579(jsonb,timestamptz[])','EXECUTE')
+                and not has_function_privilege('adlog_user',@function,'EXECUTE')
             """, owner);
+        grants.Parameters.AddWithValue("function", $"public.read_t109_agent_update_stops{updateCorrelationVersion}(jsonb,timestamptz[])");
         Assert.Equal(true, await grants.ExecuteScalarAsync(ct));
     }
 
@@ -56,8 +55,15 @@ public sealed class AgentStopEpisodePostgresTests
     [InlineData("updated", "OtherService", 7036, false)]
     [InlineData("updated", "SLIAgent", 7036, true)]
     [InlineData("updated", "SLIAgentNet", 7040, true)]
+    [InlineData("updated", "SLIAgentNet", 7036, false, -45)]
+    [InlineData("reported_earlier", "SLIAgentNet", 7036, true, -45)]
+    [InlineData("updated", "SLIAgentNet", 7036, false, 45)]
+    [InlineData("reported_earlier", "SLIAgentNet", 7036, true, 45)]
+    [InlineData("wrong_package", "SLIAgentNet", 7036, true, -45)]
+    [InlineData("legacy_offer", "SLIAgentNet", 7036, true)]
+    [InlineData("legacy_report", "SLIAgentNet", 7036, true)]
     public async Task Offered_update_explains_only_its_own_confirmed_service_stop(
-        string outcome, string service, int eventKind, bool opens)
+        string outcome, string service, int eventKind, bool opens, int agentClockOffset = 0)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -94,6 +100,16 @@ public sealed class AgentStopEpisodePostgresTests
         await using var sourceDb = new NpgsqlConnection(fixture.Dsn("adlog_user"));
         await sourceDb.OpenAsync(ct);
         string hash = new('d', 64);
+        var agentOfferAt = outcome switch
+        {
+            "offered_later" => at.AddSeconds(1),
+            "missing" => at.AddMinutes(-6),
+            _ => at.AddSeconds(-10)
+        };
+        var agentReportAt = at.AddSeconds(outcome == "reported_earlier" ? -1 : 10);
+        var serverOfferAt = agentOfferAt.AddSeconds(-agentClockOffset);
+        var serverReportAt = agentReportAt.AddSeconds(-agentClockOffset);
+        var serverStopAt = at.AddSeconds(-agentClockOffset);
         if (outcome != "unoffered")
         {
             await using var package = new NpgsqlCommand("""
@@ -108,41 +124,59 @@ public sealed class AgentStopEpisodePostgresTests
             {
                 await AgentClientControlService.LockUpdateWavesAsync(sourceDb, tx, ct);
                 var client = new AgentClientControlService(audit, TimeProvider.System);
-                Assert.Equal(hash, (await client.CheckInAsync(sourceDb, tx, identity, ct))["agent_update"]?["sha256"]?.GetValue<string>());
+                var checkIn = await client.CheckInAsync(sourceDb, tx, identity, ct, outcome == "legacy_offer" ? null : agentOfferAt);
+                Assert.Equal(hash, checkIn["agent_update"]?["sha256"]?.GetValue<string>());
                 await tx.CommitAsync(ct);
             }
             await using var offer = new NpgsqlCommand("update sli_agent_update_offers set offered_at=$1", owner);
-            offer.Parameters.AddWithValue(at.AddSeconds(outcome == "offered_later" ? 1 : -10));
+            offer.Parameters.AddWithValue(serverOfferAt);
             Assert.Equal(1, await offer.ExecuteNonQueryAsync(ct));
         }
 
         if (eventKind == 7036 && (service is "SLIAgentNet" or "SLI Agent .NET") &&
-            outcome is not ("unoffered" or "offered_later" or "different_agent"))
+            outcome is not ("unoffered" or "offered_later" or "different_agent" or "legacy_offer" or "reported_earlier"))
         {
-            Assert.Equal(0, await Run(at.AddSeconds(20)));
+            Assert.Equal(0, await Run(serverStopAt.AddSeconds(1)));
             Assert.Equal(0, (await production.ProcessRisk(worker, ct, backlogOnly: true)).Number("published"));
         }
 
         if (outcome is not ("unoffered" or "missing"))
         {
+            string reportedHash = hash;
+            if (outcome == "wrong_package")
+            {
+                reportedHash = new('e', 64);
+                await using var assign = new NpgsqlCommand("""
+                    insert into sli_agent_update_packages(sha256,version,manifest,archive)
+                        select @other,version,manifest,archive from sli_agent_update_packages where sha256=@hash;
+                    update sli_agent_update_policy set package_sha256=@other where agent_id=@agent;
+                    """, owner);
+                assign.Parameters.AddWithValue("other", reportedHash);
+                assign.Parameters.AddWithValue("hash", hash);
+                assign.Parameters.AddWithValue("agent", agent);
+                await assign.ExecuteNonQueryAsync(ct);
+            }
             await using var tx = await sourceDb.BeginTransactionAsync(ct);
             await new AgentUpdateService(audit).ReportAsync(sourceDb, tx, identity, new JsonObject
             {
-                ["sha256"] = hash,
+                ["sha256"] = reportedHash,
                 ["status"] = outcome == "rejected" ? "rejected" : "updated",
                 ["reason"] = outcome == "rejected" ? "agent_update_start_failed" : null,
                 ["version"] = outcome is "wrong_version" or "rejected" ? "1.2.2" : "1.2.3"
-            }, ct);
+            }, ct, outcome == "legacy_report" ? null : agentReportAt);
             await tx.CommitAsync(ct);
-            if (outcome == "reported_earlier")
-            {
-                await using var report = new NpgsqlCommand("update sli_agent_update_offers set reported_at=$1", owner);
-                report.Parameters.AddWithValue(at.AddSeconds(-1));
-                Assert.Equal(1, await report.ExecuteNonQueryAsync(ct));
-            }
+            await using var report = new NpgsqlCommand("update sli_agent_update_offers set reported_at=$1 where reported_at is not null", owner);
+            report.Parameters.AddWithValue(serverReportAt);
+            Assert.Equal(outcome == "wrong_package" ? 0 : 1, await report.ExecuteNonQueryAsync(ct));
         }
 
-        Assert.Equal(opens ? 1 : 0, await Run(outcome == "missing" ? at.AddMinutes(6) : at.AddSeconds(21)));
+        // A device ahead of the server can deliver a stop before the event time;
+        // a stop after the agent's report must still be evaluated when due.
+        if (agentClockOffset > 0 && outcome == "reported_earlier")
+            Assert.Equal(0, await Run(at.AddSeconds(-2)));
+        var evaluationAt = at > serverReportAt ? at : serverReportAt;
+        Assert.Equal(opens ? 1 : 0, await Run(outcome is "missing" or "wrong_package"
+            ? serverStopAt.AddMinutes(6) : evaluationAt.AddSeconds(1)));
         Assert.Equal(opens ? 1 : 0, (await production.ProcessRisk(worker, ct, backlogOnly: true)).Number("published"));
         Assert.Equal(0, await Run(DateTimeOffset.UtcNow));
         await using var result = new NpgsqlCommand("""

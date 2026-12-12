@@ -488,22 +488,28 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
         // uninstalls and start-type changes keep their original rule behavior.
         string[] msiServices = ["sliagentnet", "sli agent .net"];
         var stops = rows.Where(row => row.EventId == 7036 && row.Channel == "System" &&
-            row.Provider == "Service Control Manager" && row.At <= now &&
+            row.Provider == "Service Control Manager" &&
             AttackPrecursors.EventReason(row, policy, msiServices)?.Rule == "qw.agent-tamper").ToArray();
         if (stops.Length == 0) return rows;
 
-        var outcomes = (await sql.Rows("select * from public.read_t109_agent_update_stops579(@scope::jsonb,@stops)",
+        var outcomes = (await sql.Rows("select * from public.read_t109_agent_update_stops581(@scope::jsonb,@stops)",
             ct, ("scope", scope.Document), ("stops", stops.Select(row => row.At).Distinct().ToArray())))
-            .ToDictionary(row => D.Time(row["stop_at"]), row => row["installed"]?.GetValue<bool>());
+            .ToDictionary(row => D.Time(row["stop_at"]));
         var excluded = new HashSet<string>(StringComparer.Ordinal);
         var grace = TimeSpan.FromSeconds(DetectionHealth.ContactGraceSeconds(collection));
         foreach (var stop in stops)
         {
-            if (!outcomes.TryGetValue(stop.At, out var installed)) continue;
-            if (installed == true) excluded.Add(stop.Ref.NativeId);
-            // Without a result, wait only while a missing return is within
-            // the existing agent contact tolerance. Leave the native row unseen.
-            if (installed is null && now - stop.At <= grace)
+            var outcome = outcomes.GetValueOrDefault(stop.At);
+            if (outcome?["installed"]?.GetValue<bool>() == true)
+            {
+                excluded.Add(stop.Ref.NativeId);
+                continue;
+            }
+            // Measure the existing contact grace from the stop by comparing elapsed
+            // time since the offer on each clock. Leave future-dated stops eligible.
+            bool waitForReport = outcome is not null && now - D.Time(outcome["offered_at"]) -
+                (stop.At - D.Time(outcome["agent_offered_at"])) <= grace;
+            if (stop.At > now || waitForReport)
             {
                 excluded.Add(stop.Ref.NativeId);
                 pending.Add(stop.Ref.NativeId);

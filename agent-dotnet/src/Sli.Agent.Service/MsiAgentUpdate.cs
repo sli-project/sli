@@ -14,7 +14,7 @@ internal sealed class MsiAgentUpdate(string stateDirectory, IDurableFiles files,
     private static readonly Version Running = new(typeof(MsiAgentUpdate).Assembly.GetName().Version!.ToString(3));
     private readonly string _directory = Path.Combine(stateDirectory, "update");
     private sealed record Attempt(string Hash, string Version, int Count, DateTimeOffset NextAttempt, string? Id,
-        string? Reason, bool ReportPending);
+        string? Reason, bool ReportPending, DateTimeOffset? ReportedAt = null);
 
     internal async Task CheckAsync(JsonObject? offer, AgentHttpClient http, CancellationToken ct)
     {
@@ -31,7 +31,13 @@ internal sealed class MsiAgentUpdate(string stateDirectory, IDurableFiles files,
             var resultPath = Path.ChangeExtension(packagePath, ".result");
             if (Running.ToString(3) == attempt.Version)
             {
-                await ReportAsync(http, attempt.Hash, "updated", null, ct).ConfigureAwait(false);
+                // Retries keep the first report time, so a lost response cannot widen the update window.
+                if (attempt.ReportedAt is null)
+                {
+                    attempt = attempt with { ReportedAt = now };
+                    Save(attempt);
+                }
+                await ReportAsync(http, attempt.Hash, "updated", null, ct, attempt.ReportedAt).ConfigureAwait(false);
                 // The installed product can repair from this package. Only
                 // discard prior sources after the new service is running.
                 foreach (var directory in Directory.EnumerateDirectories(_directory))
@@ -140,14 +146,15 @@ internal sealed class MsiAgentUpdate(string stateDirectory, IDurableFiles files,
         NextAttempt = now.AddMinutes(Math.Min(15, 1 << (attempt.Count - 1))),
     };
 
-    private static async Task ReportAsync(AgentHttpClient http, string hash, string status, string? reason, CancellationToken ct)
+    private async Task ReportAsync(AgentHttpClient http, string hash, string status, string? reason, CancellationToken ct,
+        DateTimeOffset? reportedAt = null)
     {
         try
         {
-            await http.PostAsync("/api/v1/agent/update-result", new JsonObject
+            await http.PostUpdateResultAsync(new JsonObject
             {
                 ["sha256"] = hash, ["status"] = status, ["reason"] = reason, ["version"] = Running.ToString(3)
-            }, ct).ConfigureAwait(false);
+            }, reportedAt ?? clock.GetUtcNow(), ct).ConfigureAwait(false);
         }
         catch (TransportException error) when (error.HttpStatus == 404)
         {

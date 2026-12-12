@@ -15,11 +15,18 @@ export function resolveMessage(value: unknown, fallback = "", timeZone?: string)
   if (!value || typeof value !== "object") return fallback;
   const message = value as Partial<ApiMessage>;
   if (typeof message.code !== "string") return fallback;
-  if (message.rendered === true && typeof message.text === "string") return message.text;
-  if (!Object.hasOwn(ru, message.code)) return typeof message.text === "string" ? message.text : fallback;
   const params = message.params && typeof message.params === "object"
     ? Object.fromEntries(Object.entries(message.params).filter(([, value]) => typeof value === "string" || typeof value === "number")) : {};
-  const formats = (dateParams as Record<string, Record<string, string>>)[message.code];
+  const t109 = /^security\.problems\.presentation\.t109\.(?:agent-tamper|audit-disabled|security-log-cleared)\.(what|next)$/.exec(message.code);
+  const actor = String(params.actor ?? "").trim();
+  const hasActor = actor !== "" && actor !== "-" && actor !== "—";
+  if (message.rendered === true && typeof message.text === "string" &&
+      !(t109 && !hasActor && message.text.includes("{actor}"))) return message.text;
+  let code = message.code;
+  if (t109?.[1] === "what" && hasActor) code += "_with_actor";
+  if (t109?.[1] === "next" && !hasActor) code += "_without_names";
+  if (!Object.hasOwn(ru, code)) return typeof message.text === "string" ? message.text : fallback;
+  const formats = (dateParams as Record<string, Record<string, string>>)[code];
   for (const [name, kind] of Object.entries(formats ?? {})) {
     if (message.params && Object.hasOwn(message.params, name)) {
       const raw = message.params[name];
@@ -30,7 +37,7 @@ export function resolveMessage(value: unknown, fallback = "", timeZone?: string)
       params[name] = formatDateTime(value, zone, { withTime: kind !== "date" });
     }
   }
-  return t(message.code as MessageKey, params);
+  return t(code as MessageKey, params);
 }
 
 /** Apply explicit report presentation envelopes, leaving source fields intact. */

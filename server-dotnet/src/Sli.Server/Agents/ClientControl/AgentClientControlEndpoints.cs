@@ -6,6 +6,7 @@ using Sli.Server.Agents.ClientControl;
 using Sli.Server.Agents.Control;
 using Sli.Server.Agents.FileAudit;
 using Sli.Server.Agents.Registry;
+using Sli.Server.Agents.Updates;
 using Sli.Server.Auth.Lifecycle;
 using Sli.Server.Domains;
 using Sli.Server.Hosting;
@@ -61,7 +62,8 @@ public static class AgentClientControlEndpoints
                     await ReportServerTrustAsync(agent,result);
                     await tx.CommitAsync(ct);await DomainHttp.WriteAsync(context,result,200,ct);return;
                 }
-                result=await service.CheckInAsync(db,tx,agent,ct);
+                var agentClock = AgentUpdateInput.ReadAgentClock(context.Request.Headers[AgentHttpClient.AgentClockHeader].ToString());
+                result=await service.CheckInAsync(db,tx,agent,ct,agentClock);
                 await ReportServerTrustAsync(agent,result);
                 if (result["assigned_modules"] is JsonArray modules && modules.OfType<JsonObject>().Any(module =>
                         module["module_id"]?.ToString() == WorkstationsModule.ModuleId && module["enabled"]?.GetValue<bool>() == true))
