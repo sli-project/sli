@@ -36,22 +36,23 @@ def test_argfile_excludes_retired_runtime_and_keeps_shipped_security_and_migrati
     }
 
 
-@pytest.mark.parametrize(("paths", "directory_contract"), [
+@pytest.mark.parametrize(("paths", "directory_contract", "postgres"), [
     pytest.param([
         "deploy/linux/native_clickhouse_endpoint.py",
         "deploy/linux/native_diagnostics.py",
         "deploy/linux/native_host.py",
         "tests/unit/test_linux_native_directory.py",
-    ], "tests/unit/test_linux_native_directory.py", id="pr-55"),
+    ], "tests/unit/test_linux_native_directory.py", True, id="pr-55"),
     pytest.param([
         "deploy/linux/native_remove.py",
         "tests/unit/test_linux_native_remove.py",
-    ], "tests/unit/test_linux_native_remove.py", id="pr-56"),
+    ], "tests/unit/test_linux_native_remove.py", False, id="pr-56"),
 ])
-def test_installer_pr_runs_affected_tests_and_checks_checkpoint_integrity(paths, directory_contract):
+def test_installer_pr_runs_affected_tests_and_checks_checkpoint_integrity(paths, directory_contract, postgres):
     jobs = pr_scope.plan_jobs(paths)
     assert jobs["unit"] and jobs["checkpoint"]
-    assert not (jobs["frontend"] or jobs["postgres"] or jobs["broad"])
+    assert jobs["postgres"] is postgres
+    assert not (jobs["frontend"] or jobs["broad"])
     selected = pr_scope.pytest_arguments(ROOT, paths)
     assert directory_contract in selected["unit"]
     assert "tests/unit/test_linux_beta_kit.py" in selected["unit"]
@@ -166,3 +167,14 @@ def test_recovery_changes_keep_checkpoint_and_postgres_gates(path):
     jobs = pr_scope.plan_jobs([path])
     assert jobs["unit"] and jobs["checkpoint"] and jobs["postgres"]
     assert not jobs["broad"]
+
+
+@pytest.mark.parametrize("paths", [
+    ["deploy/linux/native_host.py"],
+    ["deploy/linux/native_worker_accounts.py"],
+    ["deploy/linux/native_host.py", "deploy/linux/native_worker_accounts.py"],
+])
+def test_postgres_host_and_role_setup_changes_run_postgres_jobs(paths):
+    assert pr_scope.plan_jobs(paths) == {
+        "broad": False, "frontend": False, "postgres": True, "checkpoint": True, "unit": True,
+    }

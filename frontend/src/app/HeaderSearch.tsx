@@ -1,10 +1,13 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { useQueries } from "@tanstack/react-query";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { api } from "../api/client";
 import { Button } from "../design-system";
 import { t } from "../i18n";
+import { browserTimeZone, isValidTimeZone } from "../shared/date-time";
+import { useTimeZone } from "../shared/time-zone";
 import { globalSearchTarget } from "./navigation";
+import { readWorkspacePeriod, workspacePeriodSearch } from "./workspace-period";
 
 const objectTypes = [
   { type: "computer", label: "shell.search.computers" },
@@ -21,6 +24,8 @@ export function HeaderSearch({ currentSearch, journalQuery, onHome, canSearchObj
   onNavigate: () => void;
 }) {
   const resultsId = useId();
+  const client = useQueryClient();
+  const { timeZone: preferredZone } = useTimeZone();
   const input = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState(journalQuery ?? "");
   const [focused, setFocused] = useState(false);
@@ -41,17 +46,42 @@ export function HeaderSearch({ currentSearch, journalQuery, onHome, canSearchObj
     retry: false,
   })) });
   const target = globalSearchTarget(query, currentSearch, onHome);
-  const domain = new URLSearchParams(currentSearch).get("domain");
+  const source = new URLSearchParams(currentSearch);
+  const domain = source.get("domain") ?? source.get("domain_id");
+  const zone = target.search.tz || preferredZone;
+  const timeZone = zone === "browser" ? browserTimeZone() ?? "UTC" : isValidTimeZone(zone) ? zone : "UTC";
+  const period = readWorkspacePeriod(target.to, new URLSearchParams(target.search).toString(), timeZone);
   const reportTypes = [
     { key: "ad.gpo.v2", label: "shell.search.policies", filters: { tab: "gpos", view: "all" } },
     { key: "security.problems", label: "shell.search.problems", filters: { queue_view: "all" } },
     { key: "events.journal", label: "shell.search.events", filters: { journal_part: "rows" } },
   ] as const;
   const reportResults = useQueries({ queries: reportTypes.map(({ key, filters }) => ({
-    queryKey: ["shell", "report-search", key, debounced, domain, JSON.stringify(target.search)],
-    queryFn: ({ signal }: { signal: AbortSignal }) => {
-      const params = new URLSearchParams({ ...target.search, ...filters, q: debounced, limit: "5" });
-      if (domain) params.set("domain", domain);
+    queryKey: ["shell", "report-search", key, debounced, domain, period, timeZone],
+    queryFn: async ({ signal }: { signal: AbortSignal }) => {
+      const definition = await client.ensureQueryData({ queryKey: ["report-v2", "definition", key],
+        queryFn: () => api.reportV2Definition(key), retry: false });
+      const declared = new Set(definition.params.map(({ key }) => key));
+      if (!declared.has("q")) return null;
+      const params = new URLSearchParams({ q: debounced, limit: "5", tz: timeZone });
+      for (const [name, value] of Object.entries(filters)) {
+        if (declared.has(name) || name === "tab" && definition.views.some(({ key }) => key === value)) params.set(name, value);
+      }
+      // GPO inventory uses the latest snapshot and its endpoint accepts a domain selector separately.
+      if (domain && (declared.has("domain") || key === "ad.gpo.v2")) params.set("domain", domain);
+      if (period && declared.has("time_from") && declared.has("time_to")) {
+        const bounds = workspacePeriodSearch("/report/security.problems", period, timeZone);
+        if (bounds?.time_from && bounds.time_to) {
+          params.set("time_from", bounds.time_from);
+          params.set("time_to", bounds.time_to);
+        }
+      } else if (period && key !== "ad.gpo.v2" && definition.params.some((param) => param.kind === "period" && param.presets?.includes(period.preset))) {
+        params.set("period", period.preset);
+        if (period.from && period.to) {
+          params.set("from", period.from);
+          params.set("to", period.to);
+        }
+      }
       return api.reportV2Data(key, params, signal);
     },
     enabled: showResults && term === debounced && reports.has(key),

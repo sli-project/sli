@@ -1,5 +1,7 @@
 """Exercise native restores with private files and real certificates."""
 from contextlib import nullcontext
+from datetime import datetime
+import errno
 import json
 import os
 from pathlib import Path
@@ -32,6 +34,199 @@ def test_rollback_uses_complete_cached_kit_or_exact_repository_versions(tmp_path
     assert restore.rollback_packages(version, None) == {name: f'{name}={version}' for name in packages}
     archives['sli-server-dotnet'].touch()
     assert restore.rollback_packages(version, None) == {name: str(path) for name, path in archives.items()}
+
+
+@pytest.fixture
+def running_installation(tmp_path, monkeypatch):
+    previous = tmp_path / 'beta1-aaaaaaaaaaaa'
+    current = tmp_path / 'beta1-bbbbbbbbbbbb'
+    backups = tmp_path / 'backups'
+    state = tmp_path / 'state'
+    transactions = tmp_path / 'transactions'
+    source = transactions / ('a' * 32)
+    checkpoint = source / 'checkpoints/20261212T000000.000000Z'
+    for path in (backups, state, checkpoint / 'companion/state'):
+        path.mkdir(parents=True)
+    (state / 'installed.json').touch()
+    (checkpoint / 'manifest.json').write_bytes(b'verified recovery set')
+    (checkpoint / 'companion/state/installed.json').write_text('{"manifest_sha256":"verified"}')
+    (checkpoint / 'companion/runtime.json').write_text('{}')
+    (checkpoint / 'companion/site.toml').write_text(
+        restore.render_site({'server_name': 'example.test', 'bind': '192.0.2.17', 'https_port': 443}))
+    (source / 'journal.json').write_text(json.dumps({
+        'schema_version': 1, 'transaction': source.name, 'status': 'committed', 'step': 'after',
+        'created_at_utc': '2026-12-12T00:00:00+00:00', 'previous': previous.name,
+        'previous_version': '1.0-1~deb13', 'accepted_release': current.name,
+        'checkpoint': checkpoint.name, 'services_restored': True,
+    }))
+    (source / 'result.json').write_text('{"status":"committed","terminal":true}')
+    capture = '2026-12-12T00:00:00+00:00'
+    manifest = {'migration_ledger_max_version': 578, 'components': {
+        'postgres': {'consistency_point': {'snapshot_at_utc': capture}}, 'files': {},
+    }}
+    live = SimpleNamespace(sequence=506, services=True, timer=True, schedule='enabled',
+                           epochs={}, replacements=0, free=100_000)
+
+    def fence():
+        live.services = live.timer = False
+
+    def start_checked(_):
+        restore.runtime.no_transaction()
+        live.services = True
+
+    def restore_checkpoint(journal, *, committed_source):
+        assert not live.services and committed_source.path == source
+        live.sequence = 504
+        live.epochs.clear()
+        live.replacements += 1
+        journal.value['checkpoint_restored'] = True
+        journal.write()
+
+    def capture_locked(root, *, writers_fenced):
+        assert writers_fenced and not live.services and not live.timer
+        point = root / '20261212T010000.000000Z'
+        point.mkdir()
+        (point / 'manifest.json').write_text('{}')
+        return point
+
+    monkeypatch.setattr(restore, 'setup_lock', nullcontext)
+    monkeypatch.setattr(restore, 'private_source', lambda path: None)
+    monkeypatch.setattr(restore, 'snapshot', lambda *a, **kw: nullcontext((checkpoint, None)))
+    monkeypatch.setattr(restore, 'secret_material', lambda *a: {})
+    monkeypatch.setattr(restore.host, 'Host', lambda: SimpleNamespace(require_backup_mount=lambda: None,
+                        backup_space_estimate=lambda root: {'capture_bytes': 1000}))
+    monkeypatch.setattr(shutil, 'disk_usage', lambda path: SimpleNamespace(free=live.free))
+    monkeypatch.setattr(restore.install, 'STATE', state)
+    monkeypatch.setattr(restore.install, 'inventory', lambda name: (tmp_path / name, {}, 'verified'))
+    monkeypatch.setattr(restore.install, 'trusted', Path.read_bytes)
+    monkeypatch.setattr(restore.install, 'atomic', lambda path, value: path.write_text(json.dumps(value)))
+    monkeypatch.setattr(restore.install, 'site_configuration', dict)
+    monkeypatch.setattr(restore.install, 'backup_schedule', lambda: live.schedule)
+    monkeypatch.setattr(restore.install, 'start_backup_schedule', lambda schedule: setattr(live, 'timer', schedule == 'enabled'))
+    monkeypatch.setattr(restore.install, 'command', lambda *a, **kw: None)
+    monkeypatch.setattr(restore.runtime, 'STATE', state)
+    monkeypatch.setattr(restore.runtime, 'TRANSACTIONS', transactions)
+    monkeypatch.setattr(restore.runtime, 'document', lambda path: json.loads(path.read_bytes()))
+    monkeypatch.setattr(restore.runtime, 'release', lambda: (current, {}, 'verified'))
+    monkeypatch.setattr(restore.upgrade, 'TRANSACTIONS', transactions)
+    monkeypatch.setattr(restore.upgrade, 'operation_lock', lambda _: nullcontext())
+    monkeypatch.setattr(restore.upgrade, 'sync_tree', lambda *a, **kw: None)
+    monkeypatch.setattr(restore.upgrade, 'verify_recovery', lambda _: (previous, {}))
+    monkeypatch.setattr(restore.upgrade, 'retained_runtime', lambda _: None)
+    monkeypatch.setattr(restore.upgrade, 'checkpoint_receipt', lambda _: None)
+    monkeypatch.setattr(restore.upgrade, 'restore_checkpoint', restore_checkpoint)
+    monkeypatch.setattr(restore.upgrade, 'fence', fence)
+    monkeypatch.setattr(restore.upgrade, 'testing_units', lambda: None)
+    monkeypatch.setattr(restore.upgrade, 'switch', lambda *a: None)
+    monkeypatch.setattr(restore.upgrade, 'start_checked', start_checked)
+    monkeypatch.setattr(restore.native, 'ROOT', backups)
+    monkeypatch.setattr(restore.native, 'ensure_directory', lambda path, *a, **kw: path.mkdir(parents=True))
+    monkeypatch.setattr(restore.native, 'verify', lambda *a: ({}, checkpoint, manifest))
+    monkeypatch.setattr(restore.native, 'capture_locked', capture_locked)
+    monkeypatch.setattr(restore, 'rollback_packages', lambda *a: {})
+    monkeypatch.setattr(restore, 'apt_rollback', lambda *a, **kw: None)
+    return SimpleNamespace(live=live, manifest=manifest, checkpoint=checkpoint, capture=capture,
+                           current=current, transactions=transactions, source=source)
+
+
+@pytest.mark.parametrize('schema, interrupted', [(578, None), (578, 'switch'), (578, 'apt'), (577, None)])
+def test_rollback_recovers_the_dc_sequence_before_ingress(running_installation, monkeypatch, schema, interrupted):
+    fixture = running_installation
+    live = fixture.live
+    fixture.manifest['migration_ledger_max_version'] = schema
+    if schema < 578:
+        fixture.manifest['components']['postgres'].clear()
+
+    def insert_epoch(_, parameters):
+        assert schema >= 578 and not live.services and live.sequence == 504
+        restore_id, captured_at = parameters
+        live.epochs.setdefault(restore_id, captured_at)
+
+    switch = restore.upgrade.switch
+
+    def interrupt_switch(*args):
+        raise InterruptedError('interrupted before switching the release')
+
+    def apt(_version, _packages, *, download_only=False):
+        nonlocal interrupted
+        if not download_only:
+            restore.runtime.no_transaction()
+            assert live.sequence == 504
+            if schema >= 578:
+                tip_at = datetime.fromisoformat('2026-12-11T23:59:00+00:00')
+                captured_at = next(iter(live.epochs.values()), tip_at)
+                receipt = 'committed' if 507 == live.sequence + 1 or tip_at < captured_at else 'retry_later'
+                assert receipt == 'committed'
+            else:
+                assert not live.epochs
+            if interrupted == 'apt':
+                interrupted = None
+                raise InterruptedError('interrupted during package reconciliation')
+
+    monkeypatch.setattr(restore.native, 'settings', dict)
+    monkeypatch.setattr(restore.native, 'environment', lambda _: nullcontext())
+    monkeypatch.setattr(restore.backup, 'pg_passfile', nullcontext)
+    monkeypatch.setattr(restore.backup, 'pg_connect', lambda _: nullcontext(SimpleNamespace(execute=insert_epoch)))
+    monkeypatch.setattr(restore, 'apt_rollback', apt)
+    if interrupted == 'switch':
+        monkeypatch.setattr(restore.upgrade, 'switch', interrupt_switch)
+    if interrupted:
+        with pytest.raises(InterruptedError):
+            restore.rollback()
+        assert not live.services
+        assert list(live.epochs.values()) == [datetime.fromisoformat(fixture.capture)]
+        monkeypatch.setattr(restore.upgrade, 'switch', switch)
+    restore.rollback()
+    assert live.replacements == 1 and live.services and live.timer
+    assert list(live.epochs.values()) == ([datetime.fromisoformat(fixture.capture)] if schema >= 578 else [])
+
+
+@pytest.mark.parametrize('kind', ['restore', 'rollback'])
+@pytest.mark.parametrize('failure', ['preflight', 'capture', 'restart'])
+def test_restore_keeps_the_live_database_and_schedule_when_the_disk_fills(running_installation, monkeypatch, kind, failure):
+    fixture = running_installation
+    live = fixture.live
+
+    def full_disk(*args, **kwargs):
+        assert not live.services and not live.timer
+        raise OSError(errno.ENOSPC, 'fixture disk full')
+
+    def fence():
+        pytest.fail('insufficient combined space must be detected before fencing')
+
+    def interrupted_restart(_):
+        raise InterruptedError('interrupted service restart')
+
+    monkeypatch.setattr(restore, 'apply_data', lambda *a: pytest.fail('replacement must never begin'))
+    monkeypatch.setattr(restore.native, 'capture_locked', full_disk)
+    monkeypatch.setattr(restore.backup, 'size_bytes', lambda _: 500)
+    invoke = (lambda: restore.restore(fixture.checkpoint)) if kind == 'restore' else restore.rollback
+    if failure == 'preflight':
+        live.free = 1250  # Either operation fits alone. Only their sum exceeds available space.
+        monkeypatch.setattr(restore.upgrade, 'fence', fence)
+        with pytest.raises(RuntimeError, match='insufficient_space'):
+            invoke()
+        assert list(fixture.transactions.iterdir()) == [fixture.source]
+    else:
+        if failure == 'restart':
+            live.schedule, live.timer = 'disabled', False
+            restart = restore.upgrade.start_checked
+            monkeypatch.setattr(restore.upgrade, 'start_checked', interrupted_restart)
+            with pytest.raises(InterruptedError):
+                invoke()
+            assert not live.services
+            monkeypatch.setattr(restore.upgrade, 'start_checked', restart)
+            monkeypatch.setattr(restore.host, 'Host', lambda: pytest.fail('cancellation must run before admission'))
+            monkeypatch.setattr(restore, 'snapshot', lambda *a, **kw: pytest.fail('cancellation must not recopy the input'))
+        with pytest.raises(RuntimeError, match='^native_restore_safety_backup_failed$'):
+            invoke()
+        result_path, = [path / 'result.json' for path in fixture.transactions.iterdir() if path != fixture.source]
+        result = json.loads(result_path.read_text())
+        assert result['terminal'] and result['services_restored']
+        assert result['status'] == 'aborted_before_checkpoint' and result['accepted_release'] == fixture.current.name
+    assert live.replacements == 0 and live.sequence == 506 and live.services
+    assert live.timer == (live.schedule == 'enabled')
+    restore.runtime.no_transaction()
 
 
 def issuing_ca(material):
@@ -385,7 +580,8 @@ def test_upgrade_package_cleanup_keeps_the_rollback_target(tmp_path, monkeypatch
     monkeypatch.setattr(restore.upgrade, 'verify_recovery', lambda _: ('recovery', None))
     monkeypatch.setattr(restore.upgrade, 'checkpoint_receipt', lambda _: commands.append('verify'))
     monkeypatch.setattr(restore.upgrade, 'checkpoint_root', lambda _: tmp_path)
-    monkeypatch.setattr(restore.native, 'verify', lambda _: None)
+    monkeypatch.setattr(restore.native, 'verify', lambda _: ({}, tmp_path, {'migration_ledger_max_version': 577}))
+    monkeypatch.setattr(restore, 'check_restore_space', lambda *a: None)
     def apt(*args, download_only=False):
         commands.append('download' if download_only else 'downgrade')
         if not download_only:
@@ -399,7 +595,11 @@ def test_upgrade_package_cleanup_keeps_the_rollback_target(tmp_path, monkeypatch
     monkeypatch.setattr(restore, 'apt_rollback', apt)
     monkeypatch.setattr(restore.install, 'command', systemctl)
     monkeypatch.setattr(restore.install, 'backup_schedule', lambda: timer.state)
-    monkeypatch.setattr(restore, 'begin', lambda *args, **kw: journal)
+    def begin(kind, **values):
+        journal.value.update(values, kind=kind)
+        return journal
+
+    monkeypatch.setattr(restore, 'begin', begin)
     monkeypatch.setattr(restore.upgrade, 'fence', lambda: commands.append('fence'))
     monkeypatch.setattr(restore, 'save_current', lambda _: commands.append('preserve'))
     monkeypatch.setattr(restore.upgrade, 'restore_checkpoint', lambda _, committed_source: commands.append(committed_source.path.name))

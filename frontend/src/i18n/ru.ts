@@ -9708,6 +9708,7 @@ export const ru = {
   "reports.domain_changes.value": "Значение / операция",
   "reports.domain_changes.initiator": "Инициатор",
   "reports.domain_changes.dc": "DC",
+  "reports.domain_changes.last_security_event": "{controller} · Последнее событие Security: {time}",
   "reports.domain_changes.result": "Итог",
   "reports.domain_changes.problem": "Проблема",
   "reports.domain_changes.problem_number": "Проблема\u00a0№{id}",

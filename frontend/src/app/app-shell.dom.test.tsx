@@ -8,6 +8,7 @@ import fixture from "../../../config/navigation_v3.json";
 import workstationSettings from "../../../config/plugin_settings_schema/sli.workstations.settings.json";
 import workspaceDeclarations from "../../../server-dotnet/src/Sli.Server/Workspace/declarations.json";
 import reportDefinitions from "../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
+import gpoMetadata from "../../../server-dotnet/src/Sli.Server/Gpo/declaration.json";
 import type { AgentCollectionHealth } from "../api/client";
 import type { SettingsSchema } from "../api/plugin-settings-types";
 import type { NavigationEntryDto, ReportDefinitionDto } from "../api/report-v2-types";
@@ -591,34 +592,58 @@ describe("AppShell", () => {
     }
   });
 
-  it.each(["Enter", "submit"])("shows grouped global results after %s", async (method) => {
+  it.each([
+    ["Enter", "/", "24h", 24],
+    ["submit", "/?period=2h&domain=7", "2h", 2],
+    ["submit", "/?period=custom&from=2026-11-26&to=2026-11-28&tz=Asia%2FBangkok", "custom", 72],
+  ])("shows grouped global results after %s from %s", async (method, path, period, hours) => {
     const groups = ["ad.gpo.v2", "security.problems", "events.journal"];
     state.access = { ...userAccess, capabilities: ["problem.view", "events.view"],
       reports: groups.map((report_key) => ({ report_key, allowed: true })) };
     const policyGuid = "41700000-0000-4000-8000-000000000002";
-    vi.mocked(api.reportV2Data).mockImplementation(async (key) => ({
-      contract_id: "sli.report-result.v2", report_key: key, state: "ok",
-      has_more: false, next_cursor: null, filtered_count: null, metrics: [], series: {}, filter_options: {},
-      state_details: { reason: "query_completed" }, limitations: [], window: {},
-      items: key === "ad.gpo.v2" ? [{ guid: policyGuid, display_name: "Example policy" }]
-        : key === "security.problems" ? [{ id: 41, title_text: "Example problem" }]
-        : [{ id: 42, title_text: "Example event", journal_evidence_available: true },
-            { id: 43, title_text: "Restricted event", journal_evidence_available: false }],
-      coverage: { domain_id: 7 },
-    }));
-    await renderShell();
+    const getDefinition = (key: string) => (key === "ad.gpo.v2" ? gpoMetadata.declaration
+      : reportDefinitions.find((report) => report.key === key)!) as unknown as ReportDefinitionDto;
+    const definition = vi.spyOn(api, "reportV2Definition").mockImplementation(async (key) => getDefinition(key));
+    const read = vi.mocked(api.reportV2Data).mockClear().mockImplementation(async (key, params) => {
+      const declared = getDefinition(key);
+      const preset = declared.params.find((param) => param.kind === "period");
+      const allowed = new Set(["limit", "tz", ...declared.params.map(({ key }) => key), ...(preset ? ["from", "to"] : [])]);
+      if (key === "ad.gpo.v2") { allowed.add("domain"); allowed.add("tab"); }
+      for (const name of params!.keys()) if (!allowed.has(name)) throw new Error(`report_parameter_unknown:${name}`);
+      if (params!.has("period") && !preset?.presets?.some((value) => value === params!.get("period"))) throw new Error("report_period_invalid");
+      return {
+        contract_id: "sli.report-result.v2", report_key: key, state: "ok",
+        has_more: false, next_cursor: null, filtered_count: null, metrics: [], series: {}, filter_options: {},
+        state_details: { reason: "query_completed" }, limitations: [], window: {},
+        items: key === "ad.gpo.v2" ? [{ guid: policyGuid, display_name: "Example policy" }]
+          : key === "security.problems" ? [{ id: 41, title_text: "Example problem" }]
+          : [{ id: 42, title_text: "Example event", journal_evidence_available: true },
+              { id: 43, title_text: "Restricted event", journal_evidence_available: false }],
+        coverage: { domain_id: 7 },
+      };
+    });
+    await renderShell(path);
     const input = screen.getByRole("searchbox", { name: "Глобальный поиск" });
     await userEvent.type(input, "Example");
     if (method === "Enter") await userEvent.keyboard("{Enter}");
     else await userEvent.click(screen.getByRole("button", { name: "Выполнить поиск" }));
     expect((await screen.findByRole("link", { name: "Example policy" })).getAttribute("href")).toContain("domain=7&policy=" + policyGuid);
-    expect(screen.getByRole("link", { name: "Example problem" }).getAttribute("href")).toContain("id=41");
-    expect(screen.getByRole("link", { name: "Example event" }).getAttribute("href")).toContain("/app/events/42?");
+    expect((await screen.findByRole("link", { name: "Example problem" })).getAttribute("href")).toContain("id=41");
+    expect((await screen.findByRole("link", { name: "Example event" })).getAttribute("href")).toContain("/app/events/42?");
+    const queue = read.mock.calls.find(([key]) => key === "security.problems")![1]!;
+    expect(Date.parse(queue.get("time_to")!) - Date.parse(queue.get("time_from")!)).toBe(hours * 3_600_000);
+    if (period === "custom") {
+      expect(queue.get("time_from")).toBe("2026-11-25T17:00:00.000Z");
+      expect(queue.get("time_to")).toBe("2026-11-28T17:00:00.000Z");
+    }
+    expect(read.mock.calls.find(([key]) => key === "events.journal")![1]!.get("period")).toBe(period);
+    if (period === "2h") for (const key of groups) expect(read.mock.calls.find(([report]) => report === key)![1]!.get("domain")).toBe("7");
     expect(screen.queryByText("Restricted event")).toBeNull();
     expect(screen.getByRole("heading", { name: "Главная страница" })).toBeTruthy();
     await userEvent.click(screen.getByRole("link", { name: "Искать в журнале событий" }));
     expect(await screen.findByRole("heading", { name: "Журнал событий" })).toBeTruthy();
     expect(screen.getByLabelText("Journal query").textContent).toBe("Example");
+    definition.mockRestore();
   });
 
   it("opens the navigation from the mobile toggle and closes it on Escape", async () => {

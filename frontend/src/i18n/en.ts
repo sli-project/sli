@@ -9714,6 +9714,7 @@ export const en: Record<MessageKey, string> = {
   "reports.domain_changes.value": "Value / operation",
   "reports.domain_changes.initiator": "Initiator",
   "reports.domain_changes.dc": "DC",
+  "reports.domain_changes.last_security_event": "{controller} · Last Security event: {time}",
   "reports.domain_changes.result": "Outcome",
   "reports.domain_changes.problem": "Problem",
   "reports.domain_changes.problem_number": "Problem #{id}",

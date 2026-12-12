@@ -252,6 +252,9 @@ public static class AdSecurity
         bool delivering = query.ChangeCounts && rows.Count == 0
             && await AdReportStore.SecurityStreamDelivering(db, request.Domain, ct);
         var result = Compose(request, rows.Where(r=>r["day"] is null).ToArray(), history, more, categories, delivering);
+        if (query.ChangeCounts && !request.Export && result.Text("state") == "not_collected")
+            result["collection_coverage"]!["security_collection"] = new JsonArray(
+                await AdReportStore.DomainChangesCollectionAsync(db, request.Domain, config, ct));
         if (counts is not null)
         {
             result["change_counts"] = new JsonObject(ChangeViews.Select(key =>

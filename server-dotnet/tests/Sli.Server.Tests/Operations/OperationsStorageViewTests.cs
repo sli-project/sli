@@ -211,6 +211,7 @@ public sealed class OperationsStorageViewTests
     {
         using var app = await OperationsEndpointTests.Start();
         app.Queries.FailContaining = projectionUnavailable ? "read_password_threshold_status418" : "semantic_processing_outbox";
+        app.Queries.Results[OperationsService.ArchiveRootAvailabilitySql] = new JsonArray(new JsonObject { ["available"] = false });
         var observed = OperationsEndpointTests.Now.ToString("O");
         app.Queries.Workers = new JsonArray(new JsonObject
         {
@@ -248,12 +249,18 @@ public sealed class OperationsStorageViewTests
         Assert.Equal(projectionUnavailable ? "ok" : "unavailable", (string?)lag["status"]);
         Assert.Equal(projectionUnavailable ? 301L : (long?)null, (long?)lag["live_age_seconds"]);
         Assert.Equal(projectionUnavailable ? 7200L : (long?)null, (long?)lag["backfill_age_seconds"]);
+        Assert.False(workers.ContainsKey("event_import_authorization_expiry"));
 
         Assert.Collection(app.Queries.Calls,
             heartbeat =>
             {
                 Assert.Equal("select worker_name,worker_id,process_pid,status,phase,expected_interval_seconds,details_json,started_at,heartbeat_at from runtime_worker_heartbeats order by worker_name", heartbeat.Sql);
                 Assert.Empty(heartbeat.Parameters);
+            },
+            availability =>
+            {
+                Assert.Equal(OperationsService.ArchiveRootAvailabilitySql, availability.Sql);
+                Assert.Empty(availability.Parameters);
             },
             age => Assert.Equal(OperationsService.SemanticOutboxLagSql, age.Sql),
             health =>
