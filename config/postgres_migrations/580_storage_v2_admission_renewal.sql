@@ -16,6 +16,35 @@ language sql stable strict set search_path=pg_catalog,pg_temp as $$
     from to_char(value at time zone 'UTC', 'US') as micros
 $$;
 
+-- The installer and DirectRuntimeAuthorization hash compact, sorted UTF-8 JSON.
+-- File-audit canonicalization escapes non-ASCII characters and changes those bytes.
+create function public.storage_v2_admission_canonical580(p jsonb, depth integer default 0) returns text
+language plpgsql immutable strict set search_path=pg_catalog,pg_temp as $$
+declare result text;
+begin
+    if depth>16 or octet_length(p::text)>98304 then
+        raise exception 'storage_v2_admission_content_invalid';
+    end if;
+    case jsonb_typeof(p)
+    when 'object' then
+        select '{'||coalesce(string_agg(to_jsonb(key)::text||':'||
+            public.storage_v2_admission_canonical580(value,depth+1),',' order by key collate "C"),'')||'}'
+        into result from jsonb_each(p);
+    when 'array' then
+        select '['||coalesce(string_agg(public.storage_v2_admission_canonical580(value,depth+1),
+            ',' order by ordinal),'')||']' into result from jsonb_array_elements(p) with ordinality a(value,ordinal);
+    when 'number' then
+        if p::text !~ '^-?(0|[1-9][0-9]*)$' or abs((p::text)::numeric)>9007199254740991 then
+            raise exception 'storage_v2_admission_content_invalid';
+        end if;
+        result:=p::text;
+    else
+        result:=p::text;
+    end case;
+    if octet_length(result)>49152 then raise exception 'storage_v2_admission_content_invalid'; end if;
+    return result;
+end $$;
+
 create function public.renew_storage_v2_admission580() returns boolean
 language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
 declare
@@ -41,11 +70,11 @@ begin
         'expires_at',public.storage_v2_admission_timestamp580(admission.expires_at));
     begin
         if admission.authorization_digest <> encode(sha256(convert_to(
-                public.file_audit_snapshot_canonical_v264(payload),'UTF8')),'hex') then
+                public.storage_v2_admission_canonical580(payload),'UTF8')),'hex') then
             return false;
         end if;
     exception when raise_exception then
-        if sqlerrm = 'file_audit_snapshot_content_invalid' then return false; end if;
+        if sqlerrm = 'storage_v2_admission_content_invalid' then return false; end if;
         raise;
     end;
 
@@ -57,12 +86,13 @@ begin
                                               'expires_at',public.storage_v2_admission_timestamp580(renewed_expiry));
     update public.storage_v2_runtime_authorizations
     set authorized_at=checked_at, expires_at=renewed_expiry,
-        authorization_digest=encode(sha256(convert_to(public.file_audit_snapshot_canonical_v264(payload),'UTF8')),'hex')
+        authorization_digest=encode(sha256(convert_to(public.storage_v2_admission_canonical580(payload),'UTF8')),'hex')
     where singleton;
     return true;
 end $$;
 
 revoke all on function public.storage_v2_admission_timestamp580(timestamptz) from public;
+revoke all on function public.storage_v2_admission_canonical580(jsonb,integer) from public;
 revoke all on function public.renew_storage_v2_admission580() from public;
 grant execute on function public.renew_storage_v2_admission580() to adlog_user;
 

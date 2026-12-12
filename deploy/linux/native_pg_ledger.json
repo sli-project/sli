@@ -787,8 +787,8 @@
     "config/postgres_migrations/578_agent_restore_epoch.sql": "8d61382d09d8483521e68007c9c5c487732f76c94da506127c63dd907a2299a7",
     "config/postgres_migrations/579_agent_update_not_tamper.rollback.sql": "b2af3973199c26abdb8624beb743108a8271b3e50ef938bf6020c124e2fcce30",
     "config/postgres_migrations/579_agent_update_not_tamper.sql": "c7c4637c605032591cf9815025e16dc3797151d07989a7b6f6f46aa89040dce4",
-    "config/postgres_migrations/580_storage_v2_admission_renewal.rollback.sql": "5e98707e396145bd2ef11c7a1ecc57b96c768407a1d3c59d5bcfa3f79ce2265a",
-    "config/postgres_migrations/580_storage_v2_admission_renewal.sql": "c362a9cfe6a786eb50a3198e3103baebc87db3fe3da64b60ea1a008cdfcd82a3",
+    "config/postgres_migrations/580_storage_v2_admission_renewal.rollback.sql": "c60b9b4dbcdbb15b25e6182815fb8d65a1287816c784758eced686f7b3c74b34",
+    "config/postgres_migrations/580_storage_v2_admission_renewal.sql": "27ce85c30e310fa3a4eae7e705123f7f5e8b5ddae865bb5daa766f8972c1bf84",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

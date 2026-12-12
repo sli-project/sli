@@ -10,6 +10,7 @@ end $$;
 set local role adlog_storage_owner;
 
 drop function public.renew_storage_v2_admission580();
+drop function public.storage_v2_admission_canonical580(jsonb,integer);
 drop function public.storage_v2_admission_timestamp580(timestamptz);
 delete from public.schema_migrations where version=580;
 commit;
