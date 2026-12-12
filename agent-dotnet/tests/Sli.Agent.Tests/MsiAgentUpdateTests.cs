@@ -70,9 +70,16 @@ public sealed class MsiAgentUpdateTests : IDisposable
         }));
 
         using var http = Http();
+        var firstReport = _clock.Now;
+        _handler.ReportStatus = HttpStatusCode.ServiceUnavailable;
+        await Assert.ThrowsAsync<TransportException>(() => Updater().CheckAsync(null, http, CancellationToken.None));
+        _clock.Now = firstReport.AddSeconds(30);
+        _handler.ReportStatus = HttpStatusCode.OK;
         await Updater().CheckAsync(null, http, CancellationToken.None);
 
-        Assert.Equal("updated", Assert.Single(_handler.Results)["status"]!.GetValue<string>());
+        Assert.Equal(2, _handler.Results.Count);
+        Assert.All(_handler.Results, result => Assert.Equal("updated", result["status"]!.GetValue<string>()));
+        Assert.Equal(new[] { firstReport.ToString("O"), firstReport.ToString("O") }, _handler.ReportTimes);
         Assert.Equal("synthetic MSI source", File.ReadAllText(currentSource));
         Assert.False(File.Exists(Path.ChangeExtension(currentSource, ".result")));
         Assert.False(File.Exists(previousSource));
@@ -97,6 +104,8 @@ public sealed class MsiAgentUpdateTests : IDisposable
     {
         internal int Downloads { get; private set; }
         internal List<JsonObject> Results { get; } = [];
+        internal List<string> ReportTimes { get; } = [];
+        internal HttpStatusCode ReportStatus { get; set; } = HttpStatusCode.OK;
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
@@ -108,7 +117,8 @@ public sealed class MsiAgentUpdateTests : IDisposable
             }
             Assert.Equal("/api/v1/agent/update-result", request.RequestUri!.AbsolutePath);
             Results.Add(JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct))!.AsObject());
-            return new(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") };
+            ReportTimes.Add(Assert.Single(request.Headers.GetValues("X-SLI-Agent-Clock")));
+            return new(ReportStatus) { Content = new StringContent("{}", Encoding.UTF8, "application/json") };
         }
     }
 }

@@ -7,14 +7,17 @@ namespace Sli.Server.Agents.Updates;
 
 public sealed class AgentUpdateService(IAgentControlAudit audit)
 {
-    internal static async Task RecordOfferAsync(NpgsqlConnection db, NpgsqlTransaction tx, Guid agent, string package, CancellationToken ct)
+    internal static async Task RecordOfferAsync(NpgsqlConnection db, NpgsqlTransaction tx, Guid agent, string package,
+        DateTimeOffset? agentClock, CancellationToken ct)
     {
         await using var offer = new NpgsqlCommand("""
-            insert into public.sli_agent_update_offers(agent_id,package_sha256) values(@agent,@package)
+            insert into public.sli_agent_update_offers(agent_id,package_sha256,agent_offered_at)
+                values(@agent,@package,@agent_clock)
             on conflict(agent_id,package_sha256) where reported_at is null do nothing
             """, db, tx);
         offer.Parameters.AddWithValue("agent", agent);
         offer.Parameters.AddWithValue("package", package);
+        offer.Parameters.AddWithValue("agent_clock", NpgsqlDbType.TimestampTz, (object?)agentClock ?? DBNull.Value);
         await offer.ExecuteNonQueryAsync(ct);
     }
 
@@ -66,7 +69,8 @@ public sealed class AgentUpdateService(IAgentControlAudit audit)
         }
         catch {await file.DisposeAsync();throw;}
     }
-    public async Task<JsonObject> ReportAsync(NpgsqlConnection db,NpgsqlTransaction tx,AgentIdentity agent,JsonObject body,CancellationToken ct)
+    public async Task<JsonObject> ReportAsync(NpgsqlConnection db,NpgsqlTransaction tx,AgentIdentity agent,JsonObject body,CancellationToken ct,
+        DateTimeOffset? agentClock = null)
     {
         var result=AgentUpdateInput.Parse(body);
         await AgentClientControlService.LockUpdateWavesAsync(db,tx,ct);
@@ -90,12 +94,13 @@ public sealed class AgentUpdateService(IAgentControlAudit audit)
         if (msiVersion.Length > 0)
         {
             await using var offer = new NpgsqlCommand("""
-                update public.sli_agent_update_offers set reported_at=clock_timestamp(),installed=@installed
+                update public.sli_agent_update_offers set reported_at=clock_timestamp(),installed=@installed,agent_reported_at=@agent_clock
                 where agent_id=@agent and package_sha256=@package and reported_at is null
                 """, db, tx);
             offer.Parameters.AddWithValue("agent", agent.Id);
             offer.Parameters.AddWithValue("package", result.Sha256);
             offer.Parameters.AddWithValue("installed", result.Status == "updated" && result.Version == msiVersion);
+            offer.Parameters.AddWithValue("agent_clock", NpgsqlDbType.TimestampTz, (object?)agentClock ?? DBNull.Value);
             await offer.ExecuteNonQueryAsync(ct);
         }
         await AgentUpdateWaves.RecordAsync(db,tx,agent,result,audit,ct);

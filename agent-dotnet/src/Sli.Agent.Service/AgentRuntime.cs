@@ -205,7 +205,8 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     ? _nextServerCa is { } next && !next.Fingerprint.Equals(current, StringComparison.OrdinalIgnoreCase)
                         ? current!.ToLowerInvariant() + "," + next.Fingerprint : current!.ToLowerInvariant()
                     : null;
-                return await _http!.GetIdentityAsync(_fileAuditCatalog is not null, cancellationToken, trustReport).ConfigureAwait(false);
+                return await _http!.GetIdentityAsync(_fileAuditCatalog is not null, cancellationToken, trustReport,
+                    clock.GetUtcNow()).ConfigureAwait(false);
             }
 
             JsonObject assignment;

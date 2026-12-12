@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Http.Features;
+using Sli.Agent.Core;
 using Sli.Server.Agents.Certificates;
 using Sli.Server.Agents.ClientControl;
 using Sli.Server.Agents.Control;
@@ -39,7 +40,8 @@ public static class AgentUpdateEndpoints
             var agent=await services.GetRequiredService<AgentIdentityService>().AuthenticateAsync(db,tx,peer,false,ct);
             var service=services.GetRequiredService<AgentUpdateService>();
             if(report) {
-                var result=await service.ReportAsync(db,tx,agent,body!,ct);await tx.CommitAsync(ct);await DomainHttp.WriteAsync(context,result,200,ct);
+                var agentClock = AgentUpdateInput.ReadAgentClock(context.Request.Headers[AgentHttpClient.AgentClockHeader].ToString());
+                var result=await service.ReportAsync(db,tx,agent,body!,ct,agentClock);await tx.CommitAsync(ct);await DomainHttp.WriteAsync(context,result,200,ct);
             } else {
                 var package=await service.DownloadPackageAsync(db,tx,agent,AgentUpdateInput.PackageQuery(context.Request.QueryString.Value??""),ct);
                 await using var content=package.Content;

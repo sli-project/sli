@@ -20,7 +20,8 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
     }
     public static async Task LockUpdateWavesAsync(NpgsqlConnection db,NpgsqlTransaction tx,CancellationToken ct)
     { await using var command=new NpgsqlCommand("select pg_advisory_xact_lock(hashtext('sli_agent_update_waves'))",db,tx);await command.ExecuteNonQueryAsync(ct); }
-    public async Task<JsonObject> CheckInAsync(NpgsqlConnection db,NpgsqlTransaction tx,AgentIdentity identity,CancellationToken ct)
+    public async Task<JsonObject> CheckInAsync(NpgsqlConnection db,NpgsqlTransaction tx,AgentIdentity identity,CancellationToken ct,
+        DateTimeOffset? agentClock = null)
     {
         var agent=await ReadAsync(db,tx,identity.Id,ct);bool fileHook=true;
         await AgentPolicyAssignments.DisableUnavailableAsync(db,tx,agent,ct);
@@ -64,7 +65,7 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
             result["dc_identity_required"] = true;
         var update=await ShippedAgentUpdate.OfferAsync(db,tx,agent,identity,audit,ct);
         if (update?["format"]?.GetValue<string>() == "msi")
-            await AgentUpdateService.RecordOfferAsync(db, tx, identity.Id, update["sha256"]!.GetValue<string>(), ct);
+            await AgentUpdateService.RecordOfferAsync(db, tx, identity.Id, update["sha256"]!.GetValue<string>(), agentClock, ct);
         result["agent_update"]=update;
         return result;
     }

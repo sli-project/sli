@@ -60,6 +60,24 @@ public class AgentHttpClientTests
     }
 
     [Fact]
+    public async Task SendsTheAgentClockOnCheckInAndUpdateResult()
+    {
+        var offer = new DateTimeOffset(2026, 12, 12, 8, 59, 0, TimeSpan.Zero);
+        var report = offer.AddSeconds(30);
+        var stamps = new List<string>();
+        using var client = Client(new StubHandler((request, _) =>
+        {
+            stamps.Add(Assert.Single(request.Headers.GetValues("X-SLI-Agent-Clock")));
+            return Task.FromResult(Json("{}"));
+        }));
+
+        await client.GetIdentityAsync(false, CancellationToken.None, agentClock: offer);
+        await client.PostUpdateResultAsync(new JsonObject { ["status"] = "updated" }, report, CancellationToken.None);
+
+        Assert.Equal(new[] { offer.ToString("O"), report.ToString("O") }, stamps);
+    }
+
+    [Fact]
     public async Task IdentityReportsBothPinsEvenWhenConnectingThroughTheNextPin()
     {
         var current = new string('a', 64);

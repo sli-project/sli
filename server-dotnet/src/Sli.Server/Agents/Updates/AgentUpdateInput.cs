@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json.Nodes;
 using System.Net;
 using System.Text.RegularExpressions;
@@ -10,6 +11,9 @@ internal sealed record AgentUpdateInput(string Sha256,string Status,string? Reas
         "agent_update_incompatible_version","agent_update_incompatible_platform","agent_update_incompatible_api","agent_update_insufficient_disk",
         "agent_update_download_failed","agent_update_msi_required" };
     internal static string? Text(JsonNode? value)=>value is JsonValue v && v.TryGetValue<string>(out var text)?text:null;
+    internal static DateTimeOffset? ReadAgentClock(string value) =>
+        DateTimeOffset.TryParseExact(value, "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out var stamp)
+            ? stamp.ToUniversalTime() : null;
     internal static string Digest(JsonNode? value)
     {
         string? text=Text(value);

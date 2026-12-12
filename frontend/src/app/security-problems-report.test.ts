@@ -84,6 +84,33 @@ describe("представление production finding", () => {
     expect(problemPresentation({ ...finding, presentation_messages: { what_happened: message } }).whatHappened)
       .toBe("An SLI agent service was stopped.");
   });
+
+  it.each([
+    ["en", "The agent service on dc.example.test was stopped at 08:59."],
+    ["ru", "Служба агента на dc.example.test остановлена в 08:59."],
+  ] as const)("describes an agent stop without an actor in %s", (locale, expected) => {
+    setLocale(locale);
+    const message = { code: "security.problems.presentation.t109.agent-tamper.what",
+      params: { computer: "dc.example.test", time: "08:59" } };
+    expect(problemPresentation({ ...finding, actor: undefined, presentation_messages: { what_happened: message } })
+      .whatHappened).toBe(expected);
+  });
+
+  it.each(["en", "ru"] as const)("uses actor-free T109 wording in %s", (locale) => {
+    setLocale(locale);
+    for (const rule of ["agent-tamper", "audit-disabled", "security-log-cleared"]) {
+      const prefix = `security.problems.presentation.t109.${rule}`;
+      const view = problemPresentation({ ...finding, actor: undefined, presentation_messages: {
+        what_happened: { code: `${prefix}.what`, params: { computer: "dc.example.test", time: "08:59", category: "Logon" },
+          text: "Changed by {actor}.", rendered: true },
+        next_text: { code: `${prefix}.next`, params: {}, text: "Ask {actor}.", rendered: true },
+      } });
+      expect(view.whatHappened).toContain("dc.example.test");
+      expect(view.whatHappened).not.toContain("{actor}");
+      expect(view.nextAction).not.toContain("{actor}");
+    }
+  });
+
   it("переводит принятую audit-policy policy в пользовательский вывод", () => {
     const view = problemPresentation(finding);
 

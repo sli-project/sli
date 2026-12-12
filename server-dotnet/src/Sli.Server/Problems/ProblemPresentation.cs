@@ -21,9 +21,8 @@ public static class ProblemPresentation
         var catalog = DomainHttp.SelectEnglish(language) ? En.Value : Ru.Value;
         var alternate = DomainHttp.SelectEnglish(language) ? Ru.Value : En.Value; parameters ??= new();
         string text = catalog.GetValueOrDefault(code) ?? alternate.GetValueOrDefault(code) ?? code;
-        if (code == "security.problems.presentation.t109.agent-tamper.what") {
-            if (parameters["actor"] is null || string.IsNullOrWhiteSpace(parameters["actor"]!.ToString()))
-                text = Regex.Replace(text, @"[,;]\s+[^,;]*\{actor\}[^.]*", "");
+        if (code is "security.problems.presentation.t109.agent-tamper.what" or
+            "security.problems.presentation.t109.agent-tamper.what_with_actor") {
             if (parameters["computer"] is null) text = text.Replace(" на {computer}", "").Replace(" on {computer}", "");
             if (parameters["time"] is null) text = text.Replace(" в {time}", "").Replace(" at {time}", "");
         }
@@ -349,6 +348,9 @@ public static class ProblemPresentation
         if (suffix == "next" && (CatalogDetection(rule) || rule == "semantic.qw.agent-tamper") &&
             (parameters["actor"] is null || rule == "semantic.qw.privileged-group-addition" && parameters["member"] is null))
             code += "_without_names";
+        if (suffix == "what" && parameters["actor"] is not null &&
+            rule is "semantic.qw.agent-tamper" or "semantic.qw.audit-disabled" or "semantic.qw.security-log-cleared")
+            code += "_with_actor";
         if (suffix == "what" && IsDcCatalogFinding(rule))
         {
             if (parameters["target"] is null) code += "_without_object";
@@ -370,8 +372,7 @@ public static class ProblemPresentation
             bool english = DomainHttp.SelectEnglish(language);
             var catalog = english ? En.Value : Ru.Value;
             string template = catalog[code];
-            if (parameters["actor"] is null) template = template.Replace("{actor} добавил", "Добавили").Replace("{actor} очистил", "Очистили")
-                .Replace("{actor} отключил", "Отключили").Replace("{actor} added", "Added").Replace("{actor} cleared", "Cleared").Replace("{actor} turned", "Turned");
+            if (parameters["actor"] is null) template = template.Replace("{actor} добавил", "Добавили").Replace("{actor} added", "Added");
             if (parameters["member"] is null) template = template.Replace("{member}", english ? "an account" : "учётную запись");
             foreach (var (key, fragments) in new[] {
                 ("group", new[] { " в группу {group}", " to {group}" }),

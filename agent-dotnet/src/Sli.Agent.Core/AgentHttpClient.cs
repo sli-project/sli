@@ -28,6 +28,7 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
     : IPacketTransport, IAgentControlTransport, IDisposable
 {
     public const string PacketsPath = "/api/v1/agent/packets";
+    public const string AgentClockHeader = "X-SLI-Agent-Clock";
     public const int MaxResponseBytes = Packets.MaxPacketBytes;
     private readonly HttpClient currentHttp = http;
     private HttpClient? activeHttp;
@@ -46,14 +47,17 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
 
     public Task<JsonObject> GetAsync(string path, CancellationToken cancellationToken) => SendAsync(HttpMethod.Get, path, null, cancellationToken);
 
+    public Task<JsonObject> PostUpdateResultAsync(JsonObject body, DateTimeOffset reportedAt, CancellationToken cancellationToken) =>
+        SendAsync(HttpMethod.Post, "/api/v1/agent/update-result", body, cancellationToken, agentClock: reportedAt);
+
     public async Task<JsonObject> GetIdentityAsync(bool supportsFileAuditCatalog, CancellationToken cancellationToken,
-        string? serverTrustReport = null)
+        string? serverTrustReport = null, DateTimeOffset? agentClock = null)
     {
         const string path = "/api/v1/agent/identity";
         try
         {
             var result = await SendAsync(HttpMethod.Get, path, null, cancellationToken, supportsFileAuditCatalog,
-                serverTrustReport: serverTrustReport, connection: currentHttp).ConfigureAwait(false);
+                serverTrustReport: serverTrustReport, connection: currentHttp, agentClock: agentClock).ConfigureAwait(false);
             activeHttp = currentHttp;
             IdentityUsedNextPin = false;
             return result;
@@ -63,7 +67,7 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
         {
             // Distinct TLS pools preserve which pin authenticated the identity response.
             var result = await SendAsync(HttpMethod.Get, path, null, cancellationToken, supportsFileAuditCatalog,
-                serverTrustReport: serverTrustReport, connection: nextServer).ConfigureAwait(false);
+                serverTrustReport: serverTrustReport, connection: nextServer, agentClock: agentClock).ConfigureAwait(false);
             activeHttp = nextServer;
             IdentityUsedNextPin = true;
             return result;
@@ -115,7 +119,7 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
 
     private async Task<JsonObject> SendAsync(HttpMethod method, string path, JsonNode? body, CancellationToken cancellationToken,
         bool supportsFileAuditCatalog = false, string? fileAuditRecovery = null, string? serverTrustReport = null,
-        HttpClient? connection = null)
+        HttpClient? connection = null, DateTimeOffset? agentClock = null)
     {
         var timeout = (connection ?? ActiveHttp).Timeout;
         // HttpClient.Timeout with ResponseHeadersRead ends at the headers. Keep the same deadline
@@ -136,6 +140,7 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
                 if (supportsFileAuditCatalog) request.Headers.Add("X-SLI-File-Audit-Catalog", "1");
                 if (serverTrustReport is not null) request.Headers.Add(ServerCaPin.ReportHeader, serverTrustReport);
                 if (fileAuditRecovery is not null) request.Headers.Add(Receipt.FileAuditRecoveryHeader, fileAuditRecovery);
+                if (agentClock is { } stamp) request.Headers.Add(AgentClockHeader, stamp.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
                 if (body is not null)
                 {
                     request.Content = new ByteArrayContent(CanonicalJson.ToBytes(body));

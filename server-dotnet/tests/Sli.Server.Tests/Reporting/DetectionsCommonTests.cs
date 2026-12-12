@@ -71,6 +71,24 @@ public sealed class DetectionsCommonTests(ITestOutputHelper output)
         Assert.Equal("The service stopped;", ProblemPresentation.Render("The service stopped; changed by {actor}.", new()));
     }
 
+    [Theory]
+    [InlineData("en", "agent-tamper", "The agent service on dc.example.test was stopped at 08:59.")]
+    [InlineData("ru", "agent-tamper", "Служба агента на dc.example.test остановлена в 08:59.")]
+    [InlineData("en", "security-log-cleared", "The security log on dc.example.test was cleared at 08:59.")]
+    [InlineData("ru", "security-log-cleared", "Журнал безопасности на dc.example.test очищен в 08:59.")]
+    [InlineData("en", "audit-disabled", "Auditing on dc.example.test was turned off at 08:59.")]
+    [InlineData("ru", "audit-disabled", "Аудит на dc.example.test отключён в 08:59.")]
+    public void T109WithoutAnActorDescribesTheEventAndAction(string language, string rule, string expected)
+    {
+        var row = ProblemPresentation.Finding(new() { ["rule_code"] = "semantic.qw." + rule,
+            ["computer"] = "dc.example.test", ["last_seen_utc"] = "08:59" },
+            ProblemLifecycleTests.Access("security.queue"), language);
+        Assert.Equal(expected, row["what_happened"]!.ToString());
+        var next = row["next_text"]!.ToString();
+        Assert.False(string.IsNullOrWhiteSpace(next));
+        Assert.DoesNotContain("{actor}", next);
+    }
+
     [Fact]
     public void KnownFactsReachWordingAndRespectFieldAccess()
     {
