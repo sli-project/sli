@@ -12,6 +12,7 @@ import pytest
 
 from deploy.linux import backup, native_backup as native, native_install as install
 from deploy.linux import native_package, native_preinstall as preinstall, native_runtime as runtime, native_upgrade as upgrade
+from deploy.linux import native_remove as removal
 from deploy.linux import native_host as host, native_pg_migrate, operation_wait
 
 VERSION = '2.0-1~deb13'
@@ -1442,6 +1443,39 @@ def test_upgrade_preserves_backup_schedule_and_captures_checkpoint(
     assert events.index('backup-schedule-read') < events.index('fence') < events.index('capture')
     assert events.count('acceptance') == 2
     assert upgrade.checkpoint_receipt(journal)['status'] == 'integrity_verified'
+
+
+@pytest.mark.parametrize('state', ['enabled', 'disabled', 'masked'])
+def test_apt_removal_and_reuse_preserve_the_next_backup_run(
+        reuse_transaction, backup_schedule_fixture, monkeypatch, state):
+    timer = backup_schedule_fixture
+    timer.state, timer.active = state, state == 'enabled'
+    plan = (['sli-backup.timer'], [['sli-backup.timer', state], ['sli.target', 'enabled']],
+            {'sli-backup.timer', 'sli.target'})
+    monkeypatch.setattr(removal.os, 'geteuid', lambda: 0, raising=False)
+    monkeypatch.setattr(removal, 'package_list', list)
+    monkeypatch.setattr(removal, 'unit_inventory', lambda packages: (set(), set()))
+    monkeypatch.setattr(removal, 'service_plan', lambda owned: plan)
+    disabled = []
+
+    def systemctl(*args):
+        _, operation, *units = args
+        if operation == 'disable':
+            disabled.extend(units)
+            if 'sli-backup.timer' in units:
+                timer.state = 'disabled'
+        if 'sli-backup.timer' in units:
+            timer.active = False
+
+    monkeypatch.setattr(removal, 'run', systemctl)
+    assert removal.main(['--stop-services']) == 0
+    assert not timer.active and 'sli.target' in disabled
+
+    upgrade.reuse_existing('new')
+
+    assert timer.state == state
+    next_run = '03:00' if timer.active else None
+    assert next_run == ('03:00' if state == 'enabled' else None)
 
 
 def test_legacy_stopped_timer_stays_disabled_on_package_roll_back(

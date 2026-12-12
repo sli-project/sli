@@ -82,7 +82,8 @@ def capture_host(tmp_path, monkeypatch):
     monkeypatch.setattr(backup, 'utc_now', lambda: datetime(2026, 10, 31, tzinfo=timezone.utc))
     monkeypatch.setattr(native_host, 'administrative_lock', nullcontext)
     monkeypatch.setattr(native_host, 'Host', lambda: SimpleNamespace(
-        receipt=lambda: None, require_backup_mount=lambda: None, backup_machine_id=lambda: 'synthetic-machine'))
+        receipt=lambda: None, require_backup_mount=lambda: None, backup_machine_id=lambda: 'synthetic-machine',
+        backup_trusted=lambda path: None))
     monkeypatch.setattr(native_runtime, 'no_transaction', lambda: None)
     release = tmp_path / 'release'
     monkeypatch.setattr(native_runtime, 'release', lambda: (release, {}, 'synthetic-digest'))

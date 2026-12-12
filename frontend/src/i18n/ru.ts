@@ -402,6 +402,7 @@ export const ru = {
   "backupSettings.keep": "Хранить",
   "backupSettings.copies": "копий",
   "backupRuns.empty": "Копий пока нет",
+  "backupRuns.rowIntegrity": "Проверка целостности не пройдена",
   "backupRuns.rowLowSpace": "Не создана: мало места",
   "backupRuns.run": "Сделать копию сейчас",
   "backupRuns.running": "Идёт создание копии · начато {time}",
@@ -423,7 +424,7 @@ export const ru = {
   "backupRuns.dataLowSpace": "на томе базы данных мало места",
   "backupRuns.integrity": "копия не прошла проверку целостности",
   "backupRuns.stalled": "создание копии остановилось",
-  "backupRuns.deadline": "превышен страховочный предел времени",
+  "backupRuns.deadline": "истекло время выполнения резервного копирования",
 
   "systemStatus.failed": "Не загрузились {table}",
   "systemStatus.retry": "Повторить",
