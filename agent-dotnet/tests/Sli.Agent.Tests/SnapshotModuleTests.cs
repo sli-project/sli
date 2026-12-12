@@ -99,6 +99,60 @@ public sealed class SnapshotModuleTests : IDisposable
         Assert.Null(queue.Captured(policy.ModuleId)); Assert.Equal(first.CursorAfter, stream.NextSample(null)!.CursorAfter);
     }
 
+    [Theory]
+    [InlineData("ad-full")]
+    [InlineData("gpo-full")]
+    public void BufferLimitFailureCanBeRetriedWithTheNewPolicyAfterRestart(string scenario)
+    {
+        var original = Policy(scenario);
+        var config = original.Config;
+        config["buffer_bytes"] = 1;
+        var policy = SnapshotPolicy.Parse(original.ModuleId, config);
+        var families = Normalize(Scenario(scenario), policy);
+        var files = new FaultyFiles(new PhysicalDurableFiles());
+        var stream = new SnapshotStream(_directory, policy.ModuleId, files);
+        var failed = stream.Begin(policy, Helpers.Now)!;
+        Assert.Equal("agent_snapshot_buffer_limit", Assert.Throws<AgentException>(() => stream.Freeze(failed, families)).Code);
+
+        config["buffer_bytes"] = 1_000_000;
+        config["policy_revision"] = "2";
+        var revised = SnapshotPolicy.Parse(policy.ModuleId, config);
+        stream = new SnapshotStream(_directory, policy.ModuleId, files);
+        Assert.True(JsonNode.DeepEquals(failed, stream.Begin(policy, Helpers.Now.AddDays(1))));
+        files.FailWrite = path => path.EndsWith("cycle.json", StringComparison.Ordinal);
+        Assert.Throws<IOException>(() => stream.Begin(revised, Helpers.Now.AddDays(1)));
+        files.FailWrite = null;
+        stream = new SnapshotStream(_directory, policy.ModuleId, files);
+        Assert.True(JsonNode.DeepEquals(failed, stream.Read()));
+
+        var restarted = stream.Begin(revised, Helpers.Now.AddDays(1))!;
+        Assert.False(JsonNode.DeepEquals(failed["cycle_id"], restarted["cycle_id"]));
+        stream = new SnapshotStream(_directory, policy.ModuleId, files);
+        stream.Freeze(restarted, families);
+        Assert.Equal("2", stream.NextSample(null)!.PolicyRevision);
+    }
+
+    [Fact]
+    public void SnapshotScheduleFindsTheLastSlotAcrossTheSpringClockChange()
+    {
+        var config = Policy().Config;
+        config["schedule"] = new JsonObject { ["timezone"] = "Europe/Berlin", ["hours"] = new JsonArray(2) };
+        var policy = SnapshotPolicy.Parse(SnapshotPolicy.Ad, config);
+        var now = new DateTimeOffset(2026, 3, 30, 1, 0, 0, TimeSpan.FromHours(2));
+        Assert.Equal("2026-03-28T01:00:00+00:00", policy.DueSlot(now));
+    }
+
+    [Fact]
+    public void SnapshotCaptureWaitsIfNoScheduleSlotIsDue()
+    {
+        var config = Policy().Config;
+        config["schedule"] = new JsonObject { ["timezone"] = "UTC", ["hours"] = new JsonArray(2) };
+        var policy = SnapshotPolicy.Parse(SnapshotPolicy.Ad, config);
+        var stream = new SnapshotStream(_directory, policy.ModuleId, new PhysicalDurableFiles());
+        Assert.Null(stream.Begin(policy, DateTimeOffset.MinValue));
+        Assert.NotNull(stream.Begin(policy, DateTimeOffset.MinValue.AddHours(2)));
+    }
+
     [Fact]
     public async Task SnapshotModulesReadThroughThePortableInterfaceAndHonorCancellation()
     {

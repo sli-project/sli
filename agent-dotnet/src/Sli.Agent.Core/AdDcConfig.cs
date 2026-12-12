@@ -17,7 +17,7 @@ public sealed record AdDcConfig(
     IReadOnlyList<int>? AllowEventIds,
     int? InitialReadHours)
 {
-    /// <summary>The channels in rotation order: all of them, or the original three for an older policy.</summary>
+    /// <summary>The channels named by the normalized policy in rotation order.</summary>
     public IReadOnlyList<string> RotationChannels => DcCursor.Channels.Where(Channels.ContainsKey).ToList();
 
     public const int MaxPayloadBytes = 44 * 1024;
@@ -82,8 +82,7 @@ public sealed record AdDcConfig(
                     || flag.GetValueKind() is not (System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False)) throw Invalid();
                 channels[channel] = flag.GetValue<bool>();
             }
-            // A policy signed before the later channels existed lists exactly the original three. It keeps rotating over
-            // those three, as the server expects from that agent; the later channels are not enabled behind its back.
+            // Preserve the signed shape of legacy policies. The extra channels stay disabled.
             if (items.Count == DcCursor.LegacyChannelCount && DcCursor.Channels.Take(DcCursor.LegacyChannelCount).All(items.ContainsKey))
                 channels = DcCursor.Channels.Take(DcCursor.LegacyChannelCount).ToDictionary(name => name, name => channels[name]);
         }

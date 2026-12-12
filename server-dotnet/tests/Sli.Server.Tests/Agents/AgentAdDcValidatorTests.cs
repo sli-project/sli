@@ -99,6 +99,45 @@ public sealed class AgentAdDcValidatorTests
         $"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Security-Auditing'/><EventID>4624</EventID><EventRecordID>{id}</EventRecordID>"
         + $"<Channel>Security</Channel><Computer>dc1.example.test</Computer><TimeCreated SystemTime='2026-10-07T00:00:00Z'/></System><EventData><Data Name='A'>{filler}</Data></EventData></Event>";
 
+    [Theory]
+    [InlineData(3)]
+    [InlineData(6)]
+    public void NarrowedDcPolicyAcceptsTheNextSampleFromTheExtendedRotation(int reads)
+    {
+        const string host = "6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f";
+        const string source = "fixture-dc";
+        var now = new DateTimeOffset(2026, 10, 7, 12, 0, 0, TimeSpan.Zero);
+        var catalog = EventCatalog.Load();
+        var settings = new JsonObject { ["source_name"] = source, ["connect_address"] = "fixture-endpoint" };
+        var extended = new AdDcModule(host, AdDcConfig.Parse(settings, catalog), new FixedLog(), catalog);
+        CapturedPosition? position = null;
+        for (var i = 0; i < reads; i++)
+        {
+            var sample = extended.Collect(position, now).Sample!;
+            position = new CapturedPosition(sample.Generation, sample.CursorAfter);
+        }
+
+        settings["channels"] = new JsonObject { ["Security"] = true, ["System"] = true, ["Directory Service"] = true };
+        settings["policy_revision"] = "2";
+        var narrowed = new AdDcModule(host, AdDcConfig.Parse(settings, catalog), new FixedLog((1, EventXml(1))), catalog);
+        var next = narrowed.Collect(position, now).Sample!;
+        var packet = next.Payload;
+        var envelope = new Envelope("00000000-0000-4000-8000-000000000001", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", host,
+            next.ModuleId, next.ModuleVersion, next.PolicyRevision, next.Channel, next.Generation, reads + 1,
+            next.CursorBefore, next.CursorAfter, CollectionPacket.Contract, Packets.Digest(packet), 1, CanonicalJson.Length(packet),
+            packet["header"]!["observed_at_utc"]!.GetValue<string>(), next.ContinuityState, next.FilteredCount, next.LostCount);
+        var policy = AgentAdDcValidator.NormalizePolicy(settings, false);
+
+        Assert.Equal(position!.CursorAfter, next.CursorBefore);
+        Assert.Equal("Security", packet["header"]!["channel"]!.GetValue<string>());
+        Assert.Single(AgentAdDcValidator.Validate(envelope, packet, policy, source));
+        Assert.Single(AgentAdDcValidator.Validate(envelope, packet, null, source));
+
+        var overclaimed = packet.DeepClone().AsObject();
+        overclaimed["context"]!["ad_dc"]!["channels"]!["DNS Server"] = true;
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.Validate(envelope, overclaimed, policy, source));
+    }
+
     private static (Envelope Envelope,JsonObject Packet,JsonObject Policy) OversizedPacket(params (long Id,string Xml)[] records)
     {
         const string host="6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f";

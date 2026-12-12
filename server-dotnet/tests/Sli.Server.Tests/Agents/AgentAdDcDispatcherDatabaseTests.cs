@@ -3,9 +3,9 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
+using NpgsqlTypes;
 using Sli.Agent.Protocol;
 using Sli.Server.Agents.Ingress;
-using Sli.Server.Tests.Integration;
 using Xunit;
 using AgentIdentity = Sli.Server.Agents.AgentIdentity;
 
@@ -33,7 +33,9 @@ public sealed class AgentAdDcDispatcherDatabaseTests
     [Fact]
     public async Task HistoryReceiptInboxAndPendingGuardUseCallerTransaction()
     {
-        var ct=TestContext.Current.CancellationToken; var bytes=await File.ReadAllBytesAsync(Environment.GetEnvironmentVariable("SLI_AD_HISTORY_VECTORS")!,ct);
+        var ct=TestContext.Current.CancellationToken;
+        string path=Path.Combine(PostCollectionPostgres.Repository(), "server-dotnet/tests/Sli.Server.Tests/Agents/ad-dc-history-vectors.json");
+        var bytes=await File.ReadAllBytesAsync(path,ct);
         Assert.Equal("5029b4c908befa54d4c10674e65157a52aa56c8a57172e18d9a0319d8cec1e72",Convert.ToHexStringLower(SHA256.HashData(bytes)));
         var fixtures=JsonNode.Parse(bytes)!.AsArray(); var first=fixtures[0]!["sample"]!.AsObject(); var second=(JsonObject)fixtures[1]!["sample"]!.DeepClone();
         var payload=(JsonObject)first["payload"]!.DeepClone(); var nextPayload=(JsonObject)second["payload"]!.DeepClone();
@@ -46,29 +48,62 @@ public sealed class AgentAdDcDispatcherDatabaseTests
         Assert.Empty(AgentAdDcValidator.Validate(verifyEnvelope,nextPayload,policy,"fixture-dc"));
         using var key=ECDsa.Create(ECCurve.NamedCurves.nistP256); using var cert=new CertificateRequest("CN=synthetic",key,HashAlgorithmName.SHA256).CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1),DateTimeOffset.UtcNow.AddDays(1));
         var signed=Signed(key,first,payload,1,Packet,now).ToJson(); var pending=Signed(key,second,nextPayload,2,NextPacket,now).ToJson();
-        string dir=Path.Combine(Path.GetTempPath(),"sli-ad-history-test-"+Guid.NewGuid().ToString("N")); var clock=new Clock(now);
-        var service=new AgentPacketService(clock,new AgentInboxLimits(4096,268435456,32768,2147483648,65536,4294967296,17179869184),new AgentIngressDiagnostics(dir,NullLogger<AgentIngressDiagnostics>.Instance,clock));
-        try
+        await using var fixture=new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using (var owner=await fixture.Pg.OpenAsync(ct))
+        await using (var seed=new NpgsqlCommand("""
+            update plugin_installations_v1 set desired_activation='enabled_manual' where plugin_id='sli.ad';
+            insert into sli_agents(id,host_id,key_fingerprint,assigned_modules,policy_revision)
+            values(@agent,@host,@fingerprint,@modules,1);
+            """,owner))
         {
-            await using var database=await SyntheticDatabase.BorrowAsync(OwnedDatabaseBinding.FromEnvironment(),ct); await using var db=await database.OpenConnectionAsync(ct);
-            await using(var role=new NpgsqlCommand("select current_user",db)) Assert.Equal("adlog_user",(string)(await role.ExecuteScalarAsync(ct))!);
-            await using(var tx=await db.BeginTransactionAsync(ct))
-            {
-                var receipt=await service.ReceiveAsync(db,tx,await Lock(db,tx,ct),cert,signed,ct); Assert.Equal("committed",receipt["status"]!.GetValue<string>());
-                await using var check=new NpgsqlCommand("select (select count(*) from sli_agent_receipts where packet_id=@packet),(select count(*) from sli_agent_packet_inbox where packet_id=@packet)",db,tx); check.Parameters.AddWithValue("packet",Packet);
-                await using(var r=await check.ExecuteReaderAsync(ct)) { Assert.True(await r.ReadAsync(ct)); Assert.Equal(1,r.GetInt64(0)); Assert.Equal(1,r.GetInt64(1)); }
-                await tx.RollbackAsync(ct);
-            }
-            await using(var tx=await db.BeginTransactionAsync(ct))
-            {
-                var receipt=await service.ReceiveAsync(db,tx,await Lock(db,tx,ct),cert,signed,ct); Assert.Equal("committed",receipt["status"]!.GetValue<string>()); await tx.CommitAsync(ct);
-            }
-            await using(var tx=await db.BeginTransactionAsync(ct))
-            {
-                var identity=await Lock(db,tx,ct); var duplicate=await service.ReceiveAsync(db,tx,identity,cert,signed,ct); Assert.Equal("duplicate",duplicate["status"]!.GetValue<string>());
-                var refused=await service.ReceiveAsync(db,tx,identity,cert,pending,ct); Assert.Equal("retry_later",refused["status"]!.GetValue<string>()); Assert.Equal("agent_history_pending",refused["error_code"]!.GetValue<string>()); await tx.RollbackAsync(ct);
-            }
+            seed.Parameters.AddWithValue("agent",Agent);
+            seed.Parameters.AddWithValue("host",Host);
+            seed.Parameters.AddWithValue("fingerprint",Convert.ToHexStringLower(SHA256.HashData(key.ExportSubjectPublicKeyInfo())));
+            seed.Parameters.AddWithValue("modules",NpgsqlDbType.Jsonb,new JsonArray(new JsonObject {
+                ["module_id"]=AgentAdDcValidator.History,["enabled"]=true,["config"]=policy
+            }).ToJsonString());
+            await seed.ExecuteNonQueryAsync(ct);
         }
-        finally { if (Directory.Exists(dir)) Directory.Delete(dir,true); }
+        var clock=new Clock(now);
+        var limits=AgentInboxLimits.FromEnvironment(_=>null) with { FreeDiskBytes=()=>long.MaxValue };
+        var service=new AgentPacketService(clock,limits,new AgentIngressDiagnostics(fixture.Pg.Root,NullLogger<AgentIngressDiagnostics>.Instance,clock));
+        await using var db=new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await db.OpenAsync(ct);
+        await using(var role=new NpgsqlCommand("select current_user",db))
+            Assert.Equal("adlog_user",await role.ExecuteScalarAsync(ct));
+        await using(var tx=await db.BeginTransactionAsync(ct))
+        {
+            var receipt=await service.ReceiveAsync(db,tx,await Lock(db,tx,ct),cert,signed,ct);
+            Assert.Equal("committed",receipt["status"]!.GetValue<string>());
+            await using var check=new NpgsqlCommand("""
+                select (select count(*) from sli_agent_receipts where packet_id=@packet),
+                       (select count(*) from sli_agent_packet_inbox where packet_id=@packet)
+                """,db,tx);
+            check.Parameters.AddWithValue("packet",Packet);
+            await using(var rows=await check.ExecuteReaderAsync(ct))
+            {
+                Assert.True(await rows.ReadAsync(ct));
+                Assert.Equal(1,rows.GetInt64(0));
+                Assert.Equal(1,rows.GetInt64(1));
+            }
+            await tx.RollbackAsync(ct);
+        }
+        await using(var tx=await db.BeginTransactionAsync(ct))
+        {
+            var receipt=await service.ReceiveAsync(db,tx,await Lock(db,tx,ct),cert,signed,ct);
+            Assert.Equal("committed",receipt["status"]!.GetValue<string>());
+            await tx.CommitAsync(ct);
+        }
+        await using(var tx=await db.BeginTransactionAsync(ct))
+        {
+            var identity=await Lock(db,tx,ct);
+            var duplicate=await service.ReceiveAsync(db,tx,identity,cert,signed,ct);
+            Assert.Equal("duplicate",duplicate["status"]!.GetValue<string>());
+            var refused=await service.ReceiveAsync(db,tx,identity,cert,pending,ct);
+            Assert.Equal("retry_later",refused["status"]!.GetValue<string>());
+            Assert.Equal("agent_history_pending",refused["error_code"]!.GetValue<string>());
+            await tx.RollbackAsync(ct);
+        }
     }
 }
