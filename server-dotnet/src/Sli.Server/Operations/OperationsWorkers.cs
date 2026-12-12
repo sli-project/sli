@@ -112,7 +112,7 @@ public sealed partial class OperationsService
     internal const string ServerTrustRolloverSql = """
         with agents as (
             select id,registration_host_name,(@fingerprint=any(accepted_sha256)) is true as ready
-            from public.server_trust_rollover_agents552
+            from public.server_trust_rollover_agents582
         )
         select count(*) as total_agents,count(*) filter (where ready) as ready_agents,
             to_json(array(select registration_host_name from agents

@@ -745,7 +745,7 @@ def test_health_checks_next_ca_with_fresh_daily_stamp(tmp_path, monkeypatch):
         result = None
 
         def execute(self, query, bindings):
-            assert query == 'select public.server_trust_rollover_ready552(%s)'
+            assert query == 'select public.server_trust_rollover_ready582(%s)'
             assert bindings == (ca_sha,)
             if self.result is None:
                 raise psycopg.errors.UndefinedFunction('fixture function is absent')

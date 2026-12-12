@@ -9,6 +9,64 @@ namespace Sli.Server.Tests.Agents;
 public sealed class ServerTrustRolloverPostgresTests
 {
     [Fact]
+    public async Task MigrationFrom581OnlyWaitsForActiveAgentsAndRollsBack()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 581);
+        var next = new string('b', 64);
+        var first = Guid.NewGuid();
+        await using var db = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await db.OpenAsync(ct);
+        await using var seed = new NpgsqlCommand("""
+            insert into public.sli_agents(id,host_id,key_fingerprint,registration_host_name,status)
+            values(@first,gen_random_uuid(),repeat('1',64),'LAB-WS01','disabled'),
+                  (@second,gen_random_uuid(),repeat('2',64),'LAB-WS02','active');
+            insert into public.sli_agent_server_trust552(agent_id,accepted_sha256) values(@second,array[@next])
+            """, db);
+        seed.Parameters.AddWithValue("first", first);
+        seed.Parameters.AddWithValue("second", Guid.NewGuid());
+        seed.Parameters.AddWithValue("next", next);
+        await seed.ExecuteNonQueryAsync(ct);
+        await using var previous = new NpgsqlCommand("select public.server_trust_rollover_ready552(@next)", db);
+        previous.Parameters.AddWithValue("next", next);
+        Assert.Equal(false, await previous.ExecuteScalarAsync(ct));
+
+        var migration = MigrationDirectory.Read().Single(item => item.Version == 582);
+        await fixture.Pg.ApplyFileAsync(migration.Path, null, ct);
+        async Task Check(bool ready)
+        {
+            await using var query = new NpgsqlCommand("select public.server_trust_rollover_ready582(@next)", db);
+            query.Parameters.AddWithValue("next", next);
+            Assert.Equal(ready, await query.ExecuteScalarAsync(ct));
+            await using var status = new NpgsqlCommand(OperationsService.ServerTrustRolloverSql, db);
+            status.Parameters.AddWithValue("fingerprint", next);
+            await using var row = await status.ExecuteReaderAsync(ct);
+            Assert.True(await row.ReadAsync(ct));
+            Assert.Equal(ready ? 1L : 2L, row.GetInt64(0));
+            Assert.Equal(1L, row.GetInt64(1));
+            Assert.Equal(ready ? "[]" : "[\"LAB-WS01\"]", row.GetString(2));
+        }
+        await Check(true);
+        await using var activate = new NpgsqlCommand("update sli_agents set status='active' where id=@id", db);
+        activate.Parameters.AddWithValue("id", first);
+        await activate.ExecuteNonQueryAsync(ct);
+        await Check(false);
+        await using var remove = new NpgsqlCommand(
+            "insert into sli_agent_removals(agent_id,operation_id,command_id) values(@id,gen_random_uuid(),gen_random_uuid())", db);
+        remove.Parameters.AddWithValue("id", first);
+        await remove.ExecuteNonQueryAsync(ct);
+        await Check(true);
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration.Path, ".rollback.sql"), null, ct);
+        Assert.Equal(true, await previous.ExecuteScalarAsync(ct));
+        await using var check = new NpgsqlCommand("""
+            select to_regclass('public.server_trust_rollover_agents582') is null
+               and to_regprocedure('public.server_trust_rollover_ready582(text)') is null
+            """, db);
+        Assert.Equal(true, await check.ExecuteScalarAsync(ct));
+    }
+
+    [Fact]
     public async Task MigrationAfterPreviousReleaseTracksTheLatestAuthenticatedReportAndRollsBack()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -59,15 +117,6 @@ public sealed class ServerTrustRolloverPostgresTests
             Assert.True(await Ready());
             await AgentServerTrust.RecordAsync(db, tx, first, "", ct);
             Assert.False(await Ready());
-            await using (var status = new NpgsqlCommand(OperationsService.ServerTrustRolloverSql, db, tx))
-            {
-                status.Parameters.AddWithValue("fingerprint", next);
-                await using var row = await status.ExecuteReaderAsync(ct);
-                Assert.True(await row.ReadAsync(ct));
-                Assert.Equal(2, row.GetInt64(0));
-                Assert.Equal(1, row.GetInt64(1));
-                Assert.Equal("[\"LAB-WS01\"]", row.GetString(2));
-            }
             await using (var remove = new NpgsqlCommand(
                 "insert into public.sli_agent_removals(agent_id,operation_id,command_id) values(@id,@operation,@command)", db, tx))
             {

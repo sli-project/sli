@@ -791,6 +791,8 @@
     "config/postgres_migrations/580_storage_v2_admission_renewal.sql": "27ce85c30e310fa3a4eae7e705123f7f5e8b5ddae865bb5daa766f8972c1bf84",
     "config/postgres_migrations/581_agent_update_agent_clock.rollback.sql": "9f978cdc606228e8b376648560d7a51a85d4487c8704339de8df33c3df93154d",
     "config/postgres_migrations/581_agent_update_agent_clock.sql": "4ada292dcd99d6caa6c94b41f3c2eaaf3a591c42f364ea61a7cce0fe40f82f92",
+    "config/postgres_migrations/582_rollover_ignores_inactive_agents.rollback.sql": "7b595aac67fe4368d9403c09dba3a57056fc5b88a57ce5488e78c2f954358bf7",
+    "config/postgres_migrations/582_rollover_ignores_inactive_agents.sql": "9338f2a429357f69cde31f26d14c97c73ceca84f2f174cae647eefe99fa8e7b9",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

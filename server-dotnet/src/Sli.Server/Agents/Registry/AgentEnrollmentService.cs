@@ -420,7 +420,12 @@ public sealed partial class AgentEnrollmentService(AgentIssuingCa ca, IAgentIden
             var module=item["module_id"]!.GetValue<string>(); var config=item["config"]!.AsObject();
             try { await AgentSnapshotAssignment.ValidateAsync(c,t,agent,module,config,true,ct); }
             catch(AgentControlException error) when(error.Message=="agent_snapshot_collector_conflict")
-            { modules.Remove(item); continue; }
+            {
+                modules.Remove(item);
+                await AuditAsync(c,t,"module_assign","enrollment:"+token,agent.ToString(),
+                    new JsonObject { ["module_id"]=module, ["enabled"]=false, ["reason"]=error.Message },ct);
+                continue;
+            }
             await AgentSnapshotAssignment.PublishAsync(c,t,agent,module,config,true,ct,followServerTimezone:true);
         }
         await using (var q=new NpgsqlCommand("insert into sli_agent_policy_history(agent_id,revision,assigned_modules,collection_policy) values(@id,1,'[]'::jsonb,@control::jsonb),(@id,2,@modules::jsonb,@control::jsonb) on conflict(agent_id,revision) do nothing; update sli_agents set assigned_modules=@modules::jsonb,policy_revision=2 where id=@id",c,t))

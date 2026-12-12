@@ -433,7 +433,7 @@ def tls_rollover_ready(sha256):
         with psycopg.connect(host='127.0.0.1', port=5432, dbname='sli', user='adlog_user',
                              password=host.credential('runtime_password'), connect_timeout=3,
                              options='-c statement_timeout=3000 -c default_transaction_read_only=on') as connection:
-            return connection.execute('select public.server_trust_rollover_ready552(%s)', (sha256,)).fetchone()[0] is True
+            return connection.execute('select public.server_trust_rollover_ready582(%s)', (sha256,)).fetchone()[0] is True
     except psycopg.errors.UndefinedFunction:
         return False
     except psycopg.Error:
