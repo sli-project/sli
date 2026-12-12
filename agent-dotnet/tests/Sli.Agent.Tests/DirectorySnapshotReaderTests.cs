@@ -13,17 +13,23 @@ public sealed class DirectorySnapshotReaderTests
     private const string LocalDc = "dc.example.test";
     private const string GpoGuid = "440C6E5E-25AA-4BC0-A94C-5442EEF94A1B";
     private const string RootDse = """
+        class FixtureRoot {
+            [hashtable]$Properties
+            [void] RefreshCache([string[]]$names) { }
+            [void] Dispose() { }
+        }
         function New-Entry {
             if ($server -ne 'dc.example.test') { throw 'Unexpected LDAP endpoint' }
-            $entry = [pscustomobject]@{ Properties = @{
+            $entry = [FixtureRoot]::new()
+            $entry.Properties = @{
                 defaultNamingContext = @('DC=example,DC=test')
                 configurationNamingContext = @('CN=Configuration,DC=example,DC=test')
                 schemaNamingContext = @('CN=Schema,CN=Configuration,DC=example,DC=test')
                 rootDomainNamingContext = @('DC=example,DC=test')
                 dnsHostName = @('dc.example.test')
-            } }
-            $entry | Add-Member ScriptMethod RefreshCache { }
-            $entry | Add-Member ScriptMethod Dispose { }
+            }
+            $entry | Add-Member NoteProperty Properties $null -Force
+            $entry | Add-Member ScriptMethod RefreshCache { throw 'Adapted member' } -Force
             $entry
         }
         """;
@@ -188,8 +194,9 @@ public sealed class DirectorySnapshotReaderTests
     [InlineData("different.example.test", "parse_error", null, "unavailable", "partial")]
     [InlineData("example.test", "observed", 131075, "both", "complete")]
     [InlineData("example.test", "observed", 131075, "missing_user", "partial")]
+    [InlineData("example.test", "observed", 131075, "both", "partial", true)]
     public async Task EmbeddedGpoCollectorReadsOwnerAndDaclAndDistinguishesMissingSettings(
-        string uncHost, string state, int? version, string report, string collectionStatus)
+        string uncHost, string state, int? version, string report, string collectionStatus, bool failAcl = false)
     {
         if (!OperatingSystem.IsWindows()) return;
         var sysvol = Helpers.TempDirectory();
@@ -210,7 +217,19 @@ public sealed class DirectorySnapshotReaderTests
                     function Get-GPOReport { '<GPO><Computer><Enabled>true</Enabled></Computer>{{userElement}}</GPO>' }
                     function Get-GPPermission { }
                     """);
-            ReplaceFunction(request, "New-Entry", RootDse.Replace("function New-Entry {", """
+            ReplaceFunction(request, "New-Entry", RootDse.Replace("function New-Entry {", $$"""
+                class FixtureAcl {
+                    [hashtable]$Options = @{ SecurityMasks = 0 }
+                    [object]$Descriptor
+                    [object]$ObjectSecurity
+                    [void] RefreshCache([string[]]$names) {
+                        if ($this.PSBase.Options.SecurityMasks -ne ([DirectoryServices.SecurityMasks]::Owner -bor [DirectoryServices.SecurityMasks]::Dacl) -or
+                            $names -notcontains 'ntSecurityDescriptor') { throw 'Expected an owner and DACL read' }
+                        if (${{(failAcl ? "true" : "false")}}) { throw [InvalidOperationException]::new('fixture private LDAP details') }
+                        $this.PSBase.ObjectSecurity = $this.Descriptor
+                    }
+                    [void] Dispose() { }
+                }
                 function New-Entry([string]$Dn) {
                     if ($Dn -ne 'RootDSE') {
                         $raw = [Security.AccessControl.RawSecurityDescriptor]::new(
@@ -219,13 +238,12 @@ public sealed class DirectorySnapshotReaderTests
                         $raw.GetBinaryForm($bytes, 0)
                         $descriptor = [DirectoryServices.ActiveDirectorySecurity]::new()
                         $descriptor.SetSecurityDescriptorBinaryForm($bytes)
-                        $entry = [pscustomobject]@{ Options = [pscustomobject]@{ SecurityMasks = 0 }; ObjectSecurity = $descriptor }
-                        $entry | Add-Member ScriptMethod RefreshCache {
-                            if ($this.Options.SecurityMasks -ne ([DirectoryServices.SecurityMasks]::Owner -bor [DirectoryServices.SecurityMasks]::Dacl)) {
-                                throw 'Expected an owner and DACL read'
-                            }
-                        }
-                        $entry | Add-Member ScriptMethod Dispose { }
+                        $entry = [FixtureAcl]::new()
+                        $entry.Descriptor = $descriptor
+                        # Shadow CLR members as the Windows PowerShell ADSI adapter does.
+                        $entry | Add-Member NoteProperty Options $null -Force
+                        $entry | Add-Member NoteProperty ObjectSecurity $null -Force
+                        $entry | Add-Member ScriptMethod RefreshCache { throw 'Adapted member' } -Force
                         return $entry
                     }
                 """));
@@ -263,6 +281,16 @@ public sealed class DirectorySnapshotReaderTests
             var row = Assert.Single(snapshot["gpos"]!.AsArray())!;
             Assert.Equal(report switch { "unavailable" => "not_collected", "missing_user" => "partial", _ => "observed" },
                 row["source_states"]!["report"]!["status"]!.GetValue<string>());
+            if (failAcl)
+            {
+                Assert.Equal("failed", row["source_states"]!["acl"]!["status"]!.GetValue<string>());
+                Assert.Empty(snapshot["acl"]!.AsArray());
+                var error = Assert.Single(snapshot["collection_errors"]!.AsArray())!;
+                Assert.Equal("agent_gpo_acl_failed", error["code"]!.GetValue<string>());
+                Assert.Equal("InvalidOperationException", error["message"]!.GetValue<string>());
+                Assert.DoesNotContain("fixture private", result.ToJsonString());
+                return;
+            }
             Assert.Equal("observed", row["source_states"]!["acl"]!["status"]!.GetValue<string>());
             Assert.Equal("Example Owner", row["owner"]!["name"]!.GetValue<string>());
             Assert.Equal("S-1-5-21-100000001-200000002-300000003-512", row["owner"]!["sid"]!.GetValue<string>());

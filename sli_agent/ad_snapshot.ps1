@@ -26,7 +26,7 @@ function New-Entry([string]$Dc, [string]$Dn) {
     if ($Dc -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$') { throw 'agent_ad_endpoint_invalid' }
     $entry = [DirectoryServices.DirectoryEntry]::new(('LDAP://' + $Dc + '/' + $Dn))
     if ($Dc -ieq $LocalDc) { $auth = $auth -bor [DirectoryServices.AuthenticationTypes]::ServerBind }
-    $entry.AuthenticationType = $auth
+    $entry.PSBase.AuthenticationType = $auth
     return $entry
 }
 
@@ -108,7 +108,7 @@ function Search-Rows([string]$Dc, [string]$Base, [string]$Filter, [string[]]$Nam
     } finally {
         if ($null -ne $results) { $results.Dispose() }
         $searcher.Dispose()
-        $entry.Dispose()
+        $entry.PSBase.Dispose()
     }
 }
 
@@ -124,16 +124,16 @@ function Complete-Members($Properties) {
             if (-not $match.Success) { throw 'agent_ad_member_range_invalid' }
             $start = [int]$match.Groups[2].Value + 1
             $requested = 'member;range=' + $start + '-' + ($start + 1499)
-            $entry.RefreshCache(@($requested))
-            $returned = @($entry.Properties.PropertyNames | Where-Object { $_ -match ('^member;range=' + $start + '-(\d+|\*)$') })
+            $entry.PSBase.RefreshCache(@($requested))
+            $returned = @($entry.PSBase.Properties.PropertyNames | Where-Object { $_ -match ('^member;range=' + $start + '-(\d+|\*)$') })
             if ($returned.Count -ne 1) { throw 'agent_ad_member_range_invalid' }
             $current = [string]$returned[0]
-            $values = @($entry.Properties[$current] | ForEach-Object { [string]$_ })
+            $values = @($entry.PSBase.Properties[$current] | ForEach-Object { [string]$_ })
             $Properties[$current] = $values
             $count += $values.Count
             if ($count -gt $limit) { throw 'agent_ad_size_limit' }
         }
-    } finally { $entry.Dispose() }
+    } finally { $entry.PSBase.Dispose() }
 }
 
 function Collect([string]$Base, [string]$Filter, [string]$Kind, [string]$Section) {
@@ -151,12 +151,12 @@ function Collect([string]$Base, [string]$Filter, [string]$Kind, [string]$Section
 $captureStage = 'ldap_root_dse'
 $root = New-Entry $server 'RootDSE'
 try {
-    $root.RefreshCache(@('defaultNamingContext', 'configurationNamingContext', 'schemaNamingContext', 'rootDomainNamingContext'))
-    $domainNc = [string]$root.Properties['defaultNamingContext'][0]
-    $configNc = [string]$root.Properties['configurationNamingContext'][0]
-    $schemaNc = [string]$root.Properties['schemaNamingContext'][0]
-    $forestNc = [string]$root.Properties['rootDomainNamingContext'][0]
-} finally { $root.Dispose() }
+    $root.PSBase.RefreshCache(@('defaultNamingContext', 'configurationNamingContext', 'schemaNamingContext', 'rootDomainNamingContext'))
+    $domainNc = [string]$root.PSBase.Properties['defaultNamingContext'][0]
+    $configNc = [string]$root.PSBase.Properties['configurationNamingContext'][0]
+    $schemaNc = [string]$root.PSBase.Properties['schemaNamingContext'][0]
+    $forestNc = [string]$root.PSBase.Properties['rootDomainNamingContext'][0]
+} finally { $root.PSBase.Dispose() }
 $captureStage = 'ldap_domain'
 $domainRows = @(Search-Rows $server $domainNc '(objectClass=domainDNS)' $attributes $true)
 if ($domainRows.Count -ne 1 -or $domainRows[0]['objectsid'] -ne $policy.domain_sid) {

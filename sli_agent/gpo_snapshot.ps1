@@ -52,7 +52,7 @@ function New-Entry([string]$Dn) {
     if ($server -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$') { throw 'agent_gpo_endpoint_invalid' }
     $entry = [DirectoryServices.DirectoryEntry]::new(('LDAP://' + $server + '/' + $Dn))
     if ($server -ieq $LocalDc) { $auth = $auth -bor [DirectoryServices.AuthenticationTypes]::ServerBind }
-    $entry.AuthenticationType = $auth
+    $entry.PSBase.AuthenticationType = $auth
     return $entry
 }
 
@@ -66,7 +66,12 @@ function Failure([string]$Stage, [Exception]$Exception) {
     if ($Exception -is [UnauthorizedAccessException] -or $Exception.Message -match '(?i)access.*denied|unauthorized') { $status='access_denied' }
     elseif ($Exception -is [IO.FileNotFoundException] -or $Exception -is [IO.DirectoryNotFoundException]) { $status='no_record' }
     elseif ($Exception -is [Xml.XmlException] -or $Exception -is [FormatException] -or $Exception.Message -match '(?i)parse|invalid.*xml|sysvol_path_invalid') { $status='parse_error' }
-    $errors.Add(@{code=('agent_gpo_' + $Stage + '_' + $status); source=$Stage; status=$status; message=$null})
+    $message = $null
+    if ($Stage -eq 'acl') {
+        $type = $Exception.GetBaseException().GetType().Name
+        $message = $type.Substring(0, [Math]::Min(80, $type.Length))
+    }
+    $errors.Add(@{code=('agent_gpo_' + $Stage + '_' + $status); source=$Stage; status=$status; message=$message})
     State $status $Stage
 }
 
@@ -103,7 +108,7 @@ function Search([string]$Base, [string]$Filter, [string[]]$Names, [bool]$BaseOnl
         }
     } finally {
         if ($null -ne $result) { $result.Dispose() }
-        $searcher.Dispose(); $entry.Dispose()
+        $searcher.Dispose(); $entry.PSBase.Dispose()
     }
 }
 
@@ -177,10 +182,10 @@ foreach ($name in @('gpo_list','gpo_reports','gpc_directory','sysvol_gpt','links
 $captureStage = 'ldap_root_dse'
 $root = New-Entry 'RootDSE'
 try {
-    $domainNc = [string]$root.Properties['defaultNamingContext'][0]
-    $configNc = [string]$root.Properties['configurationNamingContext'][0]
-    if (-not @($policy.dc).Count) { $server = [string]$root.Properties['dnsHostName'][0] }
-} finally { $root.Dispose() }
+    $domainNc = [string]$root.PSBase.Properties['defaultNamingContext'][0]
+    $configNc = [string]$root.PSBase.Properties['configurationNamingContext'][0]
+    if (-not @($policy.dc).Count) { $server = [string]$root.PSBase.Properties['dnsHostName'][0] }
+} finally { $root.PSBase.Dispose() }
 $captureStage = 'ldap_domain'
 $expectedNc = (@($domainDns.Split('.') | ForEach-Object { 'DC=' + $_ }) -join ',')
 if ($domainNc -ine $expectedNc -or (@($policy.search_bases).Count -and
@@ -284,9 +289,9 @@ foreach ($gpc in $gpcRows) {
     try {
         $entry = New-Entry ([string]$gpc['distinguishedname'])
         try {
-            $entry.Options.SecurityMasks = [DirectoryServices.SecurityMasks]::Dacl -bor [DirectoryServices.SecurityMasks]::Owner
-            $entry.RefreshCache(@('ntSecurityDescriptor'))
-            $descriptor = $entry.ObjectSecurity
+            $entry.PSBase.Options.SecurityMasks = [DirectoryServices.SecurityMasks]::Dacl -bor [DirectoryServices.SecurityMasks]::Owner
+            $entry.PSBase.RefreshCache(@('ntSecurityDescriptor'))
+            $descriptor = $entry.PSBase.ObjectSecurity
             $raw = [Security.AccessControl.RawSecurityDescriptor]::new($descriptor.GetSecurityDescriptorBinaryForm(), 0)
             if ($null -eq $raw.DiscretionaryAcl -or $null -eq $raw.Owner) { throw 'agent_gpo_acl_missing' }
             $row.owner.sid = $raw.Owner.Value
@@ -310,7 +315,7 @@ foreach ($gpc in $gpcRows) {
             }
             $sourceStates.acl = State $(if ($aclPartial) {'partial'} else {'observed'}) 'DirectoryServices DACL'
             if ($aclPartial) { $partial=$true }
-        } finally { $entry.Dispose() }
+        } finally { $entry.PSBase.Dispose() }
     } catch { $sourceStates.acl = Failure 'acl' $_.Exception }
     if ($overflow) { break }
     try {
