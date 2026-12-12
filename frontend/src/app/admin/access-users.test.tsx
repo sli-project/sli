@@ -109,9 +109,9 @@ it.each(["viewer", "admin"])("creates a user with the entered name, password and
   expect((save as HTMLButtonElement).disabled).toBe(true);
   expect(within(dialog).getByLabelText("Пароль").getAttribute("aria-describedby")).toBe(within(dialog).getByText("Не менее 12 символов.").id);
   expect(within(dialog).queryByRole("option", { name: "Оператор" })).toBeNull();
-  await user.type(within(dialog).getByLabelText("Имя"), "synthetic.colleague");
+  fireEvent.change(within(dialog).getByLabelText("Имя"), { target: { value: "synthetic.colleague" } });
   await chooseOption(within(dialog).getByLabelText("Роль", { selector: "button" }), role);
-  await user.type(within(dialog).getByLabelText("Пароль"), "Synthetic-only-pass-69");
+  fireEvent.change(within(dialog).getByLabelText("Пароль"), { target: { value: "Synthetic-only-pass-69" } });
   await user.click(save);
   await within(dialog).findByRole("button", { name: "Скопировать" });
   expect(mutations()).toHaveLength(1);
