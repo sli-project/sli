@@ -30,12 +30,14 @@ public sealed class EntityStateWorker(EntityStateWorkerRuntime runtime)
                     var summary=new JsonObject { ["status"]=result.Failed==0?"ok":"partial",["worker_id"]=$"entity-state-{Environment.MachineName}-{Environment.ProcessId}",["claimed"]=result.Claimed,["completed"]=result.Completed,["failed"]=result.Failed,["quarantined"]=result.Quarantined,["actions"]=actions };
                     var output=(JsonObject)summary.DeepClone();output["runtime_worker_id"]=workerId;onResult?.Invoke(output);
                     await HeartbeatAsync(lockConnection,workerId,result.Failed==0?"idle":"failed","sleep",pollSeconds,started,new JsonObject { ["last_result"]=summary },ct);
+                    Operations.OperationsWorkerObservation.RecordCycle(result.Failed == 0);
                     if(once)return result.Failed==0?0:1;
                 } catch(OperationCanceledException) when(ct.IsCancellationRequested){throw;}
                 catch(NpgsqlException error) when(error is not PostgresException) { throw; }
                 catch(Exception) {
                     if(lockConnection.State!=System.Data.ConnectionState.Open)throw;
                     await HeartbeatAsync(lockConnection,workerId,"failed","sleep",pollSeconds,started,new JsonObject { ["error_type"]="entity_state_worker_failed" },ct);
+                    Operations.OperationsWorkerObservation.RecordCycle(false);
                     if(once)return 1;
                 }
                 await Task.Delay(TimeSpan.FromSeconds(pollSeconds),ct);
