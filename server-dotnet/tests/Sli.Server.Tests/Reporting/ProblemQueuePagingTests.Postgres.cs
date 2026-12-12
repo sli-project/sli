@@ -455,8 +455,12 @@ public sealed partial class ProblemQueuePagingTests
         await PostCollectionPostgres.Sql(admin, """
             update findings set status=case id when 206 then 'confirmed' else 'repeated' end where id in (206,207);
             """, ct);
-        foreach (var (status, ids) in new (string, long[])[] { ("active", [209, 208]), ("new", [207, 206, 205]) }) {
+        foreach (var (status, queue, ids) in new (string, bool, long[])[] {
+            ("active", false, [208]), ("new", false, [205, 204, 203]),
+            ("active", true, [209, 208]), ("new", true, [207, 206, 205])
+        }) {
             var parameters = new JsonObject { ["status"] = status };
+            if (queue) parameters["queue_view"] = "all";
             var query = SecurityProblemsReader.Input(Context(parameters) with { DomainIds = [domainId] }) with {
                 GroupQueue = false, Limit = ids.Length, Compact = true
             };

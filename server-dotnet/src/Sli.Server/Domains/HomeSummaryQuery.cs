@@ -103,7 +103,20 @@ public sealed record HomeSummaryQuery(string Contract, long? Domain, string Time
                         local = prior;
                 }
                 var offset = zone.IsAmbiguousTime(local) ? zone.GetAmbiguousTimeOffsets(local).Max() : zone.GetUtcOffset(local);
-                return new DateTimeOffset(local, offset).ToUniversalTime();
+                var instant = new DateTimeOffset(local, offset).ToUniversalTime();
+
+                // A split IANA adjustment rule can hide a midnight overlap from the wall-clock lookup.
+                // Check that the previous offset still applies at the earlier UTC candidate.
+                if (instant >= DateTimeOffset.MinValue.AddDays(1))
+                {
+                    var previousOffset = zone.GetUtcOffset(instant.AddDays(-1));
+                    if (previousOffset > offset)
+                    {
+                        var earlier = new DateTimeOffset(local, previousOffset);
+                        if (zone.GetUtcOffset(earlier) == previousOffset) return earlier.ToUniversalTime();
+                    }
+                }
+                return instant;
             }
             catch (ArgumentException) { throw new HomeQueryException("report_period_invalid"); }
         }
