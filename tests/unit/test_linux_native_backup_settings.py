@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+import hashlib
 from io import BytesIO
 import json
 from pathlib import Path, PurePosixPath
@@ -17,6 +18,7 @@ DEFAULT_PATH = "/var/backups/sli/sli-regular-backups"
 IDENTITY = {"uuid": "archive-uuid", "target": "/mnt/sli-archives", "fsroot": "/"}
 DEFAULT_IDENTITY = {"uuid": "system-uuid", "target": "/", "fsroot": "/"}
 STORAGE_IDENTITY = settings.storage_identity
+READ_BACKUP_SCHEDULE = install.backup_schedule
 
 
 def test_settings_service_sigterm_shuts_down_cleanly(monkeypatch, capsys):
@@ -43,7 +45,7 @@ def coordinator(monkeypatch):
     monkeypatch.setattr(settings, "read_policy", lambda: state.copy() or None)
     monkeypatch.setattr(settings, "save_policy", state.update)
     monkeypatch.setattr(settings, "operation", nullcontext)
-    monkeypatch.setattr(install, "backup_schedule", lambda: "disabled")
+    monkeypatch.setattr(install, "backup_schedule", lambda **kwargs: "enabled" if timer and timer[-1] else "disabled")
     monkeypatch.setattr(settings.clickhouse, "site_configuration", lambda: {})
     monkeypatch.setattr(settings, "storage_identity", lambda path, **kwargs: DEFAULT_IDENTITY if path == DEFAULT_PATH else IDENTITY)
     monkeypatch.setattr(settings, "apply_schedule", timer.append)
@@ -60,6 +62,21 @@ def test_schedule_and_copy_count_are_persisted(coordinator):
     response = save("0", True, time="23:59", copies=3)
     assert response["ok"] and response["time"] == state["time"] == "23:59"
     assert response["copies"] == state["copies"] == 3
+
+
+@pytest.mark.parametrize("mode,active,enabled", [
+    ("enabled", "active", True),
+    ("enabled", "inactive", False),
+    ("disabled", "inactive", False),
+    ("masked", "inactive", False),
+])
+def test_settings_report_the_effective_systemd_schedule(coordinator, monkeypatch, mode, active, enabled):
+    state, _ = coordinator
+    state.update(settings.initial_policy(), path=PATH, identity=IDENTITY, enabled=True)
+    monkeypatch.setattr(install, "backup_schedule", READ_BACKUP_SCHEDULE)
+    monkeypatch.setattr(install.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
+        returncode=0, stdout=f"LoadState=loaded\nUnitFileState={mode}\nActiveState={active}\n"))
+    assert settings.handle({"action": "get"})["enabled"] is enabled
 
 
 def test_enabled_timer_uses_the_configured_time(monkeypatch, tmp_path):
@@ -231,7 +248,7 @@ def test_failed_durable_write_restores_old_policy_and_schedule(coordinator, monk
 
 def test_legacy_copy_adopted_only_on_explicit_enabled_separate_root(coordinator, monkeypatch):
     state, timer = coordinator
-    monkeypatch.setattr(install, "backup_schedule", lambda: "enabled")
+    monkeypatch.setattr(install, "backup_schedule", lambda **kwargs: "enabled")
     monkeypatch.setattr(settings.clickhouse, "site_configuration", lambda: {"backup_root": PATH})
     assert not settings.handle({"action": "get"})["enabled"]
     assert not state and not timer
@@ -424,6 +441,7 @@ def test_list_uses_only_completed_metadata_and_binds_the_restore_drill(archive_c
     (root / ".20261204T121200.000000Z.partial").mkdir()
     settings.backup.write_json(root / "restore-verified.json", {
         "schema_version": 1, "status": "restore_verified", "backup_id": older,
+        "manifest_sha256": hashlib.sha256((root / older / "manifest.json").read_bytes()).hexdigest(),
         "completed_at_utc": "2026-12-04T10:30:00Z",
     })
     settings.backup.write_json(root / "last-result.json", {
@@ -433,7 +451,8 @@ def test_list_uses_only_completed_metadata_and_binds_the_restore_drill(archive_c
     })
     response = settings.handle({"action": "list"})
     assert response == {
-        "ok": True, "run": {"status": "failed", "reason_code": "native_backup_root_insufficient_space"},
+        "ok": True, "run": {"status": "failed", "backup_id": failed,
+                            "reason_code": "native_backup_root_insufficient_space"},
         "items": [
             {"backup_id": failed, "finished_at_utc": "2026-12-04T11:12:01.000000+00:00",
              "size_bytes": None, "status": "failed", "verified_at_utc": None,
@@ -453,8 +472,77 @@ def test_failed_receipt_survives_a_later_result_without_exporting_error_text(arc
     (root / "last-result.json").unlink()
     response = settings.handle({"action": "list"})
     assert response["items"][0]["backup_id"] == failed
-    assert response["run"] == {"status": "failed", "reason_code": "native_backup_failed"}
+    assert response["run"] == {"status": "failed", "backup_id": failed, "reason_code": "native_backup_failed"}
     assert "/private/location" not in json.dumps(response)
+
+
+@pytest.mark.parametrize("damage", ["failed integrity check", "changed manifest", "missing manifest"])
+def test_damaged_archive_clears_the_restore_date_in_list_and_summary(archive_control, monkeypatch, tmp_path, damage):
+    root, _, _, _ = archive_control
+    stamp = "20261210T101200.000000Z"
+    copy = root / stamp
+    copy.mkdir()
+    manifest = copy / "manifest.json"
+    document = {"schema_version": 1, "status": "backup_created", "backup_id": stamp,
+                "size_bytes": 4096, "created_at_utc": "2026-12-10T10:13:00Z"}
+    settings.backup.write_json(manifest, document)
+    settings.backup.write_json(root / "restore-verified.json", {
+        "schema_version": 1, "status": "restore_verified", "backup_id": stamp,
+        "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+        "completed_at_utc": "2026-12-10T11:00:00Z",
+    })
+    monkeypatch.setattr(backup, "DATA", tmp_path)
+    monkeypatch.setattr(backup, "same_disk", lambda *args: False)
+    monkeypatch.setattr(backup, "ensure_directory", lambda path, mode: path.mkdir(mode, exist_ok=True))
+    backup.publish_summary(root)
+    summary = tmp_path / "backup-status/summary.json"
+    assert json.loads(summary.read_bytes())["last_verified_at_utc"] == "2026-12-10T11:00:00.000000+00:00"
+    assert settings.handle({"action": "list"})["items"][0]["verified_at_utc"] is not None
+
+    if damage == "failed integrity check":
+        backup.record_integrity(copy, "failed")
+    elif damage == "missing manifest":
+        manifest.unlink()
+    else:
+        settings.backup.write_json(manifest, document | {"size_bytes": 8192})
+    response = settings.handle({"action": "list"})
+    assert response["run"] == {"status": "idle"}
+    finished = "10:12" if damage == "missing manifest" else "10:13"
+    assert response["items"][0] == {
+        "backup_id": stamp, "finished_at_utc": f"2026-12-10T{finished}:00.000000+00:00",
+        "size_bytes": None, "status": "failed", "verified_at_utc": None,
+        "reason_code": "native_backup_hash_mismatch",
+    }
+    backup.publish_summary(root)
+    status = json.loads(summary.read_bytes())
+    assert status["last_verified_at_utc"] is None
+    assert status["last_backup_at_utc"] is None
+    if damage == "failed integrity check":
+        backup.record_integrity(copy, "passed")
+        assert settings.handle({"action": "list"})["items"][0]["verified_at_utc"] is not None
+        backup.publish_summary(root)
+        assert json.loads(summary.read_bytes())["last_verified_at_utc"] is not None
+
+
+@pytest.mark.parametrize("same_run", [False, True])
+def test_systemd_failure_is_correlated_with_its_receipt(archive_control, monkeypatch, same_run):
+    root, _, unit, _ = archive_control
+    old = "20261210T101200.000000Z"
+    monkeypatch.setattr(settings.backup, "utc_now", lambda: settings.datetime.fromisoformat("2026-12-10T10:13:00+00:00"))
+    settings.record_capture_failure(root, old, OSError(settings.ENOSPC, "disk full"), regular=True)
+    unit["Result"] = "timeout"
+    timestamps = {
+        "InactiveExitTimestampMonotonic": f"2026-12-{10 if same_run else 12}T10:12:00+00:00",
+        "ExecMainExitTimestampMonotonic": f"2026-12-{10 if same_run else 12}T10:14:00+00:00",
+    }
+    monkeypatch.setattr(settings, "unit_time", lambda _, key: timestamps[key])
+
+    response = settings.handle({"action": "list"})
+
+    expected = ({"backup_id": old, "reason_code": "native_backup_root_insufficient_space"} if same_run
+                else {"reason_code": "operation_deadline_exceeded"})
+    assert response["run"] == {"status": "failed", **expected}
+    assert response["items"][0]["reason_code"] == "native_backup_root_insufficient_space"
 
 
 @pytest.mark.parametrize("uid", [1001, 1002])

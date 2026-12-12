@@ -469,14 +469,25 @@ def report_warning(warning):
 
 def publish_summary(root, warnings=()):
     from deploy.linux import backup, backup_policy, native_host, operation_wait
+    from deploy.linux.native_backup_settings import failed_integrity, read_archive_metadata, restore_verification
 
     untrusted = {item['backup_id'] for item in warnings}
     paths = sorted(path for path in root.iterdir() if path.name not in untrusted
                    and path.is_dir() and not path.is_symlink()
                    and backup.BACKUP_NAME.fullmatch(path.name))
-    manifests = [json.loads((path / 'manifest.json').read_bytes()) for path in paths]
-    receipt = root / 'restore-verified.json'
-    verified = json.loads(receipt.read_bytes()) if receipt.exists() else {}
+    verified, _, _ = read_archive_metadata(root / 'restore-verified.json')
+    manifests, verified_at = [], None
+    for path in paths:
+        if failed_integrity(path):
+            continue
+        try:
+            manifest_bytes = (path / 'manifest.json').read_bytes()
+        except FileNotFoundError:
+            continue
+        mismatch, completed = restore_verification(verified, path.name, manifest_bytes)
+        if not mismatch:
+            manifests.append(json.loads(manifest_bytes))
+            verified_at = completed or verified_at
     reserve = backup_policy.space_estimate(max((item.get('database_size_bytes', 0)
                                                for item in manifests), default=0))['postgres_bytes']
     status = DATA / 'backup-status'
@@ -489,7 +500,7 @@ def publish_summary(root, warnings=()):
         'operation_durations': operation_wait.read_history(status / 'summary.json').get('operation_durations', {}),
         'last_backup_at_utc': manifests[-1].get('created_at_utc') if manifests else None,
         'same_disk_as_postgres': same_disk(root, Path(native_host.MOUNT)) if manifests else None,
-        'last_verified_at_utc': verified.get('completed_at_utc') if verified.get('status') == 'restore_verified' else None,
+        'last_verified_at_utc': verified_at,
         'capacity_days': backup_policy.capacity_days(shutil.disk_usage(root).free,
                                                      [item.get('size_bytes', 0) for item in manifests], reserve),
         'observed_at_utc': backup.utc_now().isoformat(),

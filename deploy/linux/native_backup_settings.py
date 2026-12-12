@@ -1,6 +1,7 @@
 """Root coordinator for native recovery sets."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -318,7 +319,9 @@ def response(state):
         with suppress(RuntimeError):
             if storage_identity(state["path"], allow_local=allows_local_copy(state)) == state["identity"]:
                 status = "ready"
-    return {"ok": True, "enabled": state["enabled"], "path": state["path"],
+    enabled = (state["enabled"]
+               and native_install.backup_schedule(active_only=True) in native_install.ENABLED_BACKUP_SCHEDULES)
+    return {"ok": True, "enabled": enabled, "path": state["path"],
             "revision": state["revision"], "storage_status": status,
             "time": state["time"], "copies": state["copies"]}
 
@@ -337,6 +340,7 @@ def update(state, request):
                    time=request.get("time", state["time"]), copies=request.get("copies", state["copies"]))
     try:
         apply_policy_schedule(updated)
+        result = response(updated)
         save_policy(updated)
     except (OSError, RuntimeError, subprocess.SubprocessError):
         # Capture consults policy under this same lock; a changed link alone
@@ -346,7 +350,7 @@ def update(state, request):
                 save_policy(state)
             apply_policy_schedule(state)
         raise
-    return response(updated)
+    return result
 
 
 def capture_command(*arguments):
@@ -468,10 +472,27 @@ def read_archive_metadata(path):
                 return {}, None
             document = json.loads(data)
         if isinstance(document, dict) and document.get("schema_version") == 1:
-            return document, datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat(timespec="microseconds")
+            return document, datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat(timespec="microseconds"), data
     except (OSError, ValueError, RuntimeError, RecursionError):
         pass
-    return {}, None
+    return {}, None, b""
+
+
+def failed_integrity(path):
+    receipt, _, _ = read_archive_metadata(native_backup.integrity_receipt(path))
+    return receipt.get("backup_id") == path.name and receipt.get("status") == "failed"
+
+
+def restore_verification(verified, identifier, manifest_bytes):
+    """Bind a successful restore receipt to the manifest it verified."""
+    if verified.get("backup_id") != identifier or verified.get("status") != "restore_verified":
+        return False, None
+    expected = verified.get("manifest_sha256")
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+        return False, None  # An older receipt may not identify the manifest.
+    if hashlib.sha256(manifest_bytes).hexdigest() != expected:
+        return True, None
+    return False, utc_time(verified.get("completed_at_utc"))
 
 
 def failure_reason(code):
@@ -496,9 +517,8 @@ def record_capture_failure(root, stamp, error, *, regular):
 
 
 def archive_list(root):
-    verified, _ = read_archive_metadata(root / "restore-verified.json")
-    verified_at = utc_time(verified.get("completed_at_utc")) if verified.get("status") == "restore_verified" else None
-    last, modified = read_archive_metadata(root / "last-result.json")
+    verified, _, _ = read_archive_metadata(root / "restore-verified.json")
+    last, modified, _ = read_archive_metadata(root / "last-result.json")
     entries, failures = {}, {}
 
     def add_failure(receipt, modified, name):
@@ -512,17 +532,24 @@ def archive_list(root):
 
     for path in root.iterdir():
         if path.name.startswith(".") and path.name.endswith(".failed.json"):
-            receipt, changed = read_archive_metadata(path)
+            receipt, changed, _ = read_archive_metadata(path)
             add_failure(receipt, changed, path.name[1:-12])
-        elif backup.BACKUP_NAME.fullmatch(path.name):
-            manifest, _ = read_archive_metadata(path / "manifest.json")
+        elif backup.BACKUP_NAME.fullmatch(path.name) and not path.is_symlink() and path.is_dir():
+            manifest, _, manifest_bytes = read_archive_metadata(path / "manifest.json")
             size = manifest.get("size_bytes")
             finished = utc_time(manifest.get("finished_at_utc") or manifest.get("created_at_utc"))
-            if (manifest.get("status") == "backup_created" and manifest.get("backup_id") == path.name
-                    and type(size) is int and 0 <= size <= 2**63 - 1 and finished):
+            mismatch, verified_at = restore_verification(verified, path.name, manifest_bytes)
+            if mismatch or failed_integrity(path):
+                with suppress(ValueError):
+                    finished = finished or datetime.strptime(path.name, "%Y%m%dT%H%M%S.%fZ").replace(
+                        tzinfo=timezone.utc).isoformat(timespec="microseconds")
+                    entries.setdefault(path.name, {"backup_id": path.name, "finished_at_utc": finished,
+                                                    "status": "failed", "size_bytes": None, "verified_at_utc": None,
+                                                    "reason_code": "native_backup_hash_mismatch"})
+            elif (manifest.get("status") == "backup_created" and manifest.get("backup_id") == path.name
+                  and type(size) is int and 0 <= size <= 2**63 - 1 and finished):
                 entries.setdefault(path.name, {"backup_id": path.name, "finished_at_utc": finished, "size_bytes": size,
-                                               "status": "created", "verified_at_utc": verified_at
-                                               if verified.get("backup_id") == path.name else None})
+                                                "status": "created", "verified_at_utc": verified_at})
     add_failure(last, modified, last.get("backup_id"))
     newest = sorted(entries.values(), key=lambda item: (item["finished_at_utc"], item["backup_id"]), reverse=True)
     # Failed attempts must not displace all of the available restore points.
@@ -533,12 +560,13 @@ def archive_list(root):
         if counts[status] < LIST_LIMIT:
             selected.append(item)
             counts[status] += 1
-    return selected, failures.get(newest[0]["backup_id"]) if newest else None
+    latest_id = newest[0]["backup_id"] if newest else None
+    return selected, (latest_id, failures[latest_id]) if latest_id in failures else (None, None)
 
 
 def list_backups():
     unit = capture_unit_state()
-    queued, _ = read_archive_metadata(MANUAL_RUN)
+    queued, _, _ = read_archive_metadata(MANUAL_RUN)
     queued_at = utc_time(queued.get("started_at_utc"))
     started = local_capture_started()
     if started is None and unit_running(unit):
@@ -546,15 +574,15 @@ def list_backups():
         started = started or queued_at or backup.utc_now().isoformat()
 
     state = read_policy() or initial_policy()
-    items, error, storage_error = [], None, None
+    items, failed_id, error, storage_error = [], None, None, None
     if state["identity"] is not None:
         try:
             with selected_storage(state, allow_local=True) as (root, check):
                 if root.exists():
-                    items, error = archive_list(root)
+                    items, (failed_id, error) = archive_list(root)
                 check()
         except (OSError, RuntimeError) as unavailable:
-            items, error = [], None
+            items, failed_id, error = [], None, None
             storage_error = unavailable
     if started:
         run = {"status": "running", "started_at_utc": started}
@@ -563,19 +591,26 @@ def list_backups():
         # launcher failure. systemd reports those even without a set receipt.
         result = unit.get("Result")
         if result not in (None, "", "success"):
+            began = utc_time(unit_time(unit, "InactiveExitTimestampMonotonic"))
             ended = utc_time(unit_time(unit, "ExecMainExitTimestampMonotonic"))
-            if not items or ended and ended > items[0]["finished_at_utc"]:
-                error = error or (failure_reason(str(storage_error)) if storage_error else {
+            latest = items[0]["finished_at_utc"] if items else None
+            has_receipt = failed_id and began and ended and began <= latest <= ended
+            if not has_receipt and (not latest or ended and ended > latest):
+                failed_id = None
+                error = {
                     "watchdog": "operation_stalled", "timeout": "operation_deadline_exceeded",
-                }.get(result, "native_backup_failed"))
+                }.get(result) or failure_reason(str(storage_error))
         elif queued_at and queued.get("revision") == state["revision"] and (
                 not items or queued_at > items[0]["finished_at_utc"]):
             # A dependency can cancel a queued job before its process or
             # stop hook runs. The unclaimed intent identifies that attempt.
+            failed_id = None
             error = "native_backup_failed"
         elif storage_error:
             raise storage_error
         run = {"status": "failed", "reason_code": error} if error else {"status": "idle"}
+        if failed_id:
+            run["backup_id"] = failed_id
     return {"ok": True, "items": items, "run": run}
 
 

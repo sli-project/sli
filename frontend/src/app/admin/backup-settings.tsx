@@ -64,15 +64,18 @@ export function BackupSettingsSection({ canEdit, saving, dirty, query, fields, o
   const running = !list.isError && data?.run.status === "running" ? data.run : undefined;
   const startError = start.error instanceof ApiResponseError ? start.error : undefined;
   const showStartError = start.isError && (startError?.code !== "native_backup_running" || list.dataUpdatedAt < start.submittedAt);
+  const failedRun = data?.run.status === "failed" ? data.run : undefined;
   const reason = showStartError ? resolveMessage(startError?.payload?.message, t("backupRuns.generic"))
-    : data?.run.status === "failed" && !data.items.some(row => row.status === "failed")
-      ? resolveMessage(data.run.message, t("backupRuns.generic")) : undefined;
+    : failedRun && !data?.items.some(row => row.status === "failed" && row.backup_id === failedRun.backup_id)
+      ? resolveMessage(failedRun.message, t("backupRuns.generic")) : undefined;
   const columns: TableColumn<BackupSet>[] = [
     { key: "finished_at_utc", label: t("backupRuns.date"), kind: "datetime" },
-    { key: "size_bytes", label: t("backupRuns.size"), align: "end", render: row => formatByteSize(row.size_bytes) },
+    { key: "size_bytes", label: t("backupRuns.size"), align: "end",
+      render: row => formatByteSize(row.size_bytes) ?? t("table.noValue") },
     { key: "verified_at_utc", label: t("backupRuns.verified"), render: row => row.status === "failed"
-      ? row.message?.code === "backupRuns.lowSpace" ? t("backupRuns.rowLowSpace")
-        : t("backupRuns.failure", { reason: resolveMessage(row.message, t("backupRuns.generic")) })
+      ? row.message?.code === "backupRuns.integrity" ? t("backupRuns.rowIntegrity")
+        : row.message?.code === "backupRuns.lowSpace" ? t("backupRuns.rowLowSpace")
+          : t("backupRuns.failure", { reason: resolveMessage(row.message, t("backupRuns.generic")) })
       : row.verified_at_utc ? formatDateTime(row.verified_at_utc, timeZone) : t("table.noValue") },
     { key: "actions", label: "", render: () => null },
   ];

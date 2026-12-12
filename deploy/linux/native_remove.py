@@ -16,6 +16,7 @@ from pathlib import Path
 
 
 STATE = Path('/var/lib/sli/state')
+BACKUP_TIMER = 'sli-backup.timer'
 CURRENT = Path('/opt/sli/current')
 SYSTEM_UNITS = Path('/etc/systemd/system')
 VENDOR_UNITS = Path('/usr/lib/systemd/system')
@@ -48,7 +49,7 @@ RUNTIME_UNITS = {
     'sli-health.timer': 'Unit=sli-health.service\n',
     'sli-ready.service': 'ExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_runtime.py control ready\n',
     'sli-health.service': 'ExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_runtime.py control health\n',
-    'sli-backup.timer': 'Unit=sli-backup.service\n',
+    BACKUP_TIMER: 'Unit=sli-backup.service\n',
     'sli-backup.service': (
         'ExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_backup.py launch capture\n',
         'ExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_backup.py launch scheduled-capture\n',
@@ -224,7 +225,7 @@ def service_plan(owned, *, package_removal=False):
     return units, file_rows, names
 
 
-def stop_services(plan=None, *, disable=True):
+def stop_services(plan=None, *, disable=True, retain_backup_schedule=False):
     if plan is None:
         owned, _ = unit_inventory(package_list())
         plan = service_plan(owned)
@@ -261,11 +262,15 @@ def stop_services(plan=None, *, disable=True):
                 raise RuntimeError(f'Service still has processes: {name}')
 
     if disable:
-        disable_services(plan)
+        disable_services(plan, retain_backup_schedule=retain_backup_schedule)
 
 
-def disable_services(plan):
+def disable_services(plan, *, retain_backup_schedule=False):
     _, file_rows, names = plan
+    if retain_backup_schedule:
+        # The rendered timer survives apt removal. Its boot link belongs to
+        # sli.target, which is stopped and disabled until reuse-existing.
+        names = names - {BACKUP_TIMER}
     for flag, states in (((), {'enabled', 'linked'}), (('--runtime',), {'enabled-runtime', 'linked-runtime'})):
         enabled = [name for name, state, *_ in file_rows if name in names and name not in MOUNTS and state in states]
         if enabled:
@@ -491,7 +496,7 @@ def main(argv=None):
         parser.exit(1, 'Run SLI removal with sudo\n')
     try:
         if args.stop_services:
-            stop_services()
+            stop_services(retain_backup_schedule=True)
         else:
             with setup_lock():
                 remove(purge_data=args.purge_data)

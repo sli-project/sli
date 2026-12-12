@@ -101,6 +101,44 @@ describe("Backups on the Storage page", () => {
     expect(screen.queryByRole("table")).toBeNull();
   });
 
+  it("shows today's timeout alongside an older failure and a newer successful copy", async () => {
+    const historicalFailure = {
+      ...completed.items[1], size_bytes: null, status: "failed" as const, verified_at_utc: null,
+      message: { code: "backupRuns.lowSpace", params: {} },
+    };
+    vi.mocked(api.backups).mockResolvedValue({ items: [completed.items[0], historicalFailure], run: {
+      status: "failed", reason_code: "operation_deadline_exceeded",
+      message: { code: "backupRuns.deadline", params: {} },
+    } });
+    openSection();
+    expect((await screen.findByRole("alert")).textContent)
+      .toBe(t("backupRuns.failure", { reason: t("backupRuns.deadline") }));
+    expect(within(await screen.findByRole("table")).getByText(t("backupRuns.rowLowSpace"))).toBeTruthy();
+  });
+
+  it("shows a failed run with its receipt once in the results table", async () => {
+    const message = { code: "backupRuns.lowSpace", params: {} };
+    vi.mocked(api.backups).mockResolvedValue({
+      items: [{ ...completed.items[0], size_bytes: null, status: "failed", message }],
+      run: { status: "failed", backup_id: completed.items[0].backup_id,
+        reason_code: "native_backup_root_insufficient_space", message },
+    });
+    openSection();
+    expect(within(await screen.findByRole("table")).getByText(t("backupRuns.rowLowSpace"))).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("marks a damaged copy in the verification column", async () => {
+    vi.mocked(api.backups).mockResolvedValue({ ...empty, items: [{
+      ...completed.items[0], size_bytes: null, status: "failed",
+      message: { code: "backupRuns.integrity", params: {} },
+    }] });
+    openSection();
+    const row = within(await screen.findByRole("table")).getAllByRole("row")[1];
+    expect(within(row).getByText(t("backupRuns.rowIntegrity"))).toBeTruthy();
+    expect(within(row).getByText(t("table.noValue"))).toBeTruthy();
+  });
+
   it("polls every five seconds while running and stops once the new copy appears", async () => {
     const tick = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
     vi.useFakeTimers();

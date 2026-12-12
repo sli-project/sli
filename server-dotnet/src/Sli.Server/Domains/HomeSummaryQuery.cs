@@ -94,29 +94,28 @@ public sealed record HomeSummaryQuery(string Contract, long? Domain, string Time
             try
             {
                 var local = date.AddDays(dayOffset);
-                if (zone.IsInvalidTime(local))
-                {
-                    do { local = local.AddMinutes(1); } while (zone.IsInvalidTime(local));
-                    // IANA transitions are second-aligned. TimeZoneInfo can expose
-                    // the preceding millisecond as the end of an adjustment rule.
-                    for (var prior = local.AddSeconds(-1); !zone.IsInvalidTime(prior); prior = prior.AddSeconds(-1))
-                        local = prior;
-                }
-                var offset = zone.IsAmbiguousTime(local) ? zone.GetAmbiguousTimeOffsets(local).Max() : zone.GetUtcOffset(local);
-                var instant = new DateTimeOffset(local, offset).ToUniversalTime();
+                var midnightAsUtc = new DateTimeOffset(local, TimeSpan.Zero);
+                var before = midnightAsUtc >= DateTimeOffset.MinValue.AddDays(1) ? midnightAsUtc.AddDays(-1) : DateTimeOffset.MinValue;
+                var after = midnightAsUtc <= DateTimeOffset.MaxValue.AddDays(-1) ? midnightAsUtc.AddDays(1) : DateTimeOffset.MaxValue;
 
-                // A split IANA adjustment rule can hide a midnight overlap from the wall-clock lookup.
-                // Check that the previous offset still applies at the earlier UTC candidate.
-                if (instant >= DateTimeOffset.MinValue.AddDays(1))
+                // Probe the offsets on both sides. Wall-clock lookups can misclassify
+                // midnight at the boundary between IANA adjustment rules.
+                var first = midnightAsUtc - zone.GetUtcOffset(before);
+                var last = midnightAsUtc - zone.GetUtcOffset(after);
+                if (first > last) (first, last) = (last, first);
+                DateTime LocalAt(DateTimeOffset instant) => TimeZoneInfo.ConvertTime(instant, zone).DateTime;
+                if (LocalAt(first) == local) return first;
+                if (LocalAt(last) == local) return last;
+
+                // Midnight is in a forward gap. Find the transition between the two UTC candidates.
+                // IANA transitions are second-aligned.
+                while (last - first > TimeSpan.FromSeconds(1))
                 {
-                    var previousOffset = zone.GetUtcOffset(instant.AddDays(-1));
-                    if (previousOffset > offset)
-                    {
-                        var earlier = new DateTimeOffset(local, previousOffset);
-                        if (zone.GetUtcOffset(earlier) == previousOffset) return earlier.ToUniversalTime();
-                    }
+                    var middle = first.AddSeconds((last - first).Ticks / (2 * TimeSpan.TicksPerSecond));
+                    if (LocalAt(middle) < local) first = middle;
+                    else last = middle;
                 }
-                return instant;
+                return last;
             }
             catch (ArgumentException) { throw new HomeQueryException("report_period_invalid"); }
         }

@@ -771,6 +771,7 @@ public sealed partial class HomeSummaryEndpointTests
 
     [Theory]
     [InlineData("2026-09-06", "2026-09-08", "America/Santiago", "2026-09-06T04:00:00Z", "2026-09-09T03:00:00Z")]
+    [InlineData("2026-10-31", "2026-10-31", "America/Havana", "2026-10-31T04:00:00Z", "2026-11-01T04:00:00Z")]
     [InlineData("2026-11-01", "2026-11-01", "America/Havana", "2026-11-01T04:00:00Z", "2026-11-02T05:00:00Z")]
     [InlineData("2026-09-07", "2026-09-07", "America/Santiago", "2026-09-07T03:00:00Z", "2026-09-08T03:00:00Z")]
     public void CalendarPeriodStartsAtTheFirstExistingInstant(string from, string to, string zone, string expectedFrom, string expectedTo)
