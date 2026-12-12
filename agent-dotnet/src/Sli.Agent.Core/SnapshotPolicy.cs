@@ -65,18 +65,20 @@ public sealed record SnapshotPolicy(string ModuleId, JsonObject Config)
         return new(moduleId, cfg);
     }
 
-    public string DueSlot(DateTimeOffset now)
+    public string? DueSlot(DateTimeOffset now)
     {
         var schedule = Config["schedule"]!;
         var zone = TimeZoneInfo.FindSystemTimeZoneById(schedule["timezone"]!.GetValue<string>());
         var date = TimeZoneInfo.ConvertTime(now, zone).Date;
-        var slots = from day in new[] { 0, 1 }
+        // Yesterday's scheduled hour can fall in a clock gap, before today's slot is due.
+        var slots = from day in Enumerable.Range(0, 3)
+                    where date.Ticks >= day * TimeSpan.TicksPerDay
                     from h in schedule["hours"]!.AsArray()
                     let local = date.AddDays(-day).AddHours(h!.GetValue<int>())
                     where !zone.IsInvalidTime(local)
                     let utc = new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(local, zone))
                     where utc <= now
-                    select utc;
-        return Iso8601.Format(slots.Max());
+                    select (DateTimeOffset?)utc;
+        return slots.Max() is { } slot ? Iso8601.Format(slot) : null;
     }
 }

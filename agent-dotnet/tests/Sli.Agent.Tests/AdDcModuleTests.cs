@@ -108,6 +108,20 @@ public class AdDcModuleTests
         return new AdDcModule(Helpers.HostId, AdDcConfig.Parse(config, Catalog), source, Catalog);
     }
 
+    [Fact]
+    public void NarrowingChannelsAfterDirectoryServiceContinuesWithSecurity()
+    {
+        var source = new ScriptedSource { Script = new JsonObject { ["mode"] = "ok", ["rows"] = new JsonArray() } };
+        var extended = Module(source, new JsonObject { ["channels"] = new JsonObject() });
+        var last = extended.Collect(null, Helpers.Now, "Directory Service").Sample!;
+        source.Calls.Clear();
+
+        var next = Module(source).Collect(new CapturedPosition(last.Generation, last.CursorAfter), Helpers.Now).Sample!;
+
+        Assert.Equal("Security", Assert.Single(source.Calls).Channel);
+        Assert.Equal(last.CursorAfter, next.CursorBefore);
+    }
+
     [Theory]
     [InlineData("Администратор", false)]
     [InlineData("fixture-🌐", false)]

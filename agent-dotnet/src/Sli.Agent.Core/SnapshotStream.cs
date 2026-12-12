@@ -52,8 +52,10 @@ public sealed class SnapshotStream
     public JsonObject? Begin(SnapshotPolicy policy, DateTimeOffset now, Func<Guid>? newId = null)
     {
         var state = Read();
-        if (state is not null) return state;
+        if (state is not null && (state["ready"]!.GetValue<bool>()
+            || state["policy"]!["policy_revision"]!.GetValue<string>() == policy.Revision)) return state;
         var slot = policy.DueSlot(now);
+        if (slot is null) return null;
         var last = _files.ReadAll(LastPath);
         if (last is not null && string.CompareOrdinal(JsonNode.Parse(last)!["slot"]!.GetValue<string>(), slot) >= 0) return null;
         state = new JsonObject { ["cycle_id"] = (newId ?? Guid.NewGuid)().ToString(), ["slot_start_utc"] = slot,

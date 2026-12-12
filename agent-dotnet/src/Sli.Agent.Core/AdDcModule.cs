@@ -28,12 +28,11 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
         var before = captured?.CursorAfter ?? Cursor.Start(DcCursor.Strategy);
         if (captured is not null && captured.Generation != hostId) throw new AgentException("agent_ad_dc_cursor_invalid");
         var state = DcCursor.Parse(before);
-        var order = Config.RotationChannels;
-        var enabled = order.Where(channel => Config.Channels[channel]).ToList();
+        var order = DcCursor.Channels;
+        var enabled = Config.RotationChannels.Where(channel => Config.Channels[channel]).ToList();
         if (enabled.Count == 0) return new CollectResult(null, null);
 
         var count = order.Count;
-        if (state.Next >= count) throw new AgentException("agent_ad_dc_cursor_invalid");
         var index = Enumerable.Range(0, count).Select(offset => (state.Next + offset) % count)
             .First(candidate => enabled.Contains(order[candidate]));
         if (channelOverride is not null)
@@ -143,6 +142,10 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
         var catchUp = readError is null && (payloadFull || batch.Rows.Count == Config.BatchSize) ? channel : null;
         var after = state.ToCursor();
 
+        // The cursor retains the full rotation even when the policy omits the later channels.
+        var settings = Config.ToJson();
+        var reportedChannels = settings["channels"]!.AsObject();
+        foreach (var name in order) reportedChannels.TryAdd(name, false);
         var context = new JsonObject
         {
             ["ad_dc"] = new JsonObject
@@ -152,8 +155,8 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
                 ["filtered_count"] = filtered,
                 ["channel_reset"] = reset,
                 ["read_error"] = readError,
-                ["channels"] = Config.ToJson()["channels"]!.DeepClone(),
-                ["channel_generations"] = Config.ToJson()["channel_generations"]!.DeepClone(),
+                ["channels"] = reportedChannels.DeepClone(),
+                ["channel_generations"] = settings["channel_generations"]!.DeepClone(),
             },
         };
         if (batch.BookmarkRecovered) context["ad_dc"]!["bookmark_recovered"] = true;

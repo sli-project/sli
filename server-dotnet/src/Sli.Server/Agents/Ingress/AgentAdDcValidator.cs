@@ -13,6 +13,7 @@ public static class AgentAdDcValidator
 {
     public const string Live = "sli.windows.ad-dc", History = "sli.windows.ad-dc-history";
     private static readonly string[] Channels=DcCursor.Channels.ToArray();
+    private static readonly string[] OriginalChannels=Channels[..DcCursor.LegacyChannelCount];
     private static readonly EventCatalog Catalog=EventCatalog.Load();
     private static readonly HashSet<(string,string,int)> LegacyIdentities=LoadLegacyIdentities();
 
@@ -54,8 +55,14 @@ public static class AgentAdDcValidator
         var enabled=policy is not null ? policy["channels"]!.AsObject() : context.ContainsKey("channels") ? context["channels"]!.AsObject() : new JsonObject { ["Security"]=true,["System"]=true,["Directory Service"]=true };
         var generations=policy is not null ? policy["channel_generations"]!.AsObject() : context.ContainsKey("channel_generations") ? context["channel_generations"]!.AsObject() : new JsonObject();
         var reportedChannels=context["channels"] as JsonObject;
-        bool legacyChannels=reportedChannels is not null && reportedChannels.Count==3 && Channels.Take(3).All(reportedChannels.ContainsKey);
-        var channelOrder = legacyChannels || reportedChannels is null && enabled.Count==3 && Channels.Take(3).All(enabled.ContainsKey) ? Channels[..3] : Channels;
+        bool legacyReport=reportedChannels is not null && reportedChannels.Count==OriginalChannels.Length && OriginalChannels.All(reportedChannels.ContainsKey);
+        bool legacyPolicy=enabled.Count==OriginalChannels.Length && OriginalChannels.All(enabled.ContainsKey);
+        var channelOrder = legacyReport || reportedChannels is null && legacyPolicy ? OriginalChannels : Channels;
+        if(!history && reportedChannels is not null && !legacyReport && legacyPolicy) {
+            // A live packet can preserve the full cursor under a three-channel assignment.
+            enabled=enabled.DeepClone().AsObject();
+            foreach(string extra in Channels.Skip(OriginalChannels.Length)) enabled[extra]=false;
+        }
         Require(Integer(before["next"])<channelOrder.Length && Integer(after["next"])<channelOrder.Length
             && old.All(p=>channelOrder.Contains(p.Key)) && current.All(p=>channelOrder.Contains(p.Key)));
         var active=channelOrder.Where(ch=>enabled.ContainsKey(ch) && Truthy(enabled[ch]) && !(history && old[ch] is JsonObject p && p["complete"] is JsonValue complete && complete.GetValue<bool>() && Equal(p["generation"],generations.ContainsKey(ch)?generations[ch]:JsonValue.Create(e.SourceInstanceId)))).ToHashSet();
@@ -75,9 +82,9 @@ public static class AgentAdDcValidator
             // missing defaults exactly as AdDcConfig does, then compare every
             // policy value. An explicit denial or generation still must match.
             var claimedChannels=reportedChannels?.DeepClone().AsObject();
-            if(legacyChannels && enabled.Count==Channels.Length)
-                foreach(string extra in Channels.Skip(3)) claimedChannels![extra]=true;
-            Require((!context.ContainsKey("channels")||Equal(claimedChannels,policy["channels"])) && (!context.ContainsKey("channel_generations")||Equal(context["channel_generations"],policy["channel_generations"])));
+            if(legacyReport && enabled.Count==Channels.Length)
+                foreach(string extra in Channels.Skip(OriginalChannels.Length)) claimedChannels![extra]=true;
+            Require((!context.ContainsKey("channels")||Equal(claimedChannels,enabled)) && (!context.ContainsKey("channel_generations")||Equal(context["channel_generations"],policy["channel_generations"])));
             if(history) Require(Equal(bounds["before_utc"],policy["history_before_utc"]));
             if(oldBounds.Count==0 && bounds["since_utc"] is not null) { var depth=policy["initial_read_hours"]; Require(JsonRead.TryInteger(depth,out var hours) && AgentAdDcUtc.Parse(Text(bounds["since_utc"]))==AgentAdDcUtc.Parse(Text(header["observed_at_utc"])).AddHours(-(double)hours)); }
         }
