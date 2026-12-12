@@ -26,6 +26,80 @@ namespace Sli.Server.Tests.Agents;
 
 public class AgentEnrollmentTests
 {
+    [Theory]
+    [InlineData("disabled")]
+    [InlineData("removed")]
+    [InlineData("active")]
+    [InlineData("active_other_host")]
+    public async Task Same_package_reinstalls_dc_only_after_disable_or_removal(string scenario)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture(nativeEmptyDomain: true);
+        await fixture.StartAsync(ct);
+        await using var db = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await db.OpenAsync(ct);
+        await using var tx = await db.BeginTransactionAsync(ct);
+        using var rootKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var root = CaRequest("CN=test root", rootKey, 1).CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(2));
+        using var issuerKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var issuer = CaRequest("CN=test issuer", issuerKey, 0).Create(root, DateTimeOffset.UtcNow.AddHours(-1), DateTimeOffset.UtcNow.AddYears(1), RandomNumberGenerator.GetBytes(16));
+        using var ca = new AgentIssuingCa(new X509Certificate2(root), issuer.CopyWithPrivateKey(issuerKey));
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?> { ["Sli:CollectionProfile"]="beta" }).Build();
+        var service = new AgentEnrollmentService(ca, new AgentIdentityService(ca), config);
+        string token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        await using var grant = new NpgsqlCommand("""
+            insert into sli_agent_console_tokens(id,token_hash,created_at,installer)
+            values(gen_random_uuid(),@hash,clock_timestamp(),'{}'::jsonb)
+            """, db, tx);
+        grant.Parameters.AddWithValue("hash", Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.ASCII.GetBytes(token))));
+        await grant.ExecuteNonQueryAsync(ct);
+
+        async Task<Guid> Enroll(Guid host)
+        {
+            using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var result = await service.EnrollAsync(db, tx, new JsonObject {
+                ["token"]=token, ["reported_hostname"]="dc.example.test", ["machine_role"]="domain_controller",
+                ["domain_dns"]="example.test", ["forest_dns"]="example.test", ["domain_sid"]="S-1-5-21-100000001-200000002-300000003",
+                ["csr_pem"]=new CertificateRequest($"CN={host}", key, HashAlgorithmName.SHA256).CreateSigningRequestPem()
+            }, ct);
+            return Guid.Parse(result["agent_id"]!.GetValue<string>());
+        }
+
+        var originalHost = Guid.NewGuid();
+        var first = await Enroll(originalHost);
+        var audit = new AgentControlAudit();
+        var management = new AgentManagementService(audit);
+        if (scenario == "removed")
+            await new AgentLifecycleService(management, audit).RequestRemovalAsync(db, tx,
+                JsonSerializer.SerializeToElement(new { operation_id = Guid.NewGuid(), agent_ids = new[] { first } }), "synthetic", ct);
+        else if (scenario == "disabled")
+            await management.RevokeAsync(db, tx, JsonSerializer.SerializeToElement(new { agent_id = first }), "synthetic", true, ct);
+        else
+        {
+            var error = await Assert.ThrowsAsync<AgentCertificateException>(() => Enroll(scenario == "active" ? originalHost : Guid.NewGuid()));
+            Assert.Equal("enrollment_token_rejected", error.Code);
+            return;
+        }
+
+        var next = await Enroll(Guid.NewGuid());
+        Assert.NotEqual(first, next);
+        await using var check = new NpgsqlCommand("""
+            select a.status, (select status from sli_agents where id=@old),
+                exists(select 1 from sli_agent_audit where target=@new::text and action='issue' and details->>'previous_agent_id'=@old::text),
+                array(select module_id from sli_agent_snapshot_bindings where agent_id=@new and enabled)
+            from sli_agents a where a.id=@new
+            """, db, tx);
+        check.Parameters.AddWithValue("old", first);
+        check.Parameters.AddWithValue("new", next);
+        await using var row = await check.ExecuteReaderAsync(ct);
+        Assert.True(await row.ReadAsync(ct));
+        Assert.Equal("active", row.GetString(0));
+        Assert.Equal("disabled", row.GetString(1));
+        Assert.True(row.GetBoolean(2));
+        Assert.Contains("sli.ad-snapshot", row.GetFieldValue<string[]>(3));
+        Assert.Contains("sli.gpo-snapshot", row.GetFieldValue<string[]>(3));
+    }
+
     [Fact]
     public async Task DcEnrollmentAuditsActiveCollectorsAndReclaimsInactiveSnapshotBindings()
     {
