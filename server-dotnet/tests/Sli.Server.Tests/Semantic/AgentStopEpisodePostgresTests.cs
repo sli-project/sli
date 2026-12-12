@@ -1,5 +1,9 @@
 using System.Text.Json.Nodes;
 using Npgsql;
+using Sli.Server.Agents;
+using Sli.Server.Agents.ClientControl;
+using Sli.Server.Agents.Control;
+using Sli.Server.Agents.Updates;
 using Sli.Server.Semantic;
 using Sli.Server.Semantic.Detections;
 using Sli.Server.Semantic.Password;
@@ -11,6 +15,159 @@ namespace Sli.Server.Tests.Semantic;
 
 public sealed class AgentStopEpisodePostgresTests
 {
+    [Fact]
+    public async Task Database_at_predecessor_accepts_agent_update_correlation_and_rollback()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const int updateCorrelationVersion = 579;
+        int predecessor = MigrationDirectory.Read().Last(row => row.Version < updateCorrelationVersion).Version;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: predecessor);
+        string migration = MigrationDirectory.Read(updateCorrelationVersion).Single(row => row.Version == updateCorrelationVersion).Path;
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await using var version = new NpgsqlCommand("select max(version) from public.schema_migrations", owner);
+        Assert.Equal(predecessor, await version.ExecuteScalarAsync(ct));
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        Assert.Equal(updateCorrelationVersion, await version.ExecuteScalarAsync(ct));
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        Assert.Equal(predecessor, await version.ExecuteScalarAsync(ct));
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        Assert.Equal(updateCorrelationVersion, await version.ExecuteScalarAsync(ct));
+        await using var grants = new NpgsqlCommand("""
+            select
+                has_function_privilege('adlog_semantic_worker',
+                    'public.read_t109_agent_update_stops579(jsonb,timestamptz[])','EXECUTE')
+                and not has_table_privilege('adlog_semantic_worker','public.sli_agent_update_offers','SELECT')
+                and not has_function_privilege('adlog_user',
+                    'public.read_t109_agent_update_stops579(jsonb,timestamptz[])','EXECUTE')
+            """, owner);
+        Assert.Equal(true, await grants.ExecuteScalarAsync(ct));
+    }
+
+    [Theory]
+    [InlineData("updated", "SLI Agent .NET", 7036, false)]
+    [InlineData("unoffered", "SLIAgentNet", 7036, true)]
+    [InlineData("missing", "SLIAgentNet", 7036, true)]
+    [InlineData("wrong_version", "SLIAgentNet", 7036, true)]
+    [InlineData("rejected", "SLIAgentNet", 7036, true)]
+    [InlineData("offered_later", "SLIAgentNet", 7036, true)]
+    [InlineData("reported_earlier", "SLIAgentNet", 7036, true)]
+    [InlineData("different_agent", "SLIAgentNet", 7036, true)]
+    [InlineData("updated", "OtherService", 7036, false)]
+    [InlineData("updated", "SLIAgent", 7036, true)]
+    [InlineData("updated", "SLIAgentNet", 7040, true)]
+    public async Task Offered_update_explains_only_its_own_confirmed_service_stop(
+        string outcome, string service, int eventKind, bool opens)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var at = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()).AddMinutes(-7);
+        var agent = ShortEventAdmissionPostgresTests.Agent;
+        var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [eventKind],
+            eventChannel: "System", nativeTimestamps: [SemanticJson.Stamp(at)],
+            nativeFields: new Dictionary<string, string> { ["ServiceName"] = service, ["State"] = "stopped", ["StartType"] = "disabled" });
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+        await PostCollectionPostgres.Sql(owner, """
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
+                values(gen_random_uuid(),1,1,'telegram',true);
+            """, ct);
+        await using var runtime = PasswordProducerRuntime.Create(
+            name => name == "ADLOG_SEMANTIC_WORKER_DSN" ? fixture.Dsn("sli_semantic_login") : null,
+            _ => throw new InvalidOperationException());
+        await using var worker = await runtime.OpenAsync(ct);
+        var production = new SemanticProduction(runtime, SemanticRuntimeSettings.Read(_ => null), SemanticRuntimeSettings.FindingsMode, 16);
+        var audit = new AgentControlAudit();
+        var identity = new AgentIdentity(agent, agent, new string('c', 64), "active");
+        if (outcome == "different_agent")
+        {
+            var other = Guid.NewGuid();
+            await using var register = new NpgsqlCommand("""
+                insert into sli_agents(id,host_id,key_fingerprint,registration_host_name)
+                values($1,$1,repeat('d',64),'other.example.test')
+                """, owner);
+            register.Parameters.AddWithValue(other);
+            await register.ExecuteNonQueryAsync(ct);
+            identity = new AgentIdentity(other, other, new string('d', 64), "active");
+        }
+        await using var sourceDb = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await sourceDb.OpenAsync(ct);
+        string hash = new('d', 64);
+        if (outcome != "unoffered")
+        {
+            await using var package = new NpgsqlCommand("""
+                insert into sli_agent_update_packages(sha256,version,manifest,archive)
+                    values(@hash,'1.2.3','{"component":"agent","package_id":"sli.agent","format":"msi"}','\x01');
+                insert into sli_agent_update_policy(agent_id,package_sha256) values(@agent,@hash);
+                """, owner);
+            package.Parameters.AddWithValue("hash", hash);
+            package.Parameters.AddWithValue("agent", identity.Id);
+            await package.ExecuteNonQueryAsync(ct);
+            await using (var tx = await sourceDb.BeginTransactionAsync(ct))
+            {
+                await AgentClientControlService.LockUpdateWavesAsync(sourceDb, tx, ct);
+                var client = new AgentClientControlService(audit, TimeProvider.System);
+                Assert.Equal(hash, (await client.CheckInAsync(sourceDb, tx, identity, ct))["agent_update"]?["sha256"]?.GetValue<string>());
+                await tx.CommitAsync(ct);
+            }
+            await using var offer = new NpgsqlCommand("update sli_agent_update_offers set offered_at=$1", owner);
+            offer.Parameters.AddWithValue(at.AddSeconds(outcome == "offered_later" ? 1 : -10));
+            Assert.Equal(1, await offer.ExecuteNonQueryAsync(ct));
+        }
+
+        if (eventKind == 7036 && (service is "SLIAgentNet" or "SLI Agent .NET") &&
+            outcome is not ("unoffered" or "offered_later" or "different_agent"))
+        {
+            Assert.Equal(0, await Run(at.AddSeconds(20)));
+            Assert.Equal(0, (await production.ProcessRisk(worker, ct, backlogOnly: true)).Number("published"));
+        }
+
+        if (outcome is not ("unoffered" or "missing"))
+        {
+            await using var tx = await sourceDb.BeginTransactionAsync(ct);
+            await new AgentUpdateService(audit).ReportAsync(sourceDb, tx, identity, new JsonObject
+            {
+                ["sha256"] = hash,
+                ["status"] = outcome == "rejected" ? "rejected" : "updated",
+                ["reason"] = outcome == "rejected" ? "agent_update_start_failed" : null,
+                ["version"] = outcome is "wrong_version" or "rejected" ? "1.2.2" : "1.2.3"
+            }, ct);
+            await tx.CommitAsync(ct);
+            if (outcome == "reported_earlier")
+            {
+                await using var report = new NpgsqlCommand("update sli_agent_update_offers set reported_at=$1", owner);
+                report.Parameters.AddWithValue(at.AddSeconds(-1));
+                Assert.Equal(1, await report.ExecuteNonQueryAsync(ct));
+            }
+        }
+
+        Assert.Equal(opens ? 1 : 0, await Run(outcome == "missing" ? at.AddMinutes(6) : at.AddSeconds(21)));
+        Assert.Equal(opens ? 1 : 0, (await production.ProcessRisk(worker, ct, backlogOnly: true)).Number("published"));
+        Assert.Equal(0, await Run(DateTimeOffset.UtcNow));
+        await using var result = new NpgsqlCommand("""
+            select count(*), min(first_seen_utc::timestamptz),
+                (select count(*) from notification_outbox where channel='telegram')
+            from findings where rule_code='semantic.qw.agent-tamper'
+            """, owner);
+        await using var read = await result.ExecuteReaderAsync(ct);
+        Assert.True(await read.ReadAsync(ct));
+        Assert.Equal(opens ? 1L : 0L, read.GetInt64(0));
+        if (opens) Assert.Equal(at, read.GetFieldValue<DateTimeOffset>(1));
+        Assert.Equal(opens ? 1L : 0L, read.GetInt64(2));
+
+        async Task<int> Run(DateTimeOffset now)
+        {
+            await using var tx = await worker.BeginTransactionAsync(ct);
+            var sql = new DetectionSql(worker, tx);
+            var sources = await sql.Rows("select source from public.t109_detection_sources()", ct);
+            var source = Assert.Single(sources)["source"]!.AsObject();
+            int jobs = await DetectionProducer.RunPrecursors(sql, source, now, ct);
+            await tx.CommitAsync(ct);
+            return jobs;
+        }
+    }
+
     [Theory]
     [InlineData(1, true, false)]
     [InlineData(720, false, false)]

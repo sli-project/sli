@@ -62,7 +62,10 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         if (AgentEnrollmentService.CollectionProfile(configuration) == "beta" &&
             await AgentEnrollmentService.NeedsDcIdentityAsync(db, tx, identity.Id, ct))
             result["dc_identity_required"] = true;
-        result["agent_update"]=await ShippedAgentUpdate.OfferAsync(db,tx,agent,identity,audit,ct);
+        var update=await ShippedAgentUpdate.OfferAsync(db,tx,agent,identity,audit,ct);
+        if (update?["format"]?.GetValue<string>() == "msi")
+            await AgentUpdateService.RecordOfferAsync(db, tx, identity.Id, update["sha256"]!.GetValue<string>(), ct);
+        result["agent_update"]=update;
         return result;
     }
     public async Task<JsonObject> ReportAsync(NpgsqlConnection db,NpgsqlTransaction tx,AgentIdentity identity,JsonNode? body,CancellationToken ct)

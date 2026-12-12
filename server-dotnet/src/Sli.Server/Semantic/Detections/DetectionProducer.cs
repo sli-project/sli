@@ -458,6 +458,7 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
     {
         var scope=PasswordScope.Read(source["scope"]);var policies=await sql.Rows("select public.read_t109_policy() as policy",ct);var policy=PrecursorPolicy.Read(policies.Single()["policy"]);var rows=await sql.Rows("select * from public.read_t109_native(@scope::jsonb)",ct,("scope",scope.Document));D.Require(rows.Count<=10000&&rows.Sum(r=>(long)CanonicalJson.Length(r))<=16777216,"t109_source_window_truncated");
         IReadOnlyList<JsonObject> signals;
+        var pendingStops = new HashSet<string>(StringComparer.Ordinal);
         if(scope.PluginId=="sli.file-audit"){
             var exclusions=(source["config"]?["service_account_exclusions"]?.AsArray()??[]).Select(n=>n!.GetValue<string>());policy=policy with{BackupSids=(policy.BackupSids??[]).Concat(exclusions).Distinct().Order(StringComparer.Ordinal).ToArray()};policy.Validate();var context=new List<JsonObject>();
             if(rows.Count>0){var start=rows.Min(r=>D.Time(r["occurred_at_utc"]));var end=rows.Max(r=>D.Time(r["occurred_at_utc"]));int padding=Math.Max(policy.FastSeconds,policy.ReadSeconds);var ranges=end-start+TimeSpan.FromSeconds(2*padding)>TimeSpan.FromDays(2)?new[]{(start.AddSeconds(-padding),start.AddSeconds(padding)),(end.AddSeconds(-padding),end.AddSeconds(padding))}:new[]{(start.AddSeconds(-padding),end.AddSeconds(padding))};
@@ -466,14 +467,49 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
             signals=AttackPrecursors.DetectFiles(FileRows(scope,context.Take(10000).Concat(rows),D.Text(source["host_name"])),now,policy);if(context.Count>10000)foreach(var s in signals)s["quality"]="degraded";
         }else{
             string instance=D.Text(source["instance_name"]);var services=AttackPrecursors.AgentServices.Concat(new[]{instance==""?"sliagent":"sli-agent-"+instance.ToLowerInvariant(),instance==""?"sli agent":"sli agent ("+instance+")"});
-            signals=AttackPrecursors.DetectEvents(DetectionNative.ParseEvents(scope,rows),now,policy,services);var healthRows=await sql.Rows("select public.read_t109_agent_health(@scope::jsonb) as context",ct,("scope",scope.Document));var context=healthRows.Single()["context"];
+            var healthRows=await sql.Rows("select public.read_t109_agent_health(@scope::jsonb) as context",ct,("scope",scope.Document));var context=healthRows.Single()["context"];
+            var native = await ExcludeAgentUpdateStops(sql, scope, DetectionNative.ParseEvents(scope, rows),
+                now, policy, context?["agent"]?["collection_policy"], pendingStops, ct);
+            signals=AttackPrecursors.DetectEvents(native,now,policy,services);
             if(context is JsonObject healthContext){var health=DetectionHealth.Project(healthContext,now);var recent=await sql.Rows("select signal_id from public.read_t109_recent_threats(@scope::jsonb)",ct,("scope",scope.Document));var threats=signals.ToList();foreach(var r in recent){var stored=await sql.Rows("select document_json from public.semantic_qw_signals where signal_id=@id",ct,("id",D.Text(r["signal_id"])));if(stored.Count==1){var s=stored[0]["document_json"]!.AsObject();D.Require(DetectionSignal.Id(s)==D.Text(r["signal_id"]),"t109_signal_conflict");AttackPrecursors.Validate(s);threats.Add(s);}}
                 signals=signals.Concat(threats.Select(t=>AttackPrecursors.SilenceSignal(t,health,now)).OfType<JsonObject>()).ToArray();
             }
         }
         int jobs=0;foreach(var original in signals){var item=await BindEpisode(sql,original,ct);if(await Admit(sql,AttackPrecursors.PolicyDefinition(item),ct)){await VerifyPrecursors(sql,item,source,now,ct);jobs+=await Enqueue(sql,item,ct);}}
         string kind=scope.PluginId=="sli.file-audit"?"file_audit_observation":scope.PluginId=="sli.workstations"?"workstation_observation":"core_event";
-        foreach(var id in rows.Select(r=>D.Text(r["native_id"])).Distinct().Order(StringComparer.Ordinal))await sql.Execute("insert into public.semantic_t109_seen(source_key,native_id,scope_json,storage_kind) values(@key,@native,@scope::jsonb,@kind) on conflict do nothing",ct,("key",D.Hash(scope.Document)),("native",id),("scope",scope.Document),("kind",kind));return jobs;
+        foreach(var id in rows.Select(r=>D.Text(r["native_id"])).Distinct().Where(id=>!pendingStops.Contains(id)).Order(StringComparer.Ordinal))await sql.Execute("insert into public.semantic_t109_seen(source_key,native_id,scope_json,storage_kind) values(@key,@native,@scope::jsonb,@kind) on conflict do nothing",ct,("key",D.Hash(scope.Document)),("native",id),("scope",scope.Document),("kind",kind));return jobs;
+    }
+
+    private static async Task<IReadOnlyList<DetectionRow>> ExcludeAgentUpdateStops(IDetectionSql sql, PasswordScope scope,
+        IReadOnlyList<DetectionRow> rows, DateTimeOffset now, PrecursorPolicy policy, JsonNode? collection,
+        HashSet<string> pending, CancellationToken ct)
+    {
+        // The shipped MSI stops SLIAgentNet. Other service aliases, commands,
+        // uninstalls and start-type changes keep their original rule behavior.
+        string[] msiServices = ["sliagentnet", "sli agent .net"];
+        var stops = rows.Where(row => row.EventId == 7036 && row.Channel == "System" &&
+            row.Provider == "Service Control Manager" && row.At <= now &&
+            AttackPrecursors.EventReason(row, policy, msiServices)?.Rule == "qw.agent-tamper").ToArray();
+        if (stops.Length == 0) return rows;
+
+        var outcomes = (await sql.Rows("select * from public.read_t109_agent_update_stops579(@scope::jsonb,@stops)",
+            ct, ("scope", scope.Document), ("stops", stops.Select(row => row.At).Distinct().ToArray())))
+            .ToDictionary(row => D.Time(row["stop_at"]), row => row["installed"]?.GetValue<bool>());
+        var excluded = new HashSet<string>(StringComparer.Ordinal);
+        var grace = TimeSpan.FromSeconds(DetectionHealth.ContactGraceSeconds(collection));
+        foreach (var stop in stops)
+        {
+            if (!outcomes.TryGetValue(stop.At, out var installed)) continue;
+            if (installed == true) excluded.Add(stop.Ref.NativeId);
+            // Without a result, wait only while a missing return is within
+            // the existing agent contact tolerance. Leave the native row unseen.
+            if (installed is null && now - stop.At <= grace)
+            {
+                excluded.Add(stop.Ref.NativeId);
+                pending.Add(stop.Ref.NativeId);
+            }
+        }
+        return rows.Where(row => !excluded.Contains(row.Ref.NativeId)).ToArray();
     }
     internal static async Task<JsonObject> BindEpisode(IDetectionSql sql,JsonObject original,CancellationToken ct)
     {
