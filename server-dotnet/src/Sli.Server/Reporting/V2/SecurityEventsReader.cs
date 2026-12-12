@@ -111,7 +111,7 @@ public sealed class SecurityEventsReader(IAdReportStore store, ISemanticDatabase
             : states.Contains("partial") || states.Contains("not_collected") && !states.All(s => s == "not_collected") ? "partial"
             : states.Contains("stale") ? "stale" : states.All(s => s == "not_collected") ? "not_collected" : page.Length > 0 ? "ok" : "empty";
         var coverage = renderedSources[0]["coverage"]!.AsObject().Copy();
-        foreach (string key in new[] { "missing_sources", "missing_domains", "domains", "source_issues" })
+        foreach (string key in new[] { "missing_sources", "missing_domains", "domains", "source_issues", "security_collection" })
         {
             var values = renderedSources.SelectMany(s => s["coverage"]?[key] as JsonArray ?? []).DistinctBy(n => n?.ToJsonString()).ToArray();
             if (values.Length > 0) coverage[key] = new JsonArray(values.Select(n => n?.DeepClone()).ToArray());

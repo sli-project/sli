@@ -109,17 +109,38 @@ public class AdDcModuleTests
     }
 
     [Fact]
-    public void NarrowingChannelsAfterDirectoryServiceContinuesWithSecurity()
+    public void ThreeChannelPolicyWrapsAfterDirectoryService()
+    {
+        var source = new ScriptedSource { Script = new JsonObject { ["mode"] = "ok", ["rows"] = new JsonArray() } };
+        var channels = new JsonObject { ["Security"] = true, ["System"] = true, ["Directory Service"] = true };
+        var module = Module(source, new JsonObject { ["channels"] = channels });
+
+        var security = module.Collect(null, Helpers.Now).Sample!;
+        var system = module.Collect(new CapturedPosition(security.Generation, security.CursorAfter), Helpers.Now).Sample!;
+        var directory = module.Collect(new CapturedPosition(system.Generation, system.CursorAfter), Helpers.Now).Sample!;
+
+        Assert.Equal(new[] { "Security", "System", "Directory Service" }, source.Calls.Select(call => call.Channel));
+        Assert.Equal(0, DcCursor.Parse(directory.CursorAfter).Next);
+        Assert.True(JsonNode.DeepEquals(channels, directory.Payload["context"]!["ad_dc"]!["channels"]));
+    }
+
+    [Theory]
+    [InlineData("Directory Service")]
+    [InlineData("DNS Server")]
+    public void NarrowingChannelsPreservesTheSavedCursorAndContinuesWithSecurity(string previousChannel)
     {
         var source = new ScriptedSource { Script = new JsonObject { ["mode"] = "ok", ["rows"] = new JsonArray() } };
         var extended = Module(source, new JsonObject { ["channels"] = new JsonObject() });
-        var last = extended.Collect(null, Helpers.Now, "Directory Service").Sample!;
+        var last = extended.Collect(null, Helpers.Now, previousChannel).Sample!;
         source.Calls.Clear();
 
         var next = Module(source).Collect(new CapturedPosition(last.Generation, last.CursorAfter), Helpers.Now).Sample!;
 
         Assert.Equal("Security", Assert.Single(source.Calls).Channel);
         Assert.Equal(last.CursorAfter, next.CursorBefore);
+        var saved = DcCursor.Parse(last.CursorAfter);
+        Assert.Equal(saved.Progress[previousChannel], DcCursor.Parse(next.CursorAfter).Progress[previousChannel]);
+        Assert.False(next.Payload["context"]!["ad_dc"]!["channels"]!["DNS Server"]!.GetValue<bool>());
     }
 
     [Theory]

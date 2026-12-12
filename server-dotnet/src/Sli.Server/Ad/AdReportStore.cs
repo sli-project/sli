@@ -1,6 +1,7 @@
 using System.Data;
 using System.Text.Json.Nodes;
 using Npgsql;
+using Sli.Server.Entities;
 using Sli.Server.Infrastructure;
 using Sli.Server.Storage.EventReports;
 using static Sli.Server.Ad.AdJson;
@@ -55,34 +56,41 @@ public sealed class AdReportStore(IPostgresConnectionFactory connections,IEventR
         return rows[0]["present"]!.GetValue<bool>();
     }
 
+    const string RegisteredServerId = """
+        coalesce(
+            (select details->>'server_id' from public.sli_agent_audit
+             where target=agent.id::text and action='issue' order by id desc limit 1),
+            (select details->>'server_id' from public.sli_agent_audit
+             where target=agent.id::text and action='module_assign' and actor='system:agent-registration'
+               and details->>'module_id'='sli.windows.ad-dc' and details->>'source'='agent_reported'
+             order by id desc limit 1))
+        """;
+    const string RegisteredDc = """
+        server.role='domain_controller' and server.is_active and coalesce(
+            server.id::text=registration.server_id,
+            lower(registration.source_name) in (lower(server.hostname),lower(server.fqdn))
+            or strpos(registration.source_name,'.')=0
+               and lower(registration.source_name)=split_part(lower(coalesce(nullif(server.fqdn,''),server.hostname)),'.',1)
+            or strpos(coalesce(nullif(server.fqdn,''),server.hostname),'.')=0
+               and lower(server.hostname)=split_part(lower(registration.source_name),'.',1))
+        """;
+
     internal static async Task<bool> SecurityStreamDelivering(NpgsqlConnection db, long domain, CancellationToken ct)
     {
         // Resolve the registered DC before checking its domain. An ambiguous
         // short hostname must not count as delivery for either domain.
-        var rows = await AdJson.ReadAsync(db, """
+        var rows = await AdJson.ReadAsync(db, $"""
             select exists (
                 select 1
                 from public.sli_agent_module_bindings binding
                 join public.sli_agents agent on agent.id=binding.agent_id
                 cross join lateral jsonb_array_elements(agent.assigned_modules) assignment
                 cross join lateral (
-                    select coalesce(
-                        (select details->>'server_id' from public.sli_agent_audit
-                         where target=agent.id::text and action='issue' order by id desc limit 1),
-                        (select details->>'server_id' from public.sli_agent_audit
-                         where target=agent.id::text and action='module_assign' and actor='system:agent-registration'
-                           and details->>'module_id'='sli.windows.ad-dc' and details->>'source'='agent_reported'
-                         order by id desc limit 1)) as server_id
+                    select binding.source_name, {RegisteredServerId} as server_id
                 ) registration
                 cross join lateral (
                     select min(server.domain_id) as domain_id from public.servers server
-                    where server.role='domain_controller' and server.is_active and coalesce(
-                        server.id::text=registration.server_id,
-                        lower(binding.source_name) in (lower(server.hostname),lower(server.fqdn))
-                        or strpos(binding.source_name,'.')=0
-                           and lower(binding.source_name)=split_part(lower(coalesce(nullif(server.fqdn,''),server.hostname)),'.',1)
-                        or strpos(coalesce(nullif(server.fqdn,''),server.hostname),'.')=0
-                           and lower(server.hostname)=split_part(lower(binding.source_name),'.',1))
+                    where {RegisteredDc}
                     having count(*)=1
                 ) dc
                 cross join lateral (
@@ -97,9 +105,9 @@ public sealed class AdReportStore(IPostgresConnectionFactory connections,IEventR
                   and agent.status='active' and not agent.rights_probe ? 'identity_conflict'
                   and coalesce(agent.collection_policy->>'state','active')='active'
                   and assignment->>'module_id'=binding.module_id and assignment->'enabled'='true'::jsonb
-                  and coalesce(assignment#>>'{config,policy_revision}','1')=binding.policy_revision
-                  and assignment#>'{config,paused}' is distinct from 'true'::jsonb
-                  and assignment#>'{config,channels,Security}' is distinct from 'false'::jsonb
+                  and coalesce(assignment->'config'->>'policy_revision','1')=binding.policy_revision
+                  and assignment->'config'->'paused' is distinct from 'true'::jsonb
+                  and assignment->'config'->'channels'->'Security' is distinct from 'false'::jsonb
                   and latest.collection_read_error is false
                   and latest.received_at between statement_timestamp() - make_interval(secs => greatest(900,
                       coalesce((agent.collection_policy->>'interval_seconds')::integer,60) * 3 * (
@@ -109,6 +117,64 @@ public sealed class AdReportStore(IPostgresConnectionFactory connections,IEventR
             ) as delivering
             """, ct, domain);
         return rows[0]["delivering"]!.GetValue<bool>();
+    }
+
+    internal static async Task<JsonObject> DomainChangesCollectionAsync(NpgsqlConnection db, long domain, IConfiguration? config, CancellationToken ct)
+    {
+        var registrations = await AdJson.ReadAsync(db, $"""
+            select distinct dc.id as server_id, dc.hostname
+            from public.sli_agents agent
+            left join public.sli_agent_module_bindings binding
+              on binding.agent_id=agent.id and binding.module_id='sli.windows.ad-dc'
+            cross join lateral (
+                select coalesce(binding.source_name, nullif(agent.registration_host_name,'')) as source_name,
+                       {RegisteredServerId} as server_id
+            ) registration
+            left join lateral (
+                select min(server.id) as id, min(server.hostname) as hostname, min(server.domain_id) as domain_id
+                from public.servers server
+                where {RegisteredDc}
+                having count(*)=1
+            ) dc on true
+            where agent.status in ('active','disabled') and (dc.domain_id=$1 or dc.id is null)
+              and (dc.id is not null or binding.agent_id is not null or registration.server_id is not null
+                   or agent.machine_role='domain_controller' or exists (
+                       select 1 from jsonb_array_elements(agent.assigned_modules) assignment
+                       where assignment->>'module_id' in ('sli.windows.ad-dc','sli.windows.ad-dc-history')))
+            order by dc.hostname, dc.id
+            """, ct, domain);
+        var controllers = registrations.Where(row => row["server_id"] is not null).ToArray();
+        if (controllers.Length > 0)
+        {
+            var ids = controllers.Select(row => row.Int("server_id")).ToArray();
+            var source = $"""
+                select event.server_id, event.last_seen_utc
+                from ({EntityShortSql.Source("$3::timestamptz")}) event
+                where event.domain_id=$1 and event.server_id=any($2) and event.channel='Security'
+                """;
+            var countedFailures = await AdJson.ReadAsync(db, "select to_regclass('public.failed_logon_counts') is not null as present", ct);
+            if (countedFailures[0]["present"]!.GetValue<bool>())
+                source += """
+
+                    union all
+                    select server_id, last_at from public.failed_logon_counts
+                    where domain_id=$1 and server_id=any($2)
+                    """;
+            var clocks = await AdJson.ReadAsync(db, $"""
+                select event.server_id, max(event.last_seen_utc) as last_security_event_utc
+                from ({source}) event
+                group by event.server_id
+                """, ct, domain, ids, EventReadService.ShortBoundary(config).UtcDateTime);
+            var lastEvents = clocks.ToDictionary(row => row.Int("server_id"));
+            foreach (var controller in controllers)
+            {
+                controller["last_security_event_utc"] = lastEvents.GetValueOrDefault(controller.Int("server_id"))?["last_security_event_utc"]?.DeepClone();
+                controller.Remove("server_id");
+            }
+        }
+        // An unresolved registration cannot prove absence in this domain.
+        bool? present = controllers.Length > 0 ? true : registrations.Count == 0 ? false : null;
+        return new JsonObject { ["agent_present"] = JsonValue.Create(present), ["controllers"] = Array(controllers) };
     }
 
     public async Task<JsonObject> ReadAsync(AdReportRequest request, bool sensitive, CancellationToken ct)

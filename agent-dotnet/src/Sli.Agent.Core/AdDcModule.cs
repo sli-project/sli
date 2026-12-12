@@ -28,9 +28,13 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
         var before = captured?.CursorAfter ?? Cursor.Start(DcCursor.Strategy);
         if (captured is not null && captured.Generation != hostId) throw new AgentException("agent_ad_dc_cursor_invalid");
         var state = DcCursor.Parse(before);
-        var order = DcCursor.Channels;
-        var enabled = Config.RotationChannels.Where(channel => Config.Channels[channel]).ToList();
+        var order = Config.RotationChannels;
+        var enabled = order.Where(channel => Config.Channels[channel]).ToList();
         if (enabled.Count == 0) return new CollectResult(null, null);
+
+        // Keep the policy's wire format unless the saved cursor needs the wider rotation.
+        if (state.Next >= order.Count || state.Progress.Keys.Any(channel => !Config.Channels.ContainsKey(channel)))
+            order = DcCursor.Channels;
 
         var count = order.Count;
         var index = Enumerable.Range(0, count).Select(offset => (state.Next + offset) % count)
@@ -142,7 +146,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
         var catchUp = readError is null && (payloadFull || batch.Rows.Count == Config.BatchSize) ? channel : null;
         var after = state.ToCursor();
 
-        // The cursor retains the full rotation even when the policy omits the later channels.
+        // Any extra channels needed to represent the saved cursor remain disabled.
         var settings = Config.ToJson();
         var reportedChannels = settings["channels"]!.AsObject();
         foreach (var name in order) reportedChannels.TryAdd(name, false);
