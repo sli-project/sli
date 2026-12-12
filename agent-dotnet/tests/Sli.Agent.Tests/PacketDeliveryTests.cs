@@ -179,6 +179,38 @@ public sealed class PacketDeliveryTests : IDisposable
         Assert.True((await new PacketDelivery(_queue, server, signer).DeliverOnceAsync()).Success);
     }
 
+    [Theory]
+    [InlineData(SnapshotPolicy.Ad)]
+    [InlineData(SnapshotPolicy.Gpo)]
+    public async Task PermanentSnapshotExpiryReleasesNextPacketWhileTransientFailureRetries(string module)
+    {
+        var signer = Helpers.Signer(_key);
+        var head = Capture("", "1", module);
+        var next = Capture("1", "2", module);
+        var events = Capture("", "1", "sli.windows-eventlog");
+        var server = new FakeServer { Override = (packet, _) =>
+        {
+            if (packet.Envelope.PacketId != head.Envelope.PacketId) return null;
+            var retry = Helpers.ExpiredReceipt(packet);
+            retry["status"] = "retry_later";
+            return retry;
+        } };
+        var delivery = new PacketDelivery(_queue, server, signer);
+        Assert.False((await delivery.DeliverOnceAsync()).Success);
+        Assert.Contains((events.Envelope.ModuleId, 1L), server.Posted);
+        Assert.DoesNotContain((module, 2L), server.Posted);
+        server.Override = (packet, _) =>
+        {
+            if (packet.Envelope.PacketId == head.Envelope.PacketId) return Helpers.ExpiredReceipt(packet);
+            Assert.Equal(next.Envelope.PacketId, packet.Envelope.PacketId);
+            Assert.Equal("gap", PacketVerifier.Verify(packet.ToJson(), _key).ContinuityState);
+            return null;
+        };
+        Assert.True((await delivery.DeliverOnceAsync()).Success);
+        Assert.Contains((module, 2L), server.Posted);
+        Assert.Empty(_queue.Pending());
+    }
+
     private readonly string _directory = Helpers.TempDirectory();
     private readonly System.Security.Cryptography.ECDsa _key = Helpers.NewKey();
     private readonly FilePacketQueue _queue;
