@@ -69,6 +69,19 @@ internal static class ShippedAgentUpdate
                 JsonSerializer.Serialize(new { component = "agent", package_id = "sli.agent", format = "msi", version, sha256 = hash }));
             if (await add.ExecuteNonQueryAsync(ct) != 0)
                 await audit.AppendAsync(db, tx, "update_upload", Actor, hash!, new { version, format = "msi" }, ct);
+            else
+            {
+                await using var missing = new NpgsqlCommand("select archive is null from sli_agent_update_packages where sha256=@hash", db, tx);
+                missing.Parameters.AddWithValue("hash", hash!);
+                if (await missing.ExecuteScalarAsync(ct) is true)
+                {
+                    await using var restore = new NpgsqlCommand("select public.restore_agent_update_package_archive583(@hash,@archive)", db, tx);
+                    restore.Parameters.AddWithValue("hash", hash!);
+                    restore.Parameters.AddWithValue("archive", archive);
+                    if (await restore.ExecuteScalarAsync(ct) is true)
+                        await audit.AppendAsync(db, tx, "update_upload", Actor, hash!, new { version, format = "msi" }, ct);
+                }
+            }
         }
         await using var wave = new NpgsqlCommand("""
             insert into sli_agent_update_waves(id,package_sha256,version,batch_size,error_threshold,created_by)
@@ -107,6 +120,14 @@ internal static class ShippedAgentUpdate
         select.Parameters.AddWithValue("hash", hash!);
         select.Parameters.AddWithValue("actor", Actor);
         await select.ExecuteNonQueryAsync(ct);
+        await using var supersede = new NpgsqlCommand("""
+            update sli_agent_update_waves
+            set status='completed',finished_at=clock_timestamp()
+            where status='running' and created_by=@actor and package_sha256<>@hash
+            """, db, tx);
+        supersede.Parameters.AddWithValue("actor", Actor);
+        supersede.Parameters.AddWithValue("hash", hash!);
+        await supersede.ExecuteNonQueryAsync(ct);
         await tx.CommitAsync(ct);
     }
 
@@ -129,9 +150,10 @@ internal static class ShippedAgentUpdate
                     where a.target=@target and a.action='issue' order by a.id desc limit 1))
             from (select @agent as id) a
             left join sli_agent_update_policy manual on manual.agent_id=a.id
-            left join sli_agent_update_packages p on p.sha256=manual.package_sha256
+            left join sli_agent_update_packages p on p.sha256=manual.package_sha256 and p.archive is not null
             left join sli_agent_update_waves w on w.created_by=@actor and w.status='running'
                 and w.package_sha256=(select value from platform_settings where key='agents.shipped_update')
+                and exists(select 1 from sli_agent_update_packages wp where wp.sha256=w.package_sha256 and wp.archive is not null)
                 and exists(select 1 from platform_settings where key='agents.automatic_update' and value='automatic')
                 and manual.agent_id is null
                 and not exists(select 1 from sli_agent_update_wave_members m where m.agent_id=a.id and m.reserved)

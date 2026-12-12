@@ -29,7 +29,7 @@ public sealed class AgentUpdateService(IAgentControlAudit audit)
         string package=AgentUpdateInput.Digest(JsonValue.Create(value));
         await AgentClientControlService.LockUpdateWavesAsync(db,tx,ct);
         await using var command=new NpgsqlCommand("""
-            select coalesce(p.manifest->>'format'='msi',false),p.archive from sli_agent_update_packages p where p.sha256=@package and (
+            select coalesce(p.manifest->>'format'='msi',false),p.archive from sli_agent_update_packages p where p.sha256=@package and p.archive is not null and (
                 exists(select 1 from sli_agent_update_policy a where a.agent_id=@agent and a.package_sha256=p.sha256)
                 or (
                     exists(select 1 from sli_agent_update_wave_members m

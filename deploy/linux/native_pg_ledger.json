@@ -793,6 +793,8 @@
     "config/postgres_migrations/581_agent_update_agent_clock.sql": "4ada292dcd99d6caa6c94b41f3c2eaaf3a591c42f364ea61a7cce0fe40f82f92",
     "config/postgres_migrations/582_rollover_ignores_inactive_agents.rollback.sql": "7b595aac67fe4368d9403c09dba3a57056fc5b88a57ce5488e78c2f954358bf7",
     "config/postgres_migrations/582_rollover_ignores_inactive_agents.sql": "9338f2a429357f69cde31f26d14c97c73ceca84f2f174cae647eefe99fa8e7b9",
+    "config/postgres_migrations/583_qw_and_update_package_retention.rollback.sql": "bdb5e0b820ebb34b07e046350d85a20b2acf853a64d0050d6d93717a791ae71f",
+    "config/postgres_migrations/583_qw_and_update_package_retention.sql": "1755fc4b666e9b78eb2acef6b7dc1d6073ab5b51816daceac538789b9a60d6f5",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
