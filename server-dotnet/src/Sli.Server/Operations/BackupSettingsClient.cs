@@ -17,7 +17,8 @@ internal sealed record BackupMessage([property: JsonPropertyName("code")] string
 }
 internal sealed record BackupRun([property: JsonPropertyName("status")] string Status,
     [property: JsonPropertyName("started_at_utc")] DateTimeOffset? StartedAtUtc = null,
-    [property: JsonPropertyName("reason_code")] string? ReasonCode = null)
+    [property: JsonPropertyName("reason_code")] string? ReasonCode = null,
+    [property: JsonPropertyName("backup_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? BackupId = null)
 {
     [JsonPropertyName("message"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public BackupMessage? Message => ReasonCode is null ? null : BackupSettingsClient.MessageFor(ReasonCode);
@@ -173,6 +174,11 @@ internal sealed class BackupSettingsClient
         && date.Offset == TimeSpan.Zero && (value.GetString()!.EndsWith('Z') ||
             value.GetString()!.EndsWith("+00:00", StringComparison.Ordinal)) ? date : null;
 
+    private static string? ReadBackupId(JsonElement value) =>
+        value.ValueKind == JsonValueKind.String && value.GetString() is { } id &&
+        DateTime.TryParseExact(id, "yyyyMMdd'T'HHmmss'.'ffffff'Z'", CultureInfo.InvariantCulture,
+            DateTimeStyles.None, out _) ? id : null;
+
     private static string FailureReason(string? code) => code switch
     {
         "native_backup_hash_mismatch" or "native_backup_data_mismatch" or "native_backup_root_insufficient_space" or
@@ -192,6 +198,9 @@ internal sealed class BackupSettingsClient
                 UtcDate(run.GetProperty("started_at_utc")) is { } started => new("running", StartedAtUtc: started),
             "failed" when HasFields(run, "status", "reason_code") =>
                 new("failed", ReasonCode: FailureReason(run.GetProperty("reason_code").GetString())),
+            "failed" when HasFields(run, "status", "reason_code", "backup_id") &&
+                ReadBackupId(run.GetProperty("backup_id")) is { } id =>
+                new("failed", ReasonCode: FailureReason(run.GetProperty("reason_code").GetString()), BackupId: id),
             _ => null,
         };
     }
@@ -207,9 +216,7 @@ internal sealed class BackupSettingsClient
         {
             bool hasReason = HasFields(item, "backup_id", "finished_at_utc", "size_bytes", "status", "verified_at_utc", "reason_code");
             if (!(hasReason || HasFields(item, "backup_id", "finished_at_utc", "size_bytes", "status", "verified_at_utc")) ||
-                item.GetProperty("backup_id").GetString() is not { } id ||
-                !DateTime.TryParseExact(id, "yyyyMMdd'T'HHmmss'.'ffffff'Z'", CultureInfo.InvariantCulture,
-                    DateTimeStyles.None, out _) || !ids.Add(id) ||
+                ReadBackupId(item.GetProperty("backup_id")) is not { } id || !ids.Add(id) ||
                 UtcDate(item.GetProperty("finished_at_utc")) is not { } finished)
                 return null;
             var size = item.GetProperty("size_bytes");

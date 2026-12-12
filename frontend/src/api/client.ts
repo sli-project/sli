@@ -2150,7 +2150,7 @@ export type BackupSettingsUpdate = { enabled: boolean; path: string | null; revi
 export type BackupSettings = BackupSettingsUpdate & { storage_status: "unconfigured" | "ready" | "unavailable" };
 export type BackupSettingsResponse = Omit<BackupSettings, "revision"> & { revision: string | null };
 export type BackupRun = { status: "idle" } | { status: "running"; started_at_utc: string }
-  | { status: "failed"; reason_code: string; message: ApiMessage };
+  | { status: "failed"; reason_code: string; message: ApiMessage; backup_id?: string };
 export type BackupSet = {
   backup_id: string;
   finished_at_utc: string;

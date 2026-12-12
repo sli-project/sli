@@ -145,6 +145,23 @@ public sealed class BackupSettingsEndpointTests
         Assert.DoesNotContain("/private", json.ToJsonString());
     }
 
+    [Fact]
+    public async Task ListsTheArchiveIdForAFailedRunWithAReceipt()
+    {
+        await using var fixture = new Fixture
+        {
+            Reply = """
+            {"ok":true,"run":{"status":"failed","backup_id":"20261204T101200.000000Z","reason_code":"native_backup_failed"},
+             "items":[{"backup_id":"20261204T101200.000000Z","finished_at_utc":"2026-12-04T10:13:00Z",
+               "size_bytes":null,"status":"failed","verified_at_utc":null}]}
+            """.ReplaceLineEndings("") + "\n",
+        };
+        using var response = await fixture.Send(HttpMethod.Get, path: Backups);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var json = await Json(response);
+        Assert.Equal(json["items"]![0]!["backup_id"]!.GetValue<string>(), json["run"]!["backup_id"]!.GetValue<string>());
+    }
+
     [Theory]
     [InlineData("native_backup_running", 409, "native_backup_running", "backupRuns.alreadyRunning")]
     [InlineData("native_transaction_pending", 409, "native_transaction_pending", "backupRuns.upgrade")]

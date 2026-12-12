@@ -243,9 +243,9 @@ def command(argv, *, cwd=None, env=None, timeout=120):
     operations().made_progress()
 
 
-def backup_schedule():
+def backup_schedule(*, active_only=False):
     result = subprocess.run(['systemctl', 'show', BACKUP_TIMER, '--no-pager',
-                             '--property=LoadState,UnitFileState'],
+                             '--property=LoadState,UnitFileState,ActiveState'],
                             capture_output=True, text=True, check=False, timeout=5,
                             env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'})
     state = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
@@ -254,6 +254,8 @@ def backup_schedule():
     mode = state.get('UnitFileState')
     require(result.returncode == 0 and bool(state.get('LoadState')) and bool(mode),
             'native_backup_schedule_unconfirmed')
+    if active_only and state.get('ActiveState') != 'active':
+        return 'inactive'
     return mode
 
 
