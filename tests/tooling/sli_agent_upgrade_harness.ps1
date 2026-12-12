@@ -86,6 +86,10 @@ function Invoke-LocalProcess([string]$FilePath, [string[]]$Arguments, [int]$Time
         $restore = @($Arguments | Where-Object { $_ -like 'RESTORE_STATE=*' })
         if ($restore.Count -ne 1 -or $Arguments -notcontains 'MSIRESTARTMANAGERCONTROL=Disable') { throw 'restore_property_missing' }
         $snapshot = $restore[0].Substring('RESTORE_STATE='.Length)
+        if ((Split-Path -Parent $snapshot) -ne (Split-Path -Parent $root) -or
+            (Split-Path -Leaf $snapshot) -notmatch '^Agent\.upgrade-[0-9a-f]{32}$') { throw 'unexpected_restore_path' }
+        # Agent.upgrade-* also matches the MSI staging directory.
+        $script:restorePath = $snapshot
         if ([IO.File]::ReadAllText((Join-Path $snapshot 'state\identity.json')) -ne 'synthetic-identity') { throw 'identity_not_saved' }
         $script:events.Add('upgrade')
         if ($script:scenario -eq 'timeout') { throw 'process_timeout' }
@@ -132,6 +136,7 @@ function Reset-Fixture {
         [IO.File]::WriteAllText((Join-Path $state $name), 'synthetic-' + $(if ($name -eq 'identity.json') { 'identity' } else { $name }))
     }
     $script:events.Clear()
+    $script:restorePath = $null
     $script:installed = $old
     $script:healthCalls = 0
     $script:version = '1.1.0'
@@ -147,14 +152,14 @@ foreach ($case in @('', 'reboot', 'install-before', 'install-after', 'service', 
     $identityBefore = [IO.File]::ReadAllText((Join-Path $state 'identity.json'))
     if ($case -eq 'timeout') {
         Assert-Failure 'agent_upgrade_transaction_pending'
-        $snapshot = Get-ChildItem -LiteralPath (Split-Path -Parent $root) -Directory -Filter 'Agent.upgrade-*' | Select-Object -First 1
+        $snapshot = Get-Item -LiteralPath $script:restorePath
         if (($script:events -join ',') -ne 'stop,upgrade' -or -not $snapshot -or
             [IO.File]::ReadAllText((Join-Path $snapshot.FullName 'state\identity.json')) -ne $identityBefore) { throw 'timeout_raced_msi_transaction' }
         continue
     }
     if ($case -eq 'rollback') {
         Assert-Failure 'agent_upgrade_rollback_failed'
-        $snapshot = Get-ChildItem -LiteralPath (Split-Path -Parent $root) -Directory -Filter 'Agent.upgrade-*' | Select-Object -First 1
+        $snapshot = Get-Item -LiteralPath $script:restorePath
         if (-not $snapshot -or [IO.File]::ReadAllText((Join-Path $snapshot.FullName 'state\identity.json')) -ne $identityBefore -or
             -not (Test-Path -LiteralPath (Join-Path $snapshot.FullName 'state\spool\live.json'))) { throw 'failed_rollback_lost_state' }
         continue
