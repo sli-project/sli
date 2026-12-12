@@ -353,16 +353,23 @@ internal static class HomePeriodSql
         order by at desc,e.id desc limit 10
         """;
 
+    // Explicit hourly buckets let PostgreSQL estimate the number of groups and
+    // aggregate in parallel. Only visible groups contribute to the activity and baseline.
     internal static string Activity(string source, string scope) => $$"""
         with short_events as not materialized ({{source}}),
-        counts as materialized (
-            select date_bin(interval '1 hour',e.time_created_utc,@hour) as at,
+        scoped_counts as materialized (
+            select bucket.at,
+                   ({{scope}}) is true as visible,
                    sum(e.event_count) filter(where e.event_id=4625 and e.time_created_utc>=@from) as failed,
                    count(*) filter(where e.event_id=4624 and e.time_created_utc>=@from) as succeeded,
                    sum(e.event_count) filter(where e.event_id=4625) as all_failed
             from short_events e
-            where ({{scope}}) and e.event_id in (4624,4625) and e.time_created_utc<@to
-            group by 1
+            join generate_series(date_bin(interval '1 hour',@read_from,@hour),@to,interval '1 hour') bucket(at)
+              on bucket.at=date_bin(interval '1 hour',e.time_created_utc,@hour)
+            where e.domain_id=any(@ids) and e.event_id in (4624,4625) and e.time_created_utc<@to
+            group by 1,2
+        ), counts as (
+            select at,failed,succeeded,all_failed from scoped_counts where visible
         ), observed as (select min(at) as first_hour from counts),
         samples as materialized (
             select date_trunc('hour',sample.at at time zone @zone) as local_hour,
