@@ -54,11 +54,13 @@ public sealed class OperationsStorageViewTests
     }
 
     [Theory]
-    [InlineData(6.9, 100, 100, "disk_forecast")]
-    [InlineData(7.0, 99, 100, "disk_full")]
-    [InlineData(null, 99, 100, "disk_full")]
-    [InlineData(7.0, 100, 100, null)]
-    public void InboxProblemsUseTheMeasuredForecastAndDailyIntake(double? days, long free, long daily, string? title)
+    [InlineData(3.0, 300L, 100L, "disk_forecast")]
+    [InlineData(7.0, 99L, 100L, "disk_full")]
+    [InlineData(null, 99L, 100L, "disk_full")]
+    [InlineData(0.0, 0L, 0L, "disk_full")]
+    [InlineData(null, 0L, null, "disk_full")]
+    [InlineData(7.0, 100L, 100L, null)]
+    public void InboxProblemsUseTheMeasuredForecastAndDailyIntake(double? days, long free, long? daily, string? title)
     {
         var row = new JsonObject { ["place"] = "inbox", ["path"] = "/fixture/inbox", ["free_bytes"] = free,
             ["total_bytes"] = 1024L, ["forecast_days"] = days };

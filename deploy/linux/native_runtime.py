@@ -263,7 +263,10 @@ def restore_data_permissions(destination, gid):
             continue
         for item in chain((child,), child.rglob("*")) if child.is_dir() else (child,):
             os.chown(item, 0, gid)
-            item.chmod(0o2770 if item.is_dir() else 0o660)
+            if item.is_dir():
+                item.chmod(0o2770)
+            else:
+                item.chmod(0o600 if item == destination / '.status/summary.json' else 0o660)
             made_progress()
     for name, (mode, group) in DATA_DIRECTORIES.items():
         directory = destination / name

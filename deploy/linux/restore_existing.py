@@ -396,7 +396,8 @@ def restore_files(path: Path, destination: Path, *, replace_existing: bool) -> N
         if child.name in preserved:
             continue
         if child.is_dir():
-            operation_wait.copy_tree(child, destination / child.name)
+            operation_wait.copy_tree(child, destination / child.name,
+                                     copy_function=lambda path, target: backup.copy_data_file(path, target, source))
         else:
             operation_wait.copy2(child, destination / child.name)
     if files_inventory(destination, preserved) != expected:

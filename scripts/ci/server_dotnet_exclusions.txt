@@ -53,8 +53,6 @@ class Sli.Server.Tests.Auth.ReportKeyProgramTests
 class Sli.Server.Tests.Auth.ReportKeyRequestGateTests
 class Sli.Server.Tests.Auth.UserAdministrationResponseTests
 class Sli.Server.Tests.Auth.UserAdministrationTests
-class Sli.Server.Tests.Entities.EntityStateWorker132DatabaseTests
-class Sli.Server.Tests.Entities.EntityStateWorkerDatabaseTests
 class Sli.Server.Tests.Storage.DirectWorkerDispatchDatabaseTests
 class Sli.Server.Tests.Storage.DirectWorkerProcessDatabaseTests
 class Sli.Server.Tests.Storage.DirectWorkerQuarantineDatabaseTests

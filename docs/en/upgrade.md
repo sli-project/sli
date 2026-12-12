@@ -155,6 +155,8 @@ root and inaccessible to other users. Use regular files with no additional hard
 links and directories with no symlinks. Retry an unfinished restore with the
 same set.
 
+Events between the backup capture and the restore are not received.
+
 On a clean replacement server, [verify and unpack the exact archive](install.md#download-and-verify-the-archive).
 From the unpacked kit directory, stage the packages for `sli-restore`.
 

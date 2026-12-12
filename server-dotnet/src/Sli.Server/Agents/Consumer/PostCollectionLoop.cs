@@ -89,6 +89,7 @@ public sealed class PostCollectionLoop(
             var details = new JsonObject { ["last_result"] = lastResult, ["agent_packets"] = packetDetails, ["snapshots"] = snapshotDetails, ["accounting"] = radius.ToJson() };
             output?.Invoke((JsonObject)details.DeepClone());
             await heartbeat(failed ? "failed" : packets.Quarantined + radius.Quarantined > 0 ? "warning" : "idle", "sleep", details, ct);
+            Operations.OperationsWorkerObservation.RecordCycle(!failed && packets.Quarantined + radius.Quarantined == 0);
             if (options.Once) return legacy is null ? failed ? 1 : 0 :
                 post.Failed > 0 || Failed(cycles, "agent_snapshot_import_unavailable") || Failed(radius, "agent_radius_import_failed") ? 1 : 0;
             if (iterationFailed || !packets.MorePackets)

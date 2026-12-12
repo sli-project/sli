@@ -39,7 +39,9 @@ public sealed class AgentInboxDeferralTests(ITestOutputHelper output)
         var settings = new Dictionary<string, string?> { ["ADLOG_STORAGE_V2_WORKER_DSN"] = fixture.Dsn("sli_storage_login") };
         await using var storage = DirectAdDcRuntime.TryCreate(settings.GetValueOrDefault, _ => throw new InvalidOperationException(),
             Path.Combine(PostCollectionPostgres.Repository(), "config/event_catalog.json"));
-        await using var source = NpgsqlDataSource.Create(fixture.Dsn("adlog_user"));
+        // Production reuses physical import connections between inbox pages.
+        var app = new NpgsqlConnectionStringBuilder(fixture.Dsn("adlog_user")) { Pooling = true };
+        await using var source = NpgsqlDataSource.Create(app.ConnectionString);
         var connections = new TestConnections(source);
         await using var processSession = await connections.OpenAsync(ct);
         var consumer = new AgentWorkstationInboxConsumer(connections, storage);
@@ -761,7 +763,7 @@ public sealed class AgentInboxDeferralTests(ITestOutputHelper output)
         await query.ExecuteNonQueryAsync(ct);
     }
 
-    private static async Task SeedAsync(NpgsqlConnection db,string archive,Guid broken,Guid good,Guid host,CancellationToken ct)
+    internal static async Task SeedAsync(NpgsqlConnection db,string archive,Guid broken,Guid good,Guid host,CancellationToken ct)
     {
         await PostCollectionPostgres.Sql(db,"""
             insert into servers(domain_id,hostname,fqdn,role) select id,'dc.example.test','dc.example.test','domain_controller' from domains where fqdn='example.test';

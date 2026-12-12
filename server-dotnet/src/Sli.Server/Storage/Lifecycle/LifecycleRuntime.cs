@@ -155,6 +155,7 @@ internal sealed partial class LifecycleRuntime : ILifecycleSession
             ["last_blocked_phase"] = result["blocked_phase"]?.DeepClone(), ["last_blocked_step"] = result["blocked_step"]?.DeepClone(),
             ["last_successful_watermark"] = result["last_successful_watermark"]?.DeepClone(), ["watermark_updated_at"] = result["watermark_updated_at"]?.DeepClone(),
             ["active_phase"] = result["active_phase"]?.DeepClone(),
+            ["journal_hours_refreshed"] = result["journal_hours_refreshed"]?.DeepClone(),
             ["account_check_cleanup"] = result["account_check_cleanup"]?.DeepClone(),
             ["file_audit_retention"] = result["file_audit_retention"]?.DeepClone(),
             ["file_audit_check_receipts_deleted_count"] = result["file_audit_check_receipts_deleted_count"]?.DeepClone(),

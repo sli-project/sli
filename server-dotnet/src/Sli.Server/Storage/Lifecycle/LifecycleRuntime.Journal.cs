@@ -32,7 +32,7 @@ internal sealed partial class LifecycleRuntime
             ?? throw new LifecycleBlocked("storage_retention_days_invalid");
     }
 
-    internal async Task RefreshJournalHoursAsync(CancellationToken ct)
+    internal async Task RefreshJournalHoursAsync(Action<int>? progress, CancellationToken ct)
     {
         await using var db = await source.OpenConnectionAsync(ct);
         if (!await JournalHoursReadyAsync(db, ct)) return;
@@ -43,7 +43,8 @@ internal sealed partial class LifecycleRuntime
                 order by hour desc limit 1))
             """, db);
         // Commit each hour independently so importers can update its dirty marker.
-        for (int i = 0; i < 16 && await refresh.ExecuteScalarAsync(ct) is true; i++) { }
+        for (int i = 0; i < 16 && await refresh.ExecuteScalarAsync(ct) is true; i++)
+            progress?.Invoke(i + 1);
     }
 
     private static async Task<bool> JournalHoursReadyAsync(NpgsqlConnection db, CancellationToken ct)

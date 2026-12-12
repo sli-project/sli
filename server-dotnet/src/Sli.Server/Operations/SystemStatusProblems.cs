@@ -65,13 +65,13 @@ internal static class SystemStatusProblems
         {
             string place = S(row["place"]);
             if (row["free_bytes"] is not JsonValue free || !free.TryGetValue<long>(out var bytes)) continue;
-            bool shortIntake = place == "inbox" && bytes < N(storage["inbox_bytes_last_day"]);
+            bool full = bytes == 0 || place == "inbox" && bytes < N(storage["inbox_bytes_last_day"]);
             bool shortForecast = row["forecast_days"] is JsonValue forecast
                 && forecast.TryGetValue<double>(out var days) && days < 7;
-            if (!shortIntake && !shortForecast) continue;
+            if (!full && !shortForecast) continue;
             var facts = (JsonObject)row.DeepClone();
             facts["path"] = NotificationMessage.Line(S(row["path"]), 512);
-            problems.Add(new JsonObject { ["row_key"] = place, ["title"] = shortIntake ? "disk_full" : "disk_forecast",
+            problems.Add(new JsonObject { ["row_key"] = place, ["title"] = full ? "disk_full" : "disk_forecast",
                 ["subject"] = facts.ToJsonString() });
         }
         return problems;

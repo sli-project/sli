@@ -233,6 +233,58 @@ def test_db_health_uses_native_pid_and_start_as_sql_parameters(monkeypatch):
     assert "heartbeat_at <= now()" in sql and "connect" not in sql.lower()
 
 
+@pytest.mark.parametrize("lifecycle_state", ["progressing", "stalled", "restarting", "schema_missing"])
+def test_upgrade_worker_gate_uses_current_first_pass_heartbeat(config, identity, monkeypatch, lifecycle_state):
+    import psycopg
+
+    from deploy.linux import native_install as install, native_upgrade as upgrade, operation_wait
+
+    clock = [100.0]
+    probes = []
+    services = ("post-collection", "semantic", "entity-state", "storage-lifecycle", "ad-snapshot-manifest-coordinator")
+    monkeypatch.setattr(native, "configuration", lambda: config)
+    monkeypatch.setattr(native, "selected", lambda _: services)
+    monkeypatch.setattr(native, "systemd", lambda service: {
+        **identity, "NRestarts": "5" if service == "storage-lifecycle" and lifecycle_state == "restarting" else "0",
+    })
+    monkeypatch.setattr(install, "wait_api", lambda *args, **kwargs: None)
+    monkeypatch.setattr(install, "trusted", lambda _: b"synthetic")
+    monkeypatch.setattr(upgrade.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=1))
+    monkeypatch.setattr(operation_wait.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(operation_wait.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(operation_wait, "readiness_history", lambda: None)
+    monkeypatch.setattr(operation_wait, "stall_seconds", lambda **kwargs: 60)
+
+    def execute(sql, params):
+        worker = params[0]
+        if worker == "storage_lifecycle":
+            assert lifecycle_state != "restarting", "Restarting processes must be rejected before the heartbeat probe"
+            row = ("starting", None)
+            if lifecycle_state == "schema_missing":
+                row = ("warning", "inbox_retention_schema_not_ready")
+            if lifecycle_state == "progressing" and clock[0] > 100:
+                row = ("running", None)
+        else:
+            row = ("running", None)
+        return SimpleNamespace(fetchone=lambda: row)
+
+    def command(argv, **kwargs):
+        if argv[-1] == "sli-health.service":
+            probes.append(clock[0])
+            if install.worker_health_failures(native):
+                raise RuntimeError("health check failed")
+
+    monkeypatch.setattr(psycopg, "connect", lambda *args, **kwargs: nullcontext(SimpleNamespace(execute=execute)))
+    monkeypatch.setattr(install, "command", command)
+    if lifecycle_state == "progressing":
+        upgrade.start_checked()
+        assert probes == [100, 130]
+    else:
+        with pytest.raises(RuntimeError, match="native_install_workers_unhealthy"):
+            upgrade.start_checked()
+        assert probes == [100, 130, 160]
+
+
 @pytest.fixture
 def accepted(tmp_path, monkeypatch, config):
     source = tmp_path / "release"

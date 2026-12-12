@@ -93,11 +93,14 @@ public sealed class AgentPacketLedger(NpgsqlConnection connection, NpgsqlTransac
         return (bool)(await command.ExecuteScalarAsync(ct))!;
     }
 
-    public async Task<JsonObject?> LatestAsync(Envelope envelope, CancellationToken ct)
+    public async Task<(JsonObject? Envelope, DateTimeOffset? ReceivedAt)> LatestAsync(Envelope envelope, CancellationToken ct)
     {
-        await using var command = Command("select envelope::text from (" + AgentReceiptSummary.LatestSql + ") latest");
+        await using var command = Command("select envelope::text, received_at from (" + AgentReceiptSummary.LatestSql + ") latest");
         command.Parameters.AddWithValue("agent", Guid.Parse(envelope.AgentId)); command.Parameters.AddWithValue("module", envelope.ModuleId);
-        var value = await command.ExecuteScalarAsync(ct); return value is string text ? JsonNode.Parse(text)?.AsObject() : null;
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        return await reader.ReadAsync(ct)
+            ? (JsonNode.Parse(reader.GetString(0))?.AsObject(), reader.IsDBNull(1) ? null : reader.GetFieldValue<DateTimeOffset>(1))
+            : default;
     }
 
     public async Task<(JsonArray Assignments, Guid? SourceHost)> AgentStateAsync(Guid id, CancellationToken ct)

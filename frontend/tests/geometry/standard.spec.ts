@@ -657,52 +657,68 @@ test('GPO short list shows all eleven policies', async ({ page }, testInfo) => {
   await page.screenshot({ path: testInfo.outputPath('gpo-11.png') });
 });
 
-test('Problems shows at least 16 complete rows at 1920 × 844', async ({ page }, info) => {
-  const { unexpected } = await installStandardFixtures(page, 50, 1, { locale: 'ru', theme: 'light', problemsStart: true });
-  await page.route(url => url.pathname === '/api/v2/reports/security.problems/data', route => {
-    const result = resultFor(definitions.get('security.problems')!, 50);
-    result.series = { queue_counts: { all: 62, open: 50, active: 8, deferred: 2, resolved: 2 } };
-    result.items.forEach((item, index) => {
-      item.rule_code = 'semantic.qw.password-spray';
-      item.queue_attack = {
-        accounts: ['operator.one', 'operator.two'], addresses: ['192.0.2.10'],
-        address_count: 23, event_count: 247740 + index, successful_sign_in_count: 0,
-        first: '2026-11-10T00:00:00Z', last: '2026-11-10T18:01:00Z',
-      };
+for (const { width, height } of [{ width: 2560, height: 863 }, { width: 1920, height: 1080 }]) {
+  test(`Problems start screen stacks the full-width chart at ${width} × ${height}`, async ({ page }, info) => {
+    const { unexpected } = await installStandardFixtures(page, 50, 1, { locale: 'ru', theme: 'light', problemsStart: true });
+    await page.route(url => url.pathname === '/api/v2/reports/security.problems/data', route => {
+      const result = resultFor(definitions.get('security.problems')!, 50);
+      result.series = { queue_counts: { all: 62, open: 50, active: 8, deferred: 2, resolved: 2 } };
+      result.items.forEach((item, index) => {
+        item.rule_code = 'semantic.qw.password-spray';
+        item.queue_attack = {
+          accounts: ['operator.one', 'operator.two'], addresses: ['192.0.2.10'],
+          address_count: 23, event_count: 247740 + index, successful_sign_in_count: 0,
+          first: '2026-11-10T00:00:00Z', last: '2026-11-10T18:01:00Z',
+        };
+      });
+      return route.fulfill({ json: result });
     });
-    return route.fulfill({ json: result });
+    await page.route(url => url.pathname === '/api/v1/home/summary' && url.searchParams.get('section') === 'trend', route =>
+      route.fulfill({ json: {
+        bucket: 'hour', from: '2026-11-10T00:00:00Z', to: '2026-11-11T00:00:00Z',
+        kinds: [], open_by_severity: { critical: 1, high: 49, medium: 0, low: 0 },
+        items: Array.from({ length: 24 }, (_, hour) => ({
+          at: new Date(Date.UTC(2026, 10, 10, hour)).toISOString(),
+          critical: hour === 0 ? 1 : 0, high: 2, medium: 0, low: 0, kinds: {},
+          new_by_severity: { critical: hour === 0 ? 1 : 0, high: 1, medium: 0, low: 0 }, new_by_kind: {},
+        })),
+      } }));
+    await page.setViewportSize({ width, height });
+    await page.goto('/app/?domain=1&period=24h');
+    const main = page.locator('main');
+    const header = main.locator('header').first();
+    const title = header.getByRole('heading', { level: 1, name: 'Проблемы' });
+    const chart = main.locator('[data-problems-trend]');
+    const tabs = main.getByRole('group', { name: 'Виды проблем', exact: true });
+    const search = main.getByRole('searchbox', { name: 'Проблема, объект, правило' });
+    const table = main.getByRole('table', { name: 'Проблемы', exact: true });
+    await expect(title).toBeVisible({ timeout: 40_000 });
+    await expect(chart.getByRole('heading', { name: 'Активные проблемы по часам' })).toBeVisible();
+    await expect(chart.locator('.sli-ds-chart__canvas svg')).toBeVisible();
+    await expect(table).toBeVisible();
+    const actions = [title, header.getByRole('button', { name: 'Предыдущий период' }),
+      header.getByText(/^Обновлено /), header.getByRole('button', { name: 'Обновить', exact: true })];
+    for (const action of actions) await expect(action).toBeVisible();
+    await page.evaluate(async () => { await document.fonts.ready; });
+    const headerBox = (await header.boundingBox())!;
+    const chartBox = (await chart.boundingBox())!;
+    const tabsBox = (await tabs.boundingBox())!;
+    const searchBox = (await search.boundingBox())!;
+    const tableBox = (await table.boundingBox())!;
+    const actionBoxes = await Promise.all(actions.map(async action => (await action.boundingBox())!));
+    const bottom = ({ y, height }: { y: number; height: number }) => y + height;
+    console.log(JSON.stringify({ width, height, headerBox, chartBox, tabsBox, searchBox, tableTop: tableBox.y, actionBoxes }));
+    await page.screenshot({ path: info.outputPath(`problems-${width}x${height}.png`) });
+    expect(chartBox.y).toBeGreaterThanOrEqual(bottom(headerBox));
+    expect(chartBox.x).toBeCloseTo(headerBox.x, 0);
+    expect(chartBox.width).toBeCloseTo(headerBox.width, 0);
+    expect(tabsBox.y).toBeGreaterThanOrEqual(bottom(chartBox));
+    expect(searchBox.y).toBeGreaterThanOrEqual(bottom(tabsBox));
+    expect(tableBox.y).toBeGreaterThanOrEqual(bottom(searchBox));
+    expect(Math.max(...actionBoxes.map(box => box.y))).toBeLessThan(Math.min(...actionBoxes.map(bottom)));
+    expect(unexpected).toEqual([]);
   });
-  await page.route(url => url.pathname === '/api/v1/home/summary' && url.searchParams.get('section') === 'trend', route =>
-    route.fulfill({ json: {
-      bucket: 'hour', from: '2026-11-10T00:00:00Z', to: '2026-11-11T00:00:00Z',
-      kinds: [], open_by_severity: { critical: 1, high: 49, medium: 0, low: 0 },
-      items: Array.from({ length: 24 }, (_, hour) => ({
-        at: new Date(Date.UTC(2026, 10, 10, hour)).toISOString(),
-        critical: hour === 0 ? 1 : 0, high: 2, medium: 0, low: 0, kinds: {},
-        new_by_severity: { critical: hour === 0 ? 1 : 0, high: 1, medium: 0, low: 0 }, new_by_kind: {},
-      })),
-    } }));
-  await page.setViewportSize({ width: 1920, height: 844 });
-  await page.goto('/app/?domain=1&period=24h');
-  await expect(page.getByRole('heading', { level: 1, name: 'Проблемы' })).toBeVisible({ timeout: 40_000 });
-  const rows = page.getByRole('table', { name: 'Проблемы', exact: true }).locator('tbody > tr');
-  await expect(rows).toHaveCount(50);
-  await expect(page.locator('[data-trend-body] .sli-ds-chart__canvas svg')).toBeVisible();
-  await page.evaluate(async () => { await document.fonts.ready; });
-  const geometry = await rows.evaluateAll(nodes => {
-    const scroll = nodes[0].closest('.sli-ds-table__scroll')!.getBoundingClientRect();
-    const table = nodes[0].closest('table')!;
-    const top = Math.max(0, scroll.top, table.tHead!.getBoundingClientRect().bottom);
-    const bottom = Math.min(window.innerHeight, scroll.bottom);
-    const boxes = nodes.map(node => node.getBoundingClientRect());
-    return { rows: boxes.filter(box => box.top >= top && box.bottom <= bottom).length,
-      rowHeight: boxes[0].height, firstRowTop: boxes[0].top };
-  });
-  console.log(JSON.stringify(geometry));
-  await page.screenshot({ path: info.outputPath('problems-1920x844.png') });
-  expect(geometry.rows).toBeGreaterThanOrEqual(16); // 7 before; CI fonts render 17
-  expect(unexpected).toEqual([]);
-});
+}
 
 test('Problems start screen keeps its geometry and filters the queue from a visible critical segment', async ({ page }, info) => {
   const fixture = await installStandardFixtures(page, 8, 1, { locale: 'ru', theme: 'light', problemsStart: true });

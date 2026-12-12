@@ -783,8 +783,10 @@
     "config/postgres_migrations/576_password_guess_address_cohort.sql": "95859a06cfb847375c8e3be500d39e9599c2fe6c965b20d0d9e15e3d2137f84a",
     "config/postgres_migrations/577_password_guess_loopback.rollback.sql": "ccabe8d77212424bf2c1b037a3785c7ca3abd8c15eb7273d2596db769ccef47d",
     "config/postgres_migrations/577_password_guess_loopback.sql": "332c77bcfbdfc4a50de8e0d2b6f9e3f72c712e414573ff199dd657f0f3fe99d8",
+    "config/postgres_migrations/578_agent_restore_epoch.rollback.sql": "2e74f0efaae633057aebad091769241c4ed14056d3690e6354d8174410d9a046",
+    "config/postgres_migrations/578_agent_restore_epoch.sql": "8d61382d09d8483521e68007c9c5c487732f76c94da506127c63dd907a2299a7",
     "config/postgres_migrations/579_agent_update_not_tamper.rollback.sql": "b2af3973199c26abdb8624beb743108a8271b3e50ef938bf6020c124e2fcce30",
-    "config/postgres_migrations/579_agent_update_not_tamper.sql": "236b668361c49c9607f4ae445355d1124848e9758b16d510d198a0d2002fe35d",
+    "config/postgres_migrations/579_agent_update_not_tamper.sql": "c7c4637c605032591cf9815025e16dc3797151d07989a7b6f6f46aa89040dce4",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
