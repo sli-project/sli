@@ -73,14 +73,15 @@ public sealed partial class AgentEnrollmentService(AgentIssuingCa ca, IAgentIden
             throw new AgentCertificateException("invalid_agent_module_config");
         var dc=role=="domain_controller" && hostName is not null ? await ResolveDcAsync(connection,transaction,hostName,ct) : null;
         if(dc is {} configuredDc && configuredDc.Name.Length>128)throw new AgentCertificateException("invalid_agent_module_config");
+        Guid? previousAgent = null;
         if (consoleToken is { } grant)
         {
             await using var used = new NpgsqlCommand("""
-                select a.registration_host_name, e.host_id=@host or e.key_fingerprint=@key
-                    or exists(select 1 from sli_agent_audit issued where issued.target=a.id::text and issued.action='issue'
-                        and issued.details->>'server_id'=@server::text)
+                select a.registration_host_name, e.host_id=@host or e.key_fingerprint=@key,
+                    exists(select 1 from sli_agent_audit issued where issued.target=a.id::text and issued.action='issue'
+                        and issued.details->>'server_id'=@server::text), a.status, a.id
                 from sli_agent_enrollment_tokens e left join sli_agents a on a.id=e.enrolled_agent_id
-                where e.console_token_id=@id
+                where e.console_token_id=@id order by e.used_at desc
                 """, connection, transaction);
             used.Parameters.AddWithValue("id", grant);
             used.Parameters.AddWithValue("host", hostId);
@@ -88,8 +89,16 @@ public sealed partial class AgentEnrollmentService(AgentIssuingCa ca, IAgentIden
             used.Parameters.Add("server", NpgsqlDbType.Bigint).Value = (object?)dc?.Server ?? DBNull.Value;
             await using var claims = await used.ExecuteReaderAsync(ct);
             while (await claims.ReadAsync(ct))
-                if (claims.GetBoolean(1) || !claims.IsDBNull(0) && SameHostName(claims.GetString(0), hostName))
+            {
+                // A fresh installation gets a new host ID and key. Both remain reserved by the old claim.
+                if (claims.GetBoolean(1)) throw RejectToken();
+                if (!claims.GetBoolean(2) && (claims.IsDBNull(0) || !SameHostName(claims.GetString(0), hostName)))
+                    continue;
+                // Administrative removal also disables the registration. Check every matching claim.
+                if (consoleGrant?.Packaged != true || claims.GetString(3) != "disabled")
                     throw RejectToken();
+                previousAgent ??= claims.GetGuid(4);
+            }
         }
         string? versionText=StringValue(body,"agent_version"); Version? agentVersion=null;
         if(body.ContainsKey("agent_version") && (versionText is null || versionText.Length>32 || !Version.TryParse(versionText,out agentVersion) || agentVersion.Build<0 || agentVersion.Revision>=0))
@@ -188,6 +197,7 @@ public sealed partial class AgentEnrollmentService(AgentIssuingCa ca, IAgentIden
         if (consoleToken is { } issuedFrom)
         {
             issued["console_token_id"] = issuedFrom;
+            if (previousAgent is { } prior) issued["previous_agent_id"] = prior;
             if (role == "domain_controller" && (body.ContainsKey("domain_dns") || body.ContainsKey("forest_dns") || body.ContainsKey("domain_sid")))
                 issued["dc_domain_reported"] = true;
         }
