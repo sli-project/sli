@@ -87,13 +87,14 @@ internal static class ReportFixture
         public HttpClient Client => client; public Reader Reader => reader; public FactsRepo Facts => facts; public Auth Auth => auth;
         public async ValueTask DisposeAsync() { client.Dispose(); await host.StopAsync(); host.Dispose(); }
     }
-    internal static async Task<Host> Start(AccessFacts? facts = null, ReportDefinition? definition = null, IReportCatalogProvider? catalog = null, bool withReader = true, Reader? suppliedReader = null, Metadata? metadata = null, IReportV2Reader? nativeReader = null, ILoggerProvider? logger = null, bool workstationRoutes = false, Sli.Server.Infrastructure.IPostgresConnectionFactory? connections = null)
+    internal static async Task<Host> Start(AccessFacts? facts = null, ReportDefinition? definition = null, IReportCatalogProvider? catalog = null, bool withReader = true, Reader? suppliedReader = null, Metadata? metadata = null, IReportV2Reader? nativeReader = null, ILoggerProvider? logger = null, bool workstationRoutes = false, Sli.Server.Infrastructure.IPostgresConnectionFactory? connections = null, TimeProvider? clock = null)
     {
         var repo=new FactsRepo(facts??Facts()); var reader=suppliedReader??new Reader(); var auth=new Auth {Role=repo.Value.Role};
         var config=new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>{{"Sli:AuthRequired","true"}}).Build();
         var host=await new HostBuilder().ConfigureWebHost(web=>web.UseTestServer().ConfigureServices(services=>
         {
             services.AddRouting(); services.AddLogging(); services.AddSingleton<IConfiguration>(config);
+            if (clock is not null) services.AddSingleton(clock);
             if (logger is not null) services.AddSingleton(logger);
             services.AddSingleton(new AuthRequestPolicy(config)); services.AddSingleton(new TransportGate(config));
             services.AddSingleton<IPrincipalAuthenticator>(auth); services.AddSingleton<IAccessFactsRepository>(repo);

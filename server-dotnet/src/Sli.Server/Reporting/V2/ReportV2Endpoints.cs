@@ -192,15 +192,28 @@ public static class ReportV2Endpoints
                 else if (values.Length == 1) query = With(query, param.Text("key"), values[0]!);
                 else if (!string.IsNullOrEmpty(declared)) throw new ReportRequestException("report_parameter_required:" + param.Text("key"));
             }
-            var requestTime = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            var clock = services.GetService<TimeProvider>() ?? TimeProvider.System;
+            var requestTime = DateTimeOffset.FromUnixTimeSeconds(clock.GetUtcNow().ToUnixTimeSeconds());
             var (parameters, paging) = ReportParameters.Parse(visible, query, requestTime);
+            bool fileAuditPage = row is null && !export && definition.Generic && reader is FileAuditReportReader;
+            bool catalogInventory = fileAuditPage && FileAuditReportReader.IsCatalogInventory(key, parameters);
+            DateTimeOffset? periodAnchor = null;
+            if (fileAuditPage && !catalogInventory && parameters["period"] is JsonObject window && window.Text("preset") != "custom")
+            {
+                // Use the first page's rolling window when binding and reading every subsequent page.
+                periodAnchor = requestTime;
+                if (!string.IsNullOrEmpty(paging.Cursor) && ReportCursor.PeriodAnchor(paging.Cursor) is { } anchor)
+                {
+                    if (anchor > requestTime) throw new ReportRequestException("invalid_cursor");
+                    periodAnchor = anchor;
+                    (parameters, paging) = ReportParameters.Parse(visible, query, anchor);
+                }
+            }
             projection.Validate(query, paging.Tab, paging.Sort, row is not null);
             var scope = projection.Restrict(parameters);
             if (domains is null && definition.ScopeKind == "domain") domainIds = scope.DomainIds();
             var cursorParameters = parameters.DeepClone().AsObject();
-            if (row is null && !export && reader is FileAuditReportReader
-                && FileAuditReportReader.IsCatalogInventory(key, parameters)
-                && cursorParameters["period"] is JsonObject period && period.Text("preset") != "custom")
+            if (catalogInventory && cursorParameters["period"] is JsonObject period && period.Text("preset") != "custom")
             {
                 // Current share inventory does not use the rolling window to select rows.
                 period.Remove("from_utc");
@@ -250,7 +263,7 @@ public static class ReportV2Endpoints
             var payload = projection.Project(row is null ? await reader!.QueryAsync(context, ct) : await reader!.DetailAsync(context, row, ct), row is not null);
             EnsureCurrent(catalog, captured, key);
             if (domainSelection is not null) { payload["domain_scope"] = domainSelection.DeepClone(); payload["domains"] = domains?.DeepClone(); }
-            if (definition.Generic && payload["next_cursor"] is JsonValue next && next.TryGetValue<string>(out string? token) && !string.IsNullOrEmpty(token)) payload["next_cursor"] = ReportCursor.Encode(binding, token);
+            if (definition.Generic && payload["next_cursor"] is JsonValue next && next.TryGetValue<string>(out string? token) && !string.IsNullOrEmpty(token)) payload["next_cursor"] = ReportCursor.Encode(binding, token, periodAnchor);
             ReportV2Metadata.Annotate(payload, await services.GetRequiredService<IReportV2Metadata>().PluginAsync(key, ct));
             if (key == "security.problems" && row is null) SecurityProblemsReader.Localize(payload, http.Request.Headers.AcceptLanguage.ToString());
             await WriteResult(http, payload, ct);
