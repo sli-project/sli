@@ -72,6 +72,40 @@ async function openCard(name = agent.host_name!) {
   fireEvent.click((await screen.findByText(name)).closest("tr")!);
   return screen.findByRole("dialog", { name });
 }
+
+it("opens an authorized agent directly on Windows audit and supplies its server channel options", async () => {
+  state.owner = false; state.capabilities = ["access.manage"];
+  const dc = { ...agent, machine_role: "domain_controller", assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }] };
+  state.list.mockResolvedValue({ items: [dc], audit_plan_options: [{ group: "dns", managed_event_channels: ["DNS Server"] }] });
+  window.history.replaceState(null, "", `/app/agents?agent_id=${agent.id}&configure=audit`);
+  mount();
+  const drawer = within(await screen.findByRole("dialog", { name: agent.host_name! }));
+  expect(drawer.getByRole("tab", { name: t("agents.windowsAudit"), selected: true })).toBeTruthy();
+  fireEvent.click(drawer.getByRole("checkbox", { name: t("agents.auditPlan.dns") }));
+  fireEvent.click(drawer.getByRole("checkbox", { name: t("agents.auditPlan.manage_windows_audit") }));
+  expect(drawer.getByText(t("agents.auditWhy.manageChannels", { channels: "DNS Server" }))).toBeTruthy();
+});
+
+it("does not load the agent inventory or audit detail for a role without access.manage", async () => {
+  state.owner = false; state.capabilities = ["operations.view"];
+  window.history.replaceState(null, "", `/app/agents?agent_id=${agent.id}&configure=audit`);
+  mount();
+  await screen.findByRole("heading", { name: t("agents.title") });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("tab", { name: t("agents.windowsAudit") })).toBeNull();
+  expect(state.list).not.toHaveBeenCalled();
+});
+
+it("keeps an explicitly assigned workstation from opening a stale DC plan", async () => {
+  const workstation = { ...agent, machine_role: "workstation", assigned_modules: [...agent.assigned_modules,
+    { module_id: "sli.windows.ad-dc", enabled: true, config: {} }] };
+  state.list.mockResolvedValue({ items: [workstation] });
+  window.history.replaceState(null, "", `/app/agents?agent_id=${agent.id}&configure=audit`);
+  mount();
+  const drawer = within(await screen.findByRole("dialog", { name: agent.host_name! }));
+  expect(drawer.getByText(t("agents.auditWhy.role.workstation"))).toBeTruthy();
+  expect(drawer.queryByRole("button", { name: t("agents.auditPlan.preview") })).toBeNull();
+});
 function alternativeRegistration() {
   fireEvent.click(screen.getByRole("button", { name: t("agents.registrationSettings") }));
 }

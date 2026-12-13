@@ -89,12 +89,40 @@ it.each(["ru", "en"] as const)("shows confirmed time per setting in %s", (locale
   expect(table.textContent).toContain("✓");
   expect(table.textContent).toMatch(locale === "ru" ? /Включено в 01:18/ : /Enabled at 01:18/);
 });
-it("names the policy, renders locale-independent GUID auditpol commands in pre, and shows copied status", async () => {
+it.each(["ru", "en"] as const)("explains a new DC subcategory, shows GPO and distinguishes fresh readback in %s", (locale) => {
+  setLocale(locale);
+  const guid = "0cce9234-69ae-11d9-bed3-505054503030";
+  const row = { guid, subcategory: "other_policy_change", success: true, failure: true, actual_success: true, actual_failure: false,
+    state: "managed_by_gpo" as const, policy_name: "Fixture Audit Policy" };
+  const planned: AgentItem = { ...managedAgent, audit_plan_ready: true,
+    windows_audit: { ...observation, dc_audit_support: "v1", families: {
+      domain_controller: { state: "managed_by_gpo", required: [row], non_security_channels: [] },
+    } } };
+  const { rerender, container } = render(<AgentWindowsAuditStatus agent={planned} timeZone="UTC"/>);
+  const table = within(screen.getByRole("table"));
+  expect(table.getByRole("columnheader", { name: t("agents.auditWhy.column") })).toBeTruthy();
+  expect(table.getByText(t("agents.auditWhy.check.other_policy_change"))).toBeTruthy();
+  expect(table.getByText(/Fixture Audit Policy/)).toBeTruthy();
+  expect(container.textContent).not.toContain(guid);
+  const afterRestart = { ...planned, windows_audit: { ...planned.windows_audit as AgentWindowsAudit, families: {
+    domain_controller: { state: "ok" as const, non_security_channels: [],
+      required: [{ ...row, state: "ok" as const, actual_failure: true, enabled_at: "2026-11-15T01:18:00Z" }] },
+  } } };
+  rerender(<AgentWindowsAuditStatus agent={afterRestart} timeZone="UTC"/>);
+  fireEvent.click(table.getByRole("button", { name: t("agents.auditMatches", { count: 1 }) }));
+  expect(table.getByText(t("agents.auditEnabledAt", { time: "01:18" }), { exact: false })).toBeTruthy();
+  rerender(<AgentWindowsAuditStatus agent={{ ...afterRestart, audit_plan_ready: false }} timeZone="UTC"/>);
+  expect(screen.getByText(t("agents.auditWhy.staleRows"))).toBeTruthy();
+  expect(table.queryByText(t("agents.auditEnabledAt", { time: "01:18" }), { exact: false })).toBeNull();
+});
+it("names the GPO, excludes its row from commands, and copies the local GUID command", async () => {
   const writeText = vi.fn().mockResolvedValue(undefined);
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
-  const row = { ...observation.families.domain_controller!.required[0]!, state: "managed_by_gpo" as const, policy_name: "LAB Audit" };
+  const local = observation.families.domain_controller!.required[0]!;
+  const row = { ...local, subcategory: "security_group_management", guid: "0cce9237-69ae-11d9-bed3-505054503030",
+    state: "managed_by_gpo" as const, policy_name: "LAB Audit" };
   const { container } = render(<AgentWindowsAuditStatus agent={{ ...agent, windows_audit: { ...observation, management_state: "blocked", families: {
-    domain_controller: { state: "managed_by_gpo", required: [row], non_security_channels: [] },
+    domain_controller: { state: "managed_by_gpo", required: [row, local], non_security_channels: [] },
   } } }}/>);
   expect(screen.getByText("Задаёт групповая политика LAB Audit")).toBeTruthy();
   const table = screen.getByRole("table");
@@ -132,9 +160,9 @@ it("asks for confirmation with the computer name before restore", () => {
 });
 it("names the audit command when clipboard access is unavailable", async () => {
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
-  const row = { ...observation.families.domain_controller!.required[0]!, state: "managed_by_gpo" as const };
+  const row = { ...observation.families.domain_controller!.required[0]!, state: "missing" as const };
   render(<AgentWindowsAuditStatus agent={{ ...agent, windows_audit: { ...observation, management_state: "blocked", families: {
-    domain_controller: { state: "managed_by_gpo", required: [row], non_security_channels: [] },
+    domain_controller: { state: "missing", required: [row], non_security_channels: [] },
   } } }}/>);
   fireEvent.click(screen.getByText(t("agents.auditCommands")));
   fireEvent.click(screen.getByRole("button", { name: t("agents.auditCopyCommands") }));

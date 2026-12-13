@@ -1,0 +1,287 @@
+using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
+using Sli.Agent.Core;
+using Sli.Server.Agents.ClientControl;
+using Sli.Server.Agents.Control;
+using Sli.Server.Agents.Diagnostics;
+using Sli.Server.Agents.Registry;
+using Sli.Server.Tests.Domains;
+using Xunit;
+
+namespace Sli.Server.Tests.Agents;
+
+public sealed class AgentDcAuditPlanIntegrationTests
+{
+    [Fact]
+    public void Preview_digest_changes_when_observed_state_changes_and_ignores_timestamps()
+    {
+        var plan = new JsonObject { ["groups"] = new JsonArray("dns") };
+        var check = new AgentDcAuditPlanService.TaskCheck("DNS Server", "ok", null, true, "2026-12-14T01:00:00Z");
+        string Digest(AgentDcAuditPlanService.TaskCheck observation) => AgentDcAuditPlanService.PlanDigest(plan,
+            [new("dns", observation.state, [observation])]);
+        Assert.Equal(Digest(check), Digest(check with { enabled_at = "2026-12-14T01:10:00Z" }));
+        Assert.NotEqual(Digest(check), Digest(check with { state = "managed_by_gpo", confirmed = false, policy_name = "Fixture Domain Policy" }));
+        Assert.NotEqual(Digest(check), Digest(check with { state = "access_denied", confirmed = null }));
+    }
+
+    [Fact]
+    public void Channel_consent_applies_or_is_removed_only_for_selected_groups()
+    {
+        var config = JsonNode.Parse("""{"source_name":"dc.example.test","connect_address":"localhost"}""")!.AsObject();
+        var control = JsonNode.Parse("""
+            {"manage_windows_audit":true,"dc_audit_groups":["powershell","dns"],"audit_event_channels":true,
+             "dc_audit_managed_event_channels":["Microsoft-Windows-PowerShell/Operational","DNS Server"]}
+            """)!.AsObject();
+        var delta = AgentDcAuditPlanService.Plan(config, control, JsonSerializer.SerializeToElement(new[] { "dns" }),
+            JsonSerializer.SerializeToElement(new { audit_event_channels = false }));
+        Assert.True(delta.Windows["flags"]!.AsArray().Single(item => item?["name"]?.ToString() == "audit_event_channels")!["after"]!.GetValue<bool>());
+        Assert.Equal(DcAuditPlan.PowerShell, Assert.Single(delta.Policy["dc_audit_managed_event_channels"]!.AsArray())!.GetValue<string>());
+        var add = AgentDcAuditPlanService.Plan(config, control, JsonSerializer.SerializeToElement(new[] { "replication", "dfsr" }),
+            JsonSerializer.SerializeToElement(new { audit_event_channels = true }));
+        Assert.Equal(new[] { DcCursor.DfsReplication, "DNS Server", "Directory Service", DcAuditPlan.PowerShell }.Order(StringComparer.Ordinal),
+            add.Policy["dc_audit_managed_event_channels"]!.AsArray().Select(item => item!.GetValue<string>()));
+    }
+
+    [Fact]
+    public async Task Dc_plan_requires_authorized_preview_and_keeps_collection_channels_separate_from_windows_and_sacl()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        using var certificates = new WriteSqlPostgresTests.Certificates();
+        var identities = new AgentIdentityService(certificates.Ca);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var id = Guid.NewGuid();
+        const string name = "audit-plan-dc.example.test";
+        var token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        var fingerprint = Convert.ToHexStringLower(SHA256.HashData(key.ExportSubjectPublicKeyInfo()));
+        string deniedToken = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
+        await using (var owner = await fixture.Pg.OpenAsync(ct))
+        await using (var seed = new NpgsqlCommand("""
+            insert into servers(domain_id,hostname,fqdn,role)
+                select id,@name,@name,'domain_controller' from domains where fqdn='example.test';
+            insert into sli_agent_enrollment_tokens(id,token_hash,host_id,key_fingerprint,created_at,expires_at)
+                values(@token, @hash,@host,@fingerprint,clock_timestamp(),clock_timestamp()+interval '15 minutes');
+            with denied as (
+                insert into auth_users(username,password_hash,role) values('audit-denied','synthetic-unusable-hash','admin') returning id
+            ), session as (
+                insert into auth_sessions(user_id,token_hash,expires_at)
+                select id,@denied,now()+interval '1 hour' from denied
+            ) insert into access_capability_assignments(subject_type,subject_id,capability_id,effect,business_reason)
+                select 'user',denied.id,c.id,'deny','synthetic explicit deny'
+                from denied cross join access_capabilities c where c.capability_key='access.manage';
+            """, owner))
+        {
+            seed.Parameters.AddWithValue("name", name);
+            seed.Parameters.AddWithValue("token", Guid.NewGuid());
+            seed.Parameters.AddWithValue("hash", Hash(token));
+            seed.Parameters.AddWithValue("host", id);
+            seed.Parameters.AddWithValue("fingerprint", fingerprint);
+            seed.Parameters.AddWithValue("denied", Hash(deniedToken));
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+
+        await using var app = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await app.OpenAsync(ct);
+        Guid agent;
+        X509Certificate2 cert;
+        await using (var tx = await app.BeginTransactionAsync(ct))
+        {
+            var csr = new CertificateRequest($"CN={id}", key, HashAlgorithmName.SHA256);
+            var enrollment = new AgentEnrollmentService(certificates.Ca, identities);
+            var enrolled = await enrollment.EnrollAsync(app, tx, new JsonObject
+            {
+                ["token"] = token, ["csr_pem"] = csr.CreateSigningRequestPem(),
+                ["machine_role"] = "domain_controller", ["reported_hostname"] = name,
+            }, ct);
+            agent = Guid.Parse(enrolled["agent_id"]!.GetValue<string>());
+            cert = X509Certificate2.CreateFromPem(enrolled["certificate_pem"]!.GetValue<string>());
+            await tx.CommitAsync(ct);
+        }
+        using var certificate = cert;
+        const string path = "/api/v1/admin/agents";
+        string ownerToken = await fixture.SeedOwnerAsync(ct);
+        using var host = new WebApplicationFactory<Program>().WithWebHostBuilder(SafeTestEnvironment.ConfigureApiHost)
+            .WithWebHostBuilder(builder => builder.ConfigureAppConfiguration((_, settings) => settings.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Sli"] = fixture.Dsn("adlog_user"), ["Sli:AuthRequired"] = "1",
+                ["Sli:OwnerSetup"] = "0", ["Sli:AuthAllowInsecureHttp"] = "1",
+                ["Sli:ProjectRoot"] = SqlPostgresFixture.Repository(), ["Sli:DataDirectory"] = Path.Combine(fixture.Pg.Root, "app-data"),
+            })));
+        host.UseKestrel(options => options.Listen(IPAddress.Loopback, 0));
+        host.StartServer();
+        var address = Assert.Single(host.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses);
+        using var client = new HttpClient(new HttpClientHandler { UseCookies = false, AllowAutoRedirect = false }) { BaseAddress = new Uri(address) };
+
+        async Task<JsonNode> Send(string route, object payload, HttpStatusCode status, string? error = null, string? session = "owner")
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, path + route)
+                { Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json") };
+            if (session is not null) request.Headers.Add("Cookie", "adlog_session=" + (session == "owner" ? ownerToken : session));
+            using var response = await client.SendAsync(request, ct);
+            string text = await response.Content.ReadAsStringAsync(ct);
+            Assert.True(response.StatusCode == status, $"Expected {status}, received {response.StatusCode}: {text}");
+            var body = JsonNode.Parse(text)!;
+            if (error is not null) Assert.Equal(error, body["error"]?.ToString());
+            return body;
+        }
+
+        async Task<JsonNode> State()
+        {
+            await using var query = new NpgsqlCommand("""
+                select jsonb_build_object('revision',policy_revision,'control',collection_policy,'modules',assigned_modules,'report',windows_audit,
+                    'audits',(select count(*) from sli_agent_audit where target=@id::text),
+                    'plan_audits',(select coalesce(jsonb_agg(details order by id),'[]'::jsonb) from sli_agent_audit
+                        where target=@id::text and action='policy_update' and details->>'kind'='windows_audit_plan'))::text
+                from sli_agents where id=@id
+                """, app);
+            query.Parameters.AddWithValue("id", agent);
+            return JsonNode.Parse((string)(await query.ExecuteScalarAsync(ct))!)!;
+        }
+
+        var audit = new AgentControlAudit();
+        var diagnostics = new AgentDiagnosticsService(new AgentLifecycleService(new AgentManagementService(audit), audit), audit, TimeProvider.System);
+        var control = new AgentClientControlService(audit, TimeProvider.System);
+        var simulatedWindows = new ObservedWindows();
+        var manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "audit"), new PhysicalDurableFiles(), simulatedWindows);
+        async Task<AgentPolicy> CheckInAndReport()
+        {
+            await using var tx = await app.BeginTransactionAsync(ct);
+            await AgentClientControlService.LockUpdateWavesAsync(app, tx, ct);
+            var subject = await identities.AuthenticateAsync(app, tx, certificate, false, ct);
+            var wire = await control.CheckInAsync(app, tx, subject, ct, dcAuditClientV1: true);
+            var policy = AgentPolicy.Parse(wire, agent.ToString("D"), EventCatalog.Load());
+            await control.ReportAsync(app, tx, subject, policy.Report("active"), ct);
+            await diagnostics.WindowsAuditAsync(app, tx, subject, manager.Reconcile(policy, DateTimeOffset.UtcNow), ct);
+            await tx.CommitAsync(ct);
+            return policy;
+        }
+
+        var before = await State();
+        var assignment = await Send("/modules", new
+        {
+            agent_id = agent, expected_revision = before["revision"]!.GetValue<long>(), module_id = "sli.windows.ad-dc", enabled = true,
+            config = new { source_name = name, connect_address = "localhost", initial_read_hours = 17,
+                channels = new Dictionary<string, bool> { ["Directory Service"] = true, ["Security"] = true, ["System"] = true },
+                allow_event_ids = new[] { 4624, 1102 } },
+        }, HttpStatusCode.OK);
+        var legacy = await Send("/policy", new { agent_id = agent, expected_revision = assignment["policy_revision"]!.GetValue<long>(),
+            collection_policy = new { interval_seconds = 13, audit_process_command_line = true } }, HttpStatusCode.OK);
+        long revision = legacy["policy_revision"]!.GetValue<long>();
+        var request = new { agent_id = agent, expected_revision = revision, groups = new[] { "powershell" }, windows = (object?)null };
+        before = await State();
+        await Send("/audit-plan", request, HttpStatusCode.Unauthorized, "authentication_required", null);
+        await Send("/audit-plan", request, HttpStatusCode.Forbidden, "explicit_deny", deniedToken);
+        var preview = await Send("/audit-plan", request, HttpStatusCode.OK);
+        Assert.True(preview["requires_agent_update"]!.GetValue<bool>());
+        await Send("/audit-plan/apply", new { request.agent_id, request.expected_revision, request.groups, request.windows,
+            plan_sha256 = preview["plan_sha256"]!.ToString() }, HttpStatusCode.Conflict, "agent_audit_plan_agent_upgrade");
+        Assert.True(JsonNode.DeepEquals(before, await State()));
+
+        await CheckInAndReport();
+        before = await State();
+        preview = await Send("/audit-plan", request, HttpStatusCode.OK);
+        Assert.True(preview["can_apply"]!.GetValue<bool>());
+        Assert.True(JsonNode.DeepEquals(before, await State()));
+        var planHash = preview["plan_sha256"]!.ToString();
+        await Send("/audit-plan/apply", new { request.agent_id, request.expected_revision, request.groups, request.windows,
+            plan_sha256 = new string('0', 64) }, HttpStatusCode.Conflict, "agent_audit_plan_changed");
+        await Send("/audit-plan/apply", new { request.agent_id, request.expected_revision, request.groups, request.windows,
+            plan_sha256 = planHash }, HttpStatusCode.Forbidden, "explicit_deny", deniedToken);
+        Assert.True(JsonNode.DeepEquals(before, await State()));
+        await Send("/audit-plan/apply", new { request.agent_id, request.expected_revision, request.groups, request.windows,
+            plan_sha256 = planHash }, HttpStatusCode.OK);
+        var collected = await State();
+        Assert.Equal(revision + 1, collected["revision"]!.GetValue<long>());
+        Assert.True(JsonNode.DeepEquals(before["control"], collected["control"]));
+        await CheckInAndReport();
+
+        var combined = new { agent_id = agent, expected_revision = revision + 1, groups = new[] { "powershell", "scheduled_tasks" },
+            windows = new { audit_event_channels = true, audit_powershell_script_block = true } };
+        preview = await Send("/audit-plan", combined, HttpStatusCode.OK);
+        await Send("/audit-plan/apply", new { combined.agent_id, combined.expected_revision, combined.groups, combined.windows,
+            plan_sha256 = preview["plan_sha256"]!.ToString() }, HttpStatusCode.OK);
+        var enabled = await State();
+        Assert.Equal(revision + 3, enabled["revision"]!.GetValue<long>());
+        Assert.Equal(13, enabled["control"]!["interval_seconds"]!.GetValue<int>());
+        var config = enabled["modules"]!.AsArray().Single(module => module?["module_id"]?.ToString() == "sli.windows.ad-dc")!["config"]!;
+        Assert.Equal(17, config["initial_read_hours"]!.GetValue<int>());
+        Assert.Contains(4624, config["allow_event_ids"]!.AsArray().Select(value => value!.GetValue<int>()));
+        foreach (string channel in new[] { "Security", "System", "Directory Service", DcAuditPlan.PowerShell, DcAuditPlan.Scheduler })
+            Assert.True(config["channels"]![channel]!.GetValue<bool>());
+        Assert.Equal(2, enabled["plan_audits"]!.AsArray().Count);
+        Assert.Equal(revision + 3, enabled["plan_audits"]![1]!["revision"]!.GetValue<long>());
+
+        var applied = await CheckInAndReport();
+        Assert.False(applied.Control.ManageDomainRootSacl);
+        Assert.Equal(new[] { DcAuditPlan.PowerShell, DcAuditPlan.Scheduler }, applied.Control.DcAuditManagedEventChannels.Order(StringComparer.Ordinal));
+        Assert.Equal(new[] { DcAuditPlan.PowerShell, DcAuditPlan.Scheduler, DcAuditPlan.ScriptBlock }.Order(StringComparer.Ordinal), simulatedWindows.Writes.Order(StringComparer.Ordinal));
+        Assert.Equal(revision + 3, (await State())["report"]!["policy_revision"]!.GetValue<long>());
+
+        await using (var tx = await app.BeginTransactionAsync(ct))
+        {
+            await AgentClientControlService.LockUpdateWavesAsync(app, tx, ct);
+            var subject = await identities.AuthenticateAsync(app, tx, certificate, false, ct);
+            var oldWire = await control.CheckInAsync(app, tx, subject, ct);
+            Assert.Null(oldWire["dc_audit_report_v1"]);
+            Assert.Null(oldWire["collection_policy"]!["dc_audit_groups"]);
+            Assert.Null(oldWire["collection_policy"]!["manage_windows_audit"]);
+            Assert.True(JsonNode.DeepEquals(enabled["modules"], oldWire["assigned_modules"]));
+            await tx.CommitAsync(ct);
+        }
+        var afterDowngrade = await Send("/audit-plan", new { agent_id = agent, expected_revision = revision + 3,
+            groups = new[] { "dns" }, windows = (object?)null }, HttpStatusCode.OK);
+        Assert.True(afterDowngrade["requires_agent_update"]!.GetValue<bool>());
+
+        await Send("/policy", new { agent_id = agent, expected_revision = revision + 3,
+            collection_policy = new { manage_windows_audit = false, manage_domain_root_sacl = false, audit_process_command_line = false } }, HttpStatusCode.OK);
+        var restored = await CheckInAndReport();
+        Assert.False(restored.Control.ManageWindowsAudit);
+        Assert.Equal(0, simulatedWindows.ReadDcSetting(DcAuditPlan.PowerShell));
+        Assert.Equal(0, simulatedWindows.ReadDcSetting(DcAuditPlan.Scheduler));
+        Assert.Null(simulatedWindows.ReadDcSetting(DcAuditPlan.ScriptBlock));
+        var restoredState = await State();
+        Assert.Equal("restored", restoredState["report"]!["management_state"]!.GetValue<string>());
+        Assert.True(JsonNode.DeepEquals(enabled["modules"], restoredState["modules"]));
+        await Send("/policy", new { agent_id = agent, expected_revision = revision + 4,
+            collection_policy = new { manage_windows_audit = true } }, HttpStatusCode.Conflict, "agent_audit_plan_required");
+    }
+
+    private static string Hash(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+
+    private sealed class ObservedWindows : IWindowsAuditApi
+    {
+        private readonly Dictionary<string, int> masks = [];
+        private readonly Dictionary<string, int?> settings = new() { [DcAuditPlan.ScriptBlock] = null };
+        public List<string> Writes { get; } = [];
+        public bool IsSystem => true;
+        public int? CommandLine { get; set; }
+        public string Ownership() => "ok";
+        public string CommandLineOwnership() => "ok";
+        public string DcSettingOwnership(string name) => "ok";
+        public DomainRootAuditSnapshot ReadDomainRootAudit() => new("example.test", "synthetic", false);
+        public Dictionary<string, int> Query(IReadOnlyCollection<string> guids) => guids.ToDictionary(guid => guid, guid => masks.GetValueOrDefault(guid));
+        public void Set(IReadOnlyDictionary<string, int> changes)
+        {
+            foreach (var change in changes) masks[change.Key] = change.Value;
+        }
+        public int? ReadDcSetting(string name) => settings.GetValueOrDefault(name, 0);
+        public void SetDcSetting(string name, int? expected, int? value)
+        {
+            Assert.Equal(expected, ReadDcSetting(name));
+            Writes.Add(name);
+            settings[name] = value;
+        }
+    }
+}

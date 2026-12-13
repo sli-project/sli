@@ -390,8 +390,12 @@ public sealed partial class AgentEnrollmentService(AgentIssuingCa ca, IAgentIden
     internal static int[] BetaEventIds()
     {
         var catalog=EventCatalog.Load();
-        return catalog.Channels.SelectMany(catalog.EventIds)
-            .Distinct().Order().ToArray();
+        // Enrollment runs before the authenticated capability check. Use only
+        // IDs accepted by the original six-channel profile. A later approved
+        // audit plan can opt into newer IDs and logs on a compatible client.
+        return DcCursor.Channels.SelectMany(catalog.EventIds)
+            .Except(AgentDcAuditConsent.UnavailableIds(supportsPlan: false))
+            .Order().ToArray();
     }
     private async Task AssignDefaultAsync(NpgsqlConnection c,NpgsqlTransaction t,Guid token,Guid agent,Guid host,string? hostName,string role,string control,
         CancellationToken ct,long? approvedServer,long? bootstrapDomain,bool packaged)

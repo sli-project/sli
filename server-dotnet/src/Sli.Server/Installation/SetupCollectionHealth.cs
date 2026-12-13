@@ -3,6 +3,7 @@ using Npgsql;
 using Sli.Server.Compatibility;
 using Sli.Agent.Core;
 using Sli.Agent.Protocol;
+using Sli.Server.Agents.Control;
 using Sli.Server.Agents.Ingress;
 
 namespace Sli.Server.InstallationSetup;
@@ -232,8 +233,8 @@ public static class SetupCollectionHealth
                 ["last_seen"] = Iso(lastSeen), ["last_packet_at"] = Iso(lastPacket),
                 ["modules"] = modules, ["policy_revision"] = agent["policy_revision"]?.DeepClone(), ["applied_policy_revision"] = agent["applied_policy_revision"]?.DeepClone(),
                 ["collection_interval_seconds"] = interval,
-                ["windows_audit"] = agent["windows_audit"] is JsonObject audit && audit["families"] is JsonObject
-                    ? audit.DeepClone() : null,
+                ["windows_audit"] = PublicAudit(agent["windows_audit"] as JsonObject),
+                ["audit_plan_issues"] = AuditPlanIssues(agent, interval, now),
                 ["eventlog_diagnostics"] = agent["eventlog_diagnostics"]?.DeepClone(),
                 ["href"] = "/app/agents?agent_id=" + T(agent["id"]) + "#agent-" + T(agent["id"]) });
             if (B(agent["password_domain_required"])) items[^1]!["password_domain_required"] = true;
@@ -260,6 +261,42 @@ public static class SetupCollectionHealth
             ["active_agents"] = active.Length, ["current_agents"] = active.Count(a => T(a["state"]) == "current") };
         if (restoreGaps.Count != 0) health["restore_gaps"] = restoreGaps;
         return health;
+    }
+
+    private static JsonObject? PublicAudit(JsonObject? report)
+    {
+        if (report?["families"] is not JsonObject families) return null;
+        string[] fields = ["policy_revision", "checked_at", "reported_at", "management_state", "command_line_enabled"];
+        var summary = new JsonObject(fields.Select(key => KeyValuePair.Create(key, report[key]?.DeepClone())));
+        var summaryFamilies = new JsonObject();
+        if (families["domain_controller"] is JsonObject dc)
+        {
+            string[] rowFields = ["subcategory", "state", "success", "failure", "actual_success", "actual_failure", "detections", "domain_changes"];
+            var rows = Array(dc["required"]).OfType<JsonObject>()
+                .Select(row => new JsonObject(rowFields.Select(key => KeyValuePair.Create(key, row[key]?.DeepClone()))));
+            summaryFamilies["domain_controller"] = new JsonObject
+            {
+                ["state"] = dc["state"]?.DeepClone(),
+                ["required"] = new JsonArray(rows.ToArray()),
+            };
+        }
+        summary["families"] = summaryFamilies;
+        return summary;
+    }
+
+    private static JsonArray? AuditPlanIssues(JsonObject agent, long interval, DateTimeOffset now)
+    {
+        if (!B(agent["dc_audit_client_v1"])) return null;
+        var policy = AgentDcAuditConsent.Effective(agent);
+        if (policy["dc_audit_groups"] is not JsonArray groups || groups.Count == 0 ||
+            !AgentDcAuditPlanService.HasCurrentObservation(agent["windows_audit"] as JsonObject, N(agent["policy_revision"]),
+                N(agent["applied_policy_revision"]), (int)Math.Clamp(interval, 1L, int.MaxValue), now)) return null;
+        var issues = AgentDcAuditPlanService.ObserveTasks(groups.Select(T), agent["windows_audit"] as JsonObject, policy)
+            .SelectMany(task => task.checks.Where(check => check.confirmed != true
+                    && !(check.confirmed == false && (check.detections?.Length > 0 || check.domain_changes))
+                    && check.state is ("managed_by_gpo" or "access_denied" or "unavailable" or "conflict" or "missing"))
+                .Select(check => new JsonObject { ["group"] = task.group, ["name"] = check.name, ["state"] = check.state }));
+        return new JsonArray(issues.ToArray());
     }
     internal static JsonArray ConsolidateDcSources(JsonArray items)
     {

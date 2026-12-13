@@ -154,6 +154,9 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
   const requested = dc?.enabled ? dcPolicyChannels(dc.config.channels).filter((channel) => object(dc.config.channels)[channel] !== false) : reported;
   const initialDepth = dc?.config.initial_read_hours;
   const allowedIds = dc?.config.allow_event_ids;
+  const blockedIds = dc && draft[moduleKey(dc, "enabled")] === "true"
+    ? (agent.dc_unavailable_event_ids ?? []).filter(id => draft[moduleKey(dc, "allow")].split(",").some(part => Number(part.trim()) === id))
+    : [];
   const interval = limits[0];
   const disabled = busy || agent.status !== "active";
   const stale = !!editing && editing.revision !== agent.policy_revision;
@@ -166,12 +169,12 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
         : <input type={options.min === undefined ? "text" : "number"} min={options.min} max={options.max} required={options.required} placeholder={options.placeholder}
           value={draft[key]} onChange={(event) => set(key, event.target.value)}/>}
     </label>;
-  const check = (key: string, label: string) => <Checkbox checked={draft[key] === "true"}
+  const check = (key: string, label: string, locked = false) => <Checkbox disabled={locked} checked={draft[key] === "true"}
     onChange={(event) => set(key, flag(event.target.checked))}>{label}</Checkbox>;
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!editing || disabled || stale || !dirty || !event.currentTarget.checkValidity()) return;
+    if (!editing || disabled || stale || !dirty || blockedIds.length || !event.currentTarget.checkValidity()) return;
     let changes;
     try {
       const changedLimits = limits.filter(({ key }) => draft[key] !== initial[key]);
@@ -202,6 +205,7 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
   }
 
   return <>
+    {agent.dc_collection_suspended && <p role="alert">{t("agents.dcCollectionSuspended")}</p>}
     {!editing ? <FactList facts={[
       { label: t("agents.channels"), value: requested.join(", ") || t(dc?.enabled ? "agents.noChannels"
         : (dc || workstation) && !dc?.enabled && !workstation?.enabled ? "agents.off" : "reports.ad.state.not_collected") },
@@ -218,13 +222,15 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
           <fieldset className="sli-ds-form__fields">
             <legend>{t("agents.channels")}</legend>
             <small>{t("agents.dcCheckMsi")}</small>
-            {currentDcChannels.map((channel) => <div key={channel}>{check(moduleKey(dc, channel), channel)}</div>)}
+            {currentDcChannels.map((channel) => <div key={channel}>{check(moduleKey(dc, channel), channel,
+              channel === "DFS Replication" && !agent.dc_dfs_supported)}</div>)}
           </fieldset>
           <div className="sli-ds-field">
             <label htmlFor={allowHelpId + "-field"}>{t("agents.allowIds")}</label>
             <input id={allowHelpId + "-field"} value={draft[moduleKey(dc, "allow")]}
               onChange={(event) => set(moduleKey(dc, "allow"), event.target.value)}
               placeholder="4624, 4104" aria-describedby={allowHelpId}/>
+            {blockedIds.length > 0 && <p role="alert">{t("agents.dcUnsupportedIds", { ids: blockedIds.join(", ") })}</p>}
             <small id={allowHelpId}>{t("agents.dcAllowedIdsHelp")}</small>
           </div>
           {check(moduleKey(dc, "all"), t("agents.initialReadAll"))}
@@ -275,7 +281,7 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
       {error ? <p role="alert">{t(error)}</p> : null}
       {stale ? <p role="alert">{t("agents.collectionChanged")}</p> : null}
       <div className="sli-ds-form__actions">
-        <Button type="submit" variant="primary" disabled={disabled || stale || !dirty}>{t("agents.saveAudit")}</Button>
+        <Button type="submit" variant="primary" disabled={disabled || stale || !dirty || blockedIds.length > 0}>{t("agents.saveAudit")}</Button>
         <Button disabled={busy} onClick={cancel}>{t("agents.cancel")}</Button>
       </div>
     </form> : <div className="sli-ds-form__actions">

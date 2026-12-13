@@ -79,6 +79,73 @@ public sealed class AgentClientPolicyTests
         "collection_policy":{"state":"drain"},"rights_probe":{"pending":{"request_id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}}}
         """)!.AsObject();
     private static readonly DateTimeOffset Now = new(2026,11,3,1,2,3,TimeSpan.Zero);
+    [Theory]
+    [InlineData(3, true)]
+    [InlineData(6, true)]
+    [InlineData(7, true)]
+    [InlineData(7, false)]
+    public void CheckIn_suspends_only_an_incompatible_DC_shape_and_preserves_handoff(int width, bool enabled)
+    {
+        var agent = Agent();
+        var names = DcCursor.SupportedChannels.Take(width).ToArray();
+        var channels = new JsonObject(names.Select(name => KeyValuePair.Create(name, (JsonNode?)JsonValue.Create(
+            name == "Security" || enabled && name == names[^1]))));
+        var checkpoint = new DcCursor();
+        checkpoint.Progress[names[^1]] = new ChannelProgress(42, "saved", "fixture");
+        agent["source_host_id"] = agent["host_id"]!.DeepClone();
+        agent["runtime_resume"] = new JsonObject { [AdDcModule.ModuleId] =
+            new JsonObject { ["generation"] = "fixture", ["cursor_after"] = checkpoint.ToCursor().ToJson() } };
+        agent["assigned_modules"] = new JsonArray(
+            new JsonObject { ["module_id"] = "sli.heartbeat", ["enabled"] = true },
+            new JsonObject { ["module_id"] = AdDcModule.ModuleId, ["enabled"] = true,
+                ["config"] = new JsonObject { ["channels"] = channels, ["source_name"] = "fixture.test", ["connect_address"] = "localhost" } });
+        var before = agent.ToJsonString();
+        AgentPolicy Receive(bool compatible)
+        {
+            var wire = AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: compatible);
+            var policy = AgentPolicy.Parse(wire, agent["id"]!.ToString(), EventCatalog.Load());
+            Assert.Contains(policy.Assignments, row => row!["module_id"]!.ToString() == "sli.heartbeat");
+            Assert.Equal(before, agent.ToJsonString());
+            return policy;
+        }
+        var original = Receive(true);
+        var older = Receive(false);
+        Assert.Equal(width > 6, older.AdDc is null);
+        Assert.Equal(width > 6, older.Handoff!.Position(AdDcModule.ModuleId) is null);
+        var returned = Receive(true);
+        Assert.True(JsonNode.DeepEquals(original.AdDc, returned.AdDc));
+        Assert.Equal(checkpoint.ToCursor(), returned.Handoff!.Position(AdDcModule.ModuleId)!.CursorAfter);
+    }
+
+    [Theory]
+    [InlineData(3)]
+    [InlineData(6)]
+    public void Manual_ids_in_legacy_channels_respect_catalog_support(int width)
+    {
+        var agent = Agent();
+        var config = new JsonObject {
+            ["source_name"] = "legacy.test", ["connect_address"] = "localhost",
+            ["channels"] = new JsonObject(DcCursor.Channels.Take(width)
+                .Select(name => KeyValuePair.Create(name, (JsonNode?)JsonValue.Create(true)))),
+        };
+        agent["assigned_modules"] = new JsonArray(new JsonObject {
+            ["module_id"] = AdDcModule.ModuleId, ["enabled"] = true, ["config"] = config });
+        bool Offered(bool plan) => AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: plan)
+            ["assigned_modules"]!.AsArray().Count == 1;
+        foreach (var id in new[] { 1058, 1988, 2042, 2087, 2088, 2095, 2213, 4012, 4930, 6144, 6145 })
+        {
+            config["allow_event_ids"] = new JsonArray(4624, id);
+            Assert.False(Offered(false));
+            Assert.True(Offered(true));
+        }
+        config["allow_event_ids"] = new JsonArray(104, 4624, 4702, 4794, 5136);
+        Assert.True(Offered(false));
+        config["allow_event_ids"] = new JsonArray();
+        Assert.True(Offered(false));
+        config["allow_event_ids"] = null;
+        Assert.True(Offered(false));
+    }
+
     [Fact]
     public void CheckInIsClientParsableAndIncludesInheritedHandoffWithoutPrivateProbeState()
     {

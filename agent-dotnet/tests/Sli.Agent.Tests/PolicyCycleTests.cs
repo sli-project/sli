@@ -73,7 +73,10 @@ public sealed class PolicyCycleTests : IDisposable
     }
     private sealed class Audit : IWindowsAudit
     {
-        public JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now) => new() { ["windows_audit"] = new JsonObject() };
+        public JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now) => new() {
+            ["windows_audit"] = policy.AdDc is null ? new JsonObject()
+                : new JsonObject { ["dc_audit_support"] = "v1", ["dc_settings"] = new JsonArray() }
+        };
     }
     private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
     {
@@ -92,6 +95,8 @@ public sealed class PolicyCycleTests : IDisposable
                 return await fileReport(body!, cancellationToken);
             if (path == "/api/v1/agent/identity")
                 _catalogAdvertised = request.Headers.TryGetValues("X-SLI-File-Audit-Catalog", out var support) && support.Single() == "1";
+            if (path == "/api/v1/agent/identity") Assert.Equal("1", Assert.Single(request.Headers.GetValues(DcAuditPlan.SupportHeader)));
+            else Assert.False(request.Headers.Contains(DcAuditPlan.SupportHeader));
             _requests.Add((path, body?.DeepClone()));
             if (path == _timeoutPath) throw new TaskCanceledException("synthetic private details");
             JsonObject result;
@@ -582,20 +587,26 @@ public sealed class PolicyCycleTests : IDisposable
         Assert.Single(_requests, r => r.Path == "/api/v1/agent/enroll");
     }
 
-    [Fact]
-    public async Task DcAuditResultReachesConsoleBeforeEventDeliveryTimeout()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DcAuditResultReachesConsoleBeforeEventDeliveryTimeout(bool supportsDcAudit)
     {
         await Runtime().RunCycleAsync(CancellationToken.None);
         _assignment["policy_revision"] = 2;
         _assignment["assigned_modules"] = new JsonArray(new JsonObject { ["module_id"] = AdDcModule.ModuleId, ["enabled"] = true,
             ["config"] = new JsonObject { ["source_name"] = "dc.example.test", ["connect_address"] = "localhost" } });
         _assignment["collection_policy"]!["manage_windows_audit"] = true;
+        if (supportsDcAudit) _assignment["dc_audit_report_v1"] = true;
         _timeoutPath = "/api/v1/agent/packets";
         _requests.Clear();
         await Runtime().RunCycleAsync(CancellationToken.None);
         var audit = _requests.FindIndex(r => r.Path == "/api/v1/agent/windows-audit-report");
         var delivery = _requests.FindIndex(r => r.Path == _timeoutPath);
         Assert.True(audit >= 0 && delivery > audit);
+        var sent = _requests[audit].Item2!["windows_audit"]!.AsObject();
+        Assert.Equal(supportsDcAudit, sent.ContainsKey("dc_audit_support"));
+        Assert.Equal(supportsDcAudit, sent.ContainsKey("dc_settings"));
     }
 
     [Theory]

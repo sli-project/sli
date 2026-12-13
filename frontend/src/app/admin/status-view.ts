@@ -2,7 +2,8 @@ import type { AgentCollectionHealth, PasswordDetectionStatus, RuntimeWorker, Set
 import { t, type MessageKey } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { EMPTY_VALUE } from "../../shared/format";
-import { auditDetectionName } from "./agent-windows-audit";
+import { auditDetectionName } from "./agent-audit-explanations";
+import { auditPlanLabel } from "./agent-audit-plan";
 import { agentAvailability, newestAgentTime } from "./agent-state";
 import { collectionDiagnosis, missingAuditSetting } from "./collection-diagnosis";
 
@@ -144,9 +145,15 @@ export function statusAuditChecks(health: AgentCollectionHealth | null | undefin
       const missing = missingAudit(agent);
       const checks = new Set(missing.flatMap((row) => [...(row.detections ?? []).map(String), ...(row.domain_changes ? ["domain"] : [])]));
       const name = agent.name.trim().slice(0, 200) || t("agents.enrollmentReason.unknownComputer");
-      return [...checks].map((check) => ({ id: `${agent.id}:${check}`, name,
+      const href = `/app/agents?agent_id=${encodeURIComponent(agent.id)}&configure=audit`;
+      const legacy = [...checks].map((check) => ({ id: `${agent.id}:${check}`, name,
         check: check === "domain" ? t("agents.auditDomainChanges") : auditDetectionName(Number(check)),
-        action: t("systemStatus.auditEnable", { name }), href: `/app/agents?agent_id=${encodeURIComponent(agent.id)}` }));
+        action: t("systemStatus.auditEnable", { name }), href }));
+      if (["disabled", "paused"].includes(agent.state)) return legacy;
+      return [...legacy, ...(agent.audit_plan_issues ?? []).map((issue) => ({
+        id: `${agent.id}:${issue.group}:${issue.name}`, name, href, action: t("systemStatus.auditOpen", { name }),
+        check: [issue.group, issue.name, issue.state].map(auditPlanLabel).join(" · "),
+      }))];
     });
 }
 

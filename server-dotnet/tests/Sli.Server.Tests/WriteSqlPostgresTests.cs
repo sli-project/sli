@@ -407,6 +407,59 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
         var consoleToken = await Check("/api/v1/admin/agent-console-tokens", new { host_limit = 2, server_url = $"https://{consoleHost}" });
         string consoleTokenId = consoleToken?["id"]?.ToString() ?? agent;
         await Check("/api/v1/admin/agent-console-tokens/revoke", new { id = consoleTokenId });
+        // Keep the DC independent of the workstation and certificate lifecycle above.
+        // The fixture supplies only the authenticated client's current observation.
+        var auditDc = Guid.NewGuid();
+        await using (var createDc = new NpgsqlCommand("""
+            insert into sli_agents(id,host_id,key_fingerprint,machine_role,registration_host_name)
+            values(@dc,@dc,@fingerprint,'domain_controller','audit-dc.example.test')
+            """, admin))
+        {
+            createDc.Parameters.AddWithValue("dc", auditDc);
+            createDc.Parameters.AddWithValue("fingerprint", auditDc.ToString("N") + auditDc.ToString("N"));
+            Assert.Equal(1, await createDc.ExecuteNonQueryAsync(ct));
+        }
+        var dcAssignment = await Check("/api/v1/admin/agents/modules", new {
+            agent_id = auditDc, expected_revision = 1, module_id = "sli.windows.ad-dc", enabled = true,
+            config = new { source_name = auditDc.ToString(), connect_address = "localhost",
+                channels = new Dictionary<string,bool> { ["Security"] = true, ["System"] = true, ["Directory Service"] = true },
+                allow_event_ids = new[] { 4624 } },
+        });
+        long dcRevision = dcAssignment!["policy_revision"]!.GetValue<long>();
+        await using (var observeDc = new NpgsqlCommand("""
+            update sli_agents set rights_probe=rights_probe || '{"dc_audit_client_v1":true}'::jsonb,
+                applied_policy_revision=policy_revision,
+                windows_audit=jsonb_build_object('policy_revision',policy_revision,'dc_audit_support','v1',
+                    'reported_at',@stamp,'checked_at',@stamp,'dc_settings',
+                    jsonb_build_array(jsonb_build_object('name','DFS Replication','state','missing','enabled',false)))
+            where id=@dc and policy_revision=@revision
+            """, admin))
+        {
+            observeDc.Parameters.AddWithValue("dc", auditDc);
+            observeDc.Parameters.AddWithValue("stamp", DateTimeOffset.UtcNow.ToString("O"));
+            observeDc.Parameters.AddWithValue("revision", dcRevision);
+            Assert.Equal(1, await observeDc.ExecuteNonQueryAsync(ct));
+        }
+        var dcPlan = new { agent_id = auditDc, expected_revision = dcRevision,
+            groups = new[] { "dfsr" }, windows = new { audit_event_channels = true } };
+        var dcPreview = await Check("/api/v1/admin/agents/audit-plan", dcPlan);
+        Assert.True(dcPreview!["can_apply"]!.GetValue<bool>());
+        var dcSaved = await Check("/api/v1/admin/agents/audit-plan/apply", new {
+            dcPlan.agent_id, dcPlan.expected_revision, dcPlan.groups, dcPlan.windows,
+            plan_sha256 = dcPreview["plan_sha256"]!.GetValue<string>(),
+        });
+        Assert.Equal("saved", dcSaved!["status"]!.GetValue<string>());
+        Assert.Equal(dcRevision + 2, dcSaved["policy_revision"]!.GetValue<long>());
+        await using (var savedDc = new NpgsqlCommand("""
+            select count(*) from sli_agents where id=@dc and policy_revision=@revision
+              and assigned_modules @> '[{"module_id":"sli.windows.ad-dc","config":{"channels":{"DFS Replication":true}}}]'::jsonb
+              and collection_policy @> '{"manage_windows_audit":true,"dc_audit_managed_event_channels":["DFS Replication"]}'::jsonb
+            """, admin))
+        {
+            savedDc.Parameters.AddWithValue("dc", auditDc);
+            savedDc.Parameters.AddWithValue("revision", dcRevision + 2);
+            Assert.Equal(1L, await savedDc.ExecuteScalarAsync(ct));
+        }
         await Check("/api/v1/admin/agents/rights-probe", new { agent_id = agent });
         await Check("/api/v1/admin/agents/policy", new { agent_id = agent, expected_revision = 1, collection_policy = new { state = "paused" } });
         await Check("/api/v1/admin/agents/modules", new { agent_id = agent, module_id = "sli.workstations", enabled = false, config = new { } });

@@ -104,9 +104,33 @@ it("applies the selected event IDs to expanded DC channels in the same request",
   }));
 });
 
+it("explains a paused DC assignment and keeps DFS Replication unavailable on an older agent", () => {
+  render(<AgentCollectionControls agent={{ ...agent, dc_collection_suspended: true }} busy={false} save={vi.fn()} timeZone="UTC"/>);
+  expect(screen.getByRole("alert").textContent).toBe(t("agents.dcCollectionSuspended"));
+  edit();
+  expect(screen.getByRole("checkbox", { name: "DFS Replication" })).toHaveProperty("disabled", true);
+  expect(screen.getByRole("checkbox", { name: "Security" })).toHaveProperty("disabled", false);
+});
+
+it("blocks unsupported IDs in a legacy shape but permits correcting the list", async () => {
+  const save = vi.fn().mockResolvedValue(undefined);
+  render(<AgentCollectionControls agent={{ ...agent, dc_unavailable_event_ids: [1058, 2213, 6145] }} busy={false} save={save} timeZone="UTC"/>);
+  edit();
+  input("agents.allowIds", "4624, 02213, 6145");
+  expect(screen.getByRole("alert").textContent).toBe(t("agents.dcUnsupportedIds", { ids: "2213, 6145" }));
+  expect(saveButton()).toHaveProperty("disabled", true);
+  input("agents.allowIds", "4624, 4702");
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.click(saveButton());
+  await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith({
+    agent_id: agent.id, expected_revision: 7,
+    collection_editor: { modules: [{ ...dc, config: { ...dc.config, allow_event_ids: [4624, 4702] } }] },
+  }));
+});
+
 it("only enables DFS Replication explicitly and preserves the signed event filter", async () => {
   const save = vi.fn().mockResolvedValue(undefined);
-  render(<AgentCollectionControls agent={agent} busy={false} save={save} timeZone="UTC"/>);
+  render(<AgentCollectionControls agent={{ ...agent, dc_dfs_supported: true }} busy={false} save={save} timeZone="UTC"/>);
   edit();
   expect(screen.getByText(t("agents.dcCheckMsi"))).toBeTruthy();
   const dfs = screen.getByRole("checkbox", { name: "DFS Replication" });
