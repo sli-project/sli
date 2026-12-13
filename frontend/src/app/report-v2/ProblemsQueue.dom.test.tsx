@@ -10,6 +10,7 @@ import definitions from "../../../../server-dotnet/src/Sli.Server/Reporting/V2/r
 import { OverlayProvider } from "../../design-system";
 import { localeRuntime, setLocale, t } from "../../i18n";
 import { WorkspacePeriodContext } from "../workspace-period";
+import { category } from "./ProblemsQueue";
 import { ReportRenderer } from "./ReportRenderer";
 
 const access = vi.hoisted(() => ({ canManage: true }));
@@ -52,6 +53,23 @@ beforeEach(() => {
   window.history.replaceState(null, "", "/app/report/security.problems");
 });
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); });
+
+it("categorizes published Home rules in both languages", () => {
+  const groups = [
+    ["brute", "qw.password-success", "qw.password-brute-force"],
+    ["spray", "qw.password-spray"],
+    ["privilege", "qw.disabled-account-logon", "qw.privileged-group-addition"],
+    ["kerberos", "qw.kerberoasting"],
+    ["kerberosAttack", "qw.asrep-roasting"],
+    ["agent", "qw.agent-tamper", "qw.agent-silenced"],
+    ["audit", "security.dc_scheduled_task_created", "security.audit_controls_changed", "qw.audit-disabled", "qw.security-log-cleared"],
+  ] as const;
+  for (const locale of ["en", "ru"] as const) {
+    setLocale(locale);
+    for (const [key, ...rules] of groups)
+      for (const rule of rules) expect(category(`semantic.${rule}`)).toBe(t(`problems.queue.${key}`));
+  }
+});
 
 function renderQueue(data = (params: URLSearchParams) => {
   if (params.has("id")) return page([{ ...(params.get("id") === "43" ? third : problem), queue_participant: "operator.one" }]);

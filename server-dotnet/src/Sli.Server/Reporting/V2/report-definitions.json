@@ -5701,6 +5701,10 @@
       "queue_group": [
         "identity_basic"
       ],
+      "queue_source": [
+        "identity_basic",
+        "technical"
+      ],
       "queue_attack.accounts": [
         "identity_basic"
       ],

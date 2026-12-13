@@ -198,7 +198,7 @@ public static class ProblemPresentation
             if (IsDcCatalogFinding(ProblemJson.Text(finding["rule_code"])) || IsSigmaProcessFinding(ProblemJson.Text(finding["rule_code"])))
                 parameters["computer"] ??= Name(finding["source"]);
             parameters["host"] = parameters["computer"]?.DeepClone();
-            if (CatalogDetection(ProblemJson.Text(finding["rule_code"]))) {
+            if (CatalogDetection(ProblemJson.Text(finding["rule_code"])) || ProblemJson.Text(finding["rule_code"]) == "semantic.security.audit_controls_changed") {
                 var facts = finding["presentation_facts"];
                 parameters["actor"] = facts is null ? Name(finding["identity_context"]?["actor"]?["label"] ?? finding["actor"]) : Name(facts["actor"]);
                 parameters["member"] = Name(facts?["member"]);
@@ -448,6 +448,90 @@ public static class ProblemPresentation
         return new() { ["name"] = source is not null ? source["label"]?.DeepClone() : JsonValue.Create(identifier ? "" : value),
             ["name_state"] = state, ["identifier"] = value, ["source"] = source?.DeepClone(), ["domain"] = domain };
     }
+    private static void AddQueueFact(JsonObject row, JsonObject finding, JsonObject parameters, ProblemAccess access, string language)
+    {
+        string rule = ProblemJson.Text(finding["rule_code"]);
+        var facts = finding["presentation_facts"];
+        bool identity = access.Fields("identity_basic");
+        bool technical = access.Fields("identity_basic", "technical");
+        string? Name(JsonNode? value)
+        {
+            if (!identity) return null;
+            string raw = ProblemJson.Text(value).Trim();
+            string text = ProblemJson.Text(finding["_queue_names"]?[raw] ??
+                finding["identity_context"]?["principals"]?[raw]?["label"] ?? value).Trim();
+            if (text is "" or "-" or "—" || Guid.TryParse(text, out _) || text.Length > 512 || text.Any(char.IsControl) ||
+                Regex.IsMatch(text, @"S-1-\d+-|%%\d+|[{}]|^(?:semantic\.|qw\.|sid:|security\.problems\.|(?:CN|OU|DC)=|\d+$)", RegexOptions.IgnoreCase))
+                return null;
+            return string.Concat(text.EnumerateRunes().Take(128).Select(r => r.ToString()));
+        }
+        var parts = new List<string>();
+        void Add(string key, string? value)
+        {
+            if (value is not null) parts.Add(ProblemJson.Text(Message("security.problems.fact." + key, language)["text"]) + ": " + value);
+        }
+        void Number(string key, JsonNode? value)
+        {
+            long count = ProblemJson.Long(value);
+            if (count > 0) Add(key, count.ToString(CultureInfo.InvariantCulture));
+        }
+        string? actor = Name(parameters["actor"]) ?? Name(facts?["actor"]) ?? Name(finding["actor"]);
+        string? computer = Name(parameters["computer"]);
+        string? source = technical ? Name(parameters["source"]) ?? computer : null;
+        string? account = Name(parameters["account"]) ?? Name(facts?["account"]) ?? Name(finding["target"]);
+        switch (rule)
+        {
+            case "semantic.qw.password-brute-force":
+            case "semantic.qw.password-spray":
+            case "semantic.qw.password-success":
+                Add("account", account);
+                Number("attempts", parameters["attempts"]);
+                break;
+            case "semantic.qw.disabled-account-logon":
+                Add("account", account);
+                Number("attempts", finding["evidence_count"]);
+                break;
+            case "semantic.qw.agent-tamper":
+            case "semantic.qw.agent-silenced":
+                Add("computer", computer ?? Name(finding["target"]));
+                Add("actor", actor);
+                if (source == computer) source = null;
+                break;
+            case "semantic.security.dc_scheduled_task_created":
+                Add("task", Name(finding["target"]));
+                if (access.Fields("technical", "raw_evidence")) Add("command", Name(facts?["command"]));
+                Add("actor", actor ?? (identity ? "—" : null));
+                break;
+            case "semantic.qw.privileged-group-addition":
+                Add("member", Name(facts?["member"]) ?? (identity ? "—" : null));
+                Add("group", Name(facts?["group"]));
+                Add("actor", actor ?? (identity ? "—" : null));
+                break;
+            case "semantic.qw.kerberoasting":
+            case "semantic.qw.asrep-roasting":
+                Add("account", account);
+                if (rule == "semantic.qw.kerberoasting") {
+                    Number("services", facts?["count"]);
+                    Number("minutes", facts?["minutes"]);
+                }
+                if (technical) Add("encryption", Name(facts?["encryption"]));
+                break;
+            case "semantic.qw.audit-disabled":
+            case "semantic.security.audit_controls_changed":
+            case "semantic.qw.security-log-cleared":
+                Add("actor", actor ?? (identity ? "—" : null));
+                Add("category", Name(parameters["category"]));
+                break;
+            default: return;
+        }
+        Add("source", source);
+        if (parts.Count < 3 && !IsPasswordFinding(rule) && rule != "semantic.qw.disabled-account-logon") Number("events", finding["evidence_count"]);
+        if (parts.Count < 3 && ProblemJson.Stamp(parameters["time"], out var time))
+            Add("time", time.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+        if (parts.Count > 0) row["queue_fact"] = string.Join(" · ", parts);
+        if (technical && !IsPasswordFinding(rule) && (source ?? computer) is { } host) row["queue_source"] = host;
+    }
+
     public static JsonObject Finding(JsonObject finding, ProblemAccess access, string language, bool queue = false, bool includeDescription = false)
     {
         JsonObject M(string key, JsonObject? args = null) => Message(key, language, args);
@@ -625,6 +709,7 @@ public static class ProblemPresentation
             }
             queueRow["rule_code"] = finding["rule_code"]?.DeepClone();
             var facts = RuleParameters(finding, access, language);
+            AddQueueFact(queueRow, finding, facts, access, language);
             queueRow["queue_participant"] = (facts["member"] ?? facts["account"] ?? facts["target"] ?? facts["computer"])?.DeepClone();
             queueRow["queue_group"] = facts["group"]?.DeepClone();
             if ((finding["presentation_facts"]?["version"] is null || rule == "semantic.qw.password-brute-force") &&
