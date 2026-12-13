@@ -18,11 +18,11 @@ const channel: NotificationChannel = { kind: "smtp", enabled: true, tls_mode: "s
   state: "not_configured", revision: 3, updated_at: "2026-10-18T00:00:00Z", last_accepted_at: null, last_attempt_at: null, last_result_code: null, secret_status: null };
 const status = (): SmtpSetup => ({ host: "mail.example.test", port: 587, username: "test-login", sender: "sender@example.test",
   secret_set: true, self_user_id: 2, needs_save: false, recipients: [{ user_id: 2, mailbox: "recipient@example.test" }], revision: 3, tls_mode: "starttls", enabled: true });
-function mount(canConfigure = true) {
+function mount(canConfigure = true, onRefresh?: () => void, subscriptions = [{ id: "fixture-subscription", owner_user_id: 2, recipient_user_id: 2, channel: "smtp" as const, enabled: true, revision: 1, updated_at: "2026-11-14T01:00:00Z" }]) {
   const onClose = vi.fn(), onSave = vi.fn();
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   const result = render(<QueryClientProvider client={client}><OverlayProvider><SmtpSetupPanel item={channel} canConfigure={canConfigure}
-    onClose={onClose} onSave={onSave} subscriptions={[{ id: "fixture-subscription", owner_user_id: 2, recipient_user_id: 2, channel: "smtp", enabled: true, revision: 1, updated_at: "2026-11-14T01:00:00Z" }]}/></OverlayProvider></QueryClientProvider>);
+    onClose={onClose} onSave={onSave} onRefresh={onRefresh} subscriptions={subscriptions}/></OverlayProvider></QueryClientProvider>);
   return { ...result, client, onClose, onSave };
 }
 beforeEach(() => { vi.clearAllMocks(); vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined); setLocale("ru"); mock.status.mockResolvedValue(status()); mock.save.mockResolvedValue(status()); });
@@ -58,14 +58,32 @@ it("clears the write-only password immediately, prevents repeated saves, and nev
   finish(status()); await waitFor(() => expect(view.onSave).toHaveBeenCalledOnce());
 });
 
-it("sends the test in the SMTP panel and waits for the exact job's result", async () => {
+it("sends the test in the SMTP panel, triggers workspace refresh, and waits for the exact job's result", async () => {
+  const onRefresh = vi.fn();
   const item = { id: "fixture-test", channel: "smtp", state: "pending", result_code: null, updated_at: "2026-11-14T15:41:00Z" };
   mock.test.mockResolvedValue({ item });
   mock.workspace.mockResolvedValue({ items: [{ ...item, state: "accepted", result_code: "accepted" }], has_more: false });
-  mount(); await screen.findByLabelText(t("notify.smtp.host"));
+  mount(true, onRefresh); await screen.findByLabelText(t("notify.smtp.host"));
   fireEvent.click(screen.getByRole("button", { name: t("notify.sendTest") }));
   expect(await screen.findByText("Доставлено в 22:41")).toBeTruthy();
   expect(screen.getByLabelText(t("notify.smtp.host"))).toBeTruthy();
+  expect(mock.save).not.toHaveBeenCalled();
+  expect(onRefresh).toHaveBeenCalled();
+});
+
+it("explains why Send test is disabled when no SMTP rule exists and includes Cancel in disable modal", async () => {
+  mount(true, undefined, []);
+  await screen.findByLabelText(t("notify.smtp.host"));
+  expect(screen.getByText(t("notify.emptyRules"))).toBeTruthy();
+  expect((screen.getByRole("button", { name: t("notify.sendTest") }) as HTMLButtonElement).disabled).toBe(true);
+
+  fireEvent.click(screen.getByLabelText(t("notify.enabled")));
+  fireEvent.click(screen.getByRole("button", { name: t("notify.save") }));
+  const confirmDialog = screen.getByRole("dialog", { name: t("notify.confirmDisable", { name: t("notify.smtp.title") }) });
+  expect(confirmDialog.querySelector(".sli-ds-modal__footer")).toBeTruthy();
+  const buttons = confirmDialog.querySelectorAll(".sli-ds-modal__footer button");
+  expect(buttons).toHaveLength(2);
+  fireEvent.click(buttons[0]!);
   expect(mock.save).not.toHaveBeenCalled();
 });
 

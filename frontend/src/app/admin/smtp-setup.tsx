@@ -1,7 +1,7 @@
 import { Checkbox } from "../../design-system/Checkbox";
 import { Select } from "../../design-system/Select";
 import { useQuery } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, ApiResponseError } from "../../api/client";
 import type { NotificationChannel, NotificationSubscription, SmtpSetup, SmtpSetupSave } from "../../api/notification-types";
 import { Button, DetailDrawer, useOverlays } from "../../design-system";
@@ -30,7 +30,7 @@ export function smtpStatusValid(value: SmtpSetup | undefined): value is SmtpSetu
     && value.recipients.some((item) => item.user_id === value.self_user_id);
 }
 
-type Props = { item: NotificationChannel; canConfigure: boolean; subscriptions?: NotificationSubscription[]; onClose: () => void; onSave: () => void | Promise<void> };
+type Props = { item: NotificationChannel; canConfigure: boolean; subscriptions?: NotificationSubscription[]; focusTest?: boolean; onClose: () => void; onSave: () => void | Promise<void>; onRefresh?: () => void | Promise<void> };
 
 export function SmtpSetupPanel(props: Props) {
   const [generation, setGeneration] = useState(0);
@@ -59,11 +59,21 @@ export function SmtpSetupPanel(props: Props) {
   </DetailDrawer>;
 }
 
-function SmtpSetupForm({ item, initial, canConfigure, subscriptions, onClose, onSave, onFailure, initialFailure, savedAt }: Props & {
+function SmtpSetupForm({ item, initial, canConfigure, subscriptions, focusTest, onClose, onSave, onRefresh, onFailure, initialFailure, savedAt }: Props & {
   initial: SmtpSetup; initialFailure: MessageKey | null; savedAt?: string; onFailure: (failure: MessageKey) => Promise<boolean>;
 }) {
   const time = useNotificationTime();
   const overlays = useOverlays();
+  const testSectionRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!focusTest) return;
+    const frame = requestAnimationFrame(() => {
+      const target = testSectionRef.current?.querySelector<HTMLElement>("button,select");
+      target?.scrollIntoView?.({ block: "nearest" });
+      target?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focusTest]);
   const [host, setHost] = useState(initial.host);
   const [port, setPort] = useState(String(initial.port));
   const [tls, setTls] = useState(initial.tls_mode);
@@ -128,13 +138,19 @@ function SmtpSetupForm({ item, initial, canConfigure, subscriptions, onClose, on
     <Button variant="primary" disabled={disabled || !dirty} onClick={() => {
       setSubmitted(true);
       if (!valid) return;
-      if (initial.enabled && !enabled) overlays.openModal({ title: t("notify.confirmDisable", { name: t("notify.smtp.title") }),
-        body: <Button onClick={() => { overlays.closeModal(); void save(); }}>{t("notify.confirm")}</Button> });
+      if (initial.enabled && !enabled) overlays.openModal({
+        title: t("notify.confirmDisable", { name: t("notify.smtp.title") }),
+        body: null,
+        footer: <>
+          <Button onClick={overlays.closeModal}>{t("notify.cancel")}</Button>
+          <Button variant="primary" data-danger="true" onClick={() => { overlays.closeModal(); void save(); }}>{t("notify.confirm")}</Button>
+        </>,
+      });
       else void save();
     }}>{t("notify.save")}</Button>
   </>}>
     {!enabled && valid ? <span className="sli-ds-muted">{t("notify.smtp.enable")}</span>
-        : item.state !== "configured" && dirty && valid ? <span className="sli-ds-muted">{t("notify.smtp.connect")}</span>
+        : dirty && valid ? <span className="sli-ds-muted">{t("notify.smtp.connect")}</span>
           : item.state !== "configured" && !dirty && item.last_result_code ? <span>{resultLabel(item.last_result_code)}</span> : null}
     <div className="sli-ds-field"><label htmlFor="smtp-host">{t("notify.smtp.host")}</label>
       <input id="smtp-host" {...errorProps("host")} value={host} placeholder="smtp.example.test" maxLength={253} disabled={disabled} autoComplete="off" onChange={(event) => setHost(event.target.value)}/>{errorText("host")}</div>
@@ -160,8 +176,13 @@ function SmtpSetupForm({ item, initial, canConfigure, subscriptions, onClose, on
     </div>)}
     <Checkbox checked={enabled} disabled={disabled} onChange={(event) => setEnabled(event.target.checked)}> {t("notify.enabled")}</Checkbox>
     {savedAt && !dirty ? <p role="status">{t("notify.savedAt", { time: time(savedAt) })}</p> : null}
-    <ChannelTest channel="smtp" subscriptions={subscriptions} enabled={!disabled && !dirty && initial.enabled && initial.secret_set && valid}
-      destination={(item) => initial.recipients.find((recipient) => recipient.user_id === item.recipient_user_id)?.mailbox || "—"} onRefresh={() => undefined}/>
+    {!disabled && !dirty && initial.enabled && initial.secret_set && valid && !(subscriptions?.some((entry) => entry.enabled && entry.channel === "smtp"))
+      ? <p className="sli-ds-muted">{t("notify.emptyRules")}</p> : null}
+    <div ref={testSectionRef}>
+      <ChannelTest channel="smtp" subscriptions={subscriptions} enabled={!disabled && !dirty && initial.enabled && initial.secret_set && valid}
+        destination={(entry) => initial.recipients.find((recipient) => recipient.user_id === entry.recipient_user_id)?.mailbox || "—"}
+        onRefresh={() => { void (onRefresh ?? onSave)(); }}/>
+    </div>
     {failure ? <p role="alert">{t(failure)}</p> : null}
   </DetailDrawer>;
 }

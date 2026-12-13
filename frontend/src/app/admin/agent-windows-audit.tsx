@@ -74,7 +74,7 @@ export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone 
 }) {
   const [confirmRestore, setConfirmRestore] = useState(false);
   const [confirmDomain, setConfirmDomain] = useState(false);
-  const [copyError, setCopyError] = useState(false);
+  const [copyState, setCopyState] = useState<"copied" | "error">();
   const [expandedRow, setExpandedRow] = useState<string | null>(null);
   const [showMatches, setShowMatches] = useState(false);
   const report = agent.windows_audit?.policy_revision === agent.policy_revision ? agent.windows_audit as AgentWindowsAudit : null;
@@ -127,8 +127,14 @@ export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone 
     const purposes = auditPurposes(row);
     return purposes.length ? <ul>{[...new Set(purposes)].map((purpose) => <li key={purpose}>{purpose}</li>)}</ul> : null;
   };
+  const guidPattern = /^\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}?$/i;
+  const subcategoryTarget = (row: AuditRow) => {
+    const trimmed = row.guid?.trim();
+    if (trimmed && guidPattern.test(trimmed)) return `{${trimmed.replace(/^\{|\}$/g, "")}}`;
+    return `"${name(row)}"`;
+  };
   const commands = mismatches.filter((row) => row.subcategory !== "domain_root_sacl" && subcategoryKey(row))
-    .map((row) => `auditpol /set /subcategory:"${name(row)}"${row.success ? " /success:enable" : ""}${row.failure ? " /failure:enable" : ""}`);
+    .map((row) => `auditpol /set /subcategory:${subcategoryTarget(row)}${row.success ? " /success:enable" : ""}${row.failure ? " /failure:enable" : ""}`);
   const disabled = busy || agent.status !== "active" || !change;
   return <>
     {dc ? <form className="sli-ds-header__actions" onSubmit={(event) => {
@@ -155,11 +161,15 @@ export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone 
         </ControlButton> } : undefined}/> : null}
     {commands.length ? <details className="sli-ds-filters__additional">
       <summary>{t("agents.auditCommands")}</summary>
-      <ControlButton onClick={async () => {
-        try { await navigator.clipboard.writeText(commands.join("\n")); setCopyError(false); }
-        catch { setCopyError(true); }
-      }}>{t("agents.auditCopyCommands")}</ControlButton>
-      {copyError ? <p role="alert">{t("agents.auditCopyError")}</p> : null}
+      <pre>{commands.join("\n")}</pre>
+      <div className="sli-ds-form__actions">
+        <ControlButton onClick={async () => {
+          try { await navigator.clipboard.writeText(commands.join("\n")); setCopyState("copied"); }
+          catch { setCopyState("error"); }
+        }}>{t("agents.auditCopyCommands")}</ControlButton>
+        {copyState === "copied" ? <span role="status">{t("agents.copied")}</span> : null}
+      </div>
+      {copyState === "error" ? <p role="alert">{t("agents.auditCopyError")}</p> : null}
     </details> : null}
     {report?.management_state === "restored" ? <p role="status">{t("agents.auditManagement.restored")}</p> : null}
     {report?.powershell_logging ? <section>
