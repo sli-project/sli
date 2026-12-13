@@ -2002,7 +2002,7 @@ export const ru = {
   "login.change.failed": "Не удалось сохранить новый пароль. Повторите попытку.",
   "login.error.authenticationRequired": "Необходимо войти в систему.",
   "login.error.origin": "Запрос входа отклонён. Откройте страницу входа с адреса сервера.",
-  "login.documentTitle": "SLI — Вход в систему",
+  "login.documentTitle": "SLI — Security Log Intelligence для Active Directory",
   "login.aria.authorization": "Авторизация SLI",
   "login.aria.features": "Возможности SLI",
   "login.feature.visibility": "Видимость",

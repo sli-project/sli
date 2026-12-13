@@ -2006,7 +2006,7 @@ export const en: Record<MessageKey, string> = {
   "login.change.failed": "Could not save the new password. Try again.",
   "login.error.authenticationRequired": "Sign in to continue.",
   "login.error.origin": "Sign-in request rejected. Open the sign-in page from the server address.",
-  "login.documentTitle": "SLI — Sign in",
+  "login.documentTitle": "SLI — Security Log Intelligence for Active Directory",
   "login.aria.authorization": "SLI sign in",
   "login.aria.features": "SLI features",
   "login.feature.visibility": "Visibility",
