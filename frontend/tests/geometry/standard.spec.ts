@@ -496,8 +496,16 @@ for (const screen of screens) {
     }
     if (isProblems) {
       expect(measurements.horizontalOverflow).toBe(false);
-      const scroll = page.locator('main .sli-ds-table__scroll').first();
-      expect(await scroll.evaluate(box => box.scrollWidth - box.clientWidth)).toBeLessThanOrEqual(1);
+      const scroll = page.locator('.sli-ds-table__scroll').filter({ has: list });
+      // The start screen keeps the 1600px layout's fact column on narrower desktops.
+      const headers = list.getByRole('columnheader');
+      expect((await headers.nth(4).boundingBox())?.width).toBe(334);
+      expect(await list.evaluate(table => table.clientWidth)).toBe(1342);
+      expect(await scroll.evaluate(box => box.scrollWidth - box.querySelector('table')!.clientWidth)).toBeLessThanOrEqual(1);
+      await headers.last().scrollIntoViewIfNeeded();
+      await expect(headers.last()).toBeInViewport({ ratio: 1 });
+      await headers.first().scrollIntoViewIfNeeded();
+      await expect(headers.first()).toBeInViewport({ ratio: 1 });
       const first = list.locator(rows).first();
       const title = 'Изменены настройки учётной записи';
       await first.getByRole('link', { name: new RegExp(`^${title}`) }).first().click();
