@@ -18,8 +18,11 @@ public sealed partial class ProblemRepository
                 .SelectMany(e => new[] { ProblemJson.Long(e["identity_domain_min"]), ProblemJson.Long(e["identity_domain_max"]) }).Distinct().ToArray();
             return domains.Length == 1 && domains[0] > 0 ? domains[0] : 0;
         }
-        var pending = rows.OfType<JsonObject>().Where(r => ProblemJson.Array(r["entities"]).OfType<JsonObject>()
-            .Any(e => Sid(ProblemJson.Text(e["display_name"])) is not null)).ToArray();
+        IEnumerable<string> Names(JsonObject row) => ProblemJson.Array(row["entities"]).OfType<JsonObject>()
+            .Select(e => e["display_name"]).Concat([row["actor"], row["target"], row["presentation_facts"]?["member"],
+                row["presentation_facts"]?["actor"], row["presentation_facts"]?["account"], row["presentation_facts"]?["group"]])
+            .Select(value => ProblemJson.Text(value).Trim()).Distinct();
+        var pending = rows.OfType<JsonObject>().Where(r => Names(r).Any(value => Sid(value) is not null)).ToArray();
         foreach (var row in rows.OfType<JsonObject>()) row["_queue_names"] = new JsonObject();
         var domains = pending.Select(Domain).Where(d => d > 0).Distinct().ToArray();
         if (domains.Length == 0) return;
@@ -30,8 +33,8 @@ public sealed partial class ProblemRepository
                     .Where(o => Sid(ProblemJson.Text(o["sid"])) is not null).GroupBy(o => Sid(ProblemJson.Text(o["sid"]))!)
                     .ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.OrdinalIgnoreCase);
                 foreach (var row in pending.Where(r => Domain(r) == ProblemJson.Long(source["domain_id"])))
-                    foreach (var entity in ProblemJson.Array(row["entities"]).OfType<JsonObject>()) {
-                        string value = ProblemJson.Text(entity["display_name"]).Trim(); string? sid = Sid(value);
+                    foreach (string value in Names(row)) {
+                        string? sid = Sid(value);
                         if (sid is null || !objects.TryGetValue(sid, out var matches) || matches.Length != 1) continue;
                         var obj = matches[0];
                         string? label = (family == "users_v2" ? new[] { "displayName", "name", "samAccountName" } : new[] { "name", "dnsHostName" })
@@ -41,17 +44,21 @@ public sealed partial class ProblemRepository
             }
         }
     }
+    private static bool HasDetectionFacts(string rule) => ProblemPresentation.CatalogDetection(rule) ||
+        rule is "semantic.security.audit_controls_changed" or "semantic.security.dc_scheduled_task_created";
+
     internal const string ShortDetectionPresentationSql = DetectionPresentationSql;
     internal const string DetectionPresentationSql = """
         select distinct on(e.finding_id) e.finding_id,e.event_id,e.time_created_utc,e.hostname,
             e.subject_user_name,e.subject_domain_name,e.target_user_name,
+            c.fields->>'task_command' as task_command,
             c.fields->>'MemberName' as membership_member_name,e.membership_member_sid,
             jsonb_build_object('audit_subcategory_guid',c.fields->>'SubcategoryGuid',
                 'audit_category_id',c.fields->>'CategoryId') as facts_json
         from finding_event_details337 e join finding_event_copies337 c
             on (c.finding_id,c.time_created_utc,c.event_id,c.evidence_role)=(e.finding_id,e.time_created_utc,e.event_db_id,e.evidence_role)
         where e.finding_id=any(@ids) and (
-            e.event_id in(4728,4732,4756,4719) and e.channel='Security' and e.identity_provider='Microsoft-Windows-Security-Auditing'
+            e.event_id in(4728,4732,4756,4719,4698) and e.channel='Security' and e.identity_provider='Microsoft-Windows-Security-Auditing'
             or e.event_id=1102 and e.channel='Security' and e.identity_provider='Microsoft-Windows-Eventlog'
             or e.event_id=104 and e.channel='System' and e.identity_provider='Microsoft-Windows-Eventlog'
                 and lower(c.fields->>'Channel')='security')
@@ -59,11 +66,12 @@ public sealed partial class ProblemRepository
         """;
     internal static void AttachDetectionPresentation(IEnumerable<JsonObject> rows, IEnumerable<JsonObject> observations)
     {
-        foreach (var row in rows.Where(r => ProblemPresentation.CatalogDetection(ProblemJson.Text(r["rule_code"])))) {
+        foreach (var row in rows.Where(r => HasDetectionFacts(ProblemJson.Text(r["rule_code"])))) {
             string rule = ProblemJson.Text(row["rule_code"]);
             var witness = observations.FirstOrDefault(e => ProblemJson.Long(e["finding_id"]) == ProblemJson.Long(row["id"]) &&
                 (rule == "semantic.qw.privileged-group-addition" ? ProblemJson.Long(e["event_id"]) is 4728 or 4732 or 4756 :
-                 rule == "semantic.qw.audit-disabled" ? ProblemJson.Long(e["event_id"]) == 4719 : ProblemJson.Long(e["event_id"]) is 1102 or 104));
+                 rule == "semantic.security.dc_scheduled_task_created" ? ProblemJson.Long(e["event_id"]) == 4698 :
+                 rule is "semantic.qw.audit-disabled" or "semantic.security.audit_controls_changed" ? ProblemJson.Long(e["event_id"]) == 4719 : ProblemJson.Long(e["event_id"]) is 1102 or 104));
             if (witness is null) continue;
             string? Clean(JsonNode? value) => ProblemJson.Text(value).Trim() is var text && text is not ("" or "-" or "—") ? text[..Math.Min(text.Length, 512)] : null;
             string? actor = Clean(witness["subject_user_name"]), domain = Clean(witness["subject_domain_name"]);
@@ -72,10 +80,13 @@ public sealed partial class ProblemRepository
             facts["computer"] = Clean(witness["hostname"]);
             facts["time"] = witness["time_created_utc"]?.DeepClone();
             if (rule == "semantic.qw.privileged-group-addition") {
-                facts["member"] = Clean(witness["membership_member_name"]) ?? Clean(witness["membership_member_sid"]);
+                string? member = Clean(witness["membership_member_name"]);
+                facts["member"] = member is null || member.StartsWith("CN=", StringComparison.OrdinalIgnoreCase)
+                    ? Clean(witness["membership_member_sid"]) ?? member : member;
                 facts["group"] = Clean(witness["target_user_name"]);
             }
-            if (rule == "semantic.qw.audit-disabled") {
+            if (rule == "semantic.security.dc_scheduled_task_created") facts["command"] = Clean(witness["task_command"]);
+            if (rule is "semantic.qw.audit-disabled" or "semantic.security.audit_controls_changed") {
                 var native = witness["facts_json"];
                 facts["category_id"] = ProblemJson.Text(native?["audit_subcategory_guid"]).Trim('{', '}').Equals("0cce9215-69ae-11d9-bed3-505054503030", StringComparison.OrdinalIgnoreCase)
                     ? "logon" : ProblemJson.Text(native?["audit_category_id"]).TrimStart('%');

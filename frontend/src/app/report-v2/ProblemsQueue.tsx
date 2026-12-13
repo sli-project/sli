@@ -141,12 +141,19 @@ function duration(row: Problem) {
   return t("problems.queue.duration", { time });
 }
 
-function category(rule: string) {
+export function category(rule: string) {
   switch (rule) {
+    case "semantic.qw.password-success":
     case "semantic.qw.password-brute-force": return t("problems.queue.brute");
     case "semantic.qw.password-spray": return t("problems.queue.spray");
+    case "semantic.qw.disabled-account-logon":
     case "semantic.qw.privileged-group-addition": return t("problems.queue.privilege");
     case "semantic.qw.kerberoasting": return t("problems.queue.kerberos");
+    case "semantic.qw.asrep-roasting": return t("problems.queue.kerberosAttack");
+    case "semantic.qw.agent-tamper":
+    case "semantic.qw.agent-silenced": return t("problems.queue.agent");
+    case "semantic.security.dc_scheduled_task_created":
+    case "semantic.security.audit_controls_changed":
     case "semantic.qw.audit-disabled":
     case "semantic.qw.security-log-cleared": return t("problems.queue.audit");
     default: return EMPTY_VALUE;
@@ -160,7 +167,7 @@ function problemRow(row: RecordRow, isMember = false) {
   const sources = distinctNames(attack.addresses);
   const sourceCounts = new Map((Array.isArray(attack.address_counts) ? attack.address_counts : [])
     .map(record).map((item) => [hostText(item.address), asCount(item.count)] as const));
-  const sourceAddress = sources[0] || hostText(row.actor_text);
+  const sourceAddress = sources[0] || hostText(row.queue_source) || hostText(row.actor_text);
   const accountCount = asCount(attack.account_count);
   const rule = asText(row.rule_code);
   const messages = record(row.presentation_messages);
@@ -211,6 +218,7 @@ function problemRow(row: RecordRow, isMember = false) {
       .filter((value) => value && !technicalIdentity.test(value)).join(", "),
     originalIdentities: technicalIdentity.test(asText(row.entity_identifiers)) ? hostText(row.entity_identifiers) : "",
     source: (isAttack && (addressCount ?? sources.length) > 1 ? "" : isAttack ? sourceAddress : "") || hostText(parameters.source) || hostText(parameters.computer),
+    mainFact: asText(row.queue_fact),
     description: displayText(row.what_happened, what.code),
     action,
     successfulBrute: brute && !spray && !guessGroup && attack.successful_sign_in === true,
@@ -685,8 +693,8 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
         changeFilter("q", search === row.objects[0] ? "" : row.objects[0]);
       }}>{queueValues(row.objects, row.objectCount, 1)}</button> : EMPTY_VALUE },
     { key: "title", label: t("problems.queue.fact"), render: (row) => {
-      const fact = row.description && row.description !== row.title ? row.description
-        : row.attack ? passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true }) : "";
+      const attack = row.attack && passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true });
+      const fact = attack || row.mainFact || (row.description !== row.title ? row.description : "");
       return <div data-queue-problem>
         <div>
           <a data-problem-link={row.id} title={row.title} href={problemHref(row)} onClick={(event) => {

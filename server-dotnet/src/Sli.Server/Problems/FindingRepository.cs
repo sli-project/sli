@@ -655,10 +655,22 @@ public sealed partial class ProblemRepository
         }
         if (!query.Compact) {
             await AttachDetails(tx, rows, ct, query.QueueList && query.FindingId is null, useStoredRows && query.FindingId is null);
-            if (query.PageQueue) await AttachQueueNames(rows, (family, domains, token) => Sli.Server.Ad.AdV2Store.Snapshots(db, family, domains, token), ct);
-            var detectionIds = rows.OfType<JsonObject>().Where(r => ProblemPresentation.CatalogDetection(ProblemJson.Text(r["rule_code"]))).Select(r => ProblemJson.Long(r["id"])).ToArray();
+            var detectionIds = rows.OfType<JsonObject>().Where(r => HasDetectionFacts(ProblemJson.Text(r["rule_code"]))).Select(r => ProblemJson.Long(r["id"])).ToArray();
             if (detectionIds.Length > 0) AttachDetectionPresentation(rows.OfType<JsonObject>(), (await Rows(tx,
                 DetectionPresentationSql, new() { ["ids"] = detectionIds }, ct)).OfType<JsonObject>());
+            if (query.PageQueue) await AttachQueueNames(rows, async (family, domains, token) => {
+                // A missing optional snapshot table must not abort the remaining finding reads.
+                await tx.SaveAsync("queue_names", token);
+                try {
+                    var snapshots = await Sli.Server.Ad.AdV2Store.Snapshots(db, family, domains, token);
+                    await tx.ReleaseAsync("queue_names", token);
+                    return snapshots;
+                }
+                catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UndefinedTable) {
+                    await tx.RollbackAsync("queue_names", token);
+                    return [];
+                }
+            }, ct);
             await AttachIdentities(tx, rows, ct);
             if (!query.QueueList) await AttachCases(tx, rows, access, ct);
         }
@@ -771,6 +783,8 @@ public sealed partial class ProblemRepository
                             then concat_ws('\',nullif(e.target_domain_name,'-'),e.target_user_name) end),256) end,
                     'source',case when count(distinct e.ip_address)=1 then min(nullif(e.ip_address,'-')) end,
                     'count',count(distinct lower(btrim(e.service_name))) filter(where e.event_id=4769),
+                    'encryption',case when bool_and(coalesce(lower(trim(c.method->>'TicketEncryptionType')) ~ '^(0x0*17|[+]?0*23)$',false))
+                        then 'RC4' end,
                     'minutes',greatest(1,ceil(extract(epoch from (max(e.time_created_utc)-min(e.time_created_utc)))/60)),
                     'time',to_char(max(e.time_created_utc) at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"')
                 ) as presentation_facts
@@ -778,6 +792,8 @@ public sealed partial class ProblemRepository
                     and e.event_id=latest.event_id
                     and e.time_created_utc >= latest.time_created_utc -
                         (case when latest.event_id=4769 then @window else 0 end * interval '1 second')
+                join finding_event_copies337 c on (c.finding_id,c.time_created_utc,c.event_id,c.evidence_role)
+                    =(e.finding_id,e.time_created_utc,e.event_db_id,e.evidence_role)
                 group by e.finding_id
                 """, new() { ["ids"] = kerberosIds, ["window"] = new Semantic.Detections.IdentityAttackPolicy().KerberoastSeconds }, ct);
             foreach (var row in rows) {

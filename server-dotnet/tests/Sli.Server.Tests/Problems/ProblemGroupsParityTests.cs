@@ -281,6 +281,8 @@ public sealed class ProblemGroupsParityTests
         var row = Assert.Single(data["items"]!.AsArray())!;
         Assert.Equal(7, N(row["id"])); Assert.Equal(1, data["summary"]!.AsArray().Sum(r => N(r!["count"])));
         Assert.Equal("unavailable", row["identity_context"]!["snapshot_state"]!.ToString());
+        Assert.Empty(row["_queue_names"]!.AsObject());
+        Assert.DoesNotContain("ad_snapshot_manifests", data.ToJsonString());
         Assert.DoesNotContain("ad_context_entity_aliases", data.ToJsonString());
     }
 

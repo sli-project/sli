@@ -7715,6 +7715,8 @@ export const ru = {
   "problems.queue.spray": "Перебор учёток",
   "problems.queue.privilege": "Привилегии и AD",
   "problems.queue.kerberos": "Kerberoasting",
+  "problems.queue.agent": "Агент SLI",
+  "problems.queue.kerberosAttack": "Kerberos-атака",
   "problems.queue.audit": "Службы и аудит DC",
   "problems.queue.findingUnit": "Отдельные проблемы",
   "problems.queue.addressTotal": "Адресов: {count}",

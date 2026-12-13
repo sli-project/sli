@@ -7719,6 +7719,8 @@ export const en: Record<MessageKey, string> = {
   "problems.queue.spray": "Account enumeration",
   "problems.queue.privilege": "Privileges and AD",
   "problems.queue.kerberos": "Kerberoasting",
+  "problems.queue.agent": "SLI agent",
+  "problems.queue.kerberosAttack": "Kerberos attack",
   "problems.queue.audit": "DC services and audit",
   "problems.queue.findingUnit": "Individual problems",
   "problems.queue.addressTotal": "Addresses: {count}",
