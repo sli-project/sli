@@ -370,7 +370,7 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
   const hasCollection = confirmed || (resultState === "partial" || resultState === "stale") &&
     Array.isArray(current.data?.collections?.[active.key]);
   const emptyLine = collectionTab && rows.length === 0 && (hasCollection
-    ? copy(replication ? "no_replication_events" : history ? resultState === "partial" ? "history_incomplete" : "no_changes" : active.key === "spn_collisions" ? "no_collisions" : "no_linked_findings")
+    ? copy(replication ? current.data?.coverage.scope_limited === true ? "replication_scope_limited" : "no_replication_events" : history ? resultState === "partial" ? "history_incomplete" : "no_changes" : active.key === "spn_collisions" ? "no_collisions" : "no_linked_findings")
     : history && resultState === "not_collected" ? copy("no_recorded_changes") : EMPTY_VALUE);
 
   return <Tabs items={displayViews.map((view) => {
@@ -398,6 +398,7 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
             .map((value) => ({ value, label: copy("period." + value) }))}/>
         </div> : null}
         {replication && (rows.length > 0 || current.data?.coverage.policy_incomplete === true) && <div>
+          {rows.length > 0 && current.data?.coverage.scope_limited === true && <div role="status">{copy("replication_scope_limited")}</div>}
           {current.data?.coverage.policy_incomplete === true && <div role="status"><Icon name="warning"/> {copy("replication_incomplete")}</div>}
           {rows.length > 0 && <div>{copy("replication_scope")}</div>}
         </div>}

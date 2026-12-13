@@ -775,6 +775,14 @@ it("does not show controller rows, administration or empty claims for a restrict
   expect(screen.queryByText(/No events with an exact policy match/)).toBeNull();
 });
 
+it("shows the controller access limit when no matching events can be displayed", async () => {
+  eventCoverage = { policy_events_state: "limited" };
+  openDetails("linked", "changes");
+  expect(await screen.findByText("Only controller logs you can access are shown.")).toBeTruthy();
+  expect(screen.queryByText(/No events with an exact policy match/)).toBeNull();
+  expect(screen.queryByRole("table", { name: "Controller events" })).toBeNull();
+});
+
 it("loads event facts only on demand and keeps the snapshot history usable if they fail", async () => {
   eventCoverage = { simulate_failure: true };
   openDetails("linked", "settings", "timeout");

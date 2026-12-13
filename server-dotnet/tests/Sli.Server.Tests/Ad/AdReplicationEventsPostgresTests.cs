@@ -1,8 +1,10 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Configuration;
 using Npgsql;
 using Sli.Server.Tests.Agents;
 using Sli.Server.Ad;
+using Sli.Server.Access;
 using Sli.Server.Infrastructure;
 using Sli.Server.Tests.Storage;
 using Xunit;
@@ -61,14 +63,15 @@ public sealed class AdReplicationEventsPostgresTests
         await Write(5, "Security", recent, [4930]);
         await Write(6, "DFS Replication", old, [4012,2213]);
 
-        async Task<JsonObject> Read(int days, int hotDays = 1, long domain = 1, int limit = 100, string? cursor = null)
+        async Task<JsonObject> Read(int days, int hotDays = 1, long domain = 1, int limit = 100, string? cursor = null,
+            AccessDecision? access = null, string action = "view")
         {
             var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> {
                 ["ConnectionStrings:Sli"] = fixture.Dsn("adlog_user"), ["Sli:Storage:HotRetentionDays"] = hotDays.ToString() }).Build();
             var store = new AdV2Store(new PostgresConnectionFactory(config), config);
             var args = Obj(new { period = new { from_utc = Iso(recent.AddDays(-days)), to_utc = Iso(recent.AddMinutes(1)) } });
-            return await store.ReadAsync(new AdV2Request("ad.infrastructure", "view", null, [domain], args,
-                "replication_events", null, false, limit, cursor, "UTC"), _ => true, ct);
+            return await store.ReadAsync(new AdV2Request("ad.infrastructure", action, null, [domain], args,
+                "replication_events", null, false, limit, cursor, "UTC") { Access = access ?? Viewer(owner: true) }, _ => true, ct);
         }
         static JsonObject[] Items(JsonObject result) => result["collections"]!["replication_events"]!.AsArray().OfType<JsonObject>().ToArray();
 
@@ -103,5 +106,81 @@ public sealed class AdReplicationEventsPostgresTests
         await SetPolicy("null");
         await fixture.Pg.ApplyFileAsync(migration, null, ct);
         Assert.True(JsonNode.DeepEquals(full, await Read(30)));
+
+        var hidden = (Guid.NewGuid(), Guid.NewGuid(), 900002L, 1L);
+        await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, hidden.Item1, hidden.Item2, hidden.Item3, hidden.Item4,
+            "hidden.example.test", "Security", ct, "System", completePolicy: true);
+        var oldHidden = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [2087], registered: hidden,
+            eventChannel: "Directory Service", occurredAt: old, packetId: Guid.NewGuid(), sequence: 1,
+            firstRecordId: 99, hostName: "hidden.example.test");
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, oldHidden, ct);
+        var ownerResult = await Read(30);
+        Assert.Equal(12L, Items(ownerResult).Sum(row => row.Int("occurrences")));
+        Assert.Contains(Items(ownerResult), row => row.Text("controller") == "hidden.example.test");
+
+        var thisServer = new { kind = "server", ids = new[] { dc.Item3 } };
+        var thisChannel = new { kind = "channel", values = new[] { "Directory Service" } };
+        var otherServer = new { kind = "server", ids = new[] { hidden.Item3 } };
+        var otherDomain = new { kind = "domain", ids = new[] { 2L } };
+        var allowed = Viewer(scoped: [Policy("events.view", "allow", thisServer)]);
+        var scoped = await Read(30, access: allowed);
+        Assert.Equal("partial", scoped.Text("state"));
+        Assert.True(scoped["coverage"]!["scope_limited"]!.GetValue<bool>());
+        Assert.False(scoped["coverage"]!["policy_incomplete"]!.GetValue<bool>());
+        Assert.Equal(11L, Items(scoped).Sum(row => row.Int("occurrences")));
+        Assert.Equal(2L, Items(scoped).Single(row => row.Int("event_id") == 2087).Int("occurrences"));
+        Assert.DoesNotContain("hidden", scoped.ToJsonString());
+
+        var masked = Viewer(scoped: [Policy("events.view", "allow", thisServer),
+            Policy("field.technical", "allow", thisChannel), Policy("field.identity_basic", "deny", thisChannel)]);
+        var channelOnly = await Read(30, access: masked);
+        Assert.Equal(6L, Items(channelOnly).Sum(row => row.Int("occurrences")));
+        Assert.DoesNotContain("example.test", channelOnly.ToJsonString());
+        Assert.DoesNotContain("900001", channelOnly.ToJsonString());
+        Assert.All(Items(channelOnly), row => { Assert.Null(row["controller"]); Assert.Null(row["domain_name"]); });
+        Assert.True(JsonNode.DeepEquals(channelOnly, await Read(30, hotDays: 14, access: masked)));
+
+        foreach (var access in new[] {
+            Viewer(scoped: [Policy("events.view", "allow", thisServer), Policy("field.technical", "allow", otherServer)]),
+            Viewer(scoped: [Policy("events.view", "allow", thisServer), Policy("field.security", "deny", thisServer)]),
+            Viewer(scoped: [Policy("events.view", "allow", otherDomain)]),
+            Viewer(scoped: [Policy("events.view", "allow", thisServer)], reportScope: otherDomain)
+        })
+        {
+            var invisible = await Read(30, access: access);
+            Assert.Empty(Items(invisible));
+            Assert.True(invisible["coverage"]!["scope_limited"]!.GetValue<bool>());
+        }
+
+        var wrongExport = Viewer(scoped: [Policy("events.view", "allow", thisServer), Policy("reports.export", "allow", otherServer)]);
+        var deniedExport = Viewer(scoped: [Policy("events.view", "allow", thisServer), Policy("reports.export", "deny", thisServer)]);
+        Assert.Empty(Items(await Read(30, access: wrongExport, action: "export")));
+        Assert.Empty(Items(await Read(30, access: deniedExport, action: "export")));
+        Assert.NotEmpty(Items(await Read(30, access: deniedExport)));
+        var export = Viewer(scoped: [Policy("events.view", "allow", thisServer), Policy("reports.export", "allow", thisChannel)]);
+        var csvRows = (await Read(30, access: export, action: "export"))["collections"]!["replication_events"]!.AsArray();
+        var columns = AdV2Endpoints.Definitions["ad.infrastructure"]!["declaration"]!["views"]!.AsArray()
+            .Single(view => view.Text("key") == "replication_events")!["columns"]!.AsArray();
+        string csv = AdV2Endpoints.Csv(columns, csvRows);
+        Assert.Contains("dc.example.test", csv);
+        Assert.DoesNotContain("hidden", csv);
+        Assert.DoesNotContain("4930", csv);
+        Assert.DoesNotContain("2213", csv);
+    }
+
+    private static CapabilityPolicy Policy(string key, string effect, object scope) =>
+        new(key, effect, true, false, JsonSerializer.SerializeToElement(scope));
+
+    private static AccessDecision Viewer(bool owner = false, CapabilityPolicy[]? scoped = null, object? reportScope = null)
+    {
+        string[] fields = ["identity_basic", "technical", "security"];
+        string[] keys = ["events.view", "reports.export", .. fields.Select(field => "field." + field)];
+        var policies = scoped ?? [];
+        var globals = keys.Except(policies.Where(policy => policy.Effect == "allow").Select(policy => policy.CapabilityKey)).ToHashSet();
+        var resources = policies.Where(policy => policy.Effect == "allow").Select(policy => policy.CapabilityKey).ToHashSet();
+        var caps = new CapabilityDecisionSet(owner, globals, resources, policies, new Dictionary<string, JsonElement>());
+        var grant = new AtomicReportGrant(JsonSerializer.SerializeToElement(reportScope ?? new { kind = "domain", ids = new[] { 1L } }),
+            fields.ToHashSet(), new HashSet<string> { "view", "export" }, 1, 1);
+        return new("fixture", caps, [new("ad.state", true, [grant]), new("events.explorer", true, [grant])]);
     }
 }

@@ -336,6 +336,17 @@ it("names the missing portion of an empty privileged membership period", async (
   expect(screen.queryByRole("table", { name: "Privileged membership" })).toBeNull();
 });
 
+it("reports the access limit when there are no visible replication observations", async () => {
+  window.history.replaceState(null, "", "/app/report/ad.infrastructure?domain=2&tab=replication_events");
+  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "replication_events"
+    ? { ...result([], { replication_events: [] }), state: "partial", coverage: { scope_limited: true } }
+    : result(controls));
+  renderReport();
+  expect(await screen.findByText("The report covers sources you can access. Coverage for other sources is undetermined.")).toBeTruthy();
+  expect(screen.queryByText(/No replication events were received/)).toBeNull();
+  expect(screen.queryByRole("table", { name: "Replication" })).toBeNull();
+});
+
 it("shows replication observations separately from current checks and only loads them on demand", async () => {
   setLocale("ru");
   const observations = [
