@@ -4,6 +4,7 @@
 
 Start with the Debian archive. These guides cover the native Debian beta and its .NET agent.
 
+- [From installation to first data, with an observation form](first-run.md)
 - [Install the server and sign in](install.md)
 - [Update, back up, roll back or restore the server](upgrade.md)
 - [Connect a Windows agent](agents.md)
