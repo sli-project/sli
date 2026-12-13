@@ -2,6 +2,8 @@
 
 [Русская версия](../ru/install.md) · [Guide index](README.md)
 
+[Path to the first processed data](first-run.md)
+
 Start with the [beta archive](#install-from-the-archive). Use a clean
 **Debian 13 amd64** host with sudo and access to its configured APT sources.
 Plan for 4 cores and 8 GB RAM. Setup requires **20 GiB free** on a local,
