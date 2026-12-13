@@ -1,5 +1,5 @@
 import { DateInput } from "../../design-system/PeriodPicker";
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
+import { useContext, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { api, ApiResponseError } from "../../api/client";
@@ -8,8 +8,9 @@ import { Button, Checkbox, DataTable, DetailDrawer, FactList, FilterChip, Filter
   type PeriodValue, type SortState, type TableColumn, useOverlays } from "../../design-system";
 import { getLocale, t } from "../../i18n";
 import { eventSemanticText } from "../../i18n/event-metadata";
-import { browserTimeZone, formatDateTime, isValidTimeZone, localDateTimeToUtc } from "../../shared/date-time";
+import { browserTimeZone, formatClockWithOffset, formatDateTime, isValidTimeZone, localDateTimeToUtc } from "../../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../../shared/format";
+import { SidebarCountsContext } from "../sidebar-counts";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { HomeContextTables, SinceLastLogin, useHomeContext } from "../home";
 import { ProblemsTrend, trendBucket, trendSeverities, useTrendVisibility } from "./ProblemsTrend";
@@ -410,6 +411,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   const startEnabled = startScreen && !denied && definition.access?.allowed !== false && (preview || selected === null);
   const home = useHomeContext(contextParams, startEnabled);
   const user = access?.subject?.id ?? access?.subject?.username;
+  const setBadges = useContext(SidebarCountsContext);
   const visibility = useTrendVisibility(user == null ? undefined : `${access?.subject?.type}.${user}`);
   const trendParams = periodParams && new URLSearchParams(periodParams);
   if (!fold) trendParams?.set("fold", "false");
@@ -420,6 +422,15 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   });
   const bucketIndex = trend.data?.items.findIndex((item, index, items) => Date.parse(item.at) === Date.parse(activityFrom ?? "")
     && Date.parse(items[index + 1]?.at ?? trend.data!.to) === Date.parse(activityTo ?? "")) ?? -1;
+  useEffect(() => {
+    if (!startEnabled) return;
+    setBadges({
+      problems: trend.data && trendSeverities.reduce((sum, key) => sum + trend.data.open_by_severity[key], 0),
+      "security-events": home.context.data?.changes?.total,
+      "ad-report": home.context.data?.weak_spots?.total,
+    });
+    return () => setBadges({});
+  }, [setBadges, startEnabled, trend.data, home.context.data]);
   const changeBucket = (index: number) => {
     if (index < 0 || index === bucketIndex) {
       clearBucket();
@@ -631,7 +642,9 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
       route.delete("page");
       writeSearch(route); clearRows();
     }}
-    options={[{ value: "", label: t("reports.filters.all_domains") }, ...(definition.filter_options.domain ?? [])]}/> : undefined;
+    options={[{ value: "", label: startScreen && definition.filter_options.domain?.length
+      ? t("problems.trend.allDomains", { count: definition.filter_options.domain.length })
+      : t("reports.filters.all_domains") }, ...(definition.filter_options.domain ?? [])]}/> : undefined;
 
   const canEvidence = !active?.fileEpisode && Boolean(definition.detail) && typeof definition.detail === "object" && definition.detail.query_available !== false;
   if (selected !== null && !preview) {
@@ -670,18 +683,28 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     (workspace?.setPeriod ?? setLocalPeriod)(value);
     clearRows();
   };
+  const updated = context?.updated_at && Number.isFinite(Date.parse(context.updated_at)) ? formatClockWithOffset(new Date(context.updated_at), timeZone) : null;
   return <><ReportLayout title={title} showDomain={false} domainPicker={domainPicker}
+      periodPicker={startScreen && !denied ? <div className="sli-ds-segmented" role="group" aria-label={t("problems.trend.period")}>
+        {(["24h", "7d", "30d"] as const).map(preset => <button key={preset} aria-pressed={preset === period.preset}
+          onClick={() => { setPriorPeriod(null); changePeriod({ preset }); }}>{t(`period.${preset}`)}</button>)}
+      </div> : undefined}
       actions={startScreen && !denied && <>
-        <Button icon="chevron-left" aria-pressed={priorPeriod !== null} disabled={!periodFields?.time_from || !periodFields.time_to} onClick={() => {
+        <Button aria-label={t("shell.header.previousPeriod")} aria-pressed={priorPeriod !== null} disabled={!periodFields?.time_from || !periodFields.time_to} onClick={() => {
           if (priorPeriod) { changePeriod(priorPeriod); setPriorPeriod(null); return; }
           const from = Date.parse(periodFields!.time_from), to = Date.parse(periodFields!.time_to);
           setPriorPeriod(period);
           changePeriod({ preset: "custom", from: new Date(from - (to - from)).toISOString(), to: new Date(from).toISOString() });
-        }}>{t("shell.header.previousPeriod")}</Button>
-        {context?.updated_at && <span className="sli-ds-header__updated">{t("home.updated", { time: formatDateTime(context.updated_at, timeZone, { timeOnly: true }) })}</span>}
-        <Button icon="refresh" disabled={list.isFetching} onClick={refresh}>{t("shell.header.refresh")}</Button>
+        }}>‹ {t("problems.trend.previous")}</Button>
+        <SinceLastLogin delta={context?.since_previous_login ?? null}/>
+        <div className="sli-ds-header-right">
+          <span className="sli-ds-updated-stamp">{updated ? t("home.updated", { time: updated.time }) + " · " + updated.zone : EMPTY_VALUE}</span>
+          <Button icon="refresh" disabled={list.isFetching} onClick={refresh}>{t("shell.header.refresh")}</Button>
+          <Button variant="ghost" aria-expanded={!visibility.hidden} onClick={visibility.toggle}>
+            {t(visibility.hidden ? "problems.trend.show" : "problems.trend.hide")}
+          </Button>
+        </div>
       </>}
-      meta={startScreen && !denied && <SinceLastLogin delta={context?.since_previous_login ?? null}/>}
       controls={denied ? {} : { refreshing: list.isFetching, onRefresh: startScreen ? undefined : refresh, period: {
         value: period, presets: workspacePeriodPresets, strictRange: true,
         precision: "datetime-local", showPrevious: false, showSelection: startScreen, onChange: (value) => {
@@ -693,7 +716,9 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
       busy={list.isFetching && !list.isLoading} stateView={denied ? <ReportDenied reportKey={definition.key} reason={startScreen && domain ? t("home.domainDenied") : undefined}/> : error ? <StateView state="error" detail={t("problems.queue.loadFailed")} onRetry={() => void list.refetch()}/> : undefined}
       metrics={startScreen && <>
         {home.onboarding}
-        <ProblemsTrend data={trend.data} zone={timeZone} hidden={visibility.hidden} toggle={visibility.toggle}
+        <ProblemsTrend data={trend.data} zone={timeZone} hidden={visibility.hidden}
+          counts={counts} onView={changeView} domain={definition.filter_options.domain?.find(item => item.value === domain)?.label}
+          search={search} onObject={value => changeFilter("q", search === value ? "" : value)}
           onBucket={changeBucket} selected={bucketIndex} severity={severity} onSeverity={counter}
           failed={trend.isError} retry={() => void trend.refetch()}/>
         {activityBucket && activityFrom &&

@@ -757,7 +757,7 @@ test('Problems start screen keeps its geometry and filters the queue from a visi
   });
   const criticalSegment = () => chart.locator('.sli-ds-chart__canvas svg').evaluate(node => {
     const rect = [...node.querySelectorAll('path, rect')].map(shape => ({ fill: getComputedStyle(shape).fill, box: shape.getBoundingClientRect() }))
-      .find(({ fill, box }) => fill === 'rgb(167, 13, 66)' && box.height >= 3 && box.height < 8 && box.width > 8)?.box;
+      .find(({ fill, box }) => fill === getComputedStyle(document.querySelector('.sli-ds-shape--critical')!).backgroundColor && box.height >= 3 && box.height < 8 && box.width > 8)?.box;
     return rect ? { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, height: rect.height } : null;
   });
   for (const width of [1456, 2000]) {
@@ -1305,3 +1305,18 @@ for (const locale of ['en', 'ru']) {
     expect(unexpected).toEqual([]);
   });
 }
+
+test('shared navigation and reports fit a 1366 × 768 desktop', async ({ page }) => {
+  await page.setViewportSize({ width: 1366, height: 768 });
+  await installStandardFixtures(page, 8);
+  for (const { key } of screens) {
+    if (key === 'security.problems') continue;
+    await page.goto('/app/report/' + key);
+    await expect(page.locator('main h1').first()).toBeVisible();
+    await expect(page.locator('main tbody tr, main .sli-ds-review-list__item').first()).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), key).toBe(1366);
+    expect(await page.locator('.sli-ds-shell__nav a, .sli-ds-shell__topbar').evaluateAll(elements =>
+      elements.filter(el => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1)
+        .map(el => el.textContent)), key).toEqual([]);
+  }
+});

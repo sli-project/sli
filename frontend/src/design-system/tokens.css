@@ -6,7 +6,7 @@
 :root {
   color-scheme: dark;
   /* Legacy names kept for the existing stylesheets */
-  --sli-font-sans: "Segoe UI", "Inter", Arial, sans-serif;
+  --sli-font-sans: "Segoe UI", "Inter", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
   --sli-color-text: #10213d;
   --sli-color-surface: #f7f9fc;
   --sli-color-panel: #fff;
@@ -16,15 +16,15 @@
   --sli-color-blue-dark: #0758c9;
   --sli-color-line: #d5dfec;
   --sli-color-muted: #5d6d84;
-  --sli-radius-control: 6px;
+  --sli-radius-control: 5px;
   --sli-radius-panel: 7px;
   --sli-shadow-panel: 0 5px 18px rgba(24, 53, 91, .07);
-  --sli-sidebar-width: 212px;
-  --sli-sidebar-collapsed-width: 68px;
-  --sli-topbar-height: 58px;
+  --sli-sidebar-width: 224px;
+  --sli-sidebar-collapsed-width: 56px;
+  --sli-topbar-height: 48px;
   --sli-control-height: 32px;
   --sli-control-height-compact: var(--sli-control-height);
-  --sli-control-font-size: 13px;
+  --sli-control-font-size: 13.5px;
   --sli-control-line-height: 18px;
   --sli-space-1: 4px;
   --sli-space-2: 8px;
@@ -33,20 +33,20 @@
   --sli-heading-size: 26px;
 
   /* Semantic colour roles */
-  --sli-bg: light-dark(#f4f7fb, #09101d);
-  --sli-surface-1: light-dark(#ffffff, #0e182b);
-  --sli-surface-2: light-dark(#f7f9fc, #111e35);
-  --sli-surface-3: light-dark(#eef3f9, #12213b);
-  --sli-border: light-dark(#d5dfec, #22314d);
-  --sli-border-strong: light-dark(#b7c6da, #34508a);
-  --sli-text: light-dark(#10213d, #e8eef9);
-  --sli-text-muted: light-dark(#5d6d84, #b7c4da);
-  --sli-text-inverse: light-dark(#ffffff, #09101d);
-  --sli-accent: light-dark(#0868e8, #5ab0ff);
-  --sli-accent-hover: light-dark(#0758c9, #8cc0ff);
-  --sli-accent-soft: light-dark(#e6f0fe, #13294d);
-  --sli-success: light-dark(#127a4a, #4cc38a);
-  --sli-success-soft: light-dark(#e3f5ec, #123326);
+  --sli-bg: light-dark(#eef2f7, #0a0e16);
+  --sli-surface-1: light-dark(#ffffff, #121a28);
+  --sli-surface-2: light-dark(#f4f7fb, #162032);
+  --sli-surface-3: light-dark(#eef3fa, #1a263b);
+  --sli-border: light-dark(#cbd5e1, #263550);
+  --sli-border-strong: light-dark(#94a3b8, #364b70);
+  --sli-text: light-dark(#0f172a, #edf2f8);
+  --sli-text-muted: light-dark(#475569, #9fb0c7);
+  --sli-text-inverse: light-dark(#ffffff, #0a0e16);
+  --sli-accent: light-dark(#0758c9, #4c9aff);
+  --sli-accent-hover: light-dark(#0544a0, #79b6ff);
+  --sli-accent-soft: light-dark(rgba(8, 104, 232, 0.09), rgba(59, 130, 246, 0.14));
+  --sli-success: light-dark(#15803d, #22c55e);
+  --sli-success-soft: light-dark(rgba(21, 128, 61, 0.11), rgba(34, 197, 94, 0.14));
   --sli-warning: light-dark(#9a5b00, #f0b44c);
   --sli-warning-soft: light-dark(#fff3dc, #3a2a0e);
   --sli-danger: light-dark(#b42318, #ff7b72);
@@ -56,22 +56,22 @@
   --sli-focus: light-dark(#0868e8, #8cc0ff);
   --sli-overlay: light-dark(rgba(6, 37, 72, .38), rgba(0, 0, 0, .55));
 
-  --sli-shell-surface: light-dark(#ffffff, #0b1424);
-  --sli-row-separator: light-dark(#e3e9f2, #1a2740);
-  --sli-row-hover: light-dark(#edf4fe, #12213b);
+  --sli-shell-surface: light-dark(#f8fafc, #0e1420);
+  --sli-row-separator: light-dark(#e2e8f0, #1d293e);
+  --sli-row-hover: light-dark(#f1f6fd, #182438);
   --sli-table-heading: light-dark(#334564, #cdd8ea);
-  --sli-action: light-dark(#0758c9, #1d4ed8);
+  --sli-action: light-dark(#0868e8, #2563eb);
   --sli-action-hover: light-dark(#0649a7, #2459e6);
   --sli-action-text: #ffffff;
   --sli-brand-bg: light-dark(#e6f0fe, #16346b);
   --sli-header-control-height: var(--sli-control-height);
-  --sli-search-width: 760px;
+  --sli-search-width: 500px;
   --sli-table-heading-height: 32px;
   --sli-cell-text-width: 48ch;
-  --sli-severity-critical: light-dark(#a70d42, #c01650);
-  --sli-severity-high: light-dark(#b45406, #f08a24);
-  --sli-severity-medium: light-dark(#957100, #e8b923);
-  --sli-severity-low: light-dark(#526781, #8fa3bd);
+  --sli-severity-critical: light-dark(#be123c, #e11d48);
+  --sli-severity-high: light-dark(#c2570a, #f08a24);
+  --sli-severity-medium: light-dark(#a16207, #eab308);
+  --sli-severity-low: light-dark(#475569, #8fa3bd);
 
   /* Chart palette (categorical), validated for both themes */
   --sli-chart-1: #0868e8;
@@ -82,10 +82,10 @@
   --sli-chart-6: #0891b2;
   --sli-chart-7: #65a30d;
   --sli-chart-8: #475569;
-  --sli-chart-grid: light-dark(#e3e9f2, #22314d);
+  --sli-chart-grid: var(--sli-row-separator);
 
   /* Typography */
-  --sli-font-mono: "Cascadia Mono", Consolas, monospace;
+  --sli-font-mono: "Cascadia Mono", "JetBrains Mono", Consolas, "Courier New", monospace;
   --sli-text-xs: 12px;
   --sli-text-sm: 13px;
   --sli-text-md: 14.5px;
@@ -95,7 +95,7 @@
   --sli-weight-regular: 400;
   --sli-weight-medium: 600;
   --sli-weight-bold: 700;
-  --sli-leading: 1.35;
+  --sli-leading: 1.42;
 
   /* Spacing (4 px grid) */
   --sli-space-5: 20px;
@@ -104,15 +104,16 @@
   --sli-space-10: 40px;
 
   /* Shape and depth */
-  --sli-radius-sm: 4px;
-  --sli-radius-md: 8px;
+  --sli-radius-sm: 5px;
+  --sli-radius-md: 7px;
   --sli-radius-lg: 10px;
   --sli-radius-pill: 999px;
   --sli-shadow-1: 0 1px 2px light-dark(rgba(16, 33, 61, .08), rgba(0, 0, 0, .4));
   --sli-shadow-2: 0 8px 24px light-dark(rgba(16, 33, 61, .14), rgba(0, 0, 0, .5));
 
   /* Density */
-  --sli-row-height: 30px;
+  --sli-row-height: 42px;
+  --sli-row-height-compact: 30px;
   --sli-row-height-comfortable: 40px;
   --sli-cell-pad-x: 10px;
   --sli-drawer-width: min(560px, 100vw);
@@ -129,6 +130,34 @@
   --sli-field-max-width: 320px;
   --sli-metric-min-width: 160px;
   --sli-metric-compact-min-width: 140px;
+  --sli-bg-input: light-dark(#ffffff, #0c121d);
+  --sli-bg-row-selected: light-dark(#e4effe, #1b2d4a);
+  --sli-bg-row-alt: light-dark(rgba(15, 23, 42, 0.015), rgba(255, 255, 255, 0.015));
+  --sli-text-subtle: light-dark(#64748b, #6c7f99);
+  --sli-accent-border: light-dark(rgba(8, 104, 232, 0.30), rgba(76, 154, 255, 0.36));
+  --sli-severity-critical-text: light-dark(#9f1239, #ff6b8b);
+  --sli-severity-critical-soft: light-dark(rgba(190, 18, 60, 0.10), rgba(225, 29, 72, 0.16));
+  --sli-severity-critical-border: light-dark(rgba(190, 18, 60, 0.32), rgba(225, 29, 72, 0.42));
+  --sli-severity-high-text: light-dark(#9a3412, #ffa448);
+  --sli-severity-high-soft: light-dark(rgba(194, 87, 10, 0.10), rgba(240, 138, 36, 0.15));
+  --sli-severity-high-border: light-dark(rgba(194, 87, 10, 0.30), rgba(240, 138, 36, 0.40));
+  --sli-severity-medium-text: light-dark(#854d0e, #facc15);
+  --sli-severity-medium-soft: light-dark(rgba(161, 98, 7, 0.10), rgba(234, 179, 8, 0.13));
+  --sli-severity-medium-border: light-dark(rgba(161, 98, 7, 0.30), rgba(234, 179, 8, 0.36));
+  --sli-severity-low-text: light-dark(#334155, #a9bdd6);
+  --sli-severity-low-soft: light-dark(rgba(71, 85, 105, 0.10), rgba(143, 163, 189, 0.14));
+  --sli-severity-low-border: light-dark(rgba(71, 85, 105, 0.25), rgba(143, 163, 189, 0.32));
+  --sli-fail-check: light-dark(#dc2626, #f87171);
+  --sli-diff-from: light-dark(#64748b, #94a3b8);
+  --sli-diff-to: light-dark(#0758c9, #60a5fa);
+  --sli-kind-1: #e11d48;
+  --sli-kind-2: #f08a24;
+  --sli-kind-3: #3b82f6;
+  --sli-kind-4: #a855f7;
+  --sli-kind-5: #14b8a6;
+  --sli-radius-xs: 3px;
+  --sli-shadow-popover: 0 12px 32px light-dark(rgba(15,23,42,.15), rgba(0,0,0,.55));
+  --sli-shadow-drawer: -12px 0 36px light-dark(rgba(15,23,42,.14), rgba(0,0,0,.52));
 }
 
 :root[data-theme="light"] { color-scheme: light; }

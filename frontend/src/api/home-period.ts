@@ -10,6 +10,7 @@ export type ProblemsTrendData = {
   items: (TrendCounts & { at: string; kinds: Record<string, number>;
     new_by_severity: TrendCounts; new_by_kind: Record<string, number> })[];
   kinds: { key: string; label: string }[];
+  top_objects?: { name: string; count: number; severity: TrendSeverity; events?: number | null }[] | null;
   open_by_severity: TrendCounts;
 };
 

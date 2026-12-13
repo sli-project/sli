@@ -23,7 +23,7 @@ it.each([
   const from = "2026-11-21T00:00:00Z";
   render(<ProblemsTrend data={{ bucket, from, to: "2026-11-22T00:00:00Z",
     kinds: [], open_by_severity: counts, items: [{ at: from, kinds: {}, new_by_severity: counts, new_by_kind: {}, ...counts }],
-  }} zone="UTC" hidden={false} toggle={() => {}} onBucket={() => {}} selected={-1}
+  }} zone="UTC" hidden={false} onBucket={() => {}} selected={-1}
     severity="" onSeverity={() => {}} failed={false} retry={() => {}}/>);
   expect(screen.getByRole("heading", { name: title })).toBeTruthy();
   expect(screen.getByRole("img", { name: title })).toBeTruthy();
@@ -34,10 +34,11 @@ it("uses a pale tone for ongoing problems and shows total and new counts in both
   setLocale("ru");
   const counts = { critical: 0, high: 3, medium: 0, low: 0 };
   const from = "2026-11-21T00:00:00Z";
-  render(<ProblemsTrend data={{ bucket: "hour", from, to: "2026-11-21T01:00:00Z",
+  render(<ProblemsTrend data={{ bucket: "hour", from, to: "2026-11-21T02:00:00Z",
     kinds: [{ key: "kind1", label: "Перебор паролей" }], open_by_severity: counts,
-    items: [{ at: from, kinds: { kind1: 3 }, new_by_severity: { ...counts, high: 1 }, new_by_kind: { kind1: 1 }, ...counts }],
-  }} zone="UTC" hidden={false} toggle={() => {}} onBucket={() => {}} selected={-1}
+    items: [{ at: from, kinds: { kind1: 3 }, new_by_severity: { ...counts, high: 1 }, new_by_kind: { kind1: 1 }, ...counts },
+      { at: "2026-11-21T01:00:00Z", kinds: { kind1: 3 }, new_by_severity: { ...counts, high: 0 }, new_by_kind: {}, ...counts }],
+  }} zone="UTC" hidden={false} onBucket={() => {}} selected={-1}
     severity="" onSeverity={() => {}} failed={false} retry={() => {}}/>);
 
   const colors = { text: "#000", muted: "#555", grid: "#ccc", palette: ["#123", "#456"], accent: "#00f", surface: "#fff" };
@@ -45,12 +46,12 @@ it("uses a pale tone for ongoing problems and shows total and new counts in both
     if (name === "Перебор паролей") fireEvent.click(screen.getByRole("button", { name: "По виду" }));
     const option = buildChartOption(chart.mock.lastCall![0], colors);
     const series = option.series as { name: string; itemStyle: { color: string }; data: ({ itemStyle: { opacity: number } } | null)[] }[];
-    const [added, ongoing] = series.filter((segment) => segment.data[0]?.itemStyle?.opacity !== undefined);
-    expect(added.itemStyle.color).toBe(ongoing.itemStyle.color);
-    expect(added.data[0]!.itemStyle.opacity).toBeGreaterThan(ongoing.data[0]!.itemStyle.opacity);
+    const segment = series.find(item => item.name === name)!;
+    expect(segment.data[0]!.itemStyle.opacity).toBeGreaterThan(segment.data[1]!.itemStyle.opacity);
     const { formatter } = option.tooltip as { formatter: (params: { dataIndex: number }[]) => string };
     const tooltip = formatter([{ dataIndex: 0 }]);
     expect(tooltip).toContain("Активных 3, из них новых 1");
     expect(tooltip).toContain(`${name} · Активных 3, из них новых 1`);
+    expect(formatter([{ dataIndex: 1 }])).toContain(`${name} · Активных 3, из них новых 0`);
   }
 });

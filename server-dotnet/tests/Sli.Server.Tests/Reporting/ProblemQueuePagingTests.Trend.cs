@@ -53,6 +53,11 @@ public sealed partial class ProblemQueuePagingTests
         {
             var trend = await repository.TrendAsync(Request(1, folded), access, ct);
             Assert.Equal("hour", trend["bucket"]!.ToString());
+            var objects = trend["top_objects"]!.AsArray();
+            Assert.Equal("synthetic-object", objects[0]!["name"]!.ToString());
+            Assert.DoesNotContain(objects, row => row!["name"]!.ToString() == "object-150");
+            Assert.Equal(3L, objects[0]!["events"]!.GetValue<long>());
+            if (!folded) Assert.Equal(3L, objects[0]!["count"]!.GetValue<long>());
             var buckets = trend["items"]!.AsArray();
             Assert.Equal(24, buckets.Count);
             long Total(JsonNode? row) => severities.Sum(key => row![key]!.GetValue<long>());
@@ -80,7 +85,11 @@ public sealed partial class ProblemQueuePagingTests
                 if (hour == 1) Assert.Equal(new[] { folded ? 4L : 2L }, ids);
             }
         }
+        var restricted = ProblemLifecycleTests.Access("security.queue", scope, fields: ["security"]);
+        Assert.Null((await repository.TrendAsync(Request(1), restricted, ct))["top_objects"]);
         var days = await repository.TrendAsync(Request(7, fold: false), access, ct);
+        Assert.Equal(5, days["top_objects"]!.AsArray().Count);
+        Assert.Equal("synthetic-object", days["top_objects"]![0]!["name"]!.ToString());
         Assert.Equal("day", days["bucket"]!.ToString());
         Assert.Equal(3L, days["items"]![6]!["high"]!.GetValue<long>());
         Assert.Equal(1L, days["items"]![6]!["new_by_severity"]!["high"]!.GetValue<long>());

@@ -379,6 +379,7 @@ public sealed partial class ProblemRepository
         }
         if (trend)
         {
+            args["show_objects"] = false;
             string counters = query.GroupQueue ? "queue_groups" : "trend_findings";
             string start = query.GroupQueue ? prefix : $"""
                 with trend_findings as materialized (
@@ -393,11 +394,25 @@ public sealed partial class ProblemRepository
                 , bucket_ranges as (
                     select number,starts,lead(starts,1,@activity_to) over (order by number) as ends
                     from unnest(@bucket_starts::timestamptz[]) with ordinality as axis(starts,number)
-                ), active_buckets as (
-                    select distinct {groupId} as id,bucket.number
+                ), active_members as (
+                    select {groupId} as id,member.id as member_id,bucket.number
                     from {members} cross join bucket_ranges bucket
                     where {ActivityInRange("member", query.GroupQueue && useQueueRead ? "member.last_seen_utc" : "member.activity_last",
                         countedAttempts, "bucket.starts", "bucket.ends")}
+                ), active_buckets as (
+                    select distinct id,number from active_members
+                ), object_counts as (
+                    select left(trim(source.target),256) as name,count(distinct active.id) as count,
+                        case when bool_and(source.rule_code <> 'semantic.qw.file-acl-broad-write'
+                            and source.evidence_count is not null) then sum(source.evidence_count) end as events,
+                        (array['critical','high','medium','low'])[min(case f.severity
+                            when 'critical' then 1 when 'high' then 2 when 'medium' then 3 else 4 end)] as severity
+                    from (select distinct id,member_id from active_members) active
+                    join {counters} f on f.id=active.id
+                    join public.findings source on source.id=active.member_id
+                    where @show_objects and nullif(trim(source.target),'') is not null
+                        and trim(source.target) !~* '^(sid:|S-1-)'
+                    group by 1 order by count desc,events desc nulls last,name limit 5
                 ), buckets as (
                     select active.number as bucket,f.rule_code as trend_kind,f.severity as trend_severity,count(*) as count,
                         count(*) filter (where f.first_created>=@activity_from and f.first_created<@activity_to
@@ -407,6 +422,7 @@ public sealed partial class ProblemRepository
                     select severity,count(*) as count from {counters} group by 1
                 )
                 select coalesce((select jsonb_agg(to_jsonb(buckets)) from buckets),'[]'::jsonb) as buckets,
+                    coalesce((select jsonb_agg(to_jsonb(object_counts) order by count desc,name) from object_counts),'[]'::jsonb) as top_objects,
                     coalesce((select jsonb_agg(to_jsonb(open_counts)) from open_counts),'[]'::jsonb) as open_counts
                 """, args);
         }

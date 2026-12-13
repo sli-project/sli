@@ -27,6 +27,17 @@ export function HeaderSearch({ currentSearch, journalQuery, onHome, canSearchObj
   const client = useQueryClient();
   const { timeZone: preferredZone } = useTimeZone();
   const input = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const focusSearch = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.code === "KeyK") {
+        event.preventDefault();
+        input.current?.focus();
+        input.current?.select();
+      }
+    };
+    window.addEventListener("keydown", focusSearch);
+    return () => window.removeEventListener("keydown", focusSearch);
+  }, []);
   const [query, setQuery] = useState(journalQuery ?? "");
   const [focused, setFocused] = useState(false);
   const [debounced, setDebounced] = useState("");
@@ -176,6 +187,7 @@ export function HeaderSearch({ currentSearch, journalQuery, onHome, canSearchObj
     <input id="global-search" ref={input} name="q" type="search" value={query} maxLength={256}
       aria-controls={showResults ? resultsId : undefined} onChange={(event) => { setQuery(event.target.value); setFocused(true); }}
       placeholder={t("shell.search.placeholder")} aria-label={t("shell.search.aria")}/>
+    <kbd aria-hidden="true">Ctrl K</kbd>
     {showResults ? <div id={resultsId} className="sli-ds-suggestions sli-ds-shell__search-results">
       <div className="sli-ds-suggestions__list">
         {readObjects ? results.map(({ data }, index) => {

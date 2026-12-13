@@ -1,6 +1,7 @@
 /// <reference types="vitest/config" />
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
@@ -42,6 +43,8 @@ export default defineConfig({
   base: "/app/",
   plugins: [react()],
   test: {
+    // Concurrent jsdom suites contend for CPU during user interactions on large hosts.
+    maxWorkers: availableParallelism() > 4 ? 4 : undefined,
     setupFiles: ["./tests/setup-dom.ts"],
     exclude: [...configDefaults.exclude, "tests/geometry/**"],
     css: {
