@@ -31,7 +31,9 @@ export function backupSaveError(error: unknown, path: string) {
 
 type BackupFields = { path: string; time: string; copies: string; enabled: boolean };
 
-export function BackupSettingsSection({ canEdit, saving, dirty, query, fields, onChange, invalidField }: {
+type BackupFieldErrorKey = "path" | "time" | "copies";
+
+export function BackupSettingsSection({ canEdit, saving, dirty, query, fields, onChange, invalidField, validationErrors }: {
   canEdit: boolean;
   saving: boolean;
   dirty: boolean;
@@ -39,6 +41,7 @@ export function BackupSettingsSection({ canEdit, saving, dirty, query, fields, o
   fields: BackupFields;
   onChange: (key: keyof BackupFields, value: string) => void;
   invalidField?: string;
+  validationErrors?: Partial<Record<BackupFieldErrorKey, string>>;
 }) {
   const client = useQueryClient();
   const { timeZone } = useTimeZone();
@@ -77,7 +80,6 @@ export function BackupSettingsSection({ canEdit, saving, dirty, query, fields, o
         : row.message?.code === "backupRuns.lowSpace" ? t("backupRuns.rowLowSpace")
           : t("backupRuns.failure", { reason: resolveMessage(row.message, t("backupRuns.generic")) })
       : row.verified_at_utc ? formatDateTime(row.verified_at_utc, timeZone) : t("table.noValue") },
-    { key: "actions", label: "", render: () => null },
   ];
   const disabled = !canEdit || saving || !query.data?.revision;
   return <section id="backup" className="sli-ds-home-section" aria-labelledby="backup-settings-title">
@@ -96,16 +98,23 @@ export function BackupSettingsSection({ canEdit, saving, dirty, query, fields, o
       <div className="sli-ds-form__inline-row" data-testid="backup-settings-row">
         <label className="sli-ds-field" data-grow>{t("backupSettings.path")}
           <input type="text" value={fields.path} readOnly={disabled} onChange={event => onChange("path", event.target.value)}
-            aria-invalid={invalidField === "path"} maxLength={4096}/>
+            placeholder="/mnt/backup" aria-invalid={invalidField === "path" || Boolean(validationErrors?.path)}
+            aria-describedby={validationErrors?.path ? "backup-path-error" : undefined} maxLength={4096}/>
+          {validationErrors?.path ? <span id="backup-path-error" className="sli-ds-field__error" role="alert">{validationErrors.path}</span> : null}
         </label>
         <label className="sli-ds-field sli-ds-form__time">{t("backupSettings.time")}
           <input type="text" inputMode="numeric" value={fields.time} readOnly={disabled}
-            onChange={event => onChange("time", event.target.value)} aria-invalid={invalidField === "time"} maxLength={5}/>
+            placeholder="03:00" onChange={event => onChange("time", event.target.value)}
+            aria-invalid={invalidField === "time" || Boolean(validationErrors?.time)}
+            aria-describedby={validationErrors?.time ? "backup-time-error" : undefined} maxLength={5}/>
+          {validationErrors?.time ? <span id="backup-time-error" className="sli-ds-field__error" role="alert">{validationErrors.time}</span> : null}
         </label>
         <label className="sli-ds-field">{t("backupSettings.keep")}
           <input type="number" value={fields.copies} readOnly={disabled} onChange={event => onChange("copies", event.target.value)}
-            aria-invalid={invalidField === "copies"} min={1} max={365} step={1}/>
+            aria-invalid={invalidField === "copies" || Boolean(validationErrors?.copies)}
+            aria-describedby={validationErrors?.copies ? "backup-copies-error" : undefined} min={1} max={365} step={1}/>
           <span>{t("backupSettings.copies")}</span>
+          {validationErrors?.copies ? <span id="backup-copies-error" className="sli-ds-field__error" role="alert">{validationErrors.copies}</span> : null}
         </label>
         <Switch label={t("backupSettings.enabled")} disabled={disabled} checked={fields.enabled} invalid={invalidField === "enabled"}
           onChange={checked => onChange("enabled", String(checked))}/>

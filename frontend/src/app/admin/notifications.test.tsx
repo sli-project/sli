@@ -9,10 +9,11 @@ import { api, ApiResponseError } from "../../api/client";
 import { OverlayProvider } from "../../design-system";
 import { localeRuntime, setLocale, t } from "../../i18n";
 
-const mock = vi.hoisted(() => ({ list: vi.fn(), update: vi.fn(), save: vi.fn(), test: vi.fn(), telegram: vi.fn(), smtpStatus: vi.fn(), smtpSave: vi.fn(), schedules: vi.fn(), saveSchedule: vi.fn(), definition: vi.fn() }));
+const mock = vi.hoisted(() => ({ list: vi.fn(), update: vi.fn(), save: vi.fn(), test: vi.fn(), telegram: vi.fn(), smtpStatus: vi.fn(), smtpSave: vi.fn(), schedules: vi.fn(), saveSchedule: vi.fn(), definition: vi.fn(), bootstrap: vi.fn() }));
 vi.mock("../../api/client", async (original) => {
   const actual = await original<typeof import("../../api/client")>();
   return { ...actual, api: { ...actual.api, notificationWorkspace: (params: URLSearchParams) => mock.list(params),
+    bootstrap: () => mock.bootstrap(),
     updateNotificationChannel: (...args: unknown[]) => mock.update(...args),
     saveNotificationSubscription: (...args: unknown[]) => mock.save(...args),
     testNotificationChannel: (...args: unknown[]) => mock.test(...args),
@@ -394,6 +395,7 @@ beforeEach(() => {
   mock.smtpStatus.mockResolvedValue({ host: "mail.example.test", port: 587, username: "fixture-login", sender: "sender@example.test",
     secret_set: true, self_user_id: 2, needs_save: false, recipients: [{ user_id: 2, mailbox: "recipient@example.test" }], revision: 3, tls_mode: "starttls", enabled: true });
   mock.smtpSave.mockResolvedValue({});
+  mock.bootstrap.mockResolvedValue({ principal: { id: 2, role: "admin", type: "session" }, effective_role: "admin" });
   window.history.replaceState({}, "", "/app/notifications");
 });
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); vi.clearAllMocks(); });
@@ -746,6 +748,54 @@ it("keeps journal day and timestamp in the selected zone across midnight", async
   mount();
   expect(await screen.findByRole("table", { name: t("notify.journal") })).toBeTruthy();
   expect(screen.getAllByText("19.10.2026, 06:05").length).toBeGreaterThan(0);
+});
+
+it("keeps Telegram rules and destination working when smtpSetupStatus fails with 403", async () => {
+  const data = fixture();
+  data.channels = [
+    { ...data.channels[0], state: "not_configured", enabled: false },
+    { ...telegramFixture().channels[0], state: "configured", enabled: true },
+  ];
+  data.subscriptions = [
+    { id: "tg-rule", owner_user_id: 2, recipient_user_id: 2, channel: "telegram", enabled: true, revision: 1, updated_at: "2026-10-18T00:00:00Z" },
+  ];
+  mock.list.mockResolvedValue(data);
+  mock.smtpStatus.mockRejectedValue(new ApiResponseError(403, "insufficient_permissions"));
+  mock.telegram.mockResolvedValue({ secret_set: true, chat_bound: true, chat_name: "SecOps Chat" });
+  mount();
+  fireEvent.click(await screen.findByRole("tab", { name: t("notify.rules") }));
+  const table = await screen.findByRole("table", { name: t("notify.rules") });
+  expect(await within(table).findByRole("cell", { name: "SecOps Chat" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: t("notify.addRule") }));
+  const dialog = screen.getByRole("dialog", { name: t("notify.addRule") });
+  await chooseOption(within(dialog).getByLabelText(t("notify.destination"), { selector: "button" }), "2");
+  fireEvent.click(within(dialog).getByRole("button", { name: t("notify.save") }));
+  await waitFor(() => expect(mock.save).toHaveBeenCalledWith(null, {
+    recipient_user_id: 2, channel: "telegram", enabled: true, object_kind: "semantic_finding",
+  }));
+});
+
+it("includes a Cancel button in the modal footer when confirming rule disable", async () => {
+  mount();
+  fireEvent.click(await screen.findByRole("tab", { name: t("notify.rules") }));
+  const table = screen.getByRole("table", { name: t("notify.rules") });
+  fireEvent.click(await within(table).findByRole("switch", { name: /recipient@example\.test/ }));
+  const dialog = screen.getByRole("dialog", { name: "Отключить «Проблемы безопасности → Почта · recipient@example.test»?" });
+  const footer = dialog.querySelector(".sli-ds-modal__footer");
+  expect(footer).toBeTruthy();
+  fireEvent.click(within(footer as HTMLElement).getByRole("button", { name: t("notify.cancel") }));
+  expect(mock.save).not.toHaveBeenCalled();
+});
+
+it("refreshes the workspace after sending a test email from the SMTP panel", async () => {
+  const item = { id: "fixture-test", channel: "smtp", state: "pending", result_code: null, updated_at: "2026-11-14T15:41:00Z" };
+  mock.test.mockResolvedValue({ item });
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: t("notify.test") }));
+  await screen.findByLabelText(t("notify.smtp.host"));
+  const before = mock.list.mock.calls.length;
+  fireEvent.click(screen.getByRole("button", { name: t("notify.sendTest") }));
+  await waitFor(() => expect(mock.list.mock.calls.length).toBeGreaterThan(before));
 });
 
 

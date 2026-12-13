@@ -62,7 +62,7 @@ it.each(["ru", "en"] as const)("names rare-event audit requirements without empt
     expect(screen.queryByRole("button", { name: label })).toBeNull();
   }
 });
-it.each(["ru", "en"] as const)("shows DC requirements and dependencies without GUID or old GPO instructions in %s", (locale) => {
+it.each(["ru", "en"] as const)("shows DC requirements and dependencies without GUID in table or old GPO instructions in %s", (locale) => {
   setLocale(locale);
   const { container } = render(<AgentWindowsAuditStatus agent={{ ...agent, windows_audit: observation }}/>);
   const table = screen.getByRole("table");
@@ -74,7 +74,8 @@ it.each(["ru", "en"] as const)("shows DC requirements and dependencies without G
   for (const name of names) expect(within(table).queryByText(t(name))).toBeNull();
   fireEvent.click(within(table).getByRole("button", { name: t("agents.auditSubcategory.kerberos_authentication_service") }));
   for (const name of names) expect(within(table).getByText(t(name))).toBeTruthy();
-  expect(container.innerHTML).not.toMatch(/0cce9242|69ae-11d9|Примените GPO|gpupdate/);
+  expect(table.innerHTML).not.toMatch(/0cce9242|69ae-11d9/);
+  expect(container.innerHTML).not.toMatch(/Примените GPO|gpupdate/);
 });
 it.each(["ru", "en"] as const)("shows confirmed time per setting in %s", (locale) => {
   setLocale(locale);
@@ -88,7 +89,7 @@ it.each(["ru", "en"] as const)("shows confirmed time per setting in %s", (locale
   expect(table.textContent).toContain("✓");
   expect(table.textContent).toMatch(locale === "ru" ? /Включено в 01:18/ : /Enabled at 01:18/);
 });
-it("names the policy and copies a command without exposing GUIDs", async () => {
+it("names the policy, renders locale-independent GUID auditpol commands in pre, and shows copied status", async () => {
   const writeText = vi.fn().mockResolvedValue(undefined);
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
   const row = { ...observation.families.domain_controller!.required[0]!, state: "managed_by_gpo" as const, policy_name: "LAB Audit" };
@@ -99,10 +100,24 @@ it("names the policy and copies a command without exposing GUIDs", async () => {
   const table = screen.getByRole("table");
   fireEvent.click(within(table).getByRole("button", { name: t("agents.auditSubcategory.kerberos_authentication_service") }));
   expect(within(table).queryByText(/auditpol/)).toBeNull();
+  expect(table.innerHTML).not.toMatch(/0cce9242|69ae-11d9/);
   fireEvent.click(screen.getByText(t("agents.auditCommands")));
+  const expectedCommand = "auditpol /set /subcategory:{0cce9242-69ae-11d9-bed3-505054503030} /success:enable /failure:enable";
+  expect(container.querySelector("details pre")?.textContent).toBe(expectedCommand);
   fireEvent.click(screen.getByRole("button", { name: t("agents.auditCopyCommands") }));
-  expect(writeText).toHaveBeenCalledWith(expect.stringContaining("/success:enable /failure:enable"));
-  expect(container.innerHTML).not.toMatch(/0cce9242|69ae-11d9|Примените GPO|gpupdate/);
+  expect(writeText).toHaveBeenCalledWith(expectedCommand);
+  expect((await screen.findByRole("status")).textContent).toBe(t("agents.copied"));
+  expect(container.innerHTML).not.toMatch(/Примените GPO|gpupdate/);
+});
+
+it("falls back to localized subcategory name when guid is missing", () => {
+  const row = { ...observation.families.domain_controller!.required[0]!, guid: "" };
+  const { container } = render(<AgentWindowsAuditStatus agent={{ ...agent, windows_audit: { ...observation, families: {
+    domain_controller: { state: "missing", required: [row], non_security_channels: [] },
+  } } }}/>);
+  expect(container.querySelector("details pre")?.textContent).toBe(
+    `auditpol /set /subcategory:"${t("agents.auditSubcategory.kerberos_authentication_service")}" /success:enable /failure:enable`,
+  );
 });
 it("asks for confirmation with the computer name before restore", () => {
   const change = vi.fn();

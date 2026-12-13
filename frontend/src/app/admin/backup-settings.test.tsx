@@ -158,9 +158,11 @@ describe("Backups on the Storage page", () => {
     expect(api.backups).toHaveBeenCalledTimes(3);
     const rows = within(screen.getByRole("table")).getAllByRole("row");
     expect(within(rows[1]).getAllByRole("cell").map((cell) => cell.textContent)).toEqual([
-      expect.stringContaining("04.12"), `4 ${t("operations.source.unit_kb")}`, t("table.noValue"), "",
+      expect.stringContaining("04.12"), `4 ${t("operations.source.unit_kb")}`, t("table.noValue"),
     ]);
     expect(within(rows[2]).getAllByRole("cell")[2].textContent).toContain("03.12");
+    expect(screen.getByLabelText<HTMLInputElement>(t("backupSettings.path")).placeholder).toBe("/mnt/backup");
+    expect(screen.getByLabelText<HTMLInputElement>(t("backupSettings.time")).placeholder).toBe("03:00");
     expect(runButton().disabled).toBe(false);
     await tick(15000);
     expect(api.backups).toHaveBeenCalledTimes(3);

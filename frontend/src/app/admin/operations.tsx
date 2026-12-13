@@ -169,19 +169,30 @@ function OperationsContent() {
 
   const columns: TableColumn<Retention>[] = [
     { key: "name", label: t("operations.retention.data"), render: row => t(row.label), wrap: true },
-    { key: "days", label: t("operations.retention.period"), width: "8rem", render: row =>
-      <label className="sli-ds-field sli-ds-form__inline-number">
-        <input type="number" aria-label={t(row.label)} value={current(row.key)} min={row.min} max={row.max} step={1}
-          readOnly={!canEdit} disabled={save.isPending} onChange={event => edit(row.key, event.target.value)}
-          aria-invalid={changed.includes(row.key) && !validRetention(row) || failure?.field === row.key}
-          aria-describedby={failure?.field === row.key ? "storage-save-error" : undefined}/>
-        <span>{t("operations.retention.days")}</span>
-      </label> },
+    { key: "days", label: t("operations.retention.period"), width: "8rem", render: row => {
+      const invalid = changed.includes(row.key) && !validRetention(row);
+      const errorId = `retention-${row.key.replace(/[^a-z0-9_-]/gi, "-")}-error`;
+      return <>
+        <label className="sli-ds-field sli-ds-form__inline-number">
+          <input type="number" aria-label={t(row.label)} value={current(row.key)} min={row.min} max={row.max} step={1}
+            readOnly={!canEdit} disabled={save.isPending} onChange={event => edit(row.key, event.target.value)}
+            aria-invalid={invalid || failure?.field === row.key}
+            aria-describedby={invalid ? errorId : failure?.field === row.key ? "storage-save-error" : undefined}/>
+          <span>{t("operations.retention.days")}</span>
+        </label>
+        {invalid ? <span id={errorId} className="sli-ds-field__error" role="alert">{t("pluginPage.invalid", { label: t(row.label) })}</span> : null}
+      </>;
+    } },
     { key: "reset", label: "", width: "10rem", render: row => canEdit && changed.includes(row.key)
       ? <Button variant="ghost" disabled={save.isPending} onClick={() => edit(row.key, base[row.key] ?? "")}>
           {t("operations.retention.revert", { days: base[row.key] ?? "" })}
         </Button> : null },
   ];
+  const backupErrors = backupChanged ? {
+    path: badPath ? t("pluginPage.invalid", { label: t("backupSettings.path") }) : undefined,
+    time: badTime ? t("pluginPage.invalid", { label: t("backupSettings.time") }) : undefined,
+    copies: badCopies ? t("pluginPage.invalid", { label: t("backupSettings.keep") }) : undefined,
+  } : undefined;
   const changes = changed.length;
   const modalTitle = eventChanged ? t("operations.retention.confirm", { days: daysLabel(nextEvent) })
     : t("operations.history.confirmShorten", { days: daysLabel(Number(current(historyKey))) });
@@ -202,7 +213,7 @@ function OperationsContent() {
       </section>
       <BackupSettingsSection canEdit={canEdit} saving={save.isPending} dirty={backupChanged} query={backup}
         fields={{ path: current("path"), time: current("time"), copies: current("copies"), enabled: scheduled }}
-        onChange={edit} invalidField={failure?.field ?? (backupChanged
+        onChange={edit} validationErrors={backupErrors} invalidField={failure?.field ?? (backupChanged
           ? badPath ? "path" : badTime ? "time" : badCopies ? "copies" : undefined : undefined)}/>
       {canEdit && changes > 0 ? <div className="sli-ds-form__save-bar">
         {failure ? <span id="storage-save-error" role="alert">{failure.message}</span> : null}
@@ -242,10 +253,15 @@ function OperationsContent() {
   </section>;
 }
 
+function deniedDetail() {
+  const text = t("operations.auth.denied").replace(/^HTTP\s*403:\s*/i, "");
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
 export function OperationsPage() {
   const bootstrap = useQuery({ queryKey: ["bootstrap"], queryFn: api.bootstrap, staleTime: 60_000 });
   if (bootstrap.isLoading) return <section className="sli-ds-report"><PageHeader title={t("operations.page.title")}/><StateView state="loading"/></section>;
   const role = bootstrapEffectiveRole(bootstrap.data) ?? "";
-  if (!["admin", "operator"].includes(role)) return <section className="sli-ds-report"><PageHeader title={t("operations.page.title")}/><StateView state="denied" detail={t("operations.auth.denied")}/></section>;
+  if (!["admin", "operator"].includes(role)) return <section className="sli-ds-report"><PageHeader title={t("operations.page.title")}/><StateView state="denied" detail={deniedDetail()}/></section>;
   return <OperationsContent/>;
 }

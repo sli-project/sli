@@ -107,6 +107,14 @@ it("links a connected workstation with no assigned collection to its plugin", as
   expect(row.queryByText(t("systemStatus.action.agent"))).toBeNull();
 });
 
+it("links a connected computer with unknown role and no collection to /app/plugins", async () => {
+  state.list.mockResolvedValue({ items: [{ ...agent, machine_role: null,
+    last_seen: new Date().toISOString(), assigned_modules: [] }] });
+  mount();
+  const row = within((await screen.findByText("fixture-host")).closest("tr")!);
+  expect(row.getByRole("link", { name: "Включить сбор" }).getAttribute("href")).toBe("/app/plugins");
+});
+
 it("shows no connection when the only agent contact is in the future", async () => {
   const future = new Date(Date.now() + 60_000).toISOString();
   state.list.mockResolvedValue({ items: [{ ...agent, last_seen: future }] });
@@ -649,6 +657,23 @@ it("reports when the server has no ready package", async () => {
   const panel = await openPackageDialog();
   expect(await panel.findByRole("alert")).toHaveProperty("textContent", t("agents.console.packageError"));
   expect(panel.getByRole("button", { name: t("agents.console.download") })).toHaveProperty("disabled", true);
+});
+
+it("shows the server URL input immediately when server_url is empty so download can be unlocked", async () => {
+  const rebuilt = { ...packageInfo, server_url: "https://sli.example.test:8443/" };
+  state.consoleSettings.mockResolvedValueOnce({ server_url: "", package_url: null });
+  state.configurePackage.mockResolvedValueOnce(rebuilt);
+  const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  const panel = await openPackageDialog();
+  const input = await panel.findByLabelText(t("agents.console.serverUrl"));
+  expect(input).toHaveProperty("value", "");
+  const button = panel.getByRole("button", { name: t("agents.console.download") }) as HTMLButtonElement;
+  expect(button.disabled).toBe(true);
+  fireEvent.change(input, { target: { value: "https://sli.example.test:8443/" } });
+  expect(button.disabled).toBe(false);
+  fireEvent.click(button);
+  await waitFor(() => expect(download).toHaveBeenCalledOnce());
+  expect(state.configurePackage).toHaveBeenCalledExactlyOnceWith({ server_url: "https://sli.example.test:8443/" });
 });
 
 it("shows Russian key counts and requires confirmation before revocation", async () => {

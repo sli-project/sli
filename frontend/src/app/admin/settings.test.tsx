@@ -156,17 +156,80 @@ it("keeps edits available after validation and save errors", async () => {
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-it("disables read-only controls and leaves the save bar hidden", async () => {
+it("keeps language and timezone editable for operator while disabling working time controls", async () => {
   state.bootstrap.mockResolvedValue({ principal: { role: "operator" }, capabilities: ["access.manage", "operations.view"],
     server_time_zone: "Asia/Novosibirsk" });
   renderSettings();
   await waitFor(() => expect(time("start").value).toBe("09:00"));
-  expect(zone().disabled).toBe(true);
   expect(time("start").disabled).toBe(true);
   expect(screen.getByRole("button", { name: t("platformSettings.day.sat") })).toHaveProperty("disabled", true);
-  expect(screen.getByRole("radio", { name: t("shell.profile.language.en") })).toHaveProperty("disabled", true);
+  expect(zone().disabled).toBe(false);
+  expect(screen.getByRole("radio", { name: t("shell.profile.language.en") })).toHaveProperty("disabled", false);
   expect(save()).toBeNull();
+
+  await chooseOption(zone(), "Europe/Berlin");
+  await userEvent.click(screen.getByRole("radio", { name: t(`shell.profile.language.en`) }));
+  await userEvent.click(save()!);
+  await waitFor(() => expect(save()).toBeNull());
+  expect(zone().textContent).toContain("Berlin");
+  expect(localStorage.getItem("sli.locale")).toBe("en");
   expect(state.saveSetting).not.toHaveBeenCalled();
+});
+
+it("allows viewer and settings-error users to edit language and timezone and hides working time without canRead", async () => {
+  state.bootstrap.mockResolvedValue({ principal: { role: "viewer" }, capabilities: [], server_time_zone: "UTC" });
+  state.settings.mockRejectedValue(new Error("403"));
+  renderSettings();
+  await waitFor(() => expect(zone().disabled).toBe(false));
+  expect(screen.queryByRole("region", { name: t("settings.workingTime.title") })).toBeNull();
+  await chooseOption(zone(), "Europe/Berlin");
+  await userEvent.click(save()!);
+  await waitFor(() => expect(save()).toBeNull());
+  expect(zone().textContent).toContain("Берлин");
+  expect(state.saveSetting).not.toHaveBeenCalled();
+});
+
+it("keeps personal settings editable when platform-settings fails for operator", async () => {
+  state.bootstrap.mockResolvedValue({ principal: { role: "operator" }, capabilities: ["access.manage"], server_time_zone: "UTC" });
+  state.settings.mockRejectedValue(new Error("403"));
+  renderSettings();
+  await screen.findByRole("alert");
+  expect(zone().disabled).toBe(false);
+  expect(time("start").disabled).toBe(true);
+  await chooseOption(zone(), "Europe/Berlin");
+  await userEvent.click(save()!);
+  await waitFor(() => expect(save()).toBeNull());
+  expect(zone().textContent).toContain("Берлин");
+});
+
+it("does not desync displayed timezone from active client preference when working time timezone differs", async () => {
+  state.bootstrap.mockResolvedValue({ principal: { role: "admin" }, capabilities: ["access.manage"], server_time_zone: "UTC" });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  function UtcProfile() {
+    const [preference, setTimeZone] = useState("host");
+    const timeZone = preference === "host" ? "UTC" : preference;
+    return <TimeZoneContext.Provider value={{ timeZone, timeZonePreference: preference, setTimeZone }}>
+      <SettingsPage/>
+    </TimeZoneContext.Provider>;
+  }
+  render(<QueryClientProvider client={client}><UtcProfile/></QueryClientProvider>);
+  await ready();
+  expect(zone().textContent).toBe(t("settings.general.hostZone", { offset: "UTC+0" }));
+  await chooseOption(zone(), "Asia/Novosibirsk");
+  await userEvent.click(save()!);
+  await waitFor(() => expect(save()).toBeNull());
+  expect(zone().textContent).toContain("Новосибирск");
+});
+
+it("does not crash when security.working_time contains corrupted JSON", async () => {
+  state.settings.mockResolvedValue({ items: [{ key: workingTimeKey, value: "{corrupted-json" }] });
+  renderSettings();
+  await ready();
+  expect(time("start").value).toBe("");
+  await userEvent.click(screen.getByRole("radio", { name: t("shell.profile.language.en") }));
+  await userEvent.click(save()!);
+  await waitFor(() => expect(save()).toBeNull());
+  expect(localStorage.getItem("sli.locale")).toBe("en");
 });
 
 it("does not create an unconfigured schedule when saving just the zone", async () => {

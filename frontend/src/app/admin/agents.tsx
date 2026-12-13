@@ -119,7 +119,7 @@ function agentCollectionState(agent: AgentItem, timeZone: string, observed?: Age
   if (!agent.assigned_modules.some((module) => typeof module === "string" || module.enabled)) {
     const role = computerRole(agent);
     return { state: t("agents.connectedWithoutCollection"), action: t("agents.enableCollection"),
-      href: role ? `/app/admin/plugins/${rolePlugins[role]}` : "/app/admin/plugins" };
+      href: role ? `/app/admin/plugins/${rolePlugins[role]}` : "/app/plugins" };
   }
   if (source?.href) return { state: source.state, action: source.action };
   if (agent.collection_policy && agent.collection_policy.state !== "active") {

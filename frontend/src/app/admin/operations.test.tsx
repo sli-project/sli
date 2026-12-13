@@ -166,3 +166,38 @@ it("shows an empty list with the same backup action and hides disabled workstati
   expect(run().disabled).toBe(false);
   expect(screen.queryByRole("spinbutton", { name: t("operations.retention.workstations") })).toBeNull();
 });
+
+it("shows inline validation errors for invalid retention days and backup inputs instead of silently disabling Save", async () => {
+  mount();
+  await editEvent("6");
+  const eventInput = await events();
+  expect(eventInput.getAttribute("aria-invalid")).toBe("true");
+  expect(document.getElementById(eventInput.getAttribute("aria-describedby")!)?.textContent).toBe(
+    t("pluginPage.invalid", { label: t("operations.retention.events") }),
+  );
+  const pathInput = await screen.findByLabelText<HTMLInputElement>(t("backupSettings.path"));
+  const timeInput = screen.getByLabelText<HTMLInputElement>(t("backupSettings.time"));
+  const copiesInput = screen.getByLabelText<HTMLInputElement>(/Хранить/);
+  expect(pathInput.placeholder).toBe("/mnt/backup");
+  expect(timeInput.placeholder).toBe("03:00");
+  fireEvent.change(pathInput, { target: { value: "relative/path" } });
+  fireEvent.change(timeInput, { target: { value: "25:00" } });
+  fireEvent.change(copiesInput, { target: { value: "0" } });
+  expect(document.getElementById(pathInput.getAttribute("aria-describedby")!)?.textContent).toBe(
+    t("pluginPage.invalid", { label: t("backupSettings.path") }),
+  );
+  expect(document.getElementById(timeInput.getAttribute("aria-describedby")!)?.textContent).toBe(
+    t("pluginPage.invalid", { label: t("backupSettings.time") }),
+  );
+  expect(document.getElementById(copiesInput.getAttribute("aria-describedby")!)?.textContent).toBe(
+    t("pluginPage.invalid", { label: t("backupSettings.keep") }),
+  );
+  expect(save().disabled).toBe(true);
+});
+
+it("does not expose raw HTTP 403 prefix in access denied view", async () => {
+  vi.mocked(api.bootstrap).mockResolvedValue({ effective_role: "viewer" } as Awaited<ReturnType<typeof api.bootstrap>>);
+  mount();
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).not.toContain("HTTP 403");
+});

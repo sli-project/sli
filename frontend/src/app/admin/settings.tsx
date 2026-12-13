@@ -55,8 +55,7 @@ export function SettingsPage() {
   const hostZone = bootstrap.data?.server_time_zone;
   const displayZone = timeZonePreference === "browser" ? browserTimeZone()
     : timeZonePreference === "host" && !hostZone ? timeZone : timeZonePreference;
-  const savedZone = stored && stored.timezone !== (displayZone === "host" ? hostZone : displayZone)
-    ? stored.timezone : displayZone;
+  const savedZone = displayZone;
   const savedLanguage = getLocale();
   const [draft, setDraft] = useState<{ language?: Locale; zone?: string; schedule?: Partial<ScheduleFields> }>({});
   const [saving, setSaving] = useState(false);
@@ -79,8 +78,9 @@ export function SettingsPage() {
   const endChanged = schedule.end !== baseline.end;
   const scheduleChanged = daysChanged || startChanged || endChanged;
   const changedCount = Number(languageChanged) + Number(zoneChanged) + Number(scheduleChanged);
-  const disabled = !canEdit || !settings.data || settings.isError || saving;
-  const showBar = canEdit && changedCount > 0;
+  const personalDisabled = saving;
+  const scheduleDisabled = !canEdit || !settings.data || settings.isError || saving;
+  const showBar = changedCount > 0;
   const zoneOptions = useMemo(() => {
     const now = new Date();
     const ids = new Set([...Intl.supportedValuesOf("timeZone"), "UTC", savedZone, zone]);
@@ -100,8 +100,9 @@ export function SettingsPage() {
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (disabled || !changedCount) return;
+    if (saving || !changedCount) return;
     if (scheduleChanged) {
+      if (scheduleDisabled) return;
       const invalid = !schedule.weekdays.length ? "settings.workingTime.chooseDays"
         : !clockPattern.test(schedule.start) || !clockPattern.test(schedule.end) ? "settings.workingTime.enterTime"
         : schedule.start === schedule.end ? "settings.workingTime.differentTimes" : undefined;
@@ -113,7 +114,7 @@ export function SettingsPage() {
     let failed: MessageKey = "settings.workingTime.saveFailed";
     try {
       const calendarZone = zone === "host" ? hostZone ?? timeZone : zone;
-      if (zoneChanged || scheduleChanged) {
+      if (canEdit && !settings.isError && settings.data && (zoneChanged || scheduleChanged)) {
         // Refresh hidden fields before writing so changes made while the form was open survive.
         await client.cancelQueries({ queryKey: settingsKey });
         const current = await client.fetchQuery({ queryKey: settingsKey, queryFn: api.platformSettings });
@@ -170,26 +171,26 @@ export function SettingsPage() {
         <div className="sli-ds-form__row">
           <span id="settings-language-label">{languageTitle}</span>
           <RadioGroup className="sli-ds-segments" orientation="horizontal" aria-labelledby="settings-language-label"
-            isDisabled={disabled} value={language} onChange={value => edit({ language: value as Locale })}>
+            isDisabled={personalDisabled} value={language} onChange={value => edit({ language: value as Locale })}>
             {LOCALES.map(locale => <Radio key={locale} className="sli-ds-segment" value={locale}>{t(`shell.profile.language.${locale}`)}</Radio>)}
           </RadioGroup>
-          {languageChanged ? <Button variant="ghost" disabled={disabled} onClick={() => edit({ language: undefined })}>
+          {languageChanged ? <Button variant="ghost" disabled={personalDisabled} onClick={() => edit({ language: undefined })}>
             {t("settings.general.revert", { value: t(`shell.profile.language.${savedLanguage}`) })}
           </Button> : null}
         </div>
         <div className="sli-ds-form__row">
           <label htmlFor="settings-time-zone">{zoneTitle}</label>
-          <Select label={zoneTitle} id="settings-time-zone" value={zone} options={zoneOptions} disabled={disabled}
+          <Select label={zoneTitle} id="settings-time-zone" value={zone} options={zoneOptions} disabled={personalDisabled}
             onChange={value => edit({ zone: value })}/>
-          {zoneChanged ? <Button variant="ghost" disabled={disabled} onClick={() => edit({ zone: undefined })}>
+          {zoneChanged ? <Button variant="ghost" disabled={personalDisabled} onClick={() => edit({ zone: undefined })}>
             {t("settings.general.revert", { value: zoneOptions.find(option => option.value === savedZone)?.label ?? savedZone })}
           </Button> : null}
         </div>
-        <div className="sli-ds-form__row" id={workingTimeSection} ref={section} tabIndex={-1} role="region" aria-labelledby="working-time-title">
+        {canRead ? <div className="sli-ds-form__row" id={workingTimeSection} ref={section} tabIndex={-1} role="region" aria-labelledby="working-time-title">
           <span id="working-time-title">{t("settings.workingTime.title")}</span>
           <div className="sli-ds-form__inline">
             <ToggleButtonGroup className="sli-ds-segments" aria-label={t("settings.workingTime.days")} selectionMode="multiple"
-              isDisabled={disabled} selectedKeys={schedule.weekdays}
+              isDisabled={scheduleDisabled} selectedKeys={schedule.weekdays}
               onSelectionChange={keys => edit({ schedule: { ...draft.schedule, weekdays: [...keys].map(Number).sort() } })}>
               {weekdays.map((day, index) => <ToggleButton key={day} id={index} className="sli-ds-segment">
                 {t(`platformSettings.day.${day}`)}
@@ -198,19 +199,19 @@ export function SettingsPage() {
             <div className="sli-ds-form__inline">
               <label className="sli-ds-field sli-ds-form__time">
                 <span>{t("platformSettings.time.start")}</span>
-                <input type="text" autoComplete="off" value={schedule.start} disabled={disabled}
+                <input type="text" autoComplete="off" value={schedule.start} disabled={scheduleDisabled}
                   aria-label={t("settings.workingTime.start")} onChange={event => edit({ schedule: { ...draft.schedule, start: event.target.value } })}/>
               </label>
               <label className="sli-ds-field sli-ds-form__time">
                 <span>{t("platformSettings.time.end")}</span>
-                <input type="text" autoComplete="off" value={schedule.end} disabled={disabled}
+                <input type="text" autoComplete="off" value={schedule.end} disabled={scheduleDisabled}
                   aria-label={t("settings.workingTime.end")} onChange={event => edit({ schedule: { ...draft.schedule, end: event.target.value } })}/>
               </label>
             </div>
           </div>
-          {scheduleChanged ? <Button variant="ghost" disabled={disabled} onClick={() => edit({ schedule: undefined })}>{scheduleRevert}</Button> : null}
-        </div>
-        {enabledConsumers.length ? <div className="sli-ds-form__row">
+          {scheduleChanged ? <Button variant="ghost" disabled={scheduleDisabled} onClick={() => edit({ schedule: undefined })}>{scheduleRevert}</Button> : null}
+        </div> : null}
+        {canRead && enabledConsumers.length ? <div className="sli-ds-form__row">
           <span>{t("settings.general.usedBy")}</span>
           <div className="sli-ds-form__inline">
             {enabledConsumers.map(({ id, label }, index) => <span key={id} className="sli-ds-form__inline">
@@ -224,8 +225,8 @@ export function SettingsPage() {
         <span role="status">{t("settings.general.changed", { count: changedCount })}</span>
         {error ? <span role="alert" className="sli-ds-field__error">{t(error)}</span> : null}
         <div className="sli-ds-form__actions">
-          <Button type="submit" variant="primary" disabled={disabled}>{t("operations.settings.save")}</Button>
-          <Button disabled={disabled} onClick={() => edit({ language: undefined, zone: undefined, schedule: undefined })}>{t("settings.general.cancel")}</Button>
+          <Button type="submit" variant="primary" disabled={personalDisabled || (scheduleChanged && scheduleDisabled)}>{t("operations.settings.save")}</Button>
+          <Button disabled={personalDisabled} onClick={() => edit({ language: undefined, zone: undefined, schedule: undefined })}>{t("settings.general.cancel")}</Button>
         </div>
       </div> : savedAt ? <span role="status">{t("operations.settings.saved", { time: formatDateTime(savedAt, timeZone, { timeOnly: true }) })}</span> : null}
     </form>

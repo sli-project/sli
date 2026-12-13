@@ -45,8 +45,10 @@ export function AgentConsoleEnrollment({ onClose }: { onClose: () => void }) {
       setReady(packageInfo);
       // The API checks the certificate and that the requested name resolves to this server.
       const preferred = packageInfo.preferred_server_url;
-      setServerUrl(preferred && preferred.replace(/\/$/, "") === window.location.origin
-        ? preferred : packageInfo.server_url ?? "");
+      const initialUrl = preferred && preferred.replace(/\/$/, "") === window.location.origin
+        ? preferred : packageInfo.server_url ?? "";
+      setServerUrl(initialUrl);
+      setEditing(!initialUrl.trim());
       setAddressStatus("loaded");
       if (!packageInfo.package_url) setError(t("agents.console.packageError"));
     }, () => {
@@ -119,7 +121,7 @@ export function AgentConsoleEnrollment({ onClose }: { onClose: () => void }) {
             <Button variant="ghost" aria-controls={editing ? "agent-console-server-url" : undefined}
               aria-expanded={editing} disabled={busy} onClick={() => setEditing(!editing)}>{t("agents.editCollection")}</Button>
           </div>}
-          {editing && <div className="sli-ds-field">
+          {(editing || (addressStatus === "loaded" && !serverUrl.trim())) && <div className="sli-ds-field">
             <label htmlFor="agent-console-server-url">{t("agents.console.serverUrl")}</label>
             <input id="agent-console-server-url" type="text" inputMode="url" autoComplete="off" spellCheck={false} maxLength={1024}
               value={serverUrl} disabled={busy} aria-invalid={!!addressError}
