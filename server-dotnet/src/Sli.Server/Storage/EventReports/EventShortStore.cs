@@ -28,8 +28,9 @@ internal sealed partial class EventReadService
         ShortIndividualSource("event_hot h", $"h.time_created_utc>={boundary}", includeRecordId, journalSearch)
         + (daily ? "\nunion all\n" + ShortDailySource(boundary, includeRecordId, journalSearch) : "");
 
-    internal static string ShortIndividualSource(string source, string predicate, bool includeRecordId, bool journalSearch = false) => $"""
-        select h.event_id as id,h.time_created_utc,h.event_kind as event_id,h.domain_id,
+    internal static string ShortIndividualSource(string source, string predicate, bool includeRecordId, bool journalSearch = false,
+        string leadingColumns = "") => $"""
+        select {leadingColumns}h.event_id as id,h.time_created_utc,h.event_kind as event_id,h.domain_id,
                h.actor,h.target,h.source,h.computer,h.method,h.outcome,h.fields,
                (h.method->>'$server_id')::bigint as server_id,
                h.method->>'$channel' as channel,h.method->>'$provider' as provider_name,
@@ -38,8 +39,9 @@ internal sealed partial class EventReadService
         from {source} where {predicate}
         """;
 
-    internal static string ShortDailySource(string boundary, bool includeRecordId = false, bool journalSearch = false) => $"""
-        select null::bigint as id,d.day::timestamp at time zone 'UTC' as time_created_utc,d.event_kind as event_id,d.domain_id,
+    internal static string ShortDailySource(string boundary, bool includeRecordId = false, bool journalSearch = false,
+        string leadingColumns = "") => $"""
+        select {leadingColumns}null::bigint as id,d.day::timestamp at time zone 'UTC' as time_created_utc,d.event_kind as event_id,d.domain_id,
                d.actor,d.target,d.source,d.computer,d.method,d.outcome,jsonb_build_object() as fields,
                (d.method->>'$server_id')::bigint as server_id,d.method->>'$channel' as channel,d.method->>'$provider' as provider_name,
                d.day,d.event_count,d.first_seen_utc,d.last_seen_utc,encode(d.grouping_key,'hex') as summary_key{(includeRecordId ? ",null::bigint as event_record_id" : "")}{(journalSearch ? ",null::text collate \"C\" as journal_search" : "")}
