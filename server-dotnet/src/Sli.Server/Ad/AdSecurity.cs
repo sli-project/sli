@@ -204,13 +204,14 @@ public static class AdSecurity
     }
     internal static async Task<JsonObject> ReadAsync(NpgsqlConnection db, AdReportRequest request, CancellationToken ct,Sli.Server.Storage.EventReports.IEventReadService details,IConfiguration? config=null, ILogger? logger=null)
     {
-        bool maintenance = request.Filters["changes_view"] is not null
-            && (await AdJson.ReadAsync(db,
-                "select to_regprocedure('public.sli_audit_apply421(bigint,timestamptz)') is not null as available", ct))
-                .Single()["available"]!.GetValue<bool>();
+        var changeFeatures = request.Filters["changes_view"] is null ? null : (await AdJson.ReadAsync(db, """
+            select to_regprocedure('public.sli_audit_apply421(bigint,timestamptz)') is not null as maintenance,
+                   to_regclass('public.journal_domain_changes550') is not null as indexed
+            """, ct)).Single();
         bool countFailures = request.Filters["changes_view"] is null && (await AdJson.ReadAsync(db,
             "select to_regclass('public.failed_logon_counts') is not null as present", ct)).Single()["present"]?.GetValue<bool>() == true;
-        var query = AdSecurityQuery.Create(request,config:config,maintenance:maintenance,includeCountedFailures:countFailures);
+        var query = AdSecurityQuery.Create(request,config:config,maintenance:changeFeatures?["maintenance"]?.GetValue<bool>() == true,
+            includeCountedFailures:countFailures,indexedChanges:changeFeatures?["indexed"]?.GetValue<bool>() == true);
         var rows = await AdJson.ReadAsync(db, query.SelectSql, ct, query.Args.ToArray());
         var counts = query.ChangeCounts ? rows[0] : null;
         if (counts is not null) rows = rows.Where(r => r["event_db_id"] is not null).ToList();

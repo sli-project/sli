@@ -12,12 +12,14 @@ internal static class AdColdFactsSql
     // Individual reads share the retention boundary and routing identity with
     // the event reader. Daily authentication groups remain explicitly marked.
     internal static string Joins(IConfiguration? config = null, bool authentication = false, bool includeRecordId = false,
-        string? countedFailures = null)
+        string? countedFailures = null, (string Domain, string Start, string End)? indexedChanges = null)
     {
         string boundary = "timestamptz '" + EventReadService.ShortBoundary(config).ToString("O",CultureInfo.InvariantCulture) + "'";
         const string signIn = "s.event_id in (4624,4625,4771,4776)";
         string target = $"(case when {signIn} then s.actor else s.target end)";
-        string source = EntityShortSql.Source(boundary, daily:authentication, includeRecordId:includeRecordId);
+        string source = indexedChanges is { } window
+            ? IndexedChangeSource(boundary, window.Domain, window.Start, window.End)
+            : EntityShortSql.Source(boundary, daily:authentication, includeRecordId:includeRecordId);
         if (countedFailures is not null) source += "\nunion all\n" + countedFailures;
         return $"""
             from (select s.*,
@@ -42,5 +44,30 @@ internal static class AdColdFactsSql
                 coalesce(event.outcome->>'ResultCode',event.outcome->>'Status',event.outcome->>'SubStatus') as result_code,
                 null::bytea as source_facts_sha256) facts on true
             """;
+    }
+
+    private static string IndexedChangeSource(string boundary, string domain, string start, string end)
+    {
+        // Read hot payloads by their full key. The projection is maintained with
+        // event_hot and the cold condition matches the partial index from migration 550.
+        string hot = EventReadService.ShortIndividualSource($"""
+            public.journal_domain_changes550 change
+            cross join lateral (
+                select h.* from public.event_hot h
+                where h.time_created_utc=change.time_created_utc and h.event_id=change.event_id
+                  and h.time_created_utc>={start} and h.time_created_utc<{end}
+                offset 0
+            ) h
+            """, $"""
+            change.domain_id={domain} and change.time_created_utc>=greatest({boundary},{start}) and change.time_created_utc<{end}
+            and h.time_created_utc>={boundary}
+            """, includeRecordId: true);
+        string cold = EventReadService.ShortIndividualSource("event_cold_facts h", $"""
+            h.domain_id={domain} and h.time_created_utc>={start} and h.time_created_utc<{end}
+            and public.journal_domain_change_kind550(h.event_kind)
+            and h.method->>'$channel'='Security' and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
+            and {EntityShortSql.ColdFactVisibility(boundary)}
+            """, includeRecordId: true);
+        return hot + "\nunion all\n" + cold;
     }
 }

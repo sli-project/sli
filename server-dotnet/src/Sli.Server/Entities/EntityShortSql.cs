@@ -35,10 +35,11 @@ internal static class EntityShortSql
             yield return EventReadService.ShortDailySource(boundary, includeRecordId, journalSearch)
                 .Replace("encode(d.grouping_key,'hex')",
                     "encode(sha256(convert_to(to_char(d.day,'YYYY-MM-DD')||':'||encode(d.grouping_key,'hex'),'UTF8')),'hex')", StringComparison.Ordinal);
-        yield return hot
-            .Replace($"from event_hot h where h.time_created_utc>={boundary}",
-                $"from event_cold_facts h where (h.time_created_utc<{boundary} or not exists(select 1 from event_hot hot where hot.event_id=h.event_id and hot.time_created_utc>={boundary}))", StringComparison.Ordinal);
+        yield return EventReadService.ShortIndividualSource("event_cold_facts h", ColdFactVisibility(boundary), includeRecordId, journalSearch);
     }
+
+    internal static string ColdFactVisibility(string boundary) =>
+        $"(h.time_created_utc<{boundary} or not exists(select 1 from event_hot hot where hot.event_id=h.event_id and hot.time_created_utc>={boundary}))";
 
     internal static string Cte(string boundary, string entity, bool daily = true, string exactFilter = "", string dailyFilter = "", bool computerEvents = false)
     {
