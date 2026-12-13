@@ -6164,7 +6164,7 @@ export const ru = {
   "reports.v2.ad.infrastructure.views.ntlm_events.columns.signing.labels.not_available": "Нет покрытия",
   "reports.v2.ad.infrastructure.views.ntlm_events.columns.observation.label": "Где зафиксировано",
   "reports.v2.ad.infrastructure.views.ntlm_events.columns.observation.labels.domain": "Защищённый канал",
-  "reports.v2.ad.infrastructure.views.ntlm_events.columns.observation.labels.local": "Приём на контроллере",
+  "reports.v2.ad.infrastructure.views.ntlm_events.columns.observation.labels.receiving_server": "Приём на контроллере",
   "reports.v2.ad.infrastructure.views.ntlm_events.columns.observation.labels.account_dc": "Домен учётной записи",
   "reports.v2.ad.infrastructure.views.ntlm_events.columns.observation.labels.server_dc": "Домен сервера",
   "reports.v2.ad.infrastructure.views.ntlm_events.columns.event_id.label": "Код",

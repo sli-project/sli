@@ -592,7 +592,7 @@
               "path": "observation",
               "labels": {
                 "domain": "Защищённый канал",
-                "local": "Приём на контроллере",
+                "receiving_server": "Приём на контроллере",
                 "account_dc": "Домен учётной записи",
                 "server_dc": "Домен сервера"
               }

@@ -76,7 +76,20 @@ internal static partial class LegacySemantics
     static string Risk(string raw) => raw.ToLowerInvariant() switch { "important" or "warning" or "warn" => "medium", "critical" or "high" or "medium" or "low" or "info" or "unknown" => raw.ToLowerInvariant(), _ => "unknown" };
     internal static JsonObject Summary(JsonObject row)
     {
-        var entry = Entry(row); var card = entry?["card"] as JsonObject ?? new(); bool known = entry is not null;
+        var entry = Entry(row);
+        // 4773 is reserved and excluded from collection. Preserve the old
+        // presentation of previously retained records in this projection only.
+        if (entry is not null && Number(entry, "event_id") == 4773 && Text(entry, "channel") == "Security"
+            && Text(entry, "provider_name") == "Microsoft-Windows-Security-Auditing")
+        {
+            entry = entry.DeepClone().AsObject();
+            entry["title"] = "Ошибка запроса Kerberos service ticket";
+            entry["why"] = "Событие фиксирует source-native отказ запроса Kerberos service ticket.";
+            entry["base_risk"] = "medium";
+            entry["severity"] = "medium";
+            entry["purpose_tier"] = "important";
+        }
+        var card = entry?["card"] as JsonObject ?? new(); bool known = entry is not null;
         var roles = (card["field_roles"] as JsonObject ?? new()).ToDictionary(p => p.Key, p => FirstValue(row, p.Value));
         string[] missing = (card["expected_roles"] as JsonArray ?? []).Select(n => n!.ToString()).Where(r => roles.GetValueOrDefault(r, "").Length == 0).ToArray();
         int matched = -1; JsonObject? rule = null;

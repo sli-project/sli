@@ -48,7 +48,7 @@ internal static class AdNtlmEvents
                     or (e.event_id in (8004,4030,4031,4032,4033) and lower(e.provider_name)='microsoft-windows-security-netlogon'))
             )
             select d.fqdn as domain_name, o.controller, o.event_id, o.client, o.target, o.signing,
-                   case when o.event_id=8004 then 'domain' when o.event_id in (4022,4023) then 'local'
+                   case when o.event_id=8004 then 'domain' when o.event_id in (4022,4023) then 'receiving_server'
                         when o.event_id in (4030,4031) then 'account_dc' else 'server_dc' end as observation,
                    count(*) as occurrences, max(o.time_created_utc) as observed_at_utc,
                    concat(o.domain_id,':',o.server_id,':',o.event_id,':',o.signing,':',o.client,':',o.target) as row_id

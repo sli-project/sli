@@ -116,6 +116,8 @@ public sealed class AdNtlmEventsPostgresTests
         Assert.Equal(2, warning.Int("occurrences"));
         Assert.Equal("client.example.test", warning.Text("client"));
         Assert.Equal("dc.example.test", warning.Text("target"));
+        Assert.All(rows.Where(r => r.Int("event_id") is 4022 or 4023),
+            row => Assert.Equal("receiving_server", row.Text("observation")));
         Assert.Contains(rows, r => r.Int("event_id") == 4022 && r.Text("signing") == "absent");
         Assert.Contains(rows, r => r.Int("event_id") == 4023 && r.Text("signing") == "unparsed");
         Assert.All(rows.Where(r => r.Int("event_id") is >= 4030 and <= 4033), r => {

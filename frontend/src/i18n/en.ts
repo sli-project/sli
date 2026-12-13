@@ -6168,7 +6168,7 @@ export const en: Record<MessageKey, string> = {
   "reports.v2.ad.infrastructure.views.ntlm_events.columns.signing.labels.not_available": "No coverage",
   "reports.v2.ad.infrastructure.views.ntlm_events.columns.observation.label": "Observation",
   "reports.v2.ad.infrastructure.views.ntlm_events.columns.observation.labels.domain": "Secure channel",
-  "reports.v2.ad.infrastructure.views.ntlm_events.columns.observation.labels.local": "Local server",
+  "reports.v2.ad.infrastructure.views.ntlm_events.columns.observation.labels.receiving_server": "Local server",
   "reports.v2.ad.infrastructure.views.ntlm_events.columns.observation.labels.account_dc": "Account domain",
   "reports.v2.ad.infrastructure.views.ntlm_events.columns.observation.labels.server_dc": "Server domain",
   "reports.v2.ad.infrastructure.views.ntlm_events.columns.event_id.label": "Event ID",

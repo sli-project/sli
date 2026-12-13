@@ -401,7 +401,7 @@ it("loads NTLM by request and keeps four signing states distinct from event leve
   setLocale("ru");
   const events = ["negotiated", "absent", "unparsed", "not_available"].map((signing, i) => ({
     row_id: String(i), client: "ws.example.test", target: "server.example.test", controller: "dc.example.test",
-    event_id: [4023, 4022, 4032, 8004][i], observation: ["local", "local", "server_dc", "domain"][i],
+    event_id: [4023, 4022, 4032, 8004][i], observation: ["receiving_server", "receiving_server", "server_dc", "domain"][i],
     signing, occurrences: 1, observed_at_utc: observed,
   }));
   vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "ntlm_events"
@@ -411,6 +411,7 @@ it("loads NTLM by request and keeps four signing states distinct from event leve
   expect(vi.mocked(api.reportV2Data).mock.calls.some(([, p]) => p.get("tab") === "ntlm_events")).toBe(false);
   await userEvent.click(tab);
   expect(await screen.findByText("SIGN согласован")).toBeTruthy();
+  expect(screen.getAllByText("Приём на контроллере")).toHaveLength(2);
   for (const state of ["SIGN отсутствует", "Флаги не разобраны", "Нет покрытия", "4023", "8004"])
     expect(screen.getByText(state)).toBeTruthy();
   expect(screen.getByText(/Покрытие неполное/)).toBeTruthy();
