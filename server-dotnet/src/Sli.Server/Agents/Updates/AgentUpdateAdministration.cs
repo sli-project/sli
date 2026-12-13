@@ -26,7 +26,16 @@ public sealed class AgentUpdateAdministration(IAgentControlAudit audit,IConfigur
         var verified=AgentPackageVerifier.Verify(archive,trust);
         await using var command=new NpgsqlCommand("insert into sli_agent_update_packages(sha256,version,manifest,archive) values(@sha,@version,@manifest,@archive) on conflict(sha256) do nothing",db,tx);
         command.Parameters.AddWithValue("sha",verified.Sha256);command.Parameters.AddWithValue("version",verified.Manifest["version"]!.GetValue<string>());
-        command.Parameters.AddWithValue("manifest",NpgsqlDbType.Jsonb,verified.Manifest.ToJsonString());command.Parameters.AddWithValue("archive",archive);await command.ExecuteNonQueryAsync(ct);
+        command.Parameters.AddWithValue("manifest",NpgsqlDbType.Jsonb,verified.Manifest.ToJsonString());command.Parameters.AddWithValue("archive",archive);
+        if(await command.ExecuteNonQueryAsync(ct)==0) {
+            await using var missing=new NpgsqlCommand("select archive is null from sli_agent_update_packages where sha256=@sha",db,tx);
+            missing.Parameters.AddWithValue("sha",verified.Sha256);
+            if(await missing.ExecuteScalarAsync(ct) is true) {
+                await using var restore=new NpgsqlCommand("select public.restore_agent_update_package_archive583(@sha,@archive)",db,tx);
+                restore.Parameters.AddWithValue("sha",verified.Sha256);restore.Parameters.AddWithValue("archive",archive);
+                await restore.ExecuteNonQueryAsync(ct);
+            }
+        }
         await audit.AppendAsync(db,tx,"update_upload",actor,verified.Sha256,new { },ct);
         return JsonSerializer.SerializeToElement(new { sha256=verified.Sha256,version=verified.Manifest["version"]!.GetValue<string>() });
     }
@@ -43,7 +52,7 @@ public sealed class AgentUpdateAdministration(IAgentControlAudit audit,IConfigur
         if(body.Count!=2 || !body.ContainsKey("agent_id") || !body.ContainsKey("sha256"))throw new AgentControlException("agent_update_policy_invalid");
         Guid id=AgentUpdateAdminInput.Id(body["agent_id"]);await AgentClientControlService.LockUpdateWavesAsync(db,tx,ct);
         string? package=body["sha256"] is null?null:AgentUpdateInput.Digest(body["sha256"]);
-        if(package is not null && !await Exists(db,tx,"select 1 from sli_agent_update_packages where sha256=@package",ct,("package",package)))throw new AgentControlException("agent_package_not_found",404);
+        if(package is not null && !await Exists(db,tx,"select 1 from sli_agent_update_packages where sha256=@package and archive is not null",ct,("package",package)))throw new AgentControlException("agent_package_not_found",404);
         if(!await Exists(db,tx,"select id from sli_agents where id=@id and status='active' for update",ct,("id",id)))throw new AgentControlException("agent_not_found",404);
         await Unreserved(db,tx,[id],ct);
         await using var command=new NpgsqlCommand("insert into sli_agent_update_policy(agent_id,package_sha256) values(@agent,@package) on conflict(agent_id) do update set package_sha256=excluded.package_sha256",db,tx);
@@ -53,7 +62,7 @@ public sealed class AgentUpdateAdministration(IAgentControlAudit audit,IConfigur
     public async Task<JsonElement> CreateWaveAsync(NpgsqlConnection db,NpgsqlTransaction tx,JsonElement payload,string actor,CancellationToken ct)
     {
         var input=AgentUpdateAdminInput.Wave(payload);await AgentClientControlService.LockUpdateWavesAsync(db,tx,ct);string version;
-        await using(var release=new NpgsqlCommand("select version from sli_agent_update_packages where sha256=@package",db,tx)) {
+        await using(var release=new NpgsqlCommand("select version from sli_agent_update_packages where sha256=@package and archive is not null",db,tx)) {
             release.Parameters.AddWithValue("package",input.Sha256);version=(string?)await release.ExecuteScalarAsync(ct)??throw new AgentControlException("agent_package_not_found",404);
         }
         var ids=new List<Guid>();

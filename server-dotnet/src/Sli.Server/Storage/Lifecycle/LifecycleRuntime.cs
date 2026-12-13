@@ -287,6 +287,9 @@ internal sealed partial class LifecycleRuntime : ILifecycleSession
         if (processHot)
             await PruneHotProcessingAsync(db, hotCutoff, result, progress,
                 processingBudget - System.Diagnostics.Stopwatch.GetElapsedTime(started), ct);
+        await PruneQwSignalsAsync(db, hotCutoff, result, progress,
+            processingBudget - System.Diagnostics.Stopwatch.GetElapsedTime(started), ct);
+        await PruneAgentUpdatePackagesAsync(db, result, ct);
         return result;
     }
 
@@ -365,6 +368,85 @@ internal sealed partial class LifecycleRuntime : ILifecycleSession
         details["status"] = "complete";
         details.Remove("table");
         details.Remove("cursor");
+    }
+
+    private async Task PruneQwSignalsAsync(NpgsqlConnection db, DateTime cutoff, JsonObject result,
+        Action<JsonObject>? progress, TimeSpan? budget, CancellationToken ct)
+    {
+        await using var ready = new NpgsqlCommand(
+            "select to_regprocedure('public.prune_qw_signals583(timestamptz,integer,timestamptz,text)') is not null", db);
+        if (await ready.ExecuteScalarAsync(ct) is not true)
+            return;
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var details = new JsonObject
+        {
+            ["status"] = "running", ["cutoff_utc"] = LifecycleJson.Iso(cutoff),
+            ["scanned"] = 0L, ["deleted"] = 0L, ["kept"] = 0L, ["busy"] = 0L, ["batches"] = 0L,
+            ["jobs_deleted"] = 0L, ["results_deleted"] = 0L, ["steps_deleted"] = 0L, ["contributions_deleted"] = 0L,
+            ["max_batch_ms"] = 0.0
+        };
+        result["qw_signal_retention"] = details;
+        await using var prune = new NpgsqlCommand("""
+            select * from public.prune_qw_signals583(@cutoff,1000,@time,@id)
+            """, db) { CommandTimeout = 0 };
+        prune.Parameters.AddWithValue("cutoff", cutoff);
+        var time = prune.Parameters.Add("time", NpgsqlDbType.TimestampTz);
+        var id = prune.Parameters.Add("id", NpgsqlDbType.Text);
+        time.Value = DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc);
+        id.Value = string.Empty;
+        while (true)
+        {
+            if (budget is { } limit && System.Diagnostics.Stopwatch.GetElapsedTime(started) >= limit)
+            {
+                details["status"] = "budget_used";
+                return;
+            }
+            await EnsureLocksAsync(ct);
+            long batchStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            await using (var reader = await prune.ExecuteReaderAsync(ct))
+            {
+                await reader.ReadAsync(ct);
+                int scanned = reader.GetInt32(0);
+                if (scanned == 0) break;
+                StorageLifecycleWorker.Add(details, "scanned", scanned);
+                StorageLifecycleWorker.Add(details, "deleted", reader.GetInt64(1));
+                StorageLifecycleWorker.Add(details, "kept", reader.GetInt64(2));
+                StorageLifecycleWorker.Add(details, "busy", reader.GetInt32(3));
+                StorageLifecycleWorker.Add(details, "batches", 1);
+                time.Value = reader.GetDateTime(4);
+                id.Value = reader.GetString(5);
+                StorageLifecycleWorker.Add(details, "jobs_deleted", reader.GetInt64(6));
+                StorageLifecycleWorker.Add(details, "results_deleted", reader.GetInt64(7));
+                StorageLifecycleWorker.Add(details, "steps_deleted", reader.GetInt64(8));
+                StorageLifecycleWorker.Add(details, "contributions_deleted", reader.GetInt64(9));
+                details["cursor"] = new JsonArray(JsonValue.Create((DateTime)time.Value),
+                    JsonValue.Create((string)id.Value));
+            }
+            double elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(batchStart).TotalMilliseconds;
+            details["max_batch_ms"] = Math.Max(details["max_batch_ms"]!.GetValue<double>(), elapsed);
+            progress?.Invoke(result);
+        }
+        details["status"] = "complete";
+        details.Remove("cursor");
+    }
+
+    private async Task PruneAgentUpdatePackagesAsync(NpgsqlConnection db, JsonObject result, CancellationToken ct)
+    {
+        await using var ready = new NpgsqlCommand(
+            "select to_regprocedure('public.prune_agent_update_packages583(integer)') is not null", db);
+        if (await ready.ExecuteScalarAsync(ct) is not true)
+            return;
+        await EnsureLocksAsync(ct);
+        await using var prune = new NpgsqlCommand("select waves_completed,packages_pruned from public.prune_agent_update_packages583(3)", db);
+        await using var reader = await prune.ExecuteReaderAsync(ct);
+        if (await reader.ReadAsync(ct))
+        {
+            result["agent_update_package_retention"] = new JsonObject
+            {
+                ["waves_completed"] = reader.GetInt64(0),
+                ["packages_pruned"] = reader.GetInt64(1)
+            };
+        }
     }
 
     public async Task PruneAccountCheckRowsAsync(Action<JsonObject, bool> progress, CancellationToken ct)
