@@ -303,3 +303,28 @@ address available for 2889 can belong to a proxy or load balancer.
 
 See [Agents](agents.md) for installation and [Administration](admin.md) for
 access and system status.
+
+## DPAPI activity on a domain controller
+
+In **Administration → Agents → Windows audit**, select **DPAPI activity**.
+Preview event IDs 4692 and 4693 in Security. Windows changes require separate
+consent. The agent must confirm support and uses the Audit DPAPI Activity
+subcategory for successes and failures. If Group Policy controls the setting,
+consult its administrator. When revoking consent, check the restored setting
+after the next agent check-in.
+
+**AD status → DPAPI** shows hourly counts of master key
+[backup](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-4692)
+and [recovery](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-4693)
+attempts on accessible controllers. Counts include only permitted Security
+events, grouped by event time in UTC hours. Missing or ambiguous audit flags
+give an unknown outcome. Workstations are outside this scope. For these two
+IDs the agent never requests event bodies and sends no user names or key IDs.
+This view provides neither individual records nor CSV export.
+
+Routine Windows activity can produce these events. They do not establish theft.
+[Event 4662](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-4662)
+requires Directory Service Access auditing and a matching object SACL.
+The current 4662 filter covers only replication rights. This view cannot
+establish access to a domain backup key. This task does not read directory
+objects or keys and makes no changes to permissions.

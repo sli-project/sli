@@ -110,6 +110,12 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
             }
             string? provider = parsed["provider_name"]?.GetValue<string>();
             int? code = eventIdValue is { } catalogId && catalogId >= int.MinValue && catalogId <= int.MaxValue ? (int)catalogId : null;
+            if (code is 4692 or 4693 && channel == DcDpapiAudit.Channel)
+            {
+                var reduced = allowed && Config.AllowEventIds is not null ? DcDpapiAudit.Minimize(native) : null;
+                if (reduced is null) allowed = false;
+                else parsed = EventXml.Parse(reduced, Config.SourceName, Config.ConnectAddress, channel);
+            }
             bool ldap = code is int ldapId && DcLdapAudit.Matches(ldapId, channel, provider);
             bool certificates = code is int certificateId && DcKerberosCertificateAudit.Matches(certificateId, channel, provider);
             if (allowed && (!(ldap || certificates) || Config.AllowEventIds is not null) && catalog.AcceptsPayload(parsed))

@@ -499,6 +499,47 @@
         },
         {
           "kind": "table",
+          "key": "dpapi_activity",
+          "source": "dpapi_activity",
+          "title": "DPAPI",
+          "columns": [
+            {
+              "key": "hour_utc",
+              "label": "Начало часа",
+              "kind": "datetime",
+              "path": "hour_utc"
+            },
+            {
+              "key": "event_id",
+              "label": "Попытка операции",
+              "kind": "state",
+              "path": "event_id",
+              "labels": {
+                "4692": "4692 · Резервное копирование",
+                "4693": "4693 · Восстановление"
+              }
+            },
+            {
+              "key": "outcome",
+              "label": "Метка аудита",
+              "kind": "state",
+              "path": "outcome",
+              "labels": {
+                "audit_success": "Успех",
+                "audit_failure": "Отказ",
+                "unknown": "Не определена"
+              }
+            },
+            {
+              "key": "occurrences",
+              "label": "Записей",
+              "kind": "number",
+              "path": "occurrences"
+            }
+          ]
+        },
+        {
+          "kind": "table",
           "key": "ldap_audit",
           "source": "ldap_audit",
           "title": "Аудит LDAP",
@@ -975,6 +1016,7 @@
         "security",
         "technical"
       ],
+      "dpapi_activity": ["security"],
       "ldap_audit": ["security"],
       "ntlm_events": [
         "identity_basic",
@@ -1003,6 +1045,7 @@
         "before_sha256": [],
         "after_sha256": []
       },
+      "dpapi_activity": {"hour_utc": [], "event_id": [], "outcome": [], "occurrences": []},
       "ldap_audit": {
         "observed_at_utc": [], "controller": ["identity_basic"], "client_ip": ["technical"],
         "event_id": [], "observation": [], "occurrences": []

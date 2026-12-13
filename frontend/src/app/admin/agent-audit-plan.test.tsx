@@ -262,3 +262,15 @@ it("previews each protocol audit consent separately and blocks a Windows-owned s
     agent_id: agent.id, expected_revision: 7, groups: ["smb_server_audit"], windows: { audit_dc_smb_channel: true },
   }));
 });
+
+it("adds DPAPI collection separately from permission to change system auditing", async () => {
+  const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
+  render(<AgentAuditPlanControls agent={agent} options={[{ group: "dpapi_activity", managed_event_channels: [] }]}
+    canManage timeZone="UTC" onSaved={vi.fn()}/>);
+  fireEvent.click(checkbox("agents.auditPlan.dpapi_activity"));
+  expect(checkbox("agents.auditPlan.manage_windows_audit")).toHaveProperty("checked", false);
+  fireEvent.click(button("agents.auditPlan.preview"));
+  await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith({
+    agent_id: agent.id, expected_revision: 7, groups: ["dpapi_activity"], windows: null,
+  }));
+});

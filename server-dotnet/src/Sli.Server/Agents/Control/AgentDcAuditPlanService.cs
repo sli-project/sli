@@ -49,6 +49,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         supported &= !ldap || agent["rights_probe"]?["dc_ldap_audit_client_v1"]?.GetValue<bool>() == true;
         supported &= !requested.Contains(DcKerberosCertificateAudit.Group)
             || agent["rights_probe"]?[DcKerberosCertificateAudit.CapabilityKey]?.GetValue<bool>() == true;
+        supported &= !requested.Contains(DcDpapiAudit.Group) || AgentDcAuditConsent.SupportsDpapi(agent);
         bool current = HasCurrentObservation(report, expected, agent["applied_policy_revision"]?.GetValue<long>(),
             agent["collection_policy"]?["interval_seconds"]?.GetValue<int>() ?? 60, AgentControlJson.Now())
             && (!ldap || report?[DcLdapAudit.ReportKey] is JsonObject);
@@ -115,7 +116,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             {
                 agent_id = id, expected_revision = revision, module_id = AdDcModule.ModuleId,
                 enabled = true, config = change.Config,
-            }), actor, ct, optionalPlan: optional.Length > 0);
+            }), actor, ct, optionalPlan: optional.Length > 0, dpapiPlan: requested.Contains(DcDpapiAudit.Group));
             revision = result.GetProperty("policy_revision").GetInt64();
         }
         if (change.Policy.Count != 0)
@@ -287,8 +288,11 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             .Where(group => !group.Channels.Any(DcCursor.AuthSmbLog)).SelectMany(group => group.EventIds).ToHashSet();
         var oldIds = effective.AllowEventIds?.ToHashSet();
         HashSet<int>? newIds = oldIds is not null ? oldIds.Union(groupIds).ToHashSet()
-            : newChannels.Except(oldChannels).Any(name => !DcCursor.AuthSmbLog(name)) || groups.Any(DcAuditPlan.IsCollectionOnly)
-                ? oldChannels.SelectMany(catalog.EventIds).Except(DcAuditPlan.ExplicitEventIds).Union(groupIds).ToHashSet() : null;
+            // An unrestricted legacy assignment still excludes every opt-in ID.
+            // DPAPI can also manage a subcategory, so it is not collection-only.
+            : newChannels.Except(oldChannels).Any(name => !DcCursor.AuthSmbLog(name)) || groupIds.Overlaps(DcAuditPlan.ExplicitEventIds)
+                ? oldChannels.Where(name => !DcCursor.AuthSmbLog(name)).SelectMany(catalog.EventIds)
+                    .Except(DcAuditPlan.ExplicitEventIds).Union(groupIds).ToHashSet() : null;
         if (newIds is { Count: > 512 } || groupIds.Any(id => !catalog.KnownEventIds.Contains(id))) throw Invalid();
         bool idsChanged = newIds is not null && (oldIds is null || !newIds.SetEquals(oldIds));
         var collection = JsonSerializer.SerializeToNode(new

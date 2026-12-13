@@ -156,7 +156,7 @@ public sealed class EventValueCollectionTests
     private static ScriptedSource CreateSource(string channel, string provider, int id, string value, string field)
         => new() { Script = new JsonObject { ["mode"] = "rows", ["rows"] = new JsonArray(new JsonObject {
             ["xml"] = $"""
-                <Event xmlns="{EventXml.Namespace}"><System><Provider Name="{provider}"/><EventID>{id}</EventID>
+                <Event xmlns="{EventXml.Namespace}"><System><Provider Name="{provider}"/><EventID>{id}</EventID><Version>0</Version>
                 <EventRecordID>1</EventRecordID><Channel>{channel}</Channel><Computer>dc.example.test</Computer>
                 <TimeCreated SystemTime="2026-10-07T11:00:00Z"/></System>
                 <EventData><Data Name="{field}">{SecurityElement.Escape(value)}</Data></EventData></Event>

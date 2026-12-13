@@ -75,6 +75,54 @@ public sealed class AdDcAuditDeliveryTests
     }
 
     [Fact]
+    public void Dpapi_keeps_only_system_metadata_and_rejects_extra_data_or_missing_opt_in()
+    {
+        var raw = Enumerable.Range(1, 4).Select(i =>
+        {
+            var root = EventXml.ParseBounded(Native(i == 1 ? 4692 : 4693, "Security", i == 4 ? "Other" : Audit, i, "Example", "hidden-marker"));
+            root.Element(Event + "System")!.Add(new XElement(Event + "Version", i == 3 ? 1 : 0),
+                new XElement(Event + "Security", new XAttribute("UserID", Sid)));
+            return root.ToString(SaveOptions.DisableFormatting);
+        }).ToArray();
+        var source = new FixedSource(_ => raw);
+        var catalog = EventCatalog.Load();
+        var config = new JsonObject { ["source_name"] = Source, ["connect_address"] = Source };
+        Sample Capture() => new AdDcModule(Host, AdDcConfig.Parse(config, catalog), source, catalog)
+            .Collect(null, Now, "Security").Sample!;
+        var legacy = AgentAdDcValidator.NormalizePolicy(config, false);
+        Assert.Empty(Capture().Payload["records"]!.AsArray());
+        config["allow_event_ids"] = new JsonArray(4692,4693);
+        var policy = AgentAdDcValidator.NormalizePolicy(config, false);
+        var history = config.DeepClone().AsObject();
+        history["history_before_utc"] = "2026-12-13T12:00:00Z";
+        Assert.Throws<ArgumentException>(() => AgentAdDcValidator.NormalizePolicy(history, true));
+        var sample = Capture();
+        Assert.Equal(2, sample.FilteredCount);
+        Assert.DoesNotContain("hidden-marker", sample.Payload.ToJsonString());
+        Assert.DoesNotContain(Sid, sample.Payload.ToJsonString());
+        var rows = AgentAdDcValidator.Validate(Bind(sample, 1), sample.Payload, policy, Source);
+        Assert.Equal(2, rows.Count);
+        Assert.Equal(2, AgentAdDcValidator.RevalidateAdmitted(Bind(sample, 1), sample.Payload, Source).Count);
+        foreach (var row in rows.OfType<JsonObject>())
+        {
+            Assert.Null(row["user_id"]);
+            Assert.Null(row["machine_name"]);
+            Assert.Empty(row["properties"]!.AsArray());
+            Assert.Equal(DcDpapiAudit.Success, row["keywords"]!.ToString());
+            var projection = Direct4624Projection.Create(row);
+            var compact = Assert.IsType<ShortEventRow>(ShortEventRow.Create(500, 7, row, projection, 17));
+            Assert.Empty(compact.Fields);
+            Assert.Null(compact.Actor);
+            Assert.Null(compact.Target);
+        }
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.Validate(Bind(sample, 1), sample.Payload, legacy, Source));
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.Validate(Bind(sample, 1), sample.Payload, null, Source));
+        sample.Payload["records"]![0]!["payload"] = EventXml.Parse(raw[0], Source, Source, "Security");
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.Validate(Bind(sample, 1), sample.Payload, policy, Source));
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.RevalidateAdmitted(Bind(sample, 1), sample.Payload, Source));
+    }
+
+    [Fact]
     public void Kerberos_certificate_events_require_opt_in_and_admission_rejects_the_unreduced_body()
     {
         const string channel = DcKerberosCertificateAudit.Channel;

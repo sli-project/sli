@@ -171,13 +171,13 @@ public sealed class AgentDcAuditPlanIntegrationTests
         var control = new AgentClientControlService(audit, TimeProvider.System);
         var simulatedWindows = new ObservedWindows();
         var manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "audit"), new PhysicalDurableFiles(), simulatedWindows);
-        async Task<AgentPolicy> CheckInAndReport(bool optionalLogs = false, bool ldap = false, bool certificates = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false)
+        async Task<AgentPolicy> CheckInAndReport(bool optionalLogs = false, bool ldap = false, bool certificates = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false)
         {
             await using var tx = await app.BeginTransactionAsync(ct);
             await AgentClientControlService.LockUpdateWavesAsync(app, tx, ct);
             var subject = await identities.AuthenticateAsync(app, tx, certificate, false, ct);
             var wire = await control.CheckInAsync(app, tx, subject, ct, dcAuditClientV1: true, optionalLogs: optionalLogs,
-                dcLdapAuditClientV1: ldap, dcCertificatesClientV1: certificates, ntlm: ntlm, authSmb: authSmb, authSmbManagement: authSmbManagement);
+                dcLdapAuditClientV1: ldap, dcCertificatesClientV1: certificates, ntlm: ntlm, authSmb: authSmb, authSmbManagement: authSmbManagement, dpapi: dpapi);
             Assert.Equal(authSmbManagement, wire[DcAuthSmbSettings.Capability]?.GetValue<bool>() == true);
             Assert.Equal(authSmb, wire[DcAuditPlan.AuthSmbCapability]?.GetValue<bool>() == true);
             Assert.Equal(optionalLogs, wire["dc_optional_logs"]?.GetValue<bool>() == true);
@@ -559,6 +559,25 @@ public sealed class AgentDcAuditPlanIntegrationTests
         Assert.True(JsonNode.DeepEquals(restoredWindows.AdDc, readOnlyClient.AdDc));
         Assert.DoesNotContain(DcAuthSmbSettings.SmbGroup, readOnlyClient.Control.DcAuditGroups ?? []);
         Assert.Contains("ntlm_dc", readOnlyClient.Control.DcAuditGroups ?? []);
+
+        var dpapi = new { agent_id = agent, expected_revision = readOnlyClient.Revision,
+            groups = new[] { DcDpapiAudit.Group }, windows = new { } };
+        var dpapiUnavailable = await Send("/audit-plan", dpapi, HttpStatusCode.OK);
+        Assert.True(dpapiUnavailable["requires_agent_update"]!.GetValue<bool>());
+        await CheckInAndReport(true, true, true, true, authSmb: true, authSmbManagement: true, dpapi: true);
+        var proposal = await Send("/audit-plan", dpapi, HttpStatusCode.OK);
+        Assert.True(proposal["can_apply"]!.GetValue<bool>());
+        await Send("/audit-plan/apply", new { dpapi.agent_id, dpapi.expected_revision, dpapi.groups,
+            dpapi.windows, plan_sha256 = proposal["plan_sha256"]!.ToString() }, HttpStatusCode.OK);
+        var dpapiEnabled = await CheckInAndReport(true, true, true, true, authSmb: true, authSmbManagement: true, dpapi: true);
+        Assert.Contains(DcDpapiAudit.Group, dpapiEnabled.Control.DcAuditGroups!);
+        Assert.All(DcDpapiAudit.EventIds, id => Assert.Contains(id, AdDcConfig.Parse(dpapiEnabled.AdDc!, EventCatalog.Load()).AllowEventIds!));
+        var priorMsi = await CheckInAndReport(true, true, true, true, authSmb: true, authSmbManagement: true);
+        Assert.DoesNotContain(DcDpapiAudit.Group, priorMsi.Control.DcAuditGroups!);
+        Assert.Contains("ntlm_dc", priorMsi.Control.DcAuditGroups!);
+        Assert.Empty(AdDcConfig.Parse(priorMsi.AdDc!, EventCatalog.Load()).AllowEventIds!.Intersect(DcDpapiAudit.EventIds));
+        var resumedAudit = await CheckInAndReport(true, true, true, true, authSmb: true, authSmbManagement: true, dpapi: true);
+        Assert.True(JsonNode.DeepEquals(dpapiEnabled.AdDc, resumedAudit.AdDc));
     }
 
     private static string Hash(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));

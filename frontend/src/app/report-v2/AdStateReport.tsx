@@ -19,8 +19,8 @@ import { ReportDenied } from "./ReportDenied";
 import { apiParams, searchFromValues, valuesFromSearch, valuesReady, reportHref, paramOptions } from "./state";
 
 type Row = Record<string, unknown>;
-const tabs = ["controls", "replication_events", "ntlm_events", "ldap_audit", "changes", "privileged_changes", "spn_collisions", "semantic"] as const;
-const historyTabs = ["changes", "privileged_changes", "replication_events", "ntlm_events", "ldap_audit"];
+const tabs = ["controls", "replication_events", "ntlm_events", "ldap_audit", "dpapi_activity", "changes", "privileged_changes", "spn_collisions", "semantic"] as const;
+const historyTabs = ["changes", "privileged_changes", "replication_events", "ntlm_events", "ldap_audit", "dpapi_activity"];
 const categories = ["domain_controllers", "replication", "dns", "policies", "trusts", "other"] as const;
 const objectTypes = ["password_policy", "domain_controller", "domain", "replication_link", "domain_trust"] as const;
 const category = (row: Row) => categories.find((key) => key === row.category) ?? "other";
@@ -238,7 +238,8 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
   const replication = active.key === "replication_events";
   const ldapAudit = active.key === "ldap_audit";
   const ntlm = active.key === "ntlm_events";
-  const eventTab = replication || ntlm || ldapAudit;
+  const dpapi = active.key === "dpapi_activity";
+  const eventTab = replication || ntlm || ldapAudit || dpapi;
   const access = useEffectiveAccess();
   const history = historyTabs.includes(active.key);
   const [period, setPeriod] = useState(() => new URLSearchParams(initialSearch ?? window.location.search).get("period") ?? "24h");
@@ -344,6 +345,9 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
   if (history) rows = changeHistory.data?.pages.flatMap((page) => page.collections?.[active.key] ?? page.items) ?? [];
   let columns = tableColumns((active.columns ?? []).filter((column) => !column.key.endsWith("_sha256")), timeZone);
   if (eventTab) columns = columns.map((column) => {
+    if (dpapi && column.key === "event_id") return { ...column,
+      value: (row: Row) => column.value?.({ ...row, event_id: String(row.event_id) }),
+    };
     if (column.key === "event_id") return { ...column, minWidth: "7ch" };
     if (column.key === "controller") return { ...column, minWidth: "20ch" };
     return column;
@@ -377,7 +381,8 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
     Array.isArray(current.data?.collections?.[active.key]);
   const eventScopeLimited = eventTab && current.data?.coverage.scope_limited === true;
   const emptyLine = collectionTab && rows.length === 0 && (hasCollection
-    ? copy(eventScopeLimited ? "event_scope_limited" : ntlm ? "no_ntlm_events" : ldapAudit ? "ldap_empty" : replication ? "no_replication_events"
+    ? copy(eventScopeLimited ? "event_scope_limited" : dpapi ? "dpapi_empty"
+      : ntlm ? "no_ntlm_events" : ldapAudit ? "ldap_empty" : replication ? "no_replication_events"
       : history ? resultState === "partial" ? "history_incomplete" : "no_changes" : active.key === "spn_collisions" ? "no_collisions" : "no_linked_findings")
     : history && resultState === "not_collected" ? copy("no_recorded_changes") : EMPTY_VALUE);
 
@@ -396,7 +401,7 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
         refreshing: current.isFetching,
         dataAsOf: !failed && typeof current.data?.coverage.observed_at_utc === "string" ? current.data.coverage.observed_at_utc : undefined,
       }}
-      actions={!ldapAudit && definition.export && ready && !denied && !failed && (active.key !== "controls" || filters.category !== "other") ? <a className="sli-ds-button" href={`/api/v2/reports/${definition.key}/export.csv?${exportParams}`} download><Icon name="download"/>{t("reports.renderer.export_csv")}</a> : null}>
+      actions={!ldapAudit && !dpapi && definition.export && ready && !denied && !failed && (active.key !== "controls" || filters.category !== "other") ? <a className="sli-ds-button" href={`/api/v2/reports/${definition.key}/export.csv?${exportParams}`} download><Icon name="download"/>{t("reports.renderer.export_csv")}</a> : null}>
       {active.key === "controls" ? <Parameters key={domain} rows={controls} filters={filters} setFilters={setFilters} selectedId={selectedCheck} setSelectedId={selectCheck}/> : <>
         {history ? <div className="sli-ds-table__toolbar">
           {!eventTab && <Select label={copy("tab.changes")} value={active.key} onChange={select} options={views
@@ -405,6 +410,14 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
           <Select label={t("period.label")} value={period} onChange={setPeriod} options={["24h", "7d", "30d", ...(period === "custom" ? ["custom"] : [])]
             .map((value) => ({ value, label: copy("period." + value) }))}/>
         </div> : null}
+        {dpapi && <div>
+          <p>{copy("dpapi_scope")}</p>
+          <details><summary>{copy("dpapi_limits")}</summary>
+            <p>{copy("dpapi_boundary")}</p>
+            {!access?.preview && (access?.platform_owner || access?.capabilities.includes("access.manage")) &&
+              <p>{copy("dpapi_admin")} <a href="/app/agents">{copy("ldap_open_agents")}</a></p>}
+          </details>
+        </div>}
         {(ntlm || ldapAudit) && current.data && <AdAuditCoverage coverage={current.data.coverage}
           ldap={ldapAudit} rows={rows} more={changeHistory.hasNextPage}
           canManage={!access?.preview && Boolean(access?.platform_owner || access?.capabilities.includes("access.manage"))}/>}

@@ -10,12 +10,18 @@ internal static class AgentDcAuditConsent
 
     // Runtime replacement deliberately retains collection assignments and policy history.
     // Explicit Windows management must be authorized again for the new registration.
-    internal static JsonObject Effective(JsonObject agent, bool supportsPlan = true, bool optionalLogs = true, bool ntlm = true, bool authSmb = true, bool authSmbManagement = true)
+    internal static JsonObject Effective(JsonObject agent, bool supportsPlan = true, bool optionalLogs = true, bool ntlm = true, bool authSmb = true, bool authSmbManagement = true, bool dpapi = true)
     {
         var control = agent["collection_policy"]?.DeepClone().AsObject() ?? [];
+        // A previous MSI still understands the other groups. Remove only the
+        // unsupported component of this response, never the stored consent.
+        if (!dpapi && control["dc_audit_groups"] is JsonArray selected)
+            foreach (var item in selected.Where(row => row?.ToString() == DcDpapiAudit.Group).ToArray())
+                selected.Remove(item);
         if (control.ContainsKey("dc_audit_groups") && (!supportsPlan || !IsBound(control, agent["id"])
             || !authSmb && control["dc_audit_groups"] is JsonArray readOnly && readOnly.Any(group =>
                 group?.ToString() is "authentication_policies" or "smb_server_audit")
+            || !dpapi && control["dc_audit_groups"] is JsonArray { Count: 0 }
             || !ntlm && control["dc_audit_groups"] is JsonArray targeted && targeted.Any(group => group?.ToString() == "ntlm_dc")
             || !optionalLogs && control["dc_audit_groups"] is JsonArray groups
                 && groups.Any(group => group?.ToString() is "dc_laps" or "dns_records")))
@@ -55,10 +61,14 @@ internal static class AgentDcAuditConsent
 
     internal static int[] UnavailableExplicitIds(JsonObject agent) => UnavailableExplicitIds(
         agent["rights_probe"]?["dc_ldap_audit_client_v1"]?.GetValue<bool>() == true,
-        agent["rights_probe"]?[DcKerberosCertificateAudit.CapabilityKey]?.GetValue<bool>() == true);
+        agent["rights_probe"]?[DcKerberosCertificateAudit.CapabilityKey]?.GetValue<bool>() == true,
+        SupportsDpapi(agent));
 
-    internal static int[] UnavailableExplicitIds(bool ldap, bool certificates) =>
-        [.. (ldap ? [] : DcLdapAudit.EventIds), .. (certificates ? [] : DcKerberosCertificateAudit.EventIds)];
+    internal static bool SupportsDpapi(JsonObject agent) => agent["rights_probe"]?[DcDpapiAudit.CapabilityKey]?.GetValue<bool>() == true;
+
+    internal static int[] UnavailableExplicitIds(bool ldap, bool certificates, bool dpapi) =>
+        [.. (ldap ? [] : DcLdapAudit.EventIds), .. (certificates ? [] : DcKerberosCertificateAudit.EventIds),
+            .. (dpapi ? [] : DcDpapiAudit.EventIds)];
 
     internal static bool NeedsUpgrade(JsonObject config, bool supportsPlan, bool optionalLogs, bool ntlm, bool authSmb = false)
     {
