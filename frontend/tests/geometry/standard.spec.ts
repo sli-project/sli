@@ -1166,6 +1166,7 @@ for (const locale of ['ru', 'en'] as const) {
       } },
       { id: 'sli.workstations', screen: 'workstations', edit: async () => {
         await page.getByRole('tabpanel').getByRole('listitem').getByRole('switch').press('Space');
+        await page.getByRole('dialog').getByRole('button', { name: locale === 'ru' ? 'Выключить' : 'Disable', exact: true }).click();
       } },
     ];
     await page.route(url => url.pathname === '/api/v1/plugins', route => route.fulfill({ json: {
@@ -1202,10 +1203,10 @@ for (const locale of ['ru', 'en'] as const) {
       const save = panel.getByRole('button', { name: locale === 'ru' ? 'Сохранить' : 'Save', exact: true });
       await expect(rows.first()).toBeVisible();
       if (id === 'sli.ad') {
-        const spray = rows.filter({ has: page.getByRole('switch', {
-          name: locale === 'ru' ? 'Перебор паролей по разным учётным записям' : 'Password guessing across accounts',
-          exact: true,
-        }) });
+        const spray = rows.filter({
+          hasText: locale === 'ru' ? 'Перебор паролей по разным учётным записям' : 'Password guessing across accounts',
+        });
+        await expect(spray.getByRole('switch')).toHaveCount(0);
         const problems = spray.getByRole('link', {
           name: locale === 'ru' ? 'Открытых проблем: 2' : 'Open problems: 2', exact: true,
         });
