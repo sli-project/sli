@@ -629,8 +629,9 @@ public sealed class FileAuditReportTests
                 new JsonObject { ["fingerprint"] = "file-audit:acl", ["severity"] = "low" },
             ],
         };
+        var clock = new ReportClock { Now = new DateTimeOffset(2026, 11, 28, 23, 59, 59, TimeSpan.Zero) };
         await using var host = await ReportFixture.Start(Facts("overview"),
-            new ReportDefinitionRegistry().Get("file-audit.overview"), nativeReader: new FileAuditReportReader(db));
+            new ReportDefinitionRegistry().Get("file-audit.overview"), nativeReader: new FileAuditReportReader(db), clock: clock);
         using var response = await host.Client.GetAsync("/api/v2/reports/file-audit.overview/data?deviations_only=true",
             TestContext.Current.CancellationToken);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
@@ -649,15 +650,30 @@ public sealed class FileAuditReportTests
         var firstPageBody = await ReportFixture.Body(firstPage);
         Assert.Equal("LAB-Exchange", Assert.Single(firstPageBody["items"]!.AsArray())!["share_name"]!.GetValue<string>());
         Assert.Equal(2, firstPageBody["filtered_count"]!.GetValue<int>());
+        var firstBounds = (From: Assert.IsType<DateTime>(db.Last![2]), To: Assert.IsType<DateTime>(db.Last[3]));
+        Assert.Equal(clock.Now.UtcDateTime, firstBounds.To);
         var cursor = firstPageBody["next_cursor"]!.GetValue<string>();
+        clock.Now = clock.Now.AddSeconds(2);
         using var secondPage = await host.Client.GetAsync(firstPageUrl + "&cursor=" + Uri.EscapeDataString(cursor), ct);
-        Assert.Equal(HttpStatusCode.OK, secondPage.StatusCode);
         var secondPageBody = await ReportFixture.Body(secondPage);
+        Assert.True(secondPage.StatusCode == HttpStatusCode.OK, secondPageBody.ToJsonString());
         Assert.Equal("Projects", Assert.Single(secondPageBody["items"]!.AsArray())!["share_name"]!.GetValue<string>());
         Assert.False(secondPageBody["has_more"]!.GetValue<bool>());
+        Assert.Equal(firstBounds, (Assert.IsType<DateTime>(db.Last![2]), Assert.IsType<DateTime>(db.Last[3])));
+        int opensAfterSecondPage = db.Opens;
+        using var changed = await host.Client.GetAsync(firstPageUrl + "&deviations_only=true&cursor=" + Uri.EscapeDataString(cursor), ct);
+        Assert.Equal(HttpStatusCode.BadRequest, changed.StatusCode);
+        Assert.Equal("invalid_cursor", (await ReportFixture.Body(changed))["error"]!.GetValue<string>());
+        Assert.Equal(opensAfterSecondPage, db.Opens);
         root["path"] = @"C:\Shares\FinanceOld";
         Assert.False(FileAuditReportReader.ResourceMatches(root, @"c:/shares/Finance", nested: true));
         Assert.True(FileAuditReportReader.ResourceMatches(root, @"c:/shares", nested: true));
+    }
+
+    private sealed class ReportClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; }
+        public override DateTimeOffset GetUtcNow() => Now;
     }
     [Theory] [MemberData(nameof(Routes))]
     public async Task Every_file_report_route_obeys_reference_contract(string tab, string action)
