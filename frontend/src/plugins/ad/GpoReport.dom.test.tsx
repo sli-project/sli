@@ -582,14 +582,17 @@ it("passes the selected period and exact policy observation to the history query
     url.searchParams.get("policy_id") === "linked" && url.searchParams.get("snapshot") === inventorySnapshot)).toBe(true);
 });
 
-it("shows permission entries from ACEs with the trustee name, SID, and inheritance", async () => {
-  aces = [{ id: "ace", ace_index: 0, trustee_name: "Example Operators", trustee_sid: "S-1-5-21-100000001-200000002-300000003-1001",
+it("shows the policy owner and permission entries without per-row source data", async () => {
+  aces = [{ id: "ace", ace_index: 0, trustee_name: "Delegated Operators", trustee_sid: "S-1-5-21-100000001-200000002-300000003-1001",
     rights: ["modify_permissions"], denied: true, inherited: true }];
   openDetails("linked", "rights");
   const table = within(await screen.findByRole("table", { name: "Permissions" }));
-  expect(table.getByRole("row", { name: /Example Operators.*Denied: Modify permissions.*Inherited/ })).toBeTruthy();
+  const tab = within(screen.getByRole("tabpanel"));
+  expect(tab.getByText("Owner")).toBeTruthy();
+  expect(tab.getByText("Example Operators").closest("details")).toBeNull();
+  expect(table.getByRole("row", { name: /Delegated Operators.*Denied: Modify permissions.*Inherited/ })).toBeTruthy();
   expect(table.queryByText("Domain Admins")).toBeNull();
-  expect(table.getByText(/1001/).closest("details")?.open).toBe(false);
+  expect(table.queryByText("Source data")).toBeNull();
 });
 
 it("counts grouped links, retains inheritance exceptions and marks exact repeats", async () => {
