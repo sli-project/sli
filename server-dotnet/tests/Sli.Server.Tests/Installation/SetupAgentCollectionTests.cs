@@ -27,6 +27,28 @@ public sealed class SetupAgentCollectionTests
         Assert.Equal(Dc, T(gap!["module_id"]));
     }
 
+    [Fact]
+    public void Skipped_file_audit_packets_expire_from_system_status_without_losing_completeness_history()
+    {
+        var acceptedAt = DateTimeOffset.Parse(Stamp);
+        var agents = Agents();
+        agents[0]!["last_accepted_gap_at"] = Stamp;
+        agents[0]!["packet_expiry"] = new JsonObject {
+            ["sli.file-audit"] = new JsonObject { ["sequence_gap"] = new JsonObject {
+                ["accepted_at"] = Stamp, ["from_sequence"] = "17850", ["to_sequence"] = "17857"
+            } }
+        };
+
+        JsonNode SourceAt(DateTimeOffset now) => Assert.Single(SetupCollectionHealth.View(agents, Streams(), now)["items"]!.AsArray())!;
+        Assert.Null(SourceAt(acceptedAt.AddSeconds(-1))["file_audit_sequence_gap"]);
+        Assert.Equal("17850", T(SourceAt(acceptedAt)["file_audit_sequence_gap"]?["from_sequence"]));
+        Assert.Equal("17857", T(SourceAt(acceptedAt.AddDays(1).AddSeconds(-1))["file_audit_sequence_gap"]?["to_sequence"]));
+
+        var expired = SourceAt(acceptedAt.AddDays(1));
+        Assert.Null(expired["file_audit_sequence_gap"]);
+        Assert.Equal("known_gaps", T(expired["completeness"]?["state"]));
+    }
+
     [Theory]
     [InlineData("active", "domain_controller", false, false, true)]
     [InlineData("disabled", "domain_controller", false, false, true)]
