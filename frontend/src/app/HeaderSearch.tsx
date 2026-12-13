@@ -4,7 +4,7 @@ import { Link } from "@tanstack/react-router";
 import { api } from "../api/client";
 import { Button } from "../design-system";
 import { t } from "../i18n";
-import { browserTimeZone, isValidTimeZone } from "../shared/date-time";
+import { browserTimeZone, formatDateTime, isValidTimeZone } from "../shared/date-time";
 import { useTimeZone } from "../shared/time-zone";
 import { globalSearchTarget } from "./navigation";
 import { readWorkspacePeriod, workspacePeriodSearch } from "./workspace-period";
@@ -88,24 +88,66 @@ export function HeaderSearch({ currentSearch, journalQuery, onHome, canSearchObj
     staleTime: 30_000,
     retry: false,
   })) });
+  const cleanMeta = (value: unknown) => {
+    const text = typeof value === "string" ? value.trim() : "";
+    return !text || text === "-" || text === "—" || /^S-1-(?:\d+-)+\d+$/i.test(text) ? "" : text;
+  };
+  type ReportSearchResult = {
+    key: string;
+    to: "/report/$reportKey" | "/" | "/events/$eventId";
+    params?: Record<string, string>;
+    search: Record<string, string | number>;
+    name: string;
+    meta: string;
+  };
   const reportGroups = reportTypes.map(({ key, label }, index) => ({
     key, label,
-    items: (reportResults[index].data?.items ?? []).slice(0, 5).flatMap((item) => {
+    items: (reportResults[index].data?.items ?? []).slice(0, 5).flatMap<ReportSearchResult>((item) => {
       const id = String(item.id ?? "");
       const name = key === "ad.gpo.v2" ? item.display_name : item.title_text;
       const itemDomain = domain || String(item.domain_id ?? reportResults[index].data?.coverage.domain_id ?? "");
-      const scope: Record<string, string> = itemDomain ? { domain: itemDomain } : {};
+      const scope: Record<string, string | number> = itemDomain
+        ? { domain: /^[1-9]\d*$/.test(itemDomain) ? Number(itemDomain) : itemDomain }
+        : {};
       if (typeof name !== "string" || !name.trim()) return [];
       if (key === "ad.gpo.v2") {
         if (typeof item.guid !== "string" || !item.guid || !itemDomain) return [];
-        return [{ href: "/app/report/ad.gpo.v2?" + new URLSearchParams({ ...scope, policy: item.guid }), name }];
+        return [{
+          key: `gpo:${itemDomain}:${item.guid}`,
+          to: "/report/$reportKey",
+          params: { reportKey: "ad.gpo.v2" },
+          search: { ...scope, policy: item.guid },
+          name,
+          meta: "",
+        }];
       }
       if (!/^[1-9]\d*$/.test(id)) return [];
-      if (key === "security.problems")
-        return [{ href: "/app/report/security.problems?" + new URLSearchParams({ ...scope, id }), name }];
+      if (key === "security.problems") {
+        const subject = cleanMeta(item.queue_participant) || cleanMeta(item.entity_text) || cleanMeta(item.target)
+          || cleanMeta(item.actor_text) || cleanMeta(item.actor);
+        return [{
+          key: `problem:${id}`,
+          to: "/",
+          search: { ...scope, id: Number(id) },
+          name,
+          meta: [`#${id}`, subject].filter(Boolean).join(" · "),
+        }];
+      }
       if (item.journal_evidence_available !== true) return [];
-      const returnTo = "/app/report/events.journal?" + new URLSearchParams({ ...target.search, ...scope });
-      return [{ href: "/app/events/" + id + "?" + new URLSearchParams({ return_to: returnTo }), name }];
+      const returnTo = "/app/report/events.journal?" + new URLSearchParams({ ...target.search, ...(itemDomain ? { domain: itemDomain } : {}) });
+      const rawTime = typeof item.time_created_utc === "string" ? item.time_created_utc : "";
+      const when = rawTime && Number.isFinite(Date.parse(rawTime)) ? formatDateTime(rawTime, timeZone, { withYear: false }) : "";
+      const account = cleanMeta(item.journal_account) || cleanMeta(item.participant) || cleanMeta(item.journal_initiator);
+      const host = cleanMeta(item.journal_computer) || cleanMeta(item.hostname);
+      const meta = [when, account, host && host.toLowerCase() !== account.toLowerCase() ? host : ""].filter(Boolean).join(" · ");
+      return [{
+        key: `event:${id}`,
+        to: "/events/$eventId",
+        params: { eventId: id },
+        search: { return_to: returnTo },
+        name,
+        meta,
+      }];
     }),
   }));
   const queries = [...(canSearchObjects ? results : []), ...reportResults.filter((_, index) => reports.has(reportTypes[index].access))];
@@ -149,7 +191,11 @@ export function HeaderSearch({ currentSearch, journalQuery, onHome, canSearchObj
         }) : null}
         {term === debounced ? reportGroups.map(({ key, label, items }) => items.length ? <div key={key} role="group" aria-label={t(label)}>
           <div className="sli-ds-shell__menu-title">{t(label)}</div>
-          {items.map(({ href, name }) => <a key={href} className="sli-ds-suggestions__item" href={href} onClick={close}>{name.slice(0, 256)}</a>)}
+          {items.map(({ key: itemKey, to, params, search, name, meta }) => <Link key={itemKey} className="sli-ds-suggestions__item"
+            to={to} params={params as never} search={search as never} onClick={close}>
+            <span>{name.slice(0, 256)}</span>
+            {meta ? <span className="sli-ds-muted"> · {meta.slice(0, 256)}</span> : null}
+          </Link>)}
         </div> : null) : null}
         {loading || failed || !hasResults ? <p role="status" className="sli-ds-suggestions__item">
           {t(loading ? "state.loading" : failed ? "shell.search.objectsFailed" : "shell.search.empty")}

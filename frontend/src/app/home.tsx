@@ -4,7 +4,7 @@ import { api } from "../api/client";
 import type { HomeChange, HomePeriod, HomeWeakSpot } from "../api/home-period";
 import { Button, DataTable, Panel, type TableColumn } from "../design-system";
 import { en } from "../i18n/en";
-import { getLocale, t, type MessageKey } from "../i18n";
+import { getLocale, plural, t, type MessageKey } from "../i18n";
 import { formatDateTime } from "../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../shared/format";
 import { useEffectiveAccess } from "./App";
@@ -38,12 +38,51 @@ function MoreRows({ items, total, href }: { items: number; total?: number; href?
   return more > 0 && href ? <div data-context-more>{link(href, t("home.more", { count: formatNumber(more) }))}</div> : null;
 }
 
-function diagnosticResult(actual: HomeWeakSpot["actual"]) {
-  switch (actual?.toLowerCase()) {
+function adQuantity(unit: "characters" | "passwords" | "attempts" | "days" | "minutes", count: number) {
+  const form = plural(count, { one: "one", few: "few", many: "many", other: "many" });
+  return t(`reports.ad.state.${unit}.${form}` as MessageKey, { count: formatNumber(count) });
+}
+
+function formatDuration(raw: string, field?: string): string | null {
+  const match = /^(?:(\d+)\.)?(\d{2}):(\d{2}):(\d{2})$/.exec(raw.trim());
+  if (!match) return null;
+  const minutes = Number(match[1] ?? 0) * 1440 + Number(match[2]) * 60 + Number(match[3]) + Number(match[4]) / 60;
+  if (minutes === 0 && (field === "password.maximum_age" || field === "password_max_age")) return t("reports.ad.state.never_expires");
+  if (minutes === 0 && (field === "password.lockout_duration" || field === "lockout_duration")) return t("reports.ad.state.manual_unlock");
+  if (minutes === 0) return t("reports.ad.state.disabled");
+  return minutes % 1440 === 0 ? adQuantity("days", minutes / 1440) : adQuantity("minutes", minutes);
+}
+
+function formatPolicyValue(raw: string | null | undefined, field?: string): string | null {
+  if (raw == null) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const duration = formatDuration(trimmed, field);
+  if (duration) return duration;
+  if (/^\d+$/.test(trimmed)) {
+    const count = Number(trimmed);
+    switch (field) {
+      case "password.minimum_length": case "password_min_length": return adQuantity("characters", count);
+      case "password.history_length": case "password_history_length": return count === 0 ? t("reports.ad.state.disabled") : adQuantity("passwords", count);
+      case "password.lockout_threshold": case "lockout_threshold": return count === 0 ? t("reports.ad.state.disabled") : adQuantity("attempts", count);
+      case "password.properties": return t(count % 2 === 1 ? "reports.ad.state.enabled" : "reports.ad.state.disabled");
+    }
+  }
+  return trimmed;
+}
+
+function diagnosticResult(item: Pick<HomeWeakSpot, "id" | "actual" | "report">) {
+  const actual = item.actual?.trim();
+  if (!actual) return item.actual;
+  switch (actual.toLowerCase()) {
     case "failed": return t("reports.values.failed");
     case "passed": return t("reports.values.passed");
-    default: return actual;
   }
+  const control = item.id.split(":").at(-1);
+  const formatted = formatPolicyValue(actual, control);
+  if (formatted !== actual) return formatted;
+  if (actual === "0" && item.report === "ad.infrastructure") return t("reports.ad.state.disabled");
+  return actual;
 }
 
 function WeakSpots({ data, zone, fetching, retry }: {
@@ -56,8 +95,8 @@ function WeakSpots({ data, zone, fetching, retry }: {
     { key: "name", label: t("home.object"), wrap: true, render: ({ name, href }) => name ? link(href, name) : EMPTY_VALUE },
     { key: "label", label: t("home.fact"), wrap: true, render: ({ label, label_key }) => label_key ? t(label_key) : label },
     { key: "expected", label: t("home.expected"), wrap: true },
-    { key: "actual", label: t("home.observed"), wrap: true, render: ({ actual, at }) =>
-      [diagnosticResult(actual), at ? formatDateTime(at, zone, { withYear: false }) : null].filter(Boolean).join(" · ") || EMPTY_VALUE },
+    { key: "actual", label: t("home.observed"), wrap: true, render: (item) =>
+      [diagnosticResult(item), item.at ? formatDateTime(item.at, zone, { withYear: false }) : null].filter(Boolean).join(" · ") || EMPTY_VALUE },
 
   ];
   return <div data-home-block="weakSpots"><Panel title={title} action={<>
@@ -88,7 +127,9 @@ function changeFact(row: HomeChange) {
   }
   if (row.kind === "password") {
     const label = passwordLabels[row.field] ? t(passwordLabels[row.field]) : null;
-    return [label, `${row.before ?? EMPTY_VALUE} → ${row.after ?? EMPTY_VALUE}`].filter(Boolean).join(" · ");
+    const before = formatPolicyValue(row.before, row.field) ?? EMPTY_VALUE;
+    const after = formatPolicyValue(row.after, row.field) ?? EMPTY_VALUE;
+    return [label, `${before} → ${after}`].filter(Boolean).join(" · ");
   }
   const operation = row.operation === "object_added" ? t("home.gpo.added") : row.operation === "object_removed" ? t("home.gpo.removed") : t("home.gpo.changed");
   return [row.label, row.before !== null || row.after !== null ? `${row.before ?? EMPTY_VALUE} → ${row.after ?? EMPTY_VALUE}` : operation].filter(Boolean).join(" · ");

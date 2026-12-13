@@ -83,7 +83,7 @@ async function renderShell(initialPath = "/", showTimeZone = false, waitForHeadi
     const { entityId } = entity.useParams();
     return <h1 data-page-heading>Object {entityId}</h1>;
   } });
-  const routes = [page("/"), plugins, page("/access"), page("/access/$id"), page("/access-requests"), page("/admin"), page("/agents"), page("/settings"), page("/setup"), page("/project-readiness"), page("/report-studio"), page("/notifications"), page("/operations"), page("/reports"), page("/report/$reportKey"), page("/objects"), page("/search"), ...createAdminPlaceholderRoutes(root), search, entity];
+  const routes = [page("/"), plugins, page("/access"), page("/access/$id"), page("/access-requests"), page("/admin"), page("/agents"), page("/settings"), page("/setup"), page("/project-readiness"), page("/report-studio"), page("/notifications"), page("/operations"), page("/reports"), page("/report/$reportKey"), page("/events/$eventId"), page("/objects"), page("/search"), ...createAdminPlaceholderRoutes(root), search, entity];
   if (realJournal) window.history.replaceState(null, "", initialPath);
   const history = realJournal ? undefined : createMemoryHistory({ initialEntries: [initialPath] });
   const router = createRouter({ routeTree: root.addChildren(routes), history, basepath: realJournal ? "/app" : undefined,
@@ -628,8 +628,8 @@ describe("AppShell", () => {
     if (method === "Enter") await userEvent.keyboard("{Enter}");
     else await userEvent.click(screen.getByRole("button", { name: "Выполнить поиск" }));
     expect((await screen.findByRole("link", { name: "Example policy" })).getAttribute("href")).toContain("domain=7&policy=" + policyGuid);
-    expect((await screen.findByRole("link", { name: "Example problem" })).getAttribute("href")).toContain("id=41");
-    expect((await screen.findByRole("link", { name: "Example event" })).getAttribute("href")).toContain("/app/events/42?");
+    expect((await screen.findByRole("link", { name: /Example problem.*#41/ })).getAttribute("href")).toContain("id=41");
+    expect((await screen.findByRole("link", { name: "Example event" })).getAttribute("href")).toContain("/events/42?");
     const queue = read.mock.calls.find(([key]) => key === "security.problems")![1]!;
     expect(Date.parse(queue.get("time_to")!) - Date.parse(queue.get("time_from")!)).toBe(hours * 3_600_000);
     if (period === "custom") {

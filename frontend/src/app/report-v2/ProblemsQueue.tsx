@@ -117,6 +117,10 @@ function problemRow(row: RecordRow, isMember = false) {
     ? row.entity_messages.map((value) => typeof value === "string" ? value : record(value).text) : []).filter((value) => !technicalIdentity.test(value));
   const what = record(messages.what_happened);
   const parameters = record(what.params);
+  const nextCode = record(messages.next_text).code;
+  const action = nextCode === "security.problems.presentation.default_next"
+    ? ""
+    : displayText(row.next_text ?? row.recommended_action, nextCode);
   const first = asText(row.first_seen_utc), last = asText(row.last_seen_utc);
   const cohort = row.problem_cohort;
   return {
@@ -133,6 +137,7 @@ function problemRow(row: RecordRow, isMember = false) {
     originalIdentities: technicalIdentity.test(asText(row.entity_identifiers)) ? hostText(row.entity_identifiers) : "",
     source: (isAttack && (addressCount ?? sources.length) > 1 ? "" : isAttack ? sourceAddress : "") || hostText(parameters.source) || hostText(parameters.computer),
     description: displayText(row.what_happened, what.code),
+    action,
     rule: spray ? t("problems.queue.sprayTitle") : brute ? t("security.problems.presentation.brute_title") : rawTitle,
     attack: isAttack ? {
       address_count: addressCount, event_count: attempts,
@@ -385,7 +390,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     } });
   const detailRow = details.data ? problemRow(details.data.item) : null;
   const active = detailRow && listed && groupedDetails && !details.data?.grouped
-    ? { ...listed, history: detailRow.history, originalIdentities: detailRow.originalIdentities }
+    ? { ...listed, history: detailRow.history, originalIdentities: detailRow.originalIdentities, action: detailRow.action || listed.action }
     : detailRow ?? listed;
   const position = listed ? detailRows.indexOf(listed) : -1;
   const denied = list.error instanceof ApiResponseError && [401, 403].includes(list.error.status) || result?.state === "denied";
@@ -455,6 +460,8 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   const incomplete = (result?.state === "not_collected" || result?.state === "partial" || result?.state === "stale" || result?.state === "processing") && rows.length === 0;
   const counts = incomplete ? {} : record(result?.series?.queue_counts);
   const names = new Set([...(result?.filter_options?.queue_assignee?.map(({ value }) => value) ?? []), ...rows.map((row) => row.assignee), owner]);
+  const assignees = [...names].filter((name) => name && name !== "-").sort();
+  const showOwnerFilter = showAssignment && (assignees.length > 0 || owner !== "");
   const client = useQueryClient();
   const { openModal, closeModal } = useOverlays();
   const update = useMutation({ mutationFn: (payload: Decision) => api.decideProblems(payload), onSuccess: async () => {
@@ -570,10 +577,10 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
       {definition.params.some(({ key }) => key === "q") ? <input aria-label={t("problems.queue.search")} type="search" maxLength={256} placeholder={t("problems.queue.search")} value={draft} onChange={(event) => { setDraft(event.target.value); if (!event.target.value) { changeFilter("q", ""); } }}/> : null}
       <Select label={t("problems.queue.severity")} value={severity} onChange={(value) => changeFilter("severity", value)}
           options={[{ value: "", label: t("problems.queue.anySeverity") }, ...severityOptions.map((value) => ({ value, label: t(`shell.severity.${value}`) }))]}/>
-      {showAssignment ? <div className="sli-ds-control-field"><span>{t("problems.queue.owner")}</span>
+      {showOwnerFilter ? <div className="sli-ds-control-field"><span>{t("problems.queue.owner")}</span>
         <Select label={t("problems.queue.owner")} value={owner} onChange={(value) => changeFilter("queue_assignee", value)}
           options={[{ value: "", label: t("filters.any") }, { value: "-", label: t("security.problems.assignee.unassigned") },
-            ...[...names].filter((name) => name && name !== "-").sort().map((name) => ({ value: name, label: name }))]}/>
+            ...assignees.map((name) => ({ value: name, label: name }))]}/>
       </div> : null}
 
       {!startScreen && viewFilters}
@@ -589,8 +596,6 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
       <span>{t(fold ? "problems.queue.groupUnit" : "problems.queue.findingUnit")}</span>
       <div className="sli-ds-header__actions">
         <div ref={setTableSettingsTarget}/>
-        <Button aria-pressed={selected !== null} disabled={selected === null && !rows.length}
-          onClick={() => select(selected === null ? rows[0].id : null)}>{t(selected === null ? "problems.queue.details" : "problems.queue.closeDetails")}</Button>
       </div>
     </form>
     {visibleChecked.length ? <div className="sli-ds-list-toolbar" role="group" aria-label={t("problems.queue.bulk")}>
@@ -903,8 +908,7 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
       <Button variant="ghost" aria-label={t("problems.queue.previous")} disabled={!previous} onClick={previous}>↑</Button>
       <Button variant="ghost" aria-label={t("problems.queue.next")} disabled={!next} onClick={next}>↓</Button>
       {event ? <a className="sli-ds-button" data-variant="primary" href={`/app/report/events.journal?${options}`}>{t("problems.queue.investigate")}</a> : null}
-      {canManage ? <><Button onClick={() => onChange("state", row.state)}>{t("problems.queue.action.state")}</Button>
-        <Button onClick={() => onChange("defer")}>{t("problems.queue.action.defer")}</Button></> : null}
+      {canManage ? <Button onClick={() => onChange("defer")}>{t("problems.queue.action.defer")}</Button> : null}
     </>}>
     <div className="sli-ds-header__actions"><SeverityBadge severity={row.severity}/>
       <span aria-hidden="true">·</span>
@@ -922,6 +926,7 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
         { label: t("problems.queue.first"), value: first },
         { label: t("problems.queue.latest"), value: last },
         ...(observations ? [{ label: t("problems.queue.observations"), value: observations }] : []),
+        ...(row.action ? [{ label: t("reports.v2.security.problems.columns.next.label"), value: row.action }] : []),
       ]}/>
       {row.description && row.description !== row.title && !row.isAttack ? <p>{row.description.replace(
         /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b/gu,

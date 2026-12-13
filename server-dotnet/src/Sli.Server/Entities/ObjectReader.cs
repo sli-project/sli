@@ -24,7 +24,7 @@ public sealed partial class EntityReader
         if (q.Length > 0) { conditions.Add("(lower(entity.display_name) like lower(@q) or lower(entity.natural_key) like lower(@q))"); args["q"] = "%" + q + "%"; }
         if (type.Length > 0) { conditions.Add("entity_type.value=any(@types)"); args["types"] = Aliases.GetValueOrDefault(type, []).Append(type).Distinct().Order(StringComparer.Ordinal).ToArray(); }
         if (directorySearch && type == "user")
-            conditions.Add("entity_type.value='ad_user' and right(coalesce(entity.display_name,''),1)<>'$'");
+            conditions.Add(@"entity_type.value='ad_user' and coalesce(entity.display_name,'') !~ '\$(?:@|$)' and coalesce(entity.natural_key,'') !~ '\$(?:@|$)'");
         string where = conditions.Count == 0 ? "" : "where " + string.Join(" and ", conditions);
         string preferred = computers ? "case when entity_type.value='ad_computer' then 0 else 1 end," : "";
         var rows = await Read($"""
@@ -35,7 +35,8 @@ public sealed partial class EntityReader
             order by {preferred}entity.last_seen_utc desc nulls last,entity.id desc limit @limit
             """, args, ct, 5);
         var allowed = rows.OfType<JsonObject>().Where(r => Allows(caps, "objects.view", r)).ToArray();
-        var distinct = computers ? DistinctComputers(allowed, directorySearch) : allowed;
+        var distinct = computers ? DistinctComputers(allowed, directorySearch)
+            : directorySearch && type == "user" ? allowed.Where(r => !IsMachineAccount(r)).ToArray() : allowed;
         var items = new JsonArray();
         foreach (var row in distinct.Take(limit))
         {
@@ -47,6 +48,15 @@ public sealed partial class EntityReader
         return new() { ["api_version"] = "v4", ["query"] = q, ["object_type"] = type.Length == 0 ? null : type, ["state"] = items.Count == 0 ? "empty" : "available", ["items"] = items,
             ["has_more"] = distinct.Length > limit || (scoped || computers) && rows.Count == scan, ["scope_filtered"] = allowed.Length != rows.Count,
             ["limits"] = new JsonObject { ["items"] = limit, ["scanned"] = rows.Count, ["scope_scan_max"] = scan, ["scope_truncated"] = scoped && rows.Count == scan, ["total_count"] = "not_calculated" } };
+    }
+    static bool IsMachineAccount(JsonObject row) =>
+        HasMachineSuffix(Text(row, "display_name")) || HasMachineSuffix(Text(row, "natural_key"));
+    static bool HasMachineSuffix(string value)
+    {
+        if (value.Length == 0) return false;
+        int at = value.IndexOf('@');
+        string account = at >= 0 ? value[..at] : value;
+        return account.EndsWith('$');
     }
     static JsonObject[] DistinctComputers(JsonObject[] rows, bool directorySearch)
     {

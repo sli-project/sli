@@ -195,3 +195,34 @@ it("keeps since-last-login links and applies previous period independently of th
   await waitFor(() => expect(vi.mocked(api.problemsTrend).mock.calls.at(-1)?.[0].get("to")).toBe("2026-11-21T02:00:00.000Z"));
   expect(vi.mocked(api.reportV2Data).mock.calls.at(-1)?.[1].get("queue_view")).toBe("open");
 });
+
+it("formats TimeSpan durations, zero policy thresholds, and numeric policy counts in home context tables", async () => {
+  setLocale("ru");
+  vi.mocked(api.homePeriod).mockResolvedValue({
+    ...example,
+    weak_spots: {
+      failed: [],
+      items: [
+        { ...example.weak_spots.items[0], id: "ad.infrastructure:1:password.lockout_threshold", name: "example.test", label: "Порог блокировки", expected: "От 1 до 5 попыток", actual: "0" },
+        { ...example.weak_spots.items[0], id: "ad.infrastructure:1:password.minimum_length", name: "example.test", label: "Минимальная длина пароля", expected: "≥ 14 символов", actual: "7" },
+        { ...example.weak_spots.items[0], id: "ad.infrastructure:1:password.maximum_age", name: "example.test", label: "Максимальный возраст пароля", expected: "1–90 дней", actual: "42.00:00:00" },
+      ],
+    },
+    changes: {
+      href: "/app/report/security.events.chains?domain=7",
+      items: [
+        { at: "2026-11-22T08:45:00Z", kind: "password", field: "password_max_age", name: "Default Domain Policy", before: "42.00:00:00", after: "00:00:00" },
+        { at: "2026-11-22T08:40:00Z", kind: "password", field: "lockout_threshold", name: "Default Domain Policy", before: "0", after: "5" },
+      ],
+    },
+  });
+  show();
+  const weakSpots = within(await screen.findByRole("table", { name: t("home.weakSpots") }));
+  expect(weakSpots.getByText(/Отключено ·/)).toBeTruthy();
+  expect(weakSpots.getByText(/7 символов ·/)).toBeTruthy();
+  expect(weakSpots.getByText(/42 дня ·/)).toBeTruthy();
+
+  const changes = within(screen.getByRole("table", { name: t("home.changes") }));
+  expect(changes.getByText(/42 дня → Не истекает/)).toBeTruthy();
+  expect(changes.getByText(/Отключено → 5 попыток/)).toBeTruthy();
+});

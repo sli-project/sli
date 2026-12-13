@@ -209,7 +209,8 @@ it("shows the file episode response without an empty journal events section", as
   renderQueue(() => page([{ ...second, rule_code: "semantic.qw.file-ransom", title_text: title, next_text: next }]));
   await user.click(await screen.findByRole("link", { name: title }));
   const panel = await problemPage(title);
-  expect(within(panel).queryByText(next)).toBeNull();
+  expect(within(panel).getByText(t("reports.v2.security.problems.columns.next.label"))).toBeTruthy();
+  expect(within(panel).getByText(next)).toBeTruthy();
   expect(within(panel).queryByRole("heading", { name: "Events" })).toBeNull();
   expect(api.reportV2Detail).not.toHaveBeenCalled();
 });
@@ -507,4 +508,30 @@ it("shows available evidence to a reader without offering workflow actions", asy
   expect(within(panel).queryByRole("button", { name: "Change state" })).toBeNull();
   expect(within(panel).queryByRole("button", { name: "Defer" })).toBeNull();
   expect(screen.queryByText("Export CSV")).toBeNull();
+});
+
+it("hides the empty owner filter, drops the broken toolbar Open button, and avoids duplicate state controls", async () => {
+  const user = userEvent.setup();
+  renderQueue((params) => params.has("id")
+    ? page([{ ...problem, next_text: "Reset the password for operator.one.", presentation_messages: { next_text: { code: "security.problems.presentation.password_next" } } }])
+    : page([problem, third]));
+  await screen.findByRole("link", { name: "Password spray" });
+  expect(screen.queryByRole("button", { name: "Open problem" })).toBeNull();
+  expect(screen.queryByLabelText("Assignee", { selector: "button" })).toBeNull();
+
+  await user.click(screen.getByRole("link", { name: "Password spray" }));
+  const panel = await problemPage("Password spray · 192.0.2.28 · 12 accounts · 64 attempts");
+  expect(within(panel).queryByRole("button", { name: "Change state" })).toBeNull();
+  expect(within(panel).getByLabelText("State", { selector: "button" })).toBeTruthy();
+  expect(within(panel).getByRole("button", { name: "Defer…" })).toBeTruthy();
+  expect(await within(panel).findByText("Reset the password for operator.one.")).toBeTruthy();
+});
+
+it("shows the owner filter once assigned operators exist", async () => {
+  renderQueue(() => ({
+    ...page([{ ...problem, assigned_to: "reviewer" }]),
+    filter_options: { queue_assignee: [{ value: "reviewer", label: "reviewer" }] },
+  }));
+  await screen.findByRole("link", { name: "Password spray" });
+  expect(screen.getByLabelText("Assignee", { selector: "button" })).toBeTruthy();
 });
