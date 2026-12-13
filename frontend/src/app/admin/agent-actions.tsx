@@ -10,13 +10,15 @@ type ActionKind = "modules" | "policy" | "disable" | "revoke" | "rights-probe" |
 type Confirmation = { title: string; message: MessageKey; kind: ActionKind; body: Record<string, unknown>; certificate?: string; auditEnable?: boolean };
 
 const legacyDcChannels = ["Security", "System", "Directory Service"] as const;
-export const currentDcChannels = [...legacyDcChannels, "Microsoft-Windows-PowerShell/Operational",
+const defaultDcChannels = [...legacyDcChannels, "Microsoft-Windows-PowerShell/Operational",
   "Microsoft-Windows-TaskScheduler/Operational", "DNS Server"] as const;
 
+export const currentDcChannels = [...defaultDcChannels, "DFS Replication"] as const;
 export function dcPolicyChannels(configured: unknown) {
+  if (configured && typeof configured === "object" && Object.hasOwn(configured, "DFS Replication")) return currentDcChannels;
   if (configured && typeof configured === "object" && Object.keys(configured).length === legacyDcChannels.length
       && legacyDcChannels.every((channel) => Object.hasOwn(configured, channel))) return legacyDcChannels;
-  return currentDcChannels;
+  return defaultDcChannels;
 }
 
 export const agentHostName = (agent: AgentItem) => [agent.host_name, agent.hostname]

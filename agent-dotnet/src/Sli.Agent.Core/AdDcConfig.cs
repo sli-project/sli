@@ -18,7 +18,7 @@ public sealed record AdDcConfig(
     int? InitialReadHours)
 {
     /// <summary>The channels named by the normalized policy in rotation order.</summary>
-    public IReadOnlyList<string> RotationChannels => DcCursor.Channels.Where(Channels.ContainsKey).ToList();
+    public IReadOnlyList<string> RotationChannels => DcCursor.SupportedChannels.Where(Channels.ContainsKey).ToList();
 
     public const int MaxPayloadBytes = 44 * 1024;
     /// <summary>The largest single record that fits an otherwise empty packet; a bigger one is reported as a marker.</summary>
@@ -33,6 +33,7 @@ public sealed record AdDcConfig(
 
     public static IReadOnlyList<string> PolicyChannels(JsonObject? configured)
     {
+        if (configured?.ContainsKey(DcCursor.DfsReplication) == true) return DcCursor.SupportedChannels;
         var legacy = DcCursor.Channels.Take(DcCursor.LegacyChannelCount).ToArray();
         return configured?.Count == legacy.Length && legacy.All(configured.ContainsKey) ? legacy : DcCursor.Channels;
     }
@@ -74,7 +75,7 @@ public sealed record AdDcConfig(
             if (config["channel_generations"] is not JsonObject items) throw Invalid();
             foreach (var (channel, generation) in items)
             {
-                if (!DcCursor.Channels.Contains(channel) || !JsonRead.TryString(generation, out var text) || string.IsNullOrWhiteSpace(text) || JsonRead.CodePoints(text) > 128) throw Invalid();
+                if (!DcCursor.SupportedChannels.Contains(channel) || !JsonRead.TryString(generation, out var text) || string.IsNullOrWhiteSpace(text) || JsonRead.CodePoints(text) > 128) throw Invalid();
                 generations[channel] = text;
             }
         }
@@ -86,11 +87,12 @@ public sealed record AdDcConfig(
         {
             foreach (var (channel, enabled) in channelConfig)
             {
-                if (!DcCursor.Channels.Contains(channel) || enabled is not JsonValue flag
+                if (!channels.ContainsKey(channel) || enabled is not JsonValue flag
                     || flag.GetValueKind() is not (System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False)) throw Invalid();
                 channels[channel] = flag.GetValue<bool>();
             }
         }
+        if (generations.ContainsKey(DcCursor.DfsReplication) && !channels.ContainsKey(DcCursor.DfsReplication)) throw Invalid();
         List<int>? allow = null;
         if (config.ContainsKey("allow_event_ids") && !JsonRead.IsNull(config["allow_event_ids"]))
         {

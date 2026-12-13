@@ -48,6 +48,107 @@
   },
   "events": [
     {
+      "event_id": 4012,
+      "channel": "DFS Replication",
+      "provider": "DFSR",
+      "kind": "DFSR остановила репликацию устаревшей папки",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "Sysvol",
+          "sources": [
+            "$dfsr_sysvol"
+          ],
+          "max_length": 8
+        }
+      ]
+    },
+    {
+      "event_id": 2213,
+      "channel": "DFS Replication",
+      "provider": "DFSR",
+      "kind": "DFSR приостановила репликацию на томе",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 2095,
+      "channel": "Directory Service",
+      "provider": "Microsoft-Windows-ActiveDirectory_DomainService",
+      "kind": "Контроллер обнаружил откат USN",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 1988,
+      "channel": "Directory Service",
+      "provider": "Microsoft-Windows-ActiveDirectory_DomainService",
+      "kind": "Репликация остановлена из-за устаревшего объекта",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 2042,
+      "channel": "Directory Service",
+      "provider": "Microsoft-Windows-ActiveDirectory_DomainService",
+      "kind": "Превышен срок без репликации",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 2087,
+      "channel": "Directory Service",
+      "provider": "Microsoft-Windows-ActiveDirectory_DomainService",
+      "kind": "Ошибка DNS помешала репликации",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 2088,
+      "channel": "Directory Service",
+      "provider": "Microsoft-Windows-ActiveDirectory_DomainService",
+      "kind": "Репликация прошла после ошибки DNS",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 4930,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Операция изменения источника репликации AD",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "SourceDRA",
+          "sources": [
+            "SourceDRA"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "DestinationDRA",
+          "sources": [
+            "DestinationDRA"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "NamingContext",
+          "sources": [
+            "NamingContext"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "StatusCode",
+          "sources": [
+            "StatusCode"
+          ],
+          "max_length": 256
+        }
+      ]
+    },
+    {
       "event_id": 1108,
       "channel": "Security",
       "provider": "Microsoft-Windows-Eventlog",

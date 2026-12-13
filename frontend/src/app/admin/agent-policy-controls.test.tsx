@@ -104,6 +104,24 @@ it("applies the selected event IDs to expanded DC channels in the same request",
   }));
 });
 
+it("only enables DFS Replication explicitly and preserves the signed event filter", async () => {
+  const save = vi.fn().mockResolvedValue(undefined);
+  render(<AgentCollectionControls agent={agent} busy={false} save={save} timeZone="UTC"/>);
+  edit();
+  expect(screen.getByText(t("agents.dcCheckMsi"))).toBeTruthy();
+  const dfs = screen.getByRole("checkbox", { name: "DFS Replication" });
+  expect(dfs).toHaveProperty("checked", false);
+  fireEvent.click(dfs);
+  fireEvent.click(saveButton());
+  await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith({
+    agent_id: agent.id, expected_revision: 7,
+    collection_editor: { modules: [{ ...dc, config: { ...dc.config, channels: {
+      ...dc.config.channels, "Microsoft-Windows-PowerShell/Operational": false,
+      "Microsoft-Windows-TaskScheduler/Operational": false, "DNS Server": false, "DFS Replication": true,
+    } } }] },
+  }));
+});
+
 it("preserves other workstation filters and non-edited settings", async () => {
   const save = vi.fn().mockResolvedValue(undefined);
   const module = { module_id: "sli.workstations", enabled: true,

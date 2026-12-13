@@ -8,7 +8,7 @@ internal static class ReviewedEventCatalogs
     internal const string RadiusName = "radius_event_catalog.json";
     internal const string SourcePath = "config/" + SourceName;
     internal const string RadiusPath = "config/" + RadiusName;
-    internal const string SourceLfSha256 = "761915e1467ab175d59b4b524a04c6616cb84e54c001bc6d674a118e7b7fe632";
+    internal const string SourceLfSha256 = "140c7eb541dfe764b35dbbc23b8eec7f2588db45c76153daf6cd1906627905c2";
     internal const string RadiusLfSha256 = "6ff6ceb44bfe84c70f6ae4d9356cc94ca9de9c82f1acc16de166a730d9bacb6c";
     private const int MaximumCatalogBytes = 16 * 1024 * 1024;
 

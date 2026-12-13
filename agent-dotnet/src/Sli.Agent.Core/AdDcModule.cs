@@ -34,7 +34,8 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
 
         // Keep the policy's wire format unless the saved cursor needs the wider rotation.
         if (state.Next >= order.Count || state.Progress.Keys.Any(channel => !Config.Channels.ContainsKey(channel)))
-            order = DcCursor.Channels;
+            order = state.Next >= DcCursor.Channels.Count || state.Progress.ContainsKey(DcCursor.DfsReplication)
+                ? DcCursor.SupportedChannels : DcCursor.Channels;
 
         var count = order.Count;
         var index = Enumerable.Range(0, count).Select(offset => (state.Next + offset) % count)

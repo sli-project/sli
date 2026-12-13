@@ -803,6 +803,8 @@
     "config/postgres_migrations/586_ad_dc_six_channels.sql": "8e5d262223c58e20cd370c0718747d97b3e31a565d20e33e5a05001ac97a4fd7",
     "config/postgres_migrations/587_disabled_account_refusal_reads.rollback.sql": "69fa472fc4d5d6694c3b3f281e6c8afc557d8bfa856a1edceac23156640d0d81",
     "config/postgres_migrations/587_disabled_account_refusal_reads.sql": "1137026e139120e075e81c1e1f440be0a8e0a8fe42102192b82fbc3b9c056573",
+    "config/postgres_migrations/588_ad_dc_dfs_replication.rollback.sql": "4f1a1e76f7215faa03b1441b41bdb438b67d18ec1733a9b1d35410d02d0ac12d",
+    "config/postgres_migrations/588_ad_dc_dfs_replication.sql": "c0db3f7fda14eee3225b1080887efffcc57be8f05d72a5c226b9aca5a645b1f3",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

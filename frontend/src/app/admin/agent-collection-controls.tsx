@@ -78,8 +78,9 @@ function moduleChanges(module: AgentModule, draft: Draft) {
     const dcChannels = dcPolicyChannels(config.channels);
     if (currentDcChannels.some(changed)) {
       const configured = new Set<string>(dcChannels);
-      const selected = currentDcChannels.some((channel) => !configured.has(channel) && value(channel) === "true")
-        ? currentDcChannels : dcChannels;
+      const expanded = currentDcChannels.some((channel) => !configured.has(channel) && value(channel) === "true");
+      const extended = value("DFS Replication") === "true" ? currentDcChannels : dcPolicyChannels(undefined);
+      const selected = expanded ? extended : dcChannels;
       config.channels = { ...object(config.channels), ...Object.fromEntries(selected.map((channel) => [channel, value(channel) === "true"])) };
     }
     if (changed("all") || changed("hours")) config.initial_read_hours = value("all") === "true" ? "all" : Number(value("hours"));
@@ -216,6 +217,7 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
         {dc && draft[moduleKey(dc, "enabled")] === "true" ? <>
           <fieldset className="sli-ds-form__fields">
             <legend>{t("agents.channels")}</legend>
+            <small>{t("agents.dcCheckMsi")}</small>
             {currentDcChannels.map((channel) => <div key={channel}>{check(moduleKey(dc, channel), channel)}</div>)}
           </fieldset>
           <div className="sli-ds-field">

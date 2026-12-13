@@ -101,6 +101,24 @@ service, keep its configuration and state and resolve the reported conflict
 before retrying. Keep the previous MSI available. If replacement fails after
 removing it, restoring the old Windows service may require that MSI.
 
+## Update the agent before enabling DFS Replication or new event IDs
+
+Before enabling **DFS Replication** or adding event IDs on a domain
+controller, record the current channels and event filter. Update the server,
+then install the agent MSI from the same kit. Confirm the installed version
+and packet delivery under the existing three- or six-channel assignment.
+Keep that assignment unchanged until you have verified the installation.
+
+Enable DFS Replication only on the intended controllers. If the policy has an
+explicit list of event IDs, preserve existing IDs and add the ones you need.
+DFSR uses 4012 and 2213. For directory replication, check 1988, 2042, 2087,
+2088 and 2095 in Directory Service and 4930 in Security. For Group Policy,
+check 5136, 5137, 5141, 6144 and 6145 in Security and 1058 in System. The
+filter applies to all channels. Replacing a blank field with a list narrows
+collection. After saving, compare policy revisions and verify delivery. Before
+downgrading the agent, check that the older release supports both the policy
+and the saved cursor. Disabling a channel retains its bookmark.
+
 ## Remove the agent
 
 To remove a registered MSI installation remotely, sign in as the platform

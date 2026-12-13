@@ -61,6 +61,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         {
             "controls" when request.Action == "detail" => await AdParameterHistory.DetailAsync(db, request, ct),
             "parameter_changes"=>await AdParameterHistory.ChangesAsync(db,request,ct),
+            "replication_events" => await AdReplicationEvents.ReadAsync(db, request, configuration, ct),
             "spn_collisions"=>await AdInfrastructureExtras.SpnAsync(db,request,ct),
             "privileged_changes"=>await AdInfrastructureExtras.PrivilegedAsync(db,request,ct),
             "changes"=>await AdSnapshotHistory.ReadAsync(db,request,configuration,ct),
@@ -90,7 +91,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
     {
         var result = Result(request.Key, "empty", coverage: Coverage([]));
         result["filtered_count"] = 0;
-        if (request.Tab == "changes") result["collections"]!["changes"] = new JsonArray();
+        if (request.Tab is "changes" or "replication_events") result["collections"]![request.Tab] = new JsonArray();
         return result;
     }
     internal static async Task<List<JsonObject>> Snapshots(NpgsqlConnection db, string family, long[] domains, CancellationToken ct,

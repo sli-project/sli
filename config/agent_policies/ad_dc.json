@@ -19,6 +19,7 @@
         "System": {"type": "boolean"},
         "Directory Service": {"type": "boolean"},
         "DNS Server": {"type": "boolean"},
+        "DFS Replication": {"type": "boolean"},
         "Microsoft-Windows-PowerShell/Operational": {"type": "boolean"},
         "Microsoft-Windows-TaskScheduler/Operational": {"type": "boolean"}
       }
@@ -36,6 +37,7 @@
         "System": {"type": "string", "minLength": 1, "maxLength": 128},
         "Directory Service": {"type": "string", "minLength": 1, "maxLength": 128},
         "DNS Server": {"type": "string", "minLength": 1, "maxLength": 128},
+        "DFS Replication": {"type": "string", "minLength": 1, "maxLength": 128},
         "Microsoft-Windows-PowerShell/Operational": {"type": "string", "minLength": 1, "maxLength": 128},
         "Microsoft-Windows-TaskScheduler/Operational": {"type": "string", "minLength": 1, "maxLength": 128}
       }

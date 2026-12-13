@@ -18,7 +18,7 @@ import { ReportDenied } from "./ReportDenied";
 import { apiParams, searchFromValues, valuesFromSearch, valuesReady, reportHref, paramOptions } from "./state";
 
 type Row = Record<string, unknown>;
-const tabs = ["controls", "changes", "privileged_changes", "spn_collisions", "semantic"] as const;
+const tabs = ["controls", "replication_events", "changes", "privileged_changes", "spn_collisions", "semantic"] as const;
 const categories = ["domain_controllers", "replication", "dns", "policies", "trusts", "other"] as const;
 const objectTypes = ["password_policy", "domain_controller", "domain", "replication_link", "domain_trust"] as const;
 const category = (row: Row) => categories.find((key) => key === row.category) ?? "other";
@@ -233,7 +233,8 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
   const active = views.find((view) => view.key === selected) ?? views[0];
   const selectedCheck = typeof values.row_id === "string" ? values.row_id : undefined;
   const selectCheck = (row_id?: string) => setValues((current) => ({ ...current, row_id }));
-  const history = active.key === "changes" || active.key === "privileged_changes";
+  const replication = active.key === "replication_events";
+  const history = replication || active.key === "changes" || active.key === "privileged_changes";
   const [period, setPeriod] = useState(() => new URLSearchParams(initialSearch ?? window.location.search).get("period") ?? "24h");
   const [initialPeriod] = useState(() => new URLSearchParams(initialSearch ?? window.location.search));
   const ready = valuesReady(definition, values, active.key);
@@ -245,7 +246,7 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
       params.set("view", "overview");
     } else {
       for (const name of ["row_id", "view", "qualification", "entity_type", "q"]) params.delete(name);
-      if (tab === "changes" || tab === "privileged_changes") {
+      if (tab === "changes" || tab === "privileged_changes" || tab === "replication_events") {
         params.set("period", period);
         if (period === "custom") for (const key of ["from", "to"]) {
           const bound = initialPeriod.get(key);
@@ -258,7 +259,7 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
   const queries = useQueries({ queries: views.map((view) => {
     const params = queryParams(view.key).toString();
     return { queryKey: ["report-v2", "data", definition.key, params], queryFn: () => api.reportV2Data(definition.key, new URLSearchParams(params)),
-      enabled: ready && view.access?.allowed !== false && !["changes", "privileged_changes"].includes(view.key), retry: false, staleTime: 60_000, refetchOnWindowFocus: false };
+      enabled: ready && view.access?.allowed !== false && !["changes", "privileged_changes", "replication_events"].includes(view.key), retry: false, staleTime: 60_000, refetchOnWindowFocus: false };
   }) });
   const byTab = Object.fromEntries(views.map((view, i) => [view.key, queries[i]]));
   const ordinary = byTab[active.key];
@@ -336,6 +337,11 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
   let rows = current.data?.collections?.[active.source ?? active.key] ?? current.data?.items ?? [];
   if (history) rows = changeHistory.data?.pages.flatMap((page) => page.collections?.[active.key] ?? page.items) ?? [];
   let columns = tableColumns((active.columns ?? []).filter((column) => !column.key.endsWith("_sha256")), timeZone);
+  if (replication) columns = columns.map((column) => {
+    if (column.key === "event_id") return { ...column, minWidth: "7ch" };
+    if (column.key === "controller") return { ...column, minWidth: "20ch" };
+    return column;
+  });
   if (history) columns = columns.map((column) => ["object_id", "entity_id", "group_id"].includes(column.key)
     ? { ...column, render: (row) => {
       const value = column.value?.(row);
@@ -364,7 +370,7 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
   const hasCollection = confirmed || (resultState === "partial" || resultState === "stale") &&
     Array.isArray(current.data?.collections?.[active.key]);
   const emptyLine = collectionTab && rows.length === 0 && (hasCollection
-    ? copy(history ? resultState === "partial" ? "history_incomplete" : "no_changes" : active.key === "spn_collisions" ? "no_collisions" : "no_linked_findings")
+    ? copy(replication ? "no_replication_events" : history ? resultState === "partial" ? "history_incomplete" : "no_changes" : active.key === "spn_collisions" ? "no_collisions" : "no_linked_findings")
     : history && resultState === "not_collected" ? copy("no_recorded_changes") : EMPTY_VALUE);
 
   return <Tabs items={displayViews.map((view) => {
@@ -385,16 +391,20 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
       actions={definition.export && ready && !denied && !failed && (active.key !== "controls" || filters.category !== "other") ? <a className="sli-ds-button" href={`/api/v2/reports/${definition.key}/export.csv?${exportParams}`} download><Icon name="download"/>{t("reports.renderer.export_csv")}</a> : null}>
       {active.key === "controls" ? <Parameters key={domain} rows={controls} filters={filters} setFilters={setFilters} selectedId={selectedCheck} setSelectedId={selectCheck}/> : <>
         {history ? <div className="sli-ds-table__toolbar">
-          <Select label={copy("tab.changes")} value={active.key} onChange={select} options={views
+          {!replication && <Select label={copy("tab.changes")} value={active.key} onChange={select} options={views
             .filter((view) => ["changes", "privileged_changes"].includes(view.key) && view.access?.allowed !== false)
-            .map((view) => ({ value: view.key, label: copy("mode." + view.key) }))}/>
+            .map((view) => ({ value: view.key, label: copy("mode." + view.key) }))}/>}
           <Select label={t("period.label")} value={period} onChange={setPeriod} options={["24h", "7d", "30d", ...(period === "custom" ? ["custom"] : [])]
             .map((value) => ({ value, label: copy("period." + value) }))}/>
         </div> : null}
+        {replication && (rows.length > 0 || current.data?.coverage.policy_incomplete === true) && <div>
+          {current.data?.coverage.policy_incomplete === true && <div role="status"><Icon name="warning"/> {copy("replication_incomplete")}</div>}
+          {rows.length > 0 && <div>{copy("replication_scope")}</div>}
+        </div>}
         {emptyLine ? <p role="status">{emptyLine}</p> : <DataTable caption={title} columns={columns} rows={rows} rowKey={(row) => String(row.row_id ?? row.finding_id ?? row.id ?? JSON.stringify(row))}
           showFooter={history && Boolean(changeHistory.hasNextPage)} hasMore={history && changeHistory.hasNextPage}
           loadingMore={history && changeHistory.isFetchingNextPage} onLoadMore={() => void changeHistory.fetchNextPage()}
-          emptyContent={EMPTY_VALUE} pageScroll wrapCells="all"/>}
+          emptyContent={EMPTY_VALUE} pageScroll={!replication} wrapCells={replication ? "words" : "all"}/>}
       </>}
     </ReportLayout>
   </Tabs>;

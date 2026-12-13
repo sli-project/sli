@@ -36,6 +36,7 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         data.Remove("$user_id");
         if (row["user_id"] is JsonValue user && user.TryGetValue<string>(out var userId)) data["$user_id"] = userId;
         string? machine = null;
+        data.Remove("$dfsr_sysvol");
         // UserData wraps named values in a provider namespace; the old generic
         // parser exposes only its top-level wrapper. Keep only named leaves.
         if (row["xml"] is JsonValue xml && xml.TryGetValue<string>(out var native)) {
@@ -44,6 +45,18 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
             foreach (var leaf in root.Elements(XName.Get("UserData", EventXml.Namespace))
                 .Descendants().Where(e => !e.HasElements))
                 data.TryAdd(leaf.Name.LocalName, leaf.Value);
+            // DFSR 4012 uses unnamed EventData parameters. Only explicit SYSVOL
+            // evidence identifies that replica; a volume pause (2213) cannot.
+            if (projection.EventKind == 4012 && projection.Channel == DcCursor.DfsReplication &&
+                projection.Provider.Equals("DFSR", StringComparison.OrdinalIgnoreCase))
+            {
+                XNamespace ns = EventXml.Namespace;
+                var entries = root.Elements(ns + "EventData").Elements(ns + "Data").Where(e => !e.HasElements);
+                if (entries.Any(e => e.Value.Equals("SYSVOL Share", StringComparison.OrdinalIgnoreCase)
+                    || e.Value.TrimEnd('\\').EndsWith(@"\SYSVOL\domain", StringComparison.OrdinalIgnoreCase)
+                    || e.Value.TrimEnd('\\').EndsWith(@"\SYSVOL_DFSR\domain", StringComparison.OrdinalIgnoreCase)))
+                    data["$dfsr_sysvol"] = "true";
+            }
             if (projection.EventKind == 104 && projection.Channel.Equals("System", StringComparison.OrdinalIgnoreCase) &&
                 projection.Provider.Equals("Microsoft-Windows-Eventlog", StringComparison.OrdinalIgnoreCase))
             {
