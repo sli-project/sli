@@ -56,7 +56,7 @@ public sealed class AdReportStore(IPostgresConnectionFactory connections,IEventR
         return rows[0]["present"]!.GetValue<bool>();
     }
 
-    const string RegisteredServerId = """
+    internal const string RegisteredServerId = """
         coalesce(
             (select details->>'server_id' from public.sli_agent_audit
              where target=agent.id::text and action='issue' order by id desc limit 1),
@@ -65,7 +65,7 @@ public sealed class AdReportStore(IPostgresConnectionFactory connections,IEventR
                and details->>'module_id'='sli.windows.ad-dc' and details->>'source'='agent_reported'
              order by id desc limit 1))
         """;
-    const string RegisteredDc = """
+    internal const string RegisteredDc = """
         server.role='domain_controller' and server.is_active and coalesce(
             server.id::text=registration.server_id,
             lower(registration.source_name) in (lower(server.hostname),lower(server.fqdn))

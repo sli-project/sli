@@ -8,10 +8,10 @@ namespace Sli.Agent.Core;
 /// </summary>
 public static class EventQueries
 {
-    /// <summary>The catalog filter for Security; other channels are read unfiltered and admitted later by identity.</summary>
+    /// <summary>The catalog filter for Security and DFS Replication; other channels are read unfiltered and admitted later by identity.</summary>
     public static string? CatalogFilter(string channel, ChannelProgress progress, EventCatalog catalog)
     {
-        if (channel != "Security") return null;
+        if (channel is not ("Security" or DcCursor.DfsReplication)) return null;
         var groups = new List<List<int>>();
         foreach (var id in catalog.EventIds(channel))
         {

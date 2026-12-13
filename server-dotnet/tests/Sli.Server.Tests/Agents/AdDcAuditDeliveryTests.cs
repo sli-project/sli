@@ -20,6 +20,14 @@ public sealed class AdDcAuditDeliveryTests
     private static readonly DateTimeOffset Now = new(2026, 12, 13, 12, 0, 0, TimeSpan.Zero);
 
     [Theory]
+    [InlineData(2095, "Directory Service", "Microsoft-Windows-ActiveDirectory_DomainService", null, null)]
+    [InlineData(1988, "Directory Service", "Microsoft-Windows-ActiveDirectory_DomainService", null, null)]
+    [InlineData(2042, "Directory Service", "Microsoft-Windows-ActiveDirectory_DomainService", null, null)]
+    [InlineData(2087, "Directory Service", "Microsoft-Windows-ActiveDirectory_DomainService", null, null)]
+    [InlineData(2088, "Directory Service", "Microsoft-Windows-ActiveDirectory_DomainService", null, null)]
+    [InlineData(4012, "DFS Replication", "DFSR", null, null)]
+    [InlineData(2213, "DFS Replication", "DFSR", null, null)]
+    [InlineData(4930, "Security", Audit, "StatusCode", "0")]
     [InlineData(104, "System", EventLog, "Channel", "Application")]
     [InlineData(104, "System", EventLog, "Channel", "Security")]
     [InlineData(1104, "Security", EventLog, null, null)]
@@ -109,11 +117,67 @@ public sealed class AdDcAuditDeliveryTests
         Assert.Null(compact.Fields["Channel"]);
     }
 
+    [Fact]
+    public void Existing_dc_policy_can_exclude_replication_events_without_resetting_its_cursor()
+    {
+        const string directory = "Directory Service";
+        var settings = new JsonObject {
+            ["source_name"] = Source, ["connect_address"] = Source,
+            ["channels"] = new JsonObject { ["Security"] = false, ["System"] = false, [directory] = true },
+            ["allow_event_ids"] = new JsonArray(2887)
+        };
+        var catalog = EventCatalog.Load();
+        var config = AdDcConfig.Parse(settings, catalog);
+        Assert.Equal(3, config.RotationChannels.Count);
+        var rows = new[] { 2095, 2887 }.Select((id, i) =>
+            Native(id, directory, "Microsoft-Windows-ActiveDirectory_DomainService", i + 1, null, null)).ToArray();
+        var sample = new AdDcModule(Host, config, new FixedSource(_ => rows), catalog).Collect(null, Now).Sample!;
+        Assert.Equal(1, (long)sample.FilteredCount);
+        var received = AgentAdDcValidator.Validate(Bind(sample, 1), sample.Payload,
+            AgentAdDcValidator.NormalizePolicy(settings, false), Source);
+        Assert.Equal(2887, Assert.Single(received)!["event_id"]!.GetValue<int>());
+        Assert.Equal(2L, DcCursor.Parse(sample.CursorAfter).Progress[directory].RecordId);
+    }
+
+    [Fact]
+    public void Dfs_must_be_selected_and_its_cursor_survives_narrowing()
+    {
+        const string dfs = DcCursor.DfsReplication;
+        var catalog = EventCatalog.Load();
+        var ordinary = new JsonObject { ["source_name"] = Source, ["connect_address"] = Source };
+        Assert.DoesNotContain(dfs, AdDcConfig.Parse(ordinary, catalog).RotationChannels);
+        var settings = ordinary.DeepClone().AsObject();
+        settings["channels"] = new JsonObject(DcCursor.SupportedChannels.Select(name =>
+            KeyValuePair.Create<string, JsonNode?>(name, JsonValue.Create(name is "DNS Server" or dfs))));
+        var source = new FixedSource(name => [name switch {
+            dfs => Native(4012, dfs, "DFSR", 1, "Folder", "SYSVOL Share"),
+            "DNS Server" => Native(4016, name, "Microsoft-Windows-DNS-Server-Service", 1, null, null),
+            _ => Native(4930, name, Audit, 1, "StatusCode", "0")
+        }]);
+        var module = new AdDcModule(Host, AdDcConfig.Parse(settings, catalog), source, catalog);
+        var dns = module.Collect(null, Now).Sample!;
+        var policy = AgentAdDcValidator.NormalizePolicy(settings, false);
+        Assert.Single(AgentAdDcValidator.Validate(Bind(dns, 1), dns.Payload, policy, Source));
+        Assert.Equal(6, DcCursor.Parse(dns.CursorAfter).Next);
+        var sample = module.Collect(new CapturedPosition(dns.Generation, dns.CursorAfter), Now).Sample!;
+        var received = AgentAdDcValidator.Validate(Bind(sample, 2), sample.Payload, policy, Source);
+        var native = Assert.IsType<JsonObject>(Assert.Single(received));
+        var compact = ShortEventRow.Create(51, 1, native, Direct4624Projection.Create(native), 2)!;
+        Assert.Equal("true", compact.Fields["Sysvol"]);
+        var six = AgentAdDcValidator.NormalizePolicy(ordinary, false);
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.Validate(Bind(sample, 2), sample.Payload, six, Source));
+        var narrowed = new AdDcModule(Host, AdDcConfig.Parse(six, catalog), source, catalog)
+            .Collect(new CapturedPosition(sample.Generation, sample.CursorAfter), Now).Sample!;
+        Assert.Single(AgentAdDcValidator.Validate(Bind(narrowed, 3), narrowed.Payload, six, Source));
+        Assert.Equal("Security", narrowed.Payload["header"]!["channel"]!.GetValue<string>());
+        Assert.Equal(1L, DcCursor.Parse(narrowed.CursorAfter).Progress[dfs].RecordId);
+    }
+
     private static JsonArray Receive(string channel, params string[] native)
     {
         var settings = new JsonObject {
             ["source_name"] = Source, ["connect_address"] = Source,
-            ["channels"] = new JsonObject(DcCursor.Channels.Select(name => KeyValuePair.Create<string, JsonNode?>(name, JsonValue.Create(name == channel))))
+            ["channels"] = new JsonObject(DcCursor.SupportedChannels.Select(name => KeyValuePair.Create<string, JsonNode?>(name, JsonValue.Create(name == channel))))
         };
         var catalog = EventCatalog.Load();
         var sample = new AdDcModule(Host, AdDcConfig.Parse(settings, catalog), new FixedSource(_ => native), catalog).Collect(null, Now).Sample!;

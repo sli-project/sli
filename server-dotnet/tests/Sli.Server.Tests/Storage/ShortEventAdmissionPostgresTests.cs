@@ -69,6 +69,8 @@ public sealed class ShortEventAdmissionPostgresTests
         foreach (int kind in kinds) {
             if(nativeTimestamps is not null) stamp=nativeTimestamps[natives.Count];
             string provider = powershell ? "Microsoft-Windows-PowerShell"
+                : channel == "DFS Replication" ? "DFSR"
+                : channel == "Directory Service" ? "Microsoft-Windows-ActiveDirectory_DomainService"
                 : kind is 104 or 1102 or 1104 or 1108 ? "Microsoft-Windows-Eventlog"
                 : channel=="System" ? "Service Control Manager" : "Microsoft-Windows-Security-Auditing";
             string fields = powershell ? "<Data Name='ScriptBlockText'>vssadmin delete shadows /all /quiet</Data>"

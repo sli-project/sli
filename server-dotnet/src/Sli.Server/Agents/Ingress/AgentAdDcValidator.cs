@@ -13,7 +13,7 @@ public static class AgentAdDcValidator
 {
     public const string Live = "sli.windows.ad-dc", History = "sli.windows.ad-dc-history";
     private static readonly string[] Channels=DcCursor.Channels.ToArray();
-    private static readonly string[] OriginalChannels=Channels[..DcCursor.LegacyChannelCount];
+    private static readonly string[] SupportedChannels=DcCursor.SupportedChannels.ToArray();
     private static readonly EventCatalog Catalog=EventCatalog.Load();
     private static readonly HashSet<(string,string,int)> LegacyIdentities=LoadLegacyIdentities();
 
@@ -55,13 +55,14 @@ public static class AgentAdDcValidator
         var enabled=policy is not null ? policy["channels"]!.AsObject() : context.ContainsKey("channels") ? context["channels"]!.AsObject() : new JsonObject { ["Security"]=true,["System"]=true,["Directory Service"]=true };
         var generations=policy is not null ? policy["channel_generations"]!.AsObject() : context.ContainsKey("channel_generations") ? context["channel_generations"]!.AsObject() : new JsonObject();
         var reportedChannels=context["channels"] as JsonObject;
-        bool legacyReport=reportedChannels is not null && reportedChannels.Count==OriginalChannels.Length && OriginalChannels.All(reportedChannels.ContainsKey);
-        bool legacyPolicy=enabled.Count==OriginalChannels.Length && OriginalChannels.All(enabled.ContainsKey);
-        var channelOrder = legacyReport || reportedChannels is null && legacyPolicy ? OriginalChannels : Channels;
-        if(reportedChannels is not null && !legacyReport && legacyPolicy) {
-            // A packet can preserve the full cursor under a three-channel assignment.
-            enabled=enabled.DeepClone().AsObject();
-            foreach(string extra in Channels.Skip(OriginalChannels.Length)) enabled[extra]=false;
+        var channelOrder = AdDcConfig.PolicyChannels(reportedChannels ?? enabled).ToArray();
+        bool legacyReport = reportedChannels is not null && channelOrder.Length == DcCursor.LegacyChannelCount;
+        if (reportedChannels is not null && channelOrder.Length > enabled.Count)
+        {
+            // A narrowed policy can retain disabled channels from a wider saved cursor.
+            // These extra keys never authorize collection or a new generation.
+            enabled = enabled.DeepClone().AsObject();
+            foreach (string extra in channelOrder) enabled.TryAdd(extra, false);
         }
         Require(Integer(before["next"])<channelOrder.Length && Integer(after["next"])<channelOrder.Length
             && old.All(p=>channelOrder.Contains(p.Key)) && current.All(p=>channelOrder.Contains(p.Key)));
@@ -83,7 +84,7 @@ public static class AgentAdDcValidator
             // policy value. An explicit denial or generation still must match.
             var claimedChannels=reportedChannels?.DeepClone().AsObject();
             if(legacyReport && enabled.Count==Channels.Length)
-                foreach(string extra in Channels.Skip(OriginalChannels.Length)) claimedChannels![extra]=true;
+                foreach(string extra in Channels.Skip(DcCursor.LegacyChannelCount)) claimedChannels![extra]=true;
             Require((!context.ContainsKey("channels")||Equal(claimedChannels,enabled)) && (!context.ContainsKey("channel_generations")||Equal(context["channel_generations"],policy["channel_generations"])));
             if(history) Require(Equal(bounds["before_utc"],policy["history_before_utc"]));
             if(oldBounds.Count==0 && bounds["since_utc"] is not null) { var depth=policy["initial_read_hours"]; Require(JsonRead.TryInteger(depth,out var hours) && AgentAdDcUtc.Parse(Text(bounds["since_utc"]))==AgentAdDcUtc.Parse(Text(header["observed_at_utc"])).AddHours(-(double)hours)); }
@@ -147,9 +148,10 @@ public static class AgentAdDcValidator
         if(cursor.Strategy!="bookmark") throw new ArgumentException();
         if(cursor.Token=="") return new JsonObject { ["next"]=0,["channels"]=new JsonObject() };
         var obj=JsonNode.Parse(cursor.Token)!.AsObject();
-        if(!JsonRead.HasExactly(obj,"next","channels") || !JsonRead.TryInteger(obj["next"],out var n) || n<0 || n>=Channels.Length || obj["channels"] is not JsonObject channels) throw new ArgumentException();
+        if(!JsonRead.HasExactly(obj,"next","channels") || !JsonRead.TryInteger(obj["next"],out var n) || n<0 || n>=SupportedChannels.Length || obj["channels"] is not JsonObject channels
+            || n==Channels.Length && !channels.ContainsKey(Channels[^1])) throw new ArgumentException();
         foreach(var (name,value) in channels) {
-            if(!Channels.Contains(name) || value is not JsonObject p || p.Any(x=>x.Key is not ("record_id" or "bookmark" or "generation" or "since_utc" or "before_utc" or "complete")) || !p.ContainsKey("record_id") || !p.ContainsKey("bookmark") || !p.ContainsKey("generation")) throw new ArgumentException();
+            if(!SupportedChannels.Contains(name) || value is not JsonObject p || p.Any(x=>x.Key is not ("record_id" or "bookmark" or "generation" or "since_utc" or "before_utc" or "complete")) || !p.ContainsKey("record_id") || !p.ContainsKey("bookmark") || !p.ContainsKey("generation")) throw new ArgumentException();
             var id=Id(p["record_id"]); var bookmark=Text(p["bookmark"]); var generation=Text(p["generation"]);
             if(id<=0 || JsonRead.CodePoints(bookmark)>2048 || (bookmark.Length>0)!=(id is not null) || generation.Length==0 || JsonRead.CodePoints(generation)>128) throw new ArgumentException();
             foreach(string key in new[]{"since_utc","before_utc"}) if(p.ContainsKey(key)) _=AgentAdDcUtc.Parse(Text(p[key]));

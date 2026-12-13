@@ -499,6 +499,74 @@
         },
         {
           "kind": "table",
+          "key": "replication_events",
+          "source": "replication_events",
+          "title": "Репликация",
+          "columns": [
+            {
+              "key": "observed_at_utc",
+              "label": "Последний раз",
+              "kind": "datetime",
+              "path": "observed_at_utc"
+            },
+            {
+              "key": "controller",
+              "label": "Контроллер",
+              "kind": "text",
+              "path": "controller"
+            },
+            {
+              "key": "category",
+              "label": "Тип",
+              "kind": "state",
+              "path": "category",
+              "labels": {
+                "information": "Сведения",
+                "warning": "Предупреждение",
+                "error": "Ошибка"
+              }
+            },
+            {
+              "key": "event_id",
+              "label": "Код",
+              "kind": "text",
+              "path": "event_id"
+            },
+            {
+              "key": "observation",
+              "label": "Событие",
+              "kind": "state",
+              "path": "observation",
+              "labels": {
+                "4012": "DFSR остановила репликацию устаревшей папки",
+                "sysvol_stale": "DFSR остановила репликацию SYSVOL из-за устаревших данных",
+                "2213": "DFSR приостановила репликацию на томе после сбоя",
+                "2095": "Обнаружен откат USN",
+                "1988": "Устаревший объект заблокировал репликацию раздела",
+                "2042": "Перерыв в репликации превысил срок хранения удалённых объектов",
+                "2087": "Ошибка DNS помешала репликации",
+                "2088": "Репликация прошла после ошибки DNS",
+                "source_changed": "Изменены параметры источника репликации",
+                "source_failed": "Не удалось изменить параметры источника репликации",
+                "source_unknown": "Изменение источника репликации, исход неизвестен"
+              }
+            },
+            {
+              "key": "occurrences",
+              "label": "Количество",
+              "kind": "number",
+              "path": "occurrences"
+            },
+            {
+              "key": "domain_name",
+              "label": "Домен",
+              "kind": "text",
+              "path": "domain_name"
+            }
+          ]
+        },
+        {
+          "kind": "table",
           "key": "spn_collisions",
           "source": "spn_collisions",
           "title": "Коллизии SPN",
@@ -781,6 +849,7 @@
         "security",
         "technical"
       ],
+      "replication_events": [],
       "spn_collisions": [],
       "semantic": []
     },
@@ -801,6 +870,15 @@
         "field": [],
         "before_sha256": [],
         "after_sha256": []
+      },
+      "replication_events": {
+        "observed_at_utc": [],
+        "controller": [],
+        "category": [],
+        "event_id": [],
+        "observation": [],
+        "occurrences": [],
+        "domain_name": []
       },
       "spn_collisions": {
         "spn": [],

@@ -117,7 +117,9 @@ public sealed class EventValueCollectionTests
 
     internal static Sample Collect(string channel, string provider, int id, string value = "", string field = "Properties", JsonArray? allow = null)
     {
-        var config = AdDcConfig.Parse(new JsonObject { ["source_name"] = "dc.example.test", ["connect_address"] = "dc.example.test", ["allow_event_ids"] = allow }, Catalog);
+        var settings = new JsonObject { ["source_name"] = "dc.example.test", ["connect_address"] = "dc.example.test", ["allow_event_ids"] = allow };
+        if (channel == DcCursor.DfsReplication) settings["channels"] = new JsonObject { [channel] = true };
+        var config = AdDcConfig.Parse(settings, Catalog);
         var source = CreateSource(channel, provider, id, value, field);
         return new AdDcModule(Helpers.HostId, config, source, Catalog).Collect(null, Helpers.Now, channel).Sample!;
     }

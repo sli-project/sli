@@ -111,7 +111,7 @@ public sealed class AdDcCompatibilityRegistrationTests
         using var stream = typeof(OperationsCatalog).Assembly.GetManifestResourceStream("Sli.Server.Semantic.Risk.event_catalog.json")!;
         var entries = JsonNode.Parse(stream)!["entries"]!.AsArray();
         Assert.NotEmpty(entries);
-        Assert.Equal(new[] { "DNS Server", "Directory Service", "Microsoft-Windows-PowerShell/Operational", "Microsoft-Windows-TaskScheduler/Operational", "Security", "System" },
+        Assert.Equal(new[] { "DFS Replication", "DNS Server", "Directory Service", "Microsoft-Windows-PowerShell/Operational", "Microsoft-Windows-TaskScheduler/Operational", "Security", "System" },
             entries.Select(e => T(e!["stream"])).Distinct().Order(StringComparer.Ordinal));
         foreach (var entry in entries)
         {
