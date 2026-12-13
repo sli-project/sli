@@ -375,6 +375,71 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
     }
 
     [Fact]
+    public async Task Overview_retains_evidence_by_timestamp_and_id_once_across_hot_and_cold()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var midnight = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await SeedAsync(fixture, midnight, ct, bulkEvents: 0);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await using var seed = new NpgsqlCommand("""
+            select create_event_storage_partitions((@midnight at time zone 'UTC')::date-2,(@midnight at time zone 'UTC')::date);
+            insert into event_cold_daily(day,grouping_key,event_kind,domain_id,computer,method,outcome,event_count,first_seen_utc,last_seen_utc)
+            values((@midnight at time zone 'UTC')::date-2,sha256('synthetic-summary'::bytea),4624,1,'dc01.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                '{}',7,@midnight-interval '47 hours',@midnight-interval '46 hours');
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select id,@midnight+hours*interval '1 hour',4625,1,'dc01.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                '{"Status":"0xc000006a"}','{"LogonType":"3"}'
+            from (values (700010,-18),(700011,-6),(700012,1)) witness(id,hours);
+            insert into event_cold_facts select * from event_hot where event_id in (700010,700011);
+            insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields,source_sha256,evidence_role)
+            select 900001,event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields,
+                sha256(event_id::text::bytea),'synthetic_witness'
+            from event_hot where event_id between 700010 and 700012;
+            insert into finding_event_copies337
+            select finding_id,event_id,time_created_utc+interval '1 hour',event_kind,domain_id,actor,target,source,computer,method,outcome,fields,source_sha256,
+                evidence_role,note,event_record_id
+            from finding_event_copies337 where event_id=700012;
+            delete from event_hot where event_id=700010;
+            """, owner);
+        seed.Parameters.AddWithValue("midnight", midnight);
+        await seed.ExecuteNonQueryAsync(ct);
+
+        var database = new ReportDatabase(new Connections(fixture));
+        async Task<JsonObject> Read(bool canSeeProblems = true)
+        {
+            var facts = canSeeProblems ? EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts()) : EventsJournalSemanticsTests.Facts();
+            var access = new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
+            var options = Options with { Overview = new(access, false), IncludePeriodMetadata = true, Part = JournalPart.Overview };
+            await using var db = await database.OpenAsync(false, ct);
+            return await ReadAsync(db, options, midnight.AddDays(-2), midnight.AddHours(4), midnight.AddHours(-12), ct);
+        }
+
+        var initial = await Read();
+        var problem = Assert.Single(initial.Array("items"), row => row?["journal_problem"] is not null)!;
+        Assert.Equal(4, problem.Number("event_count"));
+        Assert.Equal(midnight.AddHours(1), DateTimeOffset.Parse(problem["time_created_utc"]!.ToString(), CultureInfo.InvariantCulture));
+        Assert.Equal(7, initial["histogram"].Array("buckets").Sum(bucket => bucket.Number("success")));
+        Assert.DoesNotContain((await Read(canSeeProblems: false)).Array("items"), row => row?["journal_problem"] is not null);
+
+        seed.CommandText = """
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+            select event_id,time_created_utc+interval '1 hour',event_kind,domain_id,actor,target,source,computer,method,outcome,fields
+            from event_hot where event_id=700012;
+            """;
+        await seed.ExecuteNonQueryAsync(ct);
+        var afterLateArrival = await Read();
+        var updated = Assert.Single(afterLateArrival.Array("items"), row => row?["journal_problem"] is not null)!;
+        Assert.Equal(5, updated.Number("event_count"));
+        Assert.Equal(midnight.AddHours(2), DateTimeOffset.Parse(updated["time_created_utc"]!.ToString(), CultureInfo.InvariantCulture));
+        Assert.Equal(initial["histogram"].Array("buckets").Sum(bucket => bucket.Number("failure")) + 1,
+            afterLateArrival["histogram"].Array("buckets").Sum(bucket => bucket.Number("failure")));
+    }
+
+    [Fact]
     public async Task Overview_fills_the_page_after_a_long_run_of_repeats_in_two_page_reads()
     {
         var ct = TestContext.Current.CancellationToken;

@@ -39,10 +39,10 @@ internal sealed partial class EventReadService
         """;
 
     internal static string ShortDailySource(string boundary, bool includeRecordId = false, bool journalSearch = false) => $"""
-        select null::bigint,d.day::timestamp at time zone 'UTC',d.event_kind,d.domain_id,
-               d.actor,d.target,d.source,d.computer,d.method,d.outcome,jsonb_build_object(),
-               (d.method->>'$server_id')::bigint,d.method->>'$channel',d.method->>'$provider',
-               d.day,d.event_count,d.first_seen_utc,d.last_seen_utc,encode(d.grouping_key,'hex'){(includeRecordId ? ",null::bigint" : "")}{(journalSearch ? ",null::text collate \"C\"" : "")}
+        select null::bigint as id,d.day::timestamp at time zone 'UTC' as time_created_utc,d.event_kind as event_id,d.domain_id,
+               d.actor,d.target,d.source,d.computer,d.method,d.outcome,jsonb_build_object() as fields,
+               (d.method->>'$server_id')::bigint as server_id,d.method->>'$channel' as channel,d.method->>'$provider' as provider_name,
+               d.day,d.event_count,d.first_seen_utc,d.last_seen_utc,encode(d.grouping_key,'hex') as summary_key{(includeRecordId ? ",null::bigint as event_record_id" : "")}{(journalSearch ? ",null::text collate \"C\" as journal_search" : "")}
         from event_cold_daily d where d.day<({boundary} at time zone 'UTC')::date
         """;
 
