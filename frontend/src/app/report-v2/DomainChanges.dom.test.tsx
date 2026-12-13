@@ -263,7 +263,7 @@ it("shows an undetermined password-reset outcome and the CSV limit before downlo
   fireEvent.click(row);
   const details = within(screen.getByRole("complementary", { name: "Password reset attempt" }));
   expect(details.getByText("Not determined")).toBeTruthy();
-  const csv = screen.getByRole("link", { name: "Export CSV (first 500 events)" });
+  const csv = screen.getByRole("link", { name: /500 changes/ });
   expect(csv.getAttribute("href")).toContain("changes_view=passwords");
 });
 

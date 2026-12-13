@@ -1,4 +1,4 @@
-import { t, type MessageKey } from "./index";
+import { plural, t, type MessageKey } from "./index";
 import { ru } from "./ru";
 import dateParams from "../../../config/i18n/date-params.json";
 import { formatDateTime } from "../shared/date-time";
@@ -26,6 +26,16 @@ export function resolveMessage(value: unknown, fallback = "", timeZone?: string)
   if (t109?.[1] === "what" && hasActor) code += "_with_actor";
   if (t109?.[1] === "next" && !hasActor) code += "_without_names";
   if (!Object.hasOwn(ru, code)) return typeof message.text === "string" ? message.text : fallback;
+  if (code === "reports.v2.ad.infrastructure.controls.password.maximum_age.expected" && /^\d+$/.test(String(params.days))) {
+    const days = Number(params.days);
+    const form = plural(days, { one: "one", few: "few", many: "many" });
+    const limit = t(`reports.ad.state.days.${form}` as MessageKey, { count: days });
+    return days === 1 ? limit : `1–${limit}`;
+  }
+  if (code === "reports.v2.ad.infrastructure.controls.password.history_length.finding" && /^\d+$/.test(String(params.value))) {
+    const form = plural(Number(params.value), { one: "one", few: "few", many: "many" });
+    return t(`reports.ad.state.history.${form}` as MessageKey, params);
+  }
   const formats = (dateParams as Record<string, Record<string, string>>)[code];
   for (const [name, kind] of Object.entries(formats ?? {})) {
     if (message.params && Object.hasOwn(message.params, name)) {

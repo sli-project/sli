@@ -253,15 +253,10 @@ function OperationsContent() {
   </section>;
 }
 
-function deniedDetail() {
-  const text = t("operations.auth.denied").replace(/^HTTP\s*403:\s*/i, "");
-  return text.charAt(0).toUpperCase() + text.slice(1);
-}
-
 export function OperationsPage() {
   const bootstrap = useQuery({ queryKey: ["bootstrap"], queryFn: api.bootstrap, staleTime: 60_000 });
   if (bootstrap.isLoading) return <section className="sli-ds-report"><PageHeader title={t("operations.page.title")}/><StateView state="loading"/></section>;
   const role = bootstrapEffectiveRole(bootstrap.data) ?? "";
-  if (!["admin", "operator"].includes(role)) return <section className="sli-ds-report"><PageHeader title={t("operations.page.title")}/><StateView state="denied" detail={deniedDetail()}/></section>;
+  if (!["admin", "operator"].includes(role)) return <section className="sli-ds-report"><PageHeader title={t("operations.page.title")}/><StateView state="denied" detail={t("operations.auth.denied")}/></section>;
   return <OperationsContent/>;
 }

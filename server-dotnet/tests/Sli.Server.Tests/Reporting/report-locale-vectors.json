@@ -27087,7 +27087,7 @@
               "label": "Ошибка источника",
               "rule_version": 1,
               "observed": "Один или несколько обязательных атрибутов имеют состояние ошибки.",
-              "condition": "Хотя бы один фактически запрошенный источник имеет состояние failed, access_denied или parse_error.",
+              "condition": "Не удалось загрузить данные источника, получить к ним доступ или разобрать их.",
               "qualification": "Данные объекта получены с явной ошибкой источника.",
               "limitation": "Ошибка источника не доказывает неисправность или небезопасность устройства.",
               "next_action": "Проверить указанный источник и повторить соответствующий этап сбора.",
@@ -27110,7 +27110,7 @@
                 "condition": {
                   "code": "reports.v2.ad.computers.v6.security.source_error.condition",
                   "params": {},
-                  "text": "Хотя бы один фактически запрошенный источник имеет состояние failed, access_denied или parse_error."
+                  "text": "Не удалось загрузить данные источника, получить к ним доступ или разобрать их."
                 },
                 "qualification": {
                   "code": "reports.v2.ad.computers.v6.security.source_error.qualification",
@@ -27138,7 +27138,7 @@
               "condition": "Ни одно заданное правило не позволило однозначно отнести объект к ПК или серверу.",
               "qualification": "Тип объекта определить нельзя.",
               "limitation": "Это не означает, что объект не является реальным компьютером или сервером.",
-              "next_action": "Проверить ОС и классификационные evidence.",
+              "next_action": "Проверьте ОС и признаки, по которым определяется тип компьютера.",
               "source_sections": [
                 "directory_accounts"
               ],
@@ -27173,7 +27173,7 @@
                 "next_action": {
                   "code": "reports.v2.ad.computers.v6.security.unknown_type.next_action",
                   "params": {},
-                  "text": "Проверить ОС и классификационные evidence."
+                  "text": "Проверьте ОС и признаки, по которым определяется тип компьютера."
                 }
               }
             },
@@ -27243,7 +27243,7 @@
               "condition": "Источник не дал дату наблюдения для включённой в AD учётной записи.",
               "qualification": "Дату последней активности определить нельзя.",
               "limitation": "Отсутствие даты не доказывает отсутствие активности устройства.",
-              "next_action": "Проверить полноту directory_accounts и источник LastLogonDate.",
+              "next_action": "Проверьте учётную запись компьютера в AD и источник даты последнего входа.",
               "source_sections": [
                 "directory_accounts"
               ],
@@ -27278,7 +27278,7 @@
                 "next_action": {
                   "code": "reports.v2.ad.computers.v6.security.unavailable_activity.next_action",
                   "params": {},
-                  "text": "Проверить полноту directory_accounts и источник LastLogonDate."
+                  "text": "Проверьте учётную запись компьютера в AD и источник даты последнего входа."
                 }
               }
             },
@@ -27287,11 +27287,11 @@
               "family": "unknown_os",
               "label": "Операционная система не определена",
               "rule_version": 1,
-              "observed": "OperatingSystem отсутствует в текущем evidence.",
+              "observed": "Не получены сведения об операционной системе компьютера.",
               "condition": "Название ОС отсутствует либо источник поля не имеет наблюдаемого значения.",
               "qualification": "Операционную систему по текущему снимку определить нельзя.",
               "limitation": "Это не доказывает отсутствие ОС на устройстве.",
-              "next_action": "Проверить атрибут OperatingSystem и полноту directory_accounts.",
+              "next_action": "Проверьте операционную систему в учётной записи компьютера в AD.",
               "source_sections": [
                 "directory_accounts"
               ],
@@ -27306,7 +27306,7 @@
                 "observed": {
                   "code": "reports.v2.ad.computers.v6.security.unknown_os.observed",
                   "params": {},
-                  "text": "OperatingSystem отсутствует в текущем evidence."
+                  "text": "Не получены сведения об операционной системе компьютера."
                 },
                 "condition": {
                   "code": "reports.v2.ad.computers.v6.security.unknown_os.condition",
@@ -27326,7 +27326,7 @@
                 "next_action": {
                   "code": "reports.v2.ad.computers.v6.security.unknown_os.next_action",
                   "params": {},
-                  "text": "Проверить атрибут OperatingSystem и полноту directory_accounts."
+                  "text": "Проверьте операционную систему в учётной записи компьютера в AD."
                 }
               }
             }
@@ -27510,7 +27510,7 @@
               "label": "Ошибка источника",
               "rule_version": 1,
               "observed": "Один или несколько обязательных атрибутов имеют состояние ошибки.",
-              "condition": "Хотя бы один фактически запрошенный источник имеет состояние failed, access_denied или parse_error.",
+              "condition": "Не удалось загрузить данные источника, получить к ним доступ или разобрать их.",
               "qualification": "Данные объекта получены с явной ошибкой источника.",
               "limitation": "Ошибка источника не доказывает неисправность или небезопасность устройства.",
               "next_action": "Проверить указанный источник и повторить соответствующий этап сбора.",
@@ -27533,7 +27533,7 @@
                 "condition": {
                   "code": "reports.v2.ad.computers.v6.security.source_error.condition",
                   "params": {},
-                  "text": "Хотя бы один фактически запрошенный источник имеет состояние failed, access_denied или parse_error."
+                  "text": "Не удалось загрузить данные источника, получить к ним доступ или разобрать их."
                 },
                 "qualification": {
                   "code": "reports.v2.ad.computers.v6.security.source_error.qualification",
@@ -27561,7 +27561,7 @@
               "condition": "Ни одно заданное правило не позволило однозначно отнести объект к ПК или серверу.",
               "qualification": "Тип объекта определить нельзя.",
               "limitation": "Это не означает, что объект не является реальным компьютером или сервером.",
-              "next_action": "Проверить ОС и классификационные evidence.",
+              "next_action": "Проверьте ОС и признаки, по которым определяется тип компьютера.",
               "source_sections": [
                 "directory_accounts"
               ],
@@ -27596,7 +27596,7 @@
                 "next_action": {
                   "code": "reports.v2.ad.computers.v6.security.unknown_type.next_action",
                   "params": {},
-                  "text": "Проверить ОС и классификационные evidence."
+                  "text": "Проверьте ОС и признаки, по которым определяется тип компьютера."
                 }
               }
             },
@@ -27666,7 +27666,7 @@
               "condition": "Источник не дал дату наблюдения для включённой в AD учётной записи.",
               "qualification": "Дату последней активности определить нельзя.",
               "limitation": "Отсутствие даты не доказывает отсутствие активности устройства.",
-              "next_action": "Проверить полноту directory_accounts и источник LastLogonDate.",
+              "next_action": "Проверьте учётную запись компьютера в AD и источник даты последнего входа.",
               "source_sections": [
                 "directory_accounts"
               ],
@@ -27701,7 +27701,7 @@
                 "next_action": {
                   "code": "reports.v2.ad.computers.v6.security.unavailable_activity.next_action",
                   "params": {},
-                  "text": "Проверить полноту directory_accounts и источник LastLogonDate."
+                  "text": "Проверьте учётную запись компьютера в AD и источник даты последнего входа."
                 }
               }
             },
@@ -27710,11 +27710,11 @@
               "family": "unknown_os",
               "label": "Операционная система не определена",
               "rule_version": 1,
-              "observed": "OperatingSystem отсутствует в текущем evidence.",
+              "observed": "Не получены сведения об операционной системе компьютера.",
               "condition": "Название ОС отсутствует либо источник поля не имеет наблюдаемого значения.",
               "qualification": "Операционную систему по текущему снимку определить нельзя.",
               "limitation": "Это не доказывает отсутствие ОС на устройстве.",
-              "next_action": "Проверить атрибут OperatingSystem и полноту directory_accounts.",
+              "next_action": "Проверьте операционную систему в учётной записи компьютера в AD.",
               "source_sections": [
                 "directory_accounts"
               ],
@@ -27729,7 +27729,7 @@
                 "observed": {
                   "code": "reports.v2.ad.computers.v6.security.unknown_os.observed",
                   "params": {},
-                  "text": "OperatingSystem отсутствует в текущем evidence."
+                  "text": "Не получены сведения об операционной системе компьютера."
                 },
                 "condition": {
                   "code": "reports.v2.ad.computers.v6.security.unknown_os.condition",
@@ -27749,7 +27749,7 @@
                 "next_action": {
                   "code": "reports.v2.ad.computers.v6.security.unknown_os.next_action",
                   "params": {},
-                  "text": "Проверить атрибут OperatingSystem и полноту directory_accounts."
+                  "text": "Проверьте операционную систему в учётной записи компьютера в AD."
                 }
               }
             }
@@ -27938,7 +27938,7 @@
               "label": "Source error",
               "rule_version": 1,
               "observed": "One or more required attributes have a source error.",
-              "condition": "At least one requested source reports failed, access_denied or parse_error.",
+              "condition": "Could not load source data, access was denied or the data could not be read.",
               "qualification": "The object data was received with an explicit source error.",
               "limitation": "A source error does not prove that the device is faulty or unsafe.",
               "next_action": "Check the indicated source and repeat the corresponding collection step.",
@@ -27961,7 +27961,7 @@
                 "condition": {
                   "code": "reports.v2.ad.computers.v6.security.source_error.condition",
                   "params": {},
-                  "text": "At least one requested source reports failed, access_denied or parse_error."
+                  "text": "Could not load source data, access was denied or the data could not be read."
                 },
                 "qualification": {
                   "code": "reports.v2.ad.computers.v6.security.source_error.qualification",
@@ -27989,7 +27989,7 @@
               "condition": "No configured rule could unambiguously classify the object as a workstation or server.",
               "qualification": "The object type cannot be determined.",
               "limitation": "This does not mean that the object is not a real computer or server.",
-              "next_action": "Check the OS and classification evidence.",
+              "next_action": "Check the OS and the attributes used to identify the computer type.",
               "source_sections": [
                 "directory_accounts"
               ],
@@ -28024,7 +28024,7 @@
                 "next_action": {
                   "code": "reports.v2.ad.computers.v6.security.unknown_type.next_action",
                   "params": {},
-                  "text": "Check the OS and classification evidence."
+                  "text": "Check the OS and the attributes used to identify the computer type."
                 }
               }
             },
@@ -28094,7 +28094,7 @@
               "condition": "The source did not provide an observation date for the enabled AD account.",
               "qualification": "The last activity date cannot be determined.",
               "limitation": "A missing date does not prove that the device was inactive.",
-              "next_action": "Check directory_accounts completeness and the LastLogonDate source.",
+              "next_action": "Check the AD computer account and the source of the last sign-in date.",
               "source_sections": [
                 "directory_accounts"
               ],
@@ -28129,7 +28129,7 @@
                 "next_action": {
                   "code": "reports.v2.ad.computers.v6.security.unavailable_activity.next_action",
                   "params": {},
-                  "text": "Check directory_accounts completeness and the LastLogonDate source."
+                  "text": "Check the AD computer account and the source of the last sign-in date."
                 }
               }
             },
@@ -28138,11 +28138,11 @@
               "family": "unknown_os",
               "label": "Operating system is unknown",
               "rule_version": 1,
-              "observed": "OperatingSystem is missing from the current evidence.",
+              "observed": "The computer’s operating system was not reported.",
               "condition": "The OS name is missing or the field source has no observed value.",
               "qualification": "The current snapshot cannot identify the operating system.",
               "limitation": "This does not prove that the device has no OS.",
-              "next_action": "Check the OperatingSystem attribute and directory_accounts completeness.",
+              "next_action": "Check the operating system in the AD computer account.",
               "source_sections": [
                 "directory_accounts"
               ],
@@ -28157,7 +28157,7 @@
                 "observed": {
                   "code": "reports.v2.ad.computers.v6.security.unknown_os.observed",
                   "params": {},
-                  "text": "OperatingSystem is missing from the current evidence."
+                  "text": "The computer’s operating system was not reported."
                 },
                 "condition": {
                   "code": "reports.v2.ad.computers.v6.security.unknown_os.condition",
@@ -28177,7 +28177,7 @@
                 "next_action": {
                   "code": "reports.v2.ad.computers.v6.security.unknown_os.next_action",
                   "params": {},
-                  "text": "Check the OperatingSystem attribute and directory_accounts completeness."
+                  "text": "Check the operating system in the AD computer account."
                 }
               }
             }

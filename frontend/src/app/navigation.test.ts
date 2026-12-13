@@ -21,7 +21,8 @@ describe("buildNavigation for beta", () => {
   it("keeps preview modules off both menus unless the server opts in", () => {
     const defaultPaths = items(buildNavigation(allAccess, registry)).map((item) => item.path);
     const previewPaths = items(buildNavigation(allAccess, { ...registry, modules_preview: true })).map((item) => item.path);
-    for (const path of ["/report/file-audit.overview", "/report/workstations.overview", "/admin/plugins/sli.sigma"]) {
+    expect(defaultPaths).not.toContain("/admin/plugins/sli.sigma");
+    for (const path of ["/report/file-audit.overview", "/report/workstations.overview"]) {
       expect(defaultPaths).toContain(path);
       expect(previewPaths).toContain(path);
     }
@@ -34,8 +35,8 @@ describe("buildNavigation for beta", () => {
   });
 
   it.each([
-    ["ru", ["Проблемы", "Изменения в домене", "Журнал событий", "Состояние AD", "Пользователи", "Компьютеры", "Групповые политики", "Файловые серверы", "Рабочие станции"], ["Состояние системы", "Агенты", "Пользователи и роли", "Оповещения", "Хранение", "Общие", "Sigma", "Все плагины"]],
-    ["en", ["Problems", "Domain changes", "Event journal", "AD state", "Users", "Computers", "Group policies", "File servers", "Workstations"], ["System status", "Agents", "Users & roles", "Notifications", "Storage", "General", "Sigma", "All plugins"]],
+    ["ru", ["Проблемы", "Изменения в домене", "Журнал событий", "Состояние AD", "Пользователи", "Компьютеры", "Групповые политики", "Файловые серверы", "Рабочие станции"], ["Состояние системы", "Агенты", "Пользователи и роли", "Оповещения", "Хранение", "Общие", "Все модули"]],
+    ["en", ["Problems", "Domain changes", "Event journal", "AD state", "Users", "Computers", "Group policies", "File servers", "Workstations"], ["System status", "Agents", "Users & roles", "Notifications", "Storage", "General", "All modules"]],
   ] as const)("shows only the ordered beta destinations in %s even with all grants", (locale, workLabels, adminLabels) => {
     vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
     setLocale(locale);

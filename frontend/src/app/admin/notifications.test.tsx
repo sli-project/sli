@@ -284,6 +284,11 @@ it.each(["ru", "en"] as const)("toggles with revisions and clears superseded con
   fireEvent.click(control);
   const save = within(panel).getByRole("button", { name: t("notify.save") });
   fireEvent.click(save);
+  const confirmation = screen.getByRole("dialog", { name: t("notify.confirmDisable", { name: "Telegram" }) });
+  fireEvent.click(within(confirmation).getByRole("button", { name: t("notify.cancel") }));
+  expect(mock.update).not.toHaveBeenCalled();
+  expect(screen.queryByRole("button", { name: t("notify.confirm") })).toBeNull();
+  fireEvent.click(save);
   fireEvent.click(screen.getByRole("button", { name: t("notify.confirm") }));
   expect(await within(panel).findByRole("alert")).toHaveProperty("textContent", t("notify.conflict"));
   await waitFor(() => expect(save).toHaveProperty("disabled", false));

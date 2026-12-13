@@ -130,7 +130,12 @@ export function TelegramSetupPanel({ item, canConfigure, onClose, onRefresh }: {
     <Button disabled={saving} onClick={onClose}>{t("notify.cancel")}</Button>
     <Button variant="primary" disabled={!canSave} onClick={() => {
       if (item.enabled && !draftEnabled) overlays.openModal({ title: t("notify.confirmDisable", { name: "Telegram" }),
-        body: <Button onClick={() => { overlays.closeModal(); void save(); }}>{t("notify.confirm")}</Button> });
+        body: null,
+        footer: <>
+          <Button onClick={overlays.closeModal}>{t("notify.cancel")}</Button>
+          <Button variant="primary" data-danger="true" onClick={() => { overlays.closeModal(); void save(); }}>{t("notify.confirm")}</Button>
+        </>,
+      });
       else void save();
     }}>{t("notify.save")}</Button>
   </>}>

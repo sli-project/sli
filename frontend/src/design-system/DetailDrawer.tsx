@@ -3,9 +3,11 @@ import { t } from "../i18n";
 import { Button } from "./Primitives";
 
 /** Side panel for a selected row or entity; traps focus and closes on Escape. */
-export function DetailDrawer({ open, title, subtitle, eyebrow, headerActions, onClose, children, footer, size, inline: inlineRequested = false, inlineDialog = false, inlineKeyboard = true, responsive = false, expanded = false }: {
+export function DetailDrawer({ open, title, subtitle, eyebrow, className, closeIcon, headerActions, onClose, children, footer, size, inline: inlineRequested = false, inlineDialog = false, inlineKeyboard = true, responsive = false, expanded = false }: {
   open: boolean;
   title: ReactNode;
+  className?: string;
+  closeIcon?: ReactNode;
   subtitle?: ReactNode;
   eyebrow?: ReactNode;
   headerActions?: ReactNode;
@@ -41,7 +43,7 @@ export function DetailDrawer({ open, title, subtitle, eyebrow, headerActions, on
     const previous = document.activeElement as HTMLElement | null;
     const focusable = () => [...(panel.current?.querySelectorAll<HTMLElement>("button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex='0']") ?? [])]
       .filter((element) => !element.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(element).display !== "none" && getComputedStyle(element).visibility !== "hidden");
-    if (!inline || inlineDialog) panel.current?.focus();
+    if (!inline || inlineDialog) panel.current?.focus({ preventScroll: true });
     const onKey = (event: KeyboardEvent) => {
       if (panel.current?.closest("[inert]")) return;
       if (event.key === "Escape") { event.preventDefault(); closeRef.current(); return; }
@@ -58,7 +60,7 @@ export function DetailDrawer({ open, title, subtitle, eyebrow, headerActions, on
   }, [open, inline, inlineRequested, inlineDialog, inlineKeyboard]);
 
   if (!open) return null;
-  return <div className="sli-ds-drawer" data-open data-size={size} data-inline={inline || undefined} data-responsive={responsive || undefined} data-expanded={expanded || undefined}>
+  return <div className={className ? `sli-ds-drawer ${className}` : "sli-ds-drawer"} data-open data-size={size} data-inline={inline || undefined} data-responsive={responsive || undefined} data-expanded={expanded || undefined}>
     {inline ? null : <div className="sli-ds-drawer__scrim" onClick={onClose} aria-hidden="true"/>}
     <aside ref={panel} className="sli-ds-drawer__panel" role={!inline || inlineDialog ? "dialog" : undefined} aria-modal={inline ? undefined : true} aria-labelledby={titleId} tabIndex={inline && !inlineKeyboard ? undefined : -1}
       onKeyDown={inline && !inlineRequested ? (event) => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } } : undefined}>
@@ -68,8 +70,8 @@ export function DetailDrawer({ open, title, subtitle, eyebrow, headerActions, on
           <h2 id={titleId}>{title}</h2>
           {subtitle ? <div className="sli-ds-drawer__subtitle">{subtitle}</div> : null}
         </div>
-        {headerActions ? <div className="sli-ds-header__actions">{headerActions}<Button variant="ghost" onClick={onClose} aria-label={t("drawer.close")}>✕</Button></div>
-          : <Button variant="ghost" onClick={onClose} aria-label={t("drawer.close")}>✕</Button>}
+        {headerActions ? <div className="sli-ds-header__actions">{headerActions}<Button variant="ghost" onClick={onClose} aria-label={t("drawer.close")}>{closeIcon ?? "✕"}</Button></div>
+          : <Button variant="ghost" onClick={onClose} aria-label={t("drawer.close")}>{closeIcon ?? "✕"}</Button>}
       </header>
       <div className="sli-ds-drawer__body">{children}</div>
       {footer ? <footer className="sli-ds-drawer__footer">{footer}</footer> : null}
