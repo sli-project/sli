@@ -74,7 +74,26 @@ const trend = {
   })),
 };
 
-export async function setupHome(page: Page, changes: typeof context.changes | { total: 0; href: string; items: [] } = context.changes) {
+const sidebarDemoRows = [
+  ...items,
+  ...Array.from({ length: 38 }, (_, index) => ({
+    ...items.at(-1)!,
+    id: 20001 + index, entity_text: `User-${String(index + 1).padStart(2, '0')}`,
+  })),
+];
+const sidebarDemoSeverities = { critical: 0, high: 0, medium: 0, low: 0 };
+for (const item of sidebarDemoRows) sidebarDemoSeverities[item.severity] += 1;
+const sidebarDemoChanges = {
+  href: '/app/report/security.events.chains?domain=7', total: 4,
+  items: [
+    { at: stamp('13.12, 08:45'), name: 'Password Policy', kind: 'password', field: 'password_min_length', before: '7', after: '14' },
+    { at: stamp('13.12, 07:31'), name: 'Helpdesk', event_id: 4728, initiator: 'demo-admin', value: 'demo-user' },
+    { at: stamp('13.12, 06:45'), name: 'Password Policy', kind: 'password', field: 'lockout_threshold', before: '0', after: '5' },
+    { at: stamp('13.12, 05:32'), name: 'Workstation Baseline', kind: 'gpo', operation: 'change', label: 'Версия', before: '13', after: '14' },
+  ],
+};
+
+export async function setupHome(page: Page, changes: typeof context.changes | { total: 0; href: string; items: [] } = context.changes, confirmedSidebar = false) {
   const read = (path: string) => JSON.parse(readFileSync(new URL('../../../' + path, import.meta.url), 'utf8'));
   const definition = read('server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json')
     .find((item: { key: string }) => item.key === 'security.problems');
@@ -91,19 +110,28 @@ export async function setupHome(page: Page, changes: typeof context.changes | { 
     if (pathname === '/api/v1/ui/bootstrap') json = { api_version: 'v1', effective_role: 'admin',
       principal: { username: 'admin', role: 'admin' }, capabilities, navigation: [] };
     if (pathname === '/api/v1/access/effective') json = { subject: { type: 'user', id: 1, username: 'admin' },
-      capabilities, reports: [{ report_key: 'security.problems', allowed: true }] };
+      capabilities, reports: ['security.problems', ...(confirmedSidebar ? ['security.events.chains', 'ad.state'] : [])]
+        .map(report_key => ({ report_key, allowed: true })) };
     if (pathname === '/api/v2/reports') json = { contract_id: 'sli.report-catalog.v2', navigation, items: [] };
-    if (pathname === '/api/v1/home/summary') json = searchParams.get('section') === 'trend' ? trend : { ...context, changes };
+    if (pathname === '/api/v1/home/summary') json = searchParams.get('section') === 'trend'
+      ? (confirmedSidebar ? { ...trend, open_by_severity: sidebarDemoSeverities } : trend) : {
+      ...context, changes, ...(confirmedSidebar ? {
+        domain_id: 7, weak_spots: { ...context.weak_spots, total: 17 }, changes: sidebarDemoChanges,
+        sidebar_counts: { domain_changes: 1, ad_failures: 4 },
+      } : {}),
+    };
     if (pathname === '/api/v2/reports/security.problems') json = { ...definition, default_domain_id: 7,
       filter_options: { domain: [{ value: '7', label: 'example.test' }] } };
     if (pathname.endsWith('/security.problems/data')) {
       const cohort = searchParams.get('cohort');
       const group = cohort ? items.find(item => JSON.stringify(item.problem_cohort) === cohort) : undefined;
       const selected = group ? [{ ...group, problem_cohort: null, occurrence_count: 1 },
-        { ...group, problem_cohort: null, occurrence_count: 1, id: group.id - 100, queue_participant: 'it.support' }] : cohort ? [] : items;
+        { ...group, problem_cohort: null, occurrence_count: 1, id: group.id - 100, queue_participant: 'it.support' }] : cohort ? [] : confirmedSidebar ? sidebarDemoRows : items;
+      const limit = Number(searchParams.get('limit')) || 50;
+      const hasMore = selected.length > limit;
       json = { contract_id: 'sli.report-result.v2', report_key: 'security.problems',
-        items: selected, state: 'ok', filtered_count: selected.length, has_more: false, next_cursor: null, filter_options: {},
-        series: { queue_counts: { current: 17, open: 14, active: 3, deferred: 1, resolved: 4, all: 22 } } };
+        items: selected.slice(0, limit), state: 'ok', filtered_count: selected.length, has_more: hasMore, next_cursor: hasMore ? 'fixture-page-2' : null, filter_options: {},
+        series: { queue_counts: { current: confirmedSidebar ? 55 : 17, open: confirmedSidebar ? 52 : 14, active: 3, deferred: 1, resolved: 4, all: confirmedSidebar ? 60 : 22 } } };
     }
     await route.fulfill({ json });
   });

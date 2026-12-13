@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider, useLocation } from "@tanstack/react-router";
+import { useContext, useEffect } from "react";
 import fixture from "../../../config/navigation_v3.json";
 import workstationSettings from "../../../config/plugin_settings_schema/sli.workstations.settings.json";
 import workspaceDeclarations from "../../../server-dotnet/src/Sli.Server/Workspace/declarations.json";
@@ -53,7 +54,9 @@ vi.mock("../api/client", async (importOriginal) => {
 });
 
 import { api, ApiResponseError } from "../api/client";
-import { AppShell, useTimeZone } from "./App";
+import { AppShell, useEffectiveAccess, useTimeZone } from "./App";
+import { domainSearchMiddleware } from "./domain-navigation";
+import { SidebarCountsContext, type SidebarCounts } from "./sidebar-counts";
 import { useDateFormatters } from "../design-system/useDateFormatters";
 import { navigationBeforeLoad, parseShellSearch, stringifyShellSearch } from "./navigation";
 import { EventJournal } from "./report-v2/journal";
@@ -67,9 +70,22 @@ function TimeZoneProbe() {
   return <output aria-label="Display time zone">{timeZone} · {formatDateTime("2026-11-14T00:00:00Z")}</output>;
 }
 
-async function renderShell(initialPath = "/", showTimeZone = false, waitForHeading = true, realJournal = false) {
-  const root = createRootRoute({ component: AppShell, beforeLoad: ({ location }) => navigationBeforeLoad(location) });
-  const page = (path: string) => createRoute({ getParentRoute: () => root, path, component: () => <><h1 data-page-heading tabIndex={-1}>Главная страница</h1>{showTimeZone ? <TimeZoneProbe/> : null}</> });
+function SidebarCountProbe({ value }: { value: SidebarCounts }) {
+  const publish = useContext(SidebarCountsContext);
+  const access = useEffectiveAccess();
+  const { searchStr } = useLocation();
+  useEffect(() => {
+    publish({ ...value, access, search: new URLSearchParams(searchStr).toString() });
+    return () => publish({});
+  }, [publish, access, searchStr, value]);
+  return null;
+}
+
+async function renderShell(initialPath = "/", showTimeZone = false, waitForHeading = true, realJournal = false, sidebarCounts?: SidebarCounts) {
+  const root = createRootRoute({ component: AppShell, beforeLoad: ({ location }) => navigationBeforeLoad(location),
+    search: { middlewares: [domainSearchMiddleware] } });
+  const page = (path: string) => createRoute({ getParentRoute: () => root, path, component: () => <><h1 data-page-heading tabIndex={-1}>Главная страница</h1>
+    {showTimeZone && <TimeZoneProbe/>}{path === "/" && sidebarCounts && <SidebarCountProbe value={sidebarCounts}/>}</> });
   const search = createRoute({ getParentRoute: () => root, path: "/report/events.journal", component: () => {
     const { searchStr } = useLocation();
     if (realJournal) {
@@ -208,6 +224,45 @@ describe("AppShell", () => {
     expect(links.find((url) => url.pathname === "/report/ad.users.v2")?.searchParams.has("period")).toBe(false);
     await userEvent.click(nav.getByRole("link", { name: "Журнал событий" }));
     expect(await screen.findByRole("heading", { name: "Журнал событий" })).toBeTruthy();
+  });
+
+  it.each(["24h", "custom"] as const)("links the three confirmed %s counters to their own destination", async (preset) => {
+    state.access = { ...userAccess, reports: [
+      ...userAccess.reports, ...["security.queue", "security.events.chains", "ad.state"].map((report_key) => ({ report_key, allowed: true })),
+    ] };
+    const custom = { from: "2026-11-27", to: "2026-11-28", tz: "Asia/Bangkok" };
+    const query = new URLSearchParams({ period: preset, domain: "7", collapse: "off", ...(preset === "custom" ? custom : {}) });
+    await renderShell(`/?${query}`, false, true, false, {
+      counts: { problems: 55, "security-events": 1, "ad-report": 4 }, reportDomain: 7,
+      problemSearch: { domain: 7, queue_view: "current", collapse: "off" },
+    });
+    const nav = within(await screen.findByRole("navigation", { name: "Разделы" }));
+    for (const [name, path, count, description] of [
+      ["Проблемы", "/", "55", "Активные проблемы без группировки — 55"],
+      ["Изменения в домене", "/report/security.events.chains", "1", "Изменения за период при свёрнутых повторах — 1"],
+      ["Состояние AD", "/report/ad.infrastructure", "4", "Проверки AD с отклонениями — 4"],
+    ]) {
+      const link = await nav.findByRole("link", { name });
+      await waitFor(() => expect(link.querySelector(".sli-ds-nav-item__badge")?.textContent).toBe(count));
+      expect(document.getElementById(link.getAttribute("aria-describedby")!)?.textContent).toBe(description);
+      expect(link.querySelector(".sli-ds-nav-item__badge")?.getAttribute("title")).toBe(description);
+      const href = new URL((link as HTMLAnchorElement).href);
+      expect(href.pathname).toBe(path);
+      expect(href.searchParams.get("domain")).toBe("7");
+      if (path === "/report/ad.infrastructure") {
+        expect([...href.searchParams.keys()]).toEqual(["domain"]);
+      } else {
+        expect(href.searchParams.get("period")).toBe(preset);
+        for (const [key, value] of Object.entries(custom)) expect(href.searchParams.get(key)).toBe(preset === "custom" ? value : null);
+      }
+      if (path === "/") {
+        expect(href.searchParams.get("queue_view")).toBe("current");
+        expect(href.searchParams.get("collapse")).toBe("off");
+      }
+    }
+    await userEvent.click(nav.getByRole("link", { name: "Изменения в домене" }));
+    await waitFor(() => expect(nav.getByRole("link", { name: "Изменения в домене" }).getAttribute("aria-current")).toBe("page"));
+    expect(document.querySelector(".sli-ds-nav-item__badge")).toBeNull();
   });
 
   it.each([

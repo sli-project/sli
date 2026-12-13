@@ -4,6 +4,37 @@ import { privilegeCohort, setupHome } from './home-fixture';
 test.use({ timezoneId: 'Asia/Bangkok', channel: process.env.SLI_BROWSER_CHANNEL,
   launchOptions: { executablePath: process.env.SLI_TEST_CHROMIUM_EXECUTABLE_PATH } });
 
+for (const width of [1000, 1366]) {
+  test('Home confirms the sidebar counts and their destinations at ' + width + 'px', async ({ page }, testInfo) => {
+    await page.setViewportSize({ width, height: 1100 });
+    await setupHome(page, undefined, true);
+    const collapsed = width === 1000;
+    await page.goto('/app/?period=24h&domain=7' + (collapsed ? '' : '&collapse=off'));
+    await expect(page.locator('[data-home-list] tbody tr').first()).toBeVisible({ timeout: 30_000 });
+    const nav = page.getByRole('navigation', { name: 'Разделы' });
+    for (const [name, count, route, filters] of [
+      ['Проблемы', '55', '/app/', { period: '24h', queue_view: 'current', ...(collapsed ? {} : { collapse: 'off' }) }],
+      ['Изменения в домене', '1', '/app/report/security.events.chains', { period: '24h' }],
+      ['Состояние AD', '4', '/app/report/ad.infrastructure', {}],
+    ] as const) {
+      const link = nav.getByRole('link', { name, exact: true });
+      await expect(link.locator('.sli-ds-nav-item__badge')).toHaveText(count);
+      const href = new URL((await link.getAttribute('href'))!, page.url());
+      expect(href.pathname).toBe(route);
+      expect(Object.fromEntries(href.searchParams)).toEqual({ domain: '7', ...filters });
+      expect(await link.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    }
+    await expect(page.getByText('5 из 17 в подборке')).toBeVisible();
+    await expect(page.getByText('Примеры из доступных отчётов об изменениях в домене, паролях и групповых политиках.')).toBeVisible();
+    await expect(page.getByText(/Показано 1–50 из 55/)).toBeVisible();
+    await expect(page.locator('[data-problems-trend]')).toContainText('55');
+    await expect(page.getByText('Примеры из доступных отчётов об AD, пользователях, компьютерах и групповых политиках.')).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+    await page.evaluate(() => document.fonts.ready);
+    await page.screenshot({ path: testInfo.outputPath('sidebar-' + width + '.png'), animations: 'disabled', fullPage: true });
+  });
+}
+
 async function checkBox(locator: Locator, expected: number[]) {
   const box = await locator.boundingBox();
   expect(box, String(locator)).not.toBeNull();

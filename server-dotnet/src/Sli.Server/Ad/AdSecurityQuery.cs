@@ -32,7 +32,7 @@ internal sealed class AdSecurityQuery
             : (changes ? AdSecurity.ChangeEventIds() : AdReportStore.EventIds("security"))
                 .Where(id => f.Text("category") is null || AdSecurity.Family(id) == f.Text("category")).ToArray();
         if (changes) q.selected = q.selected.Where(id => AdSecurity.ChangeView(id) is not null).ToArray();
-        if (r.ExcludeAccountLockouts) q.selected = q.selected.Where(id => id != 4740).ToArray();
+        if (!changes && r.ExcludeAccountLockouts) q.selected = q.selected.Where(id => id != 4740).ToArray();
         string groupKey = "event.summary_key";
         string idKey = "coalesce(event.id,0)";
         string domain = q.Param(r.Domain), codes = q.Param(q.selected);
@@ -206,6 +206,10 @@ internal sealed class AdSecurityQuery
         string filter = request.Filters["batch"] is not null
             ? $"group_anchor={Param(request.Filters.Int("batch"))}"
             : "group_anchor=event_db_id";
+        // The Home preview excludes lockouts, but its link opens the full Changes report.
+        // Exclude only after grouping by event_id, before ordering and limiting the preview.
+        // This preserves the all-tab count and never loads lockout details for the preview.
+        if (request.ExcludeAccountLockouts) filter += " and event_id<>4740";
         bool ascending = request.Filters.Text("changes_order") == "asc";
         string order = ascending ? "asc" : "desc";
         string comparison = ascending ? ">" : "<";

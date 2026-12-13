@@ -13,6 +13,13 @@ public sealed class SecurityEventsReader(IAdReportStore store, ISemanticDatabase
 {
     public string OwnerId => "sli.core";
     public bool Handles(string key) => key == "security.events.chains";
+    // Visible problems affect folding of audit-policy changes, including the all-tab count.
+    internal static long[]? ChangeProblemDomains(AccessDecision access)
+    {
+        try { return new ProblemAccess(access).Scope("security.queue").Domains(); }
+        catch (ProblemException) { return []; }
+    }
+
     internal async Task<long[]> Authorized(AccessDecision access, bool export, CancellationToken ct)
     {
         var permitted = new List<long>(); long after = 0;
@@ -71,12 +78,7 @@ public sealed class SecurityEventsReader(IAdReportStore store, ISemanticDatabase
             try { after = JsonNode.Parse(ReportCursor.Decode(c.Paging.Cursor, binding)!)!.AsObject(); if (after.Int("id") < 0 || after.Int("id") == 0 && after.Text("group")?.Length != 64) throw new FormatException(); }
             catch (Exception e) when (e is FormatException or System.Text.Json.JsonException or InvalidOperationException or NullReferenceException) { throw new ReportRequestException("invalid_cursor"); }
         }
-        long[]? problemDomains = [];
-        if (filters["changes_view"] is not null && c.Action == "view")
-        {
-            try { problemDomains = new ProblemAccess(c.Access).Scope("security.queue").Domains(); }
-            catch (ProblemException) { }
-        }
+        var problemDomains = filters["changes_view"] is not null && c.Action == "view" ? ChangeProblemDomains(c.Access) : [];
         var rows = new List<JsonObject>(); var categories = new JsonObject(); var sources = new List<JsonObject>(); bool more = false, history = false;
         foreach (long id in ids)
         {

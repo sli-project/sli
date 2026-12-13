@@ -71,6 +71,7 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
         var operatorTask = ReadBlock("operators", openQueue && queueIds.Length > 0
             ? reads.Read(HomePeriodSql.OperatorContext, ct, ("session", principal.Type == "session"), ("user", principal.Id))
             : Task.FromResult<IReadOnlyList<JsonObject>>([]));
+        long? adFailures = null, allDomainChanges = null;
         var checkReaders = new (string Key, Task<WeakSpot[]?> Read)[]
         {
             ("ad.infrastructure", ReadAdWeakSpots(infrastructure, "controls")),
@@ -217,6 +218,12 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
                     .Select((item, index) => new { item, index, report = source.Key }))
                     .OrderBy(row => row.index)
                     .ThenBy(row => row.report, StringComparer.Ordinal).ToArray();
+            // An unscoped Home defaults to one domain. Its report links may cover several.
+            if (includeContext)
+                result["sidebar_counts"] = Object(new {
+                    ad_failures = query.Domain.HasValue ? adFailures : null,
+                    domain_changes = query.Domain.HasValue && events is not null ? allDomainChanges : null
+                });
             result["weak_spots"] = Object(new {
                 items = deviations.Take(10).Select(row => new { id = row.report + ":" + row.item.Key, label = row.item.Label, label_key = row.item.LabelKey,
                         name = row.item.Name, expected = row.item.Expected, actual = row.item.Actual, at = row.item.At,
@@ -306,6 +313,11 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
             bool english = DomainHttp.SelectEnglish(query.Language);
             if (tab == "controls")
             {
+                // The sidebar links to failed infrastructure controls only. Other checks and
+                // the sample of weak spots have separate scopes and independent limits.
+                if (data.Text("state") is "ok" or "empty" &&
+                    long.TryParse(data["filtered_count"]?.ToString(), out long failed) && failed >= 0)
+                    adFailures = failed;
                 var localized = ReportPresentation.Apply(data, english);
                 return Rows(localized["items"]).Where(row => row.Text("qualification") == "failed" && row.Text("row_id") is not null)
                     .DistinctBy(row => row.Text("row_id"))
@@ -394,11 +406,17 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
             {
                 AuthenticationCutoff = EventReadService.ShortBoundary(configuration),
                 ExcludeAccountLockouts = true,
+                ChangeProblemDomains = SecurityEventsReader.ChangeProblemDomains(changesAccess!),
                 IncludeChangeSnapshotValues = ResourceAccessDecisions.ReportAction(changesAccess!, "ad.users.v2", "view",
                     [[new("domain", id)]], new HashSet<string> { "identity_basic", "technical" }).Allowed
             }, false, ct);
             string? state = raw.Text("state");
-            if (state is "error" or "unavailable") throw new GpoSourceException();
+            if (state is "error" or "unavailable" or "denied") throw new GpoSourceException();
+            // Only the grouped all-tab total corresponds to the destination. When the only
+            // groups were lockouts the preview itself may have no remaining observations.
+            if (long.TryParse(raw["change_counts"]?["all"]?.ToString(), out long all) &&
+                (all > 0 && state is "available" or "empty" or "not_collected" || all == 0 && state == "empty"))
+                allDomainChanges = all;
             domainChangesUnconfirmed = state is "not_collected" or "empty_unverified";
             if (raw["filtered_count"] is JsonValue) domainChangeCount = raw.Number("filtered_count");
             return Rows(raw["items"]).Select(row => new JsonObject {
