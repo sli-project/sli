@@ -37,7 +37,7 @@ function StatusArea({ id, title, rows, pending, retry, empty, nameLabel, timeLab
     if (selectedId && (!selected || retry)) setSelectedId(undefined);
   }, [selectedId, selected, retry]);
   const checkedLabel = timeLabel ?? t("systemStatus.lastCheck");
-  const missingCheck = t("systemStatus.unchecked");
+  const missingCheck = EMPTY_VALUE;
   const columns: TableColumn<StatusRow>[] = [
     { key: "name", label: nameLabel ?? t("systemStatus.component"), wrap: true,
       render: (row) => row.nameDetails ? <><span>{row.name}</span>{row.nameDetails}</> : row.name },
@@ -54,6 +54,10 @@ function StatusArea({ id, title, rows, pending, retry, empty, nameLabel, timeLab
     align: "end",
     render: (row) => <Button variant="ghost" aria-haspopup="dialog" aria-label={t("systemStatus.detailsFor", { name: row.name })}
       onClick={(event) => { event.stopPropagation(); setSelectedId(row.id); }}>{t("systemStatus.details")}</Button>,
+  });
+  else if (rows.some((row) => Boolean(row.action))) columns.push({
+    key: "action", label: t("systemStatus.action"), align: "end",
+    render: (row) => row.action ? <span onClick={(event) => event.stopPropagation()}>{row.action}</span> : EMPTY_VALUE,
   });
   return <section className="sli-ds-home-section" aria-labelledby={id}>
     <h2 id={id} className="sli-ds-section-title">{title}</h2>
@@ -76,8 +80,8 @@ function agentLink(href: string) {
   return <a className="sli-ds-button" href={href}>{t("systemStatus.openAgent")}</a>;
 }
 
-function checkedAt(time: string | undefined | null, timeZone: string) {
-  const formatted = formatDateTime(time, timeZone);
+function checkedAt(time: string | undefined | null, timeZone: string, options: { withYear?: boolean } = { withYear: false }) {
+  const formatted = formatDateTime(time, timeZone, options);
   return formatted === EMPTY_VALUE ? undefined : formatted;
 }
 
@@ -93,8 +97,8 @@ export function SystemStatusPage() {
   const [exporting, setExporting] = useState(false);
   const options = { retry: false, refetchInterval: 30_000 } as const;
   const setup = useAgentSetup();
-  const operations = useQuery({ queryKey: ["operations-workers"], queryFn: api.operationsWorkers, ...options });
-  const storage = useQuery({ queryKey: ["operations-storage"], queryFn: api.storageOverview, ...options });
+  const operations = useQuery({ queryKey: ["operations-workers"], queryFn: api.operationsWorkers, ...options, enabled: canViewOperations });
+  const storage = useQuery({ queryKey: ["operations-storage"], queryFn: api.storageOverview, ...options, enabled: canViewOperations });
   const diagnostics = useQuery({ ...diagnosticsQuery, ...options });
   const securityLogFull = useQuery({ queryKey: ["operations-security-log-full"], queryFn: api.securityLogFull, ...options, enabled: canViewOperations });
   const notifications = useQuery({ queryKey: ["system-status-notifications"], queryFn: () => api.notificationWorkspace(new URLSearchParams()), ...options });
@@ -117,6 +121,7 @@ export function SystemStatusPage() {
     ({ ...agent, name: agent.name.trim() || names.get(agent.id) || "" })) };
   const domains = setup.data?.domains ?? [];
   const lastCheck = checkedAt(health?.checked_at_utc, timeZone);
+  const lastCheckFull = checkedAt(health?.checked_at_utc, timeZone, { withYear: true });
   const sources = statusSources(health, domains, timeZone);
   const hosts = statusSourceHosts(health, domains, sources, timeZone);
   const hostNameCounts = new Map<string, number>();
@@ -190,7 +195,7 @@ export function SystemStatusPage() {
     state: t("systemStatus.serverCertificateExpiry", { date: certificateExpiry }),
     checked: checkedAt(operations.data?.generated_at_utc, timeZone) });
   const admission = workers?.event_import_authorization_expiry;
-  const admissionExpiry = checkedAt(admission?.expires_at_utc, timeZone);
+  const admissionExpiry = checkedAt(admission?.expires_at_utc, timeZone, { withYear: true });
   if (admission && admissionExpiry) services.push({ id: "event-import-authorization", name: t("systemStatus.eventImportAuthorization"),
     state: t(admission.expired ? "systemStatus.eventImportAuthorizationExpired" : "systemStatus.eventImportAuthorizationExpires",
       { date: admissionExpiry }), checked: checkedAt(operations.data?.generated_at_utc, timeZone) });
@@ -279,7 +284,7 @@ export function SystemStatusPage() {
           ? <> · <span className="sli-ds-text-muted">{host.gpo.shortTime}</span></>
           : host.issues.find((issue) => issue.state !== host.state)?.state,
         facts: [
-          ...(lastCheck ? [{ label: t("systemStatus.lastCheck"), value: lastCheck }] : []),
+          ...(lastCheckFull ? [{ label: t("systemStatus.lastCheck"), value: lastCheckFull }] : []),
           { label: t("systemStatus.collection"), value: host.collections.join(", ") || t("systemStatus.notCollected") },
           ...(host.gpo ? host.currentModules.map((module) => ({
             label: module.label, value: <div>{t("systemStatus.source.receiving")} · <span>{module.time}</span></div>,
@@ -315,9 +320,9 @@ export function SystemStatusPage() {
         facts: [{ label: t("systemStatus.action"), value: t("systemStatus.securityLogAction") }],
       }))}/> : null}
     {agentIssues.length ? <StatusArea id="status-agents" title={t("agents.title")} nameLabel={t("systemStatus.computer")} rows={agentIssues}/> : null}
-    <StatusArea id="status-services" title={t("systemStatus.services")} pending={operations.isPending}
+    {canViewOperations ? <StatusArea id="status-services" title={t("systemStatus.services")} pending={operations.isPending}
       retry={operations.isError || !workers || workers.status === "unavailable" ? operations.refetch : undefined}
-      empty={t("systemStatus.noServices")} rows={services}/>
+      empty={t("systemStatus.noServices")} rows={services}/> : null}
     {auditChecks.length ? <StatusArea id="status-audit-checks" title={t("systemStatus.auditChecks")} nameLabel={t("systemStatus.computer")}
       rows={auditChecks.map((check) => ({ ...check, checked: lastCheck, state: check.check,
         action: <a className="sli-ds-button" href={check.href}>{check.action}</a>,

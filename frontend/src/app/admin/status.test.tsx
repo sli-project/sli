@@ -203,7 +203,7 @@ it.each(["en", "ru"] as const)("shows the server certificate expiry in one servi
   expect(within(row).getByText(t("systemStatus.serverCertificateExpiry", {
     date: formatDateTime(expiry, "UTC", { withTime: false }),
   }))).toBeTruthy();
-  expect(within(row).getByText(formatDateTime(checked, "UTC"))).toBeTruthy();
+  expect(within(row).getByText(formatDateTime(checked, "UTC", { withYear: false }))).toBeTruthy();
   expect(screen.getAllByText(name)).toHaveLength(1);
 });
 
@@ -903,4 +903,62 @@ it.each(["en", "ru"] as const)("shows stopped password detectors in the attack d
   await clients[clients.length - 1].invalidateQueries({ queryKey: ["operations-workers"] });
   expect(await row.findByText(t("systemStatus.service.running"))).toBeTruthy();
   expect(row.queryByText(new RegExp(t("systemStatus.passwordDetection.failed")))).toBeNull();
+});
+
+it("gates operations queries by canViewOperations and surfaces visible action links with unified dates", async () => {
+  setLocale("ru");
+  access.platform_owner = false;
+  access.subject.coarse_role = "viewer";
+  access.capabilities = [];
+  renderPage();
+
+  const firstRun = within(await screen.findByRole("table", { name: t("systemStatus.firstRun") }));
+  expect(firstRun.getByRole("link", { name: t("systemStatus.connect") }).getAttribute("href")).toBe("/app/agents");
+  expect(firstRun.getByRole("link", { name: t("systemStatus.configure") }).getAttribute("href")).toBe("/app/notifications");
+  expect(firstRun.queryByText(t("systemStatus.unchecked"))).toBeNull();
+  expect(firstRun.getAllByText("—").length).toBeGreaterThan(0);
+
+  // Clicking visible action link does not open the drawer.
+  const configureLink = firstRun.getByRole("link", { name: t("systemStatus.configure") });
+  configureLink.addEventListener("click", (event) => event.preventDefault(), { once: true });
+  fireEvent.click(configureLink);
+  expect(screen.queryByRole("dialog")).toBeNull();
+
+  // Operations endpoints were not called and no skeleton or failure banner rendered.
+  expect(api.operationsWorkers).not.toHaveBeenCalled();
+  expect(api.storageOverview).not.toHaveBeenCalled();
+  expect(api.securityLogFull).not.toHaveBeenCalled();
+  expect(screen.queryByRole("table", { name: t("systemStatus.services") })).toBeNull();
+  expect(screen.queryByRole("table", { name: t("operations.page.title") })).toBeNull();
+  expect(screen.queryByText(/Не загрузились/)).toBeNull();
+});
+
+it("shows unified compact dates and visible actions in first-run, agents and audit-checks tables", async () => {
+  setLocale("ru");
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent,
+    password_domain_required: true,
+    windows_audit: {
+      policy_revision: 1, reported_at: "2026-11-15T01:19:00Z", management_state: "disabled", command_line_enabled: null,
+      families: { domain_controller: { state: "missing", non_security_channels: [], required: [{
+        subcategory: "logon", guid: "0cce9215-69ae-11d9-bed3-505054503030", success: true, failure: true,
+        actual_success: true, actual_failure: false, detections: [1], domain_changes: false,
+      }] } },
+    },
+  }]));
+  renderPage();
+
+  const expectedDate = formatDateTime("2026-11-14T01:16:00Z", "UTC", { withYear: false });
+  const firstRun = within(await screen.findByRole("table", { name: t("systemStatus.firstRun") }));
+  expect(firstRun.getAllByText(expectedDate).length).toBeGreaterThan(0);
+  expect(firstRun.queryByText(formatDateTime("2026-11-14T01:16:00Z", "UTC"))).toBeNull();
+
+  const agentsTable = within(screen.getByRole("table", { name: t("agents.title") }));
+  expect(agentsTable.getByRole("link", { name: t("systemStatus.setPasswordDomain") }).getAttribute("href"))
+    .toBe(`/app/agents?agent_id=${agent.id}&configure=password-domain`);
+  expect(agentsTable.getByText(expectedDate)).toBeTruthy();
+
+  const checksTable = within(screen.getByRole("table", { name: t("systemStatus.auditChecks") }));
+  expect(checksTable.getByRole("link", { name: t("systemStatus.auditEnable", { name: agent.name }) }).getAttribute("href"))
+    .toBe(`/app/agents?agent_id=${agent.id}`);
+  expect(checksTable.getByText(expectedDate)).toBeTruthy();
 });

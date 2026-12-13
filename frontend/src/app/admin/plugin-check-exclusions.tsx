@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
-import { Button } from "../../design-system";
+import { Button, useOverlays } from "../../design-system";
 import { SearchMultiSelect, type SearchOption } from "../../design-system/SearchMultiSelect";
 import { t } from "../../i18n";
 import { selectedDomain } from "../domain-navigation";
@@ -27,6 +27,7 @@ export function PluginCheckExclusions({ label, value, disabled, fileAudit, maxIt
   label: string; value: Account[]; disabled: boolean; fileAudit: boolean; maxItems: number;
   onChange: (value: Account[]) => void;
 }) {
+  const { openModal, closeModal } = useOverlays();
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [needle, setNeedle] = useState("");
@@ -65,9 +66,14 @@ export function PluginCheckExclusions({ label, value, disabled, fileAudit, maxIt
         const name = labels.get(sid) ?? t("file-audit.settings.unknownAccount");
         return <Button className="sli-ds-chip" key={sid} disabled={disabled}
           aria-label={t("filters.remove", { label: name })} onClick={() => {
-            if (window.confirm(t("platformSettings.service_exceptions.confirm", { name }))) {
-              onChange(value.filter(account => sidOf(account) !== sid));
-            }
+            openModal({
+              title: t("studio.def.remove"),
+              body: <p>{t("platformSettings.service_exceptions.confirm", { name })}</p>,
+              footer: <>
+                <Button onClick={closeModal}>{t("agents.cancel")}</Button>
+                <Button variant="primary" data-danger onClick={() => { closeModal(); onChange(value.filter(account => sidOf(account) !== sid)); }}>{t("studio.def.remove")}</Button>
+              </>,
+            });
           }}>{name}<span aria-hidden="true">×</span></Button>;
       })}
       {selected.length > visibleLimit ? <span>{t("pluginPage.checks.more", { count: selected.length - visibleLimit })}</span> : null}

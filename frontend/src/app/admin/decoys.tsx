@@ -2,7 +2,7 @@ import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-q
 import { useState } from "react";
 import { api, ApiResponseError } from "../../api/client";
 import type { DecoyInput, DecoyLabel, DecoyTouch } from "../../api/decoy-types";
-import { Badge, Button, Callout, DataTable, DetailDrawer, FactList, StateView, formatDateTime, type TableColumn } from "../../design-system";
+import { Badge, Button, Callout, Checkbox, DataTable, DetailDrawer, FactList, Select, StateView, formatDateTime, type TableColumn } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
 import { useEffectiveAccess } from "../App";
 import { AccountWatch } from "../account-watch";
@@ -62,9 +62,9 @@ export function DecoyRegistry() {
       <Button onClick={() => setHistory({ id: row.id })}>{t("decoys.history")}</Button>
       {row.kind === "file" ? <Button onClick={() => setTouches(row)}>{t("decoys.touches")}</Button> : null}</> },
   ];
-  return <section id="decoys" className="sli-ds-filters">
+  return <section id="decoys" className="sli-ds-home-section">
     <h2 className="sli-ds-section-title">{t("decoys.title")}</h2><Callout>{t("decoys.description")}</Callout>
-    <Button disabled={!canRegister} onClick={() => setEditing("new")}>{t("decoys.register")}</Button>
+    <div><Button disabled={!canRegister} onClick={() => setEditing("new")}>{t("decoys.register")}</Button></div>
     {query.isLoading ? <StateView state="loading"/> : query.isError ? <StateView state={query.error instanceof ApiResponseError && query.error.status === 403 ? "denied" : "unavailable"} onRetry={() => void query.refetch()}/> : <>
       {!query.data?.pages[0].items.length ? <StateView state="empty"/> : null}
       <DataTable columns={columns} rows={query.data?.pages.flatMap((page) => page.items) ?? []} rowKey={(row) => row.id} caption={t("decoys.title")}
@@ -96,13 +96,14 @@ function DecoyEditor({ item, onClose, onSaved }: { item: DecoyLabel | null; onCl
     <Button onClick={onClose}>{t("decoys.cancel")}</Button><Button variant="primary" disabled={!valid || save.isPending} onClick={() => save.mutate()}>{t("decoys.save")}</Button>
   </>}>
     <Callout>{t("decoys.description")}</Callout>
-    <div className="sli-ds-field"><label htmlFor="decoy-kind">{t("decoys.kind")}</label><select id="decoy-kind" value={kind} disabled={save.isPending}
-      onChange={(event) => { setKind(event.target.value as typeof kind); setIdentity({}); }}><option value="account">{t("decoys.account")}</option><option value="file">{t("decoys.file")}</option></select></div>
+    <div className="sli-ds-field"><label htmlFor="decoy-kind">{t("decoys.kind")}</label><Select label={t("decoys.kind")} id="decoy-kind" value={kind} disabled={save.isPending}
+      onChange={(selectedValue) => { setKind(selectedValue as typeof kind); setIdentity({}); }}
+      options={[{ value: "account", label: t("decoys.account") }, { value: "file", label: t("decoys.file") }]}/></div>
     {keys.map((key) => <div className="sli-ds-field" key={key}><label htmlFor={`decoy-${key}`}>{t(`decoys.identity.${key}` as MessageKey)}</label>
       <input id={`decoy-${key}`} required disabled={save.isPending} value={identity[key] ?? ""} onChange={(event) => setIdentity({ ...identity, [key]: event.target.value })}/></div>)}
     <div className="sli-ds-field"><label htmlFor="decoy-owner">{t("decoys.owner")}</label><input id="decoy-owner" required maxLength={128} value={owner} disabled={save.isPending} onChange={(event) => setOwner(event.target.value)}/></div>
     <div className="sli-ds-field"><label htmlFor="decoy-reason">{t("decoys.reason")}</label><textarea id="decoy-reason" required maxLength={500} value={reason} disabled={save.isPending} onChange={(event) => setReason(event.target.value)}/></div>
-    <label><input type="checkbox" checked={active} disabled={save.isPending} onChange={(event) => setActive(event.target.checked)}/>{t("decoys.active")}</label>
+    <Checkbox checked={active} disabled={save.isPending} onChange={(event) => setActive(event.target.checked)}>{t("decoys.active")}</Checkbox>
     {save.isError ? <Callout tone="danger" role="alert">{errorText(save.error)}</Callout> : null}
   </DetailDrawer>;
 }

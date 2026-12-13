@@ -2,6 +2,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { OverlayProvider } from "../../design-system";
 import { localeRuntime, setLocale } from "../../i18n";
 import { AdminPage } from "./admin";
 
@@ -22,8 +23,8 @@ it.each(["ru", "en"] as const)("localizes builtin role descriptions, not custom 
     { id: "__proto__", label: "Future role", description: "Future description" },
   ] });
   client.setQueryData(["admin-api-keys"], { items: [] });
-  render(<QueryClientProvider client={client}><AdminPage/></QueryClientProvider>);
-  for (const text of locale === "en" ? ["InfoSec", "IT", "Administrator", "Investigations, events and InfoSec reports", "InfoSec and operational reports", "Full access and user management"] : ["ИБ", "ИТ", "Администратор", "Расследования, события и отчёты ИБ"]) {
+  render(<QueryClientProvider client={client}><OverlayProvider><AdminPage/></OverlayProvider></QueryClientProvider>);
+  for (const text of locale === "en" ? ["Observer", "Operator", "Administrator", "Investigations, events and InfoSec reports", "InfoSec and operational reports", "Full access and user management"] : ["Наблюдатель", "Оператор", "Администратор", "Расследования, события и отчёты ИБ"]) {
     expect(screen.getAllByText(text).length).toBeGreaterThan(0);
   }
   expect(screen.getAllByText("Собственная роль").length).toBeGreaterThan(0);

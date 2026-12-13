@@ -2,7 +2,7 @@ import { Select } from "../../design-system/Select";
 import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiResponseError, type AuthUserInventory, type V4AccessAuditItem } from "../../api/client";
-import { Button, Checkbox, DataTable, DetailDrawer, FactList, PageHeader, StateView, Tabs, TabList, TabPanel, type TableColumn } from "../../design-system";
+import { Button, Checkbox, DataTable, DetailDrawer, FactList, PageHeader, StateView, Tabs, TabList, TabPanel, useOverlays, type TableColumn } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { EMPTY_VALUE } from "../../shared/format";
@@ -53,6 +53,21 @@ const pluginLabels: Record<string, MessageKey> = {
   "sli.workstations": "agents.moduleWorkstations",
 };
 
+const familyLabels: Record<string, MessageKey> = {
+  logons: "agents.family.logons",
+  processes: "agents.family.processes",
+  usb: "agents.family.usb",
+  local_admins: "agents.family.local_admins",
+  protection: "agents.family.protection",
+};
+
+function auditOutcomeLabel(outcome?: string | null): string {
+  if (outcome === "ok") return t("access.center.outcome.ok");
+  if (outcome === "denied") return t("access.center.effect.denied");
+  if (outcome === "failed" || outcome === "failure" || outcome === "error") return t("operations.actions.sectionStatusFailed");
+  return outcome || EMPTY_VALUE;
+}
+
 function channelName(value: unknown) {
   return value === "telegram" || value === "smtp" ? t(`reports.v2.notifications.channels.columns.kind.labels.${value}`) : null;
 }
@@ -71,8 +86,15 @@ function settingValue(setting: string, value: unknown, username: (id: number) =>
   if (Array.isArray(value)) return value.filter((item) => Number.isFinite(item)).join(", ") || EMPTY_VALUE;
   if (typeof value !== "object") return EMPTY_VALUE;
   const fields = value as Record<string, unknown>;
-  if (setting === "channels" || setting === "families") {
+  if (setting === "channels") {
     return Object.keys(fields).filter((key) => fields[key] === true).join(", ").slice(0, 253) || EMPTY_VALUE;
+  }
+  if (setting === "families") {
+    return Object.keys(fields)
+      .filter((key) => fields[key] === true)
+      .map((key) => (Object.hasOwn(familyLabels, key) ? t(familyLabels[key]) : key))
+      .join(", ")
+      .slice(0, 253) || EMPTY_VALUE;
   }
   if (setting === "rate_limits") return Object.entries(fields).filter(([id, limit]) => /^\d+$/.test(id) && Number.isFinite(limit))
     .map(([id, limit]) => `${id} = ${limit}`).join(", ").slice(0, 253) || EMPTY_VALUE;
@@ -116,6 +138,7 @@ export function AccessUsersContent() {
   const [collapse, setCollapse] = useState(true);
   const audit = useQuery({ queryKey: ["v4", "access-audit", collapse], queryFn: () => api.v4AccessJournal(collapse), enabled: canManage && tab === "audit" });
   const client = useQueryClient();
+  const { openModal, closeModal } = useOverlays();
   const { timeZone } = useTimeZone();
   const reportTitle = useReportTitles();
   const [editor, setEditor] = useState<Editor | null>(null);
@@ -136,11 +159,21 @@ export function AccessUsersContent() {
   });
   const title = t("access.people.title");
   if (bootstrap.isLoading) return <section className="sli-ds-report"><PageHeader title={title}/><StateView state="loading" skeleton="table"/></section>;
+  if (bootstrap.isError || !bootstrap.data) return <section className="sli-ds-report"><PageHeader title={title}/><StateView state="unavailable" detail={t("access.people.error.users")} onRetry={() => void bootstrap.refetch()}/></section>;
   if (!canManage) return <section className="sli-ds-report"><PageHeader title={title}/><StateView state="denied" detail={t("access.admin.error.denied")}/></section>;
 
   const openEditor = (next: Editor) => { toggle.reset(); setEditor(next); };
   const toggleUser = (user: User) => {
-    if (window.confirm(t("access.admin.confirm.toggleUser", { action: user.is_active ? t("access.admin.action.disable") : t("access.admin.action.enable"), username: user.username }))) toggle.mutate(user);
+    const disabling = user.is_active;
+    const actionLabel = t(disabling ? "access.admin.action.disable" : "access.admin.action.enable");
+    openModal({
+      title: actionLabel,
+      body: <p>{t("access.admin.confirm.toggleUser", { action: actionLabel, username: user.username })}</p>,
+      footer: <>
+        <Button onClick={closeModal}>{t("access.admin.button.cancel")}</Button>
+        <Button variant="primary" data-danger={disabling || undefined} onClick={() => { closeModal(); toggle.mutate(user); }}>{actionLabel}</Button>
+      </>,
+    });
   };
   const users = filterAccounts(inventory.data?.items ?? [], "people");
   const username = (id?: number | null) => inventory.data?.items.find(user => user.id === id)?.username ?? EMPTY_VALUE;
@@ -222,7 +255,7 @@ export function AccessUsersContent() {
         { label: t("access.people.audit.object"), value: auditTarget(selected) },
         ...settingFacts(selected, username),
         { label: t("access.center.audit.basis"), value: selected.reason?.trim() ? auditReasonLabel(selected.reason) : EMPTY_VALUE },
-        { label: t("access.center.col.outcome"), value: selected.outcome === "ok" ? t("access.center.outcome.ok") : selected.outcome || EMPTY_VALUE },
+        { label: t("access.center.col.outcome"), value: auditOutcomeLabel(selected.outcome) },
       ]}/>
       {auditItem.occurrences?.length ? <DataTable localPagination rows={auditItem.occurrences} rowKey={(item) => String(item.id)}
         caption={t("journal.records")} columns={[
@@ -230,11 +263,6 @@ export function AccessUsersContent() {
             {formatDateTime(item.created_at, timeZone)}
           </Button> },
         ]}/> : null}
-      <FactList facts={[
-        { label: t("access.people.audit.actorId"), value: selected.actor_id },
-        { label: t("access.audit.targetKey"), value: selected.target_key },
-        { label: t("access.people.audit.subjectId"), value: selected.subject_id },
-      ]}/>
     </DetailDrawer> : null}
   </section>;
 }
@@ -244,6 +272,7 @@ function UserDrawer({ editor, onClose, onSaved, onEdit, onToggle, toggling, stat
   onToggle: (user: User) => void; toggling: boolean; statusError: boolean;
 }) {
   const { timeZone } = useTimeZone();
+  const { openModal, closeModal } = useOverlays();
   const user = editor.mode === "create" ? undefined : editor.user;
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -263,7 +292,16 @@ function UserDrawer({ editor, onClose, onSaved, onEdit, onToggle, toggling, stat
     if (pending) return;
     if (editor.mode === "create") create.mutate({ username: username.trim(), password, role });
     if (editor.mode === "role") changeRole.mutate(role);
-    if (editor.mode === "password" && window.confirm(t("access.admin.confirm.resetPassword", { username: user!.username }))) reset.mutate(password);
+    if (editor.mode === "password") {
+      openModal({
+        title: t("access.admin.action.resetPassword"),
+        body: <p>{t("access.admin.confirm.resetPassword", { username: user!.username })}</p>,
+        footer: <>
+          <Button onClick={closeModal}>{t("access.admin.button.cancel")}</Button>
+          <Button variant="primary" data-danger onClick={() => { closeModal(); reset.mutate(password); }}>{t("access.admin.button.confirmReset")}</Button>
+        </>,
+      });
+    }
   };
   const copy = async () => {
     try { await navigator.clipboard.writeText(createdPassword!); setCopyState("copied"); }

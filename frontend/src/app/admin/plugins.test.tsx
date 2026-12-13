@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ApiResponseError, type PluginState } from "../../api/client";
+import { OverlayProvider } from "../../design-system";
 
 const mocks = vi.hoisted(() => ({ list: vi.fn(), change: vi.fn(), reportData: vi.fn() }));
 vi.mock("../../api/client", async (importOriginal) => {
@@ -35,7 +36,7 @@ function mount(content = <PluginsPage/>) {
     routeTree: createRootRoute({ component: () => content }),
     history: createMemoryHistory(),
   });
-  return render(<QueryClientProvider client={client}><RouterProvider router={router}/></QueryClientProvider>);
+  return render(<QueryClientProvider client={client}><OverlayProvider><RouterProvider router={router}/></OverlayProvider></QueryClientProvider>);
 }
 beforeEach(() => { vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined); });
 afterEach(() => {

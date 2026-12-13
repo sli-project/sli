@@ -10,6 +10,7 @@ vi.mock("../App", () => ({ useEffectiveAccess: () => state.access, useTimeZone: 
 
 import { AccessCenterPage } from "./access";
 import { api } from "../../api/client";
+import { OverlayProvider } from "../../design-system";
 import { localeRuntime, setLocale, t } from "../../i18n";
 
 const people = [
@@ -23,7 +24,7 @@ const mutations = () => state.fetch.mock.calls.filter(([, init]) => init?.method
 
 function mount() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  const view = render(<QueryClientProvider client={client}><AccessCenterPage/></QueryClientProvider>);
+  const view = render(<QueryClientProvider client={client}><OverlayProvider><AccessCenterPage/></OverlayProvider></QueryClientProvider>);
   return { ...view, client };
 }
 
@@ -165,44 +166,58 @@ it("places a rejected password's error at its field and does not offer to copy i
   expect(within(dialog).queryByRole("button", { name: "Скопировать" })).toBeNull();
 });
 
-it("confirms disabling by name, respects cancellation and enables a disabled user", async () => {
-  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+it("confirms disabling by name in a product modal, respects cancellation and enables a disabled user", async () => {
+  const confirmSpy = vi.spyOn(window, "confirm");
   const user = userEvent.setup();
   mount();
   const row = (await screen.findByText("synthetic.admin")).closest("tr")!;
   await user.click(row);
-  const dialog = screen.getByRole("dialog");
-  await user.click(within(dialog).getByRole("button", { name: "Отключить" }));
-  expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining("synthetic.admin"));
+  const drawer = screen.getByRole("dialog", { name: "synthetic.admin" });
+  await user.click(within(drawer).getByRole("button", { name: "Отключить" }));
+  const confirmModal = screen.getAllByRole("dialog").at(-1)!;
+  expect(confirmModal.textContent).toContain("synthetic.admin");
+  const dangerConfirm = within(confirmModal).getByRole("button", { name: "Отключить" });
+  expect(dangerConfirm.hasAttribute("data-danger")).toBe(true);
+  await user.click(within(confirmModal).getByRole("button", { name: t("access.admin.button.cancel") }));
   expect(mutations()).toHaveLength(0);
-  confirm.mockReturnValue(true);
-  await user.click(within(dialog).getByRole("button", { name: "Отключить" }));
+  await user.click(within(drawer).getByRole("button", { name: "Отключить" }));
+  await user.click(within(screen.getAllByRole("dialog").at(-1)!).getByRole("button", { name: "Отключить" }));
   await waitFor(() => expect(mutations()).toHaveLength(1));
   const disabled = screen.getByText("synthetic.viewer").closest("tr")!;
-  await user.click(within(dialog).getByRole("button", { name: t("drawer.close") }));
+  await user.click(within(drawer).getByRole("button", { name: t("drawer.close") }));
   await user.click(disabled);
-  const disabledDialog = screen.getByRole("dialog");
-  expect((within(disabledDialog).getByRole("button", { name: "Сбросить пароль" }) as HTMLButtonElement).disabled).toBe(true);
-  await user.click(within(disabledDialog).getByRole("button", { name: "Включить" }));
+  const disabledDrawer = screen.getByRole("dialog", { name: "synthetic.viewer" });
+  expect((within(disabledDrawer).getByRole("button", { name: "Сбросить пароль" }) as HTMLButtonElement).disabled).toBe(true);
+  await user.click(within(disabledDrawer).getByRole("button", { name: "Включить" }));
+  const enableModal = screen.getAllByRole("dialog").at(-1)!;
+  expect(within(enableModal).getByRole("button", { name: "Включить" }).hasAttribute("data-danger")).toBe(false);
+  await user.click(within(enableModal).getByRole("button", { name: "Включить" }));
   await waitFor(() => expect(mutations()).toHaveLength(2));
   expect(mutations().map(([url, init]) => [url, JSON.parse(init.body)])).toEqual([
     ["/api/auth/users/1", { is_active: false }], ["/api/auth/users/3", { is_active: true }],
   ]);
+  expect(confirmSpy).not.toHaveBeenCalled();
 });
 
-it("resets the selected user's password through the existing endpoint", async () => {
-  vi.spyOn(window, "confirm").mockReturnValue(true);
+it("resets the selected user's password through the existing endpoint after modal confirmation", async () => {
+  const confirmSpy = vi.spyOn(window, "confirm");
   const user = userEvent.setup();
   mount();
   const row = (await screen.findByText("synthetic.admin")).closest("tr")!;
   await user.click(row);
   await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Сбросить пароль" }));
-  const dialog = screen.getByRole("dialog");
-  await user.type(within(dialog).getByLabelText("Новый пароль"), "Synthetic-reset-only-69");
-  await user.click(within(dialog).getByRole("button", { name: "Сохранить" }));
-  await within(dialog).findByRole("status");
+  const drawer = screen.getByRole("dialog", { name: t("access.admin.action.resetPassword") });
+  await user.type(within(drawer).getByLabelText("Новый пароль"), "Synthetic-reset-only-69");
+  await user.click(within(drawer).getByRole("button", { name: "Сохранить" }));
+  const confirmModal = screen.getAllByRole("dialog").at(-1)!;
+  expect(confirmModal.textContent).toContain("synthetic.admin");
+  const confirmBtn = within(confirmModal).getByRole("button", { name: t("access.admin.button.confirmReset") });
+  expect(confirmBtn.hasAttribute("data-danger")).toBe(true);
+  await user.click(confirmBtn);
+  await within(drawer).findByRole("status");
   expect(mutations().map(([url, init]) => [url, JSON.parse(init.body)])).toEqual([["/api/auth/users/1/password", { password: "Synthetic-reset-only-69" }]]);
-  expect((within(dialog).getByLabelText("Новый пароль") as HTMLInputElement).value).toBe("");
+  expect((within(drawer).getByLabelText("Новый пароль") as HTMLInputElement).value).toBe("");
+  expect(confirmSpy).not.toHaveBeenCalled();
 });
 
 it.each(["ru", "en"] as const)("keeps all returned audit rows, translates known actions and shows an unknown action's code in %s", async locale => {
@@ -231,6 +246,13 @@ it.each(["viewer", "operator", "failed", "pending"])("does not request the user 
   if (role !== "pending") await waitFor(() => expect(client.isFetching()).toBe(0));
   expect(state.fetch.mock.calls.some(([url]) => url === "/api/auth/users")).toBe(false);
   expect(screen.queryByRole("button", { name: "Добавить пользователя" })).toBeNull();
+  if (role === "failed") {
+    expect(screen.getByRole("alert").getAttribute("data-state")).toBe("unavailable");
+    expect(screen.queryByText(t("state.denied.title"))).toBeNull();
+    state.bootstrap.mockResolvedValueOnce({ effective_role: "admin" });
+    fireEvent.click(screen.getByRole("button", { name: t("state.retry") }));
+    expect(await screen.findByText("synthetic.admin")).toBeTruthy();
+  }
 });
 
 it("does not attribute an API key's action to a person with the same numeric identifier", async () => {
@@ -299,4 +321,30 @@ it("opens user facts and actions using the row keyboard action", async () => {
   expect(within(dialog).getByText("Последний вход").nextElementSibling?.textContent).toBe("13.11.2026, 12:00");
   expect(within(dialog).getByRole("button", { name: "Сбросить пароль" })).toBeTruthy();
   expect(within(dialog).queryByText("Идентификатор пользователя")).toBeNull();
+});
+
+it("localizes audit outcome and event families and omits raw internal IDs", async () => {
+  const original = state.fetch.getMockImplementation()!;
+  state.fetch.mockImplementation((url: string, init?: RequestInit) => url.startsWith("/api/v1/access/audit?")
+    ? response({ items: [
+      { ...audit[0], id: 91, actor_id: 1, subject_id: 2, outcome: "denied", action: "agent_collection_update",
+        target_type: "agent", target_key: "fixture-agent",
+        details_json: { object_name: "ws01", changes: [{ setting: "families", previous: { logons: true }, value: { logons: true, processes: true, usb: true } }] } },
+      { ...audit[0], id: 92, outcome: "failed" },
+    ] })
+    : original(url, init));
+  const user = userEvent.setup();
+  mount();
+  await user.click(await screen.findByRole("tab", { name: t("access.people.audit.title") }));
+  const row = await screen.findByText(/Входы и выходы, Процессы, USB/);
+  expect(row.textContent).not.toContain("logons");
+  await user.click(row.closest("tr")!);
+  const dialog = screen.getByRole("dialog");
+  expect(within(dialog).getByText(t("access.center.effect.denied"))).toBeTruthy();
+  expect(within(dialog).queryByText(t("access.people.audit.actorId"))).toBeNull();
+  expect(within(dialog).queryByText(t("access.people.audit.subjectId"))).toBeNull();
+  expect(within(dialog).queryByText(t("access.audit.targetKey"))).toBeNull();
+  await user.click(within(dialog).getByRole("button", { name: t("drawer.close") }));
+  await user.click(screen.getByText(t("access.audit.actions.platform_setting_update")).closest("tr")!);
+  expect(within(screen.getByRole("dialog")).getByText(t("operations.actions.sectionStatusFailed"))).toBeTruthy();
 });

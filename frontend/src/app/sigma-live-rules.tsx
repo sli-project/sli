@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../api/client";
 import type { SigmaLiveRule } from "../api/sigma-types";
-import { Button, DataTable, DetailDrawer, FactList, SeverityBadge, StateView, type TableColumn } from "../design-system";
+import { Button, DataTable, DetailDrawer, FactList, SeverityBadge, StateView, useOverlays, type TableColumn } from "../design-system";
 import { Checkbox } from "../design-system/Checkbox";
 import { t, type MessageKey } from "../i18n";
 
@@ -27,6 +27,7 @@ const ruleTitle = (row: SigmaLiveRule) => Object.hasOwn(ruleTitleKeys, row.rule_
 
 export function SigmaLiveRules() {
   const [selectedRuleId, setSelectedRuleId] = useState<string>();
+  const { openModal, closeModal } = useOverlays();
   const client = useQueryClient();
   const rules = useQuery({ queryKey, queryFn: api.sigmaLiveRules, retry: false });
   const change = useMutation({
@@ -47,8 +48,21 @@ export function SigmaLiveRules() {
   const columns: TableColumn<SigmaLiveRule>[] = [
     { key: "rule", label: t("security.sigma.live.rule"), render: (row) => <>
       <Checkbox role="switch" aria-label={t("security.sigma.live.toggle", { rule: ruleTitle(row) })} checked={row.enabled} disabled={change.isPending}
+        onClick={(event) => event.stopPropagation()}
         onChange={() => {
-          if (!row.enabled || window.confirm(t("pluginPage.confirmDisable", { name: ruleTitle(row) }))) change.mutate(row);
+          if (!row.enabled) {
+            change.mutate(row);
+            return;
+          }
+          const name = ruleTitle(row);
+          openModal({
+            title: t("plugins.disable"),
+            body: <p>{t("pluginPage.confirmDisable", { name })}</p>,
+            footer: <>
+              <Button onClick={closeModal}>{t("agents.cancel")}</Button>
+              <Button variant="primary" data-danger onClick={() => { closeModal(); change.mutate(row); }}>{t("plugins.disable")}</Button>
+            </>,
+          });
         }}/>
       <Button variant="ghost" onClick={() => setSelectedRuleId(row.rule_id)}>{ruleTitle(row)}</Button>
       {change.isError && change.variables?.rule_id === row.rule_id

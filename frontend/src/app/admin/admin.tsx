@@ -3,7 +3,7 @@ import { EMPTY_VALUE } from "../../shared/format";
 import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type ApiKeyInventoryItem, type AuthUserInventory } from "../../api/client";
-import { DataTable, PageHeader, StateView, type TableColumn } from "../../design-system";
+import { Button, DataTable, PageHeader, StateView, useOverlays, type TableColumn } from "../../design-system";
 import { formatDateTime } from "../../shared/date-time";
 import { useTimeZone } from "../App";
 import { bootstrapEffectiveRole } from "../access-control";
@@ -16,14 +16,15 @@ type UserRow = AuthUserInventory["items"][number];
 // These three role IDs and descriptions are the built-in /api/auth/users contract.
 // Unknown role metadata is source data, not a translation guess.
 const ROLE_MESSAGES: Record<string, { label: MessageKey; description: MessageKey }> = {
-  viewer: { label: "access.admin.roles.viewer.label", description: "access.admin.roles.viewer.description" },
-  operator: { label: "access.admin.roles.operator.label", description: "access.admin.roles.operator.description" },
+  viewer: { label: "access.people.role.viewer", description: "access.admin.roles.viewer.description" },
+  operator: { label: "access.people.role.operator", description: "access.admin.roles.operator.description" },
   admin: { label: "access.admin.roles.admin.label", description: "access.admin.roles.admin.description" },
 };
 
 /** Пользователи, роли и ключи API; только роль «Администратор», сервер проверяет повторно. */
 export function AdminPage() {
   const { timeZone } = useTimeZone();
+  const { openModal, closeModal } = useOverlays();
   const queryClient = useQueryClient();
   const bootstrap = useQuery({ queryKey: ["bootstrap"], queryFn: api.bootstrap, staleTime: 60_000 });
   const canManage = bootstrapEffectiveRole(bootstrap.data) === "admin";
@@ -50,6 +51,7 @@ export function AdminPage() {
 
   const title = t("access.admin.title");
   if (bootstrap.isLoading) return <section className="sli-ds-report"><PageHeader title={title}/><StateView state="loading"/></section>;
+  if (bootstrap.isError || !bootstrap.data) return <section className="sli-ds-report"><PageHeader title={title}/><StateView state="unavailable" detail={t("access.admin.error.unavailable")} onRetry={() => void bootstrap.refetch()}/></section>;
   if (!canManage) return <section className="sli-ds-report"><PageHeader title={title}/><StateView state="denied" detail={t("access.admin.error.denied")}/></section>;
   if (inventory.isLoading) return <section className="sli-ds-report"><PageHeader title={title}/><StateView state="loading"/></section>;
   if (inventory.isError || !inventory.data) return <section className="sli-ds-report"><PageHeader title={title}/><StateView state="unavailable" detail={t("access.admin.error.unavailable")} onRetry={() => void inventory.refetch()}/></section>;
@@ -57,19 +59,47 @@ export function AdminPage() {
   const roles = inventory.data.roles.map((role) => Object.hasOwn(ROLE_MESSAGES, role.id)
     ? { ...role, label: t(ROLE_MESSAGES[role.id].label), description: t(ROLE_MESSAGES[role.id].description) }
     : role);
+  const roleLabel = (roleId: string) => roles.find((item) => item.id === roleId)?.label ?? roleId;
+  const confirmAction = (modalTitle: string, message: string, confirmLabel: string, onConfirm: () => void, danger = false) => {
+    openModal({
+      title: modalTitle,
+      body: <p>{message}</p>,
+      footer: <>
+        <Button onClick={closeModal}>{t("access.admin.button.cancel")}</Button>
+        <Button variant="primary" data-danger={danger || undefined} onClick={() => { closeModal(); onConfirm(); }}>{confirmLabel}</Button>
+      </>,
+    });
+  };
   const visibleUsers = filterAccounts(inventory.data.items, accountFilter);
   const roleOptions = roles.map((item) => ({ value: item.id, label: item.label }));
   const submitUser = (event: FormEvent) => {
     event.preventDefault();
-    if (window.confirm(t("access.admin.confirm.createUser", { username: username.trim(), role }))) createUser.mutate({ username: username.trim(), password, role });
+    confirmAction(
+      t("access.admin.section.newUser"),
+      t("access.admin.confirm.createUser", { username: username.trim(), role: roleLabel(role) }),
+      t("access.admin.button.create"),
+      () => createUser.mutate({ username: username.trim(), password, role }),
+    );
   };
   const submitReset = (event: FormEvent) => {
     event.preventDefault();
-    if (resetUser && window.confirm(t("access.admin.confirm.resetPassword", { username: resetUser.username }))) passwordReset.mutate({ id: resetUser.id, password: resetPassword });
+    if (!resetUser) return;
+    confirmAction(
+      t("access.admin.action.resetPassword"),
+      t("access.admin.confirm.resetPassword", { username: resetUser.username }),
+      t("access.admin.button.confirmReset"),
+      () => passwordReset.mutate({ id: resetUser.id, password: resetPassword }),
+      true,
+    );
   };
   const submitKey = (event: FormEvent) => {
     event.preventDefault();
-    if (window.confirm(t("access.admin.confirm.createKey", { label: keyLabel.trim(), role: keyRole }))) createApiKey.mutate({ label: keyLabel.trim(), role: keyRole });
+    confirmAction(
+      t("access.admin.button.createKey"),
+      t("access.admin.confirm.createKey", { label: keyLabel.trim(), role: roleLabel(keyRole) }),
+      t("access.admin.button.createKey"),
+      () => createApiKey.mutate({ label: keyLabel.trim(), role: keyRole }),
+    );
   };
   const keyActive = (key: ApiKeyInventoryItem) => key.is_active && !key.revoked_at;
 
@@ -77,12 +107,24 @@ export function AdminPage() {
     { key: "username", label: t("access.admin.users.col.username") },
     { key: "role", label: t("access.admin.users.col.role"), render: (user) => <Select label={t("access.admin.users.aria.role", { username: user.username })} value={user.role} onChange={(selectedValue) => {
       const nextRole = selectedValue;
-      if (window.confirm(t("access.admin.confirm.changeRole", { username: user.username, role: nextRole }))) updateUser.mutate({ id: user.id, body: { role: nextRole } });
+      confirmAction(
+        t("access.people.changeRole"),
+        t("access.admin.confirm.changeRole", { username: user.username, role: roleLabel(nextRole) }),
+        t("access.people.save"),
+        () => updateUser.mutate({ id: user.id, body: { role: nextRole } }),
+      );
     }}
       options={roleOptions}/> },
     { key: "is_active", label: t("access.admin.users.col.status"), render: (user) => <button type="button" className="sli-ds-button" disabled={updateUser.isPending} onClick={() => {
       const active = !user.is_active;
-      if (window.confirm(t("access.admin.confirm.toggleUser", { action: active ? t("access.admin.action.enable") : t("access.admin.action.disable"), username: user.username }))) updateUser.mutate({ id: user.id, body: { is_active: active } });
+      const actionLabel = t(active ? "access.admin.action.enable" : "access.admin.action.disable");
+      confirmAction(
+        actionLabel,
+        t("access.admin.confirm.toggleUser", { action: actionLabel, username: user.username }),
+        actionLabel,
+        () => updateUser.mutate({ id: user.id, body: { is_active: active } }),
+        !active,
+      );
     }}>{user.is_active ? t("access.admin.status.active") : t("access.admin.status.disabled")}</button> },
     { key: "last_login_at", label: t("access.admin.users.col.lastLogin"), render: (user) => (formatDateTime(user.last_login_at, timeZone)) },
     { key: "reset", label: t("access.admin.users.col.actions"), render: (user) => <button type="button" className="sli-ds-button" disabled={!user.is_active || passwordReset.isPending} onClick={() => { setResetPassword(""); setResetUser({ id: user.id, username: user.username }); }}>{t("access.admin.action.resetPassword")}</button> },
@@ -90,13 +132,19 @@ export function AdminPage() {
   const keyColumns: TableColumn<ApiKeyInventoryItem>[] = [
     { key: "label", label: t("access.admin.keys.col.label") },
     { key: "key_prefix", label: t("access.admin.keys.col.prefix"), render: (key) => <code>{key.key_prefix}…</code> },
-    { key: "role", label: t("access.admin.keys.col.role"), render: (key) => roles.find((item) => item.id === key.role)?.label ?? key.role },
+    { key: "role", label: t("access.admin.keys.col.role"), render: (key) => roleLabel(key.role) },
     { key: "created_at", label: t("access.admin.keys.col.created"), render: (key) => (formatDateTime(key.created_at, timeZone)) },
     { key: "last_used_at", label: t("access.admin.keys.col.lastUsed"), render: (key) => (key.last_used_at ? formatDateTime(key.last_used_at, timeZone) : t("access.admin.keys.notUsed")) },
     { key: "status", label: t("access.admin.users.col.status"), render: (key) => <Badge tone={keyActive(key) ? "success" : "danger"}>{keyActive(key) ? t("access.admin.status.active") : t("access.admin.status.revoked")}</Badge> },
     { key: "revoke", label: t("access.admin.keys.col.action"), render: (key) => (keyActive(key)
       ? <button type="button" className="sli-ds-button" disabled={revokeApiKey.isPending} onClick={() => {
-        if (window.confirm(t("access.admin.confirm.revokeKey", { label: key.label, prefix: key.key_prefix ?? "" }))) revokeApiKey.mutate(key.id);
+        confirmAction(
+          t("access.admin.action.revoke"),
+          t("access.admin.confirm.revokeKey", { label: key.label, prefix: key.key_prefix ?? "" }),
+          t("access.admin.action.revoke"),
+          () => revokeApiKey.mutate(key.id),
+          true,
+        );
       }}>{t("access.admin.action.revoke")}</button> : EMPTY_VALUE) },
   ];
 

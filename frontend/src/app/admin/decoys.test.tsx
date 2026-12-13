@@ -2,6 +2,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { chooseOption } from "../../../tests/select-option";
 import type { DecoyLabel } from "../../api/decoy-types";
 import { ApiResponseError } from "../../api/client";
 import { OverlayProvider } from "../../design-system";
@@ -48,6 +49,7 @@ it.each(["ru", "en"] as const)("shows both objects, owners, reasons and honest a
   expect(screen.getByText(t("decoys.readiness.authentication_audit_unverified"))).toBeTruthy();
   expect(screen.queryByText(t("decoys.ready"))).toBeNull();
   expect(screen.getByText(t("decoys.description"))).toBeTruthy();
+  expect(document.getElementById("decoys")?.className).not.toContain("sli-ds-filters");
 });
 
 it.each(["account", "file"] as const)("registers an existing %s with a reason and exact identity", async (kind) => {
@@ -55,7 +57,7 @@ it.each(["account", "file"] as const)("registers an existing %s with a reason an
   await screen.findByText(account.reason);
   fireEvent.click(screen.getByRole("button", { name: t("decoys.register") }));
   const drawer = within(screen.getByRole("dialog"));
-  fireEvent.change(drawer.getByLabelText(t("decoys.kind")), { target: { value: kind } });
+  await chooseOption(drawer.getByLabelText(t("decoys.kind"), { selector: "button" }), kind);
   const selected = kind === "account" ? account : file;
   for (const [key, value] of Object.entries(selected.identity)) {
     fireEvent.change(drawer.getByLabelText(t(`decoys.identity.${key}` as keyof typeof ru)), { target: { value: String(value) } });

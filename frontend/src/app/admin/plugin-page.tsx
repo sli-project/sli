@@ -2,7 +2,7 @@ import { Switch } from "../../design-system/Switch";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { api, ApiResponseError, type PluginState } from "../../api/client";
-import { Button, DataTable, PageHeader, Tabs, TabList, TabPanel } from "../../design-system";
+import { Button, DataTable, PageHeader, Tabs, TabList, TabPanel, useOverlays } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
 import { EMPTY_VALUE } from "../../shared/format";
 import { useEffectiveAccess, useTimeZone } from "../App";
@@ -34,6 +34,7 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
   const tab = requestedTab === "settings" || requestedTab === "rules" ? "checks" : requestedTab;
   const focusSetting = tab === "checks" ? search.get("setting") ?? undefined : undefined;
   const client = useQueryClient();
+  const { openModal, closeModal } = useOverlays();
   const { timeZone } = useTimeZone();
   const plugins = useQuery({ queryKey: ["plugins"], queryFn: api.plugins, refetchInterval: 5_000 });
   const item = plugins.isError ? undefined : plugins.data?.items.find((plugin) => plugin.plugin_id === pluginId);
@@ -90,7 +91,18 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
       actions={item && !outsideBeta ? <Switch label={toggleLabel}
         checked={item.enabled} disabled={!plugins.data?.can_manage || !canEdit || change.isPending || !item.installed || (!item.enabled && (!item.configured || item.component_runtime !== "stopped"))}
         onChange={enabled => {
-          if (enabled || window.confirm(t("pluginPage.confirmDisable", { name: title }))) change.mutate({ item, enabled });
+          if (enabled) {
+            change.mutate({ item, enabled });
+            return;
+          }
+          openModal({
+            title: t("plugins.confirmDisable", { name: title }),
+            body: <p>{item.plugin_id === "sli.ad" ? t("plugins.disableAdImpact") : t("plugins.disableImpact", { name: title })}</p>,
+            footer: <>
+              <Button onClick={closeModal}>{t("agents.cancel")}</Button>
+              <Button variant="primary" data-danger onClick={() => { closeModal(); change.mutate({ item, enabled: false }); }}>{t("plugins.disable")}</Button>
+            </>,
+          });
         }}>{radiusPlugin || checkModule ? item.enabled || radiusPlugin ? toggleLabel : t("pluginPage.checks.moduleDisabled") : null}</Switch> : undefined}/>
     <PluginReadState loading={plugins.isLoading} error={plugins.error} retry={() => void plugins.refetch()}/>
     {plugins.data && !plugins.isError && !item && !outsideBeta ? <p role="status">{t("plugins.error.notFound")}</p> : null}
