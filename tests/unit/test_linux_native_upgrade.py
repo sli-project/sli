@@ -757,11 +757,20 @@ def test_apt_commits_when_verified_candidate_exits_abnormally_during_planned_sto
 
 def test_blocked_apt_setup_has_reason_and_returns_old_services(activation, monkeypatch):
     import signal
-    from deploy.linux import operation_wait
     a = activation
-    monkeypatch.setattr(install, 'setup_watch', lambda: operation_wait.Watch(
-        'migration_setup', minimum=0, stall=0.02, native=True))
-    monkeypatch.setattr(upgrade, 'configure_candidate', lambda *args: signal.pause())
+    # Slow journal writes can otherwise expire the watch before activation.
+    # Advance only the watchdog clock, keeping the real SIGALRM and cleanup.
+    elapsed = 0.0
+    monkeypatch.setattr(operation_wait, 'time', SimpleNamespace(monotonic=lambda: elapsed))
+    watch = operation_wait.Watch('migration_setup', minimum=0, stall=0.02, native=True)
+    monkeypatch.setattr(install, 'setup_watch', lambda: watch)
+
+    def blocked_setup(*args):
+        nonlocal elapsed
+        elapsed = watch.stall
+        signal.pause()
+
+    monkeypatch.setattr(upgrade, 'configure_candidate', blocked_setup)
     with pytest.raises(operation_wait.OperationTimeout):
         upgrade.configure_package('new', '2.0-1~deb13')
     result = json.loads((a.operation.path / 'result.json').read_text())
