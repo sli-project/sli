@@ -100,7 +100,7 @@ it.each(["unavailable", "viewer"] as const)("does not show the Home action when 
     ...emptySetup.agent_collection!, state: "unavailable", has_domain_controller_agent: undefined,
   } });
   showEmptySourceReport("security.problems", { startScreen: true });
-  await screen.findByText(t("problems.queue.empty"));
+  await screen.findByText(t("problems.queue.noOpen"));
   expect(screen.queryByRole("link", { name: t("agents.addComputer") })).toBeNull();
 });
 
