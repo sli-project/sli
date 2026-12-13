@@ -7,10 +7,18 @@ namespace Sli.Server.Agents.Control;
 
 public sealed class AgentPolicyService(IAgentControlAudit audit) : IAgentPolicyService
 {
-    public async Task<JsonElement> UpdateControlAsync(NpgsqlConnection db, NpgsqlTransaction tx, JsonElement payload, string actor, CancellationToken ct)
+    public Task<JsonElement> UpdateControlAsync(NpgsqlConnection db, NpgsqlTransaction tx, JsonElement payload, string actor, CancellationToken ct)
+        => UpdateAsync(db, tx, payload, actor, false, ct);
+
+    internal Task<JsonElement> UpdateAuditPlanAsync(NpgsqlConnection db, NpgsqlTransaction tx, JsonElement payload, string actor, CancellationToken ct)
+        => UpdateAsync(db, tx, payload, actor, true, ct);
+
+    private async Task<JsonElement> UpdateAsync(NpgsqlConnection db, NpgsqlTransaction tx, JsonElement payload, string actor, bool fromAuditPlan, CancellationToken ct)
     {
         if (payload.ValueKind != JsonValueKind.Object || !payload.EnumerateObject().Select(p => p.Name).ToHashSet().SetEquals(["agent_id", "expected_revision", "collection_policy"])
-            || payload.GetProperty("collection_policy").ValueKind != JsonValueKind.Object) throw new AgentControlException("invalid_agent_collection_policy");
+            || payload.GetProperty("collection_policy").ValueKind != JsonValueKind.Object
+            || !fromAuditPlan && payload.GetProperty("collection_policy").EnumerateObject().Any(item => AgentDcAuditPlanService.IsPlanKey(item.Name)))
+            throw new AgentControlException("invalid_agent_collection_policy");
         Guid id = AgentControlJson.Id(payload.GetProperty("agent_id"));
         JsonObject agent;
         await using (var read = new NpgsqlCommand("select to_jsonb(a) from sli_agents a where id=@id for update", db, tx))
@@ -25,20 +33,27 @@ public sealed class AgentPolicyService(IAgentControlAudit audit) : IAgentPolicyS
         if (current >= 9007199254740991) throw new AgentControlException("agent_policy_revision_exhausted", 409);
         long revision = current + 1;
         var oldControl = AgentPolicyStore.NormalizeCollectionPolicy(AgentControlJson.Element(agent["collection_policy"]!));
-        var merged = JsonNode.Parse(oldControl.GetRawText())!.AsObject();
+        if (!fromAuditPlan && oldControl.TryGetProperty("dc_audit_groups", out _)
+            && payload.GetProperty("collection_policy").EnumerateObject().Any(item => item.Value.ValueKind == JsonValueKind.True
+                && item.Name is "manage_windows_audit" or "audit_process_command_line" or "manage_domain_root_sacl"))
+            throw new AgentControlException("agent_audit_plan_required", 409);
+        var merged = fromAuditPlan ? AgentDcAuditConsent.Effective(agent) : JsonNode.Parse(oldControl.GetRawText())!.AsObject();
         foreach (var property in payload.GetProperty("collection_policy").EnumerateObject()) merged[property.Name] = JsonNode.Parse(property.Value.GetRawText());
+        if (fromAuditPlan) merged[AgentDcAuditConsent.RegistrationKey] = id.ToString("D");
         var control = AgentPolicyStore.NormalizeCollectionPolicy(AgentControlJson.Element(merged));
         var modules = AgentControlJson.Element(agent["assigned_modules"]!);
         await AgentPolicyStore.SnapshotAsync(db, tx, id, current, modules, oldControl, ct);
         await AgentPolicyStore.SnapshotAsync(db, tx, id, revision, modules, control, ct);
         await using (var update = new NpgsqlCommand("update sli_agents set collection_policy=@control::jsonb,policy_revision=@revision where id=@id", db, tx))
         { update.Parameters.AddWithValue("control", control.GetRawText()); update.Parameters.AddWithValue("revision", revision); update.Parameters.AddWithValue("id", id); await update.ExecuteNonQueryAsync(ct); }
-        var details = JsonNode.Parse(control.GetRawText())!.AsObject(); details["revision"] = revision;
+        agent["collection_policy"] = JsonNode.Parse(control.GetRawText());
+        var visibleControl = AgentDcAuditConsent.Effective(agent);
+        var details = visibleControl.DeepClone().AsObject(); details["revision"] = revision;
         details["changed_fields"] = JsonSerializer.SerializeToNode(payload.GetProperty("collection_policy").EnumerateObject().Select(p => p.Name).Distinct().Order(StringComparer.Ordinal).ToArray());
         await audit.AppendAsync(db, tx, "policy_update", actor, id.ToString(), details, ct);
         var changes = AssignmentAudit.SettingsChanges(JsonNode.Parse(oldControl.GetRawText())!.AsObject(), details,
             payload.GetProperty("collection_policy").EnumerateObject().Select(property => property.Name).ToArray());
         await AgentControlAudit.AppendSettingsAsync(tx, actor, id, agent, changes, ct);
-        return JsonSerializer.SerializeToElement(new { agent_id = id, policy_revision = revision, collection_policy = control });
+        return JsonSerializer.SerializeToElement(new { agent_id = id, policy_revision = revision, collection_policy = visibleControl });
     }
 }

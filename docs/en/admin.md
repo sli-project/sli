@@ -56,6 +56,7 @@ as group deployment, permanent removal and sequence recovery, are reserved
 for the platform owner. For enrollment and replacement, follow the
 [Windows agent guide](agents.md). For an agent that has stopped
 reporting, see [Agent checks](troubleshooting.md#agent-checks).
+For collection plans, audit consent, and Windows readback, see [Windows audit](windows-audit.md).
 
 ## Users and roles
 

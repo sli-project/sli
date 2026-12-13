@@ -4,6 +4,7 @@ import { api, type AgentItem, type AgentPolicyAuditEntry } from "../../api/clien
 import { Button, FactList } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
+import { AuditPlanGroups } from "./agent-audit-plan";
 
 const actionNames = {
   module_assign: "agents.auditModule", policy_update: "agents.auditPolicy", policy_ack: "agents.auditAck",
@@ -43,8 +44,9 @@ export function AgentHistory({ agent, timeZone }: { agent: AgentItem; timeZone: 
   }
   return <section>
       {groups.length ? <ul>{(showAll ? groups : groups.slice(0, 5)).map(({ entry, count }) => <li key={entry.id}>
-        {t(actionNames[entry.action])} · {formatDateTime(entry.occurred_at, timeZone, { withYear: false })}
+        {t(entry.details.kind === "windows_audit_plan" ? "agents.auditPlan.history" : actionNames[entry.action])} · {formatDateTime(entry.occurred_at, timeZone, { withYear: false })}
         {entry.action === "policy_ack" && entry.actor.startsWith("agent:") ? null : <> · {historyActor(entry.actor)}</>}
+        {entry.details.kind === "windows_audit_plan" ? <> · <AuditPlanGroups value={entry.details.groups}/></> : null}
         {count > 1 ? ` · ×${count}` : null}
       </li>)}</ul> : null}
       {!showAll && (groups.length > 5 || cursor) ? <Button onClick={() => setShowAll(true)}>{t("agents.history.showAll")}</Button> : null}

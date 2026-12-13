@@ -13,6 +13,7 @@ import { Note } from "./gate";
 import { AgentCollectionControls } from "./agent-collection-controls";
 import { AgentActions, agentHasDcAudit, agentHostName, agentModuleName } from "./agent-actions";
 import { AgentHistory, AgentTechnicalDetails } from "./agent-card-details";
+import { AgentAuditPlanControls } from "./agent-audit-plan";
 import { AgentWindowsAuditStatus, auditGroupPolicyStatus } from "./agent-windows-audit";
 import { AgentRemovalStatus, OldAgentsTable } from "./agent-removal-status";
 import { AgentDeploymentPanel } from "./agent-deployment";
@@ -138,6 +139,13 @@ function collectionAction(status: ReturnType<typeof agentCollectionState>) {
 function auditDisabled(agent: AgentItem): number | null {
   const report = agent.windows_audit;
   if (report?.policy_revision !== agent.policy_revision) return null;
+  if (agentHasDcAudit(agent) && agent.collection_policy?.dc_audit_groups?.length) {
+    if (!agent.audit_plan_ready) return null;
+    const tasks = agent.audit_plan_tasks?.flatMap(task => task.checks) ?? [];
+    const missing = new Set(tasks.filter(check => check.confirmed !== true && ["missing", "unavailable", "access_denied", "managed_by_gpo", "conflict"]
+      .includes(check.state)).map(check => check.name)).size;
+    return missing || (tasks.length && tasks.every(check => check.confirmed === true || check.state === "ok") ? 0 : null);
+  }
   const families = agentHasDcAudit(agent) ? [report.families?.domain_controller] : Object.values(report.families ?? {});
   const rows = [...new Map(families.flatMap((family) => family?.required ?? []).filter((row) =>
     row.subcategory !== "domain_root_sacl").map((row) => [row.guid, row])).values()];
@@ -158,6 +166,8 @@ function dcAuditFailure(agent: AgentItem) {
   return null;
 }
 const moduleId = (module: AgentItem["assigned_modules"][number]) => typeof module === "string" ? module : module.module_id;
+const moduleEnabled = (agent: AgentItem, id: string) => agent.assigned_modules.some(module =>
+  moduleId(module) === id && (typeof module === "string" || module.enabled));
 function computers(items: AgentItem[], observations: Map<string, AgentObservation>) {
   const hosts = new Map<string, AgentItem>();
   for (const item of items) {
@@ -200,7 +210,8 @@ function AgentsContent() {
   };
   const counts = agentCounts(health);
   const [cardView, setCardView] = useState<{ id: string | undefined; tab: string }>();
-  const cardTab = cardView && cardView.id === selectedId ? cardView.tab : openPasswordDomain ? "collection" : "status";
+  const cardTab = cardView && cardView.id === selectedId ? cardView.tab
+    : openPasswordDomain ? "collection" : params.get("configure") === "audit" ? "audit" : "status";
   const [enrollment, setEnrollment] = useState("keys");
   const subject = [access?.subject.type, access?.subject.id, access?.subject.username];
   const installerSession = JSON.stringify(subject);
@@ -308,7 +319,12 @@ function AgentsContent() {
   const probePending = selected?.rights_probe.pending || action.isPending && action.variables?.kind === "rights-probe" &&
     action.variables.body.agent_id === selectedId;
   const selectedState = selected && collectionState(selected);
-  const showAudit = selected && (agentHasDcAudit(selected) || selected.windows_audit?.policy_revision !== undefined);
+  const auditRole = selected && computerRole(selected);
+  const dcAudit = selected && auditRole === "domain_controller" && agentHasDcAudit(selected);
+  const workstationAudit = selected && auditRole === "workstation" && moduleEnabled(selected, "sli.workstations");
+  const fileAudit = selected && auditRole === "file_server" && moduleEnabled(selected, "sli.file-audit");
+  const npsAudit = selected?.assigned_modules.some(module => ["sli.vpn-nps", "sli.radius-accounting"].includes(moduleId(module)));
+  const showAudit = selected && (auditRole || npsAudit || selected.windows_audit?.policy_revision !== undefined);
   const tabs = [
     { key: "status", label: t("agents.status") },
     { key: "collection", label: t("agents.collection") },
@@ -344,6 +360,7 @@ function AgentsContent() {
     <OldAgentsTable agents={oldAgents} canRemove={Boolean(access?.platform_owner)}/>
     {registrationOpen && registrationView === "installer" && <AgentConsoleEnrollment onClose={closeRegistration}/>}
     {selected ? <DetailDrawer open size="wide" title={agentHostName(selected)} onClose={closeCard}
+      className={activeCardTab === "audit" ? "sli-agent-audit-drawer" : undefined}
       headerActions={<AgentActions key={selected.id} agent={selected} busy={action.isPending} canRemove={Boolean(access?.platform_owner)}
         timeZone={timeZone} change={(kind, body) => {
           if (kind === "rights-probe") setCardView({ id: selected.id, tab: "status" });
@@ -376,6 +393,7 @@ function AgentsContent() {
         {selected.certificates.length ? <AgentTechnicalDetails key={`technical:${selected.id}`} agent={selected} timeZone={timeZone}/> : null}
       </section> : null}
       {activeCardTab === "collection" ? <section>
+        {showAudit ? <Button onClick={() => setCardView({ id: selectedId, tab: "audit" })}>{t(dcAudit ? "agents.auditPlan.title" : "agents.windowsAudit")}</Button> : null}
         {isApplyingCollectionPolicy(selected) ? <p role="status">{t("agents.collectionApplying")}</p> : null}
         <AgentCollectionControls key={selected.id} agent={selected} busy={action.isPending} timeZone={timeZone}
           save={(body) => action.mutateAsync({ kind: "policy", body })} openPasswordDomain={openPasswordDomain}/>
@@ -384,8 +402,21 @@ function AgentsContent() {
         {access?.platform_owner && selected.delivery_diagnostics?.items.some((item) => !item.resolved_at_utc && ["agent_sequence_gap", "agent_cursor_mismatch"].includes(item.error_code)) ? <AgentSequenceRecovery agentId={selected.id} hostName={agentHostName(selected)} canRecover active={selected.status === "active"} timeZone={timeZone}/> : null}
       </section> : null}
       {activeCardTab === "audit" ? <section>
-        <AgentWindowsAuditStatus key={`${selected.id}:${selected.policy_revision}`} agent={selected} change={changePolicy}
-          busy={action.isPending} timeZone={timeZone} savedAt={auditSaved?.id === selected.id && !action.isError ? auditSaved.at : undefined}/>
+        {dcAudit ? <AgentAuditPlanControls key={selected.id} agent={selected}
+          options={inventory.data?.pages[0]?.audit_plan_options ?? card.data?.audit_plan_options}
+          canManage={Boolean(access?.platform_owner || access?.capabilities.includes("access.manage"))} busy={action.isPending} timeZone={timeZone}
+          onSaved={async () => {
+            void client.invalidateQueries({ queryKey: ["setup-status"] });
+            await client.invalidateQueries({ queryKey: ["admin-agents"] });
+          }}/> : null}
+        {auditRole === "workstation" ? <p>{t(workstationAudit ? "agents.auditWhy.role.workstation" : "agents.auditWhy.role.workstationDisabled")}</p> : null}
+        {auditRole === "file_server" ? <p>{t(fileAudit ? "agents.auditWhy.role.fileServer" : "agents.auditWhy.role.fileServerDisabled")}</p> : null}
+        {fileAudit ? <a href="/app/report/file-audit.overview?tab=audit-state">{t("pluginPage.auditResources")}</a> : null}
+        {npsAudit ? <p>{t("agents.auditWhy.role.nps")}</p> : null}
+        {!dcAudit && !auditRole && !npsAudit || auditRole === "domain_controller" && !dcAudit
+          ? <p>{t("agents.auditWhy.role.unassigned")}</p> : null}
+        {dcAudit || workstationAudit ? <AgentWindowsAuditStatus key={`${selected.id}:${selected.policy_revision}`} agent={selected} change={changePolicy}
+          busy={action.isPending} timeZone={timeZone} savedAt={auditSaved?.id === selected.id && !action.isError ? auditSaved.at : undefined}/> : null}
       </section> : null}
       {activeCardTab === "history" ? <AgentHistory key={selected.id} agent={selected} timeZone={timeZone}/> : null}
       </TabPanel></Tabs>

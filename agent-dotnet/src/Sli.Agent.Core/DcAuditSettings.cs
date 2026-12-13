@@ -1,0 +1,141 @@
+using System.Text.Json.Nodes;
+using Sli.Agent.Protocol;
+
+namespace Sli.Agent.Core;
+
+// Separate from the legacy audit backup. Missing DWORD and explicit zero must
+// remain distinct on restoration. Channels have a boolean native value.
+internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWindowsAuditApi api)
+{
+    private readonly string _path = Path.Combine(directory, "dc-settings.json");
+
+    private static bool Writable(string name) =>
+        DcAuditPlan.CanEnableWindowsChannel(name) || name is DcAuditPlan.ScriptBlock
+            or DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights or DcAuditPlan.ModuleLogging;
+
+    // Bits describe individual, exact audit entries. An explicit disabled
+    // module-logging DWORD (bit 3) differs from an absent value.
+    private static int Target(string name) => name switch
+    {
+        DcAuditPlan.GpoChildren => 3,
+        DcAuditPlan.ReplicationRights or DcAuditPlan.ModuleLogging => 7,
+        _ => 1
+    };
+
+    private static bool Valid(string name, int? value) =>
+        value is null ? name == DcAuditPlan.ScriptBlock :
+        value >= 0 && (value <= Target(name) || name == DcAuditPlan.ModuleLogging && value is >= 8 and <= 11);
+
+    private JsonObject Load()
+    {
+        var raw = files.ReadAll(_path);
+        if (raw is null) return new JsonObject();
+        if (raw.Length > 4096 || JsonNode.Parse(raw) is not JsonObject state) throw new InvalidDataException();
+        foreach (var (name, entry) in state)
+        {
+            if (!Writable(name) || entry is not JsonObject saved || !JsonRead.HasExactly(saved, "previous", "phase", "scope")
+                || !JsonRead.TryString(saved["scope"], out var scope) || scope.Length is < 1 or > 128
+                || saved["phase"]?.ToString() is not ("pending" or "confirmed" or "restoring" or "conflict")
+                || !Valid(name, saved["previous"]?.GetValue<int>()) || saved["previous"]?.GetValue<int>() == Target(name))
+                throw new InvalidDataException();
+        }
+        return state;
+    }
+
+    private void Save(JsonObject state) => files.WriteAtomic(_path, CanonicalJson.ToBytes(state));
+
+    // A revoked DC role can only restore this agent's saved changes. Do not
+    // inspect other channels or directory settings on a non-DC assignment.
+    internal (JsonArray Rows, bool Blocked) Reconcile(CollectionControl? control)
+    {
+        var rows = new JsonArray();
+        var channels = DcAuditPlan.Channels(control?.DcAuditGroups ?? []);
+        JsonObject? state;
+        try { state = Load(); }
+        catch (Exception error) when (error is not OperationCanceledException) { state = null; }
+        var blocked = state is null;
+        foreach (string name in DcAuditPlan.SettingNames)
+        {
+            if (control is null && state?.ContainsKey(name) != true) continue;
+            bool selected = control is { ManageWindowsAudit: true, DcAuditGroups: not null }
+                && (name switch {
+                    DcAuditPlan.ScriptBlock => control.AuditPowershellScriptBlock && control.DcAuditGroups.Contains("powershell"),
+                    DcAuditPlan.ModuleLogging => control.AuditPowershellModules && control.DcAuditGroups.Contains("powershell"),
+                    DcAuditPlan.GpoChildren => control.AuditGpoChildrenSacl && control.DcAuditGroups.Any(group => group is "group_policy" or "directory_changes"),
+                    DcAuditPlan.ReplicationRights => control.AuditReplicationRightsSacl && control.DcAuditGroups.Contains("directory_changes"),
+                    _ => control.AuditEventChannels && control.DcAuditManagedEventChannels.Contains(name) && channels.Contains(name)
+                });
+            bool managed = selected || state?.ContainsKey(name) == true;
+            bool? enabled = null;
+            string status;
+            try
+            {
+                int? value = api.ReadDcSetting(name);
+                if (!Valid(name, value))
+                    throw new InvalidDataException();
+                enabled = value == Target(name);
+                status = enabled == true ? "ok" : "missing";
+                if (Writable(name) && state is null) status = "unknown";
+                else if (Writable(name) && managed)
+                {
+                    status = Apply(state!, name, selected, value, out enabled);
+                }
+            }
+            catch (UnauthorizedAccessException) { status = "access_denied"; }
+            catch (NotSupportedException) { status = "unavailable"; }
+            catch (Exception error) when (error is not OperationCanceledException) { status = "unknown"; }
+            if (managed && status is not ("ok" or "restored")) blocked = true;
+            if (control is not null)
+                rows.Add(new JsonObject { ["name"] = name, ["state"] = status, ["enabled"] = enabled });
+        }
+        return (rows, blocked);
+    }
+
+    private string Apply(JsonObject state, string name, bool selected, int? current, out bool? enabled)
+    {
+        enabled = current == Target(name);
+        var saved = state[name] as JsonObject;
+        if (saved is null && current == Target(name)) return "ok"; // already enabled by another owner
+        if (!api.IsSystem) return "access_denied";
+        string ownership = api.DcSettingOwnership(name);
+        if (ownership != "ok") return ownership == "managed_by_gpo" ? ownership : "unknown";
+        string scope = api.DcSettingIdentity(name);
+        if (scope.Length is < 1 or > 128) return "unknown";
+        if (saved is null)
+        {
+            saved = new JsonObject { ["previous"] = current, ["phase"] = "pending", ["scope"] = scope };
+            state[name] = saved;
+            Save(state);
+        }
+        var previous = saved["previous"]?.GetValue<int>();
+        string phase = saved["phase"]!.ToString();
+        if (saved["scope"]!.ToString() != scope || phase == "conflict" || phase == "confirmed" && current != Target(name)
+            || current != previous && current != Target(name))
+        {
+            saved["phase"] = "conflict";
+            Save(state);
+            return "conflict";
+        }
+        int? target = selected ? Target(name) : previous;
+        if (current != target)
+        {
+            saved["phase"] = selected ? "pending" : "restoring";
+            Save(state);
+            enabled = null;
+            api.SetDcSetting(name, current, target);
+            int? verified = api.ReadDcSetting(name);
+            enabled = verified == Target(name);
+            if (verified != target || api.DcSettingIdentity(name) != scope)
+            {
+                saved["phase"] = "conflict";
+                Save(state);
+                return "conflict";
+            }
+        }
+        if (selected && phase == "confirmed") return "ok";
+        if (selected) saved["phase"] = "confirmed";
+        else state.Remove(name);
+        Save(state);
+        return selected ? "ok" : "restored";
+    }
+}

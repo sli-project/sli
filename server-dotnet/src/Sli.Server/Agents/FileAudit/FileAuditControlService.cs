@@ -153,7 +153,7 @@ internal sealed class FileAuditControlService(IAgentControlAudit audit)
         var agent = await Lock(db, tx, agentId, ct);
         long revision = Revision(agent, body["expected_revision"]);
         if (source != Source(agent)) throw new AgentControlException("file_audit_resource_conflict", 409);
-        if (!Flag(agent["collection_policy"]?["manage_windows_audit"]))
+        if (!Flag(AgentDcAuditConsent.Effective(agent)["manage_windows_audit"]))
             throw new AgentControlException("file_audit_management_disabled", 409);
         var state = agent["file_audit"];
         var previous = state?["request"];
@@ -332,7 +332,7 @@ internal sealed class FileAuditControlService(IAgentControlAudit audit)
         }
         catch(Exception ex) when(ex is ArgumentException or InvalidOperationException or FormatException or Sli.Agent.Core.AgentException or ProtocolException or OverflowException)
         { throw new AgentControlException("file_audit_request_denied",403); }
-        string action=S(cmd["action"]); if(action!="check" && !Flag(agent["collection_policy"]?["manage_windows_audit"])) throw new AgentControlException("file_audit_management_disabled",409);
+        string action=S(cmd["action"]); if(action!="check" && !Flag(AgentDcAuditConsent.Effective(agent)["manage_windows_audit"])) throw new AgentControlException("file_audit_management_disabled",409);
         var prior=agent["file_audit"] as JsonObject ?? new JsonObject(); bool owned=Flag(prior["may_own_audit"]);
         var priorRequest=prior["request"] ?? prior["retired_apply"];
         if(owned && resource is null && (!JsonNode.DeepEquals(config["roots"],priorRequest?["config"]?["roots"])

@@ -7,10 +7,19 @@ public sealed record CollectionControl(string State, int IntervalSeconds, int Ba
     long SpoolMaxBytes, bool ManageWindowsAudit, bool AuditProcessCommandLine)
 {
     public bool ManageDomainRootSacl { get; init; }
+    public string[]? DcAuditGroups { get; init; }
+    public bool AuditEventChannels { get; init; }
+    public string[] DcAuditManagedEventChannels { get; init; } = [];
+    public bool AuditPowershellScriptBlock { get; init; }
+    public bool AuditPowershellModules { get; init; }
+    public bool AuditGpoChildrenSacl { get; init; }
+    public bool AuditReplicationRightsSacl { get; init; }
     public static CollectionControl Parse(JsonNode? node)
     {
         static AgentException Invalid() => new("agent_collection_policy_invalid");
-        var allowed = new[] { "state", "interval_seconds", "batch_size", "rate_limit_per_minute", "spool_max_bytes", "manage_windows_audit", "audit_process_command_line", "manage_domain_root_sacl" };
+        var allowed = new[] { "state", "interval_seconds", "batch_size", "rate_limit_per_minute", "spool_max_bytes", "manage_windows_audit", "audit_process_command_line", "manage_domain_root_sacl",
+            "dc_audit_groups", "audit_event_channels", "dc_audit_managed_event_channels", "audit_powershell_script_block",
+            "audit_powershell_modules", "audit_gpo_children_sacl", "audit_replication_rights_sacl" };
         if (node is not JsonObject body || body.Any(item => !allowed.Contains(item.Key))) throw Invalid();
         long Number(string name, long minimum, long maximum, long fallback)
         {
@@ -26,9 +35,37 @@ public sealed record CollectionControl(string State, int IntervalSeconds, int Ba
         }
         var state = body.ContainsKey("state") && JsonRead.TryString(body["state"], out var text) ? text : body.ContainsKey("state") ? "" : "active";
         if (state is not ("active" or "paused" or "drain")) throw Invalid();
+        string[]? groups = null;
+        if (body.ContainsKey("dc_audit_groups"))
+        {
+            if (body["dc_audit_groups"] is not JsonArray entries || entries.Count > DcAuditPlan.Groups.Count) throw Invalid();
+            groups = entries.Select(entry => JsonRead.TryString(entry, out var key) ? key : throw Invalid()).ToArray();
+            _ = DcAuditPlan.Requirements(groups); // exact identifiers, no duplicate or unknown group
+        }
+        string[] managed = [];
+        if (body.ContainsKey("dc_audit_managed_event_channels"))
+        {
+            if (body["dc_audit_managed_event_channels"] is not JsonArray list || list.Count > DcAuditPlan.MaxManagedChannels) throw Invalid();
+            managed = list.Select(item => JsonRead.TryString(item, out var channel) ? channel : throw Invalid()).ToArray();
+            if (managed.Distinct().Count() != managed.Length
+                || managed.Any(name => !DcAuditPlan.CanEnableWindowsChannel(name))
+                || managed.Except(DcAuditPlan.Channels(groups ?? [])).Any()) throw Invalid();
+        }
+        if ((Flag("audit_powershell_script_block") || Flag("audit_powershell_modules")) && groups?.Contains("powershell") != true
+            || Flag("audit_gpo_children_sacl") && groups?.Any(group => group is "group_policy" or "directory_changes") != true
+            || Flag("audit_replication_rights_sacl") && groups?.Contains("directory_changes") != true
+            || Flag("audit_event_channels") != (managed.Length > 0))
+            throw Invalid();
         return new(state, (int)Number("interval_seconds", 1, 86400, 60), (int)Number("batch_size", 1, 128, 32),
             (int)Number("rate_limit_per_minute", 1, 10000, 120), Number("spool_max_bytes", 65536, 1073741824, 67108864),
-            Flag("manage_windows_audit"), Flag("audit_process_command_line")) { ManageDomainRootSacl = Flag("manage_domain_root_sacl") };
+            Flag("manage_windows_audit"), Flag("audit_process_command_line")) {
+                ManageDomainRootSacl = Flag("manage_domain_root_sacl"), DcAuditGroups = groups,
+                AuditEventChannels = Flag("audit_event_channels"), DcAuditManagedEventChannels = managed,
+                AuditPowershellScriptBlock = Flag("audit_powershell_script_block"),
+                AuditPowershellModules = Flag("audit_powershell_modules"),
+                AuditGpoChildrenSacl = Flag("audit_gpo_children_sacl"),
+                AuditReplicationRightsSacl = Flag("audit_replication_rights_sacl")
+            };
     }
 }
 
@@ -51,6 +88,7 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
     public bool FileAuditActivity { get; init; }
     public bool FileAuditRetryPagedApply { get; init; }
     public string? FileAuditRetryVersion { get; init; }
+    public bool DcAuditReportV1 { get; init; }
     public static string AgentVersion { get; } = typeof(AgentPolicy).Assembly.GetName().Version!.ToString(3);
     public IReadOnlyDictionary<string,int> FileAuditMasks { get; init; } = new Dictionary<string,int>();
     public bool FileAuditManage { get; init; }
@@ -63,6 +101,9 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
         if (!JsonRead.TryInteger(body["policy_revision"], out var revision) || revision < 1 || revision > 9007199254740991)
             throw new AgentException("agent_policy_revision_invalid");
         var control = CollectionControl.Parse(body["collection_policy"]);
+        bool supportsDcAudit = body["dc_audit_report_v1"] is JsonValue flag && flag.TryGetValue<bool>(out var supported) && supported;
+        if (control.DcAuditGroups is not null && !supportsDcAudit)
+            throw new AgentException("agent_collection_policy_invalid");
         if (body["assigned_modules"] is not JsonArray modules || modules.Count > 64) throw new AgentException("agent_module_config_invalid");
         JsonObject? dc = null, workstation = null;
         FileAuditPolicy? fileAudit = null;
@@ -118,7 +159,7 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
                 throw new AgentException("agent_rights_probe_invalid");
         }
         return new((long)revision, control, (JsonArray)modules.DeepClone(), dc, workstation, request) {
-            Snapshots = snapshots, FileAudit = fileAudit, FileAuditRequest = fileRequest, UnsupportedModules = unsupported,
+            DcAuditReportV1 = supportsDcAudit, Snapshots = snapshots, FileAudit = fileAudit, FileAuditRequest = fileRequest, UnsupportedModules = unsupported,
             FileAuditActivity = body["file_audit_activity"] is JsonValue activity
                 && activity.TryGetValue<bool>(out var enabledActivity) && enabledActivity,
             FileAuditRetryPagedApply = body["file_audit_retry_paged_apply"] is JsonValue retryApply

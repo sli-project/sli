@@ -34,7 +34,8 @@ public static class AgentWindowsAuditReport
     {
         if(body is not JsonObject o||!AgentDiagnosticRules.Keys(o,"windows_audit")||o["windows_audit"] is not JsonObject value)throw Invalid();
         if(!JsonRead.TryInteger(value["policy_revision"],out var revision)||revision<1||revision>agent["policy_revision"]!.GetValue<long>())throw Invalid();
-        var requiredKeys=value.Select(p=>p.Key).Where(k=>k is not ("powershell_logging" or "checked_at")).ToHashSet(StringComparer.Ordinal);
+        var requiredKeys=value.Select(p=>p.Key).Where(k=>k is not ("powershell_logging" or "checked_at"
+            or "dc_audit_support" or "dc_audit_groups" or "dc_settings")).ToHashSet(StringComparer.Ordinal);
         string? management=AgentDiagnosticRules.Text(value["management_state"]);
         if(!requiredKeys.SetEquals(["policy_revision","management_state","command_line_enabled","families"])
             ||management is not("disabled" or "applied" or "restored" or "blocked" or "unknown")||!BooleanOrNull(value["command_line_enabled"])
@@ -44,15 +45,23 @@ public static class AgentWindowsAuditReport
         if(value.ContainsKey("powershell_logging")&&(value["powershell_logging"] is not JsonObject ps
             ||!AgentDiagnosticRules.Keys(ps,"channel_enabled","script_block_logging_enabled")||ps.Any(p=>!BooleanOrNull(p.Value))||!families.ContainsKey("protection")))throw Invalid();
         long current=agent["policy_revision"]!.GetValue<long>();
-        if(revision==current&&!Required(agent["assigned_modules"]).SetEquals(families.Select(p=>p.Key)))throw Invalid();
+        if (revision == current)
+        {
+            var expectedFamilies = Required(agent["assigned_modules"]);
+            if (AgentDcAuditConsent.Suspended(agent)) expectedFamilies.Remove("domain_controller");
+            if (!expectedFamilies.SetEquals(families.Select(p => p.Key))) throw Invalid();
+        }
+        bool dcAuditClientV1 = agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true;
+        var policy=AgentDcAuditConsent.Effective(agent, dcAuditClientV1);
+        var groups = ReadDcPlan(value, families.ContainsKey("domain_controller"), revision == current && dcAuditClientV1 ? policy : null);
         var normalized=new JsonObject();
         foreach(var family in families)
         {
             // Keep accepting reports from the previous agent while packages are updated.
             bool rootReported=family.Key=="domain_controller" && family.Value is JsonObject candidate && candidate["required"] is JsonArray reported
                 && reported.Any(r=>r is JsonObject row && AgentDiagnosticRules.Text(row["subcategory"])==WindowsAuditManager.DomainRootRequirement.Name);
-            var specs=WindowsAuditManager.Families[family.Key];
-            if(family.Key=="domain_controller" && family.Value is JsonObject dcResult && dcResult["required"] is JsonArray dcRows
+            var specs=family.Key=="domain_controller" && groups is not null ? DcAuditPlan.Requirements(groups) : WindowsAuditManager.Families[family.Key];
+            if(groups is null && family.Key=="domain_controller" && family.Value is JsonObject dcResult && dcResult["required"] is JsonArray dcRows
                 && !dcRows.Any(r=>WindowsAuditManager.AdditionalDcRequirements.Any(s=>AgentDiagnosticRules.Text(r?["subcategory"])==s.Name)))
                 specs=specs.Except(WindowsAuditManager.AdditionalDcRequirements).ToArray();
             if(rootReported) specs=specs.Append(WindowsAuditManager.DomainRootRequirement).ToArray();
@@ -97,7 +106,6 @@ public static class AgentWindowsAuditReport
             var expected=new JsonObject{["state"]=state,["required"]=normalizedRows,["non_security_channels"]=new JsonArray(channels.Select(s=>(JsonNode?)JsonValue.Create(s)).ToArray())};
             if(!PythonMetadataEquality.Equal(result,expected))throw Invalid();normalized[family.Key]=expected;
         }
-        var policy=agent["collection_policy"]!.AsObject();
         if(management=="applied"&&(normalized.Any(p=>AgentDiagnosticRules.Text(p.Value!["state"])!="ok")
             ||revision==current&&(!Truthy(policy["manage_windows_audit"])||Truthy(policy["audit_process_command_line"])&&families.ContainsKey("processes")&&value["command_line_enabled"]?.GetValue<bool>()!=true)))throw Invalid();
         var observation=(JsonObject)value.DeepClone();observation["families"]=normalized;observation["reported_at"]=AgentControlJson.Stamp(now,true);
@@ -107,5 +115,41 @@ public static class AgentWindowsAuditReport
         if(revision==previousRevision&&Iso8601.TryParseUtc(AgentDiagnosticRules.Text(previous["checked_at"]),out var previousCheck)
             &&Iso8601.TryParseUtc(AgentDiagnosticRules.Text(value["checked_at"]),out var incomingCheck)&&incomingCheck<previousCheck)write=false;
         return new(write?observation:(JsonObject)previous.DeepClone(),write);
+    }
+
+    private static string[]? ReadDcPlan(JsonObject value, bool isDc, JsonObject? current)
+    {
+        bool reportedGroups = value.TryGetPropertyValue("dc_audit_groups", out var groupJson);
+        bool expectedGroups = current?.ContainsKey("dc_audit_groups") == true;
+        if (!value.ContainsKey("dc_audit_support"))
+        {
+            if (value.ContainsKey("dc_settings") || reportedGroups || isDc && expectedGroups) throw Invalid();
+            return null;
+        }
+        var names = DcAuditPlan.SettingNames;
+        if (!isDc || !AgentDcAuditPlanService.HasSupport(value) || value["dc_settings"] is not JsonArray settings
+            || settings.Count != names.Length || current is not null && expectedGroups != reportedGroups) throw Invalid();
+        for (int index = 0; index < settings.Count; index++)
+        {
+            if (settings[index] is not JsonObject item || !AgentDiagnosticRules.Keys(item, "name", "state", "enabled")
+                || AgentDiagnosticRules.Text(item["name"]) != names[index] || !BooleanOrNull(item["enabled"])) throw Invalid();
+            string? state = AgentDiagnosticRules.Text(item["state"]);
+            bool? enabled = item["enabled"]?.GetValue<bool>();
+            if (state is not ("ok" or "missing" or "managed_by_gpo" or "access_denied" or "unavailable" or "unknown" or "conflict" or "restored")
+                || state == "ok" && enabled != true || state == "missing" && enabled != false) throw Invalid();
+        }
+        if (!reportedGroups) return null;
+        if (groupJson is null) throw Invalid();
+        try
+        {
+            var groups = AgentDcAuditPlanService.ReadGroups(AgentControlJson.Element(groupJson));
+            if (expectedGroups && !groups.SequenceEqual(AgentDcAuditPlanService.ReadGroups(AgentControlJson.Element(current!["dc_audit_groups"]!))))
+                throw Invalid();
+            return groups;
+        }
+        catch (AgentControlException)
+        {
+            throw Invalid();
+        }
     }
 }

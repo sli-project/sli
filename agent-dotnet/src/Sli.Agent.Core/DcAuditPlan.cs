@@ -1,0 +1,79 @@
+using Sli.Agent.Protocol;
+
+namespace Sli.Agent.Core;
+
+public sealed record DcAuditGroup(string[] Channels, int[] EventIds, AuditRequirement[] Requirements);
+
+// This catalog is shared by policy preview, application and readback. It is
+// separate from the legacy profile so updating an MSI never expands consent.
+public static class DcAuditPlan
+{
+    public const string SupportHeader = "X-SLI-DC-Audit-Plan";
+    public const string PowerShell = "Microsoft-Windows-PowerShell/Operational";
+    public const string Scheduler = "Microsoft-Windows-TaskScheduler/Operational";
+    public const string DirectoryService = "Directory Service";
+    public const string DnsServer = "DNS Server";
+    // EvtChannelConfigEnabled excludes Application, System and Security. A role
+    // channel may still be absent or refused by the local Windows Event Log API.
+    public const int MaxManagedChannels = 5;
+    public static bool CanEnableWindowsChannel(string? channel) =>
+        channel is PowerShell or Scheduler or DirectoryService or DnsServer or DcCursor.DfsReplication;
+    public const string ScriptBlock = "powershell_script_block";
+    public const string ModuleLogging = "powershell_module_logging";
+    public const string GpoChildren = "gpo_children_sacl";
+    public const string ReplicationRights = "replication_rights_sacl";
+    public static readonly string[] SettingNames = [.. DcCursor.SupportedChannels, ScriptBlock, ModuleLogging, GpoChildren, ReplicationRights];
+
+    private static AuditRequirement Item(string name, string suffix, int mask, int[]? detections = null, bool changes = false)
+        => new(name, $"0cce{suffix}-69ae-11d9-bed3-505054503030", mask, detections, changes);
+
+    private static readonly AuditRequirement DirectoryChanges = Item("directory_service_changes", "923c", 1, changes:true);
+
+    public static readonly IReadOnlyDictionary<string, DcAuditGroup> Groups = new Dictionary<string, DcAuditGroup>(StringComparer.Ordinal)
+    {
+        ["logons"] = new(["Security"], [4624,4625,4647,4648,4672,4768,4769,4770,4771,4776],
+            [Item("logon","9215",3,[1,2,3]), Item("logoff","9216",1), Item("special_logon","921b",1),
+             Item("kerberos_authentication_service","9242",3,[1,2,5]),
+             Item("kerberos_service_ticket_operations","9240",3,[4]), Item("credential_validation","923f",3,[1,2])]),
+        ["accounts"] = new(["Security"], [4720,4722,4723,4724,4725,4726,4727,4728,4729,4730,4731,4732,4733,4734,
+            4735,4737,4738,4740,4741,4742,4743,4754,4755,4756,4757,4758,4764,4765,4766,4767,4781,4794],
+            [Item("user_account_management","9235",3,[1],true), Item("security_group_management","9237",1,[6]),
+             Item("computer_account_management","9236",1,changes:true), Item("other_account_management","923a",3)]),
+        ["directory_changes"] = new(["Security"], [4662,5136,5137,5141],
+            [DirectoryChanges, Item("directory_service_access","923b",1)]),
+        ["replication"] = new(["Security",DirectoryService], [1988,2042,2087,2088,2095,4930],
+            [Item("detailed_directory_service_replication","923e",3)]),
+        ["policy_changes"] = new(["Security","System"], [104,1102,1104,1108,4608,4612,4616,4621,4704,4705,4706,4707,
+            4713,4716,4719,4739,4865,4866,4867,4906,4907,4912],
+            [Item("security_state_change","9210",1), Item("system_integrity","9212",3),
+             Item("audit_policy_change","922f",1,[8]), Item("authentication_policy_change","9230",1),
+             Item("authorization_policy_change","9231",1)]),
+        ["scheduled_tasks"] = new(["Security",Scheduler], [100,101,102,106,107,108,110,118,119,129,140,142,200,201,
+            301,310,311,314,317,318,319,324,325,329,332,706,709,4698,4699,4700,4701,4702],
+            [Item("other_object_access","9227",1,[10])]),
+        ["processes"] = new(["Security","System"], [4688,4689,4697,7036,7040,7045],
+            [Item("process_creation","922b",1), Item("process_termination","922c",1), Item("security_system_extension","9211",1)]),
+        ["powershell"] = new([PowerShell], [4100,4103,4104,40961,40962,53504], []),
+        ["dns"] = new([DnsServer], [4016,5504], []),
+        ["dfsr"] = new([DcCursor.DfsReplication], [2213,4012], []),
+        ["group_policy"] = new(["Security","System"], [5136,5137,5141,6144,6145,1058],
+            [DirectoryChanges, Item("other_policy_change","9234",3)])
+    };
+
+    private static IEnumerable<DcAuditGroup> Selected(IEnumerable<string> groups)
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string key in groups)
+            if (!Groups.ContainsKey(key) || !keys.Add(key)) throw new AgentException("agent_collection_policy_invalid");
+        return Groups.Where(g => keys.Contains(g.Key)).Select(g => g.Value);
+    }
+
+    public static AuditRequirement[] Requirements(IEnumerable<string> groups) =>
+        Selected(groups).SelectMany(group => group.Requirements).DistinctBy(item => item.Guid).ToArray();
+
+    public static string[] Channels(IEnumerable<string> groups) =>
+        Selected(groups).SelectMany(group => group.Channels).Distinct().ToArray();
+
+    public static int[] EventIds(IEnumerable<string> groups) =>
+        Selected(groups).SelectMany(group => group.EventIds).Distinct().Order().ToArray();
+}

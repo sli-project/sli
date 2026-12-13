@@ -48,6 +48,75 @@
   },
   "events": [
     {
+      "event_id": 6144,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Параметры безопасности групповых политик применены",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "GPOList",
+          "sources": [
+            "GPOList"
+          ],
+          "max_length": 1024
+        },
+        {
+          "name": "ErrorCode",
+          "sources": [
+            "ErrorCode"
+          ],
+          "max_length": 32
+        }
+      ]
+    },
+    {
+      "event_id": 6145,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Ошибка применения параметров безопасности групповых политик",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "GPOList",
+          "sources": [
+            "GPOList"
+          ],
+          "max_length": 1024
+        },
+        {
+          "name": "ErrorCode",
+          "sources": [
+            "ErrorCode"
+          ],
+          "max_length": 32
+        }
+      ]
+    },
+    {
+      "event_id": 1058,
+      "channel": "System",
+      "provider": "Microsoft-Windows-GroupPolicy",
+      "kind": "Не удалось прочитать файл групповой политики",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "FilePath",
+          "sources": [
+            "FilePath"
+          ],
+          "max_length": 1024
+        },
+        {
+          "name": "ErrorCode",
+          "sources": [
+            "ErrorCode"
+          ],
+          "max_length": 32
+        }
+      ]
+    },
+    {
       "event_id": 4012,
       "channel": "DFS Replication",
       "provider": "DFSR",

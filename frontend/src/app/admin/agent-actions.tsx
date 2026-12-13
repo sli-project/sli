@@ -28,7 +28,7 @@ export const agentHostName = (agent: AgentItem) => [agent.host_name, agent.hostn
 export const agentModuleName = (module: string) => module === "sli.workstations" ? t("agents.moduleWorkstations") : module === "sli.windows.ad-dc" ? t("agents.moduleDc")
   : module === "sli.windows.ad-dc-history" ? t("agents.moduleDcHistory")
   : module === "sli.ad-snapshot" ? t("agents.moduleAdSnapshot") : module === "sli.gpo-snapshot" ? t("agents.moduleGpoSnapshot") : module;
-export const agentHasDcAudit = (agent: AgentItem) => agent.assigned_modules.some((module) =>
+export const agentHasDcAudit = (agent: AgentItem) => (agent.machine_role == null || agent.machine_role === "domain_controller") && agent.assigned_modules.some((module) =>
   typeof module === "string" ? module === "sli.windows.ad-dc" : module.module_id === "sli.windows.ad-dc" && module.enabled);
 
 export function AgentActions({ agent, busy, change, canRemove = false, timeZone = "browser" }: { agent: AgentItem; busy: boolean; canRemove?: boolean; timeZone?: string; change: (kind: ActionKind, body: Record<string, unknown>) => void }) {
@@ -63,7 +63,7 @@ export function AgentActions({ agent, busy, change, canRemove = false, timeZone 
             <MenuItem id="collection" isDisabled={!active || busy} onAction={() => confirmPolicy(collecting ? "paused" : "active")}>{t(collecting ? "agents.pause" : "agents.resume")}</MenuItem>
             {collecting ? <MenuItem id="drain" isDisabled={!active || busy} onAction={() => confirmPolicy("drain")}>{t("agents.drain")}</MenuItem> : null}
             <MenuItem id="probe" isDisabled={!active || busy || Boolean(agent.rights_probe.pending)} onAction={() => change("rights-probe", { agent_id: agent.id })}>{t("agents.checkAccess")}</MenuItem>
-            {typeof dc === "object" && dc.enabled ? <MenuItem id="backfill-dc" isDisabled={!active || busy} onAction={() => {
+            {typeof dc === "object" && dc.enabled ? <MenuItem id="backfill-dc" isDisabled={!active || busy || agent.dc_collection_suspended === true} onAction={() => {
               const generation = crypto.randomUUID();
               change("modules", { agent_id: agent.id, module_id: "sli.windows.ad-dc-history", enabled: true, expected_revision: agent.policy_revision,
                 config: { ...dc.config, initial_read_hours: "all", batch_size: 4, history_before_utc: new Date().toISOString(),

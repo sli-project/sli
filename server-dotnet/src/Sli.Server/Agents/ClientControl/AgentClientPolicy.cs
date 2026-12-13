@@ -10,15 +10,18 @@ internal sealed record ClientPolicyReport(JsonObject Output, JsonObject Probe, l
     bool Acknowledged, JsonObject? ProbeResult);
 internal static class AgentClientPolicy
 {
-    internal static JsonObject CheckIn(JsonObject agent, bool fileAuditHook)
+    internal static JsonObject CheckIn(JsonObject agent, bool fileAuditHook, bool dcAuditClientV1 = false)
     {
-        var control=JsonNode.Parse(AgentPolicyStore.NormalizeCollectionPolicy(JsonSerializer.SerializeToElement(agent["collection_policy"] ?? new JsonObject())).GetRawText())!.AsObject();
+        var effective = AgentDcAuditConsent.Effective(agent, dcAuditClientV1);
+        var control=JsonNode.Parse(AgentPolicyStore.NormalizeCollectionPolicy(JsonSerializer.SerializeToElement(effective)).GetRawText())!.AsObject();
         if(!control["manage_windows_audit"]!.GetValue<bool>()) { control.Remove("manage_windows_audit");control.Remove("audit_process_command_line"); }
         var result=new JsonObject { ["agent_id"]=agent["id"]!.DeepClone(),["assigned_modules"]=agent["assigned_modules"]!.DeepClone(),
             ["policy_revision"]=agent["policy_revision"]!.DeepClone(),["rights_probe_request"]=agent["rights_probe"]?["pending"]?.DeepClone(),
             ["collection_policy"]=control,["eventlog_diagnostics_supported"]=true,["delivery_diagnostics_supported"]=true };
+        if (dcAuditClientV1) result["dc_audit_report_v1"] = true;
         if(agent["source_host_id"] is JsonValue host && JsonRead.TryString(host,out var source) && source.Length>0)
             result["runtime_handoff"]=new JsonObject { ["source_host_id"]=source,["cursors"]=agent["runtime_resume"]?.DeepClone() ?? new JsonObject() };
+        AgentDcAuditConsent.LimitChannels(result, dcAuditClientV1);
         if (fileAuditHook && agent["file_audit"] is JsonObject audit && audit["request"] is JsonObject { Count: > 0 } request
             && (request["command"]?["action"]?.ToString() != "check" || request["config"]?["source_kind"]?.ToString() == "workstation"
                 || FileAuditResult.OfferCheck(agent, audit)))

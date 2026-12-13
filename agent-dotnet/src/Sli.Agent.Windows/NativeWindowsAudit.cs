@@ -20,7 +20,7 @@ public sealed class NativeWindowsAudit(string directory, IDurableFiles files) : 
 
 /// <summary>Native audit calls and fixed local ADSI operations; no server supplied commands.</summary>
 [SupportedOSPlatform("windows")]
-public sealed class WindowsAuditApi : IWindowsAuditApi
+public sealed partial class WindowsAuditApi : IWindowsAuditApi
 {
     public static bool HasDomainRootAudit(string sddl)
     {
@@ -51,13 +51,23 @@ public sealed class WindowsAuditApi : IWindowsAuditApi
     {
         var result = DomainRootRequest(new JsonObject());
         string domain = result["domain"]!.GetValue<string>(), sddl = result["sddl"]!.GetValue<string>();
-        return new(domain, sddl, HasDomainRootAudit(sddl));
+        // The legacy WriteProperty journal and the replication journal own
+        // disjoint entries on the same object. Keep the latter out of legacy
+        // comparisons, and always merge their actual state back at write time.
+        var baseline = WithDirectoryMask(DcAuditPlan.ReplicationRights, sddl, 0);
+        return new(domain, baseline, HasDomainRootAudit(baseline));
     }
 
     public void SetDomainRootAudit(string domain, string expected, string sddl)
     {
         if (!IsSystem) throw new AgentException("agent_audit_system_required");
-        DomainRootRequest(new JsonObject { ["domain"] = domain, ["expected"] = expected, ["sddl"] = sddl });
+        var data = DomainRootRequest(new JsonObject());
+        string current = data["sddl"]!.ToString();
+        const string name = DcAuditPlan.ReplicationRights;
+        if (data["domain"]!.ToString() != domain || WithDirectoryMask(name, current, 0) != expected)
+            throw new AgentException("agent_audit_setting_changed");
+        DomainRootRequest(new JsonObject { ["identity"] = data["identity"]!.ToString(), ["domain"] = domain,
+            ["expected"] = current, ["sddl"] = WithDirectoryMask(name, sddl, DirectoryAuditMask(name, current)) });
     }
 
     private static JsonObject DomainRootRequest(JsonObject request)
@@ -73,21 +83,26 @@ public sealed class WindowsAuditApi : IWindowsAuditApi
                 $dse = [DirectoryServices.DirectoryEntry]::new('LDAP://localhost/RootDSE', $null, $null, $auth)
                 $domain = [string]$dse.Properties['defaultNamingContext'][0]
                 if ([string]::IsNullOrWhiteSpace($domain)) { throw 'domain' }
-                $root = [DirectoryServices.DirectoryEntry]::new(('LDAP://localhost/' + $domain), $null, $null, $auth)
+                $dn = if ($request.policyContainer -eq $true) { 'CN=Policies,CN=System,' + $domain } else { $domain }
+                $root = [DirectoryServices.DirectoryEntry]::new(('LDAP://localhost/' + $dn), $null, $null, $auth)
                 $root.Options.SecurityMasks = [DirectoryServices.SecurityMasks]::Sacl
                 $root.RefreshCache(@('ntSecurityDescriptor'))
                 $security = $root.ObjectSecurity
                 $sddl = $security.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Audit)
                 if ($null -ne $request.sddl) {
-                    if ($request.domain -cne $domain -or $request.expected -cne $sddl) { throw 'conflict' }
+                    if ($request.domain -cne $domain -or $request.expected -cne $sddl -or
+                        ($request.identity -and $request.identity -cne $root.Guid.ToString('D'))) { throw 'conflict' }
                     $security.SetSecurityDescriptorSddlForm([string]$request.sddl, [Security.AccessControl.AccessControlSections]::Audit)
                     $root.ObjectSecurity = $security
                     $root.CommitChanges()
                     $root.RefreshCache(@('ntSecurityDescriptor'))
                     $sddl = $root.ObjectSecurity.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Audit)
                 }
-                @{ domain = $domain; sddl = $sddl } | ConvertTo-Json -Compress
-            } catch { exit 1 }
+                @{ domain = $domain; identity = $root.Guid.ToString('D'); sddl = $sddl } | ConvertTo-Json -Compress
+            } catch {
+                if ($_.Exception -is [UnauthorizedAccessException] -or $_.Exception.HResult -eq -2147024891) { exit 5 }
+                exit 1
+            }
             finally { if ($null -ne $root) { $root.Dispose() }; if ($null -ne $dse) { $dse.Dispose() } }
             """;
         using var privilege = new SecurityPrivilege();
@@ -108,6 +123,7 @@ public sealed class WindowsAuditApi : IWindowsAuditApi
                 output.Append(buffer, 0, count);
             }
             process.WaitForExit(); errors.GetAwaiter().GetResult();
+            if (process.ExitCode == 5) throw new UnauthorizedAccessException();
             if (process.ExitCode != 0) throw new AgentException("agent_domain_audit_failed");
             return JsonNode.Parse(output.ToString().TrimStart('\uFEFF'))!.AsObject();
         }
