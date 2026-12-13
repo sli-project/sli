@@ -753,6 +753,7 @@
   "reports.ad.checks.computers.old_machine_password.remediation": "Check the computer's connection to the domain and restore automatic password changes.",
   "reports.v2.security.problems.params.population.label": "Population",
   "reports.v2.security.problems.params.queue_view.label": "Queue view",
+  "reports.v2.security.problems.params.queue_view.options.current": "Active",
   "reports.v2.security.problems.params.queue_view.options.all": "All",
   "reports.v2.security.problems.params.queue_view.options.open": "Open",
   "reports.v2.security.problems.params.queue_view.options.active": "In progress",

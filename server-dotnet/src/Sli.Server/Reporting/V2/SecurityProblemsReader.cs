@@ -198,8 +198,8 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
         } else result["next_cursor"] = null;
         result["filtered_count"] = (raw["summary"] as JsonArray ?? []).Sum(r => long.TryParse(r?["count"]?.ToString(), out long n) ? n : 0);
         if (c.Params["queue_view"] is {} queueView) {
-            var counts = new JsonObject { ["all"] = result["filtered_count"]?.DeepClone(), ["open"] = OpenCount(raw),
-                ["active"] = Count("active", "review"), ["deferred"] = Count("deferred"), ["resolved"] = Count("closed", "false_positive") };
+            var counts = new JsonObject { ["all"] = result["filtered_count"]?.DeepClone(), ["open"] = attention, ["current"] = attention + progress,
+                ["active"] = progress, ["deferred"] = Count("deferred"), ["resolved"] = Count("closed", "false_positive") };
             result["series"] = new JsonObject { ["queue_counts"] = counts, ["show_assignment"] = raw["show_assignment"]?.DeepClone() };
             var assignees = raw.Objects("summary").Select(row => row.Text("queue_assignee", row.Text("assigned_to")))
                 .Where(name => name.Length > 0).Distinct().Order(StringComparer.OrdinalIgnoreCase);

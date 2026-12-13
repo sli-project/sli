@@ -1,0 +1,135 @@
+import { expect, test } from '@playwright/test';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+test.use({ viewport: { width: 1600, height: 1000 }, channel: process.env.SLI_BROWSER_CHANNEL });
+
+const rules = {
+  brute: 'password-brute-force', spray: 'password-spray', privilege: 'privileged-group-addition',
+  dc_ops: 'security-log-cleared', kerberos: 'kerberoasting',
+};
+const stamp = (value: string) => `2026-12-${value.slice(0, 2)}T${value.slice(-5)}:00+07:00`;
+const items = ([
+  [10482,"brute","critical","Administrator","Успешный вход после подбора пароля","198.51.100.24 (внешний) · 39 040 отказов · успешных входов: 1","198.51.100.24",40,39041,4,"open","13.12, 04:12","13.12, 08:48"],
+  [10479,"privilege","critical","i.petrova","Добавление учётной записи в Domain Admins","Инициатор: adm.sidorov · вне регламентного окна · после 14 отказов входа","LAB-DC01",0,2,1,"open","13.12, 07:31","13.12, 07:31"],
+  [10474,"dc_ops","critical","LAB-DC02","Очищен журнал безопасности Security","Инициатор: adm.reserve · на контроллере LAB-DC02 · событие 1102","LAB-DC02",0,1,1,"work","13.12, 02:19","13.12, 02:19"],
+  [10480,"brute","high","Administrator","Подбор пароля к одной учётной записи","198.51.100.77 (внешний) · 182 340 отказов · успешных входов: 0","198.51.100.77",64,182340,12,"open","11.12, 21:05","13.12, 08:50"],
+  [10481,"spray","high","example.test","Перебор учётных записей с внешнего адреса","203.0.113.19 (внешний) · 131 учётная запись · успешных входов: 0","203.0.113.19",3,4812,6,"open","12.12, 18:11","13.12, 08:44"],
+  [10478,"kerberos","high","d.morozov","Массовый запрос билетов служб (Kerberoasting)","27 билетов TGS с шифрованием RC4 за 4 минуты · источник: IT-WS-014","192.0.2.61",0,27,1,"open","13.12, 06:41","13.12, 06:45"],
+  [10477,"dc_ops","high","LAB-DC01","Создана задача планировщика на контроллере домена","Задача \\UpdaterSync · запуск из C:\\Users\\Public\\sync.exe · инициатор: adm.sidorov","LAB-DC01",0,1,1,"open","13.12, 05:54","13.12, 05:54"],
+  [10476,"brute","high","svc-sql","Подбор пароля к сервисной учётной записи","198.51.100.112 (внешний) · 8 934 отказа · успешных входов: 0","198.51.100.112",11,8934,3,"open","12.12, 23:10","13.12, 05:10"],
+  [10475,"privilege","high","Default Domain Policy","Изменены права доступа (ACL) групповой политики","Default Domain Policy · добавлено право WriteDACL для Helpdesk · инициатор: adm.petrov","LAB-DC01",0,1,1,"work","13.12, 04:22","13.12, 04:22"],
+  [10472,"dc_ops","high","LAB-DC02","Изменена политика аудита на контроллере","Отключён аудит отказов входа · событие 4719 · инициатор: adm.reserve","LAB-DC02",0,1,1,"work","13.12, 02:14","13.12, 02:14"],
+  [10470,"brute","high","svc-backup","Подбор пароля к резервной учётной записи","203.0.113.44 (внешний) · 412 отказов · успешных входов: 0","203.0.113.44",2,412,2,"open","12.12, 22:15","13.12, 01:08"],
+  [10468,"spray","high","LAB-DC01","Перебор учётных записей с внутреннего хоста","192.0.2.88 (внутренний) · 19 учётных записей · успешных входов: 0","192.0.2.88",0,94,2,"open","12.12, 16:20","12.12, 19:40"],
+  [10466,"privilege","high","m.sokolova","Попытки входа под отключённой учётной записью","192.0.2.105 (внутренний) · 37 отказов (0xC0000072) · учётная запись отключена","192.0.2.105",0,37,1,"open","12.12, 16:05","12.12, 16:40"],
+  [10465,"privilege","high","svc-backup","Сброшен пароль привилегированной учётной записи","Инициатор: adm.petrov · событие 4724 · учётная запись в Backup Operators","LAB-DC01",0,1,1,"open","12.12, 13:18","12.12, 13:18"],
+  [10462,"privilege","medium","it.support","Добавление в группу Server Operators","Инициатор: adm.ivanov · событие 4728 · домен example.test","LAB-DC01",0,1,1,"open","12.12, 15:42","12.12, 15:42"],
+  [10460,"dc_ops","medium","LAB-DC01","Установлена новая служба на контроллере домена","Служба BackupHelperSvc · путь C:\\Tools\\bhelper.exe · событие 7045","LAB-DC01",0,1,1,"open","12.12, 11:25","12.12, 11:25"],
+  [10458,"privilege","low","svc-scan","Включён бессрочный пароль для учётной записи","Флаг PasswordNeverExpires установлен инициатором adm.hr · событие 4738","LAB-DC01",0,1,1,"open","12.12, 10:09","12.12, 10:09"],
+] as const).map(([id, kind, severity, entity_text, title_text, what_happened, actor_text, extra, evidence_total, occurrence_count, state, first, last]) => ({
+  id, severity, entity_text, title_text, what_happened, actor_text, evidence_total, occurrence_count,
+  rule_code: 'semantic.qw.' + rules[kind], status: state === 'work' ? 'active' : 'new',
+  first_seen_utc: stamp(first), last_seen_utc: stamp(last), problem_cohort: occurrence_count > 1 ? ['fixture', id] : null,
+  queue_attack: kind === 'brute' || kind === 'spray' ? {
+    addresses: [actor_text], address_count: extra + 1, event_count: evidence_total, successful_sign_in: id === 10482,
+    successful_sign_in_count: id === 10482 ? 1 : 0, accounts: [entity_text],
+  } : null,
+}));
+
+const context = {
+  updated_at: stamp('13.12, 08:52'), since_previous_login: { from: stamp('12.12, 08:52'), new_count: 6, closed_count: 4 },
+  weak_spots: { total: 8, failed: [], href: '/app/report/ad.infrastructure', items: [
+    ['Default Domain Policy', 'Минимальная длина пароля', '7 знаков', '≥ 14 знаков'],
+    ['Default Domain Policy', 'Порог блокировки', 'Отключено (0)', 'От 1 до 5 попыток'],
+    ['LAB-DC01', 'Требование подписывания LDAP', 'Не требуется', 'Требовать подпись'],
+    ['DC Security Baseline', 'Расхождение версий AD / SYSVOL', '14 / 13', 'Версии совпадают'],
+    ['Administrator', 'Пароль привилегированной учётки без срока действия', null, 'Срок задан'],
+  ].map(([name, label, actual, expected], id) => ({ name, label, actual, expected, id: String(id),
+    href: '/app/report/ad.infrastructure', report: 'ad.infrastructure', at: stamp('13.12, 08:15') })) },
+  changes: { total: 11, href: '/app/report/security.events.chains', items: [
+    { at: stamp('13.12, 08:45'), name: 'Password Policy', kind: 'password', field: 'password_min_length', before: '7', after: '14' },
+    { at: stamp('13.12, 07:31'), name: 'Domain Admins', event_id: 4728, initiator: 'adm.sidorov', value: 'i.petrova' },
+    { at: stamp('13.12, 04:22'), name: 'Default Domain Policy', event_id: 5136, initiator: 'adm.petrov', value: 'WriteDACL · Helpdesk' },
+    { at: stamp('13.12, 02:14'), name: 'LAB-DC02', event_id: 4719, initiator: 'adm.reserve', before: 'Вкл', after: 'Откл' },
+    { at: stamp('12.12, 15:42'), name: 'Server Operators', event_id: 4732, initiator: 'adm.ivanov', value: 'it.support' },
+    { at: stamp('12.12, 13:18'), name: 'svc-backup', event_id: 4724, initiator: 'adm.petrov' },
+  ] },
+};
+const trend = {
+  bucket: 'hour', from: stamp('12.12, 09:00'), to: stamp('13.12, 09:00'), kinds: [],
+  open_by_severity: { critical: 3, high: 11, medium: 2, low: 1 },
+  items: [3,2,3,2,1,1,2,1,2,2,0,0,1,3,3,3,4,3,5,5,4,4,3,3].map((high, i) => ({
+    at: new Date(Date.UTC(2026, 11, 12, 2 + i)).toISOString(), high, critical: 0, medium: 0, low: 0,
+    kinds: {}, new_by_kind: {}, new_by_severity: { critical: 0, high, medium: 0, low: 0 },
+  })),
+};
+
+test('Home queue and domain context — active attack', async ({ page }) => {
+  const read = (path: string) => JSON.parse(readFileSync(new URL('../../../' + path, import.meta.url), 'utf8'));
+  const definition = read('server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json')
+    .find((item: { key: string }) => item.key === 'security.problems');
+  const navigation = read('config/navigation_v3.json');
+  const capabilities = ['operations.view', 'problem.view', 'investigations.manage'];
+  await page.addInitScript(() => {
+    localStorage.setItem('sli.locale', 'ru');
+    localStorage.setItem('sli.theme', 'dark');
+    localStorage.setItem('sli.timeZone', 'Asia/Bangkok');
+  });
+  await page.route('/api/**', async route => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    let json: unknown = {};
+    if (pathname === '/api/v1/ui/bootstrap') json = { api_version: 'v1', effective_role: 'admin',
+      principal: { username: 'admin', role: 'admin' }, capabilities, navigation: [] };
+    if (pathname === '/api/v1/access/effective') json = { subject: { type: 'user', id: 1, username: 'admin' },
+      capabilities, reports: [{ report_key: 'security.problems', allowed: true }] };
+    if (pathname === '/api/v2/reports') json = { contract_id: 'sli.report-catalog.v2', navigation, items: [] };
+    if (pathname === '/api/v1/home/summary') json = searchParams.get('section') === 'trend' ? trend : context;
+    if (pathname === '/api/v2/reports/security.problems') json = { ...definition, default_domain_id: 7,
+      filter_options: { domain: [{ value: '7', label: 'example.test' }] } };
+    if (pathname.endsWith('/security.problems/data')) json = { contract_id: 'sli.report-result.v2', report_key: 'security.problems',
+      items, state: 'ok', filtered_count: 17, has_more: false, next_cursor: null, filter_options: {},
+      series: { queue_counts: { current: 17, open: 14, active: 3, deferred: 1, resolved: 4, all: 22 } } };
+    await route.fulfill({ json });
+  });
+  await page.goto('/app/');
+  const list = page.locator('[data-home-list]');
+  const row = list.locator('tbody tr').first();
+  await expect(page.locator('[data-problems-context] table')).toHaveCount(2, { timeout: 30000 });
+  await expect(list).toContainText('Показано 1–17 из 17');
+  await page.screenshot({ path: fileURLToPath(new URL('./home-redesign-b.png', import.meta.url)), animations: 'disabled' });
+  const boxes = await page.locator('[data-queue-tools], [data-home-list] .sli-ds-table__scroll, [data-home-list] .sli-ds-table__footer, [data-home-block]')
+    .evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
+  const [toolbar, table, footer, left, right] = boxes;
+  expect(toolbar.height).toBe(89);
+  expect(left.width).toBeGreaterThan(650);
+  expect(right.left - left.right).toBe(12);
+  expect(toolbar.bottom).toBe(table.top);
+  expect(table.height).toBe(430);
+  expect(table.bottom).toBe(footer.top);
+  expect(footer.bottom).toBeLessThan(left.top);
+  expect(left.top).toBe(right.top);
+  expect(left.width).toBeCloseTo((toolbar.width + 2 - 12) / 2, 0);
+  expect(right.width).toBeCloseTo(left.width, 0);
+  expect((await row.boundingBox())?.height).toBe(42);
+  await expect(page.locator('[data-queue-search]')).toHaveCSS('width', '240px');
+  await row.getByRole('checkbox').check();
+  await expect(page.locator('[data-queue-bulk]')).toContainText('Выбрано: 1');
+  await page.getByText('Снять выделение').click();
+  await page.getByText('Свободно').click();
+  await page.getByText('Колонки', { exact: true }).click();
+  await page.getByText('Категория / правило').click();
+  await expect(list.getByRole('columnheader', { name: 'Категория' })).toHaveCount(0);
+  await page.reload();
+  await expect(row).toBeVisible();
+  await expect(list.getByRole('columnheader', { name: 'Категория' })).toHaveCount(0);
+  expect((await row.boundingBox())?.height).toBe(62);
+  await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+  await expect(list).toHaveCSS('background-color', 'rgb(255, 255, 255)');
+  await expect(row.locator('[data-severity=critical]')).toHaveCSS('color', 'rgb(159, 18, 57)');
+  await page.getByText('Компактно', { exact: true }).click();
+  expect((await row.boundingBox())?.height).toBe(42);
+  await page.setViewportSize({ width: 1100, height: 1000 });
+  const panels = await page.locator('[data-home-block]').evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().toJSON()));
+  expect(panels[1].top).toBeGreaterThan(panels[0].bottom);
+});

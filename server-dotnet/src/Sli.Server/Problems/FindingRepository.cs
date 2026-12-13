@@ -440,7 +440,9 @@ public sealed partial class ProblemRepository
         }
         if (populationOnly) return (prefix, "", args);
         string pageWhere = where;
-        if (query.QueueView is not (null or "all")) {
+        if (query.QueueView == "current")
+            pageWhere += $" and ({(query.GroupQueue ? QueueState("queue_groups.status") : queueState)}) in ('open','active')";
+        else if (query.QueueView is not (null or "all")) {
             args["queue_view"] = query.QueueView;
             pageWhere += $" and ({(query.GroupQueue ? QueueState("queue_groups.status") : queueState)})=@queue_view";
             if (useQueueRead && !query.GroupQueue)

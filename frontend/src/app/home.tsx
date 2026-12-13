@@ -4,7 +4,7 @@ import { api } from "../api/client";
 import type { HomeChange, HomePeriod, HomeWeakSpot } from "../api/home-period";
 import { Button, DataTable, Panel, type TableColumn } from "../design-system";
 import { en } from "../i18n/en";
-import { getLocale, plural, t, type MessageKey } from "../i18n";
+import { getLocale, plural, pluralKey, t, type MessageKey } from "../i18n";
 import { formatDateTime } from "../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../shared/format";
 import { useEffectiveAccess } from "./App";
@@ -33,9 +33,9 @@ function eventFact(id: number) {
   }
 }
 
-function MoreRows({ items, total, href }: { items: number; total?: number; href?: string | null }) {
-  const more = (total ?? items) - 8;
-  return more > 0 && href ? <div data-context-more>{link(href, t("home.more", { count: formatNumber(more) }))}</div> : null;
+function MoreRows({ kind, items, total, href }: { kind: "weak" | "changes"; items: number; total?: number; href?: string | null }) {
+  const more = (total ?? items) - Math.min(items, kind === "weak" ? 5 : 6);
+  return more > 0 && href ? <div data-context-more>{link(href, pluralKey(`home.more.${kind}`, more))}</div> : null;
 }
 
 function adQuantity(unit: "characters" | "passwords" | "attempts" | "days" | "minutes", count: number) {
@@ -92,21 +92,24 @@ function WeakSpots({ data, zone, fetching, retry }: {
   if (!data.items.length && !data.failed.length) return null;
   const title = t("home.weakSpots");
   const columns: TableColumn<HomeWeakSpot>[] = [
-    { key: "name", label: t("home.object"), wrap: true, render: ({ name, href }) => name ? link(href, name) : EMPTY_VALUE },
-    { key: "label", label: t("home.fact"), wrap: true, render: ({ label, label_key }) => label_key ? t(label_key) : label },
-    { key: "expected", label: t("home.expected"), wrap: true },
-    { key: "actual", label: t("home.observed"), wrap: true, render: (item) =>
-      [diagnosticResult(item), item.at ? formatDateTime(item.at, zone, { withYear: false }) : null].filter(Boolean).join(" · ") || EMPTY_VALUE },
+    { key: "name", width: "27%", label: t("home.object"), wrap: true, render: ({ name, href }) => name ? link(href, name) : EMPTY_VALUE },
+    { key: "label", width: "34%", label: t("home.fact"), wrap: true, render: (item) => {
+      const name = item.label_key ? t(item.label_key) : item.label;
+      return <><span data-check-fail aria-hidden="true">✕</span>{[name, diagnosticResult(item)].filter(Boolean).join(": ") || EMPTY_VALUE}</>;
+    } },
+    { key: "expected", width: "24%", label: t("home.expected"), wrap: true },
+    { key: "actual", width: "15%", label: t("home.observed"), render: (item) => formatDateTime(item.at, zone, { withYear: false }) },
 
   ];
   return <div data-home-block="weakSpots"><Panel title={title} action={<>
     <Button variant="ghost" aria-expanded={expanded} aria-label={t(expanded ? "home.collapsePanel" : "home.expandPanel", { title })}
       icon={expanded ? "chevron-down" : "chevron-right"} onClick={() => setExpanded(!expanded)}/>
+    <span data-context-count>{Math.min(5, data.items.length)}</span>
     {data.href && link(data.href, t("home.adState"))}
   </>}>
-    {expanded && data.items.length > 0 && <DataTable caption={title} columns={columns} rows={data.items.slice(0, 8)} rowKey={({ id }) => id}
+    {expanded && data.items.length > 0 && <DataTable caption={title} columns={columns} showEmptyColumns rows={data.items.slice(0, 5)} rowKey={({ id }) => id}
       density="compact" stickyHeader={false} showFooter={false}/>}
-    {expanded && <MoreRows items={data.items.length} total={data.total} href={data.href}/>}
+    {expanded && <MoreRows kind="weak" items={data.items.length} total={data.total} href={data.href}/>}
     {data.failed.length > 0 && <LoadError message={t("home.loadFailed.checkScreens", {
       screens: data.failed.map((report) => t(`home.checkScreen.${report}`)).join(", "),
     })} fetching={fetching} retry={retry}/>}
@@ -121,18 +124,19 @@ const passwordLabels: Record<string, MessageKey> = {
 };
 
 function changeFact(row: HomeChange) {
+  const diff = (before?: string | null, after?: string | null) => <>
+    <span data-before>{before ?? EMPTY_VALUE}</span> → <span data-after>{after ?? EMPTY_VALUE}</span>
+  </>;
   if ("event_id" in row) {
-    const values = row.before && row.after ? `${row.before} → ${row.after}` : row.value ?? row.after ?? row.before;
-    return [eventFact(row.event_id), values].filter(Boolean).join(" · ");
+    const values = row.before && row.after ? diff(row.before, row.after) : row.value ?? row.after ?? row.before;
+    return <>{eventFact(row.event_id)}{values && <> · {values}</>}</>;
   }
   if (row.kind === "password") {
-    const label = passwordLabels[row.field] ? t(passwordLabels[row.field]) : null;
-    const before = formatPolicyValue(row.before, row.field) ?? EMPTY_VALUE;
-    const after = formatPolicyValue(row.after, row.field) ?? EMPTY_VALUE;
-    return [label, `${before} → ${after}`].filter(Boolean).join(" · ");
+    const label = passwordLabels[row.field];
+    return <>{label && <>{t(label)} · </>}{diff(formatPolicyValue(row.before, row.field), formatPolicyValue(row.after, row.field))}</>;
   }
   const operation = row.operation === "object_added" ? t("home.gpo.added") : row.operation === "object_removed" ? t("home.gpo.removed") : t("home.gpo.changed");
-  return [row.label, row.before !== null || row.after !== null ? `${row.before ?? EMPTY_VALUE} → ${row.after ?? EMPTY_VALUE}` : operation].filter(Boolean).join(" · ");
+  return <>{row.label && <>{row.label} · </>}{row.before !== null || row.after !== null ? diff(row.before, row.after) : operation}</>;
 }
 
 function Changes({ data, zone }: { data: NonNullable<HomePeriod["changes"]>; zone: string }) {
@@ -143,20 +147,21 @@ function Changes({ data, zone }: { data: NonNullable<HomePeriod["changes"]>; zon
     action={<>
       <Button variant="ghost" aria-expanded={expanded} aria-label={t(expanded ? "home.collapsePanel" : "home.expandPanel", { title })}
         icon={expanded ? "chevron-down" : "chevron-right"} onClick={() => setExpanded(!expanded)}/>
+      <span data-context-count>{data.total ?? data.items.length}</span>
       {data.href && link(data.href, t("home.domainChanges"))}
     </>}>
-    {expanded && <DataTable caption={title} rows={data.items.slice(0, 8)} rowKey={(row) => String(data.items.indexOf(row))}
+    {expanded && <DataTable caption={title} showEmptyColumns rows={data.items.slice(0, 6)} rowKey={(row) => String(data.items.indexOf(row))}
       density="compact" stickyHeader={false} showFooter={false} columns={[
-        { key: "at", label: t("home.time"), width: "9rem", render: (row) => formatDateTime(row.at, zone, { withYear: false }) },
-        { key: "change", label: t("home.change"), wrap: true, render: (row) => {
+        { key: "at", label: t("home.time"), width: "17%", render: (row) => formatDateTime(row.at, zone, { withYear: false }) },
+        { key: "change", label: t("home.change"), width: "60%", wrap: true, render: (row) => {
           const name = row.name ?? ("kind" in row && row.kind === "password" ? t("home.password") : null);
-          return <>{name && <>{link(row.href, name)} · </>}{changeFact(row)}</>;
+          return <>{name && <><strong>{link(row.href, name)}</strong> · </>}{changeFact(row)}</>;
         } },
-        { key: "initiator", label: t("home.initiator"), width: "14rem", wrap: true, render: (row) => "event_id" in row
+        { key: "initiator", label: t("home.initiator"), width: "23%", wrap: true, render: (row) => "event_id" in row
           ? row.initiator ?? EMPTY_VALUE
           : EMPTY_VALUE },
       ]}/>}
-    {expanded && <MoreRows items={data.items.length} total={data.total} href={data.href}/>}
+    {expanded && <MoreRows kind="changes" items={data.items.length} total={data.total} href={data.href}/>}
   </Panel></div>;
 }
 

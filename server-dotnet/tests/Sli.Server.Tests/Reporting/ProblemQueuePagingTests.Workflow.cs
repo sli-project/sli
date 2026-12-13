@@ -121,6 +121,14 @@ public sealed partial class ProblemQueuePagingTests
         var expired = await repository.FindingsAsync(query, access, ct);
         Assert.Contains(expired["items"]!.AsArray(), row => row!["id"]!.GetValue<long>() == 207 && row["status"]!.GetValue<string>() == "new");
 
+        await repository.QueueDecisionAsync(Input("""{"ids":[207],"state":"active"}"""), access, principal, ct);
+        var current = SecurityProblemsReader.Render(Context(new JsonObject { ["queue_view"] = "current" }),
+            await repository.FindingsAsync(query with { QueueView = "current" }, access, ct));
+        var counts = current["series"]!["queue_counts"]!;
+        Assert.Equal(counts["open"]!.GetValue<long>() + counts["active"]!.GetValue<long>(), current["filtered_count"]!.GetValue<long>());
+        Assert.Contains(current["items"]!.AsArray(), row => row!["id"]!.GetValue<long>() == 207);
+        Assert.DoesNotContain(current["items"]!.AsArray(), row => row!["id"]!.GetValue<long>() == 206);
+
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
         Assert.True(JsonNode.DeepEquals(previousPolicy, Assert.Single(await Rows(owner, queuePolicy))));
         Assert.Null(Assert.Single(await Rows(owner, "select to_regclass('public.finding_queue_deferrals')::text as deferrals"))["deferrals"]);

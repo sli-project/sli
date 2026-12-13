@@ -703,7 +703,7 @@ for (const { width, height } of [{ width: 2560, height: 863 }, { width: 1920, he
     const title = header.getByRole('heading', { level: 1, name: 'Проблемы' });
     const chart = main.locator('[data-problems-trend]');
     const tabs = main.getByRole('group', { name: 'Виды проблем', exact: true });
-    const search = main.getByRole('searchbox', { name: 'Проблема, объект, правило' });
+    const search = main.getByRole('searchbox', { name: 'Объект, IP, правило…', exact: true });
     const table = main.getByRole('table', { name: 'Проблемы', exact: true });
     await expect(title).toBeVisible({ timeout: 40_000 });
     await expect(chart.getByRole('heading', { name: 'Активные проблемы по часам' })).toBeVisible();
@@ -726,8 +726,10 @@ for (const { width, height } of [{ width: 2560, height: 863 }, { width: 1920, he
     expect(chartBox.x).toBeCloseTo(headerBox.x, 0);
     expect(chartBox.width).toBeCloseTo(headerBox.width, 0);
     expect(tabsBox.y).toBeGreaterThanOrEqual(bottom(chartBox));
-    expect(searchBox.y).toBeGreaterThanOrEqual(bottom(tabsBox));
-    expect(tableBox.y).toBeGreaterThanOrEqual(bottom(searchBox));
+    expect(searchBox.y).toBeCloseTo(tabsBox.y, 0);
+    expect(searchBox.x).toBeGreaterThanOrEqual(tabsBox.x + tabsBox.width);
+    expect(searchBox.x + searchBox.width).toBeLessThanOrEqual(chartBox.x + chartBox.width);
+    expect(tableBox.y).toBeGreaterThanOrEqual(Math.max(bottom(tabsBox), bottom(searchBox)));
     expect(Math.max(...actionBoxes.map(box => box.y))).toBeLessThan(Math.min(...actionBoxes.map(bottom)));
     expect(unexpected).toEqual([]);
   });

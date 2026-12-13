@@ -9,6 +9,11 @@ using static Sli.Server.Ad.AdJson;
 
 namespace Sli.Server.Tests.Ad;
 
+// Keep other test collections from competing with the timed PostgreSQL scans.
+[CollectionDefinition("AD computer logon performance", DisableParallelization = true)]
+public sealed class AdComputerLogonPerformanceCollection;
+
+[Collection("AD computer logon performance")]
 public sealed class AdComputerLogonActivityTests(ITestOutputHelper output)
 {
     [Fact]
