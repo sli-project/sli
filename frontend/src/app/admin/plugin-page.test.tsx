@@ -15,6 +15,7 @@ import workspaceDeclarations from "../../../../server-dotnet/src/Sli.Server/Work
 import type { AgentCollectionHealth, PluginState } from "../../api/client";
 import type { PluginSettings, SettingsSchema } from "../../api/plugin-settings-types";
 import type { SigmaLiveRule } from "../../api/sigma-types";
+import { OverlayProvider } from "../../design-system";
 import { localeRuntime, setLocale, t } from "../../i18n";
 import { PluginPage } from "./plugin-page";
 import { validSetting } from "./plugin-settings-model";
@@ -56,7 +57,6 @@ beforeEach(() => {
   sigmaRule = { rule_id: "7b449a5e-1db5-4dd0-a2dc-4e3a67282538", title: "Hidden Local User Creation" };
   access.subject.coarse_role = "admin"; access.platform_owner = true;
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
-  vi.spyOn(window, "confirm").mockReturnValue(true);
   vi.stubGlobal("fetch", vi.fn(async (path: string, options?: RequestInit) => {
     const method = options?.method ?? "GET";
     const body = options?.body ? JSON.parse(String(options.body)) : undefined;
@@ -128,7 +128,7 @@ function mount(pluginId = "sli.ad", search = location.search) {
     component: () => <PluginPage pluginId={pluginId} title={pluginId === "sli.ad" ? "Active Directory" : pluginId}/>,
   });
   const router = createRouter({ routeTree, history: createMemoryHistory({ initialEntries: ["/" + search] }) });
-  const view = render(<QueryClientProvider client={client}><RouterProvider router={router}/></QueryClientProvider>);
+  const view = render(<QueryClientProvider client={client}><OverlayProvider><RouterProvider router={router}/></OverlayProvider></QueryClientProvider>);
   return { router, unmount: view.unmount };
 }
 async function openSettings() {
@@ -185,6 +185,13 @@ it("opens Sigma Checks from the old Rules link and shows what each rule detects"
   expect(within(row).queryByText(/SigmaHQ|DRL-1.1/)).toBeNull();
   const toggle = within(within(row).getAllByRole("cell")[0]).getByRole("switch", { checked: true });
   fireEvent.click(toggle);
+  // Clicking the switch does not simultaneously open the DetailDrawer.
+  const confirmModal = screen.getByRole("dialog", { name: t("plugins.disable") });
+  expect(screen.queryByRole("dialog", { name: "Создание скрытого локального пользователя" })).toBeNull();
+  expect(confirmModal.textContent).toContain("Создание скрытого локального пользователя");
+  const disableBtn = within(confirmModal).getByRole("button", { name: t("plugins.disable") });
+  expect(disableBtn.hasAttribute("data-danger")).toBe(true);
+  fireEvent.click(disableBtn);
   await waitFor(() => expect(within(row).getByRole("switch", { checked: false })).toHaveProperty("disabled", false));
   expect(requests.filter((request) => request.method === "POST")).toEqual([{
     path: "/api/v1/semantic/sigma-live-rules", method: "POST",
@@ -232,6 +239,7 @@ it.each([
   expect(within(card).getByRole("link", { name: original }).getAttribute("href")).toBe("https://example.test/rule");
   fireEvent.click(within(card).getByRole("button", { name: t("drawer.close") }));
   fireEvent.click(within(row).getByRole("switch", { checked: true }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: t("plugins.disable") })).getByRole("button", { name: t("plugins.disable") }));
   await waitFor(() => expect(within(row).getByRole("switch", { checked: false })).toHaveProperty("disabled", false));
   expect(requests.filter((request) => request.method === "POST")).toEqual([{
     path: "/api/v1/semantic/sigma-live-rules", method: "POST", body: { rule_id, enabled: false },
@@ -537,6 +545,10 @@ it("adds and removes directory accounts without discarding saved attribution", a
     key: "ad.service_account_exceptions", value: [existing, "S-1-5-21-100000001-200000002-300000003-1202"],
   });
   await user.click(screen.getByRole("button", { name: t("filters.remove", { label: "Irina Petrova (i.petrova)" }) }));
+  const removeModal = screen.getByRole("dialog", { name: t("studio.def.remove") });
+  const removeBtn = within(removeModal).getByRole("button", { name: t("studio.def.remove") });
+  expect(removeBtn.hasAttribute("data-danger")).toBe(true);
+  await user.click(removeBtn);
   await user.click(screen.getByRole("button", { name: "Сохранить" }));
   await screen.findByText(/Сохранено в/);
   expect(writes().at(-1)?.body).toEqual({ key: "ad.service_account_exceptions", value: [existing] });
@@ -584,10 +596,15 @@ it("disables and re-enables the workstation rule without removing its configured
   mount("sli.workstations");
   fireEvent.click(await screen.findByRole("tab", { name: "Проверки" }));
   const toggle = await screen.findByRole("switch", { name: "Вход вне разрешённого времени", checked: true });
-  vi.mocked(window.confirm).mockReturnValueOnce(false);
   await userEvent.click(toggle);
+  const cancelModal = screen.getByRole("dialog", { name: t("plugins.disable") });
+  await userEvent.click(within(cancelModal).getByRole("button", { name: t("agents.cancel") }));
   expect(screen.queryByRole("button", { name: t("platformSettings.save") })).toBeNull();
   await userEvent.click(toggle);
+  const confirmDisableModal = screen.getByRole("dialog", { name: t("plugins.disable") });
+  const disableBtn = within(confirmDisableModal).getByRole("button", { name: t("plugins.disable") });
+  expect(disableBtn.hasAttribute("data-danger")).toBe(true);
+  await userEvent.click(disableBtn);
   await userEvent.click(screen.getByRole("button", { name: t("platformSettings.save") }));
   await screen.findByText(/Сохранено в/);
   await userEvent.click(screen.getByRole("switch", { name: "Вход вне разрешённого времени", checked: false }));
@@ -713,4 +730,27 @@ it("validates nested workstation policy shape, oneOf, bounds and unexpected fiel
   expect(validSetting({ ...policy, policies: [{ ...policy.policies[0], weekdays: [0, 0] }] }, node)).toBe(false);
   expect(validSetting({ ...policy, policies: [{ ...policy.policies[0], scope: { kind: "station" } }] }, node)).toBe(false);
   expect(validSetting({ ...policy, policies: [{ ...policy.policies[0], start: "25:00" }] }, node)).toBe(false);
+});
+
+it("omits permanently disabled switches from AD and File Audit check rows and confirms module disable in a modal", async () => {
+  const confirmSpy = vi.spyOn(window, "confirm");
+  for (const pluginId of ["sli.ad", "sli.file-audit"] as const) {
+    const view = mount(pluginId);
+    fireEvent.click(await screen.findByRole("tab", { name: t("pluginPage.tab.checks") }));
+    const checks = await screen.findByRole("list", { name: t("pluginPage.tab.checks") });
+    expect(within(checks).queryByRole("switch")).toBeNull();
+    view.unmount();
+    cleanup();
+  }
+
+  mount("sli.ad");
+  const headerSwitch = await screen.findByRole("switch", { name: t("pluginPage.checks.moduleEnabled"), checked: true });
+  fireEvent.click(headerSwitch);
+  const modal = screen.getByRole("dialog", { name: t("plugins.confirmDisable", { name: "Active Directory" }) });
+  expect(modal.textContent).toContain(t("plugins.disableAdImpact"));
+  const disableBtn = within(modal).getByRole("button", { name: t("plugins.disable") });
+  expect(disableBtn.hasAttribute("data-danger")).toBe(true);
+  fireEvent.click(within(modal).getByRole("button", { name: t("agents.cancel") }));
+  expect(requests.some(request => request.method === "POST" || request.method === "PUT")).toBe(false);
+  expect(confirmSpy).not.toHaveBeenCalled();
 });

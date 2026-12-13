@@ -2,7 +2,7 @@ import { Fragment, useEffect, useId, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { PluginSettings, SettingsSchema } from "../../api/plugin-settings-types";
-import { Button } from "../../design-system";
+import { Button, useOverlays } from "../../design-system";
 import { Switch } from "../../design-system/Switch";
 import { t, type MessageKey } from "../../i18n";
 import { browserTimeZone, formatDateTime } from "../../shared/date-time";
@@ -22,6 +22,7 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
   data: PluginSettings; enabled: boolean; canEdit: boolean; active: boolean; focusSetting?: string;
 }) {
   const client = useQueryClient();
+  const { openModal, closeModal } = useOverlays();
   const { timeZone } = useTimeZone();
   const prefix = useId();
   const [draft, setDraft] = useState<Record<string, unknown>>({});
@@ -141,11 +142,11 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
             .filter(key => rule.settings.includes(key) && properties[key] && !properties[key]["x-secret"]);
           return <Fragment key={rule.rule_id}>
             {ad && rule.rule_id === "distributed_password_spray" ? livePasswordChecks.map(check =>
-              <div key={check.code} role="listitem" className="sli-ds-form__check">
+              <div key={check.code} role="listitem" aria-label={t(check.label)} className="sli-ds-form__check">
                 <span>{t(check.sentence)}</span>
                 <span/>
                 <span>{enabled && active ? <OpenProblems ruleCode={check.code} timeZone={timeZone}/> : null}</span>
-                <Switch label={t(check.label)} checked={enabled} disabled/>
+                <span/>
               </div>) : null}
             <div role="listitem" className="sli-ds-form__check">
               <div>
@@ -163,15 +164,27 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
               <div className="sli-ds-form__resets">{resetFields(ruleFields)}</div>
               <span>{enabled && active && (ad || fileAudit || workstation)
                 ? <OpenProblems ruleCode={problemRuleCode(rule.rule_id)} timeZone={timeZone}/> : null}</span>
-              <Switch label={name} checked={ruleEnabled} disabled={disabled || !scoped}
-                onChange={scoped ? next => {
-                  if (next || window.confirm(t("pluginPage.confirmDisable", { name }))) {
+              {scoped ? <Switch label={name} checked={ruleEnabled} disabled={disabled}
+                onChange={next => {
+                  const applyToggle = () => {
                     const updated = { ...(policy ?? { version: 0, policies: [] }) };
                     if (next && configured && workstationLogonPolicy(saved(workstationLogonPolicyKey))?.enabled === undefined) delete updated.enabled;
                     else updated.enabled = next;
                     edit(workstationLogonPolicyKey, updated);
+                  };
+                  if (next) {
+                    applyToggle();
+                    return;
                   }
-                } : undefined}/>
+                  openModal({
+                    title: t("plugins.disable"),
+                    body: <p>{t("pluginPage.confirmDisable", { name })}</p>,
+                    footer: <>
+                      <Button onClick={closeModal}>{t("agents.cancel")}</Button>
+                      <Button variant="primary" data-danger onClick={() => { closeModal(); applyToggle(); }}>{t("plugins.disable")}</Button>
+                    </>,
+                  });
+                }}/> : <span/>}
             </div>
           </Fragment>;
         })}

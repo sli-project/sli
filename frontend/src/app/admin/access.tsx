@@ -180,7 +180,10 @@ export function AccessCenterContent() {
   ];
   const auditColumns: TableColumn<V4AccessAuditItem>[] = [
     { key: "action", label: t("access.audit.action"), render: (row) => <>{auditActionLabel(row.action)}<TechnicalKey value={row.action} label={t("access.audit.actionCode")}/></> },
-    { key: "outcome", label: t("access.center.col.outcome"), render: (row) => (row.outcome === "ok" ? t("access.center.outcome.ok") : row.outcome) },
+    { key: "outcome", label: t("access.center.col.outcome"), render: (row) => (row.outcome === "ok" ? t("access.center.outcome.ok")
+      : row.outcome === "denied" ? t("access.center.effect.denied")
+      : row.outcome === "failed" || row.outcome === "failure" || row.outcome === "error" ? t("operations.actions.sectionStatusFailed")
+      : row.outcome || EMPTY_VALUE) },
     { key: "target_key", label: t("access.audit.target"), render: (row) => row.target_key ? <>{subjects.data?.packages.find((item) => item.package_key === row.target_key)?.name ?? reportTitle(row.target_key, t("access.audit.targetDetails"))}<TechnicalKey value={row.target_key} label={t("access.audit.targetKey")}/></> : t("access.audit.noTarget") },
     { key: "reason", label: t("access.center.audit.basis"), render: (row) => auditReasonLabel(row.reason) },
     { key: "created_at", label: t("access.center.col.time"), render: (row) => until(row.created_at) },
