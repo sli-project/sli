@@ -1,0 +1,149 @@
+using System.Diagnostics;
+using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.Http;
+using Npgsql;
+using Sli.Server.Agents.SnapshotPublication;
+using Sli.Server.Auth;
+using Sli.Server.Domains;
+using Sli.Server.Infrastructure;
+using Sli.Server.Tests.Agents;
+using Xunit;
+using static Sli.Server.Domains.HomeJson;
+
+namespace Sli.Server.Tests.Domains;
+
+public sealed partial class HomeSummaryEndpointTests
+{
+    private sealed class ScoreConnections(SqlPostgresFixture fixture) : IPostgresConnectionFactory
+    {
+        public Task<NpgsqlConnection> OpenAsync(CancellationToken cancellationToken) => fixture.Pg.OpenAsync(cancellationToken, "adlog_user");
+    }
+
+    [Fact]
+    public async Task Domain_score_reuses_confirmed_controls_and_only_draws_retained_observations()
+    {
+        var test = TestContext.Current;
+        var ct = test.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        var time = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(22), TimeSpan.Zero);
+        await ScoreSeed(db, ct, """
+            insert into domains(id,forest_id,fqdn,is_archived) select 902,forest_id,'other.example.test',false from domains where id=1;
+            insert into storage_v2_entity_type(value) values('ad_computer'),('domain') on conflict(value) do nothing;
+            insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+            select ids.id,kind.id,ids.name,ids.name,ids.domain,sha256(ids.name::bytea)
+            from (values (9001,'domain','score-domain',1),(9002,'ad_computer','alpha.example.test',1),
+                (9003,'ad_computer','beta.example.test',1),(9004,'domain','other-domain',902),
+                (9005,'ad_computer','other-dc.example.test',902)) ids(id,kind,name,domain)
+            join storage_v2_entity_type kind on kind.value=ids.kind;
+            insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+            select 100000+n,kind.id,'synthetic-score-computer-'||n,'synthetic-score-computer-'||n,1,sha256(n::text::bytea)
+            from storage_v2_entity_type kind cross join generate_series(1,20000) n where kind.value='ad_computer';
+            analyze entities_v2;
+            """);
+
+        var first = time.AddHours(-40);
+        var second = time.AddHours(-17);
+        await RecordScore(db, first, 1, "when_supported", true, true, ct);
+        await RecordScore(db, second, 1, "always", true, true, ct);
+        await RecordScore(db, time.AddHours(-2), 902, "never", false, false, ct);
+        var connections = new ScoreConnections(fixture);
+        var repository = new HomeSummaryRepository(connections);
+        var principal = (await new Authentication().AuthenticateAsync(new DefaultHttpContext(), ct)).Principal!;
+        HomeSummaryService Service(params HomeReport[] grants) => new(new Reports(grants), new DomainRepository(connections), new(repository));
+        Task<JsonObject> Read(HomeSummaryService service, string section, long? id = null, DateTimeOffset? at = null)
+        {
+            var values = new Dictionary<string, Microsoft.Extensions.Primitives.StringValues> { ["contract"] = "v5", ["section"] = section };
+            if (id is not null) values["domain_id"] = id.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return service.BuildAsync(principal, HomeSummaryQuery.Parse(new QueryCollection(values), at ?? time), ct);
+        }
+        var scoped = Service(Report("ad.infrastructure", ids: [1]));
+        await db.CloseAsync();
+        await fixture.Pg.RestartExistingAsync(ct);
+        var watch = Stopwatch.StartNew();
+        var summary = await Read(scoped, "score");
+        test.TestOutputHelper!.WriteLine($"Score current, application role, cold PostgreSQL, 20,000 unrelated computers: {watch.Elapsed.TotalMilliseconds:F1} ms.");
+        Assert.Equal("available", summary.Text("state"));
+        Assert.Equal(100, summary.Number("score"));
+        Assert.Equal(1, summary.Number("domain_id"));
+        Assert.Equal("alpha.example.test", summary.Text("ldap_controller"));
+        Assert.Equal(2, summary.Number("controller_count"));
+        Assert.Equal("denied", (await Read(scoped, "score", 902)).Text("state"));
+        Assert.Equal("denied", (await Read(scoped, "score-history", 902)).Text("state"));
+        var multi = Service(Report("ad.infrastructure", ids: [1, 902]));
+        Assert.Equal("select_domain", (await Read(multi, "score")).Text("state"));
+        Assert.Equal(902, (await Read(multi, "score", 902)).Number("domain_id"));
+        var missingFields = Service(Report("ad.infrastructure", fields: ["security", "technical"], ids: [1]));
+        Assert.Equal("denied", (await Read(missingFields, "score", 1)).Text("state"));
+
+        watch.Restart();
+        var history = await Read(scoped, "score-history", 1);
+        test.TestOutputHelper.WriteLine($"Score retained history, application role, same fixture: {watch.Elapsed.TotalMilliseconds:F1} ms.");
+        var points = history["points"]!.AsArray();
+        Assert.Equal(new long[] { 88, 100 }, points.Select(row => row.Number("score")));
+        Assert.Equal(new[] { first, second }, points.Select(row => row.Stamp("at")!.Value));
+        Assert.Equal(false, points[0].Boolean("connected"));
+        Assert.Equal(true, points[1].Boolean("connected"));
+        var change = Assert.Single(points[1]!["changed_checks"]!.AsArray());
+        Assert.Equal("domain.ldap_channel_binding", change.Text("key"));
+        Assert.Equal("passed", change.Text("state"));
+
+        // A later snapshot removed the second controller. Its old version stays
+        // open in storage but cannot contribute to the new snapshot.
+        await db.OpenAsync(ct);
+        await RecordScore(db, time.AddHours(1), 1, "always", true, false, ct);
+        Assert.Equal(1, (await Read(scoped, "score", at: time.AddHours(2))).Number("controller_count"));
+        var changedScope = (await Read(scoped, "score-history", at: time.AddHours(2)))["points"]!.AsArray();
+        Assert.Equal(false, changedScope[^1].Boolean("connected"));
+
+        await ScoreSeed(db, ct, """
+            delete from ad_context_evidence where source_run_id=(select run_id from ad_context_runs
+                where domain_id=1 order by observed_at_utc desc limit 1)
+                and locator_json->>'record_key'='ad-infrastructure:ad_computer:alpha.example.test';
+            """);
+        var incomplete = await Read(scoped, "score", at: time.AddHours(2));
+        Assert.Null(incomplete["score"]);
+        Assert.Equal("evidence_missing", incomplete["sources"]![1].Text("state"));
+        Assert.Null((await Read(scoped, "score-history", at: time.AddHours(2)))["points"]!.AsArray()[^1]!["score"]);
+        var stale = await Read(scoped, "score", at: time.AddDays(3));
+        Assert.Null(stale["score"]);
+        Assert.All(stale["sources"]!.AsArray(), row => Assert.Equal("stale", row.Text("state")));
+    }
+
+    private static async Task RecordScore(NpgsqlConnection db, DateTimeOffset at, long domain, string cbt,
+        bool ldapIdentified, bool secondController, CancellationToken ct)
+    {
+        var run = Guid.NewGuid();
+        await using var tx = await db.BeginTransactionAsync(ct);
+        await using (var seed = new NpgsqlCommand("""
+            insert into ad_context_runs(run_id,source_pack_id,source_pack_version,domain_id,mode,observed_at_utc,bundle_sha256,status,completed_at)
+            values(@run,'synthetic-score','1',@domain,'full',@at,sha256(@run::text::bytea),'completed',@at);
+            insert into ad_context_sections(run_id,section_name,status,record_count,duration_ms)
+            values(@run,'domain_posture','complete',1,0),(@run,'domain_health','complete',@controllers,0);
+            """, db, tx))
+        {
+            seed.Parameters.AddWithValue("run", run);
+            seed.Parameters.AddWithValue("domain", domain);
+            seed.Parameters.AddWithValue("at", at);
+            seed.Parameters.AddWithValue("controllers", secondController ? 2 : 1);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+        var bundle = new JsonObject { ["source_pack_id"] = "synthetic-score" };
+        Task Write(long entity, string section, string key, object fields) => GpoEntityObservation.WriteAsync(db, tx, entity, run,
+            bundle, Object(new { observed_at_utc = at, section, record_key = key, attributes = fields }), ct);
+        await Write(domain == 1 ? 9001 : 9004, "domain_posture", "ad:synthetic-domain:" + domain, new
+        {
+            ldap_signing_requirement = "require_signing", ldap_channel_binding_requirement = cbt,
+            ldap_policy_dc = ldapIdentified ? "alpha.example.test" : null
+        });
+        var controller = new { infrastructure_role = "domain_controller", advertising_state = "passed", connectivity_state = "passed",
+            services_state = "passed", sysvol_state = "passed", netlogon_state = "passed", dns_state = "passed", dc_diagnostic_source = "windows_dc" };
+        string host = domain == 1 ? "alpha.example.test" : "other-dc.example.test";
+        await Write(domain == 1 ? 9002 : 9005, "domain_health", "ad-infrastructure:ad_computer:" + host, controller);
+        if (secondController) await Write(9003, "domain_health", "ad-infrastructure:ad_computer:beta.example.test", controller);
+        await tx.CommitAsync(ct);
+    }
+
+    private static Task ScoreSeed(NpgsqlConnection db, CancellationToken ct, string sql) => PostCollectionPostgres.Sql(db, sql, ct);
+}

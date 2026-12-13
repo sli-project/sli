@@ -15,6 +15,11 @@ public sealed class HomeSummaryService(IHomeSummaryAccess access, IDomainReposit
     public async Task<JsonObject> BuildAsync(Principal principal, HomeSummaryQuery query, CancellationToken ct)
     {
         var reports = await access.LoadAsync(principal, ct);
+        if (query.Section is "score" or "score-history")
+        {
+            var report = reports.FirstOrDefault(r => r.Key == "ad.infrastructure" && r.Registered && r.Available());
+            return await new HomeDomainScore(reads).BuildAsync(report, query, ct);
+        }
         // v3 resolves its selector against queue grants, never against the workspace union.
         var queue = reports.FirstOrDefault(r => r.Key == "security.problems");
         if (query.Section == "trend")

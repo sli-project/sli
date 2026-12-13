@@ -1,0 +1,161 @@
+using System.Text.Json.Nodes;
+using Sli.Server.Access;
+using Sli.Server.Ad;
+using Sli.Server.Agents.Ingress;
+using static Sli.Server.Domains.HomeJson;
+
+namespace Sli.Server.Domains;
+
+internal sealed class HomeDomainScore(HomeSummaryReaders reads)
+{
+    private static readonly string[] Sections = ["domain_posture", "domain_health"];
+    private static readonly string[] CheckIds = ["domain.ldap_signing", "domain.ldap_channel_binding", "dc.advertising",
+        "dc.connectivity", "dc.services", "dc.sysvol", "dc.netlogon", "dc.dns"];
+
+    internal async Task<JsonObject> BuildAsync(HomeReport? report, HomeSummaryQuery query, CancellationToken ct)
+    {
+        if (report is null) return Object(new { state = "denied" });
+        var grant = report.Grant;
+        if (grant.Kind == DomainGrantKind.None || query.Domain is { } selected && !report.Fields([selected], "identity_basic", "technical", "security"))
+            return Object(new { state = "denied" });
+        if (query.Domain is { } requested) grant = DomainGrant.Scoped([requested]);
+        var domainRows = await reads.Read($"select * from ({DomainRepository.Selection}) domain where not domain.is_archived", ct,
+            ("ids", grant.Kind == DomainGrantKind.All ? null : grant.DomainIds.ToArray()), ("installer_domain", WorkstationJournalAdmission.InstallerDomain));
+        var candidates = domainRows.Select(row => (Id: row.Number("id"), Name: row.Text("fqdn")))
+            .Where(item => report.Fields([item.Id], "identity_basic", "technical", "security"))
+            .ToArray();
+        if (candidates.Length != 1)
+            return Object(new { state = query.Domain.HasValue || candidates.Length == 0 ? "denied" : "select_domain" });
+        var domain = candidates[0];
+
+        bool history = query.Section == "score-history";
+        var rows = await reads.Read(Sql(history), ct, ("domain", domain.Id), ("to", query.Now), ("sections", Sections));
+        if (!report.Available()) return Object(new { state = "denied" });
+        if (!history)
+        {
+            var result = Evaluate(query.Now, rows);
+            return Object(new { state = result.Score.HasValue ? "available" : "incomplete", method = "ad-controls-v1",
+                domain_id = domain.Id, domain_name = domain.Name, score = result.Score, checked_count = result.Checks.Count(c => c.State != "unknown"),
+                expected_count = CheckIds.Length, observed_at = result.ObservedAt, ldap_controller = result.LdapController,
+                controller_count = result.Controllers.Length,
+                sources = result.Sources.Select(s => new { section = s.Section, state = s.State }),
+                checks = result.Checks.Select(c => new { key = c.Key, state = c.State }) });
+        }
+
+        var points = new JsonArray();
+        Point? previous = null;
+        foreach (var group in rows.Where(row => row.Stamp("at") is not null).GroupBy(row => row.Stamp("at")!.Value).OrderBy(group => group.Key))
+        {
+            var point = Evaluate(group.Key, group);
+            bool comparable = previous?.Score is not null && point.Score is not null
+                && point.At - previous.At <= TimeSpan.FromHours(24)
+                && point.Controllers.SequenceEqual(previous.Controllers)
+                && StringComparer.OrdinalIgnoreCase.Equals(point.LdapController, previous.LdapController);
+            points.Add(Object(new { at = point.At, score = point.Score, connected = comparable,
+                changed_checks = comparable ? point.Checks.Zip(previous!.Checks).Where(pair => pair.First.State != pair.Second.State)
+                    .Select(pair => new { key = pair.First.Key, state = pair.First.State }).ToArray() : null }));
+            previous = point;
+        }
+        return Object(new { state = "available", method = "ad-controls-v1", domain_id = domain.Id, points });
+    }
+
+    private sealed record Source(string Section, string State);
+    private sealed record Check(string Key, string State);
+    private sealed record Point(DateTimeOffset At, DateTimeOffset? ObservedAt, string? LdapController, long[] Controllers,
+        Source[] Sources, Check[] Checks, int? Score);
+
+    private static Point Evaluate(DateTimeOffset at, IEnumerable<JsonObject> rows)
+    {
+        var bySection = rows.ToDictionary(row => row.Text("section")!);
+        var sources = Sections.Select(section => new Source(section, State(bySection.GetValueOrDefault(section)))).ToArray();
+        string State(JsonObject? row)
+        {
+            if (row.Stamp("observed_at") is not { } observed) return "missing";
+            if (row.Text("run_status") != "completed" || row.Text("section_status") != "complete") return "incomplete";
+            if (at - observed > TimeSpan.FromDays(1)) return "stale";
+            if (row.Number("evidence_count") != row.Number("record_count") || row.Boolean("versions_unavailable") == true)
+                return "evidence_missing";
+            return "available";
+        }
+
+        JsonObject[] Entities(string section) => sources.Any(s => s.Section == section && s.State == "available")
+            ? (bySection[section]["entities"] as JsonArray ?? []).OfType<JsonObject>().ToArray() : [];
+
+        var posture = Entities("domain_posture");
+        var health = Entities("domain_health");
+        string? ldapController = posture.Length == 1
+            ? JsonNode.Parse(posture[0].Text("record")!)?["attributes"].Text("ldap_policy_dc")?.Trim() : null;
+        var controllers = health.Select(row => row.Number("entity_id")).Order().ToArray();
+        var controls = AdInfrastructure.Compose([.. posture, .. health], new JsonObject());
+        var checks = CheckIds.Select((id, index) =>
+        {
+            int expected = index < 2 ? string.IsNullOrWhiteSpace(ldapController) ? 0 : 1 : controllers.Length;
+            var states = controls.Where(row => row.Text("control_id") == id).Select(row => row.Text("qualification")).ToArray();
+            return new Check(id, expected == 0 || states.Length != expected || states.Any(state => state is not ("passed" or "failed"))
+                ? "unknown" : states.Contains("failed") ? "failed" : "passed");
+        }).ToArray();
+        int? score = checks.All(check => check.State != "unknown")
+            ? (int)Math.Round(100.0 * checks.Count(check => check.State == "passed") / CheckIds.Length, MidpointRounding.AwayFromZero) : null;
+        var observed = bySection.Values.Select(row => row.Stamp("observed_at")).Min();
+        return new(at, observed, ldapController, controllers, sources, checks, score);
+    }
+
+    private static string Sql(bool history) => $$"""
+        with points as materialized (
+            {{(history ? """
+            select distinct on (date_trunc('day',r.observed_at_utc,'UTC')) r.observed_at_utc as at
+            from public.ad_context_runs r where r.domain_id=@domain and r.observed_at_utc>@to-interval '30 days' and r.observed_at_utc<=@to
+              and exists(select 1 from public.ad_context_sections s where s.run_id=r.run_id and s.section_name=any(@sections))
+            order by date_trunc('day',r.observed_at_utc,'UTC'),r.observed_at_utc desc
+            """ : "select @to::timestamptz as at")}}
+        ), inputs as materialized (
+            select point.at,expected.section,r.run_id,r.observed_at_utc,r.status,r.section_status,r.record_count
+            from points point cross join unnest(@sections::text[]) expected(section)
+            left join lateral (
+                select r.run_id,r.observed_at_utc,r.status,s.status as section_status,s.record_count
+                from public.ad_context_runs r join public.ad_context_sections s using(run_id)
+                where r.domain_id=@domain and r.observed_at_utc<=point.at and s.section_name=expected.section
+                order by r.observed_at_utc desc,r.created_at desc,r.run_id desc limit 1
+            ) r on true
+        ), selected_runs as materialized (
+            select distinct run_id,section from inputs where status='completed' and section_status='complete'
+              and observed_at_utc>=at-interval '24 hours'
+        ), evidence as materialized (
+            select picked.run_id,picked.section,count(e.id) as evidence_count,
+                count(e.id) filter (where e.evidence_type='entity_observation'
+                    and starts_with(e.locator_json->>'record_key','ad-infrastructure:ad_computer:')) as controller_evidence_count
+            from selected_runs picked left join public.ad_context_evidence e on e.source_run_id=picked.run_id
+              and e.locator_json->>'section'=picked.section group by picked.run_id,picked.section
+        ), versions as materialized (
+            select entity.id,kind.value as entity_type,entity.display_name,v.attributes_json,v.source_section,
+                v.id as version_id,v.source_run_id,v.valid_from_utc,v.valid_to_utc,v.last_observed_at_utc
+            from public.storage_v2_entity_type kind
+            join public.entities_v2 entity on entity.domain_id=@domain and entity.entity_type_id=kind.id
+            join public.ad_context_entity_versions v on v.entity_id=entity.id
+            where ((kind.value='domain' and v.source_section='domain_posture')
+                  or (kind.value='ad_computer' and v.source_section='domain_health'
+                    and v.attributes_json#>>'{attributes,infrastructure_role}'='domain_controller'))
+              and v.valid_from_utc<=@to
+              and (v.valid_to_utc is null or v.valid_to_utc>=@to-interval '{{(history ? "31 days" : "24 hours")}}')
+              and exists(select 1 from selected_runs picked where picked.section=v.source_section)
+        ), observations as materialized (
+            select distinct on (picked.run_id,picked.section,v.id) picked.run_id,picked.section,
+                v.id,v.entity_type,v.display_name,v.attributes_json,e.observed_at_utc as observed_at
+            from selected_runs picked join versions v on picked.section=v.source_section
+            join public.ad_context_evidence e on e.evidence_key='adctx:'||picked.run_id::text||':'||(v.attributes_json->>'record_key')
+              and e.source_run_id=picked.run_id and e.evidence_type='entity_observation'
+            where v.valid_from_utc<=e.observed_at_utc and v.last_observed_at_utc>=e.observed_at_utc
+              and (v.valid_to_utc is null or v.valid_to_utc>e.observed_at_utc or v.source_run_id=picked.run_id)
+            order by picked.run_id,picked.section,v.id,(v.source_run_id=picked.run_id) desc,v.valid_from_utc desc,v.version_id desc
+        ), records as (
+            select run_id,section,count(*) as entity_count,jsonb_agg(jsonb_build_object('entity_id',id,'entity_type',entity_type,'display_name',display_name,
+                'domain_id',@domain,'source_section',section,'observed_at_utc',observed_at,'record',attributes_json::text) order by id) as entities
+            from observations group by run_id,section
+        )
+        select input.at,input.section,input.observed_at_utc as observed_at,input.status as run_status,input.section_status,input.record_count,
+            evidence.evidence_count,records.entities,
+            input.section='domain_health' and evidence.controller_evidence_count<>coalesce(records.entity_count,0) as versions_unavailable
+        from inputs input left join evidence using(run_id,section) left join records using(run_id,section)
+        order by input.at,input.section
+        """;
+}

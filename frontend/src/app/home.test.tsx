@@ -82,6 +82,8 @@ beforeEach(() => {
     changes: { ...example.changes, items: Array.from({ length: 10 }, (_, i) => ({ ...example.changes.items[0], name: `Change ${i + 1}` })) },
   });
   vi.spyOn(api, "problemsTrend").mockResolvedValue(trend);
+  vi.spyOn(api, "homeDomainScore").mockResolvedValue({ state: "denied" });
+  vi.spyOn(api, "homeDomainScoreHistory").mockResolvedValue({ state: "denied" });
   vi.spyOn(api, "reportV2Data").mockResolvedValue(queue);
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
@@ -93,6 +95,28 @@ function show(search = period) {
     <ProblemsQueue definition={definition} initialSearch={search} startScreen/>
   </OverlayProvider></QueryClientProvider>);
 }
+
+it("loads the sole domain's score after the queue and history only on disclosure", async () => {
+  let finish!: (value: ReportResultDto) => void;
+  vi.mocked(api.reportV2Data).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  vi.mocked(api.homeDomainScore).mockResolvedValue({ state: "available", domain_id: 7, domain_name: "example.test",
+    score: 88, checked_count: 8, expected_count: 8, observed_at: example.to, controller_count: 1,
+    ldap_controller: "dc.example.test", sources: [], checks: [{ key: "domain.ldap_channel_binding", state: "failed" }] });
+  vi.mocked(api.homeDomainScoreHistory).mockResolvedValue({ state: "available", domain_id: 7, points: [] });
+  show("?scope=all");
+  await waitFor(() => expect(api.reportV2Data).toHaveBeenCalled());
+  expect(api.homeDomainScore).not.toHaveBeenCalled();
+  finish(queue);
+  expect(await screen.findByText("88 / 100")).toBeTruthy();
+  expect(api.homeDomainScore).toHaveBeenCalledWith("", expect.any(AbortSignal));
+  expect(api.homeDomainScoreHistory).not.toHaveBeenCalled();
+  const disclosure = screen.getByText(t("home.score.title")).closest("details")!;
+  disclosure.open = true;
+  fireEvent(disclosure, new Event("toggle"));
+  expect(await screen.findByText(t("home.score.noHistory"))).toBeTruthy();
+  expect(api.homeDomainScoreHistory).toHaveBeenCalledWith(7, expect.any(AbortSignal));
+  expect(screen.getByText(t("home.score.ldap", { controller: "dc.example.test" }))).toBeTruthy();
+});
 
 it("filters the queue from the bar and removes the filter with the chip", async () => {
   show();
