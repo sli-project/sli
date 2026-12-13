@@ -615,7 +615,7 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
                 from domains where fqdn='example.test';
             insert into sli_agents(id,host_id,key_fingerprint,registration_host_name,status,assigned_modules)
                 values(@agent,@source,repeat('b',64),'sql-workstation.example.test','active',
-                    '[{"module_id":"sli.workstations","enabled":true,"config":{"policy_revision":"1"}}]');
+                    '[{"module_id":"sli.workstations","enabled":true,"config":{"policy_revision":"1","allow_event_ids":[4624,4625]}}]');
             select public.set_workstation_journal_grant412(@agent,true);
             insert into workstation_software_changes566(id,server_id,domain_id,source_id,scope,entry_id,kind,
                 after_entry,previous_at,checked_at)
@@ -633,6 +633,70 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
             $"/api/v2/reports/workstations.overview/rows/{softwareAgent:D}/software/changes/{softwareChange:D}/review",
             new { reviewed = true });
         if (softwareReview?["review_state"]?.GetValue<string>() != "reviewed") failures.Add("The software change was not marked reviewed");
+
+        // The admitted workstation above has the canonical journal grant.
+        // Model its latest authenticated observation and exercise the write as adlog_user.
+        await using (var observeWs = new NpgsqlCommand("""
+            update sli_agents set machine_role='workstation', applied_policy_revision=policy_revision,
+                rights_probe=rights_probe || '{"windows_product_type":"WinNT","workstation_audit_client_v1":true}'::jsonb,
+                windows_audit=jsonb_build_object('policy_revision',policy_revision,'workstation_audit_support','v1',
+                    'reported_at',@stamp,'checked_at',@stamp,'families','{}'::jsonb)
+            where id=@id and policy_revision=1
+            """, admin))
+        {
+            observeWs.Parameters.AddWithValue("id", softwareAgent);
+            observeWs.Parameters.AddWithValue("stamp", DateTimeOffset.UtcNow.ToString("O"));
+            Assert.Equal(1, await observeWs.ExecuteNonQueryAsync(ct));
+        }
+        var wsPlan = new { agent_id = softwareAgent, expected_revision = 1,
+            groups = new[] { "logons" }, command_line = (bool?)null, restore = false };
+        var wsPreview = await Check("/api/v1/admin/agents/workstation-audit-plan", wsPlan);
+        Assert.True(wsPreview!["can_apply"]!.GetValue<bool>(), wsPreview["blocking_reason"]?.ToString());
+        var wsSaved = await Check("/api/v1/admin/agents/workstation-audit-plan/apply", new {
+            wsPlan.agent_id, wsPlan.expected_revision, wsPlan.groups, wsPlan.command_line, wsPlan.restore,
+            plan_sha256 = wsPreview["plan_sha256"]!.GetValue<string>(),
+        });
+        Assert.Equal("saved", wsSaved!["status"]!.GetValue<string>());
+        Assert.Equal(2, wsSaved["policy_revision"]!.GetValue<int>());
+        await using (var savedWs = new NpgsqlCommand("""
+            select count(*) from sli_agents where id=@id and policy_revision=2
+              and collection_policy->'workstation_audit_groups'='["logons"]'::jsonb
+            """, admin))
+        {
+            savedWs.Parameters.AddWithValue("id", softwareAgent);
+            Assert.Equal(1L, await savedWs.ExecuteScalarAsync(ct));
+        }
+
+        // NPS is gated on the canonical schema. A previous registration-bound
+        // consent must still be revocable without enabling the module.
+        var auditNps = Guid.NewGuid();
+        await using (var consentNps = new NpgsqlCommand("""
+            insert into sli_agents(id,host_id,key_fingerprint,machine_role,rights_probe)
+            values(@id,@id,@fingerprint,'file_server',jsonb_build_object('nps_audit_registration',@id::text))
+            """, admin))
+        {
+            consentNps.Parameters.AddWithValue("id", auditNps);
+            consentNps.Parameters.AddWithValue("fingerprint", auditNps.ToString("N") + auditNps.ToString("N"));
+            Assert.Equal(1, await consentNps.ExecuteNonQueryAsync(ct));
+        }
+        var npsPlan = new { agent_id = auditNps, expected_revision = 1, action = "restore" };
+        var npsPreview = await Check("/api/v1/admin/agents/nps-audit-plan", npsPlan);
+        Assert.False(npsPreview!["can_enable"]!.GetValue<bool>());
+        Assert.True(npsPreview["can_apply"]!.GetValue<bool>());
+        var npsSaved = await Check("/api/v1/admin/agents/nps-audit-plan/apply", new {
+            npsPlan.agent_id, npsPlan.expected_revision, npsPlan.action,
+            plan_sha256 = npsPreview["plan_sha256"]!.GetValue<string>(),
+        });
+        Assert.Equal("saved", npsSaved!["status"]!.GetValue<string>());
+        Assert.Equal(2, npsSaved["policy_revision"]!.GetValue<int>());
+        await using (var revokedNps = new NpgsqlCommand("""
+            select count(*) from sli_agents where id=@id and policy_revision=2
+              and not (rights_probe ? 'nps_audit_registration')
+            """, admin))
+        {
+            revokedNps.Parameters.AddWithValue("id", auditNps);
+            Assert.Equal(1L, await revokedNps.ExecuteScalarAsync(ct));
+        }
 
         // Finish writes with the original owner session before testing first login.
         await Check("/api/auth/logout", new { });

@@ -60,6 +60,27 @@ public class AgentHttpClientTests
     }
 
     [Fact]
+    public async Task AdvertisesAllAuditProfilesOnlyOnCheckIn()
+    {
+        var ct = CancellationToken.None;
+        string[] headers = [DcAuditPlan.SupportHeader, WorkstationAuditPlan.SupportHeader, NpsWindowsAudit.Header];
+        using var client = Client(new StubHandler((request, _) =>
+        {
+            foreach (string header in headers)
+            {
+                if (request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath == "/api/v1/agent/identity")
+                    Assert.Equal("1", Assert.Single(request.Headers.GetValues(header)));
+                else
+                    Assert.False(request.Headers.Contains(header));
+            }
+            return Task.FromResult(Json("{}"));
+        }));
+
+        await client.GetIdentityAsync(false, ct);
+        await client.PostAsync("/api/v1/agent/policy-report", new JsonObject(), ct);
+    }
+
+    [Fact]
     public async Task SendsTheAgentClockOnCheckInAndUpdateResult()
     {
         var offer = new DateTimeOffset(2026, 12, 12, 8, 59, 0, TimeSpan.Zero);

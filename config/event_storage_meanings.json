@@ -48,6 +48,200 @@
   },
   "events": [
     {
+      "event_id": 10031,
+      "channel": "Microsoft-Windows-LAPS/Operational",
+      "provider": "Microsoft-Windows-LAPS",
+      "kind": "Windows LAPS заблокировал смену пароля",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 10043,
+      "channel": "Microsoft-Windows-LAPS/Operational",
+      "provider": "Microsoft-Windows-LAPS",
+      "kind": "Ошибка ротации пароля Windows LAPS",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 10044,
+      "channel": "Microsoft-Windows-LAPS/Operational",
+      "provider": "Microsoft-Windows-LAPS",
+      "kind": "Windows LAPS завершил ротацию пароля",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 513,
+      "channel": "Microsoft-Windows-DNSServer/Audit",
+      "provider": "Microsoft-Windows-DNSServer",
+      "kind": "Удалена зона DNS",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "Zone",
+          "sources": [
+            "Zone"
+          ],
+          "max_length": 254
+        }
+      ]
+    },
+    {
+      "event_id": 514,
+      "channel": "Microsoft-Windows-DNSServer/Audit",
+      "provider": "Microsoft-Windows-DNSServer",
+      "kind": "Изменена настройка зоны DNS",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "Zone",
+          "sources": [
+            "Zone"
+          ],
+          "max_length": 254
+        }
+      ]
+    },
+    {
+      "event_id": 515,
+      "channel": "Microsoft-Windows-DNSServer/Audit",
+      "provider": "Microsoft-Windows-DNSServer",
+      "kind": "Создана ресурсная запись DNS",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "Zone",
+          "sources": [
+            "Zone"
+          ],
+          "max_length": 254
+        },
+        {
+          "name": "Type",
+          "sources": [
+            "Type"
+          ],
+          "max_length": 5
+        }
+      ]
+    },
+    {
+      "event_id": 516,
+      "channel": "Microsoft-Windows-DNSServer/Audit",
+      "provider": "Microsoft-Windows-DNSServer",
+      "kind": "Удалена ресурсная запись DNS",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "Zone",
+          "sources": [
+            "Zone"
+          ],
+          "max_length": 254
+        },
+        {
+          "name": "Type",
+          "sources": [
+            "Type"
+          ],
+          "max_length": 5
+        }
+      ]
+    },
+    {
+      "event_id": 517,
+      "channel": "Microsoft-Windows-DNSServer/Audit",
+      "provider": "Microsoft-Windows-DNSServer",
+      "kind": "Удалён набор ресурсных записей DNS",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "Zone",
+          "sources": [
+            "Zone"
+          ],
+          "max_length": 254
+        },
+        {
+          "name": "Type",
+          "sources": [
+            "Type"
+          ],
+          "max_length": 5
+        }
+      ]
+    },
+    {
+      "event_id": 518,
+      "channel": "Microsoft-Windows-DNSServer/Audit",
+      "provider": "Microsoft-Windows-DNSServer",
+      "kind": "Удалён узел DNS",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "Zone",
+          "sources": [
+            "Zone"
+          ],
+          "max_length": 254
+        },
+        {
+          "name": "Type",
+          "sources": [
+            "Type"
+          ],
+          "max_length": 5
+        }
+      ]
+    },
+    {
+      "event_id": 519,
+      "channel": "Microsoft-Windows-DNSServer/Audit",
+      "provider": "Microsoft-Windows-DNSServer",
+      "kind": "Динамически создана запись DNS",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "Zone",
+          "sources": [
+            "Zone"
+          ],
+          "max_length": 254
+        },
+        {
+          "name": "Type",
+          "sources": [
+            "Type"
+          ],
+          "max_length": 5
+        }
+      ]
+    },
+    {
+      "event_id": 520,
+      "channel": "Microsoft-Windows-DNSServer/Audit",
+      "provider": "Microsoft-Windows-DNSServer",
+      "kind": "Динамически удалена запись DNS",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "Zone",
+          "sources": [
+            "Zone"
+          ],
+          "max_length": 254
+        },
+        {
+          "name": "Type",
+          "sources": [
+            "Type"
+          ],
+          "max_length": 5
+        }
+      ]
+    },
+    {
       "event_id": 6144,
       "channel": "Security",
       "provider": "Microsoft-Windows-Security-Auditing",

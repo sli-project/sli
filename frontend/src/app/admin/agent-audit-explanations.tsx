@@ -55,6 +55,8 @@ const sourceExplanation: Record<string, string> = {
   "Microsoft-Windows-TaskScheduler/Operational": "scheduler_log",
   "DNS Server": "dns_log",
   "DFS Replication": "dfsr_log",
+  "Microsoft-Windows-LAPS/Operational": "laps_log",
+  "Microsoft-Windows-DNSServer/Audit": "dns_audit_log",
 };
 
 export function auditDetectionName(number: number) {

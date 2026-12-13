@@ -71,7 +71,7 @@ public static class AgentPolicyAssignments
     }
 
     // Authentication owns the agent lock. Publish a new revision only when availability changed.
-    public static async Task DisableUnavailableAsync(NpgsqlConnection db,NpgsqlTransaction tx,JsonObject agent,CancellationToken ct)
+    public static async Task<bool> DisableUnavailableAsync(NpgsqlConnection db,NpgsqlTransaction tx,JsonObject agent,CancellationToken ct)
     {
         var modules=agent["assigned_modules"]!.AsArray();
         Guid id=Guid.Parse(agent["id"]!.GetValue<string>());
@@ -96,7 +96,7 @@ public static class AgentPolicyAssignments
         command.Parameters.AddWithValue("file_allowed",fileAllowed);
         command.Parameters.AddWithValue("workstation_allowed",workstationAllowed);
         var available=JsonNode.Parse((string)(await command.ExecuteScalarAsync(ct))!)!.AsArray();
-        if(JsonNode.DeepEquals(modules,available)) return;
+        if(JsonNode.DeepEquals(modules,available)) return workstationAllowed;
         long current=agent["policy_revision"]!.GetValue<long>();
         long revision=Control.AgentModuleAssignmentRules.NextRevision(current,current);
         await Control.AgentManagementService.LockImportAsync(db,tx,id,ct);
@@ -124,6 +124,7 @@ public static class AgentPolicyAssignments
         if(changed.Any(m=>m["module_id"]?.ToString()==AgentAdDcValidator.Live))
             await Control.AgentModuleAssignmentService.ReconcilePasswordDomainAsync(db,tx,id,ct);
         agent["assigned_modules"]=available; agent["policy_revision"]=revision;
+        return workstationAllowed;
     }
 
     // A bounded marker pass also runs when disabled modules are excluded from import claims.

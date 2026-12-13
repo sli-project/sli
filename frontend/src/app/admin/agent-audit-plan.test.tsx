@@ -124,3 +124,51 @@ describe("DC audit plans", () => {
     }));
   });
 });
+
+const optional: AgentAuditPlanOption[] = [
+  { group: "dc_laps", managed_event_channels: ["Microsoft-Windows-LAPS/Operational"] },
+  { group: "dns_records", managed_event_channels: ["Microsoft-Windows-DNSServer/Audit"] },
+];
+
+it("does not offer an optional channel to an earlier agent", () => {
+  render(<AgentAuditPlanControls agent={agent} options={optional} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+  expect(checkbox("agents.auditPlan.dc_laps")).toHaveProperty("disabled", true);
+  expect(checkbox("agents.auditPlan.dns_records")).toHaveProperty("disabled", true);
+  expect(button("agents.auditPlan.preview")).toHaveProperty("disabled", true);
+});
+
+it("keeps the second log off and Windows writes opt-in when a role log is missing", async () => {
+  const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
+  const upgraded: AgentItem = { ...agent, dc_optional_logs: true, windows_audit: {
+    policy_revision: 7, reported_at: "2026-12-13T10:00:00Z", management_state: "disabled",
+    command_line_enabled: null, families: {}, dc_audit_support: "v1",
+    dc_settings: [
+      { name: "Microsoft-Windows-LAPS/Operational", state: "ok", enabled: true },
+      { name: "Microsoft-Windows-DNSServer/Audit", state: "unavailable", enabled: null },
+    ],
+  } };
+  render(<AgentAuditPlanControls agent={upgraded} options={optional} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+  expect(checkbox("agents.auditPlan.dc_laps")).toHaveProperty("checked", false);
+  expect(checkbox("agents.auditPlan.dns_records")).toHaveProperty("disabled", true);
+  expect(screen.getByText(t("agents.auditPlan.optionalUnavailable"))).toBeTruthy();
+  fireEvent.click(checkbox("agents.auditPlan.dc_laps"));
+  expect(checkbox("agents.auditPlan.manage_windows_audit")).toHaveProperty("checked", false);
+  fireEvent.click(button("agents.auditPlan.preview"));
+  await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith({
+    agent_id: agent.id, expected_revision: 7, groups: ["dc_laps"], windows: null,
+  }));
+});
+
+it("can revoke an approved log even after the Windows role disappears", async () => {
+  const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
+  const approved = { ...agent, dc_optional_logs: true, collection_policy: { ...agent.collection_policy!,
+    dc_audit_managed_event_channels: ["Microsoft-Windows-DNSServer/Audit"] } };
+  render(<AgentAuditPlanControls agent={approved} options={optional} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+  fireEvent.click(checkbox("agents.auditPlan.dns_records"));
+  fireEvent.click(checkbox("agents.auditPlan.manage_windows_audit"));
+  fireEvent.click(checkbox("agents.auditWhy.revokeChannels"));
+  fireEvent.click(button("agents.auditPlan.preview"));
+  await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith({
+    agent_id: agent.id, expected_revision: 7, groups: ["dns_records"], windows: { audit_event_channels: false },
+  }));
+});

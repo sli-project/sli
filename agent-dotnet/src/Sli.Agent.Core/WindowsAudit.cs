@@ -73,31 +73,40 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
     private JsonObject? _cached;
     private long _revision;
     private DateTimeOffset _checkedAt, _verifyUntil;
+    private bool _optionalLogs;
 
     public JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now)
     {
         // Restart, changed assignment and command always force a fresh native read.
         // Brief readback checks also catch the next group-policy refresh after an apply.
         var cacheable = policy.AdDc is not null && policy.FileAuditMasks.Count == 0;
-        if (cacheable && _cached is not null && _revision == policy.Revision && now >= _checkedAt
+        if (cacheable && _cached is not null && _optionalLogs == policy.OptionalDcLogs && _revision == policy.Revision && now >= _checkedAt
             && now > _verifyUntil && now - _checkedAt < (policy.Control.DcAuditGroups is null ? TimeSpan.FromDays(1) : TimeSpan.FromMinutes(10))) return (JsonObject)_cached.DeepClone();
         if (_cached is null || _revision != policy.Revision) _verifyUntil = now.AddMinutes(2);
         var report = ReconcileNow(policy, now);
         _cached = report["windows_audit"]?["management_state"]?.ToString() == "unknown" ? null : (JsonObject)report.DeepClone();
-        _revision = policy.Revision; _checkedAt = now;
+        _revision = policy.Revision; _checkedAt = now; _optionalLogs = policy.OptionalDcLogs;
         return report;
     }
 
     private JsonObject ReconcileNow(AgentPolicy policy, DateTimeOffset now)
     {
-        var scopedDc = policy.AdDc is not null && policy.FileAuditMasks.Count == 0;
+        var workstationProfile = policy.AdDc is null ? policy.Control.WorkstationAuditGroups : null;
+        var scopedAudit = (policy.AdDc is not null || workstationProfile is not null) && policy.FileAuditMasks.Count == 0;
         var ws = policy.Workstations is null ? null : WorkstationPolicy.Parse(policy.Workstations);
         var required = Families.Where(pair => pair.Key == "domain_controller" ? policy.AdDc is not null : ws?.FamilyEnabled(pair.Key) == true).ToDictionary(pair => pair.Key, pair => pair.Value);
         var profile = policy.AdDc is not null ? policy.Control.DcAuditGroups : null;
         if (profile is not null)
             required["domain_controller"] = DcAuditPlan.Requirements(profile);
-        var needed = required.Values.SelectMany(value => value).GroupBy(value => value.Guid).ToDictionary(group => group.Key, group => group.Aggregate(0, (mask, item) => mask | item.Mask));
+        var workstationTargets = workstationProfile?.Where(group => ws is not null && WorkstationAuditPlan.Allows(ws, group)).ToArray() ?? [];
+        var unavailable = workstationProfile?.Except(workstationTargets).SelectMany(WorkstationAuditPlan.Requirements).Select(item => item.Guid).ToHashSet();
+        var auditTargets = workstationProfile is null ? required.Values.SelectMany(value => value)
+            : workstationTargets.SelectMany(WorkstationAuditPlan.Requirements).ToArray();
+        var manageAudit = policy.Control.ManageWindowsAudit || workstationTargets.Length > 0;
+        var controlled = workstationProfile is not null ? workstationTargets.Length > 0 : manageAudit;
+        var needed = auditTargets.GroupBy(value => value.Guid).ToDictionary(group => group.Key, group => group.Aggregate(0, (mask, item) => mask | item.Mask));
         foreach (var pair in policy.FileAuditMasks) needed[pair.Key] = needed.GetValueOrDefault(pair.Key) | pair.Value;
+        var readGuids = required.Values.SelectMany(value => value).Select(item => item.Guid).Union(needed.Keys).ToArray();
         var actual = new Dictionary<string, int>();
         var ownership = "unknown";
         var management = "unknown";
@@ -115,10 +124,11 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
             foreach (var item in subcategories) ValidateSaved(item.Value, command: false);
             if (state["command_line"] is not null) ValidateSaved(state["command_line"], command: true);
             saved = subcategories;
-            actual = api.Query(needed.Keys.Union(saved.Select(item => item.Key)).ToArray());
-            ownership = scopedDc ? api.Ownership(needed.Keys.Union(saved.Select(item => item.Key)).ToArray()) : api.Ownership();
-            if (scopedDc) policyNames = api.PolicyNames(needed.Keys.Union(saved.Select(item => item.Key)).ToArray());
-            if (ownership == "managed_by_gpo" && policyNames.Count > 0)
+            var inspectGuids = readGuids.Union(saved.Select(item => item.Key)).ToArray();
+            actual = api.Query(inspectGuids);
+            ownership = scopedAudit ? api.Ownership(inspectGuids) : api.Ownership();
+            if (scopedAudit || policy.WorkstationAuditReportV1 && ws is not null) policyNames = api.PolicyNames(inspectGuids);
+            if (scopedAudit && ownership == "managed_by_gpo" && policyNames.Count > 0)
             {
                 // Native scope resolution is complete: retain the block on each owned
                 // setting while unrelated subcategories may still be configured.
@@ -127,11 +137,13 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
             }
             command = api.CommandLine;
             commandKnown = true;
-            var wantCommand = policy.Control.ManageWindowsAudit && policy.Control.AuditProcessCommandLine
-                && (required.ContainsKey("processes") || profile?.Contains("processes") == true);
+            var wantCommand = workstationProfile is not null && policy.AdDc is null
+                ? policy.Control.WorkstationAuditCommandLine && workstationTargets.Contains("processes")
+                : policy.Control.ManageWindowsAudit && policy.Control.AuditProcessCommandLine
+                    && (required.ContainsKey("processes") || profile?.Contains("processes") == true);
             if ((wantCommand || state["command_line"] is not null) && api.CommandLineOwnership() is var commandOwner && commandOwner != "ok") ownership = commandOwner;
-            management = policy.Control.ManageWindowsAudit ? "blocked" : "disabled";
-            if (ownership == "ok" && api.IsSystem)
+            management = controlled ? "blocked" : "disabled";
+            if (ownership == "ok" && api.IsSystem && !(workstationProfile is not null && ws is not null && policy.Control.State != "active"))
             {
                 var hadPrevious = saved.Count > 0 || state["command_line"] is not null;
                 var changes = new Dictionary<string, int>();
@@ -142,11 +154,12 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                     // A targeted apply cannot revoke settings that SLI manages for another group.
                     // Switching management off still restores the recorded original masks.
                     if (profile is not null && policy.Control.ManageWindowsAudit && !needed.ContainsKey(pair.Key)) continue;
+                    if (workstationTargets.Length > 0 && !needed.ContainsKey(pair.Key) && unavailable?.Contains(pair.Key) != true) continue;
                     var spec = pair.Value!.AsObject();
                     var previous = spec["previous"]!.GetValue<int>();
                     var applied = spec["applied"]!.GetValue<int>();
                     var phase = spec["phase"]!.GetValue<string>();
-                    var target = previous | (policy.Control.ManageWindowsAudit ? needed.GetValueOrDefault(pair.Key) : policy.FileAuditMasks.GetValueOrDefault(pair.Key));
+                    var target = previous | (manageAudit ? needed.GetValueOrDefault(pair.Key) : policy.FileAuditMasks.GetValueOrDefault(pair.Key));
                     var current = actual[pair.Key];
                     if (policyGuids.Contains(pair.Key) || phase == "conflict" || phase == "confirmed" && current != applied || current != previous && current != applied && !(phase == "restoring" && current == target))
                     {
@@ -161,14 +174,14 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                         if (target == previous) restoring.Add(pair.Key);
                     }
                 }
-                if (conflict && !scopedDc) { Save(state); ownership = "managed_by_gpo"; management = "blocked"; }
+                if (conflict && !scopedAudit) { Save(state); ownership = "managed_by_gpo"; management = "blocked"; }
                 else
                 {
-                    if (policy.Control.ManageWindowsAudit)
+                    if (manageAudit)
                         foreach (var pair in needed)
                         {
                             if (policyGuids.Contains(pair.Key) || saved[pair.Key]?["phase"]?.ToString() == "conflict") continue;
-                            if (policy.FileAuditMasks.ContainsKey(pair.Key) && !policy.FileAuditManage && !required.Values.SelectMany(v => v).Any(v => v.Guid == pair.Key)) continue;
+                            if (policy.FileAuditMasks.ContainsKey(pair.Key) && !policy.FileAuditManage && !auditTargets.Any(v => v.Guid == pair.Key)) continue;
                             if (saved[pair.Key]?["phase"]?.GetValue<string>() == "restoring") continue;
                             var previous = saved[pair.Key]?["previous"]?.GetValue<int>() ?? actual[pair.Key];
                             var target = previous | pair.Value;
@@ -182,12 +195,12 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                     if (changes.Count > 0)
                     {
                         api.Set(changes);
-                        actual = api.Query(needed.Keys.Union(saved.Select(item => item.Key)).ToArray());
+                        actual = api.Query(inspectGuids);
                         if (changes.Any(pair => actual[pair.Key] != pair.Value))
                         {
                             foreach (var pair in changes)
                             {
-                                bool confirmed = scopedDc && actual[pair.Key] == pair.Value;
+                                bool confirmed = scopedAudit && actual[pair.Key] == pair.Value;
                                 saved[pair.Key]!["phase"] = confirmed ? "confirmed" : "conflict";
                                 if (confirmed)
                                 {
@@ -196,7 +209,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                                 }
                             }
                             Save(state);
-                            if (!scopedDc) ownership = "managed_by_gpo";
+                            if (!scopedAudit) ownership = "managed_by_gpo";
                             throw new AgentException("agent_audit_readback_failed");
                         }
                         foreach (var pair in changes)
@@ -207,7 +220,8 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                     }
                     foreach (var guid in restoring) saved.Remove(guid);
                     foreach (var pair in saved.Where(p => p.Value?["phase"]?.ToString() != "conflict"))
-                        if (profile is null || !policy.Control.ManageWindowsAudit || needed.ContainsKey(pair.Key))
+                        if ((profile is null || !policy.Control.ManageWindowsAudit || needed.ContainsKey(pair.Key))
+                            && (workstationTargets.Length == 0 || needed.ContainsKey(pair.Key)))
                             pair.Value!["phase"] = "confirmed";
                     Save(state);
                     var savedCommand = state["command_line"] as JsonObject;
@@ -243,7 +257,8 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                             state["command_line"] = null;
                             Save(state);
                         }
-                        management = conflict || policyGuids.Count > 0 ? "blocked" : policy.Control.ManageWindowsAudit ? "applied" : hadPrevious ? "restored" : "disabled";
+                        bool blocked = conflict || (workstationProfile is null ? policyGuids.Count > 0 : policyGuids.Any(needed.ContainsKey));
+                        management = blocked ? "blocked" : controlled ? "applied" : hadPrevious ? "restored" : "disabled";
                     }
                 }
             }
@@ -290,7 +305,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
         }
         var report = new JsonObject { ["policy_revision"] = policy.Revision, ["management_state"] = management,
             ["command_line_enabled"] = commandKnown ? command == 1 : null, ["families"] = families };
-        var settings = new DcAuditSettings(directory, files, api).Reconcile(policy.AdDc is null ? null : policy.Control);
+        var settings = new DcAuditSettings(directory, files, api).Reconcile(policy.AdDc is null ? null : policy.Control, policy.OptionalDcLogs);
         if (settings.Blocked && management != "unknown") report["management_state"] = "blocked";
         if (policy.AdDc is not null)
         {
@@ -299,6 +314,19 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
             if (profile is not null)
                 report["dc_audit_groups"] = new JsonArray(profile.Select(s => (JsonNode?)JsonValue.Create(s)).ToArray());
             report["dc_settings"] = settings.Rows;
+        }
+        if (ws is not null && policy.WorkstationAuditReportV1)
+        {
+            report["checked_at"] = Iso8601.Format(now);
+            report[WorkstationAuditPlan.ReportKey] = "v1";
+            var workstationGuids = required.Where(item => item.Key != "domain_controller")
+                .SelectMany(item => item.Value).Select(item => item.Guid).ToHashSet();
+            report["workstation_audit_gpos"] = new JsonObject(policyNames.Where(item => workstationGuids.Contains(item.Key))
+                .Select(item => KeyValuePair.Create(item.Key, (JsonNode?)JsonValue.Create(item.Value))));
+            if (report["management_state"]?.ToString() == "applied" && workstationProfile is not null
+                && workstationTargets.SelectMany(WorkstationAuditPlan.Requirements)
+                    .Any(spec => (actual.GetValueOrDefault(spec.Guid) & spec.Mask) != spec.Mask))
+                report["management_state"] = "blocked";
         }
         if (required.ContainsKey("protection"))
         {

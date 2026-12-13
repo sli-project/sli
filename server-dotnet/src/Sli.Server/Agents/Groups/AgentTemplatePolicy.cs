@@ -13,7 +13,7 @@ internal static class AgentTemplatePolicy
     {
         try
         {
-            if (control is JsonObject input && input.Any(item => AgentDcAuditPlanService.IsPlanKey(item.Key)))
+            if (control is JsonObject input && input.Any(item => AgentDcAuditPlanService.IsPlanKey(item.Key) || AgentWorkstationAuditConsent.IsPlanKey(item.Key)))
                 throw new InvalidOperationException();
             var collection=AgentPolicyStore.NormalizeCollectionPolicy(AgentGroupInput.Element(control));
             if(modules is not JsonArray items || items.Count>1)throw new InvalidOperationException();

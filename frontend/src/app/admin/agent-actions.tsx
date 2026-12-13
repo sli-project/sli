@@ -14,7 +14,10 @@ const defaultDcChannels = [...legacyDcChannels, "Microsoft-Windows-PowerShell/Op
   "Microsoft-Windows-TaskScheduler/Operational", "DNS Server"] as const;
 
 export const currentDcChannels = [...defaultDcChannels, "DFS Replication"] as const;
+export const optionalDcChannels = ["Microsoft-Windows-LAPS/Operational", "Microsoft-Windows-DNSServer/Audit"] as const;
+export const extendedDcChannels = [...currentDcChannels, ...optionalDcChannels] as const;
 export function dcPolicyChannels(configured: unknown) {
+  if (configured && typeof configured === "object" && optionalDcChannels.some(name => Object.hasOwn(configured, name))) return extendedDcChannels;
   if (configured && typeof configured === "object" && Object.hasOwn(configured, "DFS Replication")) return currentDcChannels;
   if (configured && typeof configured === "object" && Object.keys(configured).length === legacyDcChannels.length
       && legacyDcChannels.every((channel) => Object.hasOwn(configured, channel))) return legacyDcChannels;
@@ -31,7 +34,10 @@ export const agentModuleName = (module: string) => module === "sli.workstations"
 export const agentHasDcAudit = (agent: AgentItem) => (agent.machine_role == null || agent.machine_role === "domain_controller") && agent.assigned_modules.some((module) =>
   typeof module === "string" ? module === "sli.windows.ad-dc" : module.module_id === "sli.windows.ad-dc" && module.enabled);
 
-export function AgentActions({ agent, busy, change, canRemove = false, timeZone = "browser" }: { agent: AgentItem; busy: boolean; canRemove?: boolean; timeZone?: string; change: (kind: ActionKind, body: Record<string, unknown>) => void }) {
+export function AgentActions({ agent, busy, change, openAudit, canRemove = false, timeZone = "browser" }: {
+  agent: AgentItem; busy: boolean; canRemove?: boolean; timeZone?: string; openAudit?: () => void;
+  change: (kind: ActionKind, body: Record<string, unknown>) => void;
+}) {
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [commandLine, setCommandLine] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -41,6 +47,10 @@ export function AgentActions({ agent, busy, change, canRemove = false, timeZone 
   const collecting = (agent.collection_policy?.state ?? "active") === "active";
   const workstation = agent.assigned_modules.find((module) => typeof module === "string" ? module === "sli.workstations" : module.module_id === "sli.workstations");
   const dc = agent.assigned_modules.find((module) => typeof module === "string" ? module === "sli.windows.ad-dc" : module.module_id === "sli.windows.ad-dc");
+  // Optional logs are live-only. Never send their flags or checkpoints to the history module.
+  const history = typeof dc === "object" && dcPolicyChannels(dc.config.channels) === extendedDcChannels
+    ? Object.fromEntries(currentDcChannels.map(channel => [channel, (dc.config.channels as Record<string, unknown>)[channel] === true]))
+    : undefined;
   const canAssignWorkstations = !workstation && !agentHasDcAudit(agent);
   const canAssignDc = !dc && !(typeof workstation === "string" || workstation?.enabled);
   const certificates = agent.certificates.filter((cert) => !cert.revoked_at);
@@ -63,13 +73,14 @@ export function AgentActions({ agent, busy, change, canRemove = false, timeZone 
             <MenuItem id="collection" isDisabled={!active || busy} onAction={() => confirmPolicy(collecting ? "paused" : "active")}>{t(collecting ? "agents.pause" : "agents.resume")}</MenuItem>
             {collecting ? <MenuItem id="drain" isDisabled={!active || busy} onAction={() => confirmPolicy("drain")}>{t("agents.drain")}</MenuItem> : null}
             <MenuItem id="probe" isDisabled={!active || busy || Boolean(agent.rights_probe.pending)} onAction={() => change("rights-probe", { agent_id: agent.id })}>{t("agents.checkAccess")}</MenuItem>
-            {typeof dc === "object" && dc.enabled ? <MenuItem id="backfill-dc" isDisabled={!active || busy || agent.dc_collection_suspended === true} onAction={() => {
+            {typeof dc === "object" && dc.enabled ? <MenuItem id="backfill-dc" isDisabled={!active || busy || agent.dc_collection_suspended === true || (history !== undefined && !Object.values(history).some(Boolean))} onAction={() => {
               const generation = crypto.randomUUID();
               change("modules", { agent_id: agent.id, module_id: "sli.windows.ad-dc-history", enabled: true, expected_revision: agent.policy_revision,
-                config: { ...dc.config, initial_read_hours: "all", batch_size: 4, history_before_utc: new Date().toISOString(),
-                  channel_generations: Object.fromEntries(dcPolicyChannels(dc.config.channels).map((channel) => [channel, generation])) } });
-            }}>{t("agents.backfillDc")}</MenuItem> : null}
-            {!agentHasDcAudit(agent) ? <MenuItem id="windows-audit" isDisabled={!active || busy} onAction={() => {
+                config: { ...dc.config, ...(history ? { channels: history } : {}), initial_read_hours: "all", batch_size: 4, history_before_utc: new Date().toISOString(),
+                  channel_generations: Object.fromEntries(dcPolicyChannels(history ?? dc.config.channels).map((channel) => [channel, generation])) } });
+            }}>{t(history ? "agents.backfillDcStandard" : "agents.backfillDc")}</MenuItem> : null}
+            {openAudit ? <MenuItem id="windows-audit" onAction={openAudit}>{t("agents.windowsAudit")}</MenuItem>
+              : !agentHasDcAudit(agent) ? <MenuItem id="windows-audit" isDisabled={!active || busy} onAction={() => {
               const enable = !agent.collection_policy?.manage_windows_audit;
               setCommandLine(Boolean(agent.collection_policy?.audit_process_command_line));
               setConfirmation({ title: t(enable ? "agents.auditEnable" : "agents.auditDisable"),

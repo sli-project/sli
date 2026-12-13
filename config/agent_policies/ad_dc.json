@@ -20,6 +20,8 @@
         "Directory Service": {"type": "boolean"},
         "DNS Server": {"type": "boolean"},
         "DFS Replication": {"type": "boolean"},
+        "Microsoft-Windows-LAPS/Operational": {"type": "boolean"},
+        "Microsoft-Windows-DNSServer/Audit": {"type": "boolean"},
         "Microsoft-Windows-PowerShell/Operational": {"type": "boolean"},
         "Microsoft-Windows-TaskScheduler/Operational": {"type": "boolean"}
       }
@@ -38,6 +40,8 @@
         "Directory Service": {"type": "string", "minLength": 1, "maxLength": 128},
         "DNS Server": {"type": "string", "minLength": 1, "maxLength": 128},
         "DFS Replication": {"type": "string", "minLength": 1, "maxLength": 128},
+        "Microsoft-Windows-LAPS/Operational": {"type": "string", "minLength": 1, "maxLength": 128},
+        "Microsoft-Windows-DNSServer/Audit": {"type": "string", "minLength": 1, "maxLength": 128},
         "Microsoft-Windows-PowerShell/Operational": {"type": "string", "minLength": 1, "maxLength": 128},
         "Microsoft-Windows-TaskScheduler/Operational": {"type": "string", "minLength": 1, "maxLength": 128}
       }

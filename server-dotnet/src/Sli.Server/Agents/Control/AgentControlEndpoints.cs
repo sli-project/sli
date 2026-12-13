@@ -21,7 +21,10 @@ public static class AgentControlEndpoints
         services.TryAddScoped<IAccessFactsRepository, AccessFactsRepository>();
         services.TryAddSingleton<AgentInstallPackages>();
         services.TryAddSingleton<IAgentControlAudit, AgentControlAudit>(); services.AddScoped<AgentManagementService>(); services.AddScoped<IAgentPolicyService, AgentPolicyService>(); services.AddScoped<AgentModuleAssignmentService>();
-        services.AddScoped<AgentDcAuditPlanService>(); return services;
+        services.AddScoped<AgentDcAuditPlanService>();
+        services.AddScoped<AgentWorkstationAuditPlanService>();
+        services.AddScoped<AgentNpsAuditPlanService>();
+        return services;
     }
     public static IEndpointRouteBuilder MapAgentControlEndpoints(this IEndpointRouteBuilder endpoints)
     {
@@ -32,6 +35,10 @@ public static class AgentControlEndpoints
         endpoints.MapPost("/api/v1/admin/agents/role", context => HandleAsync(context, "/api/v1/admin/agents/role"));
         endpoints.MapPost(AgentDcAuditPlanService.PreviewPath, context => HandleAsync(context, AgentDcAuditPlanService.PreviewPath, maxBodyBytes: 4096, noStoreOnly: true));
         endpoints.MapPost(AgentDcAuditPlanService.ApplyPath, context => HandleAsync(context, AgentDcAuditPlanService.ApplyPath, maxBodyBytes: 4096, noStoreOnly: true));
+        endpoints.MapPost(AgentWorkstationAuditPlanService.PreviewPath, context => HandleAsync(context, AgentWorkstationAuditPlanService.PreviewPath, maxBodyBytes: 4096, noStoreOnly: true));
+        endpoints.MapPost(AgentWorkstationAuditPlanService.ApplyPath, context => HandleAsync(context, AgentWorkstationAuditPlanService.ApplyPath, maxBodyBytes: 4096, noStoreOnly: true));
+        endpoints.MapPost(AgentNpsAuditPlanService.Path, context => HandleAsync(context, AgentNpsAuditPlanService.Path, maxBodyBytes: 4096, noStoreOnly: true));
+        endpoints.MapPost(AgentNpsAuditPlanService.ApplyPath, context => HandleAsync(context, AgentNpsAuditPlanService.ApplyPath, maxBodyBytes: 4096, noStoreOnly: true));
         endpoints.MapGet(ConsoleTokens, context => HandleAsync(context, ConsoleTokens, noStoreOnly: true));
         endpoints.MapPost(ConsoleTokens, context => HandleAsync(context, ConsoleTokens, noStoreOnly: true));
         endpoints.MapGet(ConsoleTokens + "/settings", context => HandleAsync(context, ConsoleTokens + "/settings", noStoreOnly: true));
@@ -133,6 +140,10 @@ public static class AgentControlEndpoints
                 ("POST", "/api/v1/admin/agents/role") => await management.SetMachineRoleAsync(db, tx, body!.RootElement, actor, durable),
                 ("POST", AgentDcAuditPlanService.PreviewPath or AgentDcAuditPlanService.ApplyPath) =>
                     await services.GetRequiredService<AgentDcAuditPlanService>().ExecuteAsync(db, tx, body!.RootElement, actor, route == AgentDcAuditPlanService.ApplyPath, durable),
+                ("POST", AgentWorkstationAuditPlanService.PreviewPath or AgentWorkstationAuditPlanService.ApplyPath) =>
+                    await services.GetRequiredService<AgentWorkstationAuditPlanService>().ExecuteAsync(db, tx, body!.RootElement, actor, route == AgentWorkstationAuditPlanService.ApplyPath, durable),
+                ("POST", AgentNpsAuditPlanService.Path or AgentNpsAuditPlanService.ApplyPath) =>
+                    await services.GetRequiredService<AgentNpsAuditPlanService>().ExecuteAsync(db, tx, body!.RootElement, actor, route == AgentNpsAuditPlanService.ApplyPath, durable),
                 _ => await management.RevokeAsync(db, tx, body!.RootElement, actor, route.EndsWith("/disable", StringComparison.Ordinal), durable)
             };
             await tx.CommitAsync(durable); await DomainHttp.WriteAsync(context, output, 200, ct);

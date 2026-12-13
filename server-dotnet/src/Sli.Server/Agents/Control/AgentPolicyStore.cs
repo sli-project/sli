@@ -13,11 +13,22 @@ public static class AgentPolicyStore
             {"state":"active","interval_seconds":60,"batch_size":32,"rate_limit_per_minute":120,"spool_max_bytes":67108864,"manage_windows_audit":false,"audit_process_command_line":false}
             """)!.AsObject();
         if (value.ValueKind != JsonValueKind.Object || value.EnumerateObject().Any(p => !defaults.ContainsKey(p.Name) && p.Name != "manage_domain_root_sacl"
-                && !AgentDcAuditPlanService.IsPlanKey(p.Name))
+                && !AgentDcAuditPlanService.IsPlanKey(p.Name) && !AgentWorkstationAuditConsent.IsPlanKey(p.Name))
             || value.TryGetProperty("manage_domain_root_sacl", out var root) && root.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) throw new AgentControlException("invalid_agent_collection_policy");
         bool planned = value.TryGetProperty("dc_audit_groups", out var groups);
         if (value.TryGetProperty(AgentDcAuditConsent.RegistrationKey, out var registration)
             && (!planned || !Guid.TryParse(AgentControlJson.String(registration), out var id) || id == Guid.Empty))
+            throw new AgentControlException("invalid_agent_collection_policy");
+        bool workstationPlanned = value.TryGetProperty(WorkstationAuditPlan.GroupsKey, out var workstationGroups);
+        var wsGroups = workstationPlanned ? ReadWorkstationGroups(workstationGroups) : [];
+        if (value.TryGetProperty(AgentWorkstationAuditConsent.RegistrationKey, out var workstationRegistration)
+                && (!workstationPlanned || !Guid.TryParse(AgentControlJson.String(workstationRegistration), out var wsId) || wsId == Guid.Empty)
+            || value.TryGetProperty(AgentWorkstationAuditConsent.ProfileKey, out var workstationProfile)
+                && (!workstationPlanned || AgentControlJson.String(workstationProfile) is not { Length: 64 } digest
+                    || digest.Any(character => character is not (>= 'a' and <= 'f' or >= '0' and <= '9')))
+            || value.TryGetProperty(WorkstationAuditPlan.CommandLineKey, out var workstationCommand)
+                && (!workstationPlanned || workstationCommand.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+                    || workstationCommand.GetBoolean() && !wsGroups.Contains("processes")))
             throw new AgentControlException("invalid_agent_collection_policy");
         if (value.EnumerateObject().Any(item => AgentDcAuditPlanService.OptionalPlanFlags.Contains(item.Name)
                 && (!planned || item.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))))
@@ -44,6 +55,12 @@ public static class AgentPolicyStore
             if (n.ValueKind != JsonValueKind.Number || !n.TryGetInt64(out long integer) || integer < min || integer > max) throw new AgentControlException("invalid_agent_collection_policy");
         }
         return control;
+    }
+
+    private static string[] ReadWorkstationGroups(JsonElement groups)
+    {
+        try { return WorkstationAuditPlan.ReadGroups(JsonNode.Parse(groups.GetRawText())); }
+        catch (AgentException) { throw new AgentControlException("invalid_agent_collection_policy"); }
     }
 
     // Caller owns the connection/transaction and publication. Enrollment remains

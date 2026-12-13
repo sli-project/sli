@@ -18,7 +18,12 @@ public sealed class DcCursor
 
     // DFS Replication is selected explicitly; it is never part of the default rotation.
     public const string DfsReplication = "DFS Replication";
-    public static readonly IReadOnlyList<string> SupportedChannels = [.. Channels, DfsReplication];
+    public static readonly IReadOnlyList<string> DfsChannels = [.. Channels, DfsReplication];
+    public const string Laps = "Microsoft-Windows-LAPS/Operational";
+    public const string DnsAudit = "Microsoft-Windows-DNSServer/Audit";
+    public static readonly IReadOnlyList<string> SupportedChannels = [.. DfsChannels, Laps, DnsAudit];
+
+    public static bool Optional(string? channel) => channel is Laps or DnsAudit;
 
     public int Next { get; set; }
 
@@ -42,7 +47,7 @@ public sealed class DcCursor
         }
         if (root is not JsonObject obj || !JsonRead.HasExactly(obj, "next", "channels") || !JsonRead.TryInteger(obj["next"], out var next)
             || next < 0 || next >= SupportedChannels.Count || obj["channels"] is not JsonObject channels
-            || next == Channels.Count && !channels.ContainsKey(Channels[^1])) throw Invalid();
+            || next >= Channels.Count && !channels.ContainsKey(SupportedChannels[(int)next - 1])) throw Invalid();
         state.Next = (int)next;
         foreach (var (name, progress) in channels)
         {

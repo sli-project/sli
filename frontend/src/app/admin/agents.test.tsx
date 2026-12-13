@@ -12,7 +12,8 @@ import { localeRuntime, setLocale, t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 
 const state = vi.hoisted(() => ({ list: vi.fn(), action: vi.fn(), token: vi.fn(), accessRevision: "first", owner: false, capabilities: [] as string[], deploymentDirectory: vi.fn(), deploymentTemplates: vi.fn(), deploymentTokens: vi.fn(), deploymentIssue: vi.fn(), deploymentWaves: vi.fn(),
-  configurePackage: vi.fn(), consoleSettings: vi.fn(), consoleTokens: vi.fn(), revokeConsoleToken: vi.fn(), setupStatus: vi.fn(), policyHistory: vi.fn() }));
+  configurePackage: vi.fn(), consoleSettings: vi.fn(), consoleTokens: vi.fn(), revokeConsoleToken: vi.fn(), setupStatus: vi.fn(), policyHistory: vi.fn(),
+  workstationAuditPlan: vi.fn(), npsAuditPlan: vi.fn() }));
 const AccessRevision = createContext("first");
 vi.mock("../App", () => ({ useEffectiveAccess: () => ({ platform_owner: state.owner, capabilities: state.capabilities, subject: { type: "session", id: 1, username: "fixture-owner" }, evaluated_at_utc: useContext(AccessRevision) }), useTimeZone: () => ({ timeZone: "UTC" }) }));
 vi.mock("../../api/client", async (original) => ({ ...await original<typeof import("../../api/client")>(), api: {
@@ -21,6 +22,7 @@ vi.mock("../../api/client", async (original) => ({ ...await original<typeof impo
   createAgentGroupToken: (body: unknown) => state.deploymentIssue(body), agentUpdateWaves: () => state.deploymentWaves(),
   agents: (id?: string, after?: string) => state.list(id, after), agentAction: (kind: string, body: unknown) => state.action(kind, body), createAgentToken: (body: unknown) => state.token(body),
   agentPolicyHistory: (id: string, before: string) => state.policyHistory(id, before),
+  previewWorkstationAuditPlan: (body: unknown) => state.workstationAuditPlan(body), npsAuditPlan: (body: unknown) => state.npsAuditPlan(body),
   setupStatus: () => state.setupStatus(),
   agentInstallPackage: () => state.consoleSettings(),
   configureAgentInstallPackage: (settings: unknown) => state.configurePackage(settings), agentConsoleTokens: () => state.consoleTokens(),
@@ -61,6 +63,8 @@ beforeEach(() => {
   setLocale("ru"); window.history.replaceState(null, "", "/app/agents");
   state.list.mockResolvedValue({ items: [agent] }); state.action.mockResolvedValue({});
   state.setupStatus.mockResolvedValue({});
+  state.workstationAuditPlan.mockResolvedValue({ blocking_reason: "agent_check_pending", groups: [], active_groups: [] });
+  state.npsAuditPlan.mockResolvedValue({ availability: "hidden", can_enable: false, can_restore: false });
   state.deploymentDirectory.mockResolvedValue({ domains: [] }); state.deploymentTemplates.mockResolvedValue({ items: [] });
   state.deploymentTokens.mockResolvedValue({ items: [] }); state.deploymentWaves.mockResolvedValue({ items: [] });
   state.consoleTokens.mockResolvedValue({ items: [] });
@@ -105,6 +109,23 @@ it("keeps an explicitly assigned workstation from opening a stale DC plan", asyn
   const drawer = within(await screen.findByRole("dialog", { name: agent.host_name! }));
   expect(drawer.getByText(t("agents.auditWhy.role.workstation"))).toBeTruthy();
   expect(drawer.queryByRole("button", { name: t("agents.auditPlan.preview") })).toBeNull();
+});
+
+it.each(["workstation", "nps"] as const)("routes the %s action to its audit profile without changing legacy policy", async (role) => {
+  const workstation = role === "workstation";
+  const selected = workstation ? { ...agent, machine_role: "workstation", rights_probe: { workstation_audit_client_v1: true } }
+    : { ...agent, machine_role: "file_server", assigned_modules: [{ module_id: "sli.vpn-nps", enabled: false, config: {} }] };
+  state.list.mockResolvedValue({ items: [selected] });
+  const user = userEvent.setup();
+  mount();
+  const drawer = within(await openCard());
+  await user.click(drawer.getByRole("button", { name: t("agents.actionsFor", { host: agent.host_name! }) }));
+  expect(screen.queryByRole("menuitem", { name: t("agents.auditEnable") })).toBeNull();
+  await user.click(await screen.findByRole("menuitem", { name: t("agents.windowsAudit") }));
+  expect(await drawer.findByRole("heading", { name: t(workstation ? "agents.workstationAudit.title" : "agents.npsAudit.title") })).toBeTruthy();
+  expect(drawer.getByRole("tab", { name: t("agents.windowsAudit"), selected: true })).toBeTruthy();
+  expect(state.action).not.toHaveBeenCalled();
+  expect(workstation ? state.npsAuditPlan : state.workstationAuditPlan).not.toHaveBeenCalled();
 });
 function alternativeRegistration() {
   fireEvent.click(screen.getByRole("button", { name: t("agents.registrationSettings") }));

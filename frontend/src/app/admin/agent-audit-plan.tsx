@@ -11,6 +11,9 @@ import "./agent-audit-plan.css";
 
 const groups = ["logons", "accounts", "directory_changes", "replication", "policy_changes", "scheduled_tasks", "processes",
   "powershell", "dns", "dfsr", "group_policy"] as const;
+const optionalLogs: Record<string, string> = {
+  dc_laps: "Microsoft-Windows-LAPS/Operational", dns_records: "Microsoft-Windows-DNSServer/Audit",
+};
 const flags = ["audit_event_channels", "audit_process_command_line", "audit_powershell_script_block", "audit_powershell_modules",
   "audit_gpo_children_sacl", "audit_replication_rights_sacl", "manage_domain_root_sacl"] as const;
 export const auditPlanLabel = (name: string) => {
@@ -59,6 +62,17 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
   const settings = new Map(report?.dc_settings?.map(item => [item.name, item]));
   const measured = report?.dc_audit_support === "v1";
   const current = measured && agent.audit_plan_ready === true;
+  const optionalIssue = (group: string): MessageKey | undefined => {
+    const log = optionalLogs[group];
+    if (!log) return undefined;
+    if (!agent.dc_optional_logs) return "agents.auditPlan.optionalUpgrade";
+    if (!current) return "agents.auditPlan.checkPending";
+    const item = settings.get(log);
+    if (agent.collection_policy?.manage_windows_audit && agent.collection_policy.dc_audit_managed_event_channels?.includes(log))
+      return undefined; // An earlier consent can still be revoked if the log becomes unavailable.
+    if (!item || item.enabled == null || !["ok", "missing", "restored"].includes(item.state)) return "agents.auditPlan.optionalUnavailable";
+    return undefined;
+  };
   const relevantChecks = new Set(preview?.plan.tasks?.flatMap(task => task.checks.map(check => check.name)));
   const previewChannels = preview?.plan.collection.channels.filter(row => !relevantChecks.size || relevantChecks.has(row.name)
     || row.before !== row.after || row.event_ids_before.join() !== row.event_ids_after.join()) ?? [];
@@ -97,6 +111,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
     } catch (failure) {
       const code = failure instanceof ApiResponseError ? failure.code : undefined;
       setError(code === "agent_policy_revision_conflict" || code === "agent_audit_plan_changed" ? "agents.auditPlan.stale"
+        : code === "agent_audit_channel_unavailable" ? "agents.auditPlan.optionalUnavailable"
         : code === "agent_audit_plan_agent_upgrade" ? "agents.auditPlan.upgrade"
         : code === "agent_audit_plan_agent_check_pending" ? "agents.auditPlan.checkPending" : "agents.auditPlan.error");
       if (apply) setPreview(undefined);
@@ -123,10 +138,11 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
         <legend>{t("agents.auditPlan.tasks")}</legend>
         <div className="sli-ds-form__grid" data-columns="2">{(options?.map(option => option.group) ?? groups).map(group =>
           <div className="sli-agent-audit-task-option" key={group}>
-            <Checkbox checked={selected.includes(group)} onChange={event => {
+            <Checkbox checked={selected.includes(group)} disabled={Boolean(optionalIssue(group))} onChange={event => {
               setSelected(event.target.checked ? [...selected, group] : selected.filter(item => item !== group));
               discard();
             }}>{auditPlanLabel(group)}</Checkbox>
+            {optionalIssue(group) && <small>{t(optionalIssue(group)!)}</small>}
             <details>
               <summary aria-label={t("agents.auditWhy.forTask", { task: auditPlanLabel(group) })}>{t("agents.auditWhy.column")}</summary>
               <AuditPurpose group={group}/>
@@ -192,7 +208,8 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
       {stale ? <p role="alert">{t("agents.auditPlan.stale")}</p> : null}
       {preview.plan.requires_agent_update && measured ? <p role="status">{t("agents.auditPlan.upgrade")}</p> : null}
       {preview.plan.awaiting_current_report ? <p role="status">{t("agents.auditPlan.checkPending")}</p> : null}
-      {!preview.plan.can_apply && !preview.plan.requires_agent_update && !preview.plan.awaiting_current_report ? <p>{t("agents.auditPlan.noChanges")}</p> : null}
+      {preview.plan.channel_unavailable ? <p role="status">{t("agents.auditPlan.optionalUnavailable")}</p> : null}
+      {!preview.plan.can_apply && !preview.plan.channel_unavailable && !preview.plan.requires_agent_update && !preview.plan.awaiting_current_report ? <p>{t("agents.auditPlan.noChanges")}</p> : null}
       <div className="sli-ds-form__actions"><Button variant="primary" disabled={disabled || stale || !preview.plan.can_apply} onClick={() => void run(true)}>{t("agents.auditPlan.apply")}</Button></div>
     </section> : null}
     {error ? <p role="alert">{t(error)}</p> : null}

@@ -137,7 +137,13 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
             async Task<HttpResponseMessage> Send(HttpClient client)
             {
                 using var request = new HttpRequestMessage(method, path);
-                if (method == HttpMethod.Get && path == "/api/v1/agent/identity") request.Headers.Add(DcAuditPlan.SupportHeader, "1");
+                if (method == HttpMethod.Get && path == "/api/v1/agent/identity")
+                {
+                    request.Headers.Add(DcAuditPlan.SupportHeader, "1");
+                    request.Headers.Add(WorkstationAuditPlan.SupportHeader, "1");
+                    request.Headers.Add(NpsWindowsAudit.Header, "1");
+                    request.Headers.Add(DcAuditPlan.ChannelsHeader, "1");
+                }
                 if (supportsFileAuditCatalog) request.Headers.Add("X-SLI-File-Audit-Catalog", "1");
                 if (serverTrustReport is not null) request.Headers.Add(ServerCaPin.ReportHeader, serverTrustReport);
                 if (fileAuditRecovery is not null) request.Headers.Add(Receipt.FileAuditRecoveryHeader, fileAuditRecovery);

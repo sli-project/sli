@@ -64,7 +64,10 @@ public static class AgentClientControlEndpoints
                 }
                 var agentClock = AgentUpdateInput.ReadAgentClock(context.Request.Headers[AgentHttpClient.AgentClockHeader].ToString());
                 result=await service.CheckInAsync(db,tx,agent,ct,agentClock,
-                    context.Request.Headers[DcAuditPlan.SupportHeader].ToString() == "1");
+                    dcAuditClientV1: context.Request.Headers[DcAuditPlan.SupportHeader].ToString() == "1",
+                    workstationAuditClientV1: context.Request.Headers[WorkstationAuditPlan.SupportHeader].ToString() == "1",
+                    npsAuditClientV1: context.Request.Headers[NpsWindowsAudit.Header].ToString() == "1",
+                    optionalLogs: context.Request.Headers[DcAuditPlan.ChannelsHeader].ToString() == "1");
                 await ReportServerTrustAsync(agent,result);
                 if (result["assigned_modules"] is JsonArray modules && modules.OfType<JsonObject>().Any(module =>
                         module["module_id"]?.ToString() == WorkstationsModule.ModuleId && module["enabled"]?.GetValue<bool>() == true))

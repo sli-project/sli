@@ -59,9 +59,9 @@ public sealed class SetupAgentCollectionTests
         agent["created_at"] = now.AddHours(-1).ToString("O");
         agent["last_seen"] = Stamp;
         var config = agent["assigned_modules"]![0]!["config"]!.AsObject();
-        var channels = new JsonObject(DcCursor.SupportedChannels.Select(channel => KeyValuePair.Create(channel, (JsonNode?)JsonValue.Create(true))));
+        var channels = new JsonObject(DcCursor.DfsChannels.Select(channel => KeyValuePair.Create(channel, (JsonNode?)JsonValue.Create(true))));
         config["channels"] = channels;
-        Assert.Equal(DcCursor.SupportedChannels, SetupCollectionHealth.Requested(agents).Select(row => T(row!["channel"])));
+        Assert.Equal(DcCursor.DfsChannels, SetupCollectionHealth.Requested(agents).Select(row => T(row!["channel"])));
         var streams = new JsonArray(DcCursor.Channels.Select(channel => (JsonNode?)new JsonObject {
             ["agent_id"] = "agent-1", ["module_id"] = Dc, ["revision"] = "1", ["channel"] = channel,
             ["last_packet_at"] = Stamp, ["last_import_at"] = Stamp,
@@ -71,6 +71,14 @@ public sealed class SetupAgentCollectionTests
         Assert.Equal(DcCursor.DfsReplication, T(missing!["channel"]));
         Assert.Equal("packet_missing", T(missing["failure_reason"]));
 
+        channels[DcCursor.Laps] = true;
+        channels[DcCursor.DnsAudit] = true;
+        Assert.Equal(DcCursor.SupportedChannels, SetupCollectionHealth.Requested(agents).Select(row => T(row!["channel"])));
+        Assert.Equal(new[] { DcCursor.DfsReplication, DcCursor.Laps, DcCursor.DnsAudit },
+            Source()["modules"]![0]!["channels"]!.AsArray().Where(row => T(row!["state"]) == "error")
+                .Select(row => T(row!["channel"])));
+        channels[DcCursor.Laps] = false;
+        channels[DcCursor.DnsAudit] = false;
         channels[DcCursor.DfsReplication] = false;
         Assert.Equal(DcCursor.Channels, SetupCollectionHealth.Requested(agents).Select(row => T(row!["channel"])));
         Assert.Equal("current", T(Source()["state"]));

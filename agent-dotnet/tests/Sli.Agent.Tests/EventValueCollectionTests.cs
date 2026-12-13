@@ -115,10 +115,28 @@ public sealed class EventValueCollectionTests
     public void PolicyMayNarrowTheTable()
         => Assert.Empty(Collect("Security", "Microsoft-Windows-Security-Auditing", 4624, allow: new JsonArray(4625)).Payload["records"]!.AsArray());
 
+    [Theory]
+    [InlineData(DcCursor.Laps, "Microsoft-Windows-LAPS", 10031, "AccountName")]
+    [InlineData(DcCursor.DnsAudit, "Microsoft-Windows-DNSServer", 515, "RDATA")]
+    public void Optional_logs_require_explicit_assignment_and_omit_payload(string channel, string provider, int id, string field)
+    {
+        const string marker = "omitted-by-policy";
+        var legacy = AdDcConfig.Parse(new JsonObject { ["source_name"] = "dc.example.test", ["connect_address"] = "localhost" }, Catalog);
+        var module = new AdDcModule(Helpers.HostId, legacy, CreateSource(channel, provider, id, marker, field), Catalog);
+        Assert.Equal("agent_ad_dc_channel_invalid", Assert.Throws<AgentException>(() => module.Collect(null, Helpers.Now, channel)).Code);
+        var sample = Collect(channel, provider, id, marker, field);
+        Assert.Single(sample.Payload["records"]!.AsArray());
+        Assert.DoesNotContain(marker, sample.Payload.ToJsonString());
+        Assert.DoesNotContain(field, sample.Payload.ToJsonString());
+    }
+
     internal static Sample Collect(string channel, string provider, int id, string value = "", string field = "Properties", JsonArray? allow = null)
     {
         var settings = new JsonObject { ["source_name"] = "dc.example.test", ["connect_address"] = "dc.example.test", ["allow_event_ids"] = allow };
         if (channel == DcCursor.DfsReplication) settings["channels"] = new JsonObject { [channel] = true };
+        if (DcCursor.Optional(channel))
+            settings["channels"] = new JsonObject(DcCursor.SupportedChannels.Select(name =>
+                new KeyValuePair<string, JsonNode?>(name, name == channel)));
         var config = AdDcConfig.Parse(settings, Catalog);
         var source = CreateSource(channel, provider, id, value, field);
         return new AdDcModule(Helpers.HostId, config, source, Catalog).Collect(null, Helpers.Now, channel).Sample!;

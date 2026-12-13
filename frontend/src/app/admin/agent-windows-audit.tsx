@@ -67,8 +67,9 @@ function auditMatch(row: AuditRow) {
     : (!row.success || row.actual_success) && (!row.failure || row.actual_failure);
 }
 
-export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone = "browser", savedAt }: {
+export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone = "browser", savedAt, diagnosticsOnly = false }: {
   agent: AgentItem; change?: (kind: "policy", body: Record<string, unknown>) => void; busy?: boolean; timeZone?: string; savedAt?: string;
+  diagnosticsOnly?: boolean;
 }) {
   const [confirmRestore, setConfirmRestore] = useState(false);
   const [confirmDomain, setConfirmDomain] = useState(false);
@@ -144,7 +145,7 @@ export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone 
     .map((row) => `auditpol /set /subcategory:${subcategoryTarget(row)}${row.success ? " /success:enable" : ""}${row.failure ? " /failure:enable" : ""}`);
   const disabled = busy || agent.status !== "active" || !change;
   return <>
-    {planned ? managed && <section className="sli-agent-audit-restore" aria-label={t("agents.auditPlan.restoreTitle")}>
+    {!diagnosticsOnly && (planned ? managed && <section className="sli-agent-audit-restore" aria-label={t("agents.auditPlan.restoreTitle")}>
       <h4>{t("agents.auditPlan.restoreTitle")}</h4>
       <p>{t("agents.auditPlan.restoreKeepsCollection")}</p>
       <ControlButton disabled={disabled} onClick={() => setConfirmRestore(true)}>{t("agents.auditPlan.disableManagement")}</ControlButton>
@@ -161,7 +162,7 @@ export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone 
     </form> : <div className="sli-ds-header__actions">
       <ControlButton disabled={disabled} onClick={() => hasDomainConsent ? setConfirmDomain(true) : send(true)}>{t("agents.auditEnableComputer")}</ControlButton>
       <ControlButton disabled={disabled} onClick={() => setConfirmRestore(true)}>{t("agents.auditRestoreSettings")}</ControlButton>
-    </div>}
+    </div>)}
     {dc && savedAt && !busy ? <p role="status">{t("agents.auditSavedAt", { time: auditTime(savedAt) })}</p> : null}
     {isApplyingCollectionPolicy(agent) ? <p role="status">{t("agents.collectionApplying")}</p> : null}
     {policyManaged ? <p>{policyNames.length ? t("agents.auditPolicyNamed", { name: policyNames.join(", ") }) : t("agents.auditPolicyOwner")}</p> : null}
@@ -172,7 +173,7 @@ export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone 
         heading: <ControlButton variant="ghost" aria-expanded={showMatches} onClick={() => setShowMatches(!showMatches)}>
           <span aria-hidden="true">{showMatches ? "▾" : "▸"}</span>{t("agents.auditMatches", { count: matches.length })}
         </ControlButton> } : undefined}/> : null}
-    {!planned && commands.length ? <details className="sli-ds-filters__additional">
+    {!diagnosticsOnly && !planned && commands.length ? <details className="sli-ds-filters__additional">
       <summary>{t("agents.auditCommands")}</summary>
       <pre>{commands.join("\n")}</pre>
       <div className="sli-ds-form__actions">

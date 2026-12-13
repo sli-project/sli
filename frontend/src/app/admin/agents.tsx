@@ -14,6 +14,8 @@ import { AgentCollectionControls } from "./agent-collection-controls";
 import { AgentActions, agentHasDcAudit, agentHostName, agentModuleName } from "./agent-actions";
 import { AgentHistory, AgentTechnicalDetails } from "./agent-card-details";
 import { AgentAuditPlanControls } from "./agent-audit-plan";
+import { WorkstationAuditPlanControls } from "./workstation-audit-plan";
+import { AgentNpsAudit } from "./agent-nps-audit";
 import { AgentWindowsAuditStatus, auditGroupPolicyStatus } from "./agent-windows-audit";
 import { AgentRemovalStatus, OldAgentsTable } from "./agent-removal-status";
 import { AgentDeploymentPanel } from "./agent-deployment";
@@ -324,6 +326,8 @@ function AgentsContent() {
   const workstationAudit = selected && auditRole === "workstation" && moduleEnabled(selected, "sli.workstations");
   const fileAudit = selected && auditRole === "file_server" && moduleEnabled(selected, "sli.file-audit");
   const npsAudit = selected?.assigned_modules.some(module => ["sli.vpn-nps", "sli.radius-accounting"].includes(moduleId(module)));
+  const workstationPlan = workstationAudit && (selected?.rights_probe.workstation_audit_client_v1
+    || selected?.collection_policy?.workstation_audit_groups !== undefined);
   const showAudit = selected && (auditRole || npsAudit || selected.windows_audit?.policy_revision !== undefined);
   const tabs = [
     { key: "status", label: t("agents.status") },
@@ -362,6 +366,8 @@ function AgentsContent() {
     {selected ? <DetailDrawer open size="wide" title={agentHostName(selected)} onClose={closeCard}
       className={activeCardTab === "audit" ? "sli-agent-audit-drawer" : undefined}
       headerActions={<AgentActions key={selected.id} agent={selected} busy={action.isPending} canRemove={Boolean(access?.platform_owner)}
+        openAudit={workstationPlan || (npsAudit && !dcAudit && !fileAudit && !workstationAudit)
+          ? () => setCardView({ id: selectedId, tab: "audit" }) : undefined}
         timeZone={timeZone} change={(kind, body) => {
           if (kind === "rights-probe") setCardView({ id: selected.id, tab: "status" });
           action.mutate({ kind, body });
@@ -410,13 +416,20 @@ function AgentsContent() {
             await client.invalidateQueries({ queryKey: ["admin-agents"] });
           }}/> : null}
         {auditRole === "workstation" ? <p>{t(workstationAudit ? "agents.auditWhy.role.workstation" : "agents.auditWhy.role.workstationDisabled")}</p> : null}
-        {auditRole === "file_server" ? <p>{t(fileAudit ? "agents.auditWhy.role.fileServer" : "agents.auditWhy.role.fileServerDisabled")}</p> : null}
+        {workstationAudit && selected.status === "active" && (access?.platform_owner || access?.capabilities.includes("access.manage"))
+          ? <WorkstationAuditPlanControls key={`workstation-audit:${selected.id}:${selected.policy_revision}`} agent={selected} timeZone={timeZone}
+            onSaved={() => client.invalidateQueries({ queryKey: ["admin-agents"] })}/>
+          : null}
+        {auditRole === "file_server" && (fileAudit || !npsAudit)
+          ? <p>{t(fileAudit ? "agents.auditWhy.role.fileServer" : "agents.auditWhy.role.fileServerDisabled")}</p> : null}
         {fileAudit ? <a href="/app/report/file-audit.overview?tab=audit-state">{t("pluginPage.auditResources")}</a> : null}
-        {npsAudit ? <p>{t("agents.auditWhy.role.nps")}</p> : null}
+        {npsAudit ? <AgentNpsAudit key={selected.id} agent={selected} timeZone={timeZone}
+          onSaved={async () => { await client.invalidateQueries({ queryKey: ["admin-agents"] }); }}/> : null}
         {!dcAudit && !auditRole && !npsAudit || auditRole === "domain_controller" && !dcAudit
           ? <p>{t("agents.auditWhy.role.unassigned")}</p> : null}
         {dcAudit || workstationAudit ? <AgentWindowsAuditStatus key={`${selected.id}:${selected.policy_revision}`} agent={selected} change={changePolicy}
-          busy={action.isPending} timeZone={timeZone} savedAt={auditSaved?.id === selected.id && !action.isError ? auditSaved.at : undefined}/> : null}
+          diagnosticsOnly={Boolean(workstationAudit)} busy={action.isPending} timeZone={timeZone}
+          savedAt={auditSaved?.id === selected.id && !action.isError ? auditSaved.at : undefined}/> : null}
       </section> : null}
       {activeCardTab === "history" ? <AgentHistory key={selected.id} agent={selected} timeZone={timeZone}/> : null}
       </TabPanel></Tabs>

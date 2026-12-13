@@ -7,7 +7,8 @@ import type { SigmaLiveRulesResponse, SigmaValidationRequest, SigmaValidationRes
 import type { PluginSettings } from "./plugin-settings-types";
 import type { HomePeriod, ProblemsTrendData } from "./home-period";
 import type { SoftwareResultDto, SoftwareReviewDto } from "./workstation-software-types";
-import type { AgentAuditPlan, AgentAuditPlanInput, AgentAuditPlanOption, DcAuditSetting, DcAuditTaskObservation } from "./agent-audit-types";
+import type { AgentAuditPlan, AgentAuditPlanInput, AgentAuditPlanOption, DcAuditSetting, DcAuditTaskObservation, WorkstationAuditInput, WorkstationAuditPlan } from "./agent-audit-types";
+import type { NpsAuditPlan, NpsAuditRequest } from "./nps-audit-types";
 
 export type AgentEnrollmentToken = { id: string; token: string; host_id: string; expires_at: string };
 export type AdOperationCredential = { credential_id: string; domain_id: number; label: string; username: string;
@@ -35,7 +36,8 @@ export type AgentDeploymentRequest = AgentDeploymentBinding & { id: string };
 export type AgentUpdateWave = { id: string; version: string; status: "running" | "stopped" | "completed"; confirmed: number; errors: number };
 export type AgentCollectionPolicy = { state: "active" | "paused" | "drain"; interval_seconds: number; batch_size: number; rate_limit_per_minute: number; spool_max_bytes: number; manage_windows_audit?: boolean; audit_process_command_line?: boolean; manage_domain_root_sacl?: boolean;
   dc_audit_groups?: string[]; dc_audit_managed_event_channels?: string[]; audit_event_channels?: boolean; audit_powershell_script_block?: boolean;
-  audit_powershell_modules?: boolean; audit_gpo_children_sacl?: boolean; audit_replication_rights_sacl?: boolean };
+  audit_powershell_modules?: boolean; audit_gpo_children_sacl?: boolean; audit_replication_rights_sacl?: boolean;
+  workstation_audit_groups?: string[] };
 export type AgentWindowsAudit = {
   policy_revision: number; reported_at: string; checked_at?: string;
   management_state: "disabled" | "applied" | "restored" | "blocked" | "unknown";
@@ -103,13 +105,15 @@ export type AgentItem = {
   dc_dfs_supported?: boolean;
   dc_unavailable_event_ids?: number[];
   dc_collection_suspended?: boolean;
+  dc_optional_logs?: boolean;
   audit_plan_tasks?: DcAuditTaskObservation[];
   applied_collection_state?: "unknown" | "active" | "paused";
   policy_audit?: AgentPolicyAuditEntry[];
   policy_audit_next_cursor?: string | null;
   assigned_modules: Array<string | { module_id: string; enabled: boolean; config: Record<string, unknown>; error_code?: "agent_module_unsupported" }>;
   certificates: Array<{ serial: string; not_after: string; revoked_at: string | null }>;
-  rights_probe: { pending?: { request_id: string; requested_at: string }; last_result?: { status: "allowed" | "denied" | "unavailable"; policy_revision: number; reported_at: string } };
+  rights_probe: { pending?: { request_id: string; requested_at: string }; last_result?: { status: "allowed" | "denied" | "unavailable"; policy_revision: number; reported_at: string };
+    workstation_audit_client_v1?: boolean };
 };
 
 export type RadiusPluginSource = {
@@ -2341,6 +2345,12 @@ export const api = {
   agentPolicyHistory: (agentId: string, before: string) => request<{ policy_audit: AgentPolicyAuditEntry[]; policy_audit_next_cursor: string | null }>(
     `/api/v1/admin/agents?agent_id=${encodeURIComponent(agentId)}&history_before=${encodeURIComponent(before)}`),
   previewAgentAuditPlan: (body: AgentAuditPlanInput) => requestMutation<AgentAuditPlan>("/api/v1/admin/agents/audit-plan", "POST", body),
+  previewWorkstationAuditPlan: (body: WorkstationAuditInput) => requestMutation<WorkstationAuditPlan>("/api/v1/admin/agents/workstation-audit-plan", "POST", body),
+  applyWorkstationAuditPlan: (body: WorkstationAuditInput & { plan_sha256: string }) =>
+    requestMutation<{ policy_revision: number; status: "saved" }>("/api/v1/admin/agents/workstation-audit-plan/apply", "POST", body),
+  npsAuditPlan: (body: NpsAuditRequest) => requestMutation<NpsAuditPlan>("/api/v1/admin/agents/nps-audit-plan", "POST", body),
+  applyNpsAuditPlan: (body: NpsAuditRequest & { plan_sha256: string }) =>
+    requestMutation<{ policy_revision: number }>("/api/v1/admin/agents/nps-audit-plan/apply", "POST", body),
   applyAgentAuditPlan: (body: AgentAuditPlanInput & { plan_sha256: string }) =>
     requestMutation<{ policy_revision: number; status: "saved" }>("/api/v1/admin/agents/audit-plan/apply", "POST", body),
   agentSequenceRecovery: (agentId: string) => request<{ gaps: AgentSequenceGap[]; truncated: boolean; recovery_preview: AgentSequenceRecoveryPreview }>(`/api/v1/admin/agents/sequence-recovery?agent_id=${encodeURIComponent(agentId)}`),

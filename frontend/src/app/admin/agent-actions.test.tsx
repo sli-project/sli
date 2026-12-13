@@ -6,7 +6,7 @@ import type { AgentItem } from "../../api/client";
 import { localeRuntime, setLocale, t, type Locale } from "../../i18n";
 import { en } from "../../i18n/en";
 import { ru } from "../../i18n/ru";
-import { AgentActions, agentHostName, agentModuleName } from "./agent-actions";
+import { AgentActions, agentHostName, agentModuleName, currentDcChannels, extendedDcChannels } from "./agent-actions";
 import { formatDateTime } from "../../shared/date-time";
 
 const agent: AgentItem = {
@@ -57,6 +57,18 @@ it("omits incompatible controller actions on a workstation", async () => {
   const menu = within(await openMenu());
   expect(menu.queryByRole("menuitem", { name: t("agents.assignDc") })).toBeNull();
   expect(menu.queryByRole("menuitem", { name: t("agents.backfillDc") })).toBeNull();
+});
+
+it("retains the exact seven standard channels when the live assignment includes optional logs", async () => {
+  const channels = Object.fromEntries(extendedDcChannels.map(channel => [channel, channel !== "System"]));
+  render(<AgentActions agent={{ ...agent, assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true,
+    config: { channels, allow_event_ids: [4624, 515] } }] }} busy={false} change={change}/>);
+  const menu = within(await openMenu());
+  await userEvent.click(menu.getByRole("menuitem", { name: t("agents.backfillDcStandard") }));
+  const backfill = change.mock.calls[0][1].config;
+  expect(backfill.channels).toEqual(Object.fromEntries(currentDcChannels.map(name => [name, channels[name]])));
+  expect(Object.keys(backfill.channel_generations)).toEqual([...currentDcChannels]);
+  expect(backfill.allow_event_ids).toEqual([4624, 515]);
 });
 
 it("starts history collection separately with the current DC settings and a frozen boundary", async () => {

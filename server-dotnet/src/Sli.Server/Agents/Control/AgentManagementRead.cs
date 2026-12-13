@@ -154,14 +154,16 @@ public sealed partial class AgentManagementService
             if (probe["dc_audit_client_v1"]?.GetValue<bool>() == true) agent["dc_dfs_supported"] = true;
             if (agent["assigned_modules"]!.AsArray().OfType<JsonObject>().Any(module => module["module_id"]?.ToString() == "sli.windows.ad-dc"))
                 agent["dc_unavailable_event_ids"] = JsonSerializer.SerializeToNode(AgentDcAuditConsent.UnavailableIds(
-                    agent["dc_dfs_supported"] is not null));
+                    agent["dc_dfs_supported"] is not null, AgentDcAuditPlanService.SupportsOptionalLogs(agent)));
             if (AgentDcAuditConsent.Suspended(agent)) agent["dc_collection_suspended"] = true;
+            if (AgentDcAuditPlanService.SupportsOptionalLogs(agent)) agent["dc_optional_logs"] = true;
             if (auditReport is { Count: > 0 })
                 agent["audit_plan_ready"] = agent["dc_collection_suspended"] is null && probe["dc_audit_client_v1"]?.GetValue<bool>() == true
                     && AgentDcAuditPlanService.HasCurrentObservation(auditReport, agent["policy_revision"]!.GetValue<long>(),
                         agent["applied_policy_revision"]?.GetValue<long>(), agent["collection_policy"]?["interval_seconds"]?.GetValue<int>() ?? 60,
                         AgentControlJson.Now());
             var policy = AgentDcAuditConsent.Effective(agent);
+            AgentWorkstationAuditConsent.Limit(policy, agent, capable: true);
             agent["collection_policy"] = policy;
             if (policy["dc_audit_groups"] is JsonArray auditGroups)
                 agent["audit_plan_tasks"] = JsonSerializer.SerializeToNode(AgentDcAuditPlanService.ObserveTasks(
@@ -178,6 +180,7 @@ public sealed partial class AgentManagementService
             }
             probe.Remove("module_errors");
             probe.Remove("supported_modules");
+            AgentNpsAuditPlanService.RedactProbe(probe);
             agent["windows_product_type"] = probe["windows_product_type"]?.DeepClone();
             probe.Remove("windows_product_type");
             agent["eventlog_diagnostics"] = probe["eventlog_diagnostics"]?.DeepClone(); probe.Remove("eventlog_diagnostics");

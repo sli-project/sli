@@ -1,0 +1,107 @@
+using Sli.Agent.Core;
+using Sli.Agent.Tests.Support;
+using Xunit;
+
+namespace Sli.Agent.Tests;
+
+public sealed class NpsWindowsAuditTests : IDisposable
+{
+    private readonly string _directory = Helpers.TempDirectory();
+    private readonly Guid _registration = Guid.NewGuid();
+    private readonly AuditApi _native = new();
+    public void Dispose() => Directory.Delete(_directory, true);
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void Applies_only_nps_and_keeps_original_mask_across_restart_and_revocation(int original)
+    {
+        _native.Mask = original;
+        Assert.Equal("missing", Run(observe: true, manage: false)!["state"]!.ToString());
+        Assert.Empty(_native.Writes);
+        var applied = Run(observe: true, manage: true)!;
+        Assert.Equal(3, _native.Mask);
+        Assert.Equal(original, applied["original_mask"]!.GetValue<int>());
+        Assert.NotNull(applied["enabled_at"]);
+        Assert.Equal(applied.ToJsonString(), Run(observe: true, manage: true)!.ToJsonString());
+        Assert.Equal("restored", Run(observe: true, manage: false)!["state"]!.ToString());
+        Assert.Equal("restored", Run(observe: true, manage: false)!["state"]!.ToString());
+        Assert.Equal(new[] { 3, original }, _native.Writes);
+    }
+
+    [Fact]
+    public void Refuses_gpo_and_does_not_restore_over_external_drift()
+    {
+        _native.Owner = "managed_by_gpo";
+        Assert.Equal("managed_by_gpo", Run(observe: true, manage: true)!["state"]!.ToString());
+        Assert.Empty(_native.Writes);
+        _native.Owner = "ok";
+        Run(observe: true, manage: true);
+        _native.Mask = 2;
+        Assert.Equal("conflict", Run(observe: true, manage: false)!["state"]!.ToString());
+        Assert.Equal(2, _native.Mask);
+        Assert.Single(_native.Writes);
+    }
+
+    [Fact]
+    public void Preserves_preexisting_mask_and_guards_replacement_registrations()
+    {
+        _native.Mask = 3;
+        Run(observe: true, manage: true);
+        Run(observe: true, manage: false);
+        Assert.Empty(_native.Writes);
+        _native.Mask = 1;
+        Run(observe: true, manage: true);
+        Assert.Null(Run(observe: false, manage: false, Guid.NewGuid()));
+        Assert.Single(_native.Writes);
+        Assert.Null(Run(observe: false, manage: false));
+        Assert.Equal(new[] { 3, 1 }, _native.Writes);
+    }
+
+    [Theory]
+    [InlineData("stopped")]
+    [InlineData("missing")]
+    [InlineData("unknown")]
+    public void Does_not_enable_audit_without_running_service(string service)
+    {
+        Assert.Equal(service, Run(observe: true, manage: true, service: service)!["service"]!.ToString());
+        Assert.Empty(_native.Writes);
+    }
+
+    [Fact]
+    public void Refuses_local_changes_when_agent_lacks_the_system_token()
+    {
+        _native.IsSystem = false;
+        Assert.Equal("access_denied", Run(observe: true, manage: true)!["state"]!.ToString());
+        Assert.Empty(_native.Writes);
+    }
+
+    private System.Text.Json.Nodes.JsonObject? Run(bool observe, bool manage, Guid? registration = null, string service = "running") =>
+        new NpsWindowsAudit(_directory, new PhysicalDurableFiles(), _native, () => service)
+            .Reconcile(registration ?? _registration, observe, manage, Helpers.Now);
+
+    private sealed class AuditApi : IWindowsAuditApi
+    {
+        public int Mask { get; set; }
+        public string Owner { get; set; } = "ok";
+        public List<int> Writes { get; } = [];
+        public bool IsSystem { get; set; } = true;
+        public int? CommandLine { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public string CommandLineOwnership() => throw new NotSupportedException();
+        public string Ownership() => throw new NotSupportedException();
+        public string Ownership(IReadOnlyCollection<string> guids)
+        {
+            Assert.Equal(NpsWindowsAudit.Subcategory, Assert.Single(guids));
+            return Owner;
+        }
+        public Dictionary<string, int> Query(IReadOnlyCollection<string> guids) => new() { [Assert.Single(guids)] = Mask };
+        public void Set(IReadOnlyDictionary<string, int> changes)
+        {
+            var item = Assert.Single(changes);
+            Assert.Equal(NpsWindowsAudit.Subcategory, item.Key);
+            Mask = item.Value;
+            Writes.Add(Mask);
+        }
+    }
+}
