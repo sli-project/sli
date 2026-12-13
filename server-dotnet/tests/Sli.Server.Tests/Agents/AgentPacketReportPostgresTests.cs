@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.IO.Compression;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -121,7 +122,19 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         var signer = new EcdsaPacketSigner(key);
         var packet = Packets.Make(signer, agent.ToString("D"), 1, sample, now);
         string report = $"/api/v2/reports/events.journal/data?period=custom&from={eventTime.AddMinutes(-1).UtcDateTime:O}&to={now.AddMinutes(1).UtcDateTime:O}";
-        await using var runtime = new DirectAdDcRuntime(NpgsqlDataSource.Create(fixture.Dsn("sli_storage_login")), Path.Combine(root, "config", "event_catalog.json"));
+        string approvedCatalog = Path.Combine(root, "config", "event_catalog.json");
+        string catalog = approvedCatalog;
+        if (scenario == WorkstationScenario.Reports)
+        {
+            catalog = Path.Combine(fixture.Pg.Root, "event_catalog.json");
+            // The actual v8 catalog shipped before DC audit descriptors v9.
+            string previous = Path.Combine(root, "server-dotnet/tests/Sli.Server.Tests/Agents/fixtures/event-catalog-v8.json.gz");
+            await using var file = File.OpenRead(previous);
+            await using var archived = new GZipStream(file, CompressionMode.Decompress);
+            await using var installed = File.Create(catalog);
+            await archived.CopyToAsync(installed, ct);
+        }
+        await using var runtime = new DirectAdDcRuntime(NpgsqlDataSource.Create(fixture.Dsn("sli_storage_login")), catalog);
         var connections = app.Services.GetRequiredService<IPostgresConnectionFactory>();
         var consumer = new AgentWorkstationInboxConsumer(connections, runtime);
 
@@ -135,6 +148,21 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         var before = await GetReportAsync(analyst, report, ct);
         Assert.Equal("empty", before["state"]?.ToString());
         Assert.Empty(before["items"]!.AsArray());
+
+        if (scenario == WorkstationScenario.Reports)
+        {
+            var pending = await consumer.RunOnceAsync(1, ct);
+            Assert.Equal(0, pending.Imported);
+            Assert.Equal(0, pending.Quarantined);
+            Assert.Equal(1, pending.PendingReasons["agent_ad_dc_projection_failed"]);
+            Assert.Empty((await GetReportAsync(analyst, report, ct))["items"]!.AsArray());
+            string staged = catalog + ".next";
+            File.Copy(approvedCatalog, staged);
+            File.Move(staged, catalog, overwrite: true);
+            // An installed release restarts the worker. Drop only its in-memory
+            // polling cursor; keep the same signed inbox packet and receipt.
+            consumer = new AgentWorkstationInboxConsumer(connections, runtime);
+        }
 
         var run = await consumer.RunOnceAsync(1, ct);
         Assert.True(run.Imported == 1, run.Imported + ": " + string.Join(", ", run.PendingReasons));

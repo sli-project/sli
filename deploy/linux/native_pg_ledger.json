@@ -1,6 +1,4 @@
 {
-  "format": 1,
-  "hash_mode": "sha256-lf",
   "files": {
     "config/postgres_baseline/baseline.sql": "7cb47b29f7b63aa756e276ca27d42dc094132334888282a4c400df3318a4ab4a",
     "config/postgres_baseline/manifest.json": "2fed5150cf01ea4172643977228027a693ae7e1b946b3af214ed426b16c4a21e",
@@ -797,7 +795,13 @@
     "config/postgres_migrations/583_qw_and_update_package_retention.sql": "1755fc4b666e9b78eb2acef6b7dc1d6073ab5b51816daceac538789b9a60d6f5",
     "config/postgres_migrations/584_qw_signal_evidence_retention.rollback.sql": "3e56ea4c7a470e1ee20273012d41b2f2a7bdd014e2f4709318f0b376abce4c1b",
     "config/postgres_migrations/584_qw_signal_evidence_retention.sql": "33bc33a7185b34aa9b25a6699254148e9d3fac8884069a1bc19ce3fa6050f9f3",
+    "config/postgres_migrations/585_dc_audit_detections.rollback.sql": "5b74f498b6f164d0a0c567b10b7c66bb9702a7ad51627be9ca4c52b349afc399",
+    "config/postgres_migrations/585_dc_audit_detections.sql": "3b1b5ea78bb5a37b3faa682a002d25f8889bb43f47dde2616ad2b58347aa8ea8",
+    "config/postgres_migrations/586_ad_dc_six_channels.rollback.sql": "4f4f9b74429218ba3b5cba4f4a5a5d2c1280342c0a0dfdc1a364eb34c9d0fa53",
+    "config/postgres_migrations/586_ad_dc_six_channels.sql": "8e5d262223c58e20cd370c0718747d97b3e31a565d20e33e5a05001ac97a4fd7",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
-  }
+  },
+  "format": 1,
+  "hash_mode": "sha256-lf"
 }

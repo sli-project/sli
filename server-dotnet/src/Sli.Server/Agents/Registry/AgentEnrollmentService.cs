@@ -360,7 +360,9 @@ public sealed partial class AgentEnrollmentService(AgentIssuingCa ca, IAgentIden
         else
         {
             module="sli.windows.ad-dc"; var name=hostName is { Length: <=128 } ? hostName : host.ToString();
-            config=new JsonObject { ["policy_revision"]="2",["batch_size"]=32,["channel_generations"]=new JsonObject(),["initial_read_hours"]=24,["source_name"]=name,["connect_address"]=name,["channels"]=new JsonObject { ["Security"]=true,["System"]=true,["Directory Service"]=true },["allow_event_ids"]=null };
+            config=AgentAdDcValidator.NormalizePolicy(new JsonObject {
+                ["policy_revision"]="2", ["batch_size"]=32, ["source_name"]=name, ["connect_address"]=name
+            }, false);
             if(beta) config["allow_event_ids"]=new JsonArray(BetaEventIds().Select(id=>(JsonNode?)JsonValue.Create(id)).ToArray());
         }
         var modules=new JsonArray(new JsonObject { ["module_id"]=module,["enabled"]=true,["config"]=config.DeepClone() });

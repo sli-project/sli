@@ -60,6 +60,50 @@ it("saves channel filters, limits, domain and schedule in one revision-checked r
   expect(screen.queryByRole("button", { name: t("agents.saveAudit") })).toBeNull();
 });
 
+it("enables only the additional DC channels the administrator explicitly selects", async () => {
+  const save = vi.fn().mockResolvedValue(undefined);
+  render(<AgentCollectionControls agent={agent} busy={false} save={save} timeZone="UTC"/>);
+  expect(screen.getByText("4624")).toBeTruthy();
+  edit();
+  const shell = screen.getByRole("checkbox", { name: "Microsoft-Windows-PowerShell/Operational" });
+  const scheduler = screen.getByRole("checkbox", { name: "Microsoft-Windows-TaskScheduler/Operational" });
+  const dns = screen.getByRole("checkbox", { name: "DNS Server" });
+  for (const control of [shell, scheduler, dns]) expect(control).toHaveProperty("checked", false);
+  expect(screen.getByLabelText(t("agents.allowIds"))).toHaveProperty("value", "4624");
+  expect(saveButton()).toHaveProperty("disabled", true);
+  fireEvent.click(shell);
+  fireEvent.click(dns);
+  fireEvent.click(saveButton());
+  await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith({
+    agent_id: agent.id, expected_revision: 7,
+    collection_editor: { modules: [{ ...dc, config: { ...dc.config, channels: {
+      ...dc.config.channels, "Microsoft-Windows-PowerShell/Operational": true,
+      "Microsoft-Windows-TaskScheduler/Operational": false, "DNS Server": true,
+    } } }] },
+  }));
+});
+
+it("applies the selected event IDs to expanded DC channels in the same request", async () => {
+  const save = vi.fn().mockResolvedValue(undefined);
+  const blocked = { ...dc, config: { ...dc.config, allow_event_ids: [] } };
+  render(<AgentCollectionControls agent={{ ...agent, assigned_modules: [blocked] }} busy={false} save={save} timeZone="UTC"/>);
+  expect(screen.getByText(t("agents.dcNoAllowedIds"))).toBeTruthy();
+  edit();
+  const allow = screen.getByLabelText(t("agents.allowIds"));
+  expect(allow).toHaveProperty("value", "[]");
+  expect(document.getElementById(allow.getAttribute("aria-describedby")!)).toHaveProperty("textContent", t("agents.dcAllowedIdsHelp"));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Microsoft-Windows-PowerShell/Operational" }));
+  input("agents.allowIds", "4624, 4104");
+  fireEvent.click(saveButton());
+  await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith({
+    agent_id: agent.id, expected_revision: 7,
+    collection_editor: { modules: [{ ...dc, config: { ...dc.config, allow_event_ids: [4624, 4104], channels: {
+      ...dc.config.channels, "Microsoft-Windows-PowerShell/Operational": true,
+      "Microsoft-Windows-TaskScheduler/Operational": false, "DNS Server": false,
+    } } }] },
+  }));
+});
+
 it("preserves other workstation filters and non-edited settings", async () => {
   const save = vi.fn().mockResolvedValue(undefined);
   const module = { module_id: "sli.workstations", enabled: true,

@@ -46,6 +46,7 @@ public static class AttackPrecursors
     public static (string Rule,string Reason)? EventReason(DetectionRow row,PrecursorPolicy policy,IEnumerable<string>? agentServices=null)
     {
         agentServices??=AgentServices;int eid=row.EventId;
+        if (DcAuditEvents.Match(row) is { } dc) return dc;
         // Event 104 is written to System regardless of which log was cleared.
         if (eid == 1102 || eid == 104 && row.Channel == "System" && row.Provider == "Microsoft-Windows-Eventlog" &&
             row.Get("Channel").Equals("Security", StringComparison.OrdinalIgnoreCase))
@@ -98,12 +99,12 @@ public static class AttackPrecursors
     public static PrecursorPolicy Validate(JsonObject signal)
     {
         DetectionSignal.ValidateEnvelope(signal);var c=signal["attack_context"]!.AsObject();var p=PrecursorPolicy.Read(c["policy"]);string rule=D.Text(signal["rule_id"]);string[] keys=["version","policy","host","reason","count","shares","first","last","health","anchor_ref"];
-        D.Require(Rules.Contains(rule)&&!c.Select(v=>v.Key).Except(keys).Any()&&c["version"]!.GetValue<int>()==1&&D.Text(c["host"]).Length<=960&&!D.Text(c["host"]).Any(ch=>"<>\"'".Contains(ch))&&c["count"]!.GetValue<int>() is >=1 and <=32768&&c["shares"]!.GetValue<int>() is >=0 and <=32768&&D.Time(c["first"])<=D.Time(c["last"])&&D.Text(signal["rule_sha256"])==D.Hash(new JsonArray("t109b.v1",rule,p.Document))&&D.Text(signal["base_severity"])=="high"&&D.Text(signal["effective_severity"])=="high"&&JsonNode.DeepEquals(signal["severity_reasons"],new JsonArray(D.Text(c["reason"])))&&D.Text(signal["kind"])==(rule==Rules[0]||rule==Rules[5]?"ransom":"threshold"),"t109_signal_invalid");
+        D.Require((Rules.Contains(rule)||DcAuditEvents.Rules.ContainsKey(rule))&&!c.Select(v=>v.Key).Except(keys).Any()&&c["version"]!.GetValue<int>()==1&&D.Text(c["host"]).Length<=960&&!D.Text(c["host"]).Any(ch=>"<>\"'".Contains(ch))&&c["count"]!.GetValue<int>() is >=1 and <=32768&&c["shares"]!.GetValue<int>() is >=0 and <=32768&&D.Time(c["first"])<=D.Time(c["last"])&&D.Text(signal["rule_sha256"])==D.Hash(new JsonArray("t109b.v1",rule,p.Document))&&D.Text(signal["base_severity"])=="high"&&D.Text(signal["effective_severity"])=="high"&&JsonNode.DeepEquals(signal["severity_reasons"],new JsonArray(D.Text(c["reason"])))&&D.Text(signal["kind"])==(rule==Rules[0]||rule==Rules[5]?"ransom":"threshold"),"t109_signal_invalid");
         if(rule==Rules[6])D.Require(JsonNode.DeepEquals(c["anchor_ref"],signal["evidence_refs"]![0]),"t109_signal_invalid");return p;
     }
     public static JsonObject PolicyDefinition(JsonObject signal)
     {
         var p=Validate(signal);string rule=D.Text(signal["rule_id"]);string[] titles=["Ransomware preparation detected","Security log cleared","Windows auditing weakened","SLI agent service tampering","SLI delivery stopped after a dangerous event","Rapid mass file changes","Mass file reads or read access checks"];
-        return new(){["type"]="scenario_policy",["source_selector"]=new JsonObject{["rule_id"]=rule,["execution"]=DetectionSignal.Execution(signal)},["scenario_kind"]=rule,["result_class"]="security_incident",["merge_window_seconds"]=300,["detector_policy"]=p.Document,["expected_evidence_count"]=rule==Rules[5]?p.FastFiles:rule==Rules[6]?Math.Min(p.ReadFiles,p.ReadShares):1,["title"]=titles[Array.IndexOf(Rules,rule)],["explanation"]="Early attack warning; review native evidence.",["risk"]=new JsonObject{["class"]="high",["raw_score"]="60",["display_points"]=60,["rationale"]="Early attack or loss of observation requires immediate investigation."}};
+        return new(){["type"]="scenario_policy",["source_selector"]=new JsonObject{["rule_id"]=rule,["execution"]=DetectionSignal.Execution(signal)},["scenario_kind"]=rule,["result_class"]="security_incident",["merge_window_seconds"]=300,["detector_policy"]=p.Document,["expected_evidence_count"]=rule==Rules[5]?p.FastFiles:rule==Rules[6]?Math.Min(p.ReadFiles,p.ReadShares):1,["title"]=DcAuditEvents.Rules.GetValueOrDefault(rule)?.Title ?? titles[Array.IndexOf(Rules,rule)],["explanation"]="Early attack warning; review native evidence.",["risk"]=new JsonObject{["class"]="high",["raw_score"]="60",["display_points"]=60,["rationale"]="Early attack or loss of observation requires immediate investigation."}};
     }
 }

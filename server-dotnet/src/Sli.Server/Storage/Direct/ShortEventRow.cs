@@ -44,6 +44,17 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
             foreach (var leaf in root.Elements(XName.Get("UserData", EventXml.Namespace))
                 .Descendants().Where(e => !e.HasElements))
                 data.TryAdd(leaf.Name.LocalName, leaf.Value);
+            if (projection.EventKind == 104 && projection.Channel.Equals("System", StringComparison.OrdinalIgnoreCase) &&
+                projection.Provider.Equals("Microsoft-Windows-Eventlog", StringComparison.OrdinalIgnoreCase))
+            {
+                // System/Channel identifies the publishing log, not the log that was cleared.
+                // Only its Eventlog UserData payload can establish the latter.
+                XNamespace log = "http://manifests.microsoft.com/win/2004/08/windows/eventlog";
+                var cleared = root.Elements(XName.Get("UserData", EventXml.Namespace)).Elements(log + "LogFileCleared")
+                    .Elements(log + "Channel").Take(2).ToArray();
+                data.Remove("Channel");
+                if (cleared is [var observed] && !observed.HasElements) data["Channel"] = observed.Value;
+            }
         }
         var rights = meaning.ReplicationRights.Where(g => ContainsGuid(data.GetValueOrDefault("Properties"), g)).ToArray();
         if (meaning.ReplicationRights.Length > 0 && rights.Length == 0) return null;

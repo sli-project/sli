@@ -1,11 +1,11 @@
-import { useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import type { AgentItem } from "../../api/client";
 import { Button, FactList } from "../../design-system";
 import { Checkbox } from "../../design-system/Checkbox";
 import { t, type MessageKey } from "../../i18n";
 import { formatDateTime, isValidTimeZone } from "../../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../../shared/format";
-import { agentModuleName, dcPolicyChannels } from "./agent-actions";
+import { agentModuleName, currentDcChannels, dcPolicyChannels } from "./agent-actions";
 
 type AgentModule = Exclude<AgentItem["assigned_modules"][number], string>;
 type Config = Record<string, unknown>;
@@ -36,10 +36,11 @@ function moduleDraft(module: AgentModule) {
   const draft: Draft = { enabled: flag(module.enabled) };
   if (module.module_id === "sli.windows.ad-dc") {
     const channels = object(config.channels);
-    for (const channel of dcPolicyChannels(channels)) draft[channel] = flag(channels[channel] !== false);
+    const configured = new Set<string>(dcPolicyChannels(channels));
+    for (const channel of currentDcChannels) draft[channel] = flag(configured.has(channel) && channels[channel] !== false);
     draft.all = flag(config.initial_read_hours === "all");
     draft.hours = String(config.initial_read_hours === "all" ? 24 : config.initial_read_hours ?? 24);
-    draft.allow = list(config.allow_event_ids);
+    draft.allow = Array.isArray(config.allow_event_ids) && config.allow_event_ids.length === 0 ? "[]" : list(config.allow_event_ids);
   } else if (module.module_id === "sli.workstations") {
     const enabled = object(config.families);
     const filters = object(config.family_filters);
@@ -75,10 +76,17 @@ function moduleChanges(module: AgentModule, draft: Draft) {
   }
   if (module.module_id === "sli.windows.ad-dc") {
     const dcChannels = dcPolicyChannels(config.channels);
-    if (dcChannels.some(changed)) config.channels = { ...object(config.channels),
-      ...Object.fromEntries(dcChannels.map((channel) => [channel, value(channel) === "true"])) };
+    if (currentDcChannels.some(changed)) {
+      const configured = new Set<string>(dcChannels);
+      const selected = currentDcChannels.some((channel) => !configured.has(channel) && value(channel) === "true")
+        ? currentDcChannels : dcChannels;
+      config.channels = { ...object(config.channels), ...Object.fromEntries(selected.map((channel) => [channel, value(channel) === "true"])) };
+    }
     if (changed("all") || changed("hours")) config.initial_read_hours = value("all") === "true" ? "all" : Number(value("hours"));
-    if (changed("allow")) config.allow_event_ids = value("allow").trim() ? ids(value("allow")) : null;
+    if (changed("allow")) {
+      const allow = value("allow").trim();
+      config.allow_event_ids = allow === "[]" ? [] : allow ? ids(allow) : null;
+    }
   } else if (module.module_id === "sli.workstations") {
     if (families.some(changed)) config.families = { ...object(config.families),
       ...Object.fromEntries(families.map((family) => [family, value(family) === "true"])) };
@@ -131,6 +139,7 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
 }) {
   const modules = agent.assigned_modules.filter((module): module is AgentModule => typeof module !== "string" && editableModules.includes(module.module_id));
   const dc = modules.find((module) => module.module_id === "sli.windows.ad-dc");
+  const allowHelpId = useId();
   const workstation = modules.find((module) => module.module_id === "sli.workstations");
   const reported = [...new Set(agent.eventlog_diagnostics?.items
     .filter((item) => item.policy_revision === agent.applied_policy_revision).map((item) => item.channel.trim().slice(0, 128)).filter(Boolean) ?? [])];
@@ -143,6 +152,7 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
   const draft = editing?.draft ?? initial;
   const requested = dc?.enabled ? dcPolicyChannels(dc.config.channels).filter((channel) => object(dc.config.channels)[channel] !== false) : reported;
   const initialDepth = dc?.config.initial_read_hours;
+  const allowedIds = dc?.config.allow_event_ids;
   const interval = limits[0];
   const disabled = busy || agent.status !== "active";
   const stale = !!editing && editing.revision !== agent.policy_revision;
@@ -195,6 +205,8 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
       { label: t("agents.channels"), value: requested.join(", ") || t(dc?.enabled ? "agents.noChannels"
         : (dc || workstation) && !dc?.enabled && !workstation?.enabled ? "agents.off" : "reports.ad.state.not_collected") },
       { label: t(interval.label), value: agent.collection_policy?.interval_seconds == null ? EMPTY_VALUE : formatNumber(agent.collection_policy.interval_seconds) },
+      ...(dc?.enabled && Array.isArray(allowedIds) ? [{ label: t("agents.allowIds"),
+        value: list(allowedIds) || t("agents.dcNoAllowedIds") }] : []),
       ...(dc?.enabled ? [{ label: t("agents.initialReadHours"), value: initialDepth === "all" ? t("agents.initialReadAll")
         : typeof initialDepth === "number" ? formatNumber(initialDepth) : EMPTY_VALUE }] : []),
     ]}/> : null}
@@ -204,8 +216,15 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
         {dc && draft[moduleKey(dc, "enabled")] === "true" ? <>
           <fieldset className="sli-ds-form__fields">
             <legend>{t("agents.channels")}</legend>
-            {dcPolicyChannels(dc.config.channels).map((channel) => <div key={channel}>{check(moduleKey(dc, channel), channel)}</div>)}
+            {currentDcChannels.map((channel) => <div key={channel}>{check(moduleKey(dc, channel), channel)}</div>)}
           </fieldset>
+          <div className="sli-ds-field">
+            <label htmlFor={allowHelpId + "-field"}>{t("agents.allowIds")}</label>
+            <input id={allowHelpId + "-field"} value={draft[moduleKey(dc, "allow")]}
+              onChange={(event) => set(moduleKey(dc, "allow"), event.target.value)}
+              placeholder="4624, 4104" aria-describedby={allowHelpId}/>
+            <small id={allowHelpId}>{t("agents.dcAllowedIdsHelp")}</small>
+          </div>
           {check(moduleKey(dc, "all"), t("agents.initialReadAll"))}
           {draft[moduleKey(dc, "all")] !== "true"
             ? text(moduleKey(dc, "hours"), "agents.initialReadHours", { min: 0, max: 876000, required: true }) : null}
@@ -228,7 +247,6 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
                 </label> : agent.password_detection_domain?.domain_fqdn ? <FactList facts={[
                   { label: t("agents.passwordDomain.fqdn"), value: agent.password_detection_domain.domain_fqdn },
                 ]}/> : null}
-                {text(field("allow"), "agents.allowIds", { placeholder: "4624, 4625" })}
               </> : null}
               {module.module_id === "sli.workstations" && enabled ? <>
                 {families.map((family) => <div key={family}>{check(field(family), t("agents.family." + family as MessageKey))}</div>)}

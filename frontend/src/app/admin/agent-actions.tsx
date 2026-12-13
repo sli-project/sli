@@ -10,7 +10,7 @@ type ActionKind = "modules" | "policy" | "disable" | "revoke" | "rights-probe" |
 type Confirmation = { title: string; message: MessageKey; kind: ActionKind; body: Record<string, unknown>; certificate?: string; auditEnable?: boolean };
 
 const legacyDcChannels = ["Security", "System", "Directory Service"] as const;
-const currentDcChannels = [...legacyDcChannels, "Microsoft-Windows-PowerShell/Operational",
+export const currentDcChannels = [...legacyDcChannels, "Microsoft-Windows-PowerShell/Operational",
   "Microsoft-Windows-TaskScheduler/Operational", "DNS Server"] as const;
 
 export function dcPolicyChannels(configured: unknown) {

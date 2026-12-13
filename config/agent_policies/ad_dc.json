@@ -17,7 +17,10 @@
       "properties": {
         "Security": {"type": "boolean"},
         "System": {"type": "boolean"},
-        "Directory Service": {"type": "boolean"}
+        "Directory Service": {"type": "boolean"},
+        "DNS Server": {"type": "boolean"},
+        "Microsoft-Windows-PowerShell/Operational": {"type": "boolean"},
+        "Microsoft-Windows-TaskScheduler/Operational": {"type": "boolean"}
       }
     },
     "allow_event_ids": {
@@ -31,7 +34,10 @@
       "properties": {
         "Security": {"type": "string", "minLength": 1, "maxLength": 128},
         "System": {"type": "string", "minLength": 1, "maxLength": 128},
-        "Directory Service": {"type": "string", "minLength": 1, "maxLength": 128}
+        "Directory Service": {"type": "string", "minLength": 1, "maxLength": 128},
+        "DNS Server": {"type": "string", "minLength": 1, "maxLength": 128},
+        "Microsoft-Windows-PowerShell/Operational": {"type": "string", "minLength": 1, "maxLength": 128},
+        "Microsoft-Windows-TaskScheduler/Operational": {"type": "string", "minLength": 1, "maxLength": 128}
       }
     }
   }

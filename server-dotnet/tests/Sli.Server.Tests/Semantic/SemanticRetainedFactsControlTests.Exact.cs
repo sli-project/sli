@@ -9,6 +9,11 @@ public sealed partial class SemanticRetainedFactsControlTests
 {
     private const string PreviousRulesFingerprint = "e00a5ff93d87fa53770f64ae2e49b19c01160846b84e91806d300d2aaf42d495";
 
+    // Independent SHA-256 reference over sorted, compact UTF-8 JSON. Hash each LF-normalized
+    // source-pack manifest first, then each referenced catalog, both groups in ordinal path order.
+    private const string CurrentRulesFingerprint = "a21fc00b8bfb01f42153d7b147814ed86b17912b2f5a580dc2a4bb832e4d1c5d";
+    private const string PriorCatalogFingerprint = "6d399a521852f256beeafbe9446e4c3bcd3dddecaf3a7b5f007f337f9af246b0";
+
     [Fact]
     public void Exact_digest_binds_current_rules_and_selection_fingerprints_match_reference()
     {
@@ -16,11 +21,15 @@ public sealed partial class SemanticRetainedFactsControlTests
         Assert.Equal("4556f8b134a27bd5d1b6aa7d8fdc290a1e537b21d982502e67497c961065fc72", SelectionFingerprint(5000, false));
         Assert.Equal("842718a615f6ada7acf392be70b181853332414b90cee17749569ac5eede499a", SelectionFingerprint(5000, true));
         using var f = new Fixture();
-        Assert.Equal("f71b901390a358364e80f0eafeb6157425162626e577477707d12a34bbdb1854", SemanticRetainedControl.ExactDigest([7, 8], fingerprint, f.IdentityValue));
+        Assert.Equal(CurrentRulesFingerprint, fingerprint);
+        Assert.Equal("6ad6eecd9a14965e6204e9709a9cc8842eb96f6b3474bf222331197b9a15eeaf", SemanticRetainedControl.ExactDigest([7, 8], fingerprint, f.IdentityValue));
+        Assert.Equal("f71b901390a358364e80f0eafeb6157425162626e577477707d12a34bbdb1854", SemanticRetainedControl.ExactDigest([7, 8], PriorCatalogFingerprint, f.IdentityValue));
     }
 
-    [Fact]
-    public void Installed_catalog_must_match_the_server_rules_before_planning()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Installed_catalog_must_match_the_server_rules_before_planning(bool changeMembership)
     {
         string root = SemanticProduction.SourceBundleRoot(null, AppContext.BaseDirectory);
         string fingerprint = SemanticRetainedControl.RulesFingerprint();
@@ -38,19 +47,26 @@ public sealed partial class SemanticRetainedFactsControlTests
         Assert.Equal(fingerprint, RetainedFactsCommand.RulesFingerprint(f.DirectoryPath));
         string catalogPath = Path.Combine(installed, "event_catalog.json");
         var catalogDocument = JsonNode.Parse(File.ReadAllText(catalogPath))!.AsObject();
-        catalogDocument["version"] = "synthetic-catalog-drift";
-        File.WriteAllText(catalogPath, catalogDocument.ToJsonString());
+        if (changeMembership)
+            File.Delete(Path.Combine(installed, "source_packs", "dc.json"));
+        else
+        {
+            catalogDocument["version"] = "synthetic-catalog-drift";
+            File.WriteAllText(catalogPath, catalogDocument.ToJsonString());
+        }
         var error = Assert.Throws<InvalidOperationException>(() => RetainedFactsCommand.RulesFingerprint(f.DirectoryPath));
         Assert.Contains("installed rules do not match", error.Message);
     }
 
-    [Fact]
-    public async Task Previous_rules_confirmation_cannot_publish_or_write_intent()
+    [Theory]
+    [InlineData(PreviousRulesFingerprint)]
+    [InlineData(PriorCatalogFingerprint)]
+    public async Task Previous_rules_confirmation_cannot_publish_or_write_intent(string priorFingerprint)
     {
         using var f = new Fixture(); f.Add(7, 4728); f.Add(8, 4728);
         var paths = f.Control();
         string manifest = paths.ExactPath;
-        var previous = new RetainedFactsControl(f, paths.FactsPath, PreviousRulesFingerprint);
+        var previous = new RetainedFactsControl(f, paths.FactsPath, priorFingerprint);
         var oldPlan = await previous.CheckPlanAsync([7, 8], manifest, Ct);
         var control = new RetainedFactsControl(f, paths.FactsPath, SemanticRetainedControl.RulesFingerprint());
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>

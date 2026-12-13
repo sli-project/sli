@@ -1,0 +1,160 @@
+using System.Text.Json.Nodes;
+using System.Xml.Linq;
+using Sli.Agent.Core;
+using Sli.Agent.Protocol;
+using Sli.Server.Agents.Ingress;
+using Sli.Server.Storage.Direct;
+using Xunit;
+
+namespace Sli.Server.Tests.Agents;
+
+public sealed class AdDcAuditDeliveryTests
+{
+    private const string Source = "fixture-dc.example.test";
+    private const string Host = "6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f";
+    private const string Audit = "Microsoft-Windows-Security-Auditing";
+    private const string EventLog = "Microsoft-Windows-Eventlog";
+    private const string Sid = "S-1-5-21-100000001-200000002-300000003-1001";
+    private static readonly XNamespace Event = EventXml.Namespace;
+    private static readonly XNamespace Log = "http://manifests.microsoft.com/win/2004/08/windows/eventlog";
+    private static readonly DateTimeOffset Now = new(2026, 12, 13, 12, 0, 0, TimeSpan.Zero);
+
+    [Theory]
+    [InlineData(104, "System", EventLog, "Channel", "Application")]
+    [InlineData(104, "System", EventLog, "Channel", "Security")]
+    [InlineData(1104, "Security", EventLog, null, null)]
+    [InlineData(1108, "Security", EventLog, "PublisherID", Audit)]
+    [InlineData(4612, "Security", Audit, "AuditsDiscarded", "17")]
+    [InlineData(4616, "Security", Audit, "PreviousTime", "2026-12-13T11:25:00Z")]
+    [InlineData(4621, "Security", Audit, "CrashOnAuditFailValue", "2")]
+    [InlineData(4702, "Security", Audit, "TaskName", @"\ReportInventory")]
+    [InlineData(4704, "Security", Audit, "PrivilegeList", "SeBackupPrivilege")]
+    [InlineData(4705, "Security", Audit, "TargetSid", Sid)]
+    [InlineData(4794, "Security", Audit, "Status", "0x0")]
+    [InlineData(4865, "Security", Audit, "ForestRoot", "forest.example.test")]
+    [InlineData(4866, "Security", Audit, "DnsName", "old.forest.example.test")]
+    [InlineData(4867, "Security", Audit, "TopLevelName", "forest.example.test")]
+    [InlineData(4906, "Security", Audit, "CrashOnAuditFailValue", "0")]
+    [InlineData(4907, "Security", Audit, "ObjectName", @"\REGISTRY\MACHINE\Example")]
+    [InlineData(4912, "Security", Audit, "TargetUserSid", Sid)]
+    [InlineData(1102, "Security", EventLog, "channel", "Security")]
+    [InlineData(4104, "Microsoft-Windows-PowerShell/Operational", "Microsoft-Windows-PowerShell", "ScriptBlockText", "Get-Date")]
+    [InlineData(140, "Microsoft-Windows-TaskScheduler/Operational", "Microsoft-Windows-TaskScheduler", "TaskName", "ReportInventory")]
+    [InlineData(4016, "DNS Server", "Microsoft-Windows-DNS-Server-Service", "ErrorCode", "1460")]
+    public void AgentAndServerPreserveTheAdmittedNativeEvent(int id, string channel, string provider, string? field, string? value)
+    {
+        var xml = Native(id, channel, provider, 1, field, value);
+        var wrongProvider = Native(id, channel, "Fixture-Incorrect-Provider", 2, field, value);
+        var rows = Receive(channel, xml, wrongProvider);
+        var native = Assert.IsType<JsonObject>(Assert.Single(rows));
+        Assert.Equal(xml, native["xml"]!.GetValue<string>());
+        var direct = Direct4624Projection.Create(native);
+        Assert.Equal(id, direct.EventKind);
+        Assert.Equal(channel, direct.Channel);
+        Assert.Equal(provider, direct.Provider);
+        var compact = Assert.IsType<ShortEventRow>(ShortEventRow.Create(500, 7, native, direct, 17));
+        Assert.Equal(id == 4104 ? "summary" : "fact", compact.Layer);
+        if (field is not null) Assert.Equal(value, compact.Fields[field]);
+        if (id == 4702) {
+            Assert.Contains("ReportInventory.exe", direct.Data["TaskContentNew"]);
+            Assert.Equal("ReportInventory.exe", compact.Fields["task_command"]);
+        }
+        if (id == 4616) {
+            Assert.Equal("2026-12-13T11:27:00Z", compact.Fields["NewTime"]);
+            Assert.Equal(Sid, compact.Fields["SubjectUserSid"]);
+            Assert.Equal("ClockService.exe", compact.Fields["ProcessName"]);
+        }
+    }
+
+    [Fact]
+    public void DefaultDcPolicyRotatesThroughAllSixChannelsAndTheServerAcceptsTheirRecords()
+    {
+        var events = new (string Channel, int Id, string Provider)[] {
+            ("Security", 1104, EventLog), ("System", 104, EventLog),
+            ("Directory Service", 2887, "Microsoft-Windows-ActiveDirectory_DomainService"),
+            ("Microsoft-Windows-PowerShell/Operational", 4104, "Microsoft-Windows-PowerShell"),
+            ("Microsoft-Windows-TaskScheduler/Operational", 140, "Microsoft-Windows-TaskScheduler"),
+            ("DNS Server", 4016, "Microsoft-Windows-DNS-Server-Service")
+        };
+        var records = events.ToDictionary(item => item.Channel, item => Native(item.Id, item.Channel, item.Provider, 1, null, null));
+        var settings = new JsonObject { ["source_name"] = Source, ["connect_address"] = Source };
+        var catalog = EventCatalog.Load();
+        var config = AdDcConfig.Parse(settings, catalog);
+        Assert.Equal(events.Select(item => item.Channel), config.RotationChannels);
+        Assert.All(config.Channels.Values, value => Assert.True(value));
+
+        var module = new AdDcModule(Host, config, new FixedSource(channel => [records[channel]]), catalog);
+        var policy = AgentAdDcValidator.NormalizePolicy(settings, false);
+        CapturedPosition? previous = null;
+        long sequence = 1;
+        foreach (var item in events)
+        {
+            var sample = module.Collect(previous, Now).Sample!;
+            Assert.Equal("ad-dc", sample.Channel);
+            Assert.Equal(item.Channel, sample.Payload["header"]!["channel"]!.GetValue<string>());
+            var row = Assert.IsType<JsonObject>(Assert.Single(AgentAdDcValidator.Validate(Bind(sample, sequence++), sample.Payload, policy, Source)));
+            Assert.Equal(item.Id, row["event_id"]!.GetValue<int>());
+            previous = new CapturedPosition(sample.Generation, sample.CursorAfter);
+        }
+    }
+
+    [Fact]
+    public void LogClearDoesNotTreatAnEventDataOrForeignUserDataChannelAsTheClearedLog()
+    {
+        var xml = XElement.Parse(Native(104, "System", EventLog, 1, "Channel", "Application"));
+        xml.Element(Event + "UserData")!.ReplaceNodes(new XElement(XName.Get("LogFileCleared", "urn:untrusted"),
+            new XElement(XName.Get("Channel", "urn:untrusted"), "Application")));
+        var native = Assert.IsType<JsonObject>(Assert.Single(Receive("System", xml.ToString(SaveOptions.DisableFormatting))));
+        var compact = Assert.IsType<ShortEventRow>(ShortEventRow.Create(500, 7, native, Direct4624Projection.Create(native), 17));
+        Assert.Null(compact.Fields["Channel"]);
+    }
+
+    private static JsonArray Receive(string channel, params string[] native)
+    {
+        var settings = new JsonObject {
+            ["source_name"] = Source, ["connect_address"] = Source,
+            ["channels"] = new JsonObject(DcCursor.Channels.Select(name => KeyValuePair.Create<string, JsonNode?>(name, JsonValue.Create(name == channel))))
+        };
+        var catalog = EventCatalog.Load();
+        var sample = new AdDcModule(Host, AdDcConfig.Parse(settings, catalog), new FixedSource(_ => native), catalog).Collect(null, Now).Sample!;
+        Assert.Equal(native.Length - 1, (long)sample.FilteredCount);
+        return AgentAdDcValidator.Validate(Bind(sample, 1), sample.Payload, AgentAdDcValidator.NormalizePolicy(settings, false), Source);
+    }
+
+    private static Envelope Bind(Sample sample, long sequence)
+    {
+        var packet = sample.Payload;
+        return new Envelope("00000000-0000-4000-8000-000000000001", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", Host,
+            sample.ModuleId, sample.ModuleVersion, sample.PolicyRevision, sample.Channel, sample.Generation, sequence,
+            sample.CursorBefore, sample.CursorAfter, CollectionPacket.Contract, Packets.Digest(packet), 1, CanonicalJson.Length(packet),
+            packet["header"]!["observed_at_utc"]!.GetValue<string>(), sample.ContinuityState, sample.FilteredCount, sample.LostCount);
+    }
+
+    private static string Native(int id, string channel, string provider, int record, string? field, string? value)
+    {
+        XElement Named(string name, string? data) => new(Event + "Data", new XAttribute("Name", name), data);
+        var data = new XElement(Event + "EventData");
+        XElement? userData = id switch {
+            104 => new(Event + "UserData", new XElement(Log + "LogFileCleared", new XElement(Log + "Channel", value))),
+            1108 => new(Event + "UserData", new XElement(Log + "ProcessingErrorData", new XElement(Log + "PublisherID", value))),
+            _ => null
+        };
+        if (id == 104) data.Add(Named("Channel", "Security"));
+        else if (field is not null && userData is null) data.Add(Named(field, value));
+        if (id == 4702) data.Add(Named("TaskContentNew",
+            "<Task xmlns='http://schemas.microsoft.com/windows/2004/02/mit/task'><Actions><Exec><Command>ReportInventory.exe</Command></Exec></Actions></Task>"));
+        if (id == 4616) data.Add(Named("NewTime", "2026-12-13T11:27:00Z"), Named("ProcessName", "ClockService.exe"), Named("SubjectUserSid", Sid));
+        return new XElement(Event + "Event", new XElement(Event + "System",
+            new XElement(Event + "Provider", new XAttribute("Name", provider)), new XElement(Event + "EventID", id),
+            new XElement(Event + "EventRecordID", record), new XElement(Event + "Channel", channel),
+            new XElement(Event + "TimeCreated", new XAttribute("SystemTime", "2026-12-13T11:30:00Z")),
+            new XElement(Event + "Keywords", "0x8020000000000000"), new XElement(Event + "Computer", Source)), data, userData)
+            .ToString(SaveOptions.DisableFormatting);
+    }
+
+    private sealed class FixedSource(Func<string, string[]> rows) : IEventLogSource
+    {
+        public SourceBatch Read(string channel, ChannelProgress progress, int limit) =>
+            new(rows(channel).Take(limit).Select((xml, index) => new EventRow(xml, $"fixture-{index + 1}")).ToArray());
+    }
+}

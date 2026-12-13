@@ -117,7 +117,12 @@ internal static partial class LegacySemantics
         var output = new JsonObject();
         foreach (string key in new[] { "event_record_id", "time_created_utc", "server", "channel", "provider_name" }) output[key] = row[key]?.DeepClone();
         output["event_db_id"] = Number(row, "id") is > 0 and var id ? id : Number(row, "event_db_id"); output["event_id"] = Number(row, "event_id");
-        output["label"] = known ? Text(card, "action", Text(entry, "title", Label((int)Number(row, "event_id")))) : Number(row,"event_id") == 0 ? "Событие журнала" : Storage.EventReports.EventListProjection.Label(row);
+        // The legacy search projection predates the localized DC task-update card.
+        // Keep its two public strings tied to the exact catalog identity.
+        bool legacyTaskUpdate = Number(entry, "event_id") == 4702 && Text(entry, "channel") == "Security" &&
+            Text(entry, "provider_name") == "Microsoft-Windows-Security-Auditing";
+        output["label"] = legacyTaskUpdate ? "Scheduled task updated" :
+            known ? Text(card, "action", Text(entry, "title", Label((int)Number(row, "event_id")))) : Number(row,"event_id") == 0 ? "Событие журнала" : Storage.EventReports.EventListProjection.Label(row);
         output["category"] = known ? category : Declarations["accounts"]?[Number(row,"event_id").ToString()]?[1]?.ToString() ?? "event";
         output["severity"] = known ? risk : Declarations["accounts"]?[Number(row,"event_id").ToString()]?[2]?.ToString() ?? "info";
         output["tier"] = known ? tier : null; output["purpose_tier"] = known ? tier : "technical";
@@ -130,7 +135,8 @@ internal static partial class LegacySemantics
         output["display_labels"] = new JsonObject { ["risk"] = riskLabel, ["confidence"] = confidenceLabel };
         output["time_created_utc_display"] = Display(row["time_created_utc"]); output["time_created_local_display"] = Display(row["time_created_local"], false);
         string assessment = rule is null ? Text(card,"assessment") : Text(rule,"assessment");
-        output["summary"] = !known ? "Каталог не содержит проверенной интерпретации этого события." : assessment.Length>0 ? assessment : Text(card, "purpose", Text(entry, "why", "Событие расшифровано локальным каталогом."));
+        output["summary"] = legacyTaskUpdate ? "Source-native administrative activity evidence; process attachment is allowed only through an exact native process bridge." :
+            !known ? "Каталог не содержит проверенной интерпретации этого события." : assessment.Length>0 ? assessment : Text(card, "purpose", Text(entry, "why", "Событие расшифровано локальным каталогом."));
         return output;
     }
     internal static string Display(JsonNode? value, bool utc = true) =>
