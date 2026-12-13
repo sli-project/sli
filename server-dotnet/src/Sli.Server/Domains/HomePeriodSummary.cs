@@ -88,6 +88,7 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
         var gpoTask = ReadBlock("changes", !includeContext || policyIds.Length == 0 || gpo is null || !policies!.Fields(policyIds, "technical", "identity_basic") ? Task.FromResult<IEnumerable<JsonObject>>([]) : ReadGpo());
         var activityTask = ReadBlock("activity", !openQueue && eventScope is { } activityScope ? ReadActivity(activityScope) : Task.FromResult<IReadOnlyList<JsonObject>>([]));
         long? domainChangeCount = null;
+        bool domainChangesUnconfirmed = false;
         var eventsTask = ReadBlock("changes", !includeContext ? Task.FromResult<IReadOnlyList<JsonObject>>([])
             : sharedChanges ? ReadDomainChanges() : eventScope is { } changeScope ? ReadEventChanges(changeScope) : Task.FromResult<IReadOnlyList<JsonObject>>([]));
         await Task.WhenAll([problemsTask, deltaTask, controllerTask, passwordTask, gpoTask, activityTask, eventsTask,
@@ -98,6 +99,9 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
         var events = await eventsTask;
         var passwords = await passwordTask;
         var gpoChanges = await gpoTask;
+        bool changesAvailable = (sharedChanges ? CanReadChanges() : eventScope is not null)
+            || dcIds.Length > 0 && infrastructure!.Fields(dcIds, "technical")
+            || policyIds.Length > 0 && gpo is not null && policies!.Fields(policyIds, "technical", "identity_basic");
         var hours = await activityTask;
         var counts = problems?.SingleOrDefault();
         var problemRows = Rows(counts?["items"]).Select(row =>
@@ -179,7 +183,9 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
             },
             changes = eventChanges is null || passwordChanges is null || gpoChanges is null ? null : new {
                 items = changeRows!.Take(openQueue ? 10 : 200),
-                total = (domainChangeCount ?? eventChanges.Count()) + passwordChanges.Count() + gpoChanges.Count(),
+                state = chosen is null || domainChangesUnconfirmed ? "not_collected" : changesAvailable ? "available" : "unavailable",
+                total = chosen is not null && changesAvailable && !domainChangesUnconfirmed
+                    ? (domainChangeCount ?? eventChanges.Count()) + passwordChanges.Count() + gpoChanges.Count() : (long?)null,
                 href = Ids(domainChanges).Length > 0 && (!sharedChanges || CanReadChanges()) ? HomeSummaryQuery.Href("security.events.chains", filters)
                     : openQueue ? null : eventScope is not null ? HomeSummaryQuery.Href("events.journal", filters)
                     : dcIds.Length > 0 ? HomeSummaryQuery.Href("ad.infrastructure", new Dictionary<string, object?>(filters) { ["tab"] = "changes" })
@@ -391,7 +397,9 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
                 IncludeChangeSnapshotValues = ResourceAccessDecisions.ReportAction(changesAccess!, "ad.users.v2", "view",
                     [[new("domain", id)]], new HashSet<string> { "identity_basic", "technical" }).Allowed
             }, false, ct);
-            if (raw.Text("state") == "error") throw new GpoSourceException();
+            string? state = raw.Text("state");
+            if (state is "error" or "unavailable") throw new GpoSourceException();
+            domainChangesUnconfirmed = state is "not_collected" or "empty_unverified";
             if (raw["filtered_count"] is JsonValue) domainChangeCount = raw.Number("filtered_count");
             return Rows(raw["items"]).Select(row => new JsonObject {
                 ["id"] = row["event_db_id"].Copy(), ["at"] = row["time_created_utc"].Copy(), ["event_id"] = row["event_id"].Copy(),

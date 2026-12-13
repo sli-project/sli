@@ -200,9 +200,9 @@
 [data-home-list] [data-queue-problem] {
   gap: 2px; line-height: 1.35;
   & > div { display: flex; align-items: baseline; gap: 6px; }
-  & > div > a:not(.sli-ds-button), & > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  & > div > a:not(.sli-ds-button) { font-size: 14.5px; color: var(--sli-q-text); text-decoration: none; font-weight: 600; }
-  & button { border: 0; cursor: pointer; font: 12px var(--sli-q-mono); color: var(--sli-q-muted); background: var(--sli-q-raised); padding: 0 5px; border-radius: 3px; flex: none; }
+  & > div > a[data-problem-link], & > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  & > div > a[data-problem-link] { font-size: 14.5px; color: var(--sli-q-text); text-decoration: none; font-weight: 600; }
+  & [data-queue-repeats] { font: 12px var(--sli-q-mono); color: var(--sli-q-muted); background: var(--sli-q-raised); padding: 0 5px; border-radius: 3px; flex: none; }
   & > span { font-size: 13px; color: var(--sli-q-secondary); }
 }
 [data-queue-state] {

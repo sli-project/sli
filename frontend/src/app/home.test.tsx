@@ -187,6 +187,34 @@ it("keeps uncollected problems distinct from a known empty open queue", async ()
   expect(screen.queryByRole("table", { name: "Problems" })).toBeNull();
 });
 
+it.each([
+  ["available", "home.changes.empty", "0"],
+  ["not_collected", "home.state.not_collected", "—"],
+  ["unavailable", "home.changes.unavailable", "—"],
+] as const)("keeps the changes table and explains an empty %s response", async (state, message, count) => {
+  vi.mocked(api.homePeriod).mockResolvedValue({ ...example, changes: {
+    items: [], state, total: state === "available" ? 0 : null, href: example.changes.href,
+  } });
+  show();
+  const table = within(await screen.findByRole("table", { name: t("home.changes") }));
+  expect(table.getAllByRole("columnheader")).toHaveLength(3);
+  expect(await table.findByText(t(message))).toBeTruthy();
+  expect(document.querySelector("[data-home-block=changes] [data-context-count]")?.textContent).toBe(count);
+});
+
+it("keeps the changes table visible while loading and offers a retry on failure", async () => {
+  let finish!: (value: HomePeriod) => void;
+  vi.mocked(api.homePeriod).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  vi.mocked(api.homePeriod).mockResolvedValueOnce({ ...example, changes: { items: [], total: 0, href: example.changes.href } });
+  show();
+  const table = within(await screen.findByRole("table", { name: t("home.changes") }));
+  expect(table.getByText(t("state.loading"))).toBeTruthy();
+  finish({ ...example, changes: null });
+  expect(await table.findByText(t("home.loadFailed.changes"))).toBeTruthy();
+  fireEvent.click(table.getByRole("button", { name: t("state.retry") }));
+  expect(await table.findByText(t("home.changes.empty"))).toBeTruthy();
+});
+
 it("keeps since-last-login links and applies previous period independently of the open queue", async () => {
   show();
   const link = await screen.findByRole("link", { name: /\+3 new/ });

@@ -78,6 +78,28 @@ public static class ProblemPresentation
     internal static bool HasRuleMessage(string rule, string suffix, string language) =>
         (DomainHttp.SelectEnglish(language) ? En.Value : Ru.Value).ContainsKey(RuleMessageCode(rule, suffix));
 
+    private static readonly Dictionary<string, string> RuleNames = new() {
+        ["semantic.qw.password-spray"] = "password_spray", ["semantic.qw.password-brute-force"] = "password_brute",
+        ["semantic.qw.disabled-account-logon"] = "disabled_logon", ["semantic.qw.account-decoy"] = "account_decoy",
+        ["semantic.qw.account-watch"] = "account_watch", ["semantic.qw.file-decoy"] = "file_decoy",
+        ["semantic.qw.file-ransom"] = "file_ransom", ["semantic.qw.file-acl-broad-write"] = "file_acl",
+        ["semantic.qw.nps-denials"] = "nps_denials", ["semantic.security.audit_controls_changed"] = "audit_controls_changed",
+        ["semantic.security.privileged_group_member_added"] = "privileged_group_member_added",
+        ["semantic.security.scheduled_task_created"] = "scheduled_task_created",
+        ["semantic.security.dc_scheduled_task_created"] = "scheduled_task_created"
+    };
+
+    internal static string RuleQualityNameCode(string rule, string fallback) =>
+        "reports.v2.security.rule-quality.names." + RuleNames.GetValueOrDefault(rule, fallback);
+
+    private static JsonObject? KnownRuleName(string rule, string language)
+    {
+        if (RuleNames.ContainsKey(rule)) return Message(RuleQualityNameCode(rule, "unknown"), language);
+        string code = RuleMessageCode(rule, "rule");
+        var catalog = DomainHttp.SelectEnglish(language) ? En.Value : Ru.Value;
+        return catalog.ContainsKey(code) ? Message(code, language) : null;
+    }
+
     internal static string? PresentationCode(JsonObject finding) => ProblemJson.Text(finding["rule_code"]) switch {
         "semantic.security.audit_controls_changed" => "audit_policy_changed",
         "semantic.security.privileged_group_member_added" => "privileged_group",
@@ -89,18 +111,24 @@ public static class ProblemPresentation
         "semantic.qw.file-acl-broad-write" => "file_acl_broad_write", "" => null, var rule => rule };
 
     internal static bool CatalogDetection(string rule) => rule is "semantic.qw.privileged-group-addition" or "semantic.qw.security-log-cleared" or "semantic.qw.audit-disabled";
+    private static bool IsAddressGroup(JsonNode? facts) =>
+        ProblemJson.Bool(facts?["source_attack"]) || ProblemJson.Bool(facts?["guess_address_group"]);
+
     private static JsonArray AttackAddresses(JsonObject finding, JsonNode? facts, JsonNode? aliases)
     {
         var present = ProblemJson.Array(facts?["address_members"] ?? facts?["addresses"] ?? aliases?["addresses"])
             .Select(ProblemJson.Text).Append(ProblemJson.Text(facts?["source"]));
-        var observed = ProblemJson.Bool(facts?["source_attack"]) || ProblemJson.Bool(facts?["guess_address_group"]) ? Enumerable.Empty<string>()
+        var observed = IsAddressGroup(facts) ? Enumerable.Empty<string>()
             : ProblemJson.Array(finding["queue_attack_addresses"]).Select(ProblemJson.Text);
         var addresses = observed.Concat(present)
-            .Select(value => System.Net.IPAddress.TryParse(value, out var ip)
-                && !System.Net.IPAddress.IsLoopback(ip) && !ip.Equals(System.Net.IPAddress.Any) && !ip.Equals(System.Net.IPAddress.IPv6Any)
-                    ? ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4().ToString() : ip.ToString() : null)
-            .OfType<string>().Distinct(StringComparer.Ordinal).Take(200);
+            .Select(Address).OfType<string>().Distinct(StringComparer.Ordinal).Take(200).ToArray();
+        if (addresses.Length == 0 && !IsAddressGroup(facts) && Address(ProblemJson.Text(finding["source"])) is { } source)
+            addresses = [source];
         return new JsonArray(addresses.Select(value => (JsonNode?)JsonValue.Create(value)).ToArray());
+
+        static string? Address(string value) => (value.Contains('.') || value.Contains(':')) && System.Net.IPAddress.TryParse(value, out var ip)
+                && !System.Net.IPAddress.IsLoopback(ip) && !ip.Equals(System.Net.IPAddress.Any) && !ip.Equals(System.Net.IPAddress.IPv6Any)
+                ? ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4().ToString() : ip.ToString() : null;
     }
 
     private static JsonArray AttackAccounts(JsonNode? facts, JsonNode? aliases, string language)
@@ -201,7 +229,7 @@ public static class ProblemPresentation
             if (CatalogDetection(ProblemJson.Text(finding["rule_code"])) || ProblemJson.Text(finding["rule_code"]) == "semantic.security.audit_controls_changed") {
                 var facts = finding["presentation_facts"];
                 parameters["actor"] = facts is null ? Name(finding["identity_context"]?["actor"]?["label"] ?? finding["actor"]) : Name(facts["actor"]);
-                parameters["member"] = Name(facts?["member"]);
+                parameters["member"] = Name(facts?["member"]) ?? Name(facts?["member_dn_label"]);
                 parameters["group"] = Name(facts?["group"]);
                 parameters["category"] = Name(facts?["category"]);
                 string category = ProblemJson.Text(facts?["category_id"]);
@@ -503,7 +531,9 @@ public static class ProblemPresentation
                 Add("actor", actor ?? (identity ? "—" : null));
                 break;
             case "semantic.qw.privileged-group-addition":
-                Add("member", Name(facts?["member"]) ?? (identity ? "—" : null));
+                string? member = Name(facts?["member"]) ?? Name(parameters["member"]);
+                Add("member", member);
+                row["queue_participant"] = member;
                 Add("group", Name(facts?["group"]));
                 Add("actor", actor ?? (identity ? "—" : null));
                 break;
@@ -526,8 +556,9 @@ public static class ProblemPresentation
         }
         Add("source", source);
         if (parts.Count < 3 && !IsPasswordFinding(rule) && rule != "semantic.qw.disabled-account-logon") Number("events", finding["evidence_count"]);
-        if (parts.Count < 3 && ProblemJson.Stamp(parameters["time"], out var time))
-            Add("time", time.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+        if ((parts.Count < 3 || rule is "semantic.qw.agent-tamper" or "semantic.qw.agent-silenced") &&
+            ProblemJson.Stamp(parameters["time"], out var time))
+            row["queue_fact_at_utc"] = ProblemJson.Iso(time);
         if (parts.Count > 0) row["queue_fact"] = string.Join(" · ", parts);
         if (technical && !IsPasswordFinding(rule) && (source ?? computer) is { } host) row["queue_source"] = host;
     }
@@ -551,6 +582,7 @@ public static class ProblemPresentation
         bool acl = rule == "semantic.qw.file-acl-broad-write";
         var fields = new Dictionary<string, JsonNode?> {
             ["title_text"] = RuleMessage(finding, "title", language, access, queueTitle: queue && !includeDescription),
+            ["rule_name"] = KnownRuleName(rule, language),
             ["actor_text"] = actor is not null ? M("security.problems.identity.name", new() { ["name"] = actor["label"]?.DeepClone() }) : Principal(actorRaw, hideSid: true) ?? RuleParameters(finding, access)["actor"]?.DeepClone(),
             ["wording_limitation"] = null };
         if (rule == "semantic.qw.file-ransom" && access.Fields("identity_basic") &&
@@ -685,7 +717,7 @@ public static class ProblemPresentation
         foreach (string field in new[] { "evidence", "status_reason", "risk_acceptance.reason" }) Hide(field, "raw_evidence");
         if (!access.Fields("raw_evidence", "technical") && row["evidence"] is JsonArray visible) foreach (var e in visible.OfType<JsonObject>()) { e.Remove("hostname"); e.Remove("channel"); }
         if (!queue) return row;
-        var queueRow = ProblemJson.Pick(row, "id", "status", "severity", "title_text", "entity_text", "actor_text", "last_seen_utc",
+        var queueRow = ProblemJson.Pick(row, "id", "status", "severity", "title_text", "rule_name", "entity_text", "actor_text", "last_seen_utc",
             "published_at_utc", "occurrence_count", "problem_cohort", "risk_acceptance", "review_hint_text", "suppressed", "assigned_to",
             "assigned_to_text", "evidence_total", "first_seen_utc", "repeat_count", "decoy_id", "decoy_revision");
         if (!includeDescription && !acl) queueRow["evidence_total"] = finding["evidence_count"]?.DeepClone();
@@ -710,7 +742,8 @@ public static class ProblemPresentation
             queueRow["rule_code"] = finding["rule_code"]?.DeepClone();
             var facts = RuleParameters(finding, access, language);
             AddQueueFact(queueRow, finding, facts, access, language);
-            queueRow["queue_participant"] = (facts["member"] ?? facts["account"] ?? facts["target"] ?? facts["computer"])?.DeepClone();
+            if (!queueRow.ContainsKey("queue_participant"))
+                queueRow["queue_participant"] = (facts["member"] ?? facts["account"] ?? facts["target"] ?? facts["computer"])?.DeepClone();
             queueRow["queue_group"] = facts["group"]?.DeepClone();
             if ((finding["presentation_facts"]?["version"] is null || rule == "semantic.qw.password-brute-force") &&
                 ProblemJson.Bool(finding["presentation_facts"]?["password_success"]) || rule is "semantic.qw.account-decoy" or "semantic.qw.file-decoy")
@@ -720,12 +753,18 @@ public static class ProblemPresentation
                 var witnesses = finding["presentation_facts"];
                 bool identityAllowed = access.Fields("identity_basic");
                 bool sourceAllowed = access.Fields("identity_basic", "technical");
+                var addresses = sourceAllowed ? AttackAddresses(finding, witnesses, aliases) : null;
+                var publishedAddresses = witnesses?["address_count"];
+                long knownAddresses = ProblemJson.Long(publishedAddresses);
+                int observedAddresses = addresses?.Count ?? 0;
+                var addressCount = knownAddresses > 0 && knownAddresses >= observedAddresses
+                    ? publishedAddresses?.DeepClone() : observedAddresses > 0 ? JsonValue.Create(observedAddresses) : null;
                 queueRow["queue_attack"] = new JsonObject {
                     ["accounts"] = identityAllowed ? AttackAccounts(witnesses, aliases, language) : null,
-                    ["addresses"] = sourceAllowed ? AttackAddresses(finding, witnesses, aliases) : null,
+                    ["addresses"] = addresses,
                     ["address_counts"] = sourceAllowed ? finding["queue_attack_address_counts"]?.DeepClone() : null,
                     ["account_count"] = identityAllowed ? witnesses?["account_count"]?.DeepClone() : null,
-                    ["address_count"] = sourceAllowed ? witnesses?["address_count"]?.DeepClone() : null,
+                    ["address_count"] = sourceAllowed ? addressCount : null,
                     // Only a published threshold total counts attempts beyond the retained evidence.
                     ["event_count"] = witnesses?["version"] is not null ? witnesses["attempts"]?.DeepClone() : null,
                     ["source_attack"] = ProblemJson.Bool(witnesses?["source_attack"]),

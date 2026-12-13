@@ -33,7 +33,7 @@ function eventFact(id: number) {
   }
 }
 
-function MoreRows({ kind, items, total, href }: { kind: "weak" | "changes"; items: number; total?: number; href?: string | null }) {
+function MoreRows({ kind, items, total, href }: { kind: "weak" | "changes"; items: number; total?: number | null; href?: string | null }) {
   const more = (total ?? items) - Math.min(items, kind === "weak" ? 5 : 6);
   return more > 0 && href ? <div data-context-more>{link(href, pluralKey(`home.more.${kind}`, more))}</div> : null;
 }
@@ -139,18 +139,27 @@ function changeFact(row: HomeChange) {
   return <>{row.label && <>{row.label} · </>}{row.before !== null || row.after !== null ? diff(row.before, row.after) : operation}</>;
 }
 
-function Changes({ data, zone }: { data: NonNullable<HomePeriod["changes"]>; zone: string }) {
+function Changes({ data, zone, pending, fetching, retry }: {
+  data: HomePeriod["changes"]; zone: string; pending: boolean; fetching: boolean; retry: () => void;
+}) {
   const [expanded, setExpanded] = useState(true);
-  if (!data.items.length) return null;
   const title = t("home.changes");
+  const items = data?.items ?? [];
+  const count = data?.total ?? (data && (items.length > 0 || !data.state || data.state === "available") ? items.length : null);
+  const empty = pending ? "state.loading" : data?.state === "not_collected" ? "home.state.not_collected"
+    : data?.state === "unavailable" ? "home.changes.unavailable" : "home.changes.empty";
+  const status = !data && !pending
+    ? <LoadError message={t("home.loadFailed.changes")} fetching={fetching} retry={retry}/>
+    : <span role="status">{t(empty)}</span>;
   return <div data-home-block="changes"><Panel title={title}
     action={<>
       <Button variant="ghost" aria-expanded={expanded} aria-label={t(expanded ? "home.collapsePanel" : "home.expandPanel", { title })}
         icon={expanded ? "chevron-down" : "chevron-right"} onClick={() => setExpanded(!expanded)}/>
-      <span data-context-count>{data.total ?? data.items.length}</span>
-      {data.href && link(data.href, t("home.domainChanges"))}
+      <span data-context-count>{count ?? EMPTY_VALUE}</span>
+      {data?.href && link(data.href, t("home.domainChanges"))}
     </>}>
-    {expanded && <DataTable caption={title} showEmptyColumns rows={data.items.slice(0, 6)} rowKey={(row) => String(data.items.indexOf(row))}
+    {expanded && <DataTable caption={title} showEmptyColumns rows={items.slice(0, 6)} rowKey={(row) => String(items.indexOf(row))}
+      emptyContent={<div data-context-empty>{status}</div>}
       density="compact" stickyHeader={false} showFooter={false} columns={[
         { key: "at", label: t("home.time"), width: "17%", render: (row) => formatDateTime(row.at, zone, { withYear: false }) },
         { key: "change", label: t("home.change"), width: "60%", wrap: true, render: (row) => {
@@ -161,7 +170,7 @@ function Changes({ data, zone }: { data: NonNullable<HomePeriod["changes"]>; zon
           ? row.initiator ?? EMPTY_VALUE
           : EMPTY_VALUE },
       ]}/>}
-    {expanded && <MoreRows kind="changes" items={data.items.length} total={data.total} href={data.href}/>}
+    {expanded && data && <MoreRows kind="changes" items={items.length} total={data.total} href={data.href}/>}
   </Panel></div>;
 }
 
@@ -200,13 +209,12 @@ export function SinceLastLogin({ delta }: { delta: HomePeriod["since_previous_lo
   </>;
 }
 
-export function HomeContextTables({ data, zone, fetching, retry }: {
-  data: Pick<HomePeriod, "weak_spots" | "changes">; zone: string; fetching: boolean; retry: () => void;
+export function HomeContextTables({ data, zone, pending, fetching, retry }: {
+  data: Pick<HomePeriod, "weak_spots" | "changes">; zone: string; pending: boolean; fetching: boolean; retry: () => void;
 }) {
   return <div data-problems-context>
     {data.weak_spots ? <WeakSpots data={data.weak_spots} zone={zone} fetching={fetching} retry={retry}/>
-      : <LoadError message={t("home.loadFailed.weakSpots")} fetching={fetching} retry={retry}/>}
-    {data.changes ? <Changes data={data.changes} zone={zone}/>
-      : <LoadError message={t("home.loadFailed.changes")} fetching={fetching} retry={retry}/>}
+      : !pending && <LoadError message={t("home.loadFailed.weakSpots")} fetching={fetching} retry={retry}/>}
+    <Changes data={data.changes} zone={zone} pending={pending} fetching={fetching} retry={retry}/>
   </div>;
 }

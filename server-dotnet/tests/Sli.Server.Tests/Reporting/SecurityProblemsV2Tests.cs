@@ -53,6 +53,23 @@ public sealed partial class SecurityProblemsV2Tests
     }
 
     [Theory]
+    [InlineData("ru")]
+    [InlineData("en")]
+    public void Problem_card_returns_the_rule_name_independently_of_the_incident_title(string locale)
+    {
+        var source = O("""
+            {"id":42,"rule_code":"semantic.security.audit_controls_changed","title":"Saved incident title","status":"new"}
+            """);
+        var row = ProblemPresentation.Finding(source, Access, locale, queue: true, includeDescription: true);
+        Message(row, "rule_name", "reports.v2.security.rule-quality.names.audit_controls_changed", locale);
+        Assert.NotEqual(row["title_text"]!.ToString(), row["rule_name"]!.ToString());
+
+        source["rule_code"] = "future.rule";
+        var unknown = ProblemPresentation.Finding(source, Access, locale, queue: true, includeDescription: true);
+        Assert.Null(unknown["rule_name"]);
+    }
+
+    [Theory]
     [InlineData("ru", "account-watch", "watch", "account_watch_activity")]
     [InlineData("en", "account-watch", "watch", "account_watch_activity")]
     [InlineData("ru", "account-decoy", "decoy", "account_decoy_used")]

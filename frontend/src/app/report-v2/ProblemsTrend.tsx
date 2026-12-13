@@ -61,11 +61,11 @@ export function ProblemsTrend({ data, zone, hidden, counts, onView, domain, onOb
   const [mode, setMode] = useState("severity");
   const [controllers, setControllers] = useState(false);
   const bySeverity = mode === "severity";
-  const choices = bySeverity
-    ? trendSeverities.map((key) => ({ key, label: key === "critical" ? t("problems.trend.critical") : t(`shell.severity.${key}`) }))
-    : data?.kinds.map(({ key, label }) => ({ key, label: key === "other" ? t("problems.trend.other") : label })) ?? [];
   if (hidden) return null;
   if (!data) return failed ? <div role="alert">{t("problems.trend.loadFailed")} <Button onClick={retry}>{t("state.retry")}</Button></div> : null;
+  const severityChoices = trendSeverities.map((key) => ({ key, label: key === "critical" ? t("problems.trend.critical") : t(`shell.severity.${key}`) }));
+  const kindChoices = data.kinds.map(({ key, label }) => ({ key, label: key === "other" ? t("problems.trend.other") : label }));
+  const choices = bySeverity ? severityChoices : kindChoices;
   const title = data.bucket === "hour" ? t("problems.trend.activeByHour")
     : [7, 30].includes(data.items.length) ? t("problems.trend.days", { count: data.items.length }) : t("problems.trend.activeByDay");
   const series = choices.map(({ key, label }) => ({ name: label,
@@ -111,11 +111,13 @@ export function ProblemsTrend({ data, zone, hidden, counts, onView, domain, onOb
           <button aria-pressed={bySeverity} onClick={() => setMode("severity")}>{t("problems.trend.bySeverity")}</button>
           <button aria-pressed={!bySeverity} onClick={() => setMode("kind")}>{t("problems.trend.byKind")}</button>
         </div>
-        <div className="sli-ds-chart-legend">{choices.map(({key,label}, index) =>
-          <span key={key} className="sli-ds-legend-item"><span className="sli-ds-legend-swatch"
-            style={{ background: bySeverity ? `var(--sli-severity-${key})` : `var(--sli-kind-${index+1}, var(--sli-text-muted))` }}/>{label}</span>)}
-          {bySeverity && <span className="sli-ds-legend-item"><span className="sli-ds-legend-swatch sli-ds-legend-swatch--ongoing"/>{t("problems.trend.repeats")}</span>}
-        </div>
+        <div className="sli-ds-chart-legend">{[true, false].map((keyedBySeverity) =>
+          <div key={keyedBySeverity ? "severity" : "kind"} aria-hidden={keyedBySeverity !== bySeverity}>
+            {(keyedBySeverity ? severityChoices : kindChoices).map(({ key, label }, index) =>
+              <span key={key} className="sli-ds-legend-item"><span className="sli-ds-legend-swatch"
+                style={{ background: keyedBySeverity ? `var(--sli-severity-${key})` : `var(--sli-kind-${index + 1}, var(--sli-text-muted))` }}/>{label}</span>)}
+            {keyedBySeverity && <span className="sli-ds-legend-item"><span className="sli-ds-legend-swatch sli-ds-legend-swatch--ongoing"/>{t("problems.trend.repeats")}</span>}
+          </div>)}</div>
       </div>
       <div className="sli-ds-chart-wrap">
         <Chart title={title} height={118} onBucketClick={onBucket} spec={{ kind: "timeseries", stacked: true, bars: true, series,

@@ -3,12 +3,13 @@ import { readFileSync } from 'node:fs';
 
 const rules = {
   brute: 'password-brute-force', spray: 'password-spray', privilege: 'privileged-group-addition',
-  dc_ops: 'security-log-cleared', kerberos: 'kerberoasting',
+  dc_ops: 'security-log-cleared', kerberos: 'kerberoasting', agent: 'agent-tamper',
 };
 const stamp = (value: string) => `2026-12-${value.slice(0, 2)}T${value.slice(-5)}:00+07:00`;
+export const privilegeCohort = ['rule-entity', 'semantic.qw.privileged-group-addition', 'a'.repeat(64), 'b'.repeat(64)];
 const items = ([
   [10482,"brute","critical","Administrator","Успешный вход после подбора пароля","198.51.100.24 (внешний) · 39 040 отказов · успешных входов: 1","198.51.100.24",40,39041,4,"open","13.12, 04:12","13.12, 08:48"],
-  [10479,"privilege","critical","i.petrova","Добавление учётной записи в Domain Admins","Инициатор: adm.sidorov · вне регламентного окна · после 14 отказов входа","LAB-DC01",0,2,1,"open","13.12, 07:31","13.12, 07:31"],
+  [10479,"privilege","critical","i.petrova","Добавление учётной записи в Domain Admins","Инициатор: adm.sidorov · вне регламентного окна · после 14 отказов входа","LAB-DC01",0,2,2,"open","13.12, 07:31","13.12, 07:31"],
   [10474,"dc_ops","critical","LAB-DC02","Очищен журнал безопасности Security","Инициатор: adm.reserve · на контроллере LAB-DC02 · событие 1102","LAB-DC02",0,1,1,"work","13.12, 02:19","13.12, 02:19"],
   [10480,"brute","high","Administrator","Подбор пароля к одной учётной записи","198.51.100.77 (внешний) · 182 340 отказов · успешных входов: 0","198.51.100.77",64,182340,12,"open","11.12, 21:05","13.12, 08:50"],
   [10481,"spray","high","example.test","Перебор учётных записей с внешнего адреса","203.0.113.19 (внешний) · 131 учётная запись · успешных входов: 0","203.0.113.19",3,4812,6,"open","12.12, 18:11","13.12, 08:44"],
@@ -22,14 +23,18 @@ const items = ([
   [10466,"privilege","high","m.sokolova","Попытки входа под отключённой учётной записью","192.0.2.105 (внутренний) · 37 отказов (0xC0000072) · учётная запись отключена","192.0.2.105",0,37,1,"open","12.12, 16:05","12.12, 16:40"],
   [10465,"privilege","high","svc-backup","Сброшен пароль привилегированной учётной записи","Инициатор: adm.petrov · событие 4724 · учётная запись в Backup Operators","LAB-DC01",0,1,1,"open","12.12, 13:18","12.12, 13:18"],
   [10462,"privilege","medium","it.support","Добавление в группу Server Operators","Инициатор: adm.ivanov · событие 4728 · домен example.test","LAB-DC01",0,1,1,"open","12.12, 15:42","12.12, 15:42"],
-  [10460,"dc_ops","medium","LAB-DC01","Установлена новая служба на контроллере домена","Служба BackupHelperSvc · путь C:\\Tools\\bhelper.exe · событие 7045","LAB-DC01",0,1,1,"open","12.12, 11:25","12.12, 11:25"],
+  [10460,"agent","medium","LAB-DC01","Агент SLI остановлен или отключён","Компьютер: LAB-DC01","LAB-DC01",0,1,1,"open","12.12, 11:25","12.12, 11:25"],
   [10458,"privilege","low","svc-scan","Включён бессрочный пароль для учётной записи","Флаг PasswordNeverExpires установлен инициатором adm.hr · событие 4738","LAB-DC01",0,1,1,"open","12.12, 10:09","12.12, 10:09"],
 ] as const).map(([id, kind, severity, entity_text, title_text, what_happened, actor_text, extra, evidence_total, occurrence_count, state, first, last]) => ({
-  id, severity, entity_text, title_text, what_happened, actor_text, evidence_total, occurrence_count,
+  id, severity, entity_text: id === 10479 ? null : entity_text, title_text, what_happened, actor_text, evidence_total, occurrence_count,
+  queue_participant: id === 10479 ? entity_text : null,
+  queue_group: id === 10479 ? 'Domain Admins' : null,
+  queue_fact: id === 10479 ? 'Участник: i.petrova · Инициатор: adm.sidorov' : kind === 'agent' ? what_happened : null,
+  queue_fact_at_utc: kind === 'agent' ? new Date(stamp(last)).toISOString() : null,
   rule_code: 'semantic.qw.' + rules[kind], status: state === 'work' ? 'active' : 'new',
-  first_seen_utc: stamp(first), last_seen_utc: stamp(last), problem_cohort: occurrence_count > 1 ? ['fixture', id] : null,
+  first_seen_utc: stamp(first), last_seen_utc: stamp(last), problem_cohort: id === 10479 ? privilegeCohort : occurrence_count > 1 ? ['finding', id] : null,
   queue_attack: kind === 'brute' || kind === 'spray' ? {
-    addresses: [actor_text], address_count: extra + 1, event_count: evidence_total, successful_sign_in: id === 10482,
+    addresses: [actor_text], address_count: id === 10468 ? 0 : extra + 1, event_count: evidence_total, successful_sign_in: id === 10482,
     successful_sign_in_count: id === 10482 ? 1 : 0, accounts: [entity_text],
   } : null,
 }));
@@ -69,7 +74,7 @@ const trend = {
   })),
 };
 
-export async function setupHome(page: Page) {
+export async function setupHome(page: Page, changes: typeof context.changes | { total: 0; href: string; items: [] } = context.changes) {
   const read = (path: string) => JSON.parse(readFileSync(new URL('../../../' + path, import.meta.url), 'utf8'));
   const definition = read('server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json')
     .find((item: { key: string }) => item.key === 'security.problems');
@@ -88,12 +93,18 @@ export async function setupHome(page: Page) {
     if (pathname === '/api/v1/access/effective') json = { subject: { type: 'user', id: 1, username: 'admin' },
       capabilities, reports: [{ report_key: 'security.problems', allowed: true }] };
     if (pathname === '/api/v2/reports') json = { contract_id: 'sli.report-catalog.v2', navigation, items: [] };
-    if (pathname === '/api/v1/home/summary') json = searchParams.get('section') === 'trend' ? trend : context;
+    if (pathname === '/api/v1/home/summary') json = searchParams.get('section') === 'trend' ? trend : { ...context, changes };
     if (pathname === '/api/v2/reports/security.problems') json = { ...definition, default_domain_id: 7,
       filter_options: { domain: [{ value: '7', label: 'example.test' }] } };
-    if (pathname.endsWith('/security.problems/data')) json = { contract_id: 'sli.report-result.v2', report_key: 'security.problems',
-      items, state: 'ok', filtered_count: 17, has_more: false, next_cursor: null, filter_options: {},
-      series: { queue_counts: { current: 17, open: 14, active: 3, deferred: 1, resolved: 4, all: 22 } } };
+    if (pathname.endsWith('/security.problems/data')) {
+      const cohort = searchParams.get('cohort');
+      const group = cohort ? items.find(item => JSON.stringify(item.problem_cohort) === cohort) : undefined;
+      const selected = group ? [{ ...group, problem_cohort: null, occurrence_count: 1 },
+        { ...group, problem_cohort: null, occurrence_count: 1, id: group.id - 100, queue_participant: 'it.support' }] : cohort ? [] : items;
+      json = { contract_id: 'sli.report-result.v2', report_key: 'security.problems',
+        items: selected, state: 'ok', filtered_count: selected.length, has_more: false, next_cursor: null, filter_options: {},
+        series: { queue_counts: { current: 17, open: 14, active: 3, deferred: 1, resolved: 4, all: 22 } } };
+    }
     await route.fulfill({ json });
   });
 }

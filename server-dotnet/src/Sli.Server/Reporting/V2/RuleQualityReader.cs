@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Sli.Server.Problems;
 using Sli.Server.Semantic;
 
 namespace Sli.Server.Reporting.V2;
@@ -107,10 +108,11 @@ public sealed class RuleQualityReader(ISemanticDatabase database) : IReportV2Rea
     }
     static JsonObject Window(DateTimeOffset start, DateTimeOffset end) => new() { ["from_utc"] = start.ToString("O"), ["to_utc_exclusive"] = end.ToString("O") };
     static JsonObject Note(string code, string text) => new() { ["code"] = code, ["text"] = text };
-    static readonly Dictionary<string, string> Names = new() { ["semantic.qw.password-spray"] = "password_spray", ["semantic.qw.password-brute-force"] = "password_brute", ["semantic.qw.disabled-account-logon"] = "disabled_logon", ["semantic.qw.account-decoy"] = "account_decoy", ["semantic.qw.account-watch"] = "account_watch", ["semantic.qw.file-decoy"] = "file_decoy", ["semantic.qw.file-ransom"] = "file_ransom", ["semantic.qw.file-acl-broad-write"] = "file_acl", ["semantic.qw.nps-denials"] = "nps_denials", ["semantic.security.audit_controls_changed"] = "audit_controls_changed", ["semantic.security.privileged_group_member_added"] = "privileged_group_member_added", ["semantic.security.scheduled_task_created"] = "scheduled_task_created" };
     static JsonObject Present(JsonObject row, DateTimeOffset start, DateTimeOffset end)
     {
-        row = row.Copy(); string suffix = Names.GetValueOrDefault(row.Text("rule_code"), row["rule_result_class"] is {} kind ? "metadata." + kind : "unknown"); var name = ReportResult.Message("reports.v2.security.rule-quality.names." + suffix);
+        row = row.Copy();
+        var fallback = row["rule_result_class"] is {} kind ? "metadata." + kind : "unknown";
+        var name = ReportResult.Message(ProblemPresentation.RuleQualityNameCode(row.Text("rule_code"), fallback));
         row["rule_name"] = name["text"]!.DeepClone(); row["presentation_messages"] = new JsonObject { ["rule_name"] = name };
         row["technical_details"] = new JsonArray(new JsonObject(new[] { "rule_code", "policies", "admitted_policies", "managed_policies", "closed", "accepted_risk", "suppressed", "classified", "median_decision_seconds", "decided", "repeat_rate" }.Select(k => KeyValuePair.Create(k, row[k]?.DeepClone()))));
         row["cohort_from"] = start.ToString("O"); row["cohort_to"] = end.ToString("O"); return row;
