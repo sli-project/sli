@@ -2,7 +2,7 @@ import { getLocale, t, type MessageKey } from "../i18n";
 import { ru } from "../i18n/ru";
 import { resolveMessage, type ApiMessage } from "../i18n/messages";
 import { localizeReportCatalog, localizeReportDefinition, localizeReportResult, reportMetadataText, reportText } from "../i18n/report-metadata";
-import type { ReportCatalogV2Dto, ReportDefinitionDto, ReportResultDto, ReportStateDetails } from "./report-v2-types";
+import type { JournalValidationEvidence, ReportCatalogV2Dto, ReportDefinitionDto, ReportResultDto, ReportStateDetails } from "./report-v2-types";
 import type { SigmaLiveRulesResponse, SigmaValidationRequest, SigmaValidationResponse, SigmaRuleScope, SigmaRuleListResponse } from "./sigma-types";
 import type { PluginSettings } from "./plugin-settings-types";
 import type { HomePeriod, ProblemsTrendData } from "./home-period";
@@ -2419,6 +2419,8 @@ export const api = {
   },
   problemPasswordCoverage: (params: URLSearchParams, signal: AbortSignal) =>
     request<ReportResultDto>(`/api/v2/reports/security.problems/password-coverage?${params.toString()}`, signal),
+  journalValidationEvidence: (params: URLSearchParams, signal: AbortSignal) =>
+    request<JournalValidationEvidence>(`/api/v2/reports/events.journal/validation-evidence?${params}`, signal),
   bootstrap: () => request<Bootstrap>("/api/v1/ui/bootstrap"),
   v4Workspace: () => request<V4Workspace>("/api/v1/workspace"),
   v4Reports: () => request<{ api_version: "v4"; state: string; items: V4Report[]; allowed_count: number; total_count: number; explain_contract: string }>("/api/v1/reports/catalog"),

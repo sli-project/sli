@@ -50,6 +50,11 @@ function journal({
     const url = new URL(String(input), window.location.origin);
     if (url.pathname === "/api/v1/table-views/events.journal") return Response.json({ item: {} });
     requests.push(url);
+    if (url.pathname.endsWith("/validation-evidence")) return Response.json({ state: "available",
+      from_utc: windowBounds.from_utc, to_utc: windowBounds.to_utc_exclusive, as_of_utc: windowBounds.to_utc_exclusive,
+      readable_recorders: 1, counted_state: "restricted", buckets: [
+        { at: windowBounds.from_utc, wrong_password: "2", exact_unknown: "1", counted_unknown: null },
+      ] });
     const params = url.searchParams;
     const isData = url.pathname.endsWith("/data");
     const failed = failure === (isData ? "data" : "definition");
@@ -81,6 +86,22 @@ function journal({
   </QueryClientProvider>);
   return requests;
 }
+
+it("loads 4776 diagnostics only when requested and withholds restricted counts", async () => {
+  const requests = journal();
+  const title = await screen.findByText(t("journal.validation.title"));
+  expect(requests.some(url => url.pathname.endsWith("/validation-evidence"))).toBe(false);
+  const disclosure = title.closest("details")!;
+  disclosure.open = true;
+  fireEvent(disclosure, new Event("toggle"));
+  expect(await screen.findByText(t("journal.validation.counted.restricted"))).toBeTruthy();
+  const request = requests.find(url => url.pathname.endsWith("/validation-evidence"))!;
+  expect([...request.searchParams.keys()]).toEqual(["domain", "period", "from", "to"]);
+  expect(request.searchParams.get("domain")).toBe("7");
+  expect(request.searchParams.get("from")).toBe(windowBounds.from_utc);
+  const row = screen.getByRole("cell", { name: "2" }).closest("tr")!;
+  expect(row.lastElementChild?.textContent).toBe("—");
+});
 
 it("links a collapsed problem and domain changes, and expands only the attempts preview", async () => {
   const requests = journal({ overview: true, items: [] });

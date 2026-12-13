@@ -14,7 +14,7 @@ using Sli.Server.Workstations;
 
 namespace Sli.Server.Reporting.V2;
 
-public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsRepository facts, ISemanticDatabase database,
+public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFactsRepository facts, ISemanticDatabase database,
     BuiltinReportExports exports, IConfiguration? configuration = null) : IReportV2Reader
 {
     private static readonly HashSet<int> DomainChangeCodes = AdSecurity.ChangeEventIds().ToHashSet();
