@@ -36,17 +36,21 @@
 
 
 .sli-ds-report:has(.sli-ds-segmented) { gap: 12px; }
-.sli-ds-header__row:has(.sli-ds-segmented) { gap: 10px; min-height: 34px; }
+.sli-ds-header__row:has(.sli-ds-segmented) { gap: 10px; min-height: 34px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
 .sli-ds-header__row:has(.sli-ds-segmented) .sli-ds-header__title {
   font-size: 20px;
   font-weight: 700;
   letter-spacing: -.015em;
-  margin: 0;
-  padding-right: 10px;
-  border-right: 1px solid var(--sli-border);
+  margin: 0 11px 0 0;
+  line-height: 1.42;
+  flex: none;
+  white-space: nowrap;
+  position: relative;
+  &::after { content: ""; position: absolute; right: -11px; top: 50%; transform: translateY(-50%); height: 18px; border-right: 1px solid var(--sli-border); }
 }
 .sli-ds-header__row:has(.sli-ds-segmented) .sli-ds-header__actions { display: contents; }
 .sli-ds-header__row:has(.sli-ds-segmented) .sli-ds-button {
+  flex: none;
   padding: 0 10px;
   gap: 6px;
   font: 400 13.5px var(--sli-font-sans);
@@ -59,14 +63,15 @@
 .sli-ds-header__row:has(.sli-ds-segmented) .sli-ds-select__trigger { width: 132px; min-width: 0; }
 .sli-ds-header__row:has(.sli-ds-segmented) .sli-ds-button svg { width: 13px; height: 13px; }
 .sli-ds-header-right .sli-ds-button[data-variant="ghost"] { color: var(--sli-text-muted); }
-.sli-ds-since-login { padding-left: 10px; border-left: 1px solid var(--sli-border); }
+.sli-ds-header__row:has(.sli-ds-segmented) .sli-ds-select { flex: none; }
 .sli-ds-updated-stamp { font-family: var(--sli-font-mono); }
 .sli-ds-analytics-grid { --sli-trend-dim-opacity: .32; }
 .sli-ds-analytics-grid button, .sli-ds-segmented button { font-family: inherit; }
 .sli-ds-chart-wrap .sli-ds-chart { padding: 0; border: 0; }
 .sli-ds-chart-legend { margin-left: auto; min-width: 0; }
-[data-trend-heading] .sli-ds-mini-tabs { flex: 0 0 118px; }
-[data-trend-heading] .sli-ds-mini-tabs button { line-height: normal; }
+[data-trend-heading].sli-ds-analytics-widget__head { padding-block: 3px; }
+[data-trend-heading] .sli-ds-mini-tabs { flex: none; }
+[data-trend-heading] .sli-ds-mini-tabs button { height: 24px; padding: 0 9px; }
 .sli-ds-top-row__name, .sli-ds-top-row__sub { display: block; }
 .sli-ds-top-row > span:nth-child(2) { min-width: 0; }
 .sli-ds-dc-table .sli-ds-dot-ok { display: inline-block; margin-right: 5px; }
@@ -102,6 +107,7 @@
   box-shadow: inset 0 0 0 1px var(--sli-border-strong);
 }
 
+.sli-ds-header-divider { flex: none; height: 18px; border-left: 1px solid var(--sli-border); }
 .sli-ds-since-login {
   display: inline-flex;
   align-items: center;
@@ -302,6 +308,7 @@
   padding: 2px;
 }
 .sli-ds-mini-tabs button {
+  white-space: nowrap;
   height: 22px;
   padding: 0 8px;
   border: 0;
@@ -404,21 +411,10 @@
 .sli-ds-shape--medium   { width: 0; height: 0; border-left: 5px solid transparent; border-right: 5px solid transparent; border-bottom: 8.5px solid var(--sli-severity-medium); }
 .sli-ds-shape--low      { width: 8px; height: 8px; background: var(--sli-severity-low); border-radius: 50%; }
 
-@media (max-width: 1550px) {
-  .sli-ds-header__row:has(.sli-ds-segmented) { gap: 6px; }
-  .sli-ds-since-login { order: 1; }
-  .sli-ds-header .sli-ds-header-right { gap: 4px; }
-  .sli-ds-analytics-grid { grid-template-columns: 250px minmax(0,1fr) 380px; }
-  .sli-ds-analytics-widget [data-trend-heading] { flex-wrap: wrap; }
-  [data-trend-heading] .sli-ds-mini-tabs { flex-basis: auto; }
-  [data-trend-heading] .sli-ds-chart-legend { flex-basis: 100%; }
-}
-@media (max-width: 1300px) {
-  .sli-ds-analytics-grid { grid-template-columns: 260px minmax(0,1fr); }
+@media (max-width: 1280px) {
+  .sli-ds-analytics-grid { grid-template-columns: 260px minmax(0, 1fr); }
   .sli-ds-analytics-grid > .sli-ds-analytics-widget:nth-child(3) { grid-column: 1 / -1; }
 }
-@media (max-width: 720px) {
-  .sli-ds-analytics-grid { grid-template-columns: minmax(0,1fr); }
-  .sli-ds-analytics-widget__head, .sli-ds-header-right, .sli-ds-since-login { flex-wrap: wrap; }
-  .sli-ds-analytics-widget__title { white-space: normal; }
+@media (max-width: 1120px) {
+  .sli-ds-header__row:has(.sli-ds-segmented) { flex-wrap: wrap; }
 }

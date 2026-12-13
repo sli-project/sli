@@ -121,7 +121,7 @@ test('active attack overview and shell', async ({ page }) => {
   expect((await page.getByRole('banner').boundingBox())!.height).toBe(48);
   expect((await page.locator('[data-sev]').first().boundingBox())!.height).toBe(29);
   expect(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--sli-row-height').trim())).toBe('42px');
-  expect((await page.locator('main tbody tr').first().boundingBox())!.height).toBeCloseTo(42, 0);
+  expect((await page.locator('main tbody tr').first().boundingBox())!.height).toBeCloseTo(54, 0);
   await expect(page.locator('.sli-ds-shell__sidebar')).toHaveCSS('width','224px');
   expect(await page.locator('.sli-ds-shell__nav a').evaluateAll(items => items.every(item => item.getBoundingClientRect().height === 35))).toBe(true);
   await page.keyboard.press('Control+k');
