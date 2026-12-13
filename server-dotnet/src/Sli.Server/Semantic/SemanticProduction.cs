@@ -25,7 +25,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
         await Source(key, db, run, ct) ?? EmptyStage();
     private readonly SemanticQueueRate queueRate = new();
     private SemanticOutboxPump? continuousPump;
-    private bool quarantineReplayed;
+    private SemanticQuarantineReplay? automaticReplay;
 
     private sealed class ReplayConnections(PasswordProducerRuntime runtime) : Sli.Server.Infrastructure.IPostgresConnectionFactory
     {
@@ -34,11 +34,10 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
 
     internal async Task<JsonObject> ReplayFixedQuarantineAsync(CancellationToken ct)
     {
-        if (quarantineReplayed || Stopping) return EmptyStage();
-        var result = await new SemanticQuarantineReplay(new SemanticDatabase(new ReplayConnections(runtime)), ReplayQuarantined)
-            .ReplayFixedAsync(Math.Clamp(limit, 1, 1000), settings.Correlation, ct, SemanticWork.Progress, () => Stopping);
-        if (!Stopping) quarantineReplayed = true;
-        return result;
+        if (Stopping) return EmptyStage();
+        automaticReplay ??= new SemanticQuarantineReplay(new SemanticDatabase(new ReplayConnections(runtime)), ReplayQuarantined);
+        return await automaticReplay.PollFixedAsync(Math.Clamp(limit, 1, 1000), settings.Correlation, ct,
+            SemanticWork.Progress, () => Stopping) ?? EmptyStage();
     }
 
     internal async Task<SemanticOutboxPump> ContinuousPumpAsync(CancellationToken ct)
