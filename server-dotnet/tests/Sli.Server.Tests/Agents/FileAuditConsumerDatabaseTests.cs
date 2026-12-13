@@ -30,7 +30,7 @@ public class FileAuditConsumerDatabaseTests
     private sealed class Clock(DateTimeOffset now):TimeProvider { public override DateTimeOffset GetUtcNow()=>now; }
     private static readonly Guid Agent=Guid.Parse("00000000-0000-4000-8000-000000000227");
     // Enable the future 7a branch only inside a disposable, owned cluster.
-    private static Task Enable(NpgsqlConnection db,CancellationToken ct)=>PostCollectionPostgres.Sql(db,"""
+    internal static Task Enable(NpgsqlConnection db,CancellationToken ct)=>PostCollectionPostgres.Sql(db,"""
         create or replace function public.agent_module_enabled_v380(p_module text) returns boolean
         language sql stable security definer set search_path=pg_catalog,pg_temp as $$
           select p_module not in ('sli.workstations','sli.vpn-nps','sli.radius-accounting')
