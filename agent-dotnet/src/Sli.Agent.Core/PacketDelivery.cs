@@ -77,9 +77,16 @@ public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transpor
                     ? request.Token : null;
                 var receipt=await transport.PostPacketAsync(prepared, unavailable, cancellationToken).ConfigureAwait(false);
                 bool moduleDisabled = Receipt.IsModuleDisabled(prepared.Envelope, receipt);
-                // An ingress gate can close between check-in and delivery. Keep the signed backlog until policy confirms the disable.
-                accepted = !(module == FileAuditPolicy.ModuleId && moduleDisabled && !fileAuditDisabledByPolicy)
-                    && queue.Acknowledge(prepared, receipt);
+                // A disable stops collection but does not advance the server's file-audit sequence.
+                if (module == FileAuditPolicy.ModuleId && moduleDisabled)
+                {
+                    _fileAuditResend = null;
+                    blocked.Add(module);
+                    if (fileAuditDisabledByPolicy) disabled.Add(module);
+                    else success = false;
+                    continue;
+                }
+                accepted = queue.Acknowledge(prepared, receipt);
                 sequenceGap = !accepted && Receipt.IsFileAuditSequenceGap(prepared.Envelope, receipt);
                 if (module == FileAuditPolicy.ModuleId)
                     _fileAuditResend = Receipt.FileAuditResendToken(prepared.Envelope, receipt) is { } token
