@@ -1203,8 +1203,9 @@ for (const locale of ['ru', 'en'] as const) {
       const save = panel.getByRole('button', { name: locale === 'ru' ? 'Сохранить' : 'Save', exact: true });
       await expect(rows.first()).toBeVisible();
       if (id === 'sli.ad') {
-        const spray = rows.filter({
-          hasText: locale === 'ru' ? 'Перебор паролей по разным учётным записям' : 'Password guessing across accounts',
+        const spray = panel.getByRole('listitem', {
+          name: locale === 'ru' ? 'Перебор паролей по разным учётным записям' : 'Password guessing across accounts',
+          exact: true,
         });
         await expect(spray.getByRole('switch')).toHaveCount(0);
         const problems = spray.getByRole('link', {

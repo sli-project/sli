@@ -142,7 +142,7 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
             .filter(key => rule.settings.includes(key) && properties[key] && !properties[key]["x-secret"]);
           return <Fragment key={rule.rule_id}>
             {ad && rule.rule_id === "distributed_password_spray" ? livePasswordChecks.map(check =>
-              <div key={check.code} role="listitem" className="sli-ds-form__check">
+              <div key={check.code} role="listitem" aria-label={t(check.label)} className="sli-ds-form__check">
                 <span>{t(check.sentence)}</span>
                 <span/>
                 <span>{enabled && active ? <OpenProblems ruleCode={check.code} timeZone={timeZone}/> : null}</span>
