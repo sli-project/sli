@@ -946,15 +946,6 @@
                 ]
               },
               {
-                "id": "admin-plugin-sigma",
-                "label": "plugins.sigma",
-                "path": "/admin/plugins/sli.sigma",
-                "icon": "shield",
-                "capabilities": [
-                  "operations.view"
-                ]
-              },
-              {
                 "id": "plugins",
                 "label": "shell.adminNav.allPlugins",
                 "path": "/plugins",

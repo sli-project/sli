@@ -344,7 +344,9 @@ describe("v2 registry metadata", () => {
     expect(localized.params.find((param) => param.key === key)).toEqual({ ...parameter, label });
     expect(definition.params.find((param) => param.key === key)).toBe(parameter);
     setLocale("ru");
-    if (report !== "ad.infrastructure") expect(localizeReportDefinition(definition)).toBe(definition);
+    if (report === "ad.users.v2") {
+      expect(localizeReportDefinition(definition).params.find((param) => param.key === key)).toBe(parameter);
+    } else if (report !== "ad.infrastructure") expect(localizeReportDefinition(definition)).toBe(definition);
   });
 
   it("localizes rule quality and preserves unknown metrics, cohort links and coverage", () => {
@@ -546,7 +548,7 @@ describe("v2 registry metadata", () => {
     setLocale("ru");
     expect(localizeReportDefinition(report).views.map((view) => [view.key, view.title])).toEqual(expect.arrayContaining([
       ["checks", "Требуют проверки"], ["privileged", "Привилегированные"],
-      ["changes", "Изменения"], ["all", "Все учётки"],
+      ["changes", "Изменения"], ["all", "Все учётные записи"],
     ]));
     expect(localizeReportResult(result)).toBe(result);
   });
@@ -576,7 +578,7 @@ describe("v2 registry metadata", () => {
     const computers = localizeReportResult({ ...result, report_key: "ad.computers.v6", filter_options: {
       os: [{ value: "__missing__", label: "Updated sentinel" }, { value: "Политика", label: "Политика" }],
     } });
-    expect(computers.filter_options.os[0]).toEqual({ value: "__missing__", label: "No data" });
+    expect(computers.filter_options.os[0]).toEqual({ value: "__missing__", label: "—" });
     expect(computers.filter_options.os[1].label).toBe("Политика");
     setLocale("ru");
     expect(localizeReportResult(result)).toBe(result);

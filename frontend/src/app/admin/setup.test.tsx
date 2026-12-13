@@ -49,7 +49,8 @@ it("shows every step with its live state, details and manual hints", async () =>
   expect(await screen.findByText(/1\. Домен отчётов/)).toBeTruthy();
   expect(screen.getAllByText("Готово")).toHaveLength(2);
   expect(screen.getByText("Требует действия")).toBeTruthy();
-  expect(screen.getAllByText("Нет данных")).toHaveLength(2);
+  expect(screen.queryByText("Нет данных")).toBeNull();
+  expect(screen.getAllByText("—").length).toBeGreaterThanOrEqual(2);
   expect(screen.getByRole("table", { name: "Контроллеры домена" })).toBeTruthy();
   expect(screen.getByText("dc1.example.test")).toBeTruthy();
   expect(screen.getByText("файл")).toBeTruthy();

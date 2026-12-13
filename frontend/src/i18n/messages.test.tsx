@@ -30,6 +30,17 @@ beforeEach(() => { vi.spyOn(localeRuntime, "reload").mockImplementation(() => un
 afterEach(() => { cleanup(); setLocale("ru"); localStorage.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe("API message resolution", () => {
+  it.each([[1, "1 запись"], [2, "2 записи"], [11, "11 записей"], [21, "21 запись"]])("inflects password history for %i", (value, expected) => {
+    setLocale("ru");
+    expect(resolveMessage({ code: "reports.v2.ad.infrastructure.controls.password.history_length.finding",
+      params: { value, name: "example.test" } })).toContain(expected);
+  });
+
+  it.each([[1, "1 день"], [12, "1–12 дней"], [22, "1–22 дня"], [31, "1–31 день"]])("inflects a password age limit of %i", (days, expected) => {
+    setLocale("ru");
+    expect(resolveMessage({ code: "reports.v2.ad.infrastructure.controls.password.maximum_age.expected", params: { days } })).toBe(expected);
+  });
+
   it.each(["ru", "en"] as const)("resolves coded queue fields and entity fallbacks in %s without changing observations", (locale) => {
     setLocale(locale);
     const row = {
