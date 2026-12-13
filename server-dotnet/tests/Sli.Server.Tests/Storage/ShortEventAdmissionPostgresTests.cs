@@ -136,7 +136,11 @@ public sealed class ShortEventAdmissionPostgresTests
                 ["digest"] = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(SourceJson.SerializeSorted(native)))),
                 ["allocated"] = allocatedAt is null ? null : JsonValue.Create(allocatedAt[result.Count]),
             });
-            result.Add(ShortEventRow.Create(id,domain,native,Direct4624Projection.Create(native),server)! with { PacketId=packet,PacketOrdinal=result.Count });
+            var projection = Direct4624Projection.Create(native);
+            var row = ShortEventRow.Create(id, domain, native, projection, server)
+                ?? throw new InvalidOperationException(
+                    $"Synthetic event has no retained short row: {projection.Channel} / {projection.Provider} / {projection.EventKind}.");
+            result.Add(row with { PacketId=packet,PacketOrdinal=result.Count });
         }
         await using (var identity = new NpgsqlCommand("""
             with source as materialized (

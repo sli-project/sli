@@ -26,6 +26,44 @@ public sealed class GpoPolicyEventTests(ITestOutputHelper output)
     }
 
     [Theory]
+    [InlineData(6144, "Security", Audit, "0")]
+    [InlineData(6145, "Security", Audit, "5")]
+    [InlineData(1058, "System", "Microsoft-Windows-GroupPolicy", "5")]
+    public void Processing_events_are_admitted_and_retain_the_exact_short_evidence(int id, string channel, string provider, string code)
+    {
+        const string privateText = "private-policy-label";
+        var evidence = id == 1058
+            ? ("FilePath", @"\\dc.example.test\SYSVOL\example.test\Policies\" + Key + @"\gpt.ini")
+            : ("GPOList", Key + " " + privateText);
+        XNamespace ns = EventXml.Namespace;
+        JsonObject Native(string log, string publisher)
+        {
+            var root = Data(evidence, ("ErrorCode", code));
+            root.AddFirst(new XElement(ns + "System",
+                new XElement(ns + "Provider", new XAttribute("Name", publisher)), new XElement(ns + "EventID", id),
+                new XElement(ns + "EventRecordID", 24), new XElement(ns + "TimeCreated", new XAttribute("SystemTime", "2026-12-12T08:00:00Z")),
+                new XElement(ns + "Channel", log), new XElement(ns + "Computer", "dc.example.test")));
+            return EventXml.Parse(root.ToString(SaveOptions.DisableFormatting), "dc.example.test", "dc.example.test", log);
+        }
+
+        var catalog = EventCatalog.Load();
+        var native = Native(channel, provider);
+        Assert.True(catalog.AcceptsPayload(native));
+        var row = Assert.IsType<ShortEventRow>(ShortEventRow.Create(24, 1, native, Direct4624Projection.Create(native), 2));
+        Assert.Equal("fact", row.Layer);
+        Assert.Equal(code, row.Fields["ErrorCode"]);
+        var link = JsonNode.Parse(row.Method)!["$gpo"]!;
+        Assert.Equal(Guid.Parse(Key).ToString("D"), Assert.Single(link["ids"]!.AsArray())!.ToString());
+        Assert.DoesNotContain(privateText, link.ToJsonString());
+        Assert.DoesNotContain("gpt.ini", link.ToJsonString());
+        foreach (var invalid in new[] { Native(channel, "Microsoft-Windows-Eventlog"), Native(channel == "Security" ? "System" : "Security", provider) })
+        {
+            Assert.False(catalog.AcceptsPayload(invalid));
+            Assert.Null(ShortEventRow.Create(24, 1, invalid, Direct4624Projection.Create(invalid), 2));
+        }
+    }
+
+    [Theory]
     [InlineData(5136)]
     [InlineData(5137)]
     [InlineData(5141)]
