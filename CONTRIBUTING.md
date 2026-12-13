@@ -8,8 +8,8 @@ Start with the architecture overview ([English](docs/ARCHITECTURE.md) · [Рус
 
 ## Dev container workflow
 
-Use [deploy/dev](deploy/dev/docker-compose.yml), separately from
-[deploy/linux](deploy/linux/docker-compose.yml), the runtime deployment.
+Use the [development stack](deploy/dev/docker-compose.yml). For a runtime
+deployment, follow the [native Debian installation guide](docs/en/install.md).
 Docker and Compose run on the host; Linux checks use the non-root `dev` user,
 Python at `/opt/venv/bin/python`, Node 22 and dependency volumes. Git and
 authenticated tools stay on the host.

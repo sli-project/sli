@@ -6,8 +6,7 @@
 
 Public beta kits start a separate migration checksum lineage. Use a clean
 installation for a database from the private lineage. For an installed public
-beta, use the same delivery path as before. For APT, use the
-[APT update command](install.md#update-with-apt). For an archive installation,
+beta,
 [download and verify the new kit](install.md#download-and-verify-the-archive).
 Run the installer from the unpacked directory containing the `.deb` files,
 `SHA256SUMS` and `install-beta-kit`.
@@ -71,7 +70,7 @@ Wait for APT to exit before resuming a transaction or reconciling packages.
 Use the target version from the installer's printed recovery command and
 confirm it against `target_version` in that transaction's `journal.json`. In a
 kit directory, `dpkg-deb -f ./sli_*.deb Version` shows the version of the `sli`
-package. For an APT update, `apt-cache policy sli` shows the candidate version.
+package.
 
 - If the transaction is unfinished and the coordinator reports
   `resume-package`, run the printed

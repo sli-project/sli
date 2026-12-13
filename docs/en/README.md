@@ -7,6 +7,7 @@ Start with the Debian archive. These guides cover the native Debian beta and its
 - [Install the server and sign in](install.md)
 - [Update, back up, roll back or restore the server](upgrade.md)
 - [Connect a Windows agent](agents.md)
+- [Trust, package verification and private reporting](trust.md)
 - [Administer the platform](admin.md)
 - [Troubleshoot installation and operations](troubleshooting.md)
 - [Frequently asked questions](faq.md)

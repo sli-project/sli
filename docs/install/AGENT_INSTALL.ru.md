@@ -311,7 +311,7 @@ ssh $target "powershell.exe -NoProfile -NonInteractive -File C:/SLI-Bootstrap/in
 
 Используйте 64-bit PowerShell 5.1 в x64 MSVC developer environment с tools
 `14.44.35207` и Windows SDK `10.0.26100.0`, установленными заранее на Windows
-build worker. [Lock-файл](../../tools/msi/toolchain.lock.json) задаёт точные
+build worker. [Архивный lock-файл](https://github.com/sli-project/sli/blob/ffeab4b7defb4c38b62134d4c6455133a51e272d/tools/msi/toolchain.lock.json) задаёт точные
 версии, имена и SHA-256 Python, WiX и Windows wheels со ссылками происхождения.
 Поместите все шесть файлов в offline input directory. Сборщик проверяет каждый
 архив перед распаковкой, явно раскладывает pywin32/native DLLs и проверяет
@@ -343,14 +343,14 @@ login, enrollment, repair с сохранением учётки, rollback не�
    executor. Подготовьте offline root и online issuer по
    [инструкции CA](../agent-enrollment.md#offline-root-and-online-issuer).
    Никогда не монтируйте закрытый root key в сервер.
-2. Настройте [agent overlay](../../deploy/linux/docker-compose.agent.yml)
+2. Настройте [архивный agent overlay](https://github.com/sli-project/sli/blob/227f07195647614950bbce5587d3fb05b9612b2d/deploy/linux/docker-compose.agent.yml)
    с защищёнными файлами CA/issuer на хосте по
    [процедуре рабочей станции](../agent-enrollment.md#тестовая-рабочая-станция).
    Монтируйте issuer только в API и перезапустите TLS listener. TLS агента
    должен доходить до SLI без терминации: используйте
    [TLS passthrough](../agent-enrollment.md#reverse-proxy), а не заголовки сертификатов.
 3. Установите поддерживаемый Python (3.11+) на Windows и
-   [зависимости только агента](../../sli_agent/requirements.txt).
+   [зависимости только агента](https://github.com/sli-project/sli/blob/ffeab4b7defb4c38b62134d4c6455133a51e272d/sli_agent/requirements.txt).
    Разместите доверенные пакеты `sli_agent` и `sli_collect` так, чтобы этот
    интерпретатор импортировал их независимо от текущего каталога пользователя.
 4. Выберите LocalSystem или указанную оператором учётную запись сервиса.
@@ -395,7 +395,7 @@ UUID хоста не является hostname и не доказывает ид
 ## Регистрация сервиса и разрешение сбора
 
 В повышенной PowerShell-консоли из доверенного checkout изучите и запустите
-[установщик сервиса](../../tools/install-sli-agent.ps1) сначала без `-Install`,
+[установщик сервиса](https://github.com/sli-project/sli/blob/ffeab4b7defb4c38b62134d4c6455133a51e272d/tools/install-sli-agent.ps1) сначала без `-Install`,
 затем с этим параметром:
 
 ```powershell
@@ -407,7 +407,7 @@ UUID хоста не является hostname и не доказывает ид
 завершите настройку учётной записи и ACL в Windows Services. Установщик
 не запрашивает/не сохраняет пароль сервисной учётной записи и не предполагает gMSA.
 Для консольной оценки рабочей станции используйте
-[agent-dev-run.ps1](../../tools/agent-dev-run.ps1) и процедуру регистрации
+[agent-dev-run.ps1](https://github.com/sli-project/sli/blob/ffeab4b7defb4c38b62134d4c6455133a51e272d/tools/agent-dev-run.ps1) и процедуру регистрации
 вместо установки сервиса.
 
 Владелец отдельно включает серверный плагин и назначает разрешённый модуль/политику.

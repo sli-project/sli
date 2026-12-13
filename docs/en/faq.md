@@ -5,10 +5,7 @@
 ## Which installer should I use?
 
 Use the [Debian beta archive](install.md#install-from-the-archive) for a
-native installation. The [APT path](install.md#install-from-the-apt-repository)
-is available after publication of the signed repository. For an existing
-server, follow [Upgrade](upgrade.md#upgrade) using your current
-delivery path.
+native installation. For an existing server, [verify and install the new kit](upgrade.md#upgrade).
 
 ## Why is a page or action missing?
 
