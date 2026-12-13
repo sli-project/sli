@@ -183,6 +183,67 @@ def test_removal_stops_services_with_missing_current_and_preserves_data_by_defau
         assert list((installed.parent / 'removed-units').glob('*/local/sli-postgresql.service'))
 
 
+@pytest.mark.parametrize('leftover', ['empty', 'legacy', 'interrupted', 'admin', 'foreign-temp'])
+def test_purge_inventories_timer_after_settings_writer_stops(site, tmp_path, monkeypatch, leftover):
+    installed, _, _, units = site
+    # Leave only the timer as a possible setup conflict.
+    (units / 'sli-lab-tunnel.service').unlink()
+    (units / 'sli-postgresql.service.d/90-admin.conf').unlink()
+    directory = units / 'sli-backup.timer.d'
+    schedule = directory / '50-sli-settings.conf'
+    contents = schedule.read_bytes()
+    schedule.unlink()
+    admin = directory / '90-admin.conf'
+    if leftover != 'admin':
+        admin.unlink()
+    writer = removal.VENDOR_UNITS / 'sli-backup-settings.service'
+    writer.write_text(native_runtime.units({})[writer.name], encoding='utf-8')
+    calls, _ = mock_host(monkeypatch, installed, extra_unit=writer)
+    run = removal.run
+    temporary = directory / 'tmpa1_b2c3d'
+    interrupted = directory / '.50-sli-settings.conf.a1_b2c3d'
+    metadata = Path.lstat
+
+    def file_info(path, *args, **kwargs):
+        info = metadata(path, *args, **kwargs)
+        if path == interrupted:
+            info.st_mode = stat.S_IFREG | 0o600
+        return info
+
+    def finish_write(*argv, **kwargs):
+        if argv[:2] == ('systemctl', 'stop') and writer.name in argv and leftover != 'empty':
+            schedule.write_bytes(contents)
+            if leftover == 'interrupted':
+                interrupted.touch()
+            elif leftover == 'foreign-temp':
+                temporary.write_bytes(b'admin notes')
+                interrupted.write_bytes(b'admin notes')
+            else:
+                temporary.write_bytes(contents)
+        return run(*argv, **kwargs)
+
+    monkeypatch.setattr(Path, 'lstat', file_info)
+    monkeypatch.setattr(removal, 'run', finish_write)
+    removal.remove(purge_data=True)
+
+    assert any(call[:2] == ('systemctl', 'stop') and writer.name in call for call in calls)
+    machine = native_host.Host(tmp_path)
+    if leftover in {'admin', 'foreign-temp'}:
+        assert not schedule.exists()
+        if leftover == 'admin':
+            assert admin.read_text() == '[Timer]\nPersistent=false\n'
+            assert not temporary.exists()
+        else:
+            assert temporary.read_bytes() == b'admin notes'
+            assert interrupted.read_bytes() == b'admin notes'
+        with pytest.raises(RuntimeError, match='native_existing_configuration_conflict') as caught:
+            machine.check_setup_units('/srv/data')
+        assert '/etc/systemd/system/sli-backup.timer.d' in caught.value.conflict_paths
+    else:
+        assert not directory.exists()
+        machine.check_setup_units('/srv/data')
+
+
 def test_failed_removal_and_retry_restore_receipt_and_do_not_force_new_packages(site, monkeypatch):
     installed, data, _, _ = site
     calls, _ = mock_host(monkeypatch, installed, legacy=False, fail_package='sli-host')

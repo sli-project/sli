@@ -503,7 +503,8 @@ def test_foreign_systemd_units_are_named_and_left_intact_before_retry(setup_host
     setup, args, calls, state, site = setup_host
     root = tmp_path / 'host'
     for relative in ['etc/systemd/system/sli-postgresql.service', 'usr/lib/systemd/system/sli-postgresql.service',
-                     'etc/systemd/system/sli-dotnet-api.service.d/local.conf']:
+                     'etc/systemd/system/sli-dotnet-api.service.d/local.conf',
+                     'etc/systemd/system/sli-backup.timer.d/90-admin.conf']:
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('synthetic private configuration')
@@ -514,6 +515,7 @@ def test_foreign_systemd_units_are_named_and_left_intact_before_retry(setup_host
     assert '/etc/systemd/system/sli-postgresql.service' in message
     assert '/usr/lib/systemd/system/sli-postgresql.service' in message
     assert '/etc/systemd/system/sli-dotnet-api.service.d' in message
+    assert '/etc/systemd/system/sli-backup.timer.d' in message
     assert 'sudo sh -c' in message and 'systemctl daemon-reload' in message
     assert 'synthetic private configuration' not in message
     assert not site.exists() and not (state / 'host-prepared.json').exists()
