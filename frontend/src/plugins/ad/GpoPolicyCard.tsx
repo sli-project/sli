@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto } from "../../api/report-v2-types";
-import { Badge, Button, DataTable, FilterChip, ReportLayout, Select, TabList, TabPanel, Tabs, type TableColumn } from "../../design-system";
+import { Badge, Button, DataTable, FactList, FilterChip, ReportLayout, Select, TabList, TabPanel, Tabs, type TableColumn } from "../../design-system";
 import { Icon } from "../../design-system/Icon";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
 import { counted, t, type MessageKey } from "../../i18n";
@@ -178,8 +178,12 @@ export function GpoPolicyCard({ definition, domain, initial, backHref }: {
         selectItem={(id) => changeLocation("settings", id)}/> : t(item ? "reports.gpo.setting_unavailable"
           : sources?.report === "observed" ? "reports.gpo.settings_empty" : "reports.gpo.not_observed");
       case "links": return <PolicyCardLinks groups={links} unavailable={linkCount == null}/>;
-      case "rights": return <PolicyPermissions aces={fields?.aces ?? []} permissions={fields?.permissions ?? []} sources={sources}
-        domainSid={boundedGpoText(detail.data?.coverage.domain_sid as string | undefined)}/>;
+      case "rights": return <>
+        <FactList facts={[{ label: t("reports.gpo.owner"), value: policy.owner || policy.owner_sid
+          ? boundedGpoText(policy.owner) || boundedGpoText(policy.owner_sid) : "—" }]}/>
+        <PolicyPermissions aces={fields?.aces ?? []} permissions={fields?.permissions ?? []} sources={sources}
+          domainSid={boundedGpoText(detail.data?.coverage.domain_sid as string | undefined)}/>
+      </>;
       case "versions": return <GpoSnapshotComparison reportKey={definition.key} domain={domain} policyId={policy.id} revision={detail.dataUpdatedAt}
         observed={typeof detail.data?.coverage.observed_at_utc === "string" ? detail.data.coverage.observed_at_utc : undefined}/>;
       case "changes": return <>
@@ -240,13 +244,7 @@ function PolicyPermissions({ aces, permissions, sources, domainSid }: {
   const table = <CardTable caption={t("reports.gpo.rights")} rows={rows} showEmptyColumns
     emptyContent={source === "observed" ? t("reports.gpo.permissions_empty") : "—"} columns={[
     { key: "trustee_name", label: t("reports.gpo.trustee"), wrap: true, render: (row) =>
-      <>{trusteeName(row.trustee_name, row.trustee_sid)}
-        {row.trustee_sid && <details><summary>{t("reports.gpo.raw_data")}</summary>
-          <span className="sli-ds-mono">{boundedGpoText(row.trustee_sid)}</span>
-          {row.ace_index != null && <div>{t("reports.gpo.ace")} {row.ace_index}</div>}
-          {row.object_type && row.object_type !== zeroGuid && <div>{boundedGpoText(row.object_type)}</div>}
-        </details>}
-      </> },
+      trusteeName(row.trustee_name, row.trustee_sid) },
     { key: "permission", label: t("reports.gpo.allowed"), wrap: true, render: (row) => {
       const label = row.permission && Object.hasOwn(permissionLabels, row.permission) ? permissionLabels[row.permission] : undefined;
       const permission = aclObserved ? aceRights(row) : label && label !== "reports.gpo.permission_custom" ? t(label) : undefined;

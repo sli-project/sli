@@ -231,7 +231,8 @@ public static class SetupCollectionHealth
                 ["eventlog_diagnostics"] = agent["eventlog_diagnostics"]?.DeepClone(),
                 ["href"] = "/app/agents?agent_id=" + T(agent["id"]) + "#agent-" + T(agent["id"]) });
             if (B(agent["password_domain_required"])) items[^1]!["password_domain_required"] = true;
-            if (agent["packet_expiry"]?[FileAuditPolicy.ModuleId]?["sequence_gap"] is JsonObject gap && T(gap["reason"]) != "restore")
+            if (agent["packet_expiry"]?[FileAuditPolicy.ModuleId]?["sequence_gap"] is JsonObject gap && T(gap["reason"]) != "restore"
+                && Time(gap["accepted_at"]) is { } acceptedAt && acceptedAt <= now && now - acceptedAt < TimeSpan.FromDays(1))
                 items[^1]!["file_audit_sequence_gap"] = new JsonObject {
                     ["from_sequence"] = gap["from_sequence"]?.DeepClone(), ["to_sequence"] = gap["to_sequence"]?.DeepClone(),
                     ["accepted_at"] = gap["accepted_at"]?.DeepClone(),
