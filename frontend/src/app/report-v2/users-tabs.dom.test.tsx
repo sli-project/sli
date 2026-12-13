@@ -7,7 +7,7 @@ import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-t
 import { localeRuntime, setLocale, t } from "../../i18n";
 import { ReportRenderer } from "./ReportRenderer";
 
-const titles = { checks: "Требуют проверки", privileged: "Привилегированные", changes: "Изменения", all: "Все учётки", disabled_active: "Активность отключённых учётных записей" };
+const titles = { checks: "Требуют проверки", privileged: "Привилегированные", changes: "Изменения", all: "Все учётные записи", disabled_active: "Активность отключённых учётных записей" };
 const visibleTitles = Object.values(titles);
 const definition: ReportDefinitionDto = {
   key: "ad.users.v2", section: "reports/identity", title: "Пользователи", description: "", archetype: "inventory-status",
@@ -46,7 +46,7 @@ const reviewAccount = { ...account(1), severity: "high", review_reasons: [mainRe
 const checkOptions = [
   { value: mainReason.key, label: mainReason.label, count: 7 },
   { value: otherReason.key, label: otherReason.label, count: 1 },
-  { value: "disabled_logon", label: "Вход отключённой учётки", count: 1 },
+  { value: "disabled_logon", label: "Вход отключённой учётной записи", count: 1 },
   { value: "zero", label: "Zero check", count: 0 },
 ];
 
@@ -248,13 +248,13 @@ it("uses account units on server counts and keeps disabled logons in the review 
     ? page("checks", params.get("check") === "disabled_logon" ? { items: [account(2)] } : {})
     : page("all", { coverage: { privileged_accounts: 2 }, filtered_count: 12 }))));
   show();
-  expect(await screen.findByRole("tab", { name: "Все учётки 12 учётных записей" })).toBeTruthy();
+  expect(await screen.findByRole("tab", { name: "Все учётные записи 12 учётных записей" })).toBeTruthy();
   expect(screen.getByRole("tab", { name: "Привилегированные 2 учётные записи" })).toBeTruthy();
   expect(screen.getByRole("tab", { name: titles.disabled_active })).toBeTruthy();
   expect(screen.getByRole("tab", { name: titles.changes })).toBeTruthy();
   fireEvent.click(screen.getByRole("tab", { name: titles.checks }));
   expect(await screen.findByRole("tab", { name: "Требуют проверки 7 учётных записей" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "Вход отключённой учётки 1" }));
+  fireEvent.click(screen.getByRole("button", { name: "Вход отключённой учётной записи 1" }));
   await screen.findByRole("link", { name: "synthetic-2" });
   expect(calls.some((params) => params.get("tab") === "checks" && params.get("check") === "disabled_logon")).toBe(true);
   fireEvent.click(within(screen.getByRole("radiogroup", { name: "Строк на странице" })).getByRole("radio", { name: "25" }));

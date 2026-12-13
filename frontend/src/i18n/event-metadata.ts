@@ -8,7 +8,7 @@ export function codedText(key: string, fallback: string, params?: Record<string,
 
 export function eventSemanticText(code: string | null | undefined, fallback: string): string {
   const key = `events.semantic.${code}`;
-  return code && /:\d+\.title$/.test(code) && Object.hasOwn(en, key)
+  return code && /:\d+\.(?:title|summary(?:\.rule\.\d+)?)$/.test(code) && Object.hasOwn(en, key)
     ? t(key as MessageKey) : code ? codedText(key, fallback) : fallback;
 }
 

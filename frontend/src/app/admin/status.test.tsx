@@ -556,8 +556,8 @@ it("does not show a failure while a successful response is still pending", async
   vi.mocked(api.operationsWorkers).mockReturnValue(new Promise((done) => { resolve = done; }));
   renderPage();
   await screen.findByText(t("systemStatus.noSources"));
-  expect(screen.queryByText("Не загрузились Службы сервера")).toBeNull();
-  expect(screen.queryByText("Не загрузились Диск")).toBeNull();
+  expect(screen.queryByText(/Не удалось загрузить.*Службы сервера/)).toBeNull();
+  expect(screen.queryByText(/Не удалось загрузить.*Диск/)).toBeNull();
   resolve(operations);
   expect(await screen.findByText(t("systemStatus.service.running"))).toBeTruthy();
 });
@@ -581,7 +581,7 @@ it("keeps table skeletons visible until slow sources and services finish", async
   renderPage();
   await screen.findByRole("table", { name: t("operations.page.title") });
   expect(screen.getAllByRole("status").filter((element) => element.getAttribute("aria-busy") === "true")).toHaveLength(2);
-  expect(screen.queryByText(/Не загрузились/)).toBeNull();
+  expect(screen.queryByText(/Не удалось загрузить раздел/)).toBeNull();
   resolveSetup(setup([agent])); resolveWorkers({ workers: operations.workers });
   expect(await screen.findByRole("table", { name: "Источники" })).toBeTruthy();
   expect(await screen.findByText(t("systemStatus.service.running"))).toBeTruthy();
@@ -698,7 +698,7 @@ it("keeps the service result and Storage table visible when sources fail", async
   renderPage();
   expect(await screen.findByText(t("systemStatus.service.running"))).toBeTruthy();
   expect(await screen.findByRole("table", { name: t("operations.page.title") })).toBeTruthy();
-  expect(screen.getByText("Не загрузились Источники")).toBeTruthy();
+  expect(screen.getByText(/Не удалось загрузить.*Источники/)).toBeTruthy();
   expect(screen.queryByRole("table", { name: "Источники" })).toBeNull();
 });
 
@@ -709,7 +709,7 @@ it("shows source data while the server request is still pending, then handles it
   renderPage();
   expect(await screen.findByText(t("systemStatus.source.receiving"))).toBeTruthy();
   reject(new Error("fixture failure"));
-  expect(await screen.findByText("Не загрузились Службы сервера")).toBeTruthy();
+  expect(await screen.findByText(/Не удалось загрузить.*Службы сервера/)).toBeTruthy();
   expect(screen.getByRole("table", { name: "Источники" })).toBeTruthy();
   expect(screen.getByRole("table", { name: t("operations.page.title") })).toBeTruthy();
   expect(api.operations).not.toHaveBeenCalled();
@@ -930,7 +930,7 @@ it("gates operations queries by canViewOperations and surfaces visible action li
   expect(api.securityLogFull).not.toHaveBeenCalled();
   expect(screen.queryByRole("table", { name: t("systemStatus.services") })).toBeNull();
   expect(screen.queryByRole("table", { name: t("operations.page.title") })).toBeNull();
-  expect(screen.queryByText(/Не загрузились/)).toBeNull();
+  expect(screen.queryByText(/Не удалось загрузить раздел/)).toBeNull();
 });
 
 it("shows unified compact dates and visible actions in first-run, agents and audit-checks tables", async () => {

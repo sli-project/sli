@@ -54,7 +54,7 @@ it.each(["ru", "en"] as const)("names rare-event audit requirements without empt
   render(<AgentWindowsAuditStatus agent={{ ...agent, windows_audit: { ...observation, families: {
     domain_controller: { state: "missing", required, non_security_channels: [] },
   } } }}/>);
-  const labels = locale === "ru" ? ["Доступ к службе каталогов", "Другие события управления учетными записями",
+  const labels = locale === "ru" ? ["Доступ к службе каталогов", "Другие события управления учётными записями",
     "Изменение политики проверки подлинности", "Изменение политики авторизации"]
     : ["Directory Service Access", "Other Account Management Events", "Authentication Policy Change", "Authorization Policy Change"];
   for (const label of labels) {

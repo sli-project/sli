@@ -21,11 +21,11 @@ it("builds scoped report links from the global domain", () => {
 it("translates known state values while preserving text fields and declared labels", () => {
   const column = { key: "state", label: "State", kind: "state", path: "state" } as const;
   expect(columnValue(column, { state: "passed" })).toBe("Пройдено");
-  expect(columnValue(column, { state: "unknown" })).toBe("Неизвестно");
+  expect(columnValue(column, { state: "unknown" })).toBe("—");
   expect(columnValue(column, { state: "inactive" })).toBe("Неактивно");
   expect(columnValue({ ...column, kind: "text" }, { state: "unknown" })).toBe("unknown");
   expect(columnValue({ ...column, labels: { inactive: "Учётная запись неактивна" } }, { state: "inactive" })).toBe("Учётная запись неактивна");
-  expect(columnValue({ ...column, labels: { inactive: "Учётная запись неактивна" } }, { state: "unknown" })).toBe("Неизвестно");
+  expect(columnValue({ ...column, labels: { inactive: "Учётная запись неактивна" } }, { state: "unknown" })).toBe("—");
 });
 
 it("renders booleans as words, including state columns and their explicit labels", () => {

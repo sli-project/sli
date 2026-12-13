@@ -21,7 +21,7 @@ it("shows native codes, bookmark position and current error", () => {
   vi.spyOn(Date, "now").mockReturnValue(Date.parse(item.observed_at_utc));
   render(<AgentEventlogDiagnostics agent={{ ...agent, eventlog_diagnostics: { reported_at: item.observed_at_utc, items: [item] } }}/>);
   expect(screen.getByText(/Win32: 15011/).textContent).toContain("0x80070005");
-  expect(screen.getByText(/Record ID: 7127010/).textContent).toContain("seek");
+  expect(screen.getByText(/Номер записи: 7127010/).textContent).toContain("seek");
   expect(screen.queryByRole("status")).toBeNull();
 });
 

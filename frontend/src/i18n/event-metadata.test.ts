@@ -23,7 +23,13 @@ it("translates DC catalog title/summary codes, including contextual assessments"
     for (const [field, text] of Object.entries(fields)) {
       const key = `events.semantic.${code}.${field}` as keyof typeof ru;
       expect(ru[key], key).toBeTypeOf("string");
-      if (text !== undefined) expect(ru[key], key).toBe(text);
+      if (text !== undefined) {
+        setLocale("ru");
+        const summary = eventSemanticText(code + "." + field, text);
+        expect(summary, key).toBe(ru[key]);
+        expect(summary, key).not.toMatch(/source-native|учетн/i);
+        setLocale("en");
+      }
       expect(en[key], key).toBeTypeOf("string");
       expect(eventSemanticText(`${code}.${field}`, "Changed server wording"), key).toBe(en[key]);
       expect(en[key], key).not.toMatch(/[А-Яа-яЁё]/);

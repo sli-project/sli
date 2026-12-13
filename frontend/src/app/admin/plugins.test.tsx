@@ -117,7 +117,7 @@ it("shows a rejected mutation without claiming a disabled plugin", async () => {
   mount();
   await confirmDisable();
   expect((await screen.findByRole("alert")).textContent).toContain("Состояние не изменено");
-  expect(screen.queryByText("Плагин выключен")).toBeNull();
+  expect(screen.queryByText("Модуль выключен")).toBeNull();
 });
 
 it("names workstations and enables then disables from the registered drained state", async () => {
@@ -144,18 +144,18 @@ it("names workstations and enables then disables from the registered drained sta
 
 it.each([
   ["plugin_management_owner_or_admin_required", "Изменять состояние может только владелец"],
-  ["plugin_not_found", "Плагин не найден"],
+  ["plugin_not_found", "Модуль не найден"],
   ["plugin_state_request_invalid", "Некорректный запрос"],
-  ["plugin_revision_conflict", "Состояние плагина изменилось"],
-  ["plugin_not_installed", "Плагин не зарегистрирован"],
-  ["plugin_not_configured", "Плагин не настроен"],
-  ["plugin_runtime_not_stopped", "Плагин ещё не остановлен"],
-  ["plugin_runtime_not_running", "Плагин не находится в рабочем состоянии"],
-  ["plugin_queue_not_drained", "Очередь плагина ещё не опустела"],
-  ["plugin_active_leases", "У плагина есть активные задания"],
-  ["plugin_runtime_transition_unsupported", "Управление этим плагином пока не поддерживается"],
-  ["plugin_runtime_precondition_failed", "Компоненты плагина не готовы"],
-  ["plugin_state_unavailable", "Состояние плагинов недоступно"],
+  ["plugin_revision_conflict", "Состояние модуля изменилось"],
+  ["plugin_not_installed", "Модуль не зарегистрирован"],
+  ["plugin_not_configured", "Модуль не настроен"],
+  ["plugin_runtime_not_stopped", "Модуль ещё не остановлен"],
+  ["plugin_runtime_not_running", "Модуль не находится в рабочем состоянии"],
+  ["plugin_queue_not_drained", "Очередь модуля ещё не опустела"],
+  ["plugin_active_leases", "У модуля есть активные задания"],
+  ["plugin_runtime_transition_unsupported", "Управление этим модулем пока не поддерживается"],
+  ["plugin_runtime_precondition_failed", "Компоненты модуля не готовы"],
+  ["plugin_state_unavailable", "Состояние модулей недоступно"],
 ])("shows the safe translated server refusal %s", async (code, message) => {
   mocks.list.mockResolvedValue({ items: [item], can_manage: true });
   mocks.change.mockRejectedValue(new ApiResponseError(409, code, "private-marker"));
@@ -163,7 +163,7 @@ it.each([
   await confirmDisable();
   expect((await screen.findByRole("alert")).textContent).toContain(message);
   expect(screen.getByRole("alert").textContent).not.toContain("private-marker");
-  expect(screen.queryByText("Плагин выключен")).toBeNull();
+  expect(screen.queryByText("Модуль выключен")).toBeNull();
 });
 
 it("keeps unknown server details out of the fallback error", async () => {

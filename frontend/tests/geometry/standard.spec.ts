@@ -501,6 +501,10 @@ for (const screen of screens) {
       const first = list.locator(rows).first();
       const title = 'Изменены настройки учётной записи';
       await first.getByRole('link', { name: new RegExp(`^${title}`) }).first().click();
+      const preview = page.getByRole('dialog', { name: title, exact: true });
+      const fullPage = preview.getByRole('link', { name: 'Полная страница проблемы →' });
+      await expect(fullPage).toBeInViewport({ ratio: 1 });
+      await fullPage.click();
       const detail = page.locator('main');
       await expect(detail.getByRole('heading', { name: title, level: 1 })).toBeInViewport({ ratio: 1 });
       await expect(detail.getByRole('button', { name: 'Неудачный вход · 4625', exact: true })).toBeVisible();
@@ -565,7 +569,16 @@ for (const width of [1920, 2560]) {
     const main = page.locator('main');
     const queueRows = main.getByRole('table').first().locator('tbody > tr');
     const finding = (index: number) => queueRows.nth(index).getByRole('link', { name: /Изменены настройки учётной записи/ });
-    await finding(0).press('Enter');
+    const openProblem = async (index: number) => {
+      await finding(index).press('Enter');
+      const preview = page.getByRole('dialog', { name: 'Изменены настройки учётной записи', exact: true });
+      const fullPage = preview.getByRole('link', { name: 'Полная страница проблемы →' });
+      await expect(fullPage).toBeInViewport({ ratio: 1 });
+      await fullPage.press('Enter');
+      await expect(page).toHaveURL(url => url.searchParams.get('problem') === String(index + 1)
+        && url.searchParams.get('domain') === '1');
+    };
+    await openProblem(0);
 
     await expect(main.getByRole('heading', { name: 'Изменены настройки учётной записи', level: 1 })).toBeInViewport({ ratio: 1 });
     const close = main.getByRole('button', { name: 'Закрыть карточку' });
@@ -620,7 +633,7 @@ for (const width of [1920, 2560]) {
     await expect(close).toBeFocused();
     await page.keyboard.press('Enter');
     await expect(finding(0)).toBeFocused();
-    await finding(1).press('Enter');
+    await openProblem(1);
     await expect(eventButtons).toHaveCount(1);
     await expect(journal).toBeInViewport({ ratio: 1 });
     await expect(close).toBeFocused();

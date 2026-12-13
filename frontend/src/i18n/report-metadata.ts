@@ -92,6 +92,10 @@ function filterOptions(report: string, values: ReportDefinitionDto["filter_optio
 function localizeReportDefinitionText(value: ReportDefinitionDto): ReportDefinitionDto {
   if (value.key === "security.problems" && "presentation_messages" in value) return resolvePresentation(value);
   if (CODED_REPORTS.has(value.key) && "presentation_messages" in value) value = resolvePresentation(value);
+  if (value.key === "ad.users.v2" && getLocale() === "ru") {
+    return { ...value, views: value.views.map((view) => view.key === "all"
+      ? { ...view, title: t("reports.v2.ad.users.v2.views.all.title") } : view) };
+  }
   if (getLocale() !== "en") return value;
   const report = value.key;
   return { ...value, title: reportMetadataText(report, "title", value.title), description: reportMetadataText(report, "description", value.description),
