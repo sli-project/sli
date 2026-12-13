@@ -857,7 +857,7 @@ public sealed class PolicyCycleTests : IDisposable
     [InlineData(true)]
     [InlineData(null)]
     [InlineData(false)]
-    public async Task FileAuditModuleRefusalRequiresPolicyConfirmationToDiscardTheQueue(bool? enabled)
+    public async Task FileAuditModuleRefusalPreservesSignedQueueAcrossRestart(bool? enabled)
     {
         var assignment = new JsonObject
         {
@@ -895,20 +895,15 @@ public sealed class PolicyCycleTests : IDisposable
         {
             Assert.False(refused.CollectionActive);
             Assert.Equal(0, refused.Captured);
-            Assert.Equal(0, refused.Pending);
-            _runtime!.Dispose(); _runtime = null;
-            using var queue = Helpers.Queue(path);
-            var resumed = queue.Capture(signer, Helpers.AgentId, Helpers.Sample("5408", "5409", FileAuditModule.ModuleId), Helpers.Now);
-            Assert.Equal(5409L, resumed.Envelope.Sequence);
-            Assert.Equal("gap", resumed.Envelope.ContinuityState);
-            return;
+            Assert.False(refused.DeliveryFailed);
         }
-
-        Assert.True(refused.DeliveryFailed);
+        else Assert.True(refused.DeliveryFailed);
         Assert.Equal(8, refused.Pending);
         _runtime!.Dispose(); _runtime = null;
         _requests.Clear();
         _moduleDisabled = false;
+        assignment["enabled"] = true;
+        _assignment["collection_policy"]!["state"] = "drain";
         _assignment["assigned_modules"] = new JsonArray(assignment.DeepClone());
         var recovered = await Runtime().RunCycleAsync(CancellationToken.None);
         Assert.False(recovered.DeliveryFailed);
