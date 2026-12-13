@@ -12,7 +12,7 @@ import { РЕЖИМЫ_СУЩНОСТЕЙ, параметрыРежима, под
 import { отказЗапроса } from "./event-presentation";
 import { statusLabel } from "./status-labels";
 import { objectTypeLabel } from "./report-labels";
-import { globalSearchTarget, navigationRedirect } from "./navigation";
+import { navigationRedirect, objectSearchPath } from "./navigation";
 import { TechnicalKey } from "./technical-key";
 
 type Source = "entities" | "registry";
@@ -132,7 +132,7 @@ export function ObjectsPage() {
     if (nextQ) target.q = nextQ;
     if (nextSource === "registry") { target.source = "registry"; if (nextType) target.type = nextType; }
     else if (nextMode !== "участники") target.mode = MODE_KEYS[nextMode];
-    void navigate({ to: globalSearchTarget("").to, search: target as never, replace: true });
+    void navigate({ to: objectSearchPath, search: target as never, replace: true });
   };
 
   const fields = useMemo<FilterField[]>(() => [

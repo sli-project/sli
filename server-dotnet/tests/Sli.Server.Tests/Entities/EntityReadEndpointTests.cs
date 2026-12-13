@@ -168,6 +168,26 @@ public sealed class EntityReadEndpointTests
         Assert.Empty(card["events"]!.AsArray());
         Assert.Equal(3, store.Reads.Count);
     }
+
+    [Fact]
+    public async Task Directory_user_search_excludes_machine_accounts_by_display_name_and_natural_key()
+    {
+        var store = new Store { SearchRows = Rows("""
+            [
+              {"id":1,"object_type":"ad_user","domain_id":1,"display_name":"alice","natural_key":"alice@example.test"},
+              {"id":2,"object_type":"ad_user","domain_id":1,"display_name":"","natural_key":"SLIQA-DC01$@SLI-CLEAN.TEST"},
+              {"id":3,"object_type":"ad_user","domain_id":1,"display_name":"SLIQA-DC01$","natural_key":"sid:1:S-1-5-21-1-1000"},
+              {"id":4,"object_type":"ad_user","domain_id":1,"display_name":null,"natural_key":"CORP\\DC02$"},
+              {"id":5,"object_type":"ad_user","domain_id":1,"display_name":"cash$operator","natural_key":"cash$operator@example.test"}
+            ]
+            """) };
+        using var host = await Host(store);
+        using var client = host.GetTestClient();
+        var search = JsonNode.Parse(await client.GetStringAsync("/api/v1/objects?type=user&q=sli&search_scope=directory", TestContext.Current.CancellationToken))!;
+        Assert.Equal(new[] { "1", "5" }, search["items"]!.AsArray().Select(item => item!["object_id"]!.ToString()));
+        Assert.Contains(@"coalesce(entity.natural_key,'') !~ '\$(?:@|$)'", store.Reads[0].Sql, StringComparison.Ordinal);
+        Assert.Contains(@"coalesce(entity.display_name,'') !~ '\$(?:@|$)'", store.Reads[0].Sql, StringComparison.Ordinal);
+    }
     // Parity vectors from tests/access/test_object_ad_relations_v4.py, at the SQL-store boundary.
     static JsonObject AdRelation(string section, int groupId, string name) => new()
     {

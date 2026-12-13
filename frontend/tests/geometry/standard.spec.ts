@@ -570,13 +570,13 @@ for (const width of [1920, 2560]) {
     await expect(main.getByRole('heading', { name: 'Изменены настройки учётной записи', level: 1 })).toBeInViewport({ ratio: 1 });
     const close = main.getByRole('button', { name: 'Закрыть карточку' });
     const next = main.getByRole('button', { name: 'Следующая проблема' });
-    const state = main.getByRole('button', { name: 'Изменить состояние', exact: true });
     const defer = main.getByRole('button', { name: 'Отложить…', exact: true });
+    const state = main.getByRole('button', { name: /Состояние$/ });
     const eventButtons = main.getByRole('button', { name: 'Неудачный вход · 4625', exact: true });
     await expect(eventButtons).toHaveCount(25);
     const journal = main.getByRole('link', { name: 'Открыть в журнале' });
     await expect(journal).toHaveAttribute('href', '/app/report/events.journal?finding=1&domain=1&hide_open_problem_evidence=off');
-    const actions = [close, next, journal, state, defer];
+    const actions = [close, next, journal, defer, state];
     for (const action of actions) await expect(action).toBeInViewport({ ratio: 1 });
     const measurements = {
       width, height: 1080,

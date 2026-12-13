@@ -113,7 +113,12 @@ public sealed partial class ProblemRepository
     public async Task<JsonObject> ResponsiblesAsync(CancellationToken ct)
     {
         await using var db = await connections.OpenAsync(ct); await using var tx = await db.BeginTransactionAsync(ct);
-        var rows = await Rows(tx, "select id,username from auth_users where is_active=true order by lower(username),id limit 500", null, ct);
+        var rows = await Rows(tx, """
+            select u.id,u.username from auth_users u
+            where u.is_active and not u.is_service and u.role in ('admin','operator')
+              and not exists (select 1 from auth_api_keys k where k.report_subject_id=u.id)
+            order by lower(u.username),u.id limit 500
+            """, null, ct);
         await tx.CommitAsync(ct); return new() { ["items"] = rows };
     }
     public async Task<JsonObject> RiskAuditAsync(long id, long? before, CancellationToken ct)

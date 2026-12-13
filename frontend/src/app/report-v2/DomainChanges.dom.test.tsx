@@ -334,3 +334,28 @@ it("localizes audit deltas and directory attributes and opens the lockout's acco
   expect(within(await screen.findByRole("complementary", { name: "Включение учётной записи" }))
     .getByText("Проверьте, что включение учётной записи example.user было согласовано.")).toBeTruthy();
 });
+
+it("omits stray timezone badge, applies period presets immediately, and keeps Details unpressed without selection", async () => {
+  const requests = openReport();
+  await screen.findByRole("table", { name: "Domain changes" });
+  expect(screen.queryByText(/^UTC[+-]\d/)).toBeNull();
+
+  const detailsButton = screen.getByRole("button", { name: "Details" });
+  expect(detailsButton.getAttribute("aria-pressed")).toBe("false");
+  expect((detailsButton as HTMLButtonElement).disabled).toBe(true);
+
+  const countBeforePreset = requests.length;
+  fireEvent.click(screen.getByLabelText(/^Period ·/));
+  fireEvent.click(screen.getByRole("radio", { name: "24 hours" }));
+  await waitFor(() => expect(requests.length).toBeGreaterThan(countBeforePreset));
+
+  const row = (await screen.findByText(/Password reset attempt/)).closest("tr")!;
+  fireEvent.click(row);
+  const activeDetailsButton = screen.getByRole("button", { name: "Details" });
+  expect(activeDetailsButton.getAttribute("aria-pressed")).toBe("true");
+  expect((activeDetailsButton as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(activeDetailsButton);
+  const closedDetailsButton = screen.getByRole("button", { name: "Details" });
+  expect(closedDetailsButton.getAttribute("aria-pressed")).toBe("false");
+  expect(screen.queryByRole("complementary", { name: "Password reset attempt" })).toBeNull();
+});

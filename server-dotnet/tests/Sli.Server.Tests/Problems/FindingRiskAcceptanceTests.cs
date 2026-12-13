@@ -179,7 +179,11 @@ public sealed class FindingRiskAcceptanceTests
 
         var responsibles = (await repository.ResponsiblesAsync(ct))["items"]!.AsArray();
         Assert.Contains(responsibles, r => Id(r!) == 12 && r!["username"]!.GetValue<string>() == "fixture-owner");
+        Assert.Contains(responsibles, r => Id(r!) == 14 && r!["username"]!.GetValue<string>() == "fixture-admin");
         Assert.DoesNotContain(responsibles, r => Id(r!) == 13);
+        Assert.DoesNotContain(responsibles, r => Id(r!) == 15);
+        Assert.DoesNotContain(responsibles, r => Id(r!) == 16);
+        Assert.DoesNotContain(responsibles, r => Id(r!) == 17);
         Assert.All(responsibles, r => Assert.Equal(new[] { "id", "username" }, r!.AsObject().Select(p => p.Key).Order().ToArray()));
 
         await repository.RiskAsync(7, input, ct);
@@ -229,8 +233,15 @@ public sealed class FindingRiskAcceptanceTests
     }
 
     static Task Seed(NpgsqlConnection db, CancellationToken ct) => PostCollectionPostgres.Sql(db, """
-        insert into auth_users(id,username,password_hash,role,is_active) values
-            (12,'fixture-owner','synthetic-unusable-hash','viewer',true),(13,'fixture-inactive','synthetic-unusable-hash','viewer',false);
+        insert into auth_users(id,username,password_hash,role,is_active,is_service) values
+            (12,'fixture-owner','synthetic-unusable-hash','operator',true,false),
+            (13,'fixture-inactive','synthetic-unusable-hash','operator',false,false),
+            (14,'fixture-admin','synthetic-unusable-hash','admin',true,false),
+            (15,'fixture-viewer','synthetic-unusable-hash','viewer',true,false),
+            (16,'fixture-service','synthetic-unusable-hash','operator',true,true),
+            (17,'fixture-apikey','synthetic-unusable-hash','operator',true,false);
+        insert into auth_api_keys(key_hash,key_prefix,label,role,is_active,report_subject_id)
+            values('fixture-key-hash-responsibles','fk_resp','Fixture API key','operator',true,17);
         insert into semantic_risk_policies(policy_id,policy_version,source_kind,lifecycle_status,definition_json,definition_sha256)
             values('synthetic-risk',1,'control_health','disabled','{}',sha256('{}'::bytea));
         insert into semantic_control_health_observations(observation_id,observation_key,control_id,partition_key,coverage_status,reason,observed_at_utc,source_reference)

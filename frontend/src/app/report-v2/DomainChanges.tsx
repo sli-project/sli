@@ -3,11 +3,11 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import {
-  Badge, Button, Checkbox, DataTable, DetailDrawer, FactList, ReportLayout, Select, SeverityBadge, TabList, TabPanel, Tabs,
+  Button, Checkbox, DataTable, DetailDrawer, FactList, ReportLayout, Select, SeverityBadge, TabList, TabPanel, Tabs,
   periodBounds, type FilterValues, type PeriodValue, type TableColumn,
 } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
-import { browserTimeZone, formatClockWithOffset, formatDateTime, isValidTimeZone, localDateTimeToUtc } from "../../shared/date-time";
+import { browserTimeZone, formatDateTime, isValidTimeZone, localDateTimeToUtc } from "../../shared/date-time";
 import { formatNumber } from "../../shared/format";
 import { useTimeZone } from "../../shared/time-zone";
 import { preserveNavigationView } from "../navigation";
@@ -516,12 +516,11 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
   const installAgent = collection.length > 0 && collection.every(({ agent_present }) => agent_present === false);
   const controllers = collection.flatMap(({ controllers }) => controllers);
   const exportHref = `/api/v2/reports/${encodeURIComponent(definition.key)}/export.csv?${query}`;
-  const when = page?.window.to_utc_exclusive ?? bounds?.to;
-  const zone = formatClockWithOffset(when && Number.isFinite(Date.parse(when)) ? new Date(when) : anchor, timeZone).zone;
   const detailParams = new URLSearchParams(query);
   if (page?.window.from_utc) detailParams.set("from", page.window.from_utc);
   if (page?.window.to_utc_exclusive) detailParams.set("to", page.window.to_utc_exclusive);
-  const chosen = details && selection ? <ChangeDetails key={selection.id} change={selection} query={detailParams.toString()}
+  const detailsOpen = Boolean(details && selection);
+  const chosen = detailsOpen && selection ? <ChangeDetails key={selection.id} change={selection} query={detailParams.toString()}
     timeZone={timeZone} problemHref={problemHref(selection)} close={() => setSelection(null)} pivot={pivot}/> : null;
   const submitSearch = (event: FormEvent) => {
     event.preventDefault();
@@ -543,7 +542,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
     <ReportLayout title={title} tabbed={counts?.all !== 0} state={state}
       controls={{
         onRefresh: refresh, refreshing: data.isFetching,
-        period: { value: period, precision: "datetime-local", applyPresets: false, showSelection: true, strictRange: true, showPrevious: false,
+        period: { value: period, precision: "datetime-local", applyPresets: true, showSelection: true, strictRange: true, showPrevious: false,
           presets: workspacePeriodPresets,
           onChange: (next) => {
             if (next.preset === "custom" && (!localDateTimeToUtc(next.from!, timeZone) || !localDateTimeToUtc(next.to!, timeZone))) return;
@@ -566,7 +565,6 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
         : <></>} busy={data.isFetching && !data.isPending}
       actions={definition.export ? <a className="sli-ds-button" href={exportHref} download>{labels("export_csv")}</a> : null}
       filters={<div className="sli-ds-filters" data-layout="inline"><div className="sli-ds-filters__fields">
-        <Badge>{zone}</Badge>
         <form className="sli-ds-field" onSubmit={submitSearch}>
           <label className="sli-ds-sr-only" htmlFor="domain-changes-search">{labels("search")}</label>
           <input id="domain-changes-search" type="search" maxLength={256} value={search} placeholder={labels("search")} onChange={(event) => {
@@ -602,8 +600,8 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
           sort={{ field: "time", direction: values.changes_order === "asc" ? "asc" : "desc" }}
           onSort={() => set({ ...values, changes_order: values.changes_order === "asc" ? "desc" : "asc" })}
           onRowClick={(row) => { if (row.count > 1) setExpanded(expanded === row.id ? "" : row.id); else select(row); }}
-          selectedKey={details ? selection?.id : null} total={count}
-          toolbarEnd={<Button aria-pressed={details} onClick={() => setDetails(!details)}>{labels("details")}</Button>}
+          selectedKey={detailsOpen ? selection?.id : null} total={count}
+          toolbarEnd={<Button aria-pressed={detailsOpen} disabled={!selection} onClick={() => setDetails(!details)}>{labels("details")}</Button>}
           pageSize={{ value: limit, options: pageSizes, onChange: (size) => {
             setLimit(size); setSelection(null); setExpanded(""); setPosition({ query: "", page: 0 });
           }}}
