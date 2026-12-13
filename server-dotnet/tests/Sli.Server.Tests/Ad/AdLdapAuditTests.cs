@@ -61,6 +61,8 @@ public sealed class AdLdapAuditTests
             fields, export ? new HashSet<string> { "view", "export" } : new HashSet<string> { "view" }, 1, 1);
         var serverGrant = domainGrant with { Scope = JsonSerializer.SerializeToElement(new { kind = "server", ids = new[] { server } }) };
         var capabilities = new HashSet<string> { "field.identity_basic", "field.security" };
+        if (ip) capabilities.Add("field.technical");
+        if (export) capabilities.Add("reports.export");
         if (manage) capabilities.Add("access.manage");
         var caps = new CapabilityDecisionSet(false, capabilities,
             new HashSet<string> { "events.view" },
@@ -69,6 +71,18 @@ public sealed class AdLdapAuditTests
         return new("fixture", caps, [
             new("ad.state", true, [domainGrant]), new("events.explorer", events, [serverGrant]),
         ]);
+    }
+
+    internal static AccessDecision ScopedCapability(AccessDecision access, string capability, string effect, object scope)
+    {
+        var current = access.Capabilities;
+        var capabilities = current.Capabilities.ToHashSet(StringComparer.Ordinal);
+        if (effect == "allow") capabilities.Remove(capability); // Leave only the narrower allow.
+        return access with { Capabilities = current with {
+            Capabilities = capabilities,
+            ResourceCapabilities = current.ResourceCapabilities.Append(capability).ToHashSet(StringComparer.Ordinal),
+            Policies = [.. current.Policies, new(capability, effect, true, false, JsonSerializer.SerializeToElement(scope))],
+        } };
     }
 
     [Fact]
@@ -107,6 +121,7 @@ public sealed class AdLdapAuditTests
         var scoped = await Read(Access(first.Server, true, true));
         var items = Items(scoped);
         Assert.Equal("partial", scoped.Text("state"));
+        Assert.True(scoped["coverage"]!["scope_limited"]!.GetValue<bool>());
         Assert.Equal("not_assigned", Source(scoped).Text("state"));
         Assert.Equal(4, items.Length);
         Assert.Contains(items, row => row.Text("observation") == "cleartext_simple" && row.Text("client_ip") == "192.0.2.1");
@@ -169,6 +184,17 @@ public sealed class AdLdapAuditTests
         var restricted = await Read(Access(first.Server, true, false));
         Assert.Empty(restricted["coverage"]!["ldap_sources"]!.AsArray());
         Assert.DoesNotContain("binding_off", restricted.ToJsonString());
+        var fullAccess = Access(first.Server, true, true, manage: true);
+        var technicalElsewhere = ScopedCapability(fullAccess, "field.technical", "allow", new { kind = "server", ids = new[] { hidden.Server } });
+        var technicalDenied = ScopedCapability(fullAccess, "field.technical", "deny", new { kind = "channel", values = new[] { DcLdapAudit.Channel } });
+        foreach (var projection in new[] { await Read(technicalElsewhere), await Read(technicalDenied) })
+        {
+            Assert.Equal(4, Items(projection).Length);
+            Assert.All(Items(projection), row => Assert.Null(row.Text("client_ip")));
+            Assert.DoesNotContain("192.0.2.1", projection.ToJsonString());
+            Assert.DoesNotContain(first.Agent.ToString(), projection.ToJsonString());
+            Assert.Empty(projection["coverage"]!["ldap_sources"]!.AsArray());
+        }
         await ObserveCurrent(2, enabled: false);
         Assert.Equal("channel_disabled", Source(await Read(Access(first.Server, true, true))).Text("state"));
         await ObserveCurrent(2, stale: true);

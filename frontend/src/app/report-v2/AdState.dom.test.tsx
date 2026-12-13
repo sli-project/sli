@@ -337,6 +337,17 @@ it("names the missing portion of an empty privileged membership period", async (
   expect(screen.queryByRole("table", { name: "Privileged membership" })).toBeNull();
 });
 
+it.each(["replication_events", "ldap_audit", "ntlm_events"])("reports the access limit when %s has no visible observations", async tab => {
+  window.history.replaceState(null, "", `/app/report/ad.infrastructure?domain=2&tab=${tab}`);
+  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === tab
+    ? { ...result([], { [tab]: [] }), state: "partial", coverage: { scope_limited: true } }
+    : result(controls));
+  renderReport();
+  expect(await screen.findByText("The report covers sources you can access. Coverage for other sources is undetermined.")).toBeTruthy();
+  expect(screen.queryByText(/No replication events were received|No LDAP observations were received|No NTLM observations for this period/)).toBeNull();
+  expect(screen.queryByRole("table")).toBeNull();
+});
+
 it("shows replication observations separately from current checks and only loads them on demand", async () => {
   setLocale("ru");
   const observations = [

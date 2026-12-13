@@ -103,11 +103,28 @@ public sealed class AdNtlmEventsPostgresTests
         {
             var hidden = await Read(30, access: denied);
             Assert.Empty(Items(hidden));
+            Assert.True(hidden["coverage"]!["scope_limited"]!.GetValue<bool>());
             Assert.Empty(hidden["coverage"]!["ntlm_sources"]!.AsArray());
             Assert.DoesNotContain("example.test", hidden.ToJsonString());
         }
-        Assert.Empty(Items(await Read(30, action: "export")));
-        var csv = await Read(30, action: "export", access: AdLdapAuditTests.Access(dc.Item3, true, true, log, manage: true, export: true));
+        var fullAccess = AdLdapAuditTests.Access(dc.Item3, true, true, log, manage: true, export: true);
+        var otherServer = new { kind = "server", ids = new[] { dc.Item3 + 1 } };
+        var thisChannel = new { kind = "channel", values = new[] { log } };
+        var technicalElsewhere = AdLdapAuditTests.ScopedCapability(fullAccess, "field.technical", "allow", otherServer);
+        var technicalDenied = AdLdapAuditTests.ScopedCapability(fullAccess, "field.technical", "deny", thisChannel);
+        var exportElsewhere = AdLdapAuditTests.ScopedCapability(fullAccess, "reports.export", "allow", otherServer);
+        var exportDenied = AdLdapAuditTests.ScopedCapability(fullAccess, "reports.export", "deny", thisChannel);
+        foreach (var excluded in new[] {
+            await Read(30, access: technicalElsewhere), await Read(30, access: technicalDenied),
+            await Read(30, action: "export"), await Read(30, access: exportElsewhere, action: "export"),
+            await Read(30, access: exportDenied, action: "export")
+        })
+        {
+            Assert.Empty(Items(excluded));
+            Assert.Empty(excluded["coverage"]!["ntlm_sources"]!.AsArray());
+        }
+        Assert.Equal(rows.Length, Items(await Read(30, access: exportDenied)).Length);
+        var csv = await Read(30, action: "export", access: fullAccess);
         Assert.Equal(rows.Length, Items(csv).Length);
         Assert.DoesNotContain(dc.Item1.ToString(), csv.ToJsonString());
         Assert.Equal(9, rows.Length);

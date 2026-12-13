@@ -375,8 +375,10 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
   const collectionTab = active.key === "spn_collisions" || active.key === "semantic" || history;
   const hasCollection = confirmed || (resultState === "partial" || resultState === "stale") &&
     Array.isArray(current.data?.collections?.[active.key]);
+  const eventScopeLimited = eventTab && current.data?.coverage.scope_limited === true;
   const emptyLine = collectionTab && rows.length === 0 && (hasCollection
-    ? copy(ntlm ? "no_ntlm_events" : ldapAudit ? "ldap_empty" : replication ? "no_replication_events" : history ? resultState === "partial" ? "history_incomplete" : "no_changes" : active.key === "spn_collisions" ? "no_collisions" : "no_linked_findings")
+    ? copy(eventScopeLimited ? "event_scope_limited" : ntlm ? "no_ntlm_events" : ldapAudit ? "ldap_empty" : replication ? "no_replication_events"
+      : history ? resultState === "partial" ? "history_incomplete" : "no_changes" : active.key === "spn_collisions" ? "no_collisions" : "no_linked_findings")
     : history && resultState === "not_collected" ? copy("no_recorded_changes") : EMPTY_VALUE);
 
   return <Tabs items={displayViews.map((view) => {
@@ -406,6 +408,7 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
         {(ntlm || ldapAudit) && current.data && <AdAuditCoverage coverage={current.data.coverage}
           ldap={ldapAudit} rows={rows} more={changeHistory.hasNextPage}
           canManage={!access?.preview && Boolean(access?.platform_owner || access?.capabilities.includes("access.manage"))}/>}
+        {rows.length > 0 && eventScopeLimited && <div role="status">{copy("event_scope_limited")}</div>}
         {replication && (rows.length > 0 || current.data?.coverage.policy_incomplete === true) && <div>
           {current.data?.coverage.policy_incomplete === true && <div role="status"><Icon name="warning"/> {copy("replication_incomplete")}</div>}
           {rows.length > 0 && <div>{copy("replication_scope")}</div>}

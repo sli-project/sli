@@ -60,6 +60,22 @@ describe("DC audit plans", () => {
     expect(onSaved).toHaveBeenCalledOnce();
   });
 
+  it("masks a previous GPO status in the preview when the check-in expires", async () => {
+    vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
+    const form = (reportCurrent: boolean) => <AgentAuditPlanControls agent={{ ...agent, audit_plan_ready: reportCurrent }}
+      canManage timeZone="UTC" onSaved={vi.fn()}/>;
+    const { rerender } = render(form(true));
+    fireEvent.click(checkbox("agents.auditPlan.powershell"));
+    fireEvent.click(button("agents.auditPlan.preview"));
+    await screen.findByRole("button", { name: t("agents.auditPlan.apply") });
+    expect(screen.getAllByText(t("agents.auditPlan.managed_by_gpo")).length).toBeGreaterThan(0);
+    rerender(form(false));
+    expect(button("agents.auditPlan.apply")).toHaveProperty("disabled", true);
+    expect(screen.getByText(t("agents.auditPlan.stale"))).toBeTruthy();
+    expect(screen.queryByText(t("agents.auditPlan.managed_by_gpo"))).toBeNull();
+    expect(screen.getAllByText(t("agents.auditPlan.unknown")).length).toBeGreaterThan(0);
+  });
+
   it("keeps operating-system changes, script text and event log consent separate and invalidates an old preview", async () => {
     const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
     render(<AgentAuditPlanControls agent={agent} options={managedOptions} canManage timeZone="UTC" onSaved={vi.fn()}/>);

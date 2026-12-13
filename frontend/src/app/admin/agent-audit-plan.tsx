@@ -40,7 +40,7 @@ function TaskObservations({ tasks, current, timeZone }: { tasks?: DcAuditTaskObs
       {current && typeof check.audit_level === "number" ? <> · {t("agents.auditPlan.ldapLevel", { level: check.audit_level })}</> : null}
       {current && check.confirmed === true && check.state !== "ok" ? <> · {t("agents.auditMatch")}</> : null}
       {current && check.enabled_at ? <> · {t("agents.auditEnabledAt", { time: formatDateTime(check.enabled_at, timeZone, { withYear: false }) })}</> : null}
-      {check.state !== "ok" ? <AuditPurpose check={check}/> : null}
+      {!current || check.state !== "ok" ? <AuditPurpose check={check}/> : null}
     </li>)}</ul>
   </details>)}</div> : null;
 }
@@ -60,10 +60,11 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
   const [error, setError] = useState<MessageKey>();
   const [savedRevision, setSavedRevision] = useState<number>();
   const disabled = agent.status !== "active" || !canManage || busy || pending;
-  const stale = preview !== undefined && preview.input.expected_revision !== agent.policy_revision;
   const settings = new Map(report?.dc_settings?.map(item => [item.name, item]));
   const measured = report?.dc_audit_support === "v1";
   const current = measured && agent.audit_plan_ready === true;
+  const stale = preview !== undefined && (preview.input.expected_revision !== agent.policy_revision || preview.plan.can_apply && !current);
+  const previewObservationCurrent = current && !stale && !preview?.plan.awaiting_current_report && !preview?.plan.requires_agent_update;
   const optionalIssue = (group: string): MessageKey | undefined => {
     const log = optionalLogs[group];
     if (!log) return undefined;
@@ -91,7 +92,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
     { key: "name", label: t("agents.channels"), value: row => row.name, wrap: true },
     { key: "before", label: t("agents.auditPlan.before"), wrap: true, render: row => row.before ? eventIds(row.event_ids_before) : flagLabel(false) },
     { key: "after", label: t("agents.auditPlan.after"), wrap: true, render: row => row.after ? eventIds(row.event_ids_after) : flagLabel(false) },
-    { key: "actual", label: t("agents.auditPlan.actual"), wrap: true, render: row => stateLabel(settings.get(row.name)) },
+    { key: "actual", label: t("agents.auditPlan.actual"), wrap: true, render: row => stateLabel(previewObservationCurrent ? settings.get(row.name) : undefined) },
   ];
 
   function discard() { setPreview(undefined); setError(undefined); }
@@ -207,7 +208,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
       </div>
       <DataTable columns={columns} rows={previewChannels} rowKey={row => row.name}
         caption={t("agents.auditPlan.eventIdsByChannel")} showFooter={false} stickyHeader={false}/>
-      <TaskObservations tasks={preview.plan.tasks} current={current} timeZone={timeZone}/>
+      <TaskObservations tasks={preview.plan.tasks} current={previewObservationCurrent} timeZone={timeZone}/>
       {preview.plan.collection.allow_event_ids_before === null && preview.plan.collection.allow_event_ids_after !== null
         ? <p>{t("agents.auditPlan.explicitIds")}</p> : null}
       {preview.plan.windows.requested ? <>

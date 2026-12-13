@@ -300,10 +300,30 @@ public sealed class AgentDcAuditPlanIntegrationTests
             plan_sha256 = unsupported["plan_sha256"]!.ToString() }, HttpStatusCode.Conflict, "agent_audit_plan_agent_upgrade");
         simulatedWindows.Absent = DcCursor.DnsAudit;
         await CheckInAndReport(optionalLogs: true);
-        var absent = await Send("/audit-plan", new { newLogs.agent_id, newLogs.expected_revision,
-            groups = new[] { "dns_records" }, newLogs.windows }, HttpStatusCode.OK);
+        var dnsRecords = new { newLogs.agent_id, newLogs.expected_revision, groups = new[] { "dns_records" }, newLogs.windows };
+        var absent = await Send("/audit-plan", dnsRecords, HttpStatusCode.OK);
         Assert.True(absent["channel_unavailable"]!.GetValue<bool>());
         Assert.False(absent["can_apply"]!.GetValue<bool>());
+
+        await using (var owner = await fixture.Pg.OpenAsync(ct))
+        await using (var ageReadback = new NpgsqlCommand("""
+            update public.sli_agents set windows_audit =
+                windows_audit || '{"checked_at":"2020-01-01T00:00:00Z","reported_at":"2020-01-01T00:00:00Z"}'::jsonb
+            where id=@id
+            """, owner))
+        {
+            ageReadback.Parameters.AddWithValue("id", agent);
+            Assert.Equal(1, await ageReadback.ExecuteNonQueryAsync(ct));
+        }
+        var staleWindows = await Send("/audit-plan", dnsRecords, HttpStatusCode.OK);
+        Assert.False(staleWindows["can_apply"]!.GetValue<bool>());
+        Assert.True(staleWindows["awaiting_current_report"]!.GetValue<bool>());
+        Assert.Null(staleWindows["channel_unavailable"]);
+        Assert.All(Assert.Single(staleWindows["tasks"]!.AsArray())!["checks"]!.AsArray(),
+            check => Assert.Equal("unknown", check!["state"]!.ToString()));
+        await Send("/audit-plan/apply", new { dnsRecords.agent_id, dnsRecords.expected_revision, dnsRecords.groups, dnsRecords.windows,
+            plan_sha256 = staleWindows["plan_sha256"]!.ToString() }, HttpStatusCode.Conflict, "agent_audit_plan_agent_check_pending");
+        await CheckInAndReport(optionalLogs: true);
         var ready = await Send("/audit-plan", newLogs, HttpStatusCode.OK);
         Assert.True(ready["can_apply"]!.GetValue<bool>());
         await Send("/audit-plan/apply", new { newLogs.agent_id, newLogs.expected_revision, newLogs.groups, newLogs.windows,

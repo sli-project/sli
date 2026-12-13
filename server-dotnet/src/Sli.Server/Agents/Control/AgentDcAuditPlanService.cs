@@ -49,28 +49,30 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         supported &= !ldap || agent["rights_probe"]?["dc_ldap_audit_client_v1"]?.GetValue<bool>() == true;
         supported &= !requested.Contains(DcKerberosCertificateAudit.Group)
             || agent["rights_probe"]?[DcKerberosCertificateAudit.CapabilityKey]?.GetValue<bool>() == true;
-        bool ready = supported && HasCurrentObservation(report, expected, agent["applied_policy_revision"]?.GetValue<long>(),
+        bool current = HasCurrentObservation(report, expected, agent["applied_policy_revision"]?.GetValue<long>(),
             agent["collection_policy"]?["interval_seconds"]?.GetValue<int>() ?? 60, AgentControlJson.Now())
             && (!ldap || report?[DcLdapAudit.ReportKey] is JsonObject);
         var optional = DcAuditPlan.Channels(requested).Where(DcCursor.Optional).ToArray();
         var revoking = RevokedOptionalLogs(control, body.GetProperty("windows"));
-        bool unavailable = false;
         if (optional.Length != 0)
-        {
             supported &= SupportsOptionalLogs(agent)
                 && (!optional.Contains(DcCursor.Ntlm) || SupportsNtlm(agent));
+        current &= supported;
+        bool unavailable = false;
+        if (current && optional.Length != 0)
+        {
             var observations = (report?["dc_settings"] as JsonArray ?? []).OfType<JsonObject>();
             unavailable = optional.Any(name => !revoking.Contains(name) && !observations.Any(row => row["name"]?.ToString() == name
                 && row["state"]?.ToString() is "ok" or "missing" or "restored" && row["enabled"] is not null));
-            ready &= supported && !unavailable;
         }
+        bool ready = current && !unavailable;
         if (apply && !supported) throw new AgentControlException("agent_audit_plan_agent_upgrade", 409);
         if (apply && unavailable) throw new AgentControlException("agent_audit_channel_unavailable", 409);
         if (apply && !ready) throw new AgentControlException("agent_audit_plan_agent_check_pending", 409);
         var change = Plan(config, control, body.GetProperty("groups"), body.GetProperty("windows"));
         var plannedPolicy = control.DeepClone().AsObject();
         foreach (var (key, value) in change.Policy) plannedPolicy[key] = value?.DeepClone();
-        var tasks = ObserveTasks(change.Groups, report, plannedPolicy);
+        var tasks = ObserveTasks(change.Groups, current ? report : null, plannedPolicy);
         var definition = new JsonObject
         {
             ["agent_id"] = id.ToString("D"), ["policy_revision"] = expected,

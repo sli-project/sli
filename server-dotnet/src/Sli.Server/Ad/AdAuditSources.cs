@@ -7,7 +7,7 @@ using static Sli.Server.Ad.AdJson;
 
 namespace Sli.Server.Ad;
 
-internal sealed record AdAuditSources(long[] Allowed, long[] Named, long[] Technical, long[] Active, bool Manage)
+internal sealed record AdAuditSources(long[] Allowed, long[] Named, long[] Technical, long[] Active, bool Manage, bool Limited)
 {
     // A report grant at the domain level is insufficient to read events from a DC.
     private static bool CanRead(AccessDecision access, string channel, string action, long domain, long server, params string[] optionalFields)
@@ -18,8 +18,8 @@ internal sealed record AdAuditSources(long[] Allowed, long[] Named, long[] Techn
         return ResourceAccessDecisions.ReportAction(access, "ad.state", action, scope, fields).Allowed
             && ResourceAccessDecisions.ReportAction(access, "events.explorer", action, scope, fields).Allowed
             && access.Capabilities.DecideForResourceGroups("events.view", scope).Allowed
-            && access.Capabilities.DecideForResourceGroups("field.security", scope).Allowed
-            && (!fields.Contains("identity_basic") || access.Capabilities.DecideForResourceGroups("field.identity_basic", scope).Allowed);
+            && fields.All(field => access.Capabilities.DecideForResourceGroups("field." + field, scope).Allowed)
+            && (action != "export" || access.Capabilities.DecideForResourceGroups("reports.export", scope).Allowed);
     }
 
     internal static async Task<AdAuditSources> ResolveAsync(NpgsqlConnection db, AdV2Request request, string channel, CancellationToken ct)
@@ -28,16 +28,18 @@ internal sealed record AdAuditSources(long[] Allowed, long[] Named, long[] Techn
         string action = request.Action == "export" ? "export" : "view";
         bool AllowedFor(JsonObject server, params string[] fields) =>
             CanRead(access, channel, action, server.Int("domain_id"), server.Int("server_id"), fields);
-        var servers = (await AdJson.ReadAsync(db, """
+        var candidates = await AdJson.ReadAsync(db, """
             select id as server_id, domain_id, is_active from servers
             where role='domain_controller' and domain_id=any($1) order by id
-            """, ct, request.Domains)).Where(server => channel == DcCursor.Ntlm
+            """, ct, request.Domains);
+        var servers = candidates.Where(server => channel == DcCursor.Ntlm
                 ? AllowedFor(server, "identity_basic", "technical") : AllowedFor(server)).ToArray();
         var allowed = servers.Select(server => server.Int("server_id")).ToArray();
         var named = servers.Where(server => AllowedFor(server, "identity_basic")).Select(server => server.Int("server_id")).ToArray();
         var technical = servers.Where(server => AllowedFor(server, "technical")).Select(server => server.Int("server_id")).ToArray();
         var active = servers.Where(server => server["is_active"]?.GetValue<bool>() == true).Select(server => server.Int("server_id")).ToArray();
-        return new(allowed, named, technical, active, action == "view" && access.Capabilities.Decide("access.manage").Allowed);
+        return new(allowed, named, technical, active, action == "view" && access.Capabilities.Decide("access.manage").Allowed,
+            allowed.Length != candidates.Count);
     }
 
     internal async Task<JsonObject> CoverageAsync(NpgsqlConnection db, bool ldap, CancellationToken ct)
@@ -103,7 +105,7 @@ internal sealed record AdAuditSources(long[] Allowed, long[] Named, long[] Techn
         // Only controllers with both field grants can expose current Windows diagnostics.
         // Policy prerequisites and historical observations are independent.
         var disclosed = states.Where(row => row.controller is not null).ToArray();
-        var coverage = Obj(new { policy_incomplete = states.Length == 0 || disclosed.Length != states.Length
+        var coverage = Obj(new { scope_limited = Limited, policy_incomplete = states.Length == 0 || disclosed.Length != states.Length
             || states.Any(row => row.state != "observed") });
         var key = ldap ? "ldap_sources" : "ntlm_sources";
         coverage[key] = Array(disclosed.Take(100));

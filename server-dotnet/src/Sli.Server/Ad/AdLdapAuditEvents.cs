@@ -48,8 +48,8 @@ internal static class AdLdapAuditEvents
         var coverage = await sources.CoverageAsync(db, ldap: true, ct);
         var more = rows.Count > request.Limit;
         if (more) rows.RemoveAt(request.Limit);
-        var result = AdV2Store.Result(request.Key, coverage["policy_incomplete"]?.GetValue<bool>() == true ? "partial"
-            : rows.Count > 0 ? "ok" : "empty", coverage: coverage);
+        bool partial = coverage["policy_incomplete"]?.GetValue<bool>() == true || rows.Count == 0 && sources.Limited;
+        var result = AdV2Store.Result(request.Key, partial ? "partial" : rows.Count > 0 ? "ok" : "empty", coverage: coverage);
         result["collections"]!["ldap_audit"] = Array(rows);
         result["has_more"] = more;
         result["next_cursor"] = more ? (offset + rows.Count).ToString(CultureInfo.InvariantCulture) : null;
