@@ -81,6 +81,7 @@ export type AgentItem = {
     reason: "agent_removal_requires_admin" | "agent_removal_unmanaged" | "agent_removal_cleanup_failed" | null;
     connection: "online" | "offline" | "never_seen"; requested_at: string; reported_at: string | null } | null;
   id: string; host_id: string; status: "active" | "disabled" | "replaced"; last_seen: string | null;
+  last_packet_at?: string | null;
   machine_role?: AgentMachineRole | null;
   windows_product_type?: "WinNT" | "ServerNT" | "LanmanNT" | null;
   certificate_reissue_required?: boolean; server_id?: number | null; agent_version?: string | null; replacement_version?: string | null; replaced_by?: string | null;

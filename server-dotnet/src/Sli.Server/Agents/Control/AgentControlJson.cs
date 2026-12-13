@@ -31,7 +31,7 @@ internal static class AgentControlJson
     internal static JsonObject Row(string json)
     {
         var row = JsonNode.Parse(json)!.AsObject();
-        foreach (string key in new[] { "created_at", "expires_at", "used_at", "revoked_at", "last_seen", "not_after", "requested_at", "reported_at", "occurred_at" })
+        foreach (string key in new[] { "created_at", "expires_at", "used_at", "revoked_at", "last_seen", "last_packet_at", "not_after", "requested_at", "reported_at", "occurred_at" })
             if (row[key] is JsonValue value && value.TryGetValue<string>(out var text)) row[key] = Stamp(DateTimeOffset.Parse(text, CultureInfo.InvariantCulture));
         return row;
     }

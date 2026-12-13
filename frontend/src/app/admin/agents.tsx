@@ -281,6 +281,10 @@ function AgentsContent() {
       const time = "reason" in row ? row.occurred_at : row.last_seen;
       return <span title={date(time)}>{formatDateTime(time, timeZone, { withYear: false })}</span>;
     } },
+    { key: "last_packet_at", label: t("systemStatus.lastData"), kind: "datetime", render: (row) =>
+      "reason" in row ? EMPTY_VALUE : <span title={date(row.last_packet_at)}>
+        {formatDateTime(row.last_packet_at, timeZone, { withYear: false })}
+      </span> },
     { key: "windows_audit", label: t("agents.windowsAudit"), render: (agent) => {
       if ("reason" in agent) return EMPTY_VALUE;
       if (isApplyingCollectionPolicy(agent)) return t("agents.collectionApplying");
@@ -353,6 +357,7 @@ function AgentsContent() {
           { label: t("agents.version"), value: selected.agent_version || EMPTY_VALUE },
           ...(selected.update ? [{ label: t("agents.updateState"), value: agentUpdateState(selected.update) }] : []),
           { label: t("agents.lastData"), value: selected.last_seen ? date(selected.last_seen) : t("agents.notConnected") },
+          { label: t("systemStatus.lastData"), value: date(selected.last_packet_at) },
           ...selected.assigned_modules.flatMap((module) => typeof module !== "string" && module.enabled && module.error_code === "agent_module_unsupported"
             ? [{ label: agentModuleName(module.module_id), value: t("agents.moduleUnsupported") }] : []),
           { label: t("agents.computerRole"), value: selected.windows_product_type ? roleLabel(selected) :

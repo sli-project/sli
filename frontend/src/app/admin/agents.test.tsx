@@ -96,6 +96,20 @@ it("denies before loading inventory without owner or access.manage", () => {
   expect(screen.queryByRole("button", { name: t("agents.addComputer") })).toBeNull();
 });
 
+it.each(["2026-11-20T00:00:00Z", null])("shows packet arrival as the last data in the list and card (%s)", async (last_packet_at) => {
+  const last_seen = "2026-11-21T12:00:00Z";
+  state.list.mockResolvedValue({ items: [{ ...agent, last_seen, last_packet_at }] });
+  mount();
+  const header = await screen.findByRole("columnheader", { name: t("systemStatus.lastData") });
+  const row = (await screen.findByText("fixture-host")).closest("tr")!;
+  expect(within(row).getAllByRole("cell")[(header as HTMLTableCellElement).cellIndex].textContent)
+    .toBe(formatDateTime(last_packet_at, "UTC", { withYear: false }));
+
+  const dialog = within(await openCard());
+  expect(dialog.getByText(t("systemStatus.lastData")).nextElementSibling?.textContent).toBe(formatDateTime(last_packet_at, "UTC"));
+  expect(dialog.getByText(t("agents.lastData")).nextElementSibling?.textContent).toBe(formatDateTime(last_seen, "UTC"));
+});
+
 it("links a connected workstation with no assigned collection to its plugin", async () => {
   state.list.mockResolvedValue({ items: [{ ...agent, machine_role: "workstation",
     last_seen: new Date().toISOString(), assigned_modules: [] }] });
