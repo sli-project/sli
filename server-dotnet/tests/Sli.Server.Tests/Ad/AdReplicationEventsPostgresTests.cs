@@ -17,7 +17,7 @@ public sealed class AdReplicationEventsPostgresTests
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct);
+        await fixture.StartAsync(ct, throughVersion: 588);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var dc = (Guid.NewGuid(), Guid.NewGuid(), 900001L, 1L);
         await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, dc.Item1, dc.Item2, dc.Item3, dc.Item4,

@@ -72,6 +72,7 @@ public sealed class ShortEventAdmissionPostgresTests
                 : channel == "DFS Replication" ? "DFSR"
                 : channel == "Directory Service" ? "Microsoft-Windows-ActiveDirectory_DomainService"
                 : kind is 104 or 1102 or 1104 or 1108 ? "Microsoft-Windows-Eventlog"
+                : channel == "System" && kind == 1058 ? "Microsoft-Windows-GroupPolicy"
                 : channel=="System" ? "Service Control Manager" : "Microsoft-Windows-Security-Auditing";
             string fields = powershell ? "<Data Name='ScriptBlockText'>vssadmin delete shadows /all /quiet</Data>"
                 : "<Data Name='TargetUserSid'>S-1-5-21-100000001-200000002-300000003-1001</Data><Data Name='TargetUserName'>synthetic-user</Data><Data Name='TargetDomainName'>example.test</Data><Data Name='LogonType'>3</Data><Data Name='IpAddress'>192.0.2.1</Data>";
@@ -135,7 +136,11 @@ public sealed class ShortEventAdmissionPostgresTests
                 ["digest"] = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(SourceJson.SerializeSorted(native)))),
                 ["allocated"] = allocatedAt is null ? null : JsonValue.Create(allocatedAt[result.Count]),
             });
-            result.Add(ShortEventRow.Create(id,domain,native,Direct4624Projection.Create(native),server)! with { PacketId=packet,PacketOrdinal=result.Count });
+            var projection = Direct4624Projection.Create(native);
+            var row = ShortEventRow.Create(id, domain, native, projection, server)
+                ?? throw new InvalidOperationException(
+                    $"Synthetic event has no retained short row: {projection.Channel} / {projection.Provider} / {projection.EventKind}.");
+            result.Add(row with { PacketId=packet,PacketOrdinal=result.Count });
         }
         await using (var identity = new NpgsqlCommand("""
             with source as materialized (
