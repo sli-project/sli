@@ -658,7 +658,19 @@ public sealed partial class ProblemRepository
             var detectionIds = rows.OfType<JsonObject>().Where(r => HasDetectionFacts(ProblemJson.Text(r["rule_code"]))).Select(r => ProblemJson.Long(r["id"])).ToArray();
             if (detectionIds.Length > 0) AttachDetectionPresentation(rows.OfType<JsonObject>(), (await Rows(tx,
                 DetectionPresentationSql, new() { ["ids"] = detectionIds }, ct)).OfType<JsonObject>());
-            if (query.PageQueue) await AttachQueueNames(rows, (family, domains, token) => Sli.Server.Ad.AdV2Store.Snapshots(db, family, domains, token), ct);
+            if (query.PageQueue) await AttachQueueNames(rows, async (family, domains, token) => {
+                // A missing optional snapshot table must not abort the remaining finding reads.
+                await tx.SaveAsync("queue_names", token);
+                try {
+                    var snapshots = await Sli.Server.Ad.AdV2Store.Snapshots(db, family, domains, token);
+                    await tx.ReleaseAsync("queue_names", token);
+                    return snapshots;
+                }
+                catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UndefinedTable) {
+                    await tx.RollbackAsync("queue_names", token);
+                    return [];
+                }
+            }, ct);
             await AttachIdentities(tx, rows, ct);
             if (!query.QueueList) await AttachCases(tx, rows, access, ct);
         }

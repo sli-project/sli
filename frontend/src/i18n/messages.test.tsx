@@ -68,6 +68,14 @@ describe("API message resolution", () => {
         expect(Object.hasOwn(ru, code) || Object.hasOwn(en, code), code).toBe(false);
         continue;
       }
+      // Problem fact labels are composed into localized text by ProblemPresentation.
+      if (code.startsWith("security.problems.fact.")) {
+        expect(serverCatalogs.ru[code], code).toMatch(/\S/);
+        expect(serverCatalogs.en[code], code).toMatch(/\S/);
+        expect(Object.hasOwn(ru, code) || Object.hasOwn(en, code), code).toBe(false);
+        expect(resolveMessage({ code, params: {}, text }), code).toBe(text);
+        continue;
+      }
       if (legacyServerMessages.has(code)) {
         expect(Object.hasOwn(ru, code) || Object.hasOwn(en, code), code).toBe(false);
         expect(resolveMessage({ code, params: {}, text }), code).toBe(text);
