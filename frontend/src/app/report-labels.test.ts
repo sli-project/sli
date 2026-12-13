@@ -33,6 +33,15 @@ it("labels the initial password change in both languages", () => {
 });
 
 it.each([
+  ["user_created", "Создан пользователь", "User created"],
+  ["user_password_reset", "Сброшен пароль пользователя", "User password reset"],
+])("labels the journal action %s in both languages", (action, ru, en) => {
+  expect(auditActionLabel(action)).toBe(ru);
+  setLocale("en");
+  expect(auditActionLabel(action)).toBe(en);
+});
+
+it.each([
   ["ad_group", "Группа Active Directory", "Active Directory group"],
   ["device", "Устройство", "Device"],
   ["device_identity", "Идентификатор устройства", "Device identity"],
