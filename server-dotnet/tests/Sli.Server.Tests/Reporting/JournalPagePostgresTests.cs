@@ -124,6 +124,29 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
             var row = Assert.Single(page["items"]!.AsArray());
             Assert.Equal(4776L, row!["event_id"]!.GetValue<long>());
             Assert.Equal(3L, row["event_count"]!.GetValue<long>());
+            Assert.Equal("fixture-missing", row["journal_failed_logon_samples"]![0]!["name"]!.GetValue<string>());
+
+            // A reader with event/time/channel access can see the count, but
+            // must neither obtain the sampled identities nor match them by search.
+            var limitedSql = new ReportQuery();
+            var limited = await JournalPage.ReadAsync(db, limitedSql, $" where event.server_id={limitedSql.Parameter(900001L)}",
+                new JsonObject(), ["id", "event_id", "time_created_utc", "channel"],
+                new Dictionary<string, string>
+                {
+                    ["time_from"] = day.AddHours(9).ToString("O", CultureInfo.InvariantCulture),
+                    ["time_to"] = day.AddHours(12).ToString("O", CultureInfo.InvariantCulture),
+                    ["q"] = term,
+                }, new JournalOptions(true, null, null, "all", "", "", null) { PageOnly = true, Part = JournalPart.Rows },
+                30, day.AddDays(-13), ct);
+            var visible = limited["items"]!.AsArray();
+            if (term == "4776")
+            {
+                var summary = Assert.Single(visible);
+                Assert.Equal(3L, summary!["event_count"]!.GetValue<long>());
+                Assert.False(summary.AsObject().ContainsKey("journal_failed_logon_samples"));
+            }
+            else Assert.Empty(visible);
+            Assert.DoesNotContain("fixture-missing", visible.ToJsonString());
         }
     }
 

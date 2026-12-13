@@ -45,6 +45,56 @@ public sealed class EventShortReadPostgresTests(ITestOutputHelper output)
         policies.Length==0 ? EventQueryEndpointTests.MakeFacts(owner:true) : new AccessFacts(false,"operator",[],[],
             policies.Select(p=>JsonSerializer.SerializeToElement(new { capability_key="events.view",effect=p.Effect,scope_json=p.Scope })).ToArray(),[],[],[],[]));
 
+    [Fact]
+    public async Task Expanded_journal_opens_individual_logons_and_separates_unknown_account_counts()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var dc = (Guid.NewGuid(), Guid.NewGuid(), 900001L, 1L);
+        await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, dc.Item1, dc.Item2, dc.Item3, dc.Item4,
+            "dc.example.test", "Security", ct);
+        var at = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1).AddHours(12), TimeSpan.Zero);
+        async Task<ShortEventRow[]> Write(int batch, int[] kinds, bool unknown = false)
+        {
+            var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, registered: dc, eventKinds: kinds,
+                occurredAt: at.AddMinutes(batch), packetId: Guid.NewGuid(), sequence: batch, firstRecordId: batch * 10,
+                nativeAccounts: Enumerable.Repeat(unknown ? "fixture-missing" : "fixture-logon", kinds.Length).ToArray(),
+                nativeTargetSids: unknown ? Enumerable.Repeat("S-1-0-0", kinds.Length).ToArray() : null,
+                nativeFailureSubStatus: unknown ? "0xc0000064" : "0xc000006a",
+                nativeCredentialStatus: unknown ? "0xc0000064" : batch == 2 ? "0x0" : "0xc000006a",
+                nativeKerberosStatus: unknown ? "0x6" : "0x18");
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+            return rows;
+        }
+        var ordinary = (await Write(1, [4624, 4625, 4771, 4776])).Concat(await Write(2, [4624, 4776])).ToArray();
+        var counted = await Write(3, [4625, 4771, 4776], unknown: true);
+        var config = Configuration(fixture.Dsn("adlog_user"), true);
+        var connections = new PostgresConnectionFactory(config);
+        await using var db = await new ReportDatabase(connections).OpenAsync(false, ct);
+        var sql = new ReportQuery();
+        var result = await JournalPage.ReadAsync(db, sql, $" where event.server_id={sql.Parameter(dc.Item3)}",
+            new JsonObject(), ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"],
+            new Dictionary<string, string> {
+                ["time_from"] = at.ToString("O", CultureInfo.InvariantCulture),
+                ["time_to"] = at.AddHours(1).ToString("O", CultureInfo.InvariantCulture)
+            }, new JournalOptions(false, null, null, "all", "", "", null) { PageOnly = true, Part = JournalPart.Rows },
+            30, at.AddDays(-10), ct);
+        var rows = result["items"]!.AsArray().OfType<JsonObject>().ToArray();
+        var individual = rows.Where(r => r["id"] is not null).ToArray();
+        long[] ids = ordinary.Select(r => r.EventId).Order().ToArray();
+        Assert.Equal(ids, individual.Select(r => r["id"]!.GetValue<long>()).Order());
+        Assert.Equal(counted.Select(r => (long)r.Kind).Order(), rows.Where(r => r["journal_failed_logon_count"]?.GetValue<bool>() == true)
+            .Select(r => r["event_id"]!.GetValue<long>()).Order());
+        await using var reader = new EventReadService(connections, config, new Host());
+        var opened = await reader.DetailsAsync(ids, true, async (id, token) => (await reader.ResourcesAsync(id, token)).Count > 0, ct);
+        foreach (var row in ordinary)
+            Assert.Equal(row.Kind, opened[row.EventId]["event_id"]!.GetValue<int>());
+        Assert.Empty(await reader.DetailsAsync(ids, true, (_, _) => Task.FromResult(false), ct));
+        Assert.Empty(await reader.DetailsAsync(counted.Select(r => r.EventId).ToArray(), true, (_, _) => Task.FromResult(true), ct));
+    }
+
     internal static async Task<long> SeedRecorderAsync(NpgsqlConnection db, CancellationToken ct)
     {
         await using var command = new NpgsqlCommand("""
