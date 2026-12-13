@@ -2,8 +2,9 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import { Button } from "../../design-system";
-import { getLocale, t } from "../../i18n";
+import { t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
+import { EMPTY_VALUE, formatNumber } from "../../shared/format";
 import { useEffectiveAccess } from "../App";
 
 export function JournalValidationEvidence({ domain, from, to }: { domain: string; from: string; to: string }) {
@@ -16,8 +17,7 @@ export function JournalValidationEvidence({ domain, from, to }: { domain: string
   });
   const data = query.data;
   const denied = query.error instanceof ApiResponseError && query.error.status === 403;
-  const numbers = new Intl.NumberFormat(getLocale());
-  const count = (value: string) => numbers.format(BigInt(value));
+  const count = (value: string) => formatNumber(BigInt(value));
   const stamp = (value: string) => formatDateTime(value, "UTC");
   return <details className="sli-ds-panel" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>{t("journal.validation.title")}</summary>
@@ -38,7 +38,7 @@ export function JournalValidationEvidence({ domain, from, to }: { domain: string
             <tbody>{data.buckets.map(row => <tr key={row.at}>
               <th scope="row">{stamp(row.at)}</th>
               <td>{count(row.wrong_password)}</td><td>{count(row.exact_unknown)}</td>
-              <td>{row.counted_unknown === null ? "—" : count(row.counted_unknown)}</td>
+              <td>{row.counted_unknown === null ? EMPTY_VALUE : count(row.counted_unknown)}</td>
             </tr>)}</tbody>
           </table> : <p>{t("journal.validation.no_observations")}</p>}
         </>}

@@ -53,7 +53,7 @@ function journal({
     if (url.pathname.endsWith("/validation-evidence")) return Response.json({ state: "available",
       from_utc: windowBounds.from_utc, to_utc: windowBounds.to_utc_exclusive, as_of_utc: windowBounds.to_utc_exclusive,
       readable_recorders: 1, counted_state: "restricted", buckets: [
-        { at: windowBounds.from_utc, wrong_password: "2", exact_unknown: "1", counted_unknown: null },
+        { at: windowBounds.from_utc, wrong_password: "9007199254740993", exact_unknown: "1", counted_unknown: null },
       ] });
     const params = url.searchParams;
     const isData = url.pathname.endsWith("/data");
@@ -99,7 +99,8 @@ it("loads 4776 diagnostics only when requested and withholds restricted counts",
   expect([...request.searchParams.keys()]).toEqual(["domain", "period", "from", "to"]);
   expect(request.searchParams.get("domain")).toBe("7");
   expect(request.searchParams.get("from")).toBe(windowBounds.from_utc);
-  const row = screen.getByRole("cell", { name: "2" }).closest("tr")!;
+  const row = screen.getByRole("cell", { name: "9,007,199,254,740,993" }).closest("tr")!;
+  expect(row.firstElementChild?.textContent).toBe("Nov 22, 2026, 12:00 AM");
   expect(row.lastElementChild?.textContent).toBe("—");
 });
 
