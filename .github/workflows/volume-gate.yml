@@ -10,7 +10,9 @@ on:
       last_day_hours:
         description: Last-day hours (3–24). Defaults to 12 for one day or 24 for multiple days.
         type: number
-  pull_request:
+  # 13.12 owner: run after merge on main, not on every PR; a red run on main goes to the main-repair round.
+  push:
+    branches: [main]
     paths:
       - "server-dotnet/**"
       - "config/postgres_migrations/**"
