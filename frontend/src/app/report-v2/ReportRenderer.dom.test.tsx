@@ -293,7 +293,7 @@ it.each((["ru", "en"] as const).flatMap(locale => [
 );
 
 it.each((["ru", "en"] as const).flatMap(locale =>
-  ["security.problems", "events.journal", "ad.infrastructure", "ad.users.v2", "ad.computers.v6", "ad.gpo.v2"].flatMap(key =>
+  ["security.problems", "events.journal", "security.events.chains", "ad.infrastructure", "ad.users.v2", "ad.computers.v6", "ad.gpo.v2"].flatMap(key =>
     (["empty", "not_collected"] as const).map(state => ({ locale, key, state })))))(
   "keeps empty beta reports out of the error state ($locale / $key / $state)", async ({ locale, key, state }) => {
     setLocale(locale);

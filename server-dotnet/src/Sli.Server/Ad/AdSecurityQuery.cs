@@ -23,7 +23,7 @@ internal sealed class AdSecurityQuery
     const string TargetSid = "coalesce(nullif(nullif(btrim(event.target_user_sid),'-'),''),nullif(nullif(btrim(facts.account_target_sid),'-'),''))";
     const string TargetName = "coalesce(nullif(nullif(btrim(event.target_user_name),'-'),''),nullif(nullif(btrim(facts.account_target_name),'-'),''))";
     public static AdSecurityQuery Create(AdReportRequest r,JsonArray? cold=null,DateTimeOffset? cutoff=null,bool useColdFacts=false,
-        IConfiguration? config=null,bool maintenance=false,bool includeCountedFailures=false)
+        IConfiguration? config=null,bool maintenance=false,bool includeCountedFailures=false,bool indexedChanges=false)
     {
         var q = new AdSecurityQuery(); var f = r.Filters;
         bool changes = f["changes_view"] is not null;
@@ -39,10 +39,13 @@ internal sealed class AdSecurityQuery
         string start = q.Param(r.Period!.Start.UtcDateTime), end = q.Param(r.Period.End.UtcDateTime);
         string? counted = includeCountedFailures && !changes && q.selected.Any(id => id is 4625 or 4771 or 4776)
             ? EntityShortSql.FailedLogonCounts(start, end, $"and c.domain_id={domain} and c.event_kind=any({codes})") : null;
-        string joins = AdColdFactsSql.Joins(config, authentication:!changes, includeRecordId:changes, countedFailures:counted);
+        string joins = AdColdFactsSql.Joins(config, authentication:!changes, includeRecordId:changes, countedFailures:counted,
+            indexedChanges:changes && indexedChanges ? (domain,start,end) : null);
         string day = "event.day";
         const string securityChannel = "(channel.value='Security' and ((event.event_id=1102 and provider.value='Microsoft-Windows-Eventlog') or (event.event_id<>1102 and provider.value='Microsoft-Windows-Security-Auditing')))";
-        string scope = $" where event.domain_id={domain} and server.role='domain_controller' and {securityChannel} and (case when {day} is null then event.time_created_utc>={start} else {day}>=({start} at time zone 'UTC')::date end) and event.time_created_utc<{end}";
+        string lowerBound = changes ? $"event.time_created_utc>={start}"
+            : $"(case when {day} is null then event.time_created_utc>={start} else {day}>=({start} at time zone 'UTC')::date end)";
+        string scope = $" where event.domain_id={domain} and server.role='domain_controller' and {securityChannel} and {lowerBound} and event.time_created_utc<{end}";
         string selection = $"event.event_id=any({codes})";
         void Identity(string name, string sid, string value)
         {
@@ -232,16 +235,36 @@ internal sealed class AdSecurityQuery
         // Adjacent records on the same controller can describe the same operation.
         // Keep independent attribute changes and records with more than one candidate.
         string sideEvents = request.Export ? "select null::bigint as side_id,null::bigint as main_id where false" : $"""
+            with neighbors as (
+                select side.event_db_id,side.event_id,side.server_id,side.initiator_key,side.object_key,
+                    side.time_created_utc,side.compact_fields,neighbor.record_id,true as is_side
+                from candidates side
+                cross join lateral (values (side.event_record_id-1),(side.event_record_id+1)) neighbor(record_id)
+                where side.event_record_id>0 and side.event_id in (4735,4737,4755,4738)
+                  and side.initiator_key is not null and side.object_key is not null
+                union all
+                select primary_event.event_db_id,primary_event.event_id,primary_event.server_id,
+                    primary_event.initiator_key,primary_event.object_key,primary_event.time_created_utc,null,
+                    primary_event.event_record_id,false
+                from candidates primary_event
+                where primary_event.event_record_id>0 and primary_event.event_id in (4732,4733,4728,4729,4756,4757,4720,4722,4725,4726)
+                  and primary_event.initiator_key is not null and primary_event.object_key is not null
+            ), same_record as (
+                select neighbors.*,
+                    array_agg(event_db_id) filter (where not is_side) over record_key as primary_ids,
+                    array_agg(event_id) filter (where not is_side) over record_key as primary_kinds,
+                    array_agg(time_created_utc) filter (where not is_side) over record_key as primary_times
+                from neighbors
+                window record_key as (partition by server_id,record_id,initiator_key,object_key order by event_db_id
+                    rows between unbounded preceding and unbounded following)
+            )
             select side.event_db_id as side_id, min(primary_event.event_db_id) as main_id
-            from candidates side
-            cross join lateral (values (side.event_record_id-1),(side.event_record_id+1)) neighbor(record_id)
-            join candidates primary_event on primary_event.server_id=side.server_id
-                and primary_event.event_record_id=neighbor.record_id
-                and primary_event.initiator_key=side.initiator_key and primary_event.object_key=side.object_key
-                and primary_event.time_created_utc between side.time_created_utc - interval '2 seconds'
-                                                       and side.time_created_utc + interval '2 seconds'
+            from same_record side
+            cross join lateral unnest(side.primary_ids,side.primary_kinds,side.primary_times)
+                primary_event(event_db_id,event_id,time_created_utc)
             cross join lateral (select side.compact_fields::jsonb as fields) native
-            where side.event_record_id>0 and primary_event.event_record_id>0 and (
+            where side.is_side and primary_event.time_created_utc between side.time_created_utc - interval '2 seconds'
+                and side.time_created_utc + interval '2 seconds' and (
                 (side.event_id,primary_event.event_id) in ((4735,4732),(4735,4733),(4737,4728),(4737,4729),(4755,4756),(4755,4757))
                     and not exists(select 1 from jsonb_each_text(fields) attr where {NativeValue("attr.value")})
                 or side.event_id=4738 and primary_event.event_id in (4720,4722,4725,4726)
@@ -285,16 +308,27 @@ internal sealed class AdSecurityQuery
         if (request.ChangeProblemDomains is not { Length: 0 })
         {
             string domains = request.ChangeProblemDomains is null ? "null" : Param(request.ChangeProblemDomains);
+            // Resolve evidence IDs first. Keep the ID constraint inside the
+            // visibility lookup so the protected view is not scanned for each event.
+            string visibleFindings = $"""
+                cross join lateral (
+                    select findings.id,findings.rule_code,findings.severity
+                    from findings_active findings
+                    where findings.id=linked.finding_id and {EventsJournalReader.ProblemLinkVisibility(domains)}
+                    offset 0
+                ) findings
+                """;
             if (request.Filters.Text("repeat_mode") == "collapsed" && selected.Contains(4719))
             {
                 auditProblem = "audit_link.problem_id";
                 auditJoin = $"""
                     left join lateral (
                         select findings.id as problem_id
-                        from finding_event_details337 linked
-                        join findings_active findings on findings.id=linked.finding_id
-                        where event.event_id=4719 and linked.event_db_id=event.id
-                          and {EventsJournalReader.ProblemLinkVisibility(domains)}
+                        from (
+                            select distinct finding_id from finding_event_details337
+                            where event.event_id=4719 and event_db_id=event.id
+                        ) linked
+                        {visibleFindings}
                         order by case findings.severity when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end, findings.id desc
                         limit 1
                     ) audit_link on true
@@ -307,13 +341,14 @@ internal sealed class AdSecurityQuery
             problemJoin = $"""
                 left join lateral (
                     select findings.id as problem_id,findings.severity as problem_severity
-                    from finding_event_details337 linked
-                    join findings_active findings on findings.id=linked.finding_id
-                    where linked.event_db_id in (
-                        with main_events as ({evidence})
-                        select event_db_id from main_events
-                        union all select side_id from side_links join main_events on main_id=event_db_id
-                    ) and {EventsJournalReader.ProblemLinkVisibility(domains)}
+                    from (
+                        select distinct finding_id from finding_event_details337 where event_db_id in (
+                            with main_events as ({evidence})
+                            select event_db_id from main_events
+                            union all select side_id from side_links join main_events on main_id=event_db_id
+                        )
+                    ) linked
+                    {visibleFindings}
                     order by (findings.id=page.audit_problem_id) desc nulls last,
                         (page.event_id=4740 and findings.rule_code='semantic.qw.password-brute-force') desc,
                         case findings.severity when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end, findings.id desc
@@ -423,7 +458,7 @@ internal sealed class AdSecurityQuery
                 select {counts},(select count(*) from selected_rows) as display_count from grouped
             ), page as (
                 select * from selected_rows {seek} order by time_created_utc {order},event_db_id {order} limit {limit}
-            ), audit_deltas as (
+            ), audit_deltas as materialized (
                 select member.tab,member.group_anchor,jsonb_agg(distinct delta.value order by delta.value) as observed_values
                 from grouped member
                 join page anchor on anchor.tab=member.tab and anchor.event_db_id=member.group_anchor

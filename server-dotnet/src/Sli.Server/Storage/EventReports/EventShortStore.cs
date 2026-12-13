@@ -24,15 +24,19 @@ internal sealed partial class EventReadService
             -((int.TryParse(configuration?["Sli:Storage:HotRetentionDays"] ?? "14", out int days) && days > 0)
                 ? days : throw new EventReadConfigurationException("hot_retention_days_invalid")));
 
-    internal static string ShortSource(string boundary, bool daily = true, bool includeRecordId = false, bool journalSearch = false) => $"""
+    internal static string ShortSource(string boundary, bool daily = true, bool includeRecordId = false, bool journalSearch = false) =>
+        ShortIndividualSource("event_hot h", $"h.time_created_utc>={boundary}", includeRecordId, journalSearch)
+        + (daily ? "\nunion all\n" + ShortDailySource(boundary, includeRecordId, journalSearch) : "");
+
+    internal static string ShortIndividualSource(string source, string predicate, bool includeRecordId, bool journalSearch = false) => $"""
         select h.event_id as id,h.time_created_utc,h.event_kind as event_id,h.domain_id,
                h.actor,h.target,h.source,h.computer,h.method,h.outcome,h.fields,
                (h.method->>'$server_id')::bigint as server_id,
                h.method->>'$channel' as channel,h.method->>'$provider' as provider_name,
                null::date as day,1::bigint as event_count,h.time_created_utc as first_seen_utc,
                h.time_created_utc as last_seen_utc,''::text as summary_key{(includeRecordId ? ",h.event_record_id" : "")}{(journalSearch ? ",h.journal_search" : "")}
-        from event_hot h where h.time_created_utc>={boundary}
-        """ + (daily ? "\nunion all\n" + ShortDailySource(boundary, includeRecordId, journalSearch) : "");
+        from {source} where {predicate}
+        """;
 
     internal static string ShortDailySource(string boundary, bool includeRecordId = false, bool journalSearch = false) => $"""
         select null::bigint,d.day::timestamp at time zone 'UTC',d.event_kind,d.domain_id,
