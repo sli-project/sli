@@ -6,7 +6,6 @@ using Npgsql;
 using Sli.Agent.Protocol;
 using Sli.Server.Agents;
 using Sli.Server.Agents.Ingress;
-using Sli.Server.Tests.Integration;
 using Xunit;
 
 namespace Sli.Server.Tests.Agents;
@@ -33,7 +32,7 @@ public sealed class AgentFileAuditDatabaseTests
     public async Task FileAuditReceiptAndInboxCommitTogetherAndReplay()
     {
         var ct=TestContext.Current.CancellationToken;
-        var bytes=await File.ReadAllBytesAsync(Environment.GetEnvironmentVariable("SLI_FILE_AUDIT_VECTORS")!,ct);
+        var bytes=await File.ReadAllBytesAsync(Path.Combine(PostCollectionPostgres.Repository(),"agent-dotnet/tests/vectors/file-audit-scenarios.json"),ct);
         Assert.Equal("84474f140f4a8668eb1a7c0907e3c64716ab78e63fbca954cd008285a57b200e",Convert.ToHexStringLower(SHA256.HashData(bytes)));
         var fixture=JsonNode.Parse(bytes)!.AsArray().OfType<JsonObject>().Single(x=>x["name"]!.GetValue<string>()=="events-restart-filter");
         var step=fixture["steps"]![0]!.AsObject(); var payload=JsonNode.Parse(step["payload_canonical"]!.GetValue<string>())!.AsObject();
@@ -42,16 +41,44 @@ public sealed class AgentFileAuditDatabaseTests
             PolicyRevision:"1",ContinuityState:step["continuity_state"]!.GetValue<string>(),FilteredCount:step["filtered_count"]!.GetValue<long>(),LostCount:step["lost_count"]?.GetValue<long>());
         using var key=ECDsa.Create(ECCurve.NamedCurves.nistP256);
         using var cert=new CertificateRequest("CN=synthetic",key,HashAlgorithmName.SHA256).CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1),DateTimeOffset.UtcNow.AddDays(1));
-        var signed=Packets.Make(new EcdsaPacketSigner(key),Agent.ToString("D"),1,sample,now,()=>Packet).ToJson();
+        var packet=Packets.Make(new EcdsaPacketSigner(key),Agent.ToString("D"),1,sample,now,()=>Packet);
+        var signed=packet.ToJson();
         string dir=Path.Combine(Path.GetTempPath(),"sli-file-audit-test-"+Guid.NewGuid().ToString("N")); var clock=new Clock(now);
         var service=new AgentPacketService(clock,new AgentInboxLimits(4096,268435456,32768,2147483648,65536,4294967296,17179869184),new AgentIngressDiagnostics(dir,NullLogger<AgentIngressDiagnostics>.Instance,clock));
         try
         {
-            await using var database=await SyntheticDatabase.BorrowAsync(OwnedDatabaseBinding.FromEnvironment(),ct);
-            await using var db=await database.OpenConnectionAsync(ct);
+            await using var database=new SqlPostgresFixture();
+            await database.StartAsync(ct,throughVersion:402);
+            await using var owner=new NpgsqlConnection(database.Pg.ConnectionString);
+            await owner.OpenAsync(ct);
+            await using(var seed=new NpgsqlCommand("""
+                insert into sli_agents(id,host_id,key_fingerprint,assigned_modules)
+                values(@agent,@host,repeat('a',64),@modules)
+                """,owner))
+            {
+                seed.Parameters.AddWithValue("agent",Agent);
+                seed.Parameters.AddWithValue("host",Host);
+                seed.Parameters.AddWithValue("modules",NpgsqlTypes.NpgsqlDbType.Jsonb,new JsonArray(new JsonObject {
+                    ["module_id"]="sli.file-audit",["enabled"]=true,["config"]=fixture["config"]!.DeepClone()
+                }).ToJsonString());
+                await seed.ExecuteNonQueryAsync(ct);
+            }
+            await using var db=new NpgsqlConnection(database.Dsn("adlog_user"));
+            await db.OpenAsync(ct);
             await using(var role=new NpgsqlCommand("select current_user",db)) Assert.Equal("adlog_user",(string)(await role.ExecuteScalarAsync(ct))!);
             await using(var tx=await db.BeginTransactionAsync(ct))
             {
+                var identity=await Lock(db,tx,ct);
+                var refused=await service.ReceiveAsync(db,tx,identity,cert,signed,ct);
+                Assert.True(Receipt.IsModuleDisabled(packet.Envelope,refused),refused.ToJsonString());
+                await tx.CommitAsync(ct);
+            }
+            // Exercise the enabled path only in this disposable pre-opt-in schema.
+            await FileAuditConsumerDatabaseTests.Enable(owner,ct);
+            await using(var tx=await db.BeginTransactionAsync(ct))
+            {
+                Assert.Equal(0,await Count(db,tx,"sli_agent_receipts",ct));
+                Assert.Equal(0,await Count(db,tx,"sli_agent_packet_inbox",ct));
                 var identity=await Lock(db,tx,ct); var receipt=await service.ReceiveAsync(db,tx,identity,cert,signed,ct);
                 Assert.Equal("committed",receipt["status"]!.GetValue<string>()); Assert.Equal(1,await Count(db,tx,"sli_agent_receipts",ct)); Assert.Equal(1,await Count(db,tx,"sli_agent_packet_inbox",ct));
                 await tx.RollbackAsync(ct);
