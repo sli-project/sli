@@ -15,12 +15,12 @@ namespace Sli.Server.Tests.Reporting;
 
 public sealed class JournalValidationEvidencePostgresTests
 {
-    private static AccessFacts Access(object scope, bool denySecondRecorder = false)
+    private static AccessFacts Access(object scope, string? deniedCapability = null, object? deniedScope = null)
     {
         var capabilities = new[] { "events.view", "evidence.exact", "field.technical", "field.security", "field.raw_evidence" }
             .Select(capability_key => JsonSerializer.SerializeToElement(new { capability_key, effect = "allow", scope_json = new { kind = "all" } })).ToList();
-        if (denySecondRecorder) capabilities.Add(JsonSerializer.SerializeToElement(new { capability_key = "events.view", effect = "deny",
-            scope_json = new { kind = "server", ids = new[] { 900002 } } }));
+        if (deniedCapability is not null) capabilities.Add(JsonSerializer.SerializeToElement(new { capability_key = deniedCapability, effect = "deny",
+            scope_json = deniedScope ?? new { kind = "server", ids = new[] { 900002 } } }));
         return EventQueryEndpointTests.MakeFacts() with { DirectCapabilities = capabilities.ToArray(),
             ReportAssignments = [JsonSerializer.SerializeToElement(new { report_key = "events.explorer", effect = "allow", scope_json = scope,
                 field_categories = new[] { "security", "technical", "raw_evidence" }, allowed_actions = new[] { "view" } })],
@@ -108,11 +108,31 @@ public sealed class JournalValidationEvidencePostgresTests
         using var forbidden = await host.Client.GetAsync(query.Replace("domain=1", "domain=902", StringComparison.Ordinal), ct);
         Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
 
-        host.Facts.Value = Access(new { kind = "all" }, denySecondRecorder: true);
-        using var deniedOne = await host.Client.GetAsync(query, ct);
-        var oneRecorder = await ReportFixture.Body(deniedOne);
-        Assert.Equal("restricted", oneRecorder.Text("counted_state"));
-        Assert.Equal("1", Assert.Single(oneRecorder["buckets"]!.AsArray())!.AsObject().Text("wrong_password"));
+        foreach (string capability in new[] { "events.view", "field.technical", "field.security" })
+        {
+            host.Facts.Value = Access(new { kind = "all" }, capability);
+            using var deniedOne = await host.Client.GetAsync(query, ct);
+            var oneRecorder = await ReportFixture.Body(deniedOne);
+            Assert.True(deniedOne.StatusCode == HttpStatusCode.OK, oneRecorder.ToJsonString());
+            Assert.Equal(1, oneRecorder["readable_recorders"]!.GetValue<int>());
+            Assert.Equal("restricted", oneRecorder.Text("counted_state"));
+            var admitted = Assert.Single(oneRecorder["buckets"]!.AsArray())!.AsObject();
+            Assert.Equal("1", admitted.Text("wrong_password"));
+            Assert.Null(admitted["counted_unknown"]);
+        }
+
+        host.Facts.Value = Access(new { kind = "all" }, "field.security", new { kind = "channel", values = new[] { " Security " } });
+        using var deniedChannel = await host.Client.GetAsync(query, ct);
+        Assert.Equal(HttpStatusCode.Forbidden, deniedChannel.StatusCode);
+        Assert.Null((await ReportFixture.Body(deniedChannel))["buckets"]);
+
+        host.Facts.Value = Access(new { kind = "all" }, "field.technical", new { kind = "channel", values = new[] { "System" } });
+        using var allowedChannel = await host.Client.GetAsync(query, ct);
+        var channel = await ReportFixture.Body(allowedChannel);
+        Assert.True(allowedChannel.StatusCode == HttpStatusCode.OK, channel.ToJsonString());
+        Assert.Equal(2, channel["readable_recorders"]!.GetValue<int>());
+        Assert.Equal("restricted", channel.Text("counted_state"));
+        Assert.Equal("2", Assert.Single(channel["buckets"]!.AsArray())!.AsObject().Text("wrong_password"));
         using var partialHour = await host.Client.GetAsync($"{path}?domain=1&period=custom&from={Time(hour.AddMinutes(20))}&to={Time(hour.AddMinutes(45))}", ct);
         Assert.Equal("outside_window", (await ReportFixture.Body(partialHour)).Text("state"));
         using var missing = await host.Client.GetAsync($"{path}?domain=1&period=custom&from={Time(hour.AddHours(2))}&to={Time(hour.AddHours(3))}", ct);
