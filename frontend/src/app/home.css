@@ -69,11 +69,9 @@
 .sli-ds-analytics-grid { --sli-trend-dim-opacity: .32; }
 .sli-ds-analytics-grid button, .sli-ds-segmented button { font-family: inherit; }
 .sli-ds-chart-wrap .sli-ds-chart { padding: 0; border: 0; }
-.sli-ds-chart-legend { margin-left: auto; min-width: 0; }
 [data-trend-heading].sli-ds-analytics-widget__head { padding-block: 6px; flex-wrap: wrap; row-gap: 4px; }
 [data-trend-heading] .sli-ds-mini-tabs { flex: none; }
 [data-trend-heading] .sli-ds-mini-tabs button { height: 24px; padding: 0 9px; }
-[data-trend-heading] .sli-ds-chart-legend { flex-basis: 100%; flex-wrap: wrap; margin: 0; overflow: visible; row-gap: 3px; }
 .sli-ds-top-row__name, .sli-ds-top-row__sub { display: block; }
 .sli-ds-top-row > span:nth-child(2) { min-width: 0; }
 .sli-ds-dc-table .sli-ds-dot-ok { display: inline-block; margin-right: 5px; }
@@ -276,20 +274,22 @@
   position: relative;
 }
 .sli-ds-chart-legend {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  scrollbar-width: none;
+  flex-basis: 100%;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   font-size: 11.5px;
   color: var(--sli-text-muted);
 }
+/* Let both wrapped legends size the same row so the chart stays in place when switching modes. */
+.sli-ds-chart-legend > div { grid-area: 1 / 1; display: flex; align-items: center; align-content: start; flex-wrap: wrap; gap: 3px 12px; }
+.sli-ds-chart-legend > [aria-hidden="true"] { visibility: hidden; }
 .sli-ds-legend-item {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  white-space: nowrap;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .sli-ds-legend-swatch {
   width: 9px;

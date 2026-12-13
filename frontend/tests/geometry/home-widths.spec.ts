@@ -60,7 +60,7 @@ for (const width of [1000, 1280, 1366, 1600]) {
         return range.getClientRects().length !== 1 || button.scrollWidth > button.clientWidth;
       }).map(button => button.textContent));
     expect(wrapped).toEqual([]);
-    const legend = grid.locator('.sli-ds-chart-legend');
+    const legend = grid.locator('.sli-ds-chart-legend > [aria-hidden="false"]');
     await expect(legend.locator('.sli-ds-legend-item')).toHaveCount(5);
     expect(await legend.evaluate(node => {
       const clip = node.getBoundingClientRect();
