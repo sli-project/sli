@@ -155,8 +155,8 @@ internal static class AdDisabledAccountActivity
                     and h.event_kind in (4722,4725) and h.time_created_utc<$3
             ),
             lifecycle as materialized ({Principals("raw_lifecycle")}),
-            -- Find candidate refusals once. Inspect the outcome before the channel and exact group bounds.
-            raw_refused as materialized ({Daily($"case when ({Refused}) then ({Channel}) and {DailyOverlap} else false end")}),
+            -- Keep the refusal and source predicates visible to the partial index on daily groups.
+            raw_refused as materialized ({Daily($"({Refused}) and ({Channel}) and {DailyOverlap}")}),
             refusals as materialized ({Principals("raw_refused")}),
             known_names as materialized (
                 select domain_id,sid,realm,name_key from lifecycle where sid is not null and name_key is not null

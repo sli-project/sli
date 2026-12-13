@@ -84,13 +84,16 @@ public sealed class AdDisabledAccountActivityTests
         }
         await using (var analyze = new NpgsqlCommand("analyze event_cold_daily", db) { CommandTimeout = 0 })
             await analyze.ExecuteNonQueryAsync(ct);
+        // Restart the disposable database so seeding and ANALYZE cannot warm PostgreSQL shared buffers.
+        await db.CloseAsync();
+        await fixture.Pg.RestartExistingAsync(ct);
         await using var reader = new NpgsqlConnection(fixture.Dsn("adlog_user"));
         await reader.OpenAsync(ct);
         await PostCollectionPostgres.Sql(reader, "set jit=off; set join_collapse_limit=1", ct);
         var store = Store(fixture, out var config);
         var measured = new List<(AdV2Request Request, JsonArray Rows, double Wall, double Planning)>();
-        // A fresh test cluster starts with empty relation caches. Log the first
-        // request as well as the subsequent requests against the populated server.
+        // The first report follows the restart. EXPLAIN runs after the report
+        // and records the plan with the buffers already touched by that report.
         foreach (var (days, firstRequest) in new[] { (7, true), (7, false), (30, false) })
         {
             var request = Request(days);
@@ -109,6 +112,9 @@ public sealed class AdDisabledAccountActivityTests
             string phase = firstRequest ? "first request" : "steady state";
             TestContext.Current.TestOutputHelper!.WriteLine(FormattableString.Invariant(
                 $"{days} days ({phase}) | {rows.Count} rows | {wall:F1} ms report | {planning:F1} ms planning | {execution:F1} ms execution | {readBlocks} blocks read"));
+            if (firstRequest)
+                foreach (var (relation, hits, reads, visited) in StorageVisits(timings["Plan"]!))
+                    TestContext.Current.TestOutputHelper!.WriteLine($"  {relation}: {hits} hits, {reads} reads, {visited:F0} rows visited");
             if (!firstRequest)
                 measured.Add((request, rows, wall, planning));
         }
@@ -120,6 +126,115 @@ public sealed class AdDisabledAccountActivityTests
             Assert.InRange(wall, 0, 2100);
             Assert.InRange(planning, 0, 105);
         }
+    }
+
+    private static IEnumerable<(string Relation, long Hits, long Reads, double Visited)> StorageVisits(JsonNode plan)
+    {
+        static IEnumerable<JsonNode> Nodes(JsonNode node) => new[] { node }
+            .Concat((node["Plans"] as JsonArray ?? []).OfType<JsonObject>().SelectMany(Nodes));
+        static double Number(JsonNode node, string key) => node[key]?.GetValue<double>() ?? 0;
+        return Nodes(plan).Where(node => node.Text("Relation Name")?.StartsWith("event_") == true)
+            .GroupBy(node => node.Text("Relation Name")!.Split("_d20")[0].Split("_m20")[0])
+            .Select(group => (group.Key, group.Sum(node => node.Int("Shared Hit Blocks")), group.Sum(node => node.Int("Shared Read Blocks")),
+                group.Sum(node => (Number(node, "Actual Rows") + Number(node, "Rows Removed by Filter")) * Number(node, "Actual Loops"))));
+    }
+
+    [Fact(Explicit = true)]
+    public async Task Disabled_refusals_index_upgrades_populated_daily_partitions_with_writers()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 586);
+        await using (var owner = await fixture.Pg.OpenAsync(ct))
+        {
+            await SeedAsync(owner, ct);
+            await SeedComputerSubjectAsync(owner, ct);
+            await using var seed = new NpgsqlCommand(Background.Replace("1150000", "180000").Replace("1000000", "150000"), owner) { CommandTimeout = 0 };
+            seed.Parameters.AddWithValue("day", Day);
+            await seed.ExecuteNonQueryAsync(ct);
+            await PostCollectionPostgres.Sql(owner, "analyze event_cold_daily", ct);
+        }
+        Store(fixture, out var config);
+        var start = End.AddDays(-7);
+        string query = AdDisabledAccountActivity.Sql(new(start, End), config, detail: false);
+        string migration = MigrationDirectory.Read(587).Single(item => item.Version == 587).Path;
+        const string indexBytes = """
+            select sum(pg_relation_size(inhrelid))::bigint as bytes from pg_inherits where inhparent='disabled_account_refusal587'::regclass
+            """;
+
+        async Task<(List<JsonObject> Rows, long Reads)> Probe(string phase)
+        {
+            await fixture.Pg.RestartExistingAsync(ct);
+            await using var reader = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+            await reader.OpenAsync(ct);
+            await PostCollectionPostgres.Sql(reader, "set jit=off; set join_collapse_limit=1", ct);
+            object?[] args = [new long[] { 2 }, start, End, ""];
+            var plan = Assert.Single(await ReadAsync(reader, "explain (analyze, buffers, timing off, format json) " + query, ct, args));
+            var details = JsonNode.Parse(plan.Text("QUERY PLAN")!)![0]!;
+            TestContext.Current.TestOutputHelper!.WriteLine($"{phase}: {details["Execution Time"]} ms, {details["Plan"]?["Shared Read Blocks"]} blocks read");
+            foreach (var (relation, hits, reads, visited) in StorageVisits(details["Plan"]!))
+                TestContext.Current.TestOutputHelper!.WriteLine($"  {relation}: {hits} hits, {reads} reads, {visited:F0} rows visited");
+            return (await ReadAsync(reader, query, ct, args), details["Plan"].Int("Shared Read Blocks"));
+        }
+
+        var baseline = await Probe("before");
+        await using (var writer = await fixture.Pg.OpenAsync(ct))
+        await using (var observer = await fixture.Pg.OpenAsync(ct))
+        {
+            await using (var parentWrite = await writer.BeginTransactionAsync(ct))
+            {
+                await PostCollectionPostgres.Sql(writer, "lock table only event_cold_daily in row exclusive mode", ct);
+                var blocked = Stopwatch.StartNew();
+                var error = await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.Pg.ApplyMigrationsAsync([migration], ct));
+                Assert.Contains("lock timeout", error.Message);
+                TestContext.Current.TestOutputHelper!.WriteLine($"Conflicting parent writer caused a bounded metadata retry after {blocked.Elapsed.TotalMilliseconds:F0} ms");
+                await parentWrite.RollbackAsync(ct);
+            }
+            var populated = Assert.Single(await ReadAsync(writer, "select tableoid::regclass::text as name from event_cold_daily where day=$1 limit 1",
+                ct, DateOnly.FromDateTime(Day.UtcDateTime)));
+            string leaf = populated.Text("name")!;
+            await using var activeWrite = await writer.BeginTransactionAsync(ct);
+            await PostCollectionPostgres.Sql(writer, $"lock table {leaf} in row exclusive mode", ct);
+            var total = Stopwatch.StartNew();
+            var build = fixture.Pg.ApplyMigrationsAsync([migration], ct);
+            bool sawConcurrentBuild = false;
+            try
+            {
+                while (!build.IsCompleted && total.Elapsed < TimeSpan.FromSeconds(10))
+                {
+                    var locks = await ReadAsync(observer, """
+                        select mode from pg_locks where relation=$1::regclass and mode='ShareUpdateExclusiveLock' and granted
+                        """, ct, leaf);
+                    if (locks.Count != 0)
+                    {
+                        await using var concurrentWrite = await observer.BeginTransactionAsync(ct);
+                        await PostCollectionPostgres.Sql(observer, $"lock table {leaf} in row exclusive mode nowait", ct);
+                        await concurrentWrite.RollbackAsync(ct);
+                        sawConcurrentBuild = true;
+                        break;
+                    }
+                    await Task.Delay(20, ct);
+                }
+            }
+            finally { await activeWrite.RollbackAsync(ct); }
+            await build;
+            Assert.True(sawConcurrentBuild, "Concurrent index build should permit a second writer while the first is active.");
+            var size = Assert.Single(await ReadAsync(observer, indexBytes, ct));
+            TestContext.Current.TestOutputHelper!.WriteLine($"Concurrent migration finished in {total.Elapsed.TotalMilliseconds:F0} ms; {size["bytes"]} bytes");
+        }
+        var candidate = await Probe("indexed");
+        Assert.Equal(baseline.Rows.Select(row => row.ToJsonString()), candidate.Rows.Select(row => row.ToJsonString()));
+        Assert.True(candidate.Reads < baseline.Reads / 10);
+
+        await using var verification = await fixture.Pg.OpenAsync(ct);
+        var sizeBefore = Assert.Single(await ReadAsync(verification, indexBytes, ct)).Int("bytes");
+        await PostCollectionPostgres.Sql(verification, "select create_event_storage_partitions('2040-06-01','2040-06-01')", ct);
+        Assert.True(Assert.Single(await ReadAsync(verification, indexBytes, ct)).Int("bytes") > sizeBefore);
+        await fixture.RollbackAfterAsync(586, ct);
+        Assert.Equal("true", Assert.Single(await ReadAsync(verification,
+            "select (to_regclass('disabled_account_refusal587') is null)::text as removed", ct)).Text("removed"));
+        await fixture.Pg.ApplyMigrationsAsync([migration], ct);
+        Assert.True(Assert.Single(await ReadAsync(verification, indexBytes, ct)).Int("bytes") >= sizeBefore);
     }
 
     private static async Task AssertSampleAsync(AdV2Store store, AdV2Request request, JsonNode? row, CancellationToken ct)
