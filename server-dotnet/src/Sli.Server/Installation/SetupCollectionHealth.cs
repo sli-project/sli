@@ -56,7 +56,11 @@ public static class SetupCollectionHealth
     public static string?[] Channels(string module, JsonObject config)
     {
         if (Snapshot(module)) return [null];
-        if (module == "sli.windows.ad-dc") return new[] { "Security", "System", "Directory Service" }.Where(c => config["channels"]?[c] is null || B(config["channels"]![c])).ToArray();
+        if (module == "sli.windows.ad-dc")
+        {
+            var configured = config["channels"] as JsonObject;
+            return AdDcConfig.PolicyChannels(configured).Where(channel => configured?[channel] is null || B(configured[channel])).ToArray();
+        }
         if (module is "sli.vpn-nps" or "sli.radius-accounting")
         {
             string family = module == "sli.vpn-nps" ? "nps" : "radius_accounting";

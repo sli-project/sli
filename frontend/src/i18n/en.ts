@@ -8304,6 +8304,8 @@ export const en: Record<MessageKey, string> = {
   "agents.family.protection": "Protection and system changes",
   "agents.filters": "Filters",
   "agents.allowIds": "Allowed event IDs",
+  "agents.dcAllowedIdsHelp": "Separate IDs with commas. The list applies to all enabled channels. Leave blank to use the module’s event list or enter [] to collect no events.",
+  "agents.dcNoAllowedIds": "No events allowed",
   "agents.denyIds": "Denied event IDs",
   "agents.allowPaths": "Allowed process paths (one per line)",
   "agents.denyPaths": "Denied process paths (one per line)",

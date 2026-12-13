@@ -31,6 +31,12 @@ public sealed record AdDcConfig(
     private static readonly string[] Allowed =
         ["source_name", "connect_address", "policy_revision", "batch_size", "channel_generations", "channels", "allow_event_ids", "initial_read_hours"];
 
+    public static IReadOnlyList<string> PolicyChannels(JsonObject? configured)
+    {
+        var legacy = DcCursor.Channels.Take(DcCursor.LegacyChannelCount).ToArray();
+        return configured?.Count == legacy.Length && legacy.All(configured.ContainsKey) ? legacy : DcCursor.Channels;
+    }
+
     /// <summary><c>null</c> means <c>"all"</c>: no lower time bound on the first read.</summary>
     public static AdDcConfig Parse(JsonObject? config, EventCatalog catalog)
     {
@@ -72,19 +78,18 @@ public sealed record AdDcConfig(
                 generations[channel] = text;
             }
         }
-        var channels = DcCursor.Channels.ToDictionary(name => name, _ => true);
-        if (config.ContainsKey("channels"))
+        var channelConfig = config["channels"] as JsonObject;
+        if (config.ContainsKey("channels") && channelConfig is null) throw Invalid();
+        // Preserve the signed shape of legacy policies. The extra channels stay disabled.
+        var channels = PolicyChannels(channelConfig).ToDictionary(name => name, _ => true);
+        if (channelConfig is not null)
         {
-            if (config["channels"] is not JsonObject items) throw Invalid();
-            foreach (var (channel, enabled) in items)
+            foreach (var (channel, enabled) in channelConfig)
             {
                 if (!DcCursor.Channels.Contains(channel) || enabled is not JsonValue flag
                     || flag.GetValueKind() is not (System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False)) throw Invalid();
                 channels[channel] = flag.GetValue<bool>();
             }
-            // Preserve the signed shape of legacy policies. The extra channels stay disabled.
-            if (items.Count == DcCursor.LegacyChannelCount && DcCursor.Channels.Take(DcCursor.LegacyChannelCount).All(items.ContainsKey))
-                channels = DcCursor.Channels.Take(DcCursor.LegacyChannelCount).ToDictionary(name => name, name => channels[name]);
         }
         List<int>? allow = null;
         if (config.ContainsKey("allow_event_ids") && !JsonRead.IsNull(config["allow_event_ids"]))

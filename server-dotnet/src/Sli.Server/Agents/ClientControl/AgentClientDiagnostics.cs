@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Sli.Agent.Core;
 using Sli.Agent.Protocol;
 using Sli.Agent.Protocol.Compatibility;
 using Sli.Server.Agents.Control;
@@ -10,8 +11,8 @@ namespace Sli.Server.Agents.ClientControl;
 // Source allowlists only: no event, bookmark, token or exception text is accepted.
 internal static class AgentClientDiagnostics
 {
-    private static readonly HashSet<string> Channels=["Security","System","Directory Service","Microsoft-Windows-Windows Defender/Operational",
-        "Microsoft-Windows-TaskScheduler/Operational","Microsoft-Windows-DriverFrameworks-UserMode/Operational","Microsoft-Windows-Kernel-PnP/Configuration"];
+    private static readonly HashSet<string> Channels=[..DcCursor.Channels,"Microsoft-Windows-Windows Defender/Operational",
+        "Microsoft-Windows-DriverFrameworks-UserMode/Operational","Microsoft-Windows-Kernel-PnP/Configuration"];
     private static readonly HashSet<string> Stages=["query","bookmark","seek","anchor","read","render","collect"];
     private static readonly HashSet<string> Errors=BuildErrors();
     private static HashSet<string> BuildErrors() {
