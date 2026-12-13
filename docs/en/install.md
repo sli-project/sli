@@ -20,15 +20,12 @@ available on the Debian host.
 
 ### Download and verify the archive
 
-Copy the `beta-…` tag from the pre-release in
-[Releases](https://github.com/sli-project/sli/releases) and replace
-`beta-COMMIT12` in the command below. The release notes link to the GitHub
-Actions run and identify its source commit. Run the command from the download
-directory to fetch both files from that release and verify the archive before
-extracting it.
+Run these commands from an empty directory for the `beta-1` prerelease. For
+another published beta, substitute its tag in the download URLs. Keep the
+archive and SHA-256 file from the same release. [Prerelease beta-1](https://github.com/sli-project/sli/releases/tag/beta-1) · [Package verification](trust.md)
 
 ```sh
-tag=beta-COMMIT12
+tag=beta-1
 curl -LO --fail "https://github.com/sli-project/sli/releases/download/$tag/sli-debian-beta-kit.tar.gz" &&
 curl -LO --fail "https://github.com/sli-project/sli/releases/download/$tag/SHA256SUMS" &&
 sha256sum --check --strict SHA256SUMS && tar -xzf sli-debian-beta-kit.tar.gz
@@ -151,36 +148,5 @@ sudo journalctl -b -t sli-setup
 sudo journalctl -b -u sli-postgresql.service -u sli-bootstrap-pg.service -u sli-ready.service -u sli-health.service
 ```
 
-## Install from the APT repository
-
-Use this path once the repository is published. Keep the standard Debian 13
-sources enabled and have `curl` available. The signed SLI repository includes
-the pinned PostgreSQL 18 packages and the libraries required by `sli-runtime`.
-Use the published full signing key fingerprint for `<FINGERPRINT>`.
-
-```sh
-(
-  set -eu
-  keyring=$(mktemp)
-  trap 'rm -f "$keyring"' EXIT
-  curl -fsSL https://sli-project.github.io/sli/sli-archive-keyring.gpg -o "$keyring"
-  sudo install -D -m 0644 "$keyring" /etc/apt/keyrings/sli-archive-keyring.gpg
-)
-printf '%s\n' 'deb [arch=amd64 signed-by=/etc/apt/keyrings/sli-archive-keyring.gpg,<FINGERPRINT>] https://sli-project.github.io/sli trixie main' | sudo tee /etc/apt/sources.list.d/sli.list >/dev/null
-```
-
-Install the packages and run first-time setup.
-
-```sh
-sudo apt update && sudo apt install sli && sudo sli-setup
-```
-
-### Update with APT
-
-```sh
-sudo apt update && sudo apt upgrade
-```
-
-For rollback, use the [recovery guide](upgrade.md#roll-back-an-upgrade).
-Check that APT has the exact previous package versions or keep the verified
-archive for that release.
+For updates and rollback, keep the verified archive for the installed release.
+[Upgrade and recovery](upgrade.md)

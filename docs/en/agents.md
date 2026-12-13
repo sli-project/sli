@@ -23,12 +23,14 @@ domain controller can reach the server directly over HTTPS.
    contains a secret registration key valid for one hour, with one registration
    per computer up to the selected count. Share it only with the administrator
    installing the agent. Create a new command if it expires or reaches its limit.
-   The script verifies TLS and the MSI hash before installing. For a signed
-   MSI it also verifies Authenticode.
+   The script verifies TLS and the expected MSI hash before installing. The
+   beta MSI is unsigned. For a signed MSI it also checks Authenticode.
+   [Package verification](trust.md)
 
 ## Confirm the first data
 
-1. In **Agents**, check **Last contact** after the service starts.
+1. In **Agents**, check **Last contact** after the service starts. Compare
+   it with **Latest data**, which reflects received source data.
 2. Open **System status → First run** at `/app/admin/status` and wait for
    **First data: received at …**. Then check **Sources → Latest data** for
    the computer on the same page. Check the AD and Group Policy reports
@@ -37,6 +39,28 @@ domain controller can reach the server directly over HTTPS.
 3. To verify notifications, open **Notifications → Channels**
    (`/app/notifications?tab=channels`), set up a channel and select **Send test**.
    Confirm that the test message arrives.
+
+## Collection policy
+
+With agent management access, open **Agents → [controller] → Event collection**
+and select **Edit**. The public `beta-1` archive assigns Security, System and
+Directory Service to new DCs. Server builds that include migration 586 add
+Microsoft-Windows-PowerShell/Operational, Microsoft-Windows-TaskScheduler/Operational
+and DNS Server to new assignments. Use a compatible agent build for those
+channels. Existing three-channel assignments keep their settings until an
+administrator edits them. Windows must provide the channel and write the
+expected records before SLI can collect them.
+
+Review **Allowed event IDs** when enabling a channel. An explicit comma-separated
+list applies across all selected channels. For example, `4624, 4104` allows
+those codes where the source and provider match. Add the approved codes, leave
+the field blank to use the module event list, or enter `[]` to permit no events.
+Save the change and compare the desired and applied policy revisions. Check
+channel diagnostics, then find a record in the [Event journal](screens/event-journal.md).
+
+In **Windows audit policy**, compare the requirements with the observed local or
+domain policy. Escalate Group Policy-managed settings to the policy owner.
+Check snapshots separately in [AD state](screens/ad-state.md) and [Group policies](screens/gpo.md).
 
 ## Generate a command from Debian
 
@@ -59,10 +83,13 @@ CA. Substitute your server's HTTPS origin in the URL.
 ```powershell
 curl.exe -fsS -D - -o SliAgent.msi https://sli.example.test:8443/api/v1/agent/installer/SliAgent.msi
 Get-FileHash .\SliAgent.msi -Algorithm SHA256
+Get-AuthenticodeSignature .\SliAgent.msi | Select-Object Status, SignerCertificate
 ```
 
-Compare the printed `X-SLI-Package-SHA256` header with the file hash. Use the
-generated command for first registration.
+Compare `X-SLI-Package-SHA256` with the file hash and the expected hash in the
+command from your trusted SLI server. For the beta workflow, `NotSigned` is
+expected. If an expected signature is invalid, investigate before installing.
+Use the generated command for first registration.
 
 ## Replace a standard installation
 

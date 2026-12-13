@@ -20,14 +20,12 @@
 
 ### Скачайте и проверьте архив
 
-Скопируйте тег `beta-…` из предварительного выпуска в разделе
-[Releases](https://github.com/sli-project/sli/releases) и подставьте его вместо
-`beta-COMMIT12` в команде ниже. В описании выпуска указаны исходный коммит и
-ссылка на сборку GitHub Actions. Выполните команду в каталоге загрузки, чтобы
-скачать оба файла из одного выпуска и проверить архив перед распаковкой.
+Для предрелиза `beta-1` выполните команды из пустого каталога. Если скачиваете
+другой опубликованный предварительный выпуск, подставьте его тег в URL.
+Берите архив и файл SHA-256 из одного выпуска. [Предрелиз beta-1](https://github.com/sli-project/sli/releases/tag/beta-1) · [Проверка пакетов](trust.md)
 
 ```sh
-tag=beta-COMMIT12
+tag=beta-1
 curl -LO --fail "https://github.com/sli-project/sli/releases/download/$tag/sli-debian-beta-kit.tar.gz" &&
 curl -LO --fail "https://github.com/sli-project/sli/releases/download/$tag/SHA256SUMS" &&
 sha256sum --check --strict SHA256SUMS && tar -xzf sli-debian-beta-kit.tar.gz
@@ -151,36 +149,5 @@ sudo journalctl -b -t sli-setup
 sudo journalctl -b -u sli-postgresql.service -u sli-bootstrap-pg.service -u sli-ready.service -u sli-health.service
 ```
 
-## Установка из apt-репозитория
-
-Этот способ доступен после публикации репозитория. Нужен `curl`. Оставьте
-стандартные источники Debian 13 включёнными. Подписанный репозиторий SLI содержит
-закреплённые пакеты PostgreSQL 18 и библиотеки, необходимые для `sli-runtime`.
-Вместо `<FINGERPRINT>` укажите опубликованный полный отпечаток ключа подписи.
-
-```sh
-(
-  set -eu
-  keyring=$(mktemp)
-  trap 'rm -f "$keyring"' EXIT
-  curl -fsSL https://sli-project.github.io/sli/sli-archive-keyring.gpg -o "$keyring"
-  sudo install -D -m 0644 "$keyring" /etc/apt/keyrings/sli-archive-keyring.gpg
-)
-printf '%s\n' 'deb [arch=amd64 signed-by=/etc/apt/keyrings/sli-archive-keyring.gpg,<FINGERPRINT>] https://sli-project.github.io/sli trixie main' | sudo tee /etc/apt/sources.list.d/sli.list >/dev/null
-```
-
-Установите пакеты и выполните первоначальную настройку.
-
-```sh
-sudo apt update && sudo apt install sli && sudo sli-setup
-```
-
-### Обновление через APT
-
-```sh
-sudo apt update && sudo apt upgrade
-```
-
-Для отката используйте [руководство по восстановлению](upgrade.md#откат-обновления).
-Убедитесь, что нужные версии пакетов есть в APT, или сохраните проверенный
-архив прежнего выпуска.
+Для обновления и отката сохраните проверенный архив установленного выпуска.
+[Обновление и восстановление](upgrade.md)

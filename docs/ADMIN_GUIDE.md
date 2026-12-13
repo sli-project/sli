@@ -18,14 +18,14 @@
 
 Описанный в этом разделе серверный путь Linux/Docker Compose включает PostgreSQL 18, ClickHouse,
 HTTPS API и отдельные фоновые сервисы из
-[`deploy/linux/docker-compose.yml`](../deploy/linux/docker-compose.yml).
+[архивного `deploy/linux/docker-compose.yml`](https://github.com/sli-project/sli/blob/227f07195647614950bbce5587d3fb05b9612b2d/deploy/linux/docker-compose.yml).
 Серверный Compose не включает Windows acquisition; установка и допуск агента —
 отдельная процедура. Наличие контейнера или heartbeat само по себе не доказывает
 успешный сбор и восстановимость данных.
 
 Windows supervisor, интерактивная сессия и DPAPI относятся к сохранённому legacy
 контуру, а не к установке Linux-сервера. Реестр
-[`runtime_component_registry.py`](../server/sli/ops/runtime_component_registry.py)
+[архивный `runtime_component_registry.py`](https://github.com/sli-project/sli/blob/ffeab4b7defb4c38b62134d4c6455133a51e272d/server/sli/ops/runtime_component_registry.py)
 помечает `storage_v2_outbox` и старый `ad_context_snapshot` как отключённые и
 не supervised. Импорт пишет напрямую в V2; запуск retired outbox не требуется.
 

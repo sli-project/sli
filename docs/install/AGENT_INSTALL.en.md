@@ -308,7 +308,7 @@ These contracts and unit tests do not establish installed Windows acceptance.
 
 Use 64-bit PowerShell 5.1 in an x64 MSVC developer environment with tools
 `14.44.35207` and Windows SDK `10.0.26100.0`, preinstalled on the Windows build
-worker. [The lock file](../../tools/msi/toolchain.lock.json) declares exact Python,
+worker. [The archived lock file](https://github.com/sli-project/sli/blob/ffeab4b7defb4c38b62134d4c6455133a51e272d/tools/msi/toolchain.lock.json) declares exact Python,
 WiX and Windows wheel filenames, versions and SHA-256 digests, with provenance
 links. Stage all six inputs in an offline input directory. The build verifies
 each archive before extraction, lays out pywin32/native DLLs explicitly and
@@ -340,14 +340,14 @@ and secret directories absent). No installed acceptance is claimed here.
    the standard executor. Prepare the offline root and online issuer using
    [CA provisioning](../agent-enrollment.md#offline-root-and-online-issuer).
    Never mount the root private key in the server.
-2. Configure [the agent overlay](../../deploy/linux/docker-compose.agent.yml)
+2. Configure [the archived agent overlay](https://github.com/sli-project/sli/blob/227f07195647614950bbce5587d3fb05b9612b2d/deploy/linux/docker-compose.agent.yml)
    with protected host CA/issuer files as described in
    [the workstation procedure](../agent-enrollment.md#тестовая-рабочая-станция).
    Mount the issuer only in the API and restart its TLS listener. Agent TLS
    must reach SLI intact: use [TLS passthrough](../agent-enrollment.md#reverse-proxy),
    not client-certificate forwarding headers.
 3. Install supported Python (3.11+) on Windows and the
-   [agent-only dependencies](../../sli_agent/requirements.txt).
+   [agent-only dependencies](https://github.com/sli-project/sli/blob/ffeab4b7defb4c38b62134d4c6455133a51e272d/sli_agent/requirements.txt).
    Deploy the trusted `sli_agent` and `sli_collect` packages where that interpreter
    can import them without an interactive user's current directory.
 4. Choose LocalSystem or an operator-selected service identity. Grant only
@@ -391,7 +391,7 @@ The host UUID is not a hostname or proof of AD identity.
 ## Register the service and authorize collection
 
 In elevated PowerShell from the trusted checkout, review and run
-[the service installer](../../tools/install-sli-agent.ps1) first without
+[the service installer](https://github.com/sli-project/sli/blob/ffeab4b7defb4c38b62134d4c6455133a51e272d/tools/install-sli-agent.ps1) first without
 `-Install`, then with it:
 
 ```powershell
@@ -403,7 +403,7 @@ Registration leaves `SLIAgent` stopped with manual startup. Finish account and
 ACL checks in Windows Services before starting it. The installer does not
 request/store a service-account password or assume gMSA.
 For a console-only workstation evaluation, use
-[agent-dev-run.ps1](../../tools/agent-dev-run.ps1) and the enrollment procedure
+[agent-dev-run.ps1](https://github.com/sli-project/sli/blob/ffeab4b7defb4c38b62134d4c6455133a51e272d/tools/agent-dev-run.ps1) and the enrollment procedure
 instead of installing the service.
 
 The owner must separately enable the server plugin and assign an approved
