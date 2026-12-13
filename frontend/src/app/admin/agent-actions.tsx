@@ -63,7 +63,7 @@ export function AgentActions({ agent, busy, change, canRemove = false, timeZone 
             <MenuItem id="collection" isDisabled={!active || busy} onAction={() => confirmPolicy(collecting ? "paused" : "active")}>{t(collecting ? "agents.pause" : "agents.resume")}</MenuItem>
             {collecting ? <MenuItem id="drain" isDisabled={!active || busy} onAction={() => confirmPolicy("drain")}>{t("agents.drain")}</MenuItem> : null}
             <MenuItem id="probe" isDisabled={!active || busy || Boolean(agent.rights_probe.pending)} onAction={() => change("rights-probe", { agent_id: agent.id })}>{t("agents.checkAccess")}</MenuItem>
-            {typeof dc === "object" && dc.enabled ? <MenuItem id="backfill-dc" isDisabled={!active || busy} onAction={() => {
+            {typeof dc === "object" && dc.enabled ? <MenuItem id="backfill-dc" isDisabled={!active || busy || agent.dc_collection_suspended === true} onAction={() => {
               const generation = crypto.randomUUID();
               change("modules", { agent_id: agent.id, module_id: "sli.windows.ad-dc-history", enabled: true, expected_revision: agent.policy_revision,
                 config: { ...dc.config, initial_read_hours: "all", batch_size: 4, history_before_utc: new Date().toISOString(),

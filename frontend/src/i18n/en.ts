@@ -8352,6 +8352,8 @@ export const en: Record<MessageKey, string> = {
   "agents.family.protection": "Protection and system changes",
   "agents.filters": "Filters",
   "agents.allowIds": "Allowed event IDs",
+  "agents.dcCollectionSuspended": "The agent has not confirmed support for the assigned log format. DC event collection is paused. Install the current Windows MSI and wait for the next check-in. Saved positions are retained.",
+  "agents.dcUnsupportedIds": "The agent has not confirmed support for event IDs {ids}. Remove them or update the Windows MSI and wait for the next check-in.",
   "agents.dcCheckMsi": "Before enabling DFS Replication or adding event IDs, verify that the controller runs the MSI from the current SLI kit. An older agent may reject the assignment.",
   "agents.dcAllowedIdsHelp": "Separate IDs with commas. The list applies to all enabled channels. Leave blank to use the module’s event list or enter [] to collect no events.",
   "agents.dcNoAllowedIds": "No events allowed",

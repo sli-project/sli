@@ -100,6 +100,9 @@ export type AgentItem = {
   collection_policy?: AgentCollectionPolicy;
   windows_audit?: AgentWindowsAudit | Record<string, never>;
   audit_plan_ready?: boolean;
+  dc_dfs_supported?: boolean;
+  dc_unavailable_event_ids?: number[];
+  dc_collection_suspended?: boolean;
   audit_plan_tasks?: DcAuditTaskObservation[];
   applied_collection_state?: "unknown" | "active" | "paused";
   policy_audit?: AgentPolicyAuditEntry[];

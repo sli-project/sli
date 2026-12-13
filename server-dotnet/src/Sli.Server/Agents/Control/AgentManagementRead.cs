@@ -151,8 +151,13 @@ public sealed partial class AgentManagementService
             { agent["host_name"]=dc.Name; agent["server_id"]=dc.Server; }
             var probe = agent["rights_probe"]!.AsObject();
             var auditReport = agent["windows_audit"] as JsonObject;
+            if (probe["dc_audit_client_v1"]?.GetValue<bool>() == true) agent["dc_dfs_supported"] = true;
+            if (agent["assigned_modules"]!.AsArray().OfType<JsonObject>().Any(module => module["module_id"]?.ToString() == "sli.windows.ad-dc"))
+                agent["dc_unavailable_event_ids"] = JsonSerializer.SerializeToNode(AgentDcAuditConsent.UnavailableIds(
+                    agent["dc_dfs_supported"] is not null));
+            if (AgentDcAuditConsent.Suspended(agent)) agent["dc_collection_suspended"] = true;
             if (auditReport is { Count: > 0 })
-                agent["audit_plan_ready"] = probe["dc_audit_client_v1"]?.GetValue<bool>() == true
+                agent["audit_plan_ready"] = agent["dc_collection_suspended"] is null && probe["dc_audit_client_v1"]?.GetValue<bool>() == true
                     && AgentDcAuditPlanService.HasCurrentObservation(auditReport, agent["policy_revision"]!.GetValue<long>(),
                         agent["applied_policy_revision"]?.GetValue<long>(), agent["collection_policy"]?["interval_seconds"]?.GetValue<int>() ?? 60,
                         AgentControlJson.Now());

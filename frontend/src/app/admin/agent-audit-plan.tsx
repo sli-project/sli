@@ -105,6 +105,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
 
   return <section className="sli-agent-audit-plan" aria-label={t("agents.auditPlan.title")}>
     <h3>{t("agents.auditPlan.title")}</h3>
+    {agent.dc_collection_suspended && <p role="alert">{t("agents.dcCollectionSuspended")}</p>}
     {!measured ? <p role="status">{t("agents.auditPlan.upgrade")}</p> : <p role="status">
       {t(current ? "agents.auditPlan.observed" : "agents.auditPlan.olderObservation", {
         at: formatDateTime(report?.checked_at ?? report?.reported_at, timeZone),

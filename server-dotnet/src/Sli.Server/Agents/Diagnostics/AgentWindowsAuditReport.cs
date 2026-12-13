@@ -45,7 +45,12 @@ public static class AgentWindowsAuditReport
         if(value.ContainsKey("powershell_logging")&&(value["powershell_logging"] is not JsonObject ps
             ||!AgentDiagnosticRules.Keys(ps,"channel_enabled","script_block_logging_enabled")||ps.Any(p=>!BooleanOrNull(p.Value))||!families.ContainsKey("protection")))throw Invalid();
         long current=agent["policy_revision"]!.GetValue<long>();
-        if(revision==current&&!Required(agent["assigned_modules"]).SetEquals(families.Select(p=>p.Key)))throw Invalid();
+        if (revision == current)
+        {
+            var expectedFamilies = Required(agent["assigned_modules"]);
+            if (AgentDcAuditConsent.Suspended(agent)) expectedFamilies.Remove("domain_controller");
+            if (!expectedFamilies.SetEquals(families.Select(p => p.Key))) throw Invalid();
+        }
         bool dcAuditClientV1 = agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true;
         var policy=AgentDcAuditConsent.Effective(agent, dcAuditClientV1);
         var groups = ReadDcPlan(value, families.ContainsKey("domain_controller"), revision == current && dcAuditClientV1 ? policy : null);

@@ -146,6 +146,9 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         }
         catch (Exception ex) when (ex is AgentException or ProtocolException or InvalidOperationException or ArgumentException or FormatException or OverflowException)
         { throw new AgentControlException("invalid_agent_module_config"); }
+        if (module is AgentAdDcValidator.Live or AgentAdDcValidator.History && flag.GetBoolean()
+            && AgentDcAuditConsent.NeedsUpgrade(config, agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true))
+            throw new AgentControlException("agent_audit_plan_agent_upgrade", 409);
         if (workstation && flag.GetBoolean() && !WorkstationJournalAdmission.SupportsConfig(config, workstationEvents))
             throw new AgentControlException("workstation_journal_profile_unsupported")
                 { AllowedEventIds = workstationEvents };

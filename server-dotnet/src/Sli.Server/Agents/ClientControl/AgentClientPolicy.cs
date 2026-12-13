@@ -21,6 +21,7 @@ internal static class AgentClientPolicy
         if (dcAuditClientV1) result["dc_audit_report_v1"] = true;
         if(agent["source_host_id"] is JsonValue host && JsonRead.TryString(host,out var source) && source.Length>0)
             result["runtime_handoff"]=new JsonObject { ["source_host_id"]=source,["cursors"]=agent["runtime_resume"]?.DeepClone() ?? new JsonObject() };
+        AgentDcAuditConsent.LimitChannels(result, dcAuditClientV1);
         if (fileAuditHook && agent["file_audit"] is JsonObject audit && audit["request"] is JsonObject { Count: > 0 } request
             && (request["command"]?["action"]?.ToString() != "check" || request["config"]?["source_kind"]?.ToString() == "workstation"
                 || FileAuditResult.OfferCheck(agent, audit)))

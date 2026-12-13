@@ -24,8 +24,8 @@ public sealed class AdDcDfsRollbackPostgresTests
         {
             var id = Guid.NewGuid();
             await using var command = new NpgsqlCommand("""
-                insert into sli_agents(id,host_id,key_fingerprint,machine_role,registration_host_name)
-                values(@id,@id,@key,'domain_controller',@name)
+                insert into sli_agents(id,host_id,key_fingerprint,machine_role,registration_host_name,rights_probe)
+                values(@id,@id,@key,'domain_controller',@name,'{"dc_audit_client_v1":true}'::jsonb)
                 """, owner);
             command.Parameters.AddWithValue("id", id);
             command.Parameters.AddWithValue("key", id.ToString("N") + id.ToString("N"));
@@ -63,6 +63,18 @@ public sealed class AdDcDfsRollbackPostgresTests
         }
 
         Guid three = await Seed(3), six = await Seed(6), seven = await Seed(7);
+        async Task SetPlanSupport(bool supported)
+        {
+            await using var command = new NpgsqlCommand(
+                "update sli_agents set rights_probe=jsonb_build_object('dc_audit_client_v1',@supported) where id=@id", owner);
+            command.Parameters.AddWithValue("id", six);
+            command.Parameters.AddWithValue("supported", supported);
+            Assert.Equal(1, await command.ExecuteNonQueryAsync(ct));
+        }
+        await SetPlanSupport(false);
+        var denied = await Assert.ThrowsAsync<AgentControlException>(() => Edit(six, 2, 7));
+        Assert.Equal("agent_audit_plan_agent_upgrade", denied.Message);
+        await SetPlanSupport(true);
         var original = await OriginalPolicy(seven);
         Assert.Contains(DcCursor.DfsReplication, original);
         string[] restore = await fixture.RollbackAfterAsync(585, ct);
