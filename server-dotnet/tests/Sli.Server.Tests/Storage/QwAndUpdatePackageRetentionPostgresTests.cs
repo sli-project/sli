@@ -373,6 +373,176 @@ public sealed class QwAndUpdatePackageRetentionPostgresTests
     }
 
     [Fact]
+    public async Task Retention_protects_publication_anchors_and_requires_independent_proof_for_open_findings()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(owner, """
+            set local role adlog_storage_owner;
+            insert into public.semantic_risk_policies(policy_id,policy_version,source_kind,lifecycle_status,definition_json,definition_sha256)
+            values('test.qw.policy',1,'qw_signal','enabled','{"type":"scenario_policy"}'::jsonb,sha256('policy'::bytea));
+            """, ct);
+
+        var finding = await InsertFindingAsync(owner, "semantic:retained", "new", ct);
+        var scenario = Guid.NewGuid();
+        var firstJob = Guid.NewGuid();
+        var secondScenario = Guid.NewGuid();
+        var secondFirstJob = Guid.NewGuid();
+        await SeedSignalWithChainAsync(owner, Sha256Hex("anchor"), OldTime, scenario, OldTime, firstJob, "completed", ct);
+        await PublishScenarioAsync(owner, scenario, finding, firstJob, ct);
+        await SeedSignalWithChainAsync(owner, Sha256Hex("other anchor"), OldTime, secondScenario, OldTime, secondFirstJob, "completed", ct);
+        await PublishScenarioAsync(owner, secondScenario, finding, secondFirstJob, ct);
+
+        string Proof(params int[] events) => JsonSerializer.Serialize(new {
+            evaluation_mode = "enabled",
+            evidence_refs = events.Select(id => new { storage_kind = "core_event", native_id = id.ToString(), sha256 = Sha256Hex($"event-{id}") })
+        });
+        await SeedSignalOnExistingScenarioAsync(owner, Sha256Hex("copied"), OldTime, scenario, Guid.NewGuid(), "completed", ct, Proof(1));
+        await SeedSignalOnExistingScenarioAsync(owner, Sha256Hex("partial"), OldTime, scenario, Guid.NewGuid(), "completed", ct, Proof(1, 2));
+        await SeedSignalOnExistingScenarioAsync(owner, Sha256Hex("mismatch"), OldTime, scenario, Guid.NewGuid(), "completed", ct, Proof(3));
+        await PostCollectionPostgres.Sql(owner, $$"""
+            set local role adlog_storage_owner;
+            insert into public.finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,computer,
+                method,outcome,fields,source_sha256,evidence_role)
+            select {{finding}},id,'{{OldTime:O}}',4625,1,'synthetic','{}','{}','{}',sha256('event-1'::bytea),'semantic_scenario'
+            from (values (1),(3)) sources(id);
+            """, ct);
+
+        await using var lifecycle = CreateLifecycle(fixture);
+        Assert.True(await lifecycle.TryLockAsync(StorageLifecycleWorker.LockName, ct));
+        var result = (await lifecycle.ExpirePartitionsAsync(CycleNow, 1000, ct))["qw_signal_retention"]!;
+        Assert.Equal(1L, result["deleted"]!.GetValue<long>());
+        await using var check = new NpgsqlCommand($"""
+            select (select status from findings where id={finding})='new'
+               and (select count(*) from finding_event_copies337 where finding_id={finding})=2
+               and (select count(*) from semantic_finding_publications p
+                    join semantic_risk_evaluation_results r on r.job_id=p.first_job_id
+                    join semantic_risk_evaluation_jobs j on j.job_id=r.job_id
+                    join semantic_qw_signals q on q.signal_id=j.qw_signal_id
+                    where p.finding_id={finding})=2
+               and not exists(select 1 from semantic_qw_signals where signal_id='{Sha256Hex("copied")}')
+               and (select count(*) from semantic_qw_signals where signal_id in ('{Sha256Hex("partial")}','{Sha256Hex("mismatch")}'))=2
+            """, owner);
+        Assert.Equal(true, await check.ExecuteScalarAsync(ct));
+    }
+
+    [Fact]
+    public async Task Retention_expires_old_threshold_updates_only_after_campaign_summary_and_sample_are_durable()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var finding = await InsertFindingAsync(owner, "semantic:campaign", "active", ct);
+        var scenario = Guid.NewGuid();
+        var firstJob = Guid.NewGuid();
+        string facts = JsonSerializer.Serialize(new { first = OldTime, last = RecentTime, attempts = 500, password_success = false, source = "synthetic" });
+        await PostCollectionPostgres.Sql(owner, $$"""
+            update findings set rule_code='semantic.qw.password-spray',password_threshold_facts418='{{facts}}' where id={{finding}};
+            set local role adlog_storage_owner;
+            insert into public.semantic_risk_policies(policy_id,policy_version,source_kind,lifecycle_status,definition_json,definition_sha256)
+            values('test.qw.policy',1,'qw_signal','enabled','{"type":"scenario_policy"}'::jsonb,sha256('policy'::bytea));
+            """, ct);
+        await SeedSignalWithChainAsync(owner, Sha256Hex("first"), OldTime, scenario, RecentTime, firstJob, "completed", ct);
+        await PublishScenarioAsync(owner, scenario, finding, firstJob, ct);
+        string Update(int attempts) => JsonSerializer.Serialize(new {
+            evaluation_mode = "enabled", rule_id = "qw.password-spray",
+            evidence_refs = new[] { new { storage_kind = "core_event", native_id = "17", sha256 = Sha256Hex("aged out of sample") } },
+            password_threshold_context = new { facts = new { first = OldTime, last = OldTime.AddMinutes(1), attempts, password_success = false, source = "synthetic" } }
+        });
+        await SeedSignalOnExistingScenarioAsync(owner, Sha256Hex("covered"), OldTime, scenario, Guid.NewGuid(), "completed", ct, Update(20));
+        await SeedSignalOnExistingScenarioAsync(owner, Sha256Hex("not covered"), OldTime, scenario, Guid.NewGuid(), "completed", ct, Update(501));
+        await SeedSignalOnExistingScenarioAsync(owner, Sha256Hex("different source"), OldTime, scenario, Guid.NewGuid(), "completed", ct,
+            Update(20).Replace("synthetic", "other", StringComparison.Ordinal));
+        await SeedSignalOnExistingScenarioAsync(owner, Sha256Hex("recent"), RecentTime, scenario, Guid.NewGuid(), "completed", ct, Update(400));
+        await PostCollectionPostgres.Sql(owner, $$"""
+            set local role adlog_storage_owner;
+            insert into public.problem_campaigns444(finding_id,group_key,first_at,last_failure)
+            values({{finding}},'spray:1','{{OldTime:O}}','{{RecentTime:O}}');
+            insert into public.problem_campaign_sources444(scenario_id,finding_id,facts) values('{{scenario}}',{{finding}},'{{facts}}');
+            """, ct);
+        await using var lifecycle = CreateLifecycle(fixture);
+        Assert.True(await lifecycle.TryLockAsync(StorageLifecycleWorker.LockName, ct));
+        async Task<long> Prune() => (await lifecycle.ExpirePartitionsAsync(CycleNow, 1000, ct))["qw_signal_retention"]!["deleted"]!.GetValue<long>();
+        Assert.Equal(0L, await Prune());
+        await PostCollectionPostgres.Sql(owner, $$"""
+            set local role adlog_storage_owner;
+            insert into public.finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,computer,
+                method,outcome,fields,source_sha256,evidence_role)
+            values({{finding}},123,'{{OldTime:O}}',4625,1,'synthetic','{}','{}','{}',sha256('sample'::bytea),'semantic_scenario');
+            """, ct);
+        Assert.Equal(1L, await Prune());
+        Assert.Equal(0L, await Prune());
+        await using var check = new NpgsqlCommand($"""
+            select (select status='active' and password_threshold_facts418='{facts}'::jsonb from findings where id={finding})
+               and (select facts='{facts}'::jsonb from problem_campaign_sources444 where scenario_id='{scenario}')
+               and exists(select 1 from finding_event_copies337 where finding_id={finding} and event_id=123)
+               and not exists(select 1 from semantic_qw_signals where signal_id='{Sha256Hex("covered")}')
+               and (select count(*) from semantic_qw_signals where signal_id in (
+                    '{Sha256Hex("first")}','{Sha256Hex("not covered")}','{Sha256Hex("recent")}','{Sha256Hex("different source")}'))=4
+            """, owner);
+        Assert.Equal(true, await check.ExecuteScalarAsync(ct));
+    }
+
+    [Fact]
+    public async Task Migration_584_expires_only_exhausted_stale_quarantine_and_honors_concurrent_requeue()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 583);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        string forward = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/584_qw_signal_evidence_retention.sql");
+        string rollback = Path.ChangeExtension(forward, ".rollback.sql");
+        await PostCollectionPostgres.Sql(owner, $$"""
+            set local role adlog_storage_owner;
+            insert into public.semantic_risk_policies(policy_id,policy_version,source_kind,lifecycle_status,definition_json,definition_sha256)
+            values('test.qw.policy',1,'qw_signal','enabled','{"type":"scenario_policy"}'::jsonb,sha256('policy'::bytea));
+            insert into public.semantic_qw_signals(signal_id,evaluation_mode,document_json,created_at)
+            select encode(sha256(i::text::bytea),'hex'),'enabled','{{MinimalSignalDoc("enabled")}}','{{OldTime:O}}'
+            from generate_series(1,5) i;
+            insert into public.semantic_risk_evaluation_jobs(
+                job_id,policy_id,policy_version,source_kind,qw_signal_id,source_reference,evaluation_mode,
+                idempotency_key,evaluation_status,attempt_count,last_error_code,created_at,updated_at)
+            select gen_random_uuid(),'test.qw.policy',1,'qw_signal',signal_id,signal_id,'enabled',
+                sha256(signal_id::bytea),case when signal_id='{{Sha256Hex("5")}}' then 'failed' else 'quarantined' end,
+                case when signal_id='{{Sha256Hex("4")}}' then 1 else 5 end,'synthetic','{{OldTime:O}}',
+                case when signal_id='{{Sha256Hex("3")}}' then '{{RecentTime:O}}'::timestamptz else '{{OldTime:O}}' end
+            from public.semantic_qw_signals;
+            """, ct);
+        await using var prune = new NpgsqlCommand("""
+            select deleted from public.prune_qw_signals583('2026-11-06 00:00:00+00',100,'-infinity','')
+            """, owner);
+        Assert.Equal(0L, await prune.ExecuteScalarAsync(ct));
+        await fixture.Pg.ApplyFileAsync(forward, null, ct);
+        await fixture.Pg.ApplyFileAsync(rollback, null, ct);
+        Assert.Equal(0L, await prune.ExecuteScalarAsync(ct));
+        await fixture.Pg.ApplyFileAsync(forward, null, ct);
+        await using var worker = await fixture.Pg.OpenAsync(ct);
+        await using var tx = await worker.BeginTransactionAsync(ct);
+        await using var requeue = new NpgsqlCommand($"""
+            update semantic_risk_evaluation_jobs set evaluation_status='queued',attempt_count=0,last_error_code=null
+            where qw_signal_id='{Sha256Hex("2")}'
+            """, worker, tx);
+        Assert.Equal(1, await requeue.ExecuteNonQueryAsync(ct));
+        Assert.Equal(1L, await prune.ExecuteScalarAsync(ct));
+        await tx.CommitAsync(ct);
+        Assert.Equal(0L, await prune.ExecuteScalarAsync(ct));
+        await using var check = new NpgsqlCommand($"""
+            select not exists(select 1 from semantic_qw_signals where signal_id='{Sha256Hex("1")}')
+               and (select count(*) from semantic_qw_signals q join semantic_risk_evaluation_jobs j on j.qw_signal_id=q.signal_id)=4
+               and (select evaluation_status='queued' from semantic_risk_evaluation_jobs where qw_signal_id='{Sha256Hex("2")}')
+               and not has_function_privilege('adlog_user','public.qw_finding_proven584(bigint,uuid,jsonb)','EXECUTE')
+               and not exists(
+                   select 1 from (values (jsonb_build_object()), (jsonb_build_object('evidence_refs','[]'::jsonb)),
+                                         (jsonb_build_object('evidence_refs',false))) bad(doc)
+                   where public.qw_finding_proven584(1,gen_random_uuid(),bad.doc) is not false)
+            """, owner);
+        Assert.Equal(true, await check.ExecuteScalarAsync(ct));
+    }
+
+    [Fact]
     public async Task Prune_agent_update_packages583_completes_superseded_waves_prunes_archives_and_restores()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -695,12 +865,12 @@ public sealed class QwAndUpdatePackageRetentionPostgresTests
     }
 
     private static async Task SeedSignalOnExistingScenarioAsync(NpgsqlConnection owner, string signalId, DateTime createdAt,
-        Guid scenarioId, Guid jobId, string jobStatus, CancellationToken ct)
+        Guid scenarioId, Guid jobId, string jobStatus, CancellationToken ct, string? document = null)
     {
         await PostCollectionPostgres.Sql(owner, $$"""
             set local role adlog_storage_owner;
             insert into public.semantic_qw_signals(signal_id,evaluation_mode,document_json,created_at)
-            values('{{signalId}}','enabled','{{MinimalSignalDoc("enabled")}}'::jsonb,'{{createdAt:O}}');
+            values('{{signalId}}','enabled','{{document ?? MinimalSignalDoc("enabled")}}'::jsonb,'{{createdAt:O}}');
             insert into public.semantic_risk_evaluation_jobs(
                 job_id,policy_id,policy_version,source_kind,qw_signal_id,source_reference,evaluation_mode,
                 idempotency_key,evaluation_status,completed_at)
