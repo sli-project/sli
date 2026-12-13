@@ -123,7 +123,7 @@ public sealed class GpoPolicyEventTests(ITestOutputHelper output)
     {
         var fields = new HashSet<string> { "security", "technical" };
         if (names) fields.Add("identity_basic");
-        var caps = new CapabilityDecisionSet(false, new HashSet<string> { "events.view", "field.identity_basic" },
+        var caps = new CapabilityDecisionSet(false, new HashSet<string> { "events.view", "field.identity_basic", "field.security", "field.technical" },
             new HashSet<string>(), [], new Dictionary<string, JsonElement>());
         return new("viewer", caps, [new("events.explorer", events,
             [new(JsonSerializer.Deserialize<JsonElement>(scope), fields, new HashSet<string> { "view" }, 1, 1)])]);
@@ -162,6 +162,28 @@ public sealed class GpoPolicyEventTests(ITestOutputHelper output)
         Assert.False(GpoReadStore.CanReadEvent(denied, 1, 2, "Security"));
         Assert.True(GpoReadStore.CanReadEvent(denied, 1, 3, "Security"));
         Assert.False(GpoReadStore.CanReadEvent(Viewer(true, scope: """{"kind":"domain","ids":[2]}"""), 1, 2, "Security"));
+        foreach (string field in new[] { "field.security", "field.technical" })
+        {
+            var deniesChannel = WithScope(allowed, field, "deny", new { kind = "channel", values = new[] { "Security" } });
+            Assert.False(GpoReadStore.CanReadEvent(deniesChannel, 1, 2, "Security"));
+            Assert.True(GpoReadStore.CanReadEvent(deniesChannel, 1, 2, "System"));
+            var otherServer = WithScope(allowed, field, "allow", new { kind = "server", ids = new[] { 3L } });
+            Assert.False(GpoReadStore.CanReadEvent(otherServer, 1, 2, "Security"));
+            Assert.True(GpoReadStore.CanReadEvent(otherServer, 1, 3, "Security"));
+            var owner = deniesChannel with { Capabilities = deniesChannel.Capabilities with { IsOwner = true } };
+            Assert.True(GpoReadStore.CanReadEvent(owner, 1, 2, "Security", identity: true));
+        }
+    }
+
+    private static AccessDecision WithScope(AccessDecision access, string capability, string effect, object scope)
+    {
+        var current = access.Capabilities;
+        var capabilities = current.Capabilities.ToHashSet(StringComparer.Ordinal);
+        if (effect == "allow") capabilities.Remove(capability);
+        return access with { Capabilities = current with {
+            Capabilities = capabilities,
+            Policies = [.. current.Policies, new(capability, effect, true, false, JsonSerializer.SerializeToElement(scope))],
+        }};
     }
 
     [Fact]
@@ -224,6 +246,12 @@ public sealed class GpoPolicyEventTests(ITestOutputHelper output)
         var masked = await Read(Viewer(false));
         Assert.Equal(4, masked.Events.Count);
         Assert.DoesNotContain("editor", masked.Events.ToJsonString());
+        Assert.DoesNotContain("dc.example.test", masked.Events.ToJsonString());
+        var identityDenied = WithScope(Viewer(true), "field.identity_basic", "deny", new { kind = "channel", values = new[] { "Security" } });
+        var limitedIdentity = await Read(identityDenied);
+        Assert.All(limitedIdentity.Events.Where(row => row!["channel"]!.ToString() == "Security"),
+            row => { Assert.Null(row!["controller"]); Assert.Null(row["actor"]); });
+        Assert.Equal("dc.example.test", Assert.Single(limitedIdentity.Events, row => row!["channel"]!.ToString() == "System")!["controller"]!.ToString());
         Assert.Empty((await Read(Viewer(false,false))).Events);
         var scoped = await Read(Viewer(false, scope: """{"kind":"channel","values":["System"]}"""));
         Assert.Equal("limited", scoped.State);
@@ -258,6 +286,25 @@ public sealed class GpoPolicyEventTests(ITestOutputHelper output)
         Assert.True(JsonNode.DeepEquals(full.Events, (await Read(Viewer(true))).Events));
         await fixture.Pg.ApplyFileAsync(migration, null, ct);
         Assert.True((bool)(await check.ExecuteScalarAsync(ct))!);
+
+        var hidden = (Guid.NewGuid(), Guid.NewGuid(), 900002L, 1L);
+        await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, hidden.Item1, hidden.Item2, hidden.Item3, hidden.Item4,
+            "hidden.example.test", "Security", ct, "System", completePolicy: true);
+        var hiddenRows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [5136], registered: hidden,
+            eventChannel: "Security", nativeFields: Change(Key, "example"), occurredAt: old.AddMinutes(1),
+            packetId: Guid.NewGuid(), sequence: 1, firstRecordId: 99, hostName: "hidden.example.test");
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, hiddenRows, ct);
+
+        var deniedTechnical = WithScope(Viewer(true), "field.technical", "deny", new { kind = "server", ids = new[] { hidden.Item3 } });
+        var scopedController = await Read(deniedTechnical);
+        Assert.Equal("limited", scopedController.State);
+        Assert.True(JsonNode.DeepEquals(full.Events, scopedController.Events));
+        Assert.DoesNotContain("hidden", scopedController.Events.ToJsonString());
+        var otherDomain = WithScope(Viewer(true), "field.security", "allow", new { kind = "domain", ids = new[] { 2L } });
+        Assert.Equal("restricted", (await Read(otherDomain)).State);
+
+        var everywhereOwner = deniedTechnical with { Capabilities = deniedTechnical.Capabilities with { IsOwner = true } };
+        Assert.Contains((await Read(everywhereOwner)).Events, row => row!["controller"]?.ToString() == "hidden.example.test");
     }
 
     [Fact(Explicit = true)]
@@ -308,7 +355,7 @@ public sealed class GpoPolicyEventTests(ITestOutputHelper output)
         var servers = new long[] { 900001L };
         await using var query = new NpgsqlCommand("explain (analyze, buffers, format json) " + GpoReadStore.PolicyEventsSql, db) { CommandTimeout = 120 };
         foreach (object item in new object[] { now.AddDays(-14), 1L, now.AddDays(-90), now, servers, servers,
-                     Guid.Parse(Key).ToString("D"), servers, 101 })
+                     Guid.Parse(Key).ToString("D"), servers, servers, 101 })
             query.Parameters.Add(new NpgsqlParameter { Value = item });
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         int batches = 0;

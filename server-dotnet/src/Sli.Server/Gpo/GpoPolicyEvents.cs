@@ -25,7 +25,7 @@ internal sealed partial class GpoReadStore : IGpoPolicyEvents
         if (identity) fields.Add("identity_basic");
         return ResourceAccessDecisions.ReportAction(access, "events.explorer", "view", scope, fields).Allowed
             && access.Capabilities.DecideForResourceGroups("events.view", scope).Allowed
-            && (!identity || access.Capabilities.DecideForResourceGroups("field.identity_basic", scope).Allowed);
+            && fields.All(field => access.Capabilities.DecideForResourceGroups("field." + field, scope).Allowed);
     }
 
     // Current collection policy is a coverage warning, never proof of delivery
@@ -69,7 +69,10 @@ internal sealed partial class GpoReadStore : IGpoPolicyEvents
     }
 
     internal static readonly string PolicyEventsSql = $"""
-            select e.time_created_utc as observed_at, e.event_id, e.channel, coalesce(nullif(s.fqdn,''),s.hostname) as controller,
+            select e.time_created_utc as observed_at, e.event_id, e.channel,
+                   case when (e.channel='Security' and e.server_id=any($8::bigint[]))
+                       or (e.channel='System' and e.server_id=any($9::bigint[]))
+                       then coalesce(nullif(s.fqdn,''),s.hostname) end as controller,
                    case when e.event_id in (5136,5137,5141) and e.server_id=any($8::bigint[])
                              and e.method->'$gpo'->>'actor'='true'
                         then (e.method->'$principals'->>'SubjectDomainName') || chr(92)
@@ -85,7 +88,7 @@ internal sealed partial class GpoReadStore : IGpoPolicyEvents
                     and e.server_id=any($6::bigint[])))
               and e.method ? '$gpo' and (e.method->'$gpo'->'ids') ? $7
               and (e.event_id in (6144,6145) or e.method->'$gpo'->>'domain'=lower(rtrim(d.fqdn,'.')))
-            order by e.time_created_utc desc, e.id desc limit $9
+            order by e.time_created_utc desc, e.id desc limit $10
             """;
 
     public async Task<GpoEventFacts> PolicyEventsAsync(AccessDecision access, long domain, Guid policy,
@@ -111,15 +114,15 @@ internal sealed partial class GpoReadStore : IGpoPolicyEvents
         if (security.Length == 0 && system.Length == 0) return new("restricted", []);
         const int limit = 100;
         var rows = await AdJson.ReadAsync(db, PolicyEventsSql, ct, EventReadService.ShortBoundary(config), domain, from, to, security, system,
-                policy.ToString("D"), Permitted("Security", identity:true), limit + 1);
+                policy.ToString("D"), Permitted("Security", identity: true), Permitted("System", identity: true), limit + 1);
         bool more = rows.Count > limit;
         if (more) rows.RemoveAt(limit);
         var visibleSecurity = security.Intersect(active).ToArray();
         var visibleSystem = system.Intersect(active).ToArray();
         // A restricted scope says nothing about the other channels' policy.
-        if (visibleSecurity.Length == 0 || visibleSystem.Length == 0)
+        if (security.Length != controllers.Count || system.Length != controllers.Count)
             return new("limited", AdJson.Array(rows), more);
-        bool covered = await GpoPolicyCovered(db, visibleSecurity, visibleSystem, ct);
+        bool covered = active.Count > 0 && await GpoPolicyCovered(db, visibleSecurity, visibleSystem, ct);
         await transaction.CommitAsync(ct);
         return new(covered ? "ok" : "partial", AdJson.Array(rows), more);
     }

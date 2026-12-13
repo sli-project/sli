@@ -36,7 +36,7 @@ type Ace = Permission & { rights?: string[]; ace_index?: number; access_mask?: n
 export type Change = { id: string; object_id: string; object_type: string; field: string; kind: string; name?: string;
   observed_at?: string; before_value?: string | null; after_value?: string | null; related_object_id?: string;
   before_sha256?: string; after_sha256?: string };
-type PolicyEvent = { event_id: number; observed_at: string; controller: string; channel: string; actor?: string | null };
+type PolicyEvent = { event_id: number; observed_at: string; controller?: string | null; channel: string; actor?: string | null };
 const eventLabels: Record<number, MessageKey> = {
   5136: "reports.gpo.events_5136", 5137: "reports.gpo.events_5137", 5141: "reports.gpo.events_5141",
   6144: "reports.gpo.events_6144", 6145: "reports.gpo.events_6145", 1058: "reports.gpo.events_1058",
@@ -55,7 +55,7 @@ function PolicyEvents({ rows, state, manage, truncated }: {
         {state === "partial" && <div role="status"><Icon name="warning"/> {t("reports.gpo.events_partial")}{" "}
           {manage && <a href="/app/agents">{t("reports.gpo.events_manage")}</a>}
         </div>}
-        {events.length === 0 ? <div role="status">{t("reports.gpo.events_empty")}</div> : <>
+        {events.length === 0 ? state === "ok" ? <div role="status">{t("reports.gpo.events_empty")}</div> : null : <>
           <div>{t("reports.gpo.events_limited")}</div>
           <DataTable caption={t("reports.gpo.events_title")} rows={events.map((event, index) => ({ ...event, index }))}
             rowKey={row => String(row.index)} wrapCells="words" showFooter={false} showEmptyColumns columns={[
