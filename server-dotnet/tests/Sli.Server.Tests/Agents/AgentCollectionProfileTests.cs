@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Extensions.Configuration;
 using Sli.Agent.Core;
 using Sli.Agent.Protocol;
+using Sli.Server.Agents.ClientControl;
 using Sli.Server.Agents.Control;
 using Sli.Server.Agents.Ingress;
 using Sli.Server.Agents.Registry;
@@ -45,6 +46,38 @@ public sealed class AgentCollectionProfileTests
         }
         Assert.DoesNotContain(modules.OfType<JsonObject>(),m=>m["module_id"]!.GetValue<string>() is "sli.workstations" or "sli.file-audit" or "sli.nps-eventlog" or "sli.radius-accounting");
         AgentModuleAssignmentRules.ValidateChannelOwnership(modules);
+    }
+
+    [Fact]
+    public void Initial_beta_assignment_is_usable_before_capability_and_can_expand_by_plan()
+    {
+        var catalog = EventCatalog.Load();
+        var modules = AgentEnrollmentService.DefaultModules(null, "domain_controller", Host, "fixture", null);
+        var agent = new JsonObject {
+            ["id"] = Host.ToString(), ["policy_revision"] = 2, ["rights_probe"] = new JsonObject(),
+            ["assigned_modules"] = modules, ["collection_policy"] = new JsonObject(),
+        };
+        AgentPolicy Receive(bool current) => AgentPolicy.Parse(
+            AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: current), Host.ToString(), catalog);
+        var original = modules.ToJsonString();
+        var initial = Receive(false);
+        Assert.NotNull(initial.AdDc);
+        var legacy = AdDcConfig.Parse(initial.AdDc, catalog);
+        Assert.Equal(DcCursor.Channels, legacy.RotationChannels);
+        Assert.NotNull(legacy.AllowEventIds);
+        Assert.Contains(4624, legacy.AllowEventIds);
+        Assert.Contains(5136, legacy.AllowEventIds);
+        Assert.Contains(4794, legacy.AllowEventIds);
+        Assert.Empty(legacy.AllowEventIds.Intersect(new[] { 1058, 1988, 2042, 2087, 2088, 2095, 2213, 4012, 4930, 6144, 6145 }));
+        Assert.True(JsonNode.DeepEquals(initial.AdDc, Receive(true).AdDc));
+        var plan = AgentDcAuditPlanService.Plan(initial.AdDc, agent["collection_policy"]!.AsObject(),
+            System.Text.Json.JsonSerializer.SerializeToElement(new[] { "replication", "group_policy", "dfsr" }),
+            System.Text.Json.JsonSerializer.SerializeToElement<object?>(null));
+        Assert.NotNull(plan.Config);
+        var expanded = AdDcConfig.Parse(plan.Config, catalog);
+        Assert.True(expanded.Channels[DcCursor.DfsReplication]);
+        Assert.Empty(new[] { 1058, 2087, 2213, 4012, 4930, 6144, 6145 }.Except(expanded.AllowEventIds!));
+        Assert.Equal(original, modules.ToJsonString());
     }
 
     [Fact]
