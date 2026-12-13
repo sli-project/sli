@@ -138,7 +138,7 @@
   border-top: 0; border-radius: 0 0 7px 7px; overflow: hidden;
   & [data-problems-queue-table] > .sli-ds-table > .sli-ds-table__scroll { max-height: 430px; overflow: auto; border: 0; border-radius: 0; }
   & [data-problems-queue-table] > .sli-ds-table > .sli-ds-table__scroll > table {
-    min-width: 1190px; table-layout: fixed;
+    min-width: calc(var(--sli-space-10) * 29); table-layout: fixed;
     & > thead > tr > th, & > tbody > tr[data-clickable] > td:not([data-wrap]) {
       height: 42px; padding: 0 10px; border-bottom: 1px solid var(--sli-q-line); white-space: nowrap; font-size: 14.5px;
     }

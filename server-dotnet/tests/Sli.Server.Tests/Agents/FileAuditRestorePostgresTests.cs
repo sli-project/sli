@@ -201,7 +201,7 @@ public sealed class FileAuditRestorePostgresTests(ITestOutputHelper output)
             item => item?["module_id"]?.ToString() == "sli.windows.ad-dc")!.DeepClone();
         var applied = await Queue("apply", "synthetic-apply", initial["policy_revision"]!.GetValue<long>());
         var applyRevision = applied["policy_revision"]!.ToString();
-        Assert.Equal("module_disabled", (await SendPacket(SignedFile(applyRevision, Scope)))["error_code"]!.ToString());
+        Assert.Equal("retry_later", (await SendPacket(SignedFile(applyRevision, Scope)))["status"]!.ToString());
         var appliedReport = Report(policy, applied, now);
         await Confirm(appliedReport);
         var (shareKey, rootPath) = await AssertSavedCommand(applied);

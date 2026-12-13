@@ -375,6 +375,7 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
         var envelope = packet.Envelope;
         var expired = Receipt.IsExpired(envelope, receipt);
         var disabled = Receipt.IsModuleDisabled(envelope, receipt);
+        if (disabled && envelope.ModuleId == FileAuditPolicy.ModuleId) return false;
         var rejected = Receipt.IsFinalFileAuditRejection(envelope, receipt);
         if (!expired && !disabled && !rejected && !Receipt.IsDeliveryProof(envelope, receipt)) return false;
         lock (_gate)

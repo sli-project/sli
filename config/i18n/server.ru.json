@@ -753,6 +753,7 @@
   "reports.ad.checks.computers.old_machine_password.remediation": "Проверьте связь компьютера с доменом и восстановите автоматическую смену пароля.",
   "reports.v2.security.problems.params.population.label": "Выборка",
   "reports.v2.security.problems.params.queue_view.label": "Вид очереди",
+  "reports.v2.security.problems.params.queue_view.options.current": "Активные",
   "reports.v2.security.problems.params.queue_view.options.all": "Все",
   "reports.v2.security.problems.params.queue_view.options.open": "Открытые",
   "reports.v2.security.problems.params.queue_view.options.active": "В работе",
