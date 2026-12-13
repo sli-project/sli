@@ -47,6 +47,11 @@ public sealed partial class ProblemRepository
     private static bool HasDetectionFacts(string rule) => ProblemPresentation.CatalogDetection(rule) ||
         rule is "semantic.security.audit_controls_changed" or "semantic.security.dc_scheduled_task_created";
 
+    private const string DnValue = """(?:\\[,=+<>#;"\\ ]|[^\\,=+<>;"\x00-\x1f])+""";
+    private static readonly Regex MemberDistinguishedName = new(
+        @"\ACN=(" + DnValue + @"),(?:[A-Z][A-Z0-9-]*=" + DnValue + @",)*[A-Z][A-Z0-9-]*=" + DnValue + @"\z",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+
     internal const string ShortDetectionPresentationSql = DetectionPresentationSql;
     internal const string DetectionPresentationSql = """
         select distinct on(e.finding_id) e.finding_id,e.event_id,e.time_created_utc,e.hostname,
@@ -81,8 +86,14 @@ public sealed partial class ProblemRepository
             facts["time"] = witness["time_created_utc"]?.DeepClone();
             if (rule == "semantic.qw.privileged-group-addition") {
                 string? member = Clean(witness["membership_member_name"]);
-                facts["member"] = member is null || member.StartsWith("CN=", StringComparison.OrdinalIgnoreCase)
-                    ? Clean(witness["membership_member_sid"]) ?? member : member;
+                bool distinguishedName = member?.Contains('=') == true;
+                facts["member"] = member is null || distinguishedName
+                    ? Clean(witness["membership_member_sid"]) : member;
+                // The event's member DN can still identify the participant while its SID is absent from AD snapshots.
+                var commonName = distinguishedName && ProblemJson.Text(witness["membership_member_name"]).Length <= 512
+                    ? MemberDistinguishedName.Match(member!) : Match.Empty;
+                facts["member_dn_label"] = commonName.Success
+                    ? Regex.Replace(commonName.Groups[1].Value, @"\\([,=+<>#;""\\ ])", "$1").Trim() : null;
                 facts["group"] = Clean(witness["target_user_name"]);
             }
             if (rule == "semantic.security.dc_scheduled_task_created") facts["command"] = Clean(witness["task_command"]);

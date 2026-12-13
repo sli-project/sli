@@ -92,5 +92,5 @@ export type HomePeriod = {
     href: string | null;
   } | null;
   weak_spots: { items: HomeWeakSpot[]; failed: HomeCheckReport[]; href?: string | null; total?: number } | null;
-  changes: { items: HomeChange[]; href: string | null; total?: number } | null;
+  changes: { items: HomeChange[]; href: string | null; total?: number | null; state?: "available" | "not_collected" | "unavailable" } | null;
 };

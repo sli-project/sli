@@ -22,6 +22,7 @@
   & [data-home-block=weakSpots] .sli-ds-table table tbody td:last-child,
   & [data-home-block=changes] .sli-ds-table table tbody td:first-child { font: 11.5px/1.42 var(--sli-q-mono); color: var(--sli-q-muted); white-space: nowrap; }
   & [data-home-block=changes] td:last-child { color: var(--sli-q-secondary); }
+  & [data-context-empty] { color: var(--sli-q-secondary); font: 13px/1.4 var(--sli-font-sans); padding: 7px 0; white-space: normal; }
   & [data-before] { color: light-dark(#64748b,#94a3b8); }
   & [data-after] { color: light-dark(#0758c9,#60a5fa); font-weight: 600; }
   & [data-check-fail] { color: light-dark(#dc2626,#f87171); font-weight: 700; margin-right: 5px; }
@@ -36,7 +37,7 @@
 
 
 .sli-ds-report:has(.sli-ds-segmented) { gap: 12px; }
-.sli-ds-header__row:has(.sli-ds-segmented) { gap: 10px; min-height: 34px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
+.sli-ds-header__row:has(.sli-ds-segmented) { gap: 10px; min-height: 34px; flex-wrap: wrap; }
 .sli-ds-header__row:has(.sli-ds-segmented) .sli-ds-header__title {
   font-size: 20px;
   font-weight: 700;
@@ -69,9 +70,10 @@
 .sli-ds-analytics-grid button, .sli-ds-segmented button { font-family: inherit; }
 .sli-ds-chart-wrap .sli-ds-chart { padding: 0; border: 0; }
 .sli-ds-chart-legend { margin-left: auto; min-width: 0; }
-[data-trend-heading].sli-ds-analytics-widget__head { padding-block: 3px; }
+[data-trend-heading].sli-ds-analytics-widget__head { padding-block: 6px; flex-wrap: wrap; row-gap: 4px; }
 [data-trend-heading] .sli-ds-mini-tabs { flex: none; }
 [data-trend-heading] .sli-ds-mini-tabs button { height: 24px; padding: 0 9px; }
+[data-trend-heading] .sli-ds-chart-legend { flex-basis: 100%; flex-wrap: wrap; margin: 0; overflow: visible; row-gap: 3px; }
 .sli-ds-top-row__name, .sli-ds-top-row__sub { display: block; }
 .sli-ds-top-row > span:nth-child(2) { min-width: 0; }
 .sli-ds-dc-table .sli-ds-dot-ok { display: inline-block; margin-right: 5px; }
@@ -414,7 +416,4 @@
 @media (max-width: 1280px) {
   .sli-ds-analytics-grid { grid-template-columns: 260px minmax(0, 1fr); }
   .sli-ds-analytics-grid > .sli-ds-analytics-widget:nth-child(3) { grid-column: 1 / -1; }
-}
-@media (max-width: 1120px) {
-  .sli-ds-header__row:has(.sli-ds-segmented) { flex-wrap: wrap; }
 }

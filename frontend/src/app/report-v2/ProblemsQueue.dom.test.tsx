@@ -34,10 +34,11 @@ const page = (items: ReportResultDto["items"], total = items.length): ReportResu
 
 const problem = {
   id: 41, rule_code: "semantic.qw.password-spray", title_text: "Password spray", severity: "high", status: "new", entity_text: "operator.one", actor_text: "192.0.2.28",
+  rule_name: "Password attempts across multiple accounts",
   occurrence_count: 2, evidence_total: 64, last_seen_utc: "2026-11-22T11:52:43Z",
   queue_attack: { accounts: ["operator.one", "operator.two"], addresses: ["192.0.2.28"], account_count: 12, event_count: 64 },
 };
-const second = { ...problem, id: 42, rule_code: "synthetic", title_text: "Repeated sign-in failures", occurrence_count: 1, queue_attack: null };
+const second = { ...problem, id: 42, rule_code: "synthetic", rule_name: null, title_text: "Repeated sign-in failures", occurrence_count: 1, queue_attack: null };
 const third = { ...second, id: 43, status: "active", title_text: "Audit policy changed" };
 const evidence = { event_id: 4625, event_db_id: 712, event_record_id: 120519, evidence_id: 712, channel: "Security", hostname: "example-dc", time_created_utc: "2026-11-22T11:52:43Z" };
 
@@ -106,6 +107,7 @@ it("opens a row without a cohort directly and shows its exact evidence", async (
   await user.click(attack);
   const panel = await problemPage("Password spray · 192.0.2.28 · 12 accounts · 64 attempts");
   expect(await within(panel).findByText("Failed logon · 4625")).toBeTruthy();
+  expect(within(panel).getByText("Password attempts across multiple accounts")).toBeTruthy();
   expect(reads.mock.calls.some(([, params]) => params.has("cohort"))).toBe(false);
   expect(within(panel).queryByText("120519")).toBeNull();
   await user.click(within(panel).getByRole("button", { name: "Failed logon · 4625" }));

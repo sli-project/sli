@@ -185,7 +185,7 @@ function problemRow(row: RecordRow, isMember = false) {
     : rawTitle : spray ? t("problems.queue.sprayTitle")
     : brute ? (attack.successful_sign_in === true ? t("problems.queue.bruteSuccessTitle") : t("security.problems.presentation.brute_title")) : rawTitle;
   const readableCount = Math.max(accounts.length, accountCount ?? 0);
-  const addressCount = asCount(attack.address_count);
+  const addressCount = Math.max(asCount(attack.address_count) ?? 0, sources.length) || null;
   const attempts = asCount(attack.event_count);
   const cardTitle = [title, spray && sourceAddress,
     spray && readableCount > 0 && t(`problems.queue.attackAccounts.${quantityForm(readableCount)}`, { count: formatNumber(readableCount) }),
@@ -197,6 +197,8 @@ function problemRow(row: RecordRow, isMember = false) {
   const entity = hostText(row.entity_text);
   const entities = distinctNames(Array.isArray(row.entity_messages)
     ? row.entity_messages.map((value) => typeof value === "string" ? value : record(value).text) : []).filter((value) => !technicalIdentity.test(value));
+  const named = (value: string) => !technicalIdentity.test(value) && value !== t("security.problems.actor.unknown");
+  const objects = accounts.length ? accounts : distinctNames([participant, group, ...(entities.length ? entities : [entity])]).filter(named);
   const what = record(messages.what_happened);
   const parameters = record(what.params);
   const nextCode = record(messages.next_text).code;
@@ -207,22 +209,23 @@ function problemRow(row: RecordRow, isMember = false) {
   const cohort = row.problem_cohort;
   return {
     id: Number(row.id), state: stateOf(asText(row.status)), severity: row.severity, category: category(rule), title, cardTitle, guessGroup, isMember,
-    objects: accounts.length ? accounts : entities.length ? entities : [entity].filter((value) => value && !technicalIdentity.test(value)),
+    objects,
     actors: sources.length ? sources : [sourceAddress].filter(Boolean),
     objectCount: accounts.length ? readableCount : null, addressCount, sourceCounts,
     assignee: asText(row.assigned_to), cohort: Array.isArray(cohort) && cohort.length ? JSON.stringify(cohort) : asText(cohort),
     isAttack, fileEpisode: rule === "semantic.qw.file-ransom",
     evidence: asCount(isAttack ? attack.event_count : row.evidence_total), occurrences: asCount(row.occurrence_count) ?? 1,
     first, last, until: asText(row.deferred_until),
-    object: accounts.join(", ") || [entities.length > 1 ? entities.join(", ") : participant || entity, group]
-      .filter((value) => value && !technicalIdentity.test(value)).join(", "),
+    object: objects.join(", "),
+    groupTitle: [title, group || objects[0]].filter((value, i) => value && (i === 0 || !title.toLowerCase().includes(value.toLowerCase()))).join(" · "),
     originalIdentities: technicalIdentity.test(asText(row.entity_identifiers)) ? hostText(row.entity_identifiers) : "",
     source: (isAttack && (addressCount ?? sources.length) > 1 ? "" : isAttack ? sourceAddress : "") || hostText(parameters.source) || hostText(parameters.computer),
     mainFact: asText(row.queue_fact),
+    factAt: asText(row.queue_fact_at_utc),
     description: displayText(row.what_happened, what.code),
     action,
     successfulBrute: brute && !spray && !guessGroup && attack.successful_sign_in === true,
-    rule: spray ? t("problems.queue.sprayTitle") : brute ? t("security.problems.presentation.brute_title") : rawTitle,
+    rule: displayText(row.rule_name, record(messages.rule_name).code) || EMPTY_VALUE,
     attack: isAttack ? {
       address_count: addressCount, event_count: attempts,
       first: asText(attack.first) || null, last: asText(attack.last) || null,
@@ -273,7 +276,7 @@ function setOpenEntityScope(params: URLSearchParams, entity: string | null) {
   }
 }
 
-export function ProblemsQueue({ definition, initialSearch, startScreen = false }: { definition: ReportDefinitionDto; initialSearch?: string; startScreen?: boolean }) {
+export function ProblemsQueue({ definition, initialSearch, startScreen: showOverview = false }: { definition: ReportDefinitionDto; initialSearch?: string; startScreen?: boolean }) {
   const { timeZone: preference } = useTimeZone();
   const access = useEffectiveAccess();
   const canManage = Boolean(access?.capabilities.includes("investigations.manage"));
@@ -283,6 +286,8 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   const [initial] = useState(() => new URLSearchParams(initialSearch ?? window.location.search));
   const [localSearch, setLocalSearch] = useState<string>();
   const route = new URLSearchParams(router?.history.location.search ?? localSearch ?? initialSearch ?? window.location.search);
+  const linkedGroup = route.has("cohort") ? asText(route.get("group_name")) : "";
+  const startScreen = showOverview && !linkedGroup;
   const activityFrom = route.get("activity_from") ?? (route.get("trend_bucket") === "1" ? route.get("created_from") : null);
   const activityTo = route.get("activity_to") ?? (route.get("trend_bucket") === "1" ? route.get("created_to") : null);
   const activityBucket = Boolean(activityFrom && activityTo);
@@ -299,7 +304,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   const linkedZone = route.get("tz");
   const exactReport = !activityBucket && !route.has("queue_view") && !route.has("entity_id")
     && (population !== null || (linkedFrom !== null && linkedTo !== null && (status !== null || linkedZone !== null)));
-  const timeZone = exactReport && linkedZone && isValidTimeZone(linkedZone) ? linkedZone
+  const timeZone = (exactReport || linkedGroup) && linkedZone && isValidTimeZone(linkedZone) ? linkedZone
     : preference === "browser" ? browserTimeZone() : preference;
   const openEntity = population === "open" ? route.get("entity_id") : null;
   const tabs = startScreen ? homeViews : views;
@@ -380,6 +385,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     if (value) route.set(key, value);
     else route.delete(key);
     if (key === "queue_assignee") route.delete("queue");
+    if (key === "cohort" && !value) { route.delete("group_name"); route.delete("fold"); }
     route.delete("page");
     writeSearch(route);
     clearRows();
@@ -388,7 +394,10 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   if (exactReport) {
     if (status) params.set("status", status);
     if (population) params.set("population", population);
-  } else params.set("queue_view", view);
+  } else {
+    params.set("queue_view", view);
+    if (linkedGroup && view === "resolved" && (status === "closed" || status === "false_positive")) params.set("status", status);
+  }
   if (sort.field !== "severity" || sort.direction !== "desc") params.set("sort", sort.field);
   if (domain) params.set("domain", domain);
   if (severity) params.set("severity", severity);
@@ -511,7 +520,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     if (!startEnabled) return;
     setBadges({
       problems: trend.data && trendSeverities.reduce((sum, key) => sum + trend.data.open_by_severity[key], 0),
-      "security-events": home.context.data?.changes?.total,
+      "security-events": home.context.data?.changes?.total ?? undefined,
       "ad-report": home.context.data?.weak_spots?.total,
     });
     return () => setBadges({});
@@ -616,6 +625,17 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     else if (selected !== null) writeSearch(listSearch);
   };
   const problemHref = (row: Problem) => (startScreen ? "/app/" : "/app" + queuePath) + "?" + detailSearch(row.id, row.isMember);
+  const repeatsHref = (row: Problem) => {
+    const query = memberParams(row);
+    query.set("fold", "false");
+    query.set("group_name", row.groupTitle);
+    query.delete("limit");
+    query.delete("direction");
+    query.delete("sort");
+    if (!domain) query.set("scope", "all");
+    if (periodFields?.time_from && periodFields.time_to && !historicalLink) query.set("period", "custom");
+    return `/app${queuePath}?${query}`;
+  };
   const canExpand = (row: Problem) => fold && !row.isMember && Boolean(row.cohort) && row.occurrences > 1;
   const openRow = (row: Problem, events = false) => !groupsOnly && !(startScreen && events) && canExpand(row)
     ? setExpanded((current) => current === row.id ? null : row.id) : select(row.id, events, row.isMember);
@@ -694,7 +714,9 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
       }}>{queueValues(row.objects, row.objectCount, 1)}</button> : EMPTY_VALUE },
     { key: "title", label: t("problems.queue.fact"), render: (row) => {
       const attack = row.attack && passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true });
-      const fact = attack || row.mainFact || (row.description !== row.title ? row.description : "");
+      const at = formatDateTime(row.factAt, timeZone, { withYear: false, seconds: true });
+      const fact = attack || [row.mainFact, at !== EMPTY_VALUE ? `${t("home.time")}: ${at}` : ""].filter(Boolean).join(" · ")
+        || (row.description !== row.title ? row.description : "");
       return <div data-queue-problem>
         <div>
           <a data-problem-link={row.id} title={row.title} href={problemHref(row)} onClick={(event) => {
@@ -702,9 +724,9 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
             if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
             event.preventDefault(); select(row.id, false, row.isMember);
           }}>{row.title}</a>
-          {canExpand(row) && <button type="button" aria-expanded={expanded === row.id}
-            aria-label={t(expanded === row.id ? "problems.queue.collapse" : "problems.queue.expand", { id: row.id })}
-            onClick={(event) => { event.stopPropagation(); setExpanded(expanded === row.id ? null : row.id); }}>×{formatNumber(row.occurrences)}</button>}
+          {canExpand(row) && <a href={repeatsHref(row)} data-queue-repeats
+            aria-label={t("problems.queue.openRepeats", { group: row.groupTitle, count: formatNumber(row.occurrences) })}
+            onClick={(event) => event.stopPropagation()}>×{formatNumber(row.occurrences)}</a>}
         </div>
         <span title={fact}>{fact || EMPTY_VALUE}</span>
       </div>;
@@ -766,7 +788,8 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
       </div> : null}
 
       {viewFilters}
-      <Checkbox checked={fold} onChange={(event) => {
+      {linkedGroup && <FilterChip onClick={() => changeFilter("cohort", "")}>{linkedGroup} ×</FilterChip>}
+      <Checkbox checked={fold} disabled={Boolean(linkedGroup)} onChange={(event) => {
         const next = event.target.checked;
         route.delete("fold");
         route.delete("page");
@@ -918,8 +941,9 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
         : rows.length === 0 ? <p role="status">{incomplete ? EMPTY_VALUE : t("problems.queue.empty")}</p> : null}
       {footer}</>}
       </div>
-      {startScreen && (context || home.context.isError) && <HomeContextTables zone={timeZone}
-        data={context ?? { weak_spots: null, changes: null }} fetching={home.context.isFetching} retry={home.refresh}/>}
+      {startEnabled && <HomeContextTables zone={timeZone}
+        data={context ?? { weak_spots: null, changes: null }} pending={!context && !home.context.isError}
+        fetching={home.context.isFetching} retry={home.refresh}/>}
     </ReportLayout>
     {preview && !denied && (active
       ? <ProblemPreview key={active.id} row={active} domain={domain} zone={timeZone} openEntity={openEntity}
@@ -1223,6 +1247,6 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
         ? <StateView state="error" detail={t("problems.queue.historyFailed")} onRetry={retryDetails}/>
         : <p>{t(canHistory ? "problems.queue.noHistory" : "state.denied.title")}</p>}
     </Panel>
-    {row.rule !== row.title ? <Panel title={t("problems.queue.rule")}>{row.rule}</Panel> : null}
+    {row.rule !== EMPTY_VALUE ? <Panel title={t("problems.queue.rule")}>{row.rule}</Panel> : null}
   </ReportLayout></div>;
 }

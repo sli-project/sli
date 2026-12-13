@@ -1,6 +1,5 @@
 import { expect, test, type Locator } from '@playwright/test';
-import { fileURLToPath } from 'node:url';
-import { setupHome } from './home-fixture';
+import { privilegeCohort, setupHome } from './home-fixture';
 
 test.use({ timezoneId: 'Asia/Bangkok', channel: process.env.SLI_BROWSER_CHANNEL,
   launchOptions: { executablePath: process.env.SLI_TEST_CHROMIUM_EXECUTABLE_PATH } });
@@ -15,7 +14,7 @@ async function checkBox(locator: Locator, expected: number[]) {
 }
 
 for (const width of [1000, 1280, 1366, 1600]) {
-  test('Home at ' + width + 'px', async ({ page }) => {
+  test('Home at ' + width + 'px', async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 900 });
     await setupHome(page);
     await page.goto('/app/?period=24h');
@@ -25,21 +24,27 @@ for (const width of [1000, 1280, 1366, 1600]) {
     await expect(list.locator('tbody tr').first()).toBeVisible();
     await expect(page.locator('[data-problems-context] table')).toHaveCount(2);
     await page.evaluate(() => document.fonts.ready);
-    await page.screenshot({ path: fileURLToPath(new URL('./home-width-' + width + '.png', import.meta.url)),
+    await page.screenshot({ path: testInfo.outputPath('home-width-' + width + '.png'),
       animations: 'disabled' });
 
     const narrow = width === 1000;
     const twoColumns = width <= 1280;
-    const top = narrow ? 146 : 106;
-    const tableY = narrow ? 714 : twoColumns ? 674 : 449;
+    const wrappedHeader = width < 1600;
+    const top = wrappedHeader ? 146 : 106;
+    const tableY = (twoColumns ? 674 : 449) + (wrappedHeader ? 40 : 0);
     const header = page.locator('.sli-ds-header__row').filter({ has: page.locator('.sli-ds-segmented') });
     await checkBox(header.locator('h1'), [240, 63, 104, 28]);
     await checkBox(header.locator('.sli-ds-select__trigger'), [365, 61, 132, 32]);
     await checkBox(header.locator('.sli-ds-segmented'), [507, 61, 188, 32]);
     await checkBox(header.locator('.sli-ds-since-login'), narrow ? [240, 107, 263, 22] : [838, 66, 263, 22]);
     await checkBox(header.locator('.sli-ds-header-right button').first(),
-      [narrow ? 728 : width === 1600 ? 1328 : 1271, narrow ? 102 : 61, 102, 32]);
-    await checkBox(header, [240, 60, width - 256, narrow ? 74 : 34]);
+      [width - 272, wrappedHeader ? 102 : 61, 102, 32]);
+    await checkBox(header, [240, 60, width - 256, wrappedHeader ? 74 : 34]);
+    for (const button of await header.locator('.sli-ds-header-right button').all()) {
+      await expect(button).toBeInViewport({ ratio: 0.99 });
+    }
+    expect(await header.evaluate(node => node.scrollWidth)).toBe(width - 256);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
 
     const widgets = grid.locator(':scope > .sli-ds-analytics-widget');
     await checkBox(widgets.nth(0), twoColumns ? [240, top, 260, 213] : [240, top, 286, 241]);
@@ -55,6 +60,22 @@ for (const width of [1000, 1280, 1366, 1600]) {
         return range.getClientRects().length !== 1 || button.scrollWidth > button.clientWidth;
       }).map(button => button.textContent));
     expect(wrapped).toEqual([]);
+    const legend = grid.locator('.sli-ds-chart-legend');
+    await expect(legend.locator('.sli-ds-legend-item')).toHaveCount(5);
+    expect(await legend.evaluate(node => {
+      const clip = node.getBoundingClientRect();
+      return [...node.children].every(child => {
+        const item = child.getBoundingClientRect();
+        return item.right <= clip.right + 0.5 && item.bottom <= clip.bottom + 0.5;
+      });
+    })).toBe(true);
+    const hourLabels = await grid.locator('.sli-ds-chart__canvas svg text').evaluateAll(nodes => nodes
+      .filter(node => /^\d\d:\d\d$/.test(node.textContent ?? '') && getComputedStyle(node).visibility === 'visible')
+      .map(node => node.getBoundingClientRect().toJSON()).sort((a, b) => a.left - b.left));
+    expect(hourLabels.length).toBeGreaterThan(1);
+    for (const [index, label] of hourLabels.entries()) {
+      if (index > 0) expect(label.left).toBeGreaterThanOrEqual(hourLabels[index - 1].right - 0.5);
+    }
 
     await expect(page.locator('[data-queue-search]')).toHaveCSS('width', narrow ? '180px' : '240px');
     await checkBox(page.locator('[data-queue-tools] .sli-ds-filter-chips'), [253, tableY - 81, 518, 32]);
@@ -68,8 +89,34 @@ for (const width of [1000, 1280, 1366, 1600]) {
       .toEqual([34, 124, 124, 190, 334, 162, 176, 94, 104]);
     await columns.last().scrollIntoViewIfNeeded();
     await expect(columns.last()).toBeInViewport({ ratio: 0.99 });
-    const toggle = header.locator('.sli-ds-header-right button').last();
-    await toggle.scrollIntoViewIfNeeded();
-    await expect(toggle).toBeInViewport({ ratio: 0.99 });
   });
 }
+
+test('Home shows the observed facts and opens only the named repeats', async ({ page }) => {
+  await page.setViewportSize({ width: 1366, height: 900 });
+  await setupHome(page, { total: 0, href: '/app/report/security.events.chains?domain=7', items: [] });
+  await page.goto('/app/?period=24h');
+  const queue = page.locator('[data-home-list]');
+  const groupRow = queue.getByRole('row', { name: /Добавление учётной записи в Domain Admins/ });
+  await expect(groupRow).toContainText('Участник: i.petrova', { timeout: 30000 });
+  await expect(queue.getByRole('row', { name: /Агент SLI остановлен или отключён/ })).toContainText('11:25:00');
+  await expect(queue.getByRole('row', { name: /192\.0\.2\.88/ })).toContainText('Адресов: 1');
+  const changes = page.getByRole('table', { name: 'Изменения прав и настроек' });
+  await expect(changes.getByRole('columnheader')).toHaveCount(3);
+  await expect(changes).toContainText('За выбранный период изменений нет');
+
+  const readGroup = page.waitForRequest(request => new URL(request.url()).searchParams.has('cohort')
+    && new URL(request.url()).pathname.endsWith('/security.problems/data'));
+  await groupRow.getByRole('link', { name: /Открыть Добавление учётной записи в Domain Admins \(×2\)/ }).click();
+  await expect(page).toHaveURL(/\/app\/report\/security\.problems\?/);
+  const params = new URL((await readGroup).url()).searchParams;
+  expect(params.get('cohort')).toBe(JSON.stringify(privilegeCohort));
+  expect(params.get('fold')).toBe('false');
+  expect(params.get('queue_view')).toBe('open');
+  expect(params.get('domain')).toBe('7');
+  const table = page.locator('[data-problems-queue-table]');
+  await expect(page.getByRole('button', { name: /Добавление учётной записи в Domain Admins ×/ })).toBeVisible();
+  await expect(table.locator('tbody tr')).toHaveCount(2);
+  await expect(table.getByRole('cell', { name: /i\.petrova/ })).toBeVisible();
+  await expect(table.getByRole('cell', { name: /it\.support/ })).toBeVisible();
+});

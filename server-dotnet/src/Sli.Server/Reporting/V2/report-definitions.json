@@ -5701,6 +5701,9 @@
       "queue_group": [
         "identity_basic"
       ],
+      "queue_fact_at_utc": [
+        "security"
+      ],
       "queue_source": [
         "identity_basic",
         "technical"
