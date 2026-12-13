@@ -48,6 +48,366 @@
   },
   "events": [
     {
+      "event_id": 1108,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Eventlog",
+      "kind": "Ошибка записи события Windows",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "ErrorCode",
+          "sources": [
+            "ErrorCode"
+          ],
+          "max_length": 64
+        },
+        {
+          "name": "EventID",
+          "sources": [
+            "EventID"
+          ],
+          "max_length": 32
+        },
+        {
+          "name": "PubID",
+          "sources": [
+            "PubID"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "PublisherID",
+          "sources": [
+            "PublisherID"
+          ],
+          "max_length": 256
+        }
+      ]
+    },
+    {
+      "event_id": 4612,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Потеряны записи аудита",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "AuditsDiscarded",
+          "sources": [
+            "AuditsDiscarded"
+          ],
+          "max_length": 32
+        }
+      ]
+    },
+    {
+      "event_id": 4616,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Изменено системное время",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "PreviousTime",
+          "sources": [
+            "PreviousTime"
+          ],
+          "max_length": 64
+        },
+        {
+          "name": "NewTime",
+          "sources": [
+            "NewTime"
+          ],
+          "max_length": 64
+        },
+        {
+          "name": "ProcessName",
+          "sources": [
+            "ProcessName"
+          ],
+          "max_length": 512
+        },
+        {
+          "name": "SubjectUserSid",
+          "sources": [
+            "SubjectUserSid"
+          ],
+          "max_length": 192
+        }
+      ]
+    },
+    {
+      "event_id": 4621,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Восстановление после сбоя аудита",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "CrashOnAuditFailValue",
+          "sources": [
+            "CrashOnAuditFailValue"
+          ],
+          "max_length": 32
+        }
+      ]
+    },
+    {
+      "event_id": 4704,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Назначено системное право",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "PrivilegeList",
+          "sources": [
+            "PrivilegeList"
+          ],
+          "max_length": 512
+        },
+        {
+          "name": "TargetSid",
+          "sources": [
+            "TargetSid"
+          ],
+          "max_length": 192
+        },
+        {
+          "name": "TargetUserName",
+          "sources": [
+            "TargetUserName"
+          ],
+          "max_length": 256
+        }
+      ]
+    },
+    {
+      "event_id": 4705,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Снято системное право",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "PrivilegeList",
+          "sources": [
+            "PrivilegeList"
+          ],
+          "max_length": 512
+        },
+        {
+          "name": "TargetSid",
+          "sources": [
+            "TargetSid"
+          ],
+          "max_length": 192
+        },
+        {
+          "name": "TargetUserName",
+          "sources": [
+            "TargetUserName"
+          ],
+          "max_length": 256
+        }
+      ]
+    },
+    {
+      "event_id": 4865,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Добавлена запись о доверенном лесе",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "ForestRoot",
+          "sources": [
+            "ForestRoot"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "DnsName",
+          "sources": [
+            "DnsName"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "NetbiosName",
+          "sources": [
+            "NetbiosName"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "TopLevelName",
+          "sources": [
+            "TopLevelName"
+          ],
+          "max_length": 256
+        }
+      ]
+    },
+    {
+      "event_id": 4866,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Удалена запись о доверенном лесе",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "ForestRoot",
+          "sources": [
+            "ForestRoot"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "DnsName",
+          "sources": [
+            "DnsName"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "NetbiosName",
+          "sources": [
+            "NetbiosName"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "TopLevelName",
+          "sources": [
+            "TopLevelName"
+          ],
+          "max_length": 256
+        }
+      ]
+    },
+    {
+      "event_id": 4867,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Изменена запись о доверенном лесе",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "ForestRoot",
+          "sources": [
+            "ForestRoot"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "DnsName",
+          "sources": [
+            "DnsName"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "NetbiosName",
+          "sources": [
+            "NetbiosName"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "TopLevelName",
+          "sources": [
+            "TopLevelName"
+          ],
+          "max_length": 256
+        }
+      ]
+    },
+    {
+      "event_id": 4906,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Изменён режим CrashOnAuditFail",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "CrashOnAuditFailValue",
+          "sources": [
+            "CrashOnAuditFailValue"
+          ],
+          "max_length": 32
+        }
+      ]
+    },
+    {
+      "event_id": 4907,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Изменён аудит объекта",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "ObjectName",
+          "sources": [
+            "ObjectName"
+          ],
+          "max_length": 512
+        },
+        {
+          "name": "ObjectType",
+          "sources": [
+            "ObjectType"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "ProcessName",
+          "sources": [
+            "ProcessName"
+          ],
+          "max_length": 512
+        }
+      ]
+    },
+    {
+      "event_id": 4912,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Изменена политика аудита пользователя",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "TargetUserSid",
+          "sources": [
+            "TargetUserSid"
+          ],
+          "max_length": 192
+        },
+        {
+          "name": "TargetUserName",
+          "sources": [
+            "TargetUserName"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "SubcategoryGuid",
+          "sources": [
+            "SubcategoryGuid"
+          ],
+          "max_length": 64
+        },
+        {
+          "name": "AuditPolicyChanges",
+          "sources": [
+            "AuditPolicyChanges"
+          ],
+          "max_length": 512
+        }
+      ]
+    },
+    {
       "event_id": 3,
       "channel": "System",
       "provider": "Microsoft-Windows-Security-Kerberos",
@@ -311,7 +671,7 @@
       "event_id": 104,
       "channel": "System",
       "provider": "Microsoft-Windows-Eventlog",
-      "kind": "Windows event log cleared",
+      "kind": "Очищен журнал Windows",
       "layer": "fact",
       "fields": [
         {
@@ -1584,7 +1944,7 @@
       "event_id": 1104,
       "channel": "Security",
       "provider": "Microsoft-Windows-Eventlog",
-      "kind": "Журнал Security заполнен",
+      "kind": "Журнал безопасности заполнен",
       "layer": "fact",
       "actor_fields": [],
       "target_fields": [],
@@ -2737,7 +3097,7 @@
       "event_id": 4702,
       "channel": "Security",
       "provider": "Microsoft-Windows-Security-Auditing",
-      "kind": "Scheduled task updated",
+      "kind": "Изменено задание планировщика",
       "layer": "fact",
       "fields": [
         {
@@ -3908,7 +4268,7 @@
       "event_id": 4794,
       "channel": "Security",
       "provider": "Microsoft-Windows-Security-Auditing",
-      "kind": "Попытка задать пароль DSRM",
+      "kind": "Попытка сменить пароль администратора DSRM",
       "layer": "fact",
       "fields": [
         {

@@ -294,7 +294,18 @@ internal sealed partial class SemanticProduction
         {
             if (p.Policy.Source == "qw_signal" && pair.Key is "kind" or "entity" or "episode") continue;
             if (p.DcCatalogEvidence is not null && pair.Key is ("domain_id" or "target_entity")) continue;
-            string type = pair.Key switch { "source_host" => "host", "target_entity" when rule == "semantic.qw.agent-tamper" => "host", "source_ip" => "ip", "container_entity" => "group", _ => "account" };
+            string type = pair.Key switch
+            {
+                "source_host" => "host",
+                "target_entity" when rule == "semantic.qw.agent-tamper" => "host",
+                "target_entity" when rule == "semantic.qw.dc-log-cleared" => "log_source",
+                "target_entity" when rule == "semantic.qw.dc-task-updated" => "scheduled_task",
+                "target_entity" when rule == "semantic.qw.dc-sacl-changed" => "object",
+                "target_entity" when rule.StartsWith("semantic.qw.dc-forest-entry-", StringComparison.Ordinal) => "forest",
+                "source_ip" => "ip",
+                "container_entity" => "group",
+                _ => "account"
+            };
             await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding10, ct, id, type, pair.Value!.ToString(), pair.Key, id, type, pair.Value.ToString(), pair.Key);
         }
         var evidence = (await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding11, ct, id, id)).Single()!;

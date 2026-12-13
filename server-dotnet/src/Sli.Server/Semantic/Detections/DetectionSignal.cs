@@ -143,8 +143,9 @@ public static class DetectionNative
                 Check(!fields.ContainsKey(name!),"detection_native_fields",field,DetectionFailure.DifferenceKind.value);
                 fields[name!]=node.Value;
             }
-            // Windows 1102 carries its initiator in UserData, rather than EventData.
-            if(eid==1102&&root.Element(ns+"UserData") is {} userData) {
+            // Cleared-log identity comes only from LogFileCleared, never System/Channel or EventData.
+            if(eid==104) fields.Remove("Channel");
+            if(eid is 104 or 1102&&root.Element(ns+"UserData") is {} userData) {
                 XNamespace log="http://manifests.microsoft.com/win/2004/08/windows/eventlog";
                 D.Require(userData.Elements().Count()==1&&userData.Element(log+"LogFileCleared") is not null,"detection_native_fields");
                 foreach(var node in userData.Element(log+"LogFileCleared")!.Elements()) {

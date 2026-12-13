@@ -40,9 +40,9 @@ internal sealed partial class SemanticProduction
         and job.created_at >= now()-interval '5 minutes' and (
             job.source_kind='qw_signal' and exists (
                 select 1 from public.semantic_qw_signals signal where signal.signal_id=job.qw_signal_id
-                and signal.document_json->>'rule_id' in ('qw.password-brute-force','qw.password-spray','qw.password-success',
+                and (signal.document_json->>'rule_id' like 'qw.dc-%' or signal.document_json->>'rule_id' in ('qw.password-brute-force','qw.password-spray','qw.password-success',
                     'qw.disabled-account-logon','qw.privileged-group-addition','qw.kerberoasting','qw.asrep-roasting',
-                    'qw.audit-disabled','qw.security-log-cleared')
+                    'qw.audit-disabled','qw.security-log-cleared'))
                 and (signal.document_json->>'occurred_at_utc')::timestamptz >= now()-interval '5 minutes'
             )
             or job.source_kind='canonical_action' and exists (
@@ -364,6 +364,12 @@ internal sealed partial class SemanticProduction
                         policy.Window != Detections.PasswordAttacks.QuietSeconds)
                         throw new InvalidDataException("password_success_policy_mismatch");
                     passwordSuccess = Detections.PasswordAttacks.ValidateSuccess(document);
+                }
+                if (Detections.DcAuditEvents.Rules.ContainsKey(policy.Selector))
+                {
+                    if (policy.Kind != policy.Selector || policy.Risk != "high" || policy.Expected != 1)
+                        throw new InvalidDataException("dc_audit_policy_mismatch");
+                    await Detections.DcAuditEvents.ReadFacts(session, document, strict, ct);
                 }
                 if (document.Text("rule_id") == "qw.agent-tamper")
                 {

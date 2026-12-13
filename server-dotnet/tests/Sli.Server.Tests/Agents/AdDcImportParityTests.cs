@@ -12,13 +12,17 @@ public sealed class AdDcImportParityTests
     {
         var vectors=JsonNode.Parse(File.ReadAllText(Path.Combine(PostCollectionPostgres.Repository(),
             "server-dotnet/tests/Sli.Server.Tests/Agents/ad-dc-import-source.json")))!.AsArray();
+        // Historical Python vectors describe classifications. The emitted
+        // version identifies the catalog currently used for the import.
+        var catalogVersion = JsonNode.Parse(File.ReadAllText(Path.Combine(PostCollectionPostgres.Repository(),
+            "config/event_catalog.json")))!["version"]!.GetValue<string>();
         Assert.True(vectors.Count>100);
         foreach(var vector in vectors.OfType<JsonObject>()) {
             var row=vector["row"]!.AsObject();
             var p=Assert.Single(DirectAdDcPacket.PrepareBatch(new JsonArray(row.DeepClone()))).Projection;
             Assert.Equal((string?)vector["hash"],p.IdentityHash);
             Assert.Equal((string?)vector["noise"]![0],p.Noise);
-            Assert.Equal((string?)vector["noise"]![1],p.NoiseVersion);
+            Assert.Equal(catalogVersion,p.NoiseVersion);
             var normalized=new DateTime(2026,10,7,0,0,0,DateTimeKind.Utc);
             Assert.Equal((string?)vector["source_hash"],Convert.ToHexStringLower(Direct4624Core.SourceHash(42,2,3,4,null,5,normalized,row,p)));
             Assert.True(JsonNode.DeepEquals(vector["source"],DirectNpsArchiveRows.Event(42,2,3,4,null,5,normalized,row,p)),vector["name"]!.ToString());
