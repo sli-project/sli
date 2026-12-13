@@ -179,11 +179,31 @@ def unit_inventory(packages):
     if re.fullmatch(r'\[Unit\]\nRequiresMountsFor=/(?:mnt|srv)/[\w/-]+\n\[Service\]\n'
                     r'ExecStartPre=\+/usr/bin/python3 -B /usr/lib/sli/native_host.py check-cold-mount\n', unit_text(cold)):
         dropins.add(cold)
-    schedule = SYSTEM_UNITS / 'sli-backup.timer.d/50-sli-settings.conf'
-    if re.fullmatch(r'\[Timer\]\nOnCalendar=\nOnCalendar=\*-\*-\* (?:[01][0-9]|2[0-3]):[0-5][0-9]:00\n'
-                    r'RandomizedDelaySec=0\nAccuracySec=1s\n', unit_text(schedule)):
-        dropins.add(schedule)
     return packaged | rendered | generated, (rendered - packaged) | dropins
+
+
+def schedule_files(directory):
+    schedule = directory / '50-sli-settings.conf'
+    trusted(schedule)
+    if not directory.is_dir():
+        return set()
+    files = set()
+    for path in directory.iterdir():
+        if path != schedule and not re.fullmatch(r'(?:\.50-sli-settings\.conf\.|tmp)[a-z0-9_]{8}', path.name):
+            continue
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            continue
+        # Older writers used mkstemp's default name. An interrupted buffered
+        # write can leave a private empty file or a complete timer override.
+        with path.open(encoding='utf-8', errors='replace') as stream:
+            body = stream.read(128)
+        empty_temp = path != schedule and not body and stat.S_IMODE(info.st_mode) == 0o600
+        if empty_temp or re.fullmatch(
+                r'\[Timer\]\nOnCalendar=\nOnCalendar=\*-\*-\* (?:[01][0-9]|2[0-3]):[0-5][0-9]:00\n'
+                r'RandomizedDelaySec=0\nAccuracySec=1s\n', body):
+            files.add(path)
+    return files
 
 
 def service_plan(owned, *, package_removal=False):
@@ -457,15 +477,18 @@ def remove(*, purge_data):
     mounts = tuple(name for name in MOUNTS if name in plan[2])
     legacy = legacy_state()
     archive = STATE / 'removed-units'
-    if unit_paths:
-        trusted(archive)
-        if archive.exists() and not archive.is_dir():
-            raise RuntimeError(f'Unsafe SLI unit archive: {archive}')
+    timer_directory = SYSTEM_UNITS / (BACKUP_TIMER + '.d')
+    trusted(timer_directory / '50-sli-settings.conf')
+    trusted(archive)
+    if archive.exists() and not archive.is_dir():
+        raise RuntimeError(f'Unsafe SLI unit archive: {archive}')
     if purge_data:
         guard = cluster_guard_to_restore()
         purge_paths(backup_unmount_pending=BACKUP_MOUNT in mounts)
 
     stop_services(plan, disable=False)
+    # The settings service can publish its first schedule during preflight.
+    unit_paths.update(schedule_files(timer_directory))
     if mounts:
         run('systemctl', 'stop', *mounts)
         if purge_data:
@@ -474,6 +497,7 @@ def remove(*, purge_data):
     with park_legacy_state(legacy):
         delete_packages(packages)
     remove_units(unit_paths, archive)
+    remove_empty_directory(timer_directory)
     if purge_data:
         paths, empty_version = purge_paths(database_unmounted=DB_MOUNT in mounts)
         if guard is not None and CLUSTER_GUARD.read_text(encoding='utf-8') == guard[1]:

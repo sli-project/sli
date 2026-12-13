@@ -167,7 +167,7 @@ def write_schedule(time):
     require(not path.is_symlink(), "backup_settings_unavailable")
     if path.exists() and native_install.trusted_path(path).read_text() == contents:
         return False
-    descriptor, temporary = tempfile.mkstemp(dir=path.parent)
+    descriptor, temporary = tempfile.mkstemp(prefix=".50-sli-settings.conf.", dir=path.parent)
     try:
         with os.fdopen(descriptor, "w") as stream:
             stream.write(contents)
