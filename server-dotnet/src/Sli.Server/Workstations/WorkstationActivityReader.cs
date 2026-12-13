@@ -129,8 +129,6 @@ internal static partial class WorkstationActivityReader
                 and h.method->>'$channel'='Security' and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
             """;
         string BindSource(string source, string selection) => source
-            .Replace("select h.event_id as id", $"select {ScopeColumns("h")}h.event_id as id", StringComparison.Ordinal)
-            .Replace("select null::bigint,d.day", $"select {ScopeColumns("d")}null::bigint,d.day", StringComparison.Ordinal)
             .Replace("from event_hot h where ", $"from event_hot h {BoundScope("h")} {selection} and ", StringComparison.Ordinal)
             .Replace("from event_cold_facts h where ", $"from event_cold_facts h {BoundScope("h")} {selection} and ", StringComparison.Ordinal)
             .Replace("from event_cold_daily d where ", $$"""
@@ -142,7 +140,7 @@ internal static partial class WorkstationActivityReader
         string Source(string selection, bool daily, bool history = false)
         {
             if (detailPart is not null)
-                return string.Join("\nunion all\n", EntityShortSql.Sources("@p3", daily)
+                return string.Join("\nunion all\n", EntityShortSql.Sources("@p3", daily, leadingColumns: ScopeColumns)
                     .Where(source => detailOlderFacts || detailRecentColdFacts || !source.Contains(ColdCopyFilter, StringComparison.Ordinal))
                     .Select(source =>
                     source.Contains(ColdCopyFilter, StringComparison.Ordinal)
@@ -150,7 +148,7 @@ internal static partial class WorkstationActivityReader
                             detailOlderFacts, detailRecentColdFacts)
                         : BindSource(source, selection)));
 
-            return BindSource(EntityShortSql.Source("@p3", daily)
+            return BindSource(EntityShortSql.Source("@p3", daily, leadingColumns: ScopeColumns)
             // The archive copies the hot row with its full storage key. The window
             // check also avoids per-event probes when only archived rows remain.
             .Replace(ColdCopyFilter,

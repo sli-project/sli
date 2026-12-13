@@ -22,20 +22,22 @@ internal static class EntityShortSql
           and c.last_at>={{from}}::timestamptz and c.last_at<{{to}}::timestamptz {{filter}}
         """;
 
-    internal static string Source(string boundary,bool daily=true,bool includeRecordId=false,bool journalSearch=false)
-        => string.Join("\nunion all\n", Sources(boundary, daily, includeRecordId, journalSearch));
+    internal static string Source(string boundary, bool daily = true, bool includeRecordId = false, bool journalSearch = false,
+        Func<string, string>? leadingColumns = null)
+        => string.Join("\nunion all\n", Sources(boundary, daily, includeRecordId, journalSearch, leadingColumns));
 
-    internal static IEnumerable<string> Sources(string boundary, bool daily, bool includeRecordId = false, bool journalSearch = false)
+    internal static IEnumerable<string> Sources(string boundary, bool daily, bool includeRecordId = false, bool journalSearch = false,
+        Func<string, string>? leadingColumns = null)
     {
-        string hot = EventReadService.ShortSource(boundary, daily:false, includeRecordId:includeRecordId, journalSearch:journalSearch);
-        yield return hot;
+        string exactColumns = leadingColumns?.Invoke("h") ?? "";
+        yield return EventReadService.ShortIndividualSource("event_hot h", $"h.time_created_utc>={boundary}", includeRecordId, journalSearch, exactColumns);
         if (daily)
             // A dimension digest repeats on different days. Entity hydration uses
             // the key independently of the cursor time, so include the UTC day.
-            yield return EventReadService.ShortDailySource(boundary, includeRecordId, journalSearch)
+            yield return EventReadService.ShortDailySource(boundary, includeRecordId, journalSearch, leadingColumns?.Invoke("d") ?? "")
                 .Replace("encode(d.grouping_key,'hex')",
                     "encode(sha256(convert_to(to_char(d.day,'YYYY-MM-DD')||':'||encode(d.grouping_key,'hex'),'UTF8')),'hex')", StringComparison.Ordinal);
-        yield return EventReadService.ShortIndividualSource("event_cold_facts h", ColdFactVisibility(boundary), includeRecordId, journalSearch);
+        yield return EventReadService.ShortIndividualSource("event_cold_facts h", ColdFactVisibility(boundary), includeRecordId, journalSearch, exactColumns);
     }
 
     internal static string ColdFactVisibility(string boundary) =>
