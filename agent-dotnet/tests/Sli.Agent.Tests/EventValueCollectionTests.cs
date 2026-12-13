@@ -146,7 +146,7 @@ public sealed class EventValueCollectionTests
         var settings = new JsonObject { ["source_name"] = "dc.example.test", ["connect_address"] = "dc.example.test", ["allow_event_ids"] = allow };
         if (channel == DcCursor.DfsReplication) settings["channels"] = new JsonObject { [channel] = true };
         if (DcCursor.Optional(channel))
-            settings["channels"] = new JsonObject((channel == DcCursor.Ntlm ? DcCursor.AllChannels : DcCursor.SupportedChannels).Select(name =>
+            settings["channels"] = new JsonObject(DcCursor.SupportedChannels.Concat(DcCursor.Extensions.Where(name => name == channel)).Select(name =>
                 new KeyValuePair<string, JsonNode?>(name, name == channel)));
         var config = AdDcConfig.Parse(settings, Catalog);
         var source = CreateSource(channel, provider, id, value, field);

@@ -160,10 +160,12 @@ public sealed partial class AgentManagementService
             if (probe["dc_audit_client_v1"]?.GetValue<bool>() == true) agent["dc_dfs_supported"] = true;
             if (assignment is not null)
                 agent["dc_unavailable_event_ids"] = JsonSerializer.SerializeToNode(AgentDcAuditConsent.UnavailableIds(
-                    agent["dc_dfs_supported"] is not null, AgentDcAuditPlanService.SupportsOptionalLogs(agent), AgentDcAuditPlanService.SupportsNtlm(agent))
+                    agent["dc_dfs_supported"] is not null, AgentDcAuditPlanService.SupportsOptionalLogs(agent), AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent))
                     .Concat(AgentDcAuditConsent.UnavailableExplicitIds(agent).Where(code => !HasEvent(code))).ToArray());
             if (AgentDcAuditConsent.Suspended(agent)) agent["dc_collection_suspended"] = true;
             if (AgentDcAuditPlanService.SupportsNtlm(agent)) agent["dc_ntlm_v1"] = true;
+            if (AgentDcAuditPlanService.SupportsAuthSmb(agent)) agent[DcAuditPlan.AuthSmbCapability] = true;
+            if (AgentDcAuditPlanService.SupportsAuthSmbManagement(agent)) agent[DcAuthSmbSettings.Capability] = true;
             if (AgentDcAuditPlanService.SupportsOptionalLogs(agent)) agent["dc_optional_logs"] = true;
             if (auditReport is { Count: > 0 })
                 agent["audit_plan_ready"] = agent["dc_collection_suspended"] is null && probe["dc_audit_client_v1"]?.GetValue<bool>() == true
@@ -173,7 +175,7 @@ public sealed partial class AgentManagementService
             var policy = AgentDcAuditConsent.Effective(agent);
             AgentWorkstationAuditConsent.Limit(policy, agent, capable: true);
             agent["collection_policy"] = policy;
-            var auditGroups = (policy["dc_audit_groups"] as JsonArray ?? []).Select(group => group?.ToString() ?? "").ToList();
+            var auditGroups = AgentDcAuditPlanService.AssignedTasks(agent, policy).ToList();
             if (assignment?["enabled"]?.GetValue<bool>() == true && DcLdapAudit.EventIds.All(HasEvent))
                 auditGroups.Add(DcLdapAudit.Group);
             if (assignment?["enabled"]?.GetValue<bool>() == true && DcKerberosCertificateAudit.EventIds.All(HasEvent)
@@ -181,7 +183,7 @@ public sealed partial class AgentManagementService
                 auditGroups.Add(DcKerberosCertificateAudit.Group);
             if (auditGroups.Count > 0)
                 agent["audit_plan_tasks"] = JsonSerializer.SerializeToNode(AgentDcAuditPlanService.ObserveTasks(
-                    auditGroups, auditReport, policy));
+                    auditGroups, agent["audit_plan_ready"]?.GetValue<bool>() == true ? auditReport : null, policy));
             if (probe["module_errors"] is JsonObject errors)
             {
                 foreach (var module in agent["assigned_modules"]!.AsArray().OfType<JsonObject>())

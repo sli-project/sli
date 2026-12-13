@@ -48,6 +48,86 @@
   },
   "events": [
     {
+      "event_id": 105,
+      "channel": "Microsoft-Windows-Authentication/AuthenticationPolicyFailures-DomainController",
+      "provider": "Microsoft-Windows-Kerberos-Key-Distribution-Center",
+      "kind": "Политика аутентификации запретила выдачу TGT",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 106,
+      "channel": "Microsoft-Windows-Authentication/AuthenticationPolicyFailures-DomainController",
+      "provider": "Microsoft-Windows-Kerberos-Key-Distribution-Center",
+      "kind": "Политика аутентификации запретила выдачу сервисного билета",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 305,
+      "channel": "Microsoft-Windows-Authentication/AuthenticationPolicyFailures-DomainController",
+      "provider": "Microsoft-Windows-Kerberos-Key-Distribution-Center",
+      "kind": "Политика аутентификации в режиме аудита зафиксировала возможный отказ в TGT",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 306,
+      "channel": "Microsoft-Windows-Authentication/AuthenticationPolicyFailures-DomainController",
+      "provider": "Microsoft-Windows-Kerberos-Key-Distribution-Center",
+      "kind": "Политика аутентификации в режиме аудита зафиксировала возможный отказ в сервисном билете",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 3000,
+      "channel": "Microsoft-Windows-SMBServer/Audit",
+      "provider": "Microsoft-Windows-SMBServer",
+      "kind": "Попытка использования SMBv1",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 3021,
+      "channel": "Microsoft-Windows-SMBServer/Audit",
+      "provider": "Microsoft-Windows-SMBServer",
+      "kind": "Клиент SMB2 или SMB3 не сообщил о поддержке подписи",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 3024,
+      "channel": "Microsoft-Windows-SMBServer/Audit",
+      "provider": "Microsoft-Windows-SMBServer",
+      "kind": "Клиент SMB не передал SPN",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 3025,
+      "channel": "Microsoft-Windows-SMBServer/Audit",
+      "provider": "Microsoft-Windows-SMBServer",
+      "kind": "Клиент SMB передал неизвестный SPN",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 3026,
+      "channel": "Microsoft-Windows-SMBServer/Audit",
+      "provider": "Microsoft-Windows-SMBServer",
+      "kind": "Клиент SMB передал пустой SPN",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 3027,
+      "channel": "Microsoft-Windows-SMBServer/Audit",
+      "provider": "Microsoft-Windows-SMBServer",
+      "kind": "У клиента SMBv1 не включена подпись",
+      "layer": "fact",
+      "fields": []
+    },
+    {
       "event_id": 4022,
       "channel": "Microsoft-Windows-NTLM/Operational",
       "provider": "Microsoft-Windows-NTLM",

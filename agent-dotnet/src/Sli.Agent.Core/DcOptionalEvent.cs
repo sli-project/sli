@@ -19,6 +19,8 @@ public static class DcOptionalEvent
             (DcCursor.DnsAudit, >= 513 and <= 520) => "Microsoft-Windows-DNSServer",
             (DcCursor.Ntlm, 4022 or 4023) => "Microsoft-Windows-NTLM",
             (DcCursor.Ntlm, 8004 or >= 4030 and <= 4033) => "Microsoft-Windows-Security-Netlogon",
+            (DcCursor.AuthenticationPolicy, 105 or 106 or 305 or 306) => "Microsoft-Windows-Kerberos-Key-Distribution-Center",
+            (DcCursor.SmbAudit, 3000 or 3021 or 3024 or 3025 or 3026 or 3027) => "Microsoft-Windows-SMBServer",
             _ => null
         };
         string? time = (string?)Field("TimeCreated")?.Attribute("SystemTime");

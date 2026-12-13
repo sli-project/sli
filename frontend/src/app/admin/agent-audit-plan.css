@@ -33,6 +33,13 @@
   align-items: baseline;
 }
 
+.sli-agent-audit-task-option > small {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  margin-inline-start: var(--sli-space-6);
+  color: var(--sli-text-muted);
+}
+
 .sli-agent-audit-task-option > details {
   display: contents;
 }
@@ -42,6 +49,8 @@
 }
 
 .sli-agent-audit-task-option > details > summary {
+  grid-column: 2;
+  grid-row: 1;
   color: var(--sli-accent);
   cursor: pointer;
 }

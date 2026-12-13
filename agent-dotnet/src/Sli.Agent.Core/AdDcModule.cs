@@ -28,23 +28,25 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
         var before = captured?.CursorAfter ?? Cursor.Start(DcCursor.Strategy);
         if (captured is not null && captured.Generation != hostId) throw new AgentException("agent_ad_dc_cursor_invalid");
         var state = DcCursor.Parse(before);
-        var order = Config.RotationChannels;
-        var enabled = order.Where(channel => Config.Channels[channel]).ToList();
+        var shape = Config.RotationChannels;
+        var enabled = shape.Where(channel => Config.Channels[channel]).ToList();
         if (enabled.Count == 0) return new CollectResult(null, null);
 
         // Keep the policy's wire format unless the saved cursor needs the wider rotation.
-        if (state.Next >= order.Count || state.Progress.Keys.Any(channel => !Config.Channels.ContainsKey(channel)))
+        if (state.Next >= DcCursor.Rotation(shape).Count || state.Progress.Keys.Any(channel => !Config.Channels.ContainsKey(channel)))
         {
-            var core = state.Next >= DcCursor.DfsChannels.Count || state.Progress.Keys.Any(DcCursor.NineChannelLog)
-                || Config.Channels.Keys.Any(DcCursor.NineChannelLog) ? DcCursor.SupportedChannels
-                : state.Next >= DcCursor.Channels.Count || state.Progress.ContainsKey(DcCursor.DfsReplication)
-                    || Config.Channels.ContainsKey(DcCursor.DfsReplication) ? DcCursor.DfsChannels
-                : state.Next >= DcCursor.LegacyChannelCount || state.Progress.Keys.Any(name => DcCursor.Channels.Skip(DcCursor.LegacyChannelCount).Contains(name))
-                    || Config.Channels.ContainsKey(DcAuditPlan.DnsServer) ? DcCursor.Channels
-                : DcCursor.Channels.Take(DcCursor.LegacyChannelCount).ToArray();
-            order = [.. core, .. DcCursor.Extensions.Where(name => Config.Channels.ContainsKey(name) || state.Progress.ContainsKey(name))];
+            var knownChannels = state.Progress.Keys.Concat(Config.Channels.Keys).ToHashSet(StringComparer.Ordinal);
+            bool fixedPositions = knownChannels.Any(DcCursor.AuthSmbLog);
+            var core = !fixedPositions && state.Next >= DcCursor.DfsChannels.Count || knownChannels.Any(DcCursor.NineChannelLog)
+                ? DcCursor.SupportedChannels
+                : !fixedPositions && state.Next >= DcCursor.Channels.Count || knownChannels.Contains(DcCursor.DfsReplication)
+                    ? DcCursor.DfsChannels
+                : !fixedPositions && state.Next >= DcCursor.LegacyChannelCount || DcCursor.Channels.Skip(DcCursor.LegacyChannelCount).Any(knownChannels.Contains)
+                    ? DcCursor.Channels : DcCursor.Channels.Take(DcCursor.LegacyChannelCount);
+            shape = [.. core, .. DcCursor.Extensions.Where(name => Config.Channels.ContainsKey(name) || state.Progress.ContainsKey(name))];
         }
 
+        var order = DcCursor.Rotation(shape);
         var count = order.Count;
         var index = Enumerable.Range(0, count).Select(offset => (state.Next + offset) % count)
             .First(candidate => enabled.Contains(order[candidate]));
@@ -98,7 +100,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
 
             JsonRead.TryInteger(parsed["event_id"], out var eventId);
             BigInteger? eventIdValue = JsonRead.TryInteger(parsed["event_id"], out _) ? eventId : null;
-            var allowed = Config.AllowEventIds is null || eventIdValue is { } id && id >= int.MinValue && id <= int.MaxValue && Config.AllowEventIds.Contains((int)id);
+            var allowed = DcCursor.AuthSmbLog(channel) || Config.AllowEventIds is null || eventIdValue is { } id && id >= int.MinValue && id <= int.MaxValue && Config.AllowEventIds.Contains((int)id);
             if (allowed && DcCursor.Optional(channel) && catalog.AcceptsPayload(parsed))
             {
                 // Reduce before the first durable queue write and packet signature.
@@ -174,7 +176,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
         // Any extra channels needed to represent the saved cursor remain disabled.
         var settings = Config.ToJson();
         var reportedChannels = settings["channels"]!.AsObject();
-        foreach (var name in order) reportedChannels.TryAdd(name, false);
+        foreach (var name in shape) reportedChannels.TryAdd(name, false);
         var context = new JsonObject
         {
             ["ad_dc"] = new JsonObject

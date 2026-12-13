@@ -5,7 +5,7 @@ import { Checkbox } from "../../design-system/Checkbox";
 import { t, type MessageKey } from "../../i18n";
 import { formatDateTime, isValidTimeZone } from "../../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../../shared/format";
-import { agentModuleName, currentDcChannels, dcPolicyChannels, managedDcChannels, ntlmChannel, optionalDcChannels } from "./agent-actions";
+import { agentModuleName, currentDcChannels, dcPolicyChannels, liveOnlyDcChannels, managedDcChannels } from "./agent-actions";
 
 type AgentModule = Exclude<AgentItem["assigned_modules"][number], string>;
 type Config = Record<string, unknown>;
@@ -224,7 +224,7 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
             <small>{t("agents.dcCheckMsi")}</small>
             {currentDcChannels.map((channel) => <div key={channel}>{check(moduleKey(dc, channel), channel,
               channel === "DFS Replication" && !agent.dc_dfs_supported)}</div>)}
-            {[...optionalDcChannels, ntlmChannel].filter(channel => object(dc.config.channels)[channel] === true).map(channel =>
+            {liveOnlyDcChannels.filter(channel => object(dc.config.channels)[channel] === true).map(channel =>
               <div key={channel}>{check(moduleKey(dc, channel), channel)}</div>)}
           </fieldset>
           <div className="sli-ds-field">

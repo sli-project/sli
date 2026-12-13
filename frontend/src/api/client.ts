@@ -37,6 +37,8 @@ export type AgentUpdateWave = { id: string; version: string; status: "running" |
 export type AgentCollectionPolicy = { state: "active" | "paused" | "drain"; interval_seconds: number; batch_size: number; rate_limit_per_minute: number; spool_max_bytes: number; manage_windows_audit?: boolean; audit_process_command_line?: boolean; manage_domain_root_sacl?: boolean;
   dc_audit_groups?: string[]; dc_audit_managed_event_channels?: string[]; audit_event_channels?: boolean; audit_powershell_script_block?: boolean;
   audit_powershell_modules?: boolean; audit_gpo_children_sacl?: boolean; audit_replication_rights_sacl?: boolean;
+  audit_dc_auth_policy_channel?: boolean; audit_dc_smb_channel?: boolean;
+  audit_dc_smb1_access?: boolean; audit_dc_smb_signing?: boolean;
   workstation_audit_groups?: string[] };
 export type AgentWindowsAudit = {
   policy_revision: number; reported_at: string; checked_at?: string;
@@ -108,6 +110,8 @@ export type AgentItem = {
   dc_collection_suspended?: boolean;
   dc_optional_logs?: boolean;
   dc_ntlm_v1?: boolean;
+  dc_auth_smb_v1?: boolean;
+  dc_auth_smb_manage_v1?: boolean;
   audit_plan_tasks?: DcAuditTaskObservation[];
   applied_collection_state?: "unknown" | "active" | "paused";
   policy_audit?: AgentPolicyAuditEntry[];

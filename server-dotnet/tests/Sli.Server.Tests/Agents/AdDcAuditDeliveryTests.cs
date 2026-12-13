@@ -348,6 +348,82 @@ public sealed class AdDcAuditDeliveryTests
         Assert.Throws<ProtocolException>(() => AgentAdDcValidator.RevalidateAdmitted(bound, sample.Payload, Source));
     }
 
+    [Theory]
+    [InlineData(DcCursor.AuthenticationPolicy, "Microsoft-Windows-Kerberos-Key-Distribution-Center")]
+    [InlineData(DcCursor.SmbAudit, "Microsoft-Windows-SMBServer")]
+    public void Read_only_extensions_are_admitted_by_exact_identity_and_external_payload_is_removed(string channel, string provider)
+    {
+        int[] ids = channel == DcCursor.AuthenticationPolicy ? DcAuditPlan.AuthenticationPolicyEvents : DcAuditPlan.SmbAuditEvents;
+        var settings = new JsonObject {
+            ["source_name"] = Source, ["connect_address"] = Source,
+            ["channels"] = new JsonObject { ["Security"] = false, ["System"] = false, ["Directory Service"] = false, [channel] = true },
+            ["allow_event_ids"] = new JsonArray(4624)
+        };
+        var samples = ids.Select((id, index) => Native(id, channel, provider, index + 1, "TargetUserName", "private-fixture")).ToList();
+        string raw = samples[0];
+        samples.Add(Native(ids[0], channel, "Wrong-Provider", samples.Count + 1, null, null));
+        samples.Add(Native(9999, channel, provider, samples.Count + 1, null, null));
+        var catalog = EventCatalog.Load();
+        var policy = AgentAdDcValidator.NormalizePolicy(settings, false);
+        var module = new AdDcModule(Host, AdDcConfig.Parse(settings, catalog), new FixedSource(_ => samples.ToArray()), catalog);
+        var observed = module.Collect(null, Now).Sample!;
+        var envelope = Bind(observed, 1) with { RecordCount = ids.Length };
+        Assert.Equal(2, (int)observed.FilteredCount);
+        Assert.DoesNotContain("private-fixture", observed.Payload.ToJsonString());
+        var rows = AgentAdDcValidator.Validate(envelope, observed.Payload, policy, Source);
+        Assert.Equal(ids, rows.Select(row => row!["event_id"]!.GetValue<int>()));
+        Assert.Equal(rows.Count, AgentAdDcValidator.RevalidateAdmitted(envelope, observed.Payload, Source).Count);
+        Assert.All(rows, node =>
+        {
+            var row = node!.AsObject();
+            var direct = Direct4624Projection.Create(row);
+            var compact = Assert.IsType<ShortEventRow>(ShortEventRow.Create(500, 7, row, direct, 17));
+            Assert.Equal(provider, direct.Provider);
+            Assert.Equal(channel, direct.Channel);
+            Assert.Null(compact.Actor);
+            Assert.Empty(compact.Fields);
+        });
+        Assert.Null(DcOptionalEvent.Project(raw, channel == DcCursor.SmbAudit ? "Microsoft-Windows-SMBServer/Operational" : "Security"));
+        observed.Payload["records"]![0]!["payload"] = EventXml.Parse(raw, Source, Source, channel);
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.Validate(envelope, observed.Payload, policy, Source));
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.RevalidateAdmitted(envelope, observed.Payload, Source));
+    }
+
+    [Theory]
+    [InlineData(3)] [InlineData(6)] [InlineData(7)] [InlineData(9)]
+    public void Adding_removing_or_reordering_extension_keys_keeps_positions_by_channel(int size)
+    {
+        var catalog = EventCatalog.Load();
+        var source = new FixedSource(name => name switch {
+            DcCursor.AuthenticationPolicy => [Native(105, name, "Microsoft-Windows-Kerberos-Key-Distribution-Center", 1, null, null)],
+            DcCursor.SmbAudit => [Native(3000, name, "Microsoft-Windows-SMBServer", 1, null, null)],
+            DcCursor.Ntlm => [Native(8004, name, "Microsoft-Windows-Security-Netlogon", 1, null, null)],
+            _ => throw new InvalidOperationException("Only explicit extension channels may be read")
+        });
+        JsonObject Config(params string[] extras) => new() {
+            ["source_name"] = Source, ["connect_address"] = Source,
+            ["channels"] = new JsonObject(DcCursor.SupportedChannels.Take(size).Select(name =>
+                KeyValuePair.Create<string, JsonNode?>(name, JsonValue.Create(false)))
+                .Concat(extras.Select(name => KeyValuePair.Create<string, JsonNode?>(name, JsonValue.Create(true)))))
+        };
+        Sample Step(JsonObject config, Sample? previous, string expectedChannel, int expectedNext)
+        {
+            var parsed = AdDcConfig.Parse(config, catalog);
+            var module = new AdDcModule(Host, parsed, source, catalog);
+            var sample = module.Collect(previous is null ? null : new CapturedPosition(previous.Generation, previous.CursorAfter), Now).Sample!;
+            Assert.Equal(expectedChannel, sample.Payload["header"]!["channel"]!.ToString());
+            Assert.Equal(expectedNext, DcCursor.Parse(sample.CursorAfter).Next);
+            Assert.Single(AgentAdDcValidator.Validate(Bind(sample, 1), sample.Payload, AgentAdDcValidator.NormalizePolicy(config, false), Source));
+            return sample;
+        }
+        var ntlm = Step(Config(DcCursor.Ntlm), null, DcCursor.Ntlm, 0);
+        var kerb = Step(Config(DcCursor.AuthenticationPolicy), ntlm, DcCursor.AuthenticationPolicy, 11);
+        var smb = Step(Config(DcCursor.SmbAudit, DcCursor.AuthenticationPolicy), kerb, DcCursor.SmbAudit, 0);
+        var cursor = DcCursor.Parse(smb.CursorAfter);
+        Assert.Equal(DcCursor.Extensions.Order(), cursor.Progress.Keys.Order());
+        Assert.All(cursor.Progress.Values, progress => Assert.Equal(1, progress.RecordId));
+    }
+
     private static JsonArray Receive(string channel, params string[] native)
     {
         var settings = new JsonObject {

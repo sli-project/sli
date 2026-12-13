@@ -288,10 +288,11 @@ public static class SetupCollectionHealth
     {
         if (!B(agent["dc_audit_client_v1"])) return null;
         var policy = AgentDcAuditConsent.Effective(agent);
-        if (policy["dc_audit_groups"] is not JsonArray groups || groups.Count == 0 ||
+        var groups = AgentDcAuditPlanService.AssignedTasks(agent, policy).ToArray();
+        if (groups.Length == 0 ||
             !AgentDcAuditPlanService.HasCurrentObservation(agent["windows_audit"] as JsonObject, N(agent["policy_revision"]),
                 N(agent["applied_policy_revision"]), (int)Math.Clamp(interval, 1L, int.MaxValue), now)) return null;
-        var issues = AgentDcAuditPlanService.ObserveTasks(groups.Select(T), agent["windows_audit"] as JsonObject, policy)
+        var issues = AgentDcAuditPlanService.ObserveTasks(groups, agent["windows_audit"] as JsonObject, policy)
             .SelectMany(task => task.checks.Where(check => check.confirmed != true
                     && !(check.confirmed == false && (check.detections?.Length > 0 || check.domain_changes))
                     && check.state is ("managed_by_gpo" or "access_denied" or "unavailable" or "conflict" or "missing"))

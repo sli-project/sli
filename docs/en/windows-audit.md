@@ -173,6 +173,44 @@ and [event 8004](https://learn.microsoft.com/en-us/defender-for-identity/deploy/
 The signing article describes the side of 4022 differently from Microsoft's
 enhanced audit table. The report uses the inbound server event template.
 
+## Kerberos authentication policies and SMB server audit
+
+In **Administration → Agents → Windows audit policy**, open **Configure audit by task** on
+a domain controller running a compatible SLI Windows agent. Select **Kerberos
+authentication policies** or **Signing, EPA and SMBv1 on the local SMB server**.
+Choose **Preview changes**, check the source and event IDs, then **Apply plan**.
+Wait for the agent to report the saved revision. The preview and the channel
+status show whether Windows makes each source available. For a compatible
+agent, separately allow enabling a locally managed log or auditing SMBv1
+attempts (3000) and signing support (3021 and 3027). The agent records each
+setting before changing it and verifies the result. Group Policy,
+unverified ownership and conflicting changes prevent writes. Revoke a consent
+to restore the previously recorded setting, or stop collecting from **Event
+collection**. The tasks keep the existing filters for other channels. Windows
+policy governs SPN auditing for 3024–3026 and authentication and protocol protection.
+
+| Log | Observations |
+| --- | --- |
+| `Microsoft-Windows-Authentication/AuthenticationPolicyFailures-DomainController` | **105** is an enforced refusal of a ticket-granting ticket (TGT) due to device restrictions. **106** is an enforced refusal of a service ticket due to user or device restrictions. **305** and **306** report what the policy would refuse in audit mode. |
+| `Microsoft-Windows-SMBServer/Audit` | **3000** records an SMBv1 attempt. **3021** indicates a client did not advertise signing for SMB2 or SMB3. **3027** indicates signing was not enabled on an SMBv1 client. **3024**, **3025** and **3026** distinguish a missing, unrecognized or empty service principal name (SPN) in Extended Protection for Authentication (EPA) auditing. |
+
+Authentication policies require a compatible domain and an effective policy.
+Windows Server 2012 R2 introduced these policies. SMB observations depend on the
+Windows release, installed updates and effective SMB audit settings. The SMB log
+covers this server's own traffic. An enabled channel confirms access to the
+source. The absence of events provides no evidence about authentication,
+negotiated SMB versions or signing.
+
+In **Journal**, search by event ID and check the channel on the event row.
+Journal access follows existing domain, server and event scopes. The journal
+retains provenance, event type and time for both recent and older observations.
+Usernames, client identifiers, SPNs, messages and authentication material
+are excluded.
+
+See [Microsoft's authentication policy event reference](https://learn.microsoft.com/en-us/windows-server/security/credentials-protection-and-management/authentication-policies-and-authentication-policy-silos),
+[SMB signing and EPA audit events](https://support.microsoft.com/en-us/servicing/os/windows/2025/09/support-for-audit-events-to-deploy-smb-server-hardening-smb-server-signing-smb-server-epa),
+and [SMBv1 auditing](https://learn.microsoft.com/en-us/windows-server/storage/file-server/troubleshoot/detect-enable-and-disable-smbv1-v2-v3).
+
 ## Workstation
 
 Open **Configure workstation audit** in the **Windows audit policy** tab. The

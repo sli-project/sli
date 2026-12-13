@@ -72,6 +72,8 @@ public sealed class ShortEventAdmissionPostgresTests
             if(nativeTimestamps is not null) stamp=nativeTimestamps[natives.Count];
             string provider = powershell ? "Microsoft-Windows-PowerShell"
                 : channel == DcCursor.Ntlm ? kind is 4022 or 4023 ? "Microsoft-Windows-NTLM" : "Microsoft-Windows-Security-Netlogon"
+                : channel == DcCursor.AuthenticationPolicy ? "Microsoft-Windows-Kerberos-Key-Distribution-Center"
+                : channel == DcCursor.SmbAudit ? "Microsoft-Windows-SMBServer"
                 : channel == "DFS Replication" ? "DFSR"
                 : channel == "Directory Service" ? "Microsoft-Windows-ActiveDirectory_DomainService"
                 : kind is 104 or 1102 or 1104 or 1108 ? "Microsoft-Windows-Eventlog"
@@ -110,6 +112,8 @@ public sealed class ShortEventAdmissionPostgresTests
                 payload = $"<EventData>{new XElement("Data", ldapEndpoint)}<Data>hidden-ldap-name</Data><Data>1</Data></EventData>";
             string xml = $"<Event xmlns='{EventXml.Namespace}'><System><Provider Name='{provider}'/><EventID>{kind}</EventID>{version}<EventRecordID>{natives.Count+firstRecordId}</EventRecordID><TimeCreated SystemTime='{stamp}'/><Channel>{channel}</Channel><Computer>{hostName}</Computer></System>{payload}</Event>";
             if (DcLdapAudit.Matches(kind, channel, provider)) xml = DcLdapAudit.Minimize(EventXml.ParseBounded(xml));
+            if (DcCursor.AuthSmbLog(channel)) xml = DcOptionalEvent.Project(xml, channel)
+                ?? throw new InvalidOperationException("The synthetic optional event has no matching native identity");
             natives.Add(EventXml.Parse(xml,hostName,hostName,channel));
         }
         string module = history ? "sli.windows.ad-dc-history" : "sli.windows.ad-dc";

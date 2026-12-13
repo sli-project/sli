@@ -7,16 +7,30 @@ import { t, type MessageKey } from "../../i18n";
 import { ru } from "../../i18n/ru";
 import { formatDateTime } from "../../shared/date-time";
 import { AuditPurpose } from "./agent-audit-explanations";
+import { authenticationPolicyChannel, smbAuditChannel } from "./agent-actions";
 import "./agent-audit-plan.css";
 
 const groups = ["logons", "accounts", "directory_changes", "replication", "policy_changes", "scheduled_tasks", "processes",
   "powershell", "dns", "dfsr", "ldap_audit", "kerberos_certificates", "group_policy"] as const;
+const protocolLogs: Record<string, string> = {
+  authentication_policies: authenticationPolicyChannel, smb_server_audit: smbAuditChannel,
+};
 const optionalLogs: Record<string, string> = {
+  ...protocolLogs,
   ntlm_dc: "Microsoft-Windows-NTLM/Operational",
   dc_laps: "Microsoft-Windows-LAPS/Operational", dns_records: "Microsoft-Windows-DNSServer/Audit",
 };
+const protocolConsents = {
+  audit_dc_auth_policy_channel: { group: "authentication_policies", setting: authenticationPolicyChannel },
+  audit_dc_smb_channel: { group: "smb_server_audit", setting: smbAuditChannel },
+  audit_dc_smb1_access: { group: "smb_server_audit", setting: "smb1_access_audit" },
+  audit_dc_smb_signing: { group: "smb_server_audit", setting: "smb_signing_audit" },
+} as const;
+type ProtocolConsent = keyof typeof protocolConsents;
+const protocolFlags = Object.keys(protocolConsents) as ProtocolConsent[];
+const isProtocol = (flag: string): flag is ProtocolConsent => Object.hasOwn(protocolConsents, flag);
 const flags = ["audit_event_channels", "audit_process_command_line", "audit_powershell_script_block", "audit_powershell_modules",
-  "audit_gpo_children_sacl", "audit_replication_rights_sacl", "manage_domain_root_sacl"] as const;
+  "audit_gpo_children_sacl", "audit_replication_rights_sacl", "manage_domain_root_sacl", ...protocolFlags] as const;
 export const auditPlanLabel = (name: string) => {
   const key = `agents.auditPlan.${name}` as MessageKey;
   const subcategory = `agents.auditSubcategory.${name}` as MessageKey;
@@ -40,7 +54,7 @@ function TaskObservations({ tasks, current, timeZone }: { tasks?: DcAuditTaskObs
       {current && typeof check.audit_level === "number" ? <> · {t("agents.auditPlan.ldapLevel", { level: check.audit_level })}</> : null}
       {current && check.confirmed === true && check.state !== "ok" ? <> · {t("agents.auditMatch")}</> : null}
       {current && check.enabled_at ? <> · {t("agents.auditEnabledAt", { time: formatDateTime(check.enabled_at, timeZone, { withYear: false }) })}</> : null}
-      {!current || check.state !== "ok" ? <AuditPurpose check={check}/> : null}
+      {!current || check.state !== "ok" ? <AuditPurpose check={check} showNoFinding={!protocolLogs[task.group]}/> : null}
     </li>)}</ul>
   </details>)}</div> : null;
 }
@@ -68,22 +82,30 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
   const optionalIssue = (group: string): MessageKey | undefined => {
     const log = optionalLogs[group];
     if (!log) return undefined;
-    if (!agent.dc_optional_logs || group === "ntlm_dc" && !agent.dc_ntlm_v1) return "agents.auditPlan.optionalUpgrade";
+    if (!agent.dc_optional_logs || group === "ntlm_dc" && !agent.dc_ntlm_v1
+      || protocolLogs[group] && !agent.dc_auth_smb_v1) return "agents.auditPlan.optionalUpgrade";
     if (!current) return "agents.auditPlan.checkPending";
     const item = settings.get(log);
     if (agent.collection_policy?.manage_windows_audit && agent.collection_policy.dc_audit_managed_event_channels?.includes(log))
       return undefined; // An earlier consent can still be revoked if the log becomes unavailable.
+    if (protocolLogs[group] && (item?.enabled === true || agent.dc_auth_smb_manage_v1
+      && (item?.state === "missing" && item.enabled === false || protocolFlags.some(key =>
+        protocolConsents[key].group === group && agent.collection_policy?.manage_windows_audit && agent.collection_policy[key])))) return undefined;
     if (!item || item.enabled == null || !["ok", "missing", "restored"].includes(item.state)) return "agents.auditPlan.optionalUnavailable";
+    if (protocolLogs[group] && !item.enabled) return "agents.auditPlan.readOnlyLogDisabled";
     return undefined;
   };
   const ldap = report?.dc_ldap_audit;
-  const windowsSelected = !selected.length || selected.some(group => !["ldap_audit", "kerberos_certificates"].includes(group));
+  const standardWindowsTask = selected.some(group => !["ldap_audit", "kerberos_certificates"].includes(group) && !protocolLogs[group]);
+  const canChangeWindows = !selected.length || standardWindowsTask || Boolean(agent.dc_auth_smb_manage_v1 && selected.some(group => protocolLogs[group]));
   const relevantChecks = new Set(preview?.plan.tasks?.flatMap(task => task.checks.map(check => check.name)));
   const previewChannels = preview?.plan.collection.channels.filter(row => !relevantChecks.size || relevantChecks.has(row.name)
     || row.before !== row.after || row.event_ids_before.join() !== row.event_ids_after.join()) ?? [];
   const windowsChannels = [...new Set((options ?? []).filter(option => selected.includes(option.group)).flatMap(option => option.managed_event_channels))];
   const approvedChannels = windowsChannels.filter(channel => agent.collection_policy?.dc_audit_managed_event_channels?.includes(channel));
-  const applicableFlags = flags.filter(key => key === "audit_event_channels" && windowsChannels.length > 0
+  const applicableFlags = flags.filter(key => isProtocol(key)
+    ? agent.dc_auth_smb_manage_v1 && selected.includes(protocolConsents[key].group)
+    : key === "audit_event_channels" && windowsChannels.length > 0
     || key === "audit_process_command_line" && selected.includes("processes")
     || (key === "audit_powershell_script_block" || key === "audit_powershell_modules") && selected.includes("powershell")
     || (key === "manage_domain_root_sacl" || key === "audit_gpo_children_sacl") && selected.some(item => item === "directory_changes" || item === "group_policy")
@@ -109,8 +131,9 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
         setChanges({});
         await onSaved();
       } else {
+        const windows = Object.fromEntries(applicableFlags.flatMap(key => changes[key] === undefined ? [] : [[key, changes[key]]]));
         const input = { agent_id: agent.id, expected_revision: agent.policy_revision, groups: selected,
-          windows: manageOs && windowsSelected ? Object.fromEntries(applicableFlags.flatMap(key => changes[key] === undefined ? [] : [[key, changes[key]]])) : null };
+          windows: manageOs && canChangeWindows && (standardWindowsTask || Object.keys(windows).length > 0) ? windows : null };
         setPreview({ input, plan: await api.previewAgentAuditPlan(input) });
       }
     } catch (failure) {
@@ -173,20 +196,35 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
             </details>
           </div>)}</div>
         <p>{t("agents.auditPlan.additive")}</p>
-        {windowsSelected ? <Checkbox checked={manageOs} onChange={event => { setManageOs(event.target.checked); discard(); }}>
+        {canChangeWindows ? <Checkbox checked={manageOs} onChange={event => { setManageOs(event.target.checked); discard(); }}>
           {t("agents.auditPlan.manage_windows_audit")}
-        </Checkbox> : null}
-        {manageOs && windowsSelected && applicableFlags.length ? <fieldset className="sli-agent-audit-consents sli-ds-form__fields">
+        </Checkbox> : <p>{t("agents.auditPlan.readOnlyProfile")}</p>}
+        {canChangeWindows && manageOs && applicableFlags.length ? <fieldset className="sli-agent-audit-consents sli-ds-form__fields">
           <legend>{t("agents.auditPlan.consents")}</legend>
           <p>{t("agents.auditPlan.previousConsent")}</p>
-          {applicableFlags.map(key => <div key={key}>
-            <Checkbox aria-describedby={`${descriptionId}-${key}`} checked={changes[key] === true}
-              disabled={key === "audit_event_channels" && changes[key] === false} onChange={event => {
-              setChanges({ ...changes, [key]: event.target.checked ? true : undefined }); discard();
-            }}>{auditPlanLabel(key)}</Checkbox>
-            <p id={`${descriptionId}-${key}`}>{key === "audit_event_channels"
-              ? t("agents.auditWhy.manageChannels", { channels: windowsChannels.join(", ") }) : auditPlanLabel(`${key}_help`)}</p>
-          </div>)}
+          {applicableFlags.map(key => {
+            const observed = isProtocol(key) ? settings.get(protocolConsents[key].setting) : undefined;
+            const blocked = isProtocol(key) && (!current || observed?.enabled == null
+              || !["ok", "missing", "restored"].includes(observed.state));
+            const approved = isProtocol(key) && agent.collection_policy?.manage_windows_audit && agent.collection_policy[key];
+            const description = descriptionId + "-" + key;
+            return <div key={key}>
+              <Checkbox aria-describedby={description} checked={changes[key] === true}
+                disabled={blocked || changes[key] === false} onChange={event => {
+                setChanges({ ...changes, [key]: event.target.checked ? true : undefined }); discard();
+              }}>{auditPlanLabel(key)}</Checkbox>
+              <p id={description}>{key === "audit_event_channels"
+                ? t("agents.auditWhy.manageChannels", { channels: windowsChannels.join(", ") }) : auditPlanLabel(key + "_help")}</p>
+              {blocked ? <p>{stateLabel(current ? observed : undefined)}</p> : null}
+              {approved ? <Checkbox checked={changes[key] === false} disabled={changes[key] === true} onChange={event => {
+                setChanges({ ...changes, [key]: event.target.checked ? false : undefined }); discard();
+              }}>{t("agents.auditPlan.revokeSetting", { name: auditPlanLabel(key) })}</Checkbox> : null}
+            </div>;
+          })}
+          {selected.includes("smb_server_audit") && agent.dc_auth_smb_manage_v1 ? <div>
+            <strong>{auditPlanLabel("smb_spn_audit")} · {stateLabel(current ? settings.get("smb_spn_audit") : undefined)}</strong>
+            <p>{t("agents.auditPlan.smbSpnReadOnly")}</p>
+          </div> : null}
           {approvedChannels.length ? <div>
             <Checkbox aria-describedby={`${descriptionId}-revoke`} checked={changes.audit_event_channels === false}
               disabled={changes.audit_event_channels === true} onChange={event => {

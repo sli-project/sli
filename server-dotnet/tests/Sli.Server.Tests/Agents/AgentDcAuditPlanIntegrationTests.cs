@@ -54,6 +54,21 @@ public sealed class AgentDcAuditPlanIntegrationTests
     }
 
     [Fact]
+    public void Kerberos_106_does_not_expand_an_existing_task_scheduler_filter()
+    {
+        var config = JsonNode.Parse("""
+            {"source_name":"dc.example.test","connect_address":"localhost","allow_event_ids":[4624,140]}
+            """)!.AsObject();
+        var plan = AgentDcAuditPlanService.Plan(config, new JsonObject(),
+            JsonSerializer.SerializeToElement(new[] { "authentication_policies" }), JsonSerializer.SerializeToElement<object?>(null));
+        Assert.Empty(plan.Policy);
+        Assert.Equal(new[] { 4624, 140 }, plan.Config!["allow_event_ids"]!.AsArray().Select(v => v!.GetValue<int>()));
+        var channels = plan.Collection["channels"]!.AsArray().OfType<JsonObject>().ToDictionary(node => node["name"]!.ToString());
+        Assert.Equal(new[] { 140 }, channels[DcAuditPlan.Scheduler]["event_ids_after"]!.AsArray().Select(v => v!.GetValue<int>()));
+        Assert.Equal(DcAuditPlan.AuthenticationPolicyEvents, channels[DcCursor.AuthenticationPolicy]["event_ids_after"]!.AsArray().Select(v => v!.GetValue<int>()));
+    }
+
+    [Fact]
     public async Task Dc_plan_requires_authorized_preview_and_keeps_collection_channels_separate_from_windows_and_sacl()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -156,19 +171,33 @@ public sealed class AgentDcAuditPlanIntegrationTests
         var control = new AgentClientControlService(audit, TimeProvider.System);
         var simulatedWindows = new ObservedWindows();
         var manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "audit"), new PhysicalDurableFiles(), simulatedWindows);
-        async Task<AgentPolicy> CheckInAndReport(bool optionalLogs = false, bool ldap = false, bool certificates = false, bool ntlm = false)
+        async Task<AgentPolicy> CheckInAndReport(bool optionalLogs = false, bool ldap = false, bool certificates = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false)
         {
             await using var tx = await app.BeginTransactionAsync(ct);
             await AgentClientControlService.LockUpdateWavesAsync(app, tx, ct);
             var subject = await identities.AuthenticateAsync(app, tx, certificate, false, ct);
             var wire = await control.CheckInAsync(app, tx, subject, ct, dcAuditClientV1: true, optionalLogs: optionalLogs,
-                dcLdapAuditClientV1: ldap, dcCertificatesClientV1: certificates, ntlm: ntlm);
+                dcLdapAuditClientV1: ldap, dcCertificatesClientV1: certificates, ntlm: ntlm, authSmb: authSmb, authSmbManagement: authSmbManagement);
+            Assert.Equal(authSmbManagement, wire[DcAuthSmbSettings.Capability]?.GetValue<bool>() == true);
+            Assert.Equal(authSmb, wire[DcAuditPlan.AuthSmbCapability]?.GetValue<bool>() == true);
             Assert.Equal(optionalLogs, wire["dc_optional_logs"]?.GetValue<bool>() == true);
             var policy = AgentPolicy.Parse(wire, agent.ToString("D"), EventCatalog.Load());
             await control.ReportAsync(app, tx, subject, policy.Report("active"), ct);
             await diagnostics.WindowsAuditAsync(app, tx, subject, manager.Reconcile(policy, DateTimeOffset.UtcNow), ct);
             await tx.CommitAsync(ct);
             return policy;
+        }
+
+        async Task ExpireWindowsReadback()
+        {
+            await using var owner = await fixture.Pg.OpenAsync(ct);
+            await using var ageReadback = new NpgsqlCommand("""
+                update public.sli_agents set windows_audit =
+                    windows_audit || '{"checked_at":"2020-01-01T00:00:00Z","reported_at":"2020-01-01T00:00:00Z"}'::jsonb
+                where id=@id
+                """, owner);
+            ageReadback.Parameters.AddWithValue("id", agent);
+            Assert.Equal(1, await ageReadback.ExecuteNonQueryAsync(ct));
         }
 
         var before = await State();
@@ -305,16 +334,7 @@ public sealed class AgentDcAuditPlanIntegrationTests
         Assert.True(absent["channel_unavailable"]!.GetValue<bool>());
         Assert.False(absent["can_apply"]!.GetValue<bool>());
 
-        await using (var owner = await fixture.Pg.OpenAsync(ct))
-        await using (var ageReadback = new NpgsqlCommand("""
-            update public.sli_agents set windows_audit =
-                windows_audit || '{"checked_at":"2020-01-01T00:00:00Z","reported_at":"2020-01-01T00:00:00Z"}'::jsonb
-            where id=@id
-            """, owner))
-        {
-            ageReadback.Parameters.AddWithValue("id", agent);
-            Assert.Equal(1, await ageReadback.ExecuteNonQueryAsync(ct));
-        }
+        await ExpireWindowsReadback();
         var staleWindows = await Send("/audit-plan", dnsRecords, HttpStatusCode.OK);
         Assert.False(staleWindows["can_apply"]!.GetValue<bool>());
         Assert.True(staleWindows["awaiting_current_report"]!.GetValue<bool>());
@@ -414,6 +434,131 @@ public sealed class AgentDcAuditPlanIntegrationTests
         Assert.Null(previousClient.Control.DcAuditGroups);
         var restoredNtlm = await CheckInAndReport(true, true, true, ntlm: true);
         Assert.True(JsonNode.DeepEquals(activeNtlm.AdDc, restoredNtlm.AdDc));
+
+        var protocols = new { agent_id = agent, expected_revision = restoredNtlm.Revision,
+            groups = new[] { "authentication_policies", "smb_server_audit" }, windows = (object?)null };
+        var incompatible = await Send("/audit-plan", protocols, HttpStatusCode.OK);
+        Assert.True(incompatible["requires_agent_update"]!.GetValue<bool>());
+        simulatedWindows.SetExisting(DcCursor.AuthenticationPolicy, 1);
+        await CheckInAndReport(true, true, true, ntlm: true, authSmb: true);
+        var unavailable = await Send("/audit-plan", protocols, HttpStatusCode.OK);
+        Assert.True(unavailable["channel_unavailable"]!.GetValue<bool>());
+        Assert.False(unavailable["can_apply"]!.GetValue<bool>());
+        await Send("/audit-plan/apply", new { protocols.agent_id, protocols.expected_revision, protocols.groups, protocols.windows,
+            plan_sha256 = unavailable["plan_sha256"]!.ToString() }, HttpStatusCode.Conflict, "agent_audit_channel_unavailable");
+
+        simulatedWindows.SetExisting(DcCursor.SmbAudit, 1);
+        manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "audit"), new PhysicalDurableFiles(), simulatedWindows);
+        await CheckInAndReport(true, true, true, ntlm: true, authSmb: true);
+        var explicitlyDenied = await State();
+        await Send("/audit-plan", protocols, HttpStatusCode.Forbidden, "explicit_deny", deniedToken);
+        Assert.True(JsonNode.DeepEquals(explicitlyDenied, await State()));
+        await Send("/audit-plan", new { protocols.agent_id, protocols.expected_revision, protocols.groups,
+            windows = new { audit_event_channels = true } }, HttpStatusCode.BadRequest, "invalid_agent_audit_plan");
+        var protocolsPreview = await Send("/audit-plan", protocols, HttpStatusCode.OK);
+        Assert.True(protocolsPreview["can_apply"]!.GetValue<bool>());
+        var newChannels = protocolsPreview["collection"]!["channels"]!.AsArray().OfType<JsonObject>();
+        Assert.Equal(DcAuditPlan.AuthenticationPolicyEvents, newChannels.Single(row => row["name"]!.ToString() == DcCursor.AuthenticationPolicy)
+            ["event_ids_after"]!.AsArray().Select(id => id!.GetValue<int>()));
+        Assert.True(JsonNode.DeepEquals(protocolsPreview["collection"]!["allow_event_ids_before"], protocolsPreview["collection"]!["allow_event_ids_after"]));
+        await Send("/audit-plan/apply", new { protocols.agent_id, protocols.expected_revision, protocols.groups, protocols.windows,
+            plan_sha256 = protocolsPreview["plan_sha256"]!.ToString() }, HttpStatusCode.OK);
+        var savedProtocols = await State();
+        Assert.True(JsonNode.DeepEquals(explicitlyDenied["control"], savedProtocols["control"]));
+        var currentProtocols = await CheckInAndReport(true, true, true, ntlm: true, authSmb: true);
+        Assert.True(currentProtocols.AdDc!["channels"]![DcCursor.SmbAudit]!.GetValue<bool>());
+        Assert.True(currentProtocols.AdDc["channels"]![DcCursor.AuthenticationPolicy]!.GetValue<bool>());
+        Assert.True(currentProtocols.AdDc["channels"]![DcCursor.Ntlm]!.GetValue<bool>());
+        Assert.DoesNotContain(simulatedWindows.Writes, DcCursor.AuthSmbLog);
+        var oldProtocols = await CheckInAndReport(true, true, true, ntlm: true);
+        Assert.Null(oldProtocols.AdDc);
+        Assert.True(JsonNode.DeepEquals(savedProtocols["modules"], (await State())["modules"]));
+        Assert.True(JsonNode.DeepEquals(currentProtocols.AdDc, (await CheckInAndReport(true, true, true, ntlm: true, authSmb: true)).AdDc));
+
+        Task<AgentPolicy> Modern(bool management = true) => CheckInAndReport(true, true, true,
+            ntlm: true, authSmb: true, authSmbManagement: management);
+        long lastRevision = currentProtocols.Revision;
+        var windowsOnly = new { agent_id = agent, expected_revision = lastRevision,
+            groups = new[] { DcAuthSmbSettings.SmbGroup }, windows = new { audit_dc_smb_channel = true, audit_dc_smb1_access = true } };
+        var oldManagement = await Send("/audit-plan", windowsOnly, HttpStatusCode.OK);
+        Assert.True(oldManagement["requires_agent_update"]!.GetValue<bool>());
+
+        simulatedWindows.SetExisting(DcCursor.SmbAudit, 0);
+        simulatedWindows.Gpo = DcCursor.SmbAudit;
+        manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "audit"), new PhysicalDurableFiles(), simulatedWindows);
+        await Modern();
+        var deniedWindows = await Send("/audit-plan", windowsOnly, HttpStatusCode.OK);
+        Assert.False(deniedWindows["can_apply"]!.GetValue<bool>());
+        Assert.True(deniedWindows["channel_unavailable"]!.GetValue<bool>());
+
+        await ExpireWindowsReadback();
+        var staleSmb = await Send("/audit-plan", windowsOnly, HttpStatusCode.OK);
+        Assert.False(staleSmb["can_apply"]!.GetValue<bool>());
+        Assert.True(staleSmb["awaiting_current_report"]!.GetValue<bool>());
+        Assert.Null(staleSmb["channel_unavailable"]);
+        Assert.All(Assert.Single(staleSmb["tasks"]!.AsArray())!["checks"]!.AsArray(),
+            check => Assert.Equal("unknown", check!["state"]!.ToString()));
+        await using (var readTx = await app.BeginTransactionAsync(ct))
+        {
+            var inventory = await new AgentManagementService(audit).ListAgentsAsync(app, readTx, agent.ToString("D"), "synthetic", ct);
+            var listed = Assert.Single(inventory.GetProperty("items").EnumerateArray());
+            Assert.False(listed.GetProperty("audit_plan_ready").GetBoolean());
+            var smb = Assert.Single(listed.GetProperty("audit_plan_tasks").EnumerateArray(),
+                task => task.GetProperty("group").GetString() == DcAuthSmbSettings.SmbGroup);
+            Assert.Equal("unknown", smb.GetProperty("state").GetString());
+            Assert.All(smb.GetProperty("checks").EnumerateArray(), check => Assert.Equal("unknown", check.GetProperty("state").GetString()));
+        }
+        await Send("/audit-plan/apply", new { windowsOnly.agent_id, windowsOnly.expected_revision, windowsOnly.groups, windowsOnly.windows,
+            plan_sha256 = staleSmb["plan_sha256"]!.ToString() }, HttpStatusCode.Conflict, "agent_audit_plan_agent_check_pending");
+
+        simulatedWindows.Gpo = DcAuthSmbSettings.Signing;
+        simulatedWindows.Absent = DcAuthSmbSettings.Spn;
+        manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "audit"), new PhysicalDurableFiles(), simulatedWindows);
+        await Modern();
+        var configuredWindows = await Send("/audit-plan", windowsOnly, HttpStatusCode.OK);
+        Assert.True(configuredWindows["can_apply"]!.GetValue<bool>());
+        await Send("/audit-plan/apply", new { windowsOnly.agent_id, windowsOnly.expected_revision, windowsOnly.groups, windowsOnly.windows,
+            plan_sha256 = configuredWindows["plan_sha256"]!.ToString() }, HttpStatusCode.OK);
+        var writeStart = simulatedWindows.Writes.Count;
+        var enabledWindows = await Modern();
+        Assert.Equal(new[] { DcCursor.SmbAudit, DcAuthSmbSettings.Smb1 }, simulatedWindows.Writes.Skip(writeStart));
+        Assert.Equal(1, simulatedWindows.ReadDcSetting(DcCursor.SmbAudit));
+        Assert.Equal(1, simulatedWindows.ReadDcSetting(DcAuthSmbSettings.Smb1));
+        Assert.Equal(0, simulatedWindows.ReadDcSetting(DcAuthSmbSettings.Signing));
+        Assert.True(enabledWindows.Control.ManageWindowsAudit);
+
+        simulatedWindows.Absent = DcCursor.SmbAudit;
+        manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "audit"), new PhysicalDurableFiles(), simulatedWindows);
+        await Modern();
+        var revokeAudit = new { agent_id = agent, expected_revision = enabledWindows.Revision,
+            groups = windowsOnly.groups, windows = new { audit_dc_smb1_access = false } };
+        var auditRestore = await Send("/audit-plan", revokeAudit, HttpStatusCode.OK);
+        Assert.True(auditRestore["can_apply"]!.GetValue<bool>());
+        await Send("/audit-plan/apply", new { revokeAudit.agent_id, revokeAudit.expected_revision, revokeAudit.groups, revokeAudit.windows,
+            plan_sha256 = auditRestore["plan_sha256"]!.ToString() }, HttpStatusCode.OK);
+        var auditRestored = await Modern();
+        Assert.Equal(0, simulatedWindows.ReadDcSetting(DcAuthSmbSettings.Smb1));
+        Assert.Equal([DcCursor.SmbAudit], auditRestored.Control.DcAuthSmbSettings);
+
+        simulatedWindows.Absent = null;
+        manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "audit"), new PhysicalDurableFiles(), simulatedWindows);
+        await Modern();
+        var revoke = new { agent_id = agent, expected_revision = auditRestored.Revision,
+            groups = windowsOnly.groups, windows = new { audit_dc_smb_channel = false } };
+        var previewRestore = await Send("/audit-plan", revoke, HttpStatusCode.OK);
+        Assert.True(previewRestore["can_apply"]!.GetValue<bool>());
+        await Send("/audit-plan/apply", new { revoke.agent_id, revoke.expected_revision, revoke.groups, revoke.windows,
+            plan_sha256 = previewRestore["plan_sha256"]!.ToString() }, HttpStatusCode.OK);
+        manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "audit"), new PhysicalDurableFiles(), simulatedWindows);
+        var restoredWindows = await Modern();
+        Assert.Equal(0, simulatedWindows.ReadDcSetting(DcCursor.SmbAudit));
+        Assert.Equal(0, simulatedWindows.ReadDcSetting(DcAuthSmbSettings.Smb1));
+        Assert.True(JsonNode.DeepEquals(currentProtocols.AdDc, restoredWindows.AdDc));
+        Assert.Empty(restoredWindows.Control.DcAuthSmbSettings);
+        var readOnlyClient = await Modern(false);
+        Assert.True(JsonNode.DeepEquals(restoredWindows.AdDc, readOnlyClient.AdDc));
+        Assert.DoesNotContain(DcAuthSmbSettings.SmbGroup, readOnlyClient.Control.DcAuditGroups ?? []);
+        Assert.Contains("ntlm_dc", readOnlyClient.Control.DcAuditGroups ?? []);
     }
 
     private static string Hash(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
@@ -427,7 +572,8 @@ public sealed class AgentDcAuditPlanIntegrationTests
         public int? CommandLine { get; set; }
         public string Ownership() => "ok";
         public string CommandLineOwnership() => "ok";
-        public string DcSettingOwnership(string name) => "ok";
+        public string? Gpo { get; set; }
+        public string DcSettingOwnership(string name) => name == Gpo ? "managed_by_gpo" : "ok";
         public DomainRootAuditSnapshot ReadDomainRootAudit() => new("example.test", "synthetic", false);
         public Dictionary<string, int> Query(IReadOnlyCollection<string> guids) => guids.ToDictionary(guid => guid, guid => masks.GetValueOrDefault(guid));
         public void Set(IReadOnlyDictionary<string, int> changes)
@@ -435,6 +581,7 @@ public sealed class AgentDcAuditPlanIntegrationTests
             foreach (var change in changes) masks[change.Key] = change.Value;
         }
         public string? Absent { get; set; }
+        public void SetExisting(string name, int value) => settings[name] = value;
         public int? ReadDcSetting(string name) => name == Absent ? throw new NotSupportedException() : settings.GetValueOrDefault(name, 0);
         public DcLdapAudit.RegistryObservation ReadLdapAudit() => new(2, 1, 0);
         public void SetDcSetting(string name, int? expected, int? value)

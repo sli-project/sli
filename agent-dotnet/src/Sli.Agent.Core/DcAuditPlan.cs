@@ -9,6 +9,8 @@ public sealed record DcAuditGroup(string[] Channels, int[] EventIds, AuditRequir
 public static class DcAuditPlan
 {
     public const string SupportHeader = "X-SLI-DC-Audit-Plan";
+    public const string AuthSmbHeader = "X-SLI-DC-Auth-Smb-Audit";
+    public const string AuthSmbCapability = "dc_auth_smb_v1";
     public const string NtlmHeader = "X-SLI-DC-NTLM";
     public const string ChannelsHeader = "X-SLI-DC-Optional-Logs";
     public const string PowerShell = "Microsoft-Windows-PowerShell/Operational";
@@ -19,7 +21,7 @@ public static class DcAuditPlan
     // channel may still be absent or refused by the local Windows Event Log API.
     public const int MaxManagedChannels = 8;
     public static bool CanEnableWindowsChannel(string? channel) =>
-        channel is PowerShell or Scheduler or DirectoryService or DnsServer or DcCursor.DfsReplication || DcCursor.Optional(channel);
+        channel is PowerShell or Scheduler or DirectoryService or DnsServer or DcCursor.DfsReplication || DcCursor.NineChannelLog(channel) || channel == DcCursor.Ntlm;
     public const string ScriptBlock = "powershell_script_block";
     public const string ModuleLogging = "powershell_module_logging";
     public const string GpoChildren = "gpo_children_sacl";
@@ -28,6 +30,11 @@ public static class DcAuditPlan
     public static readonly string[] ExtendedSettingNames = [.. SettingNames, DcCursor.Laps, DcCursor.DnsAudit];
 
     public static readonly string[] NtlmSettingNames = [.. ExtendedSettingNames, DcCursor.Ntlm];
+    public static readonly string[] AuthSmbSettingNames = [DcCursor.AuthenticationPolicy, DcCursor.SmbAudit];
+    public static readonly int[] AuthenticationPolicyEvents = [105, 106, 305, 306];
+    public static readonly int[] SmbAuditEvents = [3000, 3021, 3024, 3025, 3026, 3027];
+    // 106 is also a supported Task Scheduler ID in earlier catalogs.
+    public static readonly int[] AuthSmbNewIds = [105, 305, 306, .. SmbAuditEvents];
     public static readonly int[] NtlmEvents = [4022, 4023, 4030, 4031, 4032, 4033, 8004];
 
     private static AuditRequirement Item(string name, string suffix, int mask, int[]? detections = null, bool changes = false)
@@ -63,6 +70,8 @@ public static class DcAuditPlan
         ["dns"] = new([DnsServer], [4016,5504], []),
         ["dfsr"] = new([DcCursor.DfsReplication], [2213,4012], []),
         ["ntlm_dc"] = new([DcCursor.Ntlm], NtlmEvents, []),
+        ["authentication_policies"] = new([DcCursor.AuthenticationPolicy], AuthenticationPolicyEvents, []),
+        ["smb_server_audit"] = new([DcCursor.SmbAudit], SmbAuditEvents, []),
         ["dc_laps"] = new([DcCursor.Laps], [10031,10043,10044], []),
         ["dns_records"] = new([DcCursor.DnsAudit], [513,514,515,516,517,518,519,520], []),
         [DcLdapAudit.Group] = new([DcLdapAudit.Channel], DcLdapAudit.EventIds, []),

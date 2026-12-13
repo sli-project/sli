@@ -33,7 +33,11 @@ public static class AgentPolicyStore
         if (value.EnumerateObject().Any(item => AgentDcAuditPlanService.OptionalPlanFlags.Contains(item.Name)
                 && (!planned || item.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))))
             throw new AgentControlException("invalid_agent_collection_policy");
-        var allowed = planned ? DcAuditPlan.Channels(AgentDcAuditPlanService.ReadGroups(groups)) : [];
+        var selected = planned ? AgentDcAuditPlanService.ReadGroups(groups) : [];
+        if (DcAuthSmbSettings.Consents.Any(item => value.TryGetProperty(item.Key, out var flag)
+            && flag.ValueKind == JsonValueKind.True && !selected.Contains(item.Value.Group)))
+            throw new AgentControlException("invalid_agent_collection_policy");
+        var allowed = DcAuditPlan.Channels(selected);
         bool manageChannels = value.TryGetProperty("audit_event_channels", out var manage) && manage.ValueKind == JsonValueKind.True;
         bool hasChannels = value.TryGetProperty("dc_audit_managed_event_channels", out var channels);
         if (manageChannels && !hasChannels || hasChannels && (channels.ValueKind != JsonValueKind.Array || !planned))
