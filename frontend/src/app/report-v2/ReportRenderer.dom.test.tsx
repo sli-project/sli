@@ -875,7 +875,9 @@ it.each(["ru", "en"] as const)("qualifies metric values with unknown period cove
   const { container } = renderReport();
   await screen.findByText("Synthetic unknown");
   const metrics = container.querySelector(".sli-ds-metrics")!;
-  expect(metrics.textContent).toContain(locale === "ru" ? "Нет данных" : "No data");
+  expect(metrics.textContent).not.toContain(locale === "ru" ? "Нет данных" : "No data");
+  expect(screen.getByText("Synthetic unknown").nextElementSibling?.textContent).toBe("—");
+  expect(screen.getByText("Synthetic zero").nextElementSibling?.textContent).toBe("0");
   expect(metrics.textContent).toContain(locale === "ru" ? "Наблюдалось 2, покрытие неполное" : "Observed 2, coverage incomplete");
   expect(metrics.textContent).toContain("0");
 });

@@ -113,6 +113,8 @@ it("findings tab shows linked findings and otherwise explains how findings are l
 it("technical tab lists the context records", async () => {
   const html = await render("technical", workspace(), v4([relation("vpn_membership", 375, "VPN Users")]));
   expect(html).toContain("vpn_membership");
+  expect(html).toContain("Основание");
+  expect(html).not.toContain(">Evidence<");
 });
 
 it("security and VPN tabs offer a period instead of a dead-end request to choose one", async () => {

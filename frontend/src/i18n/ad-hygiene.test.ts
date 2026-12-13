@@ -45,6 +45,6 @@ it("localizes policy results and unknown reasons while preserving facts and thre
   expect(reasons[1].policy).toBe(exceeded);
   expect(localized.items[0].hygiene).toBe(result.items[0].hygiene);
   expect(localized.limitations[0].text).toContain("password age > 120 days; inactivity > 45 days");
-  expect(reportMetadataText(result.report_key, "columns.password_age_policy.labels.unknown", "")).toBe("Unknown");
+  expect(reportMetadataText(result.report_key, "columns.password_age_policy.labels.unknown", "")).toBe("—");
   expect(reportMetadataText(result.report_key, "columns.inactivity_policy.labels.exceeded", "")).toBe("Threshold exceeded");
 });
