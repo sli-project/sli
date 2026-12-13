@@ -428,8 +428,9 @@ describe("AppShell", () => {
     });
     await renderShell();
     const header = within(screen.getByRole("banner"));
-    const link = await header.findByRole("link", { name: `Агенты ${online}/1` });
-    expect(link.getAttribute("href")).toBe("/agents");
+    const link = await header.findByRole("button", { name: `Агенты ${online}/1` });
+    fireEvent.click(link);
+    expect(header.getByRole("link", { name: /Все агенты/ }).getAttribute("href")).toBe("/agents");
     expect(link.getAttribute("data-silent")).toBe(silent === "1" ? "true" : null);
     expect(header.queryByRole("status")).toBeNull();
     expect(header.queryByRole("button", { name: /fixture-host/ })).toBeNull();

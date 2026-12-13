@@ -45,7 +45,7 @@ export function chartIsEmpty(spec: ChartSpec): boolean {
 }
 
 /** Builds the ECharts option from a spec; pure so it can be unit-tested. */
-export function buildChartOption(spec: ChartSpec, colors: { text: string; muted: string; grid: string; palette: string[]; accent: string; surface: string; danger?: string; warning?: string; severity?: string[]; bucketDimOpacity?: number }, timeZone?: string, emptyValue?: string): EChartsCoreOption {
+export function buildChartOption(spec: ChartSpec, colors: { text: string; muted: string; grid: string; palette: string[]; accent: string; surface: string; danger?: string; warning?: string; severity?: string[]; bucketDimOpacity?: number; subtle?: string; criticalText?: string }, timeZone?: string, emptyValue?: string): EChartsCoreOption {
   const base = {
     color: colors.palette,
     textStyle: { color: colors.text, fontFamily: "inherit" },
@@ -88,17 +88,15 @@ export function buildChartOption(spec: ChartSpec, colors: { text: string; muted:
   if (spec.buckets) {
     const { labels, totals, critical, selected, bySeverity, activityTooltip } = spec.buckets;
     const palette = (bySeverity ? colors.severity : undefined) ?? colors.palette;
-    const segments = spec.series.flatMap(({ name, points }, index) => {
-      const color = palette[index % palette.length];
-      return activityTooltip ? [
-        { name, color, opacity: 1, counts: points.map(({ highlight }) => highlight ?? 0) },
-        { name, color, opacity: 0.42, counts: points.map(({ y, highlight }) => (y ?? 0) - (highlight ?? 0)) },
-      ] : [{ name, color, opacity: 1, counts: points.map(({ y }) => y ?? 0) }];
-    });
-    const grid = { left: 36, right: 12, top: 36, bottom: 20, containLabel: false };
-    const plotHeight = 140 - grid.top - grid.bottom;
-    const steps = 5;
+    // One segment per category. New activity brightens the entire segment.
+    const segments = spec.series.map(({ name, points }, index) => ({
+      name, color: palette[index % palette.length], counts: points.map(({ y }) => y ?? 0),
+      opacity: points.map(({ highlight }) => activityTooltip && !highlight ? 0.48 : 1),
+    }));
+    const grid = { left: 28, right: 14, top: 17, bottom: 21, containLabel: false };
+    const plotHeight = 118 - grid.top - grid.bottom;
     let maximum = Math.max(1, ...totals);
+    const steps = maximum <= 6 ? 2 : 5;
     let interval: number;
     let max: number;
     let values: number[][];
@@ -107,6 +105,7 @@ export function buildChartOption(spec: ChartSpec, colors: { text: string; muted:
       const step = Math.max(1, maximum / steps);
       const magnitude = 10 ** Math.floor(Math.log10(step));
       interval = Math.ceil([1, 2, 2.5, 5, 10].map((factor) => factor * magnitude).find((candidate) => candidate >= step)!);
+      if (steps === 2) interval = Math.max(2, Math.ceil(step));
       max = interval * steps;
       // Floor small segments before stacking so they remain visible and clickable.
       const floor = 4 * max / plotHeight;
@@ -126,27 +125,29 @@ export function buildChartOption(spec: ChartSpec, colors: { text: string; muted:
         });
         return [labels[index], activityTooltip(totals[index], added), ...details].join("\n");
       } } : base.tooltip,
-      legend: { ...legend, show: true, type: "scroll", top: 0, textStyle: { color: colors.muted },
-        data: spec.series.map(({ name }) => ({ name, icon: "rect" })), selectedMode: false },
-      xAxis: { type: "category", data: labels, ...axisStyle, triggerEvent: true },
+      legend: { show: false },
+      xAxis: { type: "category", data: labels, ...axisStyle, triggerEvent: true,
+        axisLabel: { color: colors.subtle ?? colors.muted, fontSize: 10.5, fontFamily: "Consolas, monospace", ...(labels.length === 24 ? { interval: (index: number) => index % 2 === 1 } : {}) } },
       yAxis: { type: "value", ...axisStyle, min: 0, max, interval,
-        axisLabel: { ...axisStyle.axisLabel, showMinLabel: false, lineHeight: 16 } },
+        splitLine: { lineStyle: { color: colors.grid, type: "dashed" } },
+        axisLabel: { color: colors.subtle ?? colors.muted, fontSize: 10.5, fontFamily: "Consolas, monospace", showMinLabel: steps === 2, lineHeight: 16 } },
       series: [...segments.map(({ name, color, opacity, counts }, seriesIndex) => ({
-        type: "bar", name, stack: "total", barMaxWidth: 32, barMinHeight: 4,
-        itemStyle: { color },
+        type: "bar", name, stack: "total", barWidth: "62%", barMaxWidth: 32, barMinHeight: 4,
+        itemStyle: { color, borderRadius: 1.5 },
         data: counts.map((count, index) => count ? { value: values[seriesIndex][index],
           tooltip: { valueFormatter: () => formatNumber(count) },
-          itemStyle: { opacity: opacity * (selected >= 0 && index !== selected ? colors.bucketDimOpacity ?? 1 : 1),
+          itemStyle: { opacity: opacity[index] * (selected >= 0 && index !== selected ? colors.bucketDimOpacity ?? 1 : 1),
             ...(index === selected ? { borderColor: colors.text, borderWidth: 1 } : {}) },
         } : null),
       })), {
         type: "scatter", z: 5, symbolSize: 1, itemStyle: { color: "transparent" }, tooltip: { show: false },
-        label: { show: true, position: "top", color: colors.text,
-          rich: { critical: { color: colors.severity?.[0] ?? colors.danger }, selected: { color: colors.accent, fontWeight: "bold" } },
+        label: { show: true, position: "top", color: colors.muted, distance: 2, fontSize: 10.5, fontFamily: "Consolas, monospace",
+          rich: { critical: { color: colors.criticalText ?? colors.severity?.[0] ?? colors.danger }, selected: { color: colors.accent, fontWeight: "bold" } },
           formatter: ({ dataIndex }: { dataIndex: number }) => {
+            if (!totals[dataIndex]) return "";
             const total = formatNumber(totals[dataIndex]);
             const count = critical[dataIndex];
-            return (dataIndex === selected ? `{selected|${total}}` : total) + (count ? ` {critical|■${formatNumber(count)}}` : "");
+            return (dataIndex === selected ? `{selected|${total}}` : total) + (count ? ` {critical|■}` : "");
           },
         },
         labelLayout: { hideOverlap: true },
@@ -215,6 +216,8 @@ function currentColors() {
   return {
     text: token("--sli-text", "#10213d"),
     muted: token("--sli-text-muted", "#5d6d84"),
+    subtle: token("--sli-text-subtle", "#64748b"),
+    criticalText: token("--sli-severity-critical-text", "#ff6b8b"),
     grid: token("--sli-chart-grid", "#e3e9f2"),
     accent: token("--sli-accent", "#0868e8"),
     surface: token("--sli-surface-2", "#f7f9fc"),
@@ -242,7 +245,7 @@ export function Chart({ title, spec, height = 280, emptyValue, onBucketClick }: 
     const render = () => {
       const colors = currentColors();
       const bucketChart = spec.kind === "timeseries" && spec.buckets;
-      if (bucketChart) colors.palette = [0, 1, 3, 5, 6, 7].map((index) => colors.palette[index]);
+      if (bucketChart) colors.palette = [1, 2, 3, 4, 5, 6].map(index => getComputedStyle(element).getPropertyValue("--sli-kind-" + index).trim() || colors.muted);
       const bucketDimOpacity = bucketChart
         ? parseFloat(getComputedStyle(element).getPropertyValue("--sli-trend-dim-opacity")) : NaN;
       instance.setOption(buildChartOption(spec, { ...colors, bucketDimOpacity: Number.isFinite(bucketDimOpacity) ? bucketDimOpacity : undefined },

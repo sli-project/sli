@@ -153,11 +153,11 @@ it("filters the open queue from a severity counter", async () => {
 
 it("remembers hidden charts across visits for the signed-in user", async () => {
   const first = show();
-  fireEvent.click(await screen.findByRole("button", { name: "Hide chart" }));
+  fireEvent.click(await screen.findByRole("button", { name: t("problems.trend.hide") }));
   expect(screen.queryByRole("button", { name: /Critical 1/ })).toBeNull();
   first.unmount();
   show();
-  expect(await screen.findByRole("button", { name: "Show chart" })).toBeTruthy();
+  expect(await screen.findByRole("button", { name: t("problems.trend.show") })).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Chart bar" })).toBeNull();
 });
 

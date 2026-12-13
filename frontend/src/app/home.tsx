@@ -186,10 +186,10 @@ export function useHomeContext(params: URLSearchParams | null, enabled: boolean)
 
 export function SinceLastLogin({ delta }: { delta: HomePeriod["since_previous_login"] }) {
   if (!delta) return null;
-  return <>
+  return <span className="sli-ds-since-login">
     {t("home.sincePreviousLogin")} {link(delta.new_href, t("home.sincePreviousLogin.new", { count: formatNumber(delta.new_count) }))}
-    {" · "}{link(delta.closed_href, t("home.sincePreviousLogin.closed", { count: formatNumber(delta.closed_count) }))}
-  </>;
+    {link(delta.closed_href, t("home.sincePreviousLogin.closed", { count: formatNumber(delta.closed_count) }))}
+  </span>;
 }
 
 export function HomeContextTables({ data, zone, fetching, retry }: {

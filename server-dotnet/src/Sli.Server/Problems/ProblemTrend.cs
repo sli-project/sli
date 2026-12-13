@@ -43,6 +43,8 @@ public sealed partial class ProblemRepository
         args["activity_from"] = window.From;
         args["activity_to"] = window.To;
         args["bucket_starts"] = starts;
+        bool showObjects = access.Fields("identity_basic");
+        args["show_objects"] = showObjects;
         var data = await One(tx, sql, args, ct) ?? throw new InvalidOperationException("problem_trend_missing");
         await tx.CommitAsync(ct);
 
@@ -73,6 +75,7 @@ public sealed partial class ProblemRepository
             items.Add(item);
         }
         return new() { ["bucket"] = hourly ? "hour" : "day", ["items"] = items, ["kinds"] = labels,
+            ["top_objects"] = showObjects ? data["top_objects"]?.DeepClone() : null,
             ["open_by_severity"] = CountsBySeverity(data["open_counts"]!.AsArray().OfType<JsonObject>(), "severity"),
             ["from"] = window.From, ["to"] = window.To };
     }
