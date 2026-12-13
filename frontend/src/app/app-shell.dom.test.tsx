@@ -363,16 +363,19 @@ describe("AppShell", () => {
     const newField = dialog.getByLabelText("Новый пароль");
     const repeatField = dialog.getByLabelText("Повторите новый пароль");
     const save = dialog.getByRole("button", { name: "Сохранить" });
-    await user.type(currentField, current);
-    await user.type(newField, next);
-    await user.type(repeatField, current);
+    await user.click(currentField);
+    await user.paste(current);
+    await user.click(newField);
+    await user.paste(next);
+    await user.click(repeatField);
+    await user.paste(current);
     await user.click(save);
     expect(dialog.getByRole("alert").textContent).toBe("Пароли не совпадают.");
     expect(repeatField.getAttribute("aria-invalid")).toBe("true");
     expect(api.changePassword).not.toHaveBeenCalled();
 
     await user.clear(repeatField);
-    await user.type(repeatField, next);
+    await user.paste(next);
     await user.click(save);
     expect((await dialog.findByRole("alert")).textContent).toBe("Неверный текущий пароль.");
     expect(currentField.getAttribute("aria-invalid")).toBe("true");
