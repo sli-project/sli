@@ -77,6 +77,9 @@ public sealed class SetupAgentCollectionTests
         Assert.Equal(new[] { DcCursor.DfsReplication, DcCursor.Laps, DcCursor.DnsAudit },
             Source()["modules"]![0]!["channels"]!.AsArray().Where(row => T(row!["state"]) == "error")
                 .Select(row => T(row!["channel"])));
+        channels[DcCursor.Ntlm] = true;
+        Assert.Equal(DcCursor.AllChannels, SetupCollectionHealth.Requested(agents).Select(row => T(row!["channel"])));
+        channels[DcCursor.Ntlm] = false;
         channels[DcCursor.Laps] = false;
         channels[DcCursor.DnsAudit] = false;
         channels[DcCursor.DfsReplication] = false;

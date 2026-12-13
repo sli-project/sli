@@ -204,3 +204,18 @@ it("opens domain editing from the corrective link and never lets the user replac
   edit();
   expect(screen.getByText("stored.example.test")).toBeTruthy();
 });
+
+it("disables NTLM without widening a three-channel assignment or losing saved keys", async () => {
+  const save = vi.fn().mockResolvedValue(undefined);
+  const channel = "Microsoft-Windows-NTLM/Operational";
+  const assigned = { ...dc, config: { ...dc.config, channels: { ...dc.config.channels, [channel]: true } } };
+  render(<AgentCollectionControls agent={{ ...agent, dc_ntlm_v1: true, assigned_modules: [assigned] }}
+    busy={false} save={save} timeZone="UTC"/>);
+  edit();
+  fireEvent.click(screen.getByRole("checkbox", { name: channel }));
+  fireEvent.click(saveButton());
+  await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith({
+    agent_id: agent.id, expected_revision: 7,
+    collection_editor: { modules: [{ ...dc, config: { ...dc.config, channels: { ...dc.config.channels, [channel]: false } } }] },
+  }));
+});

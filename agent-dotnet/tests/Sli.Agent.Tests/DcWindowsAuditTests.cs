@@ -54,6 +54,38 @@ public sealed class DcWindowsAuditTests : IDisposable
     }
 
     [Fact]
+    public void Ntlm_keeps_existing_positions_and_the_original_cursor_size_limit()
+    {
+        var state = new DcCursor();
+        foreach (var channel in DcCursor.AllChannels)
+            state.Progress[channel] = new ChannelProgress(123456789,
+                $"<BookmarkList><Bookmark Channel='{channel}' RecordId='123456789' IsCurrent='true'/></BookmarkList>",
+                Helpers.HostId, "2026-12-14T00:00:00Z");
+        var token = state.ToCursor();
+        Assert.InRange(token.Token.Length, 1, 4096);
+        Assert.True(JsonNode.DeepEquals(state.ToJson(), DcCursor.Parse(token).ToJson()));
+        state.Progress[DcCursor.Ntlm] = state.Progress[DcCursor.Ntlm] with { Bookmark = new string('x', 2048) };
+        Assert.Equal("agent_ad_dc_cursor_size_limit", Assert.Throws<AgentException>(() => state.ToCursor()).Code);
+    }
+
+    [Fact]
+    public void Ntlm_requires_the_extension_before_changing_its_channel()
+    {
+        var manager = new WindowsAuditManager(_directory, new PhysicalDurableFiles(), _api);
+        var control = Profile("ntlm_dc") with { AuditEventChannels = true, DcAuditManagedEventChannels = [DcCursor.Ntlm] };
+        var prior = new AgentPolicy(3, control, [], new JsonObject(), null, null) { OptionalDcLogs = true };
+        manager.Reconcile(prior, Helpers.Now);
+        Assert.DoesNotContain(DcCursor.Ntlm, _api.Reads);
+        var newer = prior with { NtlmDcLog = true };
+        manager.Reconcile(newer, Helpers.Now.AddSeconds(8));
+        Assert.Equal([DcCursor.Ntlm], _api.Writes);
+        var removed = newer with { Revision = 4, Control = control with { ManageWindowsAudit = false } };
+        manager.Reconcile(removed, Helpers.Now.AddSeconds(20));
+        Assert.Equal(0, _api.Settings[DcCursor.Ntlm]);
+        Assert.Equal([DcCursor.Ntlm, DcCursor.Ntlm], _api.Writes);
+    }
+
+    [Fact]
     public void Optional_log_prefilters_bind_the_exact_ids_and_saved_anchor()
     {
         var start = ChannelProgress.Start("fixture");
@@ -286,7 +318,7 @@ public sealed class DcWindowsAuditTests : IDisposable
     {
         var control = ChannelProfile();
         Assert.Equal(DcCursor.DfsChannels.Count(DcAuditPlan.CanEnableWindowsChannel), control.DcAuditManagedEventChannels.Length);
-        Assert.Equal(DcAuditPlan.MaxManagedChannels, DcCursor.SupportedChannels.Count(DcAuditPlan.CanEnableWindowsChannel));
+        Assert.Equal(DcAuditPlan.MaxManagedChannels, DcCursor.AllChannels.Count(DcAuditPlan.CanEnableWindowsChannel));
         _api.Settings[DcAuditPlan.DirectoryService] = 1;
         Run(Profile("replication", "dns", "dfsr"));
         Assert.Empty(_api.Writes);

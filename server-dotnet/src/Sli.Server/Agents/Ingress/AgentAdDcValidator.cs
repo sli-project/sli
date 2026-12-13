@@ -13,7 +13,7 @@ public static class AgentAdDcValidator
 {
     public const string Live = "sli.windows.ad-dc", History = "sli.windows.ad-dc-history";
     private static readonly string[] Channels=DcCursor.Channels.ToArray();
-    private static readonly string[] SupportedChannels=DcCursor.SupportedChannels.ToArray();
+    private static readonly string[] SupportedChannels=DcCursor.AllChannels.ToArray();
     private static readonly EventCatalog Catalog=EventCatalog.Load();
     private static readonly HashSet<(string,string,int)> LegacyIdentities=LoadLegacyIdentities();
 
@@ -83,7 +83,8 @@ public static class AgentAdDcValidator
         if(!history && Text(header["channel"])==channelOrder[repeat] && active.Contains(channelOrder[repeat]) && old.ContainsKey(channelOrder[repeat])) index=repeat;
         string channel=channelOrder[index]; var progress=current[channel]!.AsObject(); var previous=old[channel] as JsonObject;
         if (DcCursor.Optional(channel))
-            Require(!history && (admitted || policy is not null) && reportedChannels?.Count == SupportedChannels.Length);
+            Require(!history && (admitted || policy is not null) && reportedChannels is not null
+                && reportedChannels.Count == channelOrder.Length && channelOrder.All(reportedChannels.ContainsKey));
         bool reset=previous is not null && Text(previous["generation"])!=Text(header["generation"]); BigInteger? start=previous is not null&&!reset?Id(previous["record_id"]):null; BigInteger? last=Id(progress["record_id"]);
         var others=(JsonObject)current.DeepClone(); others.Remove(channel); var oldOthers=(JsonObject)old.DeepClone(); oldOthers.Remove(channel);
         var bounds=Bounds(progress); var oldBounds=previous is not null&&!reset?Bounds(previous):new JsonObject(); bool failed=context["read_error"] is not null; bool recovered=context["bookmark_recovered"] is not null && Flag(context["bookmark_recovered"]);
@@ -125,10 +126,19 @@ public static class AgentAdDcValidator
                 && LegacyIdentities.Contains((channel,UnicodeCaseFold.Fold(provider),(int)eventId)));
             if(policy is not null) { Require(Equal(row["connect_address"],policy["connect_address"])); if(policy["allow_event_ids"] is JsonArray allow) Require(allow.Any(x=>Equal(x,row["event_id"]))); }
             string xml=Text(row["xml"]); var native=EventXml.Parse(xml,sourceName,"",channel);
+            var root = EventXml.ParseBounded(xml);
+            Require(EventXml.NativeChannel(root)==channel);
+            if (eventId is not null && eventId >= int.MinValue && eventId <= int.MaxValue &&
+                DcLdapAudit.Matches((int)eventId, channel, provider))
+                Require((policy is null || policy["allow_event_ids"] is JsonArray)
+                    && string.Equals(xml, DcLdapAudit.Minimize(root), StringComparison.Ordinal));
+            if (eventId is not null && eventId >= int.MinValue && eventId <= int.MaxValue &&
+                DcKerberosCertificateAudit.Matches((int)eventId, channel, provider))
+                Require((admitted || policy?["allow_event_ids"] is JsonArray)
+                    && string.Equals(xml, DcKerberosCertificateAudit.Minimize(root), StringComparison.Ordinal));
             native["connect_address"]=row["connect_address"]?.DeepClone();
             if (DcCursor.Optional(channel)) Require(DcOptionalEvent.Project(xml,channel)==xml);
-            Require(Equal(native,row) && EventXml.NativeChannel(EventXml.ParseBounded(xml))==channel
-                && (eventId!=4662 || Catalog.AcceptsPayload(row)));
+            Require(Equal(native,row) && (eventId!=4662 || Catalog.AcceptsPayload(row)));
             var when=AgentAdDcUtc.Parse(Text(row["time_created"]));
             if(bounds["since_utc"] is not null && start is null) Require(when>=AgentAdDcUtc.Parse(Text(bounds["since_utc"])));
             if(bounds["before_utc"] is not null) Require(when<AgentAdDcUtc.Parse(Text(bounds["before_utc"])));

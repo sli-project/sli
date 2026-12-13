@@ -3,7 +3,7 @@ export type DcAuditSetting = { name: string; state: DcAuditSettingState; enabled
 export type AgentAuditPlanOption = { group: string; managed_event_channels: string[] };
 export type DcAuditTaskObservation = { group: string; state: DcAuditSettingState;
   checks: Array<{ name: string; state: DcAuditSettingState; confirmed?: boolean | null; policy_name?: string | null; enabled_at?: string | null;
-    detections?: number[] | null; domain_changes?: boolean }> };
+    detections?: number[] | null; domain_changes?: boolean; audit_level?: number | null }> };
 
 export type AgentAuditPlanInput = {
   agent_id: string;

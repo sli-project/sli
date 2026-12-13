@@ -809,6 +809,8 @@
     "config/postgres_migrations/589_gpo_policy_event_reads.sql": "0b48158de9dfbe7df63e2b5d99c866931b378941a291c2200b70551cf8c2fdc9",
     "config/postgres_migrations/590_ad_dc_optional_logs.rollback.sql": "64e14de50b49f0cb566a9ee19c7d0614477a3d280b08e7d2f71f82d2ee74eb47",
     "config/postgres_migrations/590_ad_dc_optional_logs.sql": "c3883bdd2c49b5d39d1ee0a8378b68f356484fc9965d908dc60c068edaf9baef",
+    "config/postgres_migrations/591_ad_dc_ntlm.rollback.sql": "9d99c4d319b98f7d517e251a73f13958630a5cf4517e74e19a9d84868a59da95",
+    "config/postgres_migrations/591_ad_dc_ntlm.sql": "e5fcdfff5869b476e5fba27c8f46a8b5f63271e1819ad2d3f67846929d09cf2e",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

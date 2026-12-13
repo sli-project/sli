@@ -23,7 +23,13 @@ public sealed class DcCursor
     public const string DnsAudit = "Microsoft-Windows-DNSServer/Audit";
     public static readonly IReadOnlyList<string> SupportedChannels = [.. DfsChannels, Laps, DnsAudit];
 
-    public static bool Optional(string? channel) => channel is Laps or DnsAudit;
+    // A named extension never adds unrelated channels to a signed 3/6/7/9 core.
+    // Keep this list append-only. Cursor indices follow this registration order.
+    public const string Ntlm = "Microsoft-Windows-NTLM/Operational";
+    public static readonly IReadOnlyList<string> Extensions = [Ntlm];
+    public static readonly IReadOnlyList<string> AllChannels = [.. SupportedChannels, .. Extensions];
+    public static bool NineChannelLog(string? channel) => channel is Laps or DnsAudit;
+    public static bool Optional(string? channel) => NineChannelLog(channel) || channel == Ntlm;
 
     public int Next { get; set; }
 
@@ -46,12 +52,12 @@ public sealed class DcCursor
             throw Invalid();
         }
         if (root is not JsonObject obj || !JsonRead.HasExactly(obj, "next", "channels") || !JsonRead.TryInteger(obj["next"], out var next)
-            || next < 0 || next >= SupportedChannels.Count || obj["channels"] is not JsonObject channels
-            || next >= Channels.Count && !channels.ContainsKey(SupportedChannels[(int)next - 1])) throw Invalid();
+            || next < 0 || next >= AllChannels.Count || obj["channels"] is not JsonObject channels
+            || next >= Channels.Count && !channels.ContainsKey(AllChannels[(int)next - 1])) throw Invalid();
         state.Next = (int)next;
         foreach (var (name, progress) in channels)
         {
-            if (!SupportedChannels.Contains(name)) throw Invalid();
+            if (!AllChannels.Contains(name)) throw Invalid();
             state.Progress[name] = ChannelProgress.FromJson(progress);
         }
         return state;

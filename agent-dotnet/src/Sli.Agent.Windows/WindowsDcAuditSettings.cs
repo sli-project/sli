@@ -20,7 +20,7 @@ public sealed partial class WindowsAuditApi
             if (value is not (null or 0 or 1)) throw new InvalidDataException();
             return value;
         }
-        if (!DcCursor.SupportedChannels.Contains(name)) throw new NotSupportedException();
+        if (!DcCursor.AllChannels.Contains(name)) throw new NotSupportedException();
         try
         {
             using var channel = new EventLogConfiguration(name);

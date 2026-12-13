@@ -31,6 +31,8 @@ internal sealed record Direct4624Projection(string IdentityHash, int EventKind, 
         string channel=row["channel"]!.GetValue<string>(),provider=row["provider_name"]?.GetValue<string>()??"";
         var profile=DirectNativeEvent.Profile(channel,provider,kind);
         var items = DirectNativeEvent.Data(row).Where(x=>x.Value is not null).ToDictionary(x=>x.Key,x=>x.Value is JsonValue v && v.TryGetValue<string>(out var text)?text:x.Value!.ToJsonString(),StringComparer.Ordinal);
+        if (DcLdapAudit.Matches(kind, channel, provider) || DcKerberosCertificateAudit.Matches(kind, channel, provider))
+            items.Clear();
         string? logonType=items.GetValueOrDefault("LogonType");
         // event_facts_for_event.pick: missing values are null, strings are
         // stripped and limited in Unicode code points, never rejected globally.

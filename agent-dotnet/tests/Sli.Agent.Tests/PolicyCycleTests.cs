@@ -95,7 +95,7 @@ public sealed class PolicyCycleTests : IDisposable
                 return await fileReport(body!, cancellationToken);
             if (path == "/api/v1/agent/identity")
                 _catalogAdvertised = request.Headers.TryGetValues("X-SLI-File-Audit-Catalog", out var support) && support.Single() == "1";
-            foreach (var header in new[] { DcAuditPlan.SupportHeader, DcAuditPlan.ChannelsHeader })
+            foreach (var header in new[] { DcAuditPlan.SupportHeader, DcAuditPlan.ChannelsHeader, DcAuditPlan.NtlmHeader })
                 if (path == "/api/v1/agent/identity") Assert.Equal("1", Assert.Single(request.Headers.GetValues(header)));
                 else Assert.False(request.Headers.Contains(header));
             _requests.Add((path, body?.DeepClone()));

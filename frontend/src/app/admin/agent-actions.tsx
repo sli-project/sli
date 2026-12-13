@@ -16,7 +16,16 @@ const defaultDcChannels = [...legacyDcChannels, "Microsoft-Windows-PowerShell/Op
 export const currentDcChannels = [...defaultDcChannels, "DFS Replication"] as const;
 export const optionalDcChannels = ["Microsoft-Windows-LAPS/Operational", "Microsoft-Windows-DNSServer/Audit"] as const;
 export const extendedDcChannels = [...currentDcChannels, ...optionalDcChannels] as const;
+export const ntlmChannel = "Microsoft-Windows-NTLM/Operational";
+export const managedDcChannels = [...extendedDcChannels, ntlmChannel] as const;
 export function dcPolicyChannels(configured: unknown) {
+  if (configured && typeof configured === "object" && Object.hasOwn(configured, ntlmChannel)) {
+    const base = Object.fromEntries(Object.entries(configured).filter(([name]) => name !== ntlmChannel));
+    return [...coreDcChannels(base), ntlmChannel] as const;
+  }
+  return coreDcChannels(configured);
+}
+function coreDcChannels(configured: unknown) {
   if (configured && typeof configured === "object" && optionalDcChannels.some(name => Object.hasOwn(configured, name))) return extendedDcChannels;
   if (configured && typeof configured === "object" && Object.hasOwn(configured, "DFS Replication")) return currentDcChannels;
   if (configured && typeof configured === "object" && Object.keys(configured).length === legacyDcChannels.length
@@ -48,8 +57,10 @@ export function AgentActions({ agent, busy, change, openAudit, canRemove = false
   const workstation = agent.assigned_modules.find((module) => typeof module === "string" ? module === "sli.workstations" : module.module_id === "sli.workstations");
   const dc = agent.assigned_modules.find((module) => typeof module === "string" ? module === "sli.windows.ad-dc" : module.module_id === "sli.windows.ad-dc");
   // Optional logs are live-only. Never send their flags or checkpoints to the history module.
-  const history = typeof dc === "object" && dcPolicyChannels(dc.config.channels) === extendedDcChannels
-    ? Object.fromEntries(currentDcChannels.map(channel => [channel, (dc.config.channels as Record<string, unknown>)[channel] === true]))
+  const live = typeof dc === "object" ? dcPolicyChannels(dc.config.channels) : [];
+  const history = typeof dc === "object" && live.some(name => !currentDcChannels.some(standard => standard === name))
+    ? Object.fromEntries(live.filter(name => currentDcChannels.some(standard => standard === name))
+      .map(channel => [channel, (dc.config.channels as Record<string, unknown>)[channel] === true]))
     : undefined;
   const canAssignWorkstations = !workstation && !agentHasDcAudit(agent);
   const canAssignDc = !dc && !(typeof workstation === "string" || workstation?.enabled);

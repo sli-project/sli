@@ -42,7 +42,9 @@ public sealed class EventValueCollectionTests
     [MemberData(nameof(Events))]
     public void CollectsOnlyTableEventsAndAdvancesCursor(string channel, string provider, int id, bool collect, string rights)
     {
-        var sample = Collect(channel, provider, id, rights);
+        // Opt-in descriptors describe values after their event IDs are selected.
+        var allow = DcAuditPlan.ExplicitEventIds.Contains(id) ? new JsonArray(id) : null;
+        var sample = Collect(channel, provider, id, rights, allow: allow);
         Assert.Equal(collect ? 1 : 0, sample.Payload["records"]!.AsArray().Count);
         Assert.Equal(collect ? 0 : 1, sample.FilteredCount);
         Assert.Equal(1, DcCursor.Parse(sample.CursorAfter).Progress[channel].RecordId);
@@ -100,6 +102,15 @@ public sealed class EventValueCollectionTests
     public void AnOldPolicyCannotEnableNotCollectedEvents()
         => Assert.Empty(Collect("Security", "Microsoft-Windows-Security-Auditing", 4634, allow: new JsonArray(4634)).Payload["records"]!.AsArray());
 
+    [Fact]
+    public void Reserved_4773_is_filtered_even_from_an_old_explicit_policy()
+    {
+        var sample = Collect("Security", "Microsoft-Windows-Security-Auditing", 4773, allow: new JsonArray(4773));
+        Assert.Empty(sample.Payload["records"]!.AsArray());
+        Assert.Equal(1, sample.FilteredCount);
+        Assert.Equal(1, DcCursor.Parse(sample.CursorAfter).Progress["Security"].RecordId);
+    }
+
     [Theory]
     [InlineData(4103)]
     [InlineData(4104)]
@@ -135,7 +146,7 @@ public sealed class EventValueCollectionTests
         var settings = new JsonObject { ["source_name"] = "dc.example.test", ["connect_address"] = "dc.example.test", ["allow_event_ids"] = allow };
         if (channel == DcCursor.DfsReplication) settings["channels"] = new JsonObject { [channel] = true };
         if (DcCursor.Optional(channel))
-            settings["channels"] = new JsonObject(DcCursor.SupportedChannels.Select(name =>
+            settings["channels"] = new JsonObject((channel == DcCursor.Ntlm ? DcCursor.AllChannels : DcCursor.SupportedChannels).Select(name =>
                 new KeyValuePair<string, JsonNode?>(name, name == channel)));
         var config = AdDcConfig.Parse(settings, Catalog);
         var source = CreateSource(channel, provider, id, value, field);

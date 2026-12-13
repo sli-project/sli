@@ -146,23 +146,27 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         }
         catch (Exception ex) when (ex is AgentException or ProtocolException or InvalidOperationException or ArgumentException or FormatException or OverflowException)
         { throw new AgentControlException("invalid_agent_module_config"); }
+        var priorAssignment = AgentPolicyAssignments.FindCurrent(oldModules, module);
         // Only a verified audit-plan preview can activate either optional log.
         // The ordinary editor may retain or disable an existing subscription.
         if (module == AdDcModule.ModuleId && flag.GetBoolean() && config["channels"] is JsonObject channels
             && channels.Any(p => DcCursor.Optional(p.Key)))
         {
-            var prior = oldModules.OfType<JsonObject>().FirstOrDefault(item => item["module_id"]?.ToString() == module);
-            var old = prior?["config"]?["channels"] as JsonObject;
+            var old = priorAssignment?["config"]?["channels"] as JsonObject;
             if (!AgentDcAuditPlanService.SupportsOptionalLogs(agent))
                 throw new AgentControlException("agent_audit_plan_agent_upgrade", 409);
-            if (!optionalPlan && (old is null || !old.ContainsKey(DcCursor.Laps)
+            if (!optionalPlan && (old is null || channels.Any(p => DcCursor.Optional(p.Key) && !old.ContainsKey(p.Key))
                 || channels.Any(p => DcCursor.Optional(p.Key) && p.Value?.GetValue<bool>() == true
-                    && (prior?["enabled"]?.GetValue<bool>() != true || old[p.Key]?.GetValue<bool>() != true))))
+                    && (priorAssignment?["enabled"]?.GetValue<bool>() != true || old[p.Key]?.GetValue<bool>() != true))))
                 throw new AgentControlException("invalid_agent_module_config");
         }
         if (module is AgentAdDcValidator.Live or AgentAdDcValidator.History && flag.GetBoolean()
-            && AgentDcAuditConsent.NeedsUpgrade(config, agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true,
-                AgentDcAuditPlanService.SupportsOptionalLogs(agent)))
+            && (AgentDcAuditConsent.NeedsUpgrade(config, agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true,
+                AgentDcAuditPlanService.SupportsOptionalLogs(agent), AgentDcAuditPlanService.SupportsNtlm(agent))
+                || config["allow_event_ids"] is JsonArray allowed
+                    && AgentDcAuditConsent.UnavailableExplicitIds(agent) is { Length: > 0 } unavailable
+                    && allowed.Any(id => id is JsonValue value && value.TryGetValue<int>(out var code) && unavailable.Contains(code)
+                        && (priorAssignment?["config"]?["allow_event_ids"] as JsonArray)?.Any(previous => JsonNode.DeepEquals(previous, id)) != true)))
             throw new AgentControlException("agent_audit_plan_agent_upgrade", 409);
         if (workstation && flag.GetBoolean() && !WorkstationJournalAdmission.SupportsConfig(config, workstationEvents))
             throw new AgentControlException("workstation_journal_profile_unsupported")

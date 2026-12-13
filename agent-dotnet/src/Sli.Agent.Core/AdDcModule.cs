@@ -34,10 +34,16 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
 
         // Keep the policy's wire format unless the saved cursor needs the wider rotation.
         if (state.Next >= order.Count || state.Progress.Keys.Any(channel => !Config.Channels.ContainsKey(channel)))
-            order = state.Next >= DcCursor.DfsChannels.Count || state.Progress.Keys.Any(DcCursor.Optional)
-                ? DcCursor.SupportedChannels
+        {
+            var core = state.Next >= DcCursor.DfsChannels.Count || state.Progress.Keys.Any(DcCursor.NineChannelLog)
+                || Config.Channels.Keys.Any(DcCursor.NineChannelLog) ? DcCursor.SupportedChannels
                 : state.Next >= DcCursor.Channels.Count || state.Progress.ContainsKey(DcCursor.DfsReplication)
-                    ? DcCursor.DfsChannels : DcCursor.Channels;
+                    || Config.Channels.ContainsKey(DcCursor.DfsReplication) ? DcCursor.DfsChannels
+                : state.Next >= DcCursor.LegacyChannelCount || state.Progress.Keys.Any(name => DcCursor.Channels.Skip(DcCursor.LegacyChannelCount).Contains(name))
+                    || Config.Channels.ContainsKey(DcAuditPlan.DnsServer) ? DcCursor.Channels
+                : DcCursor.Channels.Take(DcCursor.LegacyChannelCount).ToArray();
+            order = [.. core, .. DcCursor.Extensions.Where(name => Config.Channels.ContainsKey(name) || state.Progress.ContainsKey(name))];
+        }
 
         var count = order.Count;
         var index = Enumerable.Range(0, count).Select(offset => (state.Next + offset) % count)
@@ -87,7 +93,8 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
                 throw new AgentException("agent_ad_dc_range_invalid");
             }
             previous = (long)recordId;
-            if (EventXml.NativeChannel(EventXml.ParseBounded(xml)) != channel) throw new AgentException("agent_ad_dc_channel_invalid");
+            var native = EventXml.ParseBounded(xml);
+            if (EventXml.NativeChannel(native) != channel) throw new AgentException("agent_ad_dc_channel_invalid");
 
             JsonRead.TryInteger(parsed["event_id"], out var eventId);
             BigInteger? eventIdValue = JsonRead.TryInteger(parsed["event_id"], out _) ? eventId : null;
@@ -99,8 +106,16 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
                 if (reduced is null) allowed = false;
                 else parsed = EventXml.Parse(reduced, Config.SourceName, Config.ConnectAddress, channel);
             }
-            if (allowed && catalog.AcceptsPayload(parsed))
+            string? provider = parsed["provider_name"]?.GetValue<string>();
+            int? code = eventIdValue is { } catalogId && catalogId >= int.MinValue && catalogId <= int.MaxValue ? (int)catalogId : null;
+            bool ldap = code is int ldapId && DcLdapAudit.Matches(ldapId, channel, provider);
+            bool certificates = code is int certificateId && DcKerberosCertificateAudit.Matches(certificateId, channel, provider);
+            if (allowed && (!(ldap || certificates) || Config.AllowEventIds is not null) && catalog.AcceptsPayload(parsed))
             {
+                if (ldap)
+                    parsed = EventXml.Parse(DcLdapAudit.Minimize(native), Config.SourceName, Config.ConnectAddress, channel);
+                if (certificates)
+                    parsed = EventXml.Parse(DcKerberosCertificateAudit.Minimize(native), Config.SourceName, Config.ConnectAddress, channel);
                 var node = new JsonObject
                 {
                     ["format"] = "event_xml",

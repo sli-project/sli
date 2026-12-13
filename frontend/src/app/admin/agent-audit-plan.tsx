@@ -10,8 +10,9 @@ import { AuditPurpose } from "./agent-audit-explanations";
 import "./agent-audit-plan.css";
 
 const groups = ["logons", "accounts", "directory_changes", "replication", "policy_changes", "scheduled_tasks", "processes",
-  "powershell", "dns", "dfsr", "group_policy"] as const;
+  "powershell", "dns", "dfsr", "ldap_audit", "kerberos_certificates", "group_policy"] as const;
 const optionalLogs: Record<string, string> = {
+  ntlm_dc: "Microsoft-Windows-NTLM/Operational",
   dc_laps: "Microsoft-Windows-LAPS/Operational", dns_records: "Microsoft-Windows-DNSServer/Audit",
 };
 const flags = ["audit_event_channels", "audit_process_command_line", "audit_powershell_script_block", "audit_powershell_modules",
@@ -35,7 +36,8 @@ function TaskObservations({ tasks, current, timeZone }: { tasks?: DcAuditTaskObs
     <summary>{auditPlanLabel(task.group)} · {auditPlanLabel(current ? task.state : "unknown")}</summary>
     <AuditPurpose group={task.group}/>
     <ul className="sli-agent-audit-task-results">{task.checks.map(check => <li key={check.name}>
-      <strong>{auditPlanLabel(check.name)}</strong> · {auditPlanLabel(check.state)}{check.policy_name ? ` · ${check.policy_name}` : ""}
+      <strong>{auditPlanLabel(check.name)}</strong> · {auditPlanLabel(current ? check.state : "unknown")}{current && check.policy_name ? ` · ${check.policy_name}` : ""}
+      {current && typeof check.audit_level === "number" ? <> · {t("agents.auditPlan.ldapLevel", { level: check.audit_level })}</> : null}
       {current && check.confirmed === true && check.state !== "ok" ? <> · {t("agents.auditMatch")}</> : null}
       {current && check.enabled_at ? <> · {t("agents.auditEnabledAt", { time: formatDateTime(check.enabled_at, timeZone, { withYear: false }) })}</> : null}
       {check.state !== "ok" ? <AuditPurpose check={check}/> : null}
@@ -65,7 +67,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
   const optionalIssue = (group: string): MessageKey | undefined => {
     const log = optionalLogs[group];
     if (!log) return undefined;
-    if (!agent.dc_optional_logs) return "agents.auditPlan.optionalUpgrade";
+    if (!agent.dc_optional_logs || group === "ntlm_dc" && !agent.dc_ntlm_v1) return "agents.auditPlan.optionalUpgrade";
     if (!current) return "agents.auditPlan.checkPending";
     const item = settings.get(log);
     if (agent.collection_policy?.manage_windows_audit && agent.collection_policy.dc_audit_managed_event_channels?.includes(log))
@@ -73,6 +75,8 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
     if (!item || item.enabled == null || !["ok", "missing", "restored"].includes(item.state)) return "agents.auditPlan.optionalUnavailable";
     return undefined;
   };
+  const ldap = report?.dc_ldap_audit;
+  const windowsSelected = !selected.length || selected.some(group => !["ldap_audit", "kerberos_certificates"].includes(group));
   const relevantChecks = new Set(preview?.plan.tasks?.flatMap(task => task.checks.map(check => check.name)));
   const previewChannels = preview?.plan.collection.channels.filter(row => !relevantChecks.size || relevantChecks.has(row.name)
     || row.before !== row.after || row.event_ids_before.join() !== row.event_ids_after.join()) ?? [];
@@ -105,7 +109,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
         await onSaved();
       } else {
         const input = { agent_id: agent.id, expected_revision: agent.policy_revision, groups: selected,
-          windows: manageOs ? Object.fromEntries(applicableFlags.flatMap(key => changes[key] === undefined ? [] : [[key, changes[key]]])) : null };
+          windows: manageOs && windowsSelected ? Object.fromEntries(applicableFlags.flatMap(key => changes[key] === undefined ? [] : [[key, changes[key]]])) : null };
         setPreview({ input, plan: await api.previewAgentAuditPlan(input) });
       }
     } catch (failure) {
@@ -129,9 +133,28 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
       ? "agents.auditPlan.received" : "agents.auditPlan.pending", { revision: savedRevision })}</p> : null}
     {settings.size ? <details>
       <summary>{t("agents.auditPlan.availability")}</summary>
-      <dl>{[...settings.values()].map(item => <div key={item.name}><dt>{auditPlanLabel(item.name)}</dt><dd>{stateLabel(item)}</dd></div>)}</dl>
+      <dl>{[...settings.values()].map(item => <div key={item.name}><dt>{auditPlanLabel(item.name)}</dt><dd>{stateLabel(current ? item : undefined)}</dd></div>)}</dl>
     </details> : null}
     <TaskObservations tasks={agent.audit_plan_tasks} current={current} timeZone={timeZone}/>
+    {ldap ? <details><summary>{auditPlanLabel("ldap_audit")}</summary>
+      <p>{t("agents.auditWhy.group.ldap_audit")}</p>
+      <dl>
+        <div><dt>{auditPlanLabel("ldap_interface_events")}</dt><dd>{current && ldap.interface_events !== null
+          ? t("agents.auditPlan.ldapLevel", { level: ldap.interface_events }) : auditPlanLabel("unknown")}</dd></div>
+        <div><dt>{t("agents.auditPlan.ldapSigning")}</dt><dd>{current && ldap.signing !== null
+          ? t(ldap.signing === 2 ? "agents.auditPlan.ldapRequired" : "agents.auditPlan.ldapOptional") : auditPlanLabel("unknown")}</dd></div>
+        <div><dt>{t("agents.auditPlan.ldapChannelBinding")}</dt><dd>{current && ldap.channel_binding !== null
+          ? t(ldap.channel_binding === 2 ? "agents.auditPlan.ldapRequired" : ldap.channel_binding === 1
+            ? "agents.auditPlan.ldapSupported" : "agents.off") : auditPlanLabel("unknown")}</dd></div>
+      </dl>
+    </details> : null}
+
+    {canManage && options?.some(item => item.group === "ldap_audit" || item.group === "ntlm_dc") && <details>
+      <summary>{t("agents.auditPlan.sourceHelp")}</summary>
+      {options.some(item => item.group === "ldap_audit") && <p>{t("agents.auditPlan.ldapHelp")}</p>}
+      {options.some(item => item.group === "ntlm_dc") && <p>{t("agents.auditPlan.ntlmHelp")}</p>}
+      <p>{t("agents.auditPlan.sourceRecheck")}</p>
+    </details>}
 
     {canManage && !preview ? <form className="sli-ds-form" onSubmit={event => { event.preventDefault(); void run(false); }}>
       <fieldset className="sli-agent-audit-tasks sli-ds-form__fields" disabled={disabled}>
@@ -149,10 +172,10 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
             </details>
           </div>)}</div>
         <p>{t("agents.auditPlan.additive")}</p>
-        <Checkbox checked={manageOs} onChange={event => { setManageOs(event.target.checked); discard(); }}>
+        {windowsSelected ? <Checkbox checked={manageOs} onChange={event => { setManageOs(event.target.checked); discard(); }}>
           {t("agents.auditPlan.manage_windows_audit")}
-        </Checkbox>
-        {manageOs && applicableFlags.length ? <fieldset className="sli-agent-audit-consents sli-ds-form__fields">
+        </Checkbox> : null}
+        {manageOs && windowsSelected && applicableFlags.length ? <fieldset className="sli-agent-audit-consents sli-ds-form__fields">
           <legend>{t("agents.auditPlan.consents")}</legend>
           <p>{t("agents.auditPlan.previousConsent")}</p>
           {applicableFlags.map(key => <div key={key}>

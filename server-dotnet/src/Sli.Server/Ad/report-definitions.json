@@ -499,6 +499,132 @@
         },
         {
           "kind": "table",
+          "key": "ldap_audit",
+          "source": "ldap_audit",
+          "title": "Аудит LDAP",
+          "columns": [
+            {
+              "key": "observed_at_utc",
+              "label": "Последний раз",
+              "kind": "datetime",
+              "path": "observed_at_utc"
+            },
+            {
+              "key": "controller",
+              "label": "Контроллер",
+              "kind": "text",
+              "path": "controller"
+            },
+            {
+              "key": "client_ip",
+              "label": "Адрес клиента",
+              "kind": "text",
+              "path": "client_ip"
+            },
+            {
+              "key": "event_id",
+              "label": "Код",
+              "kind": "text",
+              "path": "event_id"
+            },
+            {
+              "key": "observation",
+              "label": "Наблюдение",
+              "kind": "state",
+              "path": "observation",
+              "labels": {
+                "unsigned_sasl": "SASL-привязка без подписи",
+                "cleartext_simple": "Простая привязка без TLS",
+                "unspecified_bind": "Тип привязки неизвестен",
+                "cbt_failure": "Ошибка проверки привязки канала",
+                "cbt_invalid_compat": "Совместимость: некорректный CBT",
+                "cbt_missing_compat": "Совместимость: CBT отсутствует"
+              }
+            },
+            {
+              "key": "occurrences",
+              "label": "Количество",
+              "kind": "number",
+              "path": "occurrences"
+            }
+          ]
+        },
+        {
+          "kind": "table",
+          "key": "ntlm_events",
+          "source": "ntlm_events",
+          "title": "NTLM",
+          "columns": [
+            {
+              "key": "observed_at_utc",
+              "label": "Последний раз",
+              "kind": "datetime",
+              "path": "observed_at_utc"
+            },
+            {
+              "key": "client",
+              "label": "Заявленный клиент",
+              "kind": "text",
+              "path": "client"
+            },
+            {
+              "key": "target",
+              "label": "Сервер",
+              "kind": "text",
+              "path": "target"
+            },
+            {
+              "key": "signing",
+              "label": "Подпись NTLM",
+              "kind": "state",
+              "path": "signing",
+              "labels": {
+                "negotiated": "SIGN согласован",
+                "absent": "SIGN отсутствует",
+                "unparsed": "Флаги не разобраны",
+                "not_available": "Нет покрытия"
+              }
+            },
+            {
+              "key": "observation",
+              "label": "Где зафиксировано",
+              "kind": "state",
+              "path": "observation",
+              "labels": {
+                "domain": "Защищённый канал",
+                "local": "Приём на контроллере",
+                "account_dc": "Домен учётной записи",
+                "server_dc": "Домен сервера"
+              }
+            },
+            {
+              "key": "event_id",
+              "label": "Код",
+              "kind": "text",
+              "path": "event_id"
+            },
+            {
+              "key": "occurrences",
+              "label": "Количество",
+              "kind": "number",
+              "path": "occurrences"
+            },
+            {
+              "key": "controller",
+              "label": "Контроллер",
+              "kind": "text",
+              "path": "controller"
+            },
+            {
+              "key": "domain_name",
+              "label": "Домен",
+              "kind": "text",
+              "path": "domain_name"
+            }
+          ]
+        },
+        {
+          "kind": "table",
           "key": "replication_events",
           "source": "replication_events",
           "title": "Репликация",
@@ -849,6 +975,12 @@
         "security",
         "technical"
       ],
+      "ldap_audit": ["security"],
+      "ntlm_events": [
+        "identity_basic",
+        "security",
+        "technical"
+      ],
       "replication_events": [],
       "spn_collisions": [],
       "semantic": []
@@ -870,6 +1002,21 @@
         "field": [],
         "before_sha256": [],
         "after_sha256": []
+      },
+      "ldap_audit": {
+        "observed_at_utc": [], "controller": ["identity_basic"], "client_ip": ["technical"],
+        "event_id": [], "observation": [], "occurrences": []
+      },
+      "ntlm_events": {
+        "observed_at_utc": [],
+        "client": [],
+        "target": [],
+        "signing": [],
+        "observation": [],
+        "event_id": [],
+        "occurrences": [],
+        "controller": [],
+        "domain_name": []
       },
       "replication_events": {
         "observed_at_utc": [],

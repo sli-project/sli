@@ -44,6 +44,7 @@ export type AgentWindowsAudit = {
   command_line_enabled: boolean | null;
   powershell_logging?: { channel_enabled: boolean | null; script_block_logging_enabled: boolean | null };
   dc_audit_support?: "v1";
+  dc_ldap_audit?: { interface_events: number | null; signing: number | null; channel_binding: number | null };
   dc_audit_groups?: string[];
   dc_settings?: DcAuditSetting[];
   families: Partial<Record<"logons" | "processes" | "local_admins" | "protection" | "usb" | "domain_controller", {
@@ -106,6 +107,7 @@ export type AgentItem = {
   dc_unavailable_event_ids?: number[];
   dc_collection_suspended?: boolean;
   dc_optional_logs?: boolean;
+  dc_ntlm_v1?: boolean;
   audit_plan_tasks?: DcAuditTaskObservation[];
   applied_collection_state?: "unknown" | "active" | "paused";
   policy_audit?: AgentPolicyAuditEntry[];

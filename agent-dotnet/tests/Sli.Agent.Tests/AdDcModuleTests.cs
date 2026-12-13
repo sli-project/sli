@@ -109,6 +109,65 @@ public class AdDcModuleTests
     }
 
     [Fact]
+    public void LdapCollectionRequiresAnExplicitFilterAndMinimizesTheSignedRecords()
+    {
+        var at = Helpers.Now.AddMinutes(-1);
+        string[] payloads = [
+            "<EventData><Data>[::ffff:192.0.2.15]:52000</Data><Data>TEST\\secret-principal</Data><Data>0</Data></EventData>",
+            "<EventData><Data Name='ClientIpAddress'>198.51.100.8</Data><Data>Name-or-token</Data></EventData>",
+            "<UserData><Details>private-text</Details></UserData>",
+            "<RenderingInfo><Message>untrusted name</Message></RenderingInfo>",
+        ];
+        var rows = new JsonArray();
+        for (int i = 0; i < DcLdapAudit.EventIds.Length; i++)
+        {
+            int number = i + 1;
+            string xml = $"""
+                <Event xmlns="{EventXml.Namespace}"><System><Provider Name="{DcLdapAudit.Provider}"/>
+                <EventID>{DcLdapAudit.EventIds[i]}</EventID><EventRecordID>{number}</EventRecordID>
+                <TimeCreated SystemTime="{Iso8601.Format(at)}"/><Channel>{DcLdapAudit.Channel}</Channel><Computer>fixture-dc</Computer>
+                <Security UserID="S-1-5-18"/></System>{payloads[i]}</Event>
+                """;
+            rows.Add(new JsonObject { ["xml"] = xml, ["bookmark"] = $"bookmark-{number}" });
+        }
+        var source = new ScriptedSource { Script = new JsonObject { ["mode"] = "ok", ["rows"] = rows } };
+        var settings = new JsonObject { ["channels"] = new JsonObject { ["Security"] = false, ["System"] = false, [DcLdapAudit.Channel] = true } };
+        var omitted = Module(source, settings).Collect(null, Helpers.Now, DcLdapAudit.Channel).Sample!;
+        Assert.Empty(omitted.Payload["records"]!.AsArray());
+        Assert.Equal(4, omitted.FilteredCount);
+
+        settings["allow_event_ids"] = new JsonArray(DcLdapAudit.EventIds.Select(code => (JsonNode?)JsonValue.Create(code)).ToArray());
+        var admitted = Module(source, settings).Collect(null, Helpers.Now, DcLdapAudit.Channel).Sample!;
+        var captured = admitted.Payload["records"]!.AsArray().Select(item => item!["payload"]!).ToArray();
+        Assert.Equal(DcLdapAudit.EventIds, captured.Select(item => item["event_id"]!.GetValue<int>()));
+        foreach (var row in captured)
+        {
+            string xml = row["xml"]!.GetValue<string>();
+            foreach (string marker in new[] { "secret-principal", "198.51.100.8", "private-text", "untrusted name", "S-1-5-18" })
+                Assert.DoesNotContain(marker, xml);
+            Assert.Equal(xml, DcLdapAudit.Minimize(EventXml.ParseBounded(xml)));
+        }
+        Assert.Equal(("192.0.2.15", "0"), DcLdapAudit.Observe(EventXml.ParseBounded(captured[0]["xml"]!.GetValue<string>())));
+        Assert.All(captured.Skip(1), row => Assert.Equal((null, null), DcLdapAudit.Observe(EventXml.ParseBounded(row["xml"]!.GetValue<string>()))));
+    }
+
+    [Theory]
+    [InlineData("2001:db8::1:1234", null)]
+    [InlineData("[2001:db8::1]:1234", "2001:db8::1")]
+    [InlineData("192.0.2.4:1234", "192.0.2.4")]
+    [InlineData("192.0.2.4:0", null)]
+    [InlineData("localhost:1234", null)]
+    [InlineData("0xc0000204:1234", null)]
+    public void LdapClientAttributionRequiresAnUnambiguousNativeEndpoint(string value, string? expected)
+    {
+        var xml = EventXml.ParseBounded($"""
+            <Event xmlns="{EventXml.Namespace}"><System><EventID>2889</EventID></System>
+            <EventData><Data>{value}</Data><Data>name</Data><Data>1</Data></EventData></Event>
+            """);
+        Assert.Equal((expected, "1"), DcLdapAudit.Observe(xml));
+    }
+
+    [Fact]
     public void ThreeChannelPolicyWrapsAfterDirectoryService()
     {
         var source = new ScriptedSource { Script = new JsonObject { ["mode"] = "ok", ["rows"] = new JsonArray() } };

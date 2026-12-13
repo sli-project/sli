@@ -32,9 +32,17 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         if (meaning is null || meaning.Layer == "not_collected") return null;
         int limit = catalog.Common.MaxLength;
         var data = new Dictionary<string, string>(projection.Data, StringComparer.Ordinal);
+        bool ldap = DcLdapAudit.Matches(projection.EventKind, projection.Channel, projection.Provider);
+        bool certificates = DcKerberosCertificateAudit.Matches(projection.EventKind, projection.Channel, projection.Provider);
+        if (ldap || certificates) data.Clear();
+        if (certificates && row["level"] is JsonValue level && level.TryGetValue<int>(out var severity))
+        {
+            if (severity == 2) data["$kdc_level"] = "2";
+            if (severity == 3) data["$kdc_level"] = "3";
+        }
         // This identity comes from System/Security, never from host EventData.
         data.Remove("$user_id");
-        if (row["user_id"] is JsonValue user && user.TryGetValue<string>(out var userId)) data["$user_id"] = userId;
+        if (!ldap && !certificates && row["user_id"] is JsonValue user && user.TryGetValue<string>(out var userId)) data["$user_id"] = userId;
         JsonObject? policy = null;
         string? machine = null;
         data.Remove("$dfsr_sysvol");
@@ -45,9 +53,18 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
             if (!workstation && projection.EventKind is 5136 or 5137 or 5141 or 6144 or 6145 or 1058)
                 policy = GpoEventIdentity.Project(root, projection.EventKind, projection.Channel, projection.Provider);
             machine = Bound(root.Element(XName.Get("System", EventXml.Namespace))?.Element(XName.Get("Computer", EventXml.Namespace))?.Value, limit);
-            foreach (var leaf in root.Elements(XName.Get("UserData", EventXml.Namespace))
-                .Descendants().Where(e => !e.HasElements))
-                data.TryAdd(leaf.Name.LocalName, leaf.Value);
+            if (ldap)
+            {
+                var (ip, type) = DcLdapAudit.Observe(root);
+                if (ip is not null) data["$ldap_client_ip"] = ip;
+                if (type is not null) data["$ldap_bind_type"] = type;
+            }
+            else if (!certificates)
+            {
+                foreach (var leaf in root.Elements(XName.Get("UserData", EventXml.Namespace))
+                    .Descendants().Where(e => !e.HasElements))
+                    data.TryAdd(leaf.Name.LocalName, leaf.Value);
+            }
             // DFSR 4012 uses unnamed EventData parameters. Only explicit SYSVOL
             // evidence identifies that replica; a volume pause (2213) cannot.
             if (projection.EventKind == 4012 && projection.Channel == DcCursor.DfsReplication &&

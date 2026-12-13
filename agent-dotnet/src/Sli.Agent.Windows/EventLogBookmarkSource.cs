@@ -75,23 +75,28 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
         }
         stage = "read";
         var rows = new List<EventRow>();
-        // Never render a full LAPS or DNS Audit record. A DNS value or a
+        // Never render a full optional log record. A DNS value or a
         // provider message can contain arbitrary confidential text.
-        using var dns = channel == DcCursor.DnsAudit ? new EventLogPropertySelector(
-            ["Event/EventData/Data[@Name='Zone']", "Event/EventData/Data[@Name='Type']"]) : null;
+        string[] names = channel switch {
+            DcCursor.DnsAudit => ["Zone", "Type"],
+            DcCursor.Ntlm => ["SChannelName", "WorkstationName", "RemoteClientMachine", "AccountMachine", "ServerName", "NegotiatedFlags"],
+            _ => []
+        };
+        using var fieldsSelector = names.Length == 0 ? null : new EventLogPropertySelector(
+            names.Select(name => $"Event/EventData/Data[@Name='{name}']"));
         while (rows.Count < limit)
         {
             using var record = reader.ReadEvent(wait);
             if (record is null) break;
             stage = "render";
-            var xml = DcCursor.Optional(channel) ? OptionalXml(record, dns) : record.ToXml();
+            var xml = DcCursor.Optional(channel) ? OptionalXml(record, fieldsSelector, names) : record.ToXml();
             rows.Add(new EventRow(xml, record.Bookmark.BookmarkXml));
             stage = "read";
         }
         return rows;
     }
 
-    private static string OptionalXml(EventRecord record, EventLogPropertySelector? selector)
+    private static string OptionalXml(EventRecord record, EventLogPropertySelector? selector, string[] names)
     {
         XNamespace ns = EventXml.Namespace;
         var system = new XElement(ns + "System",
@@ -102,14 +107,17 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
                 record.TimeCreated?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture) ?? "")),
             new XElement(ns + "Channel", record.LogName),
             new XElement(ns + "Computer", record.MachineName));
+        if (record.LogName == DcCursor.Ntlm && record.Version == 0)
+            system.Add(new XElement(ns + "Version", "0"));
         var fields = new XElement(ns + "EventData");
         if (selector is not null && record is EventLogRecord source)
         {
             var data = source.GetPropertyValues(selector);
-            if (data.Count > 0 && data[0] is string zone)
-                fields.Add(new XElement(ns + "Data", new XAttribute("Name", "Zone"), zone));
-            if (data.Count > 1 && data[1] is not null)
-                fields.Add(new XElement(ns + "Data", new XAttribute("Name", "Type"), Convert.ToString(data[1], CultureInfo.InvariantCulture)));
+            if (data.Count == names.Length)
+                for (int i = 0; i < names.Length; i++)
+                    if (data[i] is string or byte or ushort or uint or int or long)
+                        fields.Add(new XElement(ns + "Data", new XAttribute("Name", names[i]),
+                            Convert.ToString(data[i], CultureInfo.InvariantCulture)));
         }
         return new XElement(ns + "Event", system, fields).ToString(SaveOptions.DisableFormatting);
     }
