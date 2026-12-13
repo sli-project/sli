@@ -116,12 +116,14 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
         _ => "replay_failed"
     };
 
+    private static bool FinalFailure(string reason) => reason is "source_integrity_failed" or "canonical_conflict";
+
     private static Task<JsonArray> Record(ISemanticSession session, JsonObject row, string outcome, string reason, string digest, bool dispatch, int actions, CancellationToken ct, JsonNode? closed = null) =>
         session.QueryAsync("select public.record_semantic_quarantine_resolution368($1,$2::jsonb)", ct,
             row.Text("job_id"), new JsonObject {
                 ["job_id"] = row.Text("job_id"), ["source_event_id"] = row.Number("source_event_id"), ["outcome"] = outcome,
                 ["reason"] = reason, ["plan_digest"] = digest, ["original_fingerprint"] = Fingerprint(row),
-                ["final"] = outcome == "closed" || outcome == "failed" && reason is "source_integrity_failed" or "canonical_conflict",
+                ["final"] = outcome == "closed" || outcome == "failed" && FinalFailure(reason),
                 ["processor_version"] = SemanticEvent.Version, ["assembler_version"] = AssemblerVersion, ["actions"] = actions, ["dispatch"] = dispatch,
                 ["closed_fingerprint"] = closed is null ? null : Fingerprint(closed), ["original_updated_at"] = row["updated_at"].Copy()
             });
@@ -145,6 +147,25 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
         ["processor_version"] = SemanticEvent.Version, ["assembler_version"] = AssemblerVersion });
 
     // This release fixes source lookup/retained normalization and stable canonical identity.
+    // The production worker polls a single instance. Do not block its other
+    // stages during backoff or repeat a completed startup scan on every poll.
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
+    private DateTimeOffset? nextReplay = DateTimeOffset.MinValue;
+    private int retryDelaySeconds = 30;
+
+    internal async Task<JsonObject?> PollFixedAsync(int batchSize, bool dispatch, CancellationToken ct,
+        Action<JsonObject>? progress = null, Func<bool>? stopping = null)
+    {
+        if (nextReplay is null || Clock.GetUtcNow() < nextReplay || stopping?.Invoke() == true) return null;
+        var result = await ReplayFixedAsync(batchSize, dispatch, ct, progress, stopping);
+        if (stopping?.Invoke() != true)
+        {
+            nextReplay = result.Number("retryable_failed") == 0 ? null : Clock.GetUtcNow().AddSeconds(retryDelaySeconds);
+            retryDelaySeconds = Math.Min(3600, retryDelaySeconds * 2);
+        }
+        return result;
+    }
+
     // A batch bounds memory, not the amount of work. Failed or unsupported rows never
     // stall the cursor; successful receipts survive restart with their effects.
     internal async Task<JsonObject> ReplayFixedAsync(int batchSize, bool dispatch, CancellationToken ct,
@@ -164,6 +185,8 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
             if (rows.Count == 0) break;
             var result = await RunRowsAsync(selection, rows, resolved, true, PlanDigest(selection, rows), ct, progress, stopping);
             foreach (string key in totals.Select(pair => pair.Key).ToArray()) Increment(totals, key, result.Number(key));
+            foreach (var (reason, count) in result["failures"]!.AsObject())
+                if (!FinalFailure(reason)) Increment(totals, "retryable_failed", count!.GetValue<long>());
             var last = rows[^1]!; cursor = (last.Number("source_event_id"), Guid.Parse(last.Text("job_id")!));
         }
         return totals;

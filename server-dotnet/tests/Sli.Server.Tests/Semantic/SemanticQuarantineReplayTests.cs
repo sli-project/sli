@@ -145,6 +145,42 @@ public sealed class SemanticQuarantineReplayTests
         Assert.Equal(15, db.Effects.Count); Assert.Equal(15, db.Effects.Distinct().Count()); Assert.Equal(15, db.Audit.Count);
     }
 
+    private sealed class ReplayClock : TimeProvider
+    {
+        internal DateTimeOffset Time = DateTimeOffset.Parse(Now);
+        public override DateTimeOffset GetUtcNow() => Time;
+    }
+
+    [Fact]
+    public async Task Startup_retries_transient_failure_after_backoff_without_repeating_final_or_successful_rows()
+    {
+        var db = new Database(Job(id: 1), Job(id: 2), Job(id: 3));
+        var clock = new ReplayClock();
+        var calls = new List<long>();
+        var replay = new SemanticQuarantineReplay(db, (_, row, _, _) =>
+        {
+            long source = row.Number("source_event_id");
+            calls.Add(source);
+            if (source == 1 && calls.Count(id => id == 1) <= 2) throw new InvalidOperationException("temporary");
+            if (source == 2) throw new SemanticSourceIntegrityException(new InvalidDataException("invalid"));
+            return Task.FromResult(1);
+        }) { Clock = clock };
+        var first = await replay.PollFixedAsync(1, false, Ct);
+        Assert.Equal(2, first.Number("failed"));
+        Assert.Equal(1, first.Number("retryable_failed"));
+        clock.Time = clock.Time.AddSeconds(29);
+        Assert.Null(await replay.PollFixedAsync(1, false, Ct));
+        clock.Time = clock.Time.AddSeconds(1);
+        Assert.Equal(1, (await replay.PollFixedAsync(1, false, Ct)).Number("failed"));
+        clock.Time = clock.Time.AddSeconds(59);
+        Assert.Null(await replay.PollFixedAsync(1, false, Ct));
+        clock.Time = clock.Time.AddSeconds(1);
+        Assert.Equal(1, (await replay.PollFixedAsync(1, false, Ct)).Number("replayed"));
+        clock.Time = clock.Time.AddDays(1);
+        Assert.Null(await replay.PollFixedAsync(1, false, Ct));
+        Assert.Equal(new long[] { 1, 2, 3, 1, 1 }, calls);
+    }
+
     [Fact] public async Task Automatic_replay_advances_past_blocked_and_failed_rows_and_tied_source_ids()
     {
         var first = Job(id: 1); var second = Job(id: 2); second["source_event_id"] = 1; second["source_identity_json"]!["id"] = 1;
