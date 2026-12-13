@@ -1,0 +1,339 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Xml.Linq;
+using Microsoft.Extensions.Configuration;
+using Npgsql;
+using Sli.Agent.Core;
+using Sli.Server.Access;
+using Sli.Server.Gpo;
+using Sli.Server.Infrastructure;
+using Sli.Server.Storage.Direct;
+using Sli.Server.Tests.Storage;
+using Xunit;
+
+namespace Sli.Server.Tests.Gpo;
+
+public sealed class GpoPolicyEventTests(ITestOutputHelper output)
+{
+    private const string Key = "{8AB9311A-E5FB-4A5A-8FB7-027D1B877D6D}";
+    private const string Different = "{6AC1786C-016F-11D2-945F-00C04FBBEAA1}";
+    private const string Audit = "Microsoft-Windows-Security-Auditing";
+    private static XElement Data(params (string Name, string Value)[] fields)
+    {
+        XNamespace ns = EventXml.Namespace;
+        return new XElement(ns + "Event", new XElement(ns + "EventData", fields.Select(field =>
+            new XElement(ns + "Data", new XAttribute("Name", field.Name), field.Value))));
+    }
+
+    [Theory]
+    [InlineData(5136)]
+    [InlineData(5137)]
+    [InlineData(5141)]
+    public void The_policy_dn_is_exact_and_the_author_requires_a_unique_subject(int id)
+    {
+        var dn = ("ObjectDN", $"CN={Key},CN=Policies,CN=System,DC=Example,DC=Test");
+        var kind = ("ObjectClass", "groupPolicyContainer");
+        var user = ("SubjectUserName", "actor");
+        var domain = ("SubjectDomainName", "EXAMPLE");
+        var sid = ("SubjectUserSid", "S-1-5-21-10001-10002-10003-1101");
+        JsonObject? Project(XElement root) => GpoEventIdentity.Project(root, id, "Security", Audit);
+        var raw = Data(kind, dn, ("ObjectGUID", Different), user, domain, sid);
+        var fact = Assert.IsType<JsonObject>(Project(raw));
+        Assert.Equal(Guid.Parse(Key).ToString("D"), Assert.Single(fact["ids"]!.AsArray())!.ToString());
+        Assert.Equal("example.test", fact["domain"]!.ToString());
+        Assert.True(fact["actor"]!.GetValue<bool>());
+        Assert.False(Project(Data(kind, dn, user, domain, sid, user))!["actor"]!.GetValue<bool>());
+        Assert.False(Project(Data(kind, dn, ("TargetUserName", "other")))!["actor"]!.GetValue<bool>());
+        Assert.Null(Project(Data(kind, ("ObjectGUID", Key))));
+        Assert.Null(Project(Data(kind, dn, dn)));
+        Assert.Null(Project(Data(kind, ("ObjectDN", $"CN={Key},OU=Policies,CN=System,DC=example,DC=test"))));
+        Assert.Null(Project(Data(("ObjectClass", "computer"), dn)));
+        Assert.Null(GpoEventIdentity.Project(raw, id, "System", Audit));
+        Assert.Null(GpoEventIdentity.Project(raw, id, "Security", "Other"));
+    }
+
+    [Theory]
+    [InlineData(6144, "0")]
+    [InlineData(6145, "1332")]
+    public void Batch_results_require_consistent_status_and_complete_guid_tokens(int id, string code)
+    {
+        JsonObject? Project(string list, string result) => GpoEventIdentity.Project(Data(("GPOList", list),
+            ("ErrorCode", result)), id, "Security", Audit);
+        var fact = Assert.IsType<JsonObject>(Project($"{Different} Policy one\r\n{Key} Policy two", code));
+        Assert.Equal(2, fact["ids"]!.AsArray().Count);
+        Assert.DoesNotContain("Policy one", fact.ToJsonString());
+        Assert.Null(Project($"{Key} test", id == 6144 ? "5" : "0"));
+        Assert.Null(Project("Similar name " + Key, code));
+        Assert.Null(Project(Key + "extra", code));
+        Assert.Null(Project(Key, "invalid"));
+    }
+
+    [Theory]
+    [InlineData(@"\\dc.example.test\SYSVOL\example.test\Policies\" + Key + @"\gpt.ini", true)]
+    [InlineData(@"\\dc.example.test\SYSVOL\example.test\Policies\" + Key + @"\gpt.ini.bak", false)]
+    [InlineData(@"\\dc.example.test\SYSVOL\example.test\Policies\" + Key + @"\Scripts\gpt.ini", false)]
+    [InlineData(@"\\unrelated.example.net\SYSVOL\example.test\Policies\" + Key + @"\gpt.ini", false)]
+    [InlineData(@"\\dc.example.test\unrelated\example.test\Policies\" + Key + @"\gpt.ini", false)]
+    public void Read_failure_needs_the_policy_file_in_sysvol(string path, bool accepted)
+    {
+        var raw = Data(("FilePath", path), ("ErrorCode", "5"));
+        Assert.Equal(accepted, GpoEventIdentity.Project(raw, 1058, "System", "Microsoft-Windows-GroupPolicy") is not null);
+        Assert.Null(GpoEventIdentity.Project(raw, 1058, "Security", Audit));
+    }
+
+    private static AccessDecision Viewer(bool names, bool events = true, string scope = """{"kind":"all"}""")
+    {
+        var fields = new HashSet<string> { "security", "technical" };
+        if (names) fields.Add("identity_basic");
+        var caps = new CapabilityDecisionSet(false, new HashSet<string> { "events.view", "field.identity_basic" },
+            new HashSet<string>(), [], new Dictionary<string, JsonElement>());
+        return new("viewer", caps, [new("events.explorer", events,
+            [new(JsonSerializer.Deserialize<JsonElement>(scope), fields, new HashSet<string> { "view" }, 1, 1)])]);
+    }
+
+    [Theory]
+    [InlineData("gpos", true, "1")]
+    [InlineData("changes", false, "1")]
+    [InlineData("changes", true, "0")]
+    public void The_event_read_requires_a_policy_snapshot_and_explicit_request(string tab, bool exact, string flag)
+    {
+        var query = new Dictionary<string, Microsoft.Extensions.Primitives.StringValues> {
+            ["tab"] = tab, ["policy_id"] = "synthetic-policy", ["domain"] = "1", ["policy_events"] = flag
+        };
+        if (exact) query["snapshot"] = Guid.NewGuid().ToString("D");
+        Assert.Throws<ArgumentException>(() => GpoRequest.Parse(new Microsoft.AspNetCore.Http.QueryCollection(query), DateTimeOffset.UtcNow));
+    }
+
+    [Fact]
+    public void Names_require_a_single_matching_grant_and_explicit_event_access()
+    {
+        Assert.True(GpoReadStore.CanReadEvent(Viewer(false), 1, 2, "Security"));
+        Assert.False(GpoReadStore.CanReadEvent(Viewer(false), 1, 2, "Security", true));
+        Assert.True(GpoReadStore.CanReadEvent(Viewer(true), 1, 2, "Security", true));
+        Assert.False(GpoReadStore.CanReadEvent(Viewer(true, false), 1, 2, "Security"));
+        var allowed = Viewer(true);
+        var denied = allowed with { Capabilities = allowed.Capabilities with {
+            Policies = [new CapabilityPolicy("field.identity_basic", "deny", true, true)]
+        }};
+        Assert.False(GpoReadStore.CanReadEvent(denied, 1, 2, "Security", true));
+        Assert.True(GpoReadStore.CanReadEvent(denied, 1, 2, "Security"));
+        denied = allowed with { Capabilities = allowed.Capabilities with {
+            Policies = [new CapabilityPolicy("events.view", "deny", true, false,
+                JsonSerializer.Deserialize<JsonElement>("""{"kind":"server","ids":[2]}"""))]
+        }};
+        Assert.False(GpoReadStore.CanReadEvent(denied, 1, 2, "Security"));
+        Assert.True(GpoReadStore.CanReadEvent(denied, 1, 3, "Security"));
+        Assert.False(GpoReadStore.CanReadEvent(Viewer(true, scope: """{"kind":"domain","ids":[2]}"""), 1, 2, "Security"));
+    }
+
+    [Fact]
+    public async Task Policy_events_require_matching_domain_channel_and_id_and_keep_the_original_time_window()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 588);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var dc = (Guid.NewGuid(), Guid.NewGuid(), 900001L, 1L);
+        await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, dc.Item1, dc.Item2, dc.Item3, dc.Item4,
+            "dc.example.test", "Security", ct, "System", completePolicy:true);
+        var recent = DateTimeOffset.UtcNow.AddMinutes(-2);
+        var old = recent.AddDays(-2);
+        async Task Write(int batch, int id, DateTimeOffset time, Dictionary<string, string> fields)
+        {
+            var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds:[id],
+                registered:dc, eventChannel:id == 1058 ? "System" : "Security", nativeFields:fields, occurredAt:time,
+                packetId:Guid.NewGuid(), sequence:batch, firstRecordId:batch * 10);
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+        }
+        Dictionary<string,string> Change(string guid, string domain) => new() {
+            ["ObjectDN"] = $"CN={guid},CN=Policies,CN=System,DC={domain},DC=test", ["ObjectClass"] = "groupPolicyContainer",
+            ["ObjectGUID"] = Different, ["SubjectUserName"] = "editor", ["SubjectDomainName"] = "EXAMPLE",
+            ["SubjectUserSid"] = "S-1-5-21-10001-10002-10003-1101", ["AttributeValue"] = "never-return-raw"
+        };
+        await Write(1, 5136, old, Change(Key,"example"));
+        await Write(2, 5141, recent, Change(Key,"foreign"));
+        await Write(3, 5137, recent, Change(Different,"example"));
+        await Write(4, 6144, recent, new() { ["ErrorCode"]="0", ["GPOList"]=Key + " never-return-raw" });
+        await Write(5, 6145, recent, new() { ["ErrorCode"]="5", ["GPOList"]=Different + " Other " + Key + " Selected" });
+        await Write(6, 1058, recent, new() { ["FilePath"]=@"\\dc.example.test\sysvol\example.test\Policies\" + Key + @"\gpt.ini", ["ErrorCode"]="5" });
+        async Task<GpoEventFacts> Read(AccessDecision access, int hotDays = 1, DateTimeOffset? cutoff = null)
+        {
+            var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> {
+                ["ConnectionStrings:Sli"] = fixture.Dsn("adlog_user"), ["Sli:Storage:HotRetentionDays"] = hotDays.ToString() }).Build();
+            return await new GpoReadStore(new PostgresConnectionFactory(config), config)
+                .PolicyEventsAsync(access, 1, Guid.Parse(Key), old.AddHours(-1), cutoff ?? recent.AddMinutes(1), ct);
+        }
+        var predecessor = await Read(Viewer(true));
+        string migration = Path.Combine(Sli.Server.Tests.Agents.PostCollectionPostgres.Repository(), "config/postgres_migrations/589_gpo_policy_event_reads.sql");
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        var full = await Read(Viewer(true));
+        Assert.True(JsonNode.DeepEquals(predecessor.Events, full.Events));
+        await using var check = new NpgsqlCommand("""
+            select exists(select from schema_migrations where version=589 and name='gpo_policy_event_reads')
+               and exists(select from pg_index i where i.indexrelid='public.gpo_policy_event589'::regclass
+                   and i.indrelid='public.event_cold_facts'::regclass and i.indisvalid and i.indisready and i.indnatts=3)
+               and not exists(select from pg_inherits c where c.inhparent='public.event_cold_facts'::regclass
+                   and not exists(select from pg_inherits a join pg_index i on i.indexrelid=a.inhrelid
+                         where a.inhparent='public.gpo_policy_event589'::regclass and i.indrelid=c.inhrelid and i.indisvalid))
+            """, owner);
+        Assert.True((bool)(await check.ExecuteScalarAsync(ct))!);
+        Assert.Equal("ok", full.State);
+        Assert.Equal([1058, 5136, 6144, 6145], full.Events.Select(r => r!["event_id"]!.GetValue<int>()).Order());
+        Assert.Equal(@"EXAMPLE\editor", Assert.Single(full.Events, r => r!["actor"] is not null)!["actor"]!.ToString());
+        Assert.DoesNotContain("never-return-raw", full.Events.ToJsonString());
+        Assert.True(JsonNode.DeepEquals(full.Events, (await Read(Viewer(true), 14)).Events));
+        Assert.Single((await Read(Viewer(true), cutoff:recent.AddSeconds(-1))).Events);
+        var masked = await Read(Viewer(false));
+        Assert.Equal(4, masked.Events.Count);
+        Assert.DoesNotContain("editor", masked.Events.ToJsonString());
+        Assert.Empty((await Read(Viewer(false,false))).Events);
+        var scoped = await Read(Viewer(false, scope: """{"kind":"channel","values":["System"]}"""));
+        Assert.Equal("limited", scoped.State);
+        Assert.Equal(1058, Assert.Single(scoped.Events)!["event_id"]!.GetValue<int>());
+        var snapshot = GpoReportTests.ReviewSnapshot();
+        snapshot["gpos"]![0]!["guid"] = Key;
+        var selected = new GpoPolicySnapshot(Guid.NewGuid(), recent.AddMinutes(1), snapshot);
+        var request = new GpoRequest("all", "", "changes", null, "asc", 500, null, "UTC", old.AddHours(-1), recent)
+            { PolicyEvents = true, Access = Viewer(false), DomainId = 1, ExactSnapshot = selected.Id };
+        var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> {
+            ["ConnectionStrings:Sli"] = fixture.Dsn("adlog_user") }).Build();
+        var store = new GpoReadStore(new PostgresConnectionFactory(cfg), cfg);
+        Task<JsonObject> Card(AccessDecision viewer) => GpoPolicyCard.QueryAsync(store, new JsonObject { ["domain_id"] = 1L },
+            snapshot, "synthetic-policy", request with { Access = viewer }, ct, selected);
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        var maskedCard = await Card(Viewer(false));
+        output.WriteLine($"Policy card events {elapsed.ElapsedMilliseconds} ms");
+        Assert.Equal("ok", maskedCard["coverage"]!["policy_events_state"]!.ToString());
+        Assert.Equal(4, maskedCard["collections"]!["policy_events"]!.AsArray().Count);
+        Assert.DoesNotContain("editor", maskedCard.ToJsonString());
+        var denied = await Card(Viewer(false, false));
+        Assert.Equal("restricted", denied["coverage"]!["policy_events_state"]!.ToString());
+        foreach (string token in new[] { "editor", "never-return-raw", "dc.example.test", Key, "policy_events_manage", "server_id", "actor" })
+            Assert.DoesNotContain(token, denied.ToJsonString());
+        Assert.Empty(denied["collections"]!["policy_events"]!.AsArray());
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        await using var removed = new NpgsqlCommand("""
+            select to_regclass('public.gpo_policy_event589') is null and
+                not exists(select from schema_migrations where version=589)
+            """, owner);
+        Assert.True((bool)(await removed.ExecuteScalarAsync(ct))!);
+        Assert.True(JsonNode.DeepEquals(full.Events, (await Read(Viewer(true))).Events));
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        Assert.True((bool)(await check.ExecuteScalarAsync(ct))!);
+    }
+
+    [Fact(Explicit = true)]
+    [Trait("Kind", "Volume")]
+    public async Task Measure_a_ninety_day_policy_window_under_concurrent_writes()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 588);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await ShortEventAdmissionPostgresTests.RegisterDcAsync(db, Guid.NewGuid(), Guid.NewGuid(), 900001L,
+            1L, "dc.example.test", "Security", ct, "System", completePolicy:true);
+        // Shadow just the two fact relations in this disposable cluster. LIKE
+        // reproduces their installed indexes without firing ingestion triggers.
+        await using var seed = new NpgsqlCommand("""
+            create schema gpo_benchmark;
+            set search_path=gpo_benchmark,public;
+            create table event_hot (like public.event_hot including indexes including defaults);
+            create table event_cold_facts (like public.event_cold_facts including indexes including defaults)
+                partition by range(time_created_utc);
+            do $$ declare edge timestamptz := now()-interval '76 days 12 hours';
+            begin
+              execute format('create table cold_old partition of event_cold_facts for values from (minvalue) to (%L)',edge);
+              execute format('create table cold_recent partition of event_cold_facts for values from (%L) to (maxvalue)',edge);
+            end $$;
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                select n, now()-interval '14 days'*(n::float8/50001),4624,1,'dc.example.test',
+                    '{"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","$server_id":900001}',
+                    '{}','{}' from generate_series(1,50000) n;
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                select 50000+n, now()-interval '14 days'-interval '75 days'*(n::float8/1685834),
+                    case when n%421458=0 or n%70=0 then 5136 when n%4=0 then 4728 else 4732 end,
+                    1,'dc.example.test',
+                    '{"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","$server_id":900001}'::jsonb ||
+                       case when n%421458=0 then '{"$gpo":{"domain":"example.test","ids":["8ab9311a-e5fb-4a5a-8fb7-027d1b877d6d"]}}'::jsonb
+                            else '{}'::jsonb end,
+                    '{}',jsonb_build_object('padding',repeat('x',1040)) from generate_series(1,1685833) n;
+            analyze event_hot;
+            analyze event_cold_facts;
+            """, db) { CommandTimeout = 0 };
+        await seed.ExecuteNonQueryAsync(ct);
+        await using var sizes = new NpgsqlCommand("""
+            select concat(pg_relation_size('cold_old'), '/', pg_relation_size('cold_recent'), '/',
+                          pg_total_relation_size('cold_old')+pg_total_relation_size('cold_recent'))
+            """, db);
+        output.WriteLine($"Heap old/recent, total with indexes {await sizes.ExecuteScalarAsync(ct)}");
+        var now = DateTimeOffset.UtcNow;
+        var servers = new long[] { 900001L };
+        await using var query = new NpgsqlCommand("explain (analyze, buffers, format json) " + GpoReadStore.PolicyEventsSql, db) { CommandTimeout = 120 };
+        foreach (object item in new object[] { now.AddDays(-14), 1L, now.AddDays(-90), now, servers, servers,
+                     Guid.Parse(Key).ToString("D"), servers, 101 })
+            query.Parameters.Add(new NpgsqlParameter { Value = item });
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        int batches = 0;
+        async Task Writer()
+        {
+            await using var writer = await fixture.Pg.OpenAsync(ct);
+            while (!stop.IsCancellationRequested)
+            {
+                await using var insert = new NpgsqlCommand("""
+                    insert into gpo_benchmark.event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                    select 2000000+$1*16+n,now()-interval '20 days',4728,1,'dc.example.test','{}','{}','{}'
+                    from generate_series(1,16) n
+                    """, writer) { CommandTimeout = 120 };
+                insert.Parameters.Add(new NpgsqlParameter { Value = batches });
+                await insert.ExecuteNonQueryAsync(ct);
+                Interlocked.Increment(ref batches);
+                await Task.Delay(25, ct);
+            }
+        }
+        var concurrent = Writer();
+        try
+        {
+            for (int i = 0; i < 12; i++)
+            {
+                if (i == 6)
+                {
+                    int before = Volatile.Read(ref batches);
+                    var timer = System.Diagnostics.Stopwatch.StartNew();
+                    foreach (string table in new[] { "cold_old", "cold_recent" })
+                    {
+                        await using var index = new NpgsqlCommand($"""
+                            create index concurrently gpo_{table} on gpo_benchmark.{table} (domain_id,time_created_utc desc,event_id desc)
+                               where event_kind in (5136,5137,5141,6144,6145,1058) and method ? '$gpo'
+                            """, db) { CommandTimeout = 0 };
+                        await index.ExecuteNonQueryAsync(ct);
+                    }
+                    output.WriteLine($"Build {timer.ElapsedMilliseconds} ms, concurrent commits {Volatile.Read(ref batches)-before}");
+                    await using var size = new NpgsqlCommand("select pg_relation_size('gpo_cold_old') + pg_relation_size('gpo_cold_recent')",db);
+                    output.WriteLine($"Index bytes {await size.ExecuteScalarAsync(ct)}");
+                }
+                bool hit = i % 2 != 0;
+                query.Parameters[6].Value = Guid.Parse(hit ? Key : Different).ToString("D");
+                var result = JsonNode.Parse((string)(await query.ExecuteScalarAsync(ct))!)![0]!;
+                Assert.Equal(hit ? 4d : 0d, result["Plan"]!["Actual Rows"]!.GetValue<double>());
+                output.WriteLine($"Hit={hit} planning {result["Planning Time"]} ms, execution {result["Execution Time"]} ms");
+                if (i is 0 or 6) Describe(result["Plan"]!);
+                // Avoid repeatedly scanning a cold multi-gigabyte heap after
+                // a slow first pair. The application deadline stays at 2 s.
+                if (i == 1 && result["Execution Time"]!.GetValue<double>() > 2000) i = 5;
+            }
+        }
+        finally
+        {
+            stop.Cancel();
+            await concurrent;
+        }
+        Assert.True(batches > 0);
+        output.WriteLine($"Concurrent commits {batches}");
+        void Describe(JsonNode node)
+        {
+            if (node["Relation Name"] is {} relation)
+                output.WriteLine($"{relation} {node["Node Type"]} {node["Index Name"]} filtered={node["Rows Removed by Filter"]}");
+            if (node["Plans"] is JsonArray plans) foreach (var child in plans) Describe(child!);
+        }
+    }
+}

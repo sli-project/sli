@@ -12,7 +12,7 @@ import { GpoSnapshotComparison, type Versions } from "./GpoSnapshotComparison";
 import { ReportDenied } from "../../app/report-v2/ReportDenied";
 import { GpoChangePeriod, groupPolicyLinks, PolicyCardLinks, periods, sides, type GpoPeriod, type LinkRow, type Side } from "./GpoPolicyTables";
 
-export type GpoDefinition = ReportDefinitionDto & { visible_settings?: boolean };
+export type GpoDefinition = ReportDefinitionDto & { visible_settings?: boolean; policy_events?: boolean };
 
 export type PolicyRow = Versions & {
   id: string;
@@ -36,7 +36,43 @@ type Ace = Permission & { rights?: string[]; ace_index?: number; access_mask?: n
 export type Change = { id: string; object_id: string; object_type: string; field: string; kind: string; name?: string;
   observed_at?: string; before_value?: string | null; after_value?: string | null; related_object_id?: string;
   before_sha256?: string; after_sha256?: string };
-type CardCollections = { settings?: Setting[]; setting_rows?: Setting[]; visible_setting_rows?: Setting[];
+type PolicyEvent = { event_id: number; observed_at: string; controller: string; channel: string; actor?: string | null };
+const eventLabels: Record<number, MessageKey> = {
+  5136: "reports.gpo.events_5136", 5137: "reports.gpo.events_5137", 5141: "reports.gpo.events_5141",
+  6144: "reports.gpo.events_6144", 6145: "reports.gpo.events_6145", 1058: "reports.gpo.events_1058",
+};
+
+function PolicyEvents({ rows, state, manage, truncated }: {
+  rows: PolicyEvent[]; state: string; manage: boolean; truncated: boolean;
+}) {
+  const events = rows.filter(row => Object.hasOwn(eventLabels, row.event_id));
+  return <>
+    <h3 className="sli-ds-section-title">{t("reports.gpo.events_title")}</h3>
+    {state === "restricted" ? <div role="status">{t("reports.gpo.events_restricted")}</div>
+      : state !== "ok" && state !== "partial" && state !== "limited" ? <div role="status">{t("reports.gpo.events_unavailable")}</div>
+      : <>
+        {state === "limited" && <div role="status">{t("reports.gpo.events_scope")}</div>}
+        {state === "partial" && <div role="status"><Icon name="warning"/> {t("reports.gpo.events_partial")}{" "}
+          {manage && <a href="/app/agents">{t("reports.gpo.events_manage")}</a>}
+        </div>}
+        {events.length === 0 ? <div role="status">{t("reports.gpo.events_empty")}</div> : <>
+          <div>{t("reports.gpo.events_limited")}</div>
+          <DataTable caption={t("reports.gpo.events_title")} rows={events.map((event, index) => ({ ...event, index }))}
+            rowKey={row => String(row.index)} wrapCells="words" showFooter={false} showEmptyColumns columns={[
+              { key: "observed_at", label: t("reports.gpo.time"), kind: "datetime" },
+              { key: "controller", label: t("reports.gpo.events_source"), minWidth: "20ch" },
+              { key: "event_id", label: t("reports.gpo.events_id"), render: row => <>{row.channel} {String(row.event_id)}</> },
+              { key: "result", label: t("reports.gpo.events_result"), render: row => t(eventLabels[row.event_id]) },
+              { key: "actor", label: t("reports.gpo.events_actor"), render: row =>
+                [5136, 5137, 5141].includes(row.event_id) ? boundedGpoText(row.actor) || "—" : "—" },
+            ]}/>
+          {truncated && <div role="status">{t("reports.gpo.events_truncated")}</div>}
+        </>}
+      </>}
+  </>;
+}
+
+type CardCollections = { policy_events?: PolicyEvent[]; settings?: Setting[]; setting_rows?: Setting[]; visible_setting_rows?: Setting[];
   links?: LinkRow[]; permissions?: Permission[]; aces?: Ace[]; versions?: Versions[]; changes?: Change[] };
 export const policyTabs = ["settings", "links", "rights", "versions", "changes"] as const;
 export type PolicyTab = typeof policyTabs[number];
@@ -151,6 +187,14 @@ export function GpoPolicyCard({ definition, domain, initial, backHref }: {
     enabled: enabled && exact && Boolean(policy) && (tab === "changes" || tab === "settings" && Boolean(item)),
     staleTime: 60_000, retry: false, refetchOnWindowFocus: false,
   });
+  const events = useQuery({
+    queryKey: ["report-v2", "gpo-policy-events", domain, policyId, selectedSnapshot, period],
+    queryFn: () => api.reportV2Data(definition.key, new URLSearchParams({
+      tab: "changes", period, ...policyParams, snapshot: String(selectedSnapshot), policy_events: "1",
+    })),
+    enabled: definition.policy_events === true && enabled && exact && Boolean(policy) && tab === "changes",
+    staleTime: 60_000, retry: false, refetchOnWindowFocus: false,
+  });
   const back = <a className="sli-ds-button" href={backHref}>{t("reports.gpo.back_to_list")}</a>;
   const renderState = (state: "ok" | "denied" | "error" | "loading", content?: React.ReactNode) =>
     <ReportLayout title={t("reports.gpo.title")} domain={domain} actions={back} state={state} stateView={content}>{content}</ReportLayout>;
@@ -166,6 +210,8 @@ export function GpoPolicyCard({ definition, domain, initial, backHref }: {
   const matchedHistory = history.data?.coverage.snapshot_id === selectedSnapshot && String(history.data?.coverage.domain_id) === domain;
   const changes = matchedHistory ? (history.data?.collections as CardCollections | undefined)?.changes ?? [] : [];
   const historyState = history.data?.coverage.policy_history_state;
+  const matchedEvents = events.data?.coverage.snapshot_id === selectedSnapshot && String(events.data?.coverage.domain_id) === domain;
+  const eventState = matchedEvents && !events.isError ? events.data?.coverage.policy_events_state : undefined;
   const linkCount = links.length || (policy.link_count === 0 || sources?.links === "observed" ? 0 : undefined);
   const items = policyTabs.map((key) => {
     const count = key === "settings" && (settings.length || policy.setting_count != null) ? settings.length : key === "links" ? linkCount : undefined;
@@ -188,10 +234,18 @@ export function GpoPolicyCard({ definition, domain, initial, backHref }: {
         observed={typeof detail.data?.coverage.observed_at_utc === "string" ? detail.data.coverage.observed_at_utc : undefined}/>;
       case "changes": return <>
         <GpoChangePeriod value={period} onChange={(next) => changeLocation("changes", item, next)} window={history.data?.window}/>
+        {definition.policy_events && <>
+          {events.isPending ? <span role="status">{t("state.loading")}</span> :
+            <PolicyEvents state={typeof eventState === "string" ? eventState : "unavailable"}
+              rows={(events.data?.collections as CardCollections | undefined)?.policy_events ?? []}
+              manage={events.data?.coverage.policy_events_manage === true} truncated={events.data?.coverage.policy_events_truncated === true}/>}
+          <h3 className="sli-ds-section-title">{t("reports.gpo.events_changes")}</h3>
+        </>}
         {history.isPending ? <span role="status">{t("state.loading")}</span> :
           history.isError || !matchedHistory || historyState === "unavailable" || history.data?.state === "error" || history.data?.state === "denied" ?
           <div role="alert">{t("reports.gpo.history_failed")}{" "}
             <Button onClick={() => void history.refetch()}>{t("state.retry")}</Button></div>
+          : definition.policy_events && changes.length === 0 ? <span role="status">{t("reports.gpo.events_snapshot_empty")}</span>
           : <PolicyChanges changes={changes} settings={fields?.settings ?? []}/>}
       </>;
     }

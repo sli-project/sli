@@ -20,6 +20,36 @@ internal static class GpoPolicyCard
         return await QueryAsync(store, pair, snapshot, request.PolicyId!, request, ct, selected);
     }
 
+    // A separate, opt-in read keeps the snapshot and its diff independent of
+    // event retention, timeouts and channel access. Use the exact same window.
+    private static async Task<JsonObject> ControllerEventsAsync(IGpoPolicyEvents events,
+        Sli.Server.Access.AccessDecision access, JsonObject policy, long domain,
+        GpoPolicySnapshot exact, TimeSpan period, CancellationToken ct)
+    {
+        var to = exact.ObservedAt.AddTicks(10);
+        var from = to - period;
+        var facts = new GpoEventFacts("unavailable", []);
+        if (Guid.TryParse(policy.Text("guid"), out var policyGuid) && policyGuid != Guid.Empty)
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(2));
+            try { facts = await events.PolicyEventsAsync(access, domain, policyGuid, from, to, deadline.Token); }
+            catch (Exception e) when (!ct.IsCancellationRequested &&
+                e is Npgsql.NpgsqlException or OperationCanceledException or TimeoutException) { }
+        }
+        var coverage = new JsonObject {
+            ["domain_id"] = domain, ["snapshot_id"] = exact.Id.ToString("D"),
+            ["observed_at_utc"] = Iso(exact.ObservedAt), ["policy_events_state"] = facts.State,
+            ["policy_events_truncated"] = facts.Truncated
+        };
+        if (facts.State == "partial" && access.Capabilities.Decide("access.manage").Allowed)
+            coverage["policy_events_manage"] = true;
+        var state = facts.State switch { "unavailable" => "error", "restricted" => "denied",
+            "partial" or "limited" => "partial", _ => facts.Events.Count == 0 ? "empty" : "ok" };
+        return GpoReport.Result(state, coverage: coverage, collections: new JsonObject { ["policy_events"] = facts.Events },
+            window: new JsonObject { ["from_utc"] = Iso(from), ["to_utc_exclusive"] = Iso(to) });
+    }
+
     internal static async Task<JsonObject> QueryAsync(IGpoReadStore store, JsonObject pair, JsonObject snapshot,
         string policyReference, GpoRequest request, CancellationToken ct, GpoPolicySnapshot? exact = null)
     {
@@ -28,6 +58,13 @@ internal static class GpoPolicyCard
             isGuid && Guid.TryParse(row.Text("guid"), out var rowGuid) && rowGuid == guid);
         if (policy is null) return exact is null ? GpoReport.Result("empty") : SnapshotUnavailable();
         string policyId = policy.Text("id");
+        if (request.PolicyEvents)
+        {
+            if (exact is null || request.Access is not { } access || request.DomainId is not long selectedDomain
+                || selectedDomain != pair.Number("domain_id") || store is not IGpoPolicyEvents events)
+                return SnapshotUnavailable();
+            return await ControllerEventsAsync(events, access, policy, selectedDomain, exact, request.To - request.From, ct);
+        }
 
         var rawSettings = snapshot.Rows("settings").Where(row => row.Text("gpo_id") == policyId).ToArray();
         var settings = Array(rawSettings.Select(row => GpoSettings.Project(row, "audit_mode")));

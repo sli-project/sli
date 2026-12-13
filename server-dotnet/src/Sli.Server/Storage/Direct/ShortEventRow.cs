@@ -35,12 +35,15 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         // This identity comes from System/Security, never from host EventData.
         data.Remove("$user_id");
         if (row["user_id"] is JsonValue user && user.TryGetValue<string>(out var userId)) data["$user_id"] = userId;
+        JsonObject? policy = null;
         string? machine = null;
         data.Remove("$dfsr_sysvol");
         // UserData wraps named values in a provider namespace; the old generic
         // parser exposes only its top-level wrapper. Keep only named leaves.
         if (row["xml"] is JsonValue xml && xml.TryGetValue<string>(out var native)) {
             var root = EventXml.ParseBounded(native);
+            if (!workstation && projection.EventKind is 5136 or 5137 or 5141 or 6144 or 6145 or 1058)
+                policy = GpoEventIdentity.Project(root, projection.EventKind, projection.Channel, projection.Provider);
             machine = Bound(root.Element(XName.Get("System", EventXml.Namespace))?.Element(XName.Get("Computer", EventXml.Namespace))?.Value, limit);
             foreach (var leaf in root.Elements(XName.Get("UserData", EventXml.Namespace))
                 .Descendants().Where(e => !e.HasElements))
@@ -108,6 +111,7 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         method["$channel"] = projection.Channel;
         method["$provider"] = projection.Provider;
         method["$machine_name"] = machine;
+        if (policy is not null) method["$gpo"] = policy;
         // A destination computer is an entity of 4648/4769 too. Daily groups
         // discard fields, so keep its admitted identity among the dimensions.
         var destination = projection.Entities.FirstOrDefault(e => e.Type=="asset" && e.Role=="target");

@@ -10,7 +10,7 @@ using static Sli.Server.Gpo.GpoJson;
 
 namespace Sli.Server.Gpo;
 
-internal sealed class GpoReadStore(IPostgresConnectionFactory connections,IConfiguration config) : IGpoReadStore, IGpoSnapshotReadStore
+internal sealed partial class GpoReadStore(IPostgresConnectionFactory connections,IConfiguration config) : IGpoReadStore, IGpoSnapshotReadStore
 {
     internal const string PairSql = """
         with newest as (

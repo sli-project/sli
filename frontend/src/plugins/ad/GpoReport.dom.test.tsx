@@ -75,11 +75,15 @@ let visibleSettingRows: Setting[] | undefined;
 let inventoryState: "partial" | "error";
 let aces: Array<Record<string, unknown>> | undefined;
 let cardLinks: Array<Record<string, unknown>> | undefined;
+let eventCoverage: Record<string, unknown> | undefined;
+let policyEvents: Record<string, unknown>[] = [];
 
 beforeEach(() => {
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
   setLocale("en");
   requests.length = 0;
+  eventCoverage = undefined;
+  policyEvents = [];
   latestSnapshot = inventorySnapshot;
   expiredSnapshot = undefined;
   inventoryPolicies = policies;
@@ -99,6 +103,8 @@ beforeEach(() => {
     const before = url.searchParams.get("before_snapshot");
     const exact = url.searchParams.get("snapshot");
     const supportsVisible = visibleSettingRows !== undefined;
+    const eventRequest = url.searchParams.get("policy_events") === "1";
+    if (eventRequest && eventCoverage?.simulate_failure) return Response.json({ error: "unavailable" }, { status: 503 });
     const requestsVisible = url.searchParams.get("visible_settings") === "1";
     if (requestsVisible && !supportsVisible) return Response.json({ error: "report_parameter_unknown:visible_settings" }, { status: 400 });
     if (exact && url.searchParams.get("domain") !== "7") return Response.json({ error: "denied" }, { status: 403 });
@@ -120,7 +126,7 @@ beforeEach(() => {
         setting_count: row.id === "linked" ? (selected.visible_setting_rows ?? selected.setting_rows ?? selected.settings).length : row.setting_count,
       })),
       collections: linked ? { linked_scopes: details.links.map((row) => ({ ...row, gpo_guid: policies[0].guid, gpo_name: policies[0].display_name })) }
-        : !id ? url.searchParams.get("tab") === "changes" ? { changes } : {} : history ? { changes: id === "unobserved" ? [] : changes } :
+        : !id ? url.searchParams.get("tab") === "changes" ? { changes } : {} : eventRequest ? { policy_events: policyEvents } : history ? { changes: id === "unobserved" ? [] : changes } :
         snapshotList ? { snapshots: id === "linked" ? snapshots : [{ ...policies[1], id: inventorySnapshot, observed_at: older }] } :
           before ? { snapshot_comparison: before === "snapshot-2" ? [] : comparison } : selected,
       has_more: false, next_cursor: null, series: {},
@@ -128,11 +134,11 @@ beforeEach(() => {
       metrics: [], filter_options: {},
       coverage: { snapshot_id: exact ?? latestSnapshot, domain_id: 7, observed_at_utc: observedAt,
         domain_sid: "S-1-5-21-100000001-200000002-300000003", policy_sources: aces ? { acl: "observed" } : {},
-        policy_history_state: history ? id === "unobserved" ? "empty" : "ok" : undefined },
+        ...(eventRequest ? eventCoverage : {}), policy_history_state: history ? id === "unobserved" ? "empty" : "ok" : undefined },
       limitations: [{ code: "fixture", text: "Removed collection explanation" }],
     };
     return new Response(JSON.stringify(url.pathname.endsWith("/data") ? data : {
-      ...gpoDeclaration.declaration, filter_options: {}, visible_settings: supportsVisible ? true : undefined,
+      ...gpoDeclaration.declaration, filter_options: {}, policy_events: eventCoverage !== undefined, visible_settings: supportsVisible ? true : undefined,
     }),
       { headers: { "Content-Type": "application/json" } });
   }));
@@ -738,3 +744,47 @@ it("collapses only the complete default ACL and exposes an observed permission e
   expect(screen.queryByText("Default permissions")).toBeNull();
 });
 
+
+it.each([true, false])("keeps policy changes, application and attribution distinct with agent administration %s", async (manage) => {
+  eventCoverage = { policy_events_state: "partial", policy_events_manage: manage, policy_events_truncated: true };
+  policyEvents = [5136, 5137, 5141, 6144, 6145, 1058].map(event_id => ({
+    event_id, controller: "dc.example.test", channel: event_id === 1058 ? "System" : "Security", observed_at: newer,
+    actor: event_id === 5136 ? "AD\\editor" : event_id === 6144 ? "DO-NOT-ATTRIBUTE" : null,
+  }));
+  openDetails("linked", "changes");
+  const events = within(await screen.findByRole("table", { name: "Controller events" }));
+  expect(events.getByText("Security 5136")).toBeTruthy();
+  expect(events.getByText("System 1058")).toBeTruthy();
+  expect(events.getByText("AD\\editor")).toBeTruthy();
+  expect(events.queryByText("DO-NOT-ATTRIBUTE")).toBeNull();
+  expect(events.getByText("Security settings applied on this controller")).toBeTruthy();
+  expect(events.getByText(/does not identify the failing policy/)).toBeTruthy();
+  expect(screen.getByText(/Collection may be incomplete/)).toBeTruthy();
+  expect(screen.getByText(/latest 100 matching events/)).toBeTruthy();
+  expect(screen.queryByRole("link", { name: "Open agent settings" })?.getAttribute("href")).toBe(manage ? "/app/agents" : undefined);
+  expect(screen.getByText("Changes between snapshots")).toBeTruthy();
+});
+
+it("does not show controller rows, administration or empty claims for a restricted viewer", async () => {
+  eventCoverage = { policy_events_state: "restricted", policy_events_manage: true };
+  policyEvents = [{ event_id: 5136, actor: "HIDDEN_ACTOR" }];
+  openDetails("linked", "changes");
+  expect(await screen.findByText("You do not have access to these controller events.")).toBeTruthy();
+  expect(screen.queryByText("HIDDEN_ACTOR")).toBeNull();
+  expect(screen.queryByRole("link", { name: "Open agent settings" })).toBeNull();
+  expect(screen.queryByText(/No events with an exact policy match/)).toBeNull();
+});
+
+it("loads event facts only on demand and keeps the snapshot history usable if they fail", async () => {
+  eventCoverage = { simulate_failure: true };
+  openDetails("linked", "settings", "timeout");
+  await screen.findByText(/was 900 seconds/);
+  expect(requests.some(url => url.searchParams.has("policy_events"))).toBe(false);
+  fireEvent.click(screen.getByRole("tab", { name: "Changes" }));
+  expect(await screen.findByText("Controller events for this policy are unavailable.")).toBeTruthy();
+  expect(screen.getByText("900 seconds →", { exact: false })).toBeTruthy();
+  const calls = requests.filter(url => url.searchParams.get("policy_events") === "1");
+  expect(calls).toHaveLength(1);
+  expect(calls[0].searchParams.get("snapshot")).toBe(inventorySnapshot);
+  expect(screen.queryByText(/No events with an exact policy match/)).toBeNull();
+});
