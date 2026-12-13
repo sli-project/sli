@@ -6567,6 +6567,7 @@ export const ru = {
   "reports.v2.events.journal.action.failed_logon": "Неуспешный вход",
   "reports.v2.events.journal.unknown_account_attempts": "{attempts} под несуществующими именами",
   "reports.v2.events.journal.sample_names": "Примеры имён",
+  "reports.v2.events.journal.sample_coverage": "Примеры имён · {shown} из {total}",
   "reports.v2.events.journal.action.privileged_logon": "Вход с правами администратора",
   "reports.v2.events.journal.event.4768": "Запрошен билет Kerberos TGT",
   "reports.v2.events.journal.event.4769": "Запрошен служебный билет Kerberos",

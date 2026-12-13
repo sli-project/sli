@@ -303,6 +303,10 @@ function JournalDetail({ row, params, zone, onClose, onSelect, onExpand, inline,
     { label: journalText("columns.channel.label"), text: row.channel },
   ].filter((fact) => fact.text);
   const title = `${eventName(row)}${!row.failedLogonCount && row.count > 1 ? ` ×${formatNumber(row.sourceCount)}` : ""}`;
+  const sampled = row.sampleNames.reduce((sum, sample) => sum + sample.count, 0);
+  const sampleCaption = sampled > 0 && sampled < row.count
+    ? journalText("sample_coverage", { shown: formatNumber(sampled), total: formatNumber(row.count) })
+    : journalText("sample_names");
   const stamp = new Date(row.last || row.time);
   const offset = Number.isFinite(stamp.getTime()) && (zone === "browser" || isValidTimeZone(zone)) ? formatClockWithOffset(stamp, zone).zone : "";
   const when = eventTime(row, zone, true);
@@ -316,7 +320,7 @@ function JournalDetail({ row, params, zone, onClose, onSelect, onExpand, inline,
       <CopyFactsButton text={[title, when, ...facts.map((fact) => `${fact.label} · ${fact.text}`)].join("\n")}/>
     </>}>
     <FactList facts={facts.map((fact) => ({ label: fact.label, value: fact.value ?? fact.text }))}/>
-    {row.sampleNames.length > 0 ? <DataTable caption={journalText("sample_names")} compact rows={row.sampleNames}
+    {row.sampleNames.length > 0 ? <DataTable caption={sampleCaption} compact rows={row.sampleNames}
       rowKey={(sample) => sample.name} columns={[
         { key: "name", label: journalText("account"), render: (sample) => sample.name },
         { key: "count", label: journalText("occurrences"), render: (sample) => formatNumber(sample.count) },

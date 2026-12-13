@@ -6571,6 +6571,7 @@ export const en: Record<MessageKey, string> = {
   "reports.v2.events.journal.action.failed_logon": "Failed sign-in",
   "reports.v2.events.journal.unknown_account_attempts": "{attempts} with non-existent account names",
   "reports.v2.events.journal.sample_names": "Sample names",
+  "reports.v2.events.journal.sample_coverage": "Sample names · {shown} of {total}",
   "reports.v2.events.journal.action.privileged_logon": "Administrator sign-in",
   "reports.v2.events.journal.event.4768": "Kerberos TGT requested",
   "reports.v2.events.journal.event.4769": "Kerberos service ticket requested",

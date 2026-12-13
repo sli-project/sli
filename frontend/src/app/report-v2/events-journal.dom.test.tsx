@@ -123,9 +123,20 @@ it("shows counted sign-ins without repeating the source and opens escaped detail
   fireEvent.click(event);
   const detail = within(await screen.findByRole("dialog"));
   expect(detail.getByText(name).querySelector("b")).toBeNull();
+  expect(detail.getByText("Примеры имён · 7 из 18")).toBeTruthy();
   expect(detail.getByRole("cell", { name: "7" })).toBeTruthy();
   expect(detail.getByRole("link", { name: t("reports.v2.events.journal.open_problem") }).getAttribute("href")).toContain("id=42");
   expect(requests.some((url) => url.pathname.startsWith("/api/v1/events/"))).toBe(false);
+});
+
+it("omits the sample table and its coverage when the profile has no sample names", async () => {
+  journal({ items: [{
+    ...group, id: null, day: "2026-11-22", summary_key: "4".repeat(64), journal_account: null,
+    journal_failed_logon_count: true, journal_expandable: false,
+  }] });
+  fireEvent.click(await screen.findByText(/18 attempts/i));
+  const detail = within(await screen.findByRole("dialog"));
+  expect(detail.queryByText(/sample names/i)).toBeNull();
 });
 
 it("keeps the event context in the URL during normal filter changes", async () => {
