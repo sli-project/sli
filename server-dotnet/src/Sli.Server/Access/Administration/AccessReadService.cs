@@ -63,9 +63,25 @@ public sealed class AccessReadService(IPostgresConnectionFactory connections)
     {
         limit = Math.Clamp(limit, 1, 500);
         await using var connection = await connections.OpenAsync(ct);
+        // Authentication audit has its own positive ID sequence. Negate those
+        // IDs in the merged journal and project only the action and target ID.
         const string recent = """
-            select id,actor_type,actor_id,action,subject_type,subject_id,target_type,target_key,reason,outcome,
-              details_json,remote_address,created_at from access_audit_v4 order by created_at desc,id desc limit @limit
+            with user_actions as (
+              select -id as id,actor_type,actor_id,split_part(action,':',1) as action,
+                case when pg_input_is_valid(split_part(action,':',2),'bigint')
+                  then split_part(action,':',2)::bigint end as subject_id,
+                outcome,remote_address,created_at
+              from auth_audit
+              where action ~ '^user_(created|password_reset):[1-9][0-9]{0,18}:' and outcome='ok'
+            )
+            select * from (
+              (select id,actor_type,actor_id,action,subject_type,subject_id,target_type,target_key,reason,outcome,
+                details_json,remote_address,created_at from access_audit_v4 order by created_at desc,id desc limit @limit)
+              union all
+              (select id,actor_type,actor_id,action,'user',subject_id,'user',null,null,outcome,
+                '{}'::jsonb,remote_address,created_at from user_actions where subject_id is not null
+                order by created_at desc,id asc limit @limit)
+            ) actions order by created_at desc,abs(id) desc,id desc limit @limit
             """;
         string sql = collapse ? "with recent as (" + recent + """
             ), grouped as (
@@ -76,10 +92,10 @@ public sealed class AccessReadService(IPostgresConnectionFactory connections)
                 reason,outcome,remote_address,
                 case when action<>'notification_channel_update' or jsonb_typeof(details_json->'changes')='array' then details_json end,
                 case when subject_id is null and target_key is null then id end
-                order by created_at desc,id desc rows between unbounded preceding and unbounded following)
+                order by created_at desc,abs(id) desc,id desc rows between unbounded preceding and unbounded following)
             )
             select id,actor_type,actor_id,action,subject_type,subject_id,target_type,target_key,reason,outcome,
-              details_json,remote_address,created_at,occurrences from grouped where position=1 order by created_at desc,id desc
+              details_json,remote_address,created_at,occurrences from grouped where position=1 order by created_at desc,abs(id) desc,id desc
             """ : recent;
         var items = await ReadAsync(connection, sql, ct, new NpgsqlParameter("limit", limit));
         return new { items, limit, total_count = "not_calculated" };

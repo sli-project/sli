@@ -2095,6 +2095,8 @@ export const en: Record<MessageKey, string> = {
   "access.people.audit.subjectId": "Subject ID",
   "access.audit.actions.initial_owner_claimed": "Initial owner activation",
   "access.audit.actions.initial_admin_password_changed": "Initial administrator password changed",
+  "access.audit.actions.user_created": "User created",
+  "access.audit.actions.user_password_reset": "User password reset",
   "access.audit.assignmentBasis": "Access allowed by assignment and capability policy",
   "access.audit.noReason": "No reason recorded",
   "access.audit.noSource": "Assignment source not recorded",

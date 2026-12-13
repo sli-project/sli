@@ -2091,6 +2091,8 @@ export const ru = {
   "access.people.audit.subjectId": "Идентификатор субъекта",
   "access.audit.actions.initial_owner_claimed": "Активация первого владельца",
   "access.audit.actions.initial_admin_password_changed": "Сменён начальный пароль администратора",
+  "access.audit.actions.user_created": "Создан пользователь",
+  "access.audit.actions.user_password_reset": "Сброшен пароль пользователя",
   "access.audit.assignmentBasis": "Доступ разрешён назначением и политикой возможностей",
   "access.audit.noReason": "Основание не записано",
   "access.audit.noSource": "Источник назначения не записан",
