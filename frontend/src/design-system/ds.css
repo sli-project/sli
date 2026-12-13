@@ -438,8 +438,8 @@ body { margin: 0; overflow-x: hidden; background: var(--sli-bg); color: var(--sl
 .sli-ds-shell__menu-sep { height: 1px; margin: var(--sli-space-1) 0; background: var(--sli-border); }
 .sli-ds-shell__menu .sli-ds-button { justify-content: flex-start; }
 .sli-ds-shell__main { grid-area: main; display: flex; flex-direction: column; min-width: 0; padding: var(--sli-space-3) var(--sli-space-5) var(--sli-space-6); outline: none; }
-.sli-ds-shell__content { display: flex; flex-direction: column; flex: 1; min-width: 0; }
-.sli-ds-page-footer { margin-block-start: auto; padding-block-start: var(--sli-space-3); color: var(--sli-text-muted); font-size: var(--sli-text-xs); line-height: var(--sli-leading); text-align: center; }
+.sli-ds-shell__content { display: flex; flex-direction: column; flex: 1; gap: var(--sli-space-3); min-width: 0; }
+.sli-ds-page-footer { margin-block-start: auto; color: var(--sli-text-muted); font-size: var(--sli-text-xs); line-height: var(--sli-leading); text-align: center; }
 .sli-ds-page-footer a { color: inherit; }
 
 @media (max-width: 900px) {

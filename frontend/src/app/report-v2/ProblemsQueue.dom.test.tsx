@@ -522,9 +522,17 @@ it("hides the empty owner filter, drops the broken toolbar Open button, and avoi
   await user.click(screen.getByRole("link", { name: "Password spray" }));
   const panel = await problemPage("Password spray · 192.0.2.28 · 12 accounts · 64 attempts");
   expect(within(panel).queryByRole("button", { name: "Change state" })).toBeNull();
-  expect(within(panel).getByLabelText("State", { selector: "button" })).toBeTruthy();
-  expect(within(panel).getByRole("button", { name: "Defer…" })).toBeTruthy();
+  const close = within(panel).getByRole("button", { name: "Close problem" });
+  const next = within(panel).getByRole("button", { name: "Next problem" });
+  const journal = await within(panel).findByRole("link", { name: "Open in event journal" });
+  const defer = within(panel).getByRole("button", { name: "Defer…" });
+  const state = within(panel).getByRole("button", { name: /State$/ });
   expect(await within(panel).findByText("Reset the password for operator.one.")).toBeTruthy();
+  close.focus();
+  for (const control of [next, journal, defer, state]) {
+    await user.tab();
+    expect(document.activeElement).toBe(control);
+  }
 });
 
 it("shows the owner filter once assigned operators exist", async () => {
