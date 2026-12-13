@@ -1,4 +1,6 @@
 {
+  "format": 1,
+  "hash_mode": "sha256-lf",
   "files": {
     "config/postgres_baseline/baseline.sql": "7cb47b29f7b63aa756e276ca27d42dc094132334888282a4c400df3318a4ab4a",
     "config/postgres_baseline/manifest.json": "2fed5150cf01ea4172643977228027a693ae7e1b946b3af214ed426b16c4a21e",
@@ -799,9 +801,9 @@
     "config/postgres_migrations/585_dc_audit_detections.sql": "3b1b5ea78bb5a37b3faa682a002d25f8889bb43f47dde2616ad2b58347aa8ea8",
     "config/postgres_migrations/586_ad_dc_six_channels.rollback.sql": "4f4f9b74429218ba3b5cba4f4a5a5d2c1280342c0a0dfdc1a364eb34c9d0fa53",
     "config/postgres_migrations/586_ad_dc_six_channels.sql": "8e5d262223c58e20cd370c0718747d97b3e31a565d20e33e5a05001ac97a4fd7",
+    "config/postgres_migrations/587_disabled_account_refusal_reads.rollback.sql": "69fa472fc4d5d6694c3b3f281e6c8afc557d8bfa856a1edceac23156640d0d81",
+    "config/postgres_migrations/587_disabled_account_refusal_reads.sql": "1137026e139120e075e81c1e1f440be0a8e0a8fe42102192b82fbc3b9c056573",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
-  },
-  "format": 1,
-  "hash_mode": "sha256-lf"
+  }
 }
