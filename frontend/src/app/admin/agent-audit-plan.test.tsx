@@ -1,0 +1,126 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { api, type AgentItem } from "../../api/client";
+import type { AgentAuditPlan, AgentAuditPlanOption } from "../../api/agent-audit-types";
+import { t, type MessageKey } from "../../i18n";
+import { AgentAuditPlanControls } from "./agent-audit-plan";
+
+const agent: AgentItem = {
+  id: "00000000-0000-4000-8000-000000000001", host_id: "00000000-0000-4000-8000-000000000002", status: "active",
+  last_seen: "2026-12-13T10:00:00Z", policy_revision: 7, applied_policy_revision: 7, rights_probe: {}, certificates: [], assigned_modules: [],
+  audit_plan_ready: true,
+  collection_policy: { state: "active", interval_seconds: 60, batch_size: 32, rate_limit_per_minute: 120, spool_max_bytes: 65536,
+    manage_windows_audit: true, audit_event_channels: true, dc_audit_groups: ["scheduled_tasks"] },
+  windows_audit: { policy_revision: 7, reported_at: "2026-12-13T10:00:00Z", checked_at: "2026-12-13T09:59:00Z", management_state: "blocked",
+    command_line_enabled: null, families: {}, dc_audit_support: "v1", dc_audit_groups: ["scheduled_tasks"],
+    dc_settings: [{ name: "Microsoft-Windows-PowerShell/Operational", state: "managed_by_gpo", enabled: false }] },
+};
+
+const plan: AgentAuditPlan = {
+  plan_sha256: "a".repeat(64), can_apply: true, requires_agent_update: false, awaiting_current_report: false,
+  collection: { allow_event_ids_before: [4624], allow_event_ids_after: [4104, 4624], channels: [
+    { name: "Microsoft-Windows-PowerShell/Operational", before: false, after: true, event_ids_before: [], event_ids_after: [4104] },
+  ] },
+  windows: { requested: false, audit_groups_before: ["scheduled_tasks"], audit_groups_after: ["scheduled_tasks"],
+    flags: [], requirements: [], event_channels_before: ["Microsoft-Windows-TaskScheduler/Operational"],
+    event_channels_after: ["Microsoft-Windows-TaskScheduler/Operational"] },
+};
+const managedOptions: AgentAuditPlanOption[] = [
+  { group: "powershell", managed_event_channels: ["Microsoft-Windows-PowerShell/Operational"] },
+  { group: "replication", managed_event_channels: ["Directory Service"] },
+  { group: "dns", managed_event_channels: ["DNS Server"] },
+  { group: "dfsr", managed_event_channels: ["DFS Replication"] },
+];
+
+function checkbox(name: MessageKey) { return screen.getByRole("checkbox", { name: t(name) }); }
+function button(name: MessageKey) { return screen.getByRole("button", { name: t(name) }); }
+
+afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+
+describe("DC audit plans", () => {
+  it("previews exact code and channel changes and sends the approved plan without an OS write", async () => {
+    const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
+    const apply = vi.spyOn(api, "applyAgentAuditPlan").mockResolvedValue({ policy_revision: 8, status: "saved" });
+    const onSaved = vi.fn().mockResolvedValue(undefined);
+    render(<AgentAuditPlanControls agent={agent} canManage timeZone="UTC" onSaved={onSaved}/>);
+    expect(button("agents.auditPlan.preview")).toHaveProperty("disabled", true);
+    fireEvent.click(checkbox("agents.auditPlan.powershell"));
+    fireEvent.click(button("agents.auditPlan.preview"));
+    const input = { agent_id: agent.id, expected_revision: 7, groups: ["powershell"], windows: null };
+    await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith(input));
+    const confirm = await screen.findByRole("button", { name: t("agents.auditPlan.apply") });
+    expect(apply).not.toHaveBeenCalled();
+    expect(screen.getByText("4104")).toBeTruthy();
+    expect(screen.getByText(t("agents.auditPlan.collectionOnly"))).toBeTruthy();
+    expect(screen.getAllByText(t("agents.auditPlan.managed_by_gpo")).length).toBeGreaterThan(0);
+    fireEvent.click(confirm);
+    await waitFor(() => expect(apply).toHaveBeenCalledExactlyOnceWith({ ...input, plan_sha256: plan.plan_sha256 }));
+    expect(await screen.findByText(t("agents.auditPlan.pending", { revision: 8 }))).toBeTruthy();
+    expect(onSaved).toHaveBeenCalledOnce();
+  });
+
+  it("keeps operating-system changes, script text and event log consent separate and invalidates an old preview", async () => {
+    const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
+    render(<AgentAuditPlanControls agent={agent} options={managedOptions} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+    fireEvent.click(checkbox("agents.auditPlan.powershell"));
+    fireEvent.click(checkbox("agents.auditPlan.manage_windows_audit"));
+    expect(checkbox("agents.auditPlan.audit_event_channels")).toHaveProperty("checked", false);
+    expect(screen.queryByRole("checkbox", { name: t("agents.auditPlan.manage_domain_root_sacl") })).toBeNull();
+    fireEvent.click(checkbox("agents.auditPlan.audit_powershell_script_block"));
+    fireEvent.click(button("agents.auditPlan.preview"));
+    await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith({
+      agent_id: agent.id, expected_revision: 7, groups: ["powershell"], windows: { audit_powershell_script_block: true },
+    }));
+    await screen.findByRole("button", { name: t("agents.auditPlan.apply") });
+    fireEvent.click(button("agents.auditPlan.editPlan"));
+    fireEvent.click(checkbox("agents.auditPlan.audit_event_channels"));
+    expect(screen.queryByRole("button", { name: t("agents.auditPlan.apply") })).toBeNull();
+  });
+
+  it.each([["replication", "Directory Service"], ["dns", "DNS Server"], ["dfsr", "DFS Replication"]] as const)(
+    "uses the server's channel write options for %s with a separate consent", async (group, channel) => {
+      const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
+      render(<AgentAuditPlanControls agent={agent} options={managedOptions} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+      fireEvent.click(checkbox(`agents.auditPlan.${group}`));
+      const why = screen.getByLabelText(t("agents.auditWhy.forTask", { task: t(`agents.auditPlan.${group}`) }));
+      expect(why.parentElement?.textContent).toContain(t(`agents.auditWhy.group.${group}`));
+      fireEvent.click(checkbox("agents.auditPlan.manage_windows_audit"));
+      const consent = checkbox("agents.auditPlan.audit_event_channels");
+      expect(consent).toHaveProperty("checked", false);
+      expect(screen.getByText(t("agents.auditWhy.manageChannels", { channels: channel }))).toBeTruthy();
+      fireEvent.click(consent);
+      fireEvent.click(button("agents.auditPlan.preview"));
+      await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith({
+        agent_id: agent.id, expected_revision: 7, groups: [group], windows: { audit_event_channels: true },
+      }));
+    });
+
+  it("keeps read-only access and an unsupported agent from applying a plan", async () => {
+    const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue({ ...plan, can_apply: false, requires_agent_update: true });
+    const { rerender } = render(<AgentAuditPlanControls agent={agent} canManage={false} timeZone="UTC" onSaved={vi.fn()}/>);
+    expect(screen.queryByRole("button", { name: t("agents.auditPlan.preview") })).toBeNull();
+    rerender(<AgentAuditPlanControls agent={{ ...agent, windows_audit: undefined }} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+    expect(screen.getByText(t("agents.auditPlan.upgrade"))).toBeTruthy();
+    fireEvent.click(checkbox("agents.auditPlan.powershell"));
+    fireEvent.click(button("agents.auditPlan.preview"));
+    expect(await screen.findByRole("button", { name: t("agents.auditPlan.apply") })).toHaveProperty("disabled", true);
+    expect(preview).toHaveBeenCalledOnce();
+  });
+
+  it("explicitly revokes consent for a selected Windows log that the agent was allowed to enable", async () => {
+    const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
+    const approved = { ...agent, collection_policy: { ...agent.collection_policy!,
+      dc_audit_managed_event_channels: ["DNS Server", "DFS Replication"] } };
+    render(<AgentAuditPlanControls agent={approved} options={managedOptions} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+    fireEvent.click(checkbox("agents.auditPlan.dns"));
+    fireEvent.click(checkbox("agents.auditPlan.manage_windows_audit"));
+    fireEvent.click(checkbox("agents.auditWhy.revokeChannels"));
+    expect(checkbox("agents.auditPlan.audit_event_channels")).toHaveProperty("disabled", true);
+    expect(screen.getByText(t("agents.auditWhy.revokeChannelsHelp", { channels: "DNS Server" }))).toBeTruthy();
+    fireEvent.click(button("agents.auditPlan.preview"));
+    await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith({
+      agent_id: agent.id, expected_revision: 7, groups: ["dns"], windows: { audit_event_channels: false },
+    }));
+  });
+});

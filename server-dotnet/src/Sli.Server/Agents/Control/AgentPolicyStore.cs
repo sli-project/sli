@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Npgsql;
+using Sli.Agent.Core;
 
 namespace Sli.Server.Agents.Control;
 
@@ -11,8 +12,28 @@ public static class AgentPolicyStore
         var defaults = JsonNode.Parse("""
             {"state":"active","interval_seconds":60,"batch_size":32,"rate_limit_per_minute":120,"spool_max_bytes":67108864,"manage_windows_audit":false,"audit_process_command_line":false}
             """)!.AsObject();
-        if (value.ValueKind != JsonValueKind.Object || value.EnumerateObject().Any(p => !defaults.ContainsKey(p.Name) && p.Name != "manage_domain_root_sacl")
+        if (value.ValueKind != JsonValueKind.Object || value.EnumerateObject().Any(p => !defaults.ContainsKey(p.Name) && p.Name != "manage_domain_root_sacl"
+                && !AgentDcAuditPlanService.IsPlanKey(p.Name))
             || value.TryGetProperty("manage_domain_root_sacl", out var root) && root.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) throw new AgentControlException("invalid_agent_collection_policy");
+        bool planned = value.TryGetProperty("dc_audit_groups", out var groups);
+        if (value.TryGetProperty(AgentDcAuditConsent.RegistrationKey, out var registration)
+            && (!planned || !Guid.TryParse(AgentControlJson.String(registration), out var id) || id == Guid.Empty))
+            throw new AgentControlException("invalid_agent_collection_policy");
+        if (value.EnumerateObject().Any(item => AgentDcAuditPlanService.OptionalPlanFlags.Contains(item.Name)
+                && (!planned || item.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))))
+            throw new AgentControlException("invalid_agent_collection_policy");
+        var allowed = planned ? DcAuditPlan.Channels(AgentDcAuditPlanService.ReadGroups(groups)) : [];
+        bool manageChannels = value.TryGetProperty("audit_event_channels", out var manage) && manage.ValueKind == JsonValueKind.True;
+        bool hasChannels = value.TryGetProperty("dc_audit_managed_event_channels", out var channels);
+        if (manageChannels && !hasChannels || hasChannels && (channels.ValueKind != JsonValueKind.Array || !planned))
+            throw new AgentControlException("invalid_agent_collection_policy");
+        if (hasChannels)
+        {
+            var names = channels.EnumerateArray().Select(AgentControlJson.String).ToArray();
+            if (manageChannels != (names.Length > 0) || names.Length > DcAuditPlan.MaxManagedChannels || names.Distinct().Count() != names.Length
+                || names.Any(name => !DcAuditPlan.CanEnableWindowsChannel(name) || !allowed.Contains(name)))
+                throw new AgentControlException("invalid_agent_collection_policy");
+        }
         foreach (var property in value.EnumerateObject()) defaults[property.Name] = JsonNode.Parse(property.Value.GetRawText());
         var control = AgentControlJson.Element(defaults);
         if (AgentControlJson.String(control.GetProperty("state")) is not ("active" or "paused" or "drain")

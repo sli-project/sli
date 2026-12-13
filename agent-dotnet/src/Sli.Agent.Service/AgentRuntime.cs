@@ -294,6 +294,13 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             if (_fileAudit is not null) _fileAuditReport.Observe(_fileAudit);
             var fileResult = _fileAudit?.Reconcile(policy,_audit,clock.GetUtcNow(),fileAuditReadDiagnostics);
             var auditReport = fileResult?.Audit ?? (_fileAudit is null ? _audit?.Reconcile(policy, clock.GetUtcNow()) : null);
+            // A previous server rejects additional report fields before packet delivery.
+            if (!policy.DcAuditReportV1 && auditReport?["windows_audit"] is JsonObject audit)
+            {
+                audit.Remove("dc_audit_support");
+                audit.Remove("dc_audit_groups");
+                audit.Remove("dc_settings");
+            }
             var rights = ProbeRights(policy, source, store.ReadHostId());
             if (state != "drain")
             {

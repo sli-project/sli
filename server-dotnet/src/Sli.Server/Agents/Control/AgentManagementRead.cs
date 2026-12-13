@@ -150,6 +150,17 @@ public sealed partial class AgentManagementService
                 await Registry.AgentEnrollmentService.ResolveDcAsync(db,tx,source,ct,id) is {} dc)
             { agent["host_name"]=dc.Name; agent["server_id"]=dc.Server; }
             var probe = agent["rights_probe"]!.AsObject();
+            var auditReport = agent["windows_audit"] as JsonObject;
+            if (auditReport is { Count: > 0 })
+                agent["audit_plan_ready"] = probe["dc_audit_client_v1"]?.GetValue<bool>() == true
+                    && AgentDcAuditPlanService.HasCurrentObservation(auditReport, agent["policy_revision"]!.GetValue<long>(),
+                        agent["applied_policy_revision"]?.GetValue<long>(), agent["collection_policy"]?["interval_seconds"]?.GetValue<int>() ?? 60,
+                        AgentControlJson.Now());
+            var policy = AgentDcAuditConsent.Effective(agent);
+            agent["collection_policy"] = policy;
+            if (policy["dc_audit_groups"] is JsonArray auditGroups)
+                agent["audit_plan_tasks"] = JsonSerializer.SerializeToNode(AgentDcAuditPlanService.ObserveTasks(
+                    auditGroups.Select(group => group?.ToString() ?? ""), auditReport, policy));
             if (probe["module_errors"] is JsonObject errors)
             {
                 foreach (var module in agent["assigned_modules"]!.AsArray().OfType<JsonObject>())
@@ -198,7 +209,8 @@ public sealed partial class AgentManagementService
             ) recent order by computer, occurred_at desc, id desc
             """, ct) : [];
         await audit.AppendAsync(db, tx, "agent_list", actor, "agents", new { }, ct);
-        return JsonSerializer.SerializeToElement(new { items = agents, rejected_enrollments = failed, next_cursor = nextCursor });
+        return JsonSerializer.SerializeToElement(new { items = agents, rejected_enrollments = failed, next_cursor = nextCursor,
+            audit_plan_options = AgentDcAuditPlanService.Options });
     }
 
     internal const string PolicyHistorySql = """

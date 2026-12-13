@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Sli.Agent.Core;
 using Sli.Server.InstallationSetup;
 using Sli.Server.Workspace;
 using Xunit;
@@ -46,6 +47,32 @@ public sealed class SetupAgentCollectionTests
 
         enabled["DNS Server"] = false;
         Assert.Equal(channels[..^1], Requested());
+        Assert.Equal("current", T(Source()["state"]));
+    }
+
+    [Fact]
+    public void Setup_checks_the_seventh_dc_channel_only_if_dfs_replication_is_explicitly_enabled()
+    {
+        var now = DateTimeOffset.Parse(Stamp);
+        var agents = Agents();
+        var agent = agents[0]!;
+        agent["created_at"] = now.AddHours(-1).ToString("O");
+        agent["last_seen"] = Stamp;
+        var config = agent["assigned_modules"]![0]!["config"]!.AsObject();
+        var channels = new JsonObject(DcCursor.SupportedChannels.Select(channel => KeyValuePair.Create(channel, (JsonNode?)JsonValue.Create(true))));
+        config["channels"] = channels;
+        Assert.Equal(DcCursor.SupportedChannels, SetupCollectionHealth.Requested(agents).Select(row => T(row!["channel"])));
+        var streams = new JsonArray(DcCursor.Channels.Select(channel => (JsonNode?)new JsonObject {
+            ["agent_id"] = "agent-1", ["module_id"] = Dc, ["revision"] = "1", ["channel"] = channel,
+            ["last_packet_at"] = Stamp, ["last_import_at"] = Stamp,
+        }).ToArray());
+        JsonNode Source() => Assert.Single(SetupCollectionHealth.View(agents, streams, now)["items"]!.AsArray())!;
+        var missing = Source()["modules"]![0]!["channels"]!.AsArray().Single(row => T(row!["state"]) == "error");
+        Assert.Equal(DcCursor.DfsReplication, T(missing!["channel"]));
+        Assert.Equal("packet_missing", T(missing["failure_reason"]));
+
+        channels[DcCursor.DfsReplication] = false;
+        Assert.Equal(DcCursor.Channels, SetupCollectionHealth.Requested(agents).Select(row => T(row!["channel"])));
         Assert.Equal("current", T(Source()["state"]));
     }
 
@@ -180,6 +207,39 @@ public sealed class SetupAgentCollectionTests
         var observed = Assert.Single(source["eventlog_diagnostics"]!["items"]!.AsArray())!;
         Assert.Equal("Security", T(observed["channel"]));
         Assert.Equal(5, observed["error"]!["winerror"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public void Setup_exposes_current_task_shortfalls_without_names_or_duplicate_detector_rows()
+    {
+        var now = DateTimeOffset.Parse(Stamp);
+        var agents = Agents();
+        var agent = agents[0]!;
+        agent["id"] = "22222222-2222-4222-8222-222222222222";
+        agent["dc_audit_client_v1"] = true;
+        agent["collection_policy"] = O("""
+            {"state":"active","dc_audit_groups":["logons","dns","replication"],
+             "dc_audit_consent_agent_id":"22222222-2222-4222-8222-222222222222"}
+            """);
+        agent["windows_audit"] = O("""
+            {"policy_revision":1,"reported_at":"2026-10-01T00:00:00Z","checked_at":"2026-09-30T23:59:00Z",
+             "dc_audit_support":"v1","management_state":"blocked","families":{"domain_controller":{"state":"missing","required":[
+               {"guid":"0cce9215-69ae-11d9-bed3-505054503030","subcategory":"logon","policy_name":"Fixture Private Audit GPO",
+                "state":"managed_by_gpo","success":true,"failure":true,"actual_success":true,"actual_failure":false,"detections":[1,2,3]}
+             ]}},"dc_settings":[{"name":"Security","state":"ok","enabled":true},{"name":"DNS Server","state":"unavailable","enabled":null},
+                                  {"name":"Directory Service","state":"managed_by_gpo","enabled":true}]}
+            """);
+        JsonNode Read(DateTimeOffset at) => Assert.Single(SetupCollectionHealth.View(agents, Streams(), at)["items"]!.AsArray())!;
+        var source = Read(now);
+        var issue = Assert.Single(source["audit_plan_issues"]!.AsArray())!;
+        Assert.Equal("dns", T(issue["group"]));
+        Assert.Equal("DNS Server", T(issue["name"]));
+        Assert.Equal("unavailable", T(issue["state"]));
+        Assert.DoesNotContain("Fixture Private Audit GPO", source.ToJsonString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("0cce9215", source.ToJsonString(), StringComparison.Ordinal);
+        Assert.Null(Read(now.AddHours(1))["audit_plan_issues"]);
+        agent["dc_audit_client_v1"] = false;
+        Assert.Null(Read(now)["audit_plan_issues"]);
     }
 
     [Fact]

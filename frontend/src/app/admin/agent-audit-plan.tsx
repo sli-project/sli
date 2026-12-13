@@ -1,0 +1,199 @@
+import { useEffect, useId, useRef, useState } from "react";
+import { api, ApiResponseError, type AgentItem } from "../../api/client";
+import type { AgentAuditPlan, AgentAuditPlanInput, AgentAuditPlanOption, DcAuditSetting, DcAuditTaskObservation } from "../../api/agent-audit-types";
+import { Button, DataTable, type TableColumn } from "../../design-system";
+import { Checkbox } from "../../design-system/Checkbox";
+import { t, type MessageKey } from "../../i18n";
+import { ru } from "../../i18n/ru";
+import { formatDateTime } from "../../shared/date-time";
+import { AuditPurpose } from "./agent-audit-explanations";
+import "./agent-audit-plan.css";
+
+const groups = ["logons", "accounts", "directory_changes", "replication", "policy_changes", "scheduled_tasks", "processes",
+  "powershell", "dns", "dfsr", "group_policy"] as const;
+const flags = ["audit_event_channels", "audit_process_command_line", "audit_powershell_script_block", "audit_powershell_modules",
+  "audit_gpo_children_sacl", "audit_replication_rights_sacl", "manage_domain_root_sacl"] as const;
+export const auditPlanLabel = (name: string) => {
+  const key = `agents.auditPlan.${name}` as MessageKey;
+  const subcategory = `agents.auditSubcategory.${name}` as MessageKey;
+  return Object.hasOwn(ru, key) ? t(key) : Object.hasOwn(ru, subcategory) ? t(subcategory) : name;
+};
+const flagLabel = (value: boolean) => t(value ? "agents.on" : "agents.off");
+const stateLabel = (item?: DcAuditSetting) => auditPlanLabel(item?.state ?? "unknown");
+const eventIds = (ids: number[]) => ids.length <= 10 ? ids.join(", ") || t("agents.dcNoAllowedIds") :
+  <details><summary>{t("agents.auditPlan.eventCount", { count: ids.length })}</summary>{ids.join(", ")}</details>;
+
+export function AuditPlanGroups({ value }: { value: unknown }) {
+  return Array.isArray(value) ? value.filter((group): group is string => typeof group === "string").map(auditPlanLabel).join(", ") : "—";
+}
+
+function TaskObservations({ tasks, current, timeZone }: { tasks?: DcAuditTaskObservation[]; current: boolean; timeZone: string }) {
+  return tasks?.length ? <div className="sli-agent-audit-observations">{tasks.map(task => <details key={task.group}>
+    <summary>{auditPlanLabel(task.group)} · {auditPlanLabel(current ? task.state : "unknown")}</summary>
+    <AuditPurpose group={task.group}/>
+    <ul className="sli-agent-audit-task-results">{task.checks.map(check => <li key={check.name}>
+      <strong>{auditPlanLabel(check.name)}</strong> · {auditPlanLabel(check.state)}{check.policy_name ? ` · ${check.policy_name}` : ""}
+      {current && check.confirmed === true && check.state !== "ok" ? <> · {t("agents.auditMatch")}</> : null}
+      {current && check.enabled_at ? <> · {t("agents.auditEnabledAt", { time: formatDateTime(check.enabled_at, timeZone, { withYear: false }) })}</> : null}
+      {check.state !== "ok" ? <AuditPurpose check={check}/> : null}
+    </li>)}</ul>
+  </details>)}</div> : null;
+}
+
+export function AgentAuditPlanControls({ agent, options, canManage, timeZone, onSaved, busy = false }: {
+  agent: AgentItem; options?: AgentAuditPlanOption[]; canManage: boolean; timeZone: string; onSaved: () => Promise<void>; busy?: boolean;
+}) {
+  const report = agent.windows_audit;
+  const descriptionId = useId();
+  const [selected, setSelected] = useState<string[]>([]);
+  const [manageOs, setManageOs] = useState(false);
+  const [changes, setChanges] = useState<Partial<Record<(typeof flags)[number], boolean>>>({});
+  const [preview, setPreview] = useState<{ input: AgentAuditPlanInput; plan: AgentAuditPlan }>();
+  const previewHeading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { if (preview) previewHeading.current?.focus(); }, [preview]);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<MessageKey>();
+  const [savedRevision, setSavedRevision] = useState<number>();
+  const disabled = agent.status !== "active" || !canManage || busy || pending;
+  const stale = preview !== undefined && preview.input.expected_revision !== agent.policy_revision;
+  const settings = new Map(report?.dc_settings?.map(item => [item.name, item]));
+  const measured = report?.dc_audit_support === "v1";
+  const current = measured && agent.audit_plan_ready === true;
+  const relevantChecks = new Set(preview?.plan.tasks?.flatMap(task => task.checks.map(check => check.name)));
+  const previewChannels = preview?.plan.collection.channels.filter(row => !relevantChecks.size || relevantChecks.has(row.name)
+    || row.before !== row.after || row.event_ids_before.join() !== row.event_ids_after.join()) ?? [];
+  const windowsChannels = [...new Set((options ?? []).filter(option => selected.includes(option.group)).flatMap(option => option.managed_event_channels))];
+  const approvedChannels = windowsChannels.filter(channel => agent.collection_policy?.dc_audit_managed_event_channels?.includes(channel));
+  const applicableFlags = flags.filter(key => key === "audit_event_channels" && windowsChannels.length > 0
+    || key === "audit_process_command_line" && selected.includes("processes")
+    || (key === "audit_powershell_script_block" || key === "audit_powershell_modules") && selected.includes("powershell")
+    || (key === "manage_domain_root_sacl" || key === "audit_gpo_children_sacl") && selected.some(item => item === "directory_changes" || item === "group_policy")
+    || key === "audit_replication_rights_sacl" && selected.includes("directory_changes"));
+  const columns: TableColumn<AgentAuditPlan["collection"]["channels"][number]>[] = [
+    { key: "name", label: t("agents.channels"), value: row => row.name, wrap: true },
+    { key: "before", label: t("agents.auditPlan.before"), wrap: true, render: row => row.before ? eventIds(row.event_ids_before) : flagLabel(false) },
+    { key: "after", label: t("agents.auditPlan.after"), wrap: true, render: row => row.after ? eventIds(row.event_ids_after) : flagLabel(false) },
+    { key: "actual", label: t("agents.auditPlan.actual"), wrap: true, render: row => stateLabel(settings.get(row.name)) },
+  ];
+
+  function discard() { setPreview(undefined); setError(undefined); }
+  async function run(apply: boolean) {
+    if (disabled || !selected.length || apply && (!preview?.plan.can_apply || stale)) return;
+    setPending(true);
+    setError(undefined);
+    try {
+      if (apply && preview) {
+        const result = await api.applyAgentAuditPlan({ ...preview.input, plan_sha256: preview.plan.plan_sha256 });
+        setSavedRevision(result.policy_revision);
+        setPreview(undefined);
+        setManageOs(false);
+        setChanges({});
+        await onSaved();
+      } else {
+        const input = { agent_id: agent.id, expected_revision: agent.policy_revision, groups: selected,
+          windows: manageOs ? Object.fromEntries(applicableFlags.flatMap(key => changes[key] === undefined ? [] : [[key, changes[key]]])) : null };
+        setPreview({ input, plan: await api.previewAgentAuditPlan(input) });
+      }
+    } catch (failure) {
+      const code = failure instanceof ApiResponseError ? failure.code : undefined;
+      setError(code === "agent_policy_revision_conflict" || code === "agent_audit_plan_changed" ? "agents.auditPlan.stale"
+        : code === "agent_audit_plan_agent_upgrade" ? "agents.auditPlan.upgrade"
+        : code === "agent_audit_plan_agent_check_pending" ? "agents.auditPlan.checkPending" : "agents.auditPlan.error");
+      if (apply) setPreview(undefined);
+    } finally { setPending(false); }
+  }
+
+  return <section className="sli-agent-audit-plan" aria-label={t("agents.auditPlan.title")}>
+    <h3>{t("agents.auditPlan.title")}</h3>
+    {!measured ? <p role="status">{t("agents.auditPlan.upgrade")}</p> : <p role="status">
+      {t(current ? "agents.auditPlan.observed" : "agents.auditPlan.olderObservation", {
+        at: formatDateTime(report?.checked_at ?? report?.reported_at, timeZone),
+      })}</p>}
+    {savedRevision !== undefined ? <p role="status">{t(current && agent.policy_revision === savedRevision
+      ? "agents.auditPlan.received" : "agents.auditPlan.pending", { revision: savedRevision })}</p> : null}
+    {settings.size ? <details>
+      <summary>{t("agents.auditPlan.availability")}</summary>
+      <dl>{[...settings.values()].map(item => <div key={item.name}><dt>{auditPlanLabel(item.name)}</dt><dd>{stateLabel(item)}</dd></div>)}</dl>
+    </details> : null}
+    <TaskObservations tasks={agent.audit_plan_tasks} current={current} timeZone={timeZone}/>
+
+    {canManage && !preview ? <form className="sli-ds-form" onSubmit={event => { event.preventDefault(); void run(false); }}>
+      <fieldset className="sli-agent-audit-tasks sli-ds-form__fields" disabled={disabled}>
+        <legend>{t("agents.auditPlan.tasks")}</legend>
+        <div className="sli-ds-form__grid" data-columns="2">{(options?.map(option => option.group) ?? groups).map(group =>
+          <div className="sli-agent-audit-task-option" key={group}>
+            <Checkbox checked={selected.includes(group)} onChange={event => {
+              setSelected(event.target.checked ? [...selected, group] : selected.filter(item => item !== group));
+              discard();
+            }}>{auditPlanLabel(group)}</Checkbox>
+            <details>
+              <summary aria-label={t("agents.auditWhy.forTask", { task: auditPlanLabel(group) })}>{t("agents.auditWhy.column")}</summary>
+              <AuditPurpose group={group}/>
+            </details>
+          </div>)}</div>
+        <p>{t("agents.auditPlan.additive")}</p>
+        <Checkbox checked={manageOs} onChange={event => { setManageOs(event.target.checked); discard(); }}>
+          {t("agents.auditPlan.manage_windows_audit")}
+        </Checkbox>
+        {manageOs && applicableFlags.length ? <fieldset className="sli-agent-audit-consents sli-ds-form__fields">
+          <legend>{t("agents.auditPlan.consents")}</legend>
+          <p>{t("agents.auditPlan.previousConsent")}</p>
+          {applicableFlags.map(key => <div key={key}>
+            <Checkbox aria-describedby={`${descriptionId}-${key}`} checked={changes[key] === true}
+              disabled={key === "audit_event_channels" && changes[key] === false} onChange={event => {
+              setChanges({ ...changes, [key]: event.target.checked ? true : undefined }); discard();
+            }}>{auditPlanLabel(key)}</Checkbox>
+            <p id={`${descriptionId}-${key}`}>{key === "audit_event_channels"
+              ? t("agents.auditWhy.manageChannels", { channels: windowsChannels.join(", ") }) : auditPlanLabel(`${key}_help`)}</p>
+          </div>)}
+          {approvedChannels.length ? <div>
+            <Checkbox aria-describedby={`${descriptionId}-revoke`} checked={changes.audit_event_channels === false}
+              disabled={changes.audit_event_channels === true} onChange={event => {
+                setChanges({ ...changes, audit_event_channels: event.target.checked ? false : undefined }); discard();
+              }}>{t("agents.auditWhy.revokeChannels")}</Checkbox>
+            <p id={`${descriptionId}-revoke`}>{t("agents.auditWhy.revokeChannelsHelp", { channels: approvedChannels.join(", ") })}</p>
+          </div> : null}
+        </fieldset> : null}
+      </fieldset>
+      <div className="sli-ds-form__actions"><Button type="submit" disabled={disabled || !selected.length}>
+        {t("agents.auditPlan.preview")}
+      </Button></div>
+    </form> : null}
+
+    {preview ? <section className="sli-agent-audit-preview" aria-label={t("agents.auditPlan.preview")}>
+      <div className="sli-agent-audit-preview__heading">
+        <div><h4 ref={previewHeading} tabIndex={-1}>{t("agents.auditPlan.preview")}</h4><p><AuditPlanGroups value={preview.input.groups}/></p></div>
+        <Button disabled={disabled} onClick={discard}>{t("agents.auditPlan.editPlan")}</Button>
+      </div>
+      <DataTable columns={columns} rows={previewChannels} rowKey={row => row.name}
+        caption={t("agents.auditPlan.eventIdsByChannel")} showFooter={false} stickyHeader={false}/>
+      <TaskObservations tasks={preview.plan.tasks} current={current} timeZone={timeZone}/>
+      {preview.plan.collection.allow_event_ids_before === null && preview.plan.collection.allow_event_ids_after !== null
+        ? <p>{t("agents.auditPlan.explicitIds")}</p> : null}
+      {preview.plan.windows.requested ? <>
+        <h4>{t("agents.auditPlan.windowsChanges")}</h4>
+        <p><AuditPlanGroups value={preview.plan.windows.audit_groups_after}/></p>
+        <ul>{preview.plan.windows.flags.filter(flag => flag.before !== flag.after).map(flag => <li key={flag.name}>
+          {auditPlanLabel(flag.name)} · {flagLabel(flag.before)} → {flagLabel(flag.after)}
+        </li>)}</ul>
+        {preview.plan.windows.requirements.length ? <details><summary>{t("agents.auditNeeded")}</summary>
+          <ul>{preview.plan.windows.requirements.map(item => <li key={item.name}>
+          {auditPlanLabel(item.name)} · {t(item.success && item.failure ? "agents.auditMask.both" : item.success ? "agents.auditMask.success" : "agents.auditMask.failure")}
+        </li>)}</ul></details> : null}
+        {preview.plan.windows.event_channels_before?.length || preview.plan.windows.event_channels_after?.length
+          ? <section aria-label={t("agents.auditPlan.windowsChannels")}>
+            <h5>{t("agents.auditPlan.windowsChannels")}</h5>
+            <p>{t("agents.auditPlan.before")} · {preview.plan.windows.event_channels_before?.join(", ") || t("table.noValue")}</p>
+            <p>{t("agents.auditPlan.after")} · {preview.plan.windows.event_channels_after?.join(", ") || t("table.noValue")}</p>
+          </section> : null}
+        <p>{t("agents.auditPlan.gpo")}</p>
+      </> : <p>{t("agents.auditPlan.collectionOnly")}</p>}
+      {stale ? <p role="alert">{t("agents.auditPlan.stale")}</p> : null}
+      {preview.plan.requires_agent_update && measured ? <p role="status">{t("agents.auditPlan.upgrade")}</p> : null}
+      {preview.plan.awaiting_current_report ? <p role="status">{t("agents.auditPlan.checkPending")}</p> : null}
+      {!preview.plan.can_apply && !preview.plan.requires_agent_update && !preview.plan.awaiting_current_report ? <p>{t("agents.auditPlan.noChanges")}</p> : null}
+      <div className="sli-ds-form__actions"><Button variant="primary" disabled={disabled || stale || !preview.plan.can_apply} onClick={() => void run(true)}>{t("agents.auditPlan.apply")}</Button></div>
+    </section> : null}
+    {error ? <p role="alert">{t(error)}</p> : null}
+  </section>;
+}

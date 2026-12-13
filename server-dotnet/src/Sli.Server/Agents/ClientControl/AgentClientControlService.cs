@@ -21,7 +21,7 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
     public static async Task LockUpdateWavesAsync(NpgsqlConnection db,NpgsqlTransaction tx,CancellationToken ct)
     { await using var command=new NpgsqlCommand("select pg_advisory_xact_lock(hashtext('sli_agent_update_waves'))",db,tx);await command.ExecuteNonQueryAsync(ct); }
     public async Task<JsonObject> CheckInAsync(NpgsqlConnection db,NpgsqlTransaction tx,AgentIdentity identity,CancellationToken ct,
-        DateTimeOffset? agentClock = null)
+        DateTimeOffset? agentClock = null, bool dcAuditClientV1 = false)
     {
         var agent=await ReadAsync(db,tx,identity.Id,ct);bool fileHook=true;
         await AgentPolicyAssignments.DisableUnavailableAsync(db,tx,agent,ct);
@@ -33,7 +33,16 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         // generation's hook inventory awaits M5; never silently assume its hooks.
         if(agent["file_audit"]?["request"] is JsonObject request && request.Count>0 && new PluginGenerationReader().Read("sli.file-audit").Generation is not null)
             throw new InvalidOperationException("agent_plugin_generation_unavailable");
-        var result=AgentClientPolicy.CheckIn(agent,fileHook);
+        bool previousAuditSupport = agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true;
+        if (previousAuditSupport != dcAuditClientV1)
+        {
+            await using var command = new NpgsqlCommand(dcAuditClientV1
+                ? "update sli_agents set rights_probe=jsonb_set(rights_probe,'{dc_audit_client_v1}','true'::jsonb) where id=@id"
+                : "update sli_agents set rights_probe=rights_probe-'dc_audit_client_v1' where id=@id", db, tx);
+            command.Parameters.AddWithValue("id", identity.Id);
+            await command.ExecuteNonQueryAsync(ct);
+        }
+        var result=AgentClientPolicy.CheckIn(agent,fileHook,dcAuditClientV1);
         result[AgentPolicy.ModuleReportingSupported] = true;
         if (agent["rights_probe"]?["windows_product_type"] is null) result["windows_product_type_required"] = true;
         if (agent["rights_probe"]?["windows_product_type"]?.ToString() is null or "WinNT") result["windows_product_requested"] = true;

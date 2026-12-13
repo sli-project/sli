@@ -1,0 +1,332 @@
+using System.Text.Json.Nodes;
+using Sli.Agent.Core;
+using Sli.Agent.Tests.Support;
+using Xunit;
+
+namespace Sli.Agent.Tests;
+
+public sealed class DcWindowsAuditTests : IDisposable
+{
+    private readonly string _directory = Helpers.TempDirectory();
+    private readonly AuditApi _api = new();
+    public void Dispose() => Directory.Delete(_directory, true);
+
+    private sealed class AuditApi : IWindowsAuditApi
+    {
+        public Dictionary<string,int> Masks { get; } = [];
+        public Dictionary<string,int?> Settings { get; } = new() { [DcAuditPlan.ScriptBlock] = null };
+        public List<string> Writes { get; } = [];
+        public List<string> Reads { get; } = [];
+        public string Owner { get; set; } = "ok";
+        public string Scope { get; set; } = "fixture";
+        public string DcSettingIdentity(string name) => Scope;
+        public bool IsSystem { get; set; } = true;
+        public bool IgnoreWrites { get; set; }
+        public string? Absent { get; set; }
+        public int? CommandLine { get; set; }
+        public string CommandLineOwnership() => Owner;
+        public string Ownership() => "ok";
+        public Dictionary<string,int> Query(IReadOnlyCollection<string> guids) =>
+            guids.ToDictionary(g => g, g => Masks.GetValueOrDefault(g));
+        public void Set(IReadOnlyDictionary<string,int> changes)
+        {
+            foreach (var pair in changes) Masks[pair.Key] = pair.Value;
+        }
+        public int? ReadDcSetting(string name)
+        {
+            Reads.Add(name);
+            return name == Absent ? throw new NotSupportedException() : Settings.GetValueOrDefault(name, 0);
+        }
+        public string DcSettingOwnership(string name) => Owner;
+        public void SetDcSetting(string name, int? expected, int? value)
+        {
+            Assert.Equal(expected, ReadDcSetting(name));
+            Writes.Add(name);
+            if (!IgnoreWrites) Settings[name] = value;
+        }
+    }
+
+    private JsonObject Run(CollectionControl control)
+    {
+        var manager = new WindowsAuditManager(_directory, new PhysicalDurableFiles(), _api);
+        var policy = new AgentPolicy(3, control, [], new JsonObject(), null, null);
+        return manager.Reconcile(policy, Helpers.Now)["windows_audit"]!.AsObject();
+    }
+
+    private static CollectionControl Profile(params string[] groups) => CollectionControl.Parse(new JsonObject {
+        ["manage_windows_audit"] = true, ["dc_audit_groups"] = new JsonArray(groups.Select(s => (JsonNode?)s).ToArray())
+    });
+
+    private static JsonNode Row(JsonObject report, string name) => report["dc_settings"]!.AsArray()
+        .Single(item => item!["name"]!.ToString() == name)!;
+
+    [Fact]
+    public void Legacy_management_keeps_exact_requirements_and_only_observes_new_settings()
+    {
+        var result = Run(CollectionControl.Parse(new JsonObject { ["manage_windows_audit"] = true }));
+        Assert.Equal("v1", result["dc_audit_support"]!.ToString());
+        Assert.False(result.ContainsKey("dc_audit_groups"));
+        Assert.Equal(DcAuditPlan.SettingNames.Length, result["dc_settings"]!.AsArray().Count);
+        Assert.Equal(WindowsAuditManager.Families["domain_controller"].Select(s => s.Guid).Order(), _api.Masks.Keys.Order());
+        Assert.Empty(_api.Writes);
+        Assert.Null(_api.CommandLine);
+    }
+
+    [Fact]
+    public void Every_group_has_matching_admitted_event_ids_and_deduplicated_masks()
+    {
+        var catalog = EventCatalog.Load();
+        foreach (var group in DcAuditPlan.Groups.Values)
+            Assert.All(group.EventIds, id => Assert.Contains(id, group.Channels.SelectMany(catalog.EventIds)));
+        var all = DcAuditPlan.Requirements(DcAuditPlan.Groups.Keys);
+        Assert.Equal(all.Length, all.DistinctBy(item => item.Guid).Count());
+        Assert.DoesNotContain(all, item => item == WindowsAuditManager.DomainRootRequirement);
+        Assert.Equal(3, all.Single(item => item.Name == "detailed_directory_service_replication").Mask);
+    }
+
+    [Theory]
+    [InlineData("logons", "kerberos_authentication_service", 3, "1,2,5", false)]
+    [InlineData("logons", "kerberos_service_ticket_operations", 1, "4", false)]
+    [InlineData("logons", "credential_validation", 3, "1,2", false)]
+    [InlineData("logons", "logon", 3, "1,2,3", false)]
+    [InlineData("accounts", "user_account_management", 1, "1", true)]
+    [InlineData("accounts", "security_group_management", 1, "6", false)]
+    [InlineData("accounts", "computer_account_management", 1, "", true)]
+    [InlineData("policy_changes", "audit_policy_change", 1, "8", false)]
+    [InlineData("scheduled_tasks", "other_object_access", 1, "10", false)]
+    [InlineData("directory_changes", "directory_service_changes", 1, "", true)]
+    public void Grouped_profile_preserves_dc_detection_dependencies(string group, string name, int minimum, string detections, bool changes)
+    {
+        var legacy = WindowsAuditManager.Families["domain_controller"].Single(item => item.Name == name);
+        var item = DcAuditPlan.Requirements([group]).Single(item => item.Name == name);
+        Assert.Equal(legacy.Guid, item.Guid);
+        Assert.Equal(minimum, item.Mask & minimum);
+        Assert.Equal(changes, item.DomainChanges);
+        Assert.Equal(detections, string.Join(",", item.Detections ?? []));
+        var report = Run(Profile(group));
+        var requirement = report["families"]!["domain_controller"]!["required"]!.AsArray()
+            .Single(row => row!["subcategory"]!.ToString() == name)!;
+        Assert.Equal(detections, string.Join(",", requirement["detections"]!.AsArray()));
+        Assert.Equal(item.Mask, _api.Masks[item.Guid]);
+    }
+
+    [Fact]
+    public void Explicit_profiles_never_inherit_legacy_root_consent_and_scope_new_settings_independently()
+    {
+        var profile = Profile("directory_changes","group_policy","powershell");
+        _api.Settings[DcAuditPlan.GpoChildren] = 1; // an existing creation audit
+        _api.Settings[DcAuditPlan.ReplicationRights] = 5; // two existing rights audits
+        _api.Settings[DcAuditPlan.ModuleLogging] = 8; // explicitly disabled
+        var initial = Run(profile);
+        Assert.Empty(_api.Writes);
+        Assert.DoesNotContain(initial["families"]!["domain_controller"]!["required"]!.AsArray(),
+            row => row!["subcategory"]!.ToString() == "domain_root_sacl");
+        var active = profile with { AuditGpoChildrenSacl = true, AuditReplicationRightsSacl = true, AuditPowershellModules = true };
+        var applied = Run(active);
+        Assert.Equal("applied", applied["management_state"]!.ToString());
+        Assert.Equal(3, _api.Settings[DcAuditPlan.GpoChildren]);
+        Assert.Equal(7, _api.Settings[DcAuditPlan.ReplicationRights]);
+        Assert.Equal(7, _api.Settings[DcAuditPlan.ModuleLogging]);
+        Assert.Null(_api.Settings[DcAuditPlan.ScriptBlock]);
+        var changed = Run(active with { AuditGpoChildrenSacl = false });
+        Assert.Equal(1, _api.Settings[DcAuditPlan.GpoChildren]);
+        Assert.Equal("restored", Row(changed,DcAuditPlan.GpoChildren)["state"]!.ToString());
+        Assert.Equal(7, _api.Settings[DcAuditPlan.ReplicationRights]);
+        Run(active with { ManageWindowsAudit = false });
+        Assert.Equal(5, _api.Settings[DcAuditPlan.ReplicationRights]);
+        Assert.Equal(8, _api.Settings[DcAuditPlan.ModuleLogging]);
+    }
+
+    [Fact]
+    public void A_changed_directory_identity_prevents_restoring_another_domains_settings()
+    {
+        var policy = Profile("directory_changes") with { AuditReplicationRightsSacl = true };
+        Run(policy);
+        _api.Scope = "replacement";
+        var result = Run(policy with { ManageWindowsAudit = false });
+        Assert.Equal("conflict", Row(result,DcAuditPlan.ReplicationRights)["state"]!.ToString());
+        Assert.Single(_api.Writes);
+    }
+
+    [Fact]
+    public void Kerberos_failures_use_4769_in_the_plan_but_legacy_4773_assignments_still_parse()
+    {
+        var login = DcAuditPlan.Groups["logons"];
+        Assert.Contains(4769, login.EventIds);
+        Assert.DoesNotContain(4773, login.EventIds);
+        Assert.Equal(3, login.Requirements.Single(r => r.Name == "kerberos_service_ticket_operations").Mask);
+        var legacy = new JsonObject { ["source_name"] = "fixture", ["connect_address"] = "fixture", ["allow_event_ids"] = new JsonArray(4773) };
+        Assert.Equal(4773, Assert.Single(AdDcConfig.Parse(legacy, EventCatalog.Load()).AllowEventIds!));
+    }
+
+    [Fact]
+    public void Applying_another_group_leaves_previous_masks_until_explicit_disable()
+    {
+        var profile = Profile("replication");
+        var id = Assert.Single(DcAuditPlan.Requirements(profile.DcAuditGroups!)).Guid;
+        _api.Masks[id] = 2;
+        Run(profile);
+        Assert.Equal(3, _api.Masks[id]);
+        Run(Profile("processes") with { AuditProcessCommandLine = true });
+        Assert.Equal(1, _api.CommandLine);
+        Assert.Equal(3, _api.Masks[id]);
+        Run(profile with { ManageWindowsAudit = false });
+        Assert.Equal(2, _api.Masks[id]);
+        Assert.Null(_api.CommandLine);
+        Assert.All(_api.Masks.Where(pair => pair.Key != id), pair => Assert.Equal(0, pair.Value));
+    }
+
+    [Fact]
+    public void Channels_and_script_logging_need_separate_approval_and_restore_the_original_values()
+    {
+        var control = CollectionControl.Parse(JsonNode.Parse("""
+            {"manage_windows_audit":true,"dc_audit_groups":["scheduled_tasks","powershell","dfsr"],
+             "audit_event_channels":true,"dc_audit_managed_event_channels":["Microsoft-Windows-TaskScheduler/Operational"]}
+            """));
+        Run(control);
+        Assert.Equal([DcAuditPlan.Scheduler], _api.Writes);
+        Run(control with { AuditPowershellScriptBlock = true });
+        Assert.Equal([DcAuditPlan.Scheduler, DcAuditPlan.ScriptBlock], _api.Writes);
+        var restored = Run(control with { ManageWindowsAudit = false });
+        Assert.Equal(0, _api.Settings[DcAuditPlan.Scheduler]);
+        Assert.Null(_api.Settings[DcAuditPlan.ScriptBlock]);
+        Assert.Equal("restored", Row(restored,DcAuditPlan.ScriptBlock)["state"]!.ToString());
+        Assert.DoesNotContain(DcCursor.DfsReplication, _api.Writes);
+        Assert.DoesNotContain(DcAuditPlan.PowerShell, _api.Writes);
+    }
+
+    private static CollectionControl ChannelProfile() => CollectionControl.Parse(JsonNode.Parse("""
+        {"manage_windows_audit":true,"dc_audit_groups":["scheduled_tasks","powershell","replication","dns","dfsr"],
+         "audit_event_channels":true,"dc_audit_managed_event_channels":["Microsoft-Windows-TaskScheduler/Operational",
+         "Microsoft-Windows-PowerShell/Operational","Directory Service","DNS Server","DFS Replication"]}
+        """));
+
+    [Fact]
+    public void Revoking_dc_restores_owned_settings_only_without_exposing_or_reapplying_the_profile()
+    {
+        var control = Profile("dns", "powershell", "directory_changes") with {
+            AuditEventChannels = true, DcAuditManagedEventChannels = [DcAuditPlan.DnsServer],
+            AuditPowershellScriptBlock = true, AuditPowershellModules = true,
+            AuditGpoChildrenSacl = true, AuditReplicationRightsSacl = true
+        };
+        _api.Settings[DcAuditPlan.ModuleLogging] = 1;
+        _api.Settings[DcAuditPlan.GpoChildren] = 2;
+        _api.Settings[DcAuditPlan.ReplicationRights] = 1;
+        Run(control);
+        Assert.Equal(5, _api.Writes.Count);
+        var owned = _api.Writes.Order().ToArray();
+        _api.Reads.Clear();
+        _api.Writes.Clear();
+        var manager = new WindowsAuditManager(_directory, new PhysicalDurableFiles(), _api);
+        var revoked = new AgentPolicy(4, control, [], null, null, null);
+        var report = manager.Reconcile(revoked, Helpers.Now)["windows_audit"]!.AsObject();
+        Assert.False(report.ContainsKey("dc_settings"));
+        Assert.False(report.ContainsKey("dc_audit_support"));
+        Assert.False(report["families"]!.AsObject().ContainsKey("domain_controller"));
+        Assert.Equal(owned, _api.Reads.Distinct().Order());
+        Assert.Equal(owned, _api.Writes.Order());
+        Assert.Equal(0, _api.Settings[DcAuditPlan.DnsServer]);
+        Assert.Null(_api.Settings[DcAuditPlan.ScriptBlock]);
+        Assert.Equal(1, _api.Settings[DcAuditPlan.ModuleLogging]);
+        Assert.Equal(2, _api.Settings[DcAuditPlan.GpoChildren]);
+        Assert.Equal(1, _api.Settings[DcAuditPlan.ReplicationRights]);
+        _api.Reads.Clear();
+        _api.Writes.Clear();
+        manager.Reconcile(revoked, Helpers.Now.AddMinutes(1));
+        Assert.Empty(_api.Reads);
+        Assert.Empty(_api.Writes);
+    }
+
+    [Fact]
+    public void Only_approved_disabled_channels_are_enabled_and_restored_across_restarts()
+    {
+        var control = ChannelProfile();
+        Assert.Equal(DcAuditPlan.MaxManagedChannels, control.DcAuditManagedEventChannels.Length);
+        _api.Settings[DcAuditPlan.DirectoryService] = 1;
+        Run(Profile("replication", "dns", "dfsr"));
+        Assert.Empty(_api.Writes);
+        var report = Run(control);
+        var changed = control.DcAuditManagedEventChannels.Except([DcAuditPlan.DirectoryService]).Order().ToArray();
+        Assert.Equal(changed, _api.Writes.Order());
+        Assert.All(control.DcAuditManagedEventChannels, name => Assert.True(Row(report, name)["enabled"]!.GetValue<bool>()));
+        Run(control);
+        Assert.Equal(changed.Length, _api.Writes.Count);
+        _api.Writes.Clear();
+        var restored = Run(control with { ManageWindowsAudit = false });
+        Assert.Equal(changed, _api.Writes.Order());
+        Assert.All(changed, name => {
+            Assert.Equal(0, _api.Settings[name]);
+            Assert.Equal("restored", Row(restored, name)["state"]!.ToString());
+        });
+        Assert.Equal(1, _api.Settings[DcAuditPlan.DirectoryService]);
+    }
+
+    [Theory]
+    [InlineData("replication", "Directory Service")]
+    [InlineData("dns", "DNS Server")]
+    [InlineData("dfsr", "DFS Replication")]
+    public void Missing_role_or_external_policy_blocks_activation_and_restore(string group, string channel)
+    {
+        var control = Profile(group) with { AuditEventChannels = true, DcAuditManagedEventChannels = [channel] };
+        _api.Absent = channel;
+        var absent = Run(control);
+        Assert.Equal("unavailable", Row(absent, channel)["state"]!.ToString());
+        Assert.Equal("blocked", absent["management_state"]!.ToString());
+        _api.Absent = null;
+        _api.Owner = "managed_by_gpo";
+        Assert.Equal("managed_by_gpo", Row(Run(control), channel)["state"]!.ToString());
+        Assert.Empty(_api.Writes);
+        _api.Owner = "ok";
+        Assert.Equal("ok", Row(Run(control), channel)["state"]!.ToString());
+        _api.Owner = "managed_by_gpo";
+        Assert.Equal("managed_by_gpo", Row(Run(control with { ManageWindowsAudit = false }), channel)["state"]!.ToString());
+        Assert.Equal([channel], _api.Writes);
+        Assert.Equal(1, _api.Settings[channel]);
+    }
+
+    [Theory]
+    [InlineData("managed_by_gpo",true,"managed_by_gpo")]
+    [InlineData("unknown",true,"unknown")]
+    [InlineData("ok",false,"access_denied")]
+    public void Unknown_ownership_and_missing_rights_block_changes(string owner, bool system, string expected)
+    {
+        _api.IsSystem = system;
+        _api.Owner = owner;
+        _api.Absent = DcCursor.DfsReplication;
+        var report = Run(Profile("powershell") with { AuditPowershellScriptBlock = true });
+        Assert.Equal(expected, Row(report,DcAuditPlan.ScriptBlock)["state"]!.ToString());
+        Assert.Equal("unavailable", Row(report,DcCursor.DfsReplication)["state"]!.ToString());
+        Assert.Empty(_api.Writes);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Ignored_writes_and_external_drift_do_not_trigger_forced_reapplication(bool ignored)
+    {
+        _api.IgnoreWrites = ignored;
+        var control = Profile("powershell") with { AuditPowershellScriptBlock = true };
+        Run(control);
+        if (!ignored) _api.Settings[DcAuditPlan.ScriptBlock] = 0;
+        var report = Run(control);
+        Assert.Equal("conflict", Row(report,DcAuditPlan.ScriptBlock)["state"]!.ToString());
+        Assert.Equal("blocked", report["management_state"]!.ToString());
+        Run(control with { ManageWindowsAudit = false });
+        Assert.Single(_api.Writes);
+    }
+
+    [Theory]
+    [InlineData("""{"dc_audit_groups":["powershell","powershell"]}""")]
+    [InlineData("""{"dc_audit_groups":["other"]}""")]
+    [InlineData("""{"dc_audit_groups":["processes"],"audit_powershell_script_block":true}""")]
+    [InlineData("""{"dc_audit_groups":["powershell"],"audit_event_channels":true}""")]
+    [InlineData("""{"dc_audit_groups":["dns"],"audit_event_channels":true,"dc_audit_managed_event_channels":["DNS Server/Analytical"]}""")]
+    [InlineData("""{"dc_audit_groups":["dns"],"audit_event_channels":true,"dc_audit_managed_event_channels":["DNS Server","DNS Server"]}""")]
+    [InlineData("""{"dc_audit_groups":["replication"],"audit_event_channels":true,"dc_audit_managed_event_channels":["DNS Server"]}""")]
+    [InlineData("""{"dc_audit_groups":["replication"],"audit_event_channels":true,"dc_audit_managed_event_channels":["Security"]}""")]
+    [InlineData("""{"dc_audit_groups":["processes"],"audit_event_channels":true,"dc_audit_managed_event_channels":["System"]}""")]
+    [InlineData("""{"dc_audit_groups":["processes"],"audit_event_channels":true,"dc_audit_managed_event_channels":["Microsoft-Windows-PowerShell/Operational"]}""")]
+    [InlineData("""{"dc_audit_groups":["powershell"],"audit_event_channels":true,"dc_audit_managed_event_channels":["unknown"]}""")]
+    public void Rejects_unknown_or_unapproved_settings(string json) =>
+        Assert.Throws<AgentException>(() => CollectionControl.Parse(JsonNode.Parse(json)));
+}

@@ -274,7 +274,8 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
     }
     internal static JsonObject CheckIn(JsonObject agent,JsonArray modules,long revision)
     {
-        var control=JsonNode.Parse(AgentPolicyStore.NormalizeCollectionPolicy(AgentControlJson.Element(agent["collection_policy"]!)).GetRawText())!.AsObject();
+        var effective = AgentDcAuditConsent.Effective(agent);
+        var control=JsonNode.Parse(AgentPolicyStore.NormalizeCollectionPolicy(AgentControlJson.Element(effective)).GetRawText())!.AsObject();
         if (!control["manage_windows_audit"]!.GetValue<bool>()) { control.Remove("manage_windows_audit");control.Remove("audit_process_command_line"); }
         var result=new JsonObject { ["agent_id"]=agent["id"]!.DeepClone(),["assigned_modules"]=modules.DeepClone(),["policy_revision"]=revision,
             ["rights_probe_request"]=agent["rights_probe"]?["pending"]?.DeepClone(),["collection_policy"]=control,

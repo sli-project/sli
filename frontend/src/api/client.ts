@@ -7,6 +7,7 @@ import type { SigmaLiveRulesResponse, SigmaValidationRequest, SigmaValidationRes
 import type { PluginSettings } from "./plugin-settings-types";
 import type { HomePeriod, ProblemsTrendData } from "./home-period";
 import type { SoftwareResultDto, SoftwareReviewDto } from "./workstation-software-types";
+import type { AgentAuditPlan, AgentAuditPlanInput, AgentAuditPlanOption, DcAuditSetting, DcAuditTaskObservation } from "./agent-audit-types";
 
 export type AgentEnrollmentToken = { id: string; token: string; host_id: string; expires_at: string };
 export type AdOperationCredential = { credential_id: string; domain_id: number; label: string; username: string;
@@ -32,12 +33,17 @@ export type AgentDeploymentDirectory = { domains?: Array<{ id: number; name: str
   computers?: Array<{ id: number; name: string }>; has_more?: boolean };
 export type AgentDeploymentRequest = AgentDeploymentBinding & { id: string };
 export type AgentUpdateWave = { id: string; version: string; status: "running" | "stopped" | "completed"; confirmed: number; errors: number };
-export type AgentCollectionPolicy = { state: "active" | "paused" | "drain"; interval_seconds: number; batch_size: number; rate_limit_per_minute: number; spool_max_bytes: number; manage_windows_audit?: boolean; audit_process_command_line?: boolean; manage_domain_root_sacl?: boolean };
+export type AgentCollectionPolicy = { state: "active" | "paused" | "drain"; interval_seconds: number; batch_size: number; rate_limit_per_minute: number; spool_max_bytes: number; manage_windows_audit?: boolean; audit_process_command_line?: boolean; manage_domain_root_sacl?: boolean;
+  dc_audit_groups?: string[]; dc_audit_managed_event_channels?: string[]; audit_event_channels?: boolean; audit_powershell_script_block?: boolean;
+  audit_powershell_modules?: boolean; audit_gpo_children_sacl?: boolean; audit_replication_rights_sacl?: boolean };
 export type AgentWindowsAudit = {
   policy_revision: number; reported_at: string; checked_at?: string;
   management_state: "disabled" | "applied" | "restored" | "blocked" | "unknown";
   command_line_enabled: boolean | null;
   powershell_logging?: { channel_enabled: boolean | null; script_block_logging_enabled: boolean | null };
+  dc_audit_support?: "v1";
+  dc_audit_groups?: string[];
+  dc_settings?: DcAuditSetting[];
   families: Partial<Record<"logons" | "processes" | "local_admins" | "protection" | "usb" | "domain_controller", {
     state: "ok" | "missing" | "managed_by_gpo" | "unknown";
     required: Array<{ subcategory: string; guid: string; success: boolean; failure: boolean; actual_success: boolean | null; actual_failure: boolean | null;
@@ -93,6 +99,8 @@ export type AgentItem = {
   policy_revision: number; applied_policy_revision: number;
   collection_policy?: AgentCollectionPolicy;
   windows_audit?: AgentWindowsAudit | Record<string, never>;
+  audit_plan_ready?: boolean;
+  audit_plan_tasks?: DcAuditTaskObservation[];
   applied_collection_state?: "unknown" | "active" | "paused";
   policy_audit?: AgentPolicyAuditEntry[];
   policy_audit_next_cursor?: string | null;
@@ -1247,6 +1255,7 @@ export type AgentCollectionHealth = {
     duplicate_agents?: number; identity_conflict?: boolean; password_domain_required?: boolean; agent_version?: string | null; replacement_version?: string | null;
     delivery_fallback?: { agent_id: string; last_packet_at: string; since: string | null; can_restore: boolean } | null;
     windows_audit?: AgentWindowsAudit | null;
+    audit_plan_issues?: Array<{ group: string; name: string; state: DcAuditSetting["state"] }> | null;
     eventlog_diagnostics?: AgentItem["eventlog_diagnostics"];
     collection_interval_seconds?: number;
     data_gaps?: Array<{ module_id?: string; channel?: string; from_utc: string; to_utc: string }>;
@@ -2323,10 +2332,14 @@ export const api = {
     requestMutation<{ status: "deleted" }>("/api/v1/ad-operation-credentials/delete", "POST", body),
   checkAdOperationCredential: (body: { credential_id: string; credential_revision: number }) =>
     requestMutation<{ write_enabled: false }>("/api/v1/ad-operation-credentials/check", "POST", body),
-  agents: (agentId?: string, after?: string) => request<{ items: AgentItem[]; rejected_enrollments?: AgentEnrollmentRejection[]; next_cursor?: string | null }>(
+  agents: (agentId?: string, after?: string) => request<{ items: AgentItem[]; rejected_enrollments?: AgentEnrollmentRejection[]; next_cursor?: string | null;
+    audit_plan_options?: AgentAuditPlanOption[] }>(
     `/api/v1/admin/agents${agentId ? `?agent_id=${encodeURIComponent(agentId)}` : after ? `?after=${encodeURIComponent(after)}` : ""}`),
   agentPolicyHistory: (agentId: string, before: string) => request<{ policy_audit: AgentPolicyAuditEntry[]; policy_audit_next_cursor: string | null }>(
     `/api/v1/admin/agents?agent_id=${encodeURIComponent(agentId)}&history_before=${encodeURIComponent(before)}`),
+  previewAgentAuditPlan: (body: AgentAuditPlanInput) => requestMutation<AgentAuditPlan>("/api/v1/admin/agents/audit-plan", "POST", body),
+  applyAgentAuditPlan: (body: AgentAuditPlanInput & { plan_sha256: string }) =>
+    requestMutation<{ policy_revision: number; status: "saved" }>("/api/v1/admin/agents/audit-plan/apply", "POST", body),
   agentSequenceRecovery: (agentId: string) => request<{ gaps: AgentSequenceGap[]; truncated: boolean; recovery_preview: AgentSequenceRecoveryPreview }>(`/api/v1/admin/agents/sequence-recovery?agent_id=${encodeURIComponent(agentId)}`),
   acceptAgentSequenceGap: (agentId: string, observationIds: string[], previewToken: string) => requestMutation<{ status: "authorized"; agent_id: string; observation_ids: string[]; preview_token: string }>("/api/v1/admin/agents/sequence-recovery", "POST", { agent_id: agentId, observation_ids: observationIds, preview_token: previewToken, confirm_loss: true }),
   refreshFileAuditCatalogs: () => requestMutation("/api/v1/admin/agents/file-audit/catalog", "POST", {}),

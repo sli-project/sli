@@ -959,6 +959,23 @@ it("shows unified compact dates and visible actions in first-run, agents and aud
 
   const checksTable = within(screen.getByRole("table", { name: t("systemStatus.auditChecks") }));
   expect(checksTable.getByRole("link", { name: t("systemStatus.auditEnable", { name: agent.name }) }).getAttribute("href"))
-    .toBe(`/app/agents?agent_id=${agent.id}`);
+    .toBe(`/app/agents?agent_id=${agent.id}&configure=audit`);
   expect(checksTable.getByText(expectedDate)).toBeTruthy();
+});
+
+it("links current plan shortfalls and legacy detector checks to the audit tab without exposing policy names", async () => {
+  const legacy = { guid: "synthetic-private-id", policy_name: "Private domain GPO", subcategory: "logon", state: "managed_by_gpo" as const,
+    success: false, failure: true, actual_success: false, actual_failure: false, detections: [1] };
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent,
+    windows_audit: { policy_revision: 1, reported_at: "2026-11-15T01:19:00Z", management_state: "blocked", command_line_enabled: null,
+      families: { domain_controller: { state: "missing", required: [legacy], non_security_channels: [] } } },
+    audit_plan_issues: [{ group: "dns", name: "DNS Server", state: "unavailable" }],
+  }]));
+  renderPage();
+  const table = within(await screen.findByRole("table", { name: t("systemStatus.auditChecks") }));
+  const issue = table.getByText(`${t("agents.auditPlan.dns")} · DNS Server · ${t("agents.auditPlan.unavailable")}`);
+  expect(openRow(issue).getByRole("link", { name: t("systemStatus.auditOpen", { name: agent.name }) }).getAttribute("href"))
+    .toBe(`/app/agents?agent_id=${agent.id}&configure=audit`);
+  expect(table.getAllByText(/1\. .*парол/iu)).toHaveLength(1);
+  expect(table.queryByText(/Private domain GPO|synthetic-private-id/)).toBeNull();
 });
