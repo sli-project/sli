@@ -5052,6 +5052,10 @@
         "hidden": true,
         "options": [
           {
+            "value": "current",
+            "label": "Активные"
+          },
+          {
             "value": "all",
             "label": "Все"
           },

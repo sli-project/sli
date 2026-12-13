@@ -64,7 +64,7 @@ const definition = {
 const queue = {
   contract_id: "sli.report-result.v2", report_key: "security.problems", state: "ok",
   items: [{ id: 12, title_text: "Security log cleared", severity: "critical", status: "new" }],
-  series: { queue_counts: { open: 1, all: 1, active: 0, resolved: 0, deferred: 0 } }, filtered_count: 1,
+  series: { queue_counts: { current: 1, open: 1, all: 1, active: 0, resolved: 0, deferred: 0 } }, filtered_count: 1,
 } as unknown as ReportResultDto;
 
 beforeEach(() => {
@@ -122,7 +122,8 @@ it("keeps both context links free of adjacent dash text", async () => {
   for (const [linkLabel, title] of [[t("home.adState"), t("home.weakSpots")], [t("home.domainChanges"), t("home.changes")]]) {
     const link = await screen.findByRole("link", { name: linkLabel });
     const heading = link.closest(".sli-ds-panel__head")!;
-    expect(heading.textContent).toBe(title + linkLabel);
+    expect(within(heading as HTMLElement).getByRole("heading", { name: title })).toBeTruthy();
+    expect(heading.textContent).not.toContain("—");
   }
 });
 
@@ -136,7 +137,7 @@ it("localizes known diagnostic results and preserves other observations", async 
   });
   show();
   const table = within(await screen.findByRole("table", { name: t("home.weakSpots") }));
-  for (const [name, observation] of [["Check 1", /^Сбой ·/], ["Check 2", /^Пройдено ·/], ["Check 3", /^1722 ·/]] as const) {
+  for (const [name, observation] of [["Check 1", /Сбой/], ["Check 2", /Пройдено/], ["Check 3", /1722/]] as const) {
     const row = within(table.getByRole("row", { name: new RegExp(name) }));
     expect(row.getByRole("cell", { name: observation })).toBeTruthy();
   }
@@ -162,15 +163,15 @@ it("remembers hidden charts across visits for the signed-in user", async () => {
 });
 
 it("shows historical problems and context tables when the open tab is empty", async () => {
-  vi.mocked(api.reportV2Data).mockResolvedValue({ ...queue, state: "empty", items: [], series: { queue_counts: { open: 0 } }, filtered_count: 0 });
+  vi.mocked(api.reportV2Data).mockResolvedValue({ ...queue, state: "empty", items: [], series: { queue_counts: { current: 0, open: 0 } }, filtered_count: 0 });
   vi.mocked(api.problemsTrend).mockResolvedValue({ ...trend, open_by_severity: { ...trend.open_by_severity, critical: 0 } });
   show();
   expect(await screen.findByText("No open problems")).toBeTruthy();
   expect(await screen.findByRole("button", { name: "Chart bar" })).toBeTruthy();
   expect(screen.queryByRole("table", { name: "Problems" })).toBeNull();
-  for (const [label, more, firstRow] of [[t("home.weakSpots"), "1 more →", "Check 1"], [t("home.changes"), "2 more →", "Change 1"]]) {
+  for (const [label, more, firstRow] of [[t("home.weakSpots"), "4 more deviations in AD health →", "Check 1"], [t("home.changes"), "4 more changes in Domain changes →", "Change 1"]]) {
     const table = await screen.findByRole("table", { name: label });
-    expect(within(table).getAllByRole("row")).toHaveLength(9);
+    expect(within(table).queryByText(label === t("home.weakSpots") ? /Check 6/ : /Change 7/)).toBeNull();
     expect(within(table).getByText(firstRow, { exact: false })).toBeTruthy();
     expect(screen.getByRole("link", { name: more })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: t("home.collapsePanel", { title: label }) }));
@@ -193,7 +194,7 @@ it("keeps since-last-login links and applies previous period independently of th
   expect(await screen.findByRole("link", { name: /2 closed/ })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Previous period" }));
   await waitFor(() => expect(vi.mocked(api.problemsTrend).mock.calls.at(-1)?.[0].get("to")).toBe("2026-11-21T02:00:00.000Z"));
-  expect(vi.mocked(api.reportV2Data).mock.calls.at(-1)?.[1].get("queue_view")).toBe("open");
+  expect(vi.mocked(api.reportV2Data).mock.calls.at(-1)?.[1].get("queue_view")).toBe("current");
 });
 
 it("formats TimeSpan durations, zero policy thresholds, and numeric policy counts in home context tables", async () => {
@@ -218,11 +219,33 @@ it("formats TimeSpan durations, zero policy thresholds, and numeric policy count
   });
   show();
   const weakSpots = within(await screen.findByRole("table", { name: t("home.weakSpots") }));
-  expect(weakSpots.getByText(/Отключено ·/)).toBeTruthy();
-  expect(weakSpots.getByText(/7 символов ·/)).toBeTruthy();
-  expect(weakSpots.getByText(/42 дня ·/)).toBeTruthy();
+  expect(weakSpots.getByText(/Отключено/)).toBeTruthy();
+  expect(weakSpots.getByText(/7 символов/)).toBeTruthy();
+  expect(weakSpots.getByText(/42 дня/)).toBeTruthy();
 
   const changes = within(screen.getByRole("table", { name: t("home.changes") }));
-  expect(changes.getByText(/42 дня → Не истекает/)).toBeTruthy();
-  expect(changes.getByText(/Отключено → 5 попыток/)).toBeTruthy();
+  expect(changes.getByRole("cell", { name: /42 дня → Не истекает/ })).toBeTruthy();
+  expect(changes.getByRole("cell", { name: /Отключено → 5 попыток/ })).toBeTruthy();
+});
+
+it("clears Home selections on tab changes and starts work on the visible selection only", async () => {
+  vi.mocked(shell.useEffectiveAccess).mockReturnValue({
+    subject: { type: "user", id: 17 }, capabilities: ["investigations.manage"], reports: [],
+  } as unknown as ReturnType<typeof shell.useEffectiveAccess>);
+  const decide = vi.spyOn(api, "decideProblems").mockResolvedValue({ status: "ok", changed: 1 });
+  const working = { id: 13, status: "active", title_text: "Changed permissions" };
+  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => ({
+    ...queue, items: params.get("queue_view") === "current" ? [...queue.items, working] : queue.items,
+    series: { queue_counts: { current: 2, open: 1, active: 1 } },
+  }));
+  show();
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Select all on page" }));
+  expect(screen.getByText("Selected:").textContent).toContain("2");
+  fireEvent.click(screen.getByRole("button", { name: "New 1" }));
+  await waitFor(() => expect(vi.mocked(api.reportV2Data).mock.calls.at(-1)?.[1].get("queue_view")).toBe("open"));
+  expect(screen.queryByText("Start work")).toBeNull();
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Select problem #12" }));
+  fireEvent.click(screen.getByText("Start work"));
+  fireEvent.click(await screen.findByRole("button", { name: "Save decision" }));
+  await waitFor(() => expect(decide).toHaveBeenCalledWith({ ids: [12], state: "active" }));
 });

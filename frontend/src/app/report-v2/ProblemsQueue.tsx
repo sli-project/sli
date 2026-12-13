@@ -26,7 +26,7 @@ const views = ["all", "open", "active", "deferred", "resolved"] as const;
 const pageSizes = [25, 50, 100, 200];
 const queuePath = "/report/security.problems";
 const states = ["new", "active", "deferred", "closed", "false_positive"] as const;
-type View = typeof views[number];
+type View = typeof homeViews[number];
 type State = typeof states[number];
 type Decision = Parameters<typeof api.decideProblems>[0];
 type RecordRow = Record<string, unknown>;
@@ -78,6 +78,80 @@ function queueValues(values: string[], total: number | null, visible = 2) {
   </span>;
 }
 
+const homeViews = ["current", "open", "active", "deferred", "resolved", "all"] as const;
+const optional = ["rule", "actor", "evidence", "duration", "state"] as const;
+type OptionalColumn = typeof optional[number];
+
+function useQueuePreferences(key: string) {
+  const initial = useMemo(() => {
+    try { return record(JSON.parse(localStorage.getItem(key) ?? "{}")); }
+    catch { return {}; }
+  }, [key]);
+  const [changed, setChanged] = useState<{ key: string; values: RecordRow }>();
+  const saved = changed?.key === key ? changed.values : initial;
+  const toggle = (field: OptionalColumn | "comfortable", value: boolean) => {
+    const next = { ...saved, [field]: value };
+    setChanged({ key, values: next });
+    try { localStorage.setItem(key, JSON.stringify(next)); } catch { /* Private browsing */ }
+  };
+  return { comfortable: saved.comfortable === true, visible: (field: OptionalColumn) => saved[field] !== false, toggle };
+}
+
+function QueueOptions({ comfortable, visible, toggle }: ReturnType<typeof useQueuePreferences>) {
+  const [open, setOpen] = useState(false);
+  const picker = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const dismiss = (event: Event) => {
+      if (event.target instanceof Node && !picker.current?.contains(event.target)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", dismiss);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss);
+    };
+  }, [open]);
+  return <>
+    <div data-density-switch>
+      <Button aria-pressed={!comfortable} onClick={() => toggle("comfortable", false)}>{t("problems.queue.compact")}</Button>
+      <Button aria-pressed={comfortable} onClick={() => toggle("comfortable", true)}>{t("problems.queue.comfortable")}</Button>
+    </div>
+    <div data-column-picker ref={picker} onKeyDown={(event) => {
+      if (event.key === "Escape" && open) { setOpen(false); picker.current?.querySelector("button")?.focus(); }
+    }}>
+      <Button aria-expanded={open} onClick={() => setOpen(!open)}>
+        <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+          <rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18M15 3v18"/>
+        </svg>{t("problems.queue.columns")}
+      </Button>
+      {open && <div role="group" aria-label={t("problems.queue.columns")}>
+        {optional.map((key) => <Checkbox key={key} checked={visible(key)}
+          onChange={(event) => toggle(key, event.target.checked)}>{t(`problems.queue.optional.${key}`)}</Checkbox>)}
+      </div>}
+    </div>
+  </>;
+}
+
+function duration(row: Problem) {
+  const s = Math.floor((Date.parse(row.last) - Date.parse(row.first)) / 1000);
+  if (!Number.isFinite(s) || s < 0) return EMPTY_VALUE;
+  const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;
+  const time = h >= 24 ? t("problems.queue.daysHours", { d: Math.floor(h / 24), h: h % 24 })
+    : h ? t("problems.queue.hoursMinutes", { h, m }) : m ? t("problems.queue.minutes", { m }) : t("problems.queue.seconds", { s });
+  return t("problems.queue.duration", { time });
+}
+
+function category(rule: string) {
+  switch (rule) {
+    case "semantic.qw.password-brute-force": return t("problems.queue.brute");
+    case "semantic.qw.password-spray": return t("problems.queue.spray");
+    case "semantic.qw.privileged-group-addition": return t("problems.queue.privilege");
+    case "semantic.qw.kerberoasting": return t("problems.queue.kerberos");
+    case "semantic.qw.audit-disabled":
+    case "semantic.qw.security-log-cleared": return t("problems.queue.audit");
+    default: return EMPTY_VALUE;
+  }
+}
+
 function problemRow(row: RecordRow, isMember = false) {
   const attack = record(row.queue_attack);
   const isAttack = Object.keys(attack).length > 0;
@@ -124,7 +198,7 @@ function problemRow(row: RecordRow, isMember = false) {
   const first = asText(row.first_seen_utc), last = asText(row.last_seen_utc);
   const cohort = row.problem_cohort;
   return {
-    id: Number(row.id), state: stateOf(asText(row.status)), severity: row.severity, title, cardTitle, guessGroup, isMember,
+    id: Number(row.id), state: stateOf(asText(row.status)), severity: row.severity, category: category(rule), title, cardTitle, guessGroup, isMember,
     objects: accounts.length ? accounts : entities.length ? entities : [entity].filter((value) => value && !technicalIdentity.test(value)),
     actors: sources.length ? sources : [sourceAddress].filter(Boolean),
     objectCount: accounts.length ? readableCount : null, addressCount, sourceCounts,
@@ -218,13 +292,14 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   const timeZone = exactReport && linkedZone && isValidTimeZone(linkedZone) ? linkedZone
     : preference === "browser" ? browserTimeZone() : preference;
   const openEntity = population === "open" ? route.get("entity_id") : null;
-  const view: View = activityBucket ? "open" : views.find((item) => item === route.get("queue_view"))
+  const tabs = startScreen ? homeViews : views;
+  const view: View = activityBucket ? "open" : tabs.find((item) => item === route.get("queue_view"))
     ?? (route.get("queue") === "in_work" || status === "active" || status === "review" ? "active"
       : route.get("risk") === "accepted" ? "deferred"
       : status === "closed" || status === "false_positive" ? "resolved"
       : status === "new" || status === "confirmed" || status === "repeated" || population === "attention" ? "open"
       : exactReport ? "all"
-      : ["id", "problem", "entity_id", "cohort", "created_from", "created_to"].some((key) => route.has(key)) ? "all" : "open");
+      : ["id", "problem", "entity_id", "cohort", "created_from", "created_to"].some((key) => route.has(key)) ? "all" : startScreen ? "current" : "open");
   const domain = route.get("domain_id") ?? route.get("domain")
     ?? (exactReport || route.get("scope") === "all" || (!router && !startScreen) ? "" : String(definition.default_domain_id ?? ""));
   const severity = route.get("severity") ?? "";
@@ -247,6 +322,8 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     ? { time_from: linkedFrom, time_to: linkedTo } : chosenPeriodFields;
   const fold = route.get("collapse") !== "off" && route.get("fold") !== "false";
   const [tableSettingsTarget, setTableSettingsTarget] = useState<HTMLDivElement | null>(null);
+  const groupsOnly = startScreen && fold && route.get("groups") === "1";
+  const preferences = useQueuePreferences(`sli.problems.layout.${access?.subject?.type}.${access?.subject?.id ?? access?.subject?.username}`);
   const size = pageSizes.find((size) => String(size) === route.get("limit")) ?? 50;
   const requestedPage = Number(route.get("page"));
   const startPage = Number.isSafeInteger(requestedPage) && requestedPage > 1 && requestedPage <= 2147483647 ? requestedPage : 1;
@@ -279,7 +356,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     setSelected(Number.isSafeInteger(id) && id > 0 ? id : null);
   }, [initialSearch]);
   const changeView = (next: string) => {
-    const chosen = views.find((item) => item === next);
+    const chosen = tabs.find((item) => item === next);
     if (!chosen || (chosen === view && !exactReport)) return;
     changeFilter("queue_view", chosen);
   };
@@ -516,7 +593,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   };
   const problemHref = (row: Problem) => (startScreen ? "/app/" : "/app" + queuePath) + "?" + detailSearch(row.id, row.isMember);
   const canExpand = (row: Problem) => fold && !row.isMember && Boolean(row.cohort) && row.occurrences > 1;
-  const openRow = (row: Problem, events = false) => canExpand(row)
+  const openRow = (row: Problem, events = false) => !groupsOnly && !(startScreen && events) && canExpand(row)
     ? setExpanded((current) => current === row.id ? null : row.id) : select(row.id, events, row.isMember);
   useEffect(() => {
     if (selected !== null) {
@@ -526,12 +603,27 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
       returnToProblem.current = null;
     }
   }, [selected, list.isLoading]);
+  const selectColumn: TableColumn<Problem> = { key: "select", label: "", width: "var(--sli-space-10)",
+    render: (row) => row.isMember && row.id === representative?.id ? null :
+      <Checkbox aria-label={t("problems.queue.selectNumber", { id: row.id })} checked={visibleChecked.includes(row.id)}
+        disabled={visibleChecked.length >= 200 && !visibleChecked.includes(row.id)}
+        onClick={(event) => event.stopPropagation()}
+        onChange={(event) => setChecked(event.target.checked ? [...visibleChecked, row.id] : visibleChecked.filter((id) => id !== row.id))}/> };
+  const evidenceColumn: TableColumn<Problem> = {
+    key: "evidence", align: "end", width: "11%", wrap: true,
+    label: t(rows.some((row) => row.isAttack) ? "problems.queue.evidenceOrAttempts" : "problems.queue.evidence"),
+    render: (row) => {
+      if (row.evidence === null) return EMPTY_VALUE;
+      const label = row.isAttack ? t("problems.queue.attemptTotal", { count: formatNumber(row.evidence) }) : eventQuantity(row.evidence);
+      return <button className="sli-ds-link" type="button" aria-label={label} title={label}
+        onClick={(event) => { event.stopPropagation(); openRow(row, true); }}>{formatNumber(row.evidence)}</button>;
+    },
+  };
   const columns: TableColumn<Problem>[] = [
-    ...(canManage ? [{ key: "select", label: "", width: "var(--sli-space-10)", render: (row: Problem) => row.isMember && row.id === representative?.id ? null : <Checkbox aria-label={t("problems.queue.selectNumber", { id: row.id })} checked={visibleChecked.includes(row.id)} disabled={visibleChecked.length >= 200 && !visibleChecked.includes(row.id)} onClick={(event) => event.stopPropagation()} onChange={(event) => setChecked(event.target.checked ? [...visibleChecked, row.id] : visibleChecked.filter((id) => id !== row.id))}/> }] : []),
+    ...(canManage ? [selectColumn] : []),
     { key: "severity", label: t("problems.queue.severity"), sortable: true, width: "calc(var(--sli-space-10) * 2 + var(--sli-space-6))", render: (row) => <SeverityBadge severity={row.severity}/> },
     { key: "title", label: t("problems.queue.title"), render: (row) => {
-      const detail = row.attack ? passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true })
-        : startScreen && row.description !== row.title ? row.description : "";
+      const detail = row.attack ? passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true }) : "";
       const grouped = canExpand(row);
       return <>
         {grouped ? <><Button variant="ghost" aria-expanded={expanded === row.id} aria-label={t(expanded === row.id ? "problems.queue.collapse" : "problems.queue.expand", { id: row.id })} onClick={(event) => { event.stopPropagation(); openRow(row); }}>{expanded === row.id ? "⌄" : "›"}</Button>
@@ -554,25 +646,91 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
     { key: "entities", label: t("problems.queue.object"), width: "11.5%", render: (row) => queueValues(row.objects, row.objectCount) },
     { key: "actor", label: t(rows.some((row) => row.isAttack) ? "problems.queue.sources" : "problems.queue.actor"), width: "calc(var(--sli-space-10) * 4)", render: (row) => queueValues(row.actors, row.addressCount, 1) },
     { key: "last_seen_utc", label: t("problems.queue.latest"), width: "11%", sortable: true, wrap: true, render: (row) => timeLabel(row.last, timeZone, true) },
-    { key: "evidence", align: "end", label: t(rows.some((row) => row.isAttack) ? "problems.queue.evidenceOrAttempts" : "problems.queue.evidence"), width: "11%", wrap: true, render: (row) => {
-      if (row.evidence === null) return EMPTY_VALUE;
-      const label = row.isAttack ? t("problems.queue.attemptTotal", { count: formatNumber(row.evidence) }) : eventQuantity(row.evidence);
-      return <button className="sli-ds-link" type="button" aria-label={label} title={label}
-        onClick={(event) => { event.stopPropagation(); openRow(row, true); }}>{formatNumber(row.evidence)}</button>;
-    } },
+    evidenceColumn,
     { key: "state", label: t("problems.queue.status"), width: "8%", render: (row) => stateName(row.state) },
     { key: "owner", label: t("problems.queue.owner"), width: "10.5%", value: (row) => row.assignee },
   ];
-  const availableColumns = columns.filter(({ key }) =>
+  const ids = [...new Set(visibleRows.map(({ id }) => id))];
+  const homeColumns: TableColumn<Problem>[] = !startScreen ? [] : [
+    ...(canManage ? [{ ...selectColumn, width: "34px", renderHeader: () =>
+      <Checkbox aria-label={t("problems.queue.allVisible")} checked={ids.length > 0 && visibleChecked.length === ids.length}
+        disabled={ids.length > 200} indeterminate={visibleChecked.length > 0 && visibleChecked.length < ids.length}
+        onChange={(event) => setChecked(event.target.checked ? ids : [])}/> }] : []),
+    { key: "severity", label: t("problems.queue.severity"), sortable: true, width: "124px",
+      render: (row) => <SeverityBadge severity={row.severity} label={row.severity === "critical" ? t("problems.queue.critical") : undefined}/> },
+    { key: "last_seen_utc", label: t("problems.queue.latest"), sortable: true, width: "124px", render: (row) =>
+      <div data-queue-time title={timeLabel(row.last, timeZone)}>
+        <span>{formatDateTime(row.last, timeZone, { withYear: false })}</span>
+        {preferences.visible("duration") && <small>{duration(row)}</small>}
+      </div> },
+    { key: "entities", label: t("problems.queue.object"), width: "190px", render: (row) => row.objects.length
+      ? <button className="sli-ds-link" type="button" title={row.objects.join(", ")} onClick={(event) => {
+        event.stopPropagation();
+        changeFilter("q", search === row.objects[0] ? "" : row.objects[0]);
+      }}>{queueValues(row.objects, row.objectCount, 1)}</button> : EMPTY_VALUE },
+    { key: "title", label: t("problems.queue.fact"), render: (row) => {
+      const fact = row.description && row.description !== row.title ? row.description
+        : row.attack ? passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true }) : "";
+      return <div data-queue-problem>
+        <div>
+          <a data-problem-link={row.id} title={row.title} href={problemHref(row)} onClick={(event) => {
+            event.stopPropagation();
+            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+            event.preventDefault(); select(row.id, false, row.isMember);
+          }}>{row.title}</a>
+          {canExpand(row) && <button type="button" aria-expanded={expanded === row.id}
+            aria-label={t(expanded === row.id ? "problems.queue.collapse" : "problems.queue.expand", { id: row.id })}
+            onClick={(event) => { event.stopPropagation(); setExpanded(expanded === row.id ? null : row.id); }}>×{formatNumber(row.occurrences)}</button>}
+        </div>
+        <span title={fact}>{fact || EMPTY_VALUE}</span>
+      </div>;
+    } },
+    { key: "rule", label: t("problems.queue.category"), width: "162px", render: (row) => <small>{row.category}</small> },
+    { key: "actor", label: t("problems.queue.sources"), width: "176px", render: (row) => queueValues(row.actors, row.addressCount, 1) },
+    { ...evidenceColumn, label: t("problems.queue.attempts"), width: "94px" },
+    { key: "state", label: t("problems.queue.status"), width: "104px", render: (row) => <span data-queue-state={row.state}>{stateName(row.state)}</span> },
+  ];
+  const offset = (startPage + cursors.length - 1) * size;
+  const availableColumns = startScreen ? homeColumns.filter(({ key }) => !optional.some((field) => field === key && !preferences.visible(field))) : columns.filter(({ key }) =>
     (key !== "owner" || showAssignment) && (key !== "evidence" || rows.some((row) => row.evidence !== null)));
   const count = incomplete ? null : result?.filtered_count;
   const totalPages = typeof count === "number" ? Math.max(1, Math.ceil(count / size)) : null;
   const viewFilters = <FilterChips label={t("problems.queue.views")} value={view}
-    items={views.map((item) => ({ key: item, label: t(`problems.queue.view.${item}`),
-      count: asCount(counts[item]) === null ? undefined : formatNumber(Number(counts[item])) }))}
+    items={tabs.map((item) => ({ key: item, label: startScreen && item === "open" ? t("problems.queue.newTab") : t(`problems.queue.view.${item}`),
+      count: asCount(counts[item]) === null ? startScreen ? EMPTY_VALUE : undefined : formatNumber(Number(counts[item])) }))}
     onChange={changeView}/>;
-  const controls = !denied ? <>
-    {startScreen && viewFilters}
+  const homeControls = startScreen && <div data-queue-tools>
+    {viewFilters}
+    {severity && <FilterChip onClick={() => changeFilter("severity", "")}>{severityOptions.includes(severity as typeof severityOptions[number])
+      ? t(`shell.severity.${severity as typeof severityOptions[number]}`) : EMPTY_VALUE} ×</FilterChip>}
+    {owner && <FilterChip onClick={() => changeFilter("queue_assignee", "")}>{owner === "-" ? t("security.problems.assignee.unassigned") : owner} ×</FilterChip>}
+    <form onSubmit={(event) => { event.preventDefault(); changeFilter("q", draft.trim()); }}>
+      <div data-queue-search>
+        <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+          <circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/>
+        </svg>
+        <input aria-label={t("problems.queue.lookup")} type="search" maxLength={256} placeholder={t("problems.queue.lookup")}
+          value={draft} onChange={(event) => { setDraft(event.target.value); if (!event.target.value) changeFilter("q", ""); }}/>
+      </div>
+      <Checkbox checked={fold} onChange={(event) => {
+        route.delete("fold"); route.delete("groups");
+        changeFilter("collapse", event.target.checked ? "" : "off");
+      }}>{t("problems.queue.fold")}</Checkbox>
+      <Button aria-pressed={groupsOnly} onClick={() => {
+        route.delete("fold"); route.delete("collapse");
+        changeFilter("groups", groupsOnly ? "" : "1");
+      }}>{t("problems.queue.groupUnit")}</Button>
+      <QueueOptions {...preferences}/>
+    </form>
+  </div>;
+  const bulk = startScreen && visibleChecked.length > 0 && <div data-queue-bulk role="group" aria-label={t("problems.queue.bulk")}>
+    <span>{t("problems.queue.selection")} <strong>{visibleChecked.length}</strong></span>
+    <Button onClick={() => decide("state", visibleChecked, "active")}>{t("problems.queue.work")}</Button>
+    <Button onClick={() => decide("defer", visibleChecked)}>{t("problems.queue.snooze")}</Button>
+    <Button variant="primary" onClick={() => decide("state", visibleChecked, "closed")}>{t("problems.queue.resolve")}</Button>
+    <Button variant="ghost" onClick={() => setChecked([])}>{t("problems.queue.clear")}</Button>
+  </div>;
+  const controls = !denied ? startScreen ? <div data-home-toolbar>{homeControls}{bulk}</div> : <>
     <form className="sli-ds-list-filters sli-ds-list-toolbar" onSubmit={(event) => { event.preventDefault(); changeFilter("q", draft.trim()); }}>
       {definition.params.some(({ key }) => key === "q") ? <input aria-label={t("problems.queue.search")} type="search" maxLength={256} placeholder={t("problems.queue.search")} value={draft} onChange={(event) => { setDraft(event.target.value); if (!event.target.value) { changeFilter("q", ""); } }}/> : null}
       <Select label={t("problems.queue.severity")} value={severity} onChange={(value) => changeFilter("severity", value)}
@@ -583,7 +741,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
             ...assignees.map((name) => ({ value: name, label: name }))]}/>
       </div> : null}
 
-      {!startScreen && viewFilters}
+      {viewFilters}
       <Checkbox checked={fold} onChange={(event) => {
         const next = event.target.checked;
         route.delete("fold");
@@ -609,7 +767,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
   const footer = <Pager pageSize={{ value: size, options: pageSizes, onChange: (value) => {
     changeFilter("limit", String(value));
   } }}
-    label={t("table.page", { page: startPage + cursors.length, total: totalPages ?? EMPTY_VALUE })} busy={list.isFetching}
+    label={startScreen ? t("problems.queue.range", { from: rows.length ? offset + 1 : 0, to: rows.length ? offset + rows.length : 0, total: count == null ? EMPTY_VALUE : formatNumber(count) }) : t("table.page", { page: startPage + cursors.length, total: totalPages ?? EMPTY_VALUE })} busy={list.isFetching}
     onPrevious={cursors.length ? () => { setExpanded(null); setChecked([]); select(null); setPage({ key: base, cursors: cursors.slice(0, -1) }); }
       : startPage > 1 ? () => {
         if (startPage > 2) route.set("page", String(startPage - 1));
@@ -647,8 +805,8 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
 
   const context = home.context.data;
   const title = startScreen ? t("shell.nav.problems") : definition.title;
-  const noOpen = startScreen && view === "open" && !exactReport && !search && !owner && !severity && !historicalLink && rows.length === 0
-    && !incomplete && (trend.data ? trendSeverities.every((key) => trend.data!.open_by_severity[key] === 0) : asCount(counts.open) === 0);
+  const noOpen = startScreen && (view === "open" || view === "current" && count === 0) && !exactReport && !search && !owner && !severity && !historicalLink && rows.length === 0
+    && !incomplete && (view === "current" || (trend.data ? trendSeverities.every((key) => trend.data!.open_by_severity[key] === 0) : asCount(counts.open) === 0));
   const changePeriod = (value: PeriodValue) => {
     if (value.preset === "custom" && (!value.from || !value.to)) return;
     clearBucket();
@@ -695,14 +853,15 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
             { withYear: false, withTime: trend.data?.bucket === "hour" })} ×</FilterChip></div>}
       </>}
       tabs={controls}>
+      <div data-home-list={startScreen || undefined} data-comfortable={startScreen && preferences.comfortable || undefined} className={startScreen ? undefined : "sli-ds-report__views"}>
       {startScreen && rows.length === 0 ? <>
         <p role="status">{t(noOpen ? "problems.queue.noOpen" : incomplete ? "reports.states.not_collected.title" : "problems.queue.empty")}</p>
         {startPage > 1 ? footer : null}
       </> : <>
       <div ref={queueTable} data-problems-queue-table><DataTable caption={title}
-        columns={availableColumns.map((column) => ({ ...column, hiddenByDefault: ["select", "title"].includes(column.key) ? undefined : false }))}
-        rows={visibleRows} rowKey={(row) => row.isMember ? `member-${row.id}` : String(row.id)} preferenceKey={definition.key} columnsControlTarget={tableSettingsTarget}
-        settingsLabel={t("problems.queue.tableSettings")} density="compact" densityOptions={["compact", "standard"]}
+        showEmptyColumns={startScreen} columns={startScreen ? availableColumns : availableColumns.map((column) => ({ ...column, hiddenByDefault: ["select", "title"].includes(column.key) ? undefined : false }))}
+        rows={visibleRows} rowKey={(row) => row.isMember ? `member-${row.id}` : String(row.id)} preferenceKey={startScreen ? undefined : definition.key} columnsControlTarget={tableSettingsTarget}
+        settingsLabel={t("problems.queue.tableSettings")} density="compact" densityOptions={startScreen ? undefined : ["compact", "standard"]}
         onRowClick={openRow} selectedKey={selected === null ? null : String(selected)} showFooter={false}
         sort={sort} onSort={(field) => {
           setSort((current) => ({ field, direction: current.field === field && current.direction === "desc" ? "asc" : "desc" }));
@@ -719,6 +878,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen = false }
       {firstAdSource ? <FirstAdSource/>
         : rows.length === 0 ? <p role="status">{incomplete ? EMPTY_VALUE : t("problems.queue.empty")}</p> : null}
       {footer}</>}
+      </div>
       {startScreen && (context || home.context.isError) && <HomeContextTables zone={timeZone}
         data={context ?? { weak_spots: null, changes: null }} fetching={home.context.isFetching} retry={home.refresh}/>}
     </ReportLayout>;
