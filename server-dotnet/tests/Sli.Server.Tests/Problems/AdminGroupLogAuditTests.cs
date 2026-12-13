@@ -26,7 +26,7 @@ public sealed class AdminGroupLogAuditTests
         ["CategoryId"] = "%%8273", ["SubcategoryGuid"] = "{0cce9215-69ae-11d9-bed3-505054503030}", ["AuditPolicyChanges"] = "%%8448 %%8450",
         ["Channel"] = "Security" }) {
             Channel=id==104?"System":"Security", Provider=id is 104 or 1102?"Microsoft-Windows-Eventlog":"Microsoft-Windows-Security-Auditing" };
-    static DetectionRow ShortEvent(DetectionRow row)
+    static DetectionRow ShortEvent(DetectionRow row, string? additionalChannel = null)
     {
         bool membership = row.EventId is 4728 or 4732 or 4756;
         var native = DetectionTests.Native(row, membership);
@@ -37,7 +37,8 @@ public sealed class AdminGroupLogAuditTests
         if (row.EventId is 104 or 1102) {
             XNamespace eventlog = "http://manifests.microsoft.com/win/2004/08/windows/eventlog";
             root.Element(ns + "EventData")!.ReplaceWith(new XElement(ns + "UserData", new XElement(eventlog + "LogFileCleared",
-                row.Fields!.Select(field => new XElement(eventlog + field.Key, field.Value!.ToString())))));
+                row.Fields!.Select(field => new XElement(eventlog + field.Key, field.Value!.ToString())),
+                additionalChannel is null ? null : new XElement(eventlog + "Channel", additionalChannel))));
         }
         var input = EventXml.Parse(root.ToString(), row.Host, row.Host, row.Channel);
         var compact = Assert.IsType<ShortEventRow>(ShortEventRow.Create(long.Parse(row.Ref.NativeId), 1, input, Direct4624Projection.Create(input), 1));
@@ -126,15 +127,37 @@ public sealed class AdminGroupLogAuditTests
     }
 
     [Theory]
-    [InlineData("System")]
-    [InlineData("Application")]
-    [InlineData(null)]
-    public void System_event_104_needs_the_cleared_log_to_be_security(string? log)
+    [InlineData("Security", "qw.security-log-cleared")]
+    [InlineData("security", "qw.security-log-cleared")]
+    [InlineData("System", "qw.dc-log-cleared")]
+    [InlineData("Application", "qw.dc-log-cleared")]
+    [InlineData("Microsoft-Windows-PowerShell/Operational", "qw.dc-log-cleared")]
+    public void System_event_104_selects_exactly_one_rule_for_the_cleared_log(string log, string expectedRule)
+    {
+        var row = Event(104);
+        row.Fields!["Channel"] = log;
+        var compact = ShortEvent(row);
+        Assert.Equal(log, compact.Get("Channel"));
+        var signal = Assert.Single(Detect(compact));
+        Assert.Equal(expectedRule, signal["rule_id"]!.ToString());
+        Assert.Equal("high", signal["effective_severity"]!.ToString());
+        Assert.Equal(row.Ref.NativeId, Assert.Single(signal["evidence_refs"]!.AsArray())!["native_id"]!.ToString());
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("", null)]
+    [InlineData("   ", null)]
+    [InlineData("-", null)]
+    [InlineData("Security", "System")]
+    [InlineData("Application", "Security")]
+    [InlineData("System", "System")]
+    public void System_event_104_does_not_guess_a_missing_or_ambiguous_log(string? log, string? additionalChannel)
     {
         var row = Event(104);
         if (log is null) row.Fields!.Remove("Channel");
         else row.Fields!["Channel"] = log;
-        Assert.Empty(Detect(ShortEvent(row)));
+        Assert.Empty(Detect(ShortEvent(row, additionalChannel)));
     }
 
     [Fact]

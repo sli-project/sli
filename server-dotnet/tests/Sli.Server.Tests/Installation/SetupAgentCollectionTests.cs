@@ -10,6 +10,46 @@ namespace Sli.Server.Tests.InstallationSetup;
 public sealed class SetupAgentCollectionTests
 {
     [Fact]
+    public void Explicit_dc_channels_get_independent_stream_checks_without_changing_legacy_defaults()
+    {
+        var now = DateTimeOffset.Parse(Stamp);
+        var agents = Agents();
+        var agent = agents[0]!;
+        agent["created_at"] = now.AddHours(-1).ToString("O");
+        agent["last_seen"] = Stamp;
+        var config = agent["assigned_modules"]![0]!["config"]!.AsObject();
+        string[] baseline = ["Security", "System", "Directory Service"];
+        string[] additional = ["Microsoft-Windows-PowerShell/Operational", "Microsoft-Windows-TaskScheduler/Operational", "DNS Server"];
+        string[] channels = [.. baseline, .. additional];
+        string[] Requested() => SetupCollectionHealth.Requested(agents).Select(row => T(row!["channel"])).ToArray();
+        config.Remove("channels");
+        Assert.Equal(baseline, Requested());
+        config["channels"] = new JsonObject { ["System"] = false };
+        Assert.Equal(new[] { "Security", "Directory Service" }, Requested());
+
+        var enabled = new JsonObject(channels.Select(channel => KeyValuePair.Create(channel, (JsonNode?)JsonValue.Create(true))));
+        config["channels"] = enabled;
+        Assert.Equal(channels, Requested());
+        var streams = new JsonArray(channels.Select(channel => (JsonNode?)new JsonObject {
+            ["agent_id"] = "agent-1", ["module_id"] = Dc, ["revision"] = "1", ["channel"] = channel,
+            ["last_packet_at"] = Stamp, ["last_import_at"] = Stamp,
+        }).ToArray());
+        JsonNode Source() => Assert.Single(SetupCollectionHealth.View(agents, streams, now)["items"]!.AsArray())!;
+        Assert.Equal("current", T(Source()["state"]));
+
+        streams.RemoveAt(streams.Count - 1);
+        var missing = Source();
+        Assert.Equal("error", T(missing["state"]));
+        var missingCheck = missing["modules"]![0]!["channels"]!.AsArray().Single(channel => T(channel!["state"]) == "error");
+        Assert.Equal("DNS Server", T(missingCheck!["channel"]));
+        Assert.Equal("packet_missing", T(missingCheck["failure_reason"]));
+
+        enabled["DNS Server"] = false;
+        Assert.Equal(channels[..^1], Requested());
+        Assert.Equal("current", T(Source()["state"]));
+    }
+
+    [Fact]
     public void Setup_reports_the_newest_receipt_and_retains_gaps_of_at_least_five_minutes()
     {
         var now = DateTimeOffset.Parse(Stamp);

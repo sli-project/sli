@@ -59,7 +59,9 @@ public static class SetupCollectionHealth
         if (module == "sli.windows.ad-dc")
         {
             var configured = config["channels"] as JsonObject;
-            return AdDcConfig.PolicyChannels(configured).Where(channel => configured?[channel] is null || B(configured[channel])).ToArray();
+            // An implicit or partial legacy assignment only defaulted the first three channels on.
+            return AdDcConfig.PolicyChannels(configured).Where((channel, index) => B(configured?[channel])
+                || index < DcCursor.LegacyChannelCount && configured?[channel] is null).ToArray();
         }
         if (module is "sli.vpn-nps" or "sli.radius-accounting")
         {

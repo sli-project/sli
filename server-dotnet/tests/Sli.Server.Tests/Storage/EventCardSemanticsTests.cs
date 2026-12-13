@@ -1,4 +1,6 @@
+using System.Text;
 using System.Text.Json.Nodes;
+using Sli.Server.Storage.Direct;
 using Sli.Server.Storage.EventReports;
 using Xunit;
 
@@ -39,6 +41,42 @@ public sealed class EventCardSemanticsTests
         var error=await Assert.ThrowsAsync<InvalidOperationException>(()=>nextRequest.CardAsync(row,TestContext.Current.CancellationToken));
         Assert.Equal("source_normalizer_bundle_unsupported",error.Message);
     }
+    [Theory]
+    [InlineData(ReviewedEventCatalogs.SourceName)]
+    [InlineData(ReviewedEventCatalogs.RadiusName)]
+    public async Task Import_and_bundle_readers_agree_on_exact_LF_and_CRLF_catalogs(string name)
+    {
+        using var fixture = new BundleFixture();
+        string path = Path.Combine(fixture.Root, "config", name);
+        string lf = File.ReadAllText(path).Replace("\r\n", "\n", StringComparison.Ordinal);
+        int first = lf.IndexOf('\n');
+        Assert.True(first >= 0);
+        string crlf = lf.Replace("\n", "\r\n", StringComparison.Ordinal);
+        void RequireImport()
+        {
+            if (name == ReviewedEventCatalogs.RadiusName)
+                Direct4624Catalog.RequireRadiusCatalog(Path.Combine(fixture.Root, "config", ReviewedEventCatalogs.SourceName));
+            else Direct4624Catalog.RequireSourceCatalog(path);
+        }
+        Task<IReadOnlyList<int>> RequireBundle() => new KnownBundleNormalizer(fixture.Root, null, null).ResolveAsync(new JsonObject
+        {
+            ["channel"] = "Security", ["provider_name"] = "Microsoft-Windows-Security-Auditing", ["event_id"] = 4625,
+        }, TestContext.Current.CancellationToken);
+
+        foreach (string valid in new[] { lf, crlf })
+        {
+            File.WriteAllText(path, valid);
+            RequireImport();
+            await RequireBundle();
+        }
+        foreach (string invalid in new[] { lf.Insert(first, "\r"), lf.Replace('\n', '\r'), "\uFEFF" + crlf, crlf + " " })
+        {
+            File.WriteAllText(path, invalid, new UTF8Encoding(false));
+            Assert.Equal("storage_v2_catalog_generation_pending", Assert.Throws<InvalidOperationException>(RequireImport).Message);
+            Assert.Equal("source_normalizer_bundle_unsupported", (await Assert.ThrowsAsync<InvalidOperationException>(RequireBundle)).Message);
+        }
+    }
+
     sealed class BundleFixture : IDisposable
     {
         internal string Root {get;}=Path.Combine(Path.GetTempPath(),"sli-bundle-"+Guid.NewGuid().ToString("N"));
