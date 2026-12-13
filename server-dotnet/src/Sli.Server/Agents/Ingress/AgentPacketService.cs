@@ -61,8 +61,13 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
                 ? await AgentPolicyAssignments.FilePermissionsAllowedAsync(connection,transaction,
                     identity.Id,envelope.PolicyRevision,true,ct)
                 : await AgentPolicyAssignments.ModuleEnabledAsync(connection,transaction,envelope.ModuleId,ct);
-            if (fileActivity && !enabled)
+            if (filePermissions && !enabled)
+            {
+                // Check current opt-in separately. Neither a stale revision nor a pending apply authorizes intake.
                 fileRevisionMismatch=await AgentPolicyAssignments.FilePermissionsAllowedAsync(connection,transaction,identity.Id,null,true,ct);
+                if (!fileRevisionMismatch && await AgentPolicyAssignments.FilePermissionsAllowedAsync(connection,transaction,identity.Id,null,false,ct))
+                    return FileReject(Receipt.FileAuditActivityUnavailable,status:"retry_later");
+            }
             if (envelope.ModuleId==WorkstationsModule.ModuleId && await WorkstationJournalAdmission.AvailableAsync(connection,transaction,ct))
             {
                 if(envelope.Channel=="workstations")
@@ -86,7 +91,7 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
         if (existing is not null)
         {
             if (existing.Value.Hash != Packets.Digest(envelope.ToJson())) return Reject("agent_sequence_conflict");
-            if (fileRevisionMismatch) return FileReject(Receipt.FileAuditRevisionMismatch);
+            if (fileRevisionMismatch) return FileReject(Receipt.FileAuditRevisionMismatch,status:"retry_later");
             if (invalidFileFormat) return FileReject(Receipt.FileAuditInvalidFormat);
             if (nativeActivity && !fileActivity)
                 return FileReject(Receipt.FileAuditActivityUnavailable,status:"retry_later");
@@ -234,7 +239,7 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
                 if (!AgentFileAuditValidator.MatchesHost(envelope,host))
                     throw new ProtocolException(Receipt.FileAuditInvalid,Receipt.FileAuditHostMismatch);
                 if (fileRevisionMismatch)
-                    throw new ProtocolException(Receipt.FileAuditInvalid,Receipt.FileAuditRevisionMismatch);
+                    return FileReject(Receipt.FileAuditRevisionMismatch,status:"retry_later");
                 var assignment=await AgentPolicyAssignments.ResolveAsync(connection,transaction,state.Assignments,identity.Id,envelope.ModuleId,envelope.PolicyRevision,ct)
                     ?? throw new ProtocolException(Receipt.FileAuditInvalid,Receipt.FileAuditRevisionMismatch);
                 var policy=AgentFileAuditPolicy.Parse(assignment["config"] as JsonObject ?? new JsonObject());

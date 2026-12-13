@@ -215,7 +215,7 @@ public class FileAuditConsumerDatabaseTests
             await tx.CommitAsync(ct);
         }
 
-        SignedPacket Packet(int sequence, int before, int after, DateTimeOffset observed, string continuity = "not_proven")
+        SignedPacket Packet(int sequence, int before, int after, DateTimeOffset observed, string continuity = "not_proven", string revision = "2")
         {
             Cursor Bookmark(int record) => new("bookmark", new JsonObject
             {
@@ -238,13 +238,13 @@ public class FileAuditConsumerDatabaseTests
                 records.Add(new PacketRecord("event_xml", record, EventXml.Parse(xml, source, "localhost", "Security")));
                 kinds[record.ToString(System.Globalization.CultureInfo.InvariantCulture)] = "file";
             }
-            var context = new JsonObject { ["policy_revision"] = "2", ["filtered_count"] = 0, ["lost_count"] = 0, ["read_error"] = null };
+            var context = new JsonObject { ["policy_revision"] = revision, ["filtered_count"] = 0, ["lost_count"] = 0, ["read_error"] = null };
             if (kinds.Count > 0) context["object_kinds"] = kinds;
             var body = CollectionPacket.Make(source, "Security", generation,
                 new JsonObject { ["after_record_id"] = before, ["last_record_id"] = after },
                 records, "not_proven", context, observed);
             var sample = new Sample(FileAuditPolicy.ModuleId, generation, "Security", generation,
-                Bookmark(before), Bookmark(after), body, PolicyRevision: "2", ContinuityState: continuity, LostCount: 0);
+                Bookmark(before), Bookmark(after), body, PolicyRevision: revision, ContinuityState: continuity, LostCount: 0);
             return Packets.Make(signer, Agent.ToString("D"), sequence, sample, observed);
         }
 
@@ -281,6 +281,10 @@ public class FileAuditConsumerDatabaseTests
             return result;
         }
 
+        var stale = await Send(Packet(1969, 100, 101, now, revision: "1"));
+        Assert.Equal("retry_later", Receipt.Status(stale));
+        Assert.Equal(Receipt.FileAuditRevisionMismatch, stale["error_reason"]!.ToString());
+        Assert.False(stale["transport_advanced"]!.GetValue<bool>());
         var gap = Packet(2073, 204, 206, now, "gap");
         var request = await Send(gap);
         Assert.True(Receipt.IsFileAuditSequenceGap(gap.Envelope, request), request.ToJsonString());
@@ -1237,7 +1241,7 @@ public class FileAuditConsumerDatabaseTests
             var pending=await client.CheckInAsync(app,tx,identity,ct);
             Assert.Equal("apply",(string?)pending["file_audit"]?["command"]?["action"]);
             Assert.Null(AgentPolicyAssignments.FindCurrent(pending["assigned_modules"]!.AsArray(),"sli.file-audit"));
-            Assert.Equal("module_disabled",(await service.ReceiveAsync(app,tx,identity,cert,Signed(body,"2"),ct))["error_code"]!.ToString());
+            Assert.Equal("retry_later",(await service.ReceiveAsync(app,tx,identity,cert,Signed(body,"2"),ct))["status"]!.ToString());
             await tx.CommitAsync(ct);
         }
         foreach(var (objectType,offset) in new[] { ("file",-2),("directory",-1) })
@@ -1252,7 +1256,11 @@ public class FileAuditConsumerDatabaseTests
         }
         await using(var tx=await app.BeginTransactionAsync(ct))
         {
-            Assert.Equal("module_disabled",(await service.ReceiveAsync(app,tx,identity,cert,Signed(body,"1"),ct))["error_code"]!.ToString());
+            Assert.False(await AgentPolicyAssignments.FilePermissionsAllowedAsync(app,tx,Agent,"1",true,ct));
+            Assert.True(await AgentPolicyAssignments.FilePermissionsAllowedAsync(app,tx,Agent,null,true,ct));
+            var stalePacket=await service.ReceiveAsync(app,tx,identity,cert,Signed(body,"1"),ct);
+            Assert.Equal("retry_later",stalePacket["status"]!.ToString());
+            Assert.Equal(Receipt.FileAuditRevisionMismatch,stalePacket["error_reason"]!.ToString());
             var raw=AgentFileAuditValidatorTests.ActionPacket().Packet;
             Assert.Equal("agent_file_audit_packet_invalid",(await service.ReceiveAsync(app,tx,identity,cert,Signed(raw,"2"),ct))["error_code"]!.ToString());
             Assert.Equal("committed",(await service.ReceiveAsync(app,tx,identity,cert,Signed(body,"2"),ct))["status"]!.ToString());
@@ -1286,7 +1294,9 @@ public class FileAuditConsumerDatabaseTests
             await timeout.ExecuteNonQueryAsync(ct);
             var disabled=await Disable(tx,2);
             Assert.Equal(3,disabled.GetProperty("policy_revision").GetInt32());
-            Assert.Equal("module_disabled",(await service.ReceiveAsync(app,tx,identity,cert,Signed(body,"2"),ct))["error_code"]!.ToString());
+            var disabledPacket=await service.ReceiveAsync(app,tx,identity,cert,Signed(body,"2"),ct);
+            Assert.Equal("rejected",Receipt.Status(disabledPacket));
+            Assert.Equal("module_disabled",Receipt.ErrorCode(disabledPacket));
             Assert.Equal("module_disabled",(await service.ReceiveAsync(app,tx,identity,cert,Signed(body,"3"),ct))["error_code"]!.ToString());
             await tx.CommitAsync(ct);
             await lockedInbox.CommitAsync(ct);
