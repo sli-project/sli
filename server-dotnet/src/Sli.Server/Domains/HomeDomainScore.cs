@@ -9,6 +9,7 @@ namespace Sli.Server.Domains;
 internal sealed class HomeDomainScore(HomeSummaryReaders reads)
 {
     private static readonly string[] Sections = ["domain_posture", "domain_health"];
+    private static readonly string[] Fields = ["identity_basic", "technical", "security"];
     private static readonly string[] CheckIds = ["domain.ldap_signing", "domain.ldap_channel_binding", "dc.advertising",
         "dc.connectivity", "dc.services", "dc.sysvol", "dc.netlogon", "dc.dns"];
 
@@ -16,13 +17,13 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
     {
         if (report is null) return Object(new { state = "denied" });
         var grant = report.Grant;
-        if (grant.Kind == DomainGrantKind.None || query.Domain is { } selected && !report.Fields([selected], "identity_basic", "technical", "security"))
+        if (grant.Kind == DomainGrantKind.None || query.Domain is { } selected && !AllowsDomain(report, selected))
             return Object(new { state = "denied" });
         if (query.Domain is { } requested) grant = DomainGrant.Scoped([requested]);
         var domainRows = await reads.Read($"select * from ({DomainRepository.Selection}) domain where not domain.is_archived", ct,
             ("ids", grant.Kind == DomainGrantKind.All ? null : grant.DomainIds.ToArray()), ("installer_domain", WorkstationJournalAdmission.InstallerDomain));
         var candidates = domainRows.Select(row => (Id: row.Number("id"), Name: row.Text("fqdn")))
-            .Where(item => report.Fields([item.Id], "identity_basic", "technical", "security"))
+            .Where(item => AllowsDomain(report, item.Id))
             .ToArray();
         if (candidates.Length != 1)
             return Object(new { state = query.Domain.HasValue || candidates.Length == 0 ? "denied" : "select_domain" });
@@ -57,6 +58,21 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
             previous = point;
         }
         return Object(new { state = "available", method = "ad-controls-v1", domain_id = domain.Id, points });
+    }
+
+    internal static bool AllowsDomain(HomeReport report, long domain)
+    {
+        if (report.Capabilities is not { } capabilities || !report.Fields([domain], Fields)) return false;
+        if (capabilities.IsOwner) return true;
+        IReadOnlyList<IReadOnlyList<AccessResource>> resources = [[new("domain", domain) { DomainId = domain }]];
+        return Fields.All(field =>
+        {
+            string capability = "field." + field;
+            // The snapshot cannot prove which server/channel authorization applies to each historical witness.
+            return !capabilities.Policies.Any(policy => policy.CapabilityKey == capability && policy.Effect == "deny"
+                    && policy.Valid && !policy.Global && policy.Scope.Text("kind") != "domain")
+                && capabilities.DecideForResourceGroups(capability, resources).Allowed;
+        });
     }
 
     private sealed record Source(string Section, string State);

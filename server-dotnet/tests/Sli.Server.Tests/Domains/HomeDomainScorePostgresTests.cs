@@ -1,8 +1,10 @@
 using System.Diagnostics;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Http;
 using Npgsql;
 using Sli.Server.Agents.SnapshotPublication;
+using Sli.Server.Access;
 using Sli.Server.Auth;
 using Sli.Server.Domains;
 using Sli.Server.Infrastructure;
@@ -30,6 +32,7 @@ public sealed partial class HomeSummaryEndpointTests
         var time = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(22), TimeSpan.Zero);
         await ScoreSeed(db, ct, """
             insert into domains(id,forest_id,fqdn,is_archived) select 902,forest_id,'other.example.test',false from domains where id=1;
+            insert into servers(id,domain_id,hostname,fqdn,role) values(99002,1,'alpha','alpha.example.test','domain_controller');
             insert into storage_v2_entity_type(value) values('ad_computer'),('domain') on conflict(value) do nothing;
             insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
             select ids.id,kind.id,ids.name,ids.name,ids.domain,sha256(ids.name::bytea)
@@ -51,7 +54,8 @@ public sealed partial class HomeSummaryEndpointTests
         var connections = new ScoreConnections(fixture);
         var repository = new HomeSummaryRepository(connections);
         var principal = (await new Authentication().AuthenticateAsync(new DefaultHttpContext(), ct)).Principal!;
-        HomeSummaryService Service(params HomeReport[] grants) => new(new Reports(grants), new DomainRepository(connections), new(repository));
+        HomeSummaryService Service(params HomeReport[] grants) => new(new Reports(grants.Select(ScoreCapabilities).ToArray()),
+            new DomainRepository(connections), new(repository));
         Task<JsonObject> Read(HomeSummaryService service, string section, long? id = null, DateTimeOffset? at = null)
         {
             var values = new Dictionary<string, Microsoft.Extensions.Primitives.StringValues> { ["contract"] = "v5", ["section"] = section };
@@ -76,6 +80,23 @@ public sealed partial class HomeSummaryEndpointTests
         Assert.Equal(902, (await Read(multi, "score", 902)).Number("domain_id"));
         var missingFields = Service(Report("ad.infrastructure", fields: ["security", "technical"], ids: [1]));
         Assert.Equal("denied", (await Read(missingFields, "score", 1)).Text("state"));
+        var serverDeny = Policy("field.technical", "deny", new { kind = "server", ids = new[] { 99002 } });
+        var channelDeny = Policy("field.security", "deny", new { kind = "channel", values = new[] { "Security" } });
+        foreach (var denial in new[] { serverDeny, channelDeny })
+        {
+            var grant = Report("ad.infrastructure", ids: [1]);
+            var restricted = Service(grant with { Capabilities = grant.Capabilities! with { Policies = [denial] } });
+            Assert.Equal("denied", (await Read(restricted, "score", 1)).Text("state"));
+            var historyDenied = await Read(restricted, "score-history", 1);
+            Assert.Equal("denied", historyDenied.Text("state"));
+            Assert.Null(historyDenied["points"]);
+        }
+
+        var disjoint = Report("ad.infrastructure", ids: [1, 902]);
+        var scopedDenial = Policy("field.security", "deny", new { kind = "domain", ids = new[] { 902 } });
+        var disjointService = Service(disjoint with { Capabilities = disjoint.Capabilities! with { Policies = [scopedDenial] } });
+        Assert.Equal("available", (await Read(disjointService, "score", 1)).Text("state"));
+        Assert.Equal("denied", (await Read(disjointService, "score", 902)).Text("state"));
 
         watch.Restart();
         var history = await Read(scoped, "score-history", 1);
@@ -109,6 +130,27 @@ public sealed partial class HomeSummaryEndpointTests
         var stale = await Read(scoped, "score", at: time.AddDays(3));
         Assert.Null(stale["score"]);
         Assert.All(stale["sources"]!.AsArray(), row => Assert.Equal("stale", row.Text("state")));
+    }
+
+    private static CapabilityPolicy Policy(string capability, string effect, object scope) =>
+        new(capability, effect, true, false, JsonSerializer.SerializeToElement(scope));
+
+    private static HomeReport ScoreCapabilities(HomeReport report) => report with
+    {
+        Capabilities = report.Capabilities! with { Capabilities = new HashSet<string> { "field.identity_basic", "field.technical", "field.security" } }
+    };
+
+    [Fact]
+    public void Domain_score_preserves_explicit_domain_field_grants_without_generalizing_them()
+    {
+        var report = ScoreCapabilities(Report("ad.infrastructure", ids: [1, 902]));
+        var capabilities = report.Capabilities! with
+        {
+            Capabilities = new HashSet<string> { "field.identity_basic", "field.technical" },
+            Policies = [Policy("field.security", "allow", new { kind = "domain", ids = new[] { 1 } })]
+        };
+        Assert.True(HomeDomainScore.AllowsDomain(report with { Capabilities = capabilities }, 1));
+        Assert.False(HomeDomainScore.AllowsDomain(report with { Capabilities = capabilities }, 902));
     }
 
     private static async Task RecordScore(NpgsqlConnection db, DateTimeOffset at, long domain, string cbt,
