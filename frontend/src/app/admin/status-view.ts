@@ -310,6 +310,22 @@ export function statusPasswordRules(status: PasswordDetectionStatus | undefined,
   });
 }
 
+// A failed detection cycle does not establish that the process exited.
+function serviceWarning(worker: RuntimeWorker): string {
+  if (worker.worker_name !== "semantic") return t("systemStatus.service.failed");
+  const stale = worker.state === "stale";
+  let message: MessageKey | undefined;
+  switch (worker.status) {
+    case "partial": message = "systemStatus.service.partial"; break;
+    case "error": message = "systemStatus.service.processingError"; break;
+    case "blocked": message = "systemStatus.service.blocked"; break;
+    case "failed":
+    case "stopped": message = "systemStatus.service.failed"; break;
+  }
+  if (!stale) return t(message ?? "systemStatus.service.attention");
+  return [t("systemStatus.service.stale"), message && t(message)].filter(Boolean).join(" · ");
+}
+
 export function statusServices(workers: RuntimeWorker[], timeZone: string, problems?: SystemStatusProblem[] | null) {
   const failed = problems && new Set(problems.map((problem) => problem.row_key));
   return workers.filter((worker) => Object.hasOwn(services, worker.worker_name)).map((worker) => {
@@ -317,9 +333,9 @@ export function statusServices(workers: RuntimeWorker[], timeZone: string, probl
     const running = !stopped && worker.state === "active" && !["failed", "error", "blocked", "partial", "warning", "stopped"].includes(worker.status ?? "");
     const unobserved = worker.state === "unknown" || worker.state === "not_registered";
     const broken = failed?.has(worker.worker_name) ?? (!running && !stopped && !unobserved);
-    return { id: worker.worker_name, name: t(services[worker.worker_name]),
-      state: t(stopped ? "systemStatus.service.disabled" : unobserved ? "systemStatus.service.check"
-        : broken ? "systemStatus.service.failed" : "systemStatus.service.running"),
+    return { id: worker.worker_name, name: t(services[worker.worker_name]), healthy: running && !broken,
+      state: stopped ? t("systemStatus.service.disabled") : unobserved ? t("systemStatus.service.check")
+        : broken ? serviceWarning(worker) : t("systemStatus.service.running"),
       checked: formatDateTime(worker.heartbeat_at, timeZone, { withYear: false }),
       started: formatDateTime(worker.started_at, timeZone, { withYear: false }),
     };

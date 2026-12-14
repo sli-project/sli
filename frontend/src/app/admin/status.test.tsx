@@ -9,6 +9,7 @@ import { formatDateTime } from "../../shared/date-time";
 import * as actions from "../operations-actions";
 import { OperationsPage } from "./operations";
 import { SystemStatusPage } from "./status";
+import { statusServices } from "./status-view";
 
 
 function openRow(cell: HTMLElement) {
@@ -873,6 +874,53 @@ it.each(["ru", "en"] as const)("shows running file-backed services and hides ret
   expect(within(issues).getByText(t("systemStatus.service.light"))).toBeTruthy();
   expect(within(issues).getByText(t("systemStatus.service.failed"))).toBeTruthy();
   expect(within(issues).getByText(t("systemStatus.service.notifications"))).toBeTruthy();
+});
+
+it.each(["en", "ru"] as const)("distinguishes detection warnings from a stopped service (%s)", locale => {
+  setLocale(locale);
+  const worker = { worker_name: "semantic", label: "", status: "running", state: "active" };
+  const issues = [{ row_key: "semantic", title: "worker_failed" as const, subject: "systemStatus.service.detection" }];
+  for (const [state, status, key] of [
+    ["warning", "partial", "systemStatus.service.partial"],
+    ["warning", "error", "systemStatus.service.processingError"],
+    ["warning", "warning", "systemStatus.service.attention"],
+    ["blocked", "blocked", "systemStatus.service.blocked"],
+    ["stale", "running", "systemStatus.service.stale"],
+    ["warning", "failed", "systemStatus.service.failed"],
+    ["warning", "stopped", "systemStatus.service.failed"],
+  ] as const) {
+    const row = { ...worker, state, status };
+    expect(statusServices([row], "UTC", issues)[0].state).toBe(t(key));
+    expect(statusServices([row], "UTC")[0].state).toBe(t(key));
+    expect(t(key)).not.toBe(t("systemStatus.service.running"));
+  }
+  expect(statusServices([worker], "UTC", [])[0].state).toBe(t("systemStatus.service.running"));
+  expect(statusServices([worker], "UTC", issues)[0].state).toBe(t("systemStatus.service.attention"));
+  expect(statusServices([{ ...worker, state: "not_registered" }], "UTC", [])[0].state).toBe(t("systemStatus.service.check"));
+  const staleError = statusServices([{ ...worker, state: "stale", status: "error" }], "UTC", issues)[0].state;
+  expect(staleError).toContain(t("systemStatus.service.stale"));
+  expect(staleError).toContain(t("systemStatus.service.processingError"));
+});
+
+it.each(["ru", "en"] as const)("retains the detection warning alongside individual rule failures (%s)", async locale => {
+  setLocale(locale);
+  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: {
+    items: [{ worker_name: "semantic", label: "", state: "warning", status: "partial" }],
+    status_problems: [{ row_key: "semantic", title: "worker_failed", subject: "systemStatus.service.detection" }],
+    password_detection: { status: "ok", items: [
+      { rule_id: "qw.password-spray", state: "stalled", observed_at: "2026-11-22T21:17:38Z" },
+    ] },
+  } });
+  renderPage();
+  const service = await screen.findByText(t("systemStatus.service.detection"));
+  const row = within(service.closest("tr")!);
+  expect(row.getByText(t("systemStatus.service.partial"))).toBeTruthy();
+  expect(row.getByText(t("security.problems.presentation.qw.password-spray.title") + " · " + t("systemStatus.passwordDetection.stalled"))).toBeTruthy();
+  expect(row.queryByText(t("systemStatus.service.failed"))).toBeNull();
+  const details = openRow(service);
+  expect(details.getByText(t("systemStatus.service.partial"))).toBeTruthy();
+  expect(details.getByText(t("security.problems.presentation.qw.password-spray.title"))).toBeTruthy();
+  expect(details.getByText(t("systemStatus.passwordDetection.stalled"), { exact: false })).toBeTruthy();
 });
 
 it.each(["en", "ru"] as const)("shows stopped password detectors in the attack detection row (%s)", async (locale) => {
