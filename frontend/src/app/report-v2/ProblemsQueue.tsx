@@ -718,23 +718,23 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
   ];
   const ids = [...new Set(visibleRows.map(({ id }) => id))];
   const homeColumns: TableColumn<Problem>[] = !startScreen ? [] : [
-    ...(canManage ? [{ ...selectColumn, width: "32px", renderHeader: () =>
+    ...(canManage ? [{ ...selectColumn, width: "var(--sli-home-select-width, 32px)", renderHeader: () =>
       <Checkbox aria-label={t("problems.queue.allVisible")} checked={ids.length > 0 && visibleChecked.length === ids.length}
         disabled={ids.length > 200} indeterminate={visibleChecked.length > 0 && visibleChecked.length < ids.length}
         onChange={(event) => setChecked(event.target.checked ? ids : [])}/> }] : []),
-    { key: "severity", label: t("problems.queue.severity"), sortable: true, width: "clamp(96px, 9cqw, 124px)",
+    { key: "severity", label: t("problems.queue.severity"), sortable: true, width: "var(--sli-home-severity-width, clamp(96px, 9cqw, 124px))",
       render: (row) => <SeverityBadge severity={row.severity} label={row.severity === "critical" ? t("problems.queue.critical") : undefined}/> },
-    { key: "last_seen_utc", label: t("problems.queue.latest"), sortable: true, width: "clamp(104px, 9cqw, 124px)", render: (row) =>
+    { key: "last_seen_utc", label: t("problems.queue.latest"), sortable: true, width: "var(--sli-home-time-width, clamp(104px, 9cqw, 124px))", render: (row) =>
       <div data-queue-time title={timeLabel(row.last, timeZone)}>
         <span>{formatDateTime(row.last, timeZone, { withYear: false })}</span>
         {preferences.visible("duration") && <small>{duration(row)}</small>}
       </div> },
-    { key: "entities", label: t("problems.queue.object"), width: "clamp(94px, 12cqw, 190px)", render: (row) => row.objects.length
+    { key: "entities", label: t("problems.queue.object"), width: "var(--sli-home-object-width, clamp(94px, 12cqw, 190px))", render: (row) => row.objects.length
       ? <button className="sli-ds-link" type="button" title={row.objects.join(", ")} onClick={(event) => {
         event.stopPropagation();
         changeFilter("q", search === row.objects[0] ? "" : row.objects[0]);
       }}>{queueValues(row.objects, row.objectCount, 1)}</button> : EMPTY_VALUE },
-    { key: "title", label: t("problems.queue.fact"), minWidth: "clamp(220px, 22cqw, 334px)", render: (row) => {
+    { key: "title", label: t("problems.queue.fact"), minWidth: "var(--sli-home-fact-width, clamp(220px, 22cqw, 334px))", render: (row) => {
       const attack = row.attack && passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true });
       const at = formatDateTime(row.factAt, timeZone, { withYear: false, seconds: true });
       const fact = attack || [row.mainFact, at !== EMPTY_VALUE ? `${t("home.time")}: ${at}` : ""].filter(Boolean).join(" · ")
@@ -753,10 +753,10 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
         <span title={fact}>{fact || EMPTY_VALUE}</span>
       </div>;
     } },
-    { key: "rule", label: t("problems.queue.category"), width: "clamp(84px, 10cqw, 162px)", render: (row) => <small title={row.category}>{row.category}</small> },
-    { key: "actor", label: t("problems.queue.sources"), width: "clamp(98px, 10.5cqw, 176px)", render: (row) => queueValues(row.actors, row.addressCount, 1) },
-    { ...evidenceColumn, label: t("problems.queue.attempts"), width: "clamp(75px, 6.7cqw, 94px)", wrap: false },
-    { key: "state", label: t("problems.queue.status"), width: "clamp(82px, 7.4cqw, 104px)", render: (row) => {
+    { key: "rule", label: t("problems.queue.category"), width: "var(--sli-home-category-width, clamp(84px, 10cqw, 162px))", render: (row) => <small title={row.category}>{row.category}</small> },
+    { key: "actor", label: t("problems.queue.sources"), width: "var(--sli-home-source-width, clamp(98px, 10.5cqw, 176px))", render: (row) => queueValues(row.actors, row.addressCount, 1) },
+    { ...evidenceColumn, label: t("problems.queue.attempts"), width: "var(--sli-home-attempts-width, clamp(75px, 6.7cqw, 94px))", wrap: false },
+    { key: "state", label: t("problems.queue.status"), width: "var(--sli-home-state-width, clamp(82px, 7.4cqw, 104px))", render: (row) => {
       const label = stateName(row.state);
       return <span data-queue-state={row.state} title={label}>{label}</span>;
     } },
@@ -944,8 +944,10 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
           search={search} onObject={value => changeFilter("q", search === value ? "" : value)}
           onBucket={changeBucket} selected={bucketIndex} severity={severity} onSeverity={counter}
           failed={trend.isError} retry={() => void trend.refetch()}/>
-        {startEnabled && list.isSuccess && <HomeDomainScore key={domain} domain={domain} zone={timeZone}/>}
-        {startEnabled && list.isSuccess && <HomeWeeklyReview key={`${domain}/${timeZone}`} domain={domain} zone={timeZone}/>}
+        {startEnabled && list.isSuccess && <div className="sli-home-assessment">
+          <HomeDomainScore key={domain} domain={domain} zone={timeZone}/>
+          <HomeWeeklyReview key={`${domain}/${timeZone}`} domain={domain} zone={timeZone}/>
+        </div>}
         {activityBucket && activityFrom &&
           <div><FilterChip onClick={() => changeBucket(-1)}>{formatDateTime(activityFrom, timeZone,
             { withYear: false, withTime: trend.data?.bucket === "hour" })} ×</FilterChip></div>}
