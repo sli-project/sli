@@ -99,7 +99,7 @@ it.each(["list", "drawer"] as const)("resolves a problem from the legacy %s in t
   await waitFor(() => expect(screen.queryByText(problem.title_text)).toBeNull());
 });
 
-it.each(["ru", "en"] as const)("renders the AD infrastructure list with a compact coverage warning (%s)", async (locale) => {
+it.each(["ru", "en"] as const)("renders the AD infrastructure list with a compact snapshot note (%s)", async (locale) => {
   setLocale(locale);
   const raw = { ...definition, ...adDefinitions["ad.infrastructure"].declaration } as unknown as ReportDefinitionDto;
   const requirement = locale === "ru" ? "Код = 0" : "Code = 0";
@@ -143,10 +143,10 @@ it.each(["ru", "en"] as const)("renders the AD infrastructure list with a compac
   expect(within(panel).getByText(requirement)).toBeTruthy();
   expect(within(panel).getByRole("link", { name: basis.title }).getAttribute("href")).toBe(basis.url);
   expect(table.querySelector("details, tr[data-detail]")).toBeNull();
-  const banners = container.querySelectorAll('[role="status"].sli-ds-state--banner');
-  expect(banners).toHaveLength(1);
-  expect(banners[0].textContent).toContain(t("state.partial.title"));
-  expect(container.querySelector(".sli-ds-callout, .sli-ds-badge, .sli-ds-metrics")).toBeNull();
+  const note = screen.getByText(t("reports.ad.state.coverage.partial"));
+  expect(note.closest("header")).toBeTruthy();
+  expect(note.getAttribute("title")).toBe(t("reports.ad.state.coverage.partial.description"));
+  expect(container.querySelector(".sli-ds-state--banner, .sli-ds-callout, .sli-ds-badge, .sli-ds-metrics")).toBeNull();
   for (const text of ["Synthetic zero metric", "Synthetic unknown metric", "Synthetic passed metric", "Synthetic limitation", t("reports.passport.more")]) expect(screen.queryByText(text)).toBeNull();
   expect(screen.queryByRole("group", { name: t("reports.renderer.quick_scenarios") })).toBeNull();
   expect(screen.getByRole("searchbox", { name: t("reports.ad.state.search") })).toBeTruthy();

@@ -1,4 +1,4 @@
-import { createContext, useContext, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useId, useRef, useState, type ReactNode } from "react";
 import { t } from "../i18n";
 import { dayKey, formatClockWithOffset, formatDateTime as formatDateRange, isValidTimeZone, utcToLocalDateTimeInput } from "../shared/date-time";
 import { useTimeZone } from "../shared/time-zone";
@@ -27,6 +27,7 @@ export type PageHeaderControls = {
   showBreadcrumbs?: boolean;
   updatedAt?: string | number | null;
   dataAsOf?: string | null;
+  snapshotStatus?: { label: string; description: string };
   refreshing?: boolean;
   onRefresh?: () => void;
   showRefreshLabel?: boolean;
@@ -107,7 +108,8 @@ export function PageHeader({ title, titleId, subtitle, crumbs, actions, meta, co
   showDomain?: boolean;
 }) {
   const scope = useContext(PageHeaderContext);
-  const { period, scope: scopeControl, updatedAt, dataAsOf, refreshing, onRefresh, showRefreshLabel, showBreadcrumbs } = controls ?? scope.controls ?? {};
+  const statusId = useId();
+  const { period, scope: scopeControl, updatedAt, dataAsOf, snapshotStatus, refreshing, onRefresh, showRefreshLabel, showBreadcrumbs } = controls ?? scope.controls ?? {};
   const domainControl = domainPicker ?? (showDomain ? scope.domain?.(domain) : null);
   return <header className="sli-ds-header">
     {showBreadcrumbs && crumbs?.length ? <nav className="sli-ds-crumbs" aria-label={t("reports.breadcrumbs_aria")}>
@@ -118,8 +120,12 @@ export function PageHeader({ title, titleId, subtitle, crumbs, actions, meta, co
       {domainControl}
       {scopeControl}
       {periodPicker ?? (period ? <HeaderPeriod {...period}/> : null)}
-      {dataAsOf || updatedAt || onRefresh || actions ? <div className="sli-ds-header__actions">
+      {snapshotStatus || dataAsOf || updatedAt || onRefresh || actions ? <div className="sli-ds-header__actions">
         {dataAsOf ? <UpdatedTime value={dataAsOf} snapshot/> : updatedAt ? <UpdatedTime value={updatedAt}/> : null}
+        {snapshotStatus ? <details className="sli-ds-header__snapshot-status">
+          <summary aria-describedby={statusId} title={snapshotStatus.description}>{snapshotStatus.label}</summary>
+          <div id={statusId} className="sli-ds-header__snapshot-description">{snapshotStatus.description}</div>
+        </details> : null}
         {onRefresh ? <Button icon="refresh" aria-label={t("shell.header.refresh")} title={t("shell.header.refresh")} disabled={refreshing} onClick={onRefresh}>
           {showRefreshLabel ? t("shell.header.refresh") : null}
         </Button> : null}
