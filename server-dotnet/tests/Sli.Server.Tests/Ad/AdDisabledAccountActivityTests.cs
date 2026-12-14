@@ -68,6 +68,46 @@ public sealed class AdDisabledAccountActivityTests
         Assert.Equal(2, unknown.Int("refused_count"));
     }
 
+    [Fact]
+    public async Task Indexed_lifecycle_preserves_list_and_detail_after_a_reenable()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await SeedAsync(owner, ct);
+        await SeedComputerSubjectAsync(owner, ct);
+        // Both lifecycle changes are in the selected interval. The newer one wins.
+        await using var lifecycle = new NpgsqlCommand("""
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,computer,method,outcome,fields)
+            select 501,time_created_utc+interval '1 day',4722,domain_id,actor,target,computer,method,outcome,fields
+            from event_cold_facts where event_id=500
+            """, owner);
+        Assert.Equal(1, await lifecycle.ExecuteNonQueryAsync(ct));
+        var store = Store(fixture, out var config);
+        var now = End;
+        var start = now.AddDays(-7);
+        var period = new AdPeriod(start, now);
+        var request = Request(7);
+        var report = await store.ReadAsync(request, _ => true, ct);
+        var sample = Assert.Single(report["collections"]!["disabled_active"]!.AsArray());
+        Assert.Equal(Sample, sample.Text("sam"));
+
+        await using var reader = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await reader.OpenAsync(ct);
+        foreach (var (detail, args) in new (bool, object[])[]
+        {
+            (false, [new long[] { 2 }, start, now, ""]),
+            (true, [new long[] { 2 }, start, now, sample.Text("id")!, 0, 51]),
+        })
+        {
+            var sequential = await ReadAsync(reader, AdDisabledAccountActivity.Sql(period, config, detail, indexedLifecycle: false), ct, args);
+            var indexed = await ReadAsync(reader, AdDisabledAccountActivity.Sql(period, config, detail), ct, args);
+            Assert.NotEmpty(indexed);
+            Assert.Equal(sequential.Select(row => row.ToJsonString()), indexed.Select(row => row.ToJsonString()));
+        }
+    }
+
     [Fact(Explicit = true)]
     public async Task Exported_logons_with_a_million_daily_groups_stay_within_budget()
     {

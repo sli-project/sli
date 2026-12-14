@@ -143,7 +143,7 @@ internal static class AdDisabledAccountActivity
               and (not e.qualified or k.realm=e.realm))
         """;
 
-    internal static string Sql(AdPeriod period, IConfiguration? config, bool detail)
+    internal static string Sql(AdPeriod period, IConfiguration? config, bool detail, bool indexedLifecycle = true)
     {
         var cutoff = EventReadService.ShortBoundary(config);
         return $"""
@@ -152,6 +152,7 @@ internal static class AdDisabledAccountActivity
                 select h.event_id::text as event_key,h.event_kind,h.domain_id,h.time_created_utc as last_at,
                        h.actor,h.target,h.source,h.computer,h.method
                 from event_cold_facts h where h.domain_id=any($1) and {Channel}
+                    {(indexedLifecycle ? "and public.journal_domain_change_kind550(h.event_kind)" : "")}
                     and h.event_kind in (4722,4725) and h.time_created_utc<$3
             ),
             lifecycle as materialized ({Principals("raw_lifecycle")}),
@@ -277,8 +278,12 @@ internal static class AdDisabledAccountActivity
         if (detail && request.Cursor is {} cursor && (!int.TryParse(cursor, out offset) || offset < 0 || offset > int.MaxValue - request.Limit))
             throw new AdInputException("report_cursor_invalid");
         // The partitioned query returns a small result and compiling its projections costs more than interpreting them.
-        await ReadAsync(db, "set local jit=off; set local join_collapse_limit=1", ct);
-        var rows = await ReadAsync(db, Sql(period,config,detail), ct, detail
+        var settings = (await ReadAsync(db, """
+            select set_config('jit','off',true) as jit, set_config('join_collapse_limit','1',true) as join_collapse_limit,
+                   coalesce(has_function_privilege(to_regprocedure('public.journal_domain_change_kind550(integer)'), 'execute'), false) as indexed_lifecycle
+            """, ct)).Single();
+        // Both lifecycle codes are in the partial index. Keep the exact code and channel filters.
+        var rows = await ReadAsync(db, Sql(period, config, detail, settings["indexed_lifecycle"]!.GetValue<bool>()), ct, detail
             ? [request.Domains,period.Start,period.End,request.Row!,offset,request.Limit+1]
             : [request.Domains,period.Start,period.End,""]);
 
