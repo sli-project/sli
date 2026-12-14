@@ -389,10 +389,14 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
       : ntlm ? "no_ntlm_events" : ldapAudit ? "ldap_empty" : replication ? "no_replication_events"
       : history ? resultState === "partial" ? "history_incomplete" : "no_changes" : active.key === "spn_collisions" ? "no_collisions" : "no_linked_findings")
     : history && resultState === "not_collected" ? copy("no_recorded_changes") : EMPTY_VALUE);
+  const exportLabel = t("reports.renderer.export_csv");
 
   return <Tabs items={displayViews.map((view) => {
     const count = countFor(view.key);
-    return { key: view.key, label: <>{copy(`tab.${view.key}`)}{typeof count === "number" && count > 0 ? <> <strong>{formatNumber(count)}</strong></> : null}</> };
+    const label = copy(`tab.${view.key}`);
+    return { key: view.key, label: <>{view.key === "ldap_audit" ? <span title={label}>
+      <span className="sli-ds-sr-only">{label}</span><span aria-hidden="true">LDAP</span>
+    </span> : label}{typeof count === "number" && count > 0 ? <> <strong>{formatNumber(count)}</strong></> : null}</> };
   })} active={displayKey} onChange={select}>
     <ReportLayout title={copy("title")} domain={domain} domainPicker={domainField} tabs={<TabList label={t("reports.views.tabs_aria")}/>} tabbed panel
       state={denied ? "denied" : failed ? "error" : current.isLoading ? "loading" : "ok"}
@@ -406,7 +410,8 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
         dataAsOf: !failed ? observedAt : undefined,
         snapshotStatus: failed ? undefined : snapshotStatus,
       }}
-      actions={!ldapAudit && !dpapi && definition.export && ready && !denied && !failed && (active.key !== "controls" || filters.category !== "other") ? <a className="sli-ds-button" href={`/api/v2/reports/${definition.key}/export.csv?${exportParams}`} download><Icon name="download"/>{t("reports.renderer.export_csv")}</a> : null}>
+      actions={!ldapAudit && !dpapi && definition.export && ready && !denied && !failed && (active.key !== "controls" || filters.category !== "other") ? <a className="sli-ds-button" href={`/api/v2/reports/${definition.key}/export.csv?${exportParams}`}
+        aria-label={exportLabel} title={exportLabel} download><Icon name="download"/>CSV</a> : null}>
       {active.key === "controls" ? <Parameters key={domain} rows={controls} filters={filters} setFilters={setFilters} selectedId={selectedCheck} setSelectedId={selectCheck}/> : <>
         {history ? <div className="sli-ds-table__toolbar">
           {!eventTab && <Select label={copy("tab.changes")} value={active.key} onChange={select} options={views
