@@ -374,6 +374,7 @@ public sealed class ReadSqlPostgresTests(ITestOutputHelper output)
         foreach (var view in securityDeclaration["views"]!.AsArray())
             foreach (string action in new[] { "data", "export.csv" })
                 paths.Add("/api/v2/reports/security.events.chains/" + action + "?domain=" + domainId + "&period=24h&tab=" + Uri.EscapeDataString(view!["key"]!.ToString()));
+        Assert.Contains("/api/v1/setup/event-age", paths);
         foreach (string path in paths.Order())
         {
             try
@@ -387,6 +388,9 @@ public sealed class ReadSqlPostgresTests(ITestOutputHelper output)
                 if (path is "/api/v2/reports/events.journal/export.csv" or "/api/v2/reports/security.events.chains/export.csv"
                     || path.StartsWith("/api/v2/reports/security.events.chains/", StringComparison.Ordinal) && path.Contains("&tab=", StringComparison.Ordinal))
                     if (status != 200) failures.Add($"{path}: expected working read, got {status} {body}");
+                if (path == "/api/v1/setup/event-age" &&
+                    (status != 200 || JsonNode.Parse(body)?["state"]?.ToString() != "ok" || response.Headers.CacheControl?.NoStore != true))
+                    failures.Add($"{path}: expected private success, got {status}");
                 if ((path is "/api/v1/admin/backups" or "/api/v1/operations/backups") &&
                     (status != 200 || JsonNode.Parse(body)?["run"]?["status"]?.ToString() != "idle"))
                     failures.Add($"{path}: expected an idle backup list, got {status} {body}");

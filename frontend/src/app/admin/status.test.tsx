@@ -41,6 +41,83 @@ const notifications = (enabled = false): NotificationWorkspace => ({ channels: [
 const clients: QueryClient[] = [];
 const postgresVolume = { mount_point: "/srv/sli-db", used_bytes: 2 * 1024 ** 3, free_bytes: 3 * 1024 ** 3 };
 
+it.each(["ru", "en"] as const)("shows the Security observation separately from readiness (%s)", async (locale) => {
+  setLocale(locale);
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([agent]));
+  const received = "2026-11-14T01:15:00Z", native = "2026-11-13T22:34:40Z";
+  vi.mocked(api.agentEventAge).mockResolvedValue({ state: "ok", checked_at_utc: "2026-11-14T01:16:00Z", items: [{
+    agent_id: agent.id, policy_revision: agent.policy_revision, state: "delayed", pending_limit_reached: false, newer_pending_packets: 0,
+    last_received_at_utc: received, last_event_at_utc: native,
+  }] });
+  renderPage();
+  const warning = await screen.findByText(t("systemStatus.eventAge.delayed"));
+  const row = within(warning.closest("tr")!);
+  expect(row.getByText(t("systemStatus.source.receiving"))).toBeTruthy();
+  const drawer = openRow(warning);
+  expect(drawer.getByText(t("systemStatus.eventAge.delayedDetail"))).toBeTruthy();
+  expect(drawer.getByText(t("systemStatus.eventAge.received"))).toBeTruthy();
+  expect(drawer.getByText(t("systemStatus.eventAge.native"))).toBeTruthy();
+  expect(drawer.getByText(formatDateTime(received, "UTC", { seconds: true }))).toBeTruthy();
+  expect(drawer.getByText(formatDateTime(native, "UTC", { seconds: true }))).toBeTruthy();
+});
+
+it.each(["ru", "en"] as const)("labels the pending Security tail separately from imported times (%s)", async (locale) => {
+  setLocale(locale);
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([agent]));
+  vi.mocked(api.agentEventAge).mockResolvedValue({ state: "ok", checked_at_utc: "2026-11-14T01:16:00Z", items: [{
+    agent_id: agent.id, policy_revision: agent.policy_revision, state: "delayed", pending_limit_reached: false, newer_pending_packets: 1,
+    last_received_at_utc: "2026-11-14T01:14:00Z", last_event_at_utc: "2026-11-13T22:34:40Z",
+  }] });
+  renderPage();
+  const warning = await screen.findByText(t("systemStatus.eventAge.delayedPending"));
+  expect(screen.queryByText(t("systemStatus.eventAge.delayed"))).toBeNull();
+  const drawer = openRow(warning);
+  expect(drawer.getByText(t("systemStatus.eventAge.pending"))).toBeTruthy();
+  expect(drawer.getByText("1")).toBeTruthy();
+  expect(drawer.getByText(formatDateTime("2026-11-14T01:14:00Z", "UTC", { seconds: true }))).toBeTruthy();
+});
+
+it.each(["ru", "en"] as const)("distinguishes a long pending tail from a fresh event (%s)", async (locale) => {
+  setLocale(locale);
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([agent]));
+  vi.mocked(api.agentEventAge).mockResolvedValue({ state: "ok", checked_at_utc: "2026-11-14T01:16:00Z", items: [{
+    agent_id: agent.id, policy_revision: agent.policy_revision, state: "not_assessed", pending_limit_reached: true,
+    newer_pending_packets: null, last_received_at_utc: null, last_event_at_utc: null,
+  }] });
+  renderPage();
+  const note = await screen.findByText(t("systemStatus.eventAge.pendingLimit"));
+  expect(within(note.closest("tr")!).getByText(t("systemStatus.source.receiving"))).toBeTruthy();
+  const drawer = openRow(note);
+  expect(drawer.getByText(t("systemStatus.eventAge.pendingLimitDetail"))).toBeTruthy();
+  expect(drawer.queryByText(t("systemStatus.eventAge.native"))).toBeNull();
+  expect(screen.queryByText(t("systemStatus.eventAge.delayed"))).toBeNull();
+});
+
+it("does not request Security details with only operations.view", async () => {
+  access.platform_owner = false;
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([agent]));
+  renderPage();
+  const drawer = openRow(await screen.findByText(agent.name));
+  expect(api.agentEventAge).not.toHaveBeenCalled();
+  expect(drawer.queryByText(t("systemStatus.eventAge.title"))).toBeNull();
+});
+
+it.each(["missing", "expired", "error", "different-agent"] as const)("keeps Security warning unconfirmed when data is %s", async (reason) => {
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([agent]));
+  if (reason === "error") vi.mocked(api.agentEventAge).mockRejectedValue(new Error("private fixture"));
+  else vi.mocked(api.agentEventAge).mockResolvedValue({ state: "partial", checked_at_utc: "2026-11-14T01:16:00Z", items: [{
+    agent_id: reason === "different-agent" ? "other" : agent.id, policy_revision: agent.policy_revision,
+    state: "delayed", pending_limit_reached: false, newer_pending_packets: 0,
+    last_received_at_utc: reason === "expired" ? "2026-11-14T00:15:00Z" : "2026-11-14T01:15:00Z",
+    last_event_at_utc: reason === "missing" ? null : "2026-11-13T22:34:40Z",
+  }] });
+  renderPage();
+  const drawer = openRow(await screen.findByText(agent.name));
+  expect(await drawer.findByText(t("systemStatus.eventAge.notAssessed"))).toBeTruthy();
+  expect(screen.queryByText(t("systemStatus.eventAge.delayed"))).toBeNull();
+  expect(document.body.textContent).not.toContain("private fixture");
+});
+
 it.each(["en", "ru"] as const)("shows one File Audit gap row with the agent, exact range and time (%s)", async (locale) => {
   setLocale(locale);
   const accepted_at = "2026-11-14T01:15:30Z";
@@ -454,6 +531,7 @@ beforeEach(() => {
   access.platform_owner = true;
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
   vi.spyOn(api, "setupStatus").mockResolvedValue(setup());
+  vi.spyOn(api, "agentEventAge").mockResolvedValue({ state: "ok", checked_at_utc: "2026-11-14T01:16:00Z", items: [] });
   vi.spyOn(api, "plugins").mockResolvedValue({ items: [], can_manage: false });
   vi.spyOn(api, "operations").mockResolvedValue(operations);
   vi.spyOn(api, "operationsWorkers").mockResolvedValue({ workers: operations.workers });

@@ -13,7 +13,7 @@ import { formatDateTime } from "../../shared/date-time";
 
 const state = vi.hoisted(() => ({ list: vi.fn(), action: vi.fn(), token: vi.fn(), accessRevision: "first", owner: false, capabilities: [] as string[], deploymentDirectory: vi.fn(), deploymentTemplates: vi.fn(), deploymentTokens: vi.fn(), deploymentIssue: vi.fn(), deploymentWaves: vi.fn(),
   configurePackage: vi.fn(), consoleSettings: vi.fn(), consoleTokens: vi.fn(), revokeConsoleToken: vi.fn(), setupStatus: vi.fn(), policyHistory: vi.fn(),
-  dcAuditPlan: vi.fn(), workstationAuditPlan: vi.fn(), firewallAuditPlan: vi.fn(), npsAuditPlan: vi.fn() }));
+  dcAuditPlan: vi.fn(), workstationAuditPlan: vi.fn(), firewallAuditPlan: vi.fn(), npsAuditPlan: vi.fn(), agentEventAge: vi.fn() }));
 const AccessRevision = createContext("first");
 vi.mock("../App", () => ({ useEffectiveAccess: () => ({ platform_owner: state.owner, capabilities: state.capabilities, subject: { type: "session", id: 1, username: "fixture-owner" }, evaluated_at_utc: useContext(AccessRevision) }), useTimeZone: () => ({ timeZone: "UTC" }) }));
 vi.mock("../../api/client", async (original) => ({ ...await original<typeof import("../../api/client")>(), api: {
@@ -26,6 +26,7 @@ vi.mock("../../api/client", async (original) => ({ ...await original<typeof impo
   previewFirewallAuditPlan: (body: unknown) => state.firewallAuditPlan(body),
   previewWorkstationAuditPlan: (body: unknown) => state.workstationAuditPlan(body), npsAuditPlan: (body: unknown) => state.npsAuditPlan(body),
   setupStatus: () => state.setupStatus(),
+  agentEventAge: (id?: string) => state.agentEventAge(id),
   agentInstallPackage: () => state.consoleSettings(),
   configureAgentInstallPackage: (settings: unknown) => state.configurePackage(settings), agentConsoleTokens: () => state.consoleTokens(),
   revokeAgentInstallPackage: (id: string) => state.revokeConsoleToken(id),
@@ -65,6 +66,7 @@ beforeEach(() => {
   setLocale("ru"); window.history.replaceState(null, "", "/app/agents");
   state.list.mockResolvedValue({ items: [agent] }); state.action.mockResolvedValue({});
   state.setupStatus.mockResolvedValue({});
+  state.agentEventAge.mockResolvedValue({ state: "ok", items: [] });
   state.workstationAuditPlan.mockResolvedValue({ blocking_reason: "agent_check_pending", groups: [], active_groups: [] });
   state.firewallAuditPlan.mockImplementation(async ({ agent_id, expected_revision }) => ({
     agent_id, expected_revision, blocking_reason: "agent_upgrade", current_groups: [], active_settings: [], checks: [],
@@ -81,6 +83,47 @@ async function openCard(name = agent.host_name!) {
   fireEvent.click((await screen.findByText(name)).closest("tr")!);
   return screen.findByRole("dialog", { name });
 }
+
+it("shows unavailable event time in the agent card when the observation belongs to an older policy", async () => {
+  const dc = { ...agent, machine_role: "domain_controller", applied_policy_revision: agent.policy_revision,
+    assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }] };
+  state.list.mockResolvedValue({ items: [dc] });
+  state.agentEventAge.mockResolvedValue({ state: "ok", checked_at_utc: "2026-12-14T05:17:00Z", items: [{
+    agent_id: agent.id, policy_revision: 1, state: "delayed", pending_limit_reached: false, newer_pending_packets: 0, last_received_at_utc: "2026-12-14T05:16:00Z",
+    last_event_at_utc: "2026-12-14T02:34:40Z",
+  }] });
+  mount();
+  const drawer = within(await openCard());
+  expect(await drawer.findByText(t("systemStatus.eventAge.notAssessed"))).toBeTruthy();
+  expect(drawer.queryByText(t("systemStatus.eventAge.native"))).toBeNull();
+  expect(state.agentEventAge).toHaveBeenCalledWith(agent.id);
+});
+
+it.each(["ru", "en"] as const)("shows actual Security times for the selected DC only (%s)", async (locale) => {
+  setLocale(locale);
+  const dc = { ...agent, machine_role: "domain_controller", applied_policy_revision: agent.policy_revision,
+    assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }] };
+  state.list.mockResolvedValue({ items: [dc] });
+  const native = "2026-12-14T02:34:40Z";
+  state.agentEventAge.mockResolvedValue({ state: "ok", checked_at_utc: "2026-12-14T05:17:00Z", items: [{
+    agent_id: agent.id, policy_revision: agent.policy_revision, state: "delayed", pending_limit_reached: false, newer_pending_packets: 1,
+    last_received_at_utc: "2026-12-14T05:16:00Z", last_event_at_utc: native,
+  }] });
+  mount();
+  const drawer = within(await openCard());
+  expect(await drawer.findByText(t("systemStatus.eventAge.delayedDetail"))).toBeTruthy();
+  expect(drawer.getByText(t("systemStatus.eventAge.pending"))).toBeTruthy();
+  expect(drawer.getByText(formatDateTime(native, "UTC", { seconds: true }))).toBeTruthy();
+  expect(state.agentEventAge).toHaveBeenCalledWith(agent.id);
+});
+
+it("skips an explicitly disabled Security channel", async () => {
+  state.list.mockResolvedValue({ items: [{ ...agent, applied_policy_revision: agent.policy_revision,
+    assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: { channels: { Security: false } } }] }] });
+  mount();
+  await openCard();
+  expect(state.agentEventAge).not.toHaveBeenCalled();
+});
 
 it("opens an authorized agent directly on Windows audit and supplies its server channel options", async () => {
   state.owner = false; state.capabilities = ["access.manage"];

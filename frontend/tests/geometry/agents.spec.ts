@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test';
 import type { AgentInstallPackage, AgentItem } from '../../src/api/client';
 import { readFileSync } from 'node:fs';
 import { createTableViewFixture } from '../table-view-fixture';
+import { observedEventAge } from './event-age-fixture';
 
 const navigation = JSON.parse(readFileSync(new URL('../../../config/navigation_v3.json', import.meta.url), 'utf8'));
 
@@ -60,6 +61,9 @@ test('agents list, computer card and registration panel', async ({ page }, testI
     else if (path === '/api/v2/reports') body = { contract_id: 'sli.report-catalog.v2', navigation, items: [] };
     else if (path === '/api/v1/overview') body = {};
     else if (path === '/api/v1/setup/status') body = { domains: [] };
+    else if (path === '/api/v1/setup/event-age' && route.request().method() === 'GET'
+      && url.searchParams.size === 1 && url.searchParams.get('agent_id') === items[0].id)
+      body = observedEventAge(items[0].id, items[0].policy_revision, observed);
     else if (path === '/api/v1/admin/agents') body = { items: url.searchParams.has('agent_id')
       ? items.filter(item => item.id === url.searchParams.get('agent_id')) : items };
     else if (path === '/api/v1/admin/agent-install-package') {

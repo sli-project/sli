@@ -4191,6 +4191,71 @@ paths:
         description: Remainder of the path after the prefix; may contain slashes.
       x-sli-capability: access.manage
       x-sli-route-match: prefix
+  /api/v1/setup/event-age:
+    get:
+      operationId: get_api_v1_setup_event_age
+      tags:
+      - setup
+      summary: Read the age of imported domain controller Security events
+      description: >-
+        Optional private diagnostic for active agents on their applied policy.
+        Compares Windows timestamps with server receipt times for the last three
+        consecutive imported Security packets received within fifteen minutes.
+        Up to eight newer pending packets can precede this sample. They do not
+        contribute event times. Gaps or insufficient evidence prevent assessment.
+        A delayed result indicates a difference of more than fifteen minutes in
+        all three packets and may be affected by clock skew.
+      x-sli-capability: access.manage
+      parameters:
+      - name: agent_id
+        in: query
+        required: false
+        description: A single agent UUID. Omit for an overview of up to 100 agents.
+        schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Private observation. A failed diagnostic returns unavailable with no items.
+          headers:
+            Cache-Control:
+              schema: {type: string, const: 'private, no-store'}
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [state, checked_at_utc, items]
+                properties:
+                  state: {type: string, enum: [ok, partial, unavailable]}
+                  checked_at_utc: {type: string, format: date-time}
+                  items:
+                    type: array
+                    maxItems: 100
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [agent_id, policy_revision, state, pending_limit_reached, newer_pending_packets, last_received_at_utc, last_event_at_utc]
+                      properties:
+                        agent_id: {type: string, format: uuid}
+                        policy_revision: {type: integer}
+                        state: {type: string, enum: [observed, delayed, not_assessed]}
+                        pending_limit_reached:
+                          type: boolean
+                          description: More than eight consecutive pending packets prevent assessment.
+                        newer_pending_packets: {type: [integer, 'null'], minimum: 0, maximum: 8}
+                        last_received_at_utc:
+                          type: [string, 'null']
+                          format: date-time
+                          description: Server receipt of the newest imported packet in the sample.
+                        last_event_at_utc:
+                          type: [string, 'null']
+                          format: date-time
+                          description: Latest Windows event time across the three imported packets.
+        '400':
+          description: Invalid or repeated agent_id.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
   /api/v1/setup/status:
     get:
       operationId: get_api_v1_setup_status

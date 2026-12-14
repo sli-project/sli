@@ -22,6 +22,7 @@ import { AgentRemovalStatus, OldAgentsTable } from "./agent-removal-status";
 import { AgentDeploymentPanel } from "./agent-deployment";
 import { AgentDeliveryDiagnostics } from "./agent-delivery-diagnostics";
 import { AgentEventlogDiagnostics } from "./agent-eventlog-diagnostics";
+import { securityEventAgeCardEligible, securityEventAgeFacts, validSecurityEventAge } from "./agent-event-age-view";
 import { AgentSequenceRecovery } from "./agent-sequence-recovery";
 import { AgentConsoleEnrollment } from "./agent-console-enrollment";
 import { AgentRegistrationKeys, AgentRegistrationLimits } from "./agent-registration-settings";
@@ -337,6 +338,18 @@ function AgentsContent() {
     ...(selected?.policy_audit?.length || selected?.policy_audit_next_cursor ? [{ key: "history", label: t("agents.audit") }] : []),
   ];
   const activeCardTab = tabs.some(({ key }) => key === cardTab) ? cardTab : "status";
+  const showEventAge = activeCardTab === "status" && !!selected && securityEventAgeCardEligible(selected)
+    && !(listed ? inventory.isError : card.isError)
+    && Boolean(access?.platform_owner || access?.capabilities.includes("access.manage"));
+  const eventAge = useQuery({
+    queryKey: ["agent-event-age", sessionKey, selected?.id, selected?.policy_revision],
+    queryFn: ({ signal }) => api.agentEventAge(selected!.id, signal),
+    enabled: showEventAge, retry: false, refetchInterval: 30_000, gcTime: 0,
+  });
+  const ageSample = !eventAge.isError && eventAge.data?.state === "ok"
+    ? validSecurityEventAge(eventAge.data.items.find((sample) =>
+      sample.agent_id === selected?.id && sample.policy_revision === selected?.policy_revision), eventAge.data.checked_at_utc)
+    : undefined;
   const more = inventory.hasNextPage ? <Button disabled={inventory.isFetchingNextPage}
     onClick={() => { void inventory.fetchNextPage(); }}>{t(inventory.isFetchingNextPage ? "table.loadingMore" : "table.loadMore")}</Button> : null;
   return <section className="sli-ds-report">
@@ -382,6 +395,7 @@ function AgentsContent() {
           ...(selected.update ? [{ label: t("agents.updateState"), value: agentUpdateState(selected.update) }] : []),
           { label: t("agents.lastData"), value: selected.last_seen ? date(selected.last_seen) : t("agents.notConnected") },
           { label: t("systemStatus.lastData"), value: date(selected.last_packet_at) },
+          ...(showEventAge && !eventAge.isPending ? securityEventAgeFacts(ageSample, timeZone) : []),
           ...selected.assigned_modules.flatMap((module) => typeof module !== "string" && module.enabled && module.error_code === "agent_module_unsupported"
             ? [{ label: agentModuleName(module.module_id), value: t("agents.moduleUnsupported") }] : []),
           { label: t("agents.computerRole"), value: selected.windows_product_type ? roleLabel(selected) :

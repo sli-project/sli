@@ -5,6 +5,7 @@ import { EMPTY_VALUE } from "../../shared/format";
 import { auditDetectionName } from "./agent-audit-explanations";
 import { auditPlanLabel } from "./agent-audit-plan";
 import { agentAvailability, newestAgentTime } from "./agent-state";
+import { securityEventAgeEligible } from "./agent-event-age-view";
 import { collectionDiagnosis, missingAuditSetting } from "./collection-diagnosis";
 
 const modules: Record<string, MessageKey> = {
@@ -284,6 +285,7 @@ export function statusSourceHosts(health: AgentCollectionHealth | null | undefin
       name: agents.find((agent) => agent.id === primary?.id && agent.name.trim())?.name.trim().slice(0, 200)
         ?? agents.find((agent) => agent.name.trim())?.name.trim().slice(0, 200) ?? t("agents.enrollmentReason.unknownComputer"),
       domains: scope(agents[0]), primary, agentId: primary?.id ?? gpo?.agentId ?? agents[0].id, state, gpo, history, issues,
+      eventAgeAgent: agents.find((agent) => agent.id === primary?.id && securityEventAgeEligible(agent)),
       deliveryShort: delivery ? formatDateTime(delivery, timeZone, { withYear: false }) : undefined,
       currentModules: [...currentModules].map(([moduleId, time]) => ({
         moduleId, label: t(modules[moduleId]), time: formatDateTime(time, timeZone),
