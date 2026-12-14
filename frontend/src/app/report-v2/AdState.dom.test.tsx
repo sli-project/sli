@@ -168,7 +168,10 @@ it("classifies every parameter and combines object and result filters", async ()
   fireEvent.click(screen.getByRole("button", { name: "Deviations 1" }));
   expect(screen.queryByText("Minimum password length")).toBeNull();
   expect(screen.getByText("Lockout threshold")).toBeTruthy();
-  expect(new URL(screen.getByRole("link", { name: "Export CSV" }).getAttribute("href")!, window.location.origin).searchParams.get("qualification")).toBe("failed");
+  const exportLink = screen.getByRole("link", { name: "Export CSV" });
+  expect(exportLink.textContent).toBe("CSV");
+  expect(exportLink.getAttribute("title")).toBe("Export CSV");
+  expect(new URL(exportLink.getAttribute("href")!, window.location.origin).searchParams.get("qualification")).toBe("failed");
   fireEvent.click(screen.getByRole("button", { name: "Passed 2" }));
   await chooseOption(screen.getByLabelText("Object type", { selector: "button" }), "password_policy");
   expect(screen.queryByText("DNS")).toBeNull();
@@ -413,6 +416,7 @@ it("opens LDAP observations on demand and keeps missing diagnostics separate fro
     : result(controls));
   renderReport();
   const tab = await screen.findByRole("tab", { name: "Аудит LDAP" });
+  expect(within(tab).getByText("LDAP").getAttribute("aria-hidden")).toBe("true");
   expect(vi.mocked(api.reportV2Data).mock.calls.some(([, p]) => p.get("tab") === "ldap_audit")).toBe(false);
   await userEvent.click(tab);
   const table = await screen.findByRole("table", { name: "Аудит LDAP" });
