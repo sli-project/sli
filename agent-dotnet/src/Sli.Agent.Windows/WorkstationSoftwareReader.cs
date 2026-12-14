@@ -78,13 +78,10 @@ public static class WorkstationSoftwareReader
             if (result.Failure is { } failure)
             {
                 appxWarnings.Add($"scope={sid} step={failure.Step} exception={failure.ExceptionType} hresult=0x{failure.HResult:X8} skipped={result.Skipped}");
-                if (failure.Step != "package")
-                {
-                    var failed = Scope(scope, "failed", []);
-                    failed["profile_name"] = names[sid];
-                    observations.Add(failed);
-                    continue;
-                }
+                var failed = Scope(scope, "failed", []);
+                failed["profile_name"] = names[sid];
+                observations.Add(failed);
+                continue;
             }
             var packages = result.Packages.Where(package => !package.Framework && !package.Resource && !package.SystemSigned)
                 .OrderByDescending(package => package.Version)

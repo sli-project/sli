@@ -79,6 +79,62 @@ public sealed class WorkstationSoftwareInventoryTests(ITestOutputHelper output)
 
     private static JsonArray Items(JsonObject result) => result["items"]!.AsArray();
 
+    [Fact]
+    public async Task FailedAppxSnapshotKeepsTheLastCompleteProfileUntilAConfirmedRemoval()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var (domain, server, policy) = await SeedAsync(owner, ct);
+        await using var host = await StartCardAsync(fixture);
+        var station = new WorkstationJournalScope(server, domain, Host, Host, policy, false);
+        var selected = WorkstationPolicy.Parse(policy);
+        var start = Iso8601.Truncate(DateTimeOffset.UtcNow.AddMinutes(-8));
+        var scope = "appx:" + User[5..];
+
+        JsonObject Kept() => Entry("example.kept_family", "1", "Kept App");
+        JsonObject Removed() => Entry("example.removed_family", "1", "Removed App");
+
+        async Task<JsonObject> Observe(int minute, string status, params JsonObject[] entries)
+        {
+            var observation = Scope(scope, entries);
+            observation["status"] = status;
+            var at = start.AddMinutes(minute);
+            var sample = Assert.Single(WorkstationSoftware.Collect(new JsonArray(observation), null,
+                Source.ToString("D"), selected, null, at)!.Samples);
+            var snapshot = sample.Payload["records"]![0]!["payload"]!.AsObject();
+            Assert.True(WorkstationSoftware.IsValid(snapshot));
+            await using var db = await fixture.Pg.OpenAsync(ct, "adlog_user");
+            await using var tx = await db.BeginTransactionAsync(ct);
+            Assert.True(await WorkstationSoftwareInventory.StoreAsync(db, tx, station, Source, at, snapshot, ct));
+            await tx.CommitAsync(ct);
+            return await ReadAsync(host, "?scope=appx", ct);
+        }
+
+        void Inventory(JsonObject response, string status, int attempted, int successful, params string[] names)
+        {
+            var profile = Assert.Single(response["scopes"]!.AsArray());
+            Assert.Equal(scope, profile.Text("scope"));
+            Assert.Equal(status, profile.Text("status"));
+            Assert.Equal(start.AddMinutes(attempted), DateTimeOffset.Parse(profile.Text("attempted_at_utc")!));
+            Assert.Equal(start.AddMinutes(successful), DateTimeOffset.Parse(profile.Text("successful_at_utc")!));
+            Assert.Equal(names, Items(response).Select(item => item?["entry"].Text("name")));
+        }
+
+        const string changes = "?mode=changes&scope=appx&window=unreviewed";
+        Inventory(await Observe(1, "complete", Kept(), Removed()), "complete", 1, 1, "Kept App", "Removed App");
+        Inventory(await Observe(2, "failed"), "failed", 2, 1, "Kept App", "Removed App");
+        Assert.Empty(Items(await ReadAsync(host, changes, ct)));
+        Inventory(await Observe(3, "complete", Kept(), Removed()), "complete", 3, 3, "Kept App", "Removed App");
+        Assert.Empty(Items(await ReadAsync(host, changes, ct)));
+        Inventory(await Observe(4, "complete", Kept()), "complete", 4, 4, "Kept App");
+        var removed = Assert.Single(Items(await ReadAsync(host, changes, ct)));
+        Assert.Equal("not_found", removed.Text("kind"));
+        Assert.Equal("Removed App", removed?["before"].Text("name"));
+        Assert.Equal(start.AddMinutes(3), DateTimeOffset.Parse(removed.Text("previous_check_utc")!));
+    }
+
     [Theory]
     [InlineData("control-character")]
     [InlineData("oversized")]

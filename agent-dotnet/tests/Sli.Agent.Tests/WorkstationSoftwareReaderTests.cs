@@ -121,7 +121,7 @@ public sealed class WorkstationSoftwareReaderTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void SkipsOnlyUnreadableIdentitiesAndWarnsOnceForTheRead()
+    public void UnreadablePackageIdentitiesMarkTheProfileSnapshotFailed()
     {
         var result = ReadAppx([1, 2, 3], number => WorkstationAppxReader.ReadPackage(
             () => number == 3 ? ("example.app_family", new Version(1, 0)) : throw Error(),
@@ -129,8 +129,8 @@ public sealed class WorkstationSoftwareReaderTests(ITestOutputHelper output)
         var warnings = new List<string>();
         var scope = ReadAppxScope(_ => result, warnings, OtherSid);
 
-        Assert.Equal("complete", scope["status"]!.ToString());
-        Assert.Equal("example.app_family", Assert.Single(scope["entries"]!.AsArray())!["id"]!.ToString());
+        Assert.Equal("failed", scope["status"]!.ToString());
+        Assert.Empty(scope["entries"]!.AsArray());
         var warning = Assert.Single(warnings);
         Assert.Contains($"{WorkstationSoftwareTests.Sid} step=package exception=COMException hresult=0x80070005 skipped=2", warning);
         Assert.Contains($"{OtherSid} step=package exception=COMException hresult=0x80070005 skipped=2", warning);
