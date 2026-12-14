@@ -831,6 +831,8 @@
     "config/postgres_migrations/600_dc_task_proof.sql": "421234d94dcb871b6833e9fa3f0e985167d0b284826f6e10b37103b27ec2d7de",
     "config/postgres_migrations/601_dc_firewall_audit.rollback.sql": "b9f668cc42785bbe21c2984bc021fedf9c6ac9b68408e82cc647e5ae6209ed6c",
     "config/postgres_migrations/601_dc_firewall_audit.sql": "f19e694f58c056b9b1e70078625d88ca29349840ab44bc1fae0f3a8e7807aa80",
+    "config/postgres_migrations/602_password_episode_retention.rollback.sql": "e78ab1119a06f7a30146421903da127a9d758753e5b8317cc5a83656fdc331ec",
+    "config/postgres_migrations/602_password_episode_retention.sql": "c109704013fe654a9755e697a1be328321230d0e6b8c0bd55168e9b53f91877a",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
