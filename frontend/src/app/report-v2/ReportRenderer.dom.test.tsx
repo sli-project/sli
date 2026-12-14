@@ -2018,7 +2018,7 @@ it.each([["ad.users.v2", "all"], ["ad.computers.v6", "computers"]] as const)(
       expect(params.has("q")).toBe(false);
       expect(params.get("domain")).toBe("2");
     });
-    expect(await screen.findByText(en["reports.ad.directory.inventory_empty"])).toBeTruthy();
+    expect(await screen.findByText(en[key === "ad.users.v2" ? "reports.ad.users.inventory_empty" : "reports.ad.computers.inventory_empty"])).toBeTruthy();
   });
 
 it.each([["ad.users.v2", "all"], ["ad.computers.v6", "checks"]] as const)(
@@ -2032,7 +2032,7 @@ it.each([["ad.users.v2", "all"], ["ad.computers.v6", "checks"]] as const)(
     const { container } = renderReport(key);
 
     expect(await screen.findByText(ru["reports.ad.directory.snapshot_missing"])).toBeTruthy();
-    expect(screen.queryByText(ru["reports.ad.directory.inventory_empty"])).toBeNull();
+    expect(screen.queryByText(ru[key === "ad.users.v2" ? "reports.ad.users.inventory_empty" : "reports.ad.computers.no_checks"])).toBeNull();
     expect(container.querySelector(".sli-ds-state--banner")).toBeNull();
   });
 
@@ -2057,3 +2057,39 @@ it.each(["ru", "en"] as const)("keeps user and computer inventories free of sour
     cleanup();
   }
 });
+
+for (const [key, tab, message] of [
+  ["ad.users.v2", "checks", "reports.ad.users.no_checks"],
+  ["ad.users.v2", "all", "reports.ad.users.inventory_empty"],
+  ["ad.users.v2", "privileged", "reports.ad.users.privileged_empty"],
+  ["ad.users.v2", "changes", "reports.ad.users.changes_empty"],
+  ["ad.users.v2", "disabled_active", "reports.ad.users.list.period_empty"],
+  ["ad.computers.v6", "checks", "reports.ad.computers.no_checks"],
+  ["ad.computers.v6", "computers", "reports.ad.computers.inventory_empty"],
+  ["ad.computers.v6", "changes", "reports.ad.computers.changes_empty"],
+  ["ad.computer-logons", "logons", "reports.computers.logons_empty"],
+] as const) {
+  it.each([["en", "empty"], ["ru", "ok"], ["en", "not_collected"], ["ru", "not_collected"]] as const)(
+    `shows one status inside ${key} / ${tab} (%s, %s)`, async (locale, state) => {
+      setLocale(locale);
+      const dictionary = locale === "en" ? en : ru;
+      const raw = { ...adDefinitions[key].declaration, default_domain_state: "available",
+        filter_options: { domain: [{ value: "2", label: "example.test" }] } };
+      const body = page({ report_key: key, state, items: [], filtered_count: 0,
+        coverage: state === "not_collected" ? { reason: "snapshot_history_not_collected" }
+          : { affected_objects: 0, not_evaluated_count: 0 } });
+      vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(
+        String(input).includes("/data?") ? body : raw)));
+      window.history.replaceState(null, "", `/app/report/${key}?tab=${tab}&domain=2`);
+      const { container } = renderReport(key);
+      const action = key === "ad.computer-logons" || tab === "disabled_active" ? "reports.computers.collect_logons" : "reports.ad.directory.snapshot_missing";
+      const phrase = await screen.findByText(dictionary[state === "not_collected" ? action : message]);
+      expect(phrase.closest("tbody")).toBeTruthy();
+      expect(container.querySelectorAll("tbody [role=status]")).toHaveLength(1);
+      expect(screen.queryByRole("alert")).toBeNull();
+      if (state === "not_collected") {
+        expect(phrase.closest("a")?.getAttribute("href")).toBe("/app/agents");
+        expect(screen.queryByText(dictionary[message])).toBeNull();
+      }
+    });
+}

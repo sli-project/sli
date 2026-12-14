@@ -24,6 +24,16 @@ public sealed partial class AgentEnrollmentService
         var modules = agent["assigned_modules"]!.DeepClone().AsArray();
         var live = AgentPolicyAssignments.FindCurrent(modules, AdDcModule.ModuleId);
         if (live?["enabled"]?.GetValue<bool>() != true || live["config"] is not JsonObject config) return null;
+        // The binding issuer validates the old assignment too. Never invent
+        // missing settings or publish a revision for an incomplete legacy row.
+        try
+        {
+            if (!JsonNode.DeepEquals(config, AgentModuleAssignmentRules.NormalizeAd(config, false))) return null;
+        }
+        catch (AgentException error) when (error.Code == "agent_ad_dc_config_invalid")
+        {
+            return null;
+        }
         var control = agent["collection_policy"]!.DeepClone().AsObject();
         bool planned = control["dc_audit_groups"] is JsonArray;
         // A replacement registration never inherits Windows management consent.

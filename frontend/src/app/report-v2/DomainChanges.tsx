@@ -452,7 +452,6 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
   const showTabs = active !== "all" || counts?.all !== 0;
   const narrowed = active !== "all" || ["event_id", "category", "q", "actor", "target", "group", "event_db_id", "entity_id"]
     .some((key) => text(values[key]).trim());
-  const emptyResult = <p role="status">{t(narrowed ? "reports.domain_events.empty_filtered" : "reports.domain_events.empty")}</p>;
   const title = t("reports.v2.security.events.chains.title");
   const refresh = () => {
     setSelection(null);
@@ -529,6 +528,15 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
   const collection = page?.coverage?.security_collection ?? [];
   const installAgent = collection.length > 0 && collection.every(({ agent_present }) => agent_present === false);
   const controllers = collection.flatMap(({ controllers }) => controllers);
+  const noHistory = !narrowed && page?.coverage?.history_event_present === false;
+  const emptyTable = <DataTable caption={title} columns={visibleColumns} rows={[]} rowKey={(row) => row.id}
+    compact showFooter={false} emptyContent={page?.state === "not_collected" && !noHistory
+      ? <span role="status">{installAgent
+        ? <a href="/app/agents">{t("plugins.next.connect_domain_controller")}</a>
+        : controllers.length ? controllers.map(({ hostname, last_security_event_utc }) => t(`${prefix}last_security_event`, {
+          controller: show(hostname), time: formatDateTime(last_security_event_utc, timeZone, { seconds: true }),
+        })).join(" · ") : t("reports.state.not_collected")}</span>
+      : <span role="status">{t(narrowed ? "reports.domain_events.empty_filtered" : "reports.domain_events.empty")}</span>}/>;
   const exportHref = `/api/v2/reports/${encodeURIComponent(definition.key)}/export.csv?${query}`;
   const detailParams = new URLSearchParams(query);
   if (page?.window.from_utc) detailParams.set("from", page.window.from_utc);
@@ -569,14 +577,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
       domainPicker={<Select label={labels("domain")} value={text(filters.domain)}
         options={[{ value: "", label: t("reports.filters.all_domains") }, ...paramOptions(definition, "domain", page?.filter_options)]}
         onChange={(domain) => set({ ...values, domain, scope: domain ? undefined : "all" })}/>}
-      stateView={failed ? <ErrorLine onRetry={() => void data.refetch()}/> : state === "empty"
-        ? emptyResult
-        : page?.state === "not_collected" ? <p role="status">{installAgent
-          ? <a href="/app/agents">{t("plugins.next.connect_domain_controller")}</a>
-          : controllers.length ? controllers.map(({ hostname, last_security_event_utc }) => t(`${prefix}last_security_event`, {
-            controller: show(hostname), time: formatDateTime(last_security_event_utc, timeZone, { seconds: true }),
-          })).join(" · ") : t("reports.state.not_collected")}</p>
-        : <></>} busy={data.isFetching && !data.isPending}
+      stateView={failed ? <ErrorLine onRetry={() => void data.refetch()}/> : state === "empty" ? emptyTable : <></>} busy={data.isFetching && !data.isPending}
       actions={definition.export ? <a className="sli-ds-button" href={exportHref} download>{labels("export_csv")}</a> : null}
       filters={<div className="sli-ds-filters" data-layout="inline"><div className="sli-ds-filters__fields">
         <form className="sli-ds-field" onSubmit={submitSearch}>
@@ -609,22 +610,22 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
       side={chosen} sideSize="standard">
       <div className="sli-ds-report__views">
         {data.error && page ? <ErrorLine onRetry={() => void data.fetchNextPage()}/> : null}
-        <DataTable caption={title} columns={visibleColumns} rows={rows} rowKey={(row) => row.id} wrapCells
-          preferenceKey={definition.key} density="compact" densityOptions={["compact", "comfortable"]}
-          sort={{ field: "time", direction: values.changes_order === "asc" ? "asc" : "desc" }}
-          onSort={() => set({ ...values, changes_order: values.changes_order === "asc" ? "desc" : "asc" })}
-          onRowClick={(row) => { if (row.count > 1) setExpanded(expanded === row.id ? "" : row.id); else select(row); }}
-          selectedKey={detailsOpen ? selection?.id : null} total={count}
-          toolbarEnd={<Button aria-pressed={detailsOpen} disabled={!selection} onClick={() => setDetails(!details)}>{labels("details")}</Button>}
-          pageSize={{ value: limit, options: pageSizes, onChange: (size) => {
-            setLimit(size); setSelection(null); setExpanded(""); setPosition({ query: "", page: 0 });
-          }}}
-          pagination={{ start: pageIndex * limit + 1, busy: data.isFetchingNextPage,
-            onPrevious: pageIndex ? () => void go(pageIndex - 1) : undefined,
-            onNext: page?.has_more ? () => void go(pageIndex + 1) : undefined }}
-          renderExpanded={(row, colSpan) => expanded === row.id && row.count > 1
-            ? <BatchRows id={row.id} domain={row.domain} params={query} report={definition.key} columns={columns} colSpan={colSpan} select={select} timeZone={timeZone}/> : null}/>
-        {page?.state === "ok" && !rows.length ? emptyResult : null}
+        {!rows.length && (state === "ok" || page?.state === "not_collected") ? emptyTable
+          : <DataTable caption={title} columns={visibleColumns} rows={rows} rowKey={(row) => row.id} wrapCells
+            preferenceKey={definition.key} density="compact" densityOptions={["compact", "comfortable"]}
+            sort={{ field: "time", direction: values.changes_order === "asc" ? "asc" : "desc" }}
+            onSort={() => set({ ...values, changes_order: values.changes_order === "asc" ? "desc" : "asc" })}
+            onRowClick={(row) => { if (row.count > 1) setExpanded(expanded === row.id ? "" : row.id); else select(row); }}
+            selectedKey={detailsOpen ? selection?.id : null} total={count}
+            toolbarEnd={<Button aria-pressed={detailsOpen} disabled={!selection} onClick={() => setDetails(!details)}>{labels("details")}</Button>}
+            pageSize={{ value: limit, options: pageSizes, onChange: (size) => {
+              setLimit(size); setSelection(null); setExpanded(""); setPosition({ query: "", page: 0 });
+            }}}
+            pagination={{ start: pageIndex * limit + 1, busy: data.isFetchingNextPage,
+              onPrevious: pageIndex ? () => void go(pageIndex - 1) : undefined,
+              onNext: page?.has_more ? () => void go(pageIndex + 1) : undefined }}
+            renderExpanded={(row, colSpan) => expanded === row.id && row.count > 1
+              ? <BatchRows id={row.id} domain={row.domain} params={query} report={definition.key} columns={columns} colSpan={colSpan} select={select} timeZone={timeZone}/> : null}/>}
       </div>
     </ReportLayout>
   </Tabs>;
