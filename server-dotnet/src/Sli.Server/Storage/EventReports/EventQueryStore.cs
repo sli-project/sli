@@ -31,7 +31,7 @@ internal sealed partial class EventReadService
                 new Dictionary<string, object>(), ct)).Single()["present"]?.GetValue<bool>() == true)
             source += "\nunion all\n" + EntityShortSql.FailedLogonCounts(hotCompiler.Value(input.From), hotCompiler.Value(input.To));
         string prefix="with short_events as ("+source+") ";
-        string hotSql=prefix+"select "+select+",e.id as _id,e.time_created_utc as _stamp,e.event_count as _count,e.summary_key as _summary,"+
+        string hotSql=prefix+"select "+select+",e.method->'$origin'->>'plugin_id' as module_id,e.id as _id,e.time_created_utc as _stamp,e.event_count as _count,e.summary_key as _summary,"+
             "encode(sha256(convert_to(to_jsonb(e)::text,'UTF8')),'hex') as _fingerprint "+ShortJoins+
             " where s.id is not null and "+hotCompiler.Predicate(input,policy)+" order by e.time_created_utc,e.id,e.summary_key limit 250001";
         var hot=await QueryPgAsync(hotSql,hotCompiler.Parameters,ct);
@@ -60,7 +60,7 @@ internal sealed partial class EventReadService
                 fields[f]=(f is "account" or "account_kind") && value is JsonValue v && v.TryGetValue<string>(out var json)
                     ? JsonNode.Parse(json) : value?.DeepClone();
             }
-            if(fields.ContainsKey("title")) fields["title"]=EventListProjection.Title(fields);
+            if(fields.ContainsKey("title")) fields["title"]=EventListProjection.Title(row);
             EventSearchProjection.Complete(fields);
             Add(new(id,stamp,row["_fingerprint"]!.ToString().ToUpperInvariant(),"postgres",fields,Long(row,"_count"),summary));
         }

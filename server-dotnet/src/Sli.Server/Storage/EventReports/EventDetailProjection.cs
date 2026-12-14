@@ -91,7 +91,7 @@ internal static class EventDetailProjection
         };
     }
 
-    static JsonObject ParseObject(JsonNode? value)
+    internal static JsonObject ParseObject(JsonNode? value)
     {
         if(value is JsonObject obj) return (JsonObject)obj.DeepClone();
         if(value is not JsonValue) return [];
