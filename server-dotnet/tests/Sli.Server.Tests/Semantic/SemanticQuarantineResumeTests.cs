@@ -98,6 +98,33 @@ public sealed class SemanticQuarantineResumeTests(ITestOutputHelper output)
             foreach (string invalid in new[] { "corrupt_archive", "malformed_archive" })
                 await Run(invalid, "normalize_event", "valid", false, "source_read");
 
+            // A large existing quarantine must not be swept in one worker
+            // cycle. These unsupported fixtures need no new facts or dispatch.
+            await PostCollectionPostgres.Sql(owner, """
+                insert into semantic_processing_outbox(job_id,source_event_id,job_kind,semantic_contract_version,
+                    processor_id,processor_version,idempotency_key,source_id,domain_id,partition_key,occurred_at_utc,
+                    source_identity_json,payload_json,status,last_error_code,last_error_detail,attempt_count)
+                select gen_random_uuid(),10000+n,job_kind,semantic_contract_version,processor_id,processor_version,
+                    sha256(convert_to('archive-page-'||n,'UTF8')),source_id,domain_id,partition_key,occurred_at_utc,
+                    jsonb_set(source_identity_json,'{id}',to_jsonb(10000+n)),'{}','quarantined','KeyError','unsupported',5
+                from semantic_processing_outbox cross join generate_series(1,4096) n
+                where source_event_id=7 and job_kind='normalize_event'
+                """, ct);
+            var worker = new SemanticProduction(runtime, new(true, true, false, true, false, false), SemanticProduction.DevelopmentMode, 128);
+            for (int page = 1; page <= 2; page++)
+            {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                var slice = await worker.ReplayFixedQuarantineAsync(ct);
+                output.WriteLine($"4096 synthetic PostgreSQL jobs, page {page}: {watch.ElapsedMilliseconds} ms");
+                Assert.Equal(32, slice.Number("selected"));
+                Assert.Equal(32, slice.Number("blocked"));
+                Assert.True(slice.Flag("has_more"));
+            }
+            await using (var unchanged = new NpgsqlCommand("""
+                select count(*) from semantic_processing_outbox where status='quarantined' and source_event_id>10000
+                """, owner))
+                Assert.Equal(4096L, await unchanged.ExecuteScalarAsync(ct));
+
             async Task Run(string source, string kind, string change, bool success, string? failureStep)
             {
                 output.WriteLine($"source={source}; kind={kind}; retained={change}");

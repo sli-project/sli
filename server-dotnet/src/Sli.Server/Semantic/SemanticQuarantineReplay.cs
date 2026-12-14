@@ -66,7 +66,7 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
     }
 
     private static async Task<JsonArray> Select(ISemanticSession session, QuarantineSelection selection, CancellationToken ct,
-        (long Source, Guid Job)? cursor = null, bool batch = false, Guid[]? exactJobs = null)
+        (long Source, Guid Job)? cursor = null, bool batch = false, Guid[]? exactJobs = null, bool lookAhead = false)
     {
         var filters = new List<string> { "status in ('quarantined','closed')", "last_error_code=any($1)" };
         var values = new List<object?> { selection.Reasons };
@@ -83,7 +83,7 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
             values.Add(after.Source); values.Add(after.Job);
             filters.Add($"(source_event_id,job_id) > (${values.Count - 1},${values.Count})");
         }
-        values.Add(batch ? selection.Limit : selection.Limit + 1);
+        values.Add(batch && !lookAhead ? selection.Limit : selection.Limit + 1);
         var rows = await session.QueryAsync("select * from semantic_processing_outbox where " + string.Join(" and ", filters)
             + $" order by source_event_id,job_id limit ${values.Count}", ct, values.ToArray());
         // The requested selection is indivisible: never silently apply a truncated plan.
@@ -158,6 +158,14 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
     private bool scan = true, polling;
     private DateTimeOffset nextReplay = DateTimeOffset.MinValue;
     private int retryDelaySeconds = 30;
+    private const int PageLimit = 32;
+    private sealed class Sweep(Guid[]? jobs)
+    {
+        public Guid[]? Jobs { get; } = jobs;
+        public (long Source, Guid Job)? After;
+        public bool NeedsRetry;
+    }
+    private Sweep? active;
 
     // Wake this process only after durable quarantine. The startup scan remains
     // authoritative across restarts and bounds memory on overflow.
@@ -175,54 +183,105 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
         Action<JsonObject>? progress = null, Func<bool>? stopping = null)
     {
         if (stopping?.Invoke() == true) return null;
-        Guid[]? jobs;
+        Sweep pass;
         lock (pending)
         {
-            if (polling || Clock.GetUtcNow() < nextReplay || !scan && pending.Count == 0) return null;
-            // Consume before selecting. A commit during the scan remains pending
-            // even if this pass also sees it; receipt checks prevent duplicates.
-            jobs = scan ? null : pending.ToArray();
-            pending.Clear();
-            scan = false;
+            if (polling || Clock.GetUtcNow() < nextReplay) return null;
+            if (active is null)
+            {
+                if (!scan && pending.Count == 0) return null;
+                // Consume before SELECT. A commit behind the cursor remains
+                // pending, even if the current pass also sees it.
+                active = new Sweep(scan ? null : pending.ToArray());
+                pending.Clear();
+                scan = false;
+            }
+            pass = active;
             polling = true;
         }
-        bool retry = true;
+        bool interrupted = true;
         try
         {
-            var result = await ReplayFixedAsync(batchSize, dispatch, ct, progress, stopping, jobs);
-            retry = result.Number("retryable_failed") > 0 || stopping?.Invoke() == true;
+            // One lookahead row distinguishes the end of an exact-size page
+            // without processing it or including it in the digest.
+            var selection = AutomaticSelection(Math.Min(batchSize, PageLimit), dispatch);
+            JsonArray rows;
+            HashSet<string> resolved;
+            bool more;
+            await using (var session = await database.OpenAsync(false, ct))
+            {
+                rows = await Select(session, selection, ct, pass.After, batch: true, exactJobs: pass.Jobs, lookAhead: true);
+                more = rows.Count > selection.Limit;
+                if (more) rows.RemoveAt(selection.Limit);
+                resolved = await Resolved(session, rows, dispatch, ct);
+                await session.CommitAsync(ct);
+            }
+            var page = await RunRowsAsync(selection, rows, resolved, true, PlanDigest(selection, rows), ct, progress, stopping);
+            var result = Totals();
+            foreach (string key in result.Select(pair => pair.Key).ToArray()) result[key] = page.Number(key);
+            result["retryable_failed"] = RetryCount(page);
+            result["has_more"] = more;
+            if (stopping?.Invoke() == true)
+            {
+                result["has_more"] = true;
+                return result;
+            }
+            pass.NeedsRetry |= result.Number("retryable_failed") > 0;
+            if (more)
+            {
+                var last = rows[^1]!;
+                pass.After = (last.Number("source_event_id"), Guid.Parse(last.Text("job_id")!));
+            }
+            else active = null;
+            interrupted = false;
             return result;
         }
         finally
         {
             lock (pending)
             {
-                if (retry)
+                // If interrupted, retain the same cursor. Committed receipts
+                // make revisiting a partially applied page idempotent.
+                if (interrupted || active is null && pass.NeedsRetry)
                 {
-                    if (jobs is null) scan = true;
-                    else foreach (var job in jobs) Notify(job);
+                    if (!interrupted)
+                    {
+                        if (pass.Jobs is null) scan = true;
+                        else foreach (var job in pass.Jobs) Notify(job);
+                    }
                     nextReplay = Clock.GetUtcNow().AddSeconds(retryDelaySeconds);
                     retryDelaySeconds = Math.Min(3600, retryDelaySeconds * 2);
                 }
                 else
                 {
                     nextReplay = DateTimeOffset.MinValue;
-                    retryDelaySeconds = 30;
+                    if (active is null) retryDelaySeconds = 30;
                 }
                 polling = false;
             }
         }
     }
 
+    private static QuarantineSelection AutomaticSelection(int batchSize, bool dispatch)
+    {
+        var selection = new QuarantineSelection(["semantic_processing_failed", "KeyError", "UniqueViolation"], Limit: batchSize, Dispatch: dispatch);
+        selection.Validate();
+        return selection;
+    }
+
+    private static JsonObject Totals() => new JsonObject { ["selected"] = 0, ["replayed"] = 0, ["closed"] = 0, ["failed"] = 0, ["blocked"] = 0, ["already_resolved"] = 0, ["changed"] = 0, ["actions"] = 0 };
+
+    private static long RetryCount(JsonObject result) => result["failures"]!.AsObject()
+        .Where(pair => !FinalFailure(pair.Key)).Sum(pair => pair.Value!.GetValue<long>());
+
     // A batch bounds memory, not the amount of work. Failed or unsupported rows never
     // stall the cursor; successful receipts survive restart with their effects.
     internal async Task<JsonObject> ReplayFixedAsync(int batchSize, bool dispatch, CancellationToken ct,
         Action<JsonObject>? progress = null, Func<bool>? stopping = null, Guid[]? exactJobs = null)
     {
-        var selection = new QuarantineSelection(["semantic_processing_failed", "KeyError", "UniqueViolation"], Limit: batchSize, Dispatch: dispatch);
-        selection.Validate();
+        var selection = AutomaticSelection(batchSize, dispatch);
         (long Source, Guid Job)? cursor = null;
-        var totals = new JsonObject { ["selected"] = 0, ["replayed"] = 0, ["closed"] = 0, ["failed"] = 0, ["blocked"] = 0, ["already_resolved"] = 0, ["changed"] = 0, ["actions"] = 0 };
+        var totals = Totals();
         while (stopping?.Invoke() != true) {
             ct.ThrowIfCancellationRequested();
             JsonArray rows; HashSet<string> resolved;
@@ -233,8 +292,7 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
             if (rows.Count == 0) break;
             var result = await RunRowsAsync(selection, rows, resolved, true, PlanDigest(selection, rows), ct, progress, stopping);
             foreach (string key in totals.Select(pair => pair.Key).ToArray()) Increment(totals, key, result.Number(key));
-            foreach (var (reason, count) in result["failures"]!.AsObject())
-                if (!FinalFailure(reason)) Increment(totals, "retryable_failed", count!.GetValue<long>());
+            Increment(totals, "retryable_failed", RetryCount(result));
             var last = rows[^1]!; cursor = (last.Number("source_event_id"), Guid.Parse(last.Text("job_id")!));
         }
         return totals;

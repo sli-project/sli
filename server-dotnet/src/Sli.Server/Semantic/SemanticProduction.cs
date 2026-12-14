@@ -180,13 +180,15 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
                 ["modes"] = new JsonObject { ["shadow"] = 0, ["enabled"] = 0 }
             };
         }
-        step = "quarantine_replay";
-        var quarantine = await work.Run("quarantine_replay", () => ReplayFixedQuarantineAsync(ct), ct) ?? EmptyStage();
         // Creation remains AFTER production admission. A continuous worker retains
         // this separately connected pump through source waits and polling pauses.
         await using var ownedPump = keepPump ? null : new SemanticOutboxPump(runtime, settings, mode, limit, repairDigest, queueRate, ct, work, AutomaticReplay.Notify);
         var pump = ownedPump ?? await ContinuousPumpAsync(ct);
         await pump.Ready;
+        // First finish one normal slice, then keep the independently connected
+        // pump running while a single bounded quarantine page is processed.
+        step = "quarantine_replay";
+        var quarantine = await work.Run("quarantine_replay", () => ReplayFixedQuarantineAsync(ct), ct) ?? EmptyStage();
         Detections.DetectionBatch? liveBatch = null;
         JsonObject? livePasswordRisk = null;
         async Task<Detections.DetectionBatch?> Detect(bool live, JsonArray? sources = null) {
