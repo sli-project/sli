@@ -48,3 +48,23 @@ it.each([
   expect(screen.queryByText(t("operations.readiness.archive.unavailable"))).toBeNull();
   expect(screen.queryByText(t("operations.readiness.archive.correctRoot"))).toBeNull();
 });
+
+it.each([
+  ["not_initialized", "operations.readiness.archive.boundEmpty"],
+  ["sample_verified", "operations.readiness.archive.boundSample"],
+  ["unverified", "operations.readiness.archive.boundMetadata"],
+  ["volume_unavailable", "operations.readiness.archive.volumeFailed"],
+] as const)("distinguishes a configured archive volume for %s", (status, message) => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  client.setQueryData(["v4", "operations", "readiness"], {
+    postgres: { available: true }, storage: {}, archive: {
+      status, volume_bound: status !== "volume_unavailable", read_only: status === "sample_verified",
+    },
+  });
+  render(<QueryClientProvider client={client}><ProjectReadinessPage/></QueryClientProvider>);
+  expect(screen.getByText(t(message))).toBeTruthy();
+  expect(screen.queryByText(t("operations.readiness.archive.notInitialized"))).toBeNull();
+  expect(screen.queryByText(t("operations.readiness.archive.sampleVerified"))).toBeNull();
+  expect(screen.queryByText(t("operations.readiness.archive.metadataOnly"))).toBeNull();
+  expect(Boolean(screen.queryByText(t("operations.readiness.archive.readOnly")))).toBe(status === "sample_verified");
+});

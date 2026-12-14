@@ -152,3 +152,65 @@ sudo journalctl -b -u sli-postgresql.service -u sli-bootstrap-pg.service -u sli-
 
 For updates and rollback, keep the verified archive for the installed release.
 [Upgrade and recovery](upgrade.md)
+
+## Binding the raw event archive to a volume
+
+Use `--event-archive-volume` on the command line during initial setup of an
+empty store. It applies to Storage V2 file blocks. Current short event rows
+continue to go to PostgreSQL. The option does not move events, enable a new
+export or configure backups. Omitting it keeps the path, manifest and checksum
+checks. Upgrades leave earlier installations unbound.
+
+**After fresh setup the external directory contains only the marker.**
+This release has no server or agent export to that directory and no command
+to populate it or import blocks. External mode reserves and verifies the
+volume. Copying files into the directory does not add them to the archive.
+Reading a block requires a matching published PostgreSQL manifest.
+
+1. For `local`, prepare an empty `/var/lib/sli/evidence/storage-v2-archive`
+   directory on a filesystem mounted at `/`, `/var` or `/var/lib`. For
+   `external`, use a volume separate from the OS, PostgreSQL, cold tables and
+   backups. Mount it at `/srv/sli-event-archive` and
+   prepare an empty `storage-v2-archive` directory on it. Make the mount
+   persistent across reboots. SLI services have **read-only** access to the
+   external archive. Back it up separately, including its hidden marker.
+   The SLI recovery set does not include that directory.
+2. Use local ext4 or XFS with a filesystem UUID. Before setup, the directory
+   and its ancestors must be root-owned, free of symlinks and writable only
+   by root. Allow SLI services to read and traverse them. Root needs write
+   access for initial setup. Compare the output of
+   `findmnt --target DIRECTORY --output UUID,TARGET,FSROOT,FSTYPE,OPTIONS`
+   with independently confirmed details for the intended volume. Stop if
+   the UUID is missing or the device cannot be confirmed.
+3. Pass the mode and the three confirmed values in the order
+   `--event-archive-volume MODE UUID TARGET FSROOT`. Choose one example
+   below and replace `UUID` with the actual lowercase UUID. These examples
+   use a filesystem root of `/`. For a bind mount supply the actual
+   `FSROOT`. Its path can contain ASCII letters, digits, periods, hyphens,
+   underscores and the `/` separator.
+
+```sh
+sudo sli-setup --event-archive-volume local UUID / /
+sudo sli-setup --event-archive-volume external UUID /srv/sli-event-archive /
+```
+
+Setup creates `.sli-event-archive-v1` once and records its fingerprint and
+the volume details in the PostgreSQL authorization. After an interrupted
+initial setup, retry with the same flags. If a marker exists but the
+authorization did not commit, preserve the directory and database for manual
+reconciliation. Never delete, recreate or move the marker by hand.
+
+Check archive readiness in the administration console after restart. The
+services need mount information and the filesystem UUID from udev. A matching
+sample only verifies that block. It does not establish write access. If the
+volume cannot be verified, restore the original mount and check service
+access to the marker. Retryable jobs will check it again. Investigate a block
+checksum mismatch as a separate integrity problem.
+
+Restoring the database restores the original binding. Moving to another UUID
+requires a separately approved transfer, even if all files were copied.
+There is no automatic rebinding. Roll back using matching software and data
+that support the setting. An older server launched manually may read the
+manifest without checking the volume. Do not run it against a bound installation.
+This check cannot distinguish an exact clone with the same UUID, placement
+and marker.

@@ -8,7 +8,20 @@ internal sealed class ArchivePublisher
     readonly ArchiveObjectStore objects;
     readonly ArchiveReader reader;
     internal ArchivePublisher(string authorizedArchiveRoot, IArchiveManifestStore manifest, Action<string>? syncDirectory = null)
-    { this.manifest = manifest; objects = new(authorizedArchiveRoot, syncDirectory); reader = new(authorizedArchiveRoot, manifest); }
+        : this(new ArchiveAdmission(authorizedArchiveRoot, null), manifest, syncDirectory) { }
+
+    internal ArchivePublisher(ArchiveAdmission admission, IArchiveManifestStore manifest, Action<string>? syncDirectory = null)
+    {
+        this.manifest = manifest;
+        objects = new(admission.Root, syncDirectory, binding: admission.Volume);
+        reader = new(admission.Root, manifest, admission.Volume);
+    }
+
+    Task<ArchiveBlock> MarkPublished(ArchiveBlock block, CancellationToken ct)
+    {
+        objects.CheckBinding();
+        return manifest.MarkPublishedAsync(block, ct);
+    }
 
     internal async Task<ArchiveDirectResult> PublishDirectAsync(string batchIdentity, IReadOnlyList<JsonObject> sourceEvents,
         IReadOnlyList<JsonObject> linkDetails, CancellationToken ct, Action? ownershipCheck = null)
@@ -41,6 +54,7 @@ internal sealed class ArchivePublisher
     async Task<ArchiveBlock> PublishAsync(Guid setId, string kind, byte[] raw, long first, long last, int rows, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        objects.CheckBinding();
         await manifest.EnsureSetAsync(new(setId, kind, first, last, rows), ct);
         var existing = await manifest.GetAsync(setId, kind, 0, ct);
         string rawHash = ArchiveCodec.Hash(raw);
@@ -57,7 +71,7 @@ internal sealed class ArchivePublisher
                 if (!restored.AsSpan().SequenceEqual(raw)) throw new InvalidDataException("archive_retry_payload_mismatch");
                 if (existing.State == "published") return existing;
                 objects.SyncPublicationDirectories(existing.ObjectLocation);
-                return await manifest.MarkPublishedAsync(existing, ct);
+                return await MarkPublished(existing, ct);
             }
             if (existing.State == "published") throw new InvalidDataException("archive_published_object_missing");
             string oldName = Path.GetFileName(existing.ObjectLocation);
@@ -80,7 +94,7 @@ internal sealed class ArchivePublisher
                 }
                 var oldCompressed = objects.ReadBounded(oldPartial, existing.CompressedBytes);
                 objects.Publish(oldPartial, existing.ObjectLocation, oldCompressed);
-                var recovered = await manifest.MarkPublishedAsync(existing, ct);
+                var recovered = await MarkPublished(existing, ct);
                 _ = reader.ReadBlockRows(recovered);
                 return recovered;
             }
@@ -95,9 +109,10 @@ internal sealed class ArchivePublisher
         // Verify both compressed and raw bytes before recording durable staging metadata.
         var roundtrip = reader.VerifyFile(block with { ObjectLocation = prepared }, requirePublished: false);
         if (!roundtrip.AsSpan().SequenceEqual(raw)) throw new InvalidDataException("archive_roundtrip_mismatch");
+        objects.CheckBinding();
         block = await manifest.StageAsync(block, ct);
         objects.Publish(prepared, final, compressed);
-        block = await manifest.MarkPublishedAsync(block, ct);
+        block = await MarkPublished(block, ct);
         _ = reader.ReadBlockRows(block);
         return block;
     }

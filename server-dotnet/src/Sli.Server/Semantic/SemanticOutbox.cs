@@ -4,7 +4,6 @@ using System.Text.Json.Nodes;
 using Npgsql;
 using Sli.Agent.Protocol.Compatibility;
 using Sli.Server.Storage.Archive;
-using Sli.Server.Storage.Direct;
 using Sli.Server.Storage.History;
 using Sli.Server.Storage.EventReports;
 
@@ -298,16 +297,43 @@ internal sealed partial class SemanticProduction
         while (root is not null && !Directory.Exists(Path.Combine(root.FullName, "config", "plugin_packages", "v3"))) root = root.Parent;
         return root?.FullName ?? throw new InvalidOperationException("source_normalizer_bundle_unsupported");
     }
-    internal static async Task<string> AuthorizedArchiveRoot(ISemanticSession session, DateTime now, CancellationToken ct)
+    internal static async Task<ArchiveAdmission> AuthorizedArchive(ISemanticSession session, DateTime now, CancellationToken ct) =>
+        await ReadArchiveAdmission(session, now, startup: false, ct) ?? throw new InvalidOperationException("storage_v2_admission_required");
+
+    internal static async Task<ArchiveAdmission?> ReadArchiveAdmission(ISemanticSession session, DateTime now, bool startup, CancellationToken ct)
     {
-        var readiness = await session.QueryAsync("select case when to_regclass('public.storage_v2_runtime_authorizations') is null then false else has_table_privilege(current_user,'public.storage_v2_runtime_authorizations','SELECT') end as available", ct);
+        // Missing table returns NULL. A denied SELECT is still a diagnostic failure.
+        var readiness = await session.QueryAsync("select has_table_privilege(current_user,to_regclass('public.storage_v2_runtime_authorizations'),'SELECT') as available", ct);
+        if (startup && readiness.Count == 1 && readiness[0]?["available"] is null) return null;
         if (readiness.Count != 1 || !readiness[0].Flag("available")) throw new InvalidOperationException("semantic_archive_authorization_schema_not_ready");
         var row = (await session.QueryAsync("select route,authority,preflight_digest,archive_root,evidence,authorized_by,authorized_at,expires_at,revoked_at,authorization_digest from public.storage_v2_runtime_authorizations where singleton=true", ct)).SingleOrDefault();
-        if (row is null) throw new InvalidOperationException("storage_v2_admission_required");
-        var record = new DirectRuntimeRecord(row.Text("route")!, row.Text("authority")!, row.Text("preflight_digest")!, row.Text("archive_root")!,
-            row["evidence"]!.AsObject(), row.Text("authorized_by")!, SigmaProjection.At(row, "authorized_at").UtcDateTime,
-            SigmaProjection.At(row, "expires_at").UtcDateTime, row["revoked_at"] is null ? null : SigmaProjection.At(row, "revoked_at").UtcDateTime, row.Text("authorization_digest")!);
-        return DirectRuntimeAuthorization.Validate(record, now).ArchiveRoot;
+        if (row is null) return null;
+        // Only an explicit volume opts into the startup probe. A present but
+        // malformed binding (including JSON null) must still be authenticated.
+        if (startup && row["evidence"] is JsonObject evidence && !evidence.ContainsKey("archive_volume")) return null;
+        return ArchiveAdmission.Validate(row, now);
+    }
+
+    private bool checkedArchive;
+    private async Task CheckArchiveAtStartup(NpgsqlConnection db, CancellationToken ct)
+    {
+        if (checkedArchive) return;
+        try
+        {
+            await using var session = await Transaction(db, ct);
+            await session.QueryAsync("set local statement_timeout='2s'", ct);
+            var admission = await ReadArchiveAdmission(session, DateTime.UtcNow, startup: true, ct);
+            await session.CommitAsync(ct);
+            if (admission is { Volume: not null } bound)
+                _ = new ArchiveObjectStore(bound.Root, initialize: false, binding: bound.Volume);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            // Keep the live PostgreSQL queue available. No probe result grants
+            // access. Every archived job checks its current admission again.
+            Console.Error.WriteLine("semantic_archive_unavailable");
+        }
+        checkedArchive = true;
     }
     internal async Task<JsonArray> ClaimScheduled(ISemanticSession session, int count, CancellationToken ct)
     {
@@ -417,11 +443,12 @@ internal sealed partial class SemanticProduction
         JsonObject? source = null;
         if (blocks.Count > 0)
         {
-            string root = await AuthorizedArchiveRoot(session, DateTime.UtcNow, ct);
-            if (!ArchiveObjectStore.SupportsRoot(root)) throw new FileNotFoundException("archive_root_absolute_required");
+            var admission = await AuthorizedArchive(session, DateTime.UtcNow, ct);
+            if (!ArchiveObjectStore.SupportsRoot(admission.Root)) throw new FileNotFoundException("archive_root_absolute_required");
             var b = blocks[0]!;
             var block = new ArchiveBlock(Guid.Parse(b.Text("archive_set_id")!), "event", (int)b.Number("format_version"), (int)b.Number("block_index"), b.Number("first_event_id"), b.Number("last_event_id"), (int)b.Number("row_count"), b.Number("raw_bytes"), b.Number("compressed_bytes"), b.Text("raw_sha256")!, b.Text("archive_sha256")!, b.Text("object_location")!, "published", SigmaProjection.At(b, "created_at").UtcDateTime, null);
-            source = new ArchiveReader(root, new PostgresArchiveManifestStore(runtime.DataSource)).ReadEventFromBlock(block, id, cache ?? new(), ct);
+            source = new ArchiveReader(admission.Root, new PostgresArchiveManifestStore(runtime.DataSource), admission.Volume)
+                .ReadEventFromBlock(block, id, cache ?? new(), ct);
             EventDetailIdentity.Verify(identity, source);
         }
         else throw new SemanticSourceAbsentException();

@@ -125,6 +125,23 @@ def cold_tablespace_root_path(value):
     return value
 
 
+def event_archive_volume(value):
+    """Explicit first-install intent. Omission preserves the path-only contract."""
+    code = "native_site_event_archive_invalid"
+    require(isinstance(value, list) and len(value) == 4
+            and all(isinstance(item, str) for item in value), code)
+    mode, uuid, target, fsroot = value
+    require(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", uuid)
+            and uuid != "00000000-0000-0000-0000-000000000000", code)
+    # Never put a new mount inside the data tree replaced by restore/rollback.
+    require((mode == "local" and target in {"/", "/var", "/var/lib"})
+            or (mode == "external" and target == "/srv/sli-event-archive"), code)
+    require(len(fsroot) <= 512 and (fsroot == "/" or (
+        re.fullmatch(r"(?:/[A-Za-z0-9_.-]+)+", fsroot)
+        and not {".", ".."}.intersection(fsroot.split("/")))), code)
+    return value
+
+
 def parse_site(text):
     """One bounded site contract for installer, host and runtime mode readers."""
     try:
@@ -134,7 +151,8 @@ def parse_site(text):
     config = {"domain_fqdn": "example.invalid", "bind": "127.0.0.1"}
     require(set(supplied) <= set(config) | {"clickhouse_mode", "docker_allowed_containers", "agents", "backup_root",
                                           "https_port", "server_name", "owner_setup", "notification_proxy",
-                                          "operation_stall_minutes", "cold_tablespace_root", "extra_names"},
+                                          "operation_stall_minutes", "cold_tablespace_root", "extra_names",
+                                          "event_archive_volume"},
             "native_site_setting_unsupported")
     if "operation_stall_minutes" in supplied:
         require(type(supplied["operation_stall_minutes"]) is int
@@ -155,6 +173,8 @@ def parse_site(text):
         backup_root_path(supplied["backup_root"])
     if "cold_tablespace_root" in supplied:
         cold_tablespace_root_path(supplied["cold_tablespace_root"])
+    if "event_archive_volume" in supplied:
+        event_archive_volume(supplied["event_archive_volume"])
     if "notification_proxy" in supplied:
         notification_proxy(supplied["notification_proxy"])
     if "clickhouse_mode" in supplied:

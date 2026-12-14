@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Sli.Server.Semantic;
 using Sli.Server.Storage.Direct;
+using Sli.Server.Tests.Storage;
 using Xunit;
 
 namespace Sli.Server.Tests.Semantic;
@@ -114,7 +115,7 @@ public sealed class SemanticL1ShadowControlTests
         await using var session = new Session();
         session.Ready = state is not ("schema_missing" or "permission_missing");
         session.Authorization = state == "authorization_missing" ? null : Authorization(state);
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => SemanticProduction.AuthorizedArchiveRoot(session, Now, TestContext.Current.CancellationToken));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => SemanticProduction.AuthorizedArchive(session, Now, TestContext.Current.CancellationToken));
         Assert.Equal(code, error.Message);
         if (!session.Ready) Assert.Equal(1, session.Queries);
     }
@@ -123,8 +124,40 @@ public sealed class SemanticL1ShadowControlTests
     public async Task Semantic_archive_root_comes_from_the_verified_persisted_authorization()
     {
         await using var session = new Session { Authorization = Authorization("active") };
-        Assert.Equal("/synthetic/archive", await SemanticProduction.AuthorizedArchiveRoot(session, Now, TestContext.Current.CancellationToken));
+        var admission = await SemanticProduction.AuthorizedArchive(session, Now, TestContext.Current.CancellationToken);
+        Assert.Equal("/synthetic/archive", admission.Root);
+        Assert.Null(admission.Volume);
         Assert.Equal(2, session.Queries);
+    }
+
+    [Fact]
+    public async Task Startup_checks_explicit_volume_admission_and_never_grants_access_to_legacy_data()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var session = new Session { Authorization = Authorization("expired") };
+        Assert.Null(await SemanticProduction.ReadArchiveAdmission(session, Now, startup: true, ct));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => SemanticProduction.AuthorizedArchive(session, Now, ct));
+
+        session.Authorization = ArchiveVolumeTests.Admission(ArchiveVolumeTests.Evidence());
+        var bound = await SemanticProduction.ReadArchiveAdmission(session, DateTime.UtcNow, startup: true, ct);
+        Assert.True(bound?.Volume?.ReadOnly);
+        session.Authorization["authorization_digest"] = new string('0', 64);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            SemanticProduction.ReadArchiveAdmission(session, DateTime.UtcNow, startup: true, ct));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => SemanticProduction.AuthorizedArchive(session, DateTime.UtcNow, ct));
+    }
+
+    [Fact]
+    public async Task Startup_skips_a_missing_table_but_reports_denied_access()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var session = new Session { NoTable = true };
+        Assert.Null(await SemanticProduction.ReadArchiveAdmission(session, Now, startup: true, ct));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => SemanticProduction.AuthorizedArchive(session, Now, ct));
+        session.NoTable = false;
+        session.Ready = false;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => SemanticProduction.ReadArchiveAdmission(session, Now, startup: true, ct));
+        Assert.Equal(3, session.Queries);
     }
 
     private static JsonObject Authorization(string state)
@@ -145,6 +178,7 @@ public sealed class SemanticL1ShadowControlTests
     private sealed class Session : ISemanticSession
     {
         internal bool Ready = true;
+        internal bool NoTable;
         internal JsonObject? Authorization;
         internal int Queries;
         internal JsonObject Action { get; } = new()
@@ -163,7 +197,7 @@ public sealed class SemanticL1ShadowControlTests
         public Task<JsonArray> QueryAsync(string sql, CancellationToken ct, params object?[] values)
         {
             ct.ThrowIfCancellationRequested(); Queries++;
-            if (sql.Contains("has_table_privilege")) return Task.FromResult(new JsonArray(new JsonObject { ["available"] = Ready }));
+            if (sql.Contains("has_table_privilege")) return Task.FromResult(new JsonArray(new JsonObject { ["available"] = NoTable ? null : JsonValue.Create(Ready) }));
             if (sql.Contains("from public.storage_v2_runtime_authorizations")) return Task.FromResult(Authorization is null ? new JsonArray() : new JsonArray(Authorization.DeepClone()));
             Assert.Equal(Guid.Parse(Action.Text("canonical_action_id")!), Assert.Single(values));
             if (sql.StartsWith("select * from canonical_actions")) return Task.FromResult(new JsonArray(Action.DeepClone()));

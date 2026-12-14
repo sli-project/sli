@@ -21,7 +21,14 @@ export function operationsReadinessView(data: PlatformReadiness): ReadinessCheck
     checks.push({
       key: "archive", name: t("operations.readiness.archive.name"),
       state: t("operations.readiness.archive.unverified"),
-      meaning: t("operations.readiness.archive.metadataOnly"),
+      meaning: t(data.archive.volume_bound ? "operations.readiness.archive.boundMetadata" : "operations.readiness.archive.metadataOnly"),
+      nextStep: t(data.archive.volume_bound ? "operations.readiness.archive.verifyBlock" : "operations.readiness.archive.verifyMedium"),
+    });
+  } else if (data.archive?.status === "volume_unavailable") {
+    checks.push({
+      key: "archive", name: t("operations.readiness.archive.name"),
+      state: t("operations.readiness.archive.unavailable"),
+      meaning: t("operations.readiness.archive.volumeFailed"),
       nextStep: t("operations.readiness.archive.verifyMedium"),
     });
   } else if (data.archive && !["ok", "not_initialized", "sample_verified"].includes(data.archive.status)) {

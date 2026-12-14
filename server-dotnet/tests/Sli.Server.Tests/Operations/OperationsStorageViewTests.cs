@@ -178,18 +178,43 @@ public sealed class OperationsStorageViewTests
         }
     }
 
+    static JsonObject ArchiveRow(string root)
+    {
+        var row = Semantic.SemanticArchiveFixture.Authorization(root);
+        row["valid"] = true;
+        row["observed_at"] = DateTime.UtcNow.ToString("O");
+        return row;
+    }
+
     [Theory] [InlineData(false)] [InlineData(true)]
     public async Task ReadinessReportsForeignArchiveRootWithoutExposingPaths(bool foreign)
     {
         using var app = await OperationsEndpointTests.Start();
         string root = foreign ? (OperatingSystem.IsWindows() ? "/var/lib/sli/synthetic" : @"D:\synthetic\archive") : Path.GetTempPath();
         app.Queries.Results[OperationsService.ArchiveRootAvailabilitySql] = new JsonArray(new JsonObject { ["available"] = true });
-        app.Queries.Results[OperationsService.ArchiveRootSql] = new JsonArray(new JsonObject { ["archive_root"] = root, ["valid"] = true });
+        app.Queries.Results[OperationsService.ArchiveRootSql] = new JsonArray(ArchiveRow(root));
         using var response = await app.Client.GetAsync("/api/v1/operations/overview?view=readiness", TestContext.Current.CancellationToken);
         var body = await OperationsEndpointTests.Body(response);
         Assert.True(response.IsSuccessStatusCode);
         Assert.Equal(foreign ? "invalid_root" : "not_initialized", (string?)body["archive"]?["status"]);
         Assert.DoesNotContain(root, body["archive"]!.ToJsonString());
+    }
+
+    [Fact]
+    public async Task Malformed_binding_is_unavailable_even_before_first_publication_and_does_not_disclose_metadata()
+    {
+        using var app = await OperationsEndpointTests.Start();
+        var evidence = Storage.ArchiveVolumeTests.Evidence();
+        evidence["archive_volume"]!["version"] = 2;
+        var row = Storage.ArchiveVolumeTests.Admission(evidence);
+        row["valid"] = true;
+        row["observed_at"] = DateTime.UtcNow.ToString("O");
+        app.Queries.Results[OperationsService.ArchiveRootAvailabilitySql] = new JsonArray(new JsonObject { ["available"] = true });
+        app.Queries.Results[OperationsService.ArchiveRootSql] = new JsonArray(row);
+        using var response = await app.Client.GetAsync("/api/v1/operations/overview?view=readiness", TestContext.Current.CancellationToken);
+        var archive = (await OperationsEndpointTests.Body(response))["archive"]!.AsObject();
+        Assert.Single(archive);
+        Assert.Equal("volume_unavailable", archive["status"]!.GetValue<string>());
     }
 
     [Fact]
@@ -205,10 +230,11 @@ public sealed class OperationsStorageViewTests
             async Task Status(string status, byte[] bytes)
             {
                 string digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
-                app.Queries.Results[OperationsService.ArchiveRootSql] = new JsonArray(new JsonObject {
-                    ["archive_root"] = root, ["valid"] = true, ["object_location"] = path,
-                    ["compressed_bytes"] = bytes.Length, ["archive_sha256"] = digest
-                });
+                var row = ArchiveRow(root);
+                row["object_location"] = path;
+                row["compressed_bytes"] = bytes.Length;
+                row["archive_sha256"] = digest;
+                app.Queries.Results[OperationsService.ArchiveRootSql] = new JsonArray(row);
                 using var response = await app.Client.GetAsync("/api/v1/operations/overview?view=readiness", ct);
                 var archive = (await OperationsEndpointTests.Body(response))["archive"]!;
                 Assert.Equal(status, archive["status"]!.ToString());

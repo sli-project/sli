@@ -393,6 +393,43 @@ def saved_storage():
     return json.loads(install.trusted(path)) if path.exists() else None
 
 
+def external_archive_device(machine, site):
+    selection = site.get('event_archive_volume')
+    if not selection or selection[0] != 'external':
+        return None
+    _, uuid, target, _ = selection
+    path = machine.path(target)
+    mount = machine.database_filesystem(path)
+    device = machine.backup_device(path)
+    require(mount.get('uuid') == uuid and mount.get('target') == target
+            and device != machine.backup_device(machine.path('/')), 'native_event_archive_unconfirmed')
+    for key in ('backup_root', 'cold_tablespace_root'):
+        if key in site:
+            require(machine.backup_device(machine.path(site[key])) != device, 'native_event_archive_unconfirmed')
+    return device
+
+
+def require_distinct_archive_uuid(site, *database_uuids):
+    selection = site.get('event_archive_volume')
+    if selection and selection[0] == 'external':
+        require(all(value is None or isinstance(value, str) and value.casefold() != selection[1].casefold()
+                    for value in database_uuids), 'native_event_archive_database_conflict')
+
+
+def check_database_volume(machine, site, archive_device, uuid, directory):
+    require_distinct_archive_uuid(site, uuid)
+    path = machine.path(host.MOUNT if uuid else directory)
+    if not uuid and not path.exists():
+        path = path.parent
+    require(path.is_dir(), 'native_database_mount_mismatch' if uuid else 'native_database_directory_invalid')
+    mount = machine.database_filesystem(path)
+    actual = mount.get('uuid')
+    require(isinstance(actual, str) and actual
+            and (not uuid or mount.get('target') == host.MOUNT and actual == uuid), 'native_database_mount_mismatch')
+    require_distinct_archive_uuid(site, actual)
+    require(machine.backup_device(path) != archive_device, 'native_event_archive_database_conflict')
+
+
 def configure(args):
     aliases = ch.extra_names(getattr(args, 'name', None) or [])
     operating_system = platform.freedesktop_os_release()
@@ -412,6 +449,8 @@ def configure(args):
             site['backup_root'] = ch.backup_root_path(args.backup_root)
         if getattr(args, 'cold_tablespace_root', None):
             site['cold_tablespace_root'] = ch.cold_tablespace_root_path(args.cold_tablespace_root)
+        if getattr(args, 'event_archive_volume', None):
+            site['event_archive_volume'] = ch.event_archive_volume(args.event_archive_volume)
     else:
         server = args.server
         if server is not None and server != existing.get('server_name'):
@@ -422,7 +461,13 @@ def configure(args):
         require(getattr(args, 'cold_tablespace_root', None) is None
                 or args.cold_tablespace_root == site.get('cold_tablespace_root'),
                 'native_setup_configuration_conflict')
+        require(getattr(args, 'event_archive_volume', None) is None
+                or args.event_archive_volume == site.get('event_archive_volume'),
+                'native_setup_configuration_conflict')
     saved = saved_storage()
+    # /srv/sli-db may still be an empty directory on the system disk. Check
+    # intent before probing paths, then verify the actual mount before prepare.
+    require_distinct_archive_uuid(site, args.uuid, (saved or {}).get('uuid'), (saved or {}).get('filesystem_uuid'))
     if saved:
         require(args.uuid is None or args.uuid == saved.get('uuid'), 'native_setup_storage_conflict')
         require(args.directory is None or args.directory == saved.get('directory'), 'native_setup_storage_conflict')
@@ -462,13 +507,17 @@ def configure(args):
             site['extra_names'] = aliases
         names = tls_names(site)
         with host.administrative_lock():
+            archive_device = external_archive_device(machine, site)
             uuid = saved.get('uuid') if saved else args.uuid
             directory = saved.get('directory', host.DIRECTORY) if saved else args.directory
             if not uuid and directory is None:
                 uuid = machine.mounted_database_uuid()
                 if not uuid:
-                    directory = machine.select_database_directory(backup_root=site.get('backup_root'))
+                    directory = machine.select_database_directory(backup_root=site.get('backup_root'),
+                                                                  archive_device=archive_device)
             directory = directory or host.DIRECTORY
+            if archive_device is not None:
+                check_database_volume(machine, site, archive_device, uuid, directory)
             machine.check_setup_units(directory, uuid=uuid, backup=bool(site.get('backup_root')))
             machine.prepare(uuid, directory=directory)
             if existing is None:
@@ -802,6 +851,8 @@ def main(argv=None):
     storage.add_argument('--directory', help='Database directory (default: /var/lib/sli-db or a mounted volume with free space)')
     parser.add_argument('--backup-root', help='Optional trusted directory on a separate backup disk')
     parser.add_argument('--cold-tablespace-root', help='Каталог ёмкого диска для холодных таблиц PostgreSQL')
+    parser.add_argument('--event-archive-volume', nargs=4, metavar=('MODE', 'UUID', 'TARGET', 'FSROOT'),
+                        help='Fresh setup only. Bind the raw event archive to local or external storage.')
     parser.add_argument('--non-interactive', action='store_true')
     parser.add_argument('--menu', action='store_true', help='Open the interactive setup menu')
     parser.add_argument('--reuse-existing', action='store_true', help='Upgrade retained SLI data using the newly installed package release')
@@ -816,6 +867,9 @@ def main(argv=None):
         parser.error('--menu must be used by itself')
     if args.reuse_existing and (args.web_console or args.no_web_console):
         parser.error('--reuse-existing cannot be combined with a web console option')
+    if args.event_archive_volume and (args.reuse_existing or args.owner_recovery or args.initial_admin
+                                      or args.reset_admin_password or args.no_web_console):
+        parser.error('--event-archive-volume applies only to fresh setup')
     try:
         require(os.geteuid() == 0, 'native_root_required')
         os.umask(0o022)
