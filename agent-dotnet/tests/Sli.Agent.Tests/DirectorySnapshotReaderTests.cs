@@ -107,13 +107,23 @@ public sealed class DirectorySnapshotReaderTests
                 }
             }
             function Get-ItemProperty {
-                param($LiteralPath)
+                param($LiteralPath, $Name)
                 if ('{{scenario}}' -eq 'unavailable') { throw [UnauthorizedAccessException]::new() }
+                if ($LiteralPath -eq 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion') {
+                    return [pscustomobject]@{ CurrentBuild='20348'; UBR=1234; ProductName='Windows Server 2022 Standard'; EditionID='ServerStandard' }
+                }
                 if ($LiteralPath -like '*\NTDS\*') {
                     if ('{{scenario}}' -eq 'healthy') { return [pscustomobject]@{ LDAPServerIntegrity=2; LdapEnforceChannelBinding=1 } }
                     return [pscustomobject]@{ LDAPServerIntegrity=1; LdapEnforceChannelBinding=0 }
                 }
                 [pscustomobject]@{ SysVolReady=1 }
+            }
+            function Get-WinEvent {
+                param($FilterHashtable, $MaxEvents)
+                if ('{{scenario}}' -ne 'healthy' -or $FilterHashtable.LogName -ne 'System' -or
+                    $FilterHashtable.ProviderName -ne 'Microsoft-Windows-WindowsUpdateClient' -or
+                    $FilterHashtable.Id -ne 19 -or $MaxEvents -ne 1) { throw 'No successful installation' }
+                [pscustomobject]@{ TimeCreated=[datetime]'2026-11-12T03:04:05Z' }
             }
             function Get-SmbShare {
                 if ('{{scenario}}' -eq 'unavailable') { throw [UnauthorizedAccessException]::new() }
@@ -175,6 +185,16 @@ public sealed class DirectorySnapshotReaderTests
             ("netlogon_state", shares), ("sysvol_state", shares), ("dns_state", dns)
         }) Assert.Equal(value, controller[field]?.ToString());
         Assert.Equal(replication, controller["replication_state"]?.ToString());
+        var patch = controller["dc_patch"]!.AsObject();
+        if (scenario == "unavailable") Assert.Empty(patch);
+        else
+        {
+            Assert.Equal(20348, patch["build"]!.GetValue<int>());
+            Assert.Equal(1234, patch["ubr"]!.GetValue<int>());
+            Assert.Equal("Windows Server 2022 Standard", patch["product_name"]?.ToString());
+            Assert.Equal("ServerStandard", patch["edition_id"]?.ToString());
+            Assert.Equal(scenario == "healthy" ? "2026-11-12T03:04:05.0000000Z" : null, patch["last_install_utc"]?.ToString());
+        }
         Assert.DoesNotContain(health, row => row?["identity"]?["kind"]?.ToString() == "domain_controller" && row["attributes"]!.AsObject().ContainsKey("netlogon_state"));
         var neighbors = health.Where(row => row?["attributes"]?["last_replication_result"] is not null).ToArray();
         Assert.Equal(neighborCount, neighbors.Length);
