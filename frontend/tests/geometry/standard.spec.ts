@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { createTableViewFixture } from '../table-view-fixture';
+import { observedEventAge } from './event-age-fixture';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { ReportColumnDto, ReportDefinitionDto, ReportResultDto } from '../../src/api/report-v2-types';
@@ -29,6 +30,7 @@ const gpo: { declaration: ReportDefinitionDto } = readJson('../../../server-dotn
 const navigation = readJson('../../../config/navigation_v3.json');
 const adSettings = readJson('../../../config/plugin_settings_schema/sli.ad.settings.json');
 const observed = '2026-11-10T12:00:00Z';
+const statusAgentId = '00000000-0000-4000-8000-000000000001';
 const problemBuckets = Array.from({ length: 7 }, (_, index) => ({
   at: `2026-11-${String(4 + index).padStart(2, '0')}T00:00:00Z`,
   critical: index === 0 ? 1 : 0, high: index === 0 ? 38 : 3 + index, medium: 2, low: 1,
@@ -180,10 +182,12 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
       plugin_id: 'sli.ad', schema: adSettings.settings, rules: adSettings.rules, sources: {},
       values: Object.fromEntries(Object.entries(adSettings.settings.properties).map(([key, node]) => [key, (node as { default: unknown }).default])),
     };
+    else if (preferences.systemStatus && pathname === '/api/v1/setup/event-age'
+      && route.request().method() === 'GET' && searchParams.size === 0) body = observedEventAge(statusAgentId, 1, observed);
     else if (preferences.systemStatus && pathname === '/api/v1/setup/status') body = {
       sources: [], domains: [], domain_controllers: [],
       agent_collection: { state: 'current', checked_at_utc: observed, active_agents: 1, current_agents: 1, connected_domain_controllers: 1,
-        items: [{ id: '00000000-0000-4000-8000-000000000001', host_id: '00000000-0000-4000-8000-000000000002',
+        items: [{ id: statusAgentId, host_id: '00000000-0000-4000-8000-000000000002',
           name: 'dc01.example.test', domains: ['example.test'], state: 'current', connection: 'online',
           last_seen: observed, last_packet_at: observed, href: '/app/agents', policy_revision: 1, applied_policy_revision: 1,
           modules: [{ module_id: 'sli.windows.ad-dc', channels: [
