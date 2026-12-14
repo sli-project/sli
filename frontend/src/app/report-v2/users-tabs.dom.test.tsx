@@ -390,6 +390,7 @@ it("counts disabled accounts and names the empty period", async () => {
   expect(screen.getByText("Учётные записи, отключённые за период, и все попытки войти ими после отключения — успешные и отклонённые.")).toBeTruthy();
   expect(screen.queryByText(/Отключены в последнем снимке AD/)).toBeNull();
   expect(screen.getByText(t("reports.ad.users.list.period_empty"))).toBeTruthy();
+  expect(screen.getByText(t("reports.ad.directory.change_period"))).toBeTruthy();
   expect(screen.queryByRole("button", { name: t("reports.ad.users.list.details") })).toBeNull();
 });
 

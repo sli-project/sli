@@ -218,7 +218,8 @@ it("shows observed snapshot changes and the empty state without the explanatory 
   screenWithChanges.unmount();
   respond = () => page({ state: "not_collected", items: [] });
   show();
-  expect(await screen.findByText(t("reports.states.empty.text"))).toBeTruthy();
+  expect(await screen.findByText(t("reports.ad.directory.history_missing"))).toBeTruthy();
+  expect(screen.queryByText(t("reports.states.empty.text"))).toBeNull();
   expect(screen.queryByText("Synthetic computer changes note")).toBeNull();
 });
 
@@ -240,20 +241,33 @@ it.each([
   ["ru", "Нет компьютеров, требующих проверки"],
 ] as const)("shows the checks empty phrase without a review list (%s)", async (locale, message) => {
   setLocale(locale);
-  respond = () => page({ coverage: { affected_objects: 0, not_evaluated_count: 0 },
-    items: [{ ...check, total: 0 }, { ...check, id: "low", key: "low", severity: "low", total: 0 }] });
+  const evaluated = { ...check, status: "no_comparison", status_text: null, total: 0, is_lower_bound: false, objects: [] };
+  respond = () => page({ state: "ok", coverage: { affected_objects: 0, not_evaluated_count: 0 },
+    items: [evaluated, { ...evaluated, id: "low", key: "low", severity: "low" }] });
   const { container } = show();
   expect((await screen.findByText(message)).getAttribute("role")).toBe("status");
   expect(container.querySelector(".sli-ds-review-list")).toBeNull();
 });
 
-it("hides checks without an assessment and keeps the result unknown", () => {
+it.each(["ok", "partial"] as const)("hides checks without an assessment and keeps the %s result unknown", (state) => {
   const client = new QueryClient();
-  const { container } = render(<QueryClientProvider client={client}><ComputerChecks result={page({ items: [{ ...check, total: null }] })} onSelect={vi.fn()} params="domain=8"/></QueryClientProvider>);
+  const result = page({ state, coverage: { affected_objects: 0, not_evaluated_count: state === "partial" ? 1 : 0 },
+    items: [{ ...check, total: null }] });
+  const { container } = render(<QueryClientProvider client={client}><ComputerChecks result={result} onSelect={vi.fn()} params="domain=8"/></QueryClientProvider>);
   expect(screen.queryByText(check.title)).toBeNull();
-  expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.getByRole("status").textContent).toBe(t("reports.ad.directory.incomplete"));
+  expect(screen.queryByText(t("reports.ad.computers.no_checks"))).toBeNull();
   expect(container.querySelector(".sli-ds-review-list")).toBeNull();
   expect(computerRole("unknown")).toBe("—");
+});
+
+it("does not infer a complete review from zeros in a partial computer result", () => {
+  const result = page({ coverage: { affected_objects: 0, not_evaluated_count: 0 },
+    items: [{ ...check, status: "no_comparison", status_text: null, total: 0, objects: [] }] });
+  render(<QueryClientProvider client={new QueryClient()}><ComputerChecks result={result} onSelect={vi.fn()} params="domain=8" onShowInventory={vi.fn()}/></QueryClientProvider>);
+  expect(screen.getByRole("status").textContent).toBe(t("reports.ad.directory.incomplete"));
+  expect(screen.queryByText(t("reports.ad.computers.no_checks"))).toBeNull();
+  expect(screen.queryByRole("button", { name: t("reports.v2.ad.computers.v6.views.computers.title") })).toBeNull();
 });
 
 it("shows server filter counts and reloads the inventory with the selected role", async () => {

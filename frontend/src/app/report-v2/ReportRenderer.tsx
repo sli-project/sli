@@ -786,7 +786,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       <button type="button" className="sli-ds-button" onClick={clearDirectoryFilters}>{t("reports.ad.directory.clear_filters")}</button>
     </div>;
     return <div>
-      <p role="status">{t(message)}{history ? <> {t("reports.ad.directory.change_period")}</> : null}</p>
+      <p role="status"><span>{t(message)}</span>{history ? <> <span>{t("reports.ad.directory.change_period")}</span></> : null}</p>
       {showUsers ? <button type="button" className="sli-ds-button" onClick={showUsers}>
         {t("reports.v2.ad.users.v2.views.all.title")}</button> : null}
     </div>;

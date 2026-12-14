@@ -117,11 +117,15 @@ export function ComputerChecks({ result, onSelect, params, entityHref, onShowInv
     if (result?.state === "partial" || result?.state === "stale") return <p role="status">{t(result.state === "partial"
       ? "reports.ad.directory.incomplete" : "reports.ad.directory.stale")}</p>;
     if (result?.state === "processing") return <p role="status">{t("reports.ad.directory.processing")}</p>;
-    return result?.state === "ok" || result?.state === "empty" ? <div>
+    if (result?.state !== "ok" && result?.state !== "empty") return null;
+    const confirmedEmpty = result.coverage.affected_objects === 0 && result.coverage.not_evaluated_count === 0
+      && result.items.every((row) => row.section !== "not_evaluated" && count(row.total) === 0 && row.is_lower_bound !== true);
+    if (!confirmedEmpty) return <p role="status">{t("reports.ad.directory.incomplete")}</p>;
+    return <div>
       <p role="status">{t("reports.ad.computers.no_checks")}</p>
       {onShowInventory ? <button type="button" className="sli-ds-button" onClick={onShowInventory}>
         {t("reports.v2.ad.computers.v6.views.computers.title")}</button> : null}
-    </div> : null;
+    </div>;
   }
   const item = (check: Check): ReviewItem => ({
     key: check.key, title: check.title, severity: check.severity,
